@@ -813,6 +813,415 @@ class BilibiliSignerAndProtocolUnitTest {
             collectJob.cancel()
         }
 
+    @Test
+    fun `loggedInAutoUpgrade unlocks 25000 OriginPRO HEVC filters mixed-tier 1080p AVC pollution and caps auto-upgrade below 30000 Dolby`() =
+        runBlocking {
+            val requestedQns = ArrayList<Int>()
+            val storedCookies = MutableStateFlow(
+                mapOf(
+                    Platform.BILIBILI to "SESSDATA=vip_sess_ok; DedeUserID=10086; buvid3=B3-VIP; buvid4=B4-VIP"
+                )
+            )
+            val fakeStore = object : PlatformAuthStore {
+                override val cookiesFlow: StateFlow<Map<Platform, String>> = storedCookies
+                override fun getCookie(platform: Platform): String = storedCookies.value[platform].orEmpty()
+                override suspend fun setCookie(platform: Platform, cookie: String) {
+                    storedCookies.value = storedCookies.value + (platform to cookie)
+                }
+                override suspend fun clearCookie(platform: Platform) {
+                    storedCookies.value = storedCookies.value - platform
+                }
+            }
+
+            val mockClient = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val req = chain.request()
+                    val path = req.url.encodedPath
+                    when {
+                        path.endsWith("/x/web-interface/nav") -> {
+                            val json = """
+                                {
+                                  "code": 0,
+                                  "data": {
+                                    "isLogin": true,
+                                    "wbi_img": {
+                                      "img_url": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+                                      "sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"
+                                    }
+                                  }
+                                }
+                            """.trimIndent()
+                            Response.Builder()
+                                .request(req)
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(200)
+                                .message("OK")
+                                .body(json.toResponseBody("application/json".toMediaType()))
+                                .build()
+                        }
+                        path.endsWith("/getRoomPlayInfo") -> {
+                            assertEquals("5", req.url.queryParameter("dolby"))
+                            assertEquals("1", req.url.queryParameter("panorama"))
+                            val reqQn = req.url.queryParameter("qn")?.toIntOrNull() ?: 10000
+                            requestedQns.add(reqQn)
+                            val hevcDeliveredQn = if (reqQn >= 20000) reqQn else 10000
+                            // Simulate Bilibili returning top-level current_qn=10000 + AVC at 10000 alongside HEVC at 25000/20000
+                            val json = """
+                                {
+                                  "code": 0,
+                                  "data": {
+                                    "room_id": 7734200,
+                                    "live_status": 1,
+                                    "playurl_info": {
+                                      "playurl": {
+                                        "current_qn": 10000,
+                                        "g_qn_desc": [
+                                          {"qn": 30000, "desc": "杜比"},
+                                          {"qn": 25000, "desc": ""},
+                                          {"qn": 20000, "desc": "4K"},
+                                          {"qn": 10000, "desc": "原画"},
+                                          {"qn": 400, "desc": "蓝光"}
+                                        ],
+                                        "stream": [
+                                          {
+                                            "protocol_name": "http_stream",
+                                            "format": [
+                                              {
+                                                "format_name": "flv",
+                                                "codec": [
+                                                  {
+                                                    "codec_name": "avc",
+                                                    "current_qn": 10000,
+                                                    "accept_qn": [10000, 400],
+                                                    "base_url": "/live-bvc/123/live_avc_10000.flv",
+                                                    "url_info": [
+                                                      {"host": "https://d1--cn-gotcha08.bilivideo.com", "extra": "?expires=1900000000"}
+                                                    ]
+                                                  },
+                                                  {
+                                                    "codec_name": "hevc",
+                                                    "current_qn": $hevcDeliveredQn,
+                                                    "accept_qn": [30000, 25000, 20000, 10000, 400],
+                                                    "base_url": "/live-bvc/123/live_hevc_$hevcDeliveredQn.flv",
+                                                    "url_info": [
+                                                      {"host": "https://d1--cn-gotcha08.bilivideo.com", "extra": "?expires=1900000000"}
+                                                    ]
+                                                  }
+                                                ]
+                                              }
+                                            ]
+                                          }
+                                        ]
+                                      }
+                                    }
+                                  }
+                                }
+                            """.trimIndent()
+                            Response.Builder()
+                                .request(req)
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(200)
+                                .message("OK")
+                                .body(json.toResponseBody("application/json".toMediaType()))
+                                .build()
+                        }
+                        else -> error("Unexpected mock path: $path")
+                    }
+                }
+                .build()
+
+            val extractor = BilibiliExtractor(authStore = fakeStore, httpClient = mockClient)
+
+            // Default (null preferredQualityId) starts at 10000, sees accept_qn=[30000, 25000, 20000, 10000, 400],
+            // auto-upgrades to 25000 (skipping manual-only 30000 Dolby), and excludes 10000 AVC from candidates!
+            val autoStream = extractor.resolvePlayableStream(roomId = "7734200").getOrThrow()
+            assertEquals(listOf(10000, 25000), requestedQns)
+            assertEquals("25000", autoStream.currentQuality.id)
+            assertEquals("原画PRO", autoStream.currentQuality.name)
+            assertEquals(25_000, autoStream.currentQuality.sortOrder)
+            assertTrue(autoStream.url.contains("live_hevc_25000.flv"))
+            assertTrue(
+                "Mixed-tier 10000 AVC URL must NOT pollute 25000 HEVC candidate list",
+                autoStream.candidateUrls.none { it.url.contains("live_avc_10000.flv") }
+            )
+
+            // Manual 4K (20000) selection delivers 20000 HEVC in 1 call without AVC downgrade
+            requestedQns.clear()
+            val stream4k = extractor.resolvePlayableStream(roomId = "7734200", preferredQualityId = "20000").getOrThrow()
+            assertEquals(listOf(20000), requestedQns)
+            assertEquals("20000", stream4k.currentQuality.id)
+            assertTrue(stream4k.url.contains("live_hevc_20000.flv"))
+            assertTrue(stream4k.candidateUrls.none { it.url.contains("live_avc_10000.flv") })
+
+            // Manual 10000 selection keeps AVC (+30) ahead of HEVC (+10) within the same deliveredQn=10000
+            requestedQns.clear()
+            val stream10k = extractor.resolvePlayableStream(roomId = "7734200", preferredQualityId = "10000").getOrThrow()
+            assertEquals(listOf(10000), requestedQns)
+            assertEquals("10000", stream10k.currentQuality.id)
+            assertTrue(stream10k.url.contains("live_avc_10000.flv"))
+            assertEquals(2, stream10k.candidateUrls.size)
+        }
+
+    @Test
+    fun `scoreCandidate demotes szbdyd raw IP pcdn xy hosts ignores p2p_type query param ranks upos c1 above bilivideo above regional BCDN and awards raw push bonus`() {
+        val gotchaWithP2pQuery = BilibiliExtractor.scoreCandidate(
+            url = "https://d1--cn-gotcha08.bilivideo.com/live-bvc/1/live_50329_1.flv?expires=1900000000&p2p_type=1",
+            host = "https://d1--cn-gotcha08.bilivideo.com",
+            protocolName = "http_stream",
+            formatName = "flv",
+            codecName = "avc"
+        )
+        assertEquals("主干", gotchaWithP2pQuery.tierLabel)
+        assertTrue(gotchaWithP2pQuery.score > 1000)
+
+        val p2pHosts = listOf(
+            "https://tx-p2p.szbdyd.com" to "https://tx-p2p.szbdyd.com/live-bvc/1/live_1.flv?expires=1",
+            "https://112.80.248.75:4483" to "https://112.80.248.75:4483/live-bvc/1/live_1.flv?expires=1",
+            "https://[240e:978:201::8]:4483" to "https://[240e:978:201::8]:4483/live-bvc/1/live_1.flv?expires=1",
+            "https://pcdn-live.bilivideo.com" to "https://pcdn-live.bilivideo.com/live-bvc/1/live_1.flv?expires=1",
+            "https://xy42x108.bilivideo.cn" to "https://xy42x108.bilivideo.cn/live-bvc/1/live_1.flv?expires=1"
+        )
+        for ((host, url) in p2pHosts) {
+            val scored = BilibiliExtractor.scoreCandidate(
+                url = url,
+                host = host,
+                protocolName = "http_stream",
+                formatName = "flv",
+                codecName = "avc"
+            )
+            assertEquals("Expected $host to be demoted to P2P", "P2P", scored.tierLabel)
+            assertTrue("Expected negative P2P score for $host", scored.score < -500)
+        }
+
+        val uposScore = BilibiliExtractor.scoreCandidate(
+            url = "https://upos-sz-live.bilivideo.com/live-bvc/1/live_1.flv",
+            host = "https://upos-sz-live.bilivideo.com",
+            protocolName = "http_stream",
+            formatName = "flv",
+            codecName = "avc"
+        ).score
+        val c1Score = BilibiliExtractor.scoreCandidate(
+            url = "https://c1--cn-live01.bilivideo.com/live-bvc/1/live_1.flv",
+            host = "https://c1--cn-live01.bilivideo.com",
+            protocolName = "http_stream",
+            formatName = "flv",
+            codecName = "avc"
+        ).score
+        val genericBiliScore = BilibiliExtractor.scoreCandidate(
+            url = "https://live-play.bilivideo.com/live-bvc/1/live_1.flv",
+            host = "https://live-play.bilivideo.com",
+            protocolName = "http_stream",
+            formatName = "flv",
+            codecName = "avc"
+        ).score
+        val regionalBcdnScore = BilibiliExtractor.scoreCandidate(
+            url = "https://cn-hbwh-cm-01-05.bilivideo.com/live-bvc/1/live_1.flv",
+            host = "https://cn-hbwh-cm-01-05.bilivideo.com",
+            protocolName = "http_stream",
+            formatName = "flv",
+            codecName = "avc"
+        ).score
+
+        assertEquals(uposScore, c1Score)
+        assertTrue("upos/c1 (+650) must rank above generic bilivideo.com (+600)", uposScore > genericBiliScore)
+        assertTrue("generic bilivideo.com (+600) must rank above regional BCDN (+450)", genericBiliScore > regionalBcdnScore)
+
+        val rawPush = BilibiliExtractor.scoreCandidate(
+            url = "https://d1--cn-gotcha08.bilivideo.com/live-bvc/1/live_123_456.flv?expires=1",
+            host = "https://d1--cn-gotcha08.bilivideo.com",
+            protocolName = "http_stream",
+            formatName = "flv",
+            codecName = "avc"
+        )
+        val transcodedBluray = BilibiliExtractor.scoreCandidate(
+            url = "https://d1--cn-gotcha08.bilivideo.com/live-bvc/1/live_123_456_bluray.flv?expires=1",
+            host = "https://d1--cn-gotcha08.bilivideo.com",
+            protocolName = "http_stream",
+            formatName = "flv",
+            codecName = "avc"
+        )
+        assertEquals(25, rawPush.score - transcodedBluray.score)
+    }
+
+    @Test
+    fun `expired login cookie falls back to clean guest buvid3 buvid4 without wiping persisted cookie and danmaku forces uid 0`() =
+        runBlocking {
+            val persistedCookie = "SESSDATA=expired_sess_999; bili_jct=csrf_1; DedeUserID=88776655; buvid3=B3-CLEAN; buvid4=B4-CLEAN"
+            val storedCookies = MutableStateFlow(mapOf(Platform.BILIBILI to persistedCookie))
+            val fakeStore = object : PlatformAuthStore {
+                override val cookiesFlow: StateFlow<Map<Platform, String>> = storedCookies
+                override fun getCookie(platform: Platform): String = storedCookies.value[platform].orEmpty()
+                override suspend fun setCookie(platform: Platform, cookie: String) {
+                    storedCookies.value = storedCookies.value + (platform to cookie)
+                }
+                override suspend fun clearCookie(platform: Platform) {
+                    storedCookies.value = storedCookies.value - platform
+                }
+            }
+
+            val authReplyFrame = BilibiliDanmakuCodec.encodePacket(
+                operation = BilibiliDanmakuCodec.OP_AUTH_REPLY,
+                payload = """{"code":0}""".toByteArray(Charsets.UTF_8),
+                protocolVersion = BilibiliDanmakuCodec.PROTO_VER_CONTROL
+            ).toByteString()
+            val capturedJoinPackets = Collections.synchronizedList(ArrayList<ByteArray>())
+
+            val baseHttp = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val req = chain.request()
+                    val cookieHdr = req.header("Cookie").orEmpty()
+                    val hasSessData = cookieHdr.contains("SESSDATA=")
+                    val path = req.url.encodedPath
+                    val json = when {
+                        path.endsWith("/x/web-interface/nav") -> """
+                            {
+                              "code": 0,
+                              "data": {
+                                "isLogin": false,
+                                "wbi_img": {
+                                  "img_url": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+                                  "sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"
+                                }
+                              }
+                            }
+                        """.trimIndent()
+                        path.endsWith("/getRoomPlayInfo") -> {
+                            if (hasSessData) {
+                                """{"code": -101, "message": "账号未登录"}"""
+                            } else {
+                                assertTrue(cookieHdr.contains("buvid3=B3-CLEAN"))
+                                assertFalse(cookieHdr.contains("DedeUserID="))
+                                """
+                                {
+                                  "code": 0,
+                                  "data": {
+                                    "room_id": 7734200,
+                                    "live_status": 1,
+                                    "playurl_info": {
+                                      "playurl": {
+                                        "current_qn": 400,
+                                        "g_qn_desc": [{"qn": 400, "desc": "蓝光"}],
+                                        "stream": [
+                                          {
+                                            "protocol_name": "http_stream",
+                                            "format": [
+                                              {
+                                                "format_name": "flv",
+                                                "codec": [
+                                                  {
+                                                    "codec_name": "avc",
+                                                    "current_qn": 400,
+                                                    "accept_qn": [400],
+                                                    "base_url": "/live-bvc/guest_400.flv",
+                                                    "url_info": [
+                                                      {"host": "https://d1--cn-gotcha08.bilivideo.com", "extra": "?expires=1900000000"}
+                                                    ]
+                                                  }
+                                                ]
+                                              }
+                                            ]
+                                          }
+                                        ]
+                                      }
+                                    }
+                                  }
+                                }
+                                """.trimIndent()
+                            }
+                        }
+                        path.endsWith("/getDanmuInfo") -> {
+                            if (hasSessData) {
+                                """{"code": -101, "message": "账号未登录"}"""
+                            } else {
+                                """
+                                {
+                                  "code": 0,
+                                  "data": {
+                                    "token": "guest_danmu_tok",
+                                    "host_list": [{"host": "broadcastlv.chat.bilibili.com"}]
+                                  }
+                                }
+                                """.trimIndent()
+                            }
+                        }
+                        else -> error("Unexpected mock path: $path")
+                    }
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(json.toResponseBody("application/json".toMediaType()))
+                        .build()
+                }
+                .build()
+
+            val wsHttp = object : OkHttpClient() {
+                override fun newCall(request: Request) = baseHttp.newCall(request)
+                override fun newWebSocket(request: Request, listener: WebSocketListener): WebSocket {
+                    val fakeWs = object : WebSocket {
+                        override fun request(): Request = request
+                        override fun queueSize(): Long = 0L
+                        override fun send(text: String): Boolean = true
+                        override fun send(bytes: ByteString): Boolean {
+                            capturedJoinPackets.add(bytes.toByteArray())
+                            return true
+                        }
+                        override fun close(code: Int, reason: String?): Boolean = true
+                        override fun cancel() {}
+                    }
+                    val resp = Response.Builder()
+                        .request(request)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(101)
+                        .message("Switching Protocols")
+                        .body(ByteArray(0).toResponseBody(null))
+                        .build()
+                    listener.onOpen(fakeWs, resp)
+                    listener.onMessage(fakeWs, authReplyFrame)
+                    return fakeWs
+                }
+            }
+
+            val extractor = BilibiliExtractor(authStore = fakeStore, httpClient = wsHttp)
+            val stream = extractor.resolvePlayableStream(roomId = "6").getOrThrow()
+            assertEquals("400", stream.currentQuality.id)
+            assertTrue(stream.url.contains("guest_400.flv"))
+            assertEquals("Persisted cookies must not be wiped", persistedCookie, fakeStore.getCookie(Platform.BILIBILI))
+            assertEquals("7734200", extractor.getCachedRealRoomId("6"))
+
+            // Verify Danmaku guest fallback forces uid = 0L in OP_AUTH_JOIN
+            val room = LiveRoom(
+                platform = Platform.BILIBILI,
+                roomId = "7734200",
+                realRoomId = "7734200",
+                title = "Test",
+                streamerName = "Streamer",
+                extraData = mapOf("uid" to "50329118")
+            )
+            val dmClient = BilibiliDanmakuClient(room, extractor, wsHttp)
+            val connected = CompletableDeferred<Unit>()
+            val collectJob = launch(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
+                dmClient.events.collect { ev ->
+                    if (ev is DanmakuEvent.Connected) connected.complete(Unit)
+                }
+            }
+            dmClient.connect()
+            withTimeout(3_000L) { connected.await() }
+            dmClient.disconnect()
+            collectJob.cancel()
+
+            assertTrue(capturedJoinPackets.isNotEmpty())
+            val joinFrame = BilibiliDanmakuCodec.unpackPackets(capturedJoinPackets.first()).first()
+            assertEquals(BilibiliDanmakuCodec.OP_AUTH_JOIN, joinFrame.operation)
+            val joinJson = BilibiliJson.parseObject(String(joinFrame.body, Charsets.UTF_8))
+            assertEquals("Guest danmu token MUST force uid=0L in auth packet", 0L, joinJson.long("uid", -1L))
+            assertEquals("guest_danmu_tok", joinJson.str("key"))
+
+            extractor.clearMemoryCaches()
+            assertEquals(null, extractor.getCachedRealRoomId("6"))
+        }
+
     /**
      * Generates a valid RFC 7932 Section 9.2 Brotli stream containing an uncompressed meta-block
      * followed by a final empty meta-block (`ISLAST=1, ISEMPTY=1`), decoded by `BrotliInputStream`.

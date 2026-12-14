@@ -47,6 +47,7 @@ object HuyaAntiCodeSigner {
 
     private val OCTET_STREAM_MEDIA_TYPE = "application/octet-stream".toMediaType()
     private val requestSeq = AtomicInteger(1)
+    private val fmPlaceholderRegex = Regex("""\$([0-3])""")
 
     data class TokenResult(
         val flvToken: String,
@@ -224,6 +225,10 @@ object HuyaAntiCodeSigner {
     /**
      * Fetches authoritative `sFlvToken` from `https://wup.huya.com` (`liveui.getCdnTokenInfoEx`),
      * failing over to [WUP_BACKUP_URL] on HTTP/network error.
+     *
+     * If an authenticated request (`loginUid != 0L || cleanCookie.isNotEmpty()`) fails on WUP,
+     * immediately retries WUP once anonymously (`loginUid = 0L`, empty cookie) so expired cookies
+     * still obtain 24h `huya_pc_exe` tokens instead of degrading to 125s-cutoff `tars_mp`.
      */
     suspend fun fetchWupFlvToken(
         httpClient: OkHttpClient,
@@ -233,42 +238,75 @@ object HuyaAntiCodeSigner {
         cookie: String = ""
     ): Result<TokenResult> = withContext(Dispatchers.IO) {
         try {
-            val sanitizedCookie = HuyaCookieHelper.sanitizeCookieHeader(cookie)
+            val cleanCookie = HuyaCookieHelper.sanitizeCookieHeader(cookie)
             val resolvedUid = if (loginUid > 0L) {
                 loginUid
             } else {
-                HuyaCookieHelper.extractLoginUid(sanitizedCookie)
+                HuyaCookieHelper.extractLoginUid(cleanCookie)
             }
-            val packet = encodeGetCdnTokenInfoExRequest(
+            val primaryAttempt = tryFetchWupEndpoints(
+                httpClient = httpClient,
                 flvUrl = flvUrl,
                 streamName = streamName,
-                loginUid = resolvedUid,
-                cookie = sanitizedCookie
+                resolvedUid = resolvedUid,
+                cleanCookie = cleanCookie
             )
+            if (primaryAttempt.isSuccess) {
+                return@withContext primaryAttempt
+            }
 
-            var lastError: Throwable? = null
-            for (endpointUrl in listOf(WUP_URL, WUP_BACKUP_URL)) {
-                try {
-                    val result = executeWupTokenRequest(
-                        httpClient = httpClient,
-                        endpointUrl = endpointUrl,
-                        packet = packet,
-                        sanitizedCookie = sanitizedCookie,
-                        resolvedUid = resolvedUid
-                    )
-                    return@withContext Result.success(result)
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (t: Throwable) {
-                    lastError = t
+            if (loginUid != 0L || resolvedUid != 0L || cleanCookie.isNotEmpty()) {
+                val anonymousRetry = tryFetchWupEndpoints(
+                    httpClient = httpClient,
+                    flvUrl = flvUrl,
+                    streamName = streamName,
+                    resolvedUid = 0L,
+                    cleanCookie = ""
+                )
+                if (anonymousRetry.isSuccess) {
+                    return@withContext anonymousRetry
                 }
             }
-            Result.failure(lastError ?: IllegalStateException("All Huya WUP endpoints failed"))
+
+            primaryAttempt
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
             Result.failure(t)
         }
+    }
+
+    private fun tryFetchWupEndpoints(
+        httpClient: OkHttpClient,
+        flvUrl: String,
+        streamName: String,
+        resolvedUid: Long,
+        cleanCookie: String
+    ): Result<TokenResult> {
+        val packet = encodeGetCdnTokenInfoExRequest(
+            flvUrl = flvUrl,
+            streamName = streamName,
+            loginUid = resolvedUid,
+            cookie = cleanCookie
+        )
+        var lastError: Throwable? = null
+        for (endpointUrl in listOf(WUP_URL, WUP_BACKUP_URL)) {
+            try {
+                val result = executeWupTokenRequest(
+                    httpClient = httpClient,
+                    endpointUrl = endpointUrl,
+                    packet = packet,
+                    sanitizedCookie = cleanCookie,
+                    resolvedUid = resolvedUid
+                )
+                return Result.success(result)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                lastError = t
+            }
+        }
+        return Result.failure(lastError ?: IllegalStateException("All Huya WUP endpoints failed"))
     }
 
     private fun executeWupTokenRequest(
@@ -348,9 +386,8 @@ object HuyaAntiCodeSigner {
         val convertUid = rotl32By8(presenterUid)
         val calcUid = if (isWap) presenterUid else convertUid
 
-        val fmPlain = decodeFmBase64(rawFm)
-        val secretPrefix = fmPlain.substringBefore('_').trim()
-        require(secretPrefix.isNotEmpty()) { "Failed to extract secretPrefix from Huya fm parameter" }
+        val fmPlain = decodeFmBase64(rawFm).trim()
+        require(fmPlain.isNotEmpty()) { "Failed to decode Huya fm parameter" }
 
         val nowSec = nowMs / 1000L
         val existingWsTimeRaw = params["wsTime"]?.trim()?.takeIf { it.isNotEmpty() }
@@ -365,7 +402,26 @@ object HuyaAntiCodeSigner {
             existingWsTimeEpoch to existingWsTimeRaw
         }
 
-        val secretInput = "${secretPrefix}_${calcUid}_${streamName}_${secretHash}_${wsTime}"
+        val secretInput = if (
+            fmPlain.contains("\$0") &&
+            fmPlain.contains("\$1") &&
+            fmPlain.contains("\$2") &&
+            fmPlain.contains("\$3")
+        ) {
+            fmPlaceholderRegex.replace(fmPlain) { match ->
+                when (match.groupValues[1]) {
+                    "0" -> calcUid.toString()
+                    "1" -> streamName
+                    "2" -> secretHash
+                    "3" -> wsTime
+                    else -> match.value
+                }
+            }
+        } else {
+            val secretPrefix = fmPlain.substringBefore('_').trim()
+            require(secretPrefix.isNotEmpty()) { "Failed to extract secretPrefix from Huya fm parameter" }
+            "${secretPrefix}_${calcUid}_${streamName}_${secretHash}_${wsTime}"
+        }
         val wsSecret = NetworkClientFactory.md5Hex(secretInput)
 
         val fs = params["fs"]?.trim()?.takeIf { it.isNotEmpty() } ?: "gctex"
@@ -512,7 +568,8 @@ object HuyaAntiCodeSigner {
     }
 
     /**
-     * Tie-breaker CDN priority ranking: `TX > AL > HS > HW > others`, preferring primary CDN tags over numbered sub-nodes.
+     * Tie-breaker CDN priority ranking: `TX > AL > HS > HW > BD > WS > others`,
+     * preferring primary CDN tags over numbered sub-nodes.
      */
     fun cdnPriority(cdnType: String): Int {
         val lower = cdnType.trim().lowercase()
@@ -525,7 +582,9 @@ object HuyaAntiCodeSigner {
             lower.startsWith("hs") -> 5
             lower == "hw" -> 6
             lower.startsWith("hw") -> 7
-            else -> 8
+            lower == "bd" || lower.startsWith("bd") -> 8
+            lower == "ws" || lower.startsWith("ws") -> 9
+            else -> 10
         }
     }
 

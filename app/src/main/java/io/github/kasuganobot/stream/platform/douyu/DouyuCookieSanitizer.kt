@@ -1,7 +1,12 @@
 package io.github.kasuganobot.stream.platform.douyu
 
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import java.net.URLDecoder
 import java.security.SecureRandom
+import java.util.Base64
 
 data class SanitizedDouyuAuth(
     val did: String,
@@ -20,7 +25,12 @@ data class SanitizedDouyuAuth(
  */
 object DouyuCookieSanitizer {
     const val DEFAULT_GUEST_DID = "10000000000000000000000000001501"
+    private const val JWT_CLOCK_SKEW_GRACE_SEC = 60L
     private val secureRandom = SecureRandom()
+    private val jwtJson = Json {
+        ignoreUnknownKeys = true
+        isLenient = true
+    }
 
     fun generateRandomDid(): String {
         return try {
@@ -60,10 +70,15 @@ object DouyuCookieSanitizer {
     }
 
     /**
-     * Strictly retains ONLY `acf_auth` + `acf_jwt_token` (when both exist) + `dy_did` + `acf_did`,
-     * stripping `dy_auth`, `LTP0`, `PHPSESSID`, and all other fields.
+     * Strictly retains ONLY `acf_auth` + `acf_jwt_token` (when both exist and any 3-part JWT `exp`
+     * has not expired) + `dy_did` + `acf_did`, stripping `dy_auth`, `LTP0`, `PHPSESSID`, and all
+     * other fields.
      */
-    fun sanitize(rawCookie: String?, fallbackDid: String = DEFAULT_GUEST_DID): SanitizedDouyuAuth {
+    fun sanitize(
+        rawCookie: String?,
+        fallbackDid: String = DEFAULT_GUEST_DID,
+        nowEpochSec: Long = System.currentTimeMillis() / 1000L
+    ): SanitizedDouyuAuth {
         val fields = parseCookieMap(rawCookie)
         val safeFallbackDid = fallbackDid.trim().ifEmpty { DEFAULT_GUEST_DID }
         val resolvedDid = fields["dy_did"]?.takeIf { it.isNotBlank() }
@@ -72,7 +87,9 @@ object DouyuCookieSanitizer {
 
         val acfAuth = fields["acf_auth"]?.trim().orEmpty()
         val acfJwtToken = fields["acf_jwt_token"]?.trim().orEmpty()
-        val hasH5Pair = acfAuth.isNotEmpty() && acfJwtToken.isNotEmpty()
+        val hasH5Pair = acfAuth.isNotEmpty() &&
+            acfJwtToken.isNotEmpty() &&
+            !isJwtExpired(acfJwtToken, nowEpochSec)
 
         val cookieHeader = if (hasH5Pair) {
             "acf_auth=$acfAuth; acf_jwt_token=$acfJwtToken; dy_did=$resolvedDid; acf_did=$resolvedDid"
@@ -92,6 +109,39 @@ object DouyuCookieSanitizer {
             hasH5Session = hasH5Pair,
             authFingerprint = fingerprint
         )
+    }
+
+    /**
+     * Checks JWT `exp` ONLY when [jwtToken] is a 3-part dot-separated JWT whose JSON payload
+     * contains a numeric `"exp" > 0`. Non-3-part tokens (e.g. unit-test placeholders like `"goodJwt"`)
+     * or tokens without numeric `"exp"` are treated as non-expired.
+     */
+    internal fun isJwtExpired(
+        jwtToken: String,
+        nowEpochSec: Long = System.currentTimeMillis() / 1000L
+    ): Boolean {
+        val parts = jwtToken.trim().split('.')
+        if (parts.size != 3) return false
+        return try {
+            var payloadB64 = parts[1].trim()
+                .replace('-', '+')
+                .replace('_', '/')
+            val rem = payloadB64.length % 4
+            if (rem != 0) {
+                payloadB64 += "=".repeat(4 - rem)
+            }
+            val payloadText = String(Base64.getDecoder().decode(payloadB64), Charsets.UTF_8)
+            val root = jwtJson.parseToJsonElement(payloadText).jsonObject
+            val expPrimitive = root["exp"]?.jsonPrimitive ?: return false
+            if (expPrimitive.isString) return false
+            val exp = expPrimitive.longOrNull
+                ?: expPrimitive.content.toDoubleOrNull()?.toLong()
+                ?: return false
+            if (exp <= 0L) return false
+            exp < (nowEpochSec - JWT_CLOCK_SKEW_GRACE_SEC)
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     fun extractUserSummary(rawCookie: String?): String {

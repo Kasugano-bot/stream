@@ -775,4 +775,284 @@ class DouyuUnitTest {
         )
         assertEquals(absoluteEpoch, authedEpoch.expiresAtEpochSec)
     }
+
+    @Test
+    fun `DouyuExtractor auto-evicts scdn P2P assignment onto Tier-1 cloud backbone without extra getEncryption call`() =
+        runBlocking {
+            val getEncCalls = AtomicInteger(0)
+            val requestedCdns = Collections.synchronizedList(ArrayList<String>())
+            val nowSec = System.currentTimeMillis() / 1000L
+
+            val mockClient = OkHttpClient.Builder()
+                .addInterceptor(Interceptor { chain ->
+                    val req = chain.request()
+                    val path = req.url.encodedPath
+                    val body = when {
+                        path.contains("getEncryption") -> {
+                            getEncCalls.incrementAndGet()
+                            """
+                            {
+                              "error": 0,
+                              "data": {
+                                "key": "evictKey",
+                                "rand_str": "evictRand",
+                                "enc_time": 2,
+                                "enc_data": "evictEncData",
+                                "is_special": 0,
+                                "expire_at": ${nowSec + 3600}
+                              }
+                            }
+                            """.trimIndent()
+                        }
+                        path.contains("getH5PlayV1") -> {
+                            val buf = Buffer()
+                            req.body?.writeTo(buf)
+                            val formStr = buf.readUtf8()
+                            val cdnParam = formStr.split('&')
+                                .firstOrNull { it.startsWith("cdn=") }
+                                ?.substringAfter('=')
+                                .orEmpty()
+                            requestedCdns.add(cdnParam)
+
+                            // When initial default hw-h5 is requested, simulate Douyu assigning scdnctzhjhz P2P
+                            // while offering ws-h5, ks-h5, tct-h5, ali-h5 in cdnsWithName.
+                            val assignedCdn = if (cdnParam == "hw-h5") "scdnctzhjhz" else cdnParam
+                            val hostPrefix = if (assignedCdn.startsWith("scdn")) "scdn-p2p" else "tct-backbone"
+                            """
+                            {
+                              "error": 0,
+                              "data": {
+                                "room_id": 6496945,
+                                "rtmp_url": "https://$hostPrefix.douyucdn2.cn/live",
+                                "rtmp_live": "6496945r_${assignedCdn}.flv?wsAuth=ok",
+                                "rtmp_cdn": "$assignedCdn",
+                                "rate": 0,
+                                "cdnsWithName": [
+                                  {"name": "P2P节点", "cdn": "scdnctzhjhz"},
+                                  {"name": "网宿", "cdn": "ws-h5"},
+                                  {"name": "金山", "cdn": "ks-h5"},
+                                  {"name": "腾讯", "cdn": "tct-h5"},
+                                  {"name": "阿里", "cdn": "ali-h5"}
+                                ],
+                                "multirates": [
+                                  {"name": "蓝光10M", "rate": 0, "bit": 10000, "diamondFan": 1},
+                                  {"name": "钻粉专享8M", "rate": 8, "bit": 8000, "diamondFan": 1},
+                                  {"name": "蓝光4M", "rate": 4, "bit": 4000, "diamondFan": 0}
+                                ]
+                              }
+                            }
+                            """.trimIndent()
+                        }
+                        else -> error("Unexpected URL: ${req.url}")
+                    }
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(body.toResponseBody("application/json".toMediaType()))
+                        .build()
+                })
+                .build()
+
+            val extractor = DouyuExtractor(httpClient = mockClient)
+            val stream = extractor.resolvePlayableStream("6496945").getOrThrow()
+
+            // Initial call keeps hw-h5, then 1 fast follow-up evicts scdn onto Tier-1 tct-h5 reusing cached white-key!
+            assertEquals(1, getEncCalls.get())
+            assertEquals(listOf("hw-h5", "tct-h5"), requestedCdns)
+            assertEquals("tct-h5", stream.currentLine.id)
+            assertTrue(stream.url.contains("tct-backbone.douyucdn2.cn/live/6496945r_tct-h5.flv"))
+
+            // Verify Tier-1 (tct, ali) > Tier-2 (ws) > other non-scdn (ks) > scdn* P2P ordering
+            assertEquals(
+                listOf("tct-h5", "ali-h5", "ws-h5", "ks-h5", "scdnctzhjhz"),
+                stream.lines.map { it.id }
+            )
+
+            // Verify diamondFan == 1 labeling without double-tagging existing "钻粉"
+            assertEquals(
+                listOf("蓝光10M (钻粉)", "钻粉专享8M", "蓝光4M"),
+                stream.qualities.map { it.name }
+            )
+        }
+
+    @Test
+    fun `DouyuCookieSanitizer validates 3-part JWT exp and fetchSignedH5Play retries guest H5 before wxapp`() =
+        runBlocking {
+            val nowSec = 1_797_250_000L
+            fun buildJwt(payloadJson: String): String {
+                val hdr = java.util.Base64.getUrlEncoder().withoutPadding()
+                    .encodeToString("""{"alg":"HS256"}""".toByteArray(Charsets.UTF_8))
+                val body = java.util.Base64.getUrlEncoder().withoutPadding()
+                    .encodeToString(payloadJson.toByteArray(Charsets.UTF_8))
+                return "$hdr.$body.sig123"
+            }
+
+            // 1) Expired 3-part JWT (exp < nowSec - 60) degrades cleanly to guest session
+            val expiredJwt = buildJwt("""{"uid":123,"exp":${nowSec - 120}}""")
+            val expiredAuth = DouyuCookieSanitizer.sanitize(
+                rawCookie = "acf_auth=tok1; acf_jwt_token=$expiredJwt; dy_did=didExp",
+                nowEpochSec = nowSec
+            )
+            assertFalse(expiredAuth.hasH5Session)
+            assertEquals("dy_did=didExp; acf_did=didExp", expiredAuth.cookieHeader)
+
+            // 2) Valid future 3-part JWT and non-3-part placeholder "goodJwt" remain authenticated
+            val validJwt = buildJwt("""{"uid":123,"exp":${nowSec + 3600}}""")
+            val validAuth = DouyuCookieSanitizer.sanitize(
+                rawCookie = "acf_auth=tok1; acf_jwt_token=$validJwt; dy_did=didOk",
+                nowEpochSec = nowSec
+            )
+            assertTrue(validAuth.hasH5Session)
+            assertTrue(DouyuCookieSanitizer.sanitize("acf_auth=a; acf_jwt_token=goodJwt", nowEpochSec = nowSec).hasH5Session)
+
+            // 3) Server-revoked logged-in H5 session retries clean guest H5 before degrading to 2Mbps wxapp!
+            val realNowSec = System.currentTimeMillis() / 1000L
+            val liveJwt = buildJwt("""{"uid":123,"exp":${realNowSec + 7200}}""")
+            val fakeAuthStore = object : PlatformAuthStore {
+                private val state = MutableStateFlow(
+                    mapOf(Platform.DOUYU to "acf_auth=revokedAuth; acf_jwt_token=$liveJwt; dy_did=didGuestRetry")
+                )
+                override val cookiesFlow: StateFlow<Map<Platform, String>> = state
+                override fun getCookie(platform: Platform): String = state.value[platform].orEmpty()
+                override suspend fun setCookie(platform: Platform, cookie: String) {
+                    state.value = state.value + (platform to cookie)
+                }
+                override suspend fun clearCookie(platform: Platform) {
+                    state.value = state.value - platform
+                }
+            }
+
+            val wxappCalls = AtomicInteger(0)
+            val h5GuestCalls = AtomicInteger(0)
+            val mockClient = OkHttpClient.Builder()
+                .addInterceptor(Interceptor { chain ->
+                    val req = chain.request()
+                    val cookieHdr = req.header("Cookie").orEmpty()
+                    val isAuthed = cookieHdr.contains("acf_auth=")
+                    val path = req.url.encodedPath
+                    val json = when {
+                        path.contains("getEncryption") -> """
+                            {
+                              "error": 0,
+                              "data": {
+                                "key": "guestKey",
+                                "rand_str": "guestRand",
+                                "enc_time": 1,
+                                "enc_data": "guestEncData",
+                                "is_special": 0,
+                                "expire_at": ${realNowSec + 3600}
+                              }
+                            }
+                        """.trimIndent()
+                        path.contains("getH5PlayV1/6496945") -> {
+                            if (isAuthed) {
+                                """{"error": 403, "msg": "invalid session"}"""
+                            } else {
+                                h5GuestCalls.incrementAndGet()
+                                """
+                                {
+                                  "error": 0,
+                                  "data": {
+                                    "room_id": 6496945,
+                                    "rtmp_url": "https://hw3a.douyucdn2.cn/live",
+                                    "rtmp_live": "6496945r_guest_origin.flv?wsAuth=guestOk",
+                                    "rtmp_cdn": "hw-h5",
+                                    "rate": 0,
+                                    "cdnsWithName": [{"name": "华为", "cdn": "hw-h5"}],
+                                    "multirates": [{"name": "原画1080P60", "rate": 0, "bit": 8000}]
+                                  }
+                                }
+                                """.trimIndent()
+                            }
+                        }
+                        path.contains("getH5PlayV1/40404") -> {
+                            if (!isAuthed) h5GuestCalls.incrementAndGet()
+                            """{"error": -5, "msg": "room offline"}"""
+                        }
+                        path.contains("multiv2") -> {
+                            wxappCalls.incrementAndGet()
+                            """{"error": 0, "data": {"recom": {"roomId": 40404, "isLive": 0}}}"""
+                        }
+                        else -> error("Unexpected URL: ${req.url}")
+                    }
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(json.toResponseBody("application/json".toMediaType()))
+                        .build()
+                })
+                .build()
+
+            val extractor = DouyuExtractor(authStore = fakeAuthStore, httpClient = mockClient)
+            val recovered = extractor.resolvePlayableStream("6496945").getOrThrow()
+            assertEquals("hw-h5", recovered.currentLine.id)
+            assertTrue(recovered.url.contains("6496945r_guest_origin.flv"))
+            assertEquals("Must recover via guest H5 without hitting 2Mbps wxapp", 0, wxappCalls.get())
+            assertEquals(1, h5GuestCalls.get())
+
+            // Offline error (-5) must NOT trigger a redundant guest H5 retry
+            h5GuestCalls.set(0)
+            val offlineResult = extractor.resolvePlayableStream("40404")
+            assertTrue(offlineResult.isFailure)
+            assertEquals("Offline (-5) must not retry getH5PlayV1 as guest", 0, h5GuestCalls.get())
+        }
+
+    @Test
+    fun `DouyuExtractor detects replay title prefix resolves desktop window_room_id vanity fallback and clears caches`() =
+        runBlocking {
+            val betardCalls = AtomicInteger(0)
+            val mockClient = OkHttpClient.Builder()
+                .addInterceptor(Interceptor { chain ->
+                    val req = chain.request()
+                    val url = req.url.toString()
+                    val body = when {
+                        url == "https://www.douyu.com/betard/lpltopic" -> "not-json"
+                        url.contains("multiv2") -> """{"error": 0, "data": {}}"""
+                        url == "https://m.douyu.com/lpltopic" -> "<html><body>mobile topic stub</body></html>"
+                        url == "https://www.douyu.com/lpltopic" -> """
+                            <html><head><script>window.room_id = 288016;</script></head></html>
+                        """.trimIndent()
+                        url == "https://www.douyu.com/betard/288016" -> {
+                            betardCalls.incrementAndGet()
+                            """
+                            {
+                              "room": {
+                                "room_id": 288016,
+                                "room_name": "【回放】2026春季赛决赛",
+                                "nickname": "英雄联盟赛事",
+                                "show_status": 1,
+                                "videoLoop": 0,
+                                "room_biz_all": {"hot": "88.0万"}
+                              }
+                            }
+                            """.trimIndent()
+                        }
+                        else -> error("Unexpected URL: $url")
+                    }
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(body.toResponseBody("text/html".toMediaType()))
+                        .build()
+                })
+                .build()
+
+            val extractor = DouyuExtractor(httpClient = mockClient)
+            val room = extractor.getRoomDetail("lpltopic").getOrThrow()
+            assertEquals("288016", room.realRoomId)
+            assertEquals(LiveStatus.REPLAY, room.status)
+
+            // Cached vanity -> realRoomId skips desktop HTML lookup on second call; clearMemoryCaches resets it
+            val cachedRoom = extractor.getRoomDetail("lpltopic").getOrThrow()
+            assertEquals("288016", cachedRoom.realRoomId)
+            assertEquals(2, betardCalls.get())
+            extractor.clearMemoryCaches()
+            assertEquals("288016", extractor.resolveVanityRealRoomId("lpltopic"))
+        }
 }

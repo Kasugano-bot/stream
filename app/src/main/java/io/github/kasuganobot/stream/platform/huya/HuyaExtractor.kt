@@ -65,6 +65,13 @@ class HuyaExtractor internal constructor(
     private val snapshotMutex = Mutex()
     private val snapshotCache = LinkedHashMap<String, CachedRoomSnapshot>()
 
+    fun clearMemoryCaches() {
+        cachedCategories = null
+        synchronized(snapshotCache) {
+            snapshotCache.clear()
+        }
+    }
+
     private data class CachedRoomSnapshot(
         val snapshot: HuyaRoomSnapshot,
         val fetchedAtMs: Long
@@ -98,7 +105,13 @@ class HuyaExtractor internal constructor(
         val presenterUid: Long,
         val candidates: List<HuyaCdnCandidate>,
         val qualities: List<StreamQuality>,
-        val defaultBitrate: Int = 0
+        val defaultBitrate: Int = 0,
+        val replayHlsUrl: String = ""
+    )
+
+    internal data class HuyaReplayDefinition(
+        val quality: StreamQuality,
+        val url: String
     )
 
     override suspend fun getPopularRooms(page: Int): Result<List<LiveRoom>> = runCatchingSuspend {
@@ -210,7 +223,7 @@ class HuyaExtractor internal constructor(
             .addQueryParameter("do", "getSearchContent")
             .addQueryParameter("q", trimmed)
             .addQueryParameter("uid", "0")
-            .addQueryParameter("v", "4")
+            .addQueryParameter("v", "1")
             .addQueryParameter("typ", "-5")
             .addQueryParameter("livestate", "0")
             .addQueryParameter("rows", SEARCH_ROWS_PER_PAGE.toString())
@@ -223,7 +236,7 @@ class HuyaExtractor internal constructor(
             userAgent = NetworkClientFactory.DESKTOP_CHROME_UA,
             referer = "https://www.huya.com/search/"
         )
-        parseSearchResponseJson(body)
+        parseSearchResponseJson(body, start = startOffset, rows = SEARCH_ROWS_PER_PAGE)
     }
 
     override suspend fun getRoomDetail(roomId: String): Result<LiveRoom> = runCatchingSuspend {
@@ -249,6 +262,13 @@ class HuyaExtractor internal constructor(
     ): Result<PlayableStream> = runCatchingSuspend {
         val snapshot = fetchRoomSnapshot(roomId)
         val candidates = snapshot.candidates
+        if (snapshot.room.status == LiveStatus.REPLAY && candidates.isEmpty()) {
+            return@runCatchingSuspend resolveReplayPlayableStream(
+                rawRoomId = roomId,
+                snapshot = snapshot,
+                preferredQualityId = preferredQualityId
+            )
+        }
         if (candidates.isEmpty() || snapshot.room.status == LiveStatus.OFFLINE) {
             throw IllegalStateException("虎牙直播间当前未开播 (${snapshot.room.roomId})")
         }
@@ -285,11 +305,13 @@ class HuyaExtractor internal constructor(
         data class WupTokenFetchSpec(
             val cacheKey: String,
             val flvUrl: String,
-            val effectiveStreamName: String
+            val effectiveStreamName: String,
+            val presenterUid: Long
         )
 
-        val uniqueFetchSpecs = LinkedHashMap<String, WupTokenFetchSpec>(orderedIndices.size)
-        for (idx in orderedIndices) {
+        val uniqueFetchSpecs = LinkedHashMap<String, WupTokenFetchSpec>(orderedIndices.size + 1)
+        var primaryStripImgPlus = false
+        for ((pos, idx) in orderedIndices.withIndex()) {
             val cand = candidates[idx]
             val effectiveStreamName = HuyaAntiCodeSigner.resolveEffectiveStreamName(
                 streamName = cand.streamName,
@@ -297,13 +319,31 @@ class HuyaExtractor internal constructor(
                 defaultBitrate = snapshot.defaultBitrate,
                 qualities = qualities
             )
+            if (pos == 0 && effectiveStreamName != cand.streamName) {
+                primaryStripImgPlus = true
+            }
             val cacheKey = "${cand.cdnType.uppercase()}|$effectiveStreamName"
             uniqueFetchSpecs.putIfAbsent(
                 cacheKey,
                 WupTokenFetchSpec(
                     cacheKey = cacheKey,
                     flvUrl = cand.flvUrl,
-                    effectiveStreamName = effectiveStreamName
+                    effectiveStreamName = effectiveStreamName,
+                    presenterUid = cand.effectivePresenterUid(snapshot.presenterUid)
+                )
+            )
+        }
+
+        if (primaryStripImgPlus) {
+            val primaryCand = candidates[orderedIndices.first()]
+            val unstrippedKey = "${primaryCand.cdnType.uppercase()}|${primaryCand.streamName}"
+            uniqueFetchSpecs.putIfAbsent(
+                unstrippedKey,
+                WupTokenFetchSpec(
+                    cacheKey = unstrippedKey,
+                    flvUrl = primaryCand.flvUrl,
+                    effectiveStreamName = primaryCand.streamName,
+                    presenterUid = primaryCand.effectivePresenterUid(snapshot.presenterUid)
                 )
             )
         }
@@ -408,20 +448,21 @@ class HuyaExtractor internal constructor(
         val primaryCtx = preparedContexts.firstOrNull()
         if (primaryCtx != null && primaryCtx.effectiveStreamName != primaryCtx.cand.streamName) {
             val fallbackNowMs = baseNowMs + candidateUrls.size * 17L
-            val wupResult = primaryCtx.wupResult
-            val (fallbackAnti, fallbackHeaders) = if (wupResult != null) {
-                val signingUid = if (wupResult.resolvedUid > 0L) {
-                    wupResult.resolvedUid
+            val unstrippedKey = "${primaryCtx.cand.cdnType.uppercase()}|${primaryCtx.cand.streamName}"
+            val unstrippedWupResult = tokenCache[unstrippedKey]
+            val (fallbackAnti, fallbackHeaders) = if (unstrippedWupResult != null) {
+                val signingUid = if (unstrippedWupResult.resolvedUid > 0L) {
+                    unstrippedWupResult.resolvedUid
                 } else {
                     primaryCtx.fallbackPresenterUid
                 }
                 HuyaAntiCodeSigner.buildAntiCode(
                     streamName = primaryCtx.cand.streamName,
                     presenterUid = signingUid,
-                    rawToken = wupResult.flvToken,
+                    rawToken = unstrippedWupResult.flvToken,
                     nowMs = fallbackNowMs,
                     forcePcExe = true
-                ) to wupResult.playbackHeaders
+                ) to unstrippedWupResult.playbackHeaders
             } else {
                 HuyaAntiCodeSigner.buildWebFallbackAntiCode(
                     streamName = primaryCtx.cand.streamName,
@@ -520,6 +561,134 @@ class HuyaExtractor internal constructor(
         )
     }
 
+    private suspend fun resolveReplayPlayableStream(
+        rawRoomId: String,
+        snapshot: HuyaRoomSnapshot,
+        preferredQualityId: String?
+    ): PlayableStream {
+        val replayHeaders = HuyaAntiCodeSigner.mobileFallbackPlaybackHeaders
+        val replayLine = StreamLine(
+            id = "REPLAY_HLS",
+            name = "回放线路 · HLS",
+            cdnTag = "HLS"
+        )
+
+        val vid = extractVideoIdQueryParam(rawRoomId)
+        if (!vid.isNullOrBlank()) {
+            val momentUrl = URL_MOMENT_CONTENT.toHttpUrl().newBuilder()
+                .addQueryParameter("videoId", vid)
+                .build()
+                .toString()
+            val momentDefs = runCatchingSuspend {
+                val body = httpGetText(
+                    url = momentUrl,
+                    userAgent = NetworkClientFactory.DESKTOP_CHROME_UA,
+                    referer = HuyaAntiCodeSigner.HUYA_WEB_REFERER
+                )
+                parseMomentContentDefinitions(body)
+            }.getOrDefault(emptyList())
+
+            if (momentDefs.isNotEmpty()) {
+                val momentQualities = momentDefs.map { it.quality }
+                val selectedQuality = selectQuality(momentQualities, preferredQualityId)
+                val selectedDef = momentDefs.firstOrNull { it.quality.id == selectedQuality.id }
+                    ?: momentDefs.first()
+                val primaryFormat = if (selectedDef.url.substringBefore('?').endsWith(".flv", ignoreCase = true)) {
+                    StreamFormat.FLV
+                } else {
+                    StreamFormat.HLS
+                }
+                val candidateUrls = buildList {
+                    add(
+                        StreamCandidateUrl(
+                            line = replayLine,
+                            url = selectedDef.url,
+                            format = primaryFormat,
+                            headers = replayHeaders
+                        )
+                    )
+                    for (def in momentDefs) {
+                        if (def.url != selectedDef.url) {
+                            val fmt = if (def.url.substringBefore('?').endsWith(".flv", ignoreCase = true)) {
+                                StreamFormat.FLV
+                            } else {
+                                StreamFormat.HLS
+                            }
+                            add(
+                                StreamCandidateUrl(
+                                    line = replayLine,
+                                    url = def.url,
+                                    format = fmt,
+                                    headers = replayHeaders
+                                )
+                            )
+                        }
+                    }
+                    if (snapshot.replayHlsUrl.isNotBlank() && momentDefs.none { it.url == snapshot.replayHlsUrl }) {
+                        add(
+                            StreamCandidateUrl(
+                                line = replayLine,
+                                url = snapshot.replayHlsUrl,
+                                format = StreamFormat.HLS,
+                                headers = replayHeaders
+                            )
+                        )
+                    }
+                }
+                return PlayableStream(
+                    platform = Platform.HUYA,
+                    roomId = snapshot.room.roomId,
+                    realRoomId = snapshot.room.realRoomId,
+                    qualities = momentQualities,
+                    lines = listOf(replayLine),
+                    currentQuality = selectedDef.quality,
+                    currentLine = replayLine,
+                    url = selectedDef.url,
+                    candidateUrls = candidateUrls,
+                    headers = replayHeaders,
+                    format = primaryFormat,
+                    expiresAtEpochSec = null
+                )
+            }
+        }
+
+        val fallbackHls = snapshot.replayHlsUrl.trim()
+        if (fallbackHls.isNotEmpty()) {
+            val replayQualities = snapshot.qualities.ifEmpty {
+                listOf(StreamQuality(id = "0", name = "原画", bitrate = 0, sortOrder = 0))
+            }
+            val selectedQuality = selectQuality(replayQualities, preferredQualityId)
+            val format = if (fallbackHls.substringBefore('?').endsWith(".flv", ignoreCase = true)) {
+                StreamFormat.FLV
+            } else {
+                StreamFormat.HLS
+            }
+            return PlayableStream(
+                platform = Platform.HUYA,
+                roomId = snapshot.room.roomId,
+                realRoomId = snapshot.room.realRoomId,
+                qualities = replayQualities,
+                lines = listOf(replayLine),
+                currentQuality = selectedQuality,
+                currentLine = replayLine,
+                url = fallbackHls,
+                candidateUrls = listOf(
+                    StreamCandidateUrl(
+                        line = replayLine,
+                        url = fallbackHls,
+                        format = format,
+                        headers = replayHeaders
+                    )
+                ),
+                headers = replayHeaders,
+                format = format,
+                expiresAtEpochSec = null
+            )
+        }
+
+        throw IllegalStateException("虎牙直播间当前未开播 (${snapshot.room.roomId})")
+    }
+
     override fun createDanmakuClient(room: LiveRoom): DanmakuClient {
         return HuyaDanmakuClient(
             room = room,
@@ -551,21 +720,28 @@ class HuyaExtractor internal constructor(
 
         return snapshotMutex.withLock {
             val nowBefore = clockMs()
-            evictExpiredSnapshotsLocked(nowBefore)
-            snapshotCache[cacheKey]?.takeIf {
-                val age = nowBefore - it.fetchedAtMs
-                age in 0L until SNAPSHOT_CACHE_TTL_MS
-            }?.let { return@withLock it.snapshot }
+            val cachedHit = synchronized(snapshotCache) {
+                evictExpiredSnapshotsLocked(nowBefore)
+                snapshotCache[cacheKey]?.takeIf {
+                    val age = nowBefore - it.fetchedAtMs
+                    age in 0L until SNAPSHOT_CACHE_TTL_MS
+                }
+            }
+            if (cachedHit != null) {
+                return@withLock cachedHit.snapshot
+            }
 
             val fresh = fetchRoomSnapshotUncached(cleanId)
             val fetchedAt = clockMs()
-            storeSnapshotLocked(cacheKey, CachedRoomSnapshot(fresh, fetchedAt))
+            synchronized(snapshotCache) {
+                storeSnapshotLocked(cacheKey, CachedRoomSnapshot(fresh, fetchedAt))
 
-            val realId = fresh.room.realRoomId.trim()
-            if (realId.isNotEmpty() && !realId.equals(cleanId, ignoreCase = true)) {
-                val realCacheKey = "${realId.lowercase()}|$cookieFingerprint"
-                val canonicalSnap = fresh.copy(room = fresh.room.copy(roomId = realId))
-                storeSnapshotLocked(realCacheKey, CachedRoomSnapshot(canonicalSnap, fetchedAt))
+                val realId = fresh.room.realRoomId.trim()
+                if (realId.isNotEmpty() && !realId.equals(cleanId, ignoreCase = true)) {
+                    val realCacheKey = "${realId.lowercase()}|$cookieFingerprint"
+                    val canonicalSnap = fresh.copy(room = fresh.room.copy(roomId = realId))
+                    storeSnapshotLocked(realCacheKey, CachedRoomSnapshot(canonicalSnap, fetchedAt))
+                }
             }
             fresh
         }
@@ -630,13 +806,15 @@ class HuyaExtractor internal constructor(
             .addQueryParameter("do", "profileRoom")
             .addQueryParameter("roomid", numericRoomId)
             .addQueryParameter("showSecret", "1")
+            .addQueryParameter("_", clockMs().toString())
             .build()
             .toString()
 
         val body = httpGetText(
             url = url,
             userAgent = HuyaAntiCodeSigner.FIREFOX_DESKTOP_UA,
-            referer = HuyaAntiCodeSigner.HUYA_WEB_REFERER
+            referer = HuyaAntiCodeSigner.HUYA_WEB_REFERER,
+            extraHeaders = mapOf("Cache-Control" to "no-cache")
         )
         return parseProfileRoomJson(requestedRoomId = requestedRoomId, jsonText = body)
     }
@@ -654,7 +832,8 @@ class HuyaExtractor internal constructor(
     private suspend fun httpGetText(
         url: String,
         userAgent: String,
-        referer: String = HuyaAntiCodeSigner.HUYA_WEB_REFERER
+        referer: String = HuyaAntiCodeSigner.HUYA_WEB_REFERER,
+        extraHeaders: Map<String, String> = emptyMap()
     ): String = withContext(Dispatchers.IO) {
         val builder = Request.Builder()
             .url(url)
@@ -663,6 +842,10 @@ class HuyaExtractor internal constructor(
             .header("Referer", referer)
             .header("Origin", referer.trimEnd('/'))
             .header("Accept", "*/*")
+
+        for ((headerName, headerVal) in extraHeaders) {
+            builder.header(headerName, headerVal)
+        }
 
         val cookie = HuyaCookieHelper.sanitizeCookieHeader(authStore?.getCookie(Platform.HUYA))
         if (cookie.isNotEmpty()) {
@@ -697,6 +880,7 @@ class HuyaExtractor internal constructor(
         private const val URL_BUSS_LIVE = "https://live.cdn.huya.com/liveconfig/game/bussLive"
         private const val URL_LIVE_HTTP_UI_LIST = "https://live.huya.com/liveHttpUI/getLiveList"
         private const val URL_SEARCH_CDN = "https://search.cdn.huya.com/"
+        private const val URL_MOMENT_CONTENT = "https://liveapi.huya.com/moment/getMomentContent"
         private const val SEARCH_ROWS_PER_PAGE = 20
 
         private val jsonParser = Json {
@@ -722,6 +906,115 @@ class HuyaExtractor internal constructor(
                 .trim('/')
                 .substringAfterLast('/')
                 .trim()
+        }
+
+        internal fun extractVideoIdQueryParam(rawInput: String): String? {
+            val query = rawInput.trim().substringAfter('?', "").substringBefore('#')
+            if (query.isEmpty()) return null
+            val params = HuyaAntiCodeSigner.parseQueryParams(query)
+            return params["vid"]?.trim()?.takeIf { it.isNotEmpty() }
+                ?: params["videoId"]?.trim()?.takeIf { it.isNotEmpty() }
+        }
+
+        internal fun parseMomentContentDefinitions(jsonText: String): List<HuyaReplayDefinition> {
+            val root = runCatching { jsonParser.parseToJsonElement(jsonText).jsonObject }.getOrNull()
+                ?: return emptyList()
+            val data = (root["data"] as? JsonObject) ?: root
+            val momentObj = data["moment"] as? JsonObject
+            val videoInfoObj = (momentObj?.get("videoInfo") as? JsonObject)
+                ?: (data["videoInfo"] as? JsonObject)
+            val definitionsArr = (videoInfoObj?.get("definitions") as? JsonArray)
+                ?: (data["definitions"] as? JsonArray)
+
+            data class RawDef(
+                val id: String,
+                val name: String,
+                val bitrate: Int,
+                val url: String
+            )
+
+            val rawDefs = ArrayList<RawDef>()
+            val seenUrls = HashSet<String>()
+            if (definitionsArr != null) {
+                for (elem in definitionsArr) {
+                    val obj = elem as? JsonObject ?: continue
+                    val rawUrl = firstNonBlank(
+                        HuyaTarsCodec.parseFlexString(obj["m3u8"]),
+                        HuyaTarsCodec.parseFlexString(obj["url"]),
+                        HuyaTarsCodec.parseFlexString(obj["hlsUrl"]),
+                        HuyaTarsCodec.parseFlexString(obj["m3u8Url"]),
+                        HuyaTarsCodec.parseFlexString(obj["playUrl"])
+                    )
+                    val httpsUrl = HuyaAntiCodeSigner.upgradeToHttps(rawUrl)
+                    if (httpsUrl.isEmpty() || !seenUrls.add(httpsUrl)) continue
+
+                    val bitrate = firstNonZero(
+                        HuyaTarsCodec.parseFlexLong(obj["bitrate"]),
+                        HuyaTarsCodec.parseFlexLong(obj["iBitRate"]),
+                        HuyaTarsCodec.parseFlexLong(obj["rate"])
+                    ).toInt().coerceAtLeast(0)
+                    val defKey = firstNonBlank(
+                        HuyaTarsCodec.parseFlexString(obj["definition"]),
+                        HuyaTarsCodec.parseFlexString(obj["def"]),
+                        HuyaTarsCodec.parseFlexString(obj["id"]),
+                        bitrate.takeIf { it > 0 }?.toString().orEmpty()
+                    )
+                    val defName = firstNonBlank(
+                        HuyaTarsCodec.parseFlexString(obj["defName"]),
+                        HuyaTarsCodec.parseFlexString(obj["sDefName"]),
+                        HuyaTarsCodec.parseFlexString(obj["name"]),
+                        HuyaTarsCodec.parseFlexString(obj["displayName"]),
+                        HuyaTarsCodec.parseFlexString(obj["sDisplayName"]),
+                        defKey,
+                        "原画"
+                    )
+                    rawDefs.add(
+                        RawDef(
+                            id = defKey.ifEmpty { rawDefs.size.toString() },
+                            name = defName,
+                            bitrate = bitrate,
+                            url = httpsUrl
+                        )
+                    )
+                }
+            }
+
+            if (rawDefs.isEmpty() && videoInfoObj != null) {
+                val singleUrl = HuyaAntiCodeSigner.upgradeToHttps(
+                    firstNonBlank(
+                        HuyaTarsCodec.parseFlexString(videoInfoObj["hlsUrl"]),
+                        HuyaTarsCodec.parseFlexString(videoInfoObj["m3u8"]),
+                        HuyaTarsCodec.parseFlexString(videoInfoObj["videoUrl"])
+                    )
+                )
+                if (singleUrl.isNotEmpty()) {
+                    rawDefs.add(RawDef(id = "0", name = "原画", bitrate = 0, url = singleUrl))
+                }
+            }
+
+            val ordered = if (rawDefs.any { it.bitrate > 0 }) {
+                rawDefs.sortedByDescending { it.bitrate }
+            } else {
+                rawDefs
+            }
+
+            val usedIds = HashSet<String>()
+            return ordered.mapIndexed { idx, def ->
+                var qId = def.id
+                if (!usedIds.add(qId)) {
+                    qId = "${def.id}_$idx"
+                    usedIds.add(qId)
+                }
+                HuyaReplayDefinition(
+                    quality = StreamQuality(
+                        id = qId,
+                        name = def.name,
+                        bitrate = def.bitrate,
+                        sortOrder = idx
+                    ),
+                    url = def.url
+                )
+            }
         }
 
         private fun normalizeGid(raw: String): String {
@@ -833,7 +1126,22 @@ class HuyaExtractor internal constructor(
                 null
             }
             val flvRateArr = ((streamObj?.get("flv") as? JsonObject)?.get("rateArray") as? JsonArray)
-            val qualities = parseStreamQualities(bitRateInfoArr ?: flvRateArr)
+            val vMultiStreamArr = (streamObj?.get("vMultiStreamInfo") as? JsonArray)
+                ?: (data["vMultiStreamInfo"] as? JsonArray)
+            val qualities = parseStreamQualities(bitRateInfoArr ?: flvRateArr ?: vMultiStreamArr)
+
+            val replayDataObj = data["replayData"] as? JsonObject
+            val replayHlsUrl = HuyaAntiCodeSigner.upgradeToHttps(
+                firstNonBlank(
+                    HuyaTarsCodec.parseFlexString(liveData?.get("hls")),
+                    HuyaTarsCodec.parseFlexString(liveData?.get("hlsUrl")),
+                    HuyaTarsCodec.parseFlexString(liveData?.get("sHlsUrl")),
+                    HuyaTarsCodec.parseFlexString(data["hls"]),
+                    HuyaTarsCodec.parseFlexString(data["hlsUrl"]),
+                    HuyaTarsCodec.parseFlexString(replayDataObj?.get("hlsUrl")),
+                    HuyaTarsCodec.parseFlexString(replayDataObj?.get("hls"))
+                )
+            )
 
             val streamerName = firstNonBlank(
                 HuyaTarsCodec.parseFlexString(profileInfo?.get("nick")),
@@ -896,7 +1204,8 @@ class HuyaExtractor internal constructor(
                 presenterUid = presenterUid,
                 candidates = rawCandidates,
                 qualities = qualities,
-                defaultBitrate = defaultBitrate
+                defaultBitrate = defaultBitrate,
+                replayHlsUrl = replayHlsUrl
             )
         }
 
@@ -950,6 +1259,8 @@ class HuyaExtractor internal constructor(
             val vStreamArray = ((tStreamInfo?.get("vStreamInfo") as? JsonObject)?.get("value") as? JsonArray)
                 .orEmpty()
             val vBitRateArray = ((tStreamInfo?.get("vBitRateInfo") as? JsonObject)?.get("value") as? JsonArray)
+                ?: ((tStreamInfo?.get("vMultiStreamInfo") as? JsonObject)?.get("value") as? JsonArray)
+                ?: (tStreamInfo?.get("vMultiStreamInfo") as? JsonArray)
 
             val candidates = parseStreamCandidatesFromArray(
                 array = vStreamArray,
@@ -985,6 +1296,17 @@ class HuyaExtractor internal constructor(
             }
 
             val qualities = parseStreamQualities(vBitRateArray)
+            val tReplayVideoInfo = (roomInfo["tReplayInfo"] as? JsonObject)
+                ?.get("tReplayVideoInfo") as? JsonObject
+            val replayHlsUrl = HuyaAntiCodeSigner.upgradeToHttps(
+                firstNonBlank(
+                    HuyaTarsCodec.parseFlexString(tReplayVideoInfo?.get("sHlsUrl")),
+                    HuyaTarsCodec.parseFlexString(tReplayVideoInfo?.get("sUrl")),
+                    HuyaTarsCodec.parseFlexString(tLiveInfo?.get("hls")),
+                    HuyaTarsCodec.parseFlexString(tLiveInfo?.get("hlsUrl")),
+                    HuyaTarsCodec.parseFlexString(tLiveInfo?.get("sHlsUrl"))
+                )
+            )
             val streamerName = firstNonBlank(
                 HuyaTarsCodec.parseFlexString(tProfileInfo?.get("sNick")),
                 HuyaTarsCodec.parseFlexString(tLiveInfo?.get("sNick")),
@@ -1044,7 +1366,8 @@ class HuyaExtractor internal constructor(
                 presenterUid = presenterUid,
                 candidates = candidates,
                 qualities = qualities,
-                defaultBitrate = defaultBitrate
+                defaultBitrate = defaultBitrate,
+                replayHlsUrl = replayHlsUrl
             )
         }
 
@@ -1162,7 +1485,22 @@ class HuyaExtractor internal constructor(
                     .thenBy { HuyaAntiCodeSigner.cdnPriority(it.cdnType) }
             )
             val seenCdn = HashSet<String>()
-            return sorted.filter { seenCdn.add(it.cdnType.uppercase()) }
+            val seenEndpoint = HashSet<Pair<String, String>>()
+            return sorted.filter { cand ->
+                val normCdn = cand.cdnType.trim().uppercase()
+                val normFlvBase = HuyaAntiCodeSigner.upgradeToHttps(cand.flvUrl)
+                    .trim()
+                    .lowercase()
+                    .removeSuffix("/")
+                val endpointKey = normFlvBase to cand.streamName.trim()
+                if (normCdn in seenCdn || endpointKey in seenEndpoint) {
+                    false
+                } else {
+                    seenCdn.add(normCdn)
+                    seenEndpoint.add(endpointKey)
+                    true
+                }
+            }
         }
 
         private fun parseStreamQualities(rateArray: JsonArray?): List<StreamQuality> {
@@ -1198,20 +1536,15 @@ class HuyaExtractor internal constructor(
 
             return buildList {
                 add(StreamQuality(id = "0", name = originLabel, bitrate = 0, sortOrder = 0))
-                if (entries.isEmpty()) {
-                    add(StreamQuality(id = "4000", name = "蓝光 4M", bitrate = 4000, sortOrder = 1))
-                    add(StreamQuality(id = "2000", name = "超清 2M", bitrate = 2000, sortOrder = 2))
-                } else {
-                    positiveTiers.forEachIndexed { index, (bitrate, label) ->
-                        add(
-                            StreamQuality(
-                                id = bitrate.toString(),
-                                name = label.ifBlank { "${bitrate}K" },
-                                bitrate = bitrate,
-                                sortOrder = index + 1
-                            )
+                positiveTiers.forEachIndexed { index, (bitrate, label) ->
+                    add(
+                        StreamQuality(
+                            id = bitrate.toString(),
+                            name = label.ifBlank { "${bitrate}K" },
+                            bitrate = bitrate,
+                            sortOrder = index + 1
                         )
-                    }
+                    )
                 }
             }
         }
@@ -1374,16 +1707,30 @@ class HuyaExtractor internal constructor(
             return out
         }
 
-        internal fun parseSearchResponseJson(jsonText: String): List<LiveRoom> {
+        internal fun parseSearchResponseJson(
+            jsonText: String,
+            start: Int = 0,
+            rows: Int = SEARCH_ROWS_PER_PAGE
+        ): List<LiveRoom> {
             val root = jsonParser.parseToJsonElement(jsonText).jsonObject
             val responseObj = root["response"] as? JsonObject ?: return emptyList()
 
-            val anchorDocs = ((responseObj["1"] as? JsonObject)?.get("docs") as? JsonArray).orEmpty()
-            val liveDocs = ((responseObj["3"] as? JsonObject)?.get("docs") as? JsonArray).orEmpty()
+            val rawAnchorDocs = ((responseObj["1"] as? JsonObject)?.get("docs") as? JsonArray).orEmpty()
+            val rawLiveDocs = ((responseObj["3"] as? JsonObject)?.get("docs") as? JsonArray).orEmpty()
+            val liveDocs: List<JsonElement> = if (start > 0 && rawLiveDocs.size > start) {
+                rawLiveDocs.drop(start).take(rows)
+            } else {
+                rawLiveDocs
+            }
+            val anchorDocs: List<JsonElement> = if (start > 0 && rawAnchorDocs.size > start) {
+                rawAnchorDocs.drop(start).take(rows)
+            } else {
+                rawAnchorDocs
+            }
 
             // Index anchor avatars and metadata by room_id from response["1"]
-            val anchorAvatarByRoom = HashMap<String, String>(anchorDocs.size)
-            for (elem in anchorDocs) {
+            val anchorAvatarByRoom = HashMap<String, String>(rawAnchorDocs.size)
+            for (elem in rawAnchorDocs) {
                 val obj = elem as? JsonObject ?: continue
                 val rid = HuyaTarsCodec.parseFlexString(obj["room_id"])
                 val avatar = NetworkClientFactory.normalizeImageUrl(

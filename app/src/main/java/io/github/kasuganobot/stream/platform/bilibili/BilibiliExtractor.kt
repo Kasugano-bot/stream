@@ -50,6 +50,11 @@ class BilibiliExtractor(
         return if (normalized.isEmpty()) null else realRoomIdCache[normalized]
     }
 
+    fun clearMemoryCaches() {
+        cachedCategories = null
+        realRoomIdCache.clear()
+    }
+
     @Volatile
     private var cachedBuvid: BuvidPair? = null
 
@@ -69,7 +74,8 @@ class BilibiliExtractor(
 
     internal data class DanmuServerInfo(
         val token: String,
-        val hosts: List<String>
+        val hosts: List<String>,
+        val usedGuestFallback: Boolean = false
     )
 
     internal data class RawPlayUrlEntry(
@@ -87,7 +93,8 @@ class BilibiliExtractor(
         val currentQn: Int,
         val qnDescriptions: Map<Int, String>,
         val acceptQns: List<Int>,
-        val entries: List<RawPlayUrlEntry>
+        val entries: List<RawPlayUrlEntry>,
+        val usedGuestFallback: Boolean = false
     )
 
     data class ScoredStreamCandidate(
@@ -129,6 +136,30 @@ class BilibiliExtractor(
             buvid4 = pair.buvid4,
             overrideBuvid3 = overrideBuvid3
         )
+    }
+
+    internal suspend fun getGuestCookieHeader(): String {
+        val rawAuthCookie = authStore.getCookie(Platform.BILIBILI)
+        val existingB3 = BilibiliCookieHelper.extractCookieValue(rawAuthCookie, "buvid3").orEmpty()
+        val existingB4 = BilibiliCookieHelper.extractCookieValue(rawAuthCookie, "buvid4").orEmpty()
+        val pair = if (existingB3.isNotBlank() && existingB4.isNotBlank()) {
+            BuvidPair(existingB3, existingB4, System.currentTimeMillis())
+        } else {
+            ensureBuvid()
+        }
+        val b3 = existingB3.ifBlank { pair.buvid3 }.ifBlank { "i" }
+        val b4 = existingB4.ifBlank { pair.buvid4 }
+        return BilibiliCookieHelper.mergeCookieHeader(
+            authCookie = "",
+            buvid3 = b3,
+            buvid4 = b4
+        )
+    }
+
+    private fun hasPersistedLoginSession(): Boolean {
+        val rawAuth = authStore.getCookie(Platform.BILIBILI)
+        return BilibiliCookieHelper.hasLoginSession(rawAuth) ||
+            BilibiliCookieHelper.extractDedeUserId(rawAuth) > 0L
     }
 
     private suspend fun ensureBuvid(): BuvidPair {
@@ -626,6 +657,11 @@ class BilibiliExtractor(
             firstPlayInfo.acceptQns.firstOrNull {
                 it > firstPlayInfo.currentQn && it != initialTargetQn
             }
+        } else if (preferredQualityId.isNullOrBlank() && firstPlayInfo.currentQn >= QN_ORIGIN) {
+            firstPlayInfo.acceptQns
+                .filter { it in (firstPlayInfo.currentQn + 1)..QN_ORIGIN_PRO }
+                .maxOrNull()
+                ?.takeIf { it != initialTargetQn }
         } else if (!preferredQualityId.isNullOrBlank()) {
             matchAvailableQn(preferredQualityId, qualities, availableQns)?.takeIf {
                 it != firstPlayInfo.currentQn && it != initialTargetQn
@@ -635,9 +671,13 @@ class BilibiliExtractor(
         }
 
         if (followUpTargetQn != null) {
-            // At most 1 follow-up fetch for either degraded-Origin upgrade or exact target QN
+            // At most 1 follow-up fetch for degraded-Origin upgrade, high-tier auto-upgrade, or exact target QN
             val secondPlayInfo = runCatchingSuspend {
-                fetchRoomPlayInfo(roomId = realRoomId, qn = followUpTargetQn)
+                fetchRoomPlayInfo(
+                    roomId = realRoomId,
+                    qn = followUpTargetQn,
+                    forceGuest = firstPlayInfo.usedGuestFallback
+                )
             }.getOrNull()
             if (secondPlayInfo != null && secondPlayInfo.entries.isNotEmpty()) {
                 activePlayInfo = secondPlayInfo
@@ -652,7 +692,8 @@ class BilibiliExtractor(
 
         val candidateUrls = buildRankedCandidates(
             entries = activePlayInfo.entries,
-            headers = streamHeaders
+            headers = streamHeaders,
+            targetQn = activePlayInfo.currentQn
         )
         if (candidateUrls.isEmpty()) {
             throw IllegalStateException("Bilibili 直播间 $realRoomId 无可播放 CDN 线路")
@@ -680,8 +721,19 @@ class BilibiliExtractor(
             }
         }
 
-        val finalQualities = if (qualities.isNotEmpty()) {
+        val resolvedQualities = if (activePlayInfo !== firstPlayInfo) {
+            val mergedDesc = LinkedHashMap<Int, String>().apply {
+                putAll(firstPlayInfo.qnDescriptions)
+                putAll(activePlayInfo.qnDescriptions)
+            }
+            val mergedAccept = (firstPlayInfo.acceptQns + activePlayInfo.acceptQns).distinct()
+            buildQualities(mergedDesc, mergedAccept).ifEmpty { qualities }
+        } else {
             qualities
+        }
+
+        val finalQualities = if (resolvedQualities.isNotEmpty()) {
+            resolvedQualities
         } else {
             val qn = activePlayInfo.currentQn.takeIf { it > 0 } ?: QN_ORIGIN
             listOf(
@@ -834,18 +886,55 @@ class BilibiliExtractor(
         }.getOrDefault("")
 
     internal suspend fun fetchDanmuServerInfo(realRoomId: String): DanmuServerInfo {
-        val root = executeWbiGetJson(
-            baseUrl = URL_GET_DANMU_INFO,
-            params = mapOf(
-                "id" to realRoomId,
-                "type" to "0",
-                "web_location" to "444.8"
-            ),
-            referer = "https://live.bilibili.com/$realRoomId"
+        val params = mapOf(
+            "id" to realRoomId,
+            "type" to "0",
+            "web_location" to "444.8"
         )
+        val referer = "https://live.bilibili.com/$realRoomId"
+        val hasLogin = hasPersistedLoginSession()
+
+        val primaryAttempt = runCatchingSuspend {
+            val root = executeWbiGetJson(
+                baseUrl = URL_GET_DANMU_INFO,
+                params = params,
+                referer = referer
+            )
+            parseDanmuServerInfoRoot(root, usedGuestFallback = false)
+        }
+        if (primaryAttempt.isSuccess) {
+            return primaryAttempt.getOrThrow()
+        }
+
+        if (hasLogin) {
+            val guestCookie = getGuestCookieHeader()
+            val guestAttempt = runCatchingSuspend {
+                val guestRoot = executeWbiGetJson(
+                    baseUrl = URL_GET_DANMU_INFO,
+                    params = params,
+                    referer = referer,
+                    cookieOverride = guestCookie
+                )
+                parseDanmuServerInfoRoot(guestRoot, usedGuestFallback = true)
+            }
+            if (guestAttempt.isSuccess) {
+                return guestAttempt.getOrThrow()
+            }
+        }
+
+        throw primaryAttempt.exceptionOrNull()
+            ?: IllegalStateException("getDanmuInfo 失败 (roomId=$realRoomId)")
+    }
+
+    private fun parseDanmuServerInfoRoot(
+        root: JsonObject,
+        usedGuestFallback: Boolean
+    ): DanmuServerInfo {
         val code = root.int("code", -1)
         if (code != 0) {
-            throw IllegalStateException("getDanmuInfo 失败 code=$code (${BilibiliJson.firstNonBlank(root.str("msg"), root.str("message"))})")
+            throw IllegalStateException(
+                "getDanmuInfo 失败 code=$code (${BilibiliJson.firstNonBlank(root.str("msg"), root.str("message"))})"
+            )
         }
         val data = root.obj("data") ?: throw IllegalStateException("getDanmuInfo data 为空")
         val token = data.str("token").trim()
@@ -866,132 +955,122 @@ class BilibiliExtractor(
         if (token.isEmpty()) {
             throw IllegalStateException("getDanmuInfo 未返回有效 token")
         }
-        return DanmuServerInfo(token = token, hosts = hosts)
+        return DanmuServerInfo(
+            token = token,
+            hosts = hosts,
+            usedGuestFallback = usedGuestFallback
+        )
     }
 
-    private suspend fun fetchRoomPlayInfo(roomId: String, qn: Int): ParsedPlayInfo {
+    private suspend fun fetchRoomPlayInfo(
+        roomId: String,
+        qn: Int,
+        forceGuest: Boolean = false
+    ): ParsedPlayInfo {
+        val canFallbackToGuest = !forceGuest && hasPersistedLoginSession()
+        val initialCookie = if (forceGuest) getGuestCookieHeader() else getEffectiveCookieHeader()
+        val primaryRoot = fetchRoomPlayInfoRawRoot(
+            roomId = roomId,
+            qn = qn,
+            cookieHeader = initialCookie
+        )
+        val primaryCode = primaryRoot.int("code", -1)
+
+        if (primaryCode == 0) {
+            val primaryParsed = parsePlayInfoJson(
+                roomId = roomId,
+                targetQn = qn,
+                root = primaryRoot,
+                usedGuestFallback = forceGuest
+            )
+            if (primaryParsed.entries.isNotEmpty() || !canFallbackToGuest) {
+                return primaryParsed
+            }
+            val guestCookie = getGuestCookieHeader()
+            val guestRoot = runCatchingSuspend {
+                fetchRoomPlayInfoRawRoot(roomId = roomId, qn = qn, cookieHeader = guestCookie)
+            }.getOrNull()
+            if (guestRoot != null && guestRoot.int("code", -1) == 0) {
+                val guestParsed = parsePlayInfoJson(
+                    roomId = roomId,
+                    targetQn = qn,
+                    root = guestRoot,
+                    usedGuestFallback = true
+                )
+                if (guestParsed.entries.isNotEmpty()) {
+                    return guestParsed
+                }
+            }
+            return primaryParsed
+        }
+
+        if (canFallbackToGuest && primaryCode in setOf(-101, -352)) {
+            val guestCookie = getGuestCookieHeader()
+            val guestRoot = runCatchingSuspend {
+                fetchRoomPlayInfoRawRoot(roomId = roomId, qn = qn, cookieHeader = guestCookie)
+            }.getOrNull()
+            if (guestRoot != null && guestRoot.int("code", -1) == 0) {
+                return parsePlayInfoJson(
+                    roomId = roomId,
+                    targetQn = qn,
+                    root = guestRoot,
+                    usedGuestFallback = true
+                )
+            }
+        }
+
+        val msg = BilibiliJson.firstNonBlank(primaryRoot.str("message"), primaryRoot.str("msg"))
+        throw IllegalStateException("getRoomPlayInfo 失败 code=$primaryCode ($msg)")
+    }
+
+    private suspend fun fetchRoomPlayInfoRawRoot(
+        roomId: String,
+        qn: Int,
+        cookieHeader: String
+    ): JsonObject {
         val referer = "https://live.bilibili.com/$roomId"
         val wbiParams = linkedMapOf(
             "room_id" to roomId,
             "protocol" to "0,1",
             "format" to "0,1,2",
             "codec" to "0,1",
+            "qn" to qn.toString(),
             "platform" to "web",
             "ptype" to "8",
-            "qn" to qn.toString(),
+            "dolby" to "5",
+            "panorama" to "1",
             "web_location" to "444.8"
         )
         val wbiRoot = runCatchingSuspend {
             executeWbiGetJson(
                 baseUrl = URL_ROOM_PLAY_INFO,
                 params = wbiParams,
-                referer = referer
+                referer = referer,
+                cookieOverride = cookieHeader
             )
         }.getOrNull()
 
-        val root = if (wbiRoot != null && wbiRoot.int("code", 0) !in setOf(-352, -403)) {
+        return if (wbiRoot != null && wbiRoot.int("code", 0) !in setOf(-352, -403)) {
             wbiRoot
         } else {
-            val cookie = getEffectiveCookieHeader()
             val plainUrl = URL_ROOM_PLAY_INFO.toHttpUrl().newBuilder()
                 .addQueryParameter("room_id", roomId)
                 .addQueryParameter("protocol", "0,1")
                 .addQueryParameter("format", "0,1,2")
                 .addQueryParameter("codec", "0,1")
+                .addQueryParameter("qn", qn.toString())
                 .addQueryParameter("platform", "web")
                 .addQueryParameter("ptype", "8")
-                .addQueryParameter("qn", qn.toString())
+                .addQueryParameter("dolby", "5")
+                .addQueryParameter("panorama", "1")
                 .build()
                 .toString()
             executeGetJson(
                 url = plainUrl,
-                cookieHeader = cookie,
+                cookieHeader = cookieHeader,
                 referer = referer
             )
         }
-        val code = root.int("code", -1)
-        if (code != 0) {
-            val msg = BilibiliJson.firstNonBlank(root.str("message"), root.str("msg"))
-            throw IllegalStateException("getRoomPlayInfo 失败 code=$code ($msg)")
-        }
-        val data = root.obj("data") ?: throw IllegalStateException("getRoomPlayInfo data 为空")
-        val realRoomId = data.str("room_id").trim().ifEmpty { roomId }
-        val liveStatus = data.int("live_status", 0)
-        val playurl = data.obj("playurl_info")?.obj("playurl")
-            ?: return ParsedPlayInfo(
-                realRoomId = realRoomId,
-                liveStatus = liveStatus,
-                currentQn = 0,
-                qnDescriptions = emptyMap(),
-                acceptQns = emptyList(),
-                entries = emptyList()
-            )
-
-        val qnDescMap = LinkedHashMap<Int, String>()
-        playurl.arr("g_qn_desc")?.forEach { el ->
-            val obj = el as? JsonObject ?: return@forEach
-            val q = obj.int("qn", 0)
-            val desc = obj.str("desc").trim()
-            if (q > 0 && desc.isNotEmpty()) {
-                qnDescMap[q] = desc
-            }
-        }
-
-        val acceptQnSet = LinkedHashSet<Int>()
-        val entries = ArrayList<RawPlayUrlEntry>()
-        var detectedCurrentQn = playurl.int("current_qn", 0)
-
-        playurl.arr("stream")?.forEach { streamEl ->
-            val streamObj = streamEl as? JsonObject ?: return@forEach
-            val protocolName = streamObj.str("protocol_name").trim()
-            streamObj.arr("format")?.forEach { formatEl ->
-                val formatObj = formatEl as? JsonObject ?: return@forEach
-                val formatName = formatObj.str("format_name").trim()
-                formatObj.arr("codec")?.forEach { codecEl ->
-                    val codecObj = codecEl as? JsonObject ?: return@forEach
-                    if (codecObj.bool("drm")) return@forEach
-                    val codecName = codecObj.str("codec_name").trim()
-                    val codecCurrentQn = codecObj.int("current_qn", 0)
-                    if (detectedCurrentQn <= 0 && codecCurrentQn > 0) {
-                        detectedCurrentQn = codecCurrentQn
-                    }
-                    codecObj.arr("accept_qn")?.forEach { qEl ->
-                        val qVal = qEl.asInt(0)
-                        if (qVal > 0) acceptQnSet.add(qVal)
-                    }
-                    val baseUrl = codecObj.str("base_url").trim()
-                    if (baseUrl.isNotEmpty()) {
-                        codecObj.arr("url_info")?.forEach { urlEl ->
-                            val urlObj = urlEl as? JsonObject ?: return@forEach
-                            val host = urlObj.str("host").trim()
-                            val extra = urlObj.str("extra").trim()
-                            val fullUrl = joinStreamUrl(host = host, baseUrl = baseUrl, extra = extra)
-                            if (fullUrl.isNotEmpty()) {
-                                entries.add(
-                                    RawPlayUrlEntry(
-                                        url = fullUrl,
-                                        host = host,
-                                        protocolName = protocolName,
-                                        formatName = formatName,
-                                        codecName = codecName,
-                                        currentQn = codecCurrentQn
-                                    )
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        return ParsedPlayInfo(
-            realRoomId = realRoomId,
-            liveStatus = liveStatus,
-            currentQn = detectedCurrentQn,
-            qnDescriptions = qnDescMap,
-            acceptQns = acceptQnSet.sortedDescending(),
-            entries = entries
-        )
     }
 
     private fun parseLiveRoomArray(list: JsonArray?): List<LiveRoom> {
@@ -1044,9 +1123,10 @@ class BilibiliExtractor(
     private suspend fun executeWbiGetJson(
         baseUrl: String,
         params: Map<String, String>,
-        referer: String = DEFAULT_LIVE_REFERER
+        referer: String = DEFAULT_LIVE_REFERER,
+        cookieOverride: String? = null
     ): JsonObject {
-        val cookie = getEffectiveCookieHeader()
+        val cookie = cookieOverride ?: getEffectiveCookieHeader()
         val firstUrl = signer.signUrl(
             baseUrl = baseUrl,
             params = params,
@@ -1147,6 +1227,7 @@ class BilibiliExtractor(
         private const val CATEGORY_CACHE_TTL_MS = 30 * 60 * 1000L
 
         const val QN_DOLBY = 30000
+        const val QN_ORIGIN_PRO = 25000
         const val QN_4K = 20000
         const val QN_2K = 15000
         const val QN_ORIGIN = 10000
@@ -1156,6 +1237,13 @@ class BilibiliExtractor(
         const val QN_SMOOTH = 80
 
         private val backupGotchaMirrorRegex = Regex("""gotcha\d+[a-z]\.""", RegexOption.IGNORE_CASE)
+        private val ipv4LiteralRegex = Regex("""^\d{1,3}(?:\.\d{1,3}){3}$""")
+        private val xyP2pHostRegex = Regex("""^xy\d+x""", RegexOption.IGNORE_CASE)
+        private val regionalBcdnHostRegex = Regex("""^(?:d\d--)?cn-[a-z]+-[a-z]+-""", RegexOption.IGNORE_CASE)
+        private val transcodedFilenameRegex = Regex(
+            """_(?:bluray|prohevc|hevc|4k|2500|1500|800)(?:/index)?\.(?:flv|m3u8)$""",
+            RegexOption.IGNORE_CASE
+        )
 
         fun mapLiveStatus(liveStatus: Int): LiveStatus = when (liveStatus) {
             1 -> LiveStatus.LIVE
@@ -1165,6 +1253,7 @@ class BilibiliExtractor(
 
         fun defaultQnName(qn: Int): String = when (qn) {
             QN_DOLBY -> "杜比"
+            QN_ORIGIN_PRO -> "原画PRO"
             QN_4K -> "4K"
             QN_2K -> "2K"
             QN_ORIGIN -> "原画"
@@ -1176,7 +1265,8 @@ class BilibiliExtractor(
         }
 
         fun estimateBitrateKbps(qn: Int): Int = when (qn) {
-            QN_DOLBY -> 25_000
+            QN_DOLBY -> 30_000
+            QN_ORIGIN_PRO -> 25_000
             QN_4K -> 20_000
             QN_2K -> 12_000
             QN_ORIGIN -> 8_000
@@ -1193,6 +1283,7 @@ class BilibiliExtractor(
             trimmed.toIntOrNull()?.takeIf { it > 0 }?.let { return it }
             return when (trimmed.lowercase()) {
                 "杜比", "dolby" -> QN_DOLBY
+                "原画pro", "origin_pro", "originpro" -> QN_ORIGIN_PRO
                 "4k" -> QN_4K
                 "2k" -> QN_2K
                 "原画", "蓝光原画", "source", "origin" -> QN_ORIGIN
@@ -1202,6 +1293,112 @@ class BilibiliExtractor(
                 "流畅", "标清", "low", "smooth", "360p" -> QN_SMOOTH
                 else -> null
             }
+        }
+
+        internal fun parsePlayInfoJson(
+            roomId: String,
+            targetQn: Int,
+            root: JsonObject,
+            usedGuestFallback: Boolean = false
+        ): ParsedPlayInfo {
+            val data = root.obj("data") ?: throw IllegalStateException("getRoomPlayInfo data 为空")
+            val realRoomId = data.str("room_id").trim().ifEmpty { roomId }
+            val liveStatus = data.int("live_status", 0)
+            val playurl = data.obj("playurl_info")?.obj("playurl")
+                ?: return ParsedPlayInfo(
+                    realRoomId = realRoomId,
+                    liveStatus = liveStatus,
+                    currentQn = 0,
+                    qnDescriptions = emptyMap(),
+                    acceptQns = emptyList(),
+                    entries = emptyList(),
+                    usedGuestFallback = usedGuestFallback
+                )
+
+            val qnDescMap = LinkedHashMap<Int, String>()
+            playurl.arr("g_qn_desc")?.forEach { el ->
+                val obj = el as? JsonObject ?: return@forEach
+                val q = obj.int("qn", 0)
+                val desc = obj.str("desc").trim()
+                if (q > 0 && desc.isNotEmpty()) {
+                    qnDescMap[q] = desc
+                }
+            }
+
+            val acceptQnSet = LinkedHashSet<Int>()
+            val entries = ArrayList<RawPlayUrlEntry>()
+            var detectedCurrentQn = playurl.int("current_qn", 0)
+
+            playurl.arr("stream")?.forEach { streamEl ->
+                val streamObj = streamEl as? JsonObject ?: return@forEach
+                val protocolName = streamObj.str("protocol_name").trim()
+                streamObj.arr("format")?.forEach { formatEl ->
+                    val formatObj = formatEl as? JsonObject ?: return@forEach
+                    val formatName = formatObj.str("format_name").trim()
+                    formatObj.arr("codec")?.forEach { codecEl ->
+                        val codecObj = codecEl as? JsonObject ?: return@forEach
+                        if (codecObj.bool("drm")) return@forEach
+                        val codecName = codecObj.str("codec_name").trim()
+                        val codecCurrentQn = codecObj.int("current_qn", 0)
+                        if (detectedCurrentQn <= 0 && codecCurrentQn > 0) {
+                            detectedCurrentQn = codecCurrentQn
+                        }
+                        codecObj.arr("accept_qn")?.forEach { qEl ->
+                            val qVal = qEl.asInt(0)
+                            if (qVal > 0) acceptQnSet.add(qVal)
+                        }
+                        val baseUrl = codecObj.str("base_url").trim()
+                        if (baseUrl.isNotEmpty()) {
+                            codecObj.arr("url_info")?.forEach { urlEl ->
+                                val urlObj = urlEl as? JsonObject ?: return@forEach
+                                val host = urlObj.str("host").trim()
+                                val extra = urlObj.str("extra").trim()
+                                val fullUrl = joinStreamUrl(host = host, baseUrl = baseUrl, extra = extra)
+                                if (fullUrl.isNotEmpty()) {
+                                    entries.add(
+                                        RawPlayUrlEntry(
+                                            url = fullUrl,
+                                            host = host,
+                                            protocolName = protocolName,
+                                            formatName = formatName,
+                                            codecName = codecName,
+                                            currentQn = codecCurrentQn
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            val positiveEntryQns = entries
+                .asSequence()
+                .filter { it.url.isNotBlank() && it.currentQn > 0 }
+                .map { it.currentQn }
+                .distinct()
+                .toList()
+
+            val deliveredQn = when {
+                positiveEntryQns.isNotEmpty() -> when {
+                    positiveEntryQns.any { it == targetQn } -> targetQn
+                    positiveEntryQns.any { it < targetQn } -> positiveEntryQns.filter { it < targetQn }.max()
+                    else -> positiveEntryQns.min()
+                }
+                detectedCurrentQn > 0 -> detectedCurrentQn
+                entries.isNotEmpty() -> targetQn
+                else -> 0
+            }
+
+            return ParsedPlayInfo(
+                realRoomId = realRoomId,
+                liveStatus = liveStatus,
+                currentQn = deliveredQn,
+                qnDescriptions = qnDescMap,
+                acceptQns = acceptQnSet.sortedDescending(),
+                entries = entries,
+                usedGuestFallback = usedGuestFallback
+            )
         }
 
         internal fun buildQualities(
@@ -1260,8 +1457,9 @@ class BilibiliExtractor(
         /**
          * Scores a single CDN stream URL candidate:
          * - Ranks Tier-1 backbone `d1--cn-gotcha*` / `cn-gotcha*` highest
-         * - Ranks cloud CDN nodes (`bilivideo.com` non-mcdn) next
-         * - Demotes P2P `mcdn` nodes dead last
+         * - Ranks `upos-*` / `c1--*` (`+650`) > generic `bilivideo.com` (`+600`) > regional `cn-[a-z]+-[a-z]+-*` BCDN (`+450`)
+         * - Demotes P2P / MCDN / `.szbdyd.com` / `pcdn` / `^xy\d+x` / raw IP literal nodes dead last (`-1000`)
+         * - Adds `+25` tie-breaker bonus for untampered raw push filenames
          */
         fun scoreCandidate(
             url: String,
@@ -1276,48 +1474,72 @@ class BilibiliExtractor(
                 .substringBefore('/')
                 .lowercase()
                 .ifEmpty {
-                    url.toHttpUrlOrNull()?.host?.lowercase().orEmpty()
+                    val parsed = url.toHttpUrlOrNull()
+                    if (parsed != null) {
+                        val h = parsed.host.lowercase()
+                        if (':' in h) "[$h]" else h
+                    } else {
+                        ""
+                    }
                 }
 
-            val isMcdn = hostDomain.contains("mcdn") ||
-                hostDomain.contains("p2p") ||
-                url.contains("mcdn", ignoreCase = true)
+            val hostOnly = when {
+                hostDomain.startsWith("[") -> hostDomain.substringAfter('[').substringBefore(']')
+                hostDomain.count { it == ':' } > 1 -> hostDomain
+                else -> hostDomain.substringBefore(':')
+            }
+
+            val urlBeforeQuery = url.substringBefore('?')
+            val isIpv4Literal = ipv4LiteralRegex.matches(hostOnly)
+            val isIpv6Literal = hostDomain.startsWith("[") || hostOnly.contains(':')
+            // Never inspect query parameters (e.g. `p2p_type`) for P2P demotion!
+            val isP2pOrMcdn = isIpv4Literal ||
+                isIpv6Literal ||
+                hostOnly == "szbdyd.com" ||
+                hostOnly.endsWith(".szbdyd.com") ||
+                hostOnly.contains("mcdn") ||
+                hostOnly.contains("pcdn") ||
+                hostOnly.contains("p2p") ||
+                xyP2pHostRegex.containsMatchIn(hostOnly) ||
+                urlBeforeQuery.contains("mcdn", ignoreCase = true)
 
             val (tierScore, tierLabel) = when {
-                isMcdn -> -1000 to "P2P"
-                hostDomain.contains("d1--cn-gotcha") -> {
-                    if (backupGotchaMirrorRegex.containsMatchIn(hostDomain)) {
+                isP2pOrMcdn -> -1000 to "P2P"
+                hostOnly.contains("d1--cn-gotcha") -> {
+                    if (backupGotchaMirrorRegex.containsMatchIn(hostOnly)) {
                         1000 to "主干备用"
                     } else {
                         1050 to "主干"
                     }
                 }
-                hostDomain.contains("cn-gotcha") -> {
-                    if (backupGotchaMirrorRegex.containsMatchIn(hostDomain)) {
+                hostOnly.contains("cn-gotcha") -> {
+                    if (backupGotchaMirrorRegex.containsMatchIn(hostOnly)) {
                         920 to "主干备用"
                     } else {
                         960 to "主干"
                     }
                 }
-                hostDomain.contains("ov-gotcha") -> 860 to "海外主干"
-                hostDomain.contains("bilivideo.com") -> 600 to "云端"
+                hostOnly.contains("ov-gotcha") -> 860 to "海外主干"
+                hostOnly.startsWith("upos-") || hostOnly.startsWith("c1--") -> 650 to "云端"
+                regionalBcdnHostRegex.containsMatchIn(hostOnly) -> 450 to "区域"
+                hostOnly.contains("bilivideo.com") -> 600 to "云端"
                 else -> 300 to "备用"
             }
 
             val normFormat = formatName.trim().lowercase()
             val normProto = protocolName.trim().lowercase()
             val (streamFormat, formatScore, formatLabel, formatKey) = when {
-                normFormat == "flv" || (!url.contains(".m3u8", ignoreCase = true) && normFormat.isEmpty() && !normProto.contains("hls")) -> {
+                normFormat == "flv" || (!urlBeforeQuery.contains(".m3u8", ignoreCase = true) && normFormat.isEmpty() && !normProto.contains("hls")) -> {
                     Quad(StreamFormat.FLV, 80, "FLV", "flv")
                 }
                 normFormat == "fmp4" -> {
                     Quad(StreamFormat.HLS, 65, "HLS fMP4", "fmp4")
                 }
-                normFormat == "ts" || normProto.contains("hls") || url.contains(".m3u8", ignoreCase = true) -> {
+                normFormat == "ts" || normProto.contains("hls") || urlBeforeQuery.contains(".m3u8", ignoreCase = true) -> {
                     Quad(StreamFormat.HLS, 50, "HLS TS", "ts")
                 }
                 else -> {
-                    val fmt = if (url.contains(".m3u8", ignoreCase = true)) StreamFormat.HLS else StreamFormat.FLV
+                    val fmt = if (urlBeforeQuery.contains(".m3u8", ignoreCase = true)) StreamFormat.HLS else StreamFormat.FLV
                     val lbl = if (fmt == StreamFormat.HLS) "HLS" else "FLV"
                     Quad(fmt, 40, lbl, lbl.lowercase())
                 }
@@ -1330,6 +1552,14 @@ class BilibiliExtractor(
                 else -> Triple(0, " ${normCodec.uppercase()}", normCodec)
             }
 
+            val hasMediaExt = urlBeforeQuery.endsWith(".flv", ignoreCase = true) ||
+                urlBeforeQuery.endsWith(".m3u8", ignoreCase = true)
+            val rawPushBonus = if (hasMediaExt && !transcodedFilenameRegex.containsMatchIn(urlBeforeQuery)) {
+                25
+            } else {
+                0
+            }
+
             return ScoredStreamCandidate(
                 url = url,
                 hostDomain = hostDomain,
@@ -1339,19 +1569,27 @@ class BilibiliExtractor(
                 formatKey = formatKey,
                 codecKey = codecKey,
                 codecLabel = codecLabel,
-                score = tierScore + formatScore + codecScore
+                score = tierScore + formatScore + codecScore + rawPushBonus
             )
         }
 
         internal fun buildRankedCandidates(
             entries: List<RawPlayUrlEntry>,
-            headers: Map<String, String>
+            headers: Map<String, String>,
+            targetQn: Int = 0
         ): List<StreamCandidateUrl> {
             if (entries.isEmpty()) return emptyList()
 
-            val uniqueByUrl = ArrayList<ScoredStreamCandidate>(entries.size)
-            val seenUrls = HashSet<String>(entries.size)
-            for (entry in entries) {
+            val effectiveEntries = if (targetQn > 0) {
+                entries.filter { it.currentQn == targetQn || it.currentQn <= 0 }
+                    .ifEmpty { entries }
+            } else {
+                entries
+            }
+
+            val uniqueByUrl = ArrayList<ScoredStreamCandidate>(effectiveEntries.size)
+            val seenUrls = HashSet<String>(effectiveEntries.size)
+            for (entry in effectiveEntries) {
                 if (seenUrls.add(entry.url)) {
                     uniqueByUrl.add(
                         scoreCandidate(

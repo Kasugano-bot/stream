@@ -8,9 +8,12 @@ import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.StreamFormat
 import io.github.kasuganobot.stream.core.model.StreamQuality
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -890,4 +893,302 @@ class HuyaProtocolUnitTest {
         assertFalse("Scope must be cancelled after second disconnect()", client.isScopeActiveForTest)
         collectJob.cancel()
     }
+
+    @Test
+    fun buildAntiCode_replacesDynamicFmPlaceholdersInArbitraryOrderAndFallsBackOnLegacyPrefix() {
+        val presenterUid = 1_346_609_715L
+        val convertUid = HuyaAntiCodeSigner.rotl32By8(presenterUid)
+        val streamName = "s90001"
+        val fixedNowMs = 1_797_238_000_000L
+        val seqId = presenterUid + fixedNowMs
+        val secretHash = NetworkClientFactory.md5Hex("$seqId|huya_pc_exe|0")
+        val wsTime = "6b1fae50"
+
+        // Reordered template: $2 (secretHash), $1 (streamName), $3 (wsTime), $0 (calcUid)
+        val reorderedFmPlain = "Salt2026_\$2|\$1|\$3|\$0"
+        val reorderedFmB64 = java.util.Base64.getEncoder().encodeToString(reorderedFmPlain.toByteArray(Charsets.UTF_8))
+        val reorderedToken = "wsSecret=old&wsTime=$wsTime&fm=$reorderedFmB64&ctype=huya_pc_exe&fs=gctex"
+
+        val signedReordered = HuyaAntiCodeSigner.buildAntiCode(
+            streamName = streamName,
+            presenterUid = presenterUid,
+            rawToken = reorderedToken,
+            nowMs = fixedNowMs,
+            extendShortWsTime = false
+        )
+        val expectedReorderedSecret = NetworkClientFactory.md5Hex(
+            "Salt2026_${secretHash}|${streamName}|${wsTime}|${convertUid}"
+        )
+        assertEquals(expectedReorderedSecret, HuyaAntiCodeSigner.parseQueryParams(signedReordered)["wsSecret"])
+
+        // Legacy fm without $0..$3 placeholders uses substringBefore('_') fallback
+        val legacyFmB64 = java.util.Base64.getEncoder().encodeToString("LegacyPrefix_static".toByteArray(Charsets.UTF_8))
+        val legacyToken = "wsSecret=old&wsTime=$wsTime&fm=$legacyFmB64&ctype=huya_pc_exe&fs=gctex"
+        val signedLegacy = HuyaAntiCodeSigner.buildAntiCode(
+            streamName = streamName,
+            presenterUid = presenterUid,
+            rawToken = legacyToken,
+            nowMs = fixedNowMs,
+            extendShortWsTime = false
+        )
+        val expectedLegacySecret = NetworkClientFactory.md5Hex(
+            "LegacyPrefix_${convertUid}_${streamName}_${secretHash}_${wsTime}"
+        )
+        assertEquals(expectedLegacySecret, HuyaAntiCodeSigner.parseQueryParams(signedLegacy)["wsSecret"])
+    }
+
+    @Test
+    fun extractor_retriesAnonymousWupOnExpiredCookieAndPrefetchesMatchingUnstrippedImgplusToken() = runBlocking {
+        val fakeClockMs = 1_797_248_000_000L
+        val storedCookies = MutableStateFlow(
+            mapOf(Platform.HUYA to "yyuid=77889900; udb_uid=77889900; udb_n=expiredUser")
+        )
+        val fakeAuthStore = object : PlatformAuthStore {
+            override val cookiesFlow: StateFlow<Map<Platform, String>> = storedCookies
+            override fun getCookie(platform: Platform): String = storedCookies.value[platform].orEmpty()
+            override suspend fun setCookie(platform: Platform, cookie: String) {
+                storedCookies.value = storedCookies.value + (platform to cookie)
+            }
+            override suspend fun clearCookie(platform: Platform) {
+                storedCookies.value = storedCookies.value - platform
+            }
+        }
+
+        val wupRequestedStreams = Collections.synchronizedList(ArrayList<String>())
+        val profileJson = """
+            {
+              "status": 200,
+              "data": {
+                "liveStatus": "ON",
+                "realLiveStatus": "ON",
+                "chTopId": 99999999,
+                "subChId": 99999999,
+                "profileInfo": {"uid": 1867489698, "yyid": 2120076550, "nick": "测试主播", "profileRoom": 90001},
+                "liveData": {
+                  "profileRoom": 90001,
+                  "uid": 1867489698,
+                  "bitRate": 20000,
+                  "introduction": "匿名WUP回退与-imgplus专属签名测试",
+                  "bitRateInfo": "[{\"sDisplayName\":\"蓝光20M\",\"iBitRate\":0,\"iCodecType\":0},{\"sDisplayName\":\"蓝光4M\",\"iBitRate\":4000,\"iCodecType\":0}]"
+                },
+                "stream": {
+                  "baseSteamInfoList": [
+                    {"sCdnType": "TX", "iWebPriorityRate": 90, "sFlvUrl": "http://tx.flv.huya.com/src", "sStreamName": "s90001-imgplus", "lChannelId": 99999999, "sFlvAntiCode": "wsTime=1&fm=RFdxOEJjSjNoNkRKdDZUWV8kMF8kMV8kMl8kMw%3D%3D&fs=bgct"}
+                  ]
+                }
+              }
+            }
+        """.trimIndent()
+
+        val mockClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                when (req.url.host) {
+                    "mp.huya.com" -> {
+                        assertEquals("no-cache", req.header("Cache-Control"))
+                        assertNotNull("profileRoom must carry cache-buster _", req.url.queryParameter("_"))
+                        Response.Builder()
+                            .request(req)
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .body(profileJson.toResponseBody("application/json".toMediaType()))
+                            .build()
+                    }
+                    "wup.huya.com", "snmhuya.yst.aisee.tv" -> {
+                        val buf = okio.Buffer()
+                        req.body?.writeTo(buf)
+                        val tup = HuyaTarsCodec.decodeTupPacket(buf.readByteArray())
+                        val tReq = tup.attributes["tReq"]!!
+                        val (streamName, reqUid) = HuyaTarsCodec.Reader(tReq).readStruct(0) { r ->
+                            val sName = r.readString(1)
+                            val uId = r.readStruct(3) { idStruct -> idStruct.readLong(0) } ?: 0L
+                            sName to uId
+                        }!!
+
+                        // Simulate expired cookie rejection when authenticated (reqUid != 0 || Cookie present)
+                        if (reqUid != 0L || !req.header("Cookie").isNullOrBlank()) {
+                            return@addInterceptor Response.Builder()
+                                .request(req)
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(403)
+                                .message("Expired Session")
+                                .body(ByteArray(0).toResponseBody("application/octet-stream".toMediaType()))
+                                .build()
+                        }
+
+                        wupRequestedStreams.add(streamName)
+                        val perStreamSalt = if (streamName.endsWith("-imgplus")) "ImgPlusSalt" else "StrippedSalt"
+                        val fmB64 = java.util.Base64.getEncoder()
+                            .encodeToString("${perStreamSalt}_\$0_\$1_\$2_\$3".toByteArray(Charsets.UTF_8))
+                        val wupToken = "wsSecret=w&wsTime=6b1fae50&fm=$fmB64&ctype=huya_pc_exe&fs=gctex"
+                        val tRsp = HuyaTarsCodec.buildStructPayload(0) { w ->
+                            w.writeString(0, wupToken)
+                            w.writeInt(1, 7200)
+                        }
+                        val respBytes = HuyaTarsCodec.encodeTup3Request(
+                            servantName = "liveui",
+                            funcName = "getCdnTokenInfoEx",
+                            attributes = mapOf("tRsp" to tRsp),
+                            requestId = tup.requestId,
+                            status = mapOf("STATUS_RESULT_CODE" to "0")
+                        )
+                        Response.Builder()
+                            .request(req)
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .body(respBytes.toResponseBody("application/octet-stream".toMediaType()))
+                            .build()
+                    }
+                    else -> error("Unexpected host: ${req.url.host}")
+                }
+            }
+            .build()
+
+        val extractor = HuyaExtractor(
+            authStore = fakeAuthStore,
+            httpClient = mockClient,
+            clockMs = { fakeClockMs }
+        )
+        val stream = extractor.resolvePlayableStream("90001").getOrThrow()
+
+        // Both stripped primary ("s90001") and unstripped secondary ("s90001-imgplus") recovered via anonymous WUP!
+        assertEquals(setOf("s90001", "s90001-imgplus"), wupRequestedStreams.toSet())
+        val flvCands = stream.candidateUrls.filter { it.format == StreamFormat.FLV }
+        assertEquals(2, flvCands.size)
+        assertTrue(flvCands[0].url.contains("/s90001.flv?"))
+        assertTrue(flvCands[0].url.contains("ctype=huya_pc_exe"))
+        assertTrue(flvCands[1].url.contains("/s90001-imgplus.flv?"))
+        assertTrue(flvCands[1].url.contains("ctype=huya_pc_exe"))
+
+        // Verify each FLV candidate carries its own streamName-matched fm token!
+        val primaryFm = HuyaAntiCodeSigner.decodeFmBase64(
+            HuyaAntiCodeSigner.parseQueryParams(flvCands[0].url.substringAfter('?'))["fm"]!!
+        )
+        val fallbackFm = HuyaAntiCodeSigner.decodeFmBase64(
+            HuyaAntiCodeSigner.parseQueryParams(flvCands[1].url.substringAfter('?'))["fm"]!!
+        )
+        assertTrue(primaryFm.startsWith("StrippedSalt_"))
+        assertTrue(fallbackFm.startsWith("ImgPlusSalt_"))
+    }
+
+    @Test
+    fun extractor_deduplicatesAliasCdnsRanksBdAboveWsAvoidsFakeQualitiesSupportsReplayHlsAndMomentAndSearchV1() =
+        runBlocking {
+            // 1) Alias CDN dedup (AL/AL13, TX/TX15 sharing host+streamName) + BD (8) > WS (9) + empty bitRateInfo -> only 原画
+            val aliasJson = """
+                {
+                  "status": 200,
+                  "data": {
+                    "liveStatus": "ON",
+                    "realLiveStatus": "ON",
+                    "profileInfo": {"uid": 1867489698, "nick": "CDN去重测试", "profileRoom": 70001},
+                    "liveData": {"profileRoom": 70001, "introduction": "去重"},
+                    "stream": {
+                      "baseSteamInfoList": [
+                        {"sCdnType": "WS", "sFlvUrl": "http://ws.flv.huya.com/src", "sStreamName": "s70001", "sFlvAntiCode": "wsTime=1&fm=RFdxOEJjSjNoNkRKdDZUWV8kMF8kMV8kMl8kMw%3D%3D"},
+                        {"sCdnType": "BD", "sFlvUrl": "http://bd.flv.huya.com/src", "sStreamName": "s70001", "sFlvAntiCode": "wsTime=1&fm=RFdxOEJjSjNoNkRKdDZUWV8kMF8kMV8kMl8kMw%3D%3D"},
+                        {"sCdnType": "AL13", "sFlvUrl": "https://al.flv.huya.com/src/", "sStreamName": "s70001", "sFlvAntiCode": "wsTime=1&fm=RFdxOEJjSjNoNkRKdDZUWV8kMF8kMV8kMl8kMw%3D%3D"},
+                        {"sCdnType": "AL", "sFlvUrl": "http://al.flv.huya.com/src", "sStreamName": "s70001", "sFlvAntiCode": "wsTime=1&fm=RFdxOEJjSjNoNkRKdDZUWV8kMF8kMV8kMl8kMw%3D%3D"},
+                        {"sCdnType": "TX15", "sFlvUrl": "http://tx.flv.huya.com/src/", "sStreamName": "s70001", "sFlvAntiCode": "wsTime=1&fm=RFdxOEJjSjNoNkRKdDZUWV8kMF8kMV8kMl8kMw%3D%3D"},
+                        {"sCdnType": "TX", "sFlvUrl": "http://tx.flv.huya.com/src", "sStreamName": "s70001", "sFlvAntiCode": "wsTime=1&fm=RFdxOEJjSjNoNkRKdDZUWV8kMF8kMV8kMl8kMw%3D%3D"}
+                      ]
+                    }
+                  }
+                }
+            """.trimIndent()
+
+            val aliasSnap = HuyaExtractor.parseProfileRoomJson("70001", aliasJson)
+            assertEquals(listOf("TX", "AL", "BD", "WS"), aliasSnap.candidates.map { it.cdnType })
+            assertEquals("Empty multi-stream info must NOT invent fake 4000/2000 tiers", 1, aliasSnap.qualities.size)
+            assertEquals("原画", aliasSnap.qualities.single().name)
+
+            // 2) REPLAY HLS VOD playback via liveData.hlsUrl AND liveapi.huya.com/moment/getMomentContent?videoId=<vid>
+            val replayProfileJson = """
+                {
+                  "status": 200,
+                  "data": {
+                    "liveStatus": "REPLAY",
+                    "realLiveStatus": "OFF",
+                    "profileInfo": {"uid": 1867489698, "nick": "赛事回放", "profileRoom": 660000},
+                    "liveData": {
+                      "profileRoom": 660000,
+                      "introduction": "LPL总决赛回放",
+                      "hlsUrl": "http://replay.hls.huya.com/vod/660000_master.m3u8"
+                    },
+                    "stream": {"baseSteamInfoList": []}
+                  }
+                }
+            """.trimIndent()
+
+            val momentJson = """
+                {
+                  "status": 200,
+                  "data": {
+                    "moment": {
+                      "videoInfo": {
+                        "definitions": [
+                          {"defName": "超清", "definition": "720P", "bitrate": 2000, "m3u8": "http://vod.huya.com/554433_720.m3u8"},
+                          {"defName": "原画1080P", "definition": "1080P", "bitrate": 6000, "m3u8": "http://vod.huya.com/554433_1080.m3u8"}
+                        ]
+                      }
+                    }
+                  }
+                }
+            """.trimIndent()
+
+            var observedSearchVersion: String? = null
+            val docs30 = (1..30).joinToString(",") { i ->
+                """{"room_id": ${80000 + i}, "game_nick": "主播$i", "game_introduction": "房间$i", "game_total_count": 1000}"""
+            }
+            val searchCumulativeJson = """{"response": {"1": {"docs": []}, "3": {"docs": [$docs30]}}}"""
+
+            val mockClient = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val req = chain.request()
+                    val body = when (req.url.host) {
+                        "mp.huya.com" -> replayProfileJson
+                        "liveapi.huya.com" -> {
+                            assertEquals("554433", req.url.queryParameter("videoId"))
+                            momentJson
+                        }
+                        "search.cdn.huya.com" -> {
+                            observedSearchVersion = req.url.queryParameter("v")
+                            searchCumulativeJson
+                        }
+                        else -> error("Unexpected host: ${req.url.host}")
+                    }
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(body.toResponseBody("application/json".toMediaType()))
+                        .build()
+                }
+                .build()
+
+            val extractor = HuyaExtractor(httpClient = mockClient)
+
+            // Direct REPLAY room without vid -> resolves liveData.hlsUrl upgraded to HTTPS
+            val directReplay = extractor.resolvePlayableStream("660000").getOrThrow()
+            assertEquals(StreamFormat.HLS, directReplay.format)
+            assertEquals("https://replay.hls.huya.com/vod/660000_master.m3u8", directReplay.url)
+
+            // REPLAY room with ?vid=554433 -> resolves moment definitions sorted by bitrate DESC
+            val momentReplay = extractor.resolvePlayableStream("https://www.huya.com/660000?vid=554433").getOrThrow()
+            assertEquals(StreamFormat.HLS, momentReplay.format)
+            assertEquals("https://vod.huya.com/554433_1080.m3u8", momentReplay.url)
+            assertEquals(listOf("原画1080P", "超清"), momentReplay.qualities.map { it.name })
+
+            // Search v=1 + page 2 strips cumulative prefix (start=20 -> drops first 20 items, returns 80021..80030)
+            val page2Results = extractor.searchRooms("英雄联盟", page = 2).getOrThrow()
+            assertEquals("1", observedSearchVersion)
+            assertEquals(10, page2Results.size)
+            assertEquals("80021", page2Results.first().roomId)
+            assertEquals("80030", page2Results.last().roomId)
+
+            extractor.clearMemoryCaches()
+        }
 }

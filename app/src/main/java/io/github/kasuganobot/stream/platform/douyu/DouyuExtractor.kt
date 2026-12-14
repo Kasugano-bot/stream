@@ -50,6 +50,16 @@ class DouyuExtractor(
     internal val signer: DouyuEncryptionSigner = DouyuEncryptionSigner(httpClient, json)
     private val realRoomIdCache = ConcurrentHashMap<String, String>()
 
+    fun clearMemoryCaches() {
+        realRoomIdCache.clear()
+    }
+
+    internal class DouyuH5PlayException(
+        val errorCode: Int,
+        val apiMessage: String,
+        message: String
+    ) : IOException(message)
+
     override suspend fun getPopularRooms(page: Int): Result<List<LiveRoom>> = runCatchingSuspend {
         val safePage = page.coerceAtLeast(1)
         val url = "https://www.douyu.com/japi/weblist/apinc/allpage/6/$safePage"
@@ -257,7 +267,7 @@ class DouyuExtractor(
         val requestedCdn = preferredLineId?.trim()?.takeIf { it.isNotEmpty() } ?: DEFAULT_BACKBONE_CDN
 
         try {
-            return@runCatchingSuspend requestH5PlayOnceWithRetry(
+            return@runCatchingSuspend fetchSignedH5Play(
                 inputRoomId = cleanInputId,
                 realRoomId = resolvedRealRoomId,
                 auth = auth,
@@ -277,7 +287,7 @@ class DouyuExtractor(
                     realRoomIdCache[cleanInputId] = vanityRealId
                     realRoomIdCache[vanityRealId] = vanityRealId
                     try {
-                        return@runCatchingSuspend requestH5PlayOnceWithRetry(
+                        return@runCatchingSuspend fetchSignedH5Play(
                             inputRoomId = cleanInputId,
                             realRoomId = resolvedRealRoomId,
                             auth = auth,
@@ -488,6 +498,86 @@ class DouyuExtractor(
     // Internal H5 Stream Resolution & WeChat Mini-Program Fallback
     // -------------------------------------------------------------------------
 
+    internal suspend fun fetchSignedH5Play(
+        inputRoomId: String,
+        realRoomId: String,
+        auth: SanitizedDouyuAuth,
+        requestedRate: String,
+        requestedCdn: String,
+        preferredQualityId: String?,
+        preferredLineId: String?
+    ): PlayableStream {
+        var effectiveAuth = auth
+        val initialStream = try {
+            requestH5PlayOnceWithRetry(
+                inputRoomId = inputRoomId,
+                realRoomId = realRoomId,
+                auth = effectiveAuth,
+                requestedRate = requestedRate,
+                requestedCdn = requestedCdn,
+                preferredQualityId = preferredQualityId,
+                preferredLineId = preferredLineId
+            )
+        } catch (authError: Throwable) {
+            if (authError is CancellationException) throw authError
+            val errCode = (authError as? DouyuH5PlayException)?.errorCode
+            if (effectiveAuth.hasH5Session && errCode !in NON_RETRYABLE_H5_CODES) {
+                val guestAuth = DouyuCookieSanitizer.sanitize(
+                    rawCookie = null,
+                    fallbackDid = effectiveAuth.did
+                )
+                effectiveAuth = guestAuth
+                requestH5PlayOnceWithRetry(
+                    inputRoomId = inputRoomId,
+                    realRoomId = realRoomId,
+                    auth = guestAuth,
+                    requestedRate = requestedRate,
+                    requestedCdn = requestedCdn,
+                    preferredQualityId = preferredQualityId,
+                    preferredLineId = preferredLineId
+                )
+            } else {
+                throw authError
+            }
+        }
+
+        // If default selection landed on an scdn* P2P node while lines offers a clean cloud backbone
+        // different from requestedCdn, execute 1 fast follow-up fetch on that backbone CDN.
+        if (
+            preferredLineId.isNullOrBlank() &&
+            initialStream.currentLine.id.startsWith("scdn", ignoreCase = true)
+        ) {
+            val cleanBackbone = initialStream.lines.firstOrNull { line ->
+                !line.id.startsWith("scdn", ignoreCase = true) &&
+                    !line.id.equals(requestedCdn, ignoreCase = true)
+            }
+            if (cleanBackbone != null) {
+                val targetRoomId = initialStream.realRoomId.ifBlank { realRoomId }
+                val evictedStream = runCatchingSuspend {
+                    requestH5PlayOnceWithRetry(
+                        inputRoomId = inputRoomId,
+                        realRoomId = targetRoomId,
+                        auth = effectiveAuth,
+                        requestedRate = requestedRate,
+                        requestedCdn = cleanBackbone.id,
+                        preferredQualityId = preferredQualityId,
+                        preferredLineId = cleanBackbone.id
+                    )
+                }.getOrNull()
+                if (evictedStream != null && !evictedStream.currentLine.id.startsWith("scdn", ignoreCase = true)) {
+                    val mergedLines = if (evictedStream.lines.size >= initialStream.lines.size) {
+                        evictedStream.lines
+                    } else {
+                        initialStream.lines
+                    }
+                    return evictedStream.copy(lines = mergedLines)
+                }
+            }
+        }
+
+        return initialStream
+    }
+
     private suspend fun requestH5PlayOnceWithRetry(
         inputRoomId: String,
         realRoomId: String,
@@ -537,6 +627,9 @@ class DouyuExtractor(
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
                 lastError = t
+                if ((t as? DouyuH5PlayException)?.errorCode in NON_RETRYABLE_H5_CODES) {
+                    break
+                }
             }
         }
         throw lastError ?: IOException("Douyu getH5PlayV1 failed for room $realRoomId")
@@ -555,7 +648,12 @@ class DouyuExtractor(
         val root = json.parseToJsonElement(bodyText).jsonObject
         val errCode = root.intField("error") ?: root.intField("code") ?: -1
         if (errCode != 0) {
-            throw IOException("Douyu getH5PlayV1 returned error=$errCode msg=${root.stringField("msg")}")
+            val msg = root.stringField("msg")
+            throw DouyuH5PlayException(
+                errorCode = errCode,
+                apiMessage = msg,
+                message = "Douyu getH5PlayV1 returned error=$errCode msg=$msg"
+            )
         }
         val data = root.objectField("data")
             ?: throw IOException("Douyu getH5PlayV1 missing data payload")
@@ -747,11 +845,14 @@ class DouyuExtractor(
         return locateBetardRoomObject(root)
     }
 
-    private suspend fun resolveVanityRealRoomId(vanityId: String): String? {
+    internal suspend fun resolveVanityRealRoomId(vanityId: String): String? {
+        val cleanInput = vanityId.trim().trim('/')
+        if (cleanInput.isEmpty()) return null
+
         // 1. Fast JSON lookup via wxapp multiv2 (`sk=<vanityId>` -> `data.recom.roomId`)
         try {
             val form = FormBody.Builder()
-                .add("sk", vanityId)
+                .add("sk", cleanInput)
                 .add("log_token", "")
                 .add("ct_code", "26")
                 .add("token", "")
@@ -767,7 +868,7 @@ class DouyuExtractor(
             if (recom != null) {
                 val vipId = recom.stringField("vipId").trim()
                 val realId = recom.stringField("roomId").trim()
-                if (realId.isNotEmpty() && (vipId == vanityId || realId == vanityId)) {
+                if (realId.isNotEmpty() && (vipId == cleanInput || realId == cleanInput)) {
                     return realId
                 }
             }
@@ -778,7 +879,7 @@ class DouyuExtractor(
         // 2. Fallback: Mobile room page HTML (`"rid":6496945` or `$ROOM.room_id = 6496945`)
         try {
             val req = Request.Builder()
-                .url("https://m.douyu.com/$vanityId")
+                .url("https://m.douyu.com/$cleanInput")
                 .get()
                 .header("User-Agent", NetworkClientFactory.MOBILE_ANDROID_UA)
                 .header("Referer", "https://m.douyu.com/")
@@ -790,6 +891,37 @@ class DouyuExtractor(
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
         }
+
+        // 3. Fallback: Desktop https://www.douyu.com/$cleanInput redirect (`?rid=` / numeric path) or `window.room_id`
+        try {
+            val req = Request.Builder()
+                .url("https://www.douyu.com/$cleanInput")
+                .get()
+                .header("User-Agent", NetworkClientFactory.DESKTOP_CHROME_UA)
+                .header("Referer", "https://www.douyu.com/")
+                .build()
+            val resolvedDesktop = withContext(Dispatchers.IO) {
+                httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use null
+                    val finalUrl = resp.request.url
+                    finalUrl.queryParameter("rid")?.trim()
+                        ?.takeIf { it.isNotEmpty() && it.all(Char::isDigit) }
+                        ?.let { return@use it }
+                    finalUrl.pathSegments.lastOrNull()?.trim()
+                        ?.takeIf { it.isNotEmpty() && !it.equals(cleanInput, ignoreCase = true) && it.all(Char::isDigit) }
+                        ?.let { return@use it }
+                    val html = resp.body.string()
+                    DESKTOP_RID_REGEX.find(html)?.groupValues?.getOrNull(1)
+                        ?.takeIf { it.isNotBlank() }
+                }
+            }
+            if (!resolvedDesktop.isNullOrBlank()) {
+                return resolvedDesktop
+            }
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+        }
+
         return null
     }
 
@@ -856,9 +988,13 @@ class DouyuExtractor(
         private const val QR_CHECK_URL = "https://passport.douyu.com/japi/scan/auth"
         private const val QR_LOGIN_REFERER = "https://passport.douyu.com/index/login?type=login&client_id=1"
 
+        private val NON_RETRYABLE_H5_CODES = setOf(-5, 126)
         private val HTML_TAG_REGEX = Regex("<[^>]+>")
         private val VIEWER_NUMBER_REGEX = Regex("""([0-9]+(?:\.[0-9]+)?)""")
         private val MOBILE_RID_REGEX = Regex("""(?:"rid"|${'$'}ROOM\.room_id)\s*[:=]\s*"?(\d+)"?""")
+        private val DESKTOP_RID_REGEX = Regex(
+            """(?:window\.room_id|${'$'}ROOM\.room_id|"room_id"|"rid")\s*[:=]\s*"?(\d+)"?"""
+        )
 
         internal fun buildStreamHeaders(
             realRoomId: String,
@@ -895,14 +1031,15 @@ class DouyuExtractor(
             val videoLoop = room.intField("videoLoop") ?: bizAll?.intField("videoLoop") ?: 0
             val isLoop = room.intField("isLoop") ?: 0
 
+            val title = cleanDouyuText(room.stringField("room_name"))
+                .ifBlank { "斗鱼直播 $realRoomId" }
+
             val status = when {
-                videoLoop == 1 || isLoop == 1 -> LiveStatus.REPLAY
+                showStatus == 1 && (videoLoop == 1 || isLoop == 1 || title.startsWith("【回放】")) -> LiveStatus.REPLAY
+                showStatus != 2 && (videoLoop == 1 || isLoop == 1) -> LiveStatus.REPLAY
                 showStatus == 1 -> LiveStatus.LIVE
                 else -> LiveStatus.OFFLINE
             }
-
-            val title = cleanDouyuText(room.stringField("room_name"))
-                .ifBlank { "斗鱼直播 $realRoomId" }
 
             val streamerName = cleanDouyuText(
                 room.stringField("nickname").ifBlank { room.stringField("owner_name") }
@@ -966,7 +1103,9 @@ class DouyuExtractor(
                     .ifBlank { fallbackAreaName }
             )
             val viewerCount = parseViewerCount(obj.stringField("ol"))
-            val isLoop = obj.intField("videoLoop") == 1 || obj.intField("isLoop") == 1
+            val isLoop = obj.intField("videoLoop") == 1 ||
+                obj.intField("isLoop") == 1 ||
+                title.startsWith("【回放】")
 
             return LiveRoom(
                 platform = Platform.DOUYU,
@@ -1001,6 +1140,7 @@ class DouyuExtractor(
             val isLive = obj.intField("isLive") ?: 0
             val isLoop = obj.intField("videoLoop") == 1 || obj.intField("isLoop") == 1
             val status = when {
+                isLive == 1 && (isLoop || title.startsWith("【回放】")) -> LiveStatus.REPLAY
                 isLoop -> LiveStatus.REPLAY
                 isLive == 1 -> LiveStatus.LIVE
                 else -> LiveStatus.OFFLINE
@@ -1033,10 +1173,16 @@ class DouyuExtractor(
                     val id = rateInt.toString()
                     if (!seenIds.add(id)) continue
                     val rawName = cleanDouyuText(item.stringField("name"))
-                    val name = if (rawName.isBlank() || rawName.equals("default", ignoreCase = true)) {
+                    val baseName = if (rawName.isBlank() || rawName.equals("default", ignoreCase = true)) {
                         "默认"
                     } else {
                         rawName
+                    }
+                    val isDiamondFan = (item.intField("diamondFan") ?: 0) == 1
+                    val name = if (isDiamondFan && !baseName.contains("钻粉")) {
+                        "$baseName (钻粉)"
+                    } else {
+                        baseName
                     }
                     val bitrate = item.intField("bit") ?: 0
                     result.add(
@@ -1065,8 +1211,8 @@ class DouyuExtractor(
         }
 
         /**
-         * Parses `cdnsWithName` + `rtmp_cdn` and stable-sorts `scdn*` P2P nodes last while
-         * keeping Tier-1 backbone CDNs (`hw-h5`, `ws-h5`, `tct-h5`, `ali-h5`) at the front.
+         * Parses `cdnsWithName` + `rtmp_cdn` and stable-sorts CDNs by cloud backbone tier:
+         * Tier-1 (`hw`, `tct`, `ali`, `hs`) > Tier-2 (`ws`) > other non-`scdn` > `scdn*` P2P.
          */
         internal fun parseAndSortCdns(data: JsonObject): List<StreamLine> {
             val cdnsArray = data.arrayField("cdnsWithName")
@@ -1095,8 +1241,21 @@ class DouyuExtractor(
             return sortLinesScdnLast(rawLines)
         }
 
+        internal fun cdnTierRank(cdnId: String): Int {
+            val lower = cdnId.trim().lowercase()
+            return when {
+                lower.startsWith("scdn") -> 3
+                lower.startsWith("hw") ||
+                    lower.startsWith("tct") ||
+                    lower.startsWith("ali") ||
+                    lower.startsWith("hs") -> 0
+                lower.startsWith("ws") -> 1
+                else -> 2
+            }
+        }
+
         internal fun sortLinesScdnLast(lines: List<StreamLine>): List<StreamLine> =
-            lines.sortedBy { it.id.startsWith("scdn", ignoreCase = true) }
+            lines.sortedBy { cdnTierRank(it.id) }
 
         internal fun extractPlayableUrlFromH5Data(data: JsonObject): String =
             applyExpirePatch(extractRawPlayableUrlFromH5Data(data))

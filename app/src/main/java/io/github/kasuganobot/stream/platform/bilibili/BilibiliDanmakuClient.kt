@@ -96,9 +96,14 @@ class BilibiliDanmakuClient(
             try {
                 val realRoomId = resolveRealRoomId()
                 val danmuServer = extractor.fetchDanmuServerInfo(realRoomId.toString())
-                val uid = extractor.getLoggedInUid()
+                // Force uid = 0L when getDanmuInfo fell back to guest token so broadcastlv never drops WS for uid/token mismatch
+                val uid = if (danmuServer.usedGuestFallback) 0L else extractor.getLoggedInUid()
                 val buvid = extractor.getEffectiveBuvid3()
-                val cookieHeader = extractor.getEffectiveCookieHeader()
+                val cookieHeader = if (danmuServer.usedGuestFallback) {
+                    extractor.getGuestCookieHeader()
+                } else {
+                    extractor.getEffectiveCookieHeader()
+                }
 
                 var connectedAnyHost = false
                 for (host in danmuServer.hosts) {
@@ -194,14 +199,13 @@ class BilibiliDanmakuClient(
                     closedDeferred.complete(null)
                     return
                 }
-                val joinBytes = BilibiliDanmakuCodec.encodeJoinPacket(
+                sendAuthPacket(
+                    webSocket = webSocket,
                     uid = uid,
                     realRoomId = realRoomId,
                     token = token,
-                    buvid = buvid,
-                    protover = BilibiliDanmakuCodec.PROTO_VER_BROTLI
+                    buvid = buvid
                 )
-                webSocket.send(joinBytes.toByteString())
                 openedDeferred.complete(webSocket)
             }
 
@@ -323,6 +327,23 @@ class BilibiliDanmakuClient(
             }
             ws.cancel()
         }
+    }
+
+    private fun sendAuthPacket(
+        webSocket: WebSocket,
+        uid: Long,
+        realRoomId: Long,
+        token: String,
+        buvid: String
+    ) {
+        val joinBytes = BilibiliDanmakuCodec.encodeJoinPacket(
+            uid = uid,
+            realRoomId = realRoomId,
+            token = token,
+            buvid = buvid,
+            protover = BilibiliDanmakuCodec.PROTO_VER_BROTLI
+        )
+        webSocket.send(joinBytes.toByteString())
     }
 
     companion object {
