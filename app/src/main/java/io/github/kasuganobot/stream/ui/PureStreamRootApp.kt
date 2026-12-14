@@ -30,6 +30,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -114,8 +115,25 @@ fun PureStreamRootApp(
     val liveFollowedCount = followedRooms.count { it.status == LiveStatus.LIVE }
     val hasUpdateBadge = updateState is UiUpdateState.Available || updateState is UiUpdateState.ReadyToInstall
 
+    var wasInRoomRoute by remember { mutableStateOf(false) }
+    LaunchedEffect(isInRoomRoute) {
+        if (wasInRoomRoute && !isInRoomRoute) {
+            isPlayerFullscreen = false
+            bridge.closeLiveRoom()
+        }
+        wasInRoomRoute = isInRoomRoute
+    }
+
     fun navigateToTab(tab: MainNavTab) {
         if (currentRoute == tab.route) return
+        if (isInRoomRoute) {
+            isPlayerFullscreen = false
+            bridge.closeLiveRoom()
+            navController.popBackStack()
+            if (navController.currentBackStackEntry?.destination?.route == tab.route) {
+                return
+            }
+        }
         navController.navigate(tab.route) {
             popUpTo(navController.graph.findStartDestination().id) {
                 saveState = true
@@ -333,6 +351,7 @@ fun PureStreamRootApp(
                                     bridge = bridge,
                                     onNavigateBack = {
                                         isPlayerFullscreen = false
+                                        bridge.closeLiveRoom()
                                         navController.popBackStack()
                                     },
                                     onFullscreenChanged = { isPlayerFullscreen = it },
