@@ -1,6 +1,7 @@
 package io.github.kasuganobot.stream.di
 
 import android.content.Context
+import android.os.SystemClock
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.collectAsState
@@ -48,7 +49,9 @@ import io.github.kasuganobot.stream.ui.UiUpdateState
 import io.github.kasuganobot.stream.updater.GithubReleaseUpdater
 import io.github.kasuganobot.stream.updater.UpdateDownloadState
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -62,11 +65,14 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 class RealStreamUiBridge(
@@ -143,11 +149,45 @@ class RealStreamUiBridge(
     @Volatile
     private var activeRoomSessionToken: Long = 0L
 
+    private val _isAppInForeground = MutableStateFlow(true)
+    @Volatile
+    private var danmakuSuspendedForBackground = false
+
+    private val followedRefreshMutex = Mutex()
+    private val fallbackNanoOrigin = System.nanoTime()
+    @Volatile
+    private var lastFollowedRefreshAtMs: Long = 0L
+
+    private val didRunStartupUpdateCheck = AtomicBoolean(false)
+
     private var roomSessionJob: Job? = null
     private var streamResolveJob: Job? = null
     private var danmakuSessionJob: Job? = null
     private var activeDanmakuClient: DanmakuClient? = null
     private var persistedRecordingIds = HashSet<String>()
+
+    private fun monotonicNowMs(): Long {
+        val elapsed = try {
+            SystemClock.elapsedRealtime()
+        } catch (_: Throwable) {
+            0L
+        }
+        return if (elapsed > 0L) {
+            elapsed
+        } else {
+            ((System.nanoTime() - fallbackNanoOrigin) / 1_000_000L).coerceAtLeast(0L) + 1L
+        }
+    }
+
+    private suspend inline fun <T> runCatchingSuspend(crossinline block: suspend () -> T): Result<T> {
+        return try {
+            Result.success(block())
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
 
     private fun nextRoomSessionToken(): Long {
         val next = roomSessionTokenSeq.incrementAndGet()
@@ -285,39 +325,73 @@ class RealStreamUiBridge(
             }
         }
 
-        // Periodic followed-rooms live status polling
+        // Periodic followed-rooms live status polling (gated by foreground & non-live-room state)
         appScope.launch {
-            prefsRepo.preferencesFlow
-                .map { it.favoritesRefreshIntervalSec.coerceIn(15, 300) }
+            libraryRepo.awaitLoaded()
+            val intervalFlow = prefsRepo.preferencesFlow
+                .map { it.favoritesRefreshIntervalSec.coerceIn(15, 300) * 1000L }
                 .distinctUntilChanged()
-                .collectLatest { intervalSec ->
+            val isWatchingLiveRoomFlow = _liveRoomState
+                .map { it.room != null }
+                .distinctUntilChanged()
+
+            combine(
+                _isAppInForeground,
+                isWatchingLiveRoomFlow,
+                intervalFlow
+            ) { inForeground, isWatchingLiveRoom, intervalMs ->
+                (inForeground && !isWatchingLiveRoom) to intervalMs
+            }
+                .distinctUntilChanged()
+                .collectLatest { (shouldPoll, intervalMs) ->
+                    if (!shouldPoll) return@collectLatest
                     while (isActive) {
-                        if (libraryRepo.followedRooms.value.isNotEmpty()) {
-                            runCatching { refreshFollowedRooms() }
+                        val now = monotonicNowMs()
+                        val lastRefresh = lastFollowedRefreshAtMs
+                        val elapsed = if (lastRefresh == 0L) Long.MAX_VALUE else (now - lastRefresh).coerceAtLeast(0L)
+                        if (lastRefresh == 0L || elapsed >= intervalMs) {
+                            if (libraryRepo.followedRooms.value.isNotEmpty()) {
+                                refreshFollowedRooms().exceptionOrNull()?.let { err ->
+                                    AppLog.w("Library", "Periodic followed rooms refresh failed: ${err.message}")
+                                }
+                            } else {
+                                lastFollowedRefreshAtMs = now
+                            }
+                            delay(intervalMs)
+                        } else {
+                            delay((intervalMs - elapsed).coerceAtLeast(1L))
                         }
-                        delay(intervalSec * 1000L)
                     }
                 }
         }
 
-        // Optional silent startup GitHub update check when enabled
+        // Optional silent startup GitHub update check when enabled (at-most-once)
         appScope.launch {
             prefsRepo.awaitLoaded()
+            if (!prefsRepo.preferencesFlow.value.autoCheckUpdate) return@launch
+            if (!didRunStartupUpdateCheck.compareAndSet(false, true)) return@launch
+            delay(2000L)
             val prefs = prefsRepo.preferencesFlow.value
-            if (prefs.autoCheckUpdate) {
-                delay(2500L)
-                val owner = prefs.githubOwner.ifBlank { BuildConfig.GITHUB_OWNER }
-                val repo = prefs.githubRepo.ifBlank { BuildConfig.GITHUB_REPO }
-                // Silent check: only surface Available banner, don't nag on private-repo 404 at startup
-                withContext(Dispatchers.IO) {
-                    runCatching {
-                        val tempUpdater = GithubReleaseUpdater(appContext, NetworkClientFactory.apiClient)
-                        val res = tempUpdater.checkForUpdate(owner, repo, prefs.githubToken)
-                        res.getOrNull()?.takeIf { it.hasUpdate }?.let { available ->
-                            _updateState.value = UiUpdateState.Available(available)
-                        }
-                    }
+            if (!prefs.autoCheckUpdate) return@launch
+            if (_updateState.value !is UiUpdateState.Idle) return@launch
+
+            val owner = prefs.githubOwner.ifBlank { BuildConfig.GITHUB_OWNER }
+            val repo = prefs.githubRepo.ifBlank { BuildConfig.GITHUB_REPO }
+            // Silent check: only surface Available banner, don't nag on private-repo 404/rate-limit at startup
+            val available = withContext(Dispatchers.IO) {
+                try {
+                    val tempUpdater = GithubReleaseUpdater(appContext, NetworkClientFactory.apiClient)
+                    tempUpdater.checkForUpdate(owner, repo, prefs.githubToken)
+                        .getOrNull()
+                        ?.takeIf { it.hasUpdate }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    null
                 }
+            }
+            if (available != null && _updateState.value is UiUpdateState.Idle) {
+                _updateState.value = UiUpdateState.Available(available)
             }
         }
     }
@@ -326,9 +400,33 @@ class RealStreamUiBridge(
         _liveRoomState.update { it.copy(isInPictureInPicture = inPiP) }
     }
 
-    fun onAppBackgrounded(inPiP: Boolean) {
-        if (!inPiP && !preferences.value.backgroundPlay) {
-            playerController.pause()
+    override fun onAppForegrounded() {
+        _isAppInForeground.value = true
+        val state = _liveRoomState.value
+        val room = state.room
+        if (room != null &&
+            !state.isLoadingRoom &&
+            room.status != LiveStatus.OFFLINE &&
+            (danmakuSuspendedForBackground || activeDanmakuClient == null)
+        ) {
+            danmakuSuspendedForBackground = false
+            AppLog.i("Danmaku", "App foregrounded: restoring danmaku immediately for ${room.platform.id}#${room.realRoomId}")
+            startDanmakuSession(room, token = activeRoomSessionToken)
+        }
+    }
+
+    override fun onAppBackgrounded(inPiP: Boolean) {
+        if (!inPiP) {
+            _isAppInForeground.value = false
+            if (!preferences.value.backgroundPlay) {
+                playerController.pause()
+            }
+            if (_liveRoomState.value.room != null && activeDanmakuClient != null) {
+                danmakuSuspendedForBackground = true
+                AppLog.i("Danmaku", "App backgrounded (non-PiP): suspending danmaku session")
+                stopDanmakuSession()
+                _liveRoomState.update { it.copy(danmakuConnected = false) }
+            }
         }
     }
 
@@ -349,7 +447,7 @@ class RealStreamUiBridge(
     override suspend fun loadExploreRooms(platform: Platform?, page: Int): Result<List<LiveRoom>> =
         withContext(Dispatchers.IO) {
             if (platform == null) {
-                runCatching {
+                runCatchingSuspend {
                     val rooms = registry.getAggregatedPopularRooms(page)
                     annotateFollowState(rooms)
                 }
@@ -372,7 +470,7 @@ class RealStreamUiBridge(
         keyword: String,
         page: Int
     ): Result<Map<Platform, List<LiveRoom>>> = withContext(Dispatchers.IO) {
-        runCatching {
+        runCatchingSuspend {
             registry.searchAllPlatforms(keyword, page).mapValues { (_, list) ->
                 annotateFollowState(list)
             }
@@ -396,12 +494,24 @@ class RealStreamUiBridge(
 
     override suspend fun refreshFollowedRooms(): Result<List<LiveRoom>> =
         withContext(Dispatchers.IO) {
-            runCatching {
-                val saved = libraryRepo.followedRooms.value
-                if (saved.isEmpty()) return@runCatching emptyList()
-                val refreshed = registry.refreshRoomsStatus(saved, concurrency = 6)
-                libraryRepo.updateRefreshedRooms(refreshed)
-                libraryRepo.followedRooms.value
+            followedRefreshMutex.withLock {
+                try {
+                    val saved = libraryRepo.followedRooms.value
+                    if (saved.isEmpty()) {
+                        lastFollowedRefreshAtMs = monotonicNowMs()
+                        Result.success(emptyList())
+                    } else {
+                        val refreshed = registry.refreshRoomsStatus(saved, concurrency = 6)
+                        libraryRepo.updateRefreshedRooms(refreshed)
+                        lastFollowedRefreshAtMs = monotonicNowMs()
+                        Result.success(libraryRepo.followedRooms.value)
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    lastFollowedRefreshAtMs = monotonicNowMs()
+                    Result.failure(t)
+                }
             }
         }
 
@@ -478,6 +588,7 @@ class RealStreamUiBridge(
         if (cleanId.isEmpty()) return
 
         val token = nextRoomSessionToken()
+        danmakuSuspendedForBackground = false
         AppLog.i("LiveRoom", "Opening live room: platform=${platform.id} roomId=$cleanId sessionToken=$token")
 
         // Stop any previous room playback, recording, and danmaku cleanly
@@ -574,8 +685,12 @@ class RealStreamUiBridge(
                 return@launch
             }
 
-            // Connect real-time Danmaku session in parallel with stream URL resolution
-            startDanmakuSession(resolvedRoom, token = token)
+            // Connect real-time Danmaku session in parallel with stream URL resolution (unless backgrounded non-PiP)
+            if (_isAppInForeground.value || _liveRoomState.value.isInPictureInPicture) {
+                startDanmakuSession(resolvedRoom, token = token)
+            } else {
+                danmakuSuspendedForBackground = true
+            }
 
             // Resolve playable stream for user's preferred quality rank
             resolveAndPlayStream(
@@ -603,19 +718,37 @@ class RealStreamUiBridge(
             if (token != activeRoomSessionToken) return@launch
             val extractor = registry.get(room.platform)
             val targetId = room.realRoomId.ifBlank { room.roomId }
+            val rank = preferences.value.preferredQualityRank
+
+            // Pre-select preferredQualityId when rank > 0 so Huya/Bilibili resolve directly in one pass
+            val preselectedQualityId: String? = if (applyRankPreference && rank > 0 && preferredQualityId == null) {
+                when (room.platform) {
+                    Platform.HUYA -> withContext(Dispatchers.IO) {
+                        huyaExtractor.resolveQualityIdForRank(targetId, rank)
+                    }
+                    Platform.BILIBILI -> when (rank) {
+                        1 -> BilibiliExtractor.QN_BLURAY.toString()
+                        2 -> BilibiliExtractor.QN_ULTRA.toString()
+                        else -> BilibiliExtractor.QN_SMOOTH.toString()
+                    }
+                    Platform.DOUYU -> null
+                }
+            } else {
+                preferredQualityId
+            }
+            if (token != activeRoomSessionToken) return@launch
 
             var streamResult = withContext(Dispatchers.IO) {
                 extractor.resolvePlayableStream(
                     roomId = targetId,
-                    preferredQualityId = preferredQualityId,
+                    preferredQualityId = preselectedQualityId,
                     preferredLineId = preferredLineId
                 )
             }
             if (token != activeRoomSessionToken) return@launch
 
-            // Apply preferred quality rank (0=原画/最高, 1=蓝光, 2=超清, 3=流畅) if user didn't pick highest
-            val rank = preferences.value.preferredQualityRank
-            if (applyRankPreference && rank > 0 && preferredQualityId == null) {
+            // Apply preferred quality rank (0=原画/最高, 1=蓝光, 2=超清, 3=流畅) if platform required discovering multirates first
+            if (applyRankPreference && rank > 0 && preselectedQualityId == null) {
                 val initial = streamResult.getOrNull()
                 if (initial != null && initial.qualities.size > 1) {
                     val chosenQuality = initial.qualities[rank.coerceAtMost(initial.qualities.lastIndex)]
@@ -723,7 +856,10 @@ class RealStreamUiBridge(
                     client.connect()
                 }
                 if (token != activeRoomSessionToken) {
-                    runCatching { client.disconnect() }
+                    try {
+                        client.disconnect()
+                    } catch (_: Throwable) {
+                    }
                 }
             }
         }
@@ -736,7 +872,10 @@ class RealStreamUiBridge(
         activeDanmakuClient = null
         if (oldClient != null) {
             appScope.launch(Dispatchers.IO) {
-                runCatching { oldClient.disconnect() }
+                try {
+                    oldClient.disconnect()
+                } catch (_: Throwable) {
+                }
             }
         }
     }
@@ -747,6 +886,7 @@ class RealStreamUiBridge(
             AppLog.i("LiveRoom", "Closing live room: ${prevRoom.platform.id}#${prevRoom.roomId}")
         }
         nextRoomSessionToken()
+        danmakuSuspendedForBackground = false
         roomSessionJob?.cancel()
         roomSessionJob = null
         streamResolveJob?.cancel()
@@ -959,7 +1099,7 @@ class RealStreamUiBridge(
     }
 
     override suspend fun exportBackupJson(): Result<String> = withContext(Dispatchers.IO) {
-        runCatching { backupManager.exportBackupJson() }
+        runCatchingSuspend { backupManager.exportBackupJson() }
     }
 
     override suspend fun importBackupJson(jsonString: String): Result<Int> =

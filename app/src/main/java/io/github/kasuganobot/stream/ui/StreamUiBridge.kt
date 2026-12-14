@@ -188,6 +188,10 @@ interface StreamUiBridge {
     fun toggleRecording()
     fun enterPictureInPicture()
 
+    // --- App Lifecycle Callbacks ---
+    fun onAppForegrounded() {}
+    fun onAppBackgrounded(inPiP: Boolean) {}
+
     // --- Preferences, High Refresh Rate, Auth, Backup & Update Actions ---
     fun updatePreferences(transform: (AppPreferences) -> AppPreferences)
     fun updateDanmakuConfig(transform: (DanmakuConfig) -> DanmakuConfig)

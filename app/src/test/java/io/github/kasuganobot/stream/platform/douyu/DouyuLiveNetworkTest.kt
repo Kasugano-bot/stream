@@ -111,7 +111,10 @@ class DouyuLiveNetworkTest {
                         preferredLineId = scdnLine.id
                     ).getOrNull()
                     if (scdnStream != null) {
-                        runCatching { assertFlvMagicBytes(scdnStream.url, scdnStream.headers) }.getOrNull()
+                        try {
+                            assertFlvMagicBytes(scdnStream.url, scdnStream.headers)
+                        } catch (_: Throwable) {
+                        }
                     }
                 }
                 break

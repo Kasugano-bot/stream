@@ -101,15 +101,6 @@ fun PureStreamRootApp(
 
     var isPlayerFullscreen by rememberSaveable { mutableStateOf(false) }
 
-    // Trigger optional startup update check once if enabled
-    var didAutoCheckUpdate by rememberSaveable { mutableStateOf(false) }
-    LaunchedEffect(preferences.autoCheckUpdate) {
-        if (!didAutoCheckUpdate && preferences.autoCheckUpdate) {
-            didAutoCheckUpdate = true
-            bridge.checkForUpdate(githubToken = preferences.githubToken)
-        }
-    }
-
     val isInRoomRoute = currentRoute.startsWith("room/")
     val isInSearchRoute = currentRoute == PureStreamRoutes.SEARCH
     val liveFollowedCount = followedRooms.count { it.status == LiveStatus.LIVE }

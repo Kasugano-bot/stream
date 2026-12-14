@@ -17,6 +17,7 @@ import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
 import io.github.kasuganobot.stream.core.platform.QrLoginCapable
 import io.github.kasuganobot.stream.core.platform.QrLoginSession
 import io.github.kasuganobot.stream.core.platform.QrPollStatus
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
@@ -29,6 +30,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 
 class BilibiliExtractor(
     private val authStore: PlatformAuthStore,
@@ -41,6 +43,12 @@ class BilibiliExtractor(
 
     private val buvidMutex = Mutex()
     private val categoryMutex = Mutex()
+    private val realRoomIdCache = ConcurrentHashMap<String, String>()
+
+    internal fun getCachedRealRoomId(roomId: String): String? {
+        val normalized = BilibiliJson.normalizeRoomId(roomId)
+        return if (normalized.isEmpty()) null else realRoomIdCache[normalized]
+    }
 
     @Volatile
     private var cachedBuvid: BuvidPair? = null
@@ -168,7 +176,7 @@ class BilibiliExtractor(
         }
     }
 
-    override suspend fun getPopularRooms(page: Int): Result<List<LiveRoom>> = runCatching {
+    override suspend fun getPopularRooms(page: Int): Result<List<LiveRoom>> = runCatchingSuspend {
         val safePage = page.coerceAtLeast(1)
         val params = mapOf(
             "platform" to "web",
@@ -182,7 +190,7 @@ class BilibiliExtractor(
             val list = root.obj("data")?.arr("list")
             val rooms = parseLiveRoomArray(list)
             if (rooms.isNotEmpty() || safePage > 1) {
-                return@runCatching rooms
+                return@runCatchingSuspend rooms
             }
         }
 
@@ -190,10 +198,10 @@ class BilibiliExtractor(
         fetchAreaRoomListFallback(parentId = "0", areaId = "0", page = safePage)
     }
 
-    override suspend fun getCategories(): Result<List<LiveCategoryGroup>> = runCatching {
+    override suspend fun getCategories(): Result<List<LiveCategoryGroup>> = runCatchingSuspend {
         val now = System.currentTimeMillis()
         cachedCategories?.takeIf { (now - it.fetchedAtMs) < CATEGORY_CACHE_TTL_MS }?.let {
-            return@runCatching it.groups
+            return@runCatchingSuspend it.groups
         }
 
         categoryMutex.withLock {
@@ -257,7 +265,7 @@ class BilibiliExtractor(
         }
     }
 
-    override suspend fun getCategoryRooms(category: LiveCategory, page: Int): Result<List<LiveRoom>> = runCatching {
+    override suspend fun getCategoryRooms(category: LiveCategory, page: Int): Result<List<LiveRoom>> = runCatchingSuspend {
         val safePage = page.coerceAtLeast(1)
         val (parentId, areaId) = resolveCategoryIds(category)
 
@@ -284,9 +292,9 @@ class BilibiliExtractor(
                     cookieHeader = boundCookie,
                     forceRefreshKeys = attempt > 0
                 )
-                val root = runCatching { executeGetJson(signedUrl, cookieHeader = boundCookie) }.getOrNull()
+                val root = runCatchingSuspend { executeGetJson(signedUrl, cookieHeader = boundCookie) }.getOrNull()
                 if (root != null && root.int("code", -1) == 0) {
-                    return@runCatching parseLiveRoomArray(root.obj("data")?.arr("list"))
+                    return@runCatchingSuspend parseLiveRoomArray(root.obj("data")?.arr("list"))
                 }
                 if (attempt == 0) {
                     signer.invalidateAccessId()
@@ -335,9 +343,9 @@ class BilibiliExtractor(
         return category.parentId.trim().ifBlank { "0" } to rawId.ifBlank { "0" }
     }
 
-    override suspend fun searchRooms(keyword: String, page: Int): Result<List<LiveRoom>> = runCatching {
+    override suspend fun searchRooms(keyword: String, page: Int): Result<List<LiveRoom>> = runCatchingSuspend {
         val trimmedKeyword = keyword.trim()
-        if (trimmedKeyword.isEmpty()) return@runCatching emptyList()
+        if (trimmedKeyword.isEmpty()) return@runCatchingSuspend emptyList()
         val safePage = page.coerceAtLeast(1)
 
         val params = linkedMapOf(
@@ -359,7 +367,7 @@ class BilibiliExtractor(
         for ((k, v) in params) {
             urlBuilder.addQueryParameter(k, v)
         }
-        var root = runCatching {
+        var root = runCatchingSuspend {
             executeGetJson(
                 url = urlBuilder.build().toString(),
                 cookieHeader = cookie,
@@ -466,12 +474,13 @@ class BilibiliExtractor(
      * Resolves room details using `Room/get_info` + WBI-signed `getInfoByRoom`.
      * Never calls `/room/v1/Room/room_init` (HTTP 412 banned in late 2026).
      */
-    override suspend fun getRoomDetail(roomId: String): Result<LiveRoom> = runCatching {
+    override suspend fun getRoomDetail(roomId: String): Result<LiveRoom> = runCatchingSuspend {
         val normalizedId = BilibiliJson.normalizeRoomId(roomId)
         require(normalizedId.isNotEmpty()) { "无效的 Bilibili 房间号: $roomId" }
 
         val cookie = getEffectiveCookieHeader()
-        val getInfoUrl = "$URL_ROOM_GET_INFO?room_id=$normalizedId"
+        val lookupId = realRoomIdCache[normalizedId] ?: normalizedId
+        val getInfoUrl = "$URL_ROOM_GET_INFO?room_id=$lookupId"
         val getInfoRoot = executeGetJson(getInfoUrl, cookieHeader = cookie)
         val getInfoCode = getInfoRoot.int("code", -1)
         if (getInfoCode != 0) {
@@ -481,10 +490,16 @@ class BilibiliExtractor(
 
         val basicData = getInfoRoot.obj("data")
             ?: throw IllegalStateException("Room/get_info data 为空 (roomId=$normalizedId)")
-        val realRoomId = basicData.str("room_id").trim().ifEmpty { normalizedId }
+        val realRoomId = basicData.str("room_id").trim().ifEmpty { lookupId }
+        val shortId = basicData.str("short_id").trim()
+        realRoomIdCache[normalizedId] = realRoomId
+        realRoomIdCache[realRoomId] = realRoomId
+        if (shortId.isNotEmpty() && shortId != "0") {
+            realRoomIdCache[shortId] = realRoomId
+        }
         val uid = basicData.str("uid").trim()
 
-        val detailedData = runCatching {
+        val detailedData = runCatchingSuspend {
             val wbiRoot = executeWbiGetJson(
                 baseUrl = URL_GET_INFO_BY_ROOM,
                 params = mapOf(
@@ -514,7 +529,7 @@ class BilibiliExtractor(
         )
 
         if (streamerName.isEmpty() && uid.isNotEmpty() && uid != "0") {
-            runCatching {
+            try {
                 val masterRoot = executeGetJson("$URL_MASTER_INFO?uid=$uid", cookieHeader = cookie)
                 val masterInfo = masterRoot.obj("data")?.obj("info")
                 if (masterInfo != null) {
@@ -523,6 +538,9 @@ class BilibiliExtractor(
                         streamerAvatar = NetworkClientFactory.normalizeImageUrl(masterInfo.str("face"), widthPx = 200)
                     }
                 }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
             }
         }
 
@@ -569,7 +587,6 @@ class BilibiliExtractor(
             introduction = introduction,
             extraData = buildMap {
                 if (uid.isNotEmpty()) put("uid", uid)
-                val shortId = basicData.str("short_id")
                 if (shortId.isNotEmpty() && shortId != "0") put("short_id", shortId)
             }
         )
@@ -582,13 +599,16 @@ class BilibiliExtractor(
         roomId: String,
         preferredQualityId: String?,
         preferredLineId: String?
-    ): Result<PlayableStream> = runCatching {
+    ): Result<PlayableStream> = runCatchingSuspend {
         val normalizedId = BilibiliJson.normalizeRoomId(roomId)
         require(normalizedId.isNotEmpty()) { "无效的 Bilibili 房间号: $roomId" }
 
+        val lookupId = realRoomIdCache[normalizedId] ?: normalizedId
         val initialTargetQn = parseRequestedQn(preferredQualityId) ?: QN_ORIGIN
-        val firstPlayInfo = fetchRoomPlayInfo(roomId = normalizedId, qn = initialTargetQn)
-        val realRoomId = firstPlayInfo.realRoomId.ifEmpty { normalizedId }
+        val firstPlayInfo = fetchRoomPlayInfo(roomId = lookupId, qn = initialTargetQn)
+        val realRoomId = firstPlayInfo.realRoomId.ifEmpty { lookupId }
+        realRoomIdCache[normalizedId] = realRoomId
+        realRoomIdCache[realRoomId] = realRoomId
 
         if (firstPlayInfo.entries.isEmpty()) {
             val statusMsg = if (firstPlayInfo.liveStatus == 1) "未获取到可用流地址" else "直播间暂未开播"
@@ -616,7 +636,7 @@ class BilibiliExtractor(
 
         if (followUpTargetQn != null) {
             // At most 1 follow-up fetch for either degraded-Origin upgrade or exact target QN
-            val secondPlayInfo = runCatching {
+            val secondPlayInfo = runCatchingSuspend {
                 fetchRoomPlayInfo(roomId = realRoomId, qn = followUpTargetQn)
             }.getOrNull()
             if (secondPlayInfo != null && secondPlayInfo.entries.isNotEmpty()) {
@@ -704,7 +724,7 @@ class BilibiliExtractor(
             httpClient = httpClient
         )
 
-    override suspend fun createQrLoginSession(): Result<QrLoginSession> = runCatching {
+    override suspend fun createQrLoginSession(): Result<QrLoginSession> = runCatchingSuspend {
         val root = executeGetJson(
             url = URL_QR_GENERATE,
             cookieHeader = "",
@@ -728,7 +748,7 @@ class BilibiliExtractor(
         )
     }
 
-    override suspend fun pollQrLoginSession(session: QrLoginSession): Result<QrPollStatus> = runCatching {
+    override suspend fun pollQrLoginSession(session: QrLoginSession): Result<QrPollStatus> = runCatchingSuspend {
         val key = session.pollKey.trim()
         require(key.isNotEmpty()) { "缺少 qrcode_key" }
 
@@ -757,11 +777,11 @@ class BilibiliExtractor(
         val root = BilibiliJson.parseObject(body)
         val topCode = root.int("code", -1)
         if (topCode != 0) {
-            return@runCatching QrPollStatus.Error("查询扫码状态异常 ($topCode): ${root.str("message")}")
+            return@runCatchingSuspend QrPollStatus.Error("查询扫码状态异常 ($topCode): ${root.str("message")}")
         }
 
         val data = root.obj("data")
-            ?: return@runCatching QrPollStatus.Error("扫码状态响应缺少 data")
+            ?: return@runCatchingSuspend QrPollStatus.Error("扫码状态响应缺少 data")
         val statusCode = data.int("code", -1)
         val statusMessage = data.str("message")
 
@@ -779,7 +799,7 @@ class BilibiliExtractor(
                     existingBuvid4 = buvidPair.buvid4
                 )
                 if (cookie.isBlank()) {
-                    return@runCatching QrPollStatus.Error("扫码确认成功但未能提取登录 Cookie")
+                    return@runCatchingSuspend QrPollStatus.Error("扫码确认成功但未能提取登录 Cookie")
                 }
 
                 authStore.setCookie(Platform.BILIBILI, cookie)
@@ -798,7 +818,7 @@ class BilibiliExtractor(
     }
 
     private suspend fun fetchLoggedInUserSummary(cookie: String): String =
-        runCatching {
+        runCatchingSuspend {
             val navRoot = executeGetJson(
                 url = BilibiliSigner.URL_WBI_NAV,
                 cookieHeader = cookie,
@@ -861,7 +881,7 @@ class BilibiliExtractor(
             "qn" to qn.toString(),
             "web_location" to "444.8"
         )
-        val wbiRoot = runCatching {
+        val wbiRoot = runCatchingSuspend {
             executeWbiGetJson(
                 baseUrl = URL_ROOM_PLAY_INFO,
                 params = wbiParams,
@@ -1033,7 +1053,7 @@ class BilibiliExtractor(
             cookieHeader = cookie,
             forceRefreshKeys = false
         )
-        val firstObj = runCatching {
+        val firstObj = runCatchingSuspend {
             executeGetJson(url = firstUrl, cookieHeader = cookie, referer = referer)
         }.getOrNull()
 
@@ -1090,6 +1110,16 @@ class BilibiliExtractor(
             }
         }
         throw (lastException ?: IOException("Bilibili 请求失败: ${url.substringBefore('?')}"))
+    }
+
+    private suspend inline fun <T> runCatchingSuspend(crossinline block: suspend () -> T): Result<T> {
+        return try {
+            Result.success(block())
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
     }
 
     companion object {

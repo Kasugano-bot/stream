@@ -7,6 +7,7 @@ import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -314,11 +315,8 @@ class DouyuUnitTest {
             )
             assertEquals("hw-h5", stream.currentLine.id)
 
-            // 290s TTL guard set
-            val expiresAt = stream.expiresAtEpochSec
-            assertNotNull(expiresAt)
-            val nowAfter = System.currentTimeMillis() / 1000L
-            assertTrue("Expected TTL ~now+290, got $expiresAt vs $nowAfter", expiresAt!! in (nowSec + 285)..(nowAfter + 295))
+            // Logged-in session with absent/0 expire param must NOT force artificial 290s splicing
+            assertNull(stream.expiresAtEpochSec)
         }
 
     @Test
@@ -538,7 +536,7 @@ class DouyuUnitTest {
 
                 val receivedEvents = Collections.synchronizedList(ArrayList<DanmakuEvent>())
                 val twoMessagesDone = CompletableDeferred<Unit>()
-                val collectJob = launch(Dispatchers.Default) {
+                val collectJob = launch(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
                     client.events.collect { event ->
                         receivedEvents.add(event)
                         if (receivedEvents.count { it is DanmakuEvent.Message } >= 2) {
@@ -659,5 +657,122 @@ class DouyuUnitTest {
             assertEquals(2, wsStream.candidateUrls.size)
             assertEquals("$rawWsUrl&expire=0", wsStream.candidateUrls[0].url)
             assertEquals(rawWsUrl, wsStream.candidateUrls[1].url)
+            assertEquals(nowSec + 300L, wsStream.expiresAtEpochSec)
         }
+
+    @Test
+    fun `DouyuExtractor parseH5PlayResponse differentiates anonymous 300s TTL authenticated null TTL and positive or epoch expire`() {
+        val extractor = DouyuExtractor()
+        val nowSec = 1_797_250_000L
+        val authCookie = "acf_auth=goodAcf; acf_jwt_token=goodJwt; dy_did=testDid32; acf_did=testDid32"
+
+        fun buildH5Json(rtmpLiveUrl: String): String = """
+            {
+              "error": 0,
+              "data": {
+                "room_id": 6496945,
+                "rtmp_live": "$rtmpLiveUrl",
+                "rtmp_cdn": "hw-h5",
+                "rate": 0,
+                "cdnsWithName": [{"name": "华为", "cdn": "hw-h5"}],
+                "multirates": [{"name": "原画", "rate": 0, "bit": 8000}]
+              }
+            }
+        """.trimIndent()
+
+        // 1) expire=0: anonymous -> nowSec + 300L; authenticated -> null
+        val expireZeroJson = buildH5Json("https://hw3a.douyucdn2.cn/live/6496945r.flv?wsAuth=abc&expire=0")
+        val anonZero = extractor.parseH5PlayResponse(
+            bodyText = expireZeroJson,
+            inputRoomId = "6496945",
+            fallbackRealRoomId = "6496945",
+            requestedRate = "0",
+            preferredQualityId = null,
+            preferredLineId = null,
+            nowEpochSec = nowSec,
+            streamCookie = ""
+        )
+        assertEquals(nowSec + 300L, anonZero.expiresAtEpochSec)
+
+        val authedZero = extractor.parseH5PlayResponse(
+            bodyText = expireZeroJson,
+            inputRoomId = "6496945",
+            fallbackRealRoomId = "6496945",
+            requestedRate = "0",
+            preferredQualityId = null,
+            preferredLineId = null,
+            nowEpochSec = nowSec,
+            streamCookie = authCookie
+        )
+        assertNull(authedZero.expiresAtEpochSec)
+
+        // 2) Absent expire: anonymous -> nowSec + 300L; authenticated -> null
+        val noExpireJson = buildH5Json("https://hw3a.douyucdn2.cn/live/6496945r.flv?wsAuth=abc")
+        val anonAbsent = extractor.parseH5PlayResponse(
+            bodyText = noExpireJson,
+            inputRoomId = "6496945",
+            fallbackRealRoomId = "6496945",
+            requestedRate = "0",
+            preferredQualityId = null,
+            preferredLineId = null,
+            nowEpochSec = nowSec,
+            streamCookie = ""
+        )
+        assertEquals(nowSec + 300L, anonAbsent.expiresAtEpochSec)
+
+        val authedAbsent = extractor.parseH5PlayResponse(
+            bodyText = noExpireJson,
+            inputRoomId = "6496945",
+            fallbackRealRoomId = "6496945",
+            requestedRate = "0",
+            preferredQualityId = null,
+            preferredLineId = null,
+            nowEpochSec = nowSec,
+            streamCookie = authCookie
+        )
+        assertNull(authedAbsent.expiresAtEpochSec)
+
+        // 3) Wangsu patched URL (fcdn=ws&expire=300 -> &expire=0): authenticated -> null
+        val wsPatchedJson = buildH5Json("https://ws.douyucdn2.cn/live/6496945r.flv?wsAuth=xyz&fcdn=ws&expire=300")
+        val authedWsPatched = extractor.parseH5PlayResponse(
+            bodyText = wsPatchedJson,
+            inputRoomId = "6496945",
+            fallbackRealRoomId = "6496945",
+            requestedRate = "0",
+            preferredQualityId = null,
+            preferredLineId = null,
+            nowEpochSec = nowSec,
+            streamCookie = authCookie
+        )
+        assertNull(authedWsPatched.expiresAtEpochSec)
+
+        // 4) Positive relative expire in 1..86_400 (e.g. expire=600) -> nowSec + 600L
+        val relativeExpireJson = buildH5Json("https://hw3a.douyucdn2.cn/live/6496945r.flv?wsAuth=abc&expire=600")
+        val authedRelative = extractor.parseH5PlayResponse(
+            bodyText = relativeExpireJson,
+            inputRoomId = "6496945",
+            fallbackRealRoomId = "6496945",
+            requestedRate = "0",
+            preferredQualityId = null,
+            preferredLineId = null,
+            nowEpochSec = nowSec,
+            streamCookie = authCookie
+        )
+        assertEquals(nowSec + 600L, authedRelative.expiresAtEpochSec)
+
+        // 5) Absolute epoch expire (> 1_000_000_000L) -> exact epoch value
+        val absoluteEpoch = 1_797_253_600L
+        val epochExpireJson = buildH5Json("https://hw3a.douyucdn2.cn/live/6496945r.flv?wsAuth=abc&expire=$absoluteEpoch")
+        val authedEpoch = extractor.parseH5PlayResponse(
+            bodyText = epochExpireJson,
+            inputRoomId = "6496945",
+            fallbackRealRoomId = "6496945",
+            requestedRate = "0",
+            preferredQualityId = null,
+            preferredLineId = null,
+            nowEpochSec = nowSec,
+            streamCookie = authCookie
+        )
+        assertEquals(absoluteEpoch, authedEpoch.expiresAtEpochSec)
+    }
 }
