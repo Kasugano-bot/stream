@@ -6,19 +6,28 @@
 
 ---
 
-## [1.0.2] - 2026-12-14 — 画质/线路滚动选择与直播卡顿 2 秒自恢复版 (UX & Playback Resilience Release)
+## [1.0.2] - 2026-12-14 — 根治虎牙 5 分钟断流、画质/线路全滚动与卡顿 2 秒自恢复版 (Anti-Cutoff & Resilience Release)
+
+### 修复与协议深度加固 (Fixed & Anti-Cutoff Hardening)
+- **彻底根治虎牙每 5 分钟（285 秒）自动断流卡住与 `al.flv.huya.com InterruptedException` 报错问题**：
+  - **解除非斗鱼流 285 秒强制预切换**：修复 `SeamlessFlvRenewalDataSource` 与 `LiveStreamRecorder` 此前对所有带 `expiresAtEpochSec` 平台统一套用 `285s / 282s` 预切换阈值的缺陷，现严格仅对未登录匿名斗鱼流启用 285 秒预续期，虎牙、B 站与已登录斗鱼保持健康长连接不断流。
+  - **`FlvTagSplicer` 时间戳归零 (`ts = 0`) 与跨 CDN 偏移实时重基**：针对虎牙/B站等 CDN 新建 HTTP-FLV 连接时将 FLV Tag 时间戳重置为 `0` 导致旧版 `tag.ts > lastVideoTs` 判定永久丢帧卡死的问题，新增三态关键帧放行与单调时间戳偏移重写（`segmentTsOffsetMs = (refLastTs + 33) - rawTs` + `raw[4..7]` 原地改写 + 流中重发 13 字节 FLV 头跳过），切流或断线续流在首个关键帧（`< 1s`）即可无感衔接。
+  - **虎牙 2026 WUP 24 小时签名、`(ctype, t)` 强一致对齐与真 20M/30M 原画解锁**：
+    - 升级 HTTPS `wup.huya.com`（含 `snmhuya.yst.aisee.tv` 容灾节点）与最新 `HYSDK (pc_exe&7100007 / trans&2.40.0.6730)` 请求头，强制锁定匹配的 `(ctype, t)` 参数对（WUP 锁定 `huya_pc_exe & t=0`，Web 回退锁定 `tars_mp & t=102`），并将短效 ~300 秒 `wsTime` 自动延展至 **24 小时 (`+86400s`)**，为每条候选线路签发独立一次性 `(seqid, wsSecret)`，手动切换虎牙线路强制重签新令牌。
+    - 在具备高码率档位（`>= 4000 kbps`）的直播间请求原画时自动剥离流名末尾 `-imgplus` 并省略默认码率 `&ratio=`，直接拉取 **20M–30M 真 H.264 原画流**（避免被 CDN 静默降级至 ~2.4Mbps 兼容转码流）；自动剔除 `HY` / `HUYA` / `HYZJ` 自建限速节点并按 `iWebPriorityRate` 实时健康权重降序选路，末尾追加 HLS `.m3u8` 兜底容灾与 3 秒房间快照去重缓存。
+  - **消除 `ExoPlayer:Loader` 中断误触发备线容灾与独立 `HTTP/1.1` FLV 长连接通道**：
+    - 在 `SeamlessFlvRenewalDataSource` 全链路检查 `Thread.currentThread().isInterrupted`，退房或刷新中断线程时立即安全退出，不再误向备线 `al.flv.huya.com` 发起请求，并在 `DiagnosticHttpInterceptor` 中将中断取消请求归类为单行 `D/Http <-- CANCELED`。
+    - 在 `NetworkClientFactory` 中为 HTTP-FLV 直播流配备独立 `HTTP/1.1` 客户端（禁用 `pingInterval` 与 HTTP/2），彻底规避 CDN 边缘节点 HTTP/2 `GOAWAY` 会话回收引发的周期性断流。
+  - **斗鱼与 B 站同步防断流加固**：
+    - 斗鱼：将 `DouyuEncryptionSigner.MAX_ENC_ITERATIONS` 提升至 `10,000`（修复扫码登录后服务端下发 `enc_time = 1000` 导致断线重连的问题），并在已登录时向 FLV 流请求头注入净化后的 `Cookie` 免除 5 分钟匿名断流，网宿 `ws` 节点保留未改写 `expire` 的原始地址作 403 瞬时回退。
+    - B 站：为 `getRoomPlayInfo` 补齐 WBI 签名（`web_location=444.8`）、过滤 `drm == true` 加密试看流，并在 `qn=10000` 被降级时自动按 `accept_qn` 最高可用档位二次提权。
+- **修复多档画质与多条 CDN 线路选择面板无法上下滚动导致低码率画质/底部线路不可选的问题 (`LiveRoomSheets.kt`)**：
+  - 将 `QualitySelectorSheet` 与 `LineSelectorSheet` 升级为固定顶栏（附带总档位/线路数及滑动提示胶囊）+ 屏幕高度自适应 `LazyColumn` 纵向滚动列表（竖屏最高 `440.dp`，横屏全屏自适应 `~200–240.dp`），打开面板时自动定位至当前选中项附近，确保竖屏与横屏全屏下所有低分辨率/低码率画质及底部全部 CDN 节点均可顺滑滚动点选。
 
 ### 新增 (Added)
 - **直播卡顿 2 秒双模检测与自动刷新恢复 (`StreamPlayerController` & `StallWatchdog`)**：
-  - 同时覆盖直播场景下的两类典型卡顿：
-    1. **播放中途缓冲停滞 (`STATE_BUFFERING >= 2,000 ms`)**：开播后若缓冲停滞持续满 2 秒，立即触发直播流自动重签刷新恢复（首次进房握手连接亦设 6 秒超时兜底重连）。
-    2. **静默画面冻结 (`STATE_READY` 画面无新帧 `>= 2,000 ms`)**：挂载 Media3 `VideoFrameMetadataListener` 逐帧追踪视频解码输出；当播放器仍处于 `isPlaying == true` 但连续 2 秒无任何新视频帧到达时，自动判定为上游断流卡画面并触发重签刷新，若同一节点重复卡顿还会自动轮换至下一条候选 CDN 线路。
-  - 仅在播放激活态运行轻量级 `250 ms` 看门狗协程（暂停、退房或关闭开关时 **0% CPU 空闲开销**），内置连续平稳播放 8 秒计数清零与单次会话最高 5 次自愈上限防死循环保护；在直播间顶部提供柔和悬浮状态胶囊提示，并在「我的 → 播放解码与高刷显示」中新增 **「直播卡顿 2 秒自动刷新恢复」** 开关（默认开启）。
-
-### 修复 (Fixed)
-- **修复多档画质与多条 CDN 线路选择面板无法上下滚动导致低码率画质/底部线路不可选的问题 (`LiveRoomSheets.kt`)**：
-  - 将 `QualitySelectorSheet` 与 `LineSelectorSheet` 升级为固定顶栏（附带总档位/线路数及滑动提示胶囊）+ 屏幕高度自适应 `LazyColumn` 纵向滚动列表（竖屏最高 `440.dp`，横屏全屏自适应 `~200–240.dp`），打开面板时自动定位至当前选中项附近，确保竖屏与横屏全屏下所有低分辨率/低码率画质及底部全部 CDN 节点均可顺滑滚动点选。
-  - 同步加固 `PlatformLoginSheet` 与 `DanmakuConfigSheet` 在横屏窄高度下的自适应滚动与防裁切布局。
+  - 同时覆盖播放中途缓冲停滞（`STATE_BUFFERING >= 2,000 ms`）与静默画面冻结（挂载 Media3 `VideoFrameMetadataListener`，当 `isPlaying == true` 但连续 `2,000 ms` 无新视频帧输出时自动判定上游断流卡画面），并与进程内 `SeamlessFlvRenewalDataSource` 标签级无感续流协同联动：若底层正在原地无缝拼接关键帧则优先给予宽限期免重置解码器，若遇真实卡死则在 **2 秒** 后自动重签直播流并在重复卡顿时轮换候选 CDN 线路恢复画面。
+  - 暂停、退房或关闭开关时 **0% CPU 空闲开销**，直播间顶部提供柔和悬浮恢复提示胶囊，并在「我的 → 播放解码与高刷显示」中新增 **「直播卡顿 2 秒自动刷新恢复」** 开关（默认开启）。
 
 ---
 
