@@ -47,6 +47,7 @@ class StreamPlayerControllerTest {
         val analyticsListeners = ArrayList<AnalyticsListener>()
         var playWhenReady: Boolean = false
         var playbackState: Int = Player.STATE_IDLE
+        var playbackSuppressionReason: Int = Player.PLAYBACK_SUPPRESSION_REASON_NONE
         var isPlayingFlag: Boolean = false
         var volume: Float = 1.0f
         var boundTextureView: TextureView? = null
@@ -57,6 +58,7 @@ class StreamPlayerControllerTest {
         var stopCount: Int = 0
         var clearMediaItemsCount: Int = 0
         var releaseCount: Int = 0
+        var stalePlaybackResumedCount: Int = 0
 
         fun emitPlaybackState(state: Int) {
             playbackState = state
@@ -71,6 +73,38 @@ class StreamPlayerControllerTest {
         fun emitVideoSize(width: Int, height: Int) {
             val size = VideoSize(width, height)
             ArrayList(listeners).forEach { it.onVideoSizeChanged(size) }
+        }
+
+        fun emitPlaybackSuppressionReason(reason: Int) {
+            playbackSuppressionReason = reason
+            if (reason != Player.PLAYBACK_SUPPRESSION_REASON_NONE) {
+                val wasPlaying = isPlayingFlag
+                isPlayingFlag = false
+                ArrayList(listeners).forEach { it.onPlaybackSuppressionReasonChanged(reason) }
+                if (wasPlaying) {
+                    ArrayList(listeners).forEach { it.onIsPlayingChanged(false) }
+                }
+            } else {
+                ArrayList(listeners).forEach { it.onPlaybackSuppressionReasonChanged(reason) }
+                // Real Media3 ExoPlayerImpl: if playWhenReady remained true and player stayed in
+                // STATE_READY without synchronous stop(), pre-call buffered frames would play!
+                if (playWhenReady && playbackState == Player.STATE_READY) {
+                    stalePlaybackResumedCount += 1
+                    isPlayingFlag = true
+                    ArrayList(listeners).forEach { it.onIsPlayingChanged(true) }
+                }
+            }
+        }
+
+        fun emitPlayWhenReadyChanged(newPlayWhenReady: Boolean, reason: Int) {
+            playWhenReady = newPlayWhenReady
+            if (!newPlayWhenReady) {
+                isPlayingFlag = false
+            }
+            ArrayList(listeners).forEach { it.onPlayWhenReadyChanged(newPlayWhenReady, reason) }
+            if (!newPlayWhenReady) {
+                ArrayList(listeners).forEach { it.onIsPlayingChanged(false) }
+            }
         }
 
         val proxy: ExoPlayer = Proxy.newProxyInstance(
@@ -100,6 +134,7 @@ class StreamPlayerControllerTest {
                     null
                 }
                 "getPlaybackState" -> playbackState
+                "getPlaybackSuppressionReason" -> playbackSuppressionReason
                 "isPlaying" -> isPlayingFlag
                 "play" -> {
                     playWhenReady = true
@@ -755,6 +790,7 @@ class StreamPlayerControllerTest {
     fun `pause stop or setAutoRefreshOnStall false prevents stall watchdog from firing after 10000ms`() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val createdPlayers = ArrayList<FakeExoPlayerHandle>()
+        val preparedUrls = ArrayList<String>()
         var renewInvocations = 0
 
         val controller = StreamPlayerController(
@@ -765,18 +801,45 @@ class StreamPlayerControllerTest {
             exoPlayerFactory = { mode ->
                 FakeExoPlayerHandle(mode).also { createdPlayers.add(it) }.proxy
             },
-            mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+            mediaSourceBuilder = { _, candidate ->
+                preparedUrls.add(candidate.url)
+                fakeMediaSource()
+            },
             clockMs = { testScheduler.currentTime }
         )
 
-        val stream = sampleStream(url = "https://example.com/live/guard_checks.flv")
+        val txLine = StreamLine(id = "tx", name = "腾讯 CDN")
+        val alLine = StreamLine(id = "al", name = "阿里 CDN")
+        val quality = StreamQuality(id = "10000", name = "原画")
+        val stream = PlayableStream(
+            platform = Platform.BILIBILI,
+            roomId = "7734200",
+            realRoomId = "7734200",
+            qualities = listOf(quality),
+            lines = listOf(txLine, alLine),
+            currentQuality = quality,
+            currentLine = txLine,
+            url = "https://tx.example.com/live/guard_checks.flv?seq=1",
+            candidateUrls = listOf(
+                StreamCandidateUrl(txLine, "https://tx.example.com/live/guard_checks.flv?seq=1", StreamFormat.FLV),
+                StreamCandidateUrl(alLine, "https://al.example.com/live/guard_checks.flv?seq=1", StreamFormat.FLV)
+            ),
+            format = StreamFormat.FLV
+        )
+        val freshStream = stream.copy(
+            url = "https://tx.example.com/live/guard_checks.flv?seq=2",
+            candidateUrls = listOf(
+                StreamCandidateUrl(txLine, "https://tx.example.com/live/guard_checks.flv?seq=2", StreamFormat.FLV),
+                StreamCandidateUrl(alLine, "https://al.example.com/live/guard_checks.flv?seq=2", StreamFormat.FLV)
+            )
+        )
 
         // 1. User pause() during active playback must never trigger stall refresh even after 10,000 ms
         controller.playStream(
             stream = stream,
             onRenewStream = {
                 renewInvocations += 1
-                stream
+                freshStream
             }
         )
         val firstPlayer = createdPlayers.single()
@@ -787,43 +850,56 @@ class StreamPlayerControllerTest {
         runCurrent()
 
         controller.pause()
+        assertFalse(controller.wantsActivePlayback.value)
         advanceTimeBy(10_000L)
         runCurrent()
         assertEquals(0, controller.stallRecoveryCount.value)
         assertEquals(0, renewInvocations)
         assertNull(controller.stallRecoveryNotice.value)
 
-        // 2. setAutoRefreshOnStall(false) disables both frozen-frame and mid-playback buffering auto-refresh
+        // 2. Resuming via play() after a 10s (>= 4.5s) pause performs a clean live-edge resync
+        //    (stallRecoveryCount stays 0, no stall notice, primary TX line preserved!)
         controller.setAutoRefreshOnStall(false)
         assertFalse(controller.autoRefreshOnStall.value)
         controller.play()
+        assertTrue(controller.wantsActivePlayback.value)
+        assertEquals(1, firstPlayer.stopCount)
+        assertEquals(1, firstPlayer.clearMediaItemsCount)
+        runCurrent()
+        assertEquals(1, renewInvocations)
+        assertEquals(0, controller.stallRecoveryCount.value)
+        assertNull(controller.stallRecoveryNotice.value)
+        assertEquals("https://tx.example.com/live/guard_checks.flv?seq=2", preparedUrls.last())
+
+        // setAutoRefreshOnStall(false) disables both frozen-frame and mid-playback buffering auto-refresh
         firstPlayer.emitPlaybackState(Player.STATE_READY)
         firstPlayer.emitIsPlaying(true)
         firstPlayer.emitVideoSize(1920, 1080)
         controller.onVideoFrameRendered()
         runCurrent()
 
-        // Frozen frames for 10,000 ms while setting is disabled -> 0 recoveries
+        // Frozen frames for 10,000 ms while setting is disabled -> 0 stall recoveries
         advanceTimeBy(10_000L)
         runCurrent()
         assertEquals(0, controller.stallRecoveryCount.value)
-        assertEquals(0, renewInvocations)
+        assertEquals(1, renewInvocations)
 
-        // Mid-playback buffering for 10,000 ms while setting is disabled -> 0 recoveries
+        // Mid-playback buffering for 10,000 ms while setting is disabled -> 0 stall recoveries
         firstPlayer.emitPlaybackState(Player.STATE_BUFFERING)
         advanceTimeBy(10_000L)
         runCurrent()
         assertEquals(0, controller.stallRecoveryCount.value)
-        assertEquals(0, renewInvocations)
+        assertEquals(1, renewInvocations)
 
         // 3. Re-enable setting, then user calls stop() -> 0 recoveries even after 10,000 ms
         controller.setAutoRefreshOnStall(true)
         assertTrue(controller.autoRefreshOnStall.value)
         controller.stop()
+        assertFalse(controller.wantsActivePlayback.value)
         advanceTimeBy(10_000L)
         runCurrent()
         assertEquals(0, controller.stallRecoveryCount.value)
-        assertEquals(0, renewInvocations)
+        assertEquals(1, renewInvocations)
         assertNull(controller.stallRecoveryNotice.value)
 
         controller.release()
@@ -1099,6 +1175,550 @@ class StreamPlayerControllerTest {
             preparedUrls.contains("https://al.flv.huya.com/src/60066.flv?seqid=old_al")
         )
         assertEquals("https://tx.flv.huya.com/src/60066.flv?seqid=fresh_tx", preparedUrls.last())
+
+        controller.release()
+    }
+
+    @Test
+    fun `phone call transient audio focus loss for 120s prevents watchdogs and resyncs live edge immediately on hangup preserving TX line`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val createdPlayers = ArrayList<FakeExoPlayerHandle>()
+        val preparedUrls = ArrayList<String>()
+        val renewGate = CompletableDeferred<PlayableStream?>()
+        var renewInvocations = 0
+
+        val controller = StreamPlayerController(
+            context = ContextWrapper(null),
+            callFactory = dummyCallFactory,
+            mainDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            exoPlayerFactory = { mode ->
+                FakeExoPlayerHandle(mode).also { createdPlayers.add(it) }.proxy
+            },
+            mediaSourceBuilder = { _, candidate ->
+                preparedUrls.add(candidate.url)
+                fakeMediaSource()
+            },
+            clockMs = { testScheduler.currentTime }
+        )
+
+        val txLine = StreamLine(id = "tx", name = "腾讯 CDN")
+        val alLine = StreamLine(id = "al", name = "阿里 CDN")
+        val quality = StreamQuality(id = "0", name = "原画")
+        val initial = PlayableStream(
+            platform = Platform.HUYA,
+            roomId = "880205",
+            realRoomId = "880205",
+            qualities = listOf(quality),
+            lines = listOf(txLine, alLine),
+            currentQuality = quality,
+            currentLine = txLine,
+            url = "https://tx.flv.huya.com/src/880205.flv?seqid=pre_call_tx",
+            candidateUrls = listOf(
+                StreamCandidateUrl(txLine, "https://tx.flv.huya.com/src/880205.flv?seqid=pre_call_tx", StreamFormat.FLV),
+                StreamCandidateUrl(alLine, "https://al.flv.huya.com/src/880205.flv?seqid=pre_call_al", StreamFormat.FLV)
+            ),
+            format = StreamFormat.FLV
+        )
+        val postCallFresh = initial.copy(
+            url = "https://tx.flv.huya.com/src/880205.flv?seqid=post_call_live_tx",
+            candidateUrls = listOf(
+                StreamCandidateUrl(txLine, "https://tx.flv.huya.com/src/880205.flv?seqid=post_call_live_tx", StreamFormat.FLV),
+                StreamCandidateUrl(alLine, "https://al.flv.huya.com/src/880205.flv?seqid=post_call_live_al", StreamFormat.FLV)
+            )
+        )
+
+        controller.playStream(
+            stream = initial,
+            onRenewStream = {
+                renewInvocations += 1
+                renewGate.await()
+            }
+        )
+        val player = createdPlayers.single()
+        val listener = player.listeners.single()
+
+        // Active healthy playback before incoming phone call
+        player.emitPlaybackState(Player.STATE_READY)
+        player.emitIsPlaying(true)
+        player.emitVideoSize(1920, 1080)
+        controller.onVideoFrameRendered()
+        runCurrent()
+        assertTrue(controller.isPlaying.value)
+        assertTrue(controller.wantsActivePlayback.value)
+        assertFalse(controller.isAudioFocusInterrupted.value)
+
+        // Incoming phone call: transient audio focus loss suppresses playback
+        player.emitPlaybackSuppressionReason(Player.PLAYBACK_SUPPRESSION_REASON_TRANSIENT_AUDIO_FOCUS_LOSS)
+        runCurrent()
+
+        // ExoPlayer must remain suspended (NOT stopped!) so Media3 AudioFocusManager keeps its AudioFocusRequest
+        assertTrue(controller.isAudioFocusInterrupted.value)
+        assertTrue(controller.wantsActivePlayback.value)
+        assertFalse(controller.isPlaying.value)
+        assertEquals(0, player.stopCount)
+
+        // 45s into the 120s phone call, even if CDN socket drops with IO error / EOF, controller must NOT retry mid-call!
+        advanceTimeBy(45_000L)
+        runCurrent()
+        listener.onPlayerError(
+            PlaybackException("Socket timeout during call", null, PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT)
+        )
+        advanceTimeBy(75_000L)
+        runCurrent()
+
+        assertEquals(0, renewInvocations)
+        assertEquals(0, controller.stallRecoveryCount.value)
+        assertNull(controller.stallRecoveryNotice.value)
+        assertNull(controller.playerError.value)
+        assertFalse(controller.isBuffering.value)
+        assertEquals(0, player.stopCount)
+
+        // Phone call hangs up after 120s -> AUDIOFOCUS_GAIN (PLAYBACK_SUPPRESSION_REASON_NONE)
+        player.emitPlaybackSuppressionReason(Player.PLAYBACK_SUPPRESSION_REASON_NONE)
+
+        // Synchronously upon hangup (even BEFORE async onRenewStream completes!):
+        // ExoPlayer is stopped & cleared immediately so 0 ms of the 15s stale pre-call buffer plays!
+        assertEquals(0, player.stalePlaybackResumedCount)
+        assertEquals(1, player.stopCount)
+        assertEquals(1, player.clearMediaItemsCount)
+        assertFalse(player.playWhenReady)
+        assertFalse(controller.isAudioFocusInterrupted.value)
+        assertFalse(controller.isPlaying.value)
+        assertTrue(controller.isBuffering.value)
+
+        runCurrent()
+        assertEquals(1, renewInvocations)
+        renewGate.complete(postCallFresh)
+        runCurrent()
+
+        // Fresh live-edge stream prepared on primary TX line with playWhenReady = true, 0 stall count!
+        assertEquals(0, controller.stallRecoveryCount.value)
+        assertNull(controller.stallRecoveryNotice.value)
+        assertEquals("https://tx.flv.huya.com/src/880205.flv?seqid=post_call_live_tx", preparedUrls.last())
+        assertTrue(player.playWhenReady)
+        assertEquals(2, player.prepareCount)
+
+        controller.release()
+    }
+
+    @Test
+    fun `brief transient audio focus dip under 4500ms resumes seamlessly without stream reload`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val createdPlayers = ArrayList<FakeExoPlayerHandle>()
+        var renewInvocations = 0
+
+        val controller = StreamPlayerController(
+            context = ContextWrapper(null),
+            callFactory = dummyCallFactory,
+            mainDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            exoPlayerFactory = { mode ->
+                FakeExoPlayerHandle(mode).also { createdPlayers.add(it) }.proxy
+            },
+            mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+            clockMs = { testScheduler.currentTime }
+        )
+
+        val stream = sampleStream(url = "https://example.com/live/brief_focus_dip.flv")
+        controller.playStream(
+            stream = stream,
+            onRenewStream = {
+                renewInvocations += 1
+                stream
+            }
+        )
+        val player = createdPlayers.single()
+        player.emitPlaybackState(Player.STATE_READY)
+        player.emitIsPlaying(true)
+        player.emitVideoSize(1920, 1080)
+        controller.onVideoFrameRendered()
+        runCurrent()
+
+        // 1.5s notification audio dip (< 4.5s LIVE_PAUSE_RESYNC_THRESHOLD_MS)
+        player.emitPlaybackSuppressionReason(Player.PLAYBACK_SUPPRESSION_REASON_TRANSIENT_AUDIO_FOCUS_LOSS)
+        runCurrent()
+        assertTrue(controller.isAudioFocusInterrupted.value)
+
+        advanceTimeBy(1_500L)
+        runCurrent()
+        player.emitPlaybackSuppressionReason(Player.PLAYBACK_SUPPRESSION_REASON_NONE)
+        runCurrent()
+
+        // Must resume seamlessly without stopping or reloading stream
+        assertFalse(controller.isAudioFocusInterrupted.value)
+        assertTrue(controller.isPlaying.value)
+        assertTrue(controller.wantsActivePlayback.value)
+        assertEquals(0, renewInvocations)
+        assertEquals(0, player.stopCount)
+        assertEquals(1, player.prepareCount)
+        assertEquals(0, controller.stallRecoveryCount.value)
+
+        // Subsequent smooth rendering continues with 0 false stall recoveries
+        repeat(10) {
+            advanceTimeBy(200L)
+            controller.onVideoFrameRendered()
+            runCurrent()
+        }
+        assertEquals(0, controller.stallRecoveryCount.value)
+        assertEquals(0, renewInvocations)
+
+        controller.release()
+    }
+
+    @Test
+    fun `permanent audio focus loss and audio becoming noisy clear wantsActivePlayback without auto-resuming`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val createdPlayers = ArrayList<FakeExoPlayerHandle>()
+        val preparedUrls = ArrayList<String>()
+        var renewInvocations = 0
+
+        val controller = StreamPlayerController(
+            context = ContextWrapper(null),
+            callFactory = dummyCallFactory,
+            mainDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            exoPlayerFactory = { mode ->
+                FakeExoPlayerHandle(mode).also { createdPlayers.add(it) }.proxy
+            },
+            mediaSourceBuilder = { _, candidate ->
+                preparedUrls.add(candidate.url)
+                fakeMediaSource()
+            },
+            clockMs = { testScheduler.currentTime }
+        )
+
+        val txLine = StreamLine(id = "tx", name = "腾讯 CDN")
+        val alLine = StreamLine(id = "al", name = "阿里 CDN")
+        val quality = StreamQuality(id = "10000", name = "原画")
+        val initial = PlayableStream(
+            platform = Platform.DOUYU,
+            roomId = "9999",
+            realRoomId = "9999",
+            qualities = listOf(quality),
+            lines = listOf(txLine, alLine),
+            currentQuality = quality,
+            currentLine = txLine,
+            url = "https://tx.douyu.com/live/9999.flv?wsTime=1",
+            candidateUrls = listOf(
+                StreamCandidateUrl(txLine, "https://tx.douyu.com/live/9999.flv?wsTime=1", StreamFormat.FLV),
+                StreamCandidateUrl(alLine, "https://al.douyu.com/live/9999.flv?wsTime=1", StreamFormat.FLV)
+            ),
+            format = StreamFormat.FLV
+        )
+        val renewed = initial.copy(
+            url = "https://tx.douyu.com/live/9999.flv?wsTime=2",
+            candidateUrls = listOf(
+                StreamCandidateUrl(txLine, "https://tx.douyu.com/live/9999.flv?wsTime=2", StreamFormat.FLV),
+                StreamCandidateUrl(alLine, "https://al.douyu.com/live/9999.flv?wsTime=2", StreamFormat.FLV)
+            )
+        )
+
+        controller.playStream(
+            stream = initial,
+            onRenewStream = {
+                renewInvocations += 1
+                renewed
+            }
+        )
+        val player = createdPlayers.single()
+        player.emitPlaybackState(Player.STATE_READY)
+        player.emitIsPlaying(true)
+        player.emitVideoSize(1920, 1080)
+        controller.onVideoFrameRendered()
+        runCurrent()
+        assertTrue(controller.wantsActivePlayback.value)
+
+        // 1. Another media app takes permanent AUDIOFOCUS_LOSS
+        player.emitPlayWhenReadyChanged(false, Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS)
+        runCurrent()
+        assertFalse(controller.wantsActivePlayback.value)
+        assertFalse(controller.isPlaying.value)
+        assertFalse(controller.isAudioFocusInterrupted.value)
+
+        // Advancing 30s and receiving PLAYBACK_SUPPRESSION_REASON_NONE must NOT auto-resume or fire watchdogs
+        advanceTimeBy(30_000L)
+        player.emitPlaybackSuppressionReason(Player.PLAYBACK_SUPPRESSION_REASON_NONE)
+        runCurrent()
+        assertFalse(controller.wantsActivePlayback.value)
+        assertFalse(controller.isPlaying.value)
+        assertEquals(0, renewInvocations)
+        assertEquals(0, controller.stallRecoveryCount.value)
+
+        // 2. Bluetooth headset sends REMOTE resume after 30s pause -> resyncs live edge preserving TX line!
+        player.emitPlayWhenReadyChanged(true, Player.PLAY_WHEN_READY_CHANGE_REASON_REMOTE)
+        runCurrent()
+        assertTrue(controller.wantsActivePlayback.value)
+        assertEquals(1, renewInvocations)
+        assertEquals(0, controller.stallRecoveryCount.value)
+        assertEquals("https://tx.douyu.com/live/9999.flv?wsTime=2", preparedUrls.last())
+
+        // 3. Headphone unplug (AUDIO_BECOMING_NOISY) also pauses cleanly without auto-resume
+        player.emitPlaybackState(Player.STATE_READY)
+        player.emitIsPlaying(true)
+        controller.onVideoFrameRendered()
+        runCurrent()
+
+        player.emitPlayWhenReadyChanged(false, Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY)
+        runCurrent()
+        assertFalse(controller.wantsActivePlayback.value)
+        assertFalse(controller.isPlaying.value)
+        advanceTimeBy(15_000L)
+        runCurrent()
+        assertEquals(1, renewInvocations)
+        assertEquals(0, controller.stallRecoveryCount.value)
+
+        controller.release()
+    }
+
+    @Test
+    fun `screen-off background audio suppresses frozen-frame loop while bufferingStallJob still recovers real network stalls`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val createdPlayers = ArrayList<FakeExoPlayerHandle>()
+        var renewInvocations = 0
+
+        val controller = StreamPlayerController(
+            context = ContextWrapper(null),
+            callFactory = dummyCallFactory,
+            mainDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            exoPlayerFactory = { mode ->
+                FakeExoPlayerHandle(mode).also { createdPlayers.add(it) }.proxy
+            },
+            mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+            clockMs = { testScheduler.currentTime }
+        )
+
+        val stream = sampleStream(url = "https://example.com/live/screen_off_audio.flv")
+        controller.playStream(
+            stream = stream,
+            onRenewStream = {
+                renewInvocations += 1
+                sampleStream(url = "https://example.com/live/screen_off_audio_recovered.flv")
+            }
+        )
+        val player = createdPlayers.single()
+        player.emitPlaybackState(Player.STATE_READY)
+        player.emitIsPlaying(true)
+        player.emitVideoSize(1920, 1080)
+        controller.onVideoFrameRendered()
+        runCurrent()
+
+        // User locks screen for background audio listening -> no UI Surface renders video frames
+        controller.setHostForegroundState(false)
+        assertFalse(controller.isHostInForeground.value)
+
+        // 30,000 ms of zero video frames while audio plays smoothly -> 0 false frozen-frame stall refreshes!
+        advanceTimeBy(30_000L)
+        runCurrent()
+        assertEquals(0, controller.stallRecoveryCount.value)
+        assertEquals(0, renewInvocations)
+        assertNull(controller.stallRecoveryNotice.value)
+
+        // Real network stall (STATE_BUFFERING >= 2,000 ms) while screen is off STILL auto-recovers!
+        player.emitPlaybackState(Player.STATE_BUFFERING)
+        runCurrent()
+        advanceTimeBy(2_000L)
+        runCurrent()
+        assertEquals(1, controller.stallRecoveryCount.value)
+        assertEquals(1, renewInvocations)
+
+        // Recovered background audio plays another 20s with screen off -> 0 extra stall refreshes
+        player.emitPlaybackState(Player.STATE_READY)
+        player.emitIsPlaying(true)
+        runCurrent()
+        advanceTimeBy(20_000L)
+        runCurrent()
+        assertEquals(1, controller.stallRecoveryCount.value)
+
+        // User unlocks screen -> host returns to foreground cleanly without false misfire on old frame timestamp
+        controller.onHostForegrounded()
+        assertTrue(controller.isHostInForeground.value)
+        advanceTimeBy(1_500L)
+        controller.onVideoFrameRendered()
+        runCurrent()
+        assertEquals(1, controller.stallRecoveryCount.value)
+
+        controller.release()
+    }
+
+    @Test
+    fun `os cgroup freeze clock jump resyncs live edge without incrementing stallRecoveryCount or rotating CDN line`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val createdPlayers = ArrayList<FakeExoPlayerHandle>()
+        val preparedUrls = ArrayList<String>()
+        var cgroupFrozenClockOffsetMs = 0L
+        var renewInvocations = 0
+
+        val controller = StreamPlayerController(
+            context = ContextWrapper(null),
+            callFactory = dummyCallFactory,
+            mainDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            exoPlayerFactory = { mode ->
+                FakeExoPlayerHandle(mode).also { createdPlayers.add(it) }.proxy
+            },
+            mediaSourceBuilder = { _, candidate ->
+                preparedUrls.add(candidate.url)
+                fakeMediaSource()
+            },
+            clockMs = { testScheduler.currentTime + cgroupFrozenClockOffsetMs }
+        )
+
+        val txLine = StreamLine(id = "tx", name = "腾讯 CDN")
+        val alLine = StreamLine(id = "al", name = "阿里 CDN")
+        val quality = StreamQuality(id = "10000", name = "原画")
+        val initial = PlayableStream(
+            platform = Platform.HUYA,
+            roomId = "520",
+            realRoomId = "520",
+            qualities = listOf(quality),
+            lines = listOf(txLine, alLine),
+            currentQuality = quality,
+            currentLine = txLine,
+            url = "https://tx.flv.huya.com/src/520.flv?seq=1",
+            candidateUrls = listOf(
+                StreamCandidateUrl(txLine, "https://tx.flv.huya.com/src/520.flv?seq=1", StreamFormat.FLV),
+                StreamCandidateUrl(alLine, "https://al.flv.huya.com/src/520.flv?seq=1", StreamFormat.FLV)
+            ),
+            format = StreamFormat.FLV
+        )
+        var seq = 1
+        controller.playStream(
+            stream = initial,
+            onRenewStream = {
+                renewInvocations += 1
+                seq += 1
+                initial.copy(
+                    url = "https://tx.flv.huya.com/src/520.flv?seq=$seq",
+                    candidateUrls = listOf(
+                        StreamCandidateUrl(txLine, "https://tx.flv.huya.com/src/520.flv?seq=$seq", StreamFormat.FLV),
+                        StreamCandidateUrl(alLine, "https://al.flv.huya.com/src/520.flv?seq=$seq", StreamFormat.FLV)
+                    )
+                )
+            }
+        )
+        val player = createdPlayers.single()
+
+        // 1. OS cgroup freeze during active frame watchdog poll (250ms expected delay jumps by +15,000ms)
+        player.emitPlaybackState(Player.STATE_READY)
+        player.emitIsPlaying(true)
+        player.emitVideoSize(1920, 1080)
+        controller.onVideoFrameRendered()
+        runCurrent()
+
+        cgroupFrozenClockOffsetMs += 15_000L
+        advanceTimeBy(StreamPlayerController.STALL_WATCHDOG_POLL_INTERVAL_MS)
+        runCurrent()
+
+        assertEquals(1, renewInvocations)
+        assertEquals(0, controller.stallRecoveryCount.value)
+        assertNull(controller.stallRecoveryNotice.value)
+        assertEquals("https://tx.flv.huya.com/src/520.flv?seq=2", preparedUrls.last())
+
+        // 2. OS cgroup freeze during mid-playback STATE_BUFFERING timer (2000ms expected delay jumps by +8,000ms)
+        player.emitPlaybackState(Player.STATE_READY)
+        player.emitIsPlaying(true)
+        runCurrent()
+        player.emitPlaybackState(Player.STATE_BUFFERING)
+        runCurrent()
+
+        cgroupFrozenClockOffsetMs += 8_000L
+        advanceTimeBy(StreamPlayerController.STALL_AUTO_REFRESH_TIMEOUT_MS)
+        runCurrent()
+
+        assertEquals(2, renewInvocations)
+        assertEquals(0, controller.stallRecoveryCount.value)
+        assertNull(controller.stallRecoveryNotice.value)
+        assertEquals("https://tx.flv.huya.com/src/520.flv?seq=3", preparedUrls.last())
+
+        controller.release()
+    }
+
+    @Test
+    fun `onNetworkRestored recovers terminal network error preserving CDN line and LiveSessionForwardingPlayer strips seek commands`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val createdPlayers = ArrayList<FakeExoPlayerHandle>()
+        val preparedUrls = ArrayList<String>()
+        var isNetworkOnline = false
+        var renewInvocations = 0
+
+        val controller = StreamPlayerController(
+            context = ContextWrapper(null),
+            callFactory = dummyCallFactory,
+            mainDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            exoPlayerFactory = { mode ->
+                FakeExoPlayerHandle(mode).also { createdPlayers.add(it) }.proxy
+            },
+            mediaSourceBuilder = { _, candidate ->
+                preparedUrls.add(candidate.url)
+                fakeMediaSource()
+            },
+            clockMs = { testScheduler.currentTime }
+        )
+
+        controller.updateRoomMetadata(
+            title = "LPL 春季赛官方直播",
+            subtitle = "虎牙 · 英雄联盟赛事"
+        )
+        assertEquals("LPL 春季赛官方直播", controller.buildCurrentMediaMetadata().title.toString())
+        assertEquals("虎牙 · 英雄联盟赛事", controller.buildCurrentMediaMetadata().artist.toString())
+
+        val txLine = StreamLine(id = "tx", name = "腾讯 CDN")
+        val initial = sampleStream(url = "https://tx.example.com/live/lpl.flv?token=1").copy(currentLine = txLine)
+        val recovered = initial.copy(url = "https://tx.example.com/live/lpl.flv?token=restored")
+
+        controller.playStream(
+            stream = initial,
+            onRenewStream = {
+                renewInvocations += 1
+                if (isNetworkOnline) recovered else null
+            }
+        )
+        val player = createdPlayers.single()
+        val listener = player.listeners.single()
+
+        player.emitPlaybackState(Player.STATE_READY)
+        player.emitIsPlaying(true)
+        runCurrent()
+
+        // Verify LiveSessionForwardingPlayer strips COMMAND_SEEK_* and routes play/pause/stop cleanly
+        var closeRoomCalled = 0
+        val forwarding = LiveSessionForwardingPlayer(
+            delegateExoPlayer = player.proxy,
+            playerController = controller,
+            onCloseRoom = { closeRoomCalled += 1 }
+        )
+        assertFalse(forwarding.isCommandAvailable(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM))
+        assertFalse(forwarding.isCommandAvailable(Player.COMMAND_SEEK_BACK))
+        assertFalse(forwarding.isCommandAvailable(Player.COMMAND_SEEK_FORWARD))
+        assertTrue(forwarding.isCommandAvailable(Player.COMMAND_PLAY_PAUSE))
+        assertTrue(forwarding.isCommandAvailable(Player.COMMAND_STOP))
+        assertFalse(forwarding.isCurrentMediaItemSeekable)
+        assertTrue(forwarding.isCurrentMediaItemLive)
+
+        // Network drops completely -> error renewal fails while offline -> enters playerError with wantsActivePlayback == true
+        listener.onPlayerError(
+            PlaybackException("Offline", null, PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED)
+        )
+        advanceTimeBy(1_000L)
+        runCurrent()
+        assertNotNull(controller.playerError.value)
+        assertTrue(controller.wantsActivePlayback.value)
+
+        // Wi-Fi / 5G comes back online -> onNetworkRestored() automatically resyncs live edge!
+        isNetworkOnline = true
+        controller.onNetworkRestored()
+        runCurrent()
+
+        assertNull(controller.playerError.value)
+        assertEquals(0, controller.stallRecoveryCount.value)
+        assertEquals("https://tx.example.com/live/lpl.flv?token=restored", preparedUrls.last())
+
+        // ForwardingPlayer stop() invokes onCloseRoom callback
+        forwarding.stop()
+        assertEquals(1, closeRoomCalled)
 
         controller.release()
     }

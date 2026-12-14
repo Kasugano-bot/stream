@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Center play triangle -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M10,8.64v6.72c0,0.61 0.67,0.98 1.2,0.65l5.28,-3.36c0.48,-0.31 0.48,-1.0 0,-1.3L11.2,7.99C10.67,7.66 10,8.03 10,8.64z" />
+    <!-- Inner live broadcast signal arcs -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M6.34,7.76C5.17,8.93 4.5,10.43 4.5,12s0.67,3.07 1.84,4.24l1.06,-1.06C6.51,14.29 6,13.18 6,12s0.51,-2.29 1.4,-3.18L6.34,7.76zM17.66,7.76l-1.06,1.06C17.49,9.71 18,10.82 18,12s-0.51,2.29 -1.4,3.18l1.06,1.06C18.83,15.07 19.5,13.57 19.5,12S18.83,8.93 17.66,7.76z" />
+    <!-- Outer live broadcast signal arcs -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M4.22,5.64C2.47,7.39 1.5,9.62 1.5,12s0.97,4.61 2.72,6.36l1.06,-1.06C3.81,15.83 3,13.98 3,12s0.81,-3.83 2.28,-5.3L4.22,5.64zM19.78,5.64l-1.06,1.06C20.19,8.17 21,10.02 21,12s-0.81,3.83 -2.28,5.3l1.06,1.06C21.53,16.61 22.5,14.38 22.5,12S21.53,7.39 19.78,5.64z" />
+</vector>
