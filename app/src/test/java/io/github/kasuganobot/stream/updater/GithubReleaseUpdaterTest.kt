@@ -1,0 +1,350 @@
+package io.github.kasuganobot.stream.updater
+
+import android.content.ContextWrapper
+import com.sun.net.httpserver.HttpServer
+import java.io.File
+import java.net.InetSocketAddress
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.runBlocking
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class GithubReleaseUpdaterTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    private class TestCacheContext(private val testCacheDir: File) : ContextWrapper(null) {
+        override fun getCacheDir(): File = testCacheDir
+        override fun getPackageName(): String = "io.github.kasuganobot.stream"
+    }
+
+    @Test
+    fun `toReleaseUpdateInfo picks arm64-v8a APK over other ABIs and handles nullable JSON fields`() {
+        val sampleJson = """
+            {
+              "tag_name": "v1.2.0",
+              "name": null,
+              "body": "### 更新内容\n- Android 17 120Hz 弹幕优化",
+              "draft": false,
+              "prerelease": false,
+              "published_at": "2026-12-14T08:00:00Z",
+              "html_url": "https://github.com/Kasugano-bot/stream/releases/tag/v1.2.0",
+              "assets": [
+                {
+                  "id": 101,
+                  "name": "PureStream-v1.2.0-armeabi-v7a-release.apk",
+                  "size": 14000000,
+                  "browser_download_url": "https://github.com/Kasugano-bot/stream/releases/download/v1.2.0/armeabi.apk",
+                  "url": "https://api.github.com/repos/Kasugano-bot/stream/releases/assets/101"
+                },
+                {
+                  "id": 102,
+                  "name": "PureStream-v1.2.0-universal-release.apk.sha256",
+                  "size": 96,
+                  "browser_download_url": "https://github.com/Kasugano-bot/stream/releases/download/v1.2.0/sha256",
+                  "url": "https://api.github.com/repos/Kasugano-bot/stream/releases/assets/102"
+                },
+                {
+                  "id": 103,
+                  "name": "PureStream-v1.2.0-arm64-v8a-release.apk",
+                  "size": 16500000,
+                  "browser_download_url": "https://github.com/Kasugano-bot/stream/releases/download/v1.2.0/arm64.apk",
+                  "url": "https://api.github.com/repos/Kasugano-bot/stream/releases/assets/103"
+                },
+                {
+                  "id": 104,
+                  "name": "PureStream-v1.2.0-x86_64-release.apk",
+                  "size": 17200000,
+                  "browser_download_url": "https://github.com/Kasugano-bot/stream/releases/download/v1.2.0/x86_64.apk",
+                  "url": "https://api.github.com/repos/Kasugano-bot/stream/releases/assets/104"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val dto = GithubReleaseUpdater.parseSingleRelease(sampleJson)
+        val info = GithubReleaseUpdater.toReleaseUpdateInfo(dto, currentVersion = "1.0.0")
+
+        assertTrue(info.hasUpdate)
+        assertEquals("v1.2.0", info.latestTagName)
+        assertEquals("1.2.0", info.latestVersionName)
+        assertEquals("v1.2.0", info.releaseTitle) // falls back to tag_name when name is null
+        assertEquals("PureStream-v1.2.0-arm64-v8a-release.apk", info.apkAssetName)
+        assertEquals(16500000L, info.apkSizeBytes)
+        assertEquals(
+            "https://github.com/Kasugano-bot/stream/releases/download/v1.2.0/arm64.apk",
+            info.browserDownloadUrl
+        )
+        assertEquals(
+            "https://api.github.com/repos/Kasugano-bot/stream/releases/assets/103",
+            info.apiAssetUrl
+        )
+    }
+
+    @Test
+    fun `selectBestApkAsset prefers universal APK when no arm64 split exists`() {
+        val assets = listOf(
+            GithubReleaseUpdater.GithubAssetDto(
+                id = 1,
+                name = "PureStream-v1.1.0-x86_64-release.apk"
+            ),
+            GithubReleaseUpdater.GithubAssetDto(
+                id = 2,
+                name = "PureStream-v1.1.0-release.apk"
+            )
+        )
+        val best = GithubReleaseUpdater.selectBestApkAsset(assets)
+        assertNotNull(best)
+        assertEquals("PureStream-v1.1.0-release.apk", best?.name)
+    }
+
+    @Test
+    fun `isValidApkFile validates non-empty ZIP APK magic bytes 0x50 0x4B 0x03 0x04`() {
+        val validApk = tempFolder.newFile("valid.apk").apply {
+            writeBytes(byteArrayOf(0x50, 0x4B, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00))
+        }
+        val emptyApk = tempFolder.newFile("empty.apk")
+        val shortApk = tempFolder.newFile("short.apk").apply {
+            writeBytes(byteArrayOf(0x50, 0x4B, 0x03))
+        }
+        val htmlErrorPage = tempFolder.newFile("login.apk").apply {
+            writeText("<!DOCTYPE html><html><body>Not Found</body></html>")
+        }
+
+        assertTrue(GithubReleaseUpdater.isValidApkFile(validApk))
+        assertFalse(GithubReleaseUpdater.isValidApkFile(emptyApk))
+        assertFalse(GithubReleaseUpdater.isValidApkFile(shortApk))
+        assertFalse(GithubReleaseUpdater.isValidApkFile(htmlErrorPage))
+    }
+
+    @Test
+    fun `checkForUpdate falls back to releases list on 404 and reports Chinese hint when private or missing`() = runBlocking {
+        // Case 1: /releases/latest -> 404, /releases?per_page=5 -> 200 with pre-release
+        val preReleaseClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val path = chain.request().url.encodedPath
+                val (code, body) = if (path.endsWith("/releases/latest")) {
+                    404 to """{"message":"Not Found"}"""
+                } else {
+                    200 to """
+                        [
+                          {
+                            "tag_name": "v1.1.0-rc.1",
+                            "name": "1.1.0 RC1",
+                            "body": "Pre-release changelog",
+                            "draft": false,
+                            "prerelease": true,
+                            "assets": [
+                              {
+                                "id": 9,
+                                "name": "PureStream-v1.1.0-rc.1-universal.apk",
+                                "size": 1024,
+                                "browser_download_url": "https://example.com/rc1.apk",
+                                "url": "https://api.github.com/repos/o/r/releases/assets/9"
+                              }
+                            ]
+                          }
+                        ]
+                    """.trimIndent()
+                }
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(code)
+                    .message(if (code == 200) "OK" else "Not Found")
+                    .body(body.toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+
+        val updater1 = GithubReleaseUpdater(
+            context = TestCacheContext(tempFolder.newFolder("cache1")),
+            httpClient = preReleaseClient,
+            currentVersionName = "1.0.0",
+            apiBaseUrl = "https://api.github.com"
+        )
+        val res1 = updater1.checkForUpdate(owner = "Kasugano-bot", repo = "stream", githubToken = "")
+        assertTrue(res1.isSuccess)
+        val state1 = updater1.state.value
+        assertTrue(state1 is UpdateDownloadState.Available)
+        assertEquals("v1.1.0-rc.1", (state1 as UpdateDownloadState.Available).info.latestTagName)
+
+        // Case 2: Both /releases/latest and /releases?per_page=5 return 404 without token
+        val private404Client = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(404)
+                    .message("Not Found")
+                    .body("""{"message":"Not Found"}""".toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+
+        val updater2 = GithubReleaseUpdater(
+            context = TestCacheContext(tempFolder.newFolder("cache2")),
+            httpClient = private404Client,
+            currentVersionName = "1.0.0",
+            apiBaseUrl = "https://api.github.com"
+        )
+        val res2 = updater2.checkForUpdate(owner = "Kasugano-bot", repo = "private-stream", githubToken = "")
+        assertTrue(res2.isFailure)
+        val state2 = updater2.state.value
+        assertTrue(state2 is UpdateDownloadState.Error)
+        val errState = state2 as UpdateDownloadState.Error
+        assertTrue(errState.isPrivateOrNotFound)
+        assertTrue(errState.message.contains("GitHub Token"))
+        assertTrue(errState.message.contains("Public") || errState.message.contains("公开"))
+    }
+
+    @Test
+    fun `downloadUpdate handles private repo API redirect stripping Authorization across ports and validates APK magic`() = runBlocking {
+        val fakeApkPayload = ByteArray(1024) { idx ->
+            when (idx) {
+                0 -> 0x50
+                1 -> 0x4B
+                2 -> 0x03
+                3 -> 0x04
+                else -> (idx and 0xFF).toByte()
+            }
+        }
+
+        val apiAuthHeader = AtomicReference<String?>()
+        val apiAcceptHeader = AtomicReference<String?>()
+        val cdnAuthHeader = AtomicReference<String?>("UNSET")
+
+        // Server B simulates objects.githubusercontent.com (different origin port -> cross-origin in OkHttp)
+        val cdnServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        cdnServer.createContext("/github-production-release-asset/purestream.apk") { exchange ->
+            cdnAuthHeader.set(exchange.requestHeaders.getFirst("Authorization"))
+            exchange.responseHeaders.add("Content-Type", "application/vnd.android.package-archive")
+            exchange.sendResponseHeaders(200, fakeApkPayload.size.toLong())
+            exchange.responseBody.use { it.write(fakeApkPayload) }
+        }
+        cdnServer.start()
+
+        // Server A simulates api.github.com returning 302 redirect to Server B
+        val apiServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val cdnPort = cdnServer.address.port
+        apiServer.createContext("/repos/Kasugano-bot/stream/releases/assets/777") { exchange ->
+            apiAuthHeader.set(exchange.requestHeaders.getFirst("Authorization"))
+            apiAcceptHeader.set(exchange.requestHeaders.getFirst("Accept"))
+            exchange.responseHeaders.add(
+                "Location",
+                "http://127.0.0.1:$cdnPort/github-production-release-asset/purestream.apk"
+            )
+            exchange.sendResponseHeaders(302, -1)
+            exchange.close()
+        }
+        apiServer.start()
+
+        try {
+            val apiPort = apiServer.address.port
+            val cacheDir = tempFolder.newFolder("private_dl_cache")
+            val updater = GithubReleaseUpdater(
+                context = TestCacheContext(cacheDir),
+                httpClient = OkHttpClient.Builder()
+                    .followRedirects(true)
+                    .followSslRedirects(true)
+                    .build(),
+                currentVersionName = "1.0.0",
+                apiBaseUrl = "http://127.0.0.1:$apiPort"
+            )
+
+            val info = io.github.kasuganobot.stream.core.model.ReleaseUpdateInfo(
+                currentVersionName = "1.0.0",
+                latestTagName = "v1.2.0",
+                latestVersionName = "1.2.0",
+                hasUpdate = true,
+                releaseTitle = "v1.2.0",
+                releaseNotes = "Private release",
+                publishedAt = "2026-12-14T08:00:00Z",
+                apkAssetName = "PureStream-v1.2.0-arm64-v8a.apk",
+                apkSizeBytes = fakeApkPayload.size.toLong(),
+                browserDownloadUrl = "http://127.0.0.1:$cdnPort/should-not-be-called-directly",
+                apiAssetUrl = "http://127.0.0.1:$apiPort/repos/Kasugano-bot/stream/releases/assets/777",
+                htmlReleaseUrl = "https://github.com/Kasugano-bot/stream/releases/tag/v1.2.0"
+            )
+
+            val downloadResult = updater.downloadUpdate(
+                info = info,
+                githubToken = "github_pat_readonly_12345"
+            )
+            assertTrue(downloadResult.isSuccess)
+
+            // Verify API server received Bearer token + Accept: application/octet-stream
+            assertEquals("Bearer github_pat_readonly_12345", apiAuthHeader.get())
+            assertEquals("application/octet-stream", apiAcceptHeader.get())
+            // Verify cross-origin redirect stripped Authorization header automatically!
+            assertNull(cdnAuthHeader.get())
+
+            val state = updater.state.value
+            assertTrue(state is UpdateDownloadState.ReadyToInstall)
+            val apkFile = (state as UpdateDownloadState.ReadyToInstall).apkFile
+            assertEquals(File(cacheDir, "updates/PureStream-v1.2.0-arm64-v8a.apk"), apkFile)
+            assertTrue(GithubReleaseUpdater.isValidApkFile(apkFile))
+            assertEquals(fakeApkPayload.size.toLong(), apkFile.length())
+        } finally {
+            apiServer.stop(0)
+            cdnServer.stop(0)
+        }
+    }
+
+    @Test
+    fun `downloadUpdate uses browserDownloadUrl when githubToken is blank and rejects invalid magic bytes`() = runBlocking {
+        val badHtmlClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                assertEquals("https://github.com/Kasugano-bot/stream/releases/download/v1.1.0/app.apk", chain.request().url.toString())
+                assertNull(chain.request().header("Authorization"))
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body("<html>Error Page</html>".toResponseBody("text/html".toMediaType()))
+                    .build()
+            }
+            .build()
+
+        val cacheDir = tempFolder.newFolder("public_bad_magic_cache")
+        val updater = GithubReleaseUpdater(
+            context = TestCacheContext(cacheDir),
+            httpClient = badHtmlClient,
+            currentVersionName = "1.0.0",
+            apiBaseUrl = "https://api.github.com"
+        )
+
+        val info = io.github.kasuganobot.stream.core.model.ReleaseUpdateInfo(
+            currentVersionName = "1.0.0",
+            latestTagName = "v1.1.0",
+            latestVersionName = "1.1.0",
+            hasUpdate = true,
+            releaseTitle = "v1.1.0",
+            releaseNotes = "",
+            publishedAt = "",
+            apkAssetName = "PureStream-v1.1.0.apk",
+            apkSizeBytes = 23L,
+            browserDownloadUrl = "https://github.com/Kasugano-bot/stream/releases/download/v1.1.0/app.apk",
+            apiAssetUrl = "https://api.github.com/repos/Kasugano-bot/stream/releases/assets/1",
+            htmlReleaseUrl = "https://github.com/Kasugano-bot/stream/releases/tag/v1.1.0"
+        )
+
+        val res = updater.downloadUpdate(info = info, githubToken = "")
+        assertTrue(res.isFailure)
+        assertTrue(updater.state.value is UpdateDownloadState.Error)
+        assertFalse(File(cacheDir, "updates/PureStream-v1.1.0.apk").exists())
+    }
+}
