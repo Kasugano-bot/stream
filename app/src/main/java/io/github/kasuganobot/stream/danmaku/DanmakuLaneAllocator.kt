@@ -3,6 +3,7 @@ package io.github.kasuganobot.stream.danmaku
 import io.github.kasuganobot.stream.core.model.DanmakuConfig
 import io.github.kasuganobot.stream.core.model.DanmakuMessage
 import io.github.kasuganobot.stream.core.model.DanmakuType
+import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.max
@@ -94,9 +95,31 @@ object DanmakuKinematics {
     }
 
     /**
-     * Mathematical collision-free check guaranteeing a newly spawned bullet at `x = viewportWidthPx`
-     * neither overlaps the previous bullet right now nor catches up before the previous bullet exits `x = 0`.
+     * Zero-allocation primitive collision-free check guaranteeing a newly spawned bullet at
+     * `x = viewportWidthPx` neither overlaps the previous bullet right now nor catches up before
+     * the previous bullet exits `x = 0`.
      */
+    fun canFitScrollLane(
+        hasLastBullet: Boolean,
+        lastX: Float,
+        lastWidth: Float,
+        lastSpeedPxPerSec: Float,
+        viewportWidthPx: Float,
+        newSpeedPxPerSec: Float,
+        gapPx: Float = DEFAULT_SPAWN_GAP_PX
+    ): Boolean {
+        if (!hasLastBullet) return true
+        val lastRight = lastX + lastWidth
+        if (lastRight + gapPx > viewportWidthPx) return false
+        if (newSpeedPxPerSec <= lastSpeedPxPerSec || lastSpeedPxPerSec <= 0f) {
+            return true
+        }
+
+        val timeToExitSec = (lastRight.coerceAtLeast(0f)) / lastSpeedPxPerSec
+        val newLeftAtExit = viewportWidthPx - newSpeedPxPerSec * timeToExitSec
+        return newLeftAtExit >= gapPx
+    }
+
     fun canFitScrollLane(
         lastBullet: ScrollBulletSnapshot?,
         viewportWidthPx: Float,
@@ -104,15 +127,15 @@ object DanmakuKinematics {
         gapPx: Float = DEFAULT_SPAWN_GAP_PX
     ): Boolean {
         if (lastBullet == null) return true
-        val lastRight = lastBullet.x + lastBullet.width
-        if (lastRight + gapPx > viewportWidthPx) return false
-        if (newSpeedPxPerSec <= lastBullet.speedPxPerSec || lastBullet.speedPxPerSec <= 0f) {
-            return true
-        }
-
-        val timeToExitSec = (lastRight.coerceAtLeast(0f)) / lastBullet.speedPxPerSec
-        val newLeftAtExit = viewportWidthPx - newSpeedPxPerSec * timeToExitSec
-        return newLeftAtExit >= gapPx
+        return canFitScrollLane(
+            hasLastBullet = true,
+            lastX = lastBullet.x,
+            lastWidth = lastBullet.width,
+            lastSpeedPxPerSec = lastBullet.speedPxPerSec,
+            viewportWidthPx = viewportWidthPx,
+            newSpeedPxPerSec = newSpeedPxPerSec,
+            gapPx = gapPx
+        )
     }
 
     /**
@@ -146,8 +169,8 @@ object DanmakuKinematics {
 }
 
 /**
- * Stateful, pure-Kotlin 120Hz danmaku lane & timeline engine parameterized over [TPayload]
- * (e.g., Compose `TextLayoutResult` in production or mock dimensions in JUnit tests).
+ * Stateful, zero-allocation pooled pure-Kotlin 120Hz danmaku lane & timeline engine parameterized
+ * over [TPayload] (e.g., pre-baked `ImageBitmap` sprites in production or mock dimensions in JUnit tests).
  */
 class DanmakuLaneAllocator<TPayload> {
 
@@ -158,37 +181,154 @@ class DanmakuLaneAllocator<TPayload> {
     )
 
     class ActiveBullet<TPayload>(
-        val id: Long,
-        val text: String,
-        val mode: DanmakuType,
-        val fillColorRgb: Int,
-        val outlineColorRgb: Int,
-        var lane: Int,
-        var x: Float,
-        var y: Float,
-        var widthPx: Float,
-        var heightPx: Float,
-        var speedPxPerSec: Float,
-        var elapsedSec: Float,
-        var payload: TPayload
-    )
+        id: Long,
+        text: String,
+        mode: DanmakuType,
+        fillColorRgb: Int,
+        outlineColorRgb: Int,
+        lane: Int,
+        x: Float,
+        y: Float,
+        widthPx: Float,
+        heightPx: Float,
+        speedPxPerSec: Float,
+        elapsedSec: Float,
+        payload: TPayload
+    ) {
+        var id: Long = id
+            internal set
+        var text: String = text
+            internal set
+        var mode: DanmakuType = mode
+            internal set
+        var fillColorRgb: Int = fillColorRgb
+            internal set
+        var outlineColorRgb: Int = outlineColorRgb
+            internal set
+        var lane: Int = lane
+        var x: Float = x
+        var y: Float = y
+        var widthPx: Float = widthPx
+        var heightPx: Float = heightPx
+        var speedPxPerSec: Float = speedPxPerSec
+        var elapsedSec: Float = elapsedSec
 
-    private data class QueuedMessage(
-        val message: DanmakuMessage,
-        val enqueuedAtMs: Long
-    )
+        internal var _payload: TPayload? = payload
+
+        @Suppress("UNCHECKED_CAST")
+        var payload: TPayload
+            get() = _payload as TPayload
+            set(value) {
+                _payload = value
+            }
+
+        internal fun populate(
+            id: Long,
+            text: String,
+            mode: DanmakuType,
+            fillColorRgb: Int,
+            outlineColorRgb: Int,
+            lane: Int,
+            x: Float,
+            y: Float,
+            widthPx: Float,
+            heightPx: Float,
+            speedPxPerSec: Float,
+            elapsedSec: Float,
+            payload: TPayload
+        ) {
+            this.id = id
+            this.text = text
+            this.mode = mode
+            this.fillColorRgb = fillColorRgb
+            this.outlineColorRgb = outlineColorRgb
+            this.lane = lane
+            this.x = x
+            this.y = y
+            this.widthPx = widthPx
+            this.heightPx = heightPx
+            this.speedPxPerSec = speedPxPerSec
+            this.elapsedSec = elapsedSec
+            this._payload = payload
+        }
+
+        internal fun resetForPool() {
+            id = 0L
+            text = ""
+            mode = DanmakuType.SCROLL
+            fillColorRgb = 0
+            outlineColorRgb = 0
+            lane = -1
+            x = 0f
+            y = 0f
+            widthPx = 0f
+            heightPx = 0f
+            speedPxPerSec = 0f
+            elapsedSec = 0f
+            _payload = null
+        }
+    }
+
+    private class QueuedBullet(
+        var id: Long,
+        var mode: DanmakuType,
+        var fillColorRgb: Int,
+        var displayText: String,
+        var enqueuedAtMs: Long
+    ) {
+        fun populate(
+            id: Long,
+            mode: DanmakuType,
+            fillColorRgb: Int,
+            displayText: String,
+            enqueuedAtMs: Long
+        ) {
+            this.id = id
+            this.mode = mode
+            this.fillColorRgb = fillColorRgb
+            this.displayText = displayText
+            this.enqueuedAtMs = enqueuedAtMs
+        }
+
+        fun resetForPool() {
+            id = 0L
+            mode = DanmakuType.SCROLL
+            fillColorRgb = 0
+            displayText = ""
+            enqueuedAtMs = 0L
+        }
+    }
 
     private val _activeBullets = ArrayList<ActiveBullet<TPayload>>(128)
     val activeBullets: List<ActiveBullet<TPayload>>
         get() = _activeBullets
 
-    private val waitingQueue = ArrayDeque<QueuedMessage>(DanmakuKinematics.MAX_PENDING_QUEUE)
+    private val bulletPool = ArrayList<ActiveBullet<TPayload>>(MAX_BULLET_POOL_SIZE)
+    private val queuedBulletPool = ArrayList<QueuedBullet>(DanmakuKinematics.MAX_PENDING_QUEUE)
+    private val waitingQueue = ArrayDeque<QueuedBullet>(DanmakuKinematics.MAX_PENDING_QUEUE)
+
+    // Pre-allocated burst flood coalescing ring buffer (0 allocations per enqueue)
+    private val recentEnqueueTexts = arrayOfNulls<String>(RECENT_ENQUEUE_HISTORY_SIZE)
+    private val recentEnqueueTimesMs = LongArray(RECENT_ENQUEUE_HISTORY_SIZE)
+    private var recentEnqueueHead: Int = 0
+    private var recentEnqueueCount: Int = 0
+
+    // Pre-allocated reusable primitive lane occupancy arrays (0 allocations per 120Hz frame)
+    private var laneArrayCapacity: Int = INITIAL_LANE_ARRAY_CAPACITY
+    private var laneHasScroll: BooleanArray = BooleanArray(laneArrayCapacity)
+    private var laneRightmostX: FloatArray = FloatArray(laneArrayCapacity)
+    private var laneRightmostWidth: FloatArray = FloatArray(laneArrayCapacity)
+    private var laneRightmostSpeed: FloatArray = FloatArray(laneArrayCapacity)
+    private var topLaneOccupied: BooleanArray = BooleanArray(laneArrayCapacity)
+    private var bottomLaneOccupied: BooleanArray = BooleanArray(laneArrayCapacity)
 
     private var viewportWidthPx: Float = 0f
     private var viewportHeightPx: Float = 0f
     private var widthDp: Float = DanmakuKinematics.BASE_WIDTH_DP
     private var fontSizePx: Float = 32f
+    private var strokeWidthPx: Float = DanmakuConfig().strokeWidthDp.coerceAtLeast(0f)
     private var currentConfig: DanmakuConfig = DanmakuConfig()
+    private var activeScrollingCount: Int = 0
 
     var currentLaneMetrics: DanmakuKinematics.LaneMetrics =
         DanmakuKinematics.computeLaneMetrics(0f, 32f, 0.5f)
@@ -197,30 +337,79 @@ class DanmakuLaneAllocator<TPayload> {
     val hasWork: Boolean
         get() = _activeBullets.isNotEmpty() || waitingQueue.isNotEmpty()
 
+    val hasScrollingBullets: Boolean
+        get() = activeScrollingCount > 0
+
     val queuedCount: Int
         get() = waitingQueue.size
 
+    internal val pooledBulletCount: Int
+        get() = bulletPool.size
+
     fun clear() {
+        for (i in 0 until _activeBullets.size) {
+            recycleBullet(_activeBullets[i])
+        }
         _activeBullets.clear()
-        waitingQueue.clear()
+        activeScrollingCount = 0
+
+        while (waitingQueue.isNotEmpty()) {
+            recycleQueuedBullet(waitingQueue.removeFirst())
+        }
+
+        recentEnqueueTexts.fill(null)
+        recentEnqueueHead = 0
+        recentEnqueueCount = 0
     }
 
     fun enqueue(message: DanmakuMessage, nowMs: Long = System.currentTimeMillis()) {
         if (!currentConfig.enabled) return
-        val content = formatDisplayContent(message)
-        if (content.isEmpty()) return
         val mode = DanmakuKinematics.normalizeBulletMode(message.type) ?: return
         if (!DanmakuKinematics.isModeVisible(mode, currentConfig)) return
+        val displayText = formatDisplayContent(message)
+        if (displayText.isEmpty()) return
+
+        // Barrage flood coalescing: when queue backlog >= 16, drop duplicate non-SuperChat spam
+        // if >= 2 identical displayText items were already enqueued within the last 450 ms.
+        if (waitingQueue.size >= BURST_COALESCE_QUEUE_THRESHOLD &&
+            message.type != DanmakuType.SUPER_CHAT
+        ) {
+            var recentIdenticalCount = 0
+            for (i in 0 until recentEnqueueCount) {
+                val idx = (recentEnqueueHead - 1 - i + RECENT_ENQUEUE_HISTORY_SIZE) %
+                    RECENT_ENQUEUE_HISTORY_SIZE
+                val deltaMs = nowMs - recentEnqueueTimesMs[idx]
+                if (deltaMs in 0L..BURST_COALESCE_WINDOW_MS &&
+                    recentEnqueueTexts[idx] == displayText
+                ) {
+                    recentIdenticalCount++
+                    if (recentIdenticalCount >= BURST_COALESCE_MAX_DUPLICATES) {
+                        return
+                    }
+                }
+            }
+        }
+
+        recordRecentEnqueue(displayText, nowMs)
 
         if (waitingQueue.size >= DanmakuKinematics.MAX_PENDING_QUEUE) {
-            waitingQueue.removeFirst()
+            recycleQueuedBullet(waitingQueue.removeFirst())
         }
-        waitingQueue.addLast(QueuedMessage(message = message, enqueuedAtMs = nowMs))
+
+        val fillRgb = resolveFillColorRgb(message.type, message.colorRgb)
+        waitingQueue.addLast(
+            obtainQueuedBullet(
+                id = message.id,
+                mode = mode,
+                fillColorRgb = fillRgb,
+                displayText = displayText,
+                enqueuedAtMs = nowMs
+            )
+        )
     }
 
     /**
-     * Synchronizes viewport dimensions, font size, and [DanmakuConfig] in real time, immediately
-     * re-clamping lanes to `areaFraction`, filtering hidden modes, updating speeds, and trimming `maxOnScreen`.
+     * Backwards-compatible `(String) -> MeasuredGlyph<TPayload>` overload of [updateEnvironment].
      */
     fun updateEnvironment(
         viewportWidthPx: Float,
@@ -228,18 +417,74 @@ class DanmakuLaneAllocator<TPayload> {
         widthDp: Float,
         fontSizePx: Float,
         config: DanmakuConfig,
-        remeasureActive: ((String) -> MeasuredGlyph<TPayload>)? = null
+        remeasureActive: ((String) -> MeasuredGlyph<TPayload>)? = null,
+        strokeWidthPx: Float = config.strokeWidthDp.coerceAtLeast(0f)
+    ) {
+        updateEnvironmentInternal(
+            viewportWidthPx = viewportWidthPx,
+            viewportHeightPx = viewportHeightPx,
+            widthDp = widthDp,
+            fontSizePx = fontSizePx,
+            strokeWidthPx = strokeWidthPx,
+            config = config,
+            remeasureWithColor = null,
+            remeasureTextOnly = remeasureActive
+        )
+    }
+
+    /**
+     * Color-aware `(text: String, fillColorRgb: Int) -> MeasuredGlyph<TPayload>` overload of
+     * [updateEnvironment] for pre-baked sprite caches.
+     */
+    fun updateEnvironment(
+        viewportWidthPx: Float,
+        viewportHeightPx: Float,
+        widthDp: Float,
+        fontSizePx: Float,
+        config: DanmakuConfig,
+        strokeWidthPx: Float = config.strokeWidthDp.coerceAtLeast(0f),
+        remeasureActive: (text: String, fillColorRgb: Int) -> MeasuredGlyph<TPayload>
+    ) {
+        updateEnvironmentInternal(
+            viewportWidthPx = viewportWidthPx,
+            viewportHeightPx = viewportHeightPx,
+            widthDp = widthDp,
+            fontSizePx = fontSizePx,
+            strokeWidthPx = strokeWidthPx,
+            config = config,
+            remeasureWithColor = remeasureActive,
+            remeasureTextOnly = null
+        )
+    }
+
+    private fun updateEnvironmentInternal(
+        viewportWidthPx: Float,
+        viewportHeightPx: Float,
+        widthDp: Float,
+        fontSizePx: Float,
+        strokeWidthPx: Float,
+        config: DanmakuConfig,
+        remeasureWithColor: ((String, Int) -> MeasuredGlyph<TPayload>)?,
+        remeasureTextOnly: ((String) -> MeasuredGlyph<TPayload>)?
     ) {
         val prevWidth = this.viewportWidthPx
         val prevFontPx = this.fontSizePx
-        val fontChanged = kotlin.math.abs(prevFontPx - fontSizePx) > 0.5f
+        val prevStrokePx = this.strokeWidthPx
+
+        val safeFontPx = fontSizePx.coerceAtLeast(8f)
+        val safeStrokePx = strokeWidthPx.coerceAtLeast(0f)
+
+        val fontChanged = abs(prevFontPx - safeFontPx) > FONT_CHANGE_EPSILON
+        val strokeChanged = abs(prevStrokePx - safeStrokePx) > STROKE_CHANGE_EPSILON
+        val glyphStyleChanged = fontChanged || strokeChanged
         val widthChanged = prevWidth > 0f && viewportWidthPx > 0f &&
-            kotlin.math.abs(prevWidth - viewportWidthPx) > 1f
+            abs(prevWidth - viewportWidthPx) > 1f
 
         this.viewportWidthPx = viewportWidthPx
         this.viewportHeightPx = viewportHeightPx
         this.widthDp = widthDp.coerceAtLeast(120f)
-        this.fontSizePx = fontSizePx.coerceAtLeast(8f)
+        this.fontSizePx = safeFontPx
+        this.strokeWidthPx = safeStrokePx
         this.currentConfig = config
 
         if (!config.enabled) {
@@ -249,30 +494,37 @@ class DanmakuLaneAllocator<TPayload> {
 
         val metrics = DanmakuKinematics.computeLaneMetrics(
             viewportHeightPx = viewportHeightPx,
-            fontSizePx = this.fontSizePx,
+            fontSizePx = safeFontPx,
             areaFraction = config.areaFraction
         )
         currentLaneMetrics = metrics
+        ensureLaneCapacity(metrics.laneCount)
 
-        // Update or prune active bullets dynamically
-        val iterator = _activeBullets.iterator()
-        while (iterator.hasNext()) {
-            val bullet = iterator.next()
-            if (!DanmakuKinematics.isModeVisible(bullet.mode, config)) {
-                iterator.remove()
+        // Indexed O(N) in-place compaction & live remeasurement (0 Iterator allocations)
+        var writeIdx = 0
+        val activeSize = _activeBullets.size
+        for (readIdx in 0 until activeSize) {
+            val bullet = _activeBullets[readIdx]
+            if (!DanmakuKinematics.isModeVisible(bullet.mode, config) ||
+                bullet.lane >= metrics.laneCount
+            ) {
+                recycleBullet(bullet)
                 continue
             }
-            if (bullet.lane >= metrics.laneCount) {
-                // Strictly respect shrunk areaFraction immediately by pruning bullets outside allowed lanes
-                iterator.remove()
-                continue
+
+            if (glyphStyleChanged) {
+                val measured = when {
+                    remeasureWithColor != null -> remeasureWithColor(bullet.text, bullet.fillColorRgb)
+                    remeasureTextOnly != null -> remeasureTextOnly(bullet.text)
+                    else -> null
+                }
+                if (measured != null) {
+                    bullet.widthPx = measured.widthPx
+                    bullet.heightPx = measured.heightPx
+                    bullet.payload = measured.payload
+                }
             }
-            if (fontChanged && remeasureActive != null) {
-                val measured = remeasureActive(bullet.text)
-                bullet.widthPx = measured.widthPx
-                bullet.heightPx = measured.heightPx
-                bullet.payload = measured.payload
-            }
+
             bullet.y = bullet.lane * metrics.laneHeightPx +
                 max(0f, (metrics.laneHeightPx - bullet.heightPx) * 0.5f)
 
@@ -292,100 +544,249 @@ class DanmakuLaneAllocator<TPayload> {
             } else {
                 bullet.x = (viewportWidthPx - bullet.widthPx) * 0.5f
             }
+
+            if (writeIdx != readIdx) {
+                _activeBullets[writeIdx] = bullet
+            }
+            writeIdx++
+        }
+        for (i in activeSize - 1 downTo writeIdx) {
+            _activeBullets.removeAt(i)
         }
 
+        // Trim oldest bullets in a single O(N) pass if maxOnScreen decreased
         val cap = config.maxOnScreen.coerceAtLeast(1)
-        while (_activeBullets.size > cap) {
-            _activeBullets.removeAt(0)
+        if (_activeBullets.size > cap) {
+            val dropCount = _activeBullets.size - cap
+            for (i in 0 until dropCount) {
+                recycleBullet(_activeBullets[i])
+            }
+            for (i in 0 until cap) {
+                _activeBullets[i] = _activeBullets[i + dropCount]
+            }
+            for (i in _activeBullets.size - 1 downTo cap) {
+                _activeBullets.removeAt(i)
+            }
         }
+
+        var scrolling = 0
+        for (i in 0 until _activeBullets.size) {
+            if (_activeBullets[i].mode == DanmakuType.SCROLL) {
+                scrolling++
+            }
+        }
+        activeScrollingCount = scrolling
     }
 
     /**
-     * Advances active bullets by [dtSec] and spawns waiting bullets into collision-free lanes.
+     * Backwards-compatible `(String) -> MeasuredGlyph<TPayload>` overload of [stepFrame].
+     *
+     * @return `true` if visual positions, expirations, or newly spawned bullets changed on this step.
      */
     fun stepFrame(
         dtSec: Float,
         nowMs: Long,
+        maxSpawnsPerFrame: Int = Int.MAX_VALUE,
         measurer: (String) -> MeasuredGlyph<TPayload>
-    ) {
-        if (!currentConfig.enabled || viewportWidthPx <= 0f || viewportHeightPx <= 0f) return
+    ): Boolean {
+        return stepFrameInternal(
+            dtSec = dtSec,
+            nowMs = nowMs,
+            maxSpawnsPerFrame = maxSpawnsPerFrame,
+            measurerWithColor = null,
+            measurerTextOnly = measurer
+        )
+    }
 
+    /**
+     * Color-aware `(text: String, fillColorRgb: Int) -> MeasuredGlyph<TPayload>` overload of [stepFrame].
+     *
+     * @return `true` if visual positions, expirations, or newly spawned bullets changed on this step.
+     */
+    fun stepFrame(
+        dtSec: Float,
+        nowMs: Long,
+        maxSpawnsPerFrame: Int = Int.MAX_VALUE,
+        measurer: (text: String, fillColorRgb: Int) -> MeasuredGlyph<TPayload>
+    ): Boolean {
+        return stepFrameInternal(
+            dtSec = dtSec,
+            nowMs = nowMs,
+            maxSpawnsPerFrame = maxSpawnsPerFrame,
+            measurerWithColor = measurer,
+            measurerTextOnly = null
+        )
+    }
+
+    private fun stepFrameInternal(
+        dtSec: Float,
+        nowMs: Long,
+        maxSpawnsPerFrame: Int,
+        measurerWithColor: ((String, Int) -> MeasuredGlyph<TPayload>)?,
+        measurerTextOnly: ((String) -> MeasuredGlyph<TPayload>)?
+    ): Boolean {
+        if (!currentConfig.enabled || viewportWidthPx <= 0f || viewportHeightPx <= 0f) {
+            return false
+        }
+
+        var visualChanged = false
         val clampedDt = dtSec.coerceIn(0f, 0.1f)
         if (clampedDt > 0f && _activeBullets.isNotEmpty()) {
-            val it = _activeBullets.iterator()
-            while (it.hasNext()) {
-                val b = it.next()
+            var writeIdx = 0
+            var scrollingCount = 0
+            val activeSize = _activeBullets.size
+            for (readIdx in 0 until activeSize) {
+                val b = _activeBullets[readIdx]
+                var keep = true
                 if (b.mode == DanmakuType.SCROLL) {
                     b.x -= b.speedPxPerSec * clampedDt
                     if (b.x + b.widthPx < -4f) {
-                        it.remove()
+                        keep = false
+                    } else {
+                        visualChanged = true
                     }
+                    if (keep) scrollingCount++
                 } else {
                     b.elapsedSec += clampedDt
                     if (b.elapsedSec >= DanmakuKinematics.FIXED_BULLET_DURATION_SEC) {
-                        it.remove()
+                        keep = false
                     }
                 }
+                if (keep) {
+                    if (writeIdx != readIdx) {
+                        _activeBullets[writeIdx] = b
+                    }
+                    writeIdx++
+                } else {
+                    visualChanged = true
+                    recycleBullet(b)
+                }
             }
+            for (i in activeSize - 1 downTo writeIdx) {
+                _activeBullets.removeAt(i)
+            }
+            activeScrollingCount = scrollingCount
         }
 
-        spawnWaitingBullets(nowMs, measurer)
+        val spawnedCount = spawnWaitingBullets(
+            nowMs = nowMs,
+            maxSpawnsPerFrame = maxSpawnsPerFrame,
+            measurerWithColor = measurerWithColor,
+            measurerTextOnly = measurerTextOnly
+        )
+        if (spawnedCount > 0) {
+            visualChanged = true
+        }
+        return visualChanged
     }
 
     private fun spawnWaitingBullets(
         nowMs: Long,
-        measurer: (String) -> MeasuredGlyph<TPayload>
-    ) {
-        if (waitingQueue.isEmpty()) return
+        maxSpawnsPerFrame: Int,
+        measurerWithColor: ((String, Int) -> MeasuredGlyph<TPayload>)?,
+        measurerTextOnly: ((String) -> MeasuredGlyph<TPayload>)?
+    ): Int {
+        if (waitingQueue.isEmpty()) return 0
+        val safeMaxSpawns = maxSpawnsPerFrame.coerceAtLeast(0)
         val maxOnScreen = currentConfig.maxOnScreen.coerceAtLeast(1)
-        if (_activeBullets.size >= maxOnScreen) return
 
         val metrics = currentLaneMetrics
-        val laneCount = metrics.laneCount
+        val laneCount = metrics.laneCount.coerceAtLeast(1)
+        ensureLaneCapacity(laneCount)
 
-        // Snapshot rightmost scrolling bullet per lane in O(active)
-        val laneRightmost = arrayOfNulls<DanmakuKinematics.ScrollBulletSnapshot>(laneCount)
-        val topLaneOccupied = BooleanArray(laneCount)
-        val bottomLaneOccupied = BooleanArray(laneCount)
+        for (lane in 0 until laneCount) {
+            laneHasScroll[lane] = false
+            topLaneOccupied[lane] = false
+            bottomLaneOccupied[lane] = false
+        }
 
-        for (b in _activeBullets) {
-            if (b.lane !in 0 until laneCount) continue
+        for (i in 0 until _activeBullets.size) {
+            val b = _activeBullets[i]
+            val lane = b.lane
+            if (lane !in 0 until laneCount) continue
             when (b.mode) {
                 DanmakuType.SCROLL -> {
-                    val prev = laneRightmost[b.lane]
-                    if (prev == null || b.x + b.widthPx > prev.x + prev.width) {
-                        laneRightmost[b.lane] = DanmakuKinematics.ScrollBulletSnapshot(
-                            x = b.x,
-                            width = b.widthPx,
-                            speedPxPerSec = b.speedPxPerSec
-                        )
+                    val rightEdge = b.x + b.widthPx
+                    if (!laneHasScroll[lane] ||
+                        rightEdge > laneRightmostX[lane] + laneRightmostWidth[lane]
+                    ) {
+                        laneHasScroll[lane] = true
+                        laneRightmostX[lane] = b.x
+                        laneRightmostWidth[lane] = b.widthPx
+                        laneRightmostSpeed[lane] = b.speedPxPerSec
                     }
                 }
 
-                DanmakuType.TOP -> topLaneOccupied[b.lane] = true
-                DanmakuType.BOTTOM -> bottomLaneOccupied[b.lane] = true
+                DanmakuType.TOP -> topLaneOccupied[lane] = true
+                DanmakuType.BOTTOM -> bottomLaneOccupied[lane] = true
                 else -> Unit
             }
         }
 
-        val deferred = ArrayList<QueuedMessage>()
-        while (waitingQueue.isNotEmpty()) {
+        var openScrollEdgeLanes = 0
+        for (lane in 0 until laneCount) {
+            if (!laneHasScroll[lane] ||
+                laneRightmostX[lane] + laneRightmostWidth[lane] +
+                DanmakuKinematics.DEFAULT_SPAWN_GAP_PX <= viewportWidthPx
+            ) {
+                openScrollEdgeLanes++
+            }
+        }
+
+        val maxTopLane = min(max(0, laneCount / 2), laneCount - 1)
+        var openTopLanes = 0
+        for (lane in 0..maxTopLane) {
+            if (!topLaneOccupied[lane]) {
+                openTopLanes++
+            }
+        }
+
+        val minBottomLane = if (laneCount > 2) (laneCount / 2) + 1 else 0
+        var openBottomLanes = 0
+        for (lane in (laneCount - 1) downTo minBottomLane) {
+            if (!bottomLaneOccupied[lane]) {
+                openBottomLanes++
+            }
+        }
+
+        var spawnedThisFrame = 0
+        val initialQueueSize = waitingQueue.size
+        for (qIdx in 0 until initialQueueSize) {
             val item = waitingQueue.removeFirst()
             if (nowMs - item.enqueuedAtMs > DanmakuKinematics.QUEUE_STALE_TIMEOUT_MS) {
+                recycleQueuedBullet(item)
                 continue
             }
-            val mode = DanmakuKinematics.normalizeBulletMode(item.message.type) ?: continue
+            val mode = item.mode
             if (!DanmakuKinematics.isModeVisible(mode, currentConfig)) {
-                continue
-            }
-            if (_activeBullets.size >= maxOnScreen) {
-                deferred.add(item)
+                recycleQueuedBullet(item)
                 continue
             }
 
-            val displayText = formatDisplayContent(item.message)
-            if (displayText.isEmpty()) continue
-            val measured = measurer(displayText)
+            // Fast O(1) skip without calling measurer or findLane when frame spawn budget,
+            // screen bullet cap, or mode-specific entrance lanes are completely full!
+            if (spawnedThisFrame >= safeMaxSpawns ||
+                _activeBullets.size >= maxOnScreen ||
+                (mode == DanmakuType.SCROLL && openScrollEdgeLanes <= 0) ||
+                (mode == DanmakuType.TOP && openTopLanes <= 0) ||
+                (mode == DanmakuType.BOTTOM && openBottomLanes <= 0)
+            ) {
+                waitingQueue.addLast(item)
+                continue
+            }
+
+            val displayText = item.displayText
+            if (displayText.isEmpty()) {
+                recycleQueuedBullet(item)
+                continue
+            }
+
+            val fillRgb = item.fillColorRgb
+            val measured = if (measurerWithColor != null) {
+                measurerWithColor(displayText, fillRgb)
+            } else {
+                measurerTextOnly!!(displayText)
+            }
 
             val speed = if (mode == DanmakuType.SCROLL) {
                 DanmakuKinematics.computeScrollSpeedPxPerSec(
@@ -401,21 +802,15 @@ class DanmakuLaneAllocator<TPayload> {
             val lane = findLane(
                 mode = mode,
                 laneCount = laneCount,
-                newSpeed = speed,
-                laneRightmost = laneRightmost,
-                topOccupied = topLaneOccupied,
-                bottomOccupied = bottomLaneOccupied
+                maxTopLane = maxTopLane,
+                minBottomLane = minBottomLane,
+                newSpeed = speed
             )
             if (lane < 0) {
-                deferred.add(item)
+                waitingQueue.addLast(item)
                 continue
             }
 
-            val fillRgb = if (item.message.type == DanmakuType.SUPER_CHAT && item.message.colorRgb == 0xFFFFFF) {
-                0xFFD54F
-            } else {
-                item.message.colorRgb and 0xFFFFFF
-            }
             val outlineRgb = DanmakuKinematics.selectContrastOutlineRgb(fillRgb)
             val startX = if (mode == DanmakuType.SCROLL) {
                 viewportWidthPx
@@ -425,8 +820,8 @@ class DanmakuLaneAllocator<TPayload> {
             val y = lane * metrics.laneHeightPx +
                 max(0f, (metrics.laneHeightPx - measured.heightPx) * 0.5f)
 
-            val active = ActiveBullet(
-                id = item.message.id,
+            val active = obtainBullet(
+                id = item.id,
                 text = displayText,
                 mode = mode,
                 fillColorRgb = fillRgb,
@@ -441,40 +836,51 @@ class DanmakuLaneAllocator<TPayload> {
                 payload = measured.payload
             )
             _activeBullets.add(active)
+            recycleQueuedBullet(item)
+            spawnedThisFrame++
 
             when (mode) {
                 DanmakuType.SCROLL -> {
-                    laneRightmost[lane] = DanmakuKinematics.ScrollBulletSnapshot(
-                        x = startX,
-                        width = measured.widthPx,
-                        speedPxPerSec = speed
-                    )
+                    activeScrollingCount++
+                    laneHasScroll[lane] = true
+                    laneRightmostX[lane] = startX
+                    laneRightmostWidth[lane] = measured.widthPx
+                    laneRightmostSpeed[lane] = speed
+                    openScrollEdgeLanes = (openScrollEdgeLanes - 1).coerceAtLeast(0)
                 }
 
-                DanmakuType.TOP -> topLaneOccupied[lane] = true
-                DanmakuType.BOTTOM -> bottomLaneOccupied[lane] = true
+                DanmakuType.TOP -> {
+                    topLaneOccupied[lane] = true
+                    openTopLanes = (openTopLanes - 1).coerceAtLeast(0)
+                }
+
+                DanmakuType.BOTTOM -> {
+                    bottomLaneOccupied[lane] = true
+                    openBottomLanes = (openBottomLanes - 1).coerceAtLeast(0)
+                }
+
                 else -> Unit
             }
         }
 
-        for (rem in deferred) {
-            waitingQueue.addLast(rem)
-        }
+        return spawnedThisFrame
     }
 
     private fun findLane(
         mode: DanmakuType,
         laneCount: Int,
-        newSpeed: Float,
-        laneRightmost: Array<DanmakuKinematics.ScrollBulletSnapshot?>,
-        topOccupied: BooleanArray,
-        bottomOccupied: BooleanArray
+        maxTopLane: Int,
+        minBottomLane: Int,
+        newSpeed: Float
     ): Int {
         return when (mode) {
             DanmakuType.SCROLL -> {
                 for (lane in 0 until laneCount) {
                     if (DanmakuKinematics.canFitScrollLane(
-                            lastBullet = laneRightmost[lane],
+                            hasLastBullet = laneHasScroll[lane],
+                            lastX = laneRightmostX[lane],
+                            lastWidth = laneRightmostWidth[lane],
+                            lastSpeedPxPerSec = laneRightmostSpeed[lane],
                             viewportWidthPx = viewportWidthPx,
                             newSpeedPxPerSec = newSpeed
                         )
@@ -486,17 +892,15 @@ class DanmakuLaneAllocator<TPayload> {
             }
 
             DanmakuType.TOP -> {
-                val maxTopLane = max(0, laneCount / 2)
-                for (lane in 0..min(maxTopLane, laneCount - 1)) {
-                    if (!topOccupied[lane]) return lane
+                for (lane in 0..maxTopLane) {
+                    if (!topLaneOccupied[lane]) return lane
                 }
                 -1
             }
 
             DanmakuType.BOTTOM -> {
-                val minBottomLane = if (laneCount > 2) (laneCount / 2) + 1 else 0
                 for (lane in (laneCount - 1) downTo minBottomLane) {
-                    if (!bottomOccupied[lane]) return lane
+                    if (!bottomLaneOccupied[lane]) return lane
                 }
                 -1
             }
@@ -505,7 +909,143 @@ class DanmakuLaneAllocator<TPayload> {
         }
     }
 
+    private fun ensureLaneCapacity(laneCount: Int) {
+        if (laneCount <= laneArrayCapacity) return
+        var newCap = laneArrayCapacity
+        while (newCap < laneCount) {
+            newCap *= 2
+        }
+        laneArrayCapacity = newCap
+        laneHasScroll = BooleanArray(newCap)
+        laneRightmostX = FloatArray(newCap)
+        laneRightmostWidth = FloatArray(newCap)
+        laneRightmostSpeed = FloatArray(newCap)
+        topLaneOccupied = BooleanArray(newCap)
+        bottomLaneOccupied = BooleanArray(newCap)
+    }
+
+    private fun recordRecentEnqueue(displayText: String, nowMs: Long) {
+        recentEnqueueTexts[recentEnqueueHead] = displayText
+        recentEnqueueTimesMs[recentEnqueueHead] = nowMs
+        recentEnqueueHead = (recentEnqueueHead + 1) % RECENT_ENQUEUE_HISTORY_SIZE
+        if (recentEnqueueCount < RECENT_ENQUEUE_HISTORY_SIZE) {
+            recentEnqueueCount++
+        }
+    }
+
+    private fun obtainBullet(
+        id: Long,
+        text: String,
+        mode: DanmakuType,
+        fillColorRgb: Int,
+        outlineColorRgb: Int,
+        lane: Int,
+        x: Float,
+        y: Float,
+        widthPx: Float,
+        heightPx: Float,
+        speedPxPerSec: Float,
+        elapsedSec: Float,
+        payload: TPayload
+    ): ActiveBullet<TPayload> {
+        val poolSize = bulletPool.size
+        if (poolSize > 0) {
+            val recycled = bulletPool.removeAt(poolSize - 1)
+            recycled.populate(
+                id = id,
+                text = text,
+                mode = mode,
+                fillColorRgb = fillColorRgb,
+                outlineColorRgb = outlineColorRgb,
+                lane = lane,
+                x = x,
+                y = y,
+                widthPx = widthPx,
+                heightPx = heightPx,
+                speedPxPerSec = speedPxPerSec,
+                elapsedSec = elapsedSec,
+                payload = payload
+            )
+            return recycled
+        }
+        return ActiveBullet(
+            id = id,
+            text = text,
+            mode = mode,
+            fillColorRgb = fillColorRgb,
+            outlineColorRgb = outlineColorRgb,
+            lane = lane,
+            x = x,
+            y = y,
+            widthPx = widthPx,
+            heightPx = heightPx,
+            speedPxPerSec = speedPxPerSec,
+            elapsedSec = elapsedSec,
+            payload = payload
+        )
+    }
+
+    private fun recycleBullet(bullet: ActiveBullet<TPayload>) {
+        bullet.resetForPool()
+        if (bulletPool.size < MAX_BULLET_POOL_SIZE) {
+            bulletPool.add(bullet)
+        }
+    }
+
+    private fun obtainQueuedBullet(
+        id: Long,
+        mode: DanmakuType,
+        fillColorRgb: Int,
+        displayText: String,
+        enqueuedAtMs: Long
+    ): QueuedBullet {
+        val poolSize = queuedBulletPool.size
+        if (poolSize > 0) {
+            val recycled = queuedBulletPool.removeAt(poolSize - 1)
+            recycled.populate(
+                id = id,
+                mode = mode,
+                fillColorRgb = fillColorRgb,
+                displayText = displayText,
+                enqueuedAtMs = enqueuedAtMs
+            )
+            return recycled
+        }
+        return QueuedBullet(
+            id = id,
+            mode = mode,
+            fillColorRgb = fillColorRgb,
+            displayText = displayText,
+            enqueuedAtMs = enqueuedAtMs
+        )
+    }
+
+    private fun recycleQueuedBullet(item: QueuedBullet) {
+        item.resetForPool()
+        if (queuedBulletPool.size < DanmakuKinematics.MAX_PENDING_QUEUE) {
+            queuedBulletPool.add(item)
+        }
+    }
+
     companion object {
+        const val MAX_BULLET_POOL_SIZE: Int = 192
+        const val BURST_COALESCE_QUEUE_THRESHOLD: Int = 16
+        const val BURST_COALESCE_WINDOW_MS: Long = 450L
+        const val BURST_COALESCE_MAX_DUPLICATES: Int = 2
+
+        private const val RECENT_ENQUEUE_HISTORY_SIZE: Int = 256
+        private const val INITIAL_LANE_ARRAY_CAPACITY: Int = 32
+        private const val FONT_CHANGE_EPSILON: Float = 0.05f
+        private const val STROKE_CHANGE_EPSILON: Float = 0.01f
+
+        private fun resolveFillColorRgb(type: DanmakuType, colorRgb: Int): Int {
+            return if (type == DanmakuType.SUPER_CHAT && colorRgb == 0xFFFFFF) {
+                0xFFD54F
+            } else {
+                colorRgb and 0xFFFFFF
+            }
+        }
+
         fun formatDisplayContent(message: DanmakuMessage): String {
             val clean = message.content.replace('\n', ' ').replace('\r', ' ').trim()
             if (clean.isEmpty()) return ""

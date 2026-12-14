@@ -4,6 +4,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -16,20 +17,10 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
-import androidx.compose.ui.graphics.drawscope.Fill
-import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.TextLayoutResult
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.drawText
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -38,32 +29,38 @@ import io.github.kasuganobot.stream.core.model.DanmakuMessage
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * 120Hz high-refresh-rate Jetpack Compose Danmaku overlay driven by [withFrameNanos].
+ * 120Hz high-refresh-rate Jetpack Compose Danmaku overlay driven by [withFrameNanos] and
+ * pre-baked [ImageBitmap] sprites.
  *
  * Performance & Battery Architecture:
- * - Pre-measures each unique `(text, fontSizeSp)` once via an LRU [TextLayoutResult] cache so the
- *   120fps draw phase performs zero text shaping or Compose subcomposition.
- * - Automatically parks on a conflated wakeup channel with 0% CPU usage whenever no bullets are
- *   active or when [isPaused] / `!config.enabled`, waking on the very next vsync as soon as chat arrives.
- * - Responds instantaneously to live adjustments of [DanmakuConfig.areaFraction], [DanmakuConfig.opacity],
- *   [DanmakuConfig.fontSizeSp], [DanmakuConfig.speedFactor], [DanmakuConfig.strokeWidthDp], mode filters,
- *   and [DanmakuConfig.maxOnScreen].
+ * - Pre-bakes each unique `(text, fillColorRgb)` sprite once at opaque `alpha = 255` inside a
+ *   12 MB byte-bounded LRU [DanmakuSpriteCache], reducing the 120fps draw phase to a single
+ *   GPU texture quad blit (`drawImage`) per active bullet with zero per-frame text shaping.
+ * - Suppresses 120Hz VSYNC wakeups whenever only stationary `TOP`/`BOTTOM` bullets are visible
+ *   (sleeping on `withTimeoutOrNull(50L)`) and parks at 0% CPU when idle, paused, or disabled.
+ * - Releases 100% of cached sprite and bullet pool references when disabled or disposed so
+ *   non-playback memory footprint is 0 bytes.
  */
 @Composable
 fun DanmakuStage(
     messages: Flow<DanmakuMessage>,
     config: DanmakuConfig,
     isPaused: Boolean = false,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onActiveStateChanged: ((Boolean) -> Unit)? = null
 ) {
     val density = LocalDensity.current
-    val textMeasurer = rememberTextMeasurer(cacheSize = 0)
     val latestConfig by rememberUpdatedState(config)
+    val latestIsPaused by rememberUpdatedState(isPaused)
+    val latestOnActiveStateChanged by rememberUpdatedState(onActiveStateChanged)
 
-    val allocator = remember { DanmakuLaneAllocator<TextLayoutResult>() }
+    val allocator = remember { DanmakuLaneAllocator<ImageBitmap>() }
+    val spriteCache = remember { DanmakuSpriteCache() }
     val wakeSignal = remember { Channel<Unit>(Channel.CONFLATED) }
+    val activeStateEmitter = remember { ActiveStateEmitter() }
 
     var stageSize by remember { mutableStateOf(IntSize.Zero) }
     var frameTick by remember { mutableIntStateOf(0) }
@@ -75,96 +72,136 @@ fun DanmakuStage(
         if (stageSize.width > 0) stageSize.width.toDp().value else DanmakuKinematics.BASE_WIDTH_DP
     }
 
-    // Bounded LRU cache of pre-measured TextLayoutResults invalidated on fontSize/density change
-    val glyphCache = remember(clampedFontSp, density.density, density.fontScale) {
-        object : LinkedHashMap<String, DanmakuLaneAllocator.MeasuredGlyph<TextLayoutResult>>(
-            256,
-            0.75f,
-            true
-        ) {
-            override fun removeEldestEntry(
-                eldest: MutableMap.MutableEntry<String, DanmakuLaneAllocator.MeasuredGlyph<TextLayoutResult>>?
-            ): Boolean = size > MAX_GLYPH_CACHE_ENTRIES
-        }
-    }
-
-    val measureBullet: (String) -> DanmakuLaneAllocator.MeasuredGlyph<TextLayoutResult> =
-        remember(textMeasurer, glyphCache, clampedFontSp) {
-            { text: String ->
-                glyphCache.getOrPut(text) {
-                    val result = textMeasurer.measure(
-                        text = AnnotatedString(text),
-                        style = TextStyle(
-                            fontSize = clampedFontSp.sp,
-                            fontWeight = FontWeight.Bold
-                        ),
-                        maxLines = 1,
-                        softWrap = false
-                    )
-                    DanmakuLaneAllocator.MeasuredGlyph(
-                        widthPx = result.size.width.toFloat().coerceAtLeast(1f),
-                        heightPx = result.size.height.toFloat().coerceAtLeast(1f),
-                        payload = result
-                    )
-                }
+    val measureBullet: (String, Int) -> DanmakuLaneAllocator.MeasuredGlyph<ImageBitmap> =
+        remember(spriteCache) {
+            { text: String, fillColorRgb: Int ->
+                spriteCache.getOrBake(text = text, fillColorRgb = fillColorRgb)
             }
         }
 
-    // Apply live DanmakuConfig & viewport updates immediately
-    SideEffect {
-        allocator.updateEnvironment(
-            viewportWidthPx = stageSize.width.toFloat(),
-            viewportHeightPx = stageSize.height.toFloat(),
-            widthDp = widthDp,
-            fontSizePx = fontSizePx,
-            config = config,
-            remeasureActive = measureBullet
-        )
-        if (config.enabled && allocator.hasWork) {
-            wakeSignal.trySend(Unit)
+    // Release 100% of sprite RAM and notify inactive state when DanmakuStage leaves composition
+    DisposableEffect(Unit) {
+        onDispose {
+            spriteCache.clear()
+            allocator.clear()
+            activeStateEmitter.emit(false, latestOnActiveStateChanged)
         }
     }
 
-    // Collect incoming real-time danmaku stream
-    LaunchedEffect(messages) {
-        messages.collect { msg ->
-            if (latestConfig.enabled) {
-                allocator.enqueue(msg, System.currentTimeMillis())
+    // Apply live DanmakuConfig, font/stroke sizing, & viewport updates immediately
+    SideEffect {
+        if (!config.enabled) {
+            spriteCache.clear()
+            allocator.clear()
+            activeStateEmitter.emit(false, latestOnActiveStateChanged)
+        } else {
+            spriteCache.configure(
+                fontSizePx = fontSizePx,
+                strokeWidthPx = strokeWidthPx
+            )
+            allocator.updateEnvironment(
+                viewportWidthPx = stageSize.width.toFloat(),
+                viewportHeightPx = stageSize.height.toFloat(),
+                widthDp = widthDp,
+                fontSizePx = fontSizePx,
+                config = config,
+                strokeWidthPx = strokeWidthPx,
+                remeasureActive = measureBullet
+            )
+            if (!isPaused && allocator.hasWork) {
                 wakeSignal.trySend(Unit)
             }
         }
     }
 
-    // 120Hz VSYNC animation loop with automatic zero-CPU idle suspension
+    // Collect incoming real-time danmaku stream using monotonic timestamps, dropping while paused/disabled
+    LaunchedEffect(messages) {
+        messages.collect { msg ->
+            if (!latestIsPaused && latestConfig.enabled) {
+                val nowMonoMs = System.nanoTime() / NANOS_PER_MILLI
+                allocator.enqueue(msg, nowMonoMs)
+                if (allocator.hasWork) {
+                    wakeSignal.trySend(Unit)
+                }
+            }
+        }
+    }
+
+    // 120Hz VSYNC animation loop with stationary-bullet VSYNC suppression & zero-CPU idle suspension
     LaunchedEffect(config.enabled, isPaused, stageSize) {
         if (!config.enabled) {
+            spriteCache.clear()
             allocator.clear()
+            activeStateEmitter.emit(false, latestOnActiveStateChanged)
             frameTick += 1
             return@LaunchedEffect
         }
         if (isPaused || stageSize.width <= 0 || stageSize.height <= 0) {
+            activeStateEmitter.emit(false, latestOnActiveStateChanged)
             return@LaunchedEffect
         }
 
         while (isActive) {
             if (!allocator.hasWork) {
+                activeStateEmitter.emit(false, latestOnActiveStateChanged)
                 wakeSignal.receive()
             }
+
             var lastFrameNanos = 0L
+            var lastStepChanged = true
             while (isActive && allocator.hasWork) {
-                withFrameNanos { frameTimeNanos ->
-                    val dtSec = if (lastFrameNanos == 0L) {
-                        0f
-                    } else {
-                        ((frameTimeNanos - lastFrameNanos).coerceIn(0L, 100_000_000L)) / 1_000_000_000f
+                if (!allocator.hasScrollingBullets &&
+                    (allocator.queuedCount == 0 || !lastStepChanged)
+                ) {
+                    // Only stationary TOP/BOTTOM bullets are visible: sleep instead of spinning 120Hz VSYNC
+                    activeStateEmitter.emit(false, latestOnActiveStateChanged)
+                    val sleepStartNanos = if (lastFrameNanos != 0L) lastFrameNanos else System.nanoTime()
+                    val woken = withTimeoutOrNull(STATIONARY_SLEEP_TIMEOUT_MS) {
+                        wakeSignal.receive()
                     }
-                    lastFrameNanos = frameTimeNanos
-                    allocator.stepFrame(
+                    val nowNanos = System.nanoTime()
+                    val dtSec = ((nowNanos - sleepStartNanos).coerceIn(0L, MAX_FRAME_DELTA_NANOS)) /
+                        NANOS_PER_SECOND_FLOAT
+                    lastFrameNanos = nowNanos
+                    val visualChanged = allocator.stepFrame(
                         dtSec = dtSec,
-                        nowMs = System.currentTimeMillis(),
+                        nowMs = nowNanos / NANOS_PER_MILLI,
+                        maxSpawnsPerFrame = MAX_SPAWNS_PER_FRAME,
                         measurer = measureBullet
                     )
-                    frameTick += 1
+                    lastStepChanged = visualChanged || (woken != null && allocator.queuedCount > 0)
+                    if (visualChanged) {
+                        frameTick += 1
+                    }
+                    if (allocator.hasScrollingBullets) {
+                        activeStateEmitter.emit(true, latestOnActiveStateChanged)
+                    }
+                } else {
+                    if (allocator.hasScrollingBullets) {
+                        activeStateEmitter.emit(true, latestOnActiveStateChanged)
+                    }
+                    withFrameNanos { frameTimeNanos ->
+                        val dtSec = if (lastFrameNanos == 0L) {
+                            0f
+                        } else {
+                            ((frameTimeNanos - lastFrameNanos).coerceIn(0L, MAX_FRAME_DELTA_NANOS)) /
+                                NANOS_PER_SECOND_FLOAT
+                        }
+                        lastFrameNanos = frameTimeNanos
+                        val visualChanged = allocator.stepFrame(
+                            dtSec = dtSec,
+                            nowMs = frameTimeNanos / NANOS_PER_MILLI,
+                            maxSpawnsPerFrame = MAX_SPAWNS_PER_FRAME,
+                            measurer = measureBullet
+                        )
+                        lastStepChanged = visualChanged
+                        if (visualChanged) {
+                            frameTick += 1
+                        }
+                    }
+                    if (allocator.hasScrollingBullets) {
+                        activeStateEmitter.emit(true, latestOnActiveStateChanged)
+                    }
                 }
             }
         }
@@ -182,22 +219,12 @@ fun DanmakuStage(
     ) {
         if (config.enabled) {
             val effectiveOpacity = config.opacity.coerceIn(0.1f, 1.0f)
-            val strokeDrawStyle = remember(strokeWidthPx) {
-                if (strokeWidthPx > 0.05f) {
-                    Stroke(
-                        width = strokeWidthPx * 2f,
-                        join = StrokeJoin.Round,
-                        cap = StrokeCap.Round
-                    )
-                } else {
-                    null
-                }
-            }
 
             Canvas(modifier = Modifier.fillMaxSize()) {
-                // Subscribe to 120Hz frame ticks
                 val tick = frameTick
-                if (tick < 0 || size.width <= 0f || size.height <= 0f) return@Canvas
+                if (tick < 0 || !config.enabled || size.width <= 0f || size.height <= 0f) {
+                    return@Canvas
+                }
 
                 val bullets = allocator.activeBullets
                 if (bullets.isEmpty()) return@Canvas
@@ -211,30 +238,12 @@ fun DanmakuStage(
                     right = size.width,
                     bottom = clipBottom
                 ) {
-                    for (i in bullets.indices) {
+                    for (i in 0 until bullets.size) {
                         val bullet = bullets[i]
-                        val topLeft = Offset(bullet.x, bullet.y)
-
-                        // 1. Luminance-aware contrast outline pass (alpha matched to config.opacity)
-                        if (strokeDrawStyle != null) {
-                            val outlineColor = Color(0xFF000000L or (bullet.outlineColorRgb.toLong() and 0xFFFFFFL))
-                            drawText(
-                                textLayoutResult = bullet.payload,
-                                color = outlineColor,
-                                topLeft = topLeft,
-                                alpha = effectiveOpacity,
-                                drawStyle = strokeDrawStyle
-                            )
-                        }
-
-                        // 2. Crisp glyph fill pass (alpha matched to config.opacity)
-                        val fillColor = Color(0xFF000000L or (bullet.fillColorRgb.toLong() and 0xFFFFFFL))
-                        drawText(
-                            textLayoutResult = bullet.payload,
-                            color = fillColor,
-                            topLeft = topLeft,
-                            alpha = effectiveOpacity,
-                            drawStyle = Fill
+                        drawImage(
+                            image = bullet.payload,
+                            topLeft = Offset(bullet.x, bullet.y),
+                            alpha = effectiveOpacity
                         )
                     }
                 }
@@ -243,4 +252,23 @@ fun DanmakuStage(
     }
 }
 
-private const val MAX_GLYPH_CACHE_ENTRIES = 256
+private class ActiveStateEmitter {
+    private var lastEmitted: Boolean? = null
+
+    fun emit(active: Boolean, callback: ((Boolean) -> Unit)?) {
+        if (callback == null) {
+            lastEmitted = active
+            return
+        }
+        if (lastEmitted != active) {
+            lastEmitted = active
+            callback(active)
+        }
+    }
+}
+
+private const val MAX_SPAWNS_PER_FRAME: Int = 6
+private const val STATIONARY_SLEEP_TIMEOUT_MS: Long = 50L
+private const val NANOS_PER_MILLI: Long = 1_000_000L
+private const val MAX_FRAME_DELTA_NANOS: Long = 100_000_000L
+private const val NANOS_PER_SECOND_FLOAT: Float = 1_000_000_000f
