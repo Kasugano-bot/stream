@@ -616,7 +616,11 @@ class DouyuExtractor(
             candidateUrls = candidateUrls,
             headers = streamHeaders,
             format = format,
-            expiresAtEpochSec = nowEpochSec + STREAM_TTL_SAFE_SECONDS
+            expiresAtEpochSec = resolveExpiresAtEpochSec(
+                playUrl = playUrl,
+                nowEpochSec = nowEpochSec,
+                streamCookie = streamCookie
+            )
         )
     }
 
@@ -705,7 +709,11 @@ class DouyuExtractor(
             candidateUrls = candidateUrls,
             headers = streamHeaders,
             format = format,
-            expiresAtEpochSec = (System.currentTimeMillis() / 1000L) + STREAM_TTL_SAFE_SECONDS
+            expiresAtEpochSec = resolveExpiresAtEpochSec(
+                playUrl = streamUrl,
+                nowEpochSec = System.currentTimeMillis() / 1000L,
+                streamCookie = streamCookie
+            )
         )
     }
 
@@ -838,7 +846,8 @@ class DouyuExtractor(
     }
 
     companion object {
-        const val STREAM_TTL_SAFE_SECONDS = 290L
+        const val ANONYMOUS_STREAM_TTL_SECONDS = 300L
+        const val STREAM_TTL_SAFE_SECONDS = 300L
         const val DEFAULT_BACKBONE_CDN = "hw-h5"
         private const val COVER_PREFIX = "https://rpic.douyucdn.cn/"
         private const val AVATAR_PREFIX = "https://apic.douyucdn.cn/upload/"
@@ -1131,6 +1140,24 @@ class DouyuExtractor(
                 "$url&expire=0"
             } else {
                 url
+            }
+        }
+
+        internal fun resolveExpiresAtEpochSec(
+            playUrl: String,
+            nowEpochSec: Long,
+            streamCookie: String
+        ): Long? {
+            val expireParam = playUrl.toHttpUrlOrNull()
+                ?.queryParameterValues("expire")
+                ?.lastOrNull { !it.isNullOrBlank() }
+                ?.trim()
+                ?.toLongOrNull()
+
+            return when {
+                expireParam != null && expireParam > 1_000_000_000L -> expireParam
+                expireParam != null && expireParam in 1L..86_400L -> nowEpochSec + expireParam
+                else -> if (streamCookie.isBlank()) nowEpochSec + ANONYMOUS_STREAM_TTL_SECONDS else null
             }
         }
 

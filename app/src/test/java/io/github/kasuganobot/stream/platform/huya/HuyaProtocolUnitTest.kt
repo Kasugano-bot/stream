@@ -2,23 +2,39 @@ package io.github.kasuganobot.stream.platform.huya
 
 import io.github.kasuganobot.stream.core.model.DanmakuEvent
 import io.github.kasuganobot.stream.core.model.DanmakuType
+import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.LiveStatus
+import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.StreamFormat
 import io.github.kasuganobot.stream.core.model.StreamQuality
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
+import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okio.ByteString
+import okio.ByteString.Companion.toByteString
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.net.UnknownHostException
+import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.PI
@@ -639,10 +655,239 @@ class HuyaProtocolUnitTest {
         assertEquals(stream.candidateUrls.size, seqIds.size)
         assertEquals("Every candidate URL must have a distinct single-use seqid", seqIds.size, seqIds.toSet().size)
 
-        // 6) Advancing clock past 3_000ms refreshes mp.huya.com snapshot
+        // 6) Verify resolveQualityIdForRank reuses 3s snapshot cache with 0 extra mp.huya.com requests
+        assertEquals("4000", extractor.resolveQualityIdForRank("60066", 1))
+        assertEquals(1, profileCalls.get())
+
+        // 7) Advancing clock past 3_000ms refreshes mp.huya.com snapshot
         fakeClockMs.addAndGet(3_100L)
         val refreshedDetail = extractor.getRoomDetail("60066").getOrThrow()
         assertEquals("60066", refreshedDetail.realRoomId)
         assertEquals(2, profileCalls.get())
+    }
+
+    @Test
+    fun extractor_prefetchesUniqueWupTokensConcurrentlyInParallel() = runBlocking {
+        val wupBarrier = CountDownLatch(4)
+        val allFourConcurrent = AtomicInteger(0)
+
+        val profileRoomJson = """
+            {
+              "status": 200,
+              "data": {
+                "liveStatus": "ON",
+                "realLiveStatus": "ON",
+                "chTopId": 88888888,
+                "subChId": 88888888,
+                "profileInfo": {"uid": 1867489698, "yyid": 2120076550, "nick": "并发测试", "profileRoom": 88001},
+                "liveData": {
+                  "profileRoom": 88001,
+                  "uid": 1867489698,
+                  "bitRate": 20000,
+                  "introduction": "并行WUP预取验证",
+                  "bitRateInfo": "[{\"sDisplayName\":\"原画\",\"iBitRate\":0,\"iCodecType\":0}]"
+                },
+                "stream": {
+                  "baseSteamInfoList": [
+                    {"sCdnType": "TX", "iWebPriorityRate": 90, "sFlvUrl": "http://tx.flv.huya.com/src", "sStreamName": "s88001-imgplus", "lChannelId": 88888888, "sFlvAntiCode": "wsTime=1&fm=RFdxOEJjSjNoNkRKdDZUWV8kMF8kMV8kMl8kMw%3D%3D&fs=bgct"},
+                    {"sCdnType": "AL", "iWebPriorityRate": 80, "sFlvUrl": "http://al.flv.huya.com/src", "sStreamName": "s88001-imgplus", "lChannelId": 88888888, "sFlvAntiCode": "wsTime=1&fm=RFdxOEJjSjNoNkRKdDZUWV8kMF8kMV8kMl8kMw%3D%3D&fs=bgct"},
+                    {"sCdnType": "HS", "iWebPriorityRate": 70, "sFlvUrl": "http://hs.flv.huya.com/src", "sStreamName": "s88001-imgplus", "lChannelId": 88888888, "sFlvAntiCode": "wsTime=1&fm=RFdxOEJjSjNoNkRKdDZUWV8kMF8kMV8kMl8kMw%3D%3D&fs=bgct"},
+                    {"sCdnType": "HW", "iWebPriorityRate": 60, "sFlvUrl": "http://hw.flv.huya.com/src", "sStreamName": "s88001-imgplus", "lChannelId": 88888888, "sFlvAntiCode": "wsTime=1&fm=RFdxOEJjSjNoNkRKdDZUWV8kMF8kMV8kMl8kMw%3D%3D&fs=bgct"}
+                  ]
+                }
+              }
+            }
+        """.trimIndent()
+
+        val mockClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                when (req.url.host) {
+                    "mp.huya.com" -> Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(profileRoomJson.toResponseBody("application/json".toMediaType()))
+                        .build()
+                    "wup.huya.com" -> {
+                        wupBarrier.countDown()
+                        if (wupBarrier.await(2, TimeUnit.SECONDS)) {
+                            allFourConcurrent.incrementAndGet()
+                        }
+                        val wupToken =
+                            "wsSecret=w&wsTime=6b1fae50&fm=RFdxOEJjSjNoNkRKdDZUWV8kMF8kMV8kMl8kMw%3D%3D&ctype=huya_pc_exe&fs=gctex"
+                        val tRsp = HuyaTarsCodec.buildStructPayload(0) { w ->
+                            w.writeString(0, wupToken)
+                            w.writeInt(1, 7200)
+                        }
+                        val tupBytes = HuyaTarsCodec.encodeTup3Request(
+                            servantName = "liveui",
+                            funcName = "getCdnTokenInfoEx",
+                            attributes = mapOf("tRsp" to tRsp),
+                            requestId = 1,
+                            status = mapOf("STATUS_RESULT_CODE" to "0")
+                        )
+                        Response.Builder()
+                            .request(req)
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .body(tupBytes.toResponseBody("application/octet-stream".toMediaType()))
+                            .build()
+                    }
+                    else -> throw AssertionError("Unexpected host: ${req.url.host}")
+                }
+            }
+            .build()
+
+        val extractor = HuyaExtractor(httpClient = mockClient, clockMs = { 1_797_248_000_000L })
+        val stream = extractor.resolvePlayableStream("88001").getOrThrow()
+
+        assertEquals(
+            "All 4 unique CDN WUP requests must arrive concurrently at the barrier (1x RTT)",
+            4,
+            allFourConcurrent.get()
+        )
+        assertEquals(listOf("TX", "AL", "HS", "HW"), stream.lines.map { it.id })
+    }
+
+    @Test
+    fun danmakuClient_neverDropsSynchronousOnFailureOrOnOpenAndCancelsScopeOnDisconnectRestart() = runBlocking {
+        val wsAttempts = AtomicInteger(0)
+        val staleCloseReasons = Collections.synchronizedList(ArrayList<String>())
+        val sentBinaryFrames = Collections.synchronizedList(ArrayList<ByteString>())
+
+        val messageNotice = HuyaTarsCodec.buildBytes { m ->
+            m.writeStruct(0) { sender ->
+                sender.writeLong(0, 2_367_547_387L)
+                sender.writeLong(1, 2_367_547_387L)
+                sender.writeString(2, "秒连测试员")
+            }
+            m.writeString(3, "零竞态弹幕抵达！")
+        }
+        val push1400 = HuyaTarsCodec.buildBytes { p ->
+            p.writeInt(0, 0)
+            p.writeLong(1, 1400L)
+            p.writeBytes(2, messageNotice)
+        }
+        val chatFrame = HuyaTarsCodec.buildBytes { cmd ->
+            cmd.writeInt(0, HuyaDanmakuClient.CMD_S2C_MSG_PUSH)
+            cmd.writeBytes(1, push1400)
+        }.toByteString()
+
+        val syncRaceHttpClient = object : OkHttpClient() {
+            override fun newWebSocket(request: Request, listener: WebSocketListener): WebSocket {
+                val attempt = wsAttempts.incrementAndGet()
+                val fakeWs = object : WebSocket {
+                    override fun request(): Request = request
+                    override fun queueSize(): Long = 0L
+                    override fun send(text: String): Boolean = true
+                    override fun send(bytes: ByteString): Boolean {
+                        sentBinaryFrames.add(bytes)
+                        return true
+                    }
+                    override fun close(code: Int, reason: String?): Boolean {
+                        if (reason == "Stale socket") {
+                            staleCloseReasons.add(reason)
+                        }
+                        return true
+                    }
+                    override fun cancel() {}
+                }
+
+                if (attempt == 1) {
+                    // Fire onFailure SYNCHRONOUSLY before newWebSocket returns!
+                    // Old buggy code saw webSocket !== activeWebSocket and silently dropped reconnect.
+                    listener.onFailure(
+                        fakeWs,
+                        UnknownHostException("Unable to resolve host cdnws.api.huya.com: EAI_NODATA"),
+                        null
+                    )
+                } else {
+                    // Fire onOpen + onMessage SYNCHRONOUSLY before newWebSocket returns!
+                    // Old buggy code saw webSocket !== activeWebSocket and closed socket as "Stale socket".
+                    val fakeResponse = Response.Builder()
+                        .request(request)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(101)
+                        .message("Switching Protocols")
+                        .body(ByteArray(0).toResponseBody(null))
+                        .build()
+                    listener.onOpen(fakeWs, fakeResponse)
+                    listener.onMessage(fakeWs, chatFrame)
+                }
+                return fakeWs
+            }
+        }
+
+        val room = LiveRoom(
+            platform = Platform.HUYA,
+            roomId = "60066",
+            realRoomId = "60066",
+            title = "Race Test",
+            streamerName = "Tester",
+            viewerCount = 88_888L,
+            extraData = mapOf(
+                "lChannelId" to "1346609715",
+                "lSubChannelId" to "1346609715",
+                "lYyid" to "1486578378"
+            )
+        )
+
+        val client = HuyaDanmakuClient(
+            room = room,
+            httpClient = syncRaceHttpClient,
+            heartbeatIntervalMs = 60_000L,
+            baseReconnectDelayMs = 20L
+        )
+        assertFalse("Scope must not be allocated before connect()", client.isScopeActiveForTest)
+
+        val events = Collections.synchronizedList(ArrayList<DanmakuEvent>())
+        val firstSessionMessageReady = CompletableDeferred<Unit>()
+        val secondSessionConnected = CompletableDeferred<Unit>()
+        val phase = AtomicInteger(1)
+
+        val collectJob = launch(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
+            client.events.collect { ev ->
+                events.add(ev)
+                if (phase.get() == 1 && ev is DanmakuEvent.Message) {
+                    firstSessionMessageReady.complete(Unit)
+                } else if (phase.get() == 2 && ev is DanmakuEvent.Connected) {
+                    secondSessionConnected.complete(Unit)
+                }
+            }
+        }
+
+        client.connect()
+        assertTrue("Scope must be active after connect()", client.isScopeActiveForTest)
+
+        withTimeout(3_000L) {
+            firstSessionMessageReady.await()
+        }
+
+        assertEquals("Synchronous onOpen must NEVER close healthy socket as Stale socket", emptyList<String>(), staleCloseReasons)
+        assertEquals("Attempt 1 synchronous failure must schedule Attempt 2 reconnect", 2, wsAttempts.get())
+        assertTrue(events.any { it is DanmakuEvent.Error })
+        assertTrue(events.any { it is DanmakuEvent.Connected })
+        assertTrue(events.any { it is DanmakuEvent.Popularity && it.count == 88_888L })
+        assertEquals(2, sentBinaryFrames.size) // UserInfo register + GroupTopic register
+
+        // Verify disconnect() cancels CoroutineScope completely (zero SupervisorJob leak)
+        client.disconnect()
+        assertFalse("Scope must be cancelled and cleared on disconnect()", client.isScopeActiveForTest)
+
+        // Verify connect() -> disconnect() -> connect() cleanly restarts
+        phase.set(2)
+        client.connect()
+        assertTrue("Scope must be recreated on second connect()", client.isScopeActiveForTest)
+        withTimeout(3_000L) {
+            secondSessionConnected.await()
+        }
+        assertEquals(3, wsAttempts.get())
+
+        client.disconnect()
+        assertFalse("Scope must be cancelled after second disconnect()", client.isScopeActiveForTest)
+        collectJob.cancel()
     }
 }

@@ -10,7 +10,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -32,7 +34,7 @@ class BilibiliDanmakuClient(
     private val httpClient: OkHttpClient = NetworkClientFactory.apiClient
 ) : DanmakuClient {
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var scope: CoroutineScope? = null
     private val _events = MutableSharedFlow<DanmakuEvent>(
         replay = 0,
         extraBufferCapacity = 256,
@@ -41,35 +43,55 @@ class BilibiliDanmakuClient(
     override val events: Flow<DanmakuEvent> = _events.asSharedFlow()
 
     private val running = AtomicBoolean(false)
+    private val lock = Any()
 
-    @Volatile
     private var supervisorJob: Job? = null
-
-    @Volatile
     private var activeWebSocket: WebSocket? = null
+    private var activeListener: WebSocketListener? = null
+
+    internal val isScopeActiveForTest: Boolean
+        get() = synchronized(lock) { scope?.isActive == true }
 
     override fun connect() {
-        if (!running.compareAndSet(false, true)) return
-        supervisorJob = scope.launch {
-            runReconnectLoop()
+        synchronized(lock) {
+            if (!running.compareAndSet(false, true)) return
+            val clientScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            scope = clientScope
+            supervisorJob = clientScope.launch {
+                runReconnectLoop(clientScope)
+            }
         }
     }
 
     override fun disconnect() {
-        val wasRunning = running.getAndSet(false)
-        supervisorJob?.cancel()
-        supervisorJob = null
-        val ws = activeWebSocket
-        activeWebSocket = null
-        ws?.close(1000, "Client disconnect")
+        val wasRunning: Boolean
+        val oldJob: Job?
+        val oldScope: CoroutineScope?
+        val wsToClose: WebSocket?
+        synchronized(lock) {
+            wasRunning = running.getAndSet(false)
+            oldJob = supervisorJob
+            oldScope = scope
+            wsToClose = activeWebSocket
+            supervisorJob = null
+            scope = null
+            activeWebSocket = null
+            activeListener = null
+        }
+        try {
+            wsToClose?.close(1000, "Client disconnect")
+        } catch (_: Throwable) {
+        }
+        oldJob?.cancel()
+        oldScope?.cancel()
         if (wasRunning) {
             _events.tryEmit(DanmakuEvent.Disconnected)
         }
     }
 
-    private suspend fun runReconnectLoop() {
+    private suspend fun runReconnectLoop(clientScope: CoroutineScope) {
         var backoffMs = INITIAL_BACKOFF_MS
-        while (running.get() && scope.isActive) {
+        while (running.get() && clientScope.isActive) {
             val attemptStartedAt = System.currentTimeMillis()
             try {
                 val realRoomId = resolveRealRoomId()
@@ -115,13 +137,19 @@ class BilibiliDanmakuClient(
         }
     }
 
-    private suspend fun resolveRealRoomId(): Long {
+    internal suspend fun resolveRealRoomId(): Long {
         val candidate = BilibiliJson.normalizeRoomId(room.realRoomId.ifBlank { room.roomId })
         val numeric = candidate.toLongOrNull()
-        if (numeric != null && candidate.length > 4 && room.realRoomId.isNotBlank()) {
-            return numeric
+        if (numeric != null && numeric > 0L) {
+            if (room.extraData.containsKey("uid") || (candidate.length > 4 && room.realRoomId.isNotBlank())) {
+                return numeric
+            }
         }
-        val detail = extractor.getRoomDetail(candidate.ifEmpty { room.roomId }).getOrNull()
+        val lookupKey = candidate.ifEmpty { BilibiliJson.normalizeRoomId(room.roomId) }
+        extractor.getCachedRealRoomId(lookupKey)?.toLongOrNull()?.takeIf { it > 0L }?.let { cached ->
+            return cached
+        }
+        val detail = extractor.getRoomDetail(lookupKey.ifEmpty { room.roomId }).getOrNull()
         return detail?.realRoomId?.toLongOrNull()
             ?: numeric
             ?: throw IllegalArgumentException("无效的 Bilibili 房间号: ${room.roomId}")
@@ -134,9 +162,9 @@ class BilibiliDanmakuClient(
         buvid: String,
         token: String,
         cookieHeader: String
-    ): Boolean {
+    ): Boolean = coroutineScope {
         val closedDeferred = CompletableDeferred<Throwable?>()
-        var heartbeatJob: Job? = null
+        val openedDeferred = CompletableDeferred<WebSocket>()
 
         val requestBuilder = Request.Builder()
             .url("wss://$host/sub")
@@ -149,7 +177,19 @@ class BilibiliDanmakuClient(
 
         val listener = object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                if (!running.get()) {
+                val accepted = synchronized(lock) {
+                    if (!running.get()) {
+                        false
+                    } else if (webSocket === activeWebSocket) {
+                        true
+                    } else if (activeWebSocket == null && activeListener === this) {
+                        activeWebSocket = webSocket
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (!accepted) {
                     webSocket.close(1000, "Stopped")
                     closedDeferred.complete(null)
                     return
@@ -162,22 +202,14 @@ class BilibiliDanmakuClient(
                     protover = BilibiliDanmakuCodec.PROTO_VER_BROTLI
                 )
                 webSocket.send(joinBytes.toByteString())
-
-                heartbeatJob = scope.launch {
-                    // Send initial heartbeat immediately after auth join so server pushes popularity right away
-                    delay(150L)
-                    while (isActive && running.get()) {
-                        val hb = BilibiliDanmakuCodec.encodeHeartbeatPacket().toByteString()
-                        if (!webSocket.send(hb)) {
-                            break
-                        }
-                        delay(HEARTBEAT_INTERVAL_MS)
-                    }
-                }
+                openedDeferred.complete(webSocket)
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                if (!running.get()) return
+                val isCurrent = synchronized(lock) {
+                    running.get() && (webSocket === activeWebSocket || (activeWebSocket == null && activeListener === this))
+                }
+                if (!isCurrent) return
                 try {
                     val packets = BilibiliDanmakuCodec.unpackPackets(bytes.toByteArray())
                     for (pkt in packets) {
@@ -193,7 +225,10 @@ class BilibiliDanmakuClient(
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                if (!running.get()) return
+                val isCurrent = synchronized(lock) {
+                    running.get() && (webSocket === activeWebSocket || (activeWebSocket == null && activeListener === this))
+                }
+                if (!isCurrent) return
                 BilibiliDanmakuCodec.parseCommandJson(text)?.let { msg ->
                     _events.tryEmit(DanmakuEvent.Message(msg))
                 }
@@ -204,7 +239,15 @@ class BilibiliDanmakuClient(
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                heartbeatJob?.cancel()
+                val isCurrent = synchronized(lock) {
+                    val match = (webSocket === activeWebSocket) || (activeWebSocket == null && activeListener === this)
+                    if (match) {
+                        activeWebSocket = null
+                        activeListener = null
+                    }
+                    match
+                }
+                if (!isCurrent) return
                 closedDeferred.complete(
                     if (!running.get() || code == 1000) null
                     else IllegalStateException("WebSocket closed ($code: $reason)")
@@ -212,20 +255,71 @@ class BilibiliDanmakuClient(
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                heartbeatJob?.cancel()
+                val isCurrent = synchronized(lock) {
+                    val match = (webSocket === activeWebSocket) || (activeWebSocket == null && activeListener === this)
+                    if (match) {
+                        activeWebSocket = null
+                        activeListener = null
+                    }
+                    match
+                }
+                if (!isCurrent) return
                 closedDeferred.complete(t)
             }
         }
 
-        val ws = httpClient.newWebSocket(requestBuilder.build(), listener)
-        activeWebSocket = ws
-        return try {
+        val heartbeatJob = launch {
+            val ws = openedDeferred.await()
+            // Send initial heartbeat immediately after auth join so server pushes popularity right away
+            delay(150L)
+            while (isActive && running.get()) {
+                val stillCurrent = synchronized(lock) {
+                    running.get() && ws === activeWebSocket
+                }
+                if (!stillCurrent) break
+                val hb = BilibiliDanmakuCodec.encodeHeartbeatPacket().toByteString()
+                if (!ws.send(hb)) {
+                    break
+                }
+                delay(HEARTBEAT_INTERVAL_MS)
+            }
+        }
+
+        val ws: WebSocket? = synchronized(lock) {
+            if (!running.get() || scope == null) {
+                null
+            } else {
+                val prev = activeWebSocket
+                activeWebSocket = null
+                activeListener = listener
+                prev?.cancel()
+                val created = httpClient.newWebSocket(requestBuilder.build(), listener)
+                if (running.get() && activeListener === listener) {
+                    activeWebSocket = created
+                } else if (!running.get()) {
+                    created.cancel()
+                }
+                created
+            }
+        }
+
+        if (ws == null) {
+            heartbeatJob.cancel()
+            return@coroutineScope true
+        }
+
+        try {
             val failure = closedDeferred.await()
             !running.get() && failure == null
         } finally {
-            heartbeatJob?.cancel()
-            if (activeWebSocket === ws) {
-                activeWebSocket = null
+            heartbeatJob.cancel()
+            synchronized(lock) {
+                if (activeWebSocket === ws) {
+                    activeWebSocket = null
+                }
+                if (activeListener === listener) {
+                    activeListener = null
+                }
             }
             ws.cancel()
         }

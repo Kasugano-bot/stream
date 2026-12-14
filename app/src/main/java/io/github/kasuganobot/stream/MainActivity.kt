@@ -99,6 +99,11 @@ class MainActivity : ComponentActivity() {
         bridge.setPictureInPictureState(isInPictureInPictureMode)
     }
 
+    override fun onStart() {
+        super.onStart()
+        bridge.onAppForegrounded()
+    }
+
     override fun onStop() {
         super.onStop()
         if (!isChangingConfigurations) {
@@ -128,7 +133,7 @@ class MainActivity : ComponentActivity() {
 
     private fun updateAutoPiPParams(shouldAutoEnter: Boolean, videoSize: Pair<Int, Int>) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            runCatching {
+            try {
                 val builder = PictureInPictureParams.Builder()
                     .setAspectRatio(buildPiPRational(videoSize))
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -136,13 +141,14 @@ class MainActivity : ComponentActivity() {
                     builder.setSeamlessResizeEnabled(true)
                 }
                 setPictureInPictureParams(builder.build())
+            } catch (_: Throwable) {
             }
         }
     }
 
     private fun enterLivePictureInPicture() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            runCatching {
+            try {
                 val state = bridge.liveRoomState.value
                 val params = PictureInPictureParams.Builder()
                     .setAspectRatio(buildPiPRational(state.videoSize))
@@ -153,6 +159,7 @@ class MainActivity : ComponentActivity() {
                     }
                     .build()
                 enterPictureInPictureMode(params)
+            } catch (_: Throwable) {
             }
         }
     }

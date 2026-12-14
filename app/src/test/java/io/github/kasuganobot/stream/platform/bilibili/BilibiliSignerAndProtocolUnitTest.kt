@@ -2,19 +2,30 @@ package io.github.kasuganobot.stream.platform.bilibili
 
 import io.github.kasuganobot.stream.core.model.DanmakuEvent
 import io.github.kasuganobot.stream.core.model.DanmakuType
+import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.StreamFormat
 import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
 import io.github.kasuganobot.stream.core.platform.QrLoginSession
 import io.github.kasuganobot.stream.core.platform.QrPollStatus
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
+import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okio.ByteString
+import okio.ByteString.Companion.toByteString
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -24,6 +35,7 @@ import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Base64
+import java.util.Collections
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.DeflaterOutputStream
 
@@ -617,6 +629,188 @@ class BilibiliSignerAndProtocolUnitTest {
             ).getOrThrow()
             assertEquals("400", fallbackStream.currentQuality.id)
             assertTrue(fallbackStream.url.contains("/live-bvc/clean_400.flv"))
+        }
+
+    @Test
+    fun `BilibiliDanmakuClient skips redundant getRoomDetail for short realRoomIds with uid uses cached shortId and cancels scope cleanly`() =
+        runBlocking {
+            val getInfoCalls = AtomicInteger(0)
+            val wsConnectCalls = AtomicInteger(0)
+            val storedCookies = MutableStateFlow<Map<Platform, String>>(
+                mapOf(Platform.BILIBILI to "buvid3=B3-DM; buvid4=B4-DM")
+            )
+            val fakeStore = object : PlatformAuthStore {
+                override val cookiesFlow: StateFlow<Map<Platform, String>> = storedCookies
+                override fun getCookie(platform: Platform): String = storedCookies.value[platform].orEmpty()
+                override suspend fun setCookie(platform: Platform, cookie: String) {
+                    storedCookies.value = storedCookies.value + (platform to cookie)
+                }
+                override suspend fun clearCookie(platform: Platform) {
+                    storedCookies.value = storedCookies.value - platform
+                }
+            }
+
+            val authReplyFrame = BilibiliDanmakuCodec.encodePacket(
+                operation = BilibiliDanmakuCodec.OP_AUTH_REPLY,
+                payload = """{"code":0}""".toByteArray(Charsets.UTF_8),
+                protocolVersion = BilibiliDanmakuCodec.PROTO_VER_CONTROL
+            ).toByteString()
+
+            val baseMockHttp = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val req = chain.request()
+                    val path = req.url.encodedPath
+                    val json = when {
+                        path.endsWith("/room/v1/Room/get_info") -> {
+                            getInfoCalls.incrementAndGet()
+                            """
+                            {
+                              "code": 0,
+                              "data": {
+                                "room_id": 7734200,
+                                "short_id": 6,
+                                "uid": 50329118,
+                                "live_status": 1,
+                                "title": "英雄联盟赛事"
+                              }
+                            }
+                            """.trimIndent()
+                        }
+                        path.endsWith("/x/web-interface/nav") -> {
+                            """
+                            {
+                              "code": 0,
+                              "data": {
+                                "isLogin": false,
+                                "wbi_img": {
+                                  "img_url": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+                                  "sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"
+                                }
+                              }
+                            }
+                            """.trimIndent()
+                        }
+                        path.endsWith("/getInfoByRoom") -> {
+                            """{"code": 0, "data": {"room_info": {"room_id": 7734200, "live_status": 1, "title": "LPL"}}}"""
+                        }
+                        path.endsWith("/getDanmuInfo") -> {
+                            """
+                            {
+                              "code": 0,
+                              "data": {
+                                "token": "danmu_tok_123",
+                                "host_list": [{"host": "broadcastlv.chat.bilibili.com"}]
+                              }
+                            }
+                            """.trimIndent()
+                        }
+                        else -> error("Unexpected HTTP path: $path")
+                    }
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(json.toResponseBody("application/json".toMediaType()))
+                        .build()
+                }
+                .build()
+
+            val wsCapableHttp = object : OkHttpClient() {
+                override fun newCall(request: Request) = baseMockHttp.newCall(request)
+                override fun newWebSocket(request: Request, listener: WebSocketListener): WebSocket {
+                    wsConnectCalls.incrementAndGet()
+                    val fakeWs = object : WebSocket {
+                        override fun request(): Request = request
+                        override fun queueSize(): Long = 0L
+                        override fun send(text: String): Boolean = true
+                        override fun send(bytes: ByteString): Boolean = true
+                        override fun close(code: Int, reason: String?): Boolean = true
+                        override fun cancel() {}
+                    }
+                    val resp = Response.Builder()
+                        .request(request)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(101)
+                        .message("Switching Protocols")
+                        .body(ByteArray(0).toResponseBody(null))
+                        .build()
+                    // Fire onOpen + AUTH_REPLY synchronously before returning fakeWs to verify zero race
+                    listener.onOpen(fakeWs, resp)
+                    listener.onMessage(fakeWs, authReplyFrame)
+                    return fakeWs
+                }
+            }
+
+            val extractor = BilibiliExtractor(authStore = fakeStore, httpClient = wsCapableHttp)
+
+            // 1) <= 4-digit realRoomId ("102" and "6") already resolved with extraData["uid"] -> 0 HTTP calls!
+            for (shortRealId in listOf("102", "6", "5050")) {
+                val resolvedShortRoom = LiveRoom(
+                    platform = Platform.BILIBILI,
+                    roomId = shortRealId,
+                    realRoomId = shortRealId,
+                    title = "短号直播间",
+                    streamerName = "老主播",
+                    extraData = mapOf("uid" to "998877")
+                )
+                val dmClient = BilibiliDanmakuClient(resolvedShortRoom, extractor, wsCapableHttp)
+                assertEquals(shortRealId.toLong(), dmClient.resolveRealRoomId())
+            }
+            assertEquals("Resolved <=4-digit LiveRoom with uid must make 0 Room/get_info calls", 0, getInfoCalls.get())
+
+            // 2) Short vanity ID "6" cached by getRoomDetail("6") -> unenriched LiveRoom("6") makes 0 extra get_info calls!
+            val detail = extractor.getRoomDetail("6").getOrThrow()
+            assertEquals("7734200", detail.realRoomId)
+            assertEquals(1, getInfoCalls.get())
+
+            val unenrichedVanityRoom = LiveRoom(
+                platform = Platform.BILIBILI,
+                roomId = "6",
+                realRoomId = "6",
+                title = "LPL",
+                streamerName = "LPL"
+            )
+            val cachedDmClient = BilibiliDanmakuClient(unenrichedVanityRoom, extractor, wsCapableHttp)
+            assertEquals(7_734_200L, cachedDmClient.resolveRealRoomId())
+            assertEquals("Cached short_id -> realRoomId must avoid duplicate Room/get_info", 1, getInfoCalls.get())
+
+            // 3) Verify connect() -> disconnect() -> connect() scope lifecycle without leak
+            val activeDm = BilibiliDanmakuClient(detail, extractor, wsCapableHttp)
+            assertFalse(activeDm.isScopeActiveForTest)
+
+            val firstConnected = CompletableDeferred<Unit>()
+            val secondConnected = CompletableDeferred<Unit>()
+            val phase = AtomicInteger(1)
+            val events = Collections.synchronizedList(ArrayList<DanmakuEvent>())
+            val collectJob = launch(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
+                activeDm.events.collect { ev ->
+                    events.add(ev)
+                    if (ev is DanmakuEvent.Connected) {
+                        if (phase.get() == 1) firstConnected.complete(Unit)
+                        else secondConnected.complete(Unit)
+                    }
+                }
+            }
+
+            activeDm.connect()
+            assertTrue(activeDm.isScopeActiveForTest)
+            withTimeout(3_000L) { firstConnected.await() }
+            assertEquals(1, wsConnectCalls.get())
+
+            activeDm.disconnect()
+            assertFalse("Scope must be cancelled on disconnect()", activeDm.isScopeActiveForTest)
+
+            phase.set(2)
+            activeDm.connect()
+            assertTrue("Scope must be recreated on reconnect()", activeDm.isScopeActiveForTest)
+            withTimeout(3_000L) { secondConnected.await() }
+            assertEquals(2, wsConnectCalls.get())
+            assertEquals("No extra Room/get_info calls during Danmaku connects", 1, getInfoCalls.get())
+
+            activeDm.disconnect()
+            assertFalse(activeDm.isScopeActiveForTest)
+            collectJob.cancel()
         }
 
     /**

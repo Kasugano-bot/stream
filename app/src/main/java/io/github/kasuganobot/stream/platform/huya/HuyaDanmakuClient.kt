@@ -7,10 +7,12 @@ import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -40,6 +42,7 @@ class HuyaDanmakuClient internal constructor(
     private val httpClient: OkHttpClient = NetworkClientFactory.apiClient,
     private val wsUrl: String = WS_DANMAKU_URL,
     private val heartbeatIntervalMs: Long = DEFAULT_HEARTBEAT_INTERVAL_MS,
+    private val baseReconnectDelayMs: Long = DEFAULT_RECONNECT_BASE_DELAY_MS,
     private val roomResolver: (suspend (String) -> HuyaExtractor.HuyaRoomSnapshot)? = null
 ) : DanmakuClient {
 
@@ -51,10 +54,11 @@ class HuyaDanmakuClient internal constructor(
         httpClient = httpClient,
         wsUrl = WS_DANMAKU_URL,
         heartbeatIntervalMs = DEFAULT_HEARTBEAT_INTERVAL_MS,
+        baseReconnectDelayMs = DEFAULT_RECONNECT_BASE_DELAY_MS,
         roomResolver = { roomId -> HuyaExtractor(httpClient = httpClient).fetchRoomSnapshot(roomId) }
     )
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var scope: CoroutineScope? = null
     private val _events = MutableSharedFlow<DanmakuEvent>(
         replay = 0,
         extraBufferCapacity = 256,
@@ -65,58 +69,77 @@ class HuyaDanmakuClient internal constructor(
     private val running = AtomicBoolean(false)
     private val lock = Any()
 
-    @Volatile
     private var activeWebSocket: WebSocket? = null
+    private var activeListener: WebSocketListener? = null
     private var connectJob: Job? = null
     private var heartbeatJob: Job? = null
     private var reconnectJob: Job? = null
     private var reconnectAttempt: Int = 0
 
+    internal val isScopeActiveForTest: Boolean
+        get() = synchronized(lock) { scope?.isActive == true }
+
     override fun connect() {
-        if (!running.compareAndSet(false, true)) return
-        reconnectAttempt = 0
-        launchConnectionAttempt(delayMs = 0L)
+        synchronized(lock) {
+            if (!running.compareAndSet(false, true)) return
+            reconnectAttempt = 0
+            val clientScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            scope = clientScope
+            launchConnectionAttemptLocked(clientScope, delayMs = 0L)
+        }
     }
 
     override fun disconnect() {
-        val wasRunning = running.getAndSet(false)
+        val wasRunning: Boolean
         val socketToClose: WebSocket?
+        val oldScope: CoroutineScope?
         synchronized(lock) {
+            wasRunning = running.getAndSet(false)
             connectJob?.cancel()
             connectJob = null
             heartbeatJob?.cancel()
             heartbeatJob = null
             reconnectJob?.cancel()
             reconnectJob = null
+            activeListener = null
             socketToClose = activeWebSocket
             activeWebSocket = null
+            oldScope = scope
+            scope = null
         }
-        socketToClose?.close(1000, "Client disconnect")
+        try {
+            socketToClose?.close(1000, "Client disconnect")
+        } catch (_: Throwable) {
+        }
+        oldScope?.cancel()
         if (wasRunning) {
             _events.tryEmit(DanmakuEvent.Disconnected)
         }
     }
 
-    private fun launchConnectionAttempt(delayMs: Long) {
-        synchronized(lock) {
-            connectJob?.cancel()
-            connectJob = scope.launch {
-                if (delayMs > 0L) {
-                    delay(delayMs)
-                }
-                if (!running.get()) return@launch
-
-                val subIds = runCatching { resolveSubscriptionIds() }.getOrElse { err ->
-                    _events.tryEmit(
-                        DanmakuEvent.Error("解析虎牙弹幕频道失败: ${err.message ?: "unknown"}")
-                    )
-                    scheduleReconnect()
-                    return@launch
-                }
-
-                if (!running.get()) return@launch
-                openWebSocket(subIds)
+    private fun launchConnectionAttemptLocked(clientScope: CoroutineScope, delayMs: Long) {
+        connectJob?.cancel()
+        connectJob = clientScope.launch {
+            if (delayMs > 0L) {
+                delay(delayMs)
             }
+            if (!running.get()) return@launch
+
+            val subIds = try {
+                resolveSubscriptionIds()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                if (!running.get()) return@launch
+                _events.tryEmit(
+                    DanmakuEvent.Error("解析虎牙弹幕频道失败: ${err.message ?: "unknown"}")
+                )
+                scheduleReconnect()
+                return@launch
+            }
+
+            if (!running.get()) return@launch
+            openWebSocket(subIds)
         }
     }
 
@@ -173,94 +196,135 @@ class HuyaDanmakuClient internal constructor(
             lChannelId = ids.lChannelId
         ).toByteString()
 
-        val ws = httpClient.newWebSocket(
-            request,
-            object : WebSocketListener() {
-                private val recentChatWindow = LinkedHashMap<String, Long>(128, 0.75f, true)
+        val listener = object : WebSocketListener() {
+            private val recentChatWindow = LinkedHashMap<String, Long>(128, 0.75f, true)
 
-                private fun shouldEmitChatMessage(ev: DanmakuEvent.Message): Boolean {
-                    val msg = ev.message
-                    val key = "${msg.userName}\u0000${msg.content}\u0000${msg.colorRgb}"
-                    val now = System.currentTimeMillis()
-                    synchronized(recentChatWindow) {
-                        val lastSeen = recentChatWindow[key]
-                        if (lastSeen != null && (now - lastSeen) in 0L..1_800L) {
-                            return false
-                        }
-                        recentChatWindow[key] = now
-                        if (recentChatWindow.size > 160) {
-                            val eldestKey = recentChatWindow.entries.firstOrNull()?.key
-                            if (eldestKey != null) recentChatWindow.remove(eldestKey)
-                        }
-                        return true
+            private fun shouldEmitChatMessage(ev: DanmakuEvent.Message): Boolean {
+                val msg = ev.message
+                val key = "${msg.userName}\u0000${msg.content}\u0000${msg.colorRgb}"
+                val now = System.currentTimeMillis()
+                synchronized(recentChatWindow) {
+                    val lastSeen = recentChatWindow[key]
+                    if (lastSeen != null && (now - lastSeen) in 0L..1_800L) {
+                        return false
                     }
-                }
-
-                override fun onOpen(webSocket: WebSocket, response: Response) {
-                    if (!running.get() || webSocket !== activeWebSocket) {
-                        webSocket.close(1000, "Stale socket")
-                        return
+                    recentChatWindow[key] = now
+                    if (recentChatWindow.size > 160) {
+                        val eldestKey = recentChatWindow.entries.firstOrNull()?.key
+                        if (eldestKey != null) recentChatWindow.remove(eldestKey)
                     }
-                    reconnectAttempt = 0
-                    webSocket.send(userInfoReg)
-                    webSocket.send(groupTopicReg)
-                    _events.tryEmit(DanmakuEvent.Connected)
-                    if (ids.initialPopularity > 0L) {
-                        _events.tryEmit(DanmakuEvent.Popularity(ids.initialPopularity))
-                    }
-                    startHeartbeat(webSocket)
-                }
-
-                override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                    if (!running.get() || webSocket !== activeWebSocket) return
-                    val parsedEvents = decodeIncomingFrame(bytes.toByteArray())
-                    for (ev in parsedEvents) {
-                        if (ev is DanmakuEvent.Message && !shouldEmitChatMessage(ev)) {
-                            continue
-                        }
-                        _events.tryEmit(ev)
-                    }
-                }
-
-                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                    webSocket.close(code, reason)
-                }
-
-                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                    if (webSocket !== activeWebSocket) return
-                    stopHeartbeat()
-                    if (running.get()) {
-                        _events.tryEmit(DanmakuEvent.Disconnected)
-                        scheduleReconnect()
-                    }
-                }
-
-                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    if (webSocket !== activeWebSocket) return
-                    stopHeartbeat()
-                    if (running.get()) {
-                        _events.tryEmit(
-                            DanmakuEvent.Error("虎牙弹幕连接异常: ${t.message ?: t::class.simpleName}")
-                        )
-                        scheduleReconnect()
-                    }
+                    return true
                 }
             }
-        )
+
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                val isCurrent = synchronized(lock) {
+                    if (!running.get()) {
+                        false
+                    } else if (webSocket === activeWebSocket) {
+                        reconnectAttempt = 0
+                        true
+                    } else if (activeWebSocket == null && activeListener === this) {
+                        activeWebSocket = webSocket
+                        reconnectAttempt = 0
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (!isCurrent) {
+                    webSocket.close(1000, "Stale socket")
+                    return
+                }
+                webSocket.send(userInfoReg)
+                webSocket.send(groupTopicReg)
+                _events.tryEmit(DanmakuEvent.Connected)
+                if (ids.initialPopularity > 0L) {
+                    _events.tryEmit(DanmakuEvent.Popularity(ids.initialPopularity))
+                }
+                startHeartbeat(webSocket)
+            }
+
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                val isCurrent = synchronized(lock) {
+                    running.get() && (webSocket === activeWebSocket || (activeWebSocket == null && activeListener === this))
+                }
+                if (!isCurrent) return
+                val parsedEvents = decodeIncomingFrame(bytes.toByteArray())
+                for (ev in parsedEvents) {
+                    if (ev is DanmakuEvent.Message && !shouldEmitChatMessage(ev)) {
+                        continue
+                    }
+                    _events.tryEmit(ev)
+                }
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(code, reason)
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                val shouldReconnect = synchronized(lock) {
+                    val isCurrent = (webSocket === activeWebSocket) || (activeWebSocket == null && activeListener === this)
+                    if (!isCurrent) return
+                    activeWebSocket = null
+                    activeListener = null
+                    heartbeatJob?.cancel()
+                    heartbeatJob = null
+                    running.get()
+                }
+                if (shouldReconnect) {
+                    _events.tryEmit(DanmakuEvent.Disconnected)
+                    scheduleReconnect()
+                }
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                val shouldReconnect = synchronized(lock) {
+                    val isCurrent = (webSocket === activeWebSocket) || (activeWebSocket == null && activeListener === this)
+                    if (!isCurrent) return
+                    activeWebSocket = null
+                    activeListener = null
+                    heartbeatJob?.cancel()
+                    heartbeatJob = null
+                    running.get()
+                }
+                if (shouldReconnect) {
+                    _events.tryEmit(
+                        DanmakuEvent.Error("虎牙弹幕连接异常: ${t.message ?: t::class.simpleName}")
+                    )
+                    scheduleReconnect()
+                }
+            }
+        }
 
         synchronized(lock) {
-            activeWebSocket?.cancel()
-            activeWebSocket = ws
+            if (!running.get() || scope == null) return
+            val oldWs = activeWebSocket
+            activeWebSocket = null
+            activeListener = listener
+            oldWs?.cancel()
+            val ws = httpClient.newWebSocket(request, listener)
+            if (running.get() && activeListener === listener) {
+                activeWebSocket = ws
+            } else if (!running.get()) {
+                ws.cancel()
+            }
         }
     }
 
     private fun startHeartbeat(webSocket: WebSocket) {
         synchronized(lock) {
+            val currentScope = scope ?: return
+            if (!running.get() || webSocket !== activeWebSocket) return
             heartbeatJob?.cancel()
-            heartbeatJob = scope.launch {
+            heartbeatJob = currentScope.launch {
                 while (isActive && running.get()) {
                     delay(heartbeatIntervalMs)
-                    if (!running.get() || webSocket !== activeWebSocket) break
+                    val stillCurrent = synchronized(lock) {
+                        running.get() && webSocket === activeWebSocket
+                    }
+                    if (!stillCurrent) break
                     val sent = webSocket.send(HEARTBEAT_BYTE_STRING)
                     if (!sent) break
                 }
@@ -268,22 +332,23 @@ class HuyaDanmakuClient internal constructor(
         }
     }
 
-    private fun stopHeartbeat() {
-        synchronized(lock) {
-            heartbeatJob?.cancel()
-            heartbeatJob = null
-        }
-    }
-
     private fun scheduleReconnect() {
         if (!running.get()) return
         synchronized(lock) {
+            val currentScope = scope ?: return
+            if (!running.get()) return
             reconnectJob?.cancel()
             val shift = reconnectAttempt.coerceAtMost(4)
             reconnectAttempt++
-            val backoffMs = (2_000L shl shift).coerceAtMost(MAX_RECONNECT_BACKOFF_MS)
-            reconnectJob = scope.launch {
-                launchConnectionAttempt(delayMs = backoffMs)
+            val backoffMs = (baseReconnectDelayMs shl shift).coerceAtMost(MAX_RECONNECT_BACKOFF_MS)
+            reconnectJob = currentScope.launch {
+                delay(backoffMs)
+                if (!running.get()) return@launch
+                synchronized(lock) {
+                    val activeScope = scope ?: return@launch
+                    if (!running.get()) return@launch
+                    launchConnectionAttemptLocked(activeScope, delayMs = 0L)
+                }
             }
         }
     }
@@ -298,6 +363,7 @@ class HuyaDanmakuClient internal constructor(
     companion object {
         const val WS_DANMAKU_URL = "wss://cdnws.api.huya.com"
         const val DEFAULT_HEARTBEAT_INTERVAL_MS = 60_000L
+        internal const val DEFAULT_RECONNECT_BASE_DELAY_MS = 2_000L
         private const val MAX_RECONNECT_BACKOFF_MS = 30_000L
 
         const val CMD_REGISTER_USER_INFO = 1

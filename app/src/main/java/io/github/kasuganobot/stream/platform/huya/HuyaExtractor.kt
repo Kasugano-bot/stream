@@ -18,6 +18,7 @@ import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
 import io.github.kasuganobot.stream.core.platform.QrLoginCapable
 import io.github.kasuganobot.stream.core.platform.QrLoginSession
 import io.github.kasuganobot.stream.core.platform.QrPollStatus
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -100,7 +101,7 @@ class HuyaExtractor internal constructor(
         val defaultBitrate: Int = 0
     )
 
-    override suspend fun getPopularRooms(page: Int): Result<List<LiveRoom>> = runCatching {
+    override suspend fun getPopularRooms(page: Int): Result<List<LiveRoom>> = runCatchingSuspend {
         val safePage = page.coerceAtLeast(1)
         val url = URL_CACHE_PHP.toHttpUrl().newBuilder()
             .addQueryParameter("m", "LiveList")
@@ -114,8 +115,8 @@ class HuyaExtractor internal constructor(
         parseLiveListByPageJson(body)
     }
 
-    override suspend fun getCategories(): Result<List<LiveCategoryGroup>> = runCatching {
-        cachedCategories?.takeIf { it.isNotEmpty() }?.let { return@runCatching it }
+    override suspend fun getCategories(): Result<List<LiveCategoryGroup>> = runCatchingSuspend {
+        cachedCategories?.takeIf { it.isNotEmpty() }?.let { return@runCatchingSuspend it }
 
         val bussGroups = listOf(
             "1" to "网游竞技",
@@ -157,7 +158,7 @@ class HuyaExtractor internal constructor(
     override suspend fun getCategoryRooms(
         category: LiveCategory,
         page: Int
-    ): Result<List<LiveRoom>> = runCatching {
+    ): Result<List<LiveRoom>> = runCatchingSuspend {
         val safePage = page.coerceAtLeast(1)
         val gid = normalizeGid(category.id)
         require(gid.isNotEmpty()) { "虎牙分区 ID 为空" }
@@ -171,13 +172,17 @@ class HuyaExtractor internal constructor(
             .build()
             .toString()
 
-        val primaryRooms = runCatching {
+        val primaryRooms = try {
             val body = httpGetText(primaryUrl, userAgent = NetworkClientFactory.DESKTOP_CHROME_UA)
             parseLiveListByPageJson(body, fallbackAreaName = category.name)
-        }.getOrDefault(emptyList())
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            emptyList()
+        }
 
         if (primaryRooms.isNotEmpty()) {
-            return@runCatching primaryRooms
+            return@runCatchingSuspend primaryRooms
         }
 
         // Fallback to live.huya.com/liveHttpUI/getLiveList
@@ -194,9 +199,9 @@ class HuyaExtractor internal constructor(
     override suspend fun searchRooms(
         keyword: String,
         page: Int
-    ): Result<List<LiveRoom>> = runCatching {
+    ): Result<List<LiveRoom>> = runCatchingSuspend {
         val trimmed = keyword.trim()
-        if (trimmed.isEmpty()) return@runCatching emptyList()
+        if (trimmed.isEmpty()) return@runCatchingSuspend emptyList()
         val safePage = page.coerceAtLeast(1)
         val startOffset = (safePage - 1) * SEARCH_ROWS_PER_PAGE
 
@@ -221,15 +226,27 @@ class HuyaExtractor internal constructor(
         parseSearchResponseJson(body)
     }
 
-    override suspend fun getRoomDetail(roomId: String): Result<LiveRoom> = runCatching {
+    override suspend fun getRoomDetail(roomId: String): Result<LiveRoom> = runCatchingSuspend {
         fetchRoomSnapshot(roomId).room
+    }
+
+    internal suspend fun resolveQualityIdForRank(roomId: String, rank: Int): String? {
+        if (rank <= 0) return "0"
+        return try {
+            val qualities = fetchRoomSnapshot(roomId).qualities
+            if (qualities.isEmpty()) null else qualities[rank.coerceAtMost(qualities.lastIndex)].id
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     override suspend fun resolvePlayableStream(
         roomId: String,
         preferredQualityId: String?,
         preferredLineId: String?
-    ): Result<PlayableStream> = runCatching {
+    ): Result<PlayableStream> = runCatchingSuspend {
         val snapshot = fetchRoomSnapshot(roomId)
         val candidates = snapshot.candidates
         if (candidates.isEmpty() || snapshot.room.status == LiveStatus.OFFLINE) {
@@ -263,8 +280,49 @@ class HuyaExtractor internal constructor(
         val baseNowMs = clockMs()
         val authCookie = HuyaCookieHelper.sanitizeCookieHeader(authStore?.getCookie(Platform.HUYA))
         val loginUid = HuyaCookieHelper.extractLoginUid(authCookie)
-        val tokenCache = HashMap<String, HuyaAntiCodeSigner.TokenResult?>()
         var activeHeaders: Map<String, String> = HuyaAntiCodeSigner.wupPlaybackHeaders
+
+        data class WupTokenFetchSpec(
+            val cacheKey: String,
+            val flvUrl: String,
+            val effectiveStreamName: String
+        )
+
+        val uniqueFetchSpecs = LinkedHashMap<String, WupTokenFetchSpec>(orderedIndices.size)
+        for (idx in orderedIndices) {
+            val cand = candidates[idx]
+            val effectiveStreamName = HuyaAntiCodeSigner.resolveEffectiveStreamName(
+                streamName = cand.streamName,
+                selectedBitrate = selectedQuality.bitrate,
+                defaultBitrate = snapshot.defaultBitrate,
+                qualities = qualities
+            )
+            val cacheKey = "${cand.cdnType.uppercase()}|$effectiveStreamName"
+            uniqueFetchSpecs.putIfAbsent(
+                cacheKey,
+                WupTokenFetchSpec(
+                    cacheKey = cacheKey,
+                    flvUrl = cand.flvUrl,
+                    effectiveStreamName = effectiveStreamName
+                )
+            )
+        }
+
+        // Pre-fetch unique (cdnType, effectiveStreamName) WUP tokens concurrently (1x RTT instead of 3-4x RTT)
+        val tokenCache: Map<String, HuyaAntiCodeSigner.TokenResult?> = coroutineScope {
+            uniqueFetchSpecs.values.map { spec ->
+                async(Dispatchers.IO) {
+                    val fetched = HuyaAntiCodeSigner.fetchWupFlvToken(
+                        httpClient = httpClient,
+                        flvUrl = spec.flvUrl,
+                        streamName = spec.effectiveStreamName,
+                        loginUid = loginUid,
+                        cookie = authCookie
+                    ).getOrNull()
+                    spec.cacheKey to fetched
+                }
+            }.awaitAll().toMap()
+        }
 
         data class PreparedCandidateContext(
             val cand: HuyaCdnCandidate,
@@ -288,20 +346,7 @@ class HuyaExtractor internal constructor(
                 qualities = qualities
             )
             val cacheKey = "${cand.cdnType.uppercase()}|$effectiveStreamName"
-
-            val wupResult = if (tokenCache.containsKey(cacheKey)) {
-                tokenCache[cacheKey]
-            } else {
-                val fetched = HuyaAntiCodeSigner.fetchWupFlvToken(
-                    httpClient = httpClient,
-                    flvUrl = cand.flvUrl,
-                    streamName = effectiveStreamName,
-                    loginUid = loginUid,
-                    cookie = authCookie
-                ).getOrNull()
-                tokenCache[cacheKey] = fetched
-                fetched
-            }
+            val wupResult = tokenCache[cacheKey]
 
             preparedContexts.add(
                 PreparedCandidateContext(
@@ -548,14 +593,14 @@ class HuyaExtractor internal constructor(
     private suspend fun fetchRoomSnapshotUncached(cleanId: String): HuyaRoomSnapshot {
         val isNumeric = cleanId.all { it.isDigit() }
         if (isNumeric) {
-            val profileAttempt = runCatching { fetchFromProfileRoom(cleanId, cleanId) }
+            val profileAttempt = runCatchingSuspend { fetchFromProfileRoom(cleanId, cleanId) }
             if (profileAttempt.isSuccess) {
                 return profileAttempt.getOrThrow()
             }
             return fetchFromMobileHtml(cleanId)
         } else {
             // Vanity slugs (e.g. "lpl") return HTTP 200 status=422 on profileRoom; resolve via m.huya.com HNF_GLOBAL_INIT
-            val mobileAttempt = runCatching { fetchFromMobileHtml(cleanId) }
+            val mobileAttempt = runCatchingSuspend { fetchFromMobileHtml(cleanId) }
             if (mobileAttempt.isSuccess) {
                 val mobileSnap = mobileAttempt.getOrThrow()
                 // If room is live/replay on mobile HTML but stream candidates were omitted, enrich via resolved numeric realRoomId
@@ -563,7 +608,7 @@ class HuyaExtractor internal constructor(
                     mobileSnap.room.status != LiveStatus.OFFLINE &&
                     mobileSnap.room.realRoomId.all { it.isDigit() }
                 ) {
-                    runCatching {
+                    runCatchingSuspend {
                         fetchFromProfileRoom(
                             numericRoomId = mobileSnap.room.realRoomId,
                             requestedRoomId = cleanId
@@ -629,6 +674,16 @@ class HuyaExtractor internal constructor(
                 throw IllegalStateException("Huya HTTP ${resp.code} for $url")
             }
             resp.body.string()
+        }
+    }
+
+    private suspend inline fun <T> runCatchingSuspend(crossinline block: suspend () -> T): Result<T> {
+        return try {
+            Result.success(block())
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
         }
     }
 
