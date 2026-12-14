@@ -1,0 +1,319 @@
+# PureStream (`流光直播`) 架构设计与 2026 协议工程白皮书
+
+本文档深入阐述 **PureStream (`流光直播`)** 的整体分层架构、统一跨平台抽象契约、2026 年国内三大直播平台（哔哩哔哩、虎牙、斗鱼）核心协议突破、Media3 软硬解自适应与 FLV 标签级无缝续期管线、120Hz LTPO 高刷零 CPU 空闲休眠弹幕引擎，以及崩溃安全直播录像与公私仓通用自更新机制。
+
+---
+
+## 1. 总体分层与模块化架构
+
+PureStream 面向 **Android 17 (API 37.2)** 原生构建，采用 **纯 Kotlin + Jetpack Compose (Material 3 Expressive 1.5.0) + Media3 (1.11.1) + OkHttp (5.5.1)** 单模块多包（Clean Package Boundaries）架构。全工程摒弃反射式依赖注入框架与笨重的嵌入式 JS/FFmpeg 原生动态库，使开启 R8 资源压缩与代码混淆后的 V3 签名 Release APK 体积控制在 **~8.6 MB**，并原生满足 Android 17 **16 KB 内存页对齐 (`useLegacyPackaging = false`)** 规范。
+
+```mermaid
+flowchart TD
+    subgraph UI["UI Expressive 层 (ui/)"]
+        Root["PureStreamRootApp\nNavigationSuiteScaffold + SharedTransitionLayout"]
+        Screens["Explore / Favorites / Categories\nSearchAndDirectJump / LiveRoom / ProfileSettings"]
+        Sheets["画质线路 / 弹幕设置 / 扫码与WebView登录 / GitHub更新"]
+    end
+
+    subgraph Bridge["状态编排与轻量 DI 层 (di/)"]
+        UiBridge["StreamUiBridge (契约接口)\nRealStreamUiBridge (响应式状态中枢)"]
+    end
+
+    subgraph Core["核心领域与网络基础设施 (core/)"]
+        Registry["LivePlatformRegistry\n并发聚合 / 全网搜索 / Semaphore(6) 状态刷新"]
+        Contracts["LivePlatformExtractor / QrLoginCapable\nDanmakuClient / PlatformAuthStore"]
+        Net["NetworkClientFactory\napiClient + legacyCdnStreamClient (*.edgesrv.com)"]
+    end
+
+    subgraph Platforms["2026 三大直播平台协议层 (platform/)"]
+        Bili["bilibili/\nWBI + w_webid 令牌绑定\n16-Byte Brotli/Zlib WS 弹幕"]
+        Huya["huya/\n纯 Kotlin Tars/TUP3 编解码\nWUP getCdnTokenInfoEx 防断流重签"]
+        Douyu["douyu/\n零 JS 白盒密钥 MD5 链 + Cookie 净化\nRaw-TCP STT 二进制弹幕"]
+    end
+
+    subgraph Media["多媒体播放、120Hz 弹幕与录像引擎"]
+        Player["player/\nStreamPlayerController + AdaptiveDecodeCodecSelector\nSeamlessFlvRenewalDataSource + FlvTagSplicer"]
+        Danmaku["danmaku/\n120Hz DanmakuStage (withFrameNanos)\nDanmakuLaneAllocator + 空闲零 CPU 挂起"]
+        Recorder["recorder/\nLiveStreamRecorder + HlsPlaylistParser\nFLV 跨续期无缝拼接 / HLS fMP4 录制"]
+    end
+
+    subgraph DataUpdater["持久化、SAF 备份与自更新 (data/ & updater/)"]
+        Repo["AppPreferencesRepository + UserLibraryRepository\nJetpack DataStore"]
+        Backup["BackupManager\nAndroid SAF 免权限 JSON 备份/恢复"]
+        Updater["GithubReleaseUpdater + VersionComparator\nPublic / Private 仓库 Release 自更新"]
+    end
+
+    Root --> Screens
+    Screens --> Sheets
+    UI <-->|"StateFlow / SharedFlow"| UiBridge
+    UiBridge --> Registry
+    UiBridge --> Player
+    UiBridge --> Danmaku
+    UiBridge --> Recorder
+    UiBridge --> Repo
+    UiBridge --> Backup
+    UiBridge --> Updater
+    Registry --> Contracts
+    Contracts <|.. Bili
+    Contracts <|.. Huya
+    Contracts <|.. Douyu
+    Bili --> Net
+    Huya --> Net
+    Douyu --> Net
+    Player --> Net
+    Recorder --> Net
+    Updater --> Net
+```
+
+### 包职责边界
+
+| 包路径 | 核心职责 |
+| :--- | :--- |
+| `core.model` / `core.platform` / `core.network` | 平台无关领域模型 (`LiveRoom`, `PlayableStream`, `DanmakuMessage`)、统一解析器与弹幕接口、`LivePlatformRegistry` 并发编排器、智能 TLS 路由 `NetworkClientFactory`。 |
+| `platform.bilibili` | B 站 `buvid3/4` 自举、动态 WBI 签名、`w_webid` JWT `buvid` 对齐、骨干 CDN 优选、Web 扫码登录、16 字节大端 Brotli/Zlib WebSocket 弹幕客户端。 |
+| `platform.huya` | 零依赖纯 Kotlin JCE/Tars 全类型编解码器、TUP3 WUP `getCdnTokenInfoEx` 权威流令牌签发与 `hysdk-m` 移动降级重签、64 位 `lChannelId` Tars WebSocket 弹幕。 |
+| `platform.douyu` | 零 JS 2026 白盒密钥迭代 MD5 签名链、H5 Cookie 严格卫生隔离、单请求多码率解析与 `wxapp` 兜底、原生 TCP `danmuproxy` 小端 STT 弹幕引擎。 |
+| `player` | Media3 `StreamPlayerController`、软硬解动态选择器 `AdaptiveDecodeCodecSelector`、进程内 FLV 关键帧拼接续期数据源 `SeamlessFlvRenewalDataSource` + `FlvTagSplicer`、`LiveVideoSurface`。 |
+| `danmaku` | 120Hz `withFrameNanos` 高刷渲染层 `DanmakuStage`、LRU 字形测量缓存、追尾防碰撞运动学分配器 `DanmakuLaneAllocator`、空闲零 CPU 挂起唤醒通道。 |
+| `recorder` | 支持 HTTP-FLV 跨 290s 续期无缝拼接与 HLS (`.m3u8` MPEG-TS / `#EXT-X-MAP` fMP4) 的崩溃安全录像器 `LiveStreamRecorder`。 |
+| `data` / `updater` | DataStore 首帧预热持久化、关注置顶与历史记录库、SAF JSON 导入导出 `BackupManager`、支持公有/私有仓库的 `GithubReleaseUpdater`。 |
+| `ui` / `di` | Material 3 Expressive 自适应导航（手机底栏 / 平板折叠屏侧栏双栏）、共享元素过渡、纯黑 AMOLED 主题，以及连接底层引擎的 `RealStreamUiBridge`。 |
+
+---
+
+## 2. 统一直播抽象契约：`LivePlatformExtractor` 与 `DanmakuClient`
+
+为彻底隔离各直播平台异构的 REST/RPC 接口与二进制弹幕协议，UI 层、播放器层和录像层仅与 `core.platform` 中的四个核心接口交互：
+
+```kotlin
+interface LivePlatformExtractor {
+    val platform: Platform
+    suspend fun getPopularRooms(page: Int = 1): Result<List<LiveRoom>>
+    suspend fun getCategories(): Result<List<LiveCategoryGroup>>
+    suspend fun getCategoryRooms(category: LiveCategory, page: Int = 1): Result<List<LiveRoom>>
+    suspend fun searchRooms(keyword: String, page: Int = 1): Result<List<LiveRoom>>
+    suspend fun getRoomDetail(roomId: String): Result<LiveRoom>
+    suspend fun resolvePlayableStream(
+        roomId: String,
+        preferredQualityId: String? = null,
+        preferredLineId: String? = null
+    ): Result<PlayableStream>
+    fun createDanmakuClient(room: LiveRoom): DanmakuClient
+}
+
+interface DanmakuClient {
+    val events: Flow<DanmakuEvent> // Connected | Disconnected | Popularity | Message | Error
+    fun connect()
+    fun disconnect()
+}
+```
+
+### 核心工程设计要点
+
+1. **多线路与多候选地址一等公民建模 (`PlayableStream`)**：
+   每次调用 `resolvePlayableStream` 不仅返回当前选中的主播放地址 `url`、画质列表 `qualities` 与线路列表 `lines`，同时产出按骨干网优先级排好序的 `candidateUrls: List<StreamCandidateUrl>` 以及平台专属请求头 `headers`（`Referer`、`Origin`、`User-Agent`、`Cookie`）和流过期时间戳 `expiresAtEpochSec`。这使底层 `SeamlessFlvRenewalDataSource` 和 `LiveStreamRecorder` 无需感知具体平台即可实现 **毫秒级跨 CDN 自动故障转移** 与 **预过期无缝续期**。
+2. **`LivePlatformRegistry` 高并发聚合编排**：
+   - **精选聚合交错流 (`getAggregatedPopularRooms`)**：使用 `coroutineScope` 并行拉取 B 站、虎牙、斗鱼热门页，按 `0 until maxLen` 轮询交错合并（Round-Robin Interleaving）并按 `uniqueKey` 去重，保证首页信息流三平台均匀呈现且耗时仅取决于最慢单平台响应。
+   - **有界并发关注状态刷新 (`refreshRoomsStatus`)**：通过 `Semaphore(concurrency = 6)` 并行刷新所有关注房间开播状态，相比传统串行轮询提速近 10 倍，同时避免瞬间突发连接触发平台 WAF 限流；刷新结果交由 `UserLibraryRepository.updateRefreshedRooms` 自动保持 `isPinned` 置顶标记并按 **置顶优先 -> 直播中 (`LIVE`) -> 轮播 (`REPLAY`) -> 未开播 (`OFFLINE`)** 稳定排序。
+3. **智能双栈 TLS 路由 (`NetworkClientFactory.streamCallFactory`)**：
+   斗鱼部分边缘 CDN 节点（`*.edgesrv.com`）仍依赖传统 RSA TLS 密码套件，在 Android 默认严格 `MODERN_TLS` 下会握手失败。`streamCallFactory` 根据请求域名动态分流：仅对 `*.edgesrv.com` 启用兼容 RSA 套件的 `legacyCdnStreamClient`，其余所有 API 与主流 CDN 均强制走现代 TLS 1.3/1.2 `apiClient`。
+
+---
+
+## 3. 2026 三大直播平台协议工程深度解析
+
+### 3.1 哔哩哔哩 (`platform.bilibili`)：WBI / `w_webid` 令牌绑定与 16 字节 Brotli 子包遍历
+
+#### (1) `buvid3/buvid4` 自举与实名弹幕 UID 注入 (`BilibiliCookieHelper`)
+- 未登录或首次启动时自动请求 `https://api.bilibili.com/x/frontend/finger/spi` 获取合法设备指纹 `buvid3` 与 `buvid4`（内存缓存并与 `PlatformAuthStore` 中的登录 Cookie 合并）。
+- 已扫码或导入 Cookie 登录时，自动解析 `DedeUserID` 作为 `uid` 注入 WebSocket 进房鉴权包（`op=7`），避免匿名连接（`uid=0`）导致的弹幕发送者昵称 `***` 掩码脱敏，并解锁高码率原画/2K/4K 档位。
+
+#### (2) 动态 WBI 签名与 `w_webid` JWT `buvid` 一致性对齐 (`BilibiliSigner`)
+- **动态 WBI 签名**：从 `x/web-interface/nav` 提取 `img_url` 与 `sub_url` 文件名作为原始密钥，经 64 项置换表 `MIXIN_KEY_ENC_TAB` 重排截取前 32 位生成 `mixinKey`（缓存 30 分钟，鉴权失败时自动刷新）。参数按字典序排列后剔除 `!'()*` 字符，采用**大写十六进制 RFC-3986 百分号编码**（空格编码为 `%20`），附加秒级时间戳 `wts` 计算 `w_rid = MD5(query + mixinKey)`。
+- **`w_webid` 防 `-352` 风控绑定**：2026 年 B 站二级分区房间列表接口 `xlive/web-interface/v1/second/getList` 校验 `w_webid`（页面 SSR `access_id`）。由于 `access_id` 本质是内嵌了签发时 `buvid` 声明的 JWT 令牌，若请求头 `Cookie` 中的 `buvid3` 与 JWT Payload 内的 `buvid` 不一致，服务端会立即拒绝并返回 `-352`。`BilibiliSigner` 直接解码 `access_id` JWT 段提取绑定的 `boundBuvid3`，在分区请求中临时覆盖对齐 Cookie，实现零 `-352` 报错（同时保留 `room/v3/area/getRoomList` 兜底）。
+- **彻底弃用封禁端点**：完全移除 2026 年触发 HTTP 412 封禁的 `/room/v1/Room/room_init`，改用 `room/v1/Room/get_info` 配合 WBI 签名的 `xlive/web-room/v1/index/getInfoByRoom` 解析短房间号（如短号 `6` -> 真实房间号 `7734200`）。
+- **至多 2 次请求的极速选路**：调用 `xlive/web-room/v2/index/getRoomPlayInfo` 一次性获取 `accept_qn` 画质表与多协议多编码（FLV / HLS fMP4，AVC / HEVC）地址；仅当用户指定画质与默认返回 `current_qn` 不同时补充 1 次定向请求（严格 `<= 2` 次 HTTP 调用，绝无 N+1 查询）。对所有 `url_info` 节点按骨干网质量打分：**Tier-1 主干节点 `d1--cn-gotcha*` / `cn-gotcha*` 排首位**，高抖动的 P2P `mcdn` 节点强制降权至末尾。
+
+#### (3) 16 字节大端二进制帧与 Brotli/Zlib 递归子包步进器 (`BilibiliDanmakuCodec`)
+通过 WBI 签名的 `getDanmuInfo` 获取 `token` 与 `host_list` 后，连接 `wss://<host>/sub`。每个二进制帧遵循 16 字节 Big-Endian 头部布局：
+
+| 字节偏移 | 类型 | 字段含义 | 取值说明 |
+| :--- | :--- | :--- | :--- |
+| `0..3` | `uint32 BE` | `packetLength` | 当前帧总字节长度（`16 + body.size`） |
+| `4..5` | `uint16 BE` | `headerLength` | 固定帧头长度 `16` |
+| `6..7` | `uint16 BE` | `protocolVersion` | `0`=明文 JSON，`1`=控制/人气值，`2`=Zlib 压缩容器，`3`=Brotli 压缩容器 |
+| `8..11` | `uint32 BE` | `operation` | `2`=客户端心跳(30s)，`3`=人气回复，`5`=业务通知，`7`=进房鉴权，`8`=进房回执 |
+| `12..15` | `uint32 BE` | `sequenceId` | 序列号（默认 `1`） |
+
+`BilibiliDanmakuCodec.walkPackets` 摒弃极易在 JSON 嵌套括号上崩溃的正则表达式切分，严格依据每个解压后子包的 `[0..3] packetLength` 与 `[4..5] headerLength` 进行 **O(N) 精确字节步进递归解包**（同时支持 `java.util.zip.Inflater` 与 `org.brotli.dec.BrotliInputStream`，带 8 MB 解压上限保护），精准解析 `DANMU_MSG*`（滚动/顶部/底部模式与 24 位 RGB 颜色）及 `SUPER_CHAT_MESSAGE` 醒目留言。
+
+---
+
+### 3.2 虎牙直播 (`platform.huya`)：零依赖 Tars/TUP3 编解码与 WUP 防断流重签
+
+#### (1) 纯 Kotlin 零依赖腾讯 JCE / Tars 引擎 (`HuyaTarsCodec`)
+虎牙核心流控 RPC 与弹幕通道均基于腾讯私有二进制协议 **JCE / Tars** 及 **TUP3 (Tars UniPacket v3)**。`HuyaTarsCodec` 以不到 850 行纯 Kotlin 代码完整实现：
+- **全类型覆盖 (`0..13`)**：`BYTE(0)`、`SHORT(1)`、`INT(2)`、64 位 `LONG(3)`、`FLOAT(4)`、`DOUBLE(5)`、`STRING1(6)`、`STRING4(7)`、`MAP(8)`、`LIST(9)`、`STRUCT_BEGIN(10)`、`STRUCT_END(11)`、`ZERO_TAG(12)` 及字节数组 `SIMPLE_LIST(13)`，支持 `0..14` 单字节紧凑头与 `15..255` 双字节扩展 Tag。
+- **结构体边界严格隔离 (`readStruct`)**：进入嵌套结构体（如弹幕中的 `HYSender`）时精准消费至配对的 `STRUCT_END`，确保内部未读取的未知 Tag 绝不会泄漏污染外层结构体 Tag 匹配。
+- **全链路 64 位 ID 防溢出 (`parseFlexLong`)**：虎牙部分 Web/JSON 接口会将 64 位 `lChannelId` / `presenterUid` 序列化为科学计数法浮点数（如 `2.367547387e+09`）或 `{"value":"..."}` 包装对象。`parseFlexLong` 通过 `BigDecimal` 无损还原 64 位 `Long`，彻底杜绝 32 位整型截断导致的签名校验失败与弹幕订阅读不到消息。
+
+#### (2) WUP `getCdnTokenInfoEx` 权威签发与防 30 秒 403 断流架构 (`HuyaAntiCodeSigner`)
+2026 年直接拼接虎牙网页端 `sFlvAntiCode` 会在开播约 30 秒后被 CDN 边缘节点以 HTTP 403 强制掐断。PureStream 采用双层权威重签机制：
+1. **首选 WUP TUP3 RPC 签发**：构造 `servant="liveui"`, `func="getCdnTokenInfoEx"` (`iAppId=66`, `sHuYaUA="pc_exe&7060000&official"`) 的 TUP3 二进制请求发送至 `POST http://wup.huya.com`，提取服务端实时签发的 `sFlvToken` 与过期时间。
+2. **移动 Web `hysdk-m` 自动降级重签**：当网络环境阻断 WUP 时，自动提取网页快照中的 Base64 `fm` 参数，刷新 `wsTime` 并以 `ctype=hysdk-m`、`t=103` 重新合成移动端合法令牌。
+3. **签名核心运算**：
+   - `seqId = presenterUid + nowMs`
+   - `secretHash = MD5("$seqId|$ctype|$platformId")`
+   - `convertUid = rotl32By8(presenterUid)`（**仅对低 32 位做循环左移 8 位，保留高 32 位不变**；当 `t == 103` WAP 模式时 `calcUid = presenterUid`，否则 `calcUid = convertUid`）
+   - 解码 Base64 `fm` 取下划线前缀 `secretPrefix`，计算 `wsSecret = MD5("${secretPrefix}_${calcUid}_${streamName}_${secretHash}_${wsTime}")`（对 `fm` 仅做单次 URL 编码，杜绝 `%253D` 二次编码 Bug）。
+4. **原画 `&ratio=` 省略铁律与请求头强绑定**：
+   - 将所有流地址升级为 `https://`，按 **`TX > AL > HS > HW`** 对多 CDN 线路排序。
+   - **关键防断流规则**：当画质为**原画 (`bitrate == 0`) 时必须完全省略 `&ratio=` 参数**（附加 `&ratio=0` 会触发虎牙 CDN 403/404 断流），仅在转码画质（`bitrate > 0`）时追加 `&ratio=<bitrate>`。
+   - WUP 令牌流强制绑定 `HYSDK(Windows,30000002)...` `User-Agent`，降级流绑定 Android `MOBILE_ANDROID_UA`，并同步写入 `PlayableStream.headers` 与每个 `StreamCandidateUrl.headers`。
+
+#### (3) 双注册指令 Tars WebSocket 弹幕 (`HuyaDanmakuClient`)
+连接 `wss://cdnws.api.huya.com` 后，使用 64 位 `lChannelId` 连续发送 `WSUserInfo` (`cmdType=1`) 与 Topic Group 注册包 (`cmdType=16`，同时订阅 `live:<lChannelId>` 与 `chat:<lChannelId>`)，实时解码 `cmdType=7` / `cmdType=22` 推送帧中的 `uri == 1400L`（弹幕正文、发送者昵称与 `HYBulletFormat.fontColor` 颜色）和 `uri == 8006L`（实时热度），每 60 秒发送 `onlineui.OnUserHeartBeat` Tars 心跳帧保活。
+
+---
+
+### 3.3 斗鱼直播 (`platform.douyu`)：零 JS 白盒密钥 MD5 链、Cookie 净化与原生 TCP STT 弹幕
+
+#### (1) 零 JS 2026 白盒密钥 MD5 链签名器 (`DouyuEncryptionSigner`)
+传统第三方客户端依赖抓包提取混淆 JS 并在本地启动 QuickJS / WebView 执行 `ub98484234` 签名，不仅包体积膨胀数 MB，且每次斗鱼更换前端混淆模板即大面积失效。PureStream 采用斗鱼 2026 WebSec 白盒密钥协议，纯 Kotlin 零 JS 计算 `auth`：
+1. 请求 `GET https://www.douyu.com/wgapi/livenc/liveweb/websec/getEncryption?did=<did>` 获取加密描述符：`key`、`rand_str`、`enc_time`（迭代轮数 `1..32`）、`enc_data`、`is_special`、`expire_at`。
+2. 在协程 `Mutex` 保护下按 `(did, authFingerprint)` 缓存描述符 5 分钟（预留 30 秒 `expire_at` 过期安全边界）。
+3. 确定性迭代 MD5 链计算：
+   ```kotlin
+   var secret = randStr
+   repeat(encTime) {
+       secret = md5Hex(secret + key)
+   }
+   val suffix = if (isSpecial == 1) "" else "$realRoomId$tsEpochSec"
+   val auth = md5Hex(secret + key + suffix)
+   ```
+4. 单次 `POST https://www.douyu.com/lapi/live/getH5PlayV1/$realRoomId` 即可同时解析全部 `multirates` 画质与 CDN 线路（若首次因密钥轮换失败，自动 `forceRefresh = true` 重试 1 次，并内置微信小程序 `wxapp.douyucdn.cn` 搜索流兜底）。默认优先请求一级骨干网 `hw-h5` 线路，将容易在家用宽带环境超时或缺少 IPv6 路由的 P2P `scdn*` 节点排至线路列表末尾，同时标记 `expiresAtEpochSec = nowEpochSec + 290` 供底层无缝续期器接管。
+
+#### (2) 严格 H5 Cookie 卫生隔离 (`DouyuCookieSanitizer`)
+斗鱼账号体系同时存在 Web 端会话 Cookie（`dy_auth`、`PHPSESSID`）、通行证续期 Cookie（`LTP0`）与 H5 播放会话对（`acf_auth` + `acf_jwt_token`）。实测表明：**在 `getEncryption` / `getH5PlayV1` 请求中混入 `dy_auth`、`LTP0` 或只携带不成对的单个 `acf_*` 字段，会直接触发斗鱼边缘节点返回 HTTP 403**。`DouyuCookieSanitizer` 在每次请求前对用户保存的 Cookie 执行白名单净化：仅当 `acf_auth` 与 `acf_jwt_token` 同时成对存在时予以保留，并附上统一的 `dy_did` 与 `acf_did`，其余杂项字段一律剥离。
+
+#### (3) 原生 TCP 小端 STT 弹幕引擎 (`DouyuSttCodec` & `DouyuDanmakuClient`)
+斗鱼弹幕采用自研 **STT (Serialization-Text-Transport)** 键值对序列化协议。`DouyuDanmakuClient` 在 `Dispatchers.IO` 上通过原生 `java.net.Socket` 直连 `danmuproxy.douyu.com:8601..8603`（若防火墙封禁非标 TCP 端口则自动回退 `wss://danmuproxy.douyu.com:8506/`），且**强制使用解析后的真实数字房间号 `realRoomId`**（绝不使用靓号别名或主播 UID）：
+- **小端二进制帧结构**：
+  `[0..3] uint32 LE (packetLen = utf8Body.size + 9)` + `[4..7] uint32 LE (重复 packetLen)` + `[8..9] uint16 LE (msgType: 689 客户端 / 690 服务端)` + `[10] encrypt(0)` + `[11] reserved(0)` + `[12..N-2] UTF-8 字节串` + `[N-1] 0x00`。帧长严格按 **UTF-8 字节长度**而非 `String.length` 计算，支持含中文昵称/载荷的 TCP 粘包与任意字节切片流式拆包。
+- **反转义顺序不变量**：编码时先 `@ -> @A` 再 `/ -> @S`；解码时**必须先执行 `@S -> /` 再执行 `@A -> @`**，确保字面量 `@S`（编码为 `@AS`）正确还原为 `@S` 而非被误切分为 `/`。
+- **双心跳保活与 7 色调色盘**：进房发送 `type@=loginreq/roomid@=$realRoomId/` 与 `type@=joingroup/rid@=$realRoomId/gid@=-9999/`（海量弹幕组）；维持 45 秒周期 `type@=mrkl/` 定时心跳，并在收到服务端 `pingreq` 时立即同步回复 `mrkl`；将 `col=1..7` 精确映射为斗鱼官方 7 色 RGB，未指定或 `0` 默认映射为纯白 `#FFFFFF`。
+
+---
+
+## 4. Media3 软硬解自适应与 FLV 标签级无缝续期引擎 (`player/`)
+
+### 4.1 `AdaptiveDecodeCodecSelector`：硬解优先与现代 Codec2 软解无感回退
+
+Android 碎片化设备（以及模拟器 `c2.goldfish.*` 或部分高规格 HEVC 4K 直播流）偶发硬件解码器初始化失败或花屏崩溃。PureStream 通过自定义 `AdaptiveDecodeCodecSelector` 结合 `DefaultRenderersFactory.setEnableDecoderFallback(true)` 实现两级容错：
+
+1. **`DecodeMode.HARDWARE_DEFAULT`（默认硬解优先）**：
+   将芯片厂商硬件加速解码器（`c2.qti.*`、`c2.mtk.*`、`c2.exynos.*`、`c2.goldfish.*` 等）排在队列最前端，同时将系统软件解码器保留在队列尾部（按 `c2.android.*` 现代 Codec2 软解优先于旧版 `OMX.google.*` 排序）。
+   - **自动异常降级**：当播放途中抛出 `ERROR_CODE_DECODER_INIT_FAILED`、`ERROR_CODE_DECODER_QUERY_FAILED` 或 `ERROR_CODE_DECODING_FAILED` 时，`StreamPlayerController` 立即在保留当前绑定 `SurfaceView` 的前提下自动切换至 `SOFTWARE_ONLY` 重建渲染管线恢复画面，零黑屏闪退。
+2. **`DecodeMode.SOFTWARE_ONLY`（强制兼容软解）**：
+   用户可在直播间控制面板一键实时切换至软解模式。选择器仅暴露 `c2.android.avc.decoder` / `c2.android.hevc.decoder` 等纯软件解码器（仅在遇到无任何注册软解的冷门 MIME 时兜底回退全集），并通过 `AnalyticsListener.onVideoDecoderInitialized` 实时回传底层激活的解码器组件名至 UI 状态徽章（如 `硬解 · c2.qti.avc.decoder` 或 `软解 · c2.android.avc.decoder`）。
+
+### 4.2 `SeamlessFlvRenewalDataSource` & `FlvTagSplicer`：攻克斗鱼 290 秒断流黑屏
+
+斗鱼 H5 直播流 URL 带有硬性约 290~300 秒 TTL，到期后 CDN 直接关闭 TCP 连接。若等 Media3 触发 `STATE_ENDED` 再重新 `prepare()`，会产生 1~3 秒黑屏转圈与音频断裂。PureStream 在 Media3 `DataSource` 层实现了对解码器完全透明的 **进程内预连接 + FLV 标签级关键帧无缝拼接** 机制：
+
+```mermaid
+sequenceDiagram
+    participant Exo as Media3 ExoPlayer
+    participant DS as SeamlessFlvRenewalDataSource
+    participant Splicer as FlvTagSplicer & FlvTimeline
+    participant CDN1 as 上游 FLV 连接 #1 (0..285s)
+    participant Ext as DouyuExtractor (白盒重签)
+    participant CDN2 as 续期 FLV 连接 #2 (285s+)
+
+    Exo->>DS: open(dataSpec) & 循环 read()
+    DS->>CDN1: HTTP GET (分段 #0)
+    CDN1-->>DS: 原始 FLV 字节块
+    DS->>Splicer: processChunk (直通输出 + FlvDemuxer 记录 lastVideoTs/lastAudioTs)
+    Splicer-->>Exo: 零延迟输出首段 FLV 数据
+
+    Note over DS,Ext: t = 285s (expiresAt - 5s) 触发后台无感预取
+    DS->>Ext: async onRenewStream() 重新签名新令牌
+    Ext-->>DS: PlayableStream #2 (新过期时间 +290s)
+    DS->>CDN2: 后台建立 HTTP 连接 #2 就绪
+
+    Note over DS,Splicer: 切换上游并调用 splicer.beginContinuationSegment()
+    DS->>CDN1: closeQuietly() (在 CDN 硬断流前主动优雅断开)
+    CDN2-->>DS: 新连接起始 FLV 头部 + Metadata + SequenceHeader + 缓存旧 GOP
+    DS->>Splicer: 剥离重复 9+4B FLV 头 / ScriptTag / SequenceHeader
+    DS->>Splicer: 丢弃 timestamp <= lastVideoTs 的重叠回放帧
+    Note over Splicer: 命中严格超前时间轴的第一个视频 Keyframe!
+    Splicer-->>Exo: 从超前关键帧起无缝拼接输出连续 FLV Tag 流
+```
+
+- **全格式增量解析 (`FlvDemuxer`)**：支持任意碎片字节块（哪怕每次 `1 byte`）增量拼包，同时兼容传统 AVC/AAC FLV Tag 与 **Enhanced RTMP/FLV FourCC 扩展头（HEVC / AV1）**，正确读取 32 位扩展时间戳（24 位低位 + 8 位高位扩展）及 24 位有符号 CTS 计算 `ptsMs = dts + cts`。
+- **音视频独立单调时间轴 (`FlvTimeline`)**：分别维护 `lastVideoTs` 与 `lastAudioTs`，丢弃新连接开头的 GOP 回放缓存帧时互不误伤交错音频包；另内置可选 `FlvAvSyncNormalizer` 自动校正部分移动端推流器 B 帧导致的 `40..500ms` 固定音画偏移。
+
+---
+
+## 5. 120Hz LTPO 高刷无碰撞弹幕引擎与零 CPU 休眠 (`danmaku/`)
+
+### 5.1 LTPO 高刷显示投票 (`MainActivity.applyPreferredHighRefreshRate`)
+开启高刷偏好时，`MainActivity` 检索当前物理分辨率下的最高刷新率 `Display.Mode`（120Hz / 144Hz / 165Hz）并同时设置 `window.attributes.preferredDisplayModeId` 与 `preferredRefreshRate`；关闭时即使面对 Android 17 单一物理模式多渲染挡位 LTPO 面板（如支持 `[120, 60, 40, 30, 24]` Hz 的屏幕），也能通过 `preferredDisplayModeId = 0` + `preferredRefreshRate = 60f` 准确引导 SurfaceFlinger 降频省电。
+
+### 5.2 零子组合单通道绘制与零 CPU 空闲挂起 (`DanmakuStage`)
+- **LRU `TextLayoutResult` 字形预测量缓存**：每条弹幕文本在入场时通过容量 256 的 LRU 缓存完成单次 `TextMeasurer.measure`，120fps 逐帧渲染阶段仅在单一 `Canvas` 内执行纯 GPU 坐标平移 `drawText`（先绘制亮度感知对比度圆角描边 `luma < 0.22` 选白边否则黑边，再绘制填充字形，并将 `config.opacity` 同步应用于描边与填充），**零帧内排版计算、零 Compose 组件树重组**。
+- **空闲零 CPU 挂起（Zero-CPU Idle Parking）**：
+  ```kotlin
+  while (isActive) {
+      if (!allocator.hasWork) {
+          wakeSignal.receive() // 无弹幕时完全挂起，停止申请 VSYNC，0% CPU 占用！
+      }
+      var lastFrameNanos = 0L
+      while (isActive && allocator.hasWork) {
+          withFrameNanos { frameTimeNanos -> /* 120Hz 物理步进 */ }
+      }
+  }
+  ```
+  当直播间无人发言、用户暂停视频、进入画中画（PiP）或关闭弹幕开关时，`withFrameNanos` 循环立即退出并挂起在 `Channel.CONFLATED` 唤醒信号上，不消耗任何后台帧回调电量；新弹幕到达或配置变更瞬间在下一个 VSYNC 立即无感恢复 120fps 动画。
+
+### 5.3 追尾防碰撞运动学与实时区域裁剪 (`DanmakuKinematics` & `DanmakuLaneAllocator`)
+- **横屏角速度宽度补偿**：滚动持续时间按 `duration = (6.8 / speedFactor) * (widthDp / 360)^0.45`（上限 `1.85x`）自适应缩放，确保从竖屏小窗切换至横屏全屏或平板宽屏时，弹幕保持自然舒适的视觉角速度而非暴增两倍速。
+- **实时显示区域 (`areaFraction`) 与透明度联动**：修改显示区域（如全屏 -> `1/2` 半屏 -> `1/4` 屏）时，`updateEnvironment` 立即重算轨道数 `laneCount`、实时剔除超出新轨道上限的存量弹幕，并配合 `Canvas` `clipRect` 严格限制渲染边界。
+- **数学追尾防碰撞不等式 (`canFitScrollLane`)**：
+  由于长文本弹幕总位移 `(W_view + W_bullet)` 更大，在相同渡越时间下其线速度 $v_{\text{new}}$ 高于前一条短弹幕 $v_{\text{prev}}$。分配轨道时同时检验**发射间距条件**与**出口不追尾条件**：
+  1. 当前间距：$x_{\text{prev}} + w_{\text{prev}} + \text{gap} \le W_{\text{view}}$
+  2. 出口追尾校验（当 $v_{\text{new}} > v_{\text{prev}}$ 时）：前车完全驶离左边界需时 $t_{\text{exit}} = \frac{\max(0, x_{\text{prev}} + w_{\text{prev}})}{v_{\text{prev}}}$，新弹幕在 $t_{\text{exit}}$ 时刻的左边缘位置必须满足：
+     $$W_{\text{view}} - v_{\text{new}} \cdot t_{\text{exit}} \ge \text{gap}$$
+  若所有轨道均不满足，则弹幕暂存有界等待队列（最长等待 `1600ms` 自动丢弃过期积压），从数学上保证同轨道 100% 零重叠、零追尾。
+
+---
+
+## 6. 崩溃安全直播录像引擎 (`recorder/LiveStreamRecorder`)
+
+`LiveStreamRecorder` 支持在观看直播的同时将原始音视频流无损录制到本地存储（不经过二次重编码，零画质损失、极低发热）：
+
+1. **HTTP-FLV 跨续期长时无缝录制**：
+   内置独立的 `FlvTagSplicer` 实例，在流过期前 8 秒（或单段运行达 `282s`）自动调用 `streamRenewer` 预连接下一段直播流，剥离重复文件头并在首个超前关键帧处无缝拼接，彻底解决斗鱼直播录制满 5 分钟即断流截断的痛点。
+2. **HLS (`.m3u8`) 多变体与 fMP4 (`#EXT-X-MAP`) 录制**：
+   `HlsPlaylistParser` 自动解析 Master Multivariant Playlist 并锁定最高带宽码率子流；识别 `#EXT-X-MAP` 初始化分片（fMP4 自动保存为 `.mp4`，传统 MPEG-TS 保存为 `.ts`）及 `#EXT-X-BYTERANGE` 字节范围请求，基于 `EXT-X-MEDIA-SEQUENCE` 严格去重轮询拼接。
+3. **崩溃安全周期落盘与双存储后端**：
+   - `PeriodicFlushCountingStream` 在写入过程中按字节阈值与时间间隔自动高频 `flush()`，并提供每秒更新的 `RecordingState.Recording(bytesWritten, durationSec)` 实时进度流。
+   - **主存储（Android 10–17 免权限系统相册可见）**：通过 `MediaStore.Video.Media` 写入 `Movies/PureStream/`，录制期间标记 `IS_PENDING = 1`，停止时更新实际文件大小与时长并置 `IS_PENDING = 0`。
+   - **自动降级兜底**：在无 `MediaStore` 提供程序或沙盒受限设备上，自动回退至应用专属外部目录 `getExternalFilesDir(Environment.DIRECTORY_MOVIES)/PureStream` 并执行底层 `FileDescriptor.sync()` 强制刷盘。
+
+---
+
+## 7. 持久化、SAF 备份与公私仓通用自更新 (`data/` & `updater/`)
+
+### 7.1 首帧预热持久化与 SAF 免权限 JSON 备份
+- `AppPreferencesRepository`（实现 `PlatformAuthStore`）与 `UserLibraryRepository` 基于 Jetpack `DataStore<Preferences>` 构建，在初始化阶段通过 `Dispatchers.IO` 预热内存 `StateFlow`，确保应用冷启动首帧即准确呈现用户选定的主题（含 `#000000` AMOLED 纯黑模式）与登录态。
+- `BackupManager` 将全局偏好、弹幕参数、关注列表（含置顶状态）、收藏分区、观看历史与搜索历史序列化为带 `schemaVersion` 校验的标准 UTF-8 JSON，通过 Android **Storage Access Framework (SAF)** 系统文件选择器完成零存储权限跨设备导入/导出。
+
+### 7.2 Public / Private 双模 GitHub Releases 自更新 (`GithubReleaseUpdater`)
+- **语义化版本判定 (`VersionComparator`)**：自动剥离 `v`/`V` 前缀，按数值段逐级比对，且严格遵循 SemVer 预发布优先级（如 `1.0.0 > 1.0.0-rc.1 > 0.9.0`）。
+- **预发布与私有仓库智能探测**：请求 `/repos/{owner}/{repo}/releases/latest` 若返回 `404`（例如仓库仅发布了 Pre-release，或仓库为 Private），自动回退探测 `/releases?per_page=5`；若仍为 `404` 则精准提示用户检查仓库路径或配置只读 Fine-Grained PAT (`Contents: Read-only`)。
+- **跨域名 302 鉴权剥离下载与 APK 魔数校验**：
+  - **Public 仓库（无 Token）**：直接流式下载 `browser_download_url`（优先匹配 `arm64-v8a` 或 `universal` APK 资产）。
+  - **Private 仓库（配置 Token）**：请求 GitHub API 资产端点 `apiAssetUrl`，携带 `Authorization: Bearer <token>` 与 `Accept: application/octet-stream`。OkHttp 自动跟随 GitHub 返回的 `302 Found` 重定向至 `objects.githubusercontent.com` S3 预签名地址，并在跨主机跳转时**自动剥离 `Authorization` 请求头**（避免 S3 因多重鉴权头返回 `400 Bad Request`）。
+  - **完整性与安装安全**：先写入 `.part` 临时文件，下载完毕后校验 ZIP/APK 4 字节文件头魔数（`0x50 0x4B 0x03 0x04`）防止错误 HTML/JSON 网页被当作安装包；校验通过后原子重命名，检查 `canRequestPackageInstalls()` 权限并通过 `${applicationId}.fileprovider` 调起系统包安装器。
