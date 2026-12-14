@@ -901,6 +901,51 @@ private fun PlayerViewportWithGesturesAndChrome(
             )
         }
 
+        // 5b. Subtle Floating Stall Auto-Refresh Recovery Pill Badge near Top-Center
+        var lastStallNoticeText by remember { mutableStateOf("") }
+        if (liveState.stallRecoveryNotice != null) {
+            lastStallNoticeText = liveState.stallRecoveryNotice
+        }
+        AnimatedVisibility(
+            visible = !isExiting && liveState.stallRecoveryNotice != null && liveState.errorMessage == null,
+            enter = slideInVertically { -it / 2 } + fadeIn(tween(180)),
+            exit = slideOutVertically { -it / 2 } + fadeOut(tween(240)),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(
+                    top = if (controlsVisible && !isTouchLocked) 56.dp else 12.dp,
+                    start = 16.dp,
+                    end = 16.dp
+                )
+        ) {
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = Color.Black.copy(alpha = 0.72f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.68f))
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Refresh,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Text(
+                        text = liveState.stallRecoveryNotice ?: lastStallNoticeText,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Color.White,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+
         // 6. Middle-Right Screen Touch Lock ("锁屏防误触") Button
         AnimatedVisibility(
             visible = controlsVisible,

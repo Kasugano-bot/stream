@@ -22,6 +22,7 @@ import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.mediacodec.MediaCodecRenderer
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.exoplayer.video.VideoFrameMetadataListener
 import io.github.kasuganobot.stream.core.log.AppLog
 import io.github.kasuganobot.stream.core.model.DecodeMode
 import io.github.kasuganobot.stream.core.model.PlayableStream
@@ -29,6 +30,7 @@ import io.github.kasuganobot.stream.core.model.StreamCandidateUrl
 import io.github.kasuganobot.stream.core.model.StreamFormat
 import io.github.kasuganobot.stream.core.model.VideoAspectMode
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -51,6 +53,7 @@ import okhttp3.Call
  * - Automatic Hardware -> Software decoder fallback on init/runtime codec exceptions
  * - Per-stream dynamic headers (`Referer`, `Origin`, `User-Agent`, `Cookie`) via [NetworkClientFactory.streamCallFactory]
  * - Multi-CDN `candidateUrls` automatic failover + Douyu 285s/290s seamless FLV tag splicing renewal
+ * - Dual-mode 2,000 ms live stall detection (mid-playback buffering + silent frozen video frame) with auto-refresh
  * - Instant [VideoAspectMode] switching and non-destructive [setSleepTimer] auto-pause
  */
 @OptIn(UnstableApi::class)
@@ -60,7 +63,8 @@ class StreamPlayerController internal constructor(
     private val mainDispatcher: CoroutineDispatcher,
     private val ioDispatcher: CoroutineDispatcher,
     private val exoPlayerFactory: ((DecodeMode) -> ExoPlayer)? = null,
-    private val mediaSourceBuilder: ((PlayableStream, StreamCandidateUrl) -> MediaSource)? = null
+    private val mediaSourceBuilder: ((PlayableStream, StreamCandidateUrl) -> MediaSource)? = null,
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L }
 ) {
     constructor(
         context: Context,
@@ -107,6 +111,15 @@ class StreamPlayerController internal constructor(
     private val _sleepTimerRemainingSec = MutableStateFlow<Long?>(null)
     val sleepTimerRemainingSec: StateFlow<Long?> = _sleepTimerRemainingSec.asStateFlow()
 
+    private val _autoRefreshOnStall = MutableStateFlow(true)
+    val autoRefreshOnStall: StateFlow<Boolean> = _autoRefreshOnStall.asStateFlow()
+
+    private val _stallRecoveryCount = MutableStateFlow(0)
+    val stallRecoveryCount: StateFlow<Int> = _stallRecoveryCount.asStateFlow()
+
+    private val _stallRecoveryNotice = MutableStateFlow<String?>(null)
+    val stallRecoveryNotice: StateFlow<String?> = _stallRecoveryNotice.asStateFlow()
+
     private val _currentStream = MutableStateFlow<PlayableStream?>(null)
     val currentStream: StateFlow<PlayableStream?> = _currentStream.asStateFlow()
 
@@ -125,27 +138,83 @@ class StreamPlayerController internal constructor(
     private var pendingAsyncPlayJob: Job? = null
     private var hlsRenewalJob: Job? = null
     private var sleepTimerJob: Job? = null
+    private var bufferingStallJob: Job? = null
+    private var stallWatchdogJob: Job? = null
+    private var activeBufferingTimeoutMs: Long = 0L
+    private var userWantsPlay: Boolean = false
+    private var currentPlaybackState: Int = Player.STATE_IDLE
+    private var hasEnteredReadyForAttempt: Boolean = false
+    private val hasRenderedFirstFrameForAttempt = AtomicBoolean(false)
+    @Volatile
+    private var lastVideoFrameAtMs: Long = 0L
+    @Volatile
+    private var smoothRenderStartedAtMs: Long = -1L
+    private var consecutiveStallRecoveries: Int = 0
+    private var stallWatchdogExhausted: Boolean = false
+    private var stallRefreshInFlight: Boolean = false
     private var currentVolume: Float = 1.0f
     private var isMuted: Boolean = false
     private var released: Boolean = false
 
+    private val videoFrameMetadataListener = VideoFrameMetadataListener { _, _, _, _ ->
+        onVideoFrameRendered()
+    }
+
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
+            val wasPlaying = _isPlaying.value
             _isPlaying.value = isPlaying
             if (isPlaying) {
                 _playerError.value = null
+                if (!wasPlaying) {
+                    lastVideoFrameAtMs = clockMs()
+                }
+            } else {
+                smoothRenderStartedAtMs = -1L
             }
+            syncStallWatchdogState()
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
+            val prevState = currentPlaybackState
+            currentPlaybackState = playbackState
             _isBuffering.value = playbackState == Player.STATE_BUFFERING
-            if (playbackState == Player.STATE_READY) {
-                _playerError.value = null
-                networkRenewAttempts = 0
-            } else if (playbackState == Player.STATE_ENDED) {
-                // Live stream unexpected EOF (e.g. HLS playlist ended or CDN disconnect): attempt renewal
-                handleLiveStreamEnded()
+            when (playbackState) {
+                Player.STATE_BUFFERING -> {
+                    smoothRenderStartedAtMs = -1L
+                    startBufferingStallTimer(forceRestart = prevState != Player.STATE_BUFFERING)
+                }
+                Player.STATE_READY -> {
+                    hasEnteredReadyForAttempt = true
+                    bufferingStallJob?.cancel()
+                    bufferingStallJob = null
+                    activeBufferingTimeoutMs = 0L
+                    _playerError.value = null
+                    networkRenewAttempts = 0
+                    if (prevState != Player.STATE_READY) {
+                        lastVideoFrameAtMs = clockMs()
+                    }
+                }
+                Player.STATE_ENDED -> {
+                    bufferingStallJob?.cancel()
+                    bufferingStallJob = null
+                    activeBufferingTimeoutMs = 0L
+                    smoothRenderStartedAtMs = -1L
+                    // Live stream unexpected EOF (e.g. HLS playlist ended or CDN disconnect): attempt renewal
+                    handleLiveStreamEnded()
+                }
+                Player.STATE_IDLE -> {
+                    bufferingStallJob?.cancel()
+                    bufferingStallJob = null
+                    activeBufferingTimeoutMs = 0L
+                    smoothRenderStartedAtMs = -1L
+                }
             }
+            syncStallWatchdogState()
+        }
+
+        override fun onRenderedFirstFrame() {
+            onVideoFrameRendered()
         }
 
         override fun onVideoSizeChanged(videoSize: VideoSize) {
@@ -153,6 +222,7 @@ class StreamPlayerController internal constructor(
                 val par = if (videoSize.pixelWidthHeightRatio > 0f) videoSize.pixelWidthHeightRatio else 1f
                 val effectiveWidth = (videoSize.width * par).toInt().coerceAtLeast(1)
                 _videoSize.value = effectiveWidth to videoSize.height
+                syncStallWatchdogState()
             }
         }
 
@@ -162,6 +232,14 @@ class StreamPlayerController internal constructor(
     }
 
     private val analyticsListener = object : AnalyticsListener {
+        override fun onRenderedFirstFrame(
+            eventTime: AnalyticsListener.EventTime,
+            output: Any,
+            renderTimeMs: Long
+        ) {
+            onVideoFrameRendered()
+        }
+
         override fun onVideoDecoderInitialized(
             eventTime: AnalyticsListener.EventTime,
             decoderName: String,
@@ -180,6 +258,52 @@ class StreamPlayerController internal constructor(
     }
 
     /**
+     * Records a decoded/rendered video frame timestamp for silent frozen-frame stall detection.
+     * Allocation-free on steady-state 60/120fps playback and callable directly in unit tests.
+     */
+    internal fun onVideoFrameRendered() {
+        if (released) return
+        val now = clockMs()
+        lastVideoFrameAtMs = now
+        if (smoothRenderStartedAtMs < 0L) {
+            smoothRenderStartedAtMs = now
+        }
+        if (hasRenderedFirstFrameForAttempt.compareAndSet(false, true)) {
+            controllerScope.launch {
+                if (released) return@launch
+                if (_isBuffering.value || currentPlaybackState == Player.STATE_BUFFERING) {
+                    startBufferingStallTimer(forceRestart = false)
+                }
+                syncStallWatchdogState()
+            }
+        }
+    }
+
+    /**
+     * Enables or disables automatic 2-second live stall detection & stream refresh recovery.
+     */
+    fun setAutoRefreshOnStall(enabled: Boolean) {
+        _autoRefreshOnStall.value = enabled
+        if (released) return
+        if (!enabled) {
+            if (stallRefreshInFlight) {
+                playbackGeneration.incrementAndGet()
+                pendingAsyncPlayJob?.cancel()
+                pendingAsyncPlayJob = null
+                stallRefreshInFlight = false
+            }
+            cancelStallWatchdogJobs()
+            _stallRecoveryNotice.value = null
+        } else {
+            lastVideoFrameAtMs = clockMs()
+            if (_isBuffering.value || currentPlaybackState == Player.STATE_BUFFERING) {
+                startBufferingStallTimer(forceRestart = true)
+            }
+            syncStallWatchdogState()
+        }
+    }
+
+    /**
      * Starts or switches playback to [stream], supporting both HTTP-FLV (with seamless Douyu 290s
      * FLV tag splicing via [SeamlessFlvRenewalDataSource]) and HLS (`.m3u8`).
      */
@@ -193,7 +317,13 @@ class StreamPlayerController internal constructor(
         pendingAsyncPlayJob = null
         hlsRenewalJob?.cancel()
         hlsRenewalJob = null
+        cancelStallWatchdogJobs()
 
+        userWantsPlay = true
+        stallRefreshInFlight = false
+        stallWatchdogExhausted = false
+        consecutiveStallRecoveries = 0
+        _stallRecoveryNotice.value = null
         _currentStream.value = stream
         onRenewCallback = onRenewStream
         networkRenewAttempts = 0
@@ -219,16 +349,33 @@ class StreamPlayerController internal constructor(
 
     fun play() {
         if (released || _currentStream.value == null) return
+        userWantsPlay = true
+        stallWatchdogExhausted = false
         val exo = _exoPlayer.value
         if (exo == null || exo.playbackState == Player.STATE_IDLE) {
             reload()
             return
         }
+        lastVideoFrameAtMs = clockMs()
         exo.playWhenReady = true
         exo.play()
+        if (_isBuffering.value || currentPlaybackState == Player.STATE_BUFFERING) {
+            startBufferingStallTimer(forceRestart = true)
+        }
+        syncStallWatchdogState()
     }
 
     fun pause() {
+        userWantsPlay = false
+        smoothRenderStartedAtMs = -1L
+        if (stallRefreshInFlight) {
+            playbackGeneration.incrementAndGet()
+            pendingAsyncPlayJob?.cancel()
+            pendingAsyncPlayJob = null
+            stallRefreshInFlight = false
+        }
+        cancelStallWatchdogJobs()
+        _stallRecoveryNotice.value = null
         _exoPlayer.value?.let { exo ->
             exo.playWhenReady = false
             exo.pause()
@@ -249,17 +396,23 @@ class StreamPlayerController internal constructor(
     fun reload() {
         if (released) return
         val stream = _currentStream.value ?: return
+        userWantsPlay = true
+        stallRefreshInFlight = false
+        stallWatchdogExhausted = false
+        consecutiveStallRecoveries = 0
+        _stallRecoveryNotice.value = null
+        cancelStallWatchdogJobs()
         val renewer = onRenewCallback
         if (renewer != null) {
             pendingAsyncPlayJob?.cancel()
-            val gen = playbackGeneration.get()
+            val gen = playbackGeneration.incrementAndGet()
             _isBuffering.value = true
             _playerError.value = null
             pendingAsyncPlayJob = controllerScope.launch {
                 val fresh = withContext(ioDispatcher) {
                     runCatching { renewer.invoke() }.getOrNull()
                 }
-                if (released || playbackGeneration.get() != gen) return@launch
+                if (released || playbackGeneration.get() != gen || !userWantsPlay) return@launch
                 pendingAsyncPlayJob = null
                 playStream(fresh ?: stream, renewer)
             }
@@ -274,6 +427,16 @@ class StreamPlayerController internal constructor(
         pendingAsyncPlayJob = null
         hlsRenewalJob?.cancel()
         hlsRenewalJob = null
+        userWantsPlay = false
+        stallRefreshInFlight = false
+        stallWatchdogExhausted = false
+        consecutiveStallRecoveries = 0
+        currentPlaybackState = Player.STATE_IDLE
+        hasEnteredReadyForAttempt = false
+        hasRenderedFirstFrameForAttempt.set(false)
+        smoothRenderStartedAtMs = -1L
+        cancelStallWatchdogJobs()
+        _stallRecoveryNotice.value = null
 
         _currentStream.value = null
         activeCandidates = emptyList()
@@ -292,6 +455,7 @@ class StreamPlayerController internal constructor(
             AppLog.i("Player", "Stopping and releasing ExoPlayer instance")
             old.removeListener(playerListener)
             old.removeAnalyticsListener(analyticsListener)
+            old.clearVideoFrameMetadataListener(videoFrameMetadataListener)
             old.playWhenReady = false
             old.stop()
             old.clearMediaItems()
@@ -412,6 +576,14 @@ class StreamPlayerController internal constructor(
     fun release() {
         if (released) return
         released = true
+        userWantsPlay = false
+        stallRefreshInFlight = false
+        stallWatchdogExhausted = false
+        consecutiveStallRecoveries = 0
+        currentPlaybackState = Player.STATE_IDLE
+        hasEnteredReadyForAttempt = false
+        hasRenderedFirstFrameForAttempt.set(false)
+        smoothRenderStartedAtMs = -1L
         playbackGeneration.incrementAndGet()
         pendingAsyncPlayJob?.cancel()
         pendingAsyncPlayJob = null
@@ -419,6 +591,8 @@ class StreamPlayerController internal constructor(
         hlsRenewalJob = null
         sleepTimerJob?.cancel()
         sleepTimerJob = null
+        cancelStallWatchdogJobs()
+        _stallRecoveryNotice.value = null
         controllerScope.cancel()
         _currentStream.value = null
         activeCandidates = emptyList()
@@ -431,6 +605,7 @@ class StreamPlayerController internal constructor(
         if (old != null) {
             old.removeListener(playerListener)
             old.removeAnalyticsListener(analyticsListener)
+            old.clearVideoFrameMetadataListener(videoFrameMetadataListener)
             old.playWhenReady = false
             old.stop()
             old.clearMediaItems()
@@ -458,6 +633,7 @@ class StreamPlayerController internal constructor(
                 exo.volume = if (isMuted) 0f else currentVolume
                 exo.addListener(playerListener)
                 exo.addAnalyticsListener(analyticsListener)
+                exo.setVideoFrameMetadataListener(videoFrameMetadataListener)
                 attachedTextureView?.let { exo.setVideoTextureView(it) }
             }
         }
@@ -490,6 +666,7 @@ class StreamPlayerController internal constructor(
                 exo.volume = if (isMuted) 0f else currentVolume
                 exo.addListener(playerListener)
                 exo.addAnalyticsListener(analyticsListener)
+                exo.setVideoFrameMetadataListener(videoFrameMetadataListener)
                 attachedTextureView?.let { exo.setVideoTextureView(it) }
             }
     }
@@ -500,6 +677,7 @@ class StreamPlayerController internal constructor(
         if (old != null) {
             old.removeListener(playerListener)
             old.removeAnalyticsListener(analyticsListener)
+            old.clearVideoFrameMetadataListener(videoFrameMetadataListener)
             textureView?.let { old.clearVideoTextureView(it) }
             old.release()
         }
@@ -511,13 +689,226 @@ class StreamPlayerController internal constructor(
     private fun prepareCurrentCandidate(baseStream: PlayableStream) {
         val candidate = activeCandidates.getOrNull(activeCandidateIndex) ?: return
         val exo = ensurePlayer()
+        stallRefreshInFlight = false
+        hasEnteredReadyForAttempt = false
+        hasRenderedFirstFrameForAttempt.set(false)
+        smoothRenderStartedAtMs = -1L
+        lastVideoFrameAtMs = clockMs()
+        currentPlaybackState = Player.STATE_BUFFERING
         _isBuffering.value = true
         _playerError.value = null
+        stallWatchdogJob?.cancel()
+        stallWatchdogJob = null
 
         val mediaSource = createMediaSourceForCandidate(baseStream, candidate)
         exo.setMediaSource(mediaSource)
         exo.prepare()
-        exo.playWhenReady = true
+        exo.playWhenReady = userWantsPlay
+        startBufferingStallTimer(forceRestart = true)
+    }
+
+    private fun shouldRunStallWatchdog(): Boolean {
+        return !released &&
+            userWantsPlay &&
+            _autoRefreshOnStall.value &&
+            _currentStream.value != null &&
+            !stallWatchdogExhausted &&
+            !stallRefreshInFlight
+    }
+
+    private fun shouldRunFrameWatchdogLoop(): Boolean {
+        return shouldRunStallWatchdog() &&
+            currentPlaybackState == Player.STATE_READY &&
+            !_isBuffering.value &&
+            _isPlaying.value &&
+            hasRenderedFirstFrameForAttempt.get() &&
+            (_videoSize.value.first > 0 || _stallRecoveryNotice.value != null || consecutiveStallRecoveries > 0)
+    }
+
+    private fun cancelStallWatchdogJobs() {
+        bufferingStallJob?.cancel()
+        bufferingStallJob = null
+        activeBufferingTimeoutMs = 0L
+        stallWatchdogJob?.cancel()
+        stallWatchdogJob = null
+    }
+
+    private fun startBufferingStallTimer(forceRestart: Boolean) {
+        if (!shouldRunStallWatchdog()) {
+            bufferingStallJob?.cancel()
+            bufferingStallJob = null
+            activeBufferingTimeoutMs = 0L
+            return
+        }
+        val isMidPlayback = hasEnteredReadyForAttempt || hasRenderedFirstFrameForAttempt.get()
+        val timeoutMs = if (isMidPlayback) {
+            STALL_AUTO_REFRESH_TIMEOUT_MS
+        } else {
+            INITIAL_CONNECT_STALL_TIMEOUT_MS
+        }
+        val reason = if (isMidPlayback) {
+            REASON_BUFFERING_STALL
+        } else {
+            REASON_INITIAL_CONNECT_STALL
+        }
+        if (!forceRestart && bufferingStallJob?.isActive == true && activeBufferingTimeoutMs == timeoutMs) {
+            return
+        }
+        bufferingStallJob?.cancel()
+        activeBufferingTimeoutMs = timeoutMs
+        val startedAtMs = clockMs()
+        val gen = playbackGeneration.get()
+        bufferingStallJob = controllerScope.launch {
+            delay(timeoutMs)
+            if (released || playbackGeneration.get() != gen) return@launch
+            if (!shouldRunStallWatchdog()) return@launch
+            val stillBuffering = _isBuffering.value || currentPlaybackState == Player.STATE_BUFFERING
+            if (stillBuffering && clockMs() - startedAtMs >= timeoutMs) {
+                triggerStallAutoRefresh(reason)
+            }
+        }
+    }
+
+    private fun syncStallWatchdogState() {
+        if (!shouldRunFrameWatchdogLoop()) {
+            stallWatchdogJob?.cancel()
+            stallWatchdogJob = null
+            return
+        }
+        if (stallWatchdogJob?.isActive == true) return
+
+        val gen = playbackGeneration.get()
+        stallWatchdogJob = controllerScope.launch {
+            while (isActive && playbackGeneration.get() == gen && shouldRunFrameWatchdogLoop()) {
+                val now = clockMs()
+                val sinceLastFrameMs = (now - lastVideoFrameAtMs).coerceAtLeast(0L)
+                val smoothStart = smoothRenderStartedAtMs
+
+                if (_stallRecoveryNotice.value != null &&
+                    smoothStart >= 0L &&
+                    sinceLastFrameMs < STALL_AUTO_REFRESH_TIMEOUT_MS &&
+                    now - smoothStart >= STALL_NOTICE_CLEAR_DELAY_MS
+                ) {
+                    _stallRecoveryNotice.value = null
+                }
+
+                if (consecutiveStallRecoveries > 0 &&
+                    smoothStart >= 0L &&
+                    sinceLastFrameMs < STALL_AUTO_REFRESH_TIMEOUT_MS &&
+                    now - smoothStart >= SMOOTH_PLAYBACK_RESET_MS
+                ) {
+                    consecutiveStallRecoveries = 0
+                }
+
+                if (_videoSize.value.first > 0 && sinceLastFrameMs >= STALL_AUTO_REFRESH_TIMEOUT_MS) {
+                    triggerStallAutoRefresh(REASON_FROZEN_FRAME_STALL)
+                    break
+                }
+
+                if (!shouldRunFrameWatchdogLoop()) break
+
+                val remainingToStallMs = STALL_AUTO_REFRESH_TIMEOUT_MS - sinceLastFrameMs
+                val nextDelayMs = if (_videoSize.value.first > 0 &&
+                    remainingToStallMs in 1L until STALL_WATCHDOG_POLL_INTERVAL_MS
+                ) {
+                    remainingToStallMs
+                } else {
+                    STALL_WATCHDOG_POLL_INTERVAL_MS
+                }
+                delay(nextDelayMs)
+            }
+        }
+    }
+
+    private fun triggerStallAutoRefresh(reason: String) {
+        if (!shouldRunStallWatchdog()) return
+        val stream = _currentStream.value ?: return
+
+        if (consecutiveStallRecoveries >= MAX_CONSECUTIVE_STALL_RECOVERIES) {
+            stallWatchdogExhausted = true
+            cancelStallWatchdogJobs()
+            _stallRecoveryNotice.value = null
+            _isBuffering.value = false
+            _isPlaying.value = false
+            currentPlaybackState = Player.STATE_IDLE
+            _exoPlayer.value?.let { exo ->
+                exo.playWhenReady = false
+                exo.stop()
+            }
+            AppLog.w(
+                "StallWatchdog",
+                "Live stall recovery cap ($MAX_CONSECUTIVE_STALL_RECOVERIES) exceeded ($reason) on ${stream.platform.id}/${stream.roomId}; pausing automatic retries"
+            )
+            _playerError.value = "直播画面持续卡顿，已自动刷新 $MAX_CONSECUTIVE_STALL_RECOVERIES 次仍未恢复，请手动重试或切换线路"
+            return
+        }
+
+        consecutiveStallRecoveries += 1
+        val count = _stallRecoveryCount.value + 1
+        _stallRecoveryCount.value = count
+        _stallRecoveryNotice.value = STALL_RECOVERY_NOTICE_TEXT
+        AppLog.w(
+            "StallWatchdog",
+            "Live stall detected ($reason) on ${stream.platform.id}/${stream.roomId}; auto-refreshing live stream (#$count)"
+        )
+
+        val previousCandidate = activeCandidates.getOrNull(activeCandidateIndex)
+        val previousCandidateIndex = activeCandidateIndex
+
+        hasEnteredReadyForAttempt = false
+        hasRenderedFirstFrameForAttempt.set(false)
+        smoothRenderStartedAtMs = -1L
+        lastVideoFrameAtMs = clockMs()
+
+        val gen = playbackGeneration.incrementAndGet()
+        pendingAsyncPlayJob?.cancel()
+        pendingAsyncPlayJob = null
+        hlsRenewalJob?.cancel()
+        hlsRenewalJob = null
+        cancelStallWatchdogJobs()
+
+        val renewer = onRenewCallback
+        if (renewer != null) {
+            stallRefreshInFlight = true
+            _isBuffering.value = true
+            _playerError.value = null
+            pendingAsyncPlayJob = controllerScope.launch {
+                try {
+                    val fresh = withContext(ioDispatcher) {
+                        runCatching { renewer.invoke() }.getOrNull()
+                    }
+                    if (released || playbackGeneration.get() != gen || !userWantsPlay || !_autoRefreshOnStall.value) {
+                        return@launch
+                    }
+                    pendingAsyncPlayJob = null
+                    val targetStream = fresh ?: stream
+                    _currentStream.value = targetStream
+                    val ordered = buildOrderedCandidates(targetStream)
+                    activeCandidates = ordered
+                    activeCandidateIndex = selectNextCandidateIndexAfterStall(
+                        candidates = ordered,
+                        previousCandidate = previousCandidate,
+                        previousIndex = previousCandidateIndex
+                    )
+                    stallRefreshInFlight = false
+                    prepareCurrentCandidate(targetStream)
+                } finally {
+                    if (playbackGeneration.get() == gen) {
+                        stallRefreshInFlight = false
+                    }
+                }
+            }
+        } else {
+            if (activeCandidates.isEmpty()) {
+                activeCandidates = buildOrderedCandidates(stream)
+            }
+            activeCandidateIndex = if (activeCandidates.size > 1) {
+                (previousCandidateIndex + 1) % activeCandidates.size
+            } else {
+                0
+            }
+            prepareCurrentCandidate(stream)
+        }
     }
 
     private fun createMediaSourceForCandidate(
@@ -641,6 +1032,7 @@ class StreamPlayerController internal constructor(
         if (renewer != null && networkRenewAttempts < MAX_CONTROLLER_RENEW_ATTEMPTS) {
             networkRenewAttempts += 1
             _isBuffering.value = true
+            cancelStallWatchdogJobs()
             pendingAsyncPlayJob?.cancel()
             val gen = playbackGeneration.get()
             val attempt = networkRenewAttempts
@@ -658,6 +1050,9 @@ class StreamPlayerController internal constructor(
                     activeCandidateIndex = 0
                     prepareCurrentCandidate(fresh)
                 } else {
+                    currentPlaybackState = Player.STATE_IDLE
+                    cancelStallWatchdogJobs()
+                    _stallRecoveryNotice.value = null
                     _isBuffering.value = false
                     _isPlaying.value = false
                     _playerError.value = formatPlaybackError(error)
@@ -666,6 +1061,9 @@ class StreamPlayerController internal constructor(
             return
         }
 
+        currentPlaybackState = Player.STATE_IDLE
+        cancelStallWatchdogJobs()
+        _stallRecoveryNotice.value = null
         _isBuffering.value = false
         _isPlaying.value = false
         _playerError.value = formatPlaybackError(error)
@@ -696,6 +1094,43 @@ class StreamPlayerController internal constructor(
 
     companion object {
         private const val MAX_CONTROLLER_RENEW_ATTEMPTS = 2
+        internal const val STALL_AUTO_REFRESH_TIMEOUT_MS = 2_000L
+        internal const val INITIAL_CONNECT_STALL_TIMEOUT_MS = 6_000L
+        internal const val STALL_WATCHDOG_POLL_INTERVAL_MS = 250L
+        internal const val STALL_NOTICE_CLEAR_DELAY_MS = 2_500L
+        internal const val SMOOTH_PLAYBACK_RESET_MS = 8_000L
+        internal const val MAX_CONSECUTIVE_STALL_RECOVERIES = 5
+        internal const val STALL_RECOVERY_NOTICE_TEXT = "检测到直播卡顿，正在自动刷新恢复..."
+        private const val REASON_BUFFERING_STALL = "buffering_stall_2000ms"
+        private const val REASON_INITIAL_CONNECT_STALL = "initial_connect_stall_6000ms"
+        private const val REASON_FROZEN_FRAME_STALL = "frozen_frame_2000ms"
+
+        internal fun selectNextCandidateIndexAfterStall(
+            candidates: List<StreamCandidateUrl>,
+            previousCandidate: StreamCandidateUrl?,
+            previousIndex: Int
+        ): Int {
+            if (candidates.size <= 1) return 0
+            if (previousCandidate == null) {
+                return (previousIndex + 1).mod(candidates.size)
+            }
+            val exactIdx = candidates.indexOfFirst { it.url == previousCandidate.url }
+            if (exactIdx >= 0) {
+                return (exactIdx + 1) % candidates.size
+            }
+            val prevBaseUrl = previousCandidate.url.substringBefore('?')
+            val baseIdx = candidates.indexOfFirst { it.url.substringBefore('?') == prevBaseUrl }
+            if (baseIdx >= 0) {
+                return (baseIdx + 1) % candidates.size
+            }
+            val lineIdx = candidates.indexOfFirst {
+                it.line.id == previousCandidate.line.id && it.format == previousCandidate.format
+            }
+            if (lineIdx >= 0) {
+                return (lineIdx + 1) % candidates.size
+            }
+            return 0
+        }
 
         internal fun isDecoderPlaybackError(error: PlaybackException): Boolean {
             if (error.errorCode in setOf(

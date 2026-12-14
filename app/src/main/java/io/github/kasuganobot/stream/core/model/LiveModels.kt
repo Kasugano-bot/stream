@@ -194,6 +194,7 @@ data class AppPreferences(
     val highRefreshRate: Boolean = true,
     val backgroundPlay: Boolean = true,
     val autoPiP: Boolean = true,
+    val autoRefreshOnStall: Boolean = true,
     val autoCheckUpdate: Boolean = true,
     val compactFavorites: Boolean = false,
     val favoritesRefreshIntervalSec: Int = 60,

@@ -534,6 +534,15 @@ fun ProfileSettingsScreen(
             )
 
             SettingsSwitchRow(
+                title = "直播卡顿 2 秒自动刷新恢复",
+                subtitle = "检测到缓冲停滞或画面卡住满 2 秒时自动刷新直播流恢复画面",
+                checked = preferences.autoRefreshOnStall,
+                onCheckedChange = { enabled ->
+                    bridge.updatePreferences { it.copy(autoRefreshOnStall = enabled) }
+                }
+            )
+
+            SettingsSwitchRow(
                 title = "后台持续播放",
                 subtitle = "切至后台或息屏时保持直播音频不中断",
                 checked = preferences.backgroundPlay,
