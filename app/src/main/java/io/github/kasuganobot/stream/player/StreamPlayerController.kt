@@ -2,12 +2,18 @@ package io.github.kasuganobot.stream.player
 
 import android.content.Context
 import android.media.MediaCodec
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
+import android.os.Looper
+import android.os.SystemClock
 import android.view.TextureView
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
@@ -30,6 +36,7 @@ import io.github.kasuganobot.stream.core.model.StreamCandidateUrl
 import io.github.kasuganobot.stream.core.model.StreamFormat
 import io.github.kasuganobot.stream.core.model.VideoAspectMode
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineDispatcher
@@ -48,12 +55,24 @@ import kotlinx.coroutines.withContext
 import okhttp3.Call
 
 /**
+ * Immutable snapshot of the active live room's display metadata used to populate Media3
+ * [MediaMetadata], Android 13–17 system media controls, and foreground playback notifications.
+ */
+data class RoomMediaMetadata(
+    val title: String = "",
+    val subtitle: String = "",
+    val artworkUri: String? = null
+)
+
+/**
  * Reactive Media3 live stream playback controller featuring:
  * - Hardware-default / Software-only decoder switching via [AdaptiveDecodeCodecSelector]
  * - Automatic Hardware -> Software decoder fallback on init/runtime codec exceptions
  * - Per-stream dynamic headers (`Referer`, `Origin`, `User-Agent`, `Cookie`) via [NetworkClientFactory.streamCallFactory]
  * - Multi-CDN `candidateUrls` automatic failover + Douyu 285s/290s seamless FLV tag splicing renewal
  * - Dual-mode 2,000 ms live stall detection (mid-playback buffering + silent frozen video frame) with auto-refresh
+ * - Zero-stale-buffer live-edge resync after phone calls (`AUDIOFOCUS_GAIN`), pauses >= 4.5s, OS cgroup freezes, and network restore
+ * - Screen-off background audio mode (suppresses video-frame freeze false positives while keeping network stall recovery)
  * - Instant [VideoAspectMode] switching and non-destructive [setSleepTimer] auto-pause
  */
 @OptIn(UnstableApi::class)
@@ -64,7 +83,7 @@ class StreamPlayerController internal constructor(
     private val ioDispatcher: CoroutineDispatcher,
     private val exoPlayerFactory: ((DecodeMode) -> ExoPlayer)? = null,
     private val mediaSourceBuilder: ((PlayableStream, StreamCandidateUrl) -> MediaSource)? = null,
-    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L }
+    private val clockMs: () -> Long = ::defaultMonotonicClockMs
 ) {
     constructor(
         context: Context,
@@ -88,6 +107,18 @@ class StreamPlayerController internal constructor(
 
     private val _isBuffering = MutableStateFlow(false)
     val isBuffering: StateFlow<Boolean> = _isBuffering.asStateFlow()
+
+    private val _wantsActivePlayback = MutableStateFlow(false)
+    val wantsActivePlayback: StateFlow<Boolean> = _wantsActivePlayback.asStateFlow()
+
+    private val _isAudioFocusInterrupted = MutableStateFlow(false)
+    val isAudioFocusInterrupted: StateFlow<Boolean> = _isAudioFocusInterrupted.asStateFlow()
+
+    private val _isHostInForeground = MutableStateFlow(true)
+    val isHostInForeground: StateFlow<Boolean> = _isHostInForeground.asStateFlow()
+
+    private val _roomMetadata = MutableStateFlow(RoomMediaMetadata())
+    val roomMetadata: StateFlow<RoomMediaMetadata> = _roomMetadata.asStateFlow()
 
     private val _playerError = MutableStateFlow<String?>(null)
     val playerError: StateFlow<String?> = _playerError.asStateFlow()
@@ -142,7 +173,18 @@ class StreamPlayerController internal constructor(
     private var stallWatchdogJob: Job? = null
     private var activeBufferingTimeoutMs: Long = 0L
     private var userWantsPlay: Boolean = false
+        set(value) {
+            field = value
+            _wantsActivePlayback.value = value
+        }
     private var currentPlaybackState: Int = Player.STATE_IDLE
+    private var currentSuppressionReason: Int = Player.PLAYBACK_SUPPRESSION_REASON_NONE
+    private var pausedOrInterruptedSinceMs: Long = -1L
+    private var pendingResyncAfterAudioFocusGain: Boolean = false
+    @Volatile
+    private var pendingResyncAfterNetworkRestore: Boolean = false
+    private var lastErrorWasNetworkRelated: Boolean = false
+    private var liveEdgeResyncInFlight: Boolean = false
     private var hasEnteredReadyForAttempt: Boolean = false
     private var readyEnteredAtMs: Long = -1L
     private val hasRenderedFirstFrameForAttempt = AtomicBoolean(false)
@@ -152,11 +194,17 @@ class StreamPlayerController internal constructor(
     @Volatile
     private var smoothRenderStartedAtMs: Long = -1L
     private var consecutiveStallRecoveries: Int = 0
+    @Volatile
     private var stallWatchdogExhausted: Boolean = false
     private var stallRefreshInFlight: Boolean = false
     private var currentVolume: Float = 1.0f
     private var isMuted: Boolean = false
     private var released: Boolean = false
+
+    private var connectivityManager: ConnectivityManager? = null
+    private var registeredNetworkCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile
+    private var lastValidatedNetwork: Network? = null
 
     private val videoFrameMetadataListener = VideoFrameMetadataListener { _, _, _, _ ->
         onVideoFrameRendered()
@@ -164,9 +212,10 @@ class StreamPlayerController internal constructor(
 
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
+            val effectivePlaying = isPlaying && !isAudioFocusSuppressed()
             val wasPlaying = _isPlaying.value
-            _isPlaying.value = isPlaying
-            if (isPlaying) {
+            _isPlaying.value = effectivePlaying
+            if (effectivePlaying) {
                 _playerError.value = null
                 if (!wasPlaying) {
                     lastVideoFrameAtMs = clockMs()
@@ -180,17 +229,27 @@ class StreamPlayerController internal constructor(
         override fun onPlaybackStateChanged(playbackState: Int) {
             val prevState = currentPlaybackState
             currentPlaybackState = playbackState
-            _isBuffering.value = playbackState == Player.STATE_BUFFERING
+            if (isAudioFocusSuppressed()) {
+                _isBuffering.value = false
+            } else if (!liveEdgeResyncInFlight) {
+                _isBuffering.value = playbackState == Player.STATE_BUFFERING
+            }
             when (playbackState) {
                 Player.STATE_BUFFERING -> {
                     smoothRenderStartedAtMs = -1L
-                    startBufferingStallTimer(forceRestart = prevState != Player.STATE_BUFFERING)
+                    if (!isAudioFocusSuppressed()) {
+                        startBufferingStallTimer(forceRestart = prevState != Player.STATE_BUFFERING)
+                    } else {
+                        cancelStallWatchdogJobs()
+                    }
                 }
                 Player.STATE_READY -> {
                     if (!hasEnteredReadyForAttempt) {
                         readyEnteredAtMs = clockMs()
                     }
                     hasEnteredReadyForAttempt = true
+                    pendingResyncAfterNetworkRestore = false
+                    lastErrorWasNetworkRelated = false
                     bufferingStallJob?.cancel()
                     bufferingStallJob = null
                     activeBufferingTimeoutMs = 0L
@@ -216,6 +275,143 @@ class StreamPlayerController internal constructor(
                 }
             }
             syncStallWatchdogState()
+        }
+
+        override fun onPlaybackSuppressionReasonChanged(playbackSuppressionReason: Int) {
+            if (released) return
+            if (playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE) {
+                val wasSuppressed = isAudioFocusSuppressed()
+                currentSuppressionReason = playbackSuppressionReason
+                _isAudioFocusInterrupted.value = true
+                smoothRenderStartedAtMs = -1L
+                if (!wasSuppressed || pausedOrInterruptedSinceMs < 0L) {
+                    pausedOrInterruptedSinceMs = clockMs()
+                }
+                // Cancel any in-flight async renewal or stall refresh so we never prepare/play mid-call
+                if (stallRefreshInFlight || liveEdgeResyncInFlight || pendingAsyncPlayJob != null) {
+                    playbackGeneration.incrementAndGet()
+                    pendingAsyncPlayJob?.cancel()
+                    pendingAsyncPlayJob = null
+                    stallRefreshInFlight = false
+                    liveEdgeResyncInFlight = false
+                    if (userWantsPlay && _currentStream.value != null) {
+                        pendingResyncAfterAudioFocusGain = true
+                    }
+                }
+                cancelStallWatchdogJobs()
+                _stallRecoveryNotice.value = null
+                _isBuffering.value = false
+                _isPlaying.value = false
+                AppLog.i(
+                    "Player",
+                    "Playback suppressed by transient audio focus / route event (reason=$playbackSuppressionReason); keeping ExoPlayer suspended without stopping"
+                )
+            } else {
+                val wasSuppressed = isAudioFocusSuppressed()
+                val interruptedSince = pausedOrInterruptedSinceMs
+                val interruptedMs = if (interruptedSince >= 0L) {
+                    (clockMs() - interruptedSince).coerceAtLeast(0L)
+                } else {
+                    0L
+                }
+                currentSuppressionReason = Player.PLAYBACK_SUPPRESSION_REASON_NONE
+                _isAudioFocusInterrupted.value = false
+                if (!wasSuppressed) return
+
+                if (userWantsPlay && _currentStream.value != null) {
+                    pausedOrInterruptedSinceMs = -1L
+                    val needsLiveEdgeResync = pendingResyncAfterAudioFocusGain ||
+                        pendingResyncAfterNetworkRestore ||
+                        (hasEnteredReadyForAttempt && interruptedMs >= LIVE_PAUSE_RESYNC_THRESHOLD_MS)
+                    pendingResyncAfterAudioFocusGain = false
+                    if (needsLiveEdgeResync) {
+                        resyncLiveEdgePreservingSelection("audio_focus_gain_${interruptedMs}ms")
+                    } else {
+                        // Brief audio dip (< 4.5s, e.g. notification chime): resume from buffer without reload
+                        lastVideoFrameAtMs = clockMs()
+                        val exo = _exoPlayer.value
+                        if (exo != null && exo.isPlaying) {
+                            _isPlaying.value = true
+                        }
+                        _isBuffering.value = currentPlaybackState == Player.STATE_BUFFERING
+                        if (_isBuffering.value) {
+                            startBufferingStallTimer(forceRestart = true)
+                        }
+                        syncStallWatchdogState()
+                    }
+                } else {
+                    pendingResyncAfterAudioFocusGain = false
+                }
+            }
+        }
+
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            if (released || liveEdgeResyncInFlight) return
+            if (!playWhenReady) {
+                val isSystemOrExternalPause =
+                    reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS ||
+                        reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY ||
+                        reason == Player.PLAY_WHEN_READY_CHANGE_REASON_SUPPRESSED_TOO_LONG ||
+                        reason == Player.PLAY_WHEN_READY_CHANGE_REASON_REMOTE
+                if (isSystemOrExternalPause) {
+                    if (_currentStream.value != null && pausedOrInterruptedSinceMs < 0L) {
+                        pausedOrInterruptedSinceMs = clockMs()
+                    }
+                    userWantsPlay = false
+                    currentSuppressionReason = Player.PLAYBACK_SUPPRESSION_REASON_NONE
+                    _isAudioFocusInterrupted.value = false
+                    pendingResyncAfterAudioFocusGain = false
+                    smoothRenderStartedAtMs = -1L
+                    if (stallRefreshInFlight || pendingAsyncPlayJob != null) {
+                        playbackGeneration.incrementAndGet()
+                        pendingAsyncPlayJob?.cancel()
+                        pendingAsyncPlayJob = null
+                        stallRefreshInFlight = false
+                    }
+                    cancelStallWatchdogJobs()
+                    _stallRecoveryNotice.value = null
+                    _isBuffering.value = false
+                    _isPlaying.value = false
+                    _exoPlayer.value?.let { exo ->
+                        if (exo.playWhenReady) {
+                            exo.playWhenReady = false
+                        }
+                    }
+                    AppLog.i("Player", "Playback paused due to system/external playWhenReady change (reason=$reason)")
+                } else {
+                    cancelStallWatchdogJobs()
+                }
+            } else {
+                val stream = _currentStream.value ?: return
+                val pausedSince = pausedOrInterruptedSinceMs
+                val pausedMs = if (pausedSince >= 0L) {
+                    (clockMs() - pausedSince).coerceAtLeast(0L)
+                } else {
+                    0L
+                }
+                userWantsPlay = true
+                stallWatchdogExhausted = false
+                pausedOrInterruptedSinceMs = -1L
+                val needsResync = pendingResyncAfterAudioFocusGain ||
+                    pendingResyncAfterNetworkRestore ||
+                    (hasEnteredReadyForAttempt && pausedMs >= LIVE_PAUSE_RESYNC_THRESHOLD_MS)
+                pendingResyncAfterAudioFocusGain = false
+                if (needsResync) {
+                    resyncLiveEdgePreservingSelection("play_when_ready_resume_${pausedMs}ms")
+                } else {
+                    lastVideoFrameAtMs = clockMs()
+                    _exoPlayer.value?.let { exo ->
+                        if (!exo.playWhenReady) {
+                            exo.playWhenReady = true
+                        }
+                    }
+                    if (_isBuffering.value || currentPlaybackState == Player.STATE_BUFFERING) {
+                        startBufferingStallTimer(forceRestart = true)
+                    }
+                    syncStallWatchdogState()
+                    AppLog.i("Player", "Playback resumed on ${stream.platform.id}/${stream.roomId} (reason=$reason, pausedMs=$pausedMs)")
+                }
+            }
         }
 
         override fun onRenderedFirstFrame() {
@@ -262,6 +458,10 @@ class StreamPlayerController internal constructor(
         }
     }
 
+    init {
+        registerNetworkCallbackIfAvailable()
+    }
+
     /**
      * Records a decoded/rendered video frame timestamp for silent frozen-frame stall detection.
      * Allocation-free on steady-state 60/120fps playback and callable directly in unit tests.
@@ -282,6 +482,187 @@ class StreamPlayerController internal constructor(
                 syncStallWatchdogState()
             }
         }
+    }
+
+    /**
+     * Updates the host UI visibility state (`true` when `MainActivity` is visible in foreground or PiP;
+     * `false` when screen-off or backgrounded without PiP).
+     *
+     * When `false`, the video-frame freeze watchdog is suspended so background audio listening never
+     * false-triggers `frozen_frame_2000ms` while no UI Surface is consuming video frames, whereas
+     * `bufferingStallJob` continues monitoring real network stalls.
+     */
+    fun setHostForegroundState(inForegroundOrPiP: Boolean) {
+        if (inForegroundOrPiP) {
+            onHostForegrounded()
+        } else {
+            _isHostInForeground.value = false
+            if (released) return
+            stallWatchdogJob?.cancel()
+            stallWatchdogJob = null
+        }
+    }
+
+    /**
+     * Marks the host Activity as foregrounded / visible, resetting the video-frame watchdog baseline
+     * and automatically resyncing to the live edge if playback died while backgrounded.
+     */
+    fun onHostForegrounded() {
+        val wasBackgrounded = !_isHostInForeground.value
+        _isHostInForeground.value = true
+        if (released) return
+        if (wasBackgrounded) {
+            lastVideoFrameAtMs = clockMs()
+        }
+        val stream = _currentStream.value
+        if (userWantsPlay &&
+            stream != null &&
+            !isAudioFocusSuppressed() &&
+            !liveEdgeResyncInFlight &&
+            !stallRefreshInFlight
+        ) {
+            val exo = _exoPlayer.value
+            val exoState = exo?.playbackState ?: currentPlaybackState
+            val fellIntoDeadState = pendingResyncAfterNetworkRestore ||
+                stallWatchdogExhausted ||
+                _playerError.value != null ||
+                exo == null ||
+                (pendingAsyncPlayJob == null && (exoState == Player.STATE_IDLE || exoState == Player.STATE_ENDED))
+            if (fellIntoDeadState) {
+                consecutiveStallRecoveries = 0
+                stallWatchdogExhausted = false
+                resyncLiveEdgePreservingSelection("host_foregrounded_recovery")
+                return
+            }
+        }
+        if (_isBuffering.value || currentPlaybackState == Player.STATE_BUFFERING) {
+            startBufferingStallTimer(forceRestart = false)
+        }
+        syncStallWatchdogState()
+    }
+
+    /**
+     * Triggered when network connectivity is restored (either via internal [ConnectivityManager.NetworkCallback]
+     * or external host callback). Automatically resyncs the live edge if `userWantsPlay == true` and
+     * playback previously failed due to a network outage or stall cap exhaustion.
+     */
+    fun onNetworkRestored() {
+        if (released) return
+        val mainLooper = runCatching { Looper.getMainLooper() }.getOrNull()
+        val currentLooper = runCatching { Looper.myLooper() }.getOrNull()
+        if (mainLooper != null && currentLooper !== mainLooper) {
+            controllerScope.launch {
+                handleNetworkRestoredOnMain()
+            }
+        } else {
+            handleNetworkRestoredOnMain()
+        }
+    }
+
+    private fun handleNetworkRestoredOnMain() {
+        if (released || !userWantsPlay || _currentStream.value == null) return
+        if (isAudioFocusSuppressed()) {
+            if (pendingResyncAfterNetworkRestore || stallWatchdogExhausted || _playerError.value != null) {
+                pendingResyncAfterAudioFocusGain = true
+            }
+            return
+        }
+        if (liveEdgeResyncInFlight || stallRefreshInFlight) return
+        val shouldRecover = pendingResyncAfterNetworkRestore ||
+            stallWatchdogExhausted ||
+            (_playerError.value != null && lastErrorWasNetworkRelated)
+        if (shouldRecover) {
+            consecutiveStallRecoveries = 0
+            stallWatchdogExhausted = false
+            resyncLiveEdgePreservingSelection(REASON_NETWORK_RESTORED)
+        }
+    }
+
+    /**
+     * Registers a default [ConnectivityManager.NetworkCallback] when a system [ConnectivityManager]
+     * is available (no-op in pure JVM unit tests where `Context` has no system services).
+     */
+    fun registerNetworkCallbackIfAvailable() {
+        if (released || registeredNetworkCallback != null) return
+        try {
+            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return
+            val callback = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    if (pendingResyncAfterNetworkRestore || stallWatchdogExhausted) {
+                        onNetworkRestored()
+                    }
+                }
+
+                override fun onCapabilitiesChanged(
+                    network: Network,
+                    networkCapabilities: NetworkCapabilities
+                ) {
+                    val validated = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                        networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                    if (validated && lastValidatedNetwork != network) {
+                        lastValidatedNetwork = network
+                        if (pendingResyncAfterNetworkRestore || stallWatchdogExhausted) {
+                            onNetworkRestored()
+                        }
+                    } else if (!validated && lastValidatedNetwork == network) {
+                        lastValidatedNetwork = null
+                    }
+                }
+
+                override fun onLost(network: Network) {
+                    if (lastValidatedNetwork == network) {
+                        lastValidatedNetwork = null
+                    }
+                }
+            }
+            cm.registerDefaultNetworkCallback(callback)
+            connectivityManager = cm
+            registeredNetworkCallback = callback
+        } catch (_: Throwable) {
+            // No-op in JVM unit tests or restricted contexts without ConnectivityManager
+        }
+    }
+
+    private fun unregisterNetworkCallbackIfNeeded() {
+        val cm = connectivityManager
+        val cb = registeredNetworkCallback
+        connectivityManager = null
+        registeredNetworkCallback = null
+        lastValidatedNetwork = null
+        if (cm != null && cb != null) {
+            try {
+                cm.unregisterNetworkCallback(cb)
+            } catch (_: Throwable) {
+                // Already unregistered
+            }
+        }
+    }
+
+    /**
+     * Updates the room display metadata exposed to Media3 [MediaItem.mediaMetadata], [MediaSession],
+     * and Android 13–17 lockscreen / notification media controls without rebuffering active streams.
+     */
+    fun updateRoomMetadata(
+        title: String,
+        subtitle: String,
+        artworkUri: String? = null
+    ) {
+        val next = RoomMediaMetadata(
+            title = title.trim(),
+            subtitle = subtitle.trim(),
+            artworkUri = artworkUri?.trim()?.takeIf { it.isNotEmpty() }
+        )
+        if (_roomMetadata.value != next) {
+            _roomMetadata.value = next
+        }
+    }
+
+    /**
+     * Builds a Media3 [MediaMetadata] snapshot combining [_roomMetadata] with fallback stream labels.
+     */
+    fun buildCurrentMediaMetadata(streamOverride: PlayableStream? = _currentStream.value): MediaMetadata {
+        return buildMedia3Metadata(_roomMetadata.value, streamOverride)
     }
 
     /**
@@ -314,9 +695,21 @@ class StreamPlayerController internal constructor(
      */
     fun playStream(
         stream: PlayableStream,
-        onRenewStream: (suspend () -> PlayableStream?)? = null
+        onRenewStream: (suspend () -> PlayableStream?)? = null,
+        roomTitle: String? = null,
+        roomSubtitle: String? = null,
+        roomArtworkUri: String? = null
     ) {
         if (released) return
+        if (roomTitle != null || roomSubtitle != null || roomArtworkUri != null) {
+            val prevMeta = _roomMetadata.value
+            updateRoomMetadata(
+                title = roomTitle ?: prevMeta.title,
+                subtitle = roomSubtitle ?: prevMeta.subtitle,
+                artworkUri = roomArtworkUri ?: prevMeta.artworkUri
+            )
+        }
+
         playbackGeneration.incrementAndGet()
         pendingAsyncPlayJob?.cancel()
         pendingAsyncPlayJob = null
@@ -325,6 +718,13 @@ class StreamPlayerController internal constructor(
         cancelStallWatchdogJobs()
 
         userWantsPlay = true
+        currentSuppressionReason = Player.PLAYBACK_SUPPRESSION_REASON_NONE
+        _isAudioFocusInterrupted.value = false
+        pausedOrInterruptedSinceMs = -1L
+        pendingResyncAfterAudioFocusGain = false
+        pendingResyncAfterNetworkRestore = false
+        lastErrorWasNetworkRelated = false
+        liveEdgeResyncInFlight = false
         stallRefreshInFlight = false
         stallWatchdogExhausted = false
         consecutiveStallRecoveries = 0
@@ -356,11 +756,28 @@ class StreamPlayerController internal constructor(
 
     fun play() {
         if (released || _currentStream.value == null) return
+        val pausedSince = pausedOrInterruptedSinceMs
+        val pausedMs = if (pausedSince >= 0L) {
+            (clockMs() - pausedSince).coerceAtLeast(0L)
+        } else {
+            0L
+        }
         userWantsPlay = true
         stallWatchdogExhausted = false
+        pausedOrInterruptedSinceMs = -1L
+
+        val needsLiveEdgeResync = pendingResyncAfterAudioFocusGain ||
+            pendingResyncAfterNetworkRestore ||
+            (hasEnteredReadyForAttempt && pausedMs >= LIVE_PAUSE_RESYNC_THRESHOLD_MS)
+        pendingResyncAfterAudioFocusGain = false
+        if (needsLiveEdgeResync) {
+            resyncLiveEdgePreservingSelection("resume_after_pause_${pausedMs}ms")
+            return
+        }
+
         val exo = _exoPlayer.value
-        if (exo == null || exo.playbackState == Player.STATE_IDLE) {
-            reload()
+        if (exo == null || exo.playbackState == Player.STATE_IDLE || exo.playbackState == Player.STATE_ENDED) {
+            resyncLiveEdgePreservingSelection("resume_from_idle_or_ended")
             return
         }
         lastVideoFrameAtMs = clockMs()
@@ -373,13 +790,21 @@ class StreamPlayerController internal constructor(
     }
 
     fun pause() {
+        if (_currentStream.value != null && pausedOrInterruptedSinceMs < 0L) {
+            pausedOrInterruptedSinceMs = clockMs()
+        }
         userWantsPlay = false
+        currentSuppressionReason = Player.PLAYBACK_SUPPRESSION_REASON_NONE
+        _isAudioFocusInterrupted.value = false
+        pendingResyncAfterAudioFocusGain = false
         smoothRenderStartedAtMs = -1L
-        if (stallRefreshInFlight) {
+        if (stallRefreshInFlight || liveEdgeResyncInFlight || pendingAsyncPlayJob != null) {
             playbackGeneration.incrementAndGet()
             pendingAsyncPlayJob?.cancel()
             pendingAsyncPlayJob = null
             stallRefreshInFlight = false
+            liveEdgeResyncInFlight = false
+            _isBuffering.value = false
         }
         cancelStallWatchdogJobs()
         _stallRecoveryNotice.value = null
@@ -393,7 +818,7 @@ class StreamPlayerController internal constructor(
     fun togglePlayPause() {
         if (released || _currentStream.value == null) return
         val exo = _exoPlayer.value
-        if (exo != null && (exo.isPlaying || exo.playWhenReady)) {
+        if (userWantsPlay && exo != null && (exo.isPlaying || exo.playWhenReady)) {
             pause()
         } else {
             play()
@@ -404,6 +829,11 @@ class StreamPlayerController internal constructor(
         if (released) return
         val stream = _currentStream.value ?: return
         userWantsPlay = true
+        pausedOrInterruptedSinceMs = -1L
+        pendingResyncAfterAudioFocusGain = false
+        pendingResyncAfterNetworkRestore = false
+        lastErrorWasNetworkRelated = false
+        liveEdgeResyncInFlight = false
         stallRefreshInFlight = false
         stallWatchdogExhausted = false
         consecutiveStallRecoveries = 0
@@ -428,6 +858,108 @@ class StreamPlayerController internal constructor(
         }
     }
 
+    /**
+     * Immediately stops and clears any stale buffered pre-call / pre-pause media from [ExoPlayer]
+     * (guaranteeing 0 ms of stale audio/video playback), resolves a fresh live-edge URL via
+     * [onRenewCallback], and resumes playback while preserving the user's current CDN line
+     * (`TX` stays `TX`) without incrementing [_stallRecoveryCount] or flashing [_stallRecoveryNotice].
+     */
+    internal fun resyncLiveEdgePreservingSelection(reason: String) {
+        if (released) return
+        val stream = _currentStream.value ?: return
+        if (!userWantsPlay) return
+
+        val previousCandidate = activeCandidates.getOrNull(activeCandidateIndex)
+        AppLog.i(
+            "Player",
+            "Live-edge resync ($reason) on ${stream.platform.id}/${stream.roomId} preserving line=${previousCandidate?.line?.id ?: stream.currentLine.id}"
+        )
+
+        val gen = playbackGeneration.incrementAndGet()
+        pendingAsyncPlayJob?.cancel()
+        pendingAsyncPlayJob = null
+        hlsRenewalJob?.cancel()
+        hlsRenewalJob = null
+        cancelStallWatchdogJobs()
+
+        stallRefreshInFlight = false
+        stallWatchdogExhausted = false
+        pendingResyncAfterAudioFocusGain = false
+        pendingResyncAfterNetworkRestore = false
+        lastErrorWasNetworkRelated = false
+        pausedOrInterruptedSinceMs = -1L
+        hasEnteredReadyForAttempt = false
+        readyEnteredAtMs = -1L
+        hasRenderedFirstFrameForAttempt.set(false)
+        flvInPlaceRecoveryActive.set(false)
+        smoothRenderStartedAtMs = -1L
+        lastVideoFrameAtMs = clockMs()
+        networkRenewAttempts = 0
+        _stallRecoveryNotice.value = null
+        _playerError.value = null
+
+        // Synchronously halt & flush ExoPlayer so 0 ms of stale pre-call/pre-pause buffer can play
+        liveEdgeResyncInFlight = true
+        try {
+            _exoPlayer.value?.let { exo ->
+                exo.playWhenReady = false
+                exo.stop()
+                exo.clearMediaItems()
+            }
+        } finally {
+            liveEdgeResyncInFlight = false
+        }
+        currentPlaybackState = Player.STATE_IDLE
+        _isPlaying.value = false
+
+        val renewer = onRenewCallback
+        if (renewer != null) {
+            liveEdgeResyncInFlight = true
+            _isBuffering.value = true
+            pendingAsyncPlayJob = controllerScope.launch {
+                try {
+                    val fresh = withContext(ioDispatcher) {
+                        runCatching { renewer.invoke() }.getOrNull()
+                    }
+                    if (released || playbackGeneration.get() != gen || !userWantsPlay) {
+                        return@launch
+                    }
+                    if (isAudioFocusSuppressed()) {
+                        pendingResyncAfterAudioFocusGain = true
+                        _isBuffering.value = false
+                        return@launch
+                    }
+                    pendingAsyncPlayJob = null
+                    val targetStream = fresh ?: stream
+                    _currentStream.value = targetStream
+                    val ordered = buildOrderedCandidates(targetStream)
+                    activeCandidates = ordered
+                    activeCandidateIndex = selectPreservedCandidateIndex(
+                        candidates = ordered,
+                        previousCandidate = previousCandidate,
+                        targetStream = targetStream
+                    )
+                    liveEdgeResyncInFlight = false
+                    prepareCurrentCandidate(targetStream)
+                } finally {
+                    if (playbackGeneration.get() == gen) {
+                        liveEdgeResyncInFlight = false
+                    }
+                }
+            }
+        } else {
+            if (activeCandidates.isEmpty()) {
+                activeCandidates = buildOrderedCandidates(stream)
+            }
+            activeCandidateIndex = selectPreservedCandidateIndex(
+                candidates = activeCandidates,
+                previousCandidate = previousCandidate,
+                targetStream = stream
+            )
+            prepareCurrentCandidate(stream)
+        }
+    }
+
     fun stop() {
         playbackGeneration.incrementAndGet()
         pendingAsyncPlayJob?.cancel()
@@ -435,6 +967,13 @@ class StreamPlayerController internal constructor(
         hlsRenewalJob?.cancel()
         hlsRenewalJob = null
         userWantsPlay = false
+        currentSuppressionReason = Player.PLAYBACK_SUPPRESSION_REASON_NONE
+        _isAudioFocusInterrupted.value = false
+        pausedOrInterruptedSinceMs = -1L
+        pendingResyncAfterAudioFocusGain = false
+        pendingResyncAfterNetworkRestore = false
+        lastErrorWasNetworkRelated = false
+        liveEdgeResyncInFlight = false
         stallRefreshInFlight = false
         stallWatchdogExhausted = false
         consecutiveStallRecoveries = 0
@@ -448,6 +987,7 @@ class StreamPlayerController internal constructor(
         _stallRecoveryNotice.value = null
 
         _currentStream.value = null
+        _roomMetadata.value = RoomMediaMetadata()
         activeCandidates = emptyList()
         activeCandidateIndex = 0
         onRenewCallback = null
@@ -547,13 +1087,13 @@ class StreamPlayerController internal constructor(
 
         val totalSeconds = minutes * 60L
         _sleepTimerRemainingSec.value = totalSeconds
-        val endNano = System.nanoTime() + totalSeconds * 1_000_000_000L
+        val endAtMs = clockMs() + totalSeconds * 1_000L
 
         sleepTimerJob = controllerScope.launch {
             while (isActive) {
                 delay(1_000L)
-                val remainingNs = endNano - System.nanoTime()
-                val remainingSec = ((remainingNs + 999_999_999L) / 1_000_000_000L).coerceAtLeast(0L)
+                val remainingMs = endAtMs - clockMs()
+                val remainingSec = ((remainingMs + 999L) / 1_000L).coerceAtLeast(0L)
                 if (remainingSec <= 0L) {
                     _sleepTimerRemainingSec.value = null
                     pause()
@@ -585,7 +1125,15 @@ class StreamPlayerController internal constructor(
     fun release() {
         if (released) return
         released = true
+        unregisterNetworkCallbackIfNeeded()
         userWantsPlay = false
+        currentSuppressionReason = Player.PLAYBACK_SUPPRESSION_REASON_NONE
+        _isAudioFocusInterrupted.value = false
+        pausedOrInterruptedSinceMs = -1L
+        pendingResyncAfterAudioFocusGain = false
+        pendingResyncAfterNetworkRestore = false
+        lastErrorWasNetworkRelated = false
+        liveEdgeResyncInFlight = false
         stallRefreshInFlight = false
         stallWatchdogExhausted = false
         consecutiveStallRecoveries = 0
@@ -606,6 +1154,7 @@ class StreamPlayerController internal constructor(
         _stallRecoveryNotice.value = null
         controllerScope.cancel()
         _currentStream.value = null
+        _roomMetadata.value = RoomMediaMetadata()
         activeCandidates = emptyList()
         activeCandidateIndex = 0
         onRenewCallback = null
@@ -690,10 +1239,10 @@ class StreamPlayerController internal constructor(
             old.removeAnalyticsListener(analyticsListener)
             old.clearVideoFrameMetadataListener(videoFrameMetadataListener)
             textureView?.let { old.clearVideoTextureView(it) }
-            old.release()
         }
         val fresh = buildExoPlayer(mode)
         _exoPlayer.value = fresh
+        old?.release()
         return fresh
     }
 
@@ -701,6 +1250,7 @@ class StreamPlayerController internal constructor(
         val candidate = activeCandidates.getOrNull(activeCandidateIndex) ?: return
         val exo = ensurePlayer()
         stallRefreshInFlight = false
+        liveEdgeResyncInFlight = false
         hasEnteredReadyForAttempt = false
         readyEnteredAtMs = -1L
         hasRenderedFirstFrameForAttempt.set(false)
@@ -708,29 +1258,40 @@ class StreamPlayerController internal constructor(
         smoothRenderStartedAtMs = -1L
         lastVideoFrameAtMs = clockMs()
         currentPlaybackState = Player.STATE_BUFFERING
-        _isBuffering.value = true
+        _isBuffering.value = !isAudioFocusSuppressed()
         _playerError.value = null
         stallWatchdogJob?.cancel()
         stallWatchdogJob = null
 
         val mediaSource = createMediaSourceForCandidate(baseStream, candidate)
+        exo.playWhenReady = userWantsPlay
         exo.setMediaSource(mediaSource)
         exo.prepare()
-        exo.playWhenReady = userWantsPlay
         startBufferingStallTimer(forceRestart = true)
     }
 
+    private fun isAudioFocusSuppressed(): Boolean {
+        return currentSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE ||
+            _isAudioFocusInterrupted.value
+    }
+
     private fun shouldRunStallWatchdog(): Boolean {
+        val exo = _exoPlayer.value
+        val exoPlayWhenReady = exo?.playWhenReady ?: userWantsPlay
         return !released &&
             userWantsPlay &&
+            exoPlayWhenReady &&
+            !isAudioFocusSuppressed() &&
             _autoRefreshOnStall.value &&
             _currentStream.value != null &&
             !stallWatchdogExhausted &&
-            !stallRefreshInFlight
+            !stallRefreshInFlight &&
+            !liveEdgeResyncInFlight
     }
 
     private fun shouldRunFrameWatchdogLoop(): Boolean {
         return shouldRunStallWatchdog() &&
+            _isHostInForeground.value &&
             currentPlaybackState == Player.STATE_READY &&
             !_isBuffering.value &&
             _isPlaying.value &&
@@ -778,9 +1339,16 @@ class StreamPlayerController internal constructor(
             var targetTimeoutMs = initialTimeoutMs
             var waitedMs = 0L
             while (waitedMs < targetTimeoutMs) {
-                delay(targetTimeoutMs - waitedMs)
+                val expectedDelay = targetTimeoutMs - waitedMs
+                val beforeDelayMs = clockMs()
+                delay(expectedDelay)
                 if (released || playbackGeneration.get() != gen) return@launch
                 if (!shouldRunStallWatchdog()) return@launch
+                val actualElapsed = (clockMs() - beforeDelayMs).coerceAtLeast(0L)
+                if (actualElapsed >= expectedDelay + LIVE_PAUSE_RESYNC_THRESHOLD_MS) {
+                    resyncLiveEdgePreservingSelection(REASON_OS_CGROUP_UNFREEZE)
+                    return@launch
+                }
                 val stillBuffering = _isBuffering.value || currentPlaybackState == Player.STATE_BUFFERING
                 if (!stillBuffering) return@launch
                 waitedMs = (clockMs() - startedAtMs).coerceAtLeast(targetTimeoutMs)
@@ -836,14 +1404,22 @@ class StreamPlayerController internal constructor(
                 if (!shouldRunFrameWatchdogLoop()) break
 
                 val remainingToStallMs = effectiveStallTimeoutMs - sinceLastFrameMs
-                val nextDelayMs = if (_videoSize.value.first > 0 &&
+                val expectedDelay = if (_videoSize.value.first > 0 &&
                     remainingToStallMs in 1L until STALL_WATCHDOG_POLL_INTERVAL_MS
                 ) {
                     remainingToStallMs
                 } else {
                     STALL_WATCHDOG_POLL_INTERVAL_MS
                 }
-                delay(nextDelayMs)
+                val beforeDelayMs = clockMs()
+                delay(expectedDelay)
+                if (released || playbackGeneration.get() != gen) break
+                if (!shouldRunStallWatchdog()) break
+                val actualElapsed = (clockMs() - beforeDelayMs).coerceAtLeast(0L)
+                if (actualElapsed >= expectedDelay + LIVE_PAUSE_RESYNC_THRESHOLD_MS) {
+                    resyncLiveEdgePreservingSelection(REASON_OS_CGROUP_UNFREEZE)
+                    break
+                }
             }
         }
     }
@@ -854,6 +1430,8 @@ class StreamPlayerController internal constructor(
 
         if (consecutiveStallRecoveries >= MAX_CONSECUTIVE_STALL_RECOVERIES) {
             stallWatchdogExhausted = true
+            pendingResyncAfterNetworkRestore = true
+            lastErrorWasNetworkRelated = true
             cancelStallWatchdogJobs()
             _stallRecoveryNotice.value = null
             _isBuffering.value = false
@@ -910,6 +1488,11 @@ class StreamPlayerController internal constructor(
                     if (released || playbackGeneration.get() != gen || !userWantsPlay || !_autoRefreshOnStall.value) {
                         return@launch
                     }
+                    if (isAudioFocusSuppressed()) {
+                        pendingResyncAfterAudioFocusGain = true
+                        _isBuffering.value = false
+                        return@launch
+                    }
                     pendingAsyncPlayJob = null
                     val targetStream = fresh ?: stream
                     _currentStream.value = targetStream
@@ -959,6 +1542,8 @@ class StreamPlayerController internal constructor(
             return customBuilder(baseStream, candidate)
         }
 
+        val mediaMetadata = buildMedia3Metadata(_roomMetadata.value, baseStream)
+
         return if (isHls) {
             val userAgent = candidate.headers["User-Agent"]
                 ?: baseStream.headers["User-Agent"]
@@ -969,6 +1554,7 @@ class StreamPlayerController internal constructor(
             val mediaItem = MediaItem.Builder()
                 .setUri(Uri.parse(candidate.url))
                 .setMimeType(MimeTypes.APPLICATION_M3U8)
+                .setMediaMetadata(mediaMetadata)
                 .build()
             HlsMediaSource.Factory(okHttpFactory)
                 .setAllowChunklessPreparation(true)
@@ -989,10 +1575,12 @@ class StreamPlayerController internal constructor(
             val gen = playbackGeneration.get()
             val guardedRenewer: (suspend () -> PlayableStream?)? = onRenewCallback?.let { cb ->
                 {
-                    if (released || playbackGeneration.get() != gen) {
+                    if (released || playbackGeneration.get() != gen || !userWantsPlay || isAudioFocusSuppressed()) {
                         null
                     } else {
-                        cb.invoke()?.takeIf { !released && playbackGeneration.get() == gen }
+                        cb.invoke()?.takeIf {
+                            !released && playbackGeneration.get() == gen && userWantsPlay && !isAudioFocusSuppressed()
+                        }
                     }
                 }
             }
@@ -1004,6 +1592,7 @@ class StreamPlayerController internal constructor(
             )
             val mediaItem = MediaItem.Builder()
                 .setUri(Uri.parse(candidate.url))
+                .setMediaMetadata(mediaMetadata)
                 .build()
             ProgressiveMediaSource.Factory(flvDataSourceFactory)
                 .createMediaSource(mediaItem)
@@ -1021,11 +1610,19 @@ class StreamPlayerController internal constructor(
         val delayMs = (expiresAtSec * 1000L - nowMs - 12_000L).coerceAtLeast(15_000L)
         hlsRenewalJob = controllerScope.launch {
             delay(delayMs)
-            if (released || playbackGeneration.get() != gen) return@launch
+            if (released || playbackGeneration.get() != gen || !userWantsPlay) return@launch
+            if (isAudioFocusSuppressed()) {
+                pendingResyncAfterAudioFocusGain = true
+                return@launch
+            }
             val fresh = withContext(ioDispatcher) {
                 runCatching { renewer.invoke() }.getOrNull()
             } ?: return@launch
-            if (released || playbackGeneration.get() != gen) return@launch
+            if (released || playbackGeneration.get() != gen || !userWantsPlay) return@launch
+            if (isAudioFocusSuppressed()) {
+                pendingResyncAfterAudioFocusGain = true
+                return@launch
+            }
             if (_currentStream.value?.roomId == stream.roomId) {
                 _currentStream.value = fresh
                 activeCandidates = buildOrderedCandidates(fresh)
@@ -1039,6 +1636,29 @@ class StreamPlayerController internal constructor(
         if (released) return
         val stream = _currentStream.value ?: return
 
+        // While suppressed by a phone call / transient audio focus loss, never retry or steal audio focus mid-call
+        if (isAudioFocusSuppressed()) {
+            AppLog.i(
+                "Player",
+                "Deferring mid-call playback error (${error.errorCodeName}) on ${stream.platform.id}/${stream.roomId} until audio focus returns"
+            )
+            pendingResyncAfterAudioFocusGain = true
+            cancelStallWatchdogJobs()
+            _stallRecoveryNotice.value = null
+            _isBuffering.value = false
+            _isPlaying.value = false
+            _playerError.value = null
+            return
+        }
+
+        if (!userWantsPlay) {
+            cancelStallWatchdogJobs()
+            _stallRecoveryNotice.value = null
+            _isBuffering.value = false
+            _isPlaying.value = false
+            return
+        }
+
         // 1. Automatic Hardware -> Software decoder fallback!
         if (isDecoderPlaybackError(error) && _decodeMode.value == DecodeMode.HARDWARE_DEFAULT) {
             _decodeMode.value = DecodeMode.SOFTWARE_ONLY
@@ -1051,6 +1671,7 @@ class StreamPlayerController internal constructor(
             return
         }
 
+        val isNetworkError = isNetworkOrIoPlaybackError(error)
         val playedHealthilyLongEnough = hasEnteredReadyForAttempt &&
             readyEnteredAtMs >= 0L &&
             (clockMs() - readyEnteredAtMs) > STALE_CANDIDATE_SKIP_THRESHOLD_MS
@@ -1074,11 +1695,21 @@ class StreamPlayerController internal constructor(
             val attempt = networkRenewAttempts
             pendingAsyncPlayJob = controllerScope.launch {
                 delay(400L * attempt)
-                if (released || playbackGeneration.get() != gen) return@launch
+                if (released || playbackGeneration.get() != gen || !userWantsPlay) return@launch
+                if (isAudioFocusSuppressed()) {
+                    pendingResyncAfterAudioFocusGain = true
+                    _isBuffering.value = false
+                    return@launch
+                }
                 val fresh = withContext(ioDispatcher) {
                     runCatching { renewer.invoke() }.getOrNull()
                 }
-                if (released || playbackGeneration.get() != gen) return@launch
+                if (released || playbackGeneration.get() != gen || !userWantsPlay) return@launch
+                if (isAudioFocusSuppressed()) {
+                    pendingResyncAfterAudioFocusGain = true
+                    _isBuffering.value = false
+                    return@launch
+                }
                 pendingAsyncPlayJob = null
                 if (fresh != null) {
                     _currentStream.value = fresh
@@ -1091,6 +1722,10 @@ class StreamPlayerController internal constructor(
                     _stallRecoveryNotice.value = null
                     _isBuffering.value = false
                     _isPlaying.value = false
+                    lastErrorWasNetworkRelated = isNetworkError
+                    if (isNetworkError && userWantsPlay) {
+                        pendingResyncAfterNetworkRestore = true
+                    }
                     _playerError.value = formatPlaybackError(error)
                 }
             }
@@ -1102,12 +1737,29 @@ class StreamPlayerController internal constructor(
         _stallRecoveryNotice.value = null
         _isBuffering.value = false
         _isPlaying.value = false
+        lastErrorWasNetworkRelated = isNetworkError
+        if (isNetworkError && userWantsPlay) {
+            pendingResyncAfterNetworkRestore = true
+        }
         _playerError.value = formatPlaybackError(error)
     }
 
     private fun handleLiveStreamEnded() {
         if (released) return
         val stream = _currentStream.value ?: return
+        if (isAudioFocusSuppressed()) {
+            AppLog.i(
+                "Player",
+                "Deferring mid-call live stream EOF on ${stream.platform.id}/${stream.roomId} until audio focus returns"
+            )
+            pendingResyncAfterAudioFocusGain = true
+            cancelStallWatchdogJobs()
+            _stallRecoveryNotice.value = null
+            _isBuffering.value = false
+            _isPlaying.value = false
+            return
+        }
+        if (!userWantsPlay) return
         val renewer = onRenewCallback ?: return
         if (networkRenewAttempts >= MAX_CONTROLLER_RENEW_ATTEMPTS) return
         networkRenewAttempts += 1
@@ -1117,7 +1769,12 @@ class StreamPlayerController internal constructor(
             val fresh = withContext(ioDispatcher) {
                 runCatching { renewer.invoke() }.getOrNull()
             }
-            if (released || playbackGeneration.get() != gen) return@launch
+            if (released || playbackGeneration.get() != gen || !userWantsPlay) return@launch
+            if (isAudioFocusSuppressed()) {
+                pendingResyncAfterAudioFocusGain = true
+                _isBuffering.value = false
+                return@launch
+            }
             pendingAsyncPlayJob = null
             if (fresh != null && _currentStream.value?.roomId == stream.roomId) {
                 _currentStream.value = fresh
@@ -1132,6 +1789,7 @@ class StreamPlayerController internal constructor(
         private const val MAX_CONTROLLER_RENEW_ATTEMPTS = 2
         internal const val STALL_AUTO_REFRESH_TIMEOUT_MS = 2_000L
         internal const val IN_PLACE_RECOVERY_STALL_TIMEOUT_MS = 5_500L
+        internal const val LIVE_PAUSE_RESYNC_THRESHOLD_MS = 4_500L
         internal const val STALE_CANDIDATE_SKIP_THRESHOLD_MS = 20_000L
         internal const val INITIAL_CONNECT_STALL_TIMEOUT_MS = 6_000L
         internal const val STALL_WATCHDOG_POLL_INTERVAL_MS = 250L
@@ -1142,6 +1800,57 @@ class StreamPlayerController internal constructor(
         private const val REASON_BUFFERING_STALL = "buffering_stall_2000ms"
         private const val REASON_INITIAL_CONNECT_STALL = "initial_connect_stall_6000ms"
         private const val REASON_FROZEN_FRAME_STALL = "frozen_frame_2000ms"
+        internal const val REASON_OS_CGROUP_UNFREEZE = "os_cgroup_unfreeze"
+        internal const val REASON_NETWORK_RESTORED = "network_restored"
+
+        internal fun defaultMonotonicClockMs(): Long {
+            val bootTimeMs = runCatching { SystemClock.elapsedRealtime() }.getOrDefault(0L)
+            return if (bootTimeMs > 0L) bootTimeMs else (System.nanoTime() / 1_000_000L)
+        }
+
+        internal fun buildMedia3Metadata(
+            meta: RoomMediaMetadata,
+            stream: PlayableStream?
+        ): MediaMetadata {
+            val effectiveTitle = meta.title.ifBlank {
+                stream?.let { "${it.platform.shortName} 直播间 #${it.roomId}" } ?: "流光直播"
+            }
+            val effectiveSubtitle = meta.subtitle.ifBlank {
+                stream?.let { "${it.platform.displayName} · ${it.currentQuality.name}" } ?: ""
+            }
+            val builder = MediaMetadata.Builder()
+                .setTitle(effectiveTitle)
+                .setDisplayTitle(effectiveTitle)
+                .setMediaType(MediaMetadata.MEDIA_TYPE_TV_CHANNEL)
+            if (effectiveSubtitle.isNotEmpty()) {
+                builder.setArtist(effectiveSubtitle)
+                builder.setSubtitle(effectiveSubtitle)
+            }
+            meta.artworkUri?.takeIf { it.isNotBlank() }?.let { raw ->
+                runCatching { Uri.parse(raw) }.getOrNull()?.let { uri ->
+                    builder.setArtworkUri(uri)
+                }
+            }
+            return builder.build()
+        }
+
+        internal fun selectPreservedCandidateIndex(
+            candidates: List<StreamCandidateUrl>,
+            previousCandidate: StreamCandidateUrl?,
+            targetStream: PlayableStream
+        ): Int {
+            if (candidates.size <= 1) return 0
+            if (previousCandidate != null) {
+                val sameLineAndFormat = candidates.indexOfFirst {
+                    it.line.id == previousCandidate.line.id && it.format == previousCandidate.format
+                }
+                if (sameLineAndFormat >= 0) return sameLineAndFormat
+                val sameLine = candidates.indexOfFirst { it.line.id == previousCandidate.line.id }
+                if (sameLine >= 0) return sameLine
+            }
+            val streamLineIdx = candidates.indexOfFirst { it.line.id == targetStream.currentLine.id }
+            return if (streamLineIdx >= 0) streamLineIdx else 0
+        }
 
         internal fun selectNextCandidateIndexAfterStall(
             candidates: List<StreamCandidateUrl>,
@@ -1168,6 +1877,19 @@ class StreamPlayerController internal constructor(
                 return (lineIdx + 1) % candidates.size
             }
             return 0
+        }
+
+        internal fun isNetworkOrIoPlaybackError(error: PlaybackException): Boolean {
+            if (isDecoderPlaybackError(error)) return false
+            if (error.errorCode in 2000..2999) return true
+            var cause: Throwable? = error.cause
+            var depth = 0
+            while (cause != null && depth < 6) {
+                if (cause is IOException) return true
+                cause = cause.cause
+                depth += 1
+            }
+            return true
         }
 
         internal fun isDecoderPlaybackError(error: PlaybackException): Boolean {
