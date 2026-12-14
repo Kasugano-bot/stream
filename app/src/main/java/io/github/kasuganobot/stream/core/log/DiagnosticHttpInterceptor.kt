@@ -1,7 +1,19 @@
 package io.github.kasuganobot.stream.core.log
 
 import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.ConnectException
+import java.net.NoRouteToHostException
+import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import java.nio.channels.ClosedByInterruptException
+import java.util.Collections
+import java.util.IdentityHashMap
 import java.util.Locale
+import javax.net.ssl.SSLException
+import kotlinx.coroutines.CancellationException
+import okhttp3.Call
 import okhttp3.Interceptor
 import okhttp3.Request
 import okhttp3.Response
@@ -35,6 +47,12 @@ class DiagnosticHttpInterceptor(
                 emit(
                     level = LogLevel.DEBUG,
                     message = "<-- CANCELED $method $sanitizedUrl (${elapsedMs}ms)",
+                    throwable = null
+                )
+            } else if (isTransientTransportFailure(e)) {
+                emit(
+                    level = LogLevel.WARN,
+                    message = "<-- FAILED $method $sanitizedUrl (${elapsedMs}ms): ${formatSingleLineDetail(e)}",
                     throwable = null
                 )
             } else {
@@ -149,6 +167,7 @@ class DiagnosticHttpInterceptor(
     companion object {
         const val TAG = "Http"
         private const val MAX_ERROR_PEEK_BYTES = 384L
+        private const val MAX_CAUSE_GRAPH_NODES = 64
 
         private val STREAM_OPEN_EXTENSIONS = listOf(".flv", ".m3u8", ".mpd")
         private val SEGMENT_OR_BINARY_EXTENSIONS = listOf(
@@ -156,19 +175,78 @@ class DiagnosticHttpInterceptor(
             ".webp", ".png", ".jpg", ".jpeg", ".gif", ".avif", ".apk", ".bin"
         )
 
-        internal fun isCancellationOrInterrupt(call: okhttp3.Call, error: Throwable): Boolean {
+        internal fun isCancellationOrInterrupt(call: Call, error: Throwable): Boolean {
             if (call.isCanceled() || Thread.currentThread().isInterrupted) return true
-            val hasInterruptCause = generateSequence(error as Throwable?) { it.cause }
-                .take(16)
-                .any { cause ->
-                    cause is InterruptedException ||
-                        (cause is java.io.InterruptedIOException && cause !is java.net.SocketTimeoutException)
+            return hasCancellationOrInterruptInGraph(error)
+        }
+
+        internal fun hasCancellationOrInterruptInGraph(error: Throwable): Boolean {
+            val visited = Collections.newSetFromMap(IdentityHashMap<Throwable, Boolean>())
+            val queue = ArrayDeque<Throwable>()
+            queue.add(error)
+            while (queue.isNotEmpty() && visited.size < MAX_CAUSE_GRAPH_NODES) {
+                val node = queue.removeFirst()
+                if (!visited.add(node)) continue
+                if (node is InterruptedException ||
+                    (node is InterruptedIOException && node !is SocketTimeoutException) ||
+                    node is ClosedByInterruptException ||
+                    node is CancellationException
+                ) {
+                    return true
                 }
-            if (hasInterruptCause) return true
-            val msgLower = error.message.orEmpty().lowercase(Locale.US)
-            return "canceled" in msgLower ||
-                "socket closed" in msgLower ||
-                "stream was reset: cancel" in msgLower
+                val msgLower = node.message.orEmpty().lowercase(Locale.US)
+                if ("canceled" in msgLower ||
+                    "cancelled" in msgLower ||
+                    "socket closed" in msgLower ||
+                    "stream was reset: cancel" in msgLower
+                ) {
+                    return true
+                }
+                node.cause?.let { queue.add(it) }
+                for (sup in node.suppressed) {
+                    queue.add(sup)
+                }
+            }
+            return false
+        }
+
+        internal fun isTransientTransportFailure(error: IOException): Boolean {
+            val visited = Collections.newSetFromMap(IdentityHashMap<Throwable, Boolean>())
+            val queue = ArrayDeque<Throwable>()
+            queue.add(error)
+            var foundTransient = false
+            while (queue.isNotEmpty() && visited.size < MAX_CAUSE_GRAPH_NODES) {
+                val node = queue.removeFirst()
+                if (!visited.add(node)) continue
+                if (node is SSLException) {
+                    return false
+                }
+                if (node is UnknownHostException ||
+                    node is SocketTimeoutException ||
+                    node is ConnectException ||
+                    node is NoRouteToHostException ||
+                    node is SocketException
+                ) {
+                    foundTransient = true
+                }
+                node.cause?.let { queue.add(it) }
+                for (sup in node.suppressed) {
+                    queue.add(sup)
+                }
+            }
+            return foundTransient
+        }
+
+        private fun formatSingleLineDetail(error: Throwable): String {
+            val cleanMsg = error.message
+                ?.replace('\r', ' ')
+                ?.replace('\n', ' ')
+                ?.trim()
+            return if (cleanMsg.isNullOrEmpty()) {
+                error.javaClass.simpleName
+            } else {
+                "${error.javaClass.simpleName}: $cleanMsg"
+            }
         }
 
         internal fun isStreamingOrBinary(request: Request, responseContentType: String?): Boolean {

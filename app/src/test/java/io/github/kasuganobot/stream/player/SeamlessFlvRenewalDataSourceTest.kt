@@ -565,9 +565,10 @@ class SeamlessFlvRenewalDataSourceTest {
             assertEquals(LogLevel.DEBUG, entries[0].level)
             assertTrue(entries[0].message.contains("<-- CANCELED GET https://al.flv.huya.com/interrupted"))
 
-            assertEquals(LogLevel.ERROR, entries[1].level)
+            assertEquals(LogLevel.WARN, entries[1].level)
             assertTrue(entries[1].message.contains("<-- FAILED GET https://al.flv.huya.com/timeout"))
             assertTrue(entries[1].message.contains("SocketTimeoutException"))
+            assertFalse("Transient SocketTimeoutException must emit 1-line WARN without stacktrace", entries[1].message.contains("\n"))
         } finally {
             logger.close()
         }
@@ -596,5 +597,405 @@ class SeamlessFlvRenewalDataSourceTest {
         assertSame(NetworkClientFactory.apiClient, NetworkClientFactory.selectStreamClient(biliHlsReq))
         assertSame(NetworkClientFactory.apiClient, NetworkClientFactory.selectStreamClient(biliM4sReq))
         assertSame(NetworkClientFactory.legacyCdnStreamClient, NetworkClientFactory.selectStreamClient(legacyHlsReq))
+    }
+
+    @Test
+    fun interruptingLoaderDuringRunBlockingRenewalPreservesInterruptBitAndDoesNotLoopMaxRenewFailures() {
+        val seg0Queue = LinkedBlockingQueue<ByteArray>()
+        val enteredRenewerLatch = CountDownLatch(1)
+        val renewAttempts = AtomicInteger(0)
+
+        val client = OkHttpClient.Builder()
+            .addInterceptor { chain -> streamingResponse(chain.request(), seg0Queue) }
+            .build()
+
+        // Use >45s elapsed clock so early-candidate failover is skipped and recoverOrRenewUpstream enters runBlocking { renewer() }
+        val nowMs = AtomicLong(1_000_000L)
+        val stream = buildStream(
+            platform = Platform.DOUYU,
+            url = "https://tc-tct.douyucdn2.cn/dyliveflv1/seg0.flv"
+        )
+
+        val ds = SeamlessFlvRenewalDataSource(
+            callFactory = client,
+            initialStream = stream,
+            onRenewStream = {
+                renewAttempts.incrementAndGet()
+                enteredRenewerLatch.countDown()
+                kotlinx.coroutines.delay(30_000L)
+                stream
+            },
+            clockMs = { nowMs.get() }
+        )
+
+        val readReturn = AtomicInteger(999)
+        val interruptBitPreserved = AtomicBoolean(false)
+
+        val loaderThread = Thread({
+            ds.open(testDataSpec())
+            val buf = ByteArray(4096)
+            seg0Queue.offer(flvHeader() + makeAvcTag(0L, keyframe = true, seqHeader = true))
+            assertTrue(ds.read(buf, 0, buf.size) > 0)
+
+            // Advance past EARLY_FAILURE_THRESHOLD_MS and signal EOF on seg0 while closed == false
+            nowMs.addAndGet(60_000L)
+            seg0Queue.offer(ByteArray(0))
+
+            val res = ds.read(buf, 0, buf.size)
+            readReturn.set(res)
+            interruptBitPreserved.set(Thread.currentThread().isInterrupted)
+        }, "ExoPlayer:Loader:RunBlockingInterruptTest")
+
+        try {
+            loaderThread.start()
+            assertTrue("Loader thread should enter onRenewStream inside runBlocking", enteredRenewerLatch.await(3, TimeUnit.SECONDS))
+
+            // Interrupt Loader thread BEFORE DataSource.close() (closed is still false!)
+            loaderThread.interrupt()
+            loaderThread.join(3_000L)
+            assertFalse("Loader thread must abort renewal immediately without 5x retry sleep", loaderThread.isAlive)
+
+            assertEquals(C.RESULT_END_OF_INPUT, readReturn.get())
+            assertEquals("Must attempt renewer only once and NOT loop MAX_RENEW_FAILURES", 1, renewAttempts.get())
+            assertTrue("Thread.isInterrupted bit MUST be restored after runBlocking clears it", interruptBitPreserved.get())
+        } finally {
+            ds.close()
+        }
+    }
+
+    @Test
+    fun interruptingLoaderDuringPendingPrefetchAwaitPreservesInterruptBitCancelsPrefetchAndSkipsFailover() {
+        val seg0Queue = LinkedBlockingQueue<ByteArray>()
+        val enteredPrefetchLatch = CountDownLatch(1)
+        val prefetchCancelled = AtomicBoolean(false)
+        val backupHits = AtomicInteger(0)
+        val renewAttempts = AtomicInteger(0)
+        val startMs = 1_800_000_000_000L
+        val nowMs = AtomicLong(startMs)
+
+        val stream = buildStream(
+            platform = Platform.DOUYU,
+            url = "https://tc-tct.douyucdn2.cn/dyliveflv1/seg0.flv",
+            backupUrl = "https://al-tct.douyucdn2.cn/dyliveflv1/backup.flv",
+            expiresAtEpochSec = 1_800_000_300L
+        )
+
+        val client = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                if (chain.request().url.host.startsWith("al-")) {
+                    backupHits.incrementAndGet()
+                }
+                streamingResponse(chain.request(), seg0Queue)
+            }
+            .build()
+
+        val ds = SeamlessFlvRenewalDataSource(
+            callFactory = client,
+            initialStream = stream,
+            onRenewStream = {
+                renewAttempts.incrementAndGet()
+                enteredPrefetchLatch.countDown()
+                try {
+                    kotlinx.coroutines.delay(30_000L)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    prefetchCancelled.set(true)
+                    throw e
+                }
+                stream
+            },
+            clockMs = { nowMs.get() }
+        )
+
+        val readReturn = AtomicInteger(999)
+        val interruptPreserved = AtomicBoolean(false)
+        val loaderThread = Thread({
+            ds.open(testDataSpec())
+            val buf = ByteArray(4096)
+            seg0Queue.offer(flvHeader() + makeAvcTag(0L, keyframe = true, seqHeader = true))
+            assertTrue(ds.read(buf, 0, buf.size) > 0)
+
+            // Trigger proactive prefetch at +285s, then hit EOF on seg0 so recoverOrRenewUpstream awaits pendingJob
+            nowMs.set(startMs + 285_000L)
+            seg0Queue.offer(makeAvcTag(285_000L, keyframe = true))
+            assertTrue(ds.read(buf, 0, buf.size) > 0)
+
+            try {
+                enteredPrefetchLatch.await(2, TimeUnit.SECONDS)
+            } catch (_: InterruptedException) {
+            }
+            seg0Queue.offer(ByteArray(0))
+            readReturn.set(ds.read(buf, 0, buf.size))
+            interruptPreserved.set(Thread.currentThread().isInterrupted)
+        }, "ExoPlayer:Loader:PrefetchInterruptTest")
+
+        try {
+            loaderThread.start()
+            assertTrue("Background prefetch should start at +285s", enteredPrefetchLatch.await(3, TimeUnit.SECONDS))
+            Thread.sleep(40L) // ensure loaderThread is parked inside runBlocking { pendingJob.await() }
+
+            loaderThread.interrupt()
+            loaderThread.join(3_000L)
+            assertFalse(loaderThread.isAlive)
+            assertEquals(C.RESULT_END_OF_INPUT, readReturn.get())
+            assertTrue("Interrupt flag must be preserved", interruptPreserved.get())
+            assertEquals("Must not fall through to retry loop after prefetch await interrupt", 1, renewAttempts.get())
+            assertEquals(0, backupHits.get())
+
+            val cancelDeadline = System.currentTimeMillis() + 1_000L
+            while (!prefetchCancelled.get() && System.currentTimeMillis() < cancelDeadline) {
+                Thread.sleep(10L)
+            }
+            assertTrue("Pending prefetch coroutine must be cancelled promptly", prefetchCancelled.get())
+        } finally {
+            ds.close()
+        }
+    }
+
+    @Test
+    fun isCancelledCallbackAbortsReadAndFailoverImmediatelyWithoutThreadInterruptOrClose() {
+        val seg0Queue = LinkedBlockingQueue<ByteArray>()
+        val cancelled = AtomicBoolean(false)
+        val backupHits = AtomicInteger(0)
+        val renewHits = AtomicInteger(0)
+
+        val stream = buildStream(
+            platform = Platform.HUYA,
+            url = "https://tx.flv.huya.com/src/60066.flv",
+            backupUrl = "https://al.flv.huya.com/src/60066.flv"
+        )
+
+        val client = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                if (chain.request().url.host == "al.flv.huya.com") {
+                    backupHits.incrementAndGet()
+                }
+                streamingResponse(chain.request(), seg0Queue)
+            }
+            .build()
+
+        val factory = SeamlessFlvRenewalDataSource.Factory(
+            callFactory = client,
+            initialStream = stream,
+            onRenewStream = {
+                renewHits.incrementAndGet()
+                stream
+            },
+            isCancelled = { cancelled.get() }
+        )
+        val ds = factory.createDataSource()
+
+        try {
+            ds.open(testDataSpec())
+            val buf = ByteArray(4096)
+            seg0Queue.offer(flvHeader() + makeAvcTag(0L, keyframe = true, seqHeader = true))
+            assertTrue(ds.read(buf, 0, buf.size) > 0)
+
+            // Mark generation cancelled externally (e.g. controller switched room) right before upstream EOF
+            cancelled.set(true)
+            seg0Queue.offer(ByteArray(0))
+
+            assertEquals(C.RESULT_END_OF_INPUT, ds.read(buf, 0, buf.size))
+            assertEquals("Zero backup CDN failover calls when isCancelled() == true", 0, backupHits.get())
+            assertEquals("Zero renewer calls when isCancelled() == true", 0, renewHits.get())
+        } finally {
+            ds.close()
+        }
+    }
+
+    @Test
+    fun buildFlvCandidatesStrictlyFiltersOutHlsFormatAndM3u8Paths() {
+        val q = StreamQuality("10000", "原画")
+        val l1 = StreamLine("tx", "线路 1")
+        val l2 = StreamLine("al", "线路 2")
+        val l3 = StreamLine("bd", "线路 3")
+        val l4 = StreamLine("hw", "线路 4")
+
+        val stream = PlayableStream(
+            platform = Platform.BILIBILI,
+            roomId = "6",
+            realRoomId = "6",
+            qualities = listOf(q),
+            lines = listOf(l1, l2, l3, l4),
+            currentQuality = q,
+            currentLine = l1,
+            url = "https://d1.bilivideo.com/live-bvc/primary.flv?token=1",
+            candidateUrls = listOf(
+                // HLS candidate WITHOUT ".m3u8" substring -> previously leaked due to `|| !contains(".m3u8")`!
+                StreamCandidateUrl(l2, "https://d2.bilivideo.com/live-bvc/hls_manifest_endpoint?token=2", StreamFormat.HLS),
+                // Mislabelled FLV format WITH ".m3u8" path -> previously leaked due to `format == FLV || ...`!
+                StreamCandidateUrl(l3, "https://d3.bilivideo.com/live-bvc/index.m3u8?wsSecret=3", StreamFormat.FLV),
+                // Valid FLV candidate whose query param happens to mention .m3u8 -> must be KEPT!
+                StreamCandidateUrl(l4, "https://d4.bilivideo.com/live-bvc/backup.flv?ref=index.m3u8", StreamFormat.FLV)
+            )
+        )
+
+        val candidates = SeamlessFlvRenewalDataSource.buildFlvCandidates(stream)
+        assertEquals(
+            listOf(
+                "https://d1.bilivideo.com/live-bvc/primary.flv?token=1",
+                "https://d4.bilivideo.com/live-bvc/backup.flv?ref=index.m3u8"
+            ),
+            candidates.map { it.url }
+        )
+    }
+
+    @Test
+    fun zeroCopySplicedBufferReusesBackingByteArrayAndNegativeClockSkewDoesNotBreakFailover() {
+        val primaryQueue = LinkedBlockingQueue<ByteArray>()
+        val backupQueue = LinkedBlockingQueue<ByteArray>()
+        val nowMs = AtomicLong(500_000L)
+
+        val stream = buildStream(
+            platform = Platform.DOUYU,
+            url = "https://tc-tct.douyucdn2.cn/dyliveflv1/primary.flv",
+            backupUrl = "https://al-tct.douyucdn2.cn/dyliveflv1/backup.flv"
+        )
+
+        val client = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                if (chain.request().url.encodedPath.endsWith("primary.flv")) {
+                    streamingResponse(chain.request(), primaryQueue)
+                } else {
+                    streamingResponse(chain.request(), backupQueue)
+                }
+            }
+            .build()
+
+        val ds = SeamlessFlvRenewalDataSource(
+            callFactory = client,
+            initialStream = stream,
+            clockMs = { nowMs.get() }
+        )
+
+        try {
+            ds.open(testDataSpec())
+            val initialBackingArray = ds.splicedBuffer.buf
+            val readTarget = ByteArray(8192)
+
+            primaryQueue.offer(flvHeader() + makeAvcTag(0L, keyframe = true, seqHeader = true) + makeAvcTag(100L, keyframe = true))
+            assertTrue(ds.read(readTarget, 0, readTarget.size) > 0)
+            assertSame("ZeroCopySplicedBuffer must reuse internal ByteArray without per-read allocation", initialBackingArray, ds.splicedBuffer.buf)
+
+            primaryQueue.offer(makeAvcTag(200L, keyframe = false) + makeAvcTag(300L, keyframe = false))
+            assertTrue(ds.read(readTarget, 0, readTarget.size) > 0)
+            assertSame("ZeroCopySplicedBuffer must still retain identical backing ByteArray", initialBackingArray, ds.splicedBuffer.buf)
+
+            // Simulate backward wall-clock jump (-120s negative skew) followed by early upstream disconnect:
+            // clamped elapsedMs = 0 (< 45_000ms) must cleanly fail over to backup.flv!
+            nowMs.set(380_000L)
+            primaryQueue.offer(ByteArray(0))
+            backupQueue.offer(flvHeader() + makeAvcTag(0L, keyframe = true, seqHeader = true) + makeAvcTag(1000L, keyframe = true))
+
+            assertTrue("Must seamlessly fail over to backup candidate despite backward clock skew", ds.read(readTarget, 0, readTarget.size) > 0)
+            assertSame(initialBackingArray, ds.splicedBuffer.buf)
+        } finally {
+            ds.close()
+        }
+    }
+
+    @Test
+    fun liveStreamRecorderClosesRacedFailoverResponseWhenStopRequestedConcurrently() {
+        val backupOpenedLatch = CountDownLatch(1)
+        val allowBackupReturnLatch = CountDownLatch(1)
+        val backupClosed = AtomicBoolean(false)
+
+        val stream = buildStream(
+            platform = Platform.HUYA,
+            url = "https://tx.flv.huya.com/src/primary.flv",
+            backupUrl = "https://al.flv.huya.com/src/backup.flv"
+        )
+
+        val client = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                if (req.url.host == "tx.flv.huya.com") {
+                    // Primary sends header + 1 tag and immediately hits EOF to trigger failover
+                    val payload = flvHeader() + makeAvcTag(0L, keyframe = true, seqHeader = true)
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(payload.toResponseBody("video/x-flv".toMediaType()))
+                        .build()
+                } else {
+                    val trackedSource = object : Source {
+                        override fun read(sink: Buffer, byteCount: Long): Long = -1L
+                        override fun timeout(): Timeout = Timeout.NONE
+                        override fun close() {
+                            backupClosed.set(true)
+                        }
+                    }.buffer()
+                    val trackedBody = object : ResponseBody() {
+                        override fun contentType(): MediaType = "video/x-flv".toMediaType()
+                        override fun contentLength(): Long = -1L
+                        override fun source(): BufferedSource = trackedSource
+                    }
+                    val resp = Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(trackedBody)
+                        .build()
+                    backupOpenedLatch.countDown()
+                    allowBackupReturnLatch.await(2, TimeUnit.SECONDS)
+                    resp
+                }
+            }
+            .build()
+
+        val recorder = LiveStreamRecorder(
+            callFactory = client,
+            sinkFactory = { fileName, _ ->
+                val file = java.io.File(tempFolder.root, fileName)
+                val fos = java.io.FileOutputStream(file)
+                object : io.github.kasuganobot.stream.recorder.RecordingOutputSink {
+                    override val fileName: String = fileName
+                    override val uriString: String = file.toURI().toString()
+                    override val filePath: String = file.absolutePath
+                    override val outputStream: java.io.OutputStream = fos
+                    override fun finalizeSink(sizeBytes: Long, durationSec: Long) {
+                        try {
+                            fos.close()
+                        } catch (_: Throwable) {
+                        }
+                    }
+                    override fun discardSink() {
+                        try {
+                            fos.close()
+                        } catch (_: Throwable) {
+                        }
+                        file.delete()
+                    }
+                }
+            }
+        )
+
+        val room = io.github.kasuganobot.stream.core.model.LiveRoom(
+            platform = Platform.HUYA,
+            roomId = "60066",
+            title = "Stop Race Test",
+            streamerName = "Tester"
+        )
+
+        try {
+            recorder.startRecording(room = room, stream = stream)
+            assertTrue("Failover request should start after primary EOF", backupOpenedLatch.await(3, TimeUnit.SECONDS))
+
+            // Trigger stopRecording on a separate thread so stopRequested becomes true BEFORE failover response returns!
+            val stopper = Thread {
+                recorder.stopRecording()
+            }
+            stopper.start()
+            Thread.sleep(30L)
+            allowBackupReturnLatch.countDown()
+            stopper.join(3_000L)
+
+            assertTrue("Raced failover ResponseBody MUST be closed without leaking socket", backupClosed.get())
+        } finally {
+            allowBackupReturnLatch.countDown()
+            recorder.release()
+        }
     }
 }

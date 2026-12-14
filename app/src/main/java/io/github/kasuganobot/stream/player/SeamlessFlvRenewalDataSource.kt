@@ -21,12 +21,14 @@ import kotlinx.coroutines.runBlocking
 import okhttp3.Call
 import okhttp3.Request
 import okhttp3.Response
-import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.InterruptedIOException
+import java.io.OutputStream
 import java.net.SocketTimeoutException
 import java.nio.channels.ClosedByInterruptException
+import java.util.Collections
+import java.util.IdentityHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -44,7 +46,8 @@ class SeamlessFlvRenewalDataSource(
     private val onRenewStream: (suspend () -> PlayableStream?)? = null,
     enableAvSync: Boolean = false,
     private val inPlaceRecoveryActive: AtomicBoolean? = null,
-    private val clockMs: () -> Long = { System.currentTimeMillis() }
+    private val clockMs: () -> Long = DEFAULT_WALL_CLOCK_MS,
+    private val isCancelled: (() -> Boolean)? = null
 ) : BaseDataSource(/* isNetwork = */ true) {
 
     class Factory(
@@ -53,7 +56,8 @@ class SeamlessFlvRenewalDataSource(
         private val onRenewStream: (suspend () -> PlayableStream?)? = null,
         private val enableAvSync: Boolean = false,
         private val inPlaceRecoveryActive: AtomicBoolean? = null,
-        private val clockMs: () -> Long = { System.currentTimeMillis() }
+        private val clockMs: () -> Long = DEFAULT_WALL_CLOCK_MS,
+        private val isCancelled: (() -> Boolean)? = null
     ) : DataSource.Factory {
         override fun createDataSource(): DataSource =
             SeamlessFlvRenewalDataSource(
@@ -62,8 +66,54 @@ class SeamlessFlvRenewalDataSource(
                 onRenewStream = onRenewStream,
                 enableAvSync = enableAvSync,
                 inPlaceRecoveryActive = inPlaceRecoveryActive,
-                clockMs = clockMs
+                clockMs = clockMs,
+                isCancelled = isCancelled
             )
+    }
+
+    internal class ZeroCopySplicedBuffer(
+        private val initialCapacity: Int = READ_CHUNK_SIZE * 2
+    ) : OutputStream() {
+        var buf: ByteArray = ByteArray(initialCapacity)
+            private set
+
+        var count: Int = 0
+            private set
+
+        fun reset() {
+            count = 0
+        }
+
+        fun releaseStorage() {
+            buf = ByteArray(0)
+            count = 0
+        }
+
+        override fun write(b: Int) {
+            ensureCapacity(1)
+            buf[count] = b.toByte()
+            count += 1
+        }
+
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            if (len <= 0) return
+            ensureCapacity(len)
+            System.arraycopy(b, off, buf, count, len)
+            count += len
+        }
+
+        private fun ensureCapacity(extra: Int) {
+            if (buf.size - count >= extra) return
+            var newCap = buf.size.coerceAtLeast(initialCapacity.coerceAtLeast(64))
+            while (newCap - count < extra) {
+                newCap = newCap shl 1
+            }
+            val next = ByteArray(newCap)
+            if (count > 0) {
+                System.arraycopy(buf, 0, next, 0, count)
+            }
+            buf = next
+        }
     }
 
     internal data class EndpointCandidate(
@@ -97,12 +147,13 @@ class SeamlessFlvRenewalDataSource(
         }
     }
 
+    private val elapsedClockMs: () -> Long =
+        if (clockMs === DEFAULT_WALL_CLOCK_MS) DEFAULT_MONOTONIC_CLOCK_MS else clockMs
+
     private val splicer = FlvTagSplicer(enableAvSync = enableAvSync)
     private val readScratch = ByteArray(READ_CHUNK_SIZE)
-    private val splicedBuffer = ByteArrayOutputStream(READ_CHUNK_SIZE * 2)
-    private var splicedBytes: ByteArray = ByteArray(0)
+    internal val splicedBuffer = ZeroCopySplicedBuffer(READ_CHUNK_SIZE * 2)
     private var splicedReadPos: Int = 0
-    private var splicedWritePos: Int = 0
 
     private var currentStream: PlayableStream = initialStream
     private var baseDataSpecHeaders: Map<String, String> = emptyMap()
@@ -116,26 +167,38 @@ class SeamlessFlvRenewalDataSource(
     private var consecutiveRenewFailures: Int = 0
 
     private fun isCancelledOrInterrupted(): Boolean =
-        closed || Thread.currentThread().isInterrupted
+        closed || Thread.currentThread().isInterrupted || (isCancelled?.invoke() == true)
 
-    private fun hasInterruptedCause(error: Throwable): Boolean =
-        generateSequence(error as Throwable?) { it.cause }
-            .take(16)
-            .any { cause ->
-                cause is InterruptedException ||
-                    cause is ClosedByInterruptException ||
-                    (cause is InterruptedIOException && cause !is SocketTimeoutException)
+    private fun hasInterruptedCause(error: Throwable): Boolean {
+        val visited = Collections.newSetFromMap(IdentityHashMap<Throwable, Boolean>())
+        val queue = ArrayDeque<Throwable>()
+        queue.add(error)
+        while (queue.isNotEmpty() && visited.size < 32) {
+            val curr = queue.removeFirst()
+            if (!visited.add(curr)) continue
+            if (curr is InterruptedException ||
+                curr is ClosedByInterruptException ||
+                (curr is InterruptedIOException && curr !is SocketTimeoutException)
+            ) {
+                return true
             }
+            curr.cause?.let { queue.add(it) }
+            for (sup in curr.suppressed) {
+                queue.add(sup)
+            }
+        }
+        return false
+    }
 
     override fun open(dataSpec: DataSpec): Long {
-        if (Thread.currentThread().isInterrupted) {
+        if (Thread.currentThread().isInterrupted || isCancelled?.invoke() == true) {
             throw InterruptedIOException("Loader thread interrupted before open")
         }
         closed = false
         inPlaceRecoveryActive?.set(false)
         consecutiveRenewFailures = 0
         splicedReadPos = 0
-        splicedWritePos = 0
+        splicedBuffer.reset()
         baseDataSpecHeaders = dataSpec.httpRequestHeaders
 
         transferInitializing(dataSpec)
@@ -197,12 +260,18 @@ class SeamlessFlvRenewalDataSource(
                     interrupted !is SocketTimeoutException ||
                     hasInterruptedCause(interrupted)
                 ) {
+                    if (interrupted !is SocketTimeoutException || hasInterruptedCause(interrupted)) {
+                        Thread.currentThread().interrupt()
+                    }
                     inPlaceRecoveryActive?.set(false)
                     return C.RESULT_END_OF_INPUT
                 }
                 -1
             } catch (e: IOException) {
-                if (isCancelledOrInterrupted() || e.cause is InterruptedException || hasInterruptedCause(e)) {
+                if (isCancelledOrInterrupted() || hasInterruptedCause(e)) {
+                    if (hasInterruptedCause(e)) {
+                        Thread.currentThread().interrupt()
+                    }
                     inPlaceRecoveryActive?.set(false)
                     return C.RESULT_END_OF_INPUT
                 }
@@ -220,13 +289,11 @@ class SeamlessFlvRenewalDataSource(
 
             if (bytesRead > 0) {
                 consecutiveRenewFailures = 0
+                splicedReadPos = 0
                 splicedBuffer.reset()
                 splicer.processChunk(readScratch, 0, bytesRead, splicedBuffer)
                 inPlaceRecoveryActive?.set(splicer.waitingKeyframe)
-                if (splicedBuffer.size() > 0) {
-                    splicedBytes = splicedBuffer.toByteArray()
-                    splicedReadPos = 0
-                    splicedWritePos = splicedBytes.size
+                if (splicedBuffer.count > 0) {
                     val drained = drainSpliced(buffer, offset, length)
                     if (drained > 0) {
                         inPlaceRecoveryActive?.set(splicer.waitingKeyframe)
@@ -270,9 +337,8 @@ class SeamlessFlvRenewalDataSource(
         upstream = null
         active?.closeQuietly()
 
-        splicedBytes = ByteArray(0)
         splicedReadPos = 0
-        splicedWritePos = 0
+        splicedBuffer.releaseStorage()
 
         if (opened) {
             opened = false
@@ -281,34 +347,42 @@ class SeamlessFlvRenewalDataSource(
     }
 
     private fun drainSpliced(target: ByteArray, offset: Int, maxLen: Int): Int {
-        val avail = splicedWritePos - splicedReadPos
+        val avail = splicedBuffer.count - splicedReadPos
         if (avail <= 0) return 0
         val toCopy = minOf(avail, maxLen)
-        System.arraycopy(splicedBytes, splicedReadPos, target, offset, toCopy)
+        System.arraycopy(splicedBuffer.buf, splicedReadPos, target, offset, toCopy)
         splicedReadPos += toCopy
-        if (splicedReadPos >= splicedWritePos) {
+        if (splicedReadPos >= splicedBuffer.count) {
             splicedReadPos = 0
-            splicedWritePos = 0
+            splicedBuffer.reset()
         }
         return toCopy
     }
 
     private fun maybeStartProactivePrefetch(active: OpenedUpstream) {
         if (onRenewStream == null || prefetchJob != null || isCancelledOrInterrupted()) return
-        val triggerAtMs = computeProactivePrefetchTriggerAtMs(
-            stream = active.stream,
-            startedAtMs = active.startedAtMs
-        ) ?: return
+        val elapsedMs = (elapsedClockMs() - active.startedAtMs).coerceAtLeast(0L)
+        if (elapsedMs < MIN_SEGMENT_DURATION_BEFORE_PREFETCH_MS) return
 
-        val nowMs = clockMs()
-        if (nowMs < triggerAtMs) return
+        val isAnonDouyu = isAnonymousDouyuStream(active.stream)
+        val douyuSwitchReady = isAnonDouyu && elapsedMs >= DOUYU_PROACTIVE_SWITCH_MS
+        val expiresAtSec = active.stream.expiresAtEpochSec
+        val ttlSwitchReady = expiresAtSec != null &&
+            clockMs() >= (expiresAtSec * 1000L - PROACTIVE_RENEW_LEAD_MS)
+        if (!douyuSwitchReady && !ttlSwitchReady) return
 
         val dsScope = scope ?: return
         prefetchJob = dsScope.async {
             try {
+                if (closed || isCancelled?.invoke() == true) return@async null
                 val renewed = onRenewStream.invoke() ?: return@async null
-                if (closed) return@async null
-                openStreamWithCandidateFailover(renewed, startCandidateIndex = 0)
+                if (closed || isCancelled?.invoke() == true) return@async null
+                val openedConn = openStreamWithCandidateFailover(renewed, startCandidateIndex = 0)
+                if (closed || isCancelled?.invoke() == true) {
+                    openedConn.closeQuietly()
+                    return@async null
+                }
+                openedConn
             } catch (_: Throwable) {
                 null
             }
@@ -346,11 +420,28 @@ class SeamlessFlvRenewalDataSource(
         val pendingJob = prefetchJob
         if (pendingJob != null) {
             prefetchJob = null
-            val prefetched = runCatching {
+            val prefetched = try {
                 runBlocking { pendingJob.await() }
-            }.getOrNull()
+            } catch (t: Throwable) {
+                if (hasInterruptedCause(t) || isCancelledOrInterrupted()) {
+                    if (hasInterruptedCause(t)) {
+                        Thread.currentThread().interrupt()
+                    }
+                    pendingJob.cancel()
+                    if (pendingJob.isCompleted) {
+                        try {
+                            pendingJob.getCompleted()?.closeQuietly()
+                        } catch (_: Throwable) {
+                        }
+                    }
+                    inPlaceRecoveryActive?.set(false)
+                    return false
+                }
+                null
+            }
             if (isCancelledOrInterrupted()) {
                 prefetched?.closeQuietly()
+                pendingJob.cancel()
                 inPlaceRecoveryActive?.set(false)
                 return false
             }
@@ -361,19 +452,28 @@ class SeamlessFlvRenewalDataSource(
         }
 
         // 2. If the stream died very early (not a TTL expiry) and other CDN candidateUrls exist, try next candidate!
-        val elapsedMs = clockMs() - failedUpstream.startedAtMs
+        val elapsedMs = (elapsedClockMs() - failedUpstream.startedAtMs).coerceAtLeast(0L)
         val nextCandidateIdx = failedUpstream.candidateIndex + 1
         if (!isCancelledOrInterrupted() &&
             elapsedMs < EARLY_FAILURE_THRESHOLD_MS &&
             nextCandidateIdx < failedUpstream.candidates.size
         ) {
-            val failoverOpened = runCatching {
+            val failoverOpened = try {
                 openCandidates(
                     stream = failedUpstream.stream,
                     candidates = failedUpstream.candidates,
                     startIndex = nextCandidateIdx
                 )
-            }.getOrNull()
+            } catch (t: Throwable) {
+                if (hasInterruptedCause(t) || isCancelledOrInterrupted()) {
+                    if (hasInterruptedCause(t)) {
+                        Thread.currentThread().interrupt()
+                    }
+                    inPlaceRecoveryActive?.set(false)
+                    return false
+                }
+                null
+            }
             if (isCancelledOrInterrupted()) {
                 failoverOpened?.closeQuietly()
                 inPlaceRecoveryActive?.set(false)
@@ -405,11 +505,21 @@ class SeamlessFlvRenewalDataSource(
                     return false
                 }
             }
-            val renewedUpstream = runCatching {
-                val freshStream = runBlocking { renewer.invoke() } ?: throw IOException("Stream renewal returned null")
+            val renewedUpstream = try {
+                val freshStream = runBlocking { renewer.invoke() }
+                    ?: throw IOException("Stream renewal returned null")
                 if (isCancelledOrInterrupted()) throw InterruptedIOException("Cancelled")
                 openStreamWithCandidateFailover(freshStream, startCandidateIndex = 0)
-            }.getOrNull()
+            } catch (t: Throwable) {
+                if (hasInterruptedCause(t) || isCancelledOrInterrupted()) {
+                    if (hasInterruptedCause(t)) {
+                        Thread.currentThread().interrupt()
+                    }
+                    inPlaceRecoveryActive?.set(false)
+                    return false
+                }
+                null
+            }
 
             if (isCancelledOrInterrupted()) {
                 renewedUpstream?.closeQuietly()
@@ -478,7 +588,7 @@ class SeamlessFlvRenewalDataSource(
                     response = response,
                     bodyStream = body.byteStream(),
                     uri = runCatching { Uri.parse(candidate.url) }.getOrNull(),
-                    startedAtMs = clockMs()
+                    startedAtMs = elapsedClockMs()
                 )
             } catch (e: InterruptedException) {
                 call.cancel()
@@ -486,7 +596,10 @@ class SeamlessFlvRenewalDataSource(
                 throw InterruptedIOException("Cancelled").apply { initCause(e) }
             } catch (e: IOException) {
                 call.cancel()
-                if (isCancelledOrInterrupted() || e.cause is InterruptedException || hasInterruptedCause(e)) {
+                if (hasInterruptedCause(e)) {
+                    Thread.currentThread().interrupt()
+                }
+                if (isCancelledOrInterrupted() || hasInterruptedCause(e)) {
                     throw (e as? InterruptedIOException) ?: InterruptedIOException("Cancelled").apply { initCause(e) }
                 }
                 lastError = e
@@ -503,6 +616,12 @@ class SeamlessFlvRenewalDataSource(
         private const val EARLY_FAILURE_THRESHOLD_MS = 45_000L
         private const val RENEW_RETRY_DELAY_MS = 500L
         private const val MAX_RENEW_FAILURES = 5
+
+        private val MONOTONIC_ORIGIN_NANO: Long = System.nanoTime()
+        internal val DEFAULT_WALL_CLOCK_MS: () -> Long = { System.currentTimeMillis() }
+        internal val DEFAULT_MONOTONIC_CLOCK_MS: () -> Long = {
+            (System.nanoTime() - MONOTONIC_ORIGIN_NANO) / 1_000_000L
+        }
 
         internal fun isAnonymousDouyuStream(stream: PlayableStream): Boolean {
             if (stream.platform != Platform.DOUYU) return false
@@ -546,9 +665,13 @@ class SeamlessFlvRenewalDataSource(
                 out.add(EndpointCandidate(url = trimmed, headers = merged))
             }
 
-            addCandidate(stream.url, emptyMap())
+            if (!stream.url.substringBefore('?').endsWith(".m3u8", ignoreCase = true)) {
+                addCandidate(stream.url, emptyMap())
+            }
             for (cand in stream.candidateUrls) {
-                if (cand.format == StreamFormat.FLV || !cand.url.contains(".m3u8", ignoreCase = true)) {
+                if (cand.format == StreamFormat.FLV &&
+                    !cand.url.substringBefore('?').endsWith(".m3u8", ignoreCase = true)
+                ) {
                     addCandidate(cand.url, cand.headers)
                 }
             }

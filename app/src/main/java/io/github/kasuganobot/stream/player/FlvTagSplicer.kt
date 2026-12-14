@@ -72,7 +72,7 @@ class FlvDemuxer {
             buffer[readPos + 1] == 'L'.code.toByte() &&
             buffer[readPos + 2] == 'V'.code.toByte()
         ) {
-            val dataOffset = readUint32Be(buffer, readPos + 5).coerceAtLeast(9L).toInt()
+            val dataOffset = readUint32Be(buffer, readPos + 5).coerceIn(9L, 65_536L).toInt()
             totalHeaderLen = dataOffset + 4 // includes PreviousTagSize0
             if (avail < totalHeaderLen) return false
         }
@@ -159,11 +159,12 @@ class FlvDemuxer {
 
                     FlvConstants.TAG_AUDIO -> {
                         val soundFormat = first ushr 4
-                        // AAC (10) or Enhanced audio (9): second == 0 denotes sequence header
-                        sequenceHeader = if (soundFormat == 9) {
-                            (first and 0x0F) == 0
-                        } else {
-                            second == 0
+                        // Only AAC (10) and Enhanced Audio (9) carry codec sequence headers;
+                        // non-AAC formats (e.g. MP3 = 2, PCM = 0/3) store raw audio data in `second`.
+                        sequenceHeader = when (soundFormat) {
+                            10 -> second == 0
+                            9 -> (first and 0x0F) == 0
+                            else -> false
                         }
                     }
                 }
@@ -257,6 +258,7 @@ class FlvTimeline {
         private set
 
     fun observe(tag: FlvTag) {
+        if (tag.isSequenceHeader) return
         when (tag.type) {
             FlvConstants.TAG_VIDEO -> {
                 lastVideoTs = tag.timestampMs
@@ -345,11 +347,12 @@ class FlvAvSyncNormalizer {
 /**
  * Stateful multi-segment FLV splicer.
  *
- * - Segment 0 (`continuation = false`): passes raw bytes directly for zero first-frame latency while
- *   tracking [timeline] in parallel (or normalizes A/V timestamps if [enableAvSync] is true).
- * - Segment N (`beginContinuationSegment()`): discards the duplicate FLV file header, `onMetaData`
- *   script tags, and codec sequence headers, drops replayed GOP frames `<= timeline`, and splices
- *   cleanly starting from the first keyframe strictly ahead of [timeline].
+ * - Segment 0 (`continuation = false`): emits 100% complete, tag-boundary-aligned FLV header and tags
+ *   so mid-tag segment truncation can never corrupt downstream `FlvExtractor` framing or `.flv` recordings.
+ * - Segment N (`beginContinuationSegment()`): discards duplicate FLV file headers and `onMetaData`
+ *   script tags, tracks per-track codec sequence headers (emitting initial or changed configs and
+ *   prepending changed AVC `SPS/PPS` NALUs in-band on the first ungated keyframe), drops replayed
+ *   GOP frames `<= timeline`, and splices monotonically onto [timeline].
  */
 class FlvTagSplicer(
     private val enableAvSync: Boolean = false
@@ -359,12 +362,17 @@ class FlvTagSplicer(
     private val demuxer = FlvDemuxer()
     private val normalizer: FlvAvSyncNormalizer? = if (enableAvSync) FlvAvSyncNormalizer() else null
 
-    private var trackTimeline: Boolean = true
     private var continuation: Boolean = false
     private var headerWritten: Boolean = false
     private var hasEmittedOutput: Boolean = false
     private var segmentTsOffsetMs: Long = 0L
     private var skippedOverlapKeyframes: Int = 0
+
+    private var lastVideoSeqHeaderConfig: ByteArray? = null
+    private var lastAudioSeqHeaderConfig: ByteArray? = null
+    private var pendingVideoSeqHeaderTag: FlvTag? = null
+    private var pendingAudioSeqHeaderTag: FlvTag? = null
+    private var pendingInBandAvcSpsPps: ByteArray? = null
 
     var waitingKeyframe: Boolean = false
         private set
@@ -376,6 +384,9 @@ class FlvTagSplicer(
         demuxer.reset()
         skippedOverlapKeyframes = 0
         segmentTsOffsetMs = 0L
+        pendingVideoSeqHeaderTag = null
+        pendingAudioSeqHeaderTag = null
+        pendingInBandAvcSpsPps = null
         segmentIndex += 1
         if (!hasEmittedOutput && !timeline.hasVideo && !timeline.hasAudio) {
             continuation = false
@@ -399,50 +410,42 @@ class FlvTagSplicer(
 
         if (!continuation) {
             if (normalizer == null) {
-                out.write(chunk, offset, length)
-                hasEmittedOutput = true
-                if (!trackTimeline) return
-
-                demuxer.push(chunk, offset, length)
-                demuxer.skipHeader()
-                while (true) {
-                    val tag = demuxer.nextTag() ?: break
-                    timeline.observe(tag)
-                }
-                if (demuxer.pendingBytes > FlvConstants.MAX_PENDING_BYTES) {
-                    trackTimeline = false
-                    demuxer.reset()
-                }
-                return
+                processFirstSegmentTagAligned(chunk, offset, length, out)
+            } else {
+                processFirstSegmentNormalized(chunk, offset, length, out, normalizer)
             }
-            processFirstSegmentNormalized(chunk, offset, length, out, normalizer)
             return
         }
 
         // Continuation segment: strip header, wait for keyframe (with timestamp-reset / cross-CDN rebasing),
-        // drop replayed GOP tags, and maintain monotonic output timestamps.
+        // handle per-track sequence header initialization/changes, drop replayed GOP tags, and maintain monotonic timestamps.
         demuxer.push(chunk, offset, length)
-        demuxer.skipHeader()
+        if (!demuxer.headerDone && !demuxer.skipHeader()) {
+            if (demuxer.pendingBytes > FlvConstants.MAX_PENDING_BYTES) {
+                demuxer.reset()
+            }
+            return
+        }
 
         while (true) {
-            val tag = demuxer.nextTag() ?: break
+            var tag = demuxer.nextTag() ?: break
             normalizer?.apply(tag)
 
-            val hasMediaHistory = timeline.hasVideo || timeline.hasAudio
-            if (tag.type == FlvConstants.TAG_SCRIPT || (hasMediaHistory && tag.isSequenceHeader)) {
+            if (tag.type == FlvConstants.TAG_SCRIPT) {
                 continue
             }
 
+            if (tag.isSequenceHeader) {
+                handleContinuationSequenceHeader(tag)
+                continue
+            }
+
+            val hasMediaHistory = timeline.hasVideo || timeline.hasAudio
             if (waitingKeyframe) {
                 if (!hasMediaHistory) {
-                    if (tag.isSequenceHeader) {
-                        timeline.observe(tag)
-                        out.write(tag.raw)
-                        hasEmittedOutput = true
-                        continue
-                    }
+                    val expectsVideo = lastVideoSeqHeaderConfig != null || pendingVideoSeqHeaderTag != null
                     val firstFrameReady = (tag.type == FlvConstants.TAG_VIDEO && tag.isKeyframe) ||
-                        tag.type == FlvConstants.TAG_AUDIO
+                        (tag.type == FlvConstants.TAG_AUDIO && !expectsVideo)
                     if (!firstFrameReady) continue
                     segmentTsOffsetMs = 0L
                     waitingKeyframe = false
@@ -457,7 +460,8 @@ class FlvTagSplicer(
 
                     val refLastTs = if (timeline.hasVideo) timeline.lastVideoTs else timeline.lastAudioTs
                     val rawTs = tag.timestampMs
-                    val isTimestampResetToZero = rawTs == 0L || (refLastTs > RESET_TO_ZERO_MAX_RAW_TS_MS && rawTs <= RESET_TO_ZERO_MAX_RAW_TS_MS)
+                    val isTimestampResetToZero = rawTs == 0L ||
+                        (refLastTs > RESET_TO_ZERO_MAX_RAW_TS_MS && rawTs <= RESET_TO_ZERO_MAX_RAW_TS_MS)
 
                     when {
                         // Case A — Ahead within normal continuous window: same CDN epoch, strictly ahead!
@@ -476,14 +480,18 @@ class FlvTagSplicer(
                         }
 
                         // Case C — Timestamp reset to 0, cross-CDN clock lag/jump, or 2nd keyframe after overlap:
-                        // ungate immediately and rebase onto continuous monotonic timeline!
+                        // ungate immediately and rebase onto continuous monotonic timeline anchored to max(video, audio)!
                         else -> {
-                            segmentTsOffsetMs = (refLastTs + REBASE_STEP_MS) - rawTs
+                            val maxTimelineTs = maxOf(timeline.lastVideoTs, timeline.lastAudioTs)
+                            segmentTsOffsetMs = (maxTimelineTs + REBASE_STEP_MS) - rawTs
                             waitingKeyframe = false
                         }
                     }
                 }
             } else {
+                if (tag.type == FlvConstants.TAG_VIDEO && !timeline.hasVideo && !tag.isKeyframe) {
+                    continue
+                }
                 if (segmentTsOffsetMs == 0L && !timeline.isAhead(tag)) {
                     val trackLastTs = when (tag.type) {
                         FlvConstants.TAG_VIDEO -> timeline.lastVideoTs
@@ -511,7 +519,8 @@ class FlvTagSplicer(
             var projectedTs = tag.timestampMs + segmentTsOffsetMs
             if (hasTrack && projectedTs < trackLastTs - OVERLAP_WINDOW_MS) {
                 // Mid-segment upstream reset timestamps backward by > 10s relative to track's last timestamp
-                segmentTsOffsetMs = (trackLastTs + REBASE_STEP_MS) - tag.timestampMs
+                val maxTimelineTs = maxOf(timeline.lastVideoTs, timeline.lastAudioTs)
+                segmentTsOffsetMs = (maxTimelineTs + REBASE_STEP_MS) - tag.timestampMs
                 projectedTs = tag.timestampMs + segmentTsOffsetMs
             }
 
@@ -524,6 +533,16 @@ class FlvTagSplicer(
 
             if (outTs != tag.timestampMs) {
                 rewriteTagTimestamp(tag, outTs)
+            }
+
+            emitPendingSequenceHeaderBeforeMediaTagIfNeeded(tag.type, outTs, out)
+
+            val inBandPrefix = pendingInBandAvcSpsPps
+            if (inBandPrefix != null && tag.type == FlvConstants.TAG_VIDEO && tag.isKeyframe) {
+                if (isStandardAvcNaluPacket(tag)) {
+                    tag = prependAvcInBandNalUnits(tag, inBandPrefix)
+                }
+                pendingInBandAvcSpsPps = null
             }
 
             timeline.observe(tag)
@@ -542,6 +561,40 @@ class FlvTagSplicer(
         return baos.toByteArray()
     }
 
+    private fun processFirstSegmentTagAligned(
+        chunk: ByteArray,
+        offset: Int,
+        length: Int,
+        out: OutputStream
+    ) {
+        demuxer.push(chunk, offset, length)
+        if (!demuxer.headerDone && !demuxer.skipHeader()) {
+            if (demuxer.pendingBytes > FlvConstants.MAX_PENDING_BYTES) {
+                demuxer.reset()
+            }
+            return
+        }
+        if (!headerWritten) {
+            headerWritten = true
+            if (demuxer.headerBytes.isNotEmpty()) {
+                out.write(demuxer.headerBytes)
+                hasEmittedOutput = true
+            }
+        }
+
+        while (true) {
+            val tag = demuxer.nextTag() ?: break
+            recordEmittedSequenceHeaderIfPresent(tag)
+            timeline.observe(tag)
+            out.write(tag.raw)
+            hasEmittedOutput = true
+        }
+
+        if (demuxer.pendingBytes > FlvConstants.MAX_PENDING_BYTES) {
+            demuxer.reset()
+        }
+    }
+
     private fun processFirstSegmentNormalized(
         chunk: ByteArray,
         offset: Int,
@@ -551,6 +604,9 @@ class FlvTagSplicer(
     ) {
         demuxer.push(chunk, offset, length)
         if (!demuxer.headerDone && !demuxer.skipHeader()) {
+            if (demuxer.pendingBytes > FlvConstants.MAX_PENDING_BYTES) {
+                demuxer.reset()
+            }
             return
         }
         if (!headerWritten) {
@@ -577,6 +633,7 @@ class FlvTagSplicer(
                 continue
             }
             norm.apply(tag)
+            recordEmittedSequenceHeaderIfPresent(tag)
             timeline.observe(tag)
             out.write(tag.raw)
             hasEmittedOutput = true
@@ -590,12 +647,80 @@ class FlvTagSplicer(
     private fun flushNormalizedPending(norm: FlvAvSyncNormalizer, out: OutputStream) {
         for (pending in norm.pendingTags) {
             norm.apply(pending)
+            recordEmittedSequenceHeaderIfPresent(pending)
             timeline.observe(pending)
             out.write(pending.raw)
             hasEmittedOutput = true
         }
         norm.pendingTags.clear()
         norm.pendingBytes = 0
+    }
+
+    private fun recordEmittedSequenceHeaderIfPresent(tag: FlvTag) {
+        if (!tag.isSequenceHeader) return
+        val config = extractTagPayload(tag)
+        when (tag.type) {
+            FlvConstants.TAG_VIDEO -> lastVideoSeqHeaderConfig = config
+            FlvConstants.TAG_AUDIO -> lastAudioSeqHeaderConfig = config
+        }
+    }
+
+    private fun handleContinuationSequenceHeader(tag: FlvTag) {
+        val config = extractTagPayload(tag)
+        when (tag.type) {
+            FlvConstants.TAG_VIDEO -> {
+                val prev = lastVideoSeqHeaderConfig
+                if (prev == null) {
+                    pendingVideoSeqHeaderTag = tag
+                    pendingInBandAvcSpsPps = null
+                } else if (!config.contentEquals(prev)) {
+                    pendingVideoSeqHeaderTag = tag
+                    pendingInBandAvcSpsPps = parseAvcInBandSpsPps(config)
+                } else {
+                    pendingVideoSeqHeaderTag = null
+                    pendingInBandAvcSpsPps = null
+                }
+            }
+
+            FlvConstants.TAG_AUDIO -> {
+                val prev = lastAudioSeqHeaderConfig
+                if (prev == null || !config.contentEquals(prev)) {
+                    pendingAudioSeqHeaderTag = tag
+                } else {
+                    pendingAudioSeqHeaderTag = null
+                }
+            }
+        }
+    }
+
+    private fun emitPendingSequenceHeaderBeforeMediaTagIfNeeded(
+        trackType: Int,
+        rebasedTs: Long,
+        out: OutputStream
+    ) {
+        when (trackType) {
+            FlvConstants.TAG_VIDEO -> {
+                val seqTag = pendingVideoSeqHeaderTag ?: return
+                pendingVideoSeqHeaderTag = null
+                if (seqTag.timestampMs != rebasedTs) {
+                    rewriteTagTimestamp(seqTag, rebasedTs)
+                }
+                lastVideoSeqHeaderConfig = extractTagPayload(seqTag)
+                out.write(seqTag.raw)
+                hasEmittedOutput = true
+            }
+
+            FlvConstants.TAG_AUDIO -> {
+                val seqTag = pendingAudioSeqHeaderTag ?: return
+                pendingAudioSeqHeaderTag = null
+                if (seqTag.timestampMs != rebasedTs) {
+                    rewriteTagTimestamp(seqTag, rebasedTs)
+                }
+                lastAudioSeqHeaderConfig = extractTagPayload(seqTag)
+                out.write(seqTag.raw)
+                hasEmittedOutput = true
+            }
+        }
     }
 
     private fun rewriteTagTimestamp(tag: FlvTag, outTs: Long) {
@@ -615,5 +740,138 @@ class FlvTagSplicer(
         private const val OVERLAP_WINDOW_MS = 10_000L
         private const val RESET_TO_ZERO_MAX_RAW_TS_MS = 2_500L
         private const val REBASE_STEP_MS = 33L
+        private const val AVC_CODEC_ID = 7
+        private const val MAX_FLV_TAG_DATA_SIZE = 0xFFFFFF
+
+        private fun extractTagPayload(tag: FlvTag): ByteArray {
+            if (tag.raw.size <= 15) return ByteArray(0)
+            return tag.raw.copyOfRange(11, tag.raw.size - 4)
+        }
+
+        private fun isStandardAvcNaluPacket(tag: FlvTag): Boolean {
+            if (tag.raw.size < 11 + 5 + 4) return false
+            val first = tag.raw[11].toInt() and 0xFF
+            val packetType = tag.raw[12].toInt() and 0xFF
+            val isExHeader = (first and 0x80) != 0
+            val codecId = first and 0x0F
+            return !isExHeader && codecId == AVC_CODEC_ID && packetType == 1
+        }
+
+        /**
+         * Safely parses SPS & PPS NALUs from an FLV AVC sequence header payload:
+         * `[frameType|codecId(7), AVCPacketType(0), CTS(3 bytes), AVCDecoderConfigurationRecord...]`
+         * and formats `[4-byte big-endian len][SPS]...[4-byte big-endian len][PPS]...` for in-band injection.
+         */
+        internal fun parseAvcInBandSpsPps(videoTagPayload: ByteArray): ByteArray? {
+            // Minimum: 5-byte FLV AVC header + 7-byte minimal AVCDecoderConfigurationRecord = 12 bytes
+            if (videoTagPayload.size < 12) return null
+            val first = videoTagPayload[0].toInt() and 0xFF
+            val packetType = videoTagPayload[1].toInt() and 0xFF
+            if ((first and 0x80) != 0 || (first and 0x0F) != AVC_CODEC_ID || packetType != 0) {
+                return null
+            }
+
+            // AVCDecoderConfigurationRecord starts at offset 5
+            val configVersion = videoTagPayload[5].toInt() and 0xFF
+            if (configVersion != 1) return null
+
+            var pos = 10 // offset 5 + 5 (version, profile, compat, level, lengthSizeMinusOne)
+            if (pos >= videoTagPayload.size) return null
+
+            val numSps = videoTagPayload[pos].toInt() and 0x1F
+            pos += 1
+            val nalus = ArrayList<ByteArray>(numSps + 2)
+            var hasSps = false
+            for (i in 0 until numSps) {
+                if (pos + 2 > videoTagPayload.size) return null
+                val spsLen = ((videoTagPayload[pos].toInt() and 0xFF) shl 8) or
+                    (videoTagPayload[pos + 1].toInt() and 0xFF)
+                pos += 2
+                if (spsLen < 0 || pos + spsLen > videoTagPayload.size) return null
+                if (spsLen > 0) {
+                    nalus.add(videoTagPayload.copyOfRange(pos, pos + spsLen))
+                    hasSps = true
+                }
+                pos += spsLen
+            }
+
+            if (pos >= videoTagPayload.size) return null
+            val numPps = videoTagPayload[pos].toInt() and 0xFF
+            pos += 1
+            var hasPps = false
+            for (i in 0 until numPps) {
+                if (pos + 2 > videoTagPayload.size) return null
+                val ppsLen = ((videoTagPayload[pos].toInt() and 0xFF) shl 8) or
+                    (videoTagPayload[pos + 1].toInt() and 0xFF)
+                pos += 2
+                if (ppsLen < 0 || pos + ppsLen > videoTagPayload.size) return null
+                if (ppsLen > 0) {
+                    nalus.add(videoTagPayload.copyOfRange(pos, pos + ppsLen))
+                    hasPps = true
+                }
+                pos += ppsLen
+            }
+
+            if (!hasSps || !hasPps) return null
+
+            var totalBytes = 0
+            for (nalu in nalus) {
+                totalBytes += 4 + nalu.size
+            }
+            val out = ByteArray(totalBytes)
+            var writeIdx = 0
+            for (nalu in nalus) {
+                val len = nalu.size
+                out[writeIdx] = ((len ushr 24) and 0xFF).toByte()
+                out[writeIdx + 1] = ((len ushr 16) and 0xFF).toByte()
+                out[writeIdx + 2] = ((len ushr 8) and 0xFF).toByte()
+                out[writeIdx + 3] = (len and 0xFF).toByte()
+                System.arraycopy(nalu, 0, out, writeIdx + 4, len)
+                writeIdx += 4 + len
+            }
+            return out
+        }
+
+        private fun prependAvcInBandNalUnits(tag: FlvTag, inBandPrefix: ByteArray): FlvTag {
+            if (inBandPrefix.isEmpty() || tag.raw.size < 11 + 5 + 4) return tag
+            val oldDataSize = tag.raw.size - 15
+            val newDataSize = oldDataSize + inBandPrefix.size
+            if (newDataSize > MAX_FLV_TAG_DATA_SIZE) return tag
+
+            val newRaw = ByteArray(11 + newDataSize + 4)
+            // Copy 11-byte FLV tag header + 5-byte [frameType|codecId, packetType=1, compositionTime(3)]
+            System.arraycopy(tag.raw, 0, newRaw, 0, 16)
+
+            // Update 24-bit big-endian FLV tag dataSize
+            newRaw[1] = ((newDataSize ushr 16) and 0xFF).toByte()
+            newRaw[2] = ((newDataSize ushr 8) and 0xFF).toByte()
+            newRaw[3] = (newDataSize and 0xFF).toByte()
+
+            // Insert [4-byte len][SPS][4-byte len][PPS] immediately before keyframe NALUs
+            System.arraycopy(inBandPrefix, 0, newRaw, 16, inBandPrefix.size)
+
+            // Copy original keyframe NALU payload bytes
+            val existingNaluBytes = oldDataSize - 5
+            if (existingNaluBytes > 0) {
+                System.arraycopy(tag.raw, 16, newRaw, 16 + inBandPrefix.size, existingNaluBytes)
+            }
+
+            // Update trailing 32-bit big-endian PreviousTagSize (= 11 + newDataSize)
+            val prevTagSize = 11 + newDataSize
+            val trailerOffset = 11 + newDataSize
+            newRaw[trailerOffset] = ((prevTagSize ushr 24) and 0xFF).toByte()
+            newRaw[trailerOffset + 1] = ((prevTagSize ushr 16) and 0xFF).toByte()
+            newRaw[trailerOffset + 2] = ((prevTagSize ushr 8) and 0xFF).toByte()
+            newRaw[trailerOffset + 3] = (prevTagSize and 0xFF).toByte()
+
+            return FlvTag(
+                raw = newRaw,
+                type = tag.type,
+                timestampMs = tag.timestampMs,
+                ptsMs = tag.ptsMs,
+                isKeyframe = tag.isKeyframe,
+                isSequenceHeader = tag.isSequenceHeader
+            )
+        }
     }
 }

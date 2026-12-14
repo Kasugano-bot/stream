@@ -437,4 +437,395 @@ class FlvTagSplicerTest {
         val tags = parseAllTagsFromValidFlv(out.toByteArray())
         assertEquals(listOf(0L, 100_000L, 101_000L, 101_033L, 101_066L, 101_099L), tags.map { it.timestampMs })
     }
+
+    private fun buildAvcSequenceHeaderTag(
+        timestampMs: Long,
+        sps: ByteArray,
+        pps: ByteArray
+    ): ByteArray {
+        val out = ByteArrayOutputStream()
+        out.write(0x17) // keyframe (1) | AVC (7)
+        out.write(0x00) // AVCPacketType = 0 (sequence header)
+        out.write(byteArrayOf(0x00, 0x00, 0x00)) // CompositionTime = 0
+        // AVCDecoderConfigurationRecord
+        out.write(0x01) // configurationVersion = 1
+        out.write(sps.getOrElse(1) { 0x64 }.toInt() and 0xFF) // AVCProfileIndication
+        out.write(sps.getOrElse(2) { 0x00 }.toInt() and 0xFF) // profile_compatibility
+        out.write(sps.getOrElse(3) { 0x1F }.toInt() and 0xFF) // AVCLevelIndication
+        out.write(0xFF) // 6 bits reserved (111111) | lengthSizeMinusOne (3 -> 4 bytes)
+        out.write(0xE1) // 3 bits reserved (111) | numOfSps = 1
+        out.write((sps.size ushr 8) and 0xFF)
+        out.write(sps.size and 0xFF)
+        out.write(sps)
+        out.write(0x01) // numOfPps = 1
+        out.write((pps.size ushr 8) and 0xFF)
+        out.write(pps.size and 0xFF)
+        out.write(pps)
+        return makeFlvTag(FlvConstants.TAG_VIDEO, timestampMs, out.toByteArray())
+    }
+
+    private fun buildAvcNaluTag(
+        timestampMs: Long,
+        ctsMs: Int,
+        keyframe: Boolean,
+        nalu: ByteArray
+    ): ByteArray {
+        val out = ByteArrayOutputStream()
+        out.write(if (keyframe) 0x17 else 0x27)
+        out.write(0x01) // AVCPacketType = 1 (AVC NALU)
+        out.write((ctsMs ushr 16) and 0xFF)
+        out.write((ctsMs ushr 8) and 0xFF)
+        out.write(ctsMs and 0xFF)
+        out.write((nalu.size ushr 24) and 0xFF)
+        out.write((nalu.size ushr 16) and 0xFF)
+        out.write((nalu.size ushr 8) and 0xFF)
+        out.write(nalu.size and 0xFF)
+        out.write(nalu)
+        return makeFlvTag(FlvConstants.TAG_VIDEO, timestampMs, out.toByteArray())
+    }
+
+    private fun assertStrictFlvBinaryFraming(bytes: ByteArray): List<FlvTag> {
+        assertTrue("FLV stream must be >= 13 bytes", bytes.size >= 13)
+        assertEquals('F'.code.toByte(), bytes[0])
+        assertEquals('L'.code.toByte(), bytes[1])
+        assertEquals('V'.code.toByte(), bytes[2])
+        val headerOffset = ByteBuffer.wrap(bytes, 5, 4).int
+        assertEquals(9, headerOffset)
+        assertEquals(0, ByteBuffer.wrap(bytes, 9, 4).int)
+
+        var pos = 13
+        while (pos < bytes.size) {
+            assertTrue("Truncated tag header at $pos / ${bytes.size}", pos + 11 <= bytes.size)
+            val tagType = bytes[pos].toInt() and 0x1F
+            assertTrue(
+                "Invalid FLV tag type $tagType at byte $pos",
+                tagType == FlvConstants.TAG_VIDEO ||
+                    tagType == FlvConstants.TAG_AUDIO ||
+                    tagType == FlvConstants.TAG_SCRIPT
+            )
+            val dataSize = ((bytes[pos + 1].toInt() and 0xFF) shl 16) or
+                ((bytes[pos + 2].toInt() and 0xFF) shl 8) or
+                (bytes[pos + 3].toInt() and 0xFF)
+            val tagEnd = pos + 11 + dataSize
+            assertTrue("Truncated tag body/prevSize at $pos (need ${tagEnd + 4}, have ${bytes.size})", tagEnd + 4 <= bytes.size)
+            val prevTagSize = ByteBuffer.wrap(bytes, tagEnd, 4).int
+            assertEquals("PreviousTagSize mismatch at byte $tagEnd", 11 + dataSize, prevTagSize)
+            pos = tagEnd + 4
+        }
+        assertEquals("Stream must end cleanly on exact FLV tag boundary", bytes.size, pos)
+        return parseAllTagsFromValidFlv(bytes)
+    }
+
+    @Test
+    fun segment0NeverEmitsPartialTagBytesOnMidTagTruncationBeforeContinuationSplice() {
+        val splicer = FlvTagSplicer(enableAvSync = false)
+        val combinedOut = ByteArrayOutputStream()
+
+        val largeKeyframePayload = ByteArray(256) { (it and 0xFF).toByte() }
+        val truncatedMidStreamTag = buildAvcNaluTag(
+            timestampMs = 1040L,
+            ctsMs = 0,
+            keyframe = false,
+            nalu = ByteArray(300) { 0x41 }
+        )
+
+        val seg0CompletePrefix = ByteArrayOutputStream().apply {
+            write(flvHeader())
+            write(makeFlvTag(FlvConstants.TAG_SCRIPT, 0L, byteArrayOf(0x02, 0x00, 0x0A)))
+            write(makeAvcTag(0L, ctsMs = 0, keyframe = true, seqHeader = true))
+            write(makeFlvTag(FlvConstants.TAG_AUDIO, 0L, byteArrayOf(0xAF.toByte(), 0x00, 0x12, 0x10)))
+            write(buildAvcNaluTag(1000L, ctsMs = 0, keyframe = true, nalu = largeKeyframePayload))
+            write(makeFlvTag(FlvConstants.TAG_AUDIO, 1020L, byteArrayOf(0xAF.toByte(), 0x01, 0x77)))
+        }.toByteArray()
+
+        // Append ONLY the first 87 bytes of the 324-byte `truncatedMidStreamTag` to simulate mid-tag socket EOF!
+        val seg0TruncatedBytes = seg0CompletePrefix + truncatedMidStreamTag.copyOfRange(0, 87)
+
+        // Feed Segment 0 in irregular prime-sized socket chunks (7 and 19 bytes)
+        var cursor = 0
+        var toggle = false
+        while (cursor < seg0TruncatedBytes.size) {
+            val step = minOf(if (toggle) 19 else 7, seg0TruncatedBytes.size - cursor)
+            toggle = !toggle
+            splicer.processChunk(seg0TruncatedBytes, cursor, step, combinedOut)
+            cursor += step
+        }
+
+        // Before continuation starts, output MUST exactly match seg0CompletePrefix (0 bytes of unfinished tag leaked!)
+        assertArrayEquals(
+            "Segment 0 must withhold incomplete trailing FLV tag bytes",
+            seg0CompletePrefix,
+            combinedOut.toByteArray()
+        )
+        assertEquals(1000L, splicer.timeline.lastVideoTs)
+        assertEquals(1020L, splicer.timeline.lastAudioTs)
+
+        // Switch to Segment 1 mid-tag and feed in 11-byte chunks
+        splicer.beginContinuationSegment()
+        val seg1Bytes = ByteArrayOutputStream().apply {
+            write(flvHeader())
+            write(makeAvcTag(0L, ctsMs = 0, keyframe = true, seqHeader = true))
+            write(makeFlvTag(FlvConstants.TAG_AUDIO, 0L, byteArrayOf(0xAF.toByte(), 0x00, 0x12, 0x10)))
+            write(buildAvcNaluTag(1500L, ctsMs = 20, keyframe = true, nalu = byteArrayOf(0x65, 0x11, 0x22)))
+            write(makeFlvTag(FlvConstants.TAG_AUDIO, 1520L, byteArrayOf(0xAF.toByte(), 0x01, 0x78)))
+        }.toByteArray()
+
+        var c1 = 0
+        while (c1 < seg1Bytes.size) {
+            val step = minOf(11, seg1Bytes.size - c1)
+            splicer.processChunk(seg1Bytes, c1, step, combinedOut)
+            c1 += step
+        }
+
+        // Verify 100% strict FLV binary framing and PreviousTagSize integrity across the mid-tag splice!
+        val tags = assertStrictFlvBinaryFraming(combinedOut.toByteArray())
+        assertEquals(7, tags.size)
+        assertEquals(listOf(0L, 0L, 0L, 1000L, 1020L, 1500L, 1520L), tags.map { it.timestampMs })
+    }
+
+    @Test
+    fun demuxerSkipHeaderClampsUnsigned32BitDataOffsetWithoutSignedOverflow() {
+        // Craft FLV header with dataOffset = 0xFFFF_FFFF (unsigned 4,294,967,295 -> signed -1 if unclamped!)
+        val malformedHeader = ByteBuffer.allocate(13).apply {
+            put('F'.code.toByte())
+            put('L'.code.toByte())
+            put('V'.code.toByte())
+            put(1)
+            put(5)
+            putInt(-1) // 0xFFFFFFFF unsigned
+            putInt(0)
+        }.array()
+
+        val demux = FlvDemuxer()
+        demux.push(malformedHeader)
+        // Must NOT overflow `totalHeaderLen = -1 + 4 = 3` and falsely mark headerDone with only 13 bytes!
+        assertFalse(demux.skipHeader())
+        assertFalse(demux.headerDone)
+    }
+
+    @Test
+    fun nonAacMp3AndPcmAudioTagsWithZeroSecondByteAreNeverMisclassifiedAsSequenceHeaders() {
+        // MP3 (soundFormat = 2 -> 0x2F) with second byte == 0x00 (valid MP3 frame byte, NOT a sequence header!)
+        val mp3TagZeroSecond = makeFlvTag(FlvConstants.TAG_AUDIO, 500L, byteArrayOf(0x2F, 0x00, 0x55, 0x66))
+        // Linear PCM little-endian (soundFormat = 3 -> 0x3F) with second byte == 0x00
+        val pcmTagZeroSecond = makeFlvTag(FlvConstants.TAG_AUDIO, 520L, byteArrayOf(0x3F, 0x00, 0x11, 0x22))
+        // AAC (soundFormat = 10 -> 0xAF) with second byte == 0x00 -> IS sequence header
+        val aacSeqTag = makeFlvTag(FlvConstants.TAG_AUDIO, 0L, byteArrayOf(0xAF.toByte(), 0x00, 0x12, 0x10))
+        // Enhanced Audio (soundFormat = 9 -> 0x90, packetType = 0) -> IS sequence header
+        val exAudioSeqTag = makeFlvTag(
+            FlvConstants.TAG_AUDIO,
+            0L,
+            byteArrayOf(0x90.toByte(), 'O'.code.toByte(), 'p'.code.toByte(), 'u'.code.toByte(), 's'.code.toByte())
+        )
+        // Enhanced Audio coded frame (soundFormat = 9 -> 0x91, packetType = 1) with second byte == 0x00 -> NOT sequence header
+        val exAudioCodedZeroSecond = makeFlvTag(FlvConstants.TAG_AUDIO, 540L, byteArrayOf(0x91.toByte(), 0x00, 0x77))
+
+        val splicer = FlvTagSplicer()
+        val out = ByteArrayOutputStream()
+        val seg0 = flvHeader() +
+            makeAvcTag(0L, ctsMs = 0, keyframe = true, seqHeader = true) +
+            makeAvcTag(480L, ctsMs = 0, keyframe = true) +
+            mp3TagZeroSecond
+        splicer.processChunk(seg0, out = out)
+
+        // On continuation segment, MP3 and PCM frames with second == 0x00 must NOT be dropped as sequence headers!
+        splicer.beginContinuationSegment()
+        val seg1 = flvHeader() +
+            makeAvcTag(0L, ctsMs = 0, keyframe = true, seqHeader = true) +
+            makeAvcTag(1000L, ctsMs = 0, keyframe = true) +
+            makeFlvTag(FlvConstants.TAG_AUDIO, 1010L, byteArrayOf(0x2F, 0x00, 0x77, 0x88.toByte())) +
+            makeFlvTag(FlvConstants.TAG_AUDIO, 1030L, byteArrayOf(0x3F, 0x00, 0x99.toByte(), 0xAA.toByte()))
+        splicer.processChunk(seg1, out = out)
+
+        val demux = FlvDemuxer()
+        demux.push(flvHeader() + mp3TagZeroSecond + pcmTagZeroSecond + aacSeqTag + exAudioSeqTag + exAudioCodedZeroSecond)
+        assertFalse(demux.nextTag()!!.isSequenceHeader)
+        assertFalse(demux.nextTag()!!.isSequenceHeader)
+        assertTrue(demux.nextTag()!!.isSequenceHeader)
+        assertTrue(demux.nextTag()!!.isSequenceHeader)
+        assertFalse(demux.nextTag()!!.isSequenceHeader)
+
+        val splicedTags = assertStrictFlvBinaryFraming(out.toByteArray())
+        assertEquals(listOf(0L, 480L, 500L, 1000L, 1010L, 1030L), splicedTags.map { it.timestampMs })
+    }
+
+    @Test
+    fun perTrackSequenceHeadersNeverDropInitialAudioSeqHeaderWhenOnlyVideoHadHistoryAndViceVersa() {
+        // 1. Video-only Segment 0 -> Audio track starts in Segment 1
+        run {
+            val splicer = FlvTagSplicer()
+            val out = ByteArrayOutputStream()
+            val seg0VideoOnly = flvHeader() +
+                makeAvcTag(0L, ctsMs = 0, keyframe = true, seqHeader = true) +
+                makeAvcTag(1000L, ctsMs = 0, keyframe = true)
+            splicer.processChunk(seg0VideoOnly, out = out)
+
+            splicer.beginContinuationSegment()
+            val seg1WithNewAudio = flvHeader() +
+                makeAvcTag(0L, ctsMs = 0, keyframe = true, seqHeader = true) + // unchanged video config -> drop
+                makeFlvTag(FlvConstants.TAG_AUDIO, 0L, byteArrayOf(0xAF.toByte(), 0x00, 0x12, 0x10)) + // FIRST audio config -> MUST KEEP!
+                makeFlvTag(FlvConstants.TAG_AUDIO, 1200L, byteArrayOf(0xAF.toByte(), 0x01, 0x01)) + // gated before video keyframe
+                makeAvcTag(1500L, ctsMs = 0, keyframe = true) + // ungates here
+                makeFlvTag(FlvConstants.TAG_AUDIO, 1520L, byteArrayOf(0xAF.toByte(), 0x01, 0x02)) // first ungated audio frame
+            splicer.processChunk(seg1WithNewAudio, out = out)
+
+            val tags = assertStrictFlvBinaryFraming(out.toByteArray())
+            // Expected: [VideoSeq(0), VideoKey(1000), VideoKey(1500), AudioSeq(1520), AudioFrame(1520)]
+            assertEquals(5, tags.size)
+            assertTrue(tags[0].type == FlvConstants.TAG_VIDEO && tags[0].isSequenceHeader)
+            assertTrue(tags[2].type == FlvConstants.TAG_VIDEO && tags[2].isKeyframe && tags[2].timestampMs == 1500L)
+            assertTrue(tags[3].type == FlvConstants.TAG_AUDIO && tags[3].isSequenceHeader && tags[3].timestampMs == 1520L)
+            assertTrue(tags[4].type == FlvConstants.TAG_AUDIO && !tags[4].isSequenceHeader && tags[4].timestampMs == 1520L)
+        }
+
+        // 2. Audio-only Segment 0 -> Video track starts in Segment 1
+        run {
+            val splicer = FlvTagSplicer()
+            val out = ByteArrayOutputStream()
+            val seg0AudioOnly = flvHeader() +
+                makeFlvTag(FlvConstants.TAG_AUDIO, 0L, byteArrayOf(0xAF.toByte(), 0x00, 0x12, 0x10)) +
+                makeFlvTag(FlvConstants.TAG_AUDIO, 1000L, byteArrayOf(0xAF.toByte(), 0x01, 0x11))
+            splicer.processChunk(seg0AudioOnly, out = out)
+
+            splicer.beginContinuationSegment()
+            val seg1WithNewVideo = flvHeader() +
+                makeAvcTag(0L, ctsMs = 0, keyframe = true, seqHeader = true) + // FIRST video config -> MUST KEEP!
+                makeFlvTag(FlvConstants.TAG_AUDIO, 0L, byteArrayOf(0xAF.toByte(), 0x00, 0x12, 0x10)) + // unchanged audio -> drop
+                makeFlvTag(FlvConstants.TAG_AUDIO, 1050L, byteArrayOf(0xAF.toByte(), 0x01, 0x12)) +
+                makeAvcTag(1060L, ctsMs = 0, keyframe = false) + // P-frame before first video keyframe -> must drop
+                makeAvcTag(1100L, ctsMs = 0, keyframe = true)
+            splicer.processChunk(seg1WithNewVideo, out = out)
+
+            val tags = assertStrictFlvBinaryFraming(out.toByteArray())
+            // Expected: [AudioSeq(0), Audio(1000), Audio(1050), VideoSeq(1100), VideoKey(1100)]
+            assertEquals(5, tags.size)
+            assertTrue(tags[3].type == FlvConstants.TAG_VIDEO && tags[3].isSequenceHeader && tags[3].timestampMs == 1100L)
+            assertTrue(tags[4].type == FlvConstants.TAG_VIDEO && tags[4].isKeyframe && tags[4].timestampMs == 1100L)
+        }
+    }
+
+    @Test
+    fun changedSequenceHeadersEmitUpdatedTagsAndPrependInBandAvcSpsPpsOnFirstUngatedKeyframe() {
+        val sps1 = byteArrayOf(0x67, 0x64, 0x00, 0x1F, 0xAC.toByte())
+        val pps1 = byteArrayOf(0x68, 0xEB.toByte(), 0xE3.toByte(), 0xCB.toByte())
+
+        val sps2 = byteArrayOf(0x67, 0x64, 0x00, 0x28, 0xAD.toByte(), 0x84.toByte(), 0x01)
+        val pps2 = byteArrayOf(0x68, 0xEE.toByte(), 0x3C, 0x80.toByte(), 0x11)
+        val idrNalu = byteArrayOf(0x65, 0x88.toByte(), 0x84.toByte(), 0x21)
+        val pNalu = byteArrayOf(0x41, 0x9A.toByte(), 0x01)
+
+        val splicer = FlvTagSplicer()
+        val out = ByteArrayOutputStream()
+
+        // Segment 0 with 1080p SPS1/PPS1 and 48kHz AAC [0x12, 0x10]
+        val seg0 = ByteArrayOutputStream().apply {
+            write(flvHeader())
+            write(buildAvcSequenceHeaderTag(0L, sps1, pps1))
+            write(makeFlvTag(FlvConstants.TAG_AUDIO, 0L, byteArrayOf(0xAF.toByte(), 0x00, 0x12, 0x10)))
+            write(buildAvcNaluTag(10_000L, ctsMs = 40, keyframe = true, nalu = byteArrayOf(0x65, 0x01)))
+            write(makeFlvTag(FlvConstants.TAG_AUDIO, 10_020L, byteArrayOf(0xAF.toByte(), 0x01, 0xAA.toByte())))
+        }.toByteArray()
+        splicer.processChunk(seg0, out = out)
+
+        // Segment 1 switches encoder parameters to SPS2/PPS2 and 44.1kHz AAC [0x11, 0x90] and resets ts to 0
+        splicer.beginContinuationSegment()
+        val seg1 = ByteArrayOutputStream().apply {
+            write(flvHeader())
+            write(buildAvcSequenceHeaderTag(0L, sps2, pps2))
+            write(makeFlvTag(FlvConstants.TAG_AUDIO, 0L, byteArrayOf(0xAF.toByte(), 0x00, 0x11, 0x90.toByte())))
+            write(buildAvcNaluTag(0L, ctsMs = 40, keyframe = true, nalu = idrNalu))
+            write(buildAvcNaluTag(33L, ctsMs = 0, keyframe = false, nalu = pNalu))
+            write(makeFlvTag(FlvConstants.TAG_AUDIO, 10L, byteArrayOf(0xAF.toByte(), 0x01, 0xBB.toByte())))
+        }.toByteArray()
+        splicer.processChunk(seg1, out = out)
+
+        val allTags = assertStrictFlvBinaryFraming(out.toByteArray())
+        // seg0 = 4 tags; seg1 = [UpdatedVideoSeq, KeyframeWithInBandSpsPps, PFrame, UpdatedAudioSeq, AudioFrame] = 5 tags
+        assertEquals(9, allTags.size)
+
+        val rebasedAnchor = 10_020L + 33L // anchored to max(10_000, 10_020) + 33 = 10_053L
+        val updatedVideoSeq = allTags[4]
+        assertEquals(FlvConstants.TAG_VIDEO, updatedVideoSeq.type)
+        assertTrue(updatedVideoSeq.isSequenceHeader)
+        assertEquals(rebasedAnchor, updatedVideoSeq.timestampMs)
+
+        val splicedKeyframe = allTags[5]
+        assertEquals(FlvConstants.TAG_VIDEO, splicedKeyframe.type)
+        assertTrue(splicedKeyframe.isKeyframe)
+        assertFalse(splicedKeyframe.isSequenceHeader)
+        assertEquals(rebasedAnchor, splicedKeyframe.timestampMs)
+        assertEquals(rebasedAnchor + 40L, splicedKeyframe.ptsMs)
+
+        // Verify in-band payload inside splicedKeyframe:
+        // bytes 11..15 = [0x17, 0x01, 0x00, 0x00, 0x28(40ms)]
+        // bytes 16..(raw.size - 5) = [4B len][sps2][4B len][pps2][4B len][idrNalu]
+        val expectedNaluPayload = ByteBuffer.allocate(4 + sps2.size + 4 + pps2.size + 4 + idrNalu.size).apply {
+            putInt(sps2.size)
+            put(sps2)
+            putInt(pps2.size)
+            put(pps2)
+            putInt(idrNalu.size)
+            put(idrNalu)
+        }.array()
+        val actualNaluPayload = splicedKeyframe.raw.copyOfRange(16, splicedKeyframe.raw.size - 4)
+        assertArrayEquals(expectedNaluPayload, actualNaluPayload)
+
+        // Subsequent P-frame must NOT have SPS/PPS prepended
+        val subsequentP = allTags[6]
+        val actualPNaluPayload = subsequentP.raw.copyOfRange(16, subsequentP.raw.size - 4)
+        assertEquals(4 + pNalu.size, actualPNaluPayload.size)
+
+        // Updated Audio Sequence Header emitted right before first ungated Audio frame at rebased timestamp
+        val updatedAudioSeq = allTags[7]
+        val splicedAudioFrame = allTags[8]
+        assertTrue(updatedAudioSeq.type == FlvConstants.TAG_AUDIO && updatedAudioSeq.isSequenceHeader)
+        assertEquals(rebasedAnchor + 10L, updatedAudioSeq.timestampMs)
+        assertEquals(rebasedAnchor + 10L, splicedAudioFrame.timestampMs)
+
+        // Bounds-check verification on truncated/malformed AVCDecoderConfigurationRecord payloads
+        assertNull(FlvTagSplicer.parseAvcInBandSpsPps(byteArrayOf(0x17, 0x00, 0x00)))
+        assertNull(
+            FlvTagSplicer.parseAvcInBandSpsPps(
+                byteArrayOf(0x17, 0x00, 0, 0, 0, 0x01, 0x64, 0x00, 0x1F, 0xFF.toByte(), 0xE1.toByte(), 0x00, 0x50, 0x67)
+            )
+        )
+    }
+
+    @Test
+    fun caseCRebaseAnchorsToMaxOfVideoAndAudioSoAheadAudioIsNeverSquashedInto1msSteps() {
+        val splicer = FlvTagSplicer()
+        val out = ByteArrayOutputStream()
+
+        // Segment 0 ends with Audio 250ms AHEAD of Video (lastVideoTs = 285_000, lastAudioTs = 285_250)
+        val seg0 = ByteArrayOutputStream().apply {
+            write(flvHeader())
+            write(makeAvcTag(0L, ctsMs = 0, keyframe = true, seqHeader = true))
+            write(makeFlvTag(FlvConstants.TAG_AUDIO, 0L, byteArrayOf(0xAF.toByte(), 0x00, 0x12, 0x10)))
+            write(makeAvcTag(285_000L, ctsMs = 0, keyframe = true))
+            write(makeFlvTag(FlvConstants.TAG_AUDIO, 285_250L, byteArrayOf(0xAF.toByte(), 0x01, 0x01)))
+        }.toByteArray()
+        splicer.processChunk(seg0, out = out)
+
+        // Segment 1 resets timestamps to 0 ms
+        splicer.beginContinuationSegment()
+        val seg1 = ByteArrayOutputStream().apply {
+            write(flvHeader())
+            write(makeAvcTag(0L, ctsMs = 0, keyframe = true, seqHeader = true))
+            write(makeFlvTag(FlvConstants.TAG_AUDIO, 0L, byteArrayOf(0xAF.toByte(), 0x00, 0x12, 0x10)))
+            write(makeAvcTag(0L, ctsMs = 0, keyframe = true))
+            write(makeFlvTag(FlvConstants.TAG_AUDIO, 0L, byteArrayOf(0xAF.toByte(), 0x01, 0x02)))
+            write(makeFlvTag(FlvConstants.TAG_AUDIO, 21L, byteArrayOf(0xAF.toByte(), 0x01, 0x03)))
+            write(makeAvcTag(33L, ctsMs = 0, keyframe = false))
+            write(makeFlvTag(FlvConstants.TAG_AUDIO, 42L, byteArrayOf(0xAF.toByte(), 0x01, 0x04)))
+        }.toByteArray()
+        splicer.processChunk(seg1, out = out)
+
+        val seg1Tags = assertStrictFlvBinaryFraming(out.toByteArray()).drop(4)
+        // Anchor must be max(285_000, 285_250) + 33 = 285_283 ms, preserving exact 21ms audio cadence!
+        assertEquals(285_283L, seg1Tags[0].timestampMs) // Video 0 -> 285_283
+        assertEquals(285_283L, seg1Tags[1].timestampMs) // Audio 0 -> 285_283
+        assertEquals(285_304L, seg1Tags[2].timestampMs) // Audio 21 -> 285_304 (+21ms, NOT squashed!)
+        assertEquals(285_316L, seg1Tags[3].timestampMs) // Video 33 -> 285_316 (+33ms)
+        assertEquals(285_325L, seg1Tags[4].timestampMs) // Audio 42 -> 285_325 (+21ms)
+    }
 }

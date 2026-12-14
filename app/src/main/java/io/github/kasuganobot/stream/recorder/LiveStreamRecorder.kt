@@ -223,7 +223,12 @@ class LiveStreamRecorder private constructor(
                             runCatching {
                                 val renewed = session.streamRenewer.invoke() ?: return@async null
                                 if (session.stopRequested.get()) return@async null
-                                openFlvCandidate(session, renewed, startIndex = 0)
+                                val prefetchedConn = openFlvCandidate(session, renewed, startIndex = 0)
+                                if (session.stopRequested.get()) {
+                                    prefetchedConn.closeQuietly(session)
+                                    return@async null
+                                }
+                                prefetchedConn
                             }.getOrNull()
                         }
                     }
@@ -233,6 +238,10 @@ class LiveStreamRecorder private constructor(
                 if (prefetchJob != null && prefetchJob.isCompleted) {
                     val nextConn = runCatching { prefetchJob.getCompleted() }.getOrNull()
                     prefetchJob = null
+                    if (session.stopRequested.get()) {
+                        nextConn?.closeQuietly(session)
+                        break
+                    }
                     if (nextConn != null) {
                         opened.closeQuietly(session)
                         opened = nextConn
@@ -271,7 +280,11 @@ class LiveStreamRecorder private constructor(
                 } else {
                     null
                 }
-                if (fromPrefetch != null && !session.stopRequested.get()) {
+                if (session.stopRequested.get()) {
+                    fromPrefetch?.closeQuietly(session)
+                    break
+                }
+                if (fromPrefetch != null) {
                     opened = fromPrefetch
                     currentStream = fromPrefetch.stream
                     renewFailures = 0
@@ -279,12 +292,16 @@ class LiveStreamRecorder private constructor(
                     continue
                 }
 
-                val elapsedMs = System.currentTimeMillis() - opened.startedAtMs
-                if (elapsedMs < 45_000L && opened.candidateIndex + 1 < opened.candidates.size) {
+                val elapsedMs = (System.currentTimeMillis() - opened.startedAtMs).coerceAtLeast(0L)
+                if (!session.stopRequested.get() && elapsedMs < 45_000L && opened.candidateIndex + 1 < opened.candidates.size) {
                     val failover = runCatching {
                         openFlvCandidate(session, currentStream, startIndex = opened.candidateIndex + 1)
                     }.getOrNull()
-                    if (failover != null && !session.stopRequested.get()) {
+                    if (session.stopRequested.get()) {
+                        failover?.closeQuietly(session)
+                        break
+                    }
+                    if (failover != null) {
                         opened = failover
                         splicer.beginContinuationSegment()
                         continue
@@ -300,6 +317,10 @@ class LiveStreamRecorder private constructor(
                         runCatching { openFlvCandidate(session, fresh, startIndex = 0) }.getOrNull()
                     } else {
                         null
+                    }
+                    if (session.stopRequested.get()) {
+                        reconnected?.closeQuietly(session)
+                        break
                     }
                     if (reconnected != null) {
                         opened = reconnected
@@ -583,6 +604,12 @@ class LiveStreamRecorder private constructor(
             session.registerCall(call)
             try {
                 val response = call.execute()
+                if (session.stopRequested.get()) {
+                    response.close()
+                    session.unregisterCall(call)
+                    call.cancel()
+                    throw IOException("Recording stopped")
+                }
                 if (!response.isSuccessful) {
                     val code = response.code
                     response.close()
