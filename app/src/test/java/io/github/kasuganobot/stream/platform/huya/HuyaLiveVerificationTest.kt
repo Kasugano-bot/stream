@@ -8,6 +8,7 @@ import io.github.kasuganobot.stream.core.model.DanmakuEvent
 import io.github.kasuganobot.stream.core.model.LiveStatus
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.PlayableStream
+import io.github.kasuganobot.stream.core.model.StreamFormat
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import io.github.kasuganobot.stream.core.platform.QrPollStatus
 import io.github.kasuganobot.stream.ui.screens.QrCodeGenerator
@@ -109,14 +110,25 @@ class HuyaLiveVerificationTest {
         assertTrue(originStream.candidateUrls.isNotEmpty())
         assertEquals(ua, originStream.candidateUrls.first().headers["User-Agent"])
 
-        // Verify CDN priority sorting (TX > AL > HS > HW)
-        val priorities = originStream.lines.map { HuyaAntiCodeSigner.cdnPriority(it.cdnTag) }
-        assertEquals("CDN lines must be sorted by TX > AL > HS > HW priority", priorities.sorted(), priorities)
+        // Verify blacklisted P2P CDNs (HY/HUYA/HYZJ) are excluded when backbone CDNs exist, and 24h TTL is set
+        val lineTags = originStream.lines.map { it.cdnTag.uppercase() }
+        if (lineTags.any { it !in HuyaExtractor.BLACKLISTED_P2P_CDNS }) {
+            assertTrue(
+                "Blacklisted P2P CDNs must be filtered out: $lineTags",
+                lineTags.none { it in HuyaExtractor.BLACKLISTED_P2P_CDNS }
+            )
+        }
+        val nowSec = System.currentTimeMillis() / 1000L
+        assertNotNull("expiresAtEpochSec must be populated with +24h TTL", originStream.expiresAtEpochSec)
+        assertTrue(
+            "Expected ~24h expiresAtEpochSec, got ${originStream.expiresAtEpochSec} vs now=$nowSec",
+            originStream.expiresAtEpochSec!! >= nowSec + 80_000L
+        )
 
         assertFlvMagicBytesFromLiveCdn(originStream)
 
-        // 4) Also verify non-Origin bitrate appends &ratio=<bitrate> and serves valid FLV magic bytes
-        val nonZeroQuality = originStream.qualities.firstOrNull { it.bitrate > 0 }
+        // 4) Also verify non-default positive transcode bitrate appends &ratio=<bitrate> and serves valid FLV magic bytes
+        val nonZeroQuality = originStream.qualities.lastOrNull { it.bitrate > 0 }
         if (nonZeroQuality != null) {
             val transcodedStream = extractor.resolvePlayableStream(
                 roomId = targetLiveRoom.roomId,
@@ -124,7 +136,7 @@ class HuyaLiveVerificationTest {
                 preferredLineId = originStream.currentLine.id
             ).getOrThrow()
             assertTrue(
-                "Non-origin quality must include &ratio=${nonZeroQuality.bitrate}",
+                "Lower transcode quality must include &ratio=${nonZeroQuality.bitrate}",
                 transcodedStream.url.contains("&ratio=${nonZeroQuality.bitrate}")
             )
             assertFlvMagicBytesFromLiveCdn(transcodedStream)
@@ -222,7 +234,7 @@ class HuyaLiveVerificationTest {
 
     private fun assertFlvMagicBytesFromLiveCdn(stream: PlayableStream) {
         var lastError: Throwable? = null
-        for (candidate in stream.candidateUrls) {
+        for (candidate in stream.candidateUrls.filter { it.format == StreamFormat.FLV }) {
             try {
                 val reqBuilder = Request.Builder().url(candidate.url).get()
                 for ((k, v) in candidate.headers) {

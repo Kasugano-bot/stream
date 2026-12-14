@@ -30,13 +30,13 @@ data class DouyuEncryptionDescriptor(
         return key.isNotBlank() &&
             randStr.isNotBlank() &&
             encData.isNotBlank() &&
-            encTime in 1..MAX_ENC_ITERATIONS &&
+            encTime in 0..MAX_ENC_ITERATIONS &&
             (nowMs - fetchedAtMs) < DouyuEncryptionSigner.CACHE_TTL_MS &&
             expireAtEpochSec > (nowEpochSec + DouyuEncryptionSigner.EXPIRY_GUARD_SEC)
     }
 
     companion object {
-        const val MAX_ENC_ITERATIONS = 32
+        const val MAX_ENC_ITERATIONS = 10_000
     }
 }
 
@@ -199,7 +199,7 @@ class DouyuEncryptionSigner(
         if (key.isEmpty() || randStr.isEmpty() || encData.isEmpty()) {
             throw IOException("Douyu getEncryption returned incomplete key parameters")
         }
-        if (encTime !in 1..DouyuEncryptionDescriptor.MAX_ENC_ITERATIONS) {
+        if (encTime !in 0..DouyuEncryptionDescriptor.MAX_ENC_ITERATIONS) {
             throw IOException("Douyu getEncryption returned invalid enc_time=$encTime")
         }
         val nowEpochSec = nowMs / 1000L
@@ -223,6 +223,7 @@ class DouyuEncryptionSigner(
         const val GET_ENCRYPTION_URL = "https://www.douyu.com/wgapi/livenc/liveweb/websec/getEncryption"
         const val CACHE_TTL_MS = 5 * 60 * 1000L
         const val EXPIRY_GUARD_SEC = 30L
+        const val MAX_ENC_ITERATIONS = DouyuEncryptionDescriptor.MAX_ENC_ITERATIONS
 
         /**
          * Pure white-key MD5 chain computation:

@@ -292,14 +292,15 @@ class DouyuUnitTest {
             assertEquals(2, getEncCount.get())
             assertEquals(3, h5PlayCount.get())
 
-            // Cookie hygiene verified on every outbound request
+            // Cookie hygiene verified on every outbound request AND attached to logged-in FLV stream headers
+            val expectedSanitizedCookie =
+                "acf_auth=goodAcf; acf_jwt_token=goodJwt; dy_did=testDid32; acf_did=testDid32"
             assertTrue(capturedCookies.isNotEmpty())
             for (ck in capturedCookies) {
-                assertEquals(
-                    "acf_auth=goodAcf; acf_jwt_token=goodJwt; dy_did=testDid32; acf_did=testDid32",
-                    ck
-                )
+                assertEquals(expectedSanitizedCookie, ck)
             }
+            assertEquals(expectedSanitizedCookie, stream.headers["Cookie"])
+            assertEquals(expectedSanitizedCookie, stream.candidateUrls.first().headers["Cookie"])
 
             // Qualities preserve Douyu multirates order
             assertEquals(listOf("0", "4", "3"), stream2.qualities.map { it.id })
@@ -574,5 +575,89 @@ class DouyuUnitTest {
                 assertEquals("大气！", messages[1].content)
                 assertEquals(0xF6447F, messages[1].colorRgb)
             }
+        }
+
+    @Test
+    fun `DouyuEncryptionSigner supports enc_time 1000 for logged-in accounts and Wangsu expire patch keeps unpatched fallback`() =
+        runBlocking {
+            val nowMs = 1_797_250_000_000L
+            val nowSec = nowMs / 1000L
+            val signer = DouyuEncryptionSigner()
+
+            // Verify enc_time = 1000 (logged-in Douyu accounts, DTV #167/#186) and enc_time = 0 succeed
+            val json1000 = """
+                {
+                  "error": 0,
+                  "data": {
+                    "key": "loggedKey",
+                    "rand_str": "loggedRand",
+                    "enc_time": 1000,
+                    "enc_data": "loggedEncData",
+                    "is_special": 0,
+                    "expire_at": ${nowSec + 3600}
+                  }
+                }
+            """.trimIndent()
+            val desc1000 = signer.parseEncryptionResponse(json1000, did = "did1000", nowMs = nowMs)
+            assertEquals(1000, desc1000.encTime)
+            assertTrue(desc1000.isValidAt(nowMs))
+
+            var expectedSecret = "loggedRand"
+            repeat(1000) {
+                expectedSecret = NetworkClientFactory.md5Hex(expectedSecret + "loggedKey")
+            }
+            val expectedAuth1000 = NetworkClientFactory.md5Hex(expectedSecret + "loggedKey" + "6496945$nowSec")
+            val signed1000 = DouyuEncryptionSigner.buildSignedForm(
+                descriptor = desc1000,
+                realRoomId = "6496945",
+                tsEpochSec = nowSec,
+                cdn = "ws-h5",
+                rate = "0"
+            )
+            assertEquals(expectedAuth1000, signed1000.auth)
+
+            // enc_time = 0 is also valid within 0..10_000
+            val json0 = json1000.replace("\"enc_time\": 1000", "\"enc_time\": 0")
+            val desc0 = signer.parseEncryptionResponse(json0, did = "did0", nowMs = nowMs)
+            assertEquals(0, desc0.encTime)
+            assertTrue(desc0.isValidAt(nowMs))
+
+            // enc_time = 10_001 (> MAX_ENC_ITERATIONS) is rejected
+            val json10001 = json1000.replace("\"enc_time\": 1000", "\"enc_time\": 10001")
+            val overLimit = runCatching { signer.parseEncryptionResponse(json10001, did = "didOver", nowMs = nowMs) }
+            assertTrue(overLimit.isFailure)
+
+            // Wangsu fcdn=ws&expire=300 patch keeps unpatched original URL as fallback in candidateUrls,
+            // while anonymous stream headers omit Cookie
+            val extractor = DouyuExtractor()
+            val rawWsUrl = "https://ws.douyucdn2.cn/live/6496945r.flv?wsAuth=xyz&fcdn=ws&expire=300"
+            val wsH5Json = """
+                {
+                  "error": 0,
+                  "data": {
+                    "room_id": 6496945,
+                    "rtmp_live": "$rawWsUrl",
+                    "rtmp_cdn": "ws-h5",
+                    "rate": 0,
+                    "cdnsWithName": [{"name": "网宿", "cdn": "ws-h5"}],
+                    "multirates": [{"name": "原画", "rate": 0, "bit": 8000}]
+                  }
+                }
+            """.trimIndent()
+            val wsStream = extractor.parseH5PlayResponse(
+                bodyText = wsH5Json,
+                inputRoomId = "6496945",
+                fallbackRealRoomId = "6496945",
+                requestedRate = "0",
+                preferredQualityId = null,
+                preferredLineId = "ws-h5",
+                nowEpochSec = nowSec,
+                streamCookie = ""
+            )
+            assertFalse(wsStream.headers.containsKey("Cookie"))
+            assertEquals("$rawWsUrl&expire=0", wsStream.url)
+            assertEquals(2, wsStream.candidateUrls.size)
+            assertEquals("$rawWsUrl&expire=0", wsStream.candidateUrls[0].url)
+            assertEquals(rawWsUrl, wsStream.candidateUrls[1].url)
         }
 }

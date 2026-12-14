@@ -1,6 +1,8 @@
 package io.github.kasuganobot.stream.platform.huya
 
+import io.github.kasuganobot.stream.core.model.StreamQuality
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -15,26 +17,33 @@ import kotlin.random.Random
 
 /**
  * Huya 2026 anti-cutoff stream signing engine:
- * 1. Authoritative WUP TUP3 RPC (`POST http://wup.huya.com`, `liveui.getCdnTokenInfoEx`) with `HYSDK` UA.
- * 2. Automatic `hysdk-m` (`t=103`) mobile web re-signing fallback if WUP is unreachable.
- * 3. 64-bit `rotl32By8`, Base64 `fm` prefix extraction, `wsSecret` MD5 signing, HTTPS upgrade,
- *    and strict omission of `&ratio=` for Origin (`原画`, `bitrate == 0`).
+ * 1. Authoritative WUP TUP3 RPC (`POST https://wup.huya.com` with failover to
+ *    `https://snmhuya.yst.aisee.tv/liveui/getCdnTokenInfoEx`, `liveui.getCdnTokenInfoEx`) with `HYSDK` UA.
+ * 2. Matched `(ctype, t)` platform pair enforcement (`huya_pc_exe` -> `0`, `huya_webh5`/`huya_live` -> `100`,
+ *    `tars_mp` -> `102`, `tars_mobile` -> `103`) and `+24h` `wsTime` extension so short 300s WUP TTLs never cut off.
+ * 3. `-imgplus` Origin stream unlocking (`>= 4000` kbps rooms) and strict `&ratio=` omission for Origin / defaultBitrate.
  */
 object HuyaAntiCodeSigner {
-    const val WUP_URL = "http://wup.huya.com"
+    const val WUP_URL = "https://wup.huya.com"
+    const val WUP_BACKUP_URL = "https://snmhuya.yst.aisee.tv/liveui/getCdnTokenInfoEx"
     const val WUP_SERVANT = "liveui"
     const val WUP_FUNC_GET_CDN_TOKEN_EX = "getCdnTokenInfoEx"
     const val WUP_APP_ID = 66
-    const val WUP_HUYA_UA = "pc_exe&7060000&official"
+    const val WUP_HUYA_UA = "pc_exe&7100007&official"
 
     const val HYSDK_UA =
-        "HYSDK(Windows,30000002)_APP(pc_exe&7080000&official)_SDK(trans&2.34.0.5795)"
+        "HYSDK(Windows,30000002)_APP(pc_exe&7100007&official)_SDK(trans&2.40.0.6730)"
     const val FIREFOX_DESKTOP_UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:123.0) Gecko/20100101 Firefox/123.0"
     const val HUYA_WEB_REFERER = "https://www.huya.com/"
     const val HUYA_WEB_ORIGIN = "https://www.huya.com"
     const val HUYA_MOBILE_REFERER = "https://m.huya.com/"
     const val HUYA_MOBILE_ORIGIN = "https://m.huya.com"
+
+    const val WS_TIME_TTL_SECONDS = 86_400L
+    const val WS_TIME_MIN_REMAINING_SECONDS = 7_200L
+    const val SDK_SV_VERSION = "2401090219"
+    private const val HIGH_BITRATE_ORIGIN_THRESHOLD = 4000
 
     private val OCTET_STREAM_MEDIA_TYPE = "application/octet-stream".toMediaType()
     private val requestSeq = AtomicInteger(1)
@@ -43,7 +52,8 @@ object HuyaAntiCodeSigner {
         val flvToken: String,
         val expireTimeSec: Int,
         val isWupToken: Boolean,
-        val playbackHeaders: Map<String, String>
+        val playbackHeaders: Map<String, String>,
+        val resolvedUid: Long = 0L
     )
 
     val wupPlaybackHeaders: Map<String, String> = mapOf(
@@ -53,9 +63,9 @@ object HuyaAntiCodeSigner {
     )
 
     val mobileFallbackPlaybackHeaders: Map<String, String> = mapOf(
-        "User-Agent" to NetworkClientFactory.MOBILE_ANDROID_UA,
-        "Referer" to HUYA_MOBILE_REFERER,
-        "Origin" to HUYA_MOBILE_ORIGIN
+        "User-Agent" to NetworkClientFactory.DESKTOP_CHROME_UA,
+        "Referer" to HUYA_WEB_REFERER,
+        "Origin" to HUYA_WEB_ORIGIN
     )
 
     /**
@@ -69,9 +79,76 @@ object HuyaAntiCodeSigner {
     }
 
     /**
+     * Generates a synthetic 13-digit anonymous viewer UID in `[1_460_000_000_000, 1_460_100_000_000)`.
+     */
+    fun generateRandomViewerUid(random: Random = Random): Long =
+        1_460_000_000_000L + random.nextLong(100_000_000L)
+
+    /**
+     * Unlocks true 20M–30M H.264 Origin on high-bitrate (`>= 4000`) rooms by stripping `-imgplus`
+     * when Origin (`selectedBitrate <= 0 || selectedBitrate == defaultBitrate`) is selected, while
+     * preserving `-imgplus` on `< 4000` mobile-only rooms (`yourown-live` PR `#4` & `#5`).
+     */
+    fun resolveEffectiveStreamName(
+        streamName: String,
+        selectedBitrate: Int,
+        defaultBitrate: Int,
+        qualities: List<StreamQuality>
+    ): String {
+        val isOriginSelection =
+            selectedBitrate <= 0 || (defaultBitrate > 0 && selectedBitrate == defaultBitrate)
+        return if (
+            isOriginSelection &&
+            qualities.any { it.bitrate >= HIGH_BITRATE_ORIGIN_THRESHOLD } &&
+            streamName.endsWith("-imgplus")
+        ) {
+            streamName.removeSuffix("-imgplus")
+        } else {
+            streamName
+        }
+    }
+
+    /**
+     * Enforces a strictly matched `(ctype, t)` platform pair so Huya CDN edges never reject
+     * mismatched combinations like `ctype=huya_webh5&t=0`.
+     */
+    fun resolveMatchedPlatform(
+        rawCtype: String?,
+        rawT: String?,
+        forcePcExe: Boolean = false
+    ): Pair<String, Long> {
+        if (forcePcExe) {
+            return "huya_pc_exe" to 0L
+        }
+        val normalizedCtype = rawCtype?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        val parsedT = rawT?.trim()?.toLongOrNull()
+
+        return when (normalizedCtype) {
+            "huya_pc_exe" -> "huya_pc_exe" to 0L
+            "huya_webh5" -> "huya_webh5" to 100L
+            "huya_live" -> "huya_live" to 100L
+            "tars_mp" -> "tars_mp" to 102L
+            "tars_mobile", "hysdk-m" -> "tars_mobile" to 103L
+            null -> when (parsedT) {
+                0L -> "huya_pc_exe" to 0L
+                100L -> "huya_webh5" to 100L
+                102L -> "tars_mp" to 102L
+                103L -> "tars_mobile" to 103L
+                else -> "huya_pc_exe" to 0L
+            }
+            else -> {
+                if (parsedT != null && parsedT != 0L) {
+                    rawCtype.trim() to parsedT
+                } else {
+                    "huya_pc_exe" to 0L
+                }
+            }
+        }
+    }
+
+    /**
      * Builds the TUP3 `RequestPacket` payload for `liveui.getCdnTokenInfoEx`.
-     * When [cookie] / [loginUid] are supplied, populates `HuyaUserId` (`lUid`, `sGuid`, `sCookie`)
-     * so logged-in Huya users receive authenticated high-bitrate tokens.
+     * Keeps `lUid = 0L` when anonymous and `resolvedUid` when logged in.
      */
     fun encodeGetCdnTokenInfoExRequest(
         flvUrl: String,
@@ -95,7 +172,7 @@ object HuyaAntiCodeSigner {
             req.writeString(1, streamName)
             req.writeInt(2, 0) // iLoopTime
             req.writeStruct(3) { userId ->
-                userId.writeLong(0, resolvedUid) // lUid (yyuid / udb_uid when logged in)
+                userId.writeLong(0, resolvedUid) // lUid (0L when anonymous; yyuid / udb_uid when logged in)
                 userId.writeString(1, resolvedGuid) // sGuid
                 userId.writeString(2, "") // sToken
                 userId.writeString(3, WUP_HUYA_UA) // sHuYaUA
@@ -145,7 +222,8 @@ object HuyaAntiCodeSigner {
     }
 
     /**
-     * Fetches authoritative `sFlvToken` from `http://wup.huya.com` (`liveui.getCdnTokenInfoEx`).
+     * Fetches authoritative `sFlvToken` from `https://wup.huya.com` (`liveui.getCdnTokenInfoEx`),
+     * failing over to [WUP_BACKUP_URL] on HTTP/network error.
      */
     suspend fun fetchWupFlvToken(
         httpClient: OkHttpClient,
@@ -154,7 +232,7 @@ object HuyaAntiCodeSigner {
         loginUid: Long = 0L,
         cookie: String = ""
     ): Result<TokenResult> = withContext(Dispatchers.IO) {
-        runCatching {
+        try {
             val sanitizedCookie = HuyaCookieHelper.sanitizeCookieHeader(cookie)
             val resolvedUid = if (loginUid > 0L) {
                 loginUid
@@ -167,39 +245,74 @@ object HuyaAntiCodeSigner {
                 loginUid = resolvedUid,
                 cookie = sanitizedCookie
             )
-            val requestBuilder = Request.Builder()
-                .url(WUP_URL)
-                .post(packet.toRequestBody(OCTET_STREAM_MEDIA_TYPE))
-                .header("User-Agent", HYSDK_UA)
-                .header("Origin", HUYA_MOBILE_REFERER)
-                .header("Referer", HUYA_MOBILE_REFERER)
-                .header("Accept", "*/*")
-            if (sanitizedCookie.isNotEmpty()) {
-                requestBuilder.header("Cookie", sanitizedCookie)
-            }
 
-            httpClient.newCall(requestBuilder.build()).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    throw IllegalStateException("Huya WUP HTTP ${resp.code}")
+            var lastError: Throwable? = null
+            for (endpointUrl in listOf(WUP_URL, WUP_BACKUP_URL)) {
+                try {
+                    val result = executeWupTokenRequest(
+                        httpClient = httpClient,
+                        endpointUrl = endpointUrl,
+                        packet = packet,
+                        sanitizedCookie = sanitizedCookie,
+                        resolvedUid = resolvedUid
+                    )
+                    return@withContext Result.success(result)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    lastError = t
                 }
-                val bodyBytes = resp.body.bytes()
-                if (bodyBytes.isEmpty()) {
-                    throw IllegalStateException("Empty Huya WUP response body")
-                }
-                val (flvToken, expireSec) = decodeGetCdnTokenInfoExResponse(bodyBytes)
-                TokenResult(
-                    flvToken = flvToken,
-                    expireTimeSec = expireSec,
-                    isWupToken = true,
-                    playbackHeaders = wupPlaybackHeaders
-                )
             }
+            Result.failure(lastError ?: IllegalStateException("All Huya WUP endpoints failed"))
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
+
+    private fun executeWupTokenRequest(
+        httpClient: OkHttpClient,
+        endpointUrl: String,
+        packet: ByteArray,
+        sanitizedCookie: String,
+        resolvedUid: Long
+    ): TokenResult {
+        val requestBuilder = Request.Builder()
+            .url(endpointUrl)
+            .post(packet.toRequestBody(OCTET_STREAM_MEDIA_TYPE))
+            .header("User-Agent", HYSDK_UA)
+            .header("Origin", HUYA_WEB_ORIGIN)
+            .header("Referer", HUYA_WEB_REFERER)
+            .header("Accept", "*/*")
+        if (sanitizedCookie.isNotEmpty()) {
+            requestBuilder.header("Cookie", sanitizedCookie)
+        }
+
+        return httpClient.newCall(requestBuilder.build()).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("Huya WUP HTTP ${resp.code} ($endpointUrl)")
+            }
+            val bodyBytes = resp.body.bytes()
+            if (bodyBytes.isEmpty()) {
+                throw IllegalStateException("Empty Huya WUP response body ($endpointUrl)")
+            }
+            val (flvToken, expireSec) = decodeGetCdnTokenInfoExResponse(bodyBytes)
+            TokenResult(
+                flvToken = flvToken,
+                expireTimeSec = expireSec,
+                isWupToken = true,
+                playbackHeaders = wupPlaybackHeaders,
+                resolvedUid = resolvedUid
+            )
         }
     }
 
     /**
      * Signs an anti-code query string (`sFlvToken` from WUP or web `sFlvAntiCode`) for [streamName]
      * and 64-bit [presenterUid].
+     *
+     * Enforces matched `(ctype, t)` pairs and extends short (<2h remaining) `wsTime` values to `+24h`.
      */
     fun buildAntiCode(
         streamName: String,
@@ -207,7 +320,9 @@ object HuyaAntiCodeSigner {
         rawToken: String,
         nowMs: Long = System.currentTimeMillis(),
         randomDouble1: Double = Random.nextDouble(),
-        randomDouble2: Double = Random.nextDouble()
+        randomDouble2: Double = Random.nextDouble(),
+        forcePcExe: Boolean = false,
+        extendShortWsTime: Boolean = true
     ): String {
         val sanitized = rawToken.replace("&amp;", "&").trim().trimStart('?', '&')
         if (sanitized.isEmpty()) {
@@ -220,8 +335,11 @@ object HuyaAntiCodeSigner {
             return sanitized
         }
 
-        val ctype = params["ctype"]?.trim()?.takeIf { it.isNotEmpty() } ?: "huya_pc_exe"
-        val platformId = params["t"]?.trim()?.toLongOrNull() ?: 0L
+        val (ctype, platformId) = resolveMatchedPlatform(
+            rawCtype = params["ctype"],
+            rawT = params["t"],
+            forcePcExe = forcePcExe
+        )
         val isWap = platformId == 103L
 
         val seqId = presenterUid + nowMs
@@ -234,21 +352,30 @@ object HuyaAntiCodeSigner {
         val secretPrefix = fmPlain.substringBefore('_').trim()
         require(secretPrefix.isNotEmpty()) { "Failed to extract secretPrefix from Huya fm parameter" }
 
-        val wsTime = params["wsTime"]?.trim()?.takeIf { it.isNotEmpty() }
-            ?: ((nowMs / 1000L + 21600L).toString(16))
+        val nowSec = nowMs / 1000L
+        val existingWsTimeRaw = params["wsTime"]?.trim()?.takeIf { it.isNotEmpty() }
+        val existingWsTimeEpoch = existingWsTimeRaw?.toLongOrNull(16)
+        val (wsTimeEpoch, wsTime) = if (
+            existingWsTimeEpoch == null ||
+            (extendShortWsTime && existingWsTimeEpoch < nowSec + WS_TIME_MIN_REMAINING_SECONDS)
+        ) {
+            val extendedEpoch = nowSec + WS_TIME_TTL_SECONDS
+            extendedEpoch to extendedEpoch.toString(16)
+        } else {
+            existingWsTimeEpoch to existingWsTimeRaw
+        }
 
         val secretInput = "${secretPrefix}_${calcUid}_${streamName}_${secretHash}_${wsTime}"
         val wsSecret = NetworkClientFactory.md5Hex(secretInput)
 
         val fs = params["fs"]?.trim()?.takeIf { it.isNotEmpty() } ?: "gctex"
-        val wsTimeEpoch = wsTime.toLongOrNull(16) ?: (nowMs / 1000L + 21600L)
         val ct = ((wsTimeEpoch.toDouble() + randomDouble1) * 1000.0).toLong()
         val uuid = (((ct % 10_000_000_000L).toDouble() + randomDouble2) * 1000.0).toLong() and 0xFFFFFFFFL
 
         val normalizedFm = rawFm.replace(' ', '+')
         val encodedFm = URLEncoder.encode(normalizedFm, Charsets.UTF_8.name())
 
-        return buildString(256) {
+        return buildString(288) {
             append("wsSecret=").append(wsSecret)
             append("&wsTime=").append(wsTime)
             append("&seqid=").append(seqId)
@@ -263,12 +390,14 @@ object HuyaAntiCodeSigner {
             } else {
                 append("&u=").append(convertUid)
             }
+            append("&sv=").append(SDK_SV_VERSION)
+            append("&sdk_sid=").append(nowMs)
         }
     }
 
     /**
-     * Fallback re-signer when `wup.huya.com` is unreachable: transforms web/mobile `sFlvAntiCode`
-     * into a fresh `hysdk-m` (`t=103`) signed anti-code with updated `wsTime`.
+     * Fallback re-signer when WUP endpoints are unreachable: transforms web/mp `sFlvAntiCode`
+     * into a matched `ctype=tars_mp&t=102` signed anti-code with fresh `+24h` `wsTime`.
      */
     fun buildWebFallbackAntiCode(
         streamName: String,
@@ -283,14 +412,14 @@ object HuyaAntiCodeSigner {
         val fm = params["fm"]?.replace(' ', '+')?.trim().orEmpty()
         require(fm.isNotEmpty()) { "Web fallback sFlvAntiCode missing fm parameter" }
 
-        val freshWsTime = (nowMs / 1000L + 21600L).toString(16)
+        val freshWsTime = (nowMs / 1000L + WS_TIME_TTL_SECONDS).toString(16)
         val fs = params["fs"]?.takeIf { it.isNotBlank() } ?: "bgct"
         val syntheticToken = buildString {
             append("wsTime=").append(freshWsTime)
             append("&fm=").append(URLEncoder.encode(fm, Charsets.UTF_8.name()))
-            append("&ctype=hysdk-m")
+            append("&ctype=tars_mp")
             append("&fs=").append(fs)
-            append("&t=103")
+            append("&t=102")
         }
         return buildAntiCode(
             streamName = streamName,
@@ -298,24 +427,28 @@ object HuyaAntiCodeSigner {
             rawToken = syntheticToken,
             nowMs = nowMs,
             randomDouble1 = randomDouble1,
-            randomDouble2 = randomDouble2
+            randomDouble2 = randomDouble2,
+            forcePcExe = false,
+            extendShortWsTime = true
         )
     }
 
     /**
      * Constructs the final HTTPS FLV CDN playback URL.
      *
-     * CRITICAL: `&ratio=` is omitted completely when [bitrate] <= 0 (Origin / `原画`) and only
-     * appended when [bitrate] > 0, preventing 403/404 cutoffs on Origin streams.
+     * CRITICAL: `&ratio=` is omitted completely whenever `bitrate <= 0` (Origin / `原画`) OR
+     * `defaultBitrate > 0 && bitrate == defaultBitrate`, preventing 403/404 cutoffs and soft-transcode caps.
      */
     fun buildSignedFlvUrl(
         baseFlvUrl: String,
         streamName: String,
         signedAntiCode: String,
-        bitrate: Int
+        bitrate: Int,
+        defaultBitrate: Int = 0
     ): String {
         val httpsBase = upgradeToHttps(baseFlvUrl).trimEnd('/')
         val cleanAnti = signedAntiCode.trimStart('?', '&')
+        val shouldAppendRatio = bitrate > 0 && !(defaultBitrate > 0 && bitrate == defaultBitrate)
         return buildString(httpsBase.length + streamName.length + cleanAnti.length + 36) {
             append(httpsBase)
             append('/')
@@ -323,7 +456,46 @@ object HuyaAntiCodeSigner {
             append(".flv?")
             append(cleanAnti)
             append("&codec=264")
-            if (bitrate > 0) {
+            if (shouldAppendRatio) {
+                append("&ratio=").append(bitrate)
+            }
+        }
+    }
+
+    /**
+     * Constructs a valid HTTPS `.m3u8` HLS disaster-recovery URL from either a base `sHlsUrl`
+     * (e.g. `http://tx.hls.huya.com/src`) or an already-complete `.m3u8` URL.
+     */
+    fun buildSignedHlsUrl(
+        baseOrFullHlsUrl: String,
+        streamName: String,
+        signedAntiCode: String,
+        bitrate: Int,
+        defaultBitrate: Int = 0
+    ): String {
+        val httpsUrl = upgradeToHttps(baseOrFullHlsUrl).trim()
+        if (httpsUrl.isEmpty()) return ""
+        val pathPart = httpsUrl.substringBefore('?')
+        if (pathPart.endsWith(".m3u8", ignoreCase = true)) {
+            return if (!httpsUrl.contains('?') && signedAntiCode.isNotBlank()) {
+                "$httpsUrl?${signedAntiCode.trimStart('?', '&')}"
+            } else {
+                httpsUrl
+            }
+        }
+        if (signedAntiCode.isBlank()) return ""
+
+        val httpsBase = httpsUrl.trimEnd('/')
+        val cleanAnti = signedAntiCode.trimStart('?', '&')
+        val shouldAppendRatio = bitrate > 0 && !(defaultBitrate > 0 && bitrate == defaultBitrate)
+        return buildString(httpsBase.length + streamName.length + cleanAnti.length + 36) {
+            append(httpsBase)
+            append('/')
+            append(streamName)
+            append(".m3u8?")
+            append(cleanAnti)
+            append("&codec=264")
+            if (shouldAppendRatio) {
                 append("&ratio=").append(bitrate)
             }
         }
@@ -340,7 +512,7 @@ object HuyaAntiCodeSigner {
     }
 
     /**
-     * CDN priority ranking: `TX > AL > HS > HW > others`, preferring primary CDN tags over numbered sub-nodes.
+     * Tie-breaker CDN priority ranking: `TX > AL > HS > HW > others`, preferring primary CDN tags over numbered sub-nodes.
      */
     fun cdnPriority(cdnType: String): Int {
         val lower = cdnType.trim().lowercase()

@@ -89,6 +89,10 @@ class BilibiliSignerAndProtocolUnitTest {
                 when {
                     path.endsWith("/getRoomPlayInfo") -> {
                         playInfoCalls.incrementAndGet()
+                        // Verify WBI-signed getRoomPlayInfo parameters
+                        assertEquals("444.8", req.url.queryParameter("web_location"))
+                        assertNotNull("getRoomPlayInfo must carry WBI w_rid", req.url.queryParameter("w_rid"))
+                        assertNotNull("getRoomPlayInfo must carry WBI wts", req.url.queryParameter("wts"))
                         val reqQn = req.url.queryParameter("qn")?.toIntOrNull() ?: 10000
                         // Simulate room only supporting [10000, 250, 150]; requesting 400 initially returns 10000,
                         // triggering single clean fallback fetch for qn=250 (nearest <= 400).
@@ -465,6 +469,155 @@ class BilibiliSignerAndProtocolUnitTest {
         assertEquals("¥100", scMsg.priceText)
         assertEquals(0xE65100, scMsg.colorRgb)
     }
+
+    @Test
+    fun `getRoomPlayInfo skips drm codecs upgrades degraded qn 10000 to highest unlocked accept_qn and falls back when WBI fails`() =
+        runBlocking {
+            val playCalls = AtomicInteger(0)
+            val requestedQns = ArrayList<Int>()
+            val storedCookies = MutableStateFlow<Map<Platform, String>>(
+                mapOf(Platform.BILIBILI to "buvid3=B3-DRM; buvid4=B4-DRM")
+            )
+            val fakeStore = object : PlatformAuthStore {
+                override val cookiesFlow: StateFlow<Map<Platform, String>> = storedCookies
+                override fun getCookie(platform: Platform): String = storedCookies.value[platform].orEmpty()
+                override suspend fun setCookie(platform: Platform, cookie: String) {
+                    storedCookies.value = storedCookies.value + (platform to cookie)
+                }
+                override suspend fun clearCookie(platform: Platform) {
+                    storedCookies.value = storedCookies.value - platform
+                }
+            }
+
+            val mockClient = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val req = chain.request()
+                    val path = req.url.encodedPath
+                    when {
+                        path.endsWith("/x/web-interface/nav") -> {
+                            val json = """
+                                {
+                                  "code": 0,
+                                  "data": {
+                                    "isLogin": false,
+                                    "wbi_img": {
+                                      "img_url": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+                                      "sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"
+                                    }
+                                  }
+                                }
+                            """.trimIndent()
+                            Response.Builder()
+                                .request(req)
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(200)
+                                .message("OK")
+                                .body(json.toResponseBody("application/json".toMediaType()))
+                                .build()
+                        }
+                        path.endsWith("/getRoomPlayInfo") -> {
+                            val callNum = playCalls.incrementAndGet()
+                            val reqQn = req.url.queryParameter("qn")?.toIntOrNull() ?: 0
+                            val hasWbi = req.url.queryParameter("w_rid") != null
+                            // Simulate WBI -352 rejection on call 1 & 2 if w_rid is present? First test normal WBI upgrade:
+                            if (req.url.queryParameter("room_id") == "999999" && hasWbi) {
+                                // Simulate WBI rejection (-352) to verify graceful fallback to plain executeGetJson
+                                val rejectJson = """{"code": -352, "message": "wbi rejected"}"""
+                                return@addInterceptor Response.Builder()
+                                    .request(req)
+                                    .protocol(Protocol.HTTP_1_1)
+                                    .code(200)
+                                    .message("OK")
+                                    .body(rejectJson.toResponseBody("application/json".toMediaType()))
+                                    .build()
+                            }
+
+                            requestedQns.add(reqQn)
+                            // When qn=10000 is requested anonymously, Bilibili degrades current_qn to 150
+                            // while reporting accept_qn=[400, 250, 150]; follow-up qn=400 unlocks 400!
+                            val returnedQn = if (reqQn >= 10000) 150 else reqQn
+                            val json = """
+                                {
+                                  "code": 0,
+                                  "data": {
+                                    "room_id": ${req.url.queryParameter("room_id")},
+                                    "live_status": 1,
+                                    "playurl_info": {
+                                      "playurl": {
+                                        "current_qn": $returnedQn,
+                                        "g_qn_desc": [
+                                          {"qn": 10000, "desc": "原画"},
+                                          {"qn": 400, "desc": "蓝光"},
+                                          {"qn": 250, "desc": "超清"},
+                                          {"qn": 150, "desc": "高清"}
+                                        ],
+                                        "stream": [
+                                          {
+                                            "protocol_name": "http_stream",
+                                            "format": [
+                                              {
+                                                "format_name": "flv",
+                                                "codec": [
+                                                  {
+                                                    "codec_name": "hevc",
+                                                    "drm": true,
+                                                    "current_qn": 10000,
+                                                    "accept_qn": [10000],
+                                                    "base_url": "/live-bvc/drm_encrypted_$callNum.flv",
+                                                    "url_info": [
+                                                      {"host": "https://d1--cn-gotcha08.bilivideo.com", "extra": "?expires=1900000000"}
+                                                    ]
+                                                  },
+                                                  {
+                                                    "codec_name": "avc",
+                                                    "drm": false,
+                                                    "current_qn": $returnedQn,
+                                                    "accept_qn": [400, 250, 150],
+                                                    "base_url": "/live-bvc/clean_${returnedQn}.flv",
+                                                    "url_info": [
+                                                      {"host": "https://d1--cn-gotcha08.bilivideo.com", "extra": "?expires=1900000000"}
+                                                    ]
+                                                  }
+                                                ]
+                                              }
+                                            ]
+                                          }
+                                        ]
+                                      }
+                                    }
+                                  }
+                                }
+                            """.trimIndent()
+                            Response.Builder()
+                                .request(req)
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(200)
+                                .message("OK")
+                                .body(json.toResponseBody("application/json".toMediaType()))
+                                .build()
+                        }
+                        else -> error("Unexpected mock path: $path")
+                    }
+                }
+                .build()
+
+            val extractor = BilibiliExtractor(authStore = fakeStore, httpClient = mockClient)
+
+            // 1) Default Origin (qn=10000) degrades to 150 -> upgrades in 1 extra call to 400, and skips drm=true codec!
+            val upgraded = extractor.resolvePlayableStream(roomId = "7734200").getOrThrow()
+            assertEquals(listOf(10000, 400), requestedQns)
+            assertEquals("400", upgraded.currentQuality.id)
+            assertTrue(upgraded.url.contains("/live-bvc/clean_400.flv"))
+            assertTrue(upgraded.candidateUrls.none { it.url.contains("drm_encrypted") })
+
+            // 2) Graceful fallback to plain executeGetJson when WBI returns -352
+            val fallbackStream = extractor.resolvePlayableStream(
+                roomId = "999999",
+                preferredQualityId = "400"
+            ).getOrThrow()
+            assertEquals("400", fallbackStream.currentQuality.id)
+            assertTrue(fallbackStream.url.contains("/live-bvc/clean_400.flv"))
+        }
 
     /**
      * Generates a valid RFC 7932 Section 9.2 Brotli stream containing an uncompressed meta-block
