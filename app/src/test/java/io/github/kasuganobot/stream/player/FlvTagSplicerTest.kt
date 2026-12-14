@@ -270,4 +270,171 @@ class FlvTagSplicerTest {
         assertEquals("CustomHuyaUA/1.0", candidates[1].headers["User-Agent"])
         assertEquals("https://live.bilibili.com/6", candidates[1].headers["Referer"])
     }
+
+    @Test
+    fun continuationStreamResettingTimestampsToZeroAfter285sUngatesOnFirstKeyframeWithoutDeadlock() {
+        val splicer = FlvTagSplicer(enableAvSync = false)
+        val combinedOut = ByteArrayOutputStream()
+
+        // Segment 0: Stream played up to 285,000 ms (reproducing Huya tx.flv.huya.com at +285s)
+        val seg0 = ByteArrayOutputStream().apply {
+            write(flvHeader())
+            write(makeFlvTag(FlvConstants.TAG_SCRIPT, 0L, byteArrayOf(0x02, 0x00)))
+            write(makeAvcTag(0L, ctsMs = 0, keyframe = true, seqHeader = true))
+            write(makeFlvTag(FlvConstants.TAG_AUDIO, 0L, byteArrayOf(0xAF.toByte(), 0x00, 0x12, 0x10)))
+            write(makeAvcTag(284_000L, ctsMs = 40, keyframe = true))
+            write(makeFlvTag(FlvConstants.TAG_AUDIO, 284_980L, byteArrayOf(0xAF.toByte(), 0x01, 0x10)))
+            write(makeAvcTag(285_000L, ctsMs = 40, keyframe = false))
+        }.toByteArray()
+
+        splicer.processChunk(seg0, out = combinedOut)
+        assertEquals(285_000L, splicer.timeline.lastVideoTs)
+        assertEquals(284_980L, splicer.timeline.lastAudioTs)
+
+        // Segment 1: New HTTP-FLV connection resets tag timestamps back to 0 ms!
+        splicer.beginContinuationSegment()
+        assertTrue(splicer.waitingKeyframe)
+
+        val seg1 = ByteArrayOutputStream().apply {
+            write(flvHeader())
+            write(makeFlvTag(FlvConstants.TAG_SCRIPT, 0L, byteArrayOf(0x02, 0x00)))
+            write(makeAvcTag(0L, ctsMs = 0, keyframe = true, seqHeader = true))
+            write(makeFlvTag(FlvConstants.TAG_AUDIO, 0L, byteArrayOf(0xAF.toByte(), 0x00, 0x12, 0x10)))
+            write(makeAvcTag(0L, ctsMs = 40, keyframe = true)) // VERY FIRST keyframe at 0 ms -> must ungate immediately!
+            write(makeFlvTag(FlvConstants.TAG_AUDIO, 0L, byteArrayOf(0xAF.toByte(), 0x01, 0x21)))
+            write(makeAvcTag(33L, ctsMs = 40, keyframe = false))
+            write(makeFlvTag(FlvConstants.TAG_AUDIO, 21L, byteArrayOf(0xAF.toByte(), 0x01, 0x22)))
+            write(makeAvcTag(66L, ctsMs = 0, keyframe = false))
+        }.toByteArray()
+
+        splicer.processChunk(seg1, out = combinedOut)
+        assertFalse("Splicer must ungate immediately on the very first 0ms keyframe", splicer.waitingKeyframe)
+
+        val allTags = parseAllTagsFromValidFlv(combinedOut.toByteArray())
+        // seg0 emitted 6 tags; seg1 must emit all 5 media tags (script & seq headers stripped)
+        assertEquals(11, allTags.size)
+
+        val splicedSeg1Tags = allTags.drop(6)
+        assertEquals(FlvConstants.TAG_VIDEO, splicedSeg1Tags[0].type)
+        assertTrue(splicedSeg1Tags[0].isKeyframe)
+        assertEquals(285_033L, splicedSeg1Tags[0].timestampMs)
+        assertEquals(285_073L, splicedSeg1Tags[0].ptsMs) // +40ms CTS preserved
+
+        assertEquals(FlvConstants.TAG_AUDIO, splicedSeg1Tags[1].type)
+        assertEquals(285_033L, splicedSeg1Tags[1].timestampMs)
+
+        assertEquals(FlvConstants.TAG_VIDEO, splicedSeg1Tags[2].type)
+        assertEquals(285_066L, splicedSeg1Tags[2].timestampMs)
+        assertEquals(285_106L, splicedSeg1Tags[2].ptsMs)
+
+        assertEquals(FlvConstants.TAG_AUDIO, splicedSeg1Tags[3].type)
+        assertEquals(285_054L, splicedSeg1Tags[3].timestampMs)
+
+        assertEquals(FlvConstants.TAG_VIDEO, splicedSeg1Tags[4].type)
+        assertEquals(285_099L, splicedSeg1Tags[4].timestampMs)
+    }
+
+    @Test
+    fun continuationStreamFromLaggingCdnOrOverlappingGopUngatesWithinOneToTwoKeyframes() {
+        // Case 1: Overlapping GOP from same epoch (284,000 ms -> 286,000 ms vs lastVideoTs = 285,000 ms)
+        run {
+            val splicer = FlvTagSplicer()
+            val out = ByteArrayOutputStream()
+            val seg0 = flvHeader() +
+                makeAvcTag(0L, ctsMs = 0, keyframe = true, seqHeader = true) +
+                makeAvcTag(285_000L, ctsMs = 0, keyframe = true)
+            splicer.processChunk(seg0, out = out)
+
+            splicer.beginContinuationSegment()
+            val seg1 = flvHeader() +
+                makeAvcTag(0L, ctsMs = 0, keyframe = true, seqHeader = true) +
+                makeAvcTag(284_000L, ctsMs = 0, keyframe = true) + // keyframe #1 overlaps -> skipped
+                makeAvcTag(284_500L, ctsMs = 0, keyframe = false) +
+                makeAvcTag(286_000L, ctsMs = 0, keyframe = true) + // keyframe #2 ahead -> ungates cleanly with 0 offset
+                makeAvcTag(286_033L, ctsMs = 0, keyframe = false)
+            splicer.processChunk(seg1, out = out)
+
+            assertFalse(splicer.waitingKeyframe)
+            val tags = parseAllTagsFromValidFlv(out.toByteArray())
+            assertEquals(listOf(0L, 285_000L, 286_000L, 286_033L), tags.map { it.timestampMs })
+        }
+
+        // Case 2: Persistent 1,000+ ms lagging backup CDN (283,500 ms -> 284,500 ms vs lastVideoTs = 285,000 ms)
+        // Keyframe #1 (283,500 ms) skipped as potential overlap; Keyframe #2 (284,500 ms) immediately rebases to 285,033 ms!
+        run {
+            val splicer = FlvTagSplicer()
+            val out = ByteArrayOutputStream()
+            val seg0 = flvHeader() +
+                makeAvcTag(0L, ctsMs = 0, keyframe = true, seqHeader = true) +
+                makeAvcTag(285_000L, ctsMs = 0, keyframe = true)
+            splicer.processChunk(seg0, out = out)
+
+            splicer.beginContinuationSegment()
+            val seg1Key1 = flvHeader() +
+                makeAvcTag(0L, ctsMs = 0, keyframe = true, seqHeader = true) +
+                makeAvcTag(283_500L, ctsMs = 0, keyframe = true)
+            splicer.processChunk(seg1Key1, out = out)
+            assertTrue("First overlapping keyframe is skipped once", splicer.waitingKeyframe)
+
+            val seg1Key2 = makeAvcTag(284_500L, ctsMs = 0, keyframe = true) +
+                makeAvcTag(284_533L, ctsMs = 0, keyframe = false)
+            splicer.processChunk(seg1Key2, out = out)
+            assertFalse("Second lagging keyframe must immediately ungate and rebase", splicer.waitingKeyframe)
+
+            val tags = parseAllTagsFromValidFlv(out.toByteArray())
+            assertEquals(listOf(0L, 285_000L, 285_033L, 285_066L), tags.map { it.timestampMs })
+        }
+    }
+
+    @Test
+    fun demuxerSkipsMidStreamResent13ByteFlvHeaderWithoutCorruptingDemuxing() {
+        val streamWithMidStreamHeader = ByteArrayOutputStream().apply {
+            write(flvHeader())
+            write(makeAvcTag(100L, ctsMs = 0, keyframe = true))
+            write(makeFlvTag(FlvConstants.TAG_AUDIO, 120L, byteArrayOf(0xAF.toByte(), 0x01, 0x01)))
+            // Upstream CDN/proxy unexpectedly resends 13-byte FLV file header mid-stream!
+            write(flvHeader())
+            write(makeAvcTag(160L, ctsMs = 20, keyframe = true))
+            write(makeFlvTag(FlvConstants.TAG_AUDIO, 180L, byteArrayOf(0xAF.toByte(), 0x01, 0x02)))
+        }.toByteArray()
+
+        val demux = FlvDemuxer()
+        val parsed = ArrayList<FlvTag>()
+        // Feed 1 byte at a time to exercise partial header boundaries (< 3, < 9, < 13 bytes)
+        for (b in streamWithMidStreamHeader) {
+            demux.push(byteArrayOf(b))
+            while (true) {
+                val tag = demux.nextTag() ?: break
+                parsed.add(tag)
+            }
+        }
+
+        assertEquals(4, parsed.size)
+        assertEquals(listOf(100L, 120L, 160L, 180L), parsed.map { it.timestampMs })
+        assertEquals(180L, parsed[2].ptsMs)
+        assertEquals(0, demux.pendingBytes)
+    }
+
+    @Test
+    fun midSegmentBackwardTimestampResetDynamicallyRebasesMonotonically() {
+        val splicer = FlvTagSplicer()
+        val out = ByteArrayOutputStream()
+
+        val seg0 = flvHeader() +
+            makeAvcTag(0L, ctsMs = 0, keyframe = true, seqHeader = true) +
+            makeAvcTag(100_000L, ctsMs = 0, keyframe = true)
+        splicer.processChunk(seg0, out = out)
+
+        splicer.beginContinuationSegment()
+        val seg1WithMidReset = flvHeader() +
+            makeAvcTag(101_000L, ctsMs = 0, keyframe = true) +
+            makeAvcTag(101_033L, ctsMs = 0, keyframe = false) +
+            // Upstream encoder reconnects mid-connection and resets timestamps back to 0 ms
+            makeAvcTag(0L, ctsMs = 0, keyframe = true) +
+            makeAvcTag(33L, ctsMs = 0, keyframe = false)
+        splicer.processChunk(seg1WithMidReset, out = out)
+
+        val tags = parseAllTagsFromValidFlv(out.toByteArray())
+        assertEquals(listOf(0L, 100_000L, 101_000L, 101_033L, 101_066L, 101_099L), tags.map { it.timestampMs })
+    }
 }

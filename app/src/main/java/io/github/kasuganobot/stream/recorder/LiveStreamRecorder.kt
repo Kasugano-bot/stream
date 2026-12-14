@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import io.github.kasuganobot.stream.core.model.LiveRoom
+import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.PlayableStream
 import io.github.kasuganobot.stream.core.model.RecordedVideoItem
 import io.github.kasuganobot.stream.core.model.RecordingState
@@ -210,15 +211,14 @@ class LiveStreamRecorder private constructor(
 
         try {
             while (!session.stopRequested.get()) {
-                // Proactive Douyu pre-expiry prefetch (~8s before expiresAtEpochSec or at t = 282s)
-                val expiresSec = currentStream.expiresAtEpochSec
-                if (session.streamRenewer != null && prefetchJob == null && expiresSec != null) {
-                    val nowMs = System.currentTimeMillis()
-                    val ttlTriggerMs = expiresSec * 1000L - 8_000L
-                    val maxRunTriggerMs = opened.startedAtMs + 282_000L
-                    val triggerAtMs = minOf(ttlTriggerMs, maxRunTriggerMs)
-                        .coerceAtLeast(opened.startedAtMs + 15_000L)
-                    if (nowMs >= triggerAtMs) {
+                // Proactive pre-expiry prefetch: apply 282s segment switch ONLY to anonymous Douyu;
+                // for Huya, Bilibili, and logged-in Douyu, only prefetch near actual expiresAtEpochSec.
+                if (session.streamRenewer != null && prefetchJob == null) {
+                    val triggerAtMs = computeRecorderProactiveTriggerAtMs(
+                        stream = currentStream,
+                        startedAtMs = opened.startedAtMs
+                    )
+                    if (triggerAtMs != null && System.currentTimeMillis() >= triggerAtMs) {
                         prefetchJob = recorderScope.async {
                             runCatching {
                                 val renewed = session.streamRenewer.invoke() ?: return@async null
@@ -832,6 +832,27 @@ class LiveStreamRecorder private constructor(
         private const val FLUSH_BYTE_INTERVAL = 512 * 1024L
         private const val FLUSH_TIME_INTERVAL_MS = 1_000L
         private const val MAX_RECORDER_RENEW_FAILURES = 5
+        internal const val RECORDER_PROACTIVE_RENEW_LEAD_MS = 15_000L
+        internal const val DOUYU_RECORDER_PROACTIVE_SWITCH_MS = 282_000L
+        internal const val RECORDER_MIN_SEGMENT_BEFORE_PREFETCH_MS = 30_000L
+
+        internal fun computeRecorderProactiveTriggerAtMs(
+            stream: PlayableStream,
+            startedAtMs: Long
+        ): Long? {
+            val cookie = stream.headers.entries
+                .firstOrNull { it.key.equals("Cookie", ignoreCase = true) }
+                ?.value
+            val isAnonDouyu = stream.platform == Platform.DOUYU && cookie.isNullOrBlank()
+            val ttlTriggerMs = stream.expiresAtEpochSec?.let { it * 1000L - RECORDER_PROACTIVE_RENEW_LEAD_MS }
+            val rawTriggerMs = when {
+                isAnonDouyu && ttlTriggerMs != null -> minOf(ttlTriggerMs, startedAtMs + DOUYU_RECORDER_PROACTIVE_SWITCH_MS)
+                isAnonDouyu -> startedAtMs + DOUYU_RECORDER_PROACTIVE_SWITCH_MS
+                ttlTriggerMs != null -> ttlTriggerMs
+                else -> return null
+            }
+            return rawTriggerMs.coerceAtLeast(startedAtMs + RECORDER_MIN_SEGMENT_BEFORE_PREFETCH_MS)
+        }
 
         internal fun isHlsStream(stream: PlayableStream): Boolean {
             if (stream.format == StreamFormat.HLS) return true

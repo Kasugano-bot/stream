@@ -31,14 +31,7 @@ class DiagnosticHttpInterceptor(
             response = chain.proceed(request)
         } catch (e: IOException) {
             val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
-            val msgLower = e.message.orEmpty().lowercase(Locale.US)
-            val isNormalCancel = chain.call().isCanceled() ||
-                e is java.io.InterruptedIOException && e !is java.net.SocketTimeoutException ||
-                e.cause is InterruptedException ||
-                "canceled" in msgLower ||
-                "socket closed" in msgLower ||
-                "stream was reset: cancel" in msgLower
-            if (isNormalCancel) {
+            if (isCancellationOrInterrupt(chain.call(), e)) {
                 emit(
                     level = LogLevel.DEBUG,
                     message = "<-- CANCELED $method $sanitizedUrl (${elapsedMs}ms)",
@@ -54,11 +47,19 @@ class DiagnosticHttpInterceptor(
             throw e
         } catch (t: Throwable) {
             val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
-            emit(
-                level = LogLevel.ERROR,
-                message = "<-- ERROR $method $sanitizedUrl (${elapsedMs}ms): ${t.javaClass.simpleName}: ${t.message}",
-                throwable = t
-            )
+            if (isCancellationOrInterrupt(chain.call(), t)) {
+                emit(
+                    level = LogLevel.DEBUG,
+                    message = "<-- CANCELED $method $sanitizedUrl (${elapsedMs}ms)",
+                    throwable = null
+                )
+            } else {
+                emit(
+                    level = LogLevel.ERROR,
+                    message = "<-- ERROR $method $sanitizedUrl (${elapsedMs}ms): ${t.javaClass.simpleName}: ${t.message}",
+                    throwable = t
+                )
+            }
             throw t
         }
 
@@ -154,6 +155,21 @@ class DiagnosticHttpInterceptor(
             ".ts", ".m4s", ".mp4", ".aac", ".m4a",
             ".webp", ".png", ".jpg", ".jpeg", ".gif", ".avif", ".apk", ".bin"
         )
+
+        internal fun isCancellationOrInterrupt(call: okhttp3.Call, error: Throwable): Boolean {
+            if (call.isCanceled() || Thread.currentThread().isInterrupted) return true
+            val hasInterruptCause = generateSequence(error as Throwable?) { it.cause }
+                .take(16)
+                .any { cause ->
+                    cause is InterruptedException ||
+                        (cause is java.io.InterruptedIOException && cause !is java.net.SocketTimeoutException)
+                }
+            if (hasInterruptCause) return true
+            val msgLower = error.message.orEmpty().lowercase(Locale.US)
+            return "canceled" in msgLower ||
+                "socket closed" in msgLower ||
+                "stream was reset: cancel" in msgLower
+        }
 
         internal fun isStreamingOrBinary(request: Request, responseContentType: String?): Boolean {
             return classifyTraffic(request, responseContentType.orEmpty()) != TrafficKind.API_TEXT

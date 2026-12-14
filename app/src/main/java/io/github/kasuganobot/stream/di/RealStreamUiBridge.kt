@@ -801,8 +801,13 @@ class RealStreamUiBridge(
         val currentRoom = _liveRoomState.value.room ?: return
         val currentStream = _liveRoomState.value.stream
         // Fast path: if candidateUrls already has a signed URL for this line at the current quality, switch directly or re-resolve
+        // (Douyu & Huya CDN tokens are short-lived / single-use per connection, so always mint fresh signatures via resolvePlayableStream)
         val candidate = currentStream?.candidateUrls?.firstOrNull { it.line.id == line.id }
-        if (currentStream != null && candidate != null && currentRoom.platform != Platform.DOUYU) {
+        if (currentStream != null &&
+            candidate != null &&
+            currentRoom.platform != Platform.DOUYU &&
+            currentRoom.platform != Platform.HUYA
+        ) {
             val reorderedCandidates = listOf(candidate) + currentStream.candidateUrls.filterNot { it.line.id == line.id }
             val updatedStream = currentStream.copy(
                 currentLine = line,
