@@ -7,14 +7,19 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -41,7 +46,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.kasuganobot.stream.core.model.DanmakuConfig
 import io.github.kasuganobot.stream.core.model.DecodeMode
@@ -56,6 +63,46 @@ import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
+internal object SelectorSheetScrollLogic {
+    private const val HEIGHT_FRACTION = 0.56f
+    const val MIN_LIST_HEIGHT_DP = 180
+    const val MAX_LIST_HEIGHT_DP = 440
+
+    /**
+     * Computes a responsive max height (in dp) for the quality/line selector [LazyColumn] so that
+     * in both portrait (~850–920dp -> 440dp) and landscape fullscreen (~360–430dp -> ~201–240dp)
+     * the pinned header stays visible and the list scrolls smoothly down to the very last item.
+     */
+    fun computeMaxListHeightDp(screenHeightDp: Int): Int {
+        return (screenHeightDp * HEIGHT_FRACTION).toInt()
+            .coerceIn(MIN_LIST_HEIGHT_DP, MAX_LIST_HEIGHT_DP)
+    }
+
+    /**
+     * Returns the initial first visible item index so opening the sheet keeps the currently
+     * selected quality or CDN line in view with one item of context above when available.
+     */
+    fun computeInitialScrollIndex(selectedIndex: Int, totalCount: Int): Int {
+        return if (selectedIndex in 1 until totalCount) {
+            (selectedIndex - 1).coerceAtLeast(0)
+        } else {
+            0
+        }
+    }
+
+    /**
+     * Formats the subtle count pill text on the right side of the selector sheet header.
+     */
+    fun formatCountSubtitle(count: Int, unit: String, compact: Boolean = false): String {
+        if (count <= 0) return ""
+        return if (count > 3 && !compact) {
+            "共 $count $unit · 上下滑动选择"
+        } else {
+            "共 $count $unit"
+        }
+    }
+}
+
 @Composable
 fun QualitySelectorSheet(
     stream: PlayableStream?,
@@ -63,6 +110,12 @@ fun QualitySelectorSheet(
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val configuration = LocalConfiguration.current
+    val maxListHeightDp = SelectorSheetScrollLogic.computeMaxListHeightDp(configuration.screenHeightDp)
+    val isCompactWidth = configuration.screenWidthDp < 380
+    val isCompactHeight = configuration.screenHeightDp < 480
+    val qualities = stream?.qualities.orEmpty()
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
@@ -73,26 +126,57 @@ fun QualitySelectorSheet(
                 .fillMaxWidth()
                 .navigationBarsPadding()
                 .padding(horizontal = 20.dp)
-                .padding(bottom = 24.dp),
+                .padding(bottom = if (isCompactHeight) 12.dp else 20.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Row(
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Icon(
-                    imageVector = Icons.Filled.HighQuality,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary
-                )
-                Text(
-                    text = "切换清晰度 / 码率",
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold
-                )
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.HighQuality,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                    Text(
+                        text = "切换清晰度 / 码率",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (qualities.isNotEmpty()) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        border = BorderStroke(
+                            width = 1.dp,
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                        )
+                    ) {
+                        Text(
+                            text = SelectorSheetScrollLogic.formatCountSubtitle(
+                                count = qualities.size,
+                                unit = "档",
+                                compact = isCompactWidth
+                            ),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
+                }
             }
 
-            val qualities = stream?.qualities.orEmpty()
             if (qualities.isEmpty()) {
                 Text(
                     text = "当前直播流暂未返回多档清晰度列表",
@@ -101,63 +185,88 @@ fun QualitySelectorSheet(
                     modifier = Modifier.padding(vertical = 12.dp)
                 )
             } else {
-                qualities.forEach { q ->
-                    val isSelected = q.id == stream?.currentQuality?.id
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = if (isSelected) {
-                            MaterialTheme.colorScheme.primaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.surfaceContainer
-                        },
-                        border = BorderStroke(
-                            width = if (isSelected) 1.5.dp else 1.dp,
+                val currentQualityId = stream?.currentQuality?.id
+                val selectedIndex = if (currentQualityId != null) {
+                    qualities.indexOfFirst { it.id == currentQualityId }
+                } else {
+                    -1
+                }
+                val listState = rememberLazyListState(
+                    initialFirstVisibleItemIndex = SelectorSheetScrollLogic.computeInitialScrollIndex(
+                        selectedIndex = selectedIndex,
+                        totalCount = qualities.size
+                    )
+                )
+
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = maxListHeightDp.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    contentPadding = PaddingValues(top = 2.dp, bottom = 12.dp)
+                ) {
+                    itemsIndexed(
+                        items = qualities,
+                        key = { index, q -> "quality_${index}_${q.id}" }
+                    ) { _, q ->
+                        val isSelected = q.id == currentQualityId
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
                             color = if (isSelected) {
-                                MaterialTheme.colorScheme.primary
+                                MaterialTheme.colorScheme.primaryContainer
                             } else {
-                                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
-                            }
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(16.dp))
-                            .clickable {
-                                onSelectQuality(q)
-                                onDismiss()
-                            }
-                    ) {
-                        Row(
+                                MaterialTheme.colorScheme.surfaceContainer
+                            },
+                            border = BorderStroke(
+                                width = if (isSelected) 1.5.dp else 1.dp,
+                                color = if (isSelected) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
+                                }
+                            ),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 14.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
+                                .clip(RoundedCornerShape(16.dp))
+                                .clickable {
+                                    onSelectQuality(q)
+                                    onDismiss()
+                                }
                         ) {
-                            Column {
-                                Text(
-                                    text = q.name,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                    color = if (isSelected) {
-                                        MaterialTheme.colorScheme.onPrimaryContainer
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurface
-                                    }
-                                )
-                                if (q.bitrate > 0) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = "${q.bitrate} kbps",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        text = q.name,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (isSelected) {
+                                            MaterialTheme.colorScheme.onPrimaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurface
+                                        }
+                                    )
+                                    if (q.bitrate > 0) {
+                                        Text(
+                                            text = "${q.bitrate} kbps",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                                if (isSelected) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Check,
+                                        contentDescription = "当前选中",
+                                        tint = MaterialTheme.colorScheme.primary
                                     )
                                 }
-                            }
-                            if (isSelected) {
-                                Icon(
-                                    imageVector = Icons.Filled.Check,
-                                    contentDescription = "当前选中",
-                                    tint = MaterialTheme.colorScheme.primary
-                                )
                             }
                         }
                     }
@@ -174,6 +283,12 @@ fun LineSelectorSheet(
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val configuration = LocalConfiguration.current
+    val maxListHeightDp = SelectorSheetScrollLogic.computeMaxListHeightDp(configuration.screenHeightDp)
+    val isCompactWidth = configuration.screenWidthDp < 380
+    val isCompactHeight = configuration.screenHeightDp < 480
+    val lines = stream?.lines.orEmpty()
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
@@ -184,26 +299,57 @@ fun LineSelectorSheet(
                 .fillMaxWidth()
                 .navigationBarsPadding()
                 .padding(horizontal = 20.dp)
-                .padding(bottom = 24.dp),
+                .padding(bottom = if (isCompactHeight) 12.dp else 20.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Row(
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Icon(
-                    imageVector = Icons.Filled.Dns,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary
-                )
-                Text(
-                    text = "切换 CDN 线路",
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold
-                )
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Dns,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                    Text(
+                        text = "切换 CDN 线路",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (lines.isNotEmpty()) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        border = BorderStroke(
+                            width = 1.dp,
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                        )
+                    ) {
+                        Text(
+                            text = SelectorSheetScrollLogic.formatCountSubtitle(
+                                count = lines.size,
+                                unit = "条",
+                                compact = isCompactWidth
+                            ),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
+                }
             }
 
-            val lines = stream?.lines.orEmpty()
             if (lines.isEmpty()) {
                 Text(
                     text = "当前仅有默认主干线路可用",
@@ -212,73 +358,98 @@ fun LineSelectorSheet(
                     modifier = Modifier.padding(vertical = 12.dp)
                 )
             } else {
-                lines.forEach { line ->
-                    val isSelected = line.id == stream?.currentLine?.id
-                    val matchedFormat = stream?.candidateUrls
-                        ?.firstOrNull { it.line.id == line.id }
-                        ?.format
-                        ?: stream?.format
+                val currentLineId = stream?.currentLine?.id
+                val selectedIndex = if (currentLineId != null) {
+                    lines.indexOfFirst { it.id == currentLineId }
+                } else {
+                    -1
+                }
+                val listState = rememberLazyListState(
+                    initialFirstVisibleItemIndex = SelectorSheetScrollLogic.computeInitialScrollIndex(
+                        selectedIndex = selectedIndex,
+                        totalCount = lines.size
+                    )
+                )
 
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = if (isSelected) {
-                            MaterialTheme.colorScheme.primaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.surfaceContainer
-                        },
-                        border = BorderStroke(
-                            width = if (isSelected) 1.5.dp else 1.dp,
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = maxListHeightDp.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    contentPadding = PaddingValues(top = 2.dp, bottom = 12.dp)
+                ) {
+                    itemsIndexed(
+                        items = lines,
+                        key = { index, line -> "line_${index}_${line.id}" }
+                    ) { _, line ->
+                        val isSelected = line.id == currentLineId
+                        val matchedFormat = stream?.candidateUrls
+                            ?.firstOrNull { it.line.id == line.id }
+                            ?.format
+                            ?: stream?.format
+
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
                             color = if (isSelected) {
-                                MaterialTheme.colorScheme.primary
+                                MaterialTheme.colorScheme.primaryContainer
                             } else {
-                                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
-                            }
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(16.dp))
-                            .clickable {
-                                onSelectLine(line)
-                                onDismiss()
-                            }
-                    ) {
-                        Row(
+                                MaterialTheme.colorScheme.surfaceContainer
+                            },
+                            border = BorderStroke(
+                                width = if (isSelected) 1.5.dp else 1.dp,
+                                color = if (isSelected) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
+                                }
+                            ),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 14.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
+                                .clip(RoundedCornerShape(16.dp))
+                                .clickable {
+                                    onSelectLine(line)
+                                    onDismiss()
+                                }
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = line.name,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                    color = if (isSelected) {
-                                        MaterialTheme.colorScheme.onPrimaryContainer
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurface
-                                    }
-                                )
-                                Text(
-                                    text = buildString {
-                                        append("节点标识: ")
-                                        append(line.cdnTag)
-                                        if (matchedFormat != null) {
-                                            append(" · ")
-                                            append(matchedFormat.name)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = line.name,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (isSelected) {
+                                            MaterialTheme.colorScheme.onPrimaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurface
                                         }
-                                    },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            if (isSelected) {
-                                Icon(
-                                    imageVector = Icons.Filled.Check,
-                                    contentDescription = "当前线路",
-                                    tint = MaterialTheme.colorScheme.primary
-                                )
+                                    )
+                                    Text(
+                                        text = buildString {
+                                            append("节点标识: ")
+                                            append(line.cdnTag)
+                                            if (matchedFormat != null) {
+                                                append(" · ")
+                                                append(matchedFormat.name)
+                                            }
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                if (isSelected) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Check,
+                                        contentDescription = "当前线路",
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                }
                             }
                         }
                     }
@@ -328,7 +499,7 @@ fun DanmakuConfigSheet(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
                     Text(
                         text = "120Hz 弹幕显示设置",
                         style = MaterialTheme.typography.titleLarge,
