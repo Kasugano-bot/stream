@@ -5,9 +5,11 @@ import okhttp3.Call
 import okhttp3.CipherSuite
 import okhttp3.ConnectionSpec
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.TlsVersion
 import java.security.MessageDigest
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 object NetworkClientFactory {
@@ -58,16 +60,62 @@ object NetworkClientFactory {
     }
 
     /**
-     * Smart Call.Factory for Media3 OkHttpDataSource & Live Stream Recorder:
-     * routes *.edgesrv.com to legacyCdnStreamClient while using modern TLS everywhere else.
+     * Dedicated HTTP/1.1 client for long-lived HTTP-FLV live streams:
+     * forces HTTP/1.1 with pingInterval disabled (0 ms) so CDN HTTP/2 GOAWAY frames
+     * and OkHttp HTTP/2 PING timeouts never tear down multi-hour FLV streams.
+     */
+    val flvStreamClient: OkHttpClient by lazy {
+        apiClient.newBuilder()
+            .protocols(listOf(Protocol.HTTP_1_1))
+            .pingInterval(0, TimeUnit.MILLISECONDS)
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+            .build()
+    }
+
+    /**
+     * Dedicated HTTP/1.1 client with legacy RSA TLS compatibility for *.edgesrv.com FLV streams.
+     */
+    val legacyFlvStreamClient: OkHttpClient by lazy {
+        legacyCdnStreamClient.newBuilder()
+            .protocols(listOf(Protocol.HTTP_1_1))
+            .pingInterval(0, TimeUnit.MILLISECONDS)
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private val HLS_OR_SEGMENT_EXTENSIONS = listOf(
+        ".m3u8", ".ts", ".m4s", ".mp4", ".aac", ".m4a", ".cmfv", ".cmfa", ".key"
+    )
+
+    internal fun isFlvStreamRequest(request: Request): Boolean {
+        val pathLower = request.url.encodedPath.lowercase(Locale.US)
+        if (pathLower.endsWith(".flv") || pathLower.contains(".flv/")) return true
+        if (HLS_OR_SEGMENT_EXTENSIONS.any { pathLower.endsWith(it) }) return false
+        val acceptLower = request.header("Accept").orEmpty().lowercase(Locale.US)
+        if (acceptLower.contains("mpegurl")) return false
+        return true
+    }
+
+    internal fun selectStreamClient(request: Request): OkHttpClient {
+        val isLegacyEdge = request.url.host.lowercase(Locale.US).endsWith("edgesrv.com")
+        val isFlv = isFlvStreamRequest(request)
+        return when {
+            isFlv && isLegacyEdge -> legacyFlvStreamClient
+            isFlv -> flvStreamClient
+            isLegacyEdge -> legacyCdnStreamClient
+            else -> apiClient
+        }
+    }
+
+    /**
+     * Smart Call.Factory for Media3 DataSources & Live Stream Recorder:
+     * routes HTTP-FLV live streams to HTTP/1.1 [flvStreamClient] / [legacyFlvStreamClient],
+     * while keeping [apiClient] / [legacyCdnStreamClient] for HLS (.m3u8 / .ts / .m4s) requests.
      */
     val streamCallFactory: Call.Factory = Call.Factory { request: Request ->
-        val host = request.url.host.lowercase()
-        if (host.endsWith("edgesrv.com")) {
-            legacyCdnStreamClient.newCall(request)
-        } else {
-            apiClient.newCall(request)
-        }
+        selectStreamClient(request).newCall(request)
     }
 
     fun md5Hex(input: String): String {

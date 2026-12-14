@@ -952,4 +952,154 @@ class StreamPlayerControllerTest {
 
         controller.release()
     }
+
+    @Test
+    fun `flvInPlaceRecoveryActive extends stall watchdog grace to 5500ms while normal stall stays 2000ms`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val createdPlayers = ArrayList<FakeExoPlayerHandle>()
+        var renewInvocations = 0
+
+        val controller = StreamPlayerController(
+            context = ContextWrapper(null),
+            callFactory = dummyCallFactory,
+            mainDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            exoPlayerFactory = { mode ->
+                FakeExoPlayerHandle(mode).also { createdPlayers.add(it) }.proxy
+            },
+            mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+            clockMs = { testScheduler.currentTime }
+        )
+
+        val stream = sampleStream(url = "https://example.com/live/inplace_splice.flv")
+        controller.playStream(
+            stream = stream,
+            onRenewStream = {
+                renewInvocations += 1
+                sampleStream(url = "https://example.com/live/reloaded.flv")
+            }
+        )
+        val player = createdPlayers.single()
+        player.emitPlaybackState(Player.STATE_READY)
+        player.emitIsPlaying(true)
+        player.emitVideoSize(1920, 1080)
+        controller.onVideoFrameRendered()
+        runCurrent()
+
+        // Simulate SeamlessFlvRenewalDataSource starting an in-place FLV continuation splice
+        controller.flvInPlaceRecoveryActive.set(true)
+        player.emitPlaybackState(Player.STATE_BUFFERING)
+        runCurrent()
+
+        // At 2,000 ms and 4,000 ms: in-place splice is still waiting for keyframe -> watchdog MUST NOT reset decoder!
+        advanceTimeBy(4_000L)
+        runCurrent()
+        assertEquals(0, controller.stallRecoveryCount.value)
+        assertEquals(0, renewInvocations)
+        assertEquals(1, player.prepareCount)
+
+        // Spliced keyframe arrives at 4,000 ms -> inPlaceRecoveryActive clears & playback resumes smoothly
+        controller.flvInPlaceRecoveryActive.set(false)
+        player.emitPlaybackState(Player.STATE_READY)
+        player.emitIsPlaying(true)
+        controller.onVideoFrameRendered()
+        runCurrent()
+
+        // Now with flvInPlaceRecoveryActive == false, a normal 2,000 ms frozen-frame stall still triggers at exact 2,000 ms!
+        advanceTimeBy(1_999L)
+        runCurrent()
+        assertEquals(0, controller.stallRecoveryCount.value)
+
+        advanceTimeBy(1L)
+        runCurrent()
+        assertEquals(1, controller.stallRecoveryCount.value)
+        assertEquals(1, renewInvocations)
+
+        controller.release()
+    }
+
+    @Test
+    fun `playbackError after 20s healthy playback skips stale cached candidates and renews directly`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val createdPlayers = ArrayList<FakeExoPlayerHandle>()
+        val preparedUrls = ArrayList<String>()
+        var renewInvocations = 0
+
+        val controller = StreamPlayerController(
+            context = ContextWrapper(null),
+            callFactory = dummyCallFactory,
+            mainDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            exoPlayerFactory = { mode ->
+                FakeExoPlayerHandle(mode).also { createdPlayers.add(it) }.proxy
+            },
+            mediaSourceBuilder = { _, candidate ->
+                preparedUrls.add(candidate.url)
+                fakeMediaSource()
+            },
+            clockMs = { testScheduler.currentTime }
+        )
+
+        val line1 = StreamLine(id = "tx", name = "腾讯 CDN")
+        val line2 = StreamLine(id = "al", name = "阿里 CDN")
+        val quality = StreamQuality(id = "0", name = "原画")
+        val initial = PlayableStream(
+            platform = Platform.HUYA,
+            roomId = "60066",
+            realRoomId = "60066",
+            qualities = listOf(quality),
+            lines = listOf(line1, line2),
+            currentQuality = quality,
+            currentLine = line1,
+            url = "https://tx.flv.huya.com/src/60066.flv?seqid=old_tx",
+            candidateUrls = listOf(
+                StreamCandidateUrl(line1, "https://tx.flv.huya.com/src/60066.flv?seqid=old_tx", StreamFormat.FLV),
+                StreamCandidateUrl(line2, "https://al.flv.huya.com/src/60066.flv?seqid=old_al", StreamFormat.FLV)
+            ),
+            format = StreamFormat.FLV
+        )
+        val freshRenewed = initial.copy(
+            url = "https://tx.flv.huya.com/src/60066.flv?seqid=fresh_tx",
+            candidateUrls = listOf(
+                StreamCandidateUrl(line1, "https://tx.flv.huya.com/src/60066.flv?seqid=fresh_tx", StreamFormat.FLV),
+                StreamCandidateUrl(line2, "https://al.flv.huya.com/src/60066.flv?seqid=fresh_al", StreamFormat.FLV)
+            )
+        )
+
+        controller.playStream(
+            stream = initial,
+            onRenewStream = {
+                renewInvocations += 1
+                freshRenewed
+            }
+        )
+        val player = createdPlayers.single()
+        val listener = player.listeners.single()
+
+        // Stream enters STATE_READY and plays healthily for 25,000 ms (> 20,000 ms threshold)
+        player.emitPlaybackState(Player.STATE_READY)
+        player.emitIsPlaying(true)
+        player.emitVideoSize(1920, 1080)
+        repeat(125) {
+            advanceTimeBy(200L)
+            controller.onVideoFrameRendered()
+            runCurrent()
+        }
+
+        // Now an unrecoverable IO error occurs: must skip stale old_al candidate and renew directly!
+        listener.onPlayerError(
+            PlaybackException("EOF", null, PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED)
+        )
+        advanceTimeBy(450L)
+        runCurrent()
+
+        assertEquals(1, renewInvocations)
+        assertFalse(
+            "Must NOT try stale cached al.flv.huya.com candidate after >20s healthy playback",
+            preparedUrls.contains("https://al.flv.huya.com/src/60066.flv?seqid=old_al")
+        )
+        assertEquals("https://tx.flv.huya.com/src/60066.flv?seqid=fresh_tx", preparedUrls.last())
+
+        controller.release()
+    }
 }

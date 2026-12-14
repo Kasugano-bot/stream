@@ -144,7 +144,9 @@ class StreamPlayerController internal constructor(
     private var userWantsPlay: Boolean = false
     private var currentPlaybackState: Int = Player.STATE_IDLE
     private var hasEnteredReadyForAttempt: Boolean = false
+    private var readyEnteredAtMs: Long = -1L
     private val hasRenderedFirstFrameForAttempt = AtomicBoolean(false)
+    internal val flvInPlaceRecoveryActive = AtomicBoolean(false)
     @Volatile
     private var lastVideoFrameAtMs: Long = 0L
     @Volatile
@@ -185,6 +187,9 @@ class StreamPlayerController internal constructor(
                     startBufferingStallTimer(forceRestart = prevState != Player.STATE_BUFFERING)
                 }
                 Player.STATE_READY -> {
+                    if (!hasEnteredReadyForAttempt) {
+                        readyEnteredAtMs = clockMs()
+                    }
                     hasEnteredReadyForAttempt = true
                     bufferingStallJob?.cancel()
                     bufferingStallJob = null
@@ -323,6 +328,8 @@ class StreamPlayerController internal constructor(
         stallRefreshInFlight = false
         stallWatchdogExhausted = false
         consecutiveStallRecoveries = 0
+        readyEnteredAtMs = -1L
+        flvInPlaceRecoveryActive.set(false)
         _stallRecoveryNotice.value = null
         _currentStream.value = stream
         onRenewCallback = onRenewStream
@@ -433,7 +440,9 @@ class StreamPlayerController internal constructor(
         consecutiveStallRecoveries = 0
         currentPlaybackState = Player.STATE_IDLE
         hasEnteredReadyForAttempt = false
+        readyEnteredAtMs = -1L
         hasRenderedFirstFrameForAttempt.set(false)
+        flvInPlaceRecoveryActive.set(false)
         smoothRenderStartedAtMs = -1L
         cancelStallWatchdogJobs()
         _stallRecoveryNotice.value = null
@@ -582,7 +591,9 @@ class StreamPlayerController internal constructor(
         consecutiveStallRecoveries = 0
         currentPlaybackState = Player.STATE_IDLE
         hasEnteredReadyForAttempt = false
+        readyEnteredAtMs = -1L
         hasRenderedFirstFrameForAttempt.set(false)
+        flvInPlaceRecoveryActive.set(false)
         smoothRenderStartedAtMs = -1L
         playbackGeneration.incrementAndGet()
         pendingAsyncPlayJob?.cancel()
@@ -691,7 +702,9 @@ class StreamPlayerController internal constructor(
         val exo = ensurePlayer()
         stallRefreshInFlight = false
         hasEnteredReadyForAttempt = false
+        readyEnteredAtMs = -1L
         hasRenderedFirstFrameForAttempt.set(false)
+        flvInPlaceRecoveryActive.set(false)
         smoothRenderStartedAtMs = -1L
         lastVideoFrameAtMs = clockMs()
         currentPlaybackState = Player.STATE_BUFFERING
@@ -733,6 +746,9 @@ class StreamPlayerController internal constructor(
         stallWatchdogJob = null
     }
 
+    private fun currentMidPlaybackStallTimeoutMs(): Long =
+        if (flvInPlaceRecoveryActive.get()) IN_PLACE_RECOVERY_STALL_TIMEOUT_MS else STALL_AUTO_REFRESH_TIMEOUT_MS
+
     private fun startBufferingStallTimer(forceRestart: Boolean) {
         if (!shouldRunStallWatchdog()) {
             bufferingStallJob?.cancel()
@@ -741,8 +757,8 @@ class StreamPlayerController internal constructor(
             return
         }
         val isMidPlayback = hasEnteredReadyForAttempt || hasRenderedFirstFrameForAttempt.get()
-        val timeoutMs = if (isMidPlayback) {
-            STALL_AUTO_REFRESH_TIMEOUT_MS
+        val initialTimeoutMs = if (isMidPlayback) {
+            currentMidPlaybackStallTimeoutMs()
         } else {
             INITIAL_CONNECT_STALL_TIMEOUT_MS
         }
@@ -751,19 +767,30 @@ class StreamPlayerController internal constructor(
         } else {
             REASON_INITIAL_CONNECT_STALL
         }
-        if (!forceRestart && bufferingStallJob?.isActive == true && activeBufferingTimeoutMs == timeoutMs) {
+        if (!forceRestart && bufferingStallJob?.isActive == true && activeBufferingTimeoutMs == initialTimeoutMs) {
             return
         }
         bufferingStallJob?.cancel()
-        activeBufferingTimeoutMs = timeoutMs
+        activeBufferingTimeoutMs = initialTimeoutMs
         val startedAtMs = clockMs()
         val gen = playbackGeneration.get()
         bufferingStallJob = controllerScope.launch {
-            delay(timeoutMs)
-            if (released || playbackGeneration.get() != gen) return@launch
-            if (!shouldRunStallWatchdog()) return@launch
+            var targetTimeoutMs = initialTimeoutMs
+            var waitedMs = 0L
+            while (waitedMs < targetTimeoutMs) {
+                delay(targetTimeoutMs - waitedMs)
+                if (released || playbackGeneration.get() != gen) return@launch
+                if (!shouldRunStallWatchdog()) return@launch
+                val stillBuffering = _isBuffering.value || currentPlaybackState == Player.STATE_BUFFERING
+                if (!stillBuffering) return@launch
+                waitedMs = (clockMs() - startedAtMs).coerceAtLeast(targetTimeoutMs)
+                if (isMidPlayback) {
+                    targetTimeoutMs = maxOf(targetTimeoutMs, currentMidPlaybackStallTimeoutMs())
+                    activeBufferingTimeoutMs = targetTimeoutMs
+                }
+            }
             val stillBuffering = _isBuffering.value || currentPlaybackState == Player.STATE_BUFFERING
-            if (stillBuffering && clockMs() - startedAtMs >= timeoutMs) {
+            if (stillBuffering && clockMs() - startedAtMs >= targetTimeoutMs) {
                 triggerStallAutoRefresh(reason)
             }
         }
@@ -800,14 +827,15 @@ class StreamPlayerController internal constructor(
                     consecutiveStallRecoveries = 0
                 }
 
-                if (_videoSize.value.first > 0 && sinceLastFrameMs >= STALL_AUTO_REFRESH_TIMEOUT_MS) {
+                val effectiveStallTimeoutMs = currentMidPlaybackStallTimeoutMs()
+                if (_videoSize.value.first > 0 && sinceLastFrameMs >= effectiveStallTimeoutMs) {
                     triggerStallAutoRefresh(REASON_FROZEN_FRAME_STALL)
                     break
                 }
 
                 if (!shouldRunFrameWatchdogLoop()) break
 
-                val remainingToStallMs = STALL_AUTO_REFRESH_TIMEOUT_MS - sinceLastFrameMs
+                val remainingToStallMs = effectiveStallTimeoutMs - sinceLastFrameMs
                 val nextDelayMs = if (_videoSize.value.first > 0 &&
                     remainingToStallMs in 1L until STALL_WATCHDOG_POLL_INTERVAL_MS
                 ) {
@@ -856,7 +884,9 @@ class StreamPlayerController internal constructor(
         val previousCandidateIndex = activeCandidateIndex
 
         hasEnteredReadyForAttempt = false
+        readyEnteredAtMs = -1L
         hasRenderedFirstFrameForAttempt.set(false)
+        flvInPlaceRecoveryActive.set(false)
         smoothRenderStartedAtMs = -1L
         lastVideoFrameAtMs = clockMs()
 
@@ -969,7 +999,8 @@ class StreamPlayerController internal constructor(
             val flvDataSourceFactory = SeamlessFlvRenewalDataSource.Factory(
                 callFactory = callFactory,
                 initialStream = effectiveStream,
-                onRenewStream = guardedRenewer
+                onRenewStream = guardedRenewer,
+                inPlaceRecoveryActive = flvInPlaceRecoveryActive
             )
             val mediaItem = MediaItem.Builder()
                 .setUri(Uri.parse(candidate.url))
@@ -1020,8 +1051,13 @@ class StreamPlayerController internal constructor(
             return
         }
 
-        // 2. Automatic CDN candidate failover (HTTP 403/404/network stall or format fallback FLV -> HLS)
-        if (activeCandidateIndex + 1 < activeCandidates.size) {
+        val playedHealthilyLongEnough = hasEnteredReadyForAttempt &&
+            readyEnteredAtMs >= 0L &&
+            (clockMs() - readyEnteredAtMs) > STALE_CANDIDATE_SKIP_THRESHOLD_MS
+        val skipStaleCandidates = playedHealthilyLongEnough && onRenewCallback != null
+
+        // 2. Automatic CDN candidate failover (skip stale cached candidates if active stream already played > 20s)
+        if (!skipStaleCandidates && activeCandidateIndex + 1 < activeCandidates.size) {
             activeCandidateIndex += 1
             prepareCurrentCandidate(stream)
             return
@@ -1095,6 +1131,8 @@ class StreamPlayerController internal constructor(
     companion object {
         private const val MAX_CONTROLLER_RENEW_ATTEMPTS = 2
         internal const val STALL_AUTO_REFRESH_TIMEOUT_MS = 2_000L
+        internal const val IN_PLACE_RECOVERY_STALL_TIMEOUT_MS = 5_500L
+        internal const val STALE_CANDIDATE_SKIP_THRESHOLD_MS = 20_000L
         internal const val INITIAL_CONNECT_STALL_TIMEOUT_MS = 6_000L
         internal const val STALL_WATCHDOG_POLL_INTERVAL_MS = 250L
         internal const val STALL_NOTICE_CLEAR_DELAY_MS = 2_500L
