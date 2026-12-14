@@ -266,6 +266,7 @@ class RealStreamUiBridge(
                 messages = incomingDanmakuFlow,
                 config = danmakuConfig,
                 isPaused = isDanmakuPaused,
+                onActiveStateChanged = { active -> setDanmakuActiveWork(active) },
                 modifier = Modifier.fillMaxSize()
             )
         }
@@ -349,6 +350,13 @@ class RealStreamUiBridge(
         }
 
         // Observe active ExoPlayer video track frame rate for 120fps vs <=65fps LTPO step-down awareness
+        appScope.launch {
+            playerController.videoFrameRate.collect { fps ->
+                if (fps > 0f) {
+                    setActiveVideoFrameRate(fps)
+                }
+            }
+        }
         appScope.launch {
             playerController.exoPlayer.collectLatest { exo ->
                 if (exo == null) return@collectLatest
@@ -1188,6 +1196,13 @@ class RealStreamUiBridge(
     override fun onTrimMemory(level: Int) {
         val _ = runCatching {
             NetworkClientFactory.apiClient.connectionPool.evictAll()
+        }
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
+            (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN && _liveRoomState.value.room == null)
+        ) {
+            bilibiliExtractor.clearMemoryCaches()
+            huyaExtractor.clearMemoryCaches()
+            douyuExtractor.clearMemoryCaches()
         }
         if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN && _liveRoomState.value.room == null) {
             _liveChatMessages.value = emptyList()
