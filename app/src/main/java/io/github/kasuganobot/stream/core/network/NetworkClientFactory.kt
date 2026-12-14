@@ -134,17 +134,28 @@ object NetworkClientFactory {
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
 
+    private val HDSLB_WIDTH_WEBP_SUFFIX_REGEX = Regex("""@(\d+)w(?:_\d+h(?:_1c)?)?\.webp$""", RegexOption.IGNORE_CASE)
+
     fun normalizeImageUrl(raw: String, widthPx: Int = 480): String {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return ""
+        val targetWidth = widthPx.coerceAtLeast(64)
         val https = when {
             trimmed.startsWith("//") -> "https:$trimmed"
             trimmed.startsWith("http://") -> "https://" + trimmed.removePrefix("http://")
             else -> trimmed
         }
-        return when {
-            https.contains("hdslb.com") && !https.contains("@") -> "${https}@${widthPx}w.webp"
-            else -> https
+        if (!https.contains("hdslb.com")) return https
+        if (!https.contains("@")) {
+            return "${https}@${targetWidth}w.webp"
         }
+        val match = HDSLB_WIDTH_WEBP_SUFFIX_REGEX.find(https)
+        if (match != null) {
+            val existingWidth = match.groupValues[1].toIntOrNull()
+            if (existingWidth != null && targetWidth < existingWidth) {
+                return https.replaceRange(match.range, "@${targetWidth}w.webp")
+            }
+        }
+        return https
     }
 }

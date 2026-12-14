@@ -3,6 +3,7 @@ package io.github.kasuganobot.stream
 import android.app.PictureInPictureParams
 import android.content.Intent
 import android.content.res.Configuration
+import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
 import android.util.Rational
@@ -13,8 +14,13 @@ import androidx.lifecycle.lifecycleScope
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.RoomInputParser
 import io.github.kasuganobot.stream.di.RealStreamUiBridge
+import io.github.kasuganobot.stream.ui.DisplayRefreshPolicy
 import io.github.kasuganobot.stream.ui.PureStreamRootApp
+import kotlin.math.abs
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -22,10 +28,21 @@ class MainActivity : ComponentActivity() {
     private val bridge: RealStreamUiBridge
         get() = (application as PureStreamApp).uiBridge
 
+    private data class PiPParamsSnapshot(
+        val shouldAutoEnter: Boolean,
+        val videoSize: Pair<Int, Int>,
+        val sourceRectHint: Rect?
+    )
+
+    private var lastAppliedPiPSnapshot: PiPParamsSnapshot? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
 
+        bridge.onApplyDisplayRefreshPolicy = { policy ->
+            applyDisplayRefreshPolicy(policy)
+        }
         bridge.onApplyHighRefreshRate = { enabled ->
             applyPreferredHighRefreshRate(enabled)
         }
@@ -36,18 +53,52 @@ class MainActivity : ComponentActivity() {
             startActivity(installIntent)
         }
 
-        applyPreferredHighRefreshRate(bridge.preferences.value.highRefreshRate)
+        applyDisplayRefreshPolicy(bridge.displayRefreshPolicy.value)
 
-        // Keep Android 12-17 Auto-PiP PictureInPictureParams synced with active playback state
+        // Reactively apply 3-state adaptive LTPO refresh rate policy
         lifecycleScope.launch {
-            bridge.liveRoomState.collectLatest { state ->
-                updateAutoPiPParams(
-                    shouldAutoEnter = bridge.preferences.value.autoPiP &&
-                        state.room != null &&
-                        (state.isPlaying || state.isBuffering),
-                    videoSize = state.videoSize
+            bridge.displayRefreshPolicy.collectLatest { policy ->
+                applyDisplayRefreshPolicy(policy)
+            }
+        }
+
+        // Keep Android 12-17 Auto-PiP PictureInPictureParams synced strictly on distinct playback/geometry changes
+        // (eliminating the 50/sec Binder IPC storm from chat & popularity ticks)
+        lifecycleScope.launch {
+            val autoPiPFlow = bridge.preferences
+                .map { it.autoPiP }
+                .distinctUntilChanged()
+            val activeVideoFlow = bridge.liveRoomState
+                .map { state ->
+                    val isActivePlayback = state.room != null && (state.isPlaying || state.isBuffering)
+                    isActivePlayback to state.videoSize
+                }
+                .distinctUntilChanged()
+
+            combine(
+                autoPiPFlow,
+                activeVideoFlow,
+                bridge.videoBoundsInWindow
+            ) { autoPiP, (isActivePlayback, videoSize), videoBounds ->
+                PiPParamsSnapshot(
+                    shouldAutoEnter = autoPiP && isActivePlayback,
+                    videoSize = videoSize,
+                    sourceRectHint = videoBounds
+                        ?.takeIf { isActivePlayback && !it.isEmpty && it.width() > 0 && it.height() > 0 }
+                        ?.let { Rect(it) }
                 )
             }
+                .distinctUntilChanged()
+                .collectLatest { snapshot ->
+                    if (snapshot != lastAppliedPiPSnapshot) {
+                        lastAppliedPiPSnapshot = snapshot
+                        updateAutoPiPParams(
+                            shouldAutoEnter = snapshot.shouldAutoEnter,
+                            videoSize = snapshot.videoSize,
+                            sourceRectHint = snapshot.sourceRectHint
+                        )
+                    }
+                }
         }
 
         handleDeepLinkIntent(intent)
@@ -112,7 +163,8 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        if (bridge.onApplyHighRefreshRate != null && !isChangingConfigurations) {
+        if (!isChangingConfigurations) {
+            bridge.onApplyDisplayRefreshPolicy = null
             bridge.onApplyHighRefreshRate = null
             bridge.onEnterPiP = null
             bridge.onLaunchIntent = null
@@ -131,11 +183,18 @@ class MainActivity : ComponentActivity() {
         return Rational(16, 9)
     }
 
-    private fun updateAutoPiPParams(shouldAutoEnter: Boolean, videoSize: Pair<Int, Int>) {
+    private fun updateAutoPiPParams(
+        shouldAutoEnter: Boolean,
+        videoSize: Pair<Int, Int>,
+        sourceRectHint: Rect? = null
+    ) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             try {
                 val builder = PictureInPictureParams.Builder()
                     .setAspectRatio(buildPiPRational(videoSize))
+                if (sourceRectHint != null && !sourceRectHint.isEmpty) {
+                    builder.setSourceRectHint(sourceRectHint)
+                }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     builder.setAutoEnterEnabled(shouldAutoEnter)
                     builder.setSeamlessResizeEnabled(true)
@@ -150,9 +209,13 @@ class MainActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             try {
                 val state = bridge.liveRoomState.value
+                val videoRect = bridge.videoBoundsInWindow.value
                 val params = PictureInPictureParams.Builder()
                     .setAspectRatio(buildPiPRational(state.videoSize))
                     .apply {
+                        if (videoRect != null && !videoRect.isEmpty) {
+                            setSourceRectHint(videoRect)
+                        }
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                             setSeamlessResizeEnabled(true)
                         }
@@ -164,11 +227,22 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /**
-     * Votes for the highest display refresh rate (120Hz / 144Hz / 165Hz) on Android 17 LTPO & multi-mode screens,
-     * or drops back to 60Hz power-saving rate when toggled off (including single-physical-mode LTPO panels).
-     */
     fun applyPreferredHighRefreshRate(enabled: Boolean) {
+        applyDisplayRefreshPolicy(
+            if (enabled) DisplayRefreshPolicy.HIGH_120HZ else DisplayRefreshPolicy.SAVER_60HZ
+        )
+    }
+
+    /**
+     * Applies the 3-state adaptive LTPO refresh rate policy:
+     * - [DisplayRefreshPolicy.HIGH_120HZ]: Selects highest same-resolution display mode (120Hz / 144Hz / 165Hz).
+     * - [DisplayRefreshPolicy.ADAPTIVE_VIDEO_60HZ]: 100% seamless-only LTPO step-down — ONLY switches
+     *   `preferredDisplayModeId` if API 31+ `active.alternativeRefreshRates` confirms seamless switching
+     *   (zero black blink on non-seamless dual-mode OLEDs!); otherwise keeps `preferredDisplayModeId = 0`
+     *   and votes `preferredRefreshRate = 60f` for hardware VRR panels.
+     * - [DisplayRefreshPolicy.SAVER_60HZ]: Explicit user 60Hz power-saving setting.
+     */
+    fun applyDisplayRefreshPolicy(policy: DisplayRefreshPolicy) {
         val currentDisplay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             display
         } else {
@@ -182,24 +256,56 @@ class MainActivity : ComponentActivity() {
             it.physicalWidth == active.physicalWidth && it.physicalHeight == active.physicalHeight
         }
 
-        val params = window.attributes
-        if (enabled) {
-            val highest = sameResModes.maxByOrNull { it.refreshRate } ?: active
-            params.preferredDisplayModeId = highest.modeId
-            params.preferredRefreshRate = highest.refreshRate
-        } else {
-            val sixtyHzMode = sameResModes
-                .filter { it.refreshRate <= 62f }
-                .maxByOrNull { it.refreshRate }
-            if (sixtyHzMode != null) {
-                params.preferredDisplayModeId = sixtyHzMode.modeId
-                params.preferredRefreshRate = sixtyHzMode.refreshRate
-            } else {
-                // Single physical LTPO mode (e.g. Android 17 120Hz panel supporting [120, 60, 40, 30, 24] render rates)
-                params.preferredDisplayModeId = 0
-                params.preferredRefreshRate = 60f
+        val targetModeId: Int
+        val targetRefreshRate: Float
+
+        when (policy) {
+            DisplayRefreshPolicy.HIGH_120HZ -> {
+                val highest = sameResModes.maxByOrNull { it.refreshRate } ?: active
+                targetModeId = highest.modeId
+                targetRefreshRate = highest.refreshRate
+            }
+
+            DisplayRefreshPolicy.ADAPTIVE_VIDEO_60HZ -> {
+                val sixtyHzMode = sameResModes
+                    .filter { it.refreshRate in 58f..62f }
+                    .maxByOrNull { it.refreshRate }
+                if (sixtyHzMode != null &&
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                    (sixtyHzMode.modeId == active.modeId ||
+                        active.alternativeRefreshRates.any { abs(it - sixtyHzMode.refreshRate) < 1.0f })
+                ) {
+                    targetModeId = sixtyHzMode.modeId
+                    targetRefreshRate = sixtyHzMode.refreshRate
+                } else {
+                    // Single-mode LTPO VRR panel OR non-seamless dual-mode OLED:
+                    // never switch physical modeId (zero black blink), vote 60fps render rate instead.
+                    targetModeId = 0
+                    targetRefreshRate = 60f
+                }
+            }
+
+            DisplayRefreshPolicy.SAVER_60HZ -> {
+                val sixtyHzMode = sameResModes
+                    .filter { it.refreshRate in 50f..62f }
+                    .maxByOrNull { it.refreshRate }
+                if (sixtyHzMode != null) {
+                    targetModeId = sixtyHzMode.modeId
+                    targetRefreshRate = sixtyHzMode.refreshRate
+                } else {
+                    targetModeId = 0
+                    targetRefreshRate = 60f
+                }
             }
         }
-        window.attributes = params
+
+        val params = window.attributes
+        if (params.preferredDisplayModeId != targetModeId ||
+            abs(params.preferredRefreshRate - targetRefreshRate) > 0.05f
+        ) {
+            params.preferredDisplayModeId = targetModeId
+            params.preferredRefreshRate = targetRefreshRate
+            window.attributes = params
+        }
     }
 }

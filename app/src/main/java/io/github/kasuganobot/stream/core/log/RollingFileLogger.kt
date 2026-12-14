@@ -14,9 +14,12 @@ import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.ExperimentalForInheritanceCoroutinesApi
+import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.onSubscription
 
 enum class LogLevel(val shortCode: String, val label: String, val priority: Int) {
     DEBUG("D", "DEBUG", 1),
@@ -77,6 +80,9 @@ class RollingFileLogger(
     private val idGenerator = AtomicLong(0L)
     private val ringLock = Any()
     private val ringBuffer = ArrayDeque<LogEntry>(ringBufferCapacity + 1)
+    private var cachedSnapshot: List<LogEntry> = emptyList()
+    private var snapshotDirty: Boolean = false
+    internal val snapshotAllocationCount = AtomicLong(0L)
 
     private val fileLock = Any()
     private val writeQueue = LinkedBlockingQueue<ByteArray>(WRITE_QUEUE_CAPACITY)
@@ -88,11 +94,45 @@ class RollingFileLogger(
     private var prevBytesCount: Long = 0L
     private var currentBytesCount: Long = 0L
 
-    private val _entries = MutableStateFlow<List<LogEntry>>(emptyList())
-    val entries: StateFlow<List<LogEntry>> = _entries.asStateFlow()
+    private val _liveEntries = MutableStateFlow<List<LogEntry>>(emptyList())
+
+    /**
+     * Zero-allocation lazy [StateFlow] view over the in-memory ring buffer:
+     * - Allocates `ringBuffer.toList()` during [log] ONLY when `_liveEntries.subscriptionCount.value > 0`
+     *   (i.e. while `DiagnosticLogSheet` is open).
+     * - Lazily computes and caches `ringBuffer.toList()` under [ringLock] when [value] is queried synchronously.
+     */
+    @OptIn(ExperimentalForInheritanceCoroutinesApi::class)
+    val entries: StateFlow<List<LogEntry>> = object : StateFlow<List<LogEntry>> {
+        override val value: List<LogEntry>
+            get() = synchronized(ringLock) { currentSnapshotLocked() }
+
+        override val replayCache: List<List<LogEntry>>
+            get() = listOf(value)
+
+        override suspend fun collect(collector: FlowCollector<List<LogEntry>>): Nothing {
+            synchronized(ringLock) {
+                _liveEntries.value = currentSnapshotLocked()
+            }
+            _liveEntries.onSubscription {
+                synchronized(ringLock) {
+                    _liveEntries.value = currentSnapshotLocked()
+                }
+            }.collect(collector)
+        }
+    }
 
     private val _totalSizeBytes = MutableStateFlow(0L)
     val totalSizeBytes: StateFlow<Long> = _totalSizeBytes.asStateFlow()
+
+    private fun currentSnapshotLocked(): List<LogEntry> {
+        if (snapshotDirty) {
+            snapshotAllocationCount.incrementAndGet()
+            cachedSnapshot = ringBuffer.toList()
+            snapshotDirty = false
+        }
+        return cachedSnapshot
+    }
 
     private val writerExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "PureStream-LogWriter").apply {
@@ -174,7 +214,15 @@ class RollingFileLogger(
                 ringBuffer.removeFirst()
             }
             ringBuffer.addLast(entry)
-            _entries.value = ringBuffer.toList()
+            if (_liveEntries.subscriptionCount.value > 0) {
+                snapshotAllocationCount.incrementAndGet()
+                val snapshot = ringBuffer.toList()
+                cachedSnapshot = snapshot
+                snapshotDirty = false
+                _liveEntries.value = snapshot
+            } else {
+                snapshotDirty = true
+            }
         }
 
         if (closed.get()) return entry
@@ -332,7 +380,9 @@ class RollingFileLogger(
         }
         synchronized(ringLock) {
             ringBuffer.clear()
-            _entries.value = emptyList()
+            cachedSnapshot = emptyList()
+            snapshotDirty = false
+            _liveEntries.value = emptyList()
         }
     }
 
@@ -470,7 +520,11 @@ class RollingFileLogger(
                         for (item in parsed) {
                             ringBuffer.addLast(item)
                         }
-                        _entries.value = ringBuffer.toList()
+                        cachedSnapshot = emptyList()
+                        snapshotDirty = ringBuffer.isNotEmpty()
+                        if (_liveEntries.subscriptionCount.value > 0) {
+                            _liveEntries.value = currentSnapshotLocked()
+                        }
                     }
                 }
             }

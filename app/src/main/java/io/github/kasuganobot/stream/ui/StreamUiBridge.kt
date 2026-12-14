@@ -1,5 +1,6 @@
 package io.github.kasuganobot.stream.ui
 
+import android.graphics.Rect
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.material3.MaterialTheme
@@ -58,6 +59,27 @@ sealed interface UiUpdateState {
         val isPrivateOrNotFound: Boolean = false
     ) : UiUpdateState
 }
+
+/**
+ * 3-state adaptive LTPO / high-refresh display policy:
+ * - [HIGH_120HZ]: Full 120Hz+ smoothness while browsing UI, player chrome/sheets open, >65fps video, or danmaku flying.
+ * - [ADAPTIVE_VIDEO_60HZ]: Seamless-only 60Hz step-down during steady fullscreen/PiP <=65fps video-only playback (after 3.5s quiet debounce).
+ * - [SAVER_60HZ]: Explicit 60Hz power-saving lock when user turns off 120Hz in Settings.
+ */
+enum class DisplayRefreshPolicy {
+    HIGH_120HZ,
+    ADAPTIVE_VIDEO_60HZ,
+    SAVER_60HZ
+}
+
+private val EmptyDanmakuMessagesStateFlow: StateFlow<List<DanmakuMessage>> =
+    MutableStateFlow(emptyList())
+
+private val DefaultDisplayRefreshPolicyStateFlow: StateFlow<DisplayRefreshPolicy> =
+    MutableStateFlow(DisplayRefreshPolicy.HIGH_120HZ)
+
+private val EmptyVideoBoundsStateFlow: StateFlow<Rect?> =
+    MutableStateFlow(null)
 
 /**
  * Complete reactive playback, decoder, recording, and live chat state for [LiveRoomScreen].
@@ -136,8 +158,27 @@ interface StreamUiBridge {
     val liveRoomState: StateFlow<LiveRoomUiState>
 
     /**
-     * Optional real-time danmaku stream for the live chat ring buffer.
-     * Callers may emit messages here and/or populate [LiveRoomUiState.chatMessages].
+     * Coalesced, 200-capacity live chat history stream decoupled from [liveRoomState]
+     * so fullscreen / PiP / video player chrome experience 0 recompositions from chat traffic.
+     */
+    val liveChatMessages: StateFlow<List<DanmakuMessage>>
+        get() = EmptyDanmakuMessagesStateFlow
+
+    /**
+     * Reactive 3-state display refresh policy computed from user preference, cinema video-only state,
+     * active flying danmaku, and video stream FPS.
+     */
+    val displayRefreshPolicy: StateFlow<DisplayRefreshPolicy>
+        get() = DefaultDisplayRefreshPolicyStateFlow
+
+    /**
+     * Current window-space bounds of the active video viewport used for smooth Android 12–17 PiP `sourceRectHint`.
+     */
+    val videoBoundsInWindow: StateFlow<Rect?>
+        get() = EmptyVideoBoundsStateFlow
+
+    /**
+     * Optional real-time danmaku stream for the 120Hz [DanmakuStage] overlay.
      */
     val incomingDanmakuFlow: Flow<DanmakuMessage>
         get() = emptyFlow()
@@ -188,9 +229,14 @@ interface StreamUiBridge {
     fun toggleRecording()
     fun enterPictureInPicture()
 
-    // --- App Lifecycle Callbacks ---
+    // --- App Lifecycle & Adaptive LTPO / Memory Trim Callbacks ---
     fun onAppForegrounded() {}
     fun onAppBackgrounded(inPiP: Boolean) {}
+    fun onTrimMemory(level: Int) {}
+    fun setCinemaVideoOnlyState(active: Boolean) {}
+    fun setDanmakuActiveWork(active: Boolean) {}
+    fun setActiveVideoFrameRate(fps: Float) {}
+    fun updateVideoBoundsInWindow(bounds: Rect?) {}
 
     // --- Preferences, High Refresh Rate, Auth, Backup & Update Actions ---
     fun updatePreferences(transform: (AppPreferences) -> AppPreferences)
@@ -227,6 +273,7 @@ class PreviewStreamUiBridge(
     override val searchHistory = MutableStateFlow<List<String>>(emptyList())
     override val recordings = MutableStateFlow<List<RecordedVideoItem>>(emptyList())
     override val liveRoomState = MutableStateFlow(LiveRoomUiState())
+    override val liveChatMessages = MutableStateFlow<List<DanmakuMessage>>(emptyList())
     override val updateState = MutableStateFlow<UiUpdateState>(UiUpdateState.Idle)
     private val exploreRooms = initialExplore
 
@@ -337,6 +384,7 @@ class PreviewStreamUiBridge(
             title = "${platform.shortName} 直播间 #$roomId",
             streamerName = "主播 $roomId"
         )
+        liveChatMessages.value = emptyList()
         liveRoomState.value = liveRoomState.value.copy(
             room = target,
             isPlaying = true,
@@ -345,6 +393,7 @@ class PreviewStreamUiBridge(
     }
 
     override fun closeLiveRoom() {
+        liveChatMessages.value = emptyList()
         liveRoomState.value = LiveRoomUiState()
     }
 

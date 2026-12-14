@@ -112,7 +112,6 @@ import io.github.kasuganobot.stream.ui.components.PlatformAsyncImage
 import io.github.kasuganobot.stream.ui.components.PlatformBrandPill
 import io.github.kasuganobot.stream.ui.components.UiFormatters
 import io.github.kasuganobot.stream.ui.theme.brandColor
-import io.github.kasuganobot.stream.ui.theme.findActivity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -524,12 +523,11 @@ fun ProfileSettingsScreen(
 
             SettingsSwitchRow(
                 title = "120Hz 高刷屏幕适配",
-                subtitle = "开启最高屏幕刷新率以获得丝滑 120fps 弹幕与动画体验",
+                subtitle = "开启最高屏幕刷新率以获得丝滑 120fps 弹幕与动画体验（纯享全屏无弹幕时自动 LTPO 无感降频省电）",
                 checked = preferences.highRefreshRate,
                 onCheckedChange = { enabled ->
                     bridge.updatePreferences { it.copy(highRefreshRate = enabled) }
                     bridge.applyHighRefreshRate(enabled)
-                    applyWindowHighRefreshMode(context.findActivity(), enabled)
                 }
             )
 
@@ -685,33 +683,6 @@ internal fun formatAccountLoginSubtitle(
     supportsQr || platform == Platform.HUYA || platform == Platform.DOUYU || platform == Platform.BILIBILI ->
         "未登录 · 支持 App 扫码 / 网页登录"
     else -> "未登录 · 支持 App 扫码 / 网页登录"
-}
-
-private fun applyWindowHighRefreshMode(activity: android.app.Activity?, enabled: Boolean) {
-    if (activity == null) return
-    val display = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-        activity.display
-    } else {
-        @Suppress("DEPRECATION")
-        activity.windowManager.defaultDisplay
-    } ?: return
-
-    val active = display.mode
-    val candidates = display.supportedModes.filter {
-        it.physicalWidth == active.physicalWidth && it.physicalHeight == active.physicalHeight
-    }
-    val target = if (enabled) {
-        candidates.maxByOrNull { it.refreshRate }
-    } else {
-        candidates.minByOrNull { it.refreshRate }
-    } ?: return
-
-    val attrs = activity.window.attributes
-    if (attrs.preferredDisplayModeId != target.modeId) {
-        attrs.preferredDisplayModeId = target.modeId
-        attrs.preferredRefreshRate = target.refreshRate
-        activity.window.attributes = attrs
-    }
 }
 
 @Composable
@@ -871,6 +842,7 @@ fun RecordingsSheet(
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
+    @Suppress("DEPRECATION")
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var pendingDelete by remember { mutableStateOf<RecordedVideoItem?>(null) }
 
@@ -1059,6 +1031,7 @@ fun HistorySheet(
     onClearHistory: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    @Suppress("DEPRECATION")
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -1187,6 +1160,7 @@ fun UpdateSheet(
 ) {
     val preferences by bridge.preferences.collectAsState()
     val updateState by bridge.updateState.collectAsState()
+    @Suppress("DEPRECATION")
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     var tokenInput by remember(preferences.githubToken) { mutableStateOf(preferences.githubToken) }
@@ -1274,6 +1248,7 @@ fun UpdateSheet(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                        @Suppress("DEPRECATION")
                         OutlinedTextField(
                             value = tokenInput,
                             onValueChange = { newVal ->
