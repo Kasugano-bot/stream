@@ -3,14 +3,24 @@ package io.github.kasuganobot.stream.platform.huya
 import io.github.kasuganobot.stream.core.model.DanmakuEvent
 import io.github.kasuganobot.stream.core.model.DanmakuType
 import io.github.kasuganobot.stream.core.model.LiveStatus
+import io.github.kasuganobot.stream.core.model.StreamFormat
+import io.github.kasuganobot.stream.core.model.StreamQuality
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.PI
 
 class HuyaProtocolUnitTest {
@@ -175,7 +185,8 @@ class HuyaProtocolUnitTest {
             rawToken = rawWupToken,
             nowMs = fixedNowMs,
             randomDouble1 = 0.25,
-            randomDouble2 = 0.5
+            randomDouble2 = 0.5,
+            extendShortWsTime = false
         )
 
         val expectedSeqId = presenterUid + fixedNowMs
@@ -193,6 +204,8 @@ class HuyaProtocolUnitTest {
         assertEquals("gctex", parsedParams["fs"])
         assertEquals("0", parsedParams["t"])
         assertEquals(expectedConvertUid.toString(), parsedParams["u"])
+        assertEquals("2401090219", parsedParams["sv"])
+        assertEquals(fixedNowMs.toString(), parsedParams["sdk_sid"])
         // Ensure fm was NOT double-encoded (%253D)
         assertFalse(signedPc.contains("%253D", ignoreCase = true))
         assertTrue(signedPc.contains("fm=RFdxOEJjSjNoNkRKdDZUWV8kMF8kMV8kMl8kMw%3D%3D"))
@@ -208,16 +221,27 @@ class HuyaProtocolUnitTest {
         assertTrue(originUrl.endsWith("&codec=264"))
         assertFalse("Origin URL must NEVER include ratio parameter", originUrl.contains("ratio="))
 
-        // Verify positive bitrate appends &ratio=4000
+        // Verify positive bitrate appends &ratio=4000 when different from defaultBitrate
         val hdUrl = HuyaAntiCodeSigner.buildSignedFlvUrl(
             baseFlvUrl = "http://tx.flv.huya.com/src",
             streamName = streamName,
             signedAntiCode = signedPc,
-            bitrate = 4000
+            bitrate = 4000,
+            defaultBitrate = 20000
         )
         assertTrue(hdUrl.endsWith("&codec=264&ratio=4000"))
 
-        // Verify hysdk-m (t=103) mobile fallback uses raw presenterUid + uid & uuid
+        // Verify bitrate == defaultBitrate omits &ratio= completely
+        val defaultRateUrl = HuyaAntiCodeSigner.buildSignedFlvUrl(
+            baseFlvUrl = "http://tx.flv.huya.com/src",
+            streamName = streamName,
+            signedAntiCode = signedPc,
+            bitrate = 20000,
+            defaultBitrate = 20000
+        )
+        assertFalse("bitrate == defaultBitrate must omit ratio=", defaultRateUrl.contains("ratio="))
+
+        // Verify tars_mp (t=102) web fallback uses matched ctype=tars_mp&t=102 and +24h wsTime
         val fallbackAnti = HuyaAntiCodeSigner.buildWebFallbackAntiCode(
             streamName = streamName,
             presenterUid = presenterUid,
@@ -227,10 +251,10 @@ class HuyaProtocolUnitTest {
             randomDouble2 = 0.2
         )
         val fallbackParams = HuyaAntiCodeSigner.parseQueryParams(fallbackAnti)
-        assertEquals("hysdk-m", fallbackParams["ctype"])
-        assertEquals("103", fallbackParams["t"])
-        assertEquals(presenterUid.toString(), fallbackParams["uid"])
-        assertNotNull(fallbackParams["uuid"])
+        assertEquals("tars_mp", fallbackParams["ctype"])
+        assertEquals("102", fallbackParams["t"])
+        assertEquals(expectedConvertUid.toString(), fallbackParams["u"])
+        assertEquals(((fixedNowMs / 1000L) + 86_400L).toString(16), fallbackParams["wsTime"])
     }
 
     @Test
@@ -390,5 +414,235 @@ class HuyaProtocolUnitTest {
 
         val popEvents = HuyaDanmakuClient.decodeIncomingFrame(frame8006)
         assertEquals(listOf(DanmakuEvent.Popularity(3_456_789L)), popEvents)
+    }
+
+    @Test
+    fun antiCutoff_wupForcesMatchedPcExeExtends300sWsTimeTo24hAndUnlocksImgplusOrigin() {
+        val nowMs = 1_797_247_497_000L
+        val nowSec = nowMs / 1000L
+        val short300sHex = (nowSec + 300L).toString(16) // ~5-minute WUP wsTime from real phone log
+        val expected24hHex = (nowSec + 86_400L).toString(16)
+        val presenterUid = 1_867_489_698L
+        val streamName = "1867489698-1867489698-8020807178526916608-3735102852-10057-A-0-1"
+
+        // WUP token returning ctype=huya_webh5 WITHOUT &t= and short 300s wsTime
+        val mismatchedWupToken =
+            "wsSecret=short&wsTime=$short300sHex&fm=RFdxOEJjSjNoNkRKdDZUWV8kMF8kMV8kMl8kMw%3D%3D&ctype=huya_webh5&fs=gctex"
+
+        // 1) When forcePcExe = true (WUP paired with HYSDK_UA), ctype=huya_pc_exe&t=0 + 24h wsTime
+        val wupSigned = HuyaAntiCodeSigner.buildAntiCode(
+            streamName = streamName,
+            presenterUid = presenterUid,
+            rawToken = mismatchedWupToken,
+            nowMs = nowMs,
+            forcePcExe = true
+        )
+        val wupParams = HuyaAntiCodeSigner.parseQueryParams(wupSigned)
+        assertEquals("huya_pc_exe", wupParams["ctype"])
+        assertEquals("0", wupParams["t"])
+        assertEquals(expected24hHex, wupParams["wsTime"])
+        assertEquals("2401090219", wupParams["sv"])
+        assertEquals(nowMs.toString(), wupParams["sdk_sid"])
+
+        // 2) When forcePcExe = false, ctype=huya_webh5 maps to t=100 (NEVER ctype=huya_webh5&t=0!)
+        val webH5Signed = HuyaAntiCodeSigner.buildAntiCode(
+            streamName = streamName,
+            presenterUid = presenterUid,
+            rawToken = mismatchedWupToken,
+            nowMs = nowMs,
+            forcePcExe = false
+        )
+        val webH5Params = HuyaAntiCodeSigner.parseQueryParams(webH5Signed)
+        assertEquals("huya_webh5", webH5Params["ctype"])
+        assertEquals("100", webH5Params["t"])
+        assertEquals(expected24hHex, webH5Params["wsTime"])
+
+        assertEquals("huya_live" to 100L, HuyaAntiCodeSigner.resolveMatchedPlatform("huya_live", null))
+        assertEquals("tars_mp" to 102L, HuyaAntiCodeSigner.resolveMatchedPlatform("tars_mp", "0"))
+        assertEquals("tars_mobile" to 103L, HuyaAntiCodeSigner.resolveMatchedPlatform("hysdk-m", null))
+
+        // 3) -imgplus Origin unlock: stripped for bitrate == 0 or defaultBitrate when >=4000 tier exists,
+        //    preserved on <4000 mobile-only streams!
+        val pcQualities = listOf(
+            StreamQuality(id = "0", name = "原画 · 蓝光20M", bitrate = 0, sortOrder = 0),
+            StreamQuality(id = "8000", name = "蓝光8M", bitrate = 8000, sortOrder = 1),
+            StreamQuality(id = "4000", name = "蓝光4M", bitrate = 4000, sortOrder = 2),
+            StreamQuality(id = "2000", name = "超清", bitrate = 2000, sortOrder = 3)
+        )
+        val mobileOnlyQualities = listOf(
+            StreamQuality(id = "0", name = "原画", bitrate = 0, sortOrder = 0),
+            StreamQuality(id = "2000", name = "超清", bitrate = 2000, sortOrder = 1),
+            StreamQuality(id = "500", name = "流畅", bitrate = 500, sortOrder = 2)
+        )
+        val rawImgPlusName = "${streamName}-imgplus"
+
+        assertEquals(
+            streamName,
+            HuyaAntiCodeSigner.resolveEffectiveStreamName(rawImgPlusName, 0, 20000, pcQualities)
+        )
+        assertEquals(
+            streamName,
+            HuyaAntiCodeSigner.resolveEffectiveStreamName(rawImgPlusName, 20000, 20000, pcQualities)
+        )
+        assertEquals(
+            rawImgPlusName,
+            HuyaAntiCodeSigner.resolveEffectiveStreamName(rawImgPlusName, 4000, 20000, pcQualities)
+        )
+        assertEquals(
+            rawImgPlusName,
+            HuyaAntiCodeSigner.resolveEffectiveStreamName(rawImgPlusName, 0, 2000, mobileOnlyQualities)
+        )
+    }
+
+    @Test
+    fun extractor_filtersP2pCdnsSortsByWebPriorityRateDedups3sSnapshotAndSignsDistinctCandidates() = runBlocking {
+        val profileCalls = AtomicInteger(0)
+        val primaryWupCalls = AtomicInteger(0)
+        val backupWupCalls = AtomicInteger(0)
+        val fakeClockMs = AtomicLong(1_797_248_000_000L)
+
+        val profileRoomJson = """
+            {
+              "status": 200,
+              "data": {
+                "liveStatus": "ON",
+                "realLiveStatus": "ON",
+                "chTopId": 99999999,
+                "subChId": 99999999,
+                "profileInfo": {
+                  "uid": 1867489698,
+                  "yyid": 2120076550,
+                  "nick": "杨齐家丶",
+                  "profileRoom": 60066
+                },
+                "liveData": {
+                  "profileRoom": 60066,
+                  "uid": 11111111,
+                  "bitRate": 20000,
+                  "introduction": "20M真原画防断流测试",
+                  "bitRateInfo": "[{\"sDisplayName\":\"蓝光20M\",\"iBitRate\":0,\"iCodecType\":0},{\"sDisplayName\":\"蓝光4M\",\"iBitRate\":4000,\"iCodecType\":0},{\"sDisplayName\":\"超清\",\"iBitRate\":2000,\"iCodecType\":0}]"
+                },
+                "stream": {
+                  "baseSteamInfoList": [
+                    {"sCdnType": "HY", "iWebPriorityRate": 100, "sFlvUrl": "http://hy.flv.huya.com/src", "sStreamName": "s60066-imgplus", "lChannelId": 99999999, "sFlvAntiCode": "wsTime=1&fm=RFdxOEJjSjNoNkRKdDZUWV8kMF8kMV8kMl8kMw%3D%3D&fs=bgct"},
+                    {"sCdnType": "HUYA", "iWebPriorityRate": 99, "sFlvUrl": "http://huya.flv.huya.com/src", "sStreamName": "s60066-imgplus", "lChannelId": 99999999, "sFlvAntiCode": "wsTime=1&fm=RFdxOEJjSjNoNkRKdDZUWV8kMF8kMV8kMl8kMw%3D%3D&fs=bgct"},
+                    {"sCdnType": "HYZJ", "iWebPriorityRate": 95, "sFlvUrl": "http://hyzj.flv.huya.com/src", "sStreamName": "s60066-imgplus", "lChannelId": 99999999, "sFlvAntiCode": "wsTime=1&fm=RFdxOEJjSjNoNkRKdDZUWV8kMF8kMV8kMl8kMw%3D%3D&fs=bgct"},
+                    {"sCdnType": "TX", "iWebPriorityRate": -1, "sFlvUrl": "http://tx.flv.huya.com/src", "sHlsUrl": "http://tx.hls.huya.com/src", "sStreamName": "s60066-imgplus", "lChannelId": 99999999, "sFlvAntiCode": "wsTime=1&fm=RFdxOEJjSjNoNkRKdDZUWV8kMF8kMV8kMl8kMw%3D%3D&fs=bgct"},
+                    {"sCdnType": "HW", "iWebPriorityRate": 20, "sFlvUrl": "http://hw.flv.huya.com/src", "sHlsUrl": "http://hw.hls.huya.com/src", "sStreamName": "s60066-imgplus", "lChannelId": 99999999, "sFlvAntiCode": "wsTime=1&fm=RFdxOEJjSjNoNkRKdDZUWV8kMF8kMV8kMl8kMw%3D%3D&fs=bgct"},
+                    {"sCdnType": "HS", "iWebPriorityRate": 80, "sFlvUrl": "http://hs.flv.huya.com/src", "sHlsUrl": "http://hs.hls.huya.com/src", "sStreamName": "s60066-imgplus", "lChannelId": 99999999, "sFlvAntiCode": "wsTime=1&fm=RFdxOEJjSjNoNkRKdDZUWV8kMF8kMV8kMl8kMw%3D%3D&fs=bgct"}
+                  ]
+                }
+              }
+            }
+        """.trimIndent()
+
+        val mockClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                when (req.url.host) {
+                    "mp.huya.com" -> {
+                        profileCalls.incrementAndGet()
+                        Response.Builder()
+                            .request(req)
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .body(profileRoomJson.toResponseBody("application/json".toMediaType()))
+                            .build()
+                    }
+                    "wup.huya.com" -> {
+                        primaryWupCalls.incrementAndGet()
+                        // Verify upgraded HTTPS + Origin header (no trailing slash!) + HYSDK_UA 7100007
+                        assertEquals("https", req.url.scheme)
+                        assertEquals("https://www.huya.com", req.header("Origin"))
+                        assertEquals("https://www.huya.com/", req.header("Referer"))
+                        assertEquals(HuyaAntiCodeSigner.HYSDK_UA, req.header("User-Agent"))
+                        // Simulate HTTP 502 on primary WUP to verify seamless failover to snmhuya.yst.aisee.tv
+                        Response.Builder()
+                            .request(req)
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(502)
+                            .message("Bad Gateway")
+                            .body(ByteArray(0).toResponseBody("application/octet-stream".toMediaType()))
+                            .build()
+                    }
+                    "snmhuya.yst.aisee.tv" -> {
+                        backupWupCalls.incrementAndGet()
+                        val shortWsTime = ((fakeClockMs.get() / 1000L) + 300L).toString(16)
+                        val wupToken =
+                            "wsSecret=w&wsTime=$shortWsTime&fm=RFdxOEJjSjNoNkRKdDZUWV8kMF8kMV8kMl8kMw%3D%3D&ctype=huya_webh5&fs=gctex"
+                        val tRsp = HuyaTarsCodec.buildStructPayload(0) { w ->
+                            w.writeString(0, wupToken)
+                            w.writeInt(1, 300) // WUP short 300s expireTime that previously caused 5m refresh cutoff
+                        }
+                        val tupBytes = HuyaTarsCodec.encodeTup3Request(
+                            servantName = "liveui",
+                            funcName = "getCdnTokenInfoEx",
+                            attributes = mapOf("tRsp" to tRsp),
+                            requestId = 1,
+                            status = mapOf("STATUS_RESULT_CODE" to "0")
+                        )
+                        Response.Builder()
+                            .request(req)
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .body(tupBytes.toResponseBody("application/octet-stream".toMediaType()))
+                            .build()
+                    }
+                    else -> throw AssertionError("Unexpected request URL: ${req.url}")
+                }
+            }
+            .build()
+
+        val extractor = HuyaExtractor(
+            authStore = null,
+            httpClient = mockClient,
+            clockMs = { fakeClockMs.get() }
+        )
+
+        // 1) Simulate getRoomDetail + resolvePlayableStream 100ms apart -> MUST share 1 mp.huya.com call!
+        val detail = extractor.getRoomDetail("60066").getOrThrow()
+        assertEquals("1867489698", detail.extraData["presenterUid"]) // profileInfo.uid beat chTopId (99999999)!
+
+        fakeClockMs.addAndGet(100L)
+        val stream = extractor.resolvePlayableStream("60066", preferredQualityId = "0").getOrThrow()
+        assertEquals("Expected 3s snapshot cache to deduplicate 100ms room open burst", 1, profileCalls.get())
+        assertTrue(primaryWupCalls.get() >= 3)
+        assertEquals(primaryWupCalls.get(), backupWupCalls.get())
+
+        // 2) Blacklisted HY / HUYA / HYZJ filtered out; ordered by iWebPriorityRate (80 > 20 > -1)
+        assertEquals(listOf("HS", "HW", "TX"), stream.lines.map { it.id })
+        assertEquals("HS", stream.currentLine.id)
+
+        // 3) Primary URL stripped -imgplus, upgraded to HTTPS, forced ctype=huya_pc_exe&t=0, and 24h TTL
+        assertTrue(stream.url.startsWith("https://hs.flv.huya.com/src/s60066.flv?"))
+        assertTrue(stream.url.contains("ctype=huya_pc_exe"))
+        assertTrue(stream.url.contains("&t=0"))
+        assertFalse(stream.url.contains("ratio="))
+        val expectedExpiresSec = (fakeClockMs.get() / 1000L) + 86_400L
+        assertEquals(expectedExpiresSec, stream.expiresAtEpochSec)
+
+        // 4) Candidates include: 3 primary stripped FLVs + 1 secondary -imgplus FLV fallback + 3 tail HTTPS .m3u8 HLS
+        val flvCandidates = stream.candidateUrls.filter { it.format == StreamFormat.FLV }
+        val hlsCandidates = stream.candidateUrls.filter { it.format == StreamFormat.HLS }
+        assertEquals(4, flvCandidates.size)
+        assertTrue(flvCandidates.last().url.startsWith("https://hs.flv.huya.com/src/s60066-imgplus.flv?"))
+        assertEquals(3, hlsCandidates.size)
+        assertTrue(hlsCandidates.all { it.url.startsWith("https://") && it.url.substringBefore('?').endsWith(".m3u8") })
+        assertEquals(StreamFormat.HLS, stream.candidateUrls.last().format)
+
+        // 5) Every single candidate URL has a distinct single-use seqid!
+        val seqIds = stream.candidateUrls.mapNotNull { cand ->
+            HuyaAntiCodeSigner.parseQueryParams(cand.url.substringAfter('?'))["seqid"]
+        }
+        assertEquals(stream.candidateUrls.size, seqIds.size)
+        assertEquals("Every candidate URL must have a distinct single-use seqid", seqIds.size, seqIds.toSet().size)
+
+        // 6) Advancing clock past 3_000ms refreshes mp.huya.com snapshot
+        fakeClockMs.addAndGet(3_100L)
+        val refreshedDetail = extractor.getRoomDetail("60066").getOrThrow()
+        assertEquals("60066", refreshedDetail.realRoomId)
+        assertEquals(2, profileCalls.get())
     }
 }

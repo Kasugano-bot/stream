@@ -523,6 +523,7 @@ class DouyuExtractor(
                     .build()
 
                 val responseText = executeRawText(request)
+                val streamCookie = if (auth.hasH5Session) auth.cookieHeader else ""
                 return parseH5PlayResponse(
                     bodyText = responseText,
                     inputRoomId = inputRoomId,
@@ -530,7 +531,8 @@ class DouyuExtractor(
                     requestedRate = requestedRate,
                     preferredQualityId = preferredQualityId,
                     preferredLineId = preferredLineId,
-                    nowEpochSec = nowMs / 1000L
+                    nowEpochSec = nowMs / 1000L,
+                    streamCookie = streamCookie
                 )
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
@@ -547,7 +549,8 @@ class DouyuExtractor(
         requestedRate: String,
         preferredQualityId: String?,
         preferredLineId: String?,
-        nowEpochSec: Long = System.currentTimeMillis() / 1000L
+        nowEpochSec: Long = System.currentTimeMillis() / 1000L,
+        streamCookie: String = ""
     ): PlayableStream {
         val root = json.parseToJsonElement(bodyText).jsonObject
         val errCode = root.intField("error") ?: root.intField("code") ?: -1
@@ -558,7 +561,8 @@ class DouyuExtractor(
             ?: throw IOException("Douyu getH5PlayV1 missing data payload")
 
         val resolvedRealRoomId = data.stringField("room_id").trim().ifEmpty { fallbackRealRoomId }
-        val playUrl = extractPlayableUrlFromH5Data(data)
+        val rawPlayUrl = extractRawPlayableUrlFromH5Data(data)
+        val playUrl = applyExpirePatch(rawPlayUrl)
         val qualities = parseMultirates(data)
         val lines = parseAndSortCdns(data)
 
@@ -578,7 +582,27 @@ class DouyuExtractor(
             ?: lines.first()
 
         val format = detectStreamFormat(playUrl)
-        val streamHeaders = buildStreamHeaders(resolvedRealRoomId)
+        val streamHeaders = buildStreamHeaders(resolvedRealRoomId, cookie = streamCookie)
+        val candidateUrls = buildList {
+            add(
+                StreamCandidateUrl(
+                    line = currentLine,
+                    url = playUrl,
+                    format = format,
+                    headers = streamHeaders
+                )
+            )
+            if (playUrl != rawPlayUrl) {
+                add(
+                    StreamCandidateUrl(
+                        line = currentLine,
+                        url = rawPlayUrl,
+                        format = detectStreamFormat(rawPlayUrl),
+                        headers = streamHeaders
+                    )
+                )
+            }
+        }
 
         return PlayableStream(
             platform = Platform.DOUYU,
@@ -589,14 +613,7 @@ class DouyuExtractor(
             currentQuality = currentQuality,
             currentLine = currentLine,
             url = playUrl,
-            candidateUrls = listOf(
-                StreamCandidateUrl(
-                    line = currentLine,
-                    url = playUrl,
-                    format = format,
-                    headers = streamHeaders
-                )
-            ),
+            candidateUrls = candidateUrls,
             headers = streamHeaders,
             format = format,
             expiresAtEpochSec = nowEpochSec + STREAM_TTL_SAFE_SECONDS
@@ -650,9 +667,31 @@ class DouyuExtractor(
         val confirmedRealId = recom.stringField("roomId").trim().ifEmpty { realRoomId }
         val streamUrl = applyExpirePatch(rawStream)
         val format = detectStreamFormat(streamUrl)
-        val streamHeaders = buildStreamHeaders(confirmedRealId)
+        val auth = currentSanitizedAuth()
+        val streamCookie = if (auth.hasH5Session) auth.cookieHeader else ""
+        val streamHeaders = buildStreamHeaders(confirmedRealId, cookie = streamCookie)
         val defaultQuality = StreamQuality(id = "0", name = "高清 (备用)", bitrate = 2000, sortOrder = 0)
         val wxLine = StreamLine(id = "wxapp", name = "小程序备用线路", cdnTag = "wxapp")
+        val candidateUrls = buildList {
+            add(
+                StreamCandidateUrl(
+                    line = wxLine,
+                    url = streamUrl,
+                    format = format,
+                    headers = streamHeaders
+                )
+            )
+            if (streamUrl != rawStream) {
+                add(
+                    StreamCandidateUrl(
+                        line = wxLine,
+                        url = rawStream,
+                        format = detectStreamFormat(rawStream),
+                        headers = streamHeaders
+                    )
+                )
+            }
+        }
 
         return PlayableStream(
             platform = Platform.DOUYU,
@@ -663,14 +702,7 @@ class DouyuExtractor(
             currentQuality = defaultQuality,
             currentLine = wxLine,
             url = streamUrl,
-            candidateUrls = listOf(
-                StreamCandidateUrl(
-                    line = wxLine,
-                    url = streamUrl,
-                    format = format,
-                    headers = streamHeaders
-                )
-            ),
+            candidateUrls = candidateUrls,
             headers = streamHeaders,
             format = format,
             expiresAtEpochSec = (System.currentTimeMillis() / 1000L) + STREAM_TTL_SAFE_SECONDS
@@ -819,11 +851,20 @@ class DouyuExtractor(
         private val VIEWER_NUMBER_REGEX = Regex("""([0-9]+(?:\.[0-9]+)?)""")
         private val MOBILE_RID_REGEX = Regex("""(?:"rid"|${'$'}ROOM\.room_id)\s*[:=]\s*"?(\d+)"?""")
 
-        internal fun buildStreamHeaders(realRoomId: String): Map<String, String> = mapOf(
-            "User-Agent" to NetworkClientFactory.DESKTOP_CHROME_UA,
-            "Referer" to "https://www.douyu.com/$realRoomId",
-            "Origin" to "https://www.douyu.com"
-        )
+        internal fun buildStreamHeaders(
+            realRoomId: String,
+            cookie: String = ""
+        ): Map<String, String> = buildMap {
+            put("User-Agent", NetworkClientFactory.DESKTOP_CHROME_UA)
+            put(
+                "Referer",
+                if (realRoomId.isNotBlank()) "https://www.douyu.com/$realRoomId" else "https://www.douyu.com/"
+            )
+            put("Origin", "https://www.douyu.com")
+            if (cookie.isNotBlank()) {
+                put("Cookie", cookie.trim())
+            }
+        }
 
         internal fun locateBetardRoomObject(root: JsonObject): JsonObject? {
             val candidate = root.objectField("data")?.objectField("room")
@@ -1048,10 +1089,13 @@ class DouyuExtractor(
         internal fun sortLinesScdnLast(lines: List<StreamLine>): List<StreamLine> =
             lines.sortedBy { it.id.startsWith("scdn", ignoreCase = true) }
 
-        internal fun extractPlayableUrlFromH5Data(data: JsonObject): String {
+        internal fun extractPlayableUrlFromH5Data(data: JsonObject): String =
+            applyExpirePatch(extractRawPlayableUrlFromH5Data(data))
+
+        internal fun extractRawPlayableUrlFromH5Data(data: JsonObject): String {
             val rtmpLive = cleanDouyuUrl(data.stringField("rtmp_live"))
             if (isPlayableMediaUrl(rtmpLive)) {
-                return applyExpirePatch(rtmpLive)
+                return rtmpLive
             }
 
             val bases = listOf(
@@ -1062,7 +1106,7 @@ class DouyuExtractor(
                 if (base.isNotEmpty() && rtmpLive.isNotEmpty()) {
                     val combined = "${base.trimEnd('/')}/${rtmpLive.trimStart('/')}"
                     if (isPlayableMediaUrl(combined)) {
-                        return applyExpirePatch(combined)
+                        return combined
                     }
                 }
             }
@@ -1075,7 +1119,7 @@ class DouyuExtractor(
             )
             for (candidate in fallbacks) {
                 if (isPlayableMediaUrl(candidate)) {
-                    return applyExpirePatch(candidate)
+                    return candidate
                 }
             }
 

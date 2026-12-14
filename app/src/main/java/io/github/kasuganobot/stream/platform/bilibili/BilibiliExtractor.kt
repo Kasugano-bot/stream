@@ -599,20 +599,28 @@ class BilibiliExtractor(
         val availableQns = qualities.mapNotNull { it.id.toIntOrNull() }
 
         var activePlayInfo = firstPlayInfo
-        if (!preferredQualityId.isNullOrBlank()) {
-            val resolvedTargetQn = matchAvailableQn(preferredQualityId, qualities, availableQns)
-            if (
-                resolvedTargetQn != null &&
-                resolvedTargetQn != firstPlayInfo.currentQn &&
-                resolvedTargetQn != initialTargetQn
-            ) {
-                // At most 1 follow-up fetch for the exact single target QN
-                val secondPlayInfo = runCatching {
-                    fetchRoomPlayInfo(roomId = realRoomId, qn = resolvedTargetQn)
-                }.getOrNull()
-                if (secondPlayInfo != null && secondPlayInfo.entries.isNotEmpty()) {
-                    activePlayInfo = secondPlayInfo
-                }
+        val followUpTargetQn: Int? = if (
+            initialTargetQn >= QN_ORIGIN &&
+            firstPlayInfo.currentQn in 1..399
+        ) {
+            firstPlayInfo.acceptQns.firstOrNull {
+                it > firstPlayInfo.currentQn && it != initialTargetQn
+            }
+        } else if (!preferredQualityId.isNullOrBlank()) {
+            matchAvailableQn(preferredQualityId, qualities, availableQns)?.takeIf {
+                it != firstPlayInfo.currentQn && it != initialTargetQn
+            }
+        } else {
+            null
+        }
+
+        if (followUpTargetQn != null) {
+            // At most 1 follow-up fetch for either degraded-Origin upgrade or exact target QN
+            val secondPlayInfo = runCatching {
+                fetchRoomPlayInfo(roomId = realRoomId, qn = followUpTargetQn)
+            }.getOrNull()
+            if (secondPlayInfo != null && secondPlayInfo.entries.isNotEmpty()) {
+                activePlayInfo = secondPlayInfo
             }
         }
 
@@ -842,23 +850,45 @@ class BilibiliExtractor(
     }
 
     private suspend fun fetchRoomPlayInfo(roomId: String, qn: Int): ParsedPlayInfo {
-        val cookie = getEffectiveCookieHeader()
-        val url = URL_ROOM_PLAY_INFO.toHttpUrl().newBuilder()
-            .addQueryParameter("room_id", roomId)
-            .addQueryParameter("protocol", "0,1")
-            .addQueryParameter("format", "0,1,2")
-            .addQueryParameter("codec", "0,1")
-            .addQueryParameter("platform", "web")
-            .addQueryParameter("ptype", "8")
-            .addQueryParameter("qn", qn.toString())
-            .build()
-            .toString()
-
-        val root = executeGetJson(
-            url = url,
-            cookieHeader = cookie,
-            referer = "https://live.bilibili.com/$roomId"
+        val referer = "https://live.bilibili.com/$roomId"
+        val wbiParams = linkedMapOf(
+            "room_id" to roomId,
+            "protocol" to "0,1",
+            "format" to "0,1,2",
+            "codec" to "0,1",
+            "platform" to "web",
+            "ptype" to "8",
+            "qn" to qn.toString(),
+            "web_location" to "444.8"
         )
+        val wbiRoot = runCatching {
+            executeWbiGetJson(
+                baseUrl = URL_ROOM_PLAY_INFO,
+                params = wbiParams,
+                referer = referer
+            )
+        }.getOrNull()
+
+        val root = if (wbiRoot != null && wbiRoot.int("code", 0) !in setOf(-352, -403)) {
+            wbiRoot
+        } else {
+            val cookie = getEffectiveCookieHeader()
+            val plainUrl = URL_ROOM_PLAY_INFO.toHttpUrl().newBuilder()
+                .addQueryParameter("room_id", roomId)
+                .addQueryParameter("protocol", "0,1")
+                .addQueryParameter("format", "0,1,2")
+                .addQueryParameter("codec", "0,1")
+                .addQueryParameter("platform", "web")
+                .addQueryParameter("ptype", "8")
+                .addQueryParameter("qn", qn.toString())
+                .build()
+                .toString()
+            executeGetJson(
+                url = plainUrl,
+                cookieHeader = cookie,
+                referer = referer
+            )
+        }
         val code = root.int("code", -1)
         if (code != 0) {
             val msg = BilibiliJson.firstNonBlank(root.str("message"), root.str("msg"))
@@ -899,6 +929,7 @@ class BilibiliExtractor(
                 val formatName = formatObj.str("format_name").trim()
                 formatObj.arr("codec")?.forEach { codecEl ->
                     val codecObj = codecEl as? JsonObject ?: return@forEach
+                    if (codecObj.bool("drm")) return@forEach
                     val codecName = codecObj.str("codec_name").trim()
                     val codecCurrentQn = codecObj.int("current_qn", 0)
                     if (detectedCurrentQn <= 0 && codecCurrentQn > 0) {
