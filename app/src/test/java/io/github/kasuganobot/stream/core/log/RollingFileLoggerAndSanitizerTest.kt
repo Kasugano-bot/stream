@@ -1,0 +1,383 @@
+package io.github.kasuganobot.stream.core.log
+
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
+import okhttp3.MediaType
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody
+import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
+import okio.BufferedSource
+import okio.ForwardingSource
+import okio.buffer
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class RollingFileLoggerAndSanitizerTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    @Test
+    fun `LogSanitizer scrubs cookies, Bearer tokens, PATs, JSON fields, and partially redacts stream signatures`() {
+        val rawLog = """
+            Headers:
+            Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.secretPayload
+            Cookie: buvid3=PUBLIC_OK; SESSDATA=9f8e7d6c%2C175000%2Cabcdef; bili_jct=csrf_secret_9988; DedeUserID=12345
+            DouyuCookie: acf_uid=888; acf_auth=douyu_auth_secret_val; acf_jwt_token=douyu_jwt_xyz
+            HuyaCookie: udb_biztoken=huya_biz_111; udb_cred=huya_cred_222; udb_l=huya_l_333
+            X-Paste-Token: debian_secret_tok_777
+            Query: X-Paste-Token=inline_paste_secret&githubToken=ghp_SuperSecretTokenValue123456789
+            Json: {"githubToken": "github_pat_11AABBCCDD_VerySecretToken987654", "SESSDATA": "json_sess_val", "safeKey": "visible"}
+        """.trimIndent()
+
+        val scrubbed = LogSanitizer.sanitize(rawLog)
+
+        // Ensure zero raw secrets survive
+        assertFalse(scrubbed.contains("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"))
+        assertFalse(scrubbed.contains("9f8e7d6c"))
+        assertFalse(scrubbed.contains("csrf_secret_9988"))
+        assertFalse(scrubbed.contains("douyu_auth_secret_val"))
+        assertFalse(scrubbed.contains("douyu_jwt_xyz"))
+        assertFalse(scrubbed.contains("huya_biz_111"))
+        assertFalse(scrubbed.contains("huya_cred_222"))
+        assertFalse(scrubbed.contains("huya_l_333"))
+        assertFalse(scrubbed.contains("debian_secret_tok_777"))
+        assertFalse(scrubbed.contains("inline_paste_secret"))
+        assertFalse(scrubbed.contains("ghp_SuperSecretTokenValue123456789"))
+        assertFalse(scrubbed.contains("github_pat_11AABBCCDD_VerySecretToken987654"))
+        assertFalse(scrubbed.contains("json_sess_val"))
+
+        // Ensure expected replacement markers & safe diagnostic context remain intact
+        assertTrue(scrubbed.contains("Authorization: Bearer ***"))
+        assertTrue(scrubbed.contains("buvid3=PUBLIC_OK"))
+        assertTrue(scrubbed.contains("SESSDATA=***"))
+        assertTrue(scrubbed.contains("bili_jct=***"))
+        assertTrue(scrubbed.contains("acf_auth=***"))
+        assertTrue(scrubbed.contains("acf_jwt_token=***"))
+        assertTrue(scrubbed.contains("udb_biztoken=***"))
+        assertTrue(scrubbed.contains("udb_cred=***"))
+        assertTrue(scrubbed.contains("udb_l=***"))
+        assertTrue(scrubbed.contains("X-Paste-Token: ***"))
+        assertTrue(scrubbed.contains("X-Paste-Token=***"))
+        assertTrue(scrubbed.contains("githubToken=***"))
+        assertTrue(scrubbed.contains("\"githubToken\":\"***\""))
+        assertTrue(scrubbed.contains("\"safeKey\": \"visible\""))
+
+        // Stream URL partial signature redaction + full credential scrubbing
+        val rawStreamUrl =
+            "https://al.flv.huya.com/src/12345.flv?wsSecret=abcdef012345678999&wsTime=67890&SESSDATA=leak_me_not&qn=10000"
+        val cleanUrl = LogSanitizer.sanitizeUrl(rawStreamUrl)
+        assertFalse(cleanUrl.contains("abcdef012345678999"))
+        assertFalse(cleanUrl.contains("leak_me_not"))
+        assertTrue(cleanUrl.contains("wsSecret=abcd...***"))
+        assertTrue(cleanUrl.contains("SESSDATA=***"))
+        assertTrue(cleanUrl.contains("qn=10000"))
+    }
+
+    @Test
+    fun `writing over 5_5 MB strictly caps disk usage and exported output at 3_145_728 bytes on clean UTF-8 line boundaries`() {
+        val logDir = tempFolder.newFolder("rolling_5mb_test")
+        val logger = RollingFileLogger(logDir = logDir, ringBufferCapacity = 400, asyncDiskWrites = true)
+
+        try {
+            // Each entry has multi-byte UTF-8 Chinese characters + emoji (~185 UTF-8 bytes per scrubbed line).
+            // 33,000 entries -> ~6.1 MB total written (> 5.5 MB requirement).
+            val totalEntries = 33_000
+            var totalGeneratedBytes = 0L
+
+            for (i in 1..totalEntries) {
+                val msg = "流光直播诊断测试条目 #$i · 弹幕帧率120Hz稳定 · B站/虎牙/斗鱼多线路无缝续流验证 🚀 SESSDATA=secret_$i"
+                val entry = logger.log(
+                    level = if (i % 25 == 0) LogLevel.WARN else LogLevel.INFO,
+                    tag = "StreamEngine",
+                    message = msg
+                )
+                totalGeneratedBytes += entry.formatLine().toByteArray(Charsets.UTF_8).size
+
+                // Periodically spot-check disk cap mid-flight during rotations
+                if (i % 6_000 == 0) {
+                    val midDisk = logger.diskSizeBytes()
+                    assertTrue(
+                        "Disk size at entry $i exceeded 3MB: $midDisk",
+                        midDisk <= RollingFileLogger.MAX_LOG_BYTES
+                    )
+                    assertTrue(
+                        "Prev segment exceeded 1.5MB: ${logger.prevFile.length()}",
+                        !logger.prevFile.exists() || logger.prevFile.length() <= RollingFileLogger.SEGMENT_MAX_BYTES
+                    )
+                    assertTrue(
+                        "Current segment exceeded 1.5MB: ${logger.currentFile.length()}",
+                        !logger.currentFile.exists() || logger.currentFile.length() <= RollingFileLogger.SEGMENT_MAX_BYTES
+                    )
+                }
+            }
+
+            assertTrue(
+                "Expected test to write > 5.5 MB of logs, wrote $totalGeneratedBytes bytes",
+                totalGeneratedBytes > 5_500_000L
+            )
+
+            // 1. Verify final on-disk size cap <= 3,145,728 bytes
+            val finalDiskBytes = logger.diskSizeBytes()
+            assertTrue("Expected both rolling segments to be active", finalDiskBytes > RollingFileLogger.SEGMENT_MAX_BYTES)
+            assertTrue(
+                "Final disk usage ($finalDiskBytes) must be <= ${RollingFileLogger.MAX_LOG_BYTES}",
+                finalDiskBytes <= RollingFileLogger.MAX_LOG_BYTES
+            )
+            assertEquals(finalDiskBytes, logger.totalSizeBytes.value)
+
+            // 2. Verify in-memory ring buffer holds newest 400 entries and sanitized secrets
+            val recentEntries = logger.entries.value
+            assertEquals(400, recentEntries.size)
+            assertTrue(recentEntries.last().message.contains("条目 #$totalEntries"))
+            assertFalse(recentEntries.last().message.contains("secret_$totalEntries"))
+            assertTrue(recentEntries.last().message.contains("SESSDATA=***"))
+
+            // 3. Verify exported bytes WITH a multi-line diagnostic header never exceed 3,145,728 bytes!
+            // Force test even when prev + current + header would exceed 3 MB by filling near the rotation boundary:
+            val header = buildString {
+                appendLine("=== PureStream Diagnostic Log Report ===")
+                appendLine("App: PureStream v1.0.1 | Android 17 (SDK 37)")
+                appendLine("Device: Pixel 9 Pro | PageSize: 16384B (16KB)")
+                appendLine("========================================")
+            }
+
+            val exportedBytes = logger.readCombinedLogBytes(header = header)
+            assertTrue(
+                "Exported bytes (${exportedBytes.size}) must be <= ${RollingFileLogger.MAX_LOG_BYTES}",
+                exportedBytes.size <= RollingFileLogger.MAX_LOG_BYTES
+            )
+
+            val streamOut = ByteArrayOutputStream()
+            val streamedCount = logger.exportToStream(streamOut, header = header)
+            assertEquals(exportedBytes.size.toLong(), streamedCount)
+            assertTrue(streamedCount <= RollingFileLogger.MAX_LOG_BYTES)
+
+            // 4. Verify UTF-8 integrity (zero U+FFFD replacement chars) and clean line boundary after header!
+            val exportedText = exportedBytes.toString(Charsets.UTF_8)
+            assertFalse("Exported UTF-8 text must never contain broken multi-byte replacement char", exportedText.contains('\uFFFD'))
+            assertTrue(exportedText.startsWith("=== PureStream Diagnostic Log Report ===\n"))
+
+            val afterHeader = exportedText.substringAfter("========================================\n")
+            val firstLogLine = afterHeader.lineSequence().first()
+            assertTrue(
+                "First retained log line after header must start on a clean timestamp boundary, got: $firstLogLine",
+                firstLogLine.matches(Regex("""^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3} [IW]/StreamEngine \[.*]: 流光直播诊断测试条目 #\d+ .*"""))
+            )
+
+            // Oldest entry #1 must be gone, newest entry #totalEntries must be retained at the end
+            assertFalse(afterHeader.contains("条目 #1 "))
+            assertTrue(afterHeader.trimEnd().endsWith("SESSDATA=***"))
+            assertTrue(afterHeader.contains("条目 #$totalEntries "))
+        } finally {
+            logger.close()
+        }
+    }
+
+    @Test
+    fun `export trims oldest lines cleanly when prev plus current plus header exceeds 3 MB`() {
+        val logDir = tempFolder.newFolder("exact_3mb_trim_test")
+        val logger = RollingFileLogger(logDir = logDir, asyncDiskWrites = false)
+        try {
+            // Fill prev (~1.5 MB) and current (~1.499 MB) so prev + current is within ~1 KB of 3,145,728 bytes,
+            // then export with a 4 KB header so header + prev + current > 3,145,728 bytes!
+            val linePayload = "多字节中文边界裁剪验证_" + "A".repeat(140)
+            var idx = 0
+            while (true) {
+                idx++
+                logger.log(LogLevel.INFO, "TrimTest", "Line#$idx $linePayload")
+                val prevLen = if (logger.prevFile.exists()) logger.prevFile.length() else 0L
+                val currLen = if (logger.currentFile.exists()) logger.currentFile.length() else 0L
+                if (prevLen > 1_500_000L && currLen > 1_571_500L) {
+                    break
+                }
+            }
+
+            val rawDisk = logger.diskSizeBytes()
+            assertTrue("Disk size must still be <= 3MB ($rawDisk)", rawDisk <= RollingFileLogger.MAX_LOG_BYTES)
+
+            val bigHeader = "=== Header ===\n" + ("# EnvMetadataLine=" + "X".repeat(90) + "\n").repeat(45) +
+                "========================================\n"
+            assertTrue("Header + rawDisk must exceed 3MB to trigger front line trimming", rawDisk + bigHeader.toByteArray().size > RollingFileLogger.MAX_LOG_BYTES)
+
+            val exported = logger.readCombinedLogBytes(header = bigHeader)
+            assertTrue(
+                "Exported size (${exported.size}) must strictly be <= ${RollingFileLogger.MAX_LOG_BYTES}",
+                exported.size <= RollingFileLogger.MAX_LOG_BYTES
+            )
+            // Also verify it utilized > 99.9% of the 3 MB budget (didn't drop an entire segment)
+            assertTrue(exported.size > RollingFileLogger.MAX_LOG_BYTES - 1024)
+
+            val text = exported.toString(Charsets.UTF_8)
+            assertFalse(text.contains('\uFFFD'))
+            val firstLineAfterHeader = text.substringAfter("========================================\n").lineSequence().first()
+            assertTrue(
+                "Must start cleanly at timestamp boundary: $firstLineAfterHeader",
+                firstLineAfterHeader.matches(Regex("""^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3} I/TrimTest \[.*]: Line#\d+ 多字节中文边界裁剪验证_.*"""))
+            )
+            assertTrue(text.contains("Line#$idx "))
+        } finally {
+            logger.close()
+        }
+    }
+
+    @Test
+    fun `startup hydration restores recent entries and synchronous crash stacktraces across restarts`() {
+        val logDir = tempFolder.newFolder("hydrate_crash_test")
+        val firstLogger = RollingFileLogger(logDir = logDir)
+        firstLogger.log(LogLevel.INFO, "Player", "Opening stream room 999")
+        firstLogger.logSync(
+            level = LogLevel.ERROR,
+            tag = "CrashHandler",
+            message = "FATAL UNCAUGHT EXCEPTION on thread [main]",
+            throwable = IllegalStateException("Codec surface lost acf_auth=secret_cookie_val")
+        )
+        firstLogger.close()
+
+        // Simulate second app launch opening the existing log directory
+        val secondLogger = RollingFileLogger(logDir = logDir)
+        try {
+            assertTrue(secondLogger.totalSizeBytes.value > 0L)
+            val hydrated = secondLogger.entries.value
+            assertEquals(2, hydrated.size)
+            assertEquals("Player", hydrated[0].tag)
+            assertEquals("CrashHandler", hydrated[1].tag)
+            assertEquals(LogLevel.ERROR, hydrated[1].level)
+            assertTrue(hydrated[1].message.contains("IllegalStateException: Codec surface lost acf_auth=***"))
+            assertFalse(hydrated[1].message.contains("secret_cookie_val"))
+        } finally {
+            secondLogger.close()
+        }
+    }
+
+    @Test
+    fun `DiagnosticHttpInterceptor logs API requests and preserves 100 percent zero-copy on streaming FLV bodies`() {
+        val logDir = tempFolder.newFolder("http_interceptor_test")
+        val logger = RollingFileLogger(logDir = logDir, asyncDiskWrites = false)
+        val flvStreamReadByInterceptor = AtomicBoolean(false)
+
+        try {
+            val client = OkHttpClient.Builder()
+                .addInterceptor(DiagnosticHttpInterceptor(logger = logger))
+                .addInterceptor { chain ->
+                    val req = chain.request()
+                    if (req.url.encodedPath.endsWith(".flv")) {
+                        // Custom one-shot streaming ResponseBody that flags if anything reads bytes prematurely
+                        val rawBuffer = Buffer().write(byteArrayOf(0x46, 0x4C, 0x56, 0x01))
+                        val guardedSource = object : ForwardingSource(rawBuffer) {
+                            override fun read(sink: Buffer, byteCount: Long): Long {
+                                flvStreamReadByInterceptor.set(true)
+                                return super.read(sink, byteCount)
+                            }
+                        }.buffer()
+
+                        val streamingBody = object : ResponseBody() {
+                            override fun contentType(): MediaType = "video/x-flv".toMediaType()
+                            override fun contentLength(): Long = -1L
+                            override fun source(): BufferedSource = guardedSource
+                        }
+
+                        Response.Builder()
+                            .request(req)
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .header("Content-Type", "video/x-flv")
+                            .body(streamingBody)
+                            .build()
+                    } else {
+                        Response.Builder()
+                            .request(req)
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(401)
+                            .message("Unauthorized")
+                            .header("Content-Type", "application/json")
+                            .body("""{"error":"invalid token","SESSDATA":"should_be_scrubbed"}""".toResponseBody("application/json".toMediaType()))
+                            .build()
+                    }
+                }
+                .build()
+
+            // 1. Execute streaming FLV call
+            val flvReq = Request.Builder()
+                .url("https://cdn.example.com/live/stream.flv?wsSecret=1234567890abcdef&SESSDATA=my_cookie")
+                .build()
+            client.newCall(flvReq).execute().use { resp ->
+                assertEquals(200, resp.code)
+                // Before the caller reads source(), interceptor MUST NOT have touched a single byte!
+                assertFalse(
+                    "DiagnosticHttpInterceptor must NEVER buffer or peek streaming FLV bodies!",
+                    flvStreamReadByInterceptor.get()
+                )
+                // Caller can still read all 4 FLV magic bytes cleanly
+                val magic = resp.body.bytes()
+                assertEquals(4, magic.size)
+                assertEquals(0x46.toByte(), magic[0])
+            }
+
+            // 2. Execute failing API call
+            val apiReq = Request.Builder()
+                .url("https://api.example.com/v1/user?bili_jct=secret_csrf")
+                .build()
+            client.newCall(apiReq).execute().use { resp ->
+                assertEquals(401, resp.code)
+            }
+
+            val entries = logger.entries.value
+            assertEquals(2, entries.size)
+
+            val streamLog = entries[0]
+            assertEquals(LogLevel.INFO, streamLog.level)
+            assertTrue(streamLog.message.contains("[STREAM] GET"))
+            assertTrue(streamLog.message.contains("wsSecret=1234...***"))
+            assertTrue(streamLog.message.contains("SESSDATA=***"))
+            assertFalse(streamLog.message.contains("my_cookie"))
+
+            val apiWarnLog = entries[1]
+            assertEquals(LogLevel.WARN, apiWarnLog.level)
+            assertTrue(apiWarnLog.message.contains("401 GET"))
+            assertTrue(apiWarnLog.message.contains("bili_jct=***"))
+            assertTrue(apiWarnLog.message.contains("\"SESSDATA\":\"***\""))
+            assertFalse(apiWarnLog.message.contains("should_be_scrubbed"))
+        } finally {
+            logger.close()
+        }
+    }
+
+    @Test
+    fun `AppLog suggested filename and export cap work end-to-end`() {
+        val dir = tempFolder.newFolder("applog_facade_test")
+        AppLog.initForTest(dir)
+        AppLog.clear()
+
+        AppLog.i("Boot", "Initialized with githubToken=ghp_1234567890abcdefXYZ")
+        AppLog.w("Danmaku", "Heartbeat delayed")
+        AppLog.flush()
+
+        val exportedText = AppLog.exportLogText(includeHeader = true)
+        assertTrue(exportedText.toByteArray(Charsets.UTF_8).size <= AppLog.MAX_LOG_BYTES)
+        assertTrue(exportedText.contains("=== PureStream Diagnostic Log Report ==="))
+        assertTrue(exportedText.contains("githubToken=***"))
+        assertFalse(exportedText.contains("ghp_1234567890abcdefXYZ"))
+
+        val fileName = AppLog.suggestedExportFileName(1_765_000_000_000L)
+        assertTrue(
+            "Expected PureStream_log_YYYYMMDD_HHmmss.log format, got $fileName",
+            fileName.matches(Regex("""^PureStream_log_\d{8}_\d{6}\.log$"""))
+        )
+
+        AppLog.clear()
+        assertEquals(0L, AppLog.totalSizeBytes.value)
+        assertTrue(AppLog.entries.value.isEmpty())
+    }
+}

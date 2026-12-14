@@ -1,0 +1,675 @@
+package io.github.kasuganobot.stream.core.log
+
+import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.io.OutputStream
+import java.io.PrintWriter
+import java.io.StringWriter
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+enum class LogLevel(val shortCode: String, val label: String, val priority: Int) {
+    DEBUG("D", "DEBUG", 1),
+    INFO("I", "INFO", 2),
+    WARN("W", "WARN", 3),
+    ERROR("E", "ERROR", 4);
+
+    companion object {
+        fun fromShortCode(code: String): LogLevel = when (code) {
+            "D" -> DEBUG
+            "I" -> INFO
+            "W" -> WARN
+            "E" -> ERROR
+            else -> INFO
+        }
+    }
+}
+
+data class LogEntry(
+    val id: Long,
+    val timestampMs: Long,
+    val formattedTime: String,
+    val level: LogLevel,
+    val tag: String,
+    val threadName: String,
+    val message: String
+) {
+    fun formatLine(): String {
+        val cleanMsg = message.replace("\r\n", "\n").trimEnd('\n', '\r')
+        return "$formattedTime ${level.shortCode}/$tag [$threadName]: $cleanMsg\n"
+    }
+}
+
+/**
+ * High-throughput, strict 3 MB rolling diagnostic file logger.
+ *
+ * Disk Layout:
+ * - `purestream_current.log` (max 1.5 MB = 1,572,864 bytes)
+ * - `purestream_prev.log`    (max 1.5 MB = 1,572,864 bytes)
+ *
+ * Invariants:
+ * 1. `prev.length + current.length <= 3,145,728` bytes (3.00 MB) on disk at ALL times via O(1) rotation.
+ * 2. Every logged tag, message, and stacktrace is scrubbed by [LogSanitizer] before touching RAM or disk.
+ * 3. `readCombinedLogBytes` / `exportToStream` trims oldest lines on a clean UTF-8 newline (`0x0A`)
+ *    boundary whenever `headerBytes + prevBytes + currentBytes > 3,145,728` bytes, so exported output
+ *    never exceeds 3 MB and never splits multi-byte UTF-8 characters.
+ * 4. Maintains an in-memory reactive ring buffer (`entries: StateFlow<List<LogEntry>>`, last ~400 entries)
+ *    plus `totalSizeBytes: StateFlow<Long>` for zero-polling UI rendering.
+ */
+class RollingFileLogger(
+    val logDir: File,
+    private val ringBufferCapacity: Int = DEFAULT_RING_BUFFER_CAPACITY,
+    private val asyncDiskWrites: Boolean = true
+) {
+    val currentFile: File = File(logDir, CURRENT_FILE_NAME)
+    val prevFile: File = File(logDir, PREV_FILE_NAME)
+
+    private val idGenerator = AtomicLong(0L)
+    private val ringLock = Any()
+    private val ringBuffer = ArrayDeque<LogEntry>(ringBufferCapacity + 1)
+
+    private val fileLock = Any()
+    private val writeQueue = LinkedBlockingQueue<ByteArray>(WRITE_QUEUE_CAPACITY)
+    private val drainScheduled = AtomicBoolean(false)
+    private val closed = AtomicBoolean(false)
+
+    private var fileOutputStream: FileOutputStream? = null
+    private var bufferedOutput: BufferedOutputStream? = null
+    private var prevBytesCount: Long = 0L
+    private var currentBytesCount: Long = 0L
+
+    private val _entries = MutableStateFlow<List<LogEntry>>(emptyList())
+    val entries: StateFlow<List<LogEntry>> = _entries.asStateFlow()
+
+    private val _totalSizeBytes = MutableStateFlow(0L)
+    val totalSizeBytes: StateFlow<Long> = _totalSizeBytes.asStateFlow()
+
+    private val writerExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "PureStream-LogWriter").apply {
+            isDaemon = true
+            priority = Thread.NORM_PRIORITY - 1
+        }
+    }
+
+    init {
+        initializeStorageAndHydrate()
+    }
+
+    fun log(
+        level: LogLevel,
+        tag: String,
+        message: String,
+        throwable: Throwable? = null,
+        timestampMs: Long = System.currentTimeMillis()
+    ): LogEntry = recordInternal(
+        level = level,
+        tag = tag,
+        message = message,
+        throwable = throwable,
+        timestampMs = timestampMs,
+        forceSync = !asyncDiskWrites
+    )
+
+    /**
+     * Synchronously writes and fsyncs an entry to disk (used for fatal uncaught crash persistence).
+     */
+    fun logSync(
+        level: LogLevel,
+        tag: String,
+        message: String,
+        throwable: Throwable? = null,
+        timestampMs: Long = System.currentTimeMillis()
+    ): LogEntry = recordInternal(
+        level = level,
+        tag = tag,
+        message = message,
+        throwable = throwable,
+        timestampMs = timestampMs,
+        forceSync = true
+    )
+
+    private fun recordInternal(
+        level: LogLevel,
+        tag: String,
+        message: String,
+        throwable: Throwable?,
+        timestampMs: Long,
+        forceSync: Boolean
+    ): LogEntry {
+        val safeTag = LogSanitizer.sanitize(tag.trim().ifEmpty { "PureStream" })
+            .replace(' ', '_')
+            .take(48)
+        val combinedRaw = if (throwable != null) {
+            val stackText = formatStackTrace(throwable)
+            if (message.isBlank()) stackText else "$message\n$stackText"
+        } else {
+            message
+        }
+        val sanitizedMessage = LogSanitizer.sanitize(combinedRaw)
+        val formattedTime = formatTimestamp(timestampMs)
+        val threadName = Thread.currentThread().name.ifBlank { "thread" }.take(36)
+
+        val entry: LogEntry
+        synchronized(ringLock) {
+            entry = LogEntry(
+                id = idGenerator.incrementAndGet(),
+                timestampMs = timestampMs,
+                formattedTime = formattedTime,
+                level = level,
+                tag = safeTag,
+                threadName = threadName,
+                message = sanitizedMessage
+            )
+            if (ringBuffer.size >= ringBufferCapacity) {
+                ringBuffer.removeFirst()
+            }
+            ringBuffer.addLast(entry)
+            _entries.value = ringBuffer.toList()
+        }
+
+        if (closed.get()) return entry
+
+        val recordBytes = clampSingleRecordBytes(entry.formatLine().toByteArray(Charsets.UTF_8))
+
+        if (forceSync) {
+            synchronized(fileLock) {
+                drainQueueLocked()
+                writeRecordLocked(recordBytes)
+                flushStreamLocked(syncFd = true)
+            }
+        } else {
+            while (!writeQueue.offer(recordBytes)) {
+                // Queue is full under heavy burst: help drain immediately so zero entries are dropped.
+                flush()
+            }
+            scheduleBackgroundDrain()
+        }
+
+        return entry
+    }
+
+    /**
+     * Flushes all queued entries to the rolling log segments on disk.
+     */
+    fun flush(syncFd: Boolean = false) {
+        synchronized(fileLock) {
+            drainQueueLocked()
+            flushStreamLocked(syncFd = syncFd)
+        }
+    }
+
+    /**
+     * Returns the exact current byte count on disk (`purestream_prev.log` + `purestream_current.log`)
+     * after flushing pending queued entries. Always `<= MAX_LOG_BYTES` (3,145,728).
+     */
+    fun diskSizeBytes(): Long {
+        synchronized(fileLock) {
+            drainQueueLocked()
+            flushStreamLocked(syncFd = false)
+            val prevLen = if (prevFile.exists()) prevFile.length() else 0L
+            val currLen = if (currentFile.exists()) currentFile.length() else 0L
+            val total = prevLen + currLen
+            _totalSizeBytes.value = total
+            return total
+        }
+    }
+
+    /**
+     * Exports `[header] + rolling logs` as a UTF-8 byte array strictly capped at `<= MAX_LOG_BYTES`
+     * (3,145,728 bytes), trimming oldest lines on a clean UTF-8 newline boundary if needed.
+     */
+    fun readCombinedLogBytes(header: String = "", maxBytes: Int = MAX_LOG_BYTES): ByteArray {
+        val out = ByteArrayOutputStream(minOf(maxBytes, 64 * 1024))
+        exportToStream(out, header = header, maxBytes = maxBytes)
+        return out.toByteArray()
+    }
+
+    /**
+     * Exports `[header] + rolling logs` as a UTF-8 String strictly capped at `<= MAX_LOG_BYTES` UTF-8 bytes.
+     */
+    fun readCombinedLogText(header: String = "", maxBytes: Int = MAX_LOG_BYTES): String {
+        return readCombinedLogBytes(header = header, maxBytes = maxBytes).toString(Charsets.UTF_8)
+    }
+
+    /**
+     * Streams `[header] + rolling logs` into [outputStream] while guaranteeing total bytes written
+     * is strictly `<= maxBytes` (default `3,145,728` bytes = 3 MB) and oldest trimmed entries are cut
+     * cleanly on a UTF-8 newline (`0x0A`) boundary.
+     *
+     * @return exact number of bytes written to [outputStream].
+     */
+    fun exportToStream(
+        outputStream: OutputStream,
+        header: String = "",
+        maxBytes: Int = MAX_LOG_BYTES
+    ): Long {
+        require(maxBytes > 0) { "maxBytes must be positive" }
+
+        val prevBytes: ByteArray
+        val currentBytes: ByteArray
+        synchronized(fileLock) {
+            drainQueueLocked()
+            flushStreamLocked(syncFd = false)
+            prevBytes = if (prevFile.exists()) prevFile.readBytes() else ByteArray(0)
+            currentBytes = if (currentFile.exists()) currentFile.readBytes() else ByteArray(0)
+        }
+
+        val normalizedHeader = when {
+            header.isEmpty() -> ""
+            header.endsWith("\n") -> LogSanitizer.sanitize(header)
+            else -> "${LogSanitizer.sanitize(header)}\n"
+        }
+        val headerBytes = normalizedHeader.toByteArray(Charsets.UTF_8)
+        if (headerBytes.size >= maxBytes) {
+            val clippedHeader = trimPrefixUtf8Safe(headerBytes, headerBytes.size - maxBytes)
+            outputStream.write(clippedHeader)
+            outputStream.flush()
+            return clippedHeader.size.toLong()
+        }
+
+        var written = 0L
+        if (headerBytes.isNotEmpty()) {
+            outputStream.write(headerBytes)
+            written += headerBytes.size
+        }
+
+        val budgetForLogs = maxBytes - headerBytes.size
+        val rawLogTotal = prevBytes.size + currentBytes.size
+        if (rawLogTotal == 0 || budgetForLogs <= 0) {
+            outputStream.flush()
+            return written
+        }
+
+        val startOffset = computeCleanLineStartOffset(
+            prevBytes = prevBytes,
+            currentBytes = currentBytes,
+            budgetBytes = budgetForLogs
+        )
+
+        if (startOffset < prevBytes.size) {
+            val prevKeepLen = prevBytes.size - startOffset
+            outputStream.write(prevBytes, startOffset, prevKeepLen)
+            written += prevKeepLen
+            if (currentBytes.isNotEmpty()) {
+                outputStream.write(currentBytes)
+                written += currentBytes.size
+            }
+        } else {
+            val currStart = startOffset - prevBytes.size
+            if (currStart < currentBytes.size) {
+                val currKeepLen = currentBytes.size - currStart
+                outputStream.write(currentBytes, currStart, currKeepLen)
+                written += currKeepLen
+            }
+        }
+
+        outputStream.flush()
+        return written
+    }
+
+    /**
+     * Clears both rolling disk segments and the in-memory recent ring buffer.
+     */
+    fun clear() {
+        synchronized(fileLock) {
+            writeQueue.clear()
+            closeStreamLocked()
+            if (prevFile.exists()) prevFile.delete()
+            if (currentFile.exists()) currentFile.delete()
+            prevBytesCount = 0L
+            currentBytesCount = 0L
+            _totalSizeBytes.value = 0L
+        }
+        synchronized(ringLock) {
+            ringBuffer.clear()
+            _entries.value = emptyList()
+        }
+    }
+
+    fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        flush(syncFd = false)
+        synchronized(fileLock) {
+            closeStreamLocked()
+        }
+        writerExecutor.shutdown()
+    }
+
+    private fun scheduleBackgroundDrain() {
+        if (closed.get()) return
+        if (drainScheduled.compareAndSet(false, true)) {
+            try {
+                writerExecutor.execute {
+                    try {
+                        synchronized(fileLock) {
+                            drainQueueLocked()
+                            flushStreamLocked(syncFd = false)
+                        }
+                    } finally {
+                        drainScheduled.set(false)
+                        if (writeQueue.isNotEmpty() && !closed.get()) {
+                            scheduleBackgroundDrain()
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+                drainScheduled.set(false)
+            }
+        }
+    }
+
+    private fun drainQueueLocked() {
+        var next = writeQueue.poll()
+        while (next != null) {
+            writeRecordLocked(next)
+            next = writeQueue.poll()
+        }
+    }
+
+    private fun writeRecordLocked(bytes: ByteArray) {
+        if (bytes.isEmpty()) return
+        if (!logDir.exists()) {
+            logDir.mkdirs()
+        }
+        if (currentBytesCount + bytes.size > SEGMENT_MAX_BYTES) {
+            rotateSegmentsLocked()
+        }
+        val out = ensureOutputStreamLocked()
+        out.write(bytes)
+        currentBytesCount += bytes.size
+        _totalSizeBytes.value = prevBytesCount + currentBytesCount
+    }
+
+    /**
+     * O(1) two-segment rolling rotation:
+     * closes `purestream_current.log`, deletes `purestream_prev.log`, renames `current` -> `prev`,
+     * and opens a fresh `purestream_current.log`.
+     */
+    private fun rotateSegmentsLocked() {
+        flushStreamLocked(syncFd = false)
+        closeStreamLocked()
+
+        if (prevFile.exists()) {
+            prevFile.delete()
+        }
+        if (currentFile.exists() && currentFile.length() > 0L) {
+            val renamed = currentFile.renameTo(prevFile)
+            if (!renamed) {
+                val _ = runCatching {
+                    currentFile.copyTo(prevFile, overwrite = true)
+                    currentFile.delete()
+                }
+            }
+        } else if (currentFile.exists()) {
+            currentFile.delete()
+        }
+
+        prevBytesCount = if (prevFile.exists()) prevFile.length() else 0L
+        currentBytesCount = 0L
+        _totalSizeBytes.value = prevBytesCount
+    }
+
+    private fun ensureOutputStreamLocked(): BufferedOutputStream {
+        val existing = bufferedOutput
+        if (existing != null) return existing
+        if (!logDir.exists()) {
+            logDir.mkdirs()
+        }
+        val fos = FileOutputStream(currentFile, true)
+        val bos = BufferedOutputStream(fos, IO_BUFFER_BYTES)
+        fileOutputStream = fos
+        bufferedOutput = bos
+        return bos
+    }
+
+    private fun flushStreamLocked(syncFd: Boolean) {
+        val _ = runCatching {
+            bufferedOutput?.flush()
+            if (syncFd) {
+                fileOutputStream?.fd?.sync()
+            }
+        }
+        _totalSizeBytes.value = prevBytesCount + currentBytesCount
+    }
+
+    private fun closeStreamLocked() {
+        val _ = runCatching { bufferedOutput?.flush() }
+        val _ = runCatching { bufferedOutput?.close() }
+        val _ = runCatching { fileOutputStream?.close() }
+        bufferedOutput = null
+        fileOutputStream = null
+    }
+
+    private fun initializeStorageAndHydrate() {
+        synchronized(fileLock) {
+            if (!logDir.exists()) {
+                logDir.mkdirs()
+            }
+            enforceSegmentCapOnDiskLocked(prevFile)
+            enforceSegmentCapOnDiskLocked(currentFile)
+            prevBytesCount = if (prevFile.exists()) prevFile.length() else 0L
+            currentBytesCount = if (currentFile.exists()) currentFile.length() else 0L
+            _totalSizeBytes.value = prevBytesCount + currentBytesCount
+
+            val tailText = readStartupTailTextLocked(HYDRATE_TAIL_BYTES)
+            if (tailText.isNotEmpty()) {
+                val parsed = parseHydratedEntries(tailText, ringBufferCapacity)
+                if (parsed.isNotEmpty()) {
+                    synchronized(ringLock) {
+                        ringBuffer.clear()
+                        for (item in parsed) {
+                            ringBuffer.addLast(item)
+                        }
+                        _entries.value = ringBuffer.toList()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun enforceSegmentCapOnDiskLocked(file: File) {
+        if (!file.exists()) return
+        val len = file.length()
+        if (len <= SEGMENT_MAX_BYTES) return
+        val _ = runCatching {
+            val raw = file.readBytes()
+            val start = computeCleanLineStartOffset(
+                prevBytes = ByteArray(0),
+                currentBytes = raw,
+                budgetBytes = SEGMENT_MAX_BYTES
+            )
+            val trimmed = raw.copyOfRange(start, raw.size)
+            file.writeBytes(trimmed)
+        }
+    }
+
+    private fun readStartupTailTextLocked(maxTailBytes: Int): String {
+        val prevRaw = if (prevFile.exists()) runCatching { prevFile.readBytes() }.getOrDefault(ByteArray(0)) else ByteArray(0)
+        val currRaw = if (currentFile.exists()) runCatching { currentFile.readBytes() }.getOrDefault(ByteArray(0)) else ByteArray(0)
+        if (prevRaw.isEmpty() && currRaw.isEmpty()) return ""
+        val start = computeCleanLineStartOffset(prevRaw, currRaw, maxTailBytes)
+        val out = ByteArrayOutputStream(minOf(maxTailBytes, prevRaw.size + currRaw.size))
+        if (start < prevRaw.size) {
+            out.write(prevRaw, start, prevRaw.size - start)
+            out.write(currRaw)
+        } else {
+            val cs = start - prevRaw.size
+            if (cs < currRaw.size) {
+                out.write(currRaw, cs, currRaw.size - cs)
+            }
+        }
+        return out.toByteArray().toString(Charsets.UTF_8)
+    }
+
+    private fun parseHydratedEntries(tailText: String, limit: Int): List<LogEntry> {
+        val parsed = ArrayList<LogEntry>(minOf(limit, 128))
+        var pendingTime = ""
+        var pendingLevel = LogLevel.INFO
+        var pendingTag = ""
+        var pendingThread = ""
+        val pendingMsg = StringBuilder()
+        var hasPending = false
+
+        fun flushPending() {
+            if (!hasPending) return
+            parsed.add(
+                LogEntry(
+                    id = idGenerator.incrementAndGet(),
+                    timestampMs = 0L,
+                    formattedTime = pendingTime,
+                    level = pendingLevel,
+                    tag = pendingTag,
+                    threadName = pendingThread,
+                    message = pendingMsg.toString()
+                )
+            )
+            pendingMsg.setLength(0)
+            hasPending = false
+        }
+
+        for (line in tailText.lineSequence()) {
+            val match = LOG_LINE_HEADER_REGEX.matchEntire(line)
+            if (match != null) {
+                flushPending()
+                pendingTime = match.groupValues[1]
+                pendingLevel = LogLevel.fromShortCode(match.groupValues[2])
+                pendingTag = match.groupValues[3]
+                pendingThread = match.groupValues[4]
+                pendingMsg.append(match.groupValues[5])
+                hasPending = true
+            } else if (hasPending && line.isNotEmpty()) {
+                pendingMsg.append('\n').append(line)
+            }
+        }
+        flushPending()
+
+        return if (parsed.size <= limit) parsed else parsed.subList(parsed.size - limit, parsed.size)
+    }
+
+    companion object {
+        const val MAX_LOG_BYTES: Int = 3 * 1024 * 1024 // 3_145_728 bytes (3.00 MB)
+        const val SEGMENT_MAX_BYTES: Int = MAX_LOG_BYTES / 2 // 1_572_864 bytes (1.50 MB)
+        const val CURRENT_FILE_NAME: String = "purestream_current.log"
+        const val PREV_FILE_NAME: String = "purestream_prev.log"
+        const val DEFAULT_RING_BUFFER_CAPACITY: Int = 400
+
+        private const val WRITE_QUEUE_CAPACITY: Int = 8192
+        private const val IO_BUFFER_BYTES: Int = 16 * 1024
+        private const val HYDRATE_TAIL_BYTES: Int = 256 * 1024
+
+        private val LOG_LINE_HEADER_REGEX = Regex(
+            pattern = """^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}) ([DIWE])/([^\s]+) \[([^\]]+)]: (.*)$"""
+        )
+
+        private val timestampFormatThreadLocal = object : ThreadLocal<SimpleDateFormat>() {
+            override fun initialValue(): SimpleDateFormat =
+                SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
+        }
+
+        internal fun formatTimestamp(timestampMs: Long): String {
+            val fmt = timestampFormatThreadLocal.get()
+                ?: SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
+            return fmt.format(Date(timestampMs))
+        }
+
+        internal fun formatStackTrace(throwable: Throwable): String {
+            val sw = StringWriter(512)
+            PrintWriter(sw).use { pw ->
+                throwable.printStackTrace(pw)
+                pw.flush()
+            }
+            return sw.toString().trimEnd('\r', '\n')
+        }
+
+        /**
+         * Ensures a single entry's UTF-8 byte payload never exceeds [SEGMENT_MAX_BYTES] and always
+         * ends with `\n` on a valid UTF-8 character boundary.
+         */
+        internal fun clampSingleRecordBytes(raw: ByteArray, maxSegmentBytes: Int = SEGMENT_MAX_BYTES): ByteArray {
+            if (raw.size <= maxSegmentBytes) {
+                return if (raw.isNotEmpty() && raw[raw.size - 1] == '\n'.code.toByte()) {
+                    raw
+                } else {
+                    raw + byteArrayOf('\n'.code.toByte())
+                }
+            }
+            val suffix = "\n...[entry truncated]...\n".toByteArray(Charsets.UTF_8)
+            var keepEnd = (maxSegmentBytes - suffix.size).coerceAtLeast(0)
+            // Backtrack to the lead byte of any split UTF-8 sequence so [0, keepEnd) ends on a clean char boundary.
+            while (keepEnd > 0 && keepEnd < raw.size && (raw[keepEnd].toInt() and 0xC0) == 0x80) {
+                keepEnd--
+            }
+            val out = ByteArray(keepEnd + suffix.size)
+            System.arraycopy(raw, 0, out, 0, keepEnd)
+            System.arraycopy(suffix, 0, out, keepEnd, suffix.size)
+            return out
+        }
+
+        /**
+         * Computes the first byte index in virtual concatenation `[prevBytes + currentBytes]`
+         * such that:
+         * 1. `(prevBytes.size + currentBytes.size) - startOffset <= budgetBytes`
+         * 2. `startOffset` begins immediately after a `0x0A` (`\n`) newline byte (clean UTF-8 line boundary).
+         */
+        internal fun computeCleanLineStartOffset(
+            prevBytes: ByteArray,
+            currentBytes: ByteArray,
+            budgetBytes: Int
+        ): Int {
+            val total = prevBytes.size + currentBytes.size
+            if (budgetBytes <= 0) return total
+            if (total <= budgetBytes) return 0
+
+            fun byteAt(index: Int): Byte {
+                return if (index < prevBytes.size) {
+                    prevBytes[index]
+                } else {
+                    currentBytes[index - prevBytes.size]
+                }
+            }
+
+            val minOffset = total - budgetBytes
+            // If the byte right before minOffset is already '\n', minOffset is already a clean line start!
+            if (minOffset > 0 && byteAt(minOffset - 1) == '\n'.code.toByte()) {
+                return minOffset
+            }
+
+            // Scan forward to the next '\n' before the final trailing newline.
+            var idx = minOffset
+            while (idx < total - 1) {
+                if (byteAt(idx) == '\n'.code.toByte()) {
+                    return idx + 1
+                }
+                idx++
+            }
+
+            // Fallback when a single giant line without intermediate newlines exceeds budgetBytes:
+            // advance past any UTF-8 continuation bytes (10xxxxxx) to preserve valid UTF-8.
+            var utf8Safe = minOffset
+            while (utf8Safe < total && (byteAt(utf8Safe).toInt() and 0xC0) == 0x80) {
+                utf8Safe++
+            }
+            return utf8Safe
+        }
+
+        private fun trimPrefixUtf8Safe(bytes: ByteArray, minDrop: Int): ByteArray {
+            if (minDrop <= 0) return bytes
+            if (minDrop >= bytes.size) return ByteArray(0)
+            var idx = minDrop
+            while (idx < bytes.size && (bytes[idx].toInt() and 0xC0) == 0x80) {
+                idx++
+            }
+            return bytes.copyOfRange(idx, bytes.size)
+        }
+    }
+}
