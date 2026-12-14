@@ -38,8 +38,8 @@
   配置 `useLegacyPackaging = false` 完全符合 Android 17 **16 KB Page Size** 硬件规范；支持 **120Hz / 144Hz / 165Hz LTPO 高刷新率显示投票**，并兼容单物理模式 LTPO 面板一键回落 60Hz 省电模式。
 - **B 站 / 虎牙 / 斗鱼 三平台深度聚合**
   提供三平台交错「精选聚合」流、四大品类全部分区浏览、全网跨平台并发搜索、`Semaphore(6)` 有界并发关注状态刷新（置顶优先 -> 直播中 -> 轮播 -> 未开播），以及粘贴链接或快捷口令直达直播间（如 `https://live.bilibili.com/6`、`虎牙 lpl`、`douyu:9999`）。
-- **硬件解码默认优先 + 软件解码兼容回退**
-  自定义 Media3 `AdaptiveDecodeCodecSelector` 默认优先调度芯片硬件加速解码器；当遇到特殊编码流或设备硬解异常时，自动在保留当前 `SurfaceView` 的前提下无感回退至现代 Codec2 软件解码器（`c2.android.avc/hevc.decoder`），同时支持在直播间内一键手动切换软/硬解并实时显示当前激活的解码器名称。
+- **硬件解码默认优先 + 软件解码兼容回退 + 零残影同帧合成**
+  自定义 Media3 `AdaptiveDecodeCodecSelector` 默认优先调度芯片硬件加速解码器（零拷贝输出至 GPU `SurfaceTexture` / `TextureView`，与 Compose `RenderNode` 同帧合成，彻底杜绝 `SurfaceView` 退场画面残影）；当遇到特殊编码流或设备硬解异常时，自动无感回退至现代 Codec2 软件解码器（`c2.android.avc/hevc.decoder`），同时支持在直播间内一键手动切换软/硬解并实时显示当前激活的解码器名称。
 - **120fps 满帧无碰撞弹幕（支持区域与不透明度实时调节）**
   基于 `withFrameNanos` + LRU `TextLayoutResult` 字形预测量缓存驱动单 `Canvas` 渲染，内置数学追尾防碰撞分配算法（`canFitScrollLane`）、横屏角速度宽度补偿与亮度感知对比度描边；支持 **显示区域（`1/4` / 半屏 / `3/4` / 全屏）**、**不透明度（`10%–100%`）**、字号、速度、同屏上限实时调节；画面无弹幕或暂停时自动进入 **0% CPU 空闲挂起** 状态。
 - **多码率画质 & 多 CDN 主干线路优选切换**
@@ -48,8 +48,10 @@
   通过进程内 `SeamlessFlvRenewalDataSource` + `FlvTagSplicer`，在斗鱼 CDN 约 290~300 秒强制过期前（`t = 285s`）提前后台静默重签预连接，自动剥离重复 FLV 文件头与元数据、滤除重叠回放 GOP 并对齐超前视频关键帧（支持 AVC 与 Enhanced FLV FourCC HEVC），连续观看数小时零黑屏、零缓冲转圈。
 - **崩溃安全 FLV / HLS 无损直播录像**
   支持边看边录原始音视频流（无重编码画质损耗）：HTTP-FLV 录制同样内置 `FlvTagSplicer` 突破斗鱼 5 分钟断流截断限制；HLS (`.m3u8`) 录制自动追踪最高码率子流并支持 `#EXT-X-MAP` fMP4 (`.mp4`) 与 MPEG-TS (`.ts`) 分片去重。周期性高频 `flush()` 直写系统相册 `Movies/PureStream`，意外强退亦不丢失已录画面。
-- **官方扫码 & 内置 WebView 双模账号登录**
-  内置 ZXing 二维码生成器支持 **B 站、斗鱼扫码登录**，同时提供 **三大平台通用 WebView 网页登录自动提取 Cookie** 与手动导入。登录后自动解锁高码率原画并注入实名弹幕 `uid`（消除 B 站匿名连接昵称 `***` 打码），内置斗鱼 H5 Cookie 白名单净化器杜绝边缘节点 403 报错。
+- **三平台全量官方扫码 & 桌面级 WebView 双模账号登录**
+  支持 **B 站、虎牙（官方 UDB 扫码协议）、斗鱼 全平台应用内扫码登录**，同时提供 **三大平台内置 WebView 网页登录自动提取 Cookie**（虎牙自动切换桌面端 UA 杜绝移动端“打开 App”拦截）与手动导入。登录后自动解锁高码率原画并注入实名弹幕 `uid`，内置斗鱼 H5 Cookie 白名单净化器杜绝边缘节点 403 报错。
+- **3MB 严格上限详细滚动日志与双通道诊断导出**
+  内置双段 $O(1)$ 原子轮转持久化诊断日志引擎（严格限制总大小 `<= 3.00 MB`，按 UTF-8 行边界无损裁剪），详尽记录网络请求状态/耗时（流媒体响应零缓冲）、软硬解码器状态、直播间会话生命周期与崩溃堆栈，并自动脱敏所有 Cookie 与 Token 密钥；支持应用内实时查看筛选、**免权限导出 `.log` 文件** 及 **一键上传至 `paste.debian.net`** 生成分享链接。
 - **免权限 SAF JSON 备份与恢复**
   基于 Android Storage Access Framework (`CreateDocument` / `OpenDocument`) 一键将偏好设置、弹幕参数、关注与置顶主播、收藏分区及历史记录导出为标准 UTF-8 JSON 文件或跨机恢复，全程无需任何存储读写权限。
 - **内置 GitHub Releases 自更新（同时支持 Public 与 Private 仓库）**

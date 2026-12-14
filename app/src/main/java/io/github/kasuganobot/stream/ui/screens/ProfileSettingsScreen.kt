@@ -40,6 +40,7 @@ import androidx.compose.material.icons.automirrored.filled.Login
 import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Delete
@@ -96,6 +97,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import io.github.kasuganobot.stream.BuildConfig
+import io.github.kasuganobot.stream.core.log.AppLog
 import io.github.kasuganobot.stream.core.model.DecodeMode
 import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.Platform
@@ -124,7 +126,8 @@ private enum class ProfileModalSheet {
     NONE,
     RECORDINGS,
     HISTORY,
-    UPDATE
+    UPDATE,
+    LOGS
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -142,6 +145,7 @@ fun ProfileSettingsScreen(
     val recordings by bridge.recordings.collectAsState()
     val watchHistory by bridge.watchHistory.collectAsState()
     val updateState by bridge.updateState.collectAsState()
+    val logTotalBytes by AppLog.totalSizeBytes.collectAsState()
 
     var activeLoginPlatform by remember { mutableStateOf<Platform?>(null) }
     var activeModal by remember { mutableStateOf(ProfileModalSheet.NONE) }
@@ -296,6 +300,13 @@ fun ProfileSettingsScreen(
                         subtitle = if (hasUpdate) "发现新版本!" else "v${BuildConfig.VERSION_NAME}",
                         highlight = hasUpdate,
                         onClick = { activeModal = ProfileModalSheet.UPDATE },
+                        modifier = Modifier.weight(1f)
+                    )
+                    QuickFeatureStatCard(
+                        icon = Icons.Filled.BugReport,
+                        title = "运行日志",
+                        subtitle = "${UiFormatters.formatByteSize(logTotalBytes)} / 3M",
+                        onClick = { activeModal = ProfileModalSheet.LOGS },
                         modifier = Modifier.weight(1f)
                     )
                 }
@@ -581,6 +592,20 @@ fun ProfileSettingsScreen(
 
             Spacer(Modifier.height(6.dp))
 
+            FilledTonalButton(
+                onClick = { activeModal = ProfileModalSheet.LOGS },
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+            ) {
+                Icon(Icons.Filled.BugReport, contentDescription = null, modifier = Modifier.size(19.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("运行日志与诊断导出 (${UiFormatters.formatByteSize(logTotalBytes)} / 3MB · 文件 & paste.debian)")
+            }
+
+            Spacer(Modifier.height(6.dp))
+
             Button(
                 onClick = { activeModal = ProfileModalSheet.UPDATE },
                 shape = RoundedCornerShape(16.dp),
@@ -631,6 +656,11 @@ fun ProfileSettingsScreen(
         ProfileModalSheet.UPDATE -> {
             UpdateSheet(
                 bridge = bridge,
+                onDismiss = { activeModal = ProfileModalSheet.NONE }
+            )
+        }
+        ProfileModalSheet.LOGS -> {
+            DiagnosticLogSheet(
                 onDismiss = { activeModal = ProfileModalSheet.NONE }
             )
         }

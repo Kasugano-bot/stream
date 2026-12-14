@@ -142,6 +142,32 @@ class DebianPasteUploader(
                         )
                     }
 
+                    // 2.5 If unauthenticated spam filter flagged link/hash density in HTTP diagnostic logs,
+                    //     defang URL schemes & compact long hex digests and retry automatically!
+                    if (firstAttempt.detail.contains("links or hashes", ignoreCase = true) ||
+                        firstAttempt.detail.contains("Spam detected", ignoreCase = true)
+                    ) {
+                        val defanged = defangLinksAndHashesForSpamFilter(
+                            if (fullBytes.size > TAIL_FALLBACK_BYTES) {
+                                truncateToLatestTail(sanitized, maxBytes = TAIL_FALLBACK_BYTES)
+                            } else {
+                                sanitized
+                            }
+                        )
+                        val defangedBytes = defanged.toByteArray(Charsets.UTF_8).size
+                        val spamRetry = postJsonApi(
+                            codeText = defanged,
+                            uploadedBytes = defangedBytes,
+                            wasTruncated = fullBytes.size > TAIL_FALLBACK_BYTES,
+                            expireSeconds = safeExpire,
+                            poster = safePoster,
+                            apiToken = cleanToken
+                        )
+                        if (spamRetry is ApiAttemptOutcome.Success) {
+                            return@runCatching spamRetry.result
+                        }
+                    }
+
                     // 3. If payload > 512 KB and server returned 413 / 400 / 500 due to body cap,
                     //    automatically retry once with newest 512 KB tail (preserving diagnostic header!).
                     if (firstAttempt.code in PAYLOAD_RETRY_CODES && fullBytes.size > TAIL_FALLBACK_BYTES) {
@@ -186,6 +212,17 @@ class DebianPasteUploader(
     private sealed interface ApiAttemptOutcome {
         data class Success(val result: PasteUploadResult) : ApiAttemptOutcome
         data class HttpError(val code: Int, val detail: String) : ApiAttemptOutcome
+    }
+
+    private fun defangLinksAndHashesForSpamFilter(text: String): String {
+        val hexCompacted = Regex("""\b([0-9a-fA-F]{8})[0-9a-fA-F]{24,}\b""").replace(text) { m ->
+            "${m.groupValues[1]}.."
+        }
+        return hexCompacted
+            .replace("https://", "https[:]//")
+            .replace("http://", "http[:]//")
+            .replace("wss://", "wss[:]//")
+            .replace("ws://", "ws[:]//")
     }
 
     private fun postJsonApi(

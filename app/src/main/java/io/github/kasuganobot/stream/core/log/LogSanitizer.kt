@@ -43,12 +43,21 @@ object LogSanitizer {
         pattern = """(?i)([?&])(wsSecret|txSecret|auth|sign|w_rid|upsig|fm|fs|token|jwt|secret|sig)=([^&#\s]+)"""
     )
 
+    // R8 release stacktrace map IDs (64-char SHA-256 hex -> compact 8-char prefix so logs stay
+    // readable and never trigger pastebin hash-spam heuristics)
+    private val r8MapIdRegex = Regex(
+        pattern = """\br8-map-id-([0-9a-fA-F]{8})[0-9a-fA-F]{24,}\b"""
+    )
+
     /**
      * Scrubs all known credentials, cookies, and tokens from an arbitrary log string.
      */
     fun sanitize(input: String?): String {
         if (input.isNullOrEmpty()) return ""
         var out = input
+        out = r8MapIdRegex.replace(out) { m ->
+            "r8-map-id-${m.groupValues[1]}"
+        }
         out = authorizationHeaderRegex.replace(out) { m ->
             "${m.groupValues[1]}${m.groupValues[2]} ***"
         }

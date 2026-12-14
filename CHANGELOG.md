@@ -6,6 +6,22 @@
 
 ---
 
+## [1.0.1] - 2026-12-14 — 虎牙扫码登录、退场零残留与 3MB 诊断日志版 (Bugfix & Diagnostic Release)
+
+### 新增 (Added)
+- **虎牙官方 UDB 二维码扫码登录 (`HuyaQrLoginClient`)**：
+  - 原生对接虎牙公开 Web UDB 扫码协议（`udblgn.huya.com/qrLgn/getQrId` + `getQrImg` + `tryQrLogin` + `domainUrlList` 多域 Cookie 自动播种），在「我的 → 虎牙直播 → 去登录」中默认呈现应用内**扫码登录**，并将已登录 `yyuid` / `Cookie` 注入 WUP TUP3 令牌请求解锁高码率流。
+- **3MB 严格上限滚动诊断日志与双通道导出 (`core/log/` & `DiagnosticLogSheet`)**：
+  - 新增双段 $O(1)$ 原子轮转持久化日志引擎（`1.5 MB × 2`，磁盘与导出总体积严格 `<= 3,145,728` 字节 / `3.00 MB`，按 UTF-8 行边界无损裁剪），自动记录启动硬件环境、HTTP 请求状态码与耗时（零缓冲流媒体响应）、软硬解码器初始化与异常降级、直播间会话生命周期及未捕获崩溃堆栈，并内置 `LogSanitizer` 自动脱敏所有 Cookie 与 Token 密钥。
+  - 新增「我的 → 运行日志」实时控制台，支持级别/关键词过滤、**SAF 零权限导出为 `.log` 文件**，以及对接 `paste.debian.net` 最新 `/api/v1/paste` REST 接口**一键上传并复制分享链接**（支持超长日志自动 512 KB 尾部降级与 `multipart/form-data` 容灾）。
+
+### 修复 (Fixed)
+- **修复虎牙网页登录弹出移动端“打开 App”无法登录的问题**：将虎牙备用「网页登录」切换为桌面端 `https://www.huya.com/` 与桌面 Chrome User-Agent，开启宽视口缩放并拦截自定义 App 唤起协议。
+- **修复退出直播间后仍有后台声音/视频继续解码的问题**：在顶栏返回、Android 17 侧滑返回手势（`BackHandler`）、导航栏切换及路由退栈全路径接入 `closeLiveRoom()`，并在 `StreamPlayerController.stop()` 中引入单调会话代数校验取消在途重连协程，立即 `stop()` 并 `release()` `ExoPlayer` 解码器与音轨资源。
+- **修复返回退出直播间时屏幕偶现直播画面残留的问题**：将视频渲染视图由独立 `SurfaceFlinger` 打孔层 `SurfaceView` 切换为支持 100% 硬件零拷贝解码且与 Compose `RenderNode` 同帧合成的 `TextureView`，并在触发退场的第 0 帧立即卸载视频视图、关闭 `SharedTransitionLayout` 退场顶层覆层抬升，彻底消除退场残影。
+
+---
+
 ## [1.0.0] - 2026-12-14 — Android 17 正式稳定版 (Official Android 17 Stable Release)
 
 `v1.0.0` 是 **PureStream (`流光直播`)** 的首个正式稳定发布版本，全面适配 **Android 17 (API 37.2)** 与 **Material 3 Expressive (`1.5.0`)** 设计体系，集齐哔哩哔哩、虎牙、斗鱼三大平台 2026 最新防风控播放/弹幕协议、120Hz 高刷防碰撞弹幕、软硬解无缝切换、斗鱼 290 秒不断流无缝续期、崩溃安全直播录像以及公私仓通用应用内自更新。

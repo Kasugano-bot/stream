@@ -22,6 +22,7 @@ import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.mediacodec.MediaCodecRenderer
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import io.github.kasuganobot.stream.core.log.AppLog
 import io.github.kasuganobot.stream.core.model.DecodeMode
 import io.github.kasuganobot.stream.core.model.PlayableStream
 import io.github.kasuganobot.stream.core.model.StreamCandidateUrl
@@ -168,9 +169,13 @@ class StreamPlayerController internal constructor(
             initializationDurationMs: Long
         ) {
             _activeVideoDecoderName.value = decoderName
-            _isSoftwareDecodingActive.value =
-                AdaptiveDecodeCodecSelector.isSoftwareDecoderName(decoderName) ||
-                    _decodeMode.value == DecodeMode.SOFTWARE_ONLY
+            val isSoft = AdaptiveDecodeCodecSelector.isSoftwareDecoderName(decoderName) ||
+                _decodeMode.value == DecodeMode.SOFTWARE_ONLY
+            _isSoftwareDecodingActive.value = isSoft
+            AppLog.i(
+                "Player",
+                "Video decoder initialized: $decoderName (mode=${_decodeMode.value}, software=$isSoft, initMs=$initializationDurationMs)"
+            )
         }
     }
 
@@ -203,6 +208,10 @@ class StreamPlayerController internal constructor(
             rebuildPlayerPreservingSurface(preferredDecodeMode)
         }
 
+        AppLog.i(
+            "Player",
+            "playStream: platform=${stream.platform.id} room=${stream.roomId} quality=${stream.currentQuality.name} line=${stream.currentLine.name} format=${stream.format} mode=$preferredDecodeMode"
+        )
         activeCandidates = buildOrderedCandidates(stream)
         activeCandidateIndex = 0
         prepareCurrentCandidate(stream)
@@ -280,6 +289,7 @@ class StreamPlayerController internal constructor(
         val old = _exoPlayer.value
         _exoPlayer.value = null
         if (old != null) {
+            AppLog.i("Player", "Stopping and releasing ExoPlayer instance")
             old.removeListener(playerListener)
             old.removeAnalyticsListener(analyticsListener)
             old.playWhenReady = false

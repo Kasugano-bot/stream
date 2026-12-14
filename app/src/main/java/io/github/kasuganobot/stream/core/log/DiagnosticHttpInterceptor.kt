@@ -31,7 +31,14 @@ class DiagnosticHttpInterceptor(
             response = chain.proceed(request)
         } catch (e: IOException) {
             val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
-            if (chain.call().isCanceled()) {
+            val msgLower = e.message.orEmpty().lowercase(Locale.US)
+            val isNormalCancel = chain.call().isCanceled() ||
+                e is java.io.InterruptedIOException && e !is java.net.SocketTimeoutException ||
+                e.cause is InterruptedException ||
+                "canceled" in msgLower ||
+                "socket closed" in msgLower ||
+                "stream was reset: cancel" in msgLower
+            if (isNormalCancel) {
                 emit(
                     level = LogLevel.DEBUG,
                     message = "<-- CANCELED $method $sanitizedUrl (${elapsedMs}ms)",

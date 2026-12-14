@@ -9,6 +9,7 @@ import coil3.disk.directory
 import coil3.memory.MemoryCache
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import coil3.request.crossfade
+import io.github.kasuganobot.stream.core.log.AppLog
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import io.github.kasuganobot.stream.di.RealStreamUiBridge
 
@@ -20,6 +21,7 @@ class PureStreamApp : Application(), SingletonImageLoader.Factory {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        AppLog.init(this)
         uiBridge = RealStreamUiBridge(this)
     }
 

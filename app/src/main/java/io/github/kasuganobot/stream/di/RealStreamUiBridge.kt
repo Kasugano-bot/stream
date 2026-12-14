@@ -7,6 +7,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import io.github.kasuganobot.stream.BuildConfig
+import io.github.kasuganobot.stream.core.log.AppLog
 import io.github.kasuganobot.stream.core.model.AppPreferences
 import io.github.kasuganobot.stream.core.model.DanmakuConfig
 import io.github.kasuganobot.stream.core.model.DanmakuEvent
@@ -460,6 +461,7 @@ class RealStreamUiBridge(
         if (cleanId.isEmpty()) return
 
         val token = nextRoomSessionToken()
+        AppLog.i("LiveRoom", "Opening live room: platform=${platform.id} roomId=$cleanId sessionToken=$token")
 
         // Stop any previous room playback, recording, and danmaku cleanly
         roomSessionJob?.cancel()
@@ -646,6 +648,7 @@ class RealStreamUiBridge(
                 },
                 onFailure = { err ->
                     if (token != activeRoomSessionToken || _liveRoomState.value.room == null) return@fold
+                    AppLog.e("LiveRoom", "Failed to resolve stream for ${room.platform.id}#${room.roomId}", err)
                     _liveRoomState.update {
                         it.copy(
                             isResolvingStream = false,
@@ -669,9 +672,11 @@ class RealStreamUiBridge(
                     if (token != activeRoomSessionToken) return@collect
                     when (event) {
                         is DanmakuEvent.Connected -> {
+                            AppLog.i("Danmaku", "Connected: ${room.platform.id}#${room.realRoomId}")
                             _liveRoomState.update { it.copy(danmakuConnected = true) }
                         }
                         is DanmakuEvent.Disconnected -> {
+                            AppLog.i("Danmaku", "Disconnected: ${room.platform.id}#${room.realRoomId}")
                             _liveRoomState.update { it.copy(danmakuConnected = false) }
                         }
                         is DanmakuEvent.Popularity -> {
@@ -691,7 +696,7 @@ class RealStreamUiBridge(
                             }
                         }
                         is DanmakuEvent.Error -> {
-                            // Keep stream playing cleanly even if chat reconnects
+                            AppLog.w("Danmaku", "Event error on ${room.platform.id}#${room.realRoomId}: ${event.reason}")
                         }
                     }
                 }
@@ -720,6 +725,10 @@ class RealStreamUiBridge(
     }
 
     override fun closeLiveRoom() {
+        val prevRoom = _liveRoomState.value.room
+        if (prevRoom != null) {
+            AppLog.i("LiveRoom", "Closing live room: ${prevRoom.platform.id}#${prevRoom.roomId}")
+        }
         nextRoomSessionToken()
         roomSessionJob?.cancel()
         roomSessionJob = null
