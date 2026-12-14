@@ -1,10 +1,15 @@
 package io.github.kasuganobot.stream.player
 
 import android.content.ContextWrapper
+import android.view.SurfaceView
 import android.view.TextureView
+import android.view.View
 import androidx.annotation.OptIn
+import androidx.media3.common.Format
 import androidx.media3.common.PlaybackException
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
@@ -50,8 +55,13 @@ class StreamPlayerControllerTest {
         var playbackSuppressionReason: Int = Player.PLAYBACK_SUPPRESSION_REASON_NONE
         var isPlayingFlag: Boolean = false
         var volume: Float = 1.0f
+        var totalBufferedDurationMs: Long = 0L
+        var playbackParameters: PlaybackParameters = PlaybackParameters.DEFAULT
+        var setPlaybackParametersCount: Int = 0
+        var boundSurfaceView: SurfaceView? = null
         var boundTextureView: TextureView? = null
         var videoFrameMetadataListener: VideoFrameMetadataListener? = null
+        var clearedSurfaceViewCount: Int = 0
         var clearedTextureViewCount: Int = 0
         var setMediaSourceCount: Int = 0
         var prepareCount: Int = 0
@@ -73,6 +83,25 @@ class StreamPlayerControllerTest {
         fun emitVideoSize(width: Int, height: Int) {
             val size = VideoSize(width, height)
             ArrayList(listeners).forEach { it.onVideoSizeChanged(size) }
+        }
+
+        fun emitVideoInputFormat(frameRate: Float) {
+            val eventTime = AnalyticsListener.EventTime(
+                /* realtimeMs = */ 0L,
+                /* currentTimeline = */ Timeline.EMPTY,
+                /* windowIndex = */ 0,
+                /* mediaPeriodId = */ null,
+                /* eventPlaybackPositionMs = */ 0L,
+                /* currentTimeline = */ Timeline.EMPTY,
+                /* currentWindowIndex = */ 0,
+                /* currentMediaPeriodId = */ null,
+                /* currentPlaybackPositionMs = */ 0L,
+                /* totalBufferedDurationMs = */ totalBufferedDurationMs
+            )
+            val format = Format.Builder().setFrameRate(frameRate).build()
+            ArrayList(analyticsListeners).forEach {
+                it.onVideoInputFormatChanged(eventTime, format, null)
+            }
         }
 
         fun emitPlaybackSuppressionReason(reason: Int) {
@@ -151,8 +180,45 @@ class StreamPlayerControllerTest {
                     volume = args?.getOrNull(0) as? Float ?: 1.0f
                     null
                 }
+                "getTotalBufferedDuration" -> totalBufferedDurationMs
+                "getPlaybackParameters" -> playbackParameters
+                "getAvailableCommands" -> Player.Commands.Builder().addAllCommands().build()
+                "isCommandAvailable" -> true
+                "setPlaybackParameters" -> {
+                    val next = (args?.getOrNull(0) as? PlaybackParameters) ?: PlaybackParameters.DEFAULT
+                    playbackParameters = next
+                    setPlaybackParametersCount += 1
+                    ArrayList(listeners).forEach { it.onPlaybackParametersChanged(next) }
+                    null
+                }
+                "setPlaybackSpeed" -> {
+                    val speed = args?.getOrNull(0) as? Float ?: 1.0f
+                    val next = playbackParameters.withSpeed(speed)
+                    playbackParameters = next
+                    setPlaybackParametersCount += 1
+                    ArrayList(listeners).forEach { it.onPlaybackParametersChanged(next) }
+                    null
+                }
+                "setVideoSurfaceView" -> {
+                    boundSurfaceView = args?.getOrNull(0) as? SurfaceView
+                    if (boundSurfaceView != null) {
+                        boundTextureView = null
+                    }
+                    null
+                }
+                "clearVideoSurfaceView" -> {
+                    val target = args?.getOrNull(0) as? SurfaceView
+                    if (target == null || boundSurfaceView === target) {
+                        boundSurfaceView = null
+                    }
+                    clearedSurfaceViewCount += 1
+                    null
+                }
                 "setVideoTextureView" -> {
                     boundTextureView = args?.getOrNull(0) as? TextureView
+                    if (boundTextureView != null) {
+                        boundSurfaceView = null
+                    }
                     null
                 }
                 "clearVideoTextureView" -> {
@@ -1719,6 +1785,337 @@ class StreamPlayerControllerTest {
         // ForwardingPlayer stop() invokes onCloseRoom callback
         forwarding.stop()
         assertEquals(1, closeRoomCalled)
+
+        controller.release()
+    }
+
+    private class RecordingSurfaceView : SurfaceView(ContextWrapper(null)) {
+        private var recordedVisibility: Int = View.VISIBLE
+        private var recordedKeepScreenOn: Boolean = true
+
+        override fun setVisibility(visibility: Int) {
+            recordedVisibility = visibility
+        }
+
+        override fun getVisibility(): Int = recordedVisibility
+
+        override fun setKeepScreenOn(keepScreenOn: Boolean) {
+            recordedKeepScreenOn = keepScreenOn
+        }
+
+        override fun getKeepScreenOn(): Boolean = recordedKeepScreenOn
+    }
+
+    private class RecordingTextureView : TextureView(ContextWrapper(null)) {
+        private var recordedVisibility: Int = View.VISIBLE
+        private var recordedKeepScreenOn: Boolean = true
+
+        override fun setVisibility(visibility: Int) {
+            recordedVisibility = visibility
+        }
+
+        override fun getVisibility(): Int = recordedVisibility
+
+        override fun setKeepScreenOn(keepScreenOn: Boolean) {
+            recordedKeepScreenOn = keepScreenOn
+        }
+
+        override fun getKeepScreenOn(): Boolean = recordedKeepScreenOn
+    }
+
+    @Test
+    fun `SurfaceView bind unbind COVER TextureView handoff and synchronous View GONE on stop prevent exit ghosting`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val createdPlayers = ArrayList<FakeExoPlayerHandle>()
+
+        val controller = StreamPlayerController(
+            context = ContextWrapper(null),
+            callFactory = dummyCallFactory,
+            mainDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            exoPlayerFactory = { mode ->
+                FakeExoPlayerHandle(mode).also { createdPlayers.add(it) }.proxy
+            },
+            mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+            clockMs = { testScheduler.currentTime }
+        )
+
+        val surfaceView = RecordingSurfaceView()
+        val coverTextureView = RecordingTextureView()
+
+        // 1. Bind SurfaceView and start stream -> bound directly to ExoPlayer
+        controller.bindSurfaceView(surfaceView)
+        controller.playStream(sampleStream(url = "https://example.com/live/hwc_overlay.flv"))
+        val firstPlayer = createdPlayers.single()
+        assertSame(surfaceView, firstPlayer.boundSurfaceView)
+        assertNull(firstPlayer.boundTextureView)
+        assertEquals(View.VISIBLE, surfaceView.visibility)
+
+        // 2. Switching to COVER TextureView detaches SurfaceView cleanly; switching back detaches TextureView
+        controller.bindTextureView(coverTextureView)
+        assertNull(firstPlayer.boundSurfaceView)
+        assertEquals(1, firstPlayer.clearedSurfaceViewCount)
+        assertSame(coverTextureView, firstPlayer.boundTextureView)
+
+        controller.bindSurfaceView(surfaceView)
+        assertNull(firstPlayer.boundTextureView)
+        assertEquals(1, firstPlayer.clearedTextureViewCount)
+        assertSame(surfaceView, firstPlayer.boundSurfaceView)
+
+        // 3. Rebuilding ExoPlayer on decode-mode switch preserves SurfaceView attachment
+        controller.setDecodeMode(DecodeMode.SOFTWARE_ONLY)
+        assertEquals(2, createdPlayers.size)
+        val secondPlayer = createdPlayers[1]
+        assertSame(surfaceView, secondPlayer.boundSurfaceView)
+
+        // 4. Explicit unbindSurfaceView detaches SurfaceView from active ExoPlayer
+        controller.unbindSurfaceView(surfaceView)
+        assertNull(secondPlayer.boundSurfaceView)
+        assertEquals(1, secondPlayer.clearedSurfaceViewCount)
+
+        // 5. Re-bind SurfaceView with keepScreenOn = true, then call stop():
+        //    must synchronously hide SurfaceView (View.GONE, keepScreenOn = false) and clearVideoSurfaceView!
+        surfaceView.keepScreenOn = true
+        surfaceView.visibility = View.VISIBLE
+        controller.bindSurfaceView(surfaceView)
+        assertSame(surfaceView, secondPlayer.boundSurfaceView)
+
+        controller.stop()
+        assertFalse(surfaceView.keepScreenOn)
+        assertEquals(View.GONE, surfaceView.visibility)
+        assertNull(secondPlayer.boundSurfaceView)
+        assertEquals(2, secondPlayer.clearedSurfaceViewCount)
+        assertEquals(1, secondPlayer.releaseCount)
+
+        controller.release()
+    }
+
+    @Test
+    fun `isFirstFrameRendered and videoFrameRate track lifecycle transitions and ForwardingPlayer locks speed command`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val createdPlayers = ArrayList<FakeExoPlayerHandle>()
+
+        val controller = StreamPlayerController(
+            context = ContextWrapper(null),
+            callFactory = dummyCallFactory,
+            mainDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            exoPlayerFactory = { mode ->
+                FakeExoPlayerHandle(mode).also { createdPlayers.add(it) }.proxy
+            },
+            mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+            clockMs = { testScheduler.currentTime }
+        )
+
+        assertFalse(controller.isFirstFrameRendered.value)
+        assertEquals(0f, controller.videoFrameRate.value, 0.001f)
+
+        // Open Room A: shutter stays closed (isFirstFrameRendered == false) until first frame renders
+        val roomA = sampleStream(roomId = "1001", url = "https://example.com/live/1001_orig.flv")
+        controller.playStream(roomA, onRenewStream = { roomA })
+        val player = createdPlayers.single()
+        assertFalse(controller.isFirstFrameRendered.value)
+
+        // Valid 60fps format updates videoFrameRate; bogus 1000fps FLV metadata is sanitized to 0f
+        player.emitVideoInputFormat(60f)
+        assertEquals(60f, controller.videoFrameRate.value, 0.001f)
+        player.emitVideoInputFormat(1000f)
+        assertEquals(0f, controller.videoFrameRate.value, 0.001f)
+        player.emitVideoInputFormat(59.94f)
+        assertEquals(59.94f, controller.videoFrameRate.value, 0.001f)
+
+        // Verify LiveSessionForwardingPlayer strips COMMAND_SET_SPEED_AND_PITCH and ignores external speed changes
+        val forwarding = LiveSessionForwardingPlayer(
+            delegateExoPlayer = player.proxy,
+            playerController = controller,
+            onCloseRoom = {}
+        )
+        assertFalse(forwarding.isCommandAvailable(Player.COMMAND_SET_SPEED_AND_PITCH))
+        assertFalse(forwarding.availableCommands.contains(Player.COMMAND_SET_SPEED_AND_PITCH))
+        forwarding.setPlaybackSpeed(2.0f)
+        forwarding.setPlaybackParameters(PlaybackParameters(1.5f, 1.0f))
+        assertEquals(1.0f, player.playbackParameters.speed, 0.001f)
+
+        // First video frame arrives -> shutter opens
+        player.emitPlaybackState(Player.STATE_READY)
+        player.emitIsPlaying(true)
+        controller.onVideoFrameRendered()
+        assertTrue(controller.isFirstFrameRendered.value)
+
+        // Same-room quality/line switch keeps isFirstFrameRendered true (no black flash)
+        val roomABluRay = roomA.copy(
+            currentQuality = StreamQuality(id = "400", name = "蓝光"),
+            url = "https://example.com/live/1001_bluray.flv"
+        )
+        controller.playStream(roomABluRay, onRenewStream = { roomABluRay })
+        assertTrue(controller.isFirstFrameRendered.value)
+
+        // Cross-room switch to Room B immediately resets isFirstFrameRendered to false & videoFrameRate to 0f
+        val roomB = sampleStream(roomId = "2002", url = "https://example.com/live/2002.flv")
+        controller.playStream(roomB, onRenewStream = { roomB })
+        assertFalse(controller.isFirstFrameRendered.value)
+        assertEquals(0f, controller.videoFrameRate.value, 0.001f)
+
+        player.emitPlaybackState(Player.STATE_READY)
+        player.emitIsPlaying(true)
+        player.emitVideoInputFormat(120f)
+        controller.onVideoFrameRendered()
+        assertTrue(controller.isFirstFrameRendered.value)
+        assertEquals(120f, controller.videoFrameRate.value, 0.001f)
+
+        // Long pause (>= 4.5s) -> play() triggers live-edge resync, resetting isFirstFrameRendered to false
+        controller.pause()
+        advanceTimeBy(5_000L)
+        controller.play()
+        assertFalse(controller.isFirstFrameRendered.value)
+        runCurrent()
+
+        player.emitPlaybackState(Player.STATE_READY)
+        player.emitIsPlaying(true)
+        controller.onVideoFrameRendered()
+        assertTrue(controller.isFirstFrameRendered.value)
+
+        // stop() resets both isFirstFrameRendered and videoFrameRate synchronously
+        controller.stop()
+        assertFalse(controller.isFirstFrameRendered.value)
+        assertEquals(0f, controller.videoFrameRate.value, 0.001f)
+
+        controller.release()
+    }
+
+    @Test
+    fun `HTTP-FLV live-edge catch-up hysteresis engages 1_04x settles at 3000ms and resets immediately on buffering or splice`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val createdPlayers = ArrayList<FakeExoPlayerHandle>()
+
+        val controller = StreamPlayerController(
+            context = ContextWrapper(null),
+            callFactory = dummyCallFactory,
+            mainDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            exoPlayerFactory = { mode ->
+                FakeExoPlayerHandle(mode).also { createdPlayers.add(it) }.proxy
+            },
+            mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+            clockMs = { testScheduler.currentTime }
+        )
+
+        controller.playStream(sampleStream(url = "https://example.com/live/catchup_test.flv", format = StreamFormat.FLV))
+        val player = createdPlayers.single()
+        player.emitPlaybackState(Player.STATE_READY)
+        player.emitIsPlaying(true)
+        runCurrent()
+        assertEquals(1.0f, controller.activePlaybackSpeed.value, 0.001f)
+
+        // 1. During 5s post-buffer cooldown (t = 1s..4s), even 4 samples >= 6,500ms must NOT engage 1.04f
+        player.totalBufferedDurationMs = 7_200L
+        advanceTimeBy(4_000L)
+        runCurrent()
+        assertEquals(1.0f, controller.activePlaybackSpeed.value, 0.001f)
+        assertEquals(1.0f, player.playbackParameters.speed, 0.001f)
+
+        // Drop buffer to normal 4,000ms at t = 5,000ms so cooldown completes with 0 consecutive high samples
+        player.totalBufferedDurationMs = 4_000L
+        advanceTimeBy(1_000L)
+        runCurrent()
+        assertEquals(1.0f, controller.activePlaybackSpeed.value, 0.001f)
+
+        // 2. After 5s post-buffer cooldown, require 3 consecutive 1s samples >= 6,500ms to engage 1.04x
+        player.totalBufferedDurationMs = 7_000L
+        advanceTimeBy(1_000L) // Sample 1
+        runCurrent()
+        assertEquals(1.0f, controller.activePlaybackSpeed.value, 0.001f)
+
+        advanceTimeBy(1_000L) // Sample 2
+        runCurrent()
+        assertEquals(1.0f, controller.activePlaybackSpeed.value, 0.001f)
+
+        advanceTimeBy(1_000L) // Sample 3 -> engages 1.04x pitch-preserved (1.0f)!
+        runCurrent()
+        assertEquals(1.04f, controller.activePlaybackSpeed.value, 0.001f)
+        assertEquals(1.04f, player.playbackParameters.speed, 0.001f)
+        assertEquals(1.0f, player.playbackParameters.pitch, 0.001f)
+
+        // 3. Hysteresis band: draining through 5,000ms and 3,500ms (> 3,000ms) keeps 1.04f active
+        player.totalBufferedDurationMs = 5_000L
+        advanceTimeBy(1_000L)
+        runCurrent()
+        assertEquals(1.04f, controller.activePlaybackSpeed.value, 0.001f)
+
+        player.totalBufferedDurationMs = 3_500L
+        advanceTimeBy(1_000L)
+        runCurrent()
+        assertEquals(1.04f, controller.activePlaybackSpeed.value, 0.001f)
+
+        // 4. Reaching <= 3,000ms settles cleanly back to 1.0f (PlaybackParameters.DEFAULT)
+        player.totalBufferedDurationMs = 3_000L
+        advanceTimeBy(1_000L)
+        runCurrent()
+        assertEquals(1.0f, controller.activePlaybackSpeed.value, 0.001f)
+        assertEquals(PlaybackParameters.DEFAULT, player.playbackParameters)
+
+        // 5. Re-engage 1.04f (3 samples >= 6,500ms), then verify 0ms synchronous reset on STATE_BUFFERING
+        player.totalBufferedDurationMs = 7_500L
+        advanceTimeBy(3_000L)
+        runCurrent()
+        assertEquals(1.04f, controller.activePlaybackSpeed.value, 0.001f)
+
+        player.emitPlaybackState(Player.STATE_BUFFERING)
+        // Synchronously reset in 0ms before advancing virtual clock!
+        assertEquals(1.0f, controller.activePlaybackSpeed.value, 0.001f)
+        assertEquals(PlaybackParameters.DEFAULT, player.playbackParameters)
+
+        // 6. Recover to STATE_READY, wait 5s post-rebuffer hold + 3s high buffer -> 1.04f,
+        //    then verify immediate 0ms reset when flvInPlaceRecoveryActive == true!
+        advanceTimeBy(500L)
+        player.emitPlaybackState(Player.STATE_READY)
+        player.emitIsPlaying(true)
+        player.totalBufferedDurationMs = 4_000L
+        advanceTimeBy(5_000L)
+        runCurrent()
+
+        player.totalBufferedDurationMs = 8_000L
+        advanceTimeBy(3_000L)
+        runCurrent()
+        assertEquals(1.04f, controller.activePlaybackSpeed.value, 0.001f)
+
+        controller.flvInPlaceRecoveryActive.set(true)
+        controller.onVideoFrameRendered()
+        assertEquals(1.0f, controller.activePlaybackSpeed.value, 0.001f)
+        assertEquals(PlaybackParameters.DEFAULT, player.playbackParameters)
+
+        // While Douyu 285s in-place splice is active, catch-up must stay suppressed even with 8,000ms buffer
+        advanceTimeBy(4_000L)
+        runCurrent()
+        assertEquals(1.0f, controller.activePlaybackSpeed.value, 0.001f)
+
+        // Once splice completes (flvInPlaceRecoveryActive = false), catch-up resumes without state transition
+        controller.flvInPlaceRecoveryActive.set(false)
+        advanceTimeBy(3_000L)
+        runCurrent()
+        assertEquals(1.04f, controller.activePlaybackSpeed.value, 0.001f)
+
+        // Emergency < 2,500ms buffer resets to 1.0f immediately
+        player.totalBufferedDurationMs = 2_200L
+        advanceTimeBy(1_000L)
+        runCurrent()
+        assertEquals(1.0f, controller.activePlaybackSpeed.value, 0.001f)
+
+        // 7. HLS streams delegate speed control exclusively to Media3 (manual FLV catch-up stays inactive)
+        val paramsCountBeforeHls = player.setPlaybackParametersCount
+        controller.playStream(
+            sampleStream(
+                url = "https://example.com/live/hls_room.m3u8",
+                format = StreamFormat.HLS
+            )
+        )
+        player.emitPlaybackState(Player.STATE_READY)
+        player.emitIsPlaying(true)
+        player.totalBufferedDurationMs = 9_500L
+        advanceTimeBy(10_000L)
+        runCurrent()
+        assertEquals(paramsCountBeforeHls, player.setPlaybackParametersCount)
+        assertEquals(1.0f, controller.activePlaybackSpeed.value, 0.001f)
 
         controller.release()
     }
