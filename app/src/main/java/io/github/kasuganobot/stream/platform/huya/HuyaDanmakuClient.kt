@@ -176,6 +176,26 @@ class HuyaDanmakuClient internal constructor(
         val ws = httpClient.newWebSocket(
             request,
             object : WebSocketListener() {
+                private val recentChatWindow = LinkedHashMap<String, Long>(128, 0.75f, true)
+
+                private fun shouldEmitChatMessage(ev: DanmakuEvent.Message): Boolean {
+                    val msg = ev.message
+                    val key = "${msg.userName}\u0000${msg.content}\u0000${msg.colorRgb}"
+                    val now = System.currentTimeMillis()
+                    synchronized(recentChatWindow) {
+                        val lastSeen = recentChatWindow[key]
+                        if (lastSeen != null && (now - lastSeen) in 0L..1_800L) {
+                            return false
+                        }
+                        recentChatWindow[key] = now
+                        if (recentChatWindow.size > 160) {
+                            val eldestKey = recentChatWindow.entries.firstOrNull()?.key
+                            if (eldestKey != null) recentChatWindow.remove(eldestKey)
+                        }
+                        return true
+                    }
+                }
+
                 override fun onOpen(webSocket: WebSocket, response: Response) {
                     if (!running.get() || webSocket !== activeWebSocket) {
                         webSocket.close(1000, "Stale socket")
@@ -195,6 +215,9 @@ class HuyaDanmakuClient internal constructor(
                     if (!running.get() || webSocket !== activeWebSocket) return
                     val parsedEvents = decodeIncomingFrame(bytes.toByteArray())
                     for (ev in parsedEvents) {
+                        if (ev is DanmakuEvent.Message && !shouldEmitChatMessage(ev)) {
+                            continue
+                        }
                         _events.tryEmit(ev)
                     }
                 }

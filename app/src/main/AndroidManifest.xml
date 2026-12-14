@@ -35,6 +35,26 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+
+            <!-- Share live stream link from any browser / social app directly into PureStream -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+
+            <!-- Open Bilibili, Huya, and Douyu live URLs directly -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" android:host="live.bilibili.com" />
+                <data android:scheme="http" android:host="live.bilibili.com" />
+                <data android:scheme="https" android:host="www.huya.com" />
+                <data android:scheme="https" android:host="m.huya.com" />
+                <data android:scheme="https" android:host="www.douyu.com" />
+                <data android:scheme="https" android:host="m.douyu.com" />
+            </intent-filter>
         </activity>
 
         <provider

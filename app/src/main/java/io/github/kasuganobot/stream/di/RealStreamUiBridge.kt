@@ -12,6 +12,7 @@ import io.github.kasuganobot.stream.core.model.DanmakuConfig
 import io.github.kasuganobot.stream.core.model.DanmakuEvent
 import io.github.kasuganobot.stream.core.model.DanmakuMessage
 import io.github.kasuganobot.stream.core.model.DecodeMode
+import io.github.kasuganobot.stream.core.model.DirectRoomTarget
 import io.github.kasuganobot.stream.core.model.LiveCategory
 import io.github.kasuganobot.stream.core.model.LiveCategoryGroup
 import io.github.kasuganobot.stream.core.model.LiveRoom
@@ -108,6 +109,20 @@ class RealStreamUiBridge(
         onBufferOverflow = BufferOverflow.DROP_OLDEST
     )
     override val incomingDanmakuFlow: Flow<DanmakuMessage> = _danmakuBus.asSharedFlow()
+
+    private val _externalRoomNavEvents = MutableSharedFlow<DirectRoomTarget>(
+        replay = 1,
+        extraBufferCapacity = 8,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
+    override val externalRoomNavigationEvents: Flow<DirectRoomTarget> = _externalRoomNavEvents.asSharedFlow()
+
+    fun requestExternalRoomNavigation(platform: Platform, roomId: String) {
+        val cleaned = roomId.trim()
+        if (cleaned.isNotEmpty()) {
+            _externalRoomNavEvents.tryEmit(DirectRoomTarget(platform, cleaned))
+        }
+    }
 
     private val _updateState = MutableStateFlow<UiUpdateState>(UiUpdateState.Idle)
     override val updateState: StateFlow<UiUpdateState> = _updateState.asStateFlow()

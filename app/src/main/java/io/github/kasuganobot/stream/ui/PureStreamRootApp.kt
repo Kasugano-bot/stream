@@ -141,6 +141,12 @@ fun PureStreamRootApp(
         }
     }
 
+    LaunchedEffect(bridge) {
+        bridge.externalRoomNavigationEvents.collect { target ->
+            directJumpToRoom(target.platform, target.roomId)
+        }
+    }
+
     PureStreamExpressiveTheme(
         themeMode = preferences.themeMode,
         dynamicColor = preferences.dynamicColor,

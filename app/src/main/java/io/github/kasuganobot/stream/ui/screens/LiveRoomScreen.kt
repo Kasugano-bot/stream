@@ -43,6 +43,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -1077,6 +1078,7 @@ private fun PlayerViewportWithGesturesAndChrome(
                     // CDN Line Chip
                     OverlayControlChip(
                         label = liveState.stream?.currentLine?.name ?: "线路 1",
+                        maxWidth = 104.dp,
                         onClick = {
                             interactionTick++
                             onOpenSheet(ActivePlayerSheet.LINE)
@@ -1146,6 +1148,7 @@ private fun PlayerViewportWithGesturesAndChrome(
 private fun OverlayControlChip(
     label: String,
     highlighted: Boolean = false,
+    maxWidth: androidx.compose.ui.unit.Dp = 96.dp,
     onClick: () -> Unit
 ) {
     val borderColor = if (highlighted) {
@@ -1163,6 +1166,7 @@ private fun OverlayControlChip(
         color = bgColor,
         border = BorderStroke(1.dp, borderColor),
         modifier = Modifier
+            .widthIn(max = maxWidth)
             .clip(RoundedCornerShape(999.dp))
             .clickable(onClick = onClick)
     ) {
@@ -1172,7 +1176,9 @@ private fun OverlayControlChip(
             color = Color.White,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
         )
     }
 }
@@ -1277,7 +1283,9 @@ private fun StreamerInfoHeaderBar(
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
                     )
                     PlatformBrandPill(platform = room.platform)
                     LiveStatusBadge(status = room.status, isPinned = isPinned)

@@ -510,7 +510,8 @@ fun SearchAndDirectJumpScreen(
                                         text = item,
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurface,
-                                        maxLines = 1
+                                        maxLines = 1,
+                                        softWrap = false
                                     )
                                     Icon(
                                         imageVector = Icons.Filled.Clear,

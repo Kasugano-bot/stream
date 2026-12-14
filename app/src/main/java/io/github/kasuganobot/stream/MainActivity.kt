@@ -68,13 +68,13 @@ class MainActivity : ComponentActivity() {
         val explicitPlatform = incoming.getStringExtra("platform")?.let { Platform.fromId(it) }
         val explicitRoomId = incoming.getStringExtra("room_id")
         if (explicitPlatform != null && !explicitRoomId.isNullOrBlank()) {
-            bridge.openLiveRoom(explicitPlatform, explicitRoomId)
+            bridge.requestExternalRoomNavigation(explicitPlatform, explicitRoomId)
             return
         }
         val dataString = incoming.dataString ?: incoming.getStringExtra(Intent.EXTRA_TEXT)
         if (!dataString.isNullOrBlank()) {
             RoomInputParser.parseUrlOrPrefixed(dataString)?.let { target ->
-                bridge.openLiveRoom(target.platform, target.roomId)
+                bridge.requestExternalRoomNavigation(target.platform, target.roomId)
             }
         }
     }

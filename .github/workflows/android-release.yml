@@ -62,7 +62,12 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           chmod +x ./gradlew
-          ./gradlew testDebugUnitTest assembleRelease --no-daemon --stacktrace
+          EXTRA_VERSION_ARGS=""
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            RAW_VER="${GITHUB_REF_NAME#v}"
+            EXTRA_VERSION_ARGS="-PappVersionName=${RAW_VER}"
+          fi
+          ./gradlew testDebugUnitTest assembleRelease $EXTRA_VERSION_ARGS --no-daemon --stacktrace
 
       - name: Stage release APK & SHA-256 checksum
         id: package_apk

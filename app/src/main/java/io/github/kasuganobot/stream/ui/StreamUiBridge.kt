@@ -15,6 +15,7 @@ import io.github.kasuganobot.stream.core.model.AppPreferences
 import io.github.kasuganobot.stream.core.model.DanmakuConfig
 import io.github.kasuganobot.stream.core.model.DanmakuMessage
 import io.github.kasuganobot.stream.core.model.DecodeMode
+import io.github.kasuganobot.stream.core.model.DirectRoomTarget
 import io.github.kasuganobot.stream.core.model.LiveCategory
 import io.github.kasuganobot.stream.core.model.LiveCategoryGroup
 import io.github.kasuganobot.stream.core.model.LiveRoom
@@ -138,6 +139,9 @@ interface StreamUiBridge {
      * Callers may emit messages here and/or populate [LiveRoomUiState.chatMessages].
      */
     val incomingDanmakuFlow: Flow<DanmakuMessage>
+        get() = emptyFlow()
+
+    val externalRoomNavigationEvents: Flow<DirectRoomTarget>
         get() = emptyFlow()
 
     /**
