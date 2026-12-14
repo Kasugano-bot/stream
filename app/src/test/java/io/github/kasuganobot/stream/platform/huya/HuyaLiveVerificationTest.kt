@@ -1,9 +1,16 @@
 package io.github.kasuganobot.stream.platform.huya
 
+import com.google.zxing.BinaryBitmap
+import com.google.zxing.RGBLuminanceSource
+import com.google.zxing.common.HybridBinarizer
+import com.google.zxing.qrcode.QRCodeReader
 import io.github.kasuganobot.stream.core.model.DanmakuEvent
 import io.github.kasuganobot.stream.core.model.LiveStatus
+import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.PlayableStream
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.platform.QrPollStatus
+import io.github.kasuganobot.stream.ui.screens.QrCodeGenerator
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -16,7 +23,9 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume
 import org.junit.Test
+import java.io.ByteArrayInputStream
 import java.util.Collections
+import javax.imageio.ImageIO
 
 class HuyaLiveVerificationTest {
 
@@ -169,6 +178,46 @@ class HuyaLiveVerificationTest {
             clients.forEach { it.disconnect() }
             collectorJobs.forEach { it.cancel() }
         }
+    }
+
+    @Test
+    fun liveQrLogin_udbGeneratesOfficialPngAndPollsWaitingScan() = runBlocking {
+        Assume.assumeFalse(
+            "Skip live domestic CDN probe on overseas GitHub Actions runner unless RUN_LIVE_TESTS=true",
+            System.getenv("GITHUB_ACTIONS") == "true" && System.getenv("RUN_LIVE_TESTS") != "true"
+        )
+        val session = extractor.createQrLoginSession().getOrThrow()
+        assertEquals(Platform.HUYA, session.platform)
+        assertTrue("Expected non-blank pollKey", session.pollKey.isNotBlank())
+        assertTrue(
+            "Expected data:image/png;base64, prefix in qrContentUrl",
+            session.qrContentUrl.startsWith(QrCodeGenerator.DATA_IMAGE_PNG_BASE64_PREFIX)
+        )
+
+        val pngBytes = QrCodeGenerator.decodeBase64PngDataUri(session.qrContentUrl)
+        assertTrue("Expected official Huya QR PNG > 150 bytes, got ${pngBytes.size}", pngBytes.size > 150)
+        // Verify full 8-byte PNG file signature + scannable QR code payload via ZXing QRCodeReader
+        val expectedPngSig = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+        for (i in expectedPngSig.indices) {
+            assertEquals("PNG signature byte $i mismatch", expectedPngSig[i], pngBytes[i])
+        }
+
+        val bufferedImg = ImageIO.read(ByteArrayInputStream(pngBytes))
+        assertNotNull("Expected ImageIO to decode official Huya PNG bytes", bufferedImg)
+        val w = bufferedImg.width
+        val h = bufferedImg.height
+        assertTrue("Expected official Huya QR PNG dimensions >= 64x64, got ${w}x${h}", w >= 64 && h >= 64)
+        val argbPixels = bufferedImg.getRGB(0, 0, w, h, null, 0, w)
+        val luminance = RGBLuminanceSource(w, h, argbPixels)
+        val decodedQr = QRCodeReader().decode(BinaryBitmap(HybridBinarizer(luminance)))
+        assertTrue("Decoded official Huya QR payload must be non-blank", decodedQr.text.isNotBlank())
+
+        val pollStatus = extractor.pollQrLoginSession(session).getOrThrow()
+        assertEquals(
+            "Freshly created Huya UDB QR login session must report WaitingScan",
+            QrPollStatus.WaitingScan,
+            pollStatus
+        )
     }
 
     private fun assertFlvMagicBytesFromLiveCdn(stream: PlayableStream) {

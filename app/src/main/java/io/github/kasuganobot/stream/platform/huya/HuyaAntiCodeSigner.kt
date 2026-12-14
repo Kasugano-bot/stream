@@ -70,22 +70,36 @@ object HuyaAntiCodeSigner {
 
     /**
      * Builds the TUP3 `RequestPacket` payload for `liveui.getCdnTokenInfoEx`.
+     * When [cookie] / [loginUid] are supplied, populates `HuyaUserId` (`lUid`, `sGuid`, `sCookie`)
+     * so logged-in Huya users receive authenticated high-bitrate tokens.
      */
     fun encodeGetCdnTokenInfoExRequest(
         flvUrl: String,
         streamName: String,
-        requestId: Int = requestSeq.getAndIncrement()
+        requestId: Int = requestSeq.getAndIncrement(),
+        loginUid: Long = 0L,
+        cookie: String = "",
+        guid: String = ""
     ): ByteArray {
+        val sanitizedCookie = HuyaCookieHelper.sanitizeCookieHeader(cookie)
+        val resolvedUid = if (loginUid > 0L) {
+            loginUid
+        } else {
+            HuyaCookieHelper.extractLoginUid(sanitizedCookie)
+        }
+        val resolvedGuid = guid.trim().ifEmpty {
+            HuyaCookieHelper.extractGuid(sanitizedCookie)
+        }
         val tReqBytes = HuyaTarsCodec.buildStructPayload(tag = 0) { req ->
             req.writeString(0, flvUrl)
             req.writeString(1, streamName)
             req.writeInt(2, 0) // iLoopTime
             req.writeStruct(3) { userId ->
-                userId.writeLong(0, 0L) // lUid
-                userId.writeString(1, "") // sGuid
+                userId.writeLong(0, resolvedUid) // lUid (yyuid / udb_uid when logged in)
+                userId.writeString(1, resolvedGuid) // sGuid
                 userId.writeString(2, "") // sToken
                 userId.writeString(3, WUP_HUYA_UA) // sHuYaUA
-                userId.writeString(4, "") // sCookie
+                userId.writeString(4, sanitizedCookie) // sCookie
                 userId.writeInt(5, 0) // iTokenType
                 userId.writeString(6, "") // sDeviceInfo
                 userId.writeString(7, "") // sQIMEI
@@ -136,20 +150,35 @@ object HuyaAntiCodeSigner {
     suspend fun fetchWupFlvToken(
         httpClient: OkHttpClient,
         flvUrl: String,
-        streamName: String
+        streamName: String,
+        loginUid: Long = 0L,
+        cookie: String = ""
     ): Result<TokenResult> = withContext(Dispatchers.IO) {
         runCatching {
-            val packet = encodeGetCdnTokenInfoExRequest(flvUrl = flvUrl, streamName = streamName)
-            val request = Request.Builder()
+            val sanitizedCookie = HuyaCookieHelper.sanitizeCookieHeader(cookie)
+            val resolvedUid = if (loginUid > 0L) {
+                loginUid
+            } else {
+                HuyaCookieHelper.extractLoginUid(sanitizedCookie)
+            }
+            val packet = encodeGetCdnTokenInfoExRequest(
+                flvUrl = flvUrl,
+                streamName = streamName,
+                loginUid = resolvedUid,
+                cookie = sanitizedCookie
+            )
+            val requestBuilder = Request.Builder()
                 .url(WUP_URL)
                 .post(packet.toRequestBody(OCTET_STREAM_MEDIA_TYPE))
                 .header("User-Agent", HYSDK_UA)
                 .header("Origin", HUYA_MOBILE_REFERER)
                 .header("Referer", HUYA_MOBILE_REFERER)
                 .header("Accept", "*/*")
-                .build()
+            if (sanitizedCookie.isNotEmpty()) {
+                requestBuilder.header("Cookie", sanitizedCookie)
+            }
 
-            httpClient.newCall(request).execute().use { resp ->
+            httpClient.newCall(requestBuilder.build()).execute().use { resp ->
                 if (!resp.isSuccessful) {
                     throw IllegalStateException("Huya WUP HTTP ${resp.code}")
                 }

@@ -302,7 +302,7 @@ fun ProfileSettingsScreen(
             }
         }
 
-        // 2. 平台账号登录管理 (Bilibili 扫码+网页 / Huya 网页 / Douyu 网页)
+        // 2. 平台账号登录管理 (Bilibili / Huya / Douyu 原生扫码 + 网页登录)
         SettingsGroupCard(
             title = "平台账号登录",
             subtitle = "登录以解锁原画 / 4K 高清流与完整弹幕昵称",
@@ -340,11 +340,11 @@ fun ProfileSettingsScreen(
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = when {
-                                    loggedIn -> "已登录 · Cookie 凭证已就绪"
-                                    bridge.supportsQrLogin(platform) -> "未登录 · 支持 App 扫码 / 网页登录"
-                                    else -> "未登录 · 支持网页登录提取 Cookie"
-                                },
+                                text = formatAccountLoginSubtitle(
+                                    platform = platform,
+                                    loggedIn = loggedIn,
+                                    supportsQr = bridge.supportsQrLogin(platform)
+                                ),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = if (loggedIn) Color(0xFF2EE59D) else MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -635,6 +635,17 @@ fun ProfileSettingsScreen(
             )
         }
     }
+}
+
+internal fun formatAccountLoginSubtitle(
+    platform: Platform,
+    loggedIn: Boolean,
+    supportsQr: Boolean = true
+): String = when {
+    loggedIn -> "已登录 · Cookie 凭证已就绪"
+    supportsQr || platform == Platform.HUYA || platform == Platform.DOUYU || platform == Platform.BILIBILI ->
+        "未登录 · 支持 App 扫码 / 网页登录"
+    else -> "未登录 · 支持 App 扫码 / 网页登录"
 }
 
 private fun applyWindowHighRefreshMode(activity: android.app.Activity?, enabled: Boolean) {
