@@ -71,6 +71,7 @@ data class LiveRoomUiState(
     val isPlaying: Boolean = false,
     val isBuffering: Boolean = false,
     val errorMessage: String? = null,
+    val stallRecoveryNotice: String? = null,
     val videoSize: Pair<Int, Int> = 0 to 0,
     val decodeMode: DecodeMode = DecodeMode.HARDWARE_DEFAULT,
     val activeVideoDecoderName: String = "",

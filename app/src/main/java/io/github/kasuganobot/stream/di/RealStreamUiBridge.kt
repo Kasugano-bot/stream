@@ -173,8 +173,18 @@ class RealStreamUiBridge(
     }
 
     init {
-        // Sync initial decode mode from persisted user preferences
+        // Sync initial decode mode & stall auto-refresh setting from persisted user preferences
         playerController.setDecodeMode(prefsRepo.preferencesFlow.value.decodeMode)
+        playerController.setAutoRefreshOnStall(prefsRepo.preferencesFlow.value.autoRefreshOnStall)
+
+        appScope.launch {
+            prefsRepo.preferencesFlow
+                .map { it.autoRefreshOnStall }
+                .distinctUntilChanged()
+                .collect { enabled ->
+                    playerController.setAutoRefreshOnStall(enabled)
+                }
+        }
 
         // Mirror player controller reactive state into LiveRoomUiState
         appScope.launch {
@@ -190,6 +200,13 @@ class RealStreamUiBridge(
         appScope.launch {
             playerController.playerError.collect { err ->
                 _liveRoomState.update { it.copy(errorMessage = err) }
+            }
+        }
+        appScope.launch {
+            playerController.stallRecoveryNotice.collect { notice ->
+                _liveRoomState.update { state ->
+                    state.copy(stallRecoveryNotice = if (state.room != null) notice else null)
+                }
             }
         }
         appScope.launch {
@@ -877,10 +894,14 @@ class RealStreamUiBridge(
         appScope.launch {
             val previousDecode = prefsRepo.preferencesFlow.value.decodeMode
             val previousHighRefresh = prefsRepo.preferencesFlow.value.highRefreshRate
+            val previousAutoRefreshOnStall = prefsRepo.preferencesFlow.value.autoRefreshOnStall
             prefsRepo.updatePreferences(transform)
             val updated = prefsRepo.preferencesFlow.value
             if (updated.decodeMode != previousDecode) {
                 playerController.setDecodeMode(updated.decodeMode)
+            }
+            if (updated.autoRefreshOnStall != previousAutoRefreshOnStall) {
+                playerController.setAutoRefreshOnStall(updated.autoRefreshOnStall)
             }
             if (updated.highRefreshRate != previousHighRefresh) {
                 onApplyHighRefreshRate?.invoke(updated.highRefreshRate)
