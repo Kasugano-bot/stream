@@ -14,6 +14,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
+import org.junit.Assume
 import org.junit.Test
 import java.util.Collections
 
@@ -23,6 +24,10 @@ class HuyaLiveVerificationTest {
 
     @Test
     fun liveDiscovery_popularCategoriesCategoryRoomsAndSearch() = runBlocking {
+        Assume.assumeFalse(
+            "Skip live domestic CDN probe on overseas GitHub Actions runner unless RUN_LIVE_TESTS=true",
+            System.getenv("GITHUB_ACTIONS") == "true" && System.getenv("RUN_LIVE_TESTS") != "true"
+        )
         val popular = extractor.getPopularRooms(page = 1).getOrThrow()
         assertTrue("Expected popular Huya rooms on page 1", popular.size >= 10)
         val topRoom = popular.first()
@@ -54,6 +59,10 @@ class HuyaLiveVerificationTest {
 
     @Test
     fun liveRoomDetail_numericAndVanitySlugLpl_andSignedFlvMagicBytes() = runBlocking {
+        Assume.assumeFalse(
+            "Skip live domestic CDN probe on overseas GitHub Actions runner unless RUN_LIVE_TESTS=true",
+            System.getenv("GITHUB_ACTIONS") == "true" && System.getenv("RUN_LIVE_TESTS") != "true"
+        )
         // 1) Verify vanity slug "lpl" resolves numeric realRoomId and 64-bit lChannelId
         val lplDetail = extractor.getRoomDetail("lpl").getOrThrow()
         assertEquals("lpl", lplDetail.roomId)
@@ -115,6 +124,10 @@ class HuyaLiveVerificationTest {
 
     @Test
     fun liveDanmakuWebSocket_connectsAndReceivesLiveMessages() = runBlocking {
+        Assume.assumeFalse(
+            "Skip live domestic CDN probe on overseas GitHub Actions runner unless RUN_LIVE_TESTS=true",
+            System.getenv("GITHUB_ACTIONS") == "true" && System.getenv("RUN_LIVE_TESTS") != "true"
+        )
         val popular = extractor.getPopularRooms(1).getOrThrow()
         val topRooms = popular.take(3).map { room ->
             extractor.getRoomDetail(room.roomId).getOrThrow()

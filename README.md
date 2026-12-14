@@ -1,0 +1,245 @@
+# PureStream · 流光直播
+
+<p align="center">
+  <strong>面向 Android 17 (API 37.2) 原生打造的超轻量、高刷、零广告三合一聚合直播客户端</strong><br/>
+  <sub>哔哩哔哩 (Bilibili) · 虎牙直播 (Huya) · 斗鱼直播 (Douyu) ｜ Material 3 Expressive 1.5.0 ｜ ~8.6 MB 纯 Kotlin R8 架构</sub>
+</p>
+
+<p align="center">
+  <img alt="Android 17 API 37.2" src="https://img.shields.io/badge/Android_17-API_37.2-3DDC84?logo=android&logoColor=white" />
+  <img alt="Min SDK 28" src="https://img.shields.io/badge/Min_SDK-28_(Android_9+)-4CAF50" />
+  <img alt="Kotlin 2.5" src="https://img.shields.io/badge/Kotlin-2.5.0-7F52FF?logo=kotlin&logoColor=white" />
+  <img alt="Compose M3 Expressive" src="https://img.shields.io/badge/Material_3_Expressive-1.5.0-0061A4?logo=jetpackcompose&logoColor=white" />
+  <img alt="Media3 1.11.1" src="https://img.shields.io/badge/Media3-1.11.1-FF6F00" />
+  <img alt="APK Size ~8.6MB" src="https://img.shields.io/badge/Release_APK-~8.6_MB-00BFA5" />
+  <img alt="16KB Page Size" src="https://img.shields.io/badge/Page_Size-16_KB_Compliant-6200EA" />
+  <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/License-MIT-blue.svg" /></a>
+</p>
+
+---
+
+## 项目简介
+
+**PureStream (`流光直播`)** 是一款专为现代 Android 设备设计的开源多平台直播聚合播放器。项目直接面向最新的 **Android 17 (API 37.2)** 与 **Jetpack Compose Material 3 Expressive (`1.5.0`)** 规范构建，在 **零广告、零后台追踪、零臃肿原生依赖** 的前提下，将 **哔哩哔哩、虎牙直播、斗鱼直播** 三大平台的实时看播、120Hz 满帧弹幕、多线路无感切换、长时不断流续期与无损直播录像融于一体。
+
+得益于纯 Kotlin 零依赖实现的腾讯 JCE/Tars 编解码器、斗鱼 2026 白盒密钥 MD5 签名链、B 站动态 WBI/`w_webid` 令牌绑定以及进程内 FLV 标签关键帧拼接器，开启 R8 混淆与资源压缩后的全功能 Release 安装包体积仅 **~8.6 MB**。
+
+> 深入阅读底层协议与多媒体管线设计请参阅：[**架构设计与 2026 协议工程白皮书 (`docs/ARCHITECTURE.md`)**](docs/ARCHITECTURE.md) ｜ 版本演进记录请参阅：[**更新日志 (`CHANGELOG.md`)**](CHANGELOG.md)。
+
+---
+
+## 核心特性亮点
+
+- **Android 17 (API 37.2) & Material 3 Expressive 1.5.0 视觉体系**
+  采用 `MotionScheme.expressive()` 物理弹性过渡曲线、Android 12–17 动态壁纸取色（Dynamic Color）与 `#000000` **纯黑省电 (AMOLED)** 模式。基于 `NavigationSuiteScaffold` 自适应手机底栏（`< 680.dp`）与平板/折叠屏侧边导航双栏布局（`>= 680.dp`），支持卡片共享元素过渡（`SharedTransitionLayout`）、预测性返回手势（Predictive Back）以及无缝缩放 **自动画中画 (Auto-PiP)**。
+- **~8.6 MB 极致轻量级 R8 安装包**
+  彻底摒弃嵌入式 JavaScript 引擎（QuickJS / V8）与数十 MB 的第三方播放器 SDK，全套签名与二进制协议栈均由纯 Kotlin 编写，启动迅速、内存占用极低。
+- **16 KB 内存页大小 & 120Hz LTPO 高刷原生支持**
+  配置 `useLegacyPackaging = false` 完全符合 Android 17 **16 KB Page Size** 硬件规范；支持 **120Hz / 144Hz / 165Hz LTPO 高刷新率显示投票**，并兼容单物理模式 LTPO 面板一键回落 60Hz 省电模式。
+- **B 站 / 虎牙 / 斗鱼 三平台深度聚合**
+  提供三平台交错「精选聚合」流、四大品类全部分区浏览、全网跨平台并发搜索、`Semaphore(6)` 有界并发关注状态刷新（置顶优先 -> 直播中 -> 轮播 -> 未开播），以及粘贴链接或快捷口令直达直播间（如 `https://live.bilibili.com/6`、`虎牙 lpl`、`douyu:9999`）。
+- **硬件解码默认优先 + 软件解码兼容回退**
+  自定义 Media3 `AdaptiveDecodeCodecSelector` 默认优先调度芯片硬件加速解码器；当遇到特殊编码流或设备硬解异常时，自动在保留当前 `SurfaceView` 的前提下无感回退至现代 Codec2 软件解码器（`c2.android.avc/hevc.decoder`），同时支持在直播间内一键手动切换软/硬解并实时显示当前激活的解码器名称。
+- **120fps 满帧无碰撞弹幕（支持区域与不透明度实时调节）**
+  基于 `withFrameNanos` + LRU `TextLayoutResult` 字形预测量缓存驱动单 `Canvas` 渲染，内置数学追尾防碰撞分配算法（`canFitScrollLane`）、横屏角速度宽度补偿与亮度感知对比度描边；支持 **显示区域（`1/4` / 半屏 / `3/4` / 全屏）**、**不透明度（`10%–100%`）**、字号、速度、同屏上限实时调节；画面无弹幕或暂停时自动进入 **0% CPU 空闲挂起** 状态。
+- **多码率画质 & 多 CDN 主干线路优选切换**
+  支持原画（含登录态高码率 2K/4K）、蓝光、超清、流畅多档画质切换；自动识别并置顶一级骨干 CDN（B 站 `d1--cn-gotcha*` / `cn-gotcha*`、虎牙 `TX > AL > HS > HW`、斗鱼 `hw-h5`），将高抖动 P2P 节点（`mcdn` / `scdn*`）强制排至末尾，并在单节点故障时自动跨候选线路无缝热切换。
+- **斗鱼 290 秒 FLV 标签级关键帧无缝续期**
+  通过进程内 `SeamlessFlvRenewalDataSource` + `FlvTagSplicer`，在斗鱼 CDN 约 290~300 秒强制过期前（`t = 285s`）提前后台静默重签预连接，自动剥离重复 FLV 文件头与元数据、滤除重叠回放 GOP 并对齐超前视频关键帧（支持 AVC 与 Enhanced FLV FourCC HEVC），连续观看数小时零黑屏、零缓冲转圈。
+- **崩溃安全 FLV / HLS 无损直播录像**
+  支持边看边录原始音视频流（无重编码画质损耗）：HTTP-FLV 录制同样内置 `FlvTagSplicer` 突破斗鱼 5 分钟断流截断限制；HLS (`.m3u8`) 录制自动追踪最高码率子流并支持 `#EXT-X-MAP` fMP4 (`.mp4`) 与 MPEG-TS (`.ts`) 分片去重。周期性高频 `flush()` 直写系统相册 `Movies/PureStream`，意外强退亦不丢失已录画面。
+- **官方扫码 & 内置 WebView 双模账号登录**
+  内置 ZXing 二维码生成器支持 **B 站、斗鱼扫码登录**，同时提供 **三大平台通用 WebView 网页登录自动提取 Cookie** 与手动导入。登录后自动解锁高码率原画并注入实名弹幕 `uid`（消除 B 站匿名连接昵称 `***` 打码），内置斗鱼 H5 Cookie 白名单净化器杜绝边缘节点 403 报错。
+- **免权限 SAF JSON 备份与恢复**
+  基于 Android Storage Access Framework (`CreateDocument` / `OpenDocument`) 一键将偏好设置、弹幕参数、关注与置顶主播、收藏分区及历史记录导出为标准 UTF-8 JSON 文件或跨机恢复，全程无需任何存储读写权限。
+- **内置 GitHub Releases 自更新（同时支持 Public 与 Private 仓库）**
+  遵循 SemVer 语义化版本比对（自动识别正式版与 `-rc`/`-beta` 预发布版）；公开仓库免配置直连下载，私有仓库仅需填入只读 GitHub Token 即可通过 API 资产流跨域名安全重定向下载，内置 ZIP/APK `0x504B0304` 魔数校验与 `FileProvider` 一键安装。
+
+---
+
+## 系统架构概览
+
+```mermaid
+flowchart LR
+    subgraph UI["Jetpack Compose UI (Material 3 Expressive 1.5.0)"]
+        Nav["PureStreamRootApp\n手机底栏 / 平板折叠屏双栏"]
+        Pages["发现 · 关注 · 分区\n全网搜索直达 · 直播间 · 我的"]
+    end
+
+    Bridge["RealStreamUiBridge\n响应式 StateFlow / SharedFlow 中枢"]
+
+    subgraph CoreProto["统一协议与并发聚合层"]
+        Reg["LivePlatformRegistry"]
+        Bili["BilibiliExtractor\nWBI + w_webid + Brotli WS"]
+        Huya["HuyaExtractor\n纯 Kotlin Tars/TUP3 WUP 重签"]
+        Douyu["DouyuExtractor\n零 JS 白盒 MD5 链 + Raw-TCP STT"]
+    end
+
+    subgraph Engine["多媒体与持久化子系统"]
+        Exo["Media3 ExoPlayer\n硬解优先/软解回退 + 285s FLV 关键帧拼接"]
+        Stage["120Hz DanmakuStage\n防碰撞轨道 + 零 CPU 空闲挂起"]
+        Rec["LiveStreamRecorder\nFLV 跨续期 / HLS fMP4 崩溃安全落盘"]
+        Store["DataStore + SAF JSON 备份\nGitHub 公私仓通用自更新"]
+    end
+
+    UI <--> Bridge
+    Bridge --> Reg
+    Reg --> Bili & Huya & Douyu
+    Bridge --> Exo & Stage & Rec & Store
+```
+
+### 2026 三大平台协议能力矩阵
+
+| 平台 | 直播流签名与防断流机制 | CDN 选路策略 | 弹幕传输与二进制协议 | 账号登录方式 |
+| :--- | :--- | :--- | :--- | :--- |
+| **哔哩哔哩** | `finger/spi` `buvid3/4` 自举 + 动态 64 位混淆表 WBI 签名 + `w_webid` JWT `buvid` 对齐（零 `-352` 风控，弃用封禁的 `room_init`） | Tier-1 `d1--cn-gotcha*` / `cn-gotcha*` 置顶，P2P `mcdn` 降权垫底（`<= 2` 次请求） | `wss://<host>/sub` 16 字节大端帧，`protover=3` Brotli / `protover=2` Zlib 精确字节步进解包 | 官方二维码扫码 / WebView 提取 / Cookie 导入 |
+| **虎牙直播** | 纯 Kotlin TUP3 WUP RPC (`liveui.getCdnTokenInfoEx`) + `hysdk-m` (`t=103`) 降级重签；64 位 `rotl32By8`；原画严格省略 `&ratio=` 彻底根治 30s 403 断流 | 强制升级 `https://`，按 `TX > AL > HS > HW` 排序并强绑定 `HYSDK` / 移动请求头 | `wss://cdnws.api.huya.com` 64 位 `lChannelId` 双指令注册，Tars `uri=1400/8006` 解码 + 60s Tars 心跳 | WebView 网页登录自动提取 / Cookie 导入 |
+| **斗鱼直播** | 零 JS `getEncryption` 白盒密钥迭代 MD5 链 + H5 Cookie 白名单净化（剥离 `dy_auth`/`LTP0`）+ **285s 后台预连 & FLV 关键帧无缝拼接** | 默认优选骨干 `hw-h5`，P2P `scdn*` 排末尾；`*.edgesrv.com` 智能路由兼容 RSA TLS | `danmuproxy.douyu.com:8601..8603` 原生 TCP（含 `wss:8506` 兜底）小端 UTF-8 STT 帧 + 45s `mrkl` 心跳 | 官方二维码扫码 / WebView 提取 / Cookie 导入 |
+
+---
+
+## 本地构建与开发指南
+
+### 1. 环境准备
+
+- **JDK**：Java 21（推荐 Eclipse Temurin 或 OpenJDK 21）
+- **Android SDK**：
+  - `platforms;android-37.2`（Android 17 / API 37 minor 2）
+  - `build-tools;37.0.0`
+  - `platform-tools`
+- **构建工具**：仓库自带 Gradle Wrapper（`./gradlew`，基于 AGP `9.5.3` 与 Kotlin `2.5.0`），无需手动全局安装 Gradle。
+
+可通过 `sdkmanager` 一键安装所需 SDK 组件：
+
+```bash
+sdkmanager --install "platform-tools" "platforms;android-37.2" "build-tools;37.0.0"
+```
+
+### 2. 运行单元测试与协议验证
+
+项目包含覆盖三大平台签名算法、二进制弹幕粘包拆包、Media3 软硬解选择器、FLV 关键帧拼接器、120Hz 弹幕防碰撞运动学、HLS/FLV 录像器、DataStore/SAF 备份与 GitHub 更新器的完整 JUnit 测试集：
+
+```bash
+# 本地运行全量单元测试（国内网络环境将自动执行三大平台真实 API、CDN FLV 魔数与实时弹幕握手端到端验证）
+JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64 \
+ANDROID_HOME=$HOME/Android/Sdk \
+GRADLE_OPTS="-Xmx1536m" \
+./gradlew testDebugUnitTest --no-daemon
+```
+
+> **提示**：在海外 GitHub Actions Runner 环境中（`GITHUB_ACTIONS=true`），由于部分国内直播 CDN 存在地域访问限制，实时网络探测用例会通过 `Assume.assumeFalse` 自动跳过，仅执行确定性纯单元测试；如需在自建国内 Runner 上强制开启实网回归测试，设置环境变量 `RUN_LIVE_TESTS=true` 即可。
+
+### 3. 编译 Debug 与 Release APK
+
+```bash
+# 编译调试版 APK -> app/build/outputs/apk/debug/app-debug.apk
+./gradlew assembleDebug --no-daemon
+
+# 编译开启 R8 混淆与资源压缩的正式版 APK -> app/build/outputs/apk/release/app-release.apk
+./gradlew assembleRelease --no-daemon
+```
+
+若需使用自有正式密钥签名 Release 包，可在项目根目录创建 `keystore.properties`（已被 `.gitignore` 忽略，切勿提交密钥）或通过环境变量注入：
+
+```properties
+storeFile=/path/to/your-release-key.jks
+storePassword=your_store_password
+keyAlias=your_key_alias
+keyPassword=your_key_password
+```
+
+（未提供外部签名文件时，`release` 构建类型会自动回退使用本机 Debug 签名以便本地测试 R8 产物。）
+
+### 4. 安装与 Deep-Link 命令行直达调试
+
+```bash
+# 安装 APK 至连接设备或 Android 17 模拟器
+adb install -r app/build/outputs/apk/release/app-release.apk
+
+# 通过 Intent 参数直接拉起指定平台直播间（支持 bilibili / huya / douyu）
+adb shell am start -n io.github.kasuganobot.stream/.MainActivity \
+  --es platform bilibili --es room_id 6
+
+adb shell am start -n io.github.kasuganobot.stream/.MainActivity \
+  --es platform huya --es room_id lpl
+```
+
+---
+
+## 发版流程与应用内自更新指南
+
+### 1. GitHub Actions 自动化构建与发版 (`.github/workflows/android-release.yml`)
+
+仓库内置完整的 CI/CD 工作流：
+- **日常推送与 PR (`main`)**：自动安装 JDK 21 与 Android 17 SDK (`android-37.2`)，运行 `./gradlew testDebugUnitTest assembleRelease` 并上传构建产物 `PureStream-release-apk`（附带 `.sha256` 校验文件）。
+- **标签正式发版 (`v*`)**：
+  1. （可选但强烈推荐，确保跨版本覆盖安装签名一致）在 GitHub 仓库 `Settings -> Secrets and variables -> Actions` 中配置：
+     - `SIGNING_KEYSTORE_BASE64`：`base64 -w 0 purestream-release.jks` 生成的密钥库 Base64 字符串
+     - `KEYSTORE_PASSWORD`、`KEY_ALIAS`、`KEY_PASSWORD`
+  2. 创建并推送符合 SemVer 规范的版本标签：
+     ```bash
+     git tag v1.0.0
+     git push origin v1.0.0
+     ```
+  3. GitHub Actions 将自动编译签名 `PureStream-v1.0.0-universal-release.apk` 与 `.sha256` 摘要文件，创建对应的 GitHub Release 并生成 Release Notes（若标签名含 `-` 如 `v1.1.0-rc.1`，自动标记为 `Pre-release`）。
+
+### 2. 应用内自更新配置（支持 Public 公开仓与 Private 私有仓）
+
+打开应用进入 **「我的 -> 应用更新 / GitHub 仓库设置」**：
+
+- **场景 A：Public 公开仓库（默认零配置）**
+  - 默认指向 `BuildConfig.GITHUB_OWNER` (`Kasugano-bot`) 与 `BuildConfig.GITHUB_REPO` (`stream`)；若你是 Fork 自建公开仓库，只需修改 `Owner` 与 `Repo` 名称，**Token 留空**即可直接检测并高速下载最新 Release APK。
+- **场景 B：Private 私有仓库自用分发**
+  1. 前往 GitHub `Settings -> Developer settings -> Personal access tokens -> Fine-grained tokens` 创建令牌。
+  2. **Repository access** 仅勾选你的私有仓库，**Repository permissions** 仅授予 **`Contents: Read-only`** 最小只读权限。
+  3. 在应用更新设置中填入 `Owner`、`Repo` 以及该只读 `GitHub Token`。
+  4. 点击「检查更新」，`GithubReleaseUpdater` 将通过带 `Bearer` 鉴权的 GitHub API 获取版本信息与 `apiAssetUrl` 二进制资产流，在跨域名 302 跳转至云存储时自动安全剥离鉴权头，校验 APK 魔数（`0x50 0x4B 0x03 0x04`）无误后一键调起系统安装器完成升级。
+
+---
+
+## 项目目录结构
+
+```text
+.
+├── .github/workflows/
+│   └── android-release.yml          # GitHub Actions Android 17 CI 测试与 Release 自动发版流水线
+├── app/
+│   ├── build.gradle.kts             # API 37.2 / Kotlin 2.5 / R8 / 16KB Page Size 构建配置
+│   ├── proguard-rules.pro           # R8 / ProGuard 序列化与网络混淆保留规则
+│   └── src/
+│       ├── main/java/io/github/kasuganobot/stream/
+│       │   ├── core/                # 统一模型 (LiveModels)、解析契约、并发注册表与智能 TLS 客户端
+│       │   ├── platform/
+│       │   │   ├── bilibili/        # B 站 WBI / w_webid 签名器、骨干选路、扫码与 Brotli 弹幕编解码
+│       │   │   ├── huya/            # 虎牙零依赖 JCE/Tars 引擎、TUP3 WUP 防断流重签与双指令弹幕
+│       │   │   └── douyu/           # 斗鱼零 JS 白盒密钥 MD5 链、Cookie 净化与原生 TCP STT 弹幕
+│       │   ├── player/              # Media3 控制器、软硬解选择器、285s 无缝续期数据源与 FLV 拼接器
+│       │   ├── danmaku/             # 120Hz withFrameNanos 弹幕舞台、防碰撞轨道分配与空闲零 CPU 挂起
+│       │   ├── recorder/            # HTTP-FLV 跨续期拼接与 HLS (MPEG-TS / fMP4) 崩溃安全直播录像器
+│       │   ├── data/                # DataStore 偏好与用户库持久化、Android SAF JSON 备份恢复管理器
+│       │   ├── updater/             # SemVer 版本比较器与公私仓通用 GitHub Releases 应用内更新器
+│       │   ├── ui/                  # Material 3 Expressive 主题、自适应导航与六大核心功能页面
+│       │   ├── di/                  # RealStreamUiBridge 全局响应式状态编排中枢
+│       │   ├── PureStreamApp.kt     # Application 入口与 Coil 3 二级缓存初始化
+│       │   └── MainActivity.kt      # Android 17 Auto-PiP、120Hz LTPO 高刷控制与 Deep-Link 路由
+│       └── test/                    # 全模块 JUnit 单元测试与三大平台实网端到端验证套件
+├── docs/
+│   └── ARCHITECTURE.md              # 架构设计与 2026 协议工程深度白皮书
+├── CHANGELOG.md                     # Keep-a-Changelog 版本演进历史
+├── LICENSE                          # MIT 开源许可证
+└── README.md                        # 项目主文档
+```
+
+---
+
+## 免责声明 (Legal & Educational Disclaimer)
+
+1. **仅供技术研究与学习交流**：本项目（PureStream / `流光直播`）仅作为 Android 17 现代客户端架构、Jetpack Compose Material 3 Expressive 界面设计、Media3 音视频解码管线及网络二进制协议学习的开源教学示例，**严禁用于任何商业用途或非法牟利**。
+2. **数据与版权归属**：应用本身不存储、不托管、不转播任何音视频流媒体或弹幕内容；所有直播画面、封面图像、主播信息与弹幕数据的著作权及商标权均归对应原平台（哔哩哔哩、虎牙直播、斗鱼直播）及内容创作者所有。
+3. **合规使用责任**：直播录像功能仅限个人在获得合法授权或合理使用（Fair Use）范围内用于个人离线时移观看，请勿在未经权利人许可的情况下二次分发、盗播或上传录制内容。使用者因违反所在地区法律法规或原平台服务条款所产生的一切后果由使用者自行承担，项目作者与贡献者不承担任何连带责任。
+
+---
+
+## 开源许可
+
+本项目基于 [MIT License](LICENSE) 开源发布。
