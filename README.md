@@ -42,8 +42,10 @@
   自定义 Media3 `AdaptiveDecodeCodecSelector` 默认优先调度芯片硬件加速解码器（零拷贝输出至 GPU `SurfaceTexture` / `TextureView`，与 Compose `RenderNode` 同帧合成，彻底杜绝 `SurfaceView` 退场画面残影）；当遇到特殊编码流或设备硬解异常时，自动无感回退至现代 Codec2 软件解码器（`c2.android.avc/hevc.decoder`），同时支持在直播间内一键手动切换软/硬解并实时显示当前激活的解码器名称。
 - **120fps 满帧无碰撞弹幕（支持区域与不透明度实时调节）**
   基于 `withFrameNanos` + LRU `TextLayoutResult` 字形预测量缓存驱动单 `Canvas` 渲染，内置数学追尾防碰撞分配算法（`canFitScrollLane`）、横屏角速度宽度补偿与亮度感知对比度描边；支持 **显示区域（`1/4` / 半屏 / `3/4` / 全屏）**、**不透明度（`10%–100%`）**、字号、速度、同屏上限实时调节；画面无弹幕或暂停时自动进入 **0% CPU 空闲挂起** 状态。
-- **多码率画质 & 多 CDN 主干线路优选切换**
-  支持原画（含登录态高码率 2K/4K）、蓝光、超清、流畅多档画质切换；自动识别并置顶一级骨干 CDN（B 站 `d1--cn-gotcha*` / `cn-gotcha*`、虎牙 `TX > AL > HS > HW`、斗鱼 `hw-h5`），将高抖动 P2P 节点（`mcdn` / `scdn*`）强制排至末尾，并在单节点故障时自动跨候选线路无缝热切换。
+- **多码率画质 & 多 CDN 主干线路优选切换（横竖屏自适应全滚动面板）**
+  支持原画（含登录态高码率 2K/4K）、蓝光、超清、流畅多档画质与十余条 CDN 节点顺滑上下滚动点选；自动识别并置顶一级骨干 CDN（B 站 `d1--cn-gotcha*` / `cn-gotcha*`、虎牙 `TX > AL > HS > HW`、斗鱼 `hw-h5`），将高抖动 P2P 节点（`mcdn` / `scdn*`）强制排至末尾，并在单节点故障时自动跨候选线路无缝热切换。
+- **直播卡顿 2 秒双模检测与自动刷新恢复**
+  内置轻量级 `StallWatchdog`（暂停或退房时 0% CPU 开销）：无论是播放中途持续缓冲满 **2 秒**，还是 `VideoFrameMetadataListener` 检测到上游静默断流导致画面卡住无新视频帧满 **2 秒**，均会自动重签直播流并在重复卡顿时轮换下一条候选 CDN 线路快速恢复画面（可在设置中自由开关）。
 - **斗鱼 290 秒 FLV 标签级关键帧无缝续期**
   通过进程内 `SeamlessFlvRenewalDataSource` + `FlvTagSplicer`，在斗鱼 CDN 约 290~300 秒强制过期前（`t = 285s`）提前后台静默重签预连接，自动剥离重复 FLV 文件头与元数据、滤除重叠回放 GOP 并对齐超前视频关键帧（支持 AVC 与 Enhanced FLV FourCC HEVC），连续观看数小时零黑屏、零缓冲转圈。
 - **崩溃安全 FLV / HLS 无损直播录像**
@@ -122,14 +124,15 @@ sdkmanager --install "platform-tools" "platforms;android-37.2" "build-tools;37.0
 项目包含覆盖三大平台签名算法、二进制弹幕粘包拆包、Media3 软硬解选择器、FLV 关键帧拼接器、120Hz 弹幕防碰撞运动学、HLS/FLV 录像器、DataStore/SAF 备份与 GitHub 更新器的完整 JUnit 测试集：
 
 ```bash
-# 本地运行全量单元测试（国内网络环境将自动执行三大平台真实 API、CDN FLV 魔数与实时弹幕握手端到端验证）
+# 方式一：使用仓库内置本机 CI 脚本运行全量单元测试（自动探测 JDK 21 与 Android SDK，含三大平台实网探测）
+./scripts/local-ci.sh test
+
+# 方式二：直接调用 Gradle Wrapper
 JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64 \
 ANDROID_HOME=$HOME/Android/Sdk \
-GRADLE_OPTS="-Xmx1536m" \
+GRADLE_OPTS="-Xmx2048m" \
 ./gradlew testDebugUnitTest --no-daemon
 ```
-
-> **提示**：在海外 GitHub Actions Runner 环境中（`GITHUB_ACTIONS=true`），由于部分国内直播 CDN 存在地域访问限制，实时网络探测用例会通过 `Assume.assumeFalse` 自动跳过，仅执行确定性纯单元测试；如需在自建国内 Runner 上强制开启实网回归测试，设置环境变量 `RUN_LIVE_TESTS=true` 即可。
 
 ### 3. 编译 Debug 与 Release APK
 
@@ -170,20 +173,26 @@ adb shell am start -n io.github.kasuganobot.stream/.MainActivity \
 
 ## 发版流程与应用内自更新指南
 
-### 1. GitHub Actions 自动化构建与发版 (`.github/workflows/android-release.yml`)
+### 1. 本机 CI 验证与本机编译发版 (`scripts/local-ci.sh`)
 
-仓库内置完整的 CI/CD 工作流：
-- **日常推送与 PR (`main`)**：自动安装 JDK 21 与 Android 17 SDK (`android-37.2`)，运行 `./gradlew testDebugUnitTest assembleRelease` 并上传构建产物 `PureStream-release-apk`（附带 `.sha256` 校验文件）。
-- **标签正式发版 (`v*`)**：
-  1. （可选但强烈推荐，确保跨版本覆盖安装签名一致）在 GitHub 仓库 `Settings -> Secrets and variables -> Actions` 中配置：
-     - `SIGNING_KEYSTORE_BASE64`：`base64 -w 0 purestream-release.jks` 生成的密钥库 Base64 字符串
-     - `KEYSTORE_PASSWORD`、`KEY_ALIAS`、`KEY_PASSWORD`
-  2. 创建并推送符合 SemVer 规范的版本标签：
+本项目已全面关闭云端 GitHub Actions CI，**所有单元测试（含国内三大平台真实 CDN 与弹幕握手回归测试）、R8 混淆编译、V1/V2/V3 密钥签名及 GitHub Release 资产上传均在本机完成**：
+
+- **日常本机完整 CI 验证（单元测试 + Release 编译签名 + SHA-256 与签名校验）**：
+  ```bash
+  ./scripts/local-ci.sh
+  ```
+  编译与校验通过后，本机产物将自动归档至 `dist/PureStream-v<版本号>-universal-release.apk` 及其 `.sha256` 校验文件。
+- **仅本机快速编译 Release 安装包**：
+  ```bash
+  ./scripts/local-ci.sh build v1.0.2
+  ```
+- **本机一键编译并发布至 GitHub Releases (`v*`)**：
+  1. 确保项目根目录已配置正式签名文件 `keystore.properties`（已被 `.gitignore` 忽略，确保跨版本覆盖安装签名一致），且本机 `gh` (GitHub CLI) 已登录。
+  2. 执行本机发版命令：
      ```bash
-     git tag v1.0.0
-     git push origin v1.0.0
+     ./scripts/local-ci.sh release v1.0.2
      ```
-  3. GitHub Actions 将自动编译签名 `PureStream-v1.0.0-universal-release.apk` 与 `.sha256` 摘要文件，创建对应的 GitHub Release 并生成 Release Notes（若标签名含 `-` 如 `v1.1.0-rc.1`，自动标记为 `Pre-release`）。
+  3. 脚本将在本机执行全量单元测试与正式签名编译，校验 APK 魔数与签名方案，自动提取 `CHANGELOG.md` 对应版本说明，推送 Git 标签并直接将本机编译的 `PureStream-v1.0.2-universal-release.apk` 与 `.sha256` 摘要文件上传至 GitHub Release（若标签名含 `-` 如 `v1.1.0-rc.1`，自动标记为 `Pre-release`）。
 
 ### 2. 应用内自更新配置（支持 Public 公开仓与 Private 私有仓）
 
@@ -203,8 +212,8 @@ adb shell am start -n io.github.kasuganobot.stream/.MainActivity \
 
 ```text
 .
-├── .github/workflows/
-│   └── android-release.yml          # GitHub Actions Android 17 CI 测试与 Release 自动发版流水线
+├── scripts/
+│   └── local-ci.sh                  # 本机全量 CI 实网测试、Release 签名编译与 GitHub 发版脚本
 ├── app/
 │   ├── build.gradle.kts             # API 37.2 / Kotlin 2.5 / R8 / 16KB Page Size 构建配置
 │   ├── proguard-rules.pro           # R8 / ProGuard 序列化与网络混淆保留规则
