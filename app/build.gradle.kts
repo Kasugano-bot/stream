@@ -104,7 +104,20 @@ android {
             useLegacyPackaging = false
         }
         resources {
-            excludes += "/META-INF/{AL2.0,LGPL2.1}"
+            excludes += setOf(
+                "/META-INF/{AL2.0,LGPL2.1}",
+                "/META-INF/LICENSE*",
+                "/META-INF/NOTICE*",
+                "META-INF/LICENSE*",
+                "META-INF/NOTICE*",
+                "/META-INF/*.version",
+                "META-INF/*.version",
+                "/DebugProbesKt.bin",
+                "DebugProbesKt.bin",
+                "/kotlin-tooling-metadata.json",
+                "kotlin-tooling-metadata.json",
+                "META-INF/com.android.tools/**"
+            )
         }
     }
 
@@ -117,7 +130,6 @@ dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.lifecycle.runtime.compose)
-    implementation(libs.androidx.lifecycle.viewmodel.compose)
     implementation(libs.androidx.activity.compose)
 
     implementation(platform(libs.androidx.compose.bom))
@@ -136,7 +148,6 @@ dependencies {
     implementation(libs.androidx.media3.exoplayer)
     implementation(libs.androidx.media3.exoplayer.hls)
     implementation(libs.androidx.media3.datasource.okhttp)
-    implementation(libs.androidx.media3.ui)
     implementation(libs.androidx.media3.session)
     implementation(libs.androidx.media3.common)
 

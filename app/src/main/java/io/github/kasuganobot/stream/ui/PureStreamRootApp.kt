@@ -57,6 +57,8 @@ import io.github.kasuganobot.stream.ui.screens.ProfileSettingsScreen
 import io.github.kasuganobot.stream.ui.screens.SearchAndDirectJumpScreen
 import io.github.kasuganobot.stream.ui.theme.ExpressiveMotionSpecs
 import io.github.kasuganobot.stream.ui.theme.PureStreamExpressiveTheme
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 
 enum class MainNavTab(
     val route: String,
@@ -92,7 +94,12 @@ fun PureStreamRootApp(
 ) {
     val preferences by bridge.preferences.collectAsState()
     val followedRooms by bridge.followedRooms.collectAsState()
-    val liveRoomState by bridge.liveRoomState.collectAsState()
+    val isInPiPFlow = remember(bridge) {
+        bridge.liveRoomState.map { it.isInPictureInPicture }.distinctUntilChanged()
+    }
+    val isInPictureInPicture by isInPiPFlow.collectAsState(
+        initial = bridge.liveRoomState.value.isInPictureInPicture
+    )
     val updateState by bridge.updateState.collectAsState()
 
     val navController = rememberNavController()
@@ -171,7 +178,7 @@ fun PureStreamRootApp(
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
             val isWideScreen = maxWidth >= 680.dp
             val suiteLayoutType = when {
-                liveRoomState.isInPictureInPicture || isPlayerFullscreen -> NavigationSuiteType.None
+                isInPictureInPicture || isPlayerFullscreen -> NavigationSuiteType.None
                 isWideScreen -> NavigationSuiteType.NavigationRail
                 isInRoomRoute || isInSearchRoute -> NavigationSuiteType.None
                 else -> NavigationSuiteType.NavigationBar

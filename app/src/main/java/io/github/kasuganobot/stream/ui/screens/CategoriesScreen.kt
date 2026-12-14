@@ -476,6 +476,7 @@ private fun SubCategoryIconCard(
                     contentDescription = category.name,
                     platform = category.platform,
                     widthPx = 160,
+                    heightPx = 160,
                     fallbackText = category.name,
                     modifier = Modifier
                         .size(46.dp)

@@ -1,8 +1,14 @@
 package io.github.kasuganobot.stream.core.log
 
+import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.runTest
 import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -17,6 +23,7 @@ import okio.ForwardingSource
 import okio.buffer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -379,5 +386,100 @@ class RollingFileLoggerAndSanitizerTest {
         AppLog.clear()
         assertEquals(0L, AppLog.totalSizeBytes.value)
         assertTrue(AppLog.entries.value.isEmpty())
+    }
+
+    @Test
+    fun `RollingFileLogger entries performs zero snapshot allocations without subscribers and caches synchronous value queries`() {
+        val logDir = tempFolder.newFolder("lazy_zero_alloc_test")
+        val logger = RollingFileLogger(logDir = logDir, ringBufferCapacity = 100, asyncDiskWrites = false)
+        try {
+            for (i in 1..500) {
+                logger.log(LogLevel.INFO, "Perf", "ZeroAllocEntry #$i")
+            }
+
+            // Zero ArrayList snapshots allocated while no collector is subscribed!
+            assertEquals(0L, logger.snapshotAllocationCount.get())
+
+            // Synchronous entries.value query lazily materializes and caches the latest 100 entries
+            val firstRead = logger.entries.value
+            assertEquals(100, firstRead.size)
+            assertEquals("ZeroAllocEntry #401", firstRead.first().message)
+            assertEquals("ZeroAllocEntry #500", firstRead.last().message)
+            assertEquals(1L, logger.snapshotAllocationCount.get())
+
+            // Subsequent read without intervening writes reuses cached snapshot with zero allocations
+            val secondRead = logger.entries.value
+            assertSame(firstRead, secondRead)
+            assertEquals(1L, logger.snapshotAllocationCount.get())
+        } finally {
+            logger.close()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `RollingFileLogger and AppLog emit live Flow updates while subscribed and resume zero-allocation mode after unsubscribe`() = runTest {
+        val logDir = tempFolder.newFolder("live_flow_subscribe_test")
+        AppLog.initForTest(logDir)
+        AppLog.clear()
+
+        // 1. Log while unsubscribed -> zero snapshot allocations
+        AppLog.i("Stream", "BeforeSubscribe #1")
+        AppLog.i("Stream", "BeforeSubscribe #2")
+        assertEquals(0L, AppLog.activeLoggerSnapshotAllocationsForTest)
+
+        // 2. Subscribe via Flow (simulating DiagnosticLogSheet opening)
+        val collectedSnapshots = CopyOnWriteArrayList<List<LogEntry>>()
+        val collectorJob = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            AppLog.entries.collect { list ->
+                collectedSnapshots.add(list)
+            }
+        }
+
+        // Initial hydrated snapshot immediately delivered to subscriber
+        assertTrue(collectedSnapshots.isNotEmpty())
+        assertEquals(2, collectedSnapshots.last().size)
+        assertEquals("BeforeSubscribe #2", collectedSnapshots.last().last().message)
+
+        // 3. Log live entries while subscribed -> delivered immediately
+        AppLog.w("Stream", "LiveSubscribed #3")
+        AppLog.e("Stream", "LiveSubscribed #4")
+        assertEquals(4, collectedSnapshots.last().size)
+        assertEquals("LiveSubscribed #4", collectedSnapshots.last().last().message)
+
+        // 4. Unsubscribe (simulating DiagnosticLogSheet closing) -> back to zero-allocation mode!
+        collectorJob.cancel()
+        val allocsAtUnsubscribe = AppLog.activeLoggerSnapshotAllocationsForTest
+
+        for (i in 5..60) {
+            AppLog.d("Stream", "AfterUnsubscribe #$i")
+        }
+        assertEquals(
+            "Expected zero ArrayList snapshot allocations after unsubscribing",
+            allocsAtUnsubscribe,
+            AppLog.activeLoggerSnapshotAllocationsForTest
+        )
+
+        // Synchronous query still accurately reflects all 60 entries
+        val finalEntries = AppLog.entries.value
+        assertEquals(60, finalEntries.size)
+        assertEquals("AfterUnsubscribe #60", finalEntries.last().message)
+    }
+
+    @Test
+    fun `NetworkClientFactory normalizeImageUrl downsizes existing hdslb webp width suffixes only when smaller width requested`() {
+        assertEquals(
+            "https://i0.hdslb.com/bfs/face/avatar.jpg@140w.webp",
+            NetworkClientFactory.normalizeImageUrl("http://i0.hdslb.com/bfs/face/avatar.jpg@200w.webp", widthPx = 140)
+        )
+        assertEquals(
+            "https://i0.hdslb.com/bfs/live/cover.jpg@320w.webp",
+            NetworkClientFactory.normalizeImageUrl("//i0.hdslb.com/bfs/live/cover.jpg@480w.webp", widthPx = 320)
+        )
+        // Larger requested width does not upscale an already-constrained suffix
+        assertEquals(
+            "https://i0.hdslb.com/bfs/face/avatar.jpg@200w.webp",
+            NetworkClientFactory.normalizeImageUrl("https://i0.hdslb.com/bfs/face/avatar.jpg@200w.webp", widthPx = 540)
+        )
     }
 }

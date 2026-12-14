@@ -2,6 +2,7 @@ package io.github.kasuganobot.stream.ui.screens
 
 import android.content.Context
 import android.content.pm.ActivityInfo
+import android.graphics.Rect
 import android.media.AudioManager
 import android.provider.Settings
 import android.widget.Toast
@@ -94,9 +95,9 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -108,6 +109,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.SpanStyle
@@ -229,68 +232,11 @@ fun LiveRoomScreen(
         }
     }
 
-    // Ring-buffered Live Chat List (combining liveState.chatMessages & incomingDanmakuFlow)
-    val chatBuffer = remember(platform, roomId) { mutableStateListOf<DanmakuMessage>() }
-    val seenMessageIds = remember(platform, roomId) { LinkedHashSet<Long>() }
-    var unreadWhileScrolledUp by remember(platform, roomId) { mutableIntStateOf(0) }
-    val chatListState = rememberLazyListState()
-    val scope = rememberCoroutineScope()
-
-    val isNearChatBottom by remember {
-        derivedStateOf {
-            val layout = chatListState.layoutInfo
-            val total = layout.totalItemsCount
-            if (total <= 1) {
-                true
-            } else {
-                val lastVisible = layout.visibleItemsInfo.lastOrNull()?.index ?: 0
-                lastVisible >= total - 3
-            }
-        }
-    }
-
-    fun appendChatMessage(msg: DanmakuMessage) {
-        if (!seenMessageIds.add(msg.id)) return
-        if (seenMessageIds.size > CHAT_RING_BUFFER_CAPACITY * 2) {
-            val iter = seenMessageIds.iterator()
-            repeat(CHAT_RING_BUFFER_CAPACITY) {
-                if (iter.hasNext()) {
-                    val _ = iter.next()
-                    iter.remove()
-                }
-            }
-        }
-        val wasAtBottom = isNearChatBottom
-        if (chatBuffer.size >= CHAT_RING_BUFFER_CAPACITY) {
-            chatBuffer.removeAt(0)
-        }
-        chatBuffer.add(msg)
-        if (!wasAtBottom) {
-            unreadWhileScrolledUp += 1
-        }
-    }
-
-    LaunchedEffect(liveState.chatMessages) {
-        liveState.chatMessages.takeLast(CHAT_RING_BUFFER_CAPACITY).forEach { msg ->
-            appendChatMessage(msg)
-        }
-    }
-
-    LaunchedEffect(platform, roomId) {
-        bridge.incomingDanmakuFlow.collect { msg ->
-            appendChatMessage(msg)
-        }
-    }
-
-    LaunchedEffect(isNearChatBottom) {
-        if (isNearChatBottom) {
-            unreadWhileScrolledUp = 0
-        }
-    }
-
-    LaunchedEffect(chatBuffer.size) {
-        if (chatBuffer.isNotEmpty() && isNearChatBottom) {
-            chatListState.animateScrollToItem(chatBuffer.lastIndex)
+    // Seamless reparentable video + 120Hz danmaku slot across Portrait <-> Fullscreen <-> 2-Pane <-> PiP
+    // (zero TextureView surface destruction, zero black flash, zero flying danmaku reset!)
+    val movableVideoAndDanmaku = remember(platform, roomId, bridge) {
+        movableContentOf<Modifier> { mod ->
+            bridge.videoAndDanmakuContent(mod)
         }
     }
 
@@ -315,22 +261,20 @@ fun LiveRoomScreen(
         }
     }
 
-    // PiP Mode: pure edge-to-edge video + 120Hz danmaku with zero chrome
-    if (liveState.isInPictureInPicture) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color.Black)
-        ) {
-            if (!hidePlayerForExit) {
-                bridge.videoAndDanmakuContent(Modifier.fillMaxSize())
-            }
-        }
-        return
-    }
-
     var isFullscreen by rememberSaveable { mutableStateOf(false) }
     var activeSheet by remember { mutableStateOf(ActivePlayerSheet.NONE) }
+    var isPlayerChromeIdle by remember { mutableStateOf(false) }
+
+    val isCinemaVideoOnly = !hidePlayerForExit &&
+        liveState.isPlaying &&
+        !liveState.isBuffering &&
+        liveState.errorMessage == null &&
+        (liveState.isInPictureInPicture ||
+            (isFullscreen && isPlayerChromeIdle && activeSheet == ActivePlayerSheet.NONE))
+
+    LaunchedEffect(bridge, isCinemaVideoOnly) {
+        bridge.setCinemaVideoOnlyState(isCinemaVideoOnly)
+    }
 
     fun updateFullscreenMode(targetFullscreen: Boolean) {
         isFullscreen = targetFullscreen
@@ -348,8 +292,10 @@ fun LiveRoomScreen(
         }
     }
 
-    DisposableEffect(Unit) {
+    DisposableEffect(bridge) {
         onDispose {
+            bridge.setCinemaVideoOnlyState(false)
+            bridge.updateVideoBoundsInWindow(null)
             onFullscreenChanged(false)
             val activity = context.findActivity()
             if (activity != null) {
@@ -364,6 +310,20 @@ fun LiveRoomScreen(
                 }
             }
         }
+    }
+
+    // PiP Mode: pure edge-to-edge video + 120Hz danmaku with zero chrome & zero chat subscription
+    if (liveState.isInPictureInPicture) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black)
+        ) {
+            if (!hidePlayerForExit) {
+                movableVideoAndDanmaku(Modifier.fillMaxSize())
+            }
+        }
+        return
     }
 
     fun exitLiveRoom() {
@@ -409,7 +369,7 @@ fun LiveRoomScreen(
         val isWideWindow = maxWidth >= 680.dp
 
         if (isFullscreen) {
-            // Fullscreen Cinema Player
+            // Fullscreen Cinema Player (0 chat subscriptions & 0 chat recompositions/sec!)
             PlayerViewportWithGesturesAndChrome(
                 room = displayRoom,
                 liveState = liveState,
@@ -417,7 +377,9 @@ fun LiveRoomScreen(
                 isFullscreen = true,
                 isExiting = hidePlayerForExit,
                 activeSheet = activeSheet,
-                videoAndDanmakuContent = bridge.videoAndDanmakuContent,
+                videoAndDanmakuContent = movableVideoAndDanmaku,
+                onChromeIdleChanged = { isPlayerChromeIdle = it },
+                onVideoBoundsChanged = { bridge.updateVideoBoundsInWindow(it) },
                 onBack = { updateFullscreenMode(false) },
                 onTogglePlayPause = { bridge.togglePlayPause() },
                 onReload = { bridge.reloadStream() },
@@ -459,7 +421,9 @@ fun LiveRoomScreen(
                         isFullscreen = false,
                         isExiting = hidePlayerForExit,
                         activeSheet = activeSheet,
-                        videoAndDanmakuContent = bridge.videoAndDanmakuContent,
+                        videoAndDanmakuContent = movableVideoAndDanmaku,
+                        onChromeIdleChanged = { isPlayerChromeIdle = it },
+                        onVideoBoundsChanged = { bridge.updateVideoBoundsInWindow(it) },
                         onBack = { exitLiveRoom() },
                         onTogglePlayPause = { bridge.togglePlayPause() },
                         onReload = { bridge.reloadStream() },
@@ -497,24 +461,19 @@ fun LiveRoomScreen(
 
                 VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
 
-                LiveChatPanel(
-                    messages = chatBuffer,
-                    listState = chatListState,
-                    unreadCount = unreadWhileScrolledUp,
+                BoundLiveChatPanel(
+                    platform = platform,
+                    roomId = roomId,
+                    bridge = bridge,
+                    fallbackMessages = liveState.chatMessages,
                     danmakuConnected = liveState.danmakuConnected,
-                    onScrollToBottom = {
-                        unreadWhileScrolledUp = 0
-                        if (chatBuffer.isNotEmpty()) {
-                            scope.launch { chatListState.animateScrollToItem(chatBuffer.lastIndex) }
-                        }
-                    },
                     modifier = Modifier
                         .weight(0.35f)
                         .fillMaxHeight()
                 )
             }
         } else {
-            // Phone / Compact Portrait Layout: 16:9 Top Video + Streamer Bar + Live Chat Panel
+            // Phone / Compact Portrait Layout: 16:9 Top Video + Streamer Bar + Leaf BoundLiveChatPanel
             Column(
                 modifier = Modifier.fillMaxSize()
             ) {
@@ -531,7 +490,9 @@ fun LiveRoomScreen(
                         isFullscreen = false,
                         isExiting = hidePlayerForExit,
                         activeSheet = activeSheet,
-                        videoAndDanmakuContent = bridge.videoAndDanmakuContent,
+                        videoAndDanmakuContent = movableVideoAndDanmaku,
+                        onChromeIdleChanged = { isPlayerChromeIdle = it },
+                        onVideoBoundsChanged = { bridge.updateVideoBoundsInWindow(it) },
                         onBack = { exitLiveRoom() },
                         onTogglePlayPause = { bridge.togglePlayPause() },
                         onReload = { bridge.reloadStream() },
@@ -569,17 +530,12 @@ fun LiveRoomScreen(
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
 
-                LiveChatPanel(
-                    messages = chatBuffer,
-                    listState = chatListState,
-                    unreadCount = unreadWhileScrolledUp,
+                BoundLiveChatPanel(
+                    platform = platform,
+                    roomId = roomId,
+                    bridge = bridge,
+                    fallbackMessages = liveState.chatMessages,
                     danmakuConnected = liveState.danmakuConnected,
-                    onScrollToBottom = {
-                        unreadWhileScrolledUp = 0
-                        if (chatBuffer.isNotEmpty()) {
-                            scope.launch { chatListState.animateScrollToItem(chatBuffer.lastIndex) }
-                        }
-                    },
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f)
@@ -636,6 +592,8 @@ private fun PlayerViewportWithGesturesAndChrome(
     isExiting: Boolean = false,
     activeSheet: ActivePlayerSheet,
     videoAndDanmakuContent: @Composable (Modifier) -> Unit,
+    onChromeIdleChanged: (Boolean) -> Unit = {},
+    onVideoBoundsChanged: (Rect) -> Unit = {},
     onBack: () -> Unit,
     onTogglePlayPause: () -> Unit,
     onReload: () -> Unit,
@@ -659,6 +617,11 @@ private fun PlayerViewportWithGesturesAndChrome(
     var dragBrightness by remember { mutableFloatStateOf(0.55f) }
     var dragVolumeFraction by remember { mutableFloatStateOf(0.5f) }
 
+    val isChromeIdle = !controlsVisible && gestureHud == null
+    LaunchedEffect(isChromeIdle) {
+        onChromeIdleChanged(isChromeIdle)
+    }
+
     // Live HH:mm Clock for Fullscreen Top Overlay
     var currentClockText by remember {
         mutableStateOf(SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date()))
@@ -681,6 +644,20 @@ private fun PlayerViewportWithGesturesAndChrome(
     Box(
         modifier = modifier
             .background(Color.Black)
+            .onGloballyPositioned { coords ->
+                if (!isExiting && coords.isAttached) {
+                    val b = coords.boundsInWindow()
+                    val rect = Rect(
+                        b.left.roundToInt().coerceAtLeast(0),
+                        b.top.roundToInt().coerceAtLeast(0),
+                        b.right.roundToInt(),
+                        b.bottom.roundToInt()
+                    )
+                    if (rect.width() >= 32 && rect.height() >= 32) {
+                        onVideoBoundsChanged(rect)
+                    }
+                }
+            }
             .pointerInput(isTouchLocked) {
                 detectTapGestures(
                     onTap = {
@@ -1361,6 +1338,7 @@ private fun StreamerInfoHeaderBar(
                 contentDescription = room.streamerName,
                 platform = room.platform,
                 widthPx = 140,
+                heightPx = 140,
                 fallbackText = room.streamerName,
                 modifier = Modifier
                     .size(40.dp)
@@ -1445,6 +1423,102 @@ private fun StreamerInfoHeaderBar(
             }
         }
     }
+}
+
+/**
+ * Leaf composable owning all live chat `StateFlow` collection, auto-scroll, and unread counter state.
+ * Mounted ONLY in 2-pane (`isWideWindow`) and portrait branches so Fullscreen & PiP have 0 chat subscriptions!
+ */
+@Composable
+private fun BoundLiveChatPanel(
+    platform: Platform,
+    roomId: String,
+    bridge: StreamUiBridge,
+    fallbackMessages: List<DanmakuMessage>,
+    danmakuConnected: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val liveChat by bridge.liveChatMessages.collectAsState()
+    val messages = if (liveChat.isNotEmpty()) {
+        liveChat
+    } else {
+        fallbackMessages.takeLast(CHAT_RING_BUFFER_CAPACITY)
+    }
+
+    val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    var unreadWhileScrolledUp by remember(platform, roomId) { mutableIntStateOf(0) }
+    var isPinnedToBottom by remember(platform, roomId) { mutableStateOf(true) }
+    var lastObservedTailId by remember(platform, roomId) { mutableStateOf<Long?>(null) }
+
+    val isNearChatBottom by remember {
+        derivedStateOf {
+            val layout = listState.layoutInfo
+            val total = layout.totalItemsCount
+            if (total <= 1) {
+                true
+            } else {
+                val lastVisible = layout.visibleItemsInfo.lastOrNull()?.index ?: 0
+                lastVisible >= total - 3
+            }
+        }
+    }
+
+    // Track user-initiated upward/downward scrolling cleanly without false unpinning on burst arrivals
+    LaunchedEffect(listState.isScrollInProgress, isNearChatBottom) {
+        if (isNearChatBottom) {
+            isPinnedToBottom = true
+            unreadWhileScrolledUp = 0
+        } else if (listState.isScrollInProgress) {
+            isPinnedToBottom = false
+        }
+    }
+
+    val latestMessageId = messages.lastOrNull()?.id
+    LaunchedEffect(latestMessageId) {
+        if (latestMessageId == null) {
+            lastObservedTailId = null
+            unreadWhileScrolledUp = 0
+            isPinnedToBottom = true
+            return@LaunchedEffect
+        }
+        val prevTailId = lastObservedTailId
+        lastObservedTailId = latestMessageId
+        if (prevTailId == latestMessageId) return@LaunchedEffect
+
+        val newlyArrivedCount = if (prevTailId == null) {
+            0
+        } else {
+            val prevIdx = messages.indexOfLast { it.id == prevTailId }
+            if (prevIdx >= 0) (messages.lastIndex - prevIdx).coerceAtLeast(1) else messages.size
+        }
+
+        if (isPinnedToBottom) {
+            unreadWhileScrolledUp = 0
+            if (newlyArrivedCount in 1..2) {
+                listState.animateScrollToItem(messages.lastIndex)
+            } else {
+                listState.scrollToItem(messages.lastIndex)
+            }
+        } else if (newlyArrivedCount > 0) {
+            unreadWhileScrolledUp += newlyArrivedCount
+        }
+    }
+
+    LiveChatPanel(
+        messages = messages,
+        listState = listState,
+        unreadCount = unreadWhileScrolledUp,
+        danmakuConnected = danmakuConnected,
+        onScrollToBottom = {
+            isPinnedToBottom = true
+            unreadWhileScrolledUp = 0
+            if (messages.isNotEmpty()) {
+                scope.launch { listState.animateScrollToItem(messages.lastIndex) }
+            }
+        },
+        modifier = modifier
+    )
 }
 
 /**

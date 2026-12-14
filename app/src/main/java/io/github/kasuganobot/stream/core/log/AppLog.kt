@@ -15,11 +15,17 @@ import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.ExperimentalForInheritanceCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -44,17 +50,67 @@ object AppLog {
 
     @Volatile
     private var fileLogger: RollingFileLogger? = null
-    private var mirrorEntriesJob: Job? = null
+    private val activeLoggerFlow = MutableStateFlow<RollingFileLogger?>(null)
     private var mirrorSizeJob: Job? = null
 
     private val preInitIdGen = AtomicLong(0L)
     private val preInitBuffer = ArrayDeque<LogEntry>(200)
+    private var preInitSnapshot: List<LogEntry> = emptyList()
+    private var preInitDirty: Boolean = false
+    private val _preInitLiveEntries = MutableStateFlow<List<LogEntry>>(emptyList())
 
-    private val _entries = MutableStateFlow<List<LogEntry>>(emptyList())
-    val entries: StateFlow<List<LogEntry>> = _entries.asStateFlow()
+    /**
+     * Zero-allocation lazy [StateFlow] forwarding directly to the active [RollingFileLogger.entries]
+     * ONLY while a UI collector (`DiagnosticLogSheet`) is subscribed, and lazily computing
+     * synchronous [StateFlow.value] reads on demand.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class, ExperimentalForInheritanceCoroutinesApi::class)
+    val entries: StateFlow<List<LogEntry>> = object : StateFlow<List<LogEntry>> {
+        override val value: List<LogEntry>
+            get() {
+                val logger = fileLogger
+                if (logger != null) return logger.entries.value
+                return synchronized(stateLock) { currentPreInitSnapshotLocked() }
+            }
+
+        override val replayCache: List<List<LogEntry>>
+            get() = listOf(value)
+
+        override suspend fun collect(collector: FlowCollector<List<LogEntry>>): Nothing {
+            activeLoggerFlow
+                .flatMapLatest { logger ->
+                    if (logger != null) {
+                        logger.entries
+                    } else {
+                        synchronized(stateLock) {
+                            _preInitLiveEntries.value = currentPreInitSnapshotLocked()
+                        }
+                        _preInitLiveEntries.onSubscription {
+                            synchronized(stateLock) {
+                                _preInitLiveEntries.value = currentPreInitSnapshotLocked()
+                            }
+                        }
+                    }
+                }
+                .distinctUntilChanged()
+                .collect(collector)
+            throw IllegalStateException("StateFlow collection never completes")
+        }
+    }
+
+    internal val activeLoggerSnapshotAllocationsForTest: Long
+        get() = fileLogger?.snapshotAllocationCount?.get() ?: 0L
 
     private val _totalSizeBytes = MutableStateFlow(0L)
     val totalSizeBytes: StateFlow<Long> = _totalSizeBytes.asStateFlow()
+
+    private fun currentPreInitSnapshotLocked(): List<LogEntry> {
+        if (preInitDirty) {
+            preInitSnapshot = preInitBuffer.toList()
+            preInitDirty = false
+        }
+        return preInitSnapshot
+    }
 
     @Volatile
     private var environmentBannerLines: List<String> = buildFallbackEnvironmentLines()
@@ -97,7 +153,6 @@ object AppLog {
             if (current != null && !replaceExisting && current.logDir.absolutePath == logDir.absolutePath) {
                 return false
             }
-            mirrorEntriesJob?.cancel()
             mirrorSizeJob?.cancel()
             current?.close()
 
@@ -106,15 +161,11 @@ object AppLog {
 
             earlySnapshot = preInitBuffer.toList()
             preInitBuffer.clear()
+            preInitSnapshot = emptyList()
+            preInitDirty = false
 
-            _entries.value = activeLogger.entries.value
             _totalSizeBytes.value = activeLogger.totalSizeBytes.value
 
-            mirrorEntriesJob = scope.launch {
-                activeLogger.entries.collect { list ->
-                    _entries.value = list
-                }
-            }
             mirrorSizeJob = scope.launch {
                 activeLogger.totalSizeBytes.collect { bytes ->
                     _totalSizeBytes.value = bytes
@@ -131,6 +182,7 @@ object AppLog {
                 timestampMs = early.timestampMs
             )
         }
+        activeLoggerFlow.value = activeLogger
         return true
     }
 
@@ -165,9 +217,7 @@ object AppLog {
         } else {
             recordPreInit(level = level, tag = tag, msg = msg, throwable = throwable)
         }
-        // Mirror sanitized entry straight to _entries immediately so callers on the same thread observe it synchronously.
         if (logger != null) {
-            _entries.value = logger.entries.value
             _totalSizeBytes.value = logger.totalSizeBytes.value
         }
         logToAndroidLogcat(entry)
@@ -202,7 +252,14 @@ object AppLog {
                 preInitBuffer.removeFirst()
             }
             preInitBuffer.addLast(entry)
-            _entries.value = preInitBuffer.toList()
+            if (_preInitLiveEntries.subscriptionCount.value > 0) {
+                val snap = preInitBuffer.toList()
+                preInitSnapshot = snap
+                preInitDirty = false
+                _preInitLiveEntries.value = snap
+            } else {
+                preInitDirty = true
+            }
         }
         return entry
     }
@@ -316,19 +373,19 @@ object AppLog {
         val logger = fileLogger ?: return
         logger.flush()
         _totalSizeBytes.value = logger.totalSizeBytes.value
-        _entries.value = logger.entries.value
     }
 
     fun clear() {
         val logger = fileLogger
         if (logger != null) {
             logger.clear()
-            _entries.value = emptyList()
             _totalSizeBytes.value = 0L
         } else {
             synchronized(stateLock) {
                 preInitBuffer.clear()
-                _entries.value = emptyList()
+                preInitSnapshot = emptyList()
+                preInitDirty = false
+                _preInitLiveEntries.value = emptyList()
                 _totalSizeBytes.value = 0L
             }
         }
@@ -355,7 +412,6 @@ object AppLog {
                 message = msg,
                 throwable = throwable
             )
-            _entries.value = logger.entries.value
             _totalSizeBytes.value = logger.totalSizeBytes.value
             logToAndroidLogcat(entry)
         } else {

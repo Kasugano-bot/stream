@@ -1,12 +1,18 @@
 package io.github.kasuganobot.stream.di
 
+import android.content.ComponentCallbacks2
 import android.content.Context
+import android.graphics.Rect
 import android.os.SystemClock
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
+import androidx.media3.common.C
+import androidx.media3.common.Player
+import androidx.media3.common.Tracks
+import androidx.media3.exoplayer.ExoPlayer
 import io.github.kasuganobot.stream.BuildConfig
 import io.github.kasuganobot.stream.core.log.AppLog
 import io.github.kasuganobot.stream.core.model.AppPreferences
@@ -44,6 +50,7 @@ import io.github.kasuganobot.stream.player.LivePlaybackServiceController
 import io.github.kasuganobot.stream.player.LiveVideoSurface
 import io.github.kasuganobot.stream.player.StreamPlayerController
 import io.github.kasuganobot.stream.recorder.LiveStreamRecorder
+import io.github.kasuganobot.stream.ui.DisplayRefreshPolicy
 import io.github.kasuganobot.stream.ui.LiveRoomUiState
 import io.github.kasuganobot.stream.ui.StreamUiBridge
 import io.github.kasuganobot.stream.ui.UiUpdateState
@@ -52,12 +59,14 @@ import io.github.kasuganobot.stream.updater.UpdateDownloadState
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -112,6 +121,31 @@ class RealStreamUiBridge(
     )
     override val liveRoomState: StateFlow<LiveRoomUiState> = _liveRoomState.asStateFlow()
 
+    private val _liveChatMessages = MutableStateFlow<List<DanmakuMessage>>(emptyList())
+    override val liveChatMessages: StateFlow<List<DanmakuMessage>> = _liveChatMessages.asStateFlow()
+
+    private val _isCinemaVideoOnly = MutableStateFlow(false)
+    private val _isDanmakuActivelyAnimating = MutableStateFlow(false)
+    private val _activeVideoFps = MutableStateFlow(0f)
+
+    private val _videoBoundsInWindow = MutableStateFlow<Rect?>(null)
+    override val videoBoundsInWindow: StateFlow<Rect?> = _videoBoundsInWindow.asStateFlow()
+
+    private val _displayRefreshPolicy = MutableStateFlow(
+        if (prefsRepo.preferencesFlow.value.highRefreshRate) {
+            DisplayRefreshPolicy.HIGH_120HZ
+        } else {
+            DisplayRefreshPolicy.SAVER_60HZ
+        }
+    )
+    override val displayRefreshPolicy: StateFlow<DisplayRefreshPolicy> = _displayRefreshPolicy.asStateFlow()
+
+    private val danmakuConfigFlow: Flow<DanmakuConfig> =
+        prefsRepo.preferencesFlow.map { it.danmakuConfig }.distinctUntilChanged()
+
+    private val isDanmakuPausedFlow: Flow<Boolean> =
+        _liveRoomState.map { !it.isPlaying || it.isInPictureInPicture }.distinctUntilChanged()
+
     val playbackServiceController = LivePlaybackServiceController(
         context = appContext,
         playerController = playerController,
@@ -147,15 +181,22 @@ class RealStreamUiBridge(
     private val _updateState = MutableStateFlow<UiUpdateState>(UiUpdateState.Idle)
     override val updateState: StateFlow<UiUpdateState> = _updateState.asStateFlow()
 
-    //Callbacks bound by MainActivity for Activity-scoped actions (PiP, high refresh rate, install Intent)
+    // Callbacks bound by MainActivity for Activity-scoped actions (PiP, adaptive LTPO refresh rate, install Intent)
     @Volatile
     var onApplyHighRefreshRate: ((Boolean) -> Unit)? = null
+
+    @Volatile
+    var onApplyDisplayRefreshPolicy: ((DisplayRefreshPolicy) -> Unit)? = null
 
     @Volatile
     var onEnterPiP: (() -> Unit)? = null
 
     @Volatile
     var onLaunchIntent: ((android.content.Intent) -> Unit)? = null
+
+    @Volatile
+    private var explicitDanmakuWorkReported: Boolean = false
+    private var danmakuFlightExpiryJob: Job? = null
 
     private val roomSessionTokenSeq = AtomicLong(0L)
     @Volatile
@@ -210,8 +251,12 @@ class RealStreamUiBridge(
     }
 
     override val videoAndDanmakuContent: @androidx.compose.runtime.Composable (Modifier) -> Unit = { modifier ->
-        val prefs by preferences.collectAsState()
-        val roomState by liveRoomState.collectAsState()
+        val danmakuConfig by danmakuConfigFlow.collectAsState(
+            initial = preferences.value.danmakuConfig
+        )
+        val isDanmakuPaused by isDanmakuPausedFlow.collectAsState(
+            initial = !_liveRoomState.value.isPlaying || _liveRoomState.value.isInPictureInPicture
+        )
         Box(modifier = modifier) {
             LiveVideoSurface(
                 controller = playerController,
@@ -219,8 +264,8 @@ class RealStreamUiBridge(
             )
             DanmakuStage(
                 messages = incomingDanmakuFlow,
-                config = prefs.danmakuConfig,
-                isPaused = !roomState.isPlaying || roomState.isInPictureInPicture,
+                config = danmakuConfig,
+                isPaused = isDanmakuPaused,
                 modifier = Modifier.fillMaxSize()
             )
         }
@@ -301,6 +346,65 @@ class RealStreamUiBridge(
                     }
                 }
             }
+        }
+
+        // Observe active ExoPlayer video track frame rate for 120fps vs <=65fps LTPO step-down awareness
+        appScope.launch {
+            playerController.exoPlayer.collectLatest { exo ->
+                if (exo == null) return@collectLatest
+                updateVideoFpsFromTracks(exo.currentTracks)
+                val listener = object : Player.Listener {
+                    override fun onTracksChanged(tracks: Tracks) {
+                        updateVideoFpsFromTracks(tracks)
+                    }
+                }
+                exo.addListener(listener)
+                try {
+                    kotlinx.coroutines.awaitCancellation()
+                } finally {
+                    val _ = runCatching { exo.removeListener(listener) }
+                }
+            }
+        }
+
+        // Seamless 3-State Adaptive LTPO Refresh-Rate Controller:
+        // - !highRefreshRate -> SAVER_60HZ immediately (0ms)
+        // - cinema video-only && (!danmakuEnabled || !isDanmakuActivelyAnimating || isInPiP) && videoFps <= 65 -> debounce 3,500ms -> ADAPTIVE_VIDEO_60HZ
+        // - otherwise (browsing UI, controls/sheet visible, >65fps stream, or flying danmaku) -> HIGH_120HZ immediately (0ms)
+        appScope.launch {
+            val prefRefreshAndDanmakuFlow = prefsRepo.preferencesFlow
+                .map { it.highRefreshRate to it.danmakuConfig.enabled }
+                .distinctUntilChanged()
+            val inPiPFlow = _liveRoomState
+                .map { it.isInPictureInPicture }
+                .distinctUntilChanged()
+
+            combine(
+                prefRefreshAndDanmakuFlow,
+                _isCinemaVideoOnly,
+                _isDanmakuActivelyAnimating,
+                inPiPFlow,
+                _activeVideoFps
+            ) { (highRefreshEnabled, danmakuEnabled), isCinemaOnly, isDanmakuFlying, isInPiP, videoFps ->
+                when {
+                    !highRefreshEnabled -> DisplayRefreshPolicy.SAVER_60HZ
+                    isCinemaOnly && (!danmakuEnabled || !isDanmakuFlying || isInPiP) && videoFps <= 65f ->
+                        DisplayRefreshPolicy.ADAPTIVE_VIDEO_60HZ
+                    else -> DisplayRefreshPolicy.HIGH_120HZ
+                }
+            }
+                .distinctUntilChanged()
+                .collectLatest { targetPolicy ->
+                    if (targetPolicy == DisplayRefreshPolicy.ADAPTIVE_VIDEO_60HZ &&
+                        _displayRefreshPolicy.value != DisplayRefreshPolicy.ADAPTIVE_VIDEO_60HZ
+                    ) {
+                        delay(LTPO_STEP_DOWN_DEBOUNCE_MS)
+                    }
+                    if (_displayRefreshPolicy.value != targetPolicy) {
+                        _displayRefreshPolicy.value = targetPolicy
+                        onApplyDisplayRefreshPolicy?.invoke(targetPolicy)
+                    }
+                }
         }
 
         // Mirror recorder state and auto-persist completed recordings into UserLibraryRepository
@@ -658,6 +762,14 @@ class RealStreamUiBridge(
         val prefDecode = preferences.value.decodeMode
         playerController.setDecodeMode(prefDecode)
 
+        danmakuFlightExpiryJob?.cancel()
+        danmakuFlightExpiryJob = null
+        if (!explicitDanmakuWorkReported) {
+            _isDanmakuActivelyAnimating.value = false
+        }
+        _activeVideoFps.value = 0f
+        _liveChatMessages.value = emptyList()
+
         _liveRoomState.value = LiveRoomUiState(
             room = placeholder,
             isLoadingRoom = true,
@@ -858,6 +970,38 @@ class RealStreamUiBridge(
         activeDanmakuClient = client
 
         danmakuSessionJob = appScope.launch {
+            val chatLock = Any()
+            val chatDeque = ArrayDeque<DanmakuMessage>(CHAT_HISTORY_CAPACITY + 1)
+            for (existing in _liveChatMessages.value.takeLast(CHAT_HISTORY_CAPACITY)) {
+                chatDeque.addLast(existing)
+            }
+            val chatFlushSignal = Channel<Unit>(Channel.CONFLATED)
+            var lastPopularityUpdateAtMs = 0L
+
+            // Coalesce chat list snapshots: 0ms flush after idle, 110ms window during bursts (<= 9 Hz UI updates, 0% CPU when quiet)
+            launch {
+                var lastFlushAtMs = 0L
+                for (signal in chatFlushSignal) {
+                    if (token != activeRoomSessionToken) break
+                    val now = monotonicNowMs()
+                    val elapsed = if (lastFlushAtMs == 0L) {
+                        CHAT_BATCH_WINDOW_MS
+                    } else {
+                        (now - lastFlushAtMs).coerceAtLeast(0L)
+                    }
+                    if (elapsed < CHAT_BATCH_WINDOW_MS) {
+                        delay(CHAT_BATCH_WINDOW_MS - elapsed)
+                    }
+                    if (token != activeRoomSessionToken) break
+                    val snapshot = synchronized(chatLock) {
+                        chatFlushSignal.tryReceive()
+                        chatDeque.toList()
+                    }
+                    _liveChatMessages.value = snapshot
+                    lastFlushAtMs = monotonicNowMs()
+                }
+            }
+
             launch {
                 client.events.collect { event ->
                     if (token != activeRoomSessionToken) return@collect
@@ -871,19 +1015,27 @@ class RealStreamUiBridge(
                             _liveRoomState.update { it.copy(danmakuConnected = false) }
                         }
                         is DanmakuEvent.Popularity -> {
-                            if (event.count > 0L) {
+                            val now = monotonicNowMs()
+                            if (event.count > 0L &&
+                                event.count != _liveRoomState.value.livePopularity &&
+                                (lastPopularityUpdateAtMs == 0L || now - lastPopularityUpdateAtMs >= POPULARITY_THROTTLE_MS)
+                            ) {
+                                lastPopularityUpdateAtMs = now
                                 _liveRoomState.update { it.copy(livePopularity = event.count) }
                             }
                         }
                         is DanmakuEvent.Message -> {
+                            // 0ms immediate delivery to 120Hz DanmakuStage Canvas
                             _danmakuBus.tryEmit(event.message)
-                            _liveRoomState.update { current ->
-                                val nextList = if (current.chatMessages.size >= 300) {
-                                    current.chatMessages.drop(current.chatMessages.size - 299) + event.message
-                                } else {
-                                    current.chatMessages + event.message
+                            notifyAutoInferredDanmakuFlight()
+
+                            // Decoupled 200-capacity ring buffer + conflated wakeup for chat UI panel
+                            synchronized(chatLock) {
+                                if (chatDeque.size >= CHAT_HISTORY_CAPACITY) {
+                                    chatDeque.removeFirst()
                                 }
-                                current.copy(chatMessages = nextList)
+                                chatDeque.addLast(event.message)
+                                chatFlushSignal.trySend(Unit)
                             }
                         }
                         is DanmakuEvent.Error -> {
@@ -947,7 +1099,99 @@ class RealStreamUiBridge(
             streamRecorder.resetState()
         }
         playerController.stop()
+        danmakuFlightExpiryJob?.cancel()
+        danmakuFlightExpiryJob = null
+        explicitDanmakuWorkReported = false
+        _isCinemaVideoOnly.value = false
+        _isDanmakuActivelyAnimating.value = false
+        _activeVideoFps.value = 0f
+        _videoBoundsInWindow.value = null
+        _liveChatMessages.value = emptyList()
         _liveRoomState.value = LiveRoomUiState(decodeMode = preferences.value.decodeMode)
+    }
+
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    private fun updateVideoFpsFromTracks(tracks: Tracks) {
+        var detectedFps = 0f
+        for (group in tracks.groups) {
+            if (group.type == C.TRACK_TYPE_VIDEO && group.isSelected) {
+                for (i in 0 until group.length) {
+                    if (group.isTrackSelected(i)) {
+                        val fps = group.getTrackFormat(i).frameRate
+                        if (fps > detectedFps) {
+                            detectedFps = fps
+                        }
+                    }
+                }
+            }
+        }
+        if (detectedFps > 0f) {
+            setActiveVideoFrameRate(detectedFps)
+        }
+    }
+
+    private fun notifyAutoInferredDanmakuFlight() {
+        if (explicitDanmakuWorkReported) return
+        val cfg = preferences.value.danmakuConfig
+        if (!cfg.enabled) return
+        val st = _liveRoomState.value
+        if (!st.isPlaying || st.isInPictureInPicture) return
+
+        _isDanmakuActivelyAnimating.value = true
+        danmakuFlightExpiryJob?.cancel()
+        val speed = cfg.speedFactor.coerceIn(0.25f, 3.0f)
+        val estFlightMs = ((6.8f / speed) * 1.65f * 1000f).toLong().coerceIn(3_500L, 13_000L)
+        danmakuFlightExpiryJob = appScope.launch {
+            delay(estFlightMs)
+            if (!explicitDanmakuWorkReported) {
+                _isDanmakuActivelyAnimating.value = false
+            }
+        }
+    }
+
+    override fun setCinemaVideoOnlyState(active: Boolean) {
+        _isCinemaVideoOnly.value = active
+    }
+
+    override fun setDanmakuActiveWork(active: Boolean) {
+        explicitDanmakuWorkReported = true
+        danmakuFlightExpiryJob?.cancel()
+        danmakuFlightExpiryJob = null
+        _isDanmakuActivelyAnimating.value = active
+    }
+
+    override fun setActiveVideoFrameRate(fps: Float) {
+        if (!fps.isNaN() && !fps.isInfinite() && fps >= 0f) {
+            _activeVideoFps.value = fps
+        }
+    }
+
+    override fun updateVideoBoundsInWindow(bounds: Rect?) {
+        val sanitized = bounds?.takeIf { !it.isEmpty && it.width() >= 32 && it.height() >= 32 }?.let { Rect(it) }
+        val prev = _videoBoundsInWindow.value
+        if (sanitized == null || prev == null) {
+            if (prev != sanitized) {
+                _videoBoundsInWindow.value = sanitized
+            }
+            return
+        }
+        // Ignore <= 3px subpixel transition jitter to avoid unnecessary PiP sourceRectHint IPC
+        if (abs(prev.left - sanitized.left) >= 4 ||
+            abs(prev.top - sanitized.top) >= 4 ||
+            abs(prev.right - sanitized.right) >= 4 ||
+            abs(prev.bottom - sanitized.bottom) >= 4
+        ) {
+            _videoBoundsInWindow.value = sanitized
+        }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        val _ = runCatching {
+            NetworkClientFactory.apiClient.connectionPool.evictAll()
+        }
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN && _liveRoomState.value.room == null) {
+            _liveChatMessages.value = emptyList()
+        }
     }
 
     override fun togglePlayPause() {
@@ -1091,6 +1335,13 @@ class RealStreamUiBridge(
                 playerController.setAutoRefreshOnStall(updated.autoRefreshOnStall)
             }
             if (updated.highRefreshRate != previousHighRefresh) {
+                val immediatePolicy = if (updated.highRefreshRate) {
+                    DisplayRefreshPolicy.HIGH_120HZ
+                } else {
+                    DisplayRefreshPolicy.SAVER_60HZ
+                }
+                _displayRefreshPolicy.value = immediatePolicy
+                onApplyDisplayRefreshPolicy?.invoke(immediatePolicy)
                 onApplyHighRefreshRate?.invoke(updated.highRefreshRate)
             }
         }
@@ -1099,10 +1350,22 @@ class RealStreamUiBridge(
     override fun updateDanmakuConfig(transform: (DanmakuConfig) -> DanmakuConfig) {
         appScope.launch {
             prefsRepo.updateDanmakuConfig(transform)
+            if (!prefsRepo.preferencesFlow.value.danmakuConfig.enabled && !explicitDanmakuWorkReported) {
+                danmakuFlightExpiryJob?.cancel()
+                danmakuFlightExpiryJob = null
+                _isDanmakuActivelyAnimating.value = false
+            }
         }
     }
 
     override fun applyHighRefreshRate(enabled: Boolean) {
+        val policy = if (enabled) {
+            DisplayRefreshPolicy.HIGH_120HZ
+        } else {
+            DisplayRefreshPolicy.SAVER_60HZ
+        }
+        _displayRefreshPolicy.value = policy
+        onApplyDisplayRefreshPolicy?.invoke(policy)
         onApplyHighRefreshRate?.invoke(enabled)
     }
 
@@ -1180,5 +1443,12 @@ class RealStreamUiBridge(
         } else {
             appContext.startActivity(intent)
         }
+    }
+
+    companion object {
+        private const val CHAT_HISTORY_CAPACITY = 200
+        private const val CHAT_BATCH_WINDOW_MS = 110L
+        private const val POPULARITY_THROTTLE_MS = 2_000L
+        private const val LTPO_STEP_DOWN_DEBOUNCE_MS = 3_500L
     }
 }

@@ -84,7 +84,9 @@ import coil3.compose.AsyncImage
 import coil3.network.NetworkHeaders
 import coil3.network.httpHeaders
 import coil3.request.ImageRequest
+import coil3.request.allowHardware
 import coil3.request.crossfade
+import coil3.size.Precision
 import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.LiveStatus
 import io.github.kasuganobot.stream.core.model.Platform
@@ -160,13 +162,16 @@ fun PlatformAsyncImage(
     contentDescription: String?,
     platform: Platform? = null,
     widthPx: Int = 540,
+    heightPx: Int = (widthPx * 9) / 16,
     contentScale: ContentScale = ContentScale.Crop,
     fallbackText: String = "",
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val normalized = remember(url, widthPx) {
-        NetworkClientFactory.normalizeImageUrl(url, widthPx = widthPx)
+    val targetWidthPx = widthPx.coerceAtLeast(64)
+    val targetHeightPx = heightPx.coerceAtLeast(64)
+    val normalized = remember(url, targetWidthPx) {
+        NetworkClientFactory.normalizeImageUrl(url, widthPx = targetWidthPx)
     }
     var loadFailed by remember(normalized) { mutableStateOf(normalized.isBlank()) }
 
@@ -174,7 +179,7 @@ fun PlatformAsyncImage(
 
     Box(modifier = modifier) {
         if (normalized.isNotBlank() && !loadFailed) {
-            val request = remember(normalized, platform) {
+            val request = remember(normalized, platform, targetWidthPx, targetHeightPx) {
                 val headers = NetworkHeaders.Builder()
                     .set("User-Agent", NetworkClientFactory.DESKTOP_CHROME_UA)
                     .set("Referer", UiFormatters.platformReferer(platform))
@@ -182,6 +187,9 @@ fun PlatformAsyncImage(
                 ImageRequest.Builder(context)
                     .data(normalized)
                     .httpHeaders(headers)
+                    .size(targetWidthPx, targetHeightPx)
+                    .precision(Precision.INEXACT)
+                    .allowHardware(true)
                     .crossfade(true)
                     .build()
             }
@@ -674,6 +682,7 @@ fun LiveRoomCard(
                     contentDescription = room.streamerName,
                     platform = room.platform,
                     widthPx = 140,
+                    heightPx = 140,
                     fallbackText = room.streamerName,
                     modifier = Modifier
                         .size(avatarSize)
@@ -733,6 +742,7 @@ fun RoomQuickActionsSheet(
     onTogglePin: () -> Unit
 ) {
     val context = LocalContext.current
+    @Suppress("DEPRECATION")
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     ModalBottomSheet(
