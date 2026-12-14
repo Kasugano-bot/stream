@@ -40,6 +40,7 @@ import io.github.kasuganobot.stream.data.UserLibraryRepository
 import io.github.kasuganobot.stream.platform.bilibili.BilibiliExtractor
 import io.github.kasuganobot.stream.platform.douyu.DouyuExtractor
 import io.github.kasuganobot.stream.platform.huya.HuyaExtractor
+import io.github.kasuganobot.stream.player.LivePlaybackServiceController
 import io.github.kasuganobot.stream.player.LiveVideoSurface
 import io.github.kasuganobot.stream.player.StreamPlayerController
 import io.github.kasuganobot.stream.recorder.LiveStreamRecorder
@@ -111,6 +112,17 @@ class RealStreamUiBridge(
     )
     override val liveRoomState: StateFlow<LiveRoomUiState> = _liveRoomState.asStateFlow()
 
+    val playbackServiceController = LivePlaybackServiceController(
+        context = appContext,
+        playerController = playerController,
+        backgroundPlayFlow = prefsRepo.preferencesFlow.map { it.backgroundPlay }.distinctUntilChanged(),
+        roomActiveFlow = _liveRoomState.map { it.room != null }.distinctUntilChanged(),
+        initialBackgroundPlay = prefsRepo.preferencesFlow.value.backgroundPlay,
+        initialRoomActive = false,
+        onCloseRoom = { closeLiveRoom() },
+        scope = appScope
+    )
+
     private val _danmakuBus = MutableSharedFlow<DanmakuMessage>(
         replay = 0,
         extraBufferCapacity = 256,
@@ -152,6 +164,8 @@ class RealStreamUiBridge(
     private val _isAppInForeground = MutableStateFlow(true)
     @Volatile
     private var danmakuSuspendedForBackground = false
+    @Volatile
+    private var autoPausedForBackground = false
 
     private val followedRefreshMutex = Mutex()
     private val fallbackNanoOrigin = System.nanoTime()
@@ -398,12 +412,22 @@ class RealStreamUiBridge(
 
     fun setPictureInPictureState(inPiP: Boolean) {
         _liveRoomState.update { it.copy(isInPictureInPicture = inPiP) }
+        if (inPiP) {
+            playerController.setHostForegroundState(inForegroundOrPiP = true)
+        }
     }
 
     override fun onAppForegrounded() {
         _isAppInForeground.value = true
+        playerController.onHostForegrounded()
         val state = _liveRoomState.value
         val room = state.room
+        if (autoPausedForBackground) {
+            autoPausedForBackground = false
+            if (room != null && !state.isLoadingRoom && room.status != LiveStatus.OFFLINE) {
+                playerController.play()
+            }
+        }
         if (room != null &&
             !state.isLoadingRoom &&
             room.status != LiveStatus.OFFLINE &&
@@ -416,10 +440,16 @@ class RealStreamUiBridge(
     }
 
     override fun onAppBackgrounded(inPiP: Boolean) {
+        playerController.setHostForegroundState(inForegroundOrPiP = inPiP)
         if (!inPiP) {
             _isAppInForeground.value = false
             if (!preferences.value.backgroundPlay) {
+                if (playerController.wantsActivePlayback.value) {
+                    autoPausedForBackground = true
+                }
                 playerController.pause()
+            } else {
+                autoPausedForBackground = false
             }
             if (_liveRoomState.value.room != null && activeDanmakuClient != null) {
                 danmakuSuspendedForBackground = true
@@ -589,6 +619,7 @@ class RealStreamUiBridge(
 
         val token = nextRoomSessionToken()
         danmakuSuspendedForBackground = false
+        autoPausedForBackground = false
         AppLog.i("LiveRoom", "Opening live room: platform=${platform.id} roomId=$cleanId sessionToken=$token")
 
         // Stop any previous room playback, recording, and danmaku cleanly
@@ -617,6 +648,11 @@ class RealStreamUiBridge(
             realRoomId = cleanId,
             title = "${platform.shortName} 直播间 #$cleanId",
             streamerName = "加载中..."
+        )
+        playerController.updateRoomMetadata(
+            title = placeholder.title,
+            subtitle = "${placeholder.platform.shortName} · ${placeholder.streamerName}",
+            artworkUri = placeholder.coverUrl.ifBlank { placeholder.streamerAvatar }
         )
 
         val prefDecode = preferences.value.decodeMode
@@ -669,6 +705,11 @@ class RealStreamUiBridge(
                     livePopularity = resolvedRoom.viewerCount
                 )
             }
+            playerController.updateRoomMetadata(
+                title = resolvedRoom.title,
+                subtitle = "${resolvedRoom.platform.shortName} · ${resolvedRoom.streamerName}",
+                artworkUri = resolvedRoom.coverUrl.ifBlank { resolvedRoom.streamerAvatar }
+            )
 
             // Record into Watch History
             appScope.launch {
@@ -887,6 +928,7 @@ class RealStreamUiBridge(
         }
         nextRoomSessionToken()
         danmakuSuspendedForBackground = false
+        autoPausedForBackground = false
         roomSessionJob?.cancel()
         roomSessionJob = null
         streamResolveJob?.cancel()

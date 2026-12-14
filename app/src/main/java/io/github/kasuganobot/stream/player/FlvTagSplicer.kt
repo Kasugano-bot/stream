@@ -774,6 +774,8 @@ class FlvTagSplicer(
             // AVCDecoderConfigurationRecord starts at offset 5
             val configVersion = videoTagPayload[5].toInt() and 0xFF
             if (configVersion != 1) return null
+            // Require standard 4-byte NALU lengthSizeMinusOne == 3 (0x03) before writing 4-byte prefixes
+            if ((videoTagPayload[9].toInt() and 0x03) != 3) return null
 
             var pos = 10 // offset 5 + 5 (version, profile, compat, level, lengthSizeMinusOne)
             if (pos >= videoTagPayload.size) return null

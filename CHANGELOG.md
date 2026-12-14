@@ -6,6 +6,31 @@
 
 ---
 
+## [1.0.3] - 2026-12-14 — 通话音频焦点无感恢复、Android 16/17 前台后台播放服务与 FLV 帧对齐深度修复版 (Call Resilience, FGS MediaSession & Splicer Alignment Release)
+
+### 新增 (Added)
+- **来电/通话音频焦点智能暂挂与挂断即刻追直播边沿 (`StreamPlayerController`)**：
+  - 完整接入 Media3 `onPlaybackSuppressionReasonChanged` 与 `onPlayWhenReadyChanged` 状态机：接听电话（`PLAYBACK_SUPPRESSION_REASON_TRANSIENT_AUDIO_FOCUS_LOSS`）期间自动保留音频焦点挂起回调并冻结卡顿看门狗（彻底杜绝通话中途看门狗误触发重连抢占通话音频）。
+  - 挂断电话（或手动/后台暂停及系统 cgroup 解冻超过 `4.5 秒`）恢复播放时，自动清空通话前残留在缓冲区的旧画面（0 毫秒陈旧画面回放），直接重签追至最新实时直播边沿，并**保持用户当前选定的画质与首选 CDN 线路（不误计卡顿次数、不误切备用线路）**；拔出有线/蓝牙耳机（`AUDIO_BECOMING_NOISY`）或永久失去音频焦点时自动平稳暂停。
+  - 新增 `ConnectivityManager.NetworkCallback` 断网自愈监听：通话/电梯/切网导致临时断网恢复后，若用户处于期望播放态则自动重连恢复直播。
+- **Android 16 / 17 (`targetSdk = 37`) 原生 `mediaPlayback` 前台播放服务与系统媒体控制卡片 (`LivePlaybackService` & `MediaSession`)**：
+  - 新增 `LivePlaybackService`、`LiveSessionForwardingPlayer` 与 `LivePlaybackServiceController`：当开启「后台持续播放」且直播间处于活跃播放态时，自动维护符合 Android 16/17 规范的 `mediaPlayback` 前台服务与系统锁屏/通知栏 `MediaSession` 直播控制卡片（展示直播间标题、平台与主播名，隐藏无效点播进度条，支持蓝牙耳机与锁屏播放/暂停/关闭），防止息屏或切后台听播被系统 `cgroup` 进程冻结器强杀；暂停、来电暂挂、退房或关闭后台播放开关时立即自动卸载服务零驻留。
+
+### 修复 (Fixed)
+- **修复 `FlvTagSplicer` 首段流半包截断导致续流/断网重连及 FLV 录像帧头永久错位卡死的问题 (`FlvTagSplicer` & `LiveStreamRecorder`)**：
+  - 首段流（`!continuation`）改为严格按完整 `[11 + dataSize + 4]` FLV Tag 边界对齐输出，彻底根治此前 32KB Socket 半包直写导致切换续流时新关键帧拼入旧 Tag 半截载荷引发 `FlvExtractor.readTagData -> skipFully` 永久失步卡死及 `.flv` 录像文件损坏的缺陷。
+  - 新增音视频双轨独立 Sequence Header 追踪与跨 CDN 变更 `AVCDecoderConfigurationRecord`（`SPS/PPS`）带内关键帧前置注入，修复非 AAC 音频帧首字节 `0x00` 误判丢帧、音频超前时 `ts = 0` 重基挤压音频时间戳的问题，并以 `ZeroCopySplicedBuffer` 消除高码率播放时每秒数 MB 的 `ByteArray` 临时分配；同时修复 `LiveStreamRecorder` 并发停止录制时的竞态连接泄漏。
+- **修复 `SeamlessFlvRenewalDataSource` 中 `runBlocking` 清除线程中断标志位及主线程切流竞态问题**：
+  - 在 `recoverOrRenewUpstream` 捕获中断异常时显式恢复 `Thread.currentThread().interrupt()` 并接入控制器会话代数 `isCancelled` 实时回调，同时修正 `.m3u8` HLS 候选地址过滤条件（`||` -> `&&`），彻底堵死退房或刷新瞬间的残余备线请求。
+- **修复弹幕客户端并发竞态、协程域泄漏与后台断网报错刷屏 (`HuyaDanmakuClient` / `BilibiliDanmakuClient` / `RealStreamUiBridge`)**：
+  - 修复 `HuyaDanmakuClient` 与 `BilibiliDanmakuClient` 中 `newWebSocket` 与 `activeWebSocket` 赋值的锁外竞态（防止极速 `onOpen` / 4ms `UnknownHostException` 回调丢失导致弹幕假死），并在 `disconnect()` 时销毁 `CoroutineScope` 根除切房协程泄漏。
+  - 非画中画切入后台（如接听电话、息屏）时自动优雅挂起弹幕连接，切回前台时 **0ms 零退避瞬时重连**，彻底消除后台 UID 受限期间的 `Software caused connection abort` 与 `UnknownHostException` 报错。
+- **消除重复网络请求、优化多平台开流延迟与诊断日志降噪**：
+  - 修复已登录斗鱼在 `expire=0` 时仍每 275 秒触发不必要预续期的问题（现仅匿名斗鱼触发 285s/282s 续期）；将虎牙多 CDN WUP 令牌请求改为并发预取（进房拉流握手耗时由 `3~4 × RTT` 降至 `1 × RTT`）并消除预设非原画档位时的二次解析；修复 B 站 1～4 位短真实房间号进房弹幕重复拉取 `getRoomDetail` 的问题。
+  - 移除启动时重复触发的第二次 GitHub Release 检查；将每 60 秒的关注列表状态轮询限定为「仅前台且非直播间观看态」运行；在 `DiagnosticHttpInterceptor` 中完整遍历异常因果链识别 `ClosedByInterruptException` / `CancellationException`，并将常规离线/超时网络异常降噪为单行 `W/Http` 告警。
+
+---
+
 ## [1.0.2] - 2026-12-14 — 根治虎牙 5 分钟断流、画质/线路全滚动与卡顿 2 秒自恢复版 (Anti-Cutoff & Resilience Release)
 
 ### 修复与协议深度加固 (Fixed & Anti-Cutoff Hardening)

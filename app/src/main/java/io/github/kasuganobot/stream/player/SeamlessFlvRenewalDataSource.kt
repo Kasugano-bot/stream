@@ -47,7 +47,8 @@ class SeamlessFlvRenewalDataSource(
     enableAvSync: Boolean = false,
     private val inPlaceRecoveryActive: AtomicBoolean? = null,
     private val clockMs: () -> Long = DEFAULT_WALL_CLOCK_MS,
-    private val isCancelled: (() -> Boolean)? = null
+    private val isCancelled: (() -> Boolean)? = null,
+    private val shouldSuppressRecovery: (() -> Boolean)? = null
 ) : BaseDataSource(/* isNetwork = */ true) {
 
     class Factory(
@@ -57,7 +58,8 @@ class SeamlessFlvRenewalDataSource(
         private val enableAvSync: Boolean = false,
         private val inPlaceRecoveryActive: AtomicBoolean? = null,
         private val clockMs: () -> Long = DEFAULT_WALL_CLOCK_MS,
-        private val isCancelled: (() -> Boolean)? = null
+        private val isCancelled: (() -> Boolean)? = null,
+        private val shouldSuppressRecovery: (() -> Boolean)? = null
     ) : DataSource.Factory {
         override fun createDataSource(): DataSource =
             SeamlessFlvRenewalDataSource(
@@ -67,7 +69,8 @@ class SeamlessFlvRenewalDataSource(
                 enableAvSync = enableAvSync,
                 inPlaceRecoveryActive = inPlaceRecoveryActive,
                 clockMs = clockMs,
-                isCancelled = isCancelled
+                isCancelled = isCancelled,
+                shouldSuppressRecovery = shouldSuppressRecovery
             )
     }
 
@@ -360,7 +363,11 @@ class SeamlessFlvRenewalDataSource(
     }
 
     private fun maybeStartProactivePrefetch(active: OpenedUpstream) {
-        if (onRenewStream == null || prefetchJob != null || isCancelledOrInterrupted()) return
+        if (onRenewStream == null ||
+            prefetchJob != null ||
+            isCancelledOrInterrupted() ||
+            shouldSuppressRecovery?.invoke() == true
+        ) return
         val elapsedMs = (elapsedClockMs() - active.startedAtMs).coerceAtLeast(0L)
         if (elapsedMs < MIN_SEGMENT_DURATION_BEFORE_PREFETCH_MS) return
 
@@ -410,7 +417,7 @@ class SeamlessFlvRenewalDataSource(
     }
 
     private fun recoverOrRenewUpstream(failedUpstream: OpenedUpstream): Boolean {
-        if (isCancelledOrInterrupted()) {
+        if (isCancelledOrInterrupted() || shouldSuppressRecovery?.invoke() == true) {
             inPlaceRecoveryActive?.set(false)
             return false
         }

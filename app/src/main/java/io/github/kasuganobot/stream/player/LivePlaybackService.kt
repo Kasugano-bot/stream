@@ -212,13 +212,28 @@ class LivePlaybackServiceController(
                 },
                 playerController.isHostInForeground
             ) { (bg, room), (hasExo, wantsPlay, interrupted), hostInForeground ->
-                val shouldRun = bg && room && hasExo && wantsPlay && !interrupted
-                shouldRun to hostInForeground
-            }.collect { (shouldRun, hostInForeground) ->
-                syncServiceLifecycle(shouldRun = shouldRun, isHostInForeground = hostInForeground)
+                ServiceStateSnapshot(
+                    bg = bg,
+                    room = room,
+                    hasExo = hasExo,
+                    wantsPlay = wantsPlay,
+                    interrupted = interrupted,
+                    hostInForeground = hostInForeground
+                )
+            }.collect { snap ->
+                syncServiceLifecycle(snap)
             }
         }
     }
+
+    private data class ServiceStateSnapshot(
+        val bg: Boolean,
+        val room: Boolean,
+        val hasExo: Boolean,
+        val wantsPlay: Boolean,
+        val interrupted: Boolean,
+        val hostInForeground: Boolean
+    )
 
     fun setBackgroundPlayEnabled(enabled: Boolean) {
         _backgroundPlayEnabled.value = enabled
@@ -229,12 +244,19 @@ class LivePlaybackServiceController(
     }
 
     fun shouldKeepServiceRunning(): Boolean {
-        return !released &&
-            _backgroundPlayEnabled.value &&
-            _roomActive.value &&
-            playerController.exoPlayer.value != null &&
-            playerController.wantsActivePlayback.value &&
-            !playerController.isAudioFocusInterrupted.value
+        if (released ||
+            !_backgroundPlayEnabled.value ||
+            !_roomActive.value ||
+            playerController.exoPlayer.value == null
+        ) {
+            return false
+        }
+        // Keep an already-started FGS & MediaSession alive across transient audio-focus interruptions
+        // (phone calls / notification chimes) and background lockscreen/Bluetooth headset pauses so
+        // post-call resume and Bluetooth "Play" work while screen-off under Android 16/17 FGS rules.
+        return playerController.wantsActivePlayback.value ||
+            playerController.isAudioFocusInterrupted.value ||
+            !playerController.isHostInForeground.value
     }
 
     internal fun closeRoomFromMediaControl() {
@@ -246,38 +268,50 @@ class LivePlaybackServiceController(
         onCloseRoom()
     }
 
-    private fun syncServiceLifecycle(shouldRun: Boolean, isHostInForeground: Boolean) {
+    private fun syncServiceLifecycle(snap: ServiceStateSnapshot) {
         if (released) return
-        if (shouldRun) {
-            if (serviceRunning || serviceStartInFlight) {
+        val isActiveOrStarting = serviceRunning || serviceStartInFlight
+        if (isActiveOrStarting) {
+            val keepAlive = snap.bg &&
+                snap.room &&
+                snap.hasExo &&
+                (snap.wantsPlay || snap.interrupted || !snap.hostInForeground)
+            if (keepAlive) {
                 LivePlaybackService.activeInstance?.refreshSessionAndNotification()
-                return
+            } else {
+                stopServiceIfActive()
             }
-            if (!isHostInForeground) {
-                // Android 12-17 FGS safety: never attempt startForegroundService() while host is in background
-                return
+            return
+        }
+
+        val shouldStartFresh = snap.bg &&
+            snap.room &&
+            snap.hasExo &&
+            snap.wantsPlay &&
+            !snap.interrupted
+        if (!shouldStartFresh) return
+        if (!snap.hostInForeground) {
+            // Android 12-17 FGS safety: never attempt startForegroundService() while host is in background
+            return
+        }
+        try {
+            serviceStartInFlight = true
+            ContextCompat.startForegroundService(
+                appContext,
+                Intent(appContext, LivePlaybackService::class.java)
+            )
+        } catch (e: IllegalStateException) {
+            serviceStartInFlight = false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                e is ForegroundServiceStartNotAllowedException
+            ) {
+                AppLog.w("LiveFGS", "FGS start disallowed by OS background policy: ${e.message}")
+            } else {
+                AppLog.w("LiveFGS", "IllegalStateException starting LivePlaybackService: ${e.message}")
             }
-            try {
-                serviceStartInFlight = true
-                ContextCompat.startForegroundService(
-                    appContext,
-                    Intent(appContext, LivePlaybackService::class.java)
-                )
-            } catch (e: IllegalStateException) {
-                serviceStartInFlight = false
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                    e is ForegroundServiceStartNotAllowedException
-                ) {
-                    AppLog.w("LiveFGS", "FGS start disallowed by OS background policy: ${e.message}")
-                } else {
-                    AppLog.w("LiveFGS", "IllegalStateException starting LivePlaybackService: ${e.message}")
-                }
-            } catch (t: Throwable) {
-                serviceStartInFlight = false
-                AppLog.w("LiveFGS", "Failed to start LivePlaybackService: ${t.message}")
-            }
-        } else {
-            stopServiceIfActive()
+        } catch (t: Throwable) {
+            serviceStartInFlight = false
+            AppLog.w("LiveFGS", "Failed to start LivePlaybackService: ${t.message}")
         }
     }
 

@@ -161,6 +161,7 @@ class StreamPlayerController internal constructor(
         get() = _exoPlayer.value
 
     private val playbackGeneration = AtomicLong(0L)
+    private val mediaSourceGeneration = AtomicLong(0L)
     private var attachedTextureView: TextureView? = null
     private var activeCandidates: List<StreamCandidateUrl> = emptyList()
     private var activeCandidateIndex: Int = 0
@@ -172,14 +173,17 @@ class StreamPlayerController internal constructor(
     private var bufferingStallJob: Job? = null
     private var stallWatchdogJob: Job? = null
     private var activeBufferingTimeoutMs: Long = 0L
+    @Volatile
     private var userWantsPlay: Boolean = false
         set(value) {
             field = value
             _wantsActivePlayback.value = value
         }
     private var currentPlaybackState: Int = Player.STATE_IDLE
+    @Volatile
     private var currentSuppressionReason: Int = Player.PLAYBACK_SUPPRESSION_REASON_NONE
     private var pausedOrInterruptedSinceMs: Long = -1L
+    @Volatile
     private var pendingResyncAfterAudioFocusGain: Boolean = false
     @Volatile
     private var pendingResyncAfterNetworkRestore: Boolean = false
@@ -199,6 +203,7 @@ class StreamPlayerController internal constructor(
     private var stallRefreshInFlight: Boolean = false
     private var currentVolume: Float = 1.0f
     private var isMuted: Boolean = false
+    @Volatile
     private var released: Boolean = false
 
     private var connectivityManager: ConnectivityManager? = null
@@ -1573,13 +1578,26 @@ class StreamPlayerController internal constructor(
                 candidateUrls = remainingFlvCandidates
             )
             val gen = playbackGeneration.get()
+            val sourceGen = mediaSourceGeneration.incrementAndGet()
             val guardedRenewer: (suspend () -> PlayableStream?)? = onRenewCallback?.let { cb ->
                 {
-                    if (released || playbackGeneration.get() != gen || !userWantsPlay || isAudioFocusSuppressed()) {
+                    if (released ||
+                        playbackGeneration.get() != gen ||
+                        mediaSourceGeneration.get() != sourceGen ||
+                        !userWantsPlay ||
+                        isAudioFocusSuppressed()
+                    ) {
+                        if (isAudioFocusSuppressed()) {
+                            pendingResyncAfterAudioFocusGain = true
+                        }
                         null
                     } else {
                         cb.invoke()?.takeIf {
-                            !released && playbackGeneration.get() == gen && userWantsPlay && !isAudioFocusSuppressed()
+                            !released &&
+                                playbackGeneration.get() == gen &&
+                                mediaSourceGeneration.get() == sourceGen &&
+                                userWantsPlay &&
+                                !isAudioFocusSuppressed()
                         }
                     }
                 }
@@ -1588,7 +1606,18 @@ class StreamPlayerController internal constructor(
                 callFactory = callFactory,
                 initialStream = effectiveStream,
                 onRenewStream = guardedRenewer,
-                inPlaceRecoveryActive = flvInPlaceRecoveryActive
+                inPlaceRecoveryActive = flvInPlaceRecoveryActive,
+                isCancelled = {
+                    released || playbackGeneration.get() != gen || mediaSourceGeneration.get() != sourceGen
+                },
+                shouldSuppressRecovery = {
+                    if (isAudioFocusSuppressed()) {
+                        pendingResyncAfterAudioFocusGain = true
+                        true
+                    } else {
+                        false
+                    }
+                }
             )
             val mediaItem = MediaItem.Builder()
                 .setUri(Uri.parse(candidate.url))
