@@ -1,0 +1,578 @@
+package io.github.kasuganobot.stream.platform.douyu
+
+import io.github.kasuganobot.stream.core.model.DanmakuEvent
+import io.github.kasuganobot.stream.core.model.LiveRoom
+import io.github.kasuganobot.stream.core.model.LiveStatus
+import io.github.kasuganobot.stream.core.model.Platform
+import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import okhttp3.Interceptor
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+
+class DouyuUnitTest {
+
+    @Test
+    fun `DouyuEncryptionSigner computes exact multi-step white-key MD5 chain`() {
+        val randStr = "r4nd0mSeed"
+        val key = "wh1teKey2026"
+        val roomId = "6496945"
+        val ts = 1797238000L
+
+        // Manual step-by-step MD5 chain for enc_time = 3, is_special = 0
+        val s1 = NetworkClientFactory.md5Hex(randStr + key)
+        val s2 = NetworkClientFactory.md5Hex(s1 + key)
+        val s3 = NetworkClientFactory.md5Hex(s2 + key)
+        val expectedNormal = NetworkClientFactory.md5Hex(s3 + key + "$roomId$ts")
+
+        val actualNormal = DouyuEncryptionSigner.computeAuth(
+            randStr = randStr,
+            key = key,
+            encTime = 3,
+            isSpecial = 0,
+            realRoomId = roomId,
+            tsEpochSec = ts
+        )
+        assertEquals(expectedNormal, actualNormal)
+
+        // When is_special == 1, suffix MUST be empty string
+        val expectedSpecial = NetworkClientFactory.md5Hex(s3 + key)
+        val actualSpecial = DouyuEncryptionSigner.computeAuth(
+            randStr = randStr,
+            key = key,
+            encTime = 3,
+            isSpecial = 1,
+            realRoomId = roomId,
+            tsEpochSec = ts
+        )
+        assertEquals(expectedSpecial, actualSpecial)
+
+        val descriptor = DouyuEncryptionDescriptor(
+            did = "abcdef0123456789abcdef0123456789",
+            key = key,
+            randStr = randStr,
+            encTime = 3,
+            encData = "encPayloadXYZ",
+            isSpecial = 0,
+            expireAtEpochSec = ts + 3600L,
+            fetchedAtMs = ts * 1000L
+        )
+        val form = DouyuEncryptionSigner.buildSignedForm(
+            descriptor = descriptor,
+            realRoomId = roomId,
+            tsEpochSec = ts,
+            cdn = "hw-h5",
+            rate = "0"
+        ).toFormMap()
+
+        assertEquals("encPayloadXYZ", form["enc_data"])
+        assertEquals(ts.toString(), form["tt"])
+        assertEquals("abcdef0123456789abcdef0123456789", form["did"])
+        assertEquals(expectedNormal, form["auth"])
+        assertEquals("hw-h5", form["cdn"])
+        assertEquals("0", form["rate"])
+        assertEquals("Douyu_new", form["ver"])
+        assertEquals("0", form["iar"])
+        assertEquals("0", form["ive"])
+        assertEquals("0", form["hevc"])
+        assertEquals("0", form["fa"])
+    }
+
+    @Test
+    fun `DouyuEncryptionSigner caches descriptor 5m per did and enforces 30s expiry guard`() = runBlocking {
+        val getEncCalls = AtomicInteger(0)
+        val mockClient = OkHttpClient.Builder()
+            .addInterceptor(Interceptor { chain ->
+                getEncCalls.incrementAndGet()
+                val body = """
+                    {
+                      "error": 0,
+                      "msg": "ok",
+                      "data": {
+                        "key": "k_${getEncCalls.get()}",
+                        "rand_str": "r_${getEncCalls.get()}",
+                        "enc_time": 2,
+                        "enc_data": "ed_${getEncCalls.get()}",
+                        "is_special": 0,
+                        "expire_at": 2000
+                      }
+                    }
+                """.trimIndent()
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(body.toResponseBody("application/json".toMediaType()))
+                    .build()
+            })
+            .build()
+
+        val signer = DouyuEncryptionSigner(mockClient)
+        val authA = DouyuCookieSanitizer.sanitize(null, fallbackDid = "did_a")
+        val authB = DouyuCookieSanitizer.sanitize(null, fallbackDid = "did_b")
+
+        val baseMs = 1_500_000L // 1500s, expire_at = 2000s (500s remaining)
+        val d1 = signer.getOrFetchDescriptor(authA, nowMs = baseMs)
+        val d2 = signer.getOrFetchDescriptor(authA, nowMs = baseMs + 4 * 60 * 1000L) // +240s (< 5m, 260s before expire)
+        assertEquals(1, getEncCalls.get())
+        assertEquals(d1.key, d2.key)
+
+        // Different did fetches independently
+        val dB = signer.getOrFetchDescriptor(authB, nowMs = baseMs + 10_000L)
+        assertEquals(2, getEncCalls.get())
+        assertEquals("k_2", dB.key)
+
+        // Within 30s expiry guard (now = 1975s, expire_at = 2000s -> <= now + 30) triggers refresh
+        // (and rejects if newly returned descriptor is also expired)
+        assertFalse(d1.isValidAt(1_975_000L))
+    }
+
+    @Test
+    fun `DouyuCookieSanitizer strictly strips dy_auth LTP0 PHPSESSID and unpaired H5 tokens`() {
+        val rawDirty = "Cookie: dy_auth=webSecret; LTP0=renewSecret; PHPSESSID=sess123; " +
+            "acf_auth=h5AuthVal; acf_jwt_token=h5JwtVal; dy_did=customDid999; Hm_lvt_abc=12345"
+        val sanitized = DouyuCookieSanitizer.sanitize(rawDirty, fallbackDid = "fallbackDid")
+
+        assertTrue(sanitized.hasH5Session)
+        assertEquals("customDid999", sanitized.did)
+        assertEquals(
+            "acf_auth=h5AuthVal; acf_jwt_token=h5JwtVal; dy_did=customDid999; acf_did=customDid999",
+            sanitized.cookieHeader
+        )
+        assertFalse(sanitized.cookieHeader.contains("dy_auth"))
+        assertFalse(sanitized.cookieHeader.contains("LTP0"))
+        assertFalse(sanitized.cookieHeader.contains("PHPSESSID"))
+        assertFalse(sanitized.cookieHeader.contains("Hm_lvt"))
+
+        // Unpaired acf_auth (missing acf_jwt_token) must NOT be sent to avoid Douyu edge 403
+        val unpaired = DouyuCookieSanitizer.sanitize(
+            "acf_auth=onlyOneToken; dy_auth=webToken; acf_did=didOnly1",
+            fallbackDid = "fallbackDid"
+        )
+        assertFalse(unpaired.hasH5Session)
+        assertEquals("dy_did=didOnly1; acf_did=didOnly1", unpaired.cookieHeader)
+    }
+
+    @Test
+    fun `DouyuExtractor resolvePlayableStream performs single H5 request sorts scdn last sets TTL and retries or falls back`() =
+        runBlocking {
+            val getEncCount = AtomicInteger(0)
+            val h5PlayCount = AtomicInteger(0)
+            val capturedCookies = Collections.synchronizedList(ArrayList<String>())
+
+            val fakeAuthStore = object : PlatformAuthStore {
+                private val state = MutableStateFlow(
+                    mapOf(
+                        Platform.DOUYU to "dy_auth=badWebToken; LTP0=badLtp; PHPSESSID=badPhp; " +
+                            "acf_auth=goodAcf; acf_jwt_token=goodJwt; dy_did=testDid32"
+                    )
+                )
+                override val cookiesFlow: StateFlow<Map<Platform, String>> = state
+                override fun getCookie(platform: Platform): String = state.value[platform].orEmpty()
+                override suspend fun setCookie(platform: Platform, cookie: String) {
+                    state.value = state.value + (platform to cookie)
+                }
+                override suspend fun clearCookie(platform: Platform) {
+                    state.value = state.value - platform
+                }
+            }
+
+            val nowSec = System.currentTimeMillis() / 1000L
+            val mockClient = OkHttpClient.Builder()
+                .addInterceptor(Interceptor { chain ->
+                    val req = chain.request()
+                    req.header("Cookie")?.let(capturedCookies::add)
+                    val path = req.url.encodedPath
+                    val jsonBody = when {
+                        path.contains("getEncryption") -> {
+                            getEncCount.incrementAndGet()
+                            """
+                            {
+                              "error": 0,
+                              "data": {
+                                "key": "unitKey",
+                                "rand_str": "unitRand",
+                                "enc_time": 2,
+                                "enc_data": "unitEncData",
+                                "is_special": 0,
+                                "expire_at": ${nowSec + 3600}
+                              }
+                            }
+                            """.trimIndent()
+                        }
+                        path.contains("getH5PlayV1") -> {
+                            val attempt = h5PlayCount.incrementAndGet()
+                            val formBuf = Buffer()
+                            req.body?.writeTo(formBuf)
+                            val formText = formBuf.readUtf8()
+                            assertTrue(formText.contains("ver=Douyu_new"))
+                            assertTrue(formText.contains("iar=0"))
+                            assertTrue(formText.contains("hevc=0"))
+
+                            if (attempt == 1) {
+                                // Simulate first-attempt stale signature error to verify 1x force-refresh retry
+                                """{"error": 501, "msg": "stale auth"}"""
+                            } else {
+                                """
+                                {
+                                  "error": 0,
+                                  "msg": "ok",
+                                  "data": {
+                                    "room_id": 6496945,
+                                    "rtmp_url": "https://hw3a.douyucdn2.cn/live",
+                                    "rtmp_live": "6496945rTest_8000.flv?wsAuth=abc&amp;token=web-h5",
+                                    "rtmp_cdn": "hw-h5",
+                                    "rate": 0,
+                                    "cdnsWithName": [
+                                      {"name": "线路1", "cdn": "scdnctzhjhz"},
+                                      {"name": "线路7", "cdn": "hw-h5"},
+                                      {"name": "线路2", "cdn": "scdnctanhhf"},
+                                      {"name": "线路5", "cdn": "ws-h5"}
+                                    ],
+                                    "multirates": [
+                                      {"name": "原画1080P60", "rate": 0, "bit": 8000},
+                                      {"name": "蓝光4M", "rate": 4, "bit": 4000},
+                                      {"name": "超清", "rate": 3, "bit": 2000}
+                                    ]
+                                  }
+                                }
+                                """.trimIndent()
+                            }
+                        }
+                        else -> error("Unexpected URL ${req.url}")
+                    }
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(jsonBody.toResponseBody("application/json".toMediaType()))
+                        .build()
+                })
+                .build()
+
+            val extractor = DouyuExtractor(authStore = fakeAuthStore, httpClient = mockClient)
+            val stream = extractor.resolvePlayableStream("6496945").getOrThrow()
+
+            // Attempt 1 failed -> forced 1x refresh on attempt 2, then succeeded
+            assertEquals(2, getEncCount.get())
+            assertEquals(2, h5PlayCount.get())
+
+            // Second call reuses cached descriptor & takes strictly 1 getH5PlayV1 call (NO N×M storm!)
+            val stream2 = extractor.resolvePlayableStream("6496945").getOrThrow()
+            assertEquals(2, getEncCount.get())
+            assertEquals(3, h5PlayCount.get())
+
+            // Cookie hygiene verified on every outbound request
+            assertTrue(capturedCookies.isNotEmpty())
+            for (ck in capturedCookies) {
+                assertEquals(
+                    "acf_auth=goodAcf; acf_jwt_token=goodJwt; dy_did=testDid32; acf_did=testDid32",
+                    ck
+                )
+            }
+
+            // Qualities preserve Douyu multirates order
+            assertEquals(listOf("0", "4", "3"), stream2.qualities.map { it.id })
+            assertEquals("0", stream2.currentQuality.id)
+            assertEquals("https://hw3a.douyucdn2.cn/live/6496945rTest_8000.flv?wsAuth=abc&token=web-h5", stream.url)
+
+            // Lines stable-sort scdn* P2P nodes LAST
+            assertEquals(
+                listOf("hw-h5", "ws-h5", "scdnctzhjhz", "scdnctanhhf"),
+                stream.lines.map { it.id }
+            )
+            assertEquals("hw-h5", stream.currentLine.id)
+
+            // 290s TTL guard set
+            val expiresAt = stream.expiresAtEpochSec
+            assertNotNull(expiresAt)
+            val nowAfter = System.currentTimeMillis() / 1000L
+            assertTrue("Expected TTL ~now+290, got $expiresAt vs $nowAfter", expiresAt!! in (nowSec + 285)..(nowAfter + 295))
+        }
+
+    @Test
+    fun `DouyuExtractor falls back to WeChat mini-program wxapp when H5 fails and maps replay status and viewer counts`() =
+        runBlocking {
+            val mockClient = OkHttpClient.Builder()
+                .addInterceptor(Interceptor { chain ->
+                    val req = chain.request()
+                    val url = req.url.toString()
+                    val body = when {
+                        url.contains("getEncryption") -> """{"error": 999, "msg": "h5 down"}"""
+                        url.contains("wxapp.douyucdn.cn/api/wechatsearch/nc/search/multiv2") -> """
+                            {
+                              "error": 0,
+                              "data": {
+                                "recom": {
+                                  "roomId": 6496945,
+                                  "isLive": 1,
+                                  "roomName": "备用测试",
+                                  "nickname": "主播A",
+                                  "stream": "https://openflv-hw.douyucdn2.cn/live/6496945r_2000.flv?wsAuth=wx123"
+                                }
+                              }
+                            }
+                        """.trimIndent()
+                        url.contains("/betard/9999") -> """
+                            {
+                              "room": {
+                                "room_id": 9999,
+                                "room_name": "经典赛事轮播&nbsp;24小时",
+                                "nickname": "YYF",
+                                "room_src": "asrpic/261214/9999_cover.avif/dy1",
+                                "avatar_mid": "avatar_v3/202009/abcdef123456",
+                                "second_lvl_name": "DOTA2",
+                                "show_status": 1,
+                                "videoLoop": 1,
+                                "room_biz_all": {"hot": "12.5万"}
+                              }
+                            }
+                        """.trimIndent()
+                        else -> error("Unexpected URL $url")
+                    }
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(body.toResponseBody("application/json".toMediaType()))
+                        .build()
+                })
+                .build()
+
+            val extractor = DouyuExtractor(httpClient = mockClient)
+            val fallbackStream = extractor.resolvePlayableStream("6496945").getOrThrow()
+            assertEquals("wxapp", fallbackStream.currentLine.id)
+            assertEquals("https://openflv-hw.douyucdn2.cn/live/6496945r_2000.flv?wsAuth=wx123", fallbackStream.url)
+            assertNotNull(fallbackStream.expiresAtEpochSec)
+
+            val replayRoom = extractor.getRoomDetail("9999").getOrThrow()
+            assertEquals(LiveStatus.REPLAY, replayRoom.status)
+            assertEquals("经典赛事轮播 24小时", replayRoom.title)
+            assertEquals(125_000L, replayRoom.viewerCount)
+            assertEquals("https://rpic.douyucdn.cn/asrpic/261214/9999_cover.avif/dy1", replayRoom.coverUrl)
+            assertEquals(
+                "https://apic.douyucdn.cn/upload/avatar_v3/202009/abcdef123456_big.jpg",
+                replayRoom.streamerAvatar
+            )
+
+            // Viewer count parser edge cases
+            assertEquals(12_000L, DouyuExtractor.parseViewerCount("1.2万"))
+            assertEquals(2_511_000L, DouyuExtractor.parseViewerCount("251.1万"))
+            assertEquals(150_000_000L, DouyuExtractor.parseViewerCount("1.5亿"))
+            assertEquals(856L, DouyuExtractor.parseViewerCount("856"))
+            assertEquals(0L, DouyuExtractor.parseViewerCount(""))
+
+            // Danmaku client always binds realRoomId (never short roomId or ownerUID)
+            val vanityRoom = LiveRoom(
+                platform = Platform.DOUYU,
+                roomId = "123",
+                realRoomId = "6496945",
+                title = "Test",
+                streamerName = "Tester"
+            )
+            val dmClient = extractor.createDanmakuClient(vanityRoom) as DouyuDanmakuClient
+            assertEquals("6496945", dmClient.realRoomId)
+        }
+
+    @Test
+    fun `DouyuSttCodec frames UTF-8 lengths little-endian unframes fragmented multi-packets unescapes S before A and maps 7 colors`() {
+        // 1. UTF-8 byte length verification with CJK + Emoji (4-byte UTF-8 surrogate pair!)
+        val cjkMsg = "type@=chatmsg/nn@=斗鱼测试/txt@=冲冲冲🔥666/"
+        val utf8Bytes = cjkMsg.toByteArray(Charsets.UTF_8)
+        assertTrue("UTF-8 bytes must exceed char count", utf8Bytes.size > cjkMsg.length)
+
+        val encoded = DouyuSttCodec.encodePacket(cjkMsg)
+        assertEquals(utf8Bytes.size + 13, encoded.size)
+
+        val headerBuf = ByteBuffer.wrap(encoded, 0, 12).order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(utf8Bytes.size + 9, headerBuf.int)
+        assertEquals(utf8Bytes.size + 9, headerBuf.int)
+        assertEquals(689.toShort(), headerBuf.short)
+        assertEquals(0.toByte(), headerBuf.get())
+        assertEquals(0.toByte(), headerBuf.get())
+        assertEquals(0.toByte(), encoded.last())
+
+        // 2. Escaping & unescaping order: @S -> / MUST run BEFORE @A -> @
+        // Literal "@S" escapes to "@AS"; wrong unescape order (@A->@ first) would turn "@AS" -> "@S" -> "/"!
+        val trickyValue = "literal@Sand/slash@at/@A@S"
+        val escaped = DouyuSttCodec.escape(trickyValue)
+        assertEquals("literal@ASand@Sslash@Aat@S@AA@AS", escaped)
+        assertEquals(trickyValue, DouyuSttCodec.unescape(escaped))
+
+        val wireStt = "type@=chatmsg/nn@=User@A1/txt@=$escaped/col@=4/"
+        val parsed = DouyuSttCodec.parseMap(wireStt)
+        assertEquals("chatmsg", parsed["type"])
+        assertEquals("User@1", parsed["nn"])
+        assertEquals(trickyValue, parsed["txt"])
+        assertEquals("4", parsed["col"])
+
+        // 3. Multi-packet coalescing & 2-byte drip-feed TCP InputStream unframing
+        val p1 = DouyuSttCodec.encodePacket("type@=loginres/userid@=0/", DouyuSttCodec.SERVER_MSG_TYPE)
+        val p2 = DouyuSttCodec.encodePacket(wireStt, DouyuSttCodec.SERVER_MSG_TYPE)
+        val p3 = DouyuSttCodec.encodePacket("type@=pingreq/tick@=12345/", DouyuSttCodec.SERVER_MSG_TYPE)
+
+        val combined = ByteArrayOutputStream().apply {
+            write(p1)
+            write(p2)
+            write(p3)
+        }.toByteArray()
+
+        assertEquals(
+            listOf("type@=loginres/userid@=0/", wireStt, "type@=pingreq/tick@=12345/"),
+            DouyuSttCodec.decodeAllPackets(combined)
+        )
+
+        val dripInput = object : InputStream() {
+            private val delegate = ByteArrayInputStream(combined)
+            override fun read(): Int = delegate.read()
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                // Force max 2 bytes per read() to stress partial length/payload reassembly
+                return delegate.read(b, off, minOf(len, 2))
+            }
+        }
+        assertEquals("type@=loginres/userid@=0/", DouyuSttCodec.readPacket(dripInput))
+        assertEquals(wireStt, DouyuSttCodec.readPacket(dripInput))
+        assertEquals("type@=pingreq/tick@=12345/", DouyuSttCodec.readPacket(dripInput))
+        assertNull(DouyuSttCodec.readPacket(dripInput))
+
+        // 4. Official 7-color palette + #FFFFFF default
+        assertEquals(0xFF2E2E, DouyuSttCodec.mapColorRgb("1"))
+        assertEquals(0x00CCFF, DouyuSttCodec.mapColorRgb("2"))
+        assertEquals(0x66FF00, DouyuSttCodec.mapColorRgb("3"))
+        assertEquals(0xFF6600, DouyuSttCodec.mapColorRgb("4"))
+        assertEquals(0xCC00FF, DouyuSttCodec.mapColorRgb("5"))
+        assertEquals(0xF6447F, DouyuSttCodec.mapColorRgb("6"))
+        assertEquals(0xFF84F6, DouyuSttCodec.mapColorRgb("7"))
+        assertEquals(0xFFFFFF, DouyuSttCodec.mapColorRgb("0"))
+        assertEquals(0xFFFFFF, DouyuSttCodec.mapColorRgb(""))
+        assertEquals(0xFFFFFF, DouyuSttCodec.mapColorRgb(null))
+        assertEquals(0xFFFFFF, DouyuSttCodec.mapColorRgb("99"))
+    }
+
+    @Test
+    fun `DouyuDanmakuClient connects over raw TCP sends loginreq joingroup replies mrkl and emits messages`() =
+        runBlocking {
+            ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).use { server ->
+                val port = server.localPort
+                val serverReceived = Collections.synchronizedList(ArrayList<String>())
+                val mrklLatch = CountDownLatch(1)
+
+                val serverThread = Thread {
+                    server.accept().use { conn ->
+                        val input = conn.getInputStream()
+                        val output = conn.getOutputStream()
+
+                        // Read loginreq + joingroup
+                        val login = DouyuSttCodec.readPacket(input)
+                        val join = DouyuSttCodec.readPacket(input)
+                        if (login != null) serverReceived.add(login)
+                        if (join != null) serverReceived.add(join)
+
+                        // Send coalesced loginres + pingreq + 2 colored chatmsg frames in one TCP write!
+                        val coalesced = ByteArrayOutputStream().apply {
+                            write(DouyuSttCodec.encodePacket("type@=loginres/userid@=0/", DouyuSttCodec.SERVER_MSG_TYPE))
+                            write(DouyuSttCodec.encodePacket("type@=pingreq/", DouyuSttCodec.SERVER_MSG_TYPE))
+                            write(
+                                DouyuSttCodec.encodePacket(
+                                    "type@=chatmsg/nn@=水友@A一号/txt@=666@S牛逼@AS/col@=2/cst@=1797238000123/",
+                                    DouyuSttCodec.SERVER_MSG_TYPE
+                                )
+                            )
+                            write(
+                                DouyuSttCodec.encodePacket(
+                                    "type@=chatmsg/nn@=榜一大哥/txt@=大气！/col@=6/",
+                                    DouyuSttCodec.SERVER_MSG_TYPE
+                                )
+                            )
+                        }.toByteArray()
+                        output.write(coalesced)
+                        output.flush()
+
+                        // Read client's immediate mrkl reply to pingreq
+                        val hb = DouyuSttCodec.readPacket(input)
+                        if (hb != null) {
+                            serverReceived.add(hb)
+                            mrklLatch.countDown()
+                        }
+                    }
+                }.apply { isDaemon = true; start() }
+
+                val client = DouyuDanmakuClient(
+                    realRoomId = "6496945",
+                    tcpEndpoints = listOf("127.0.0.1" to port),
+                    wsFallbackUrl = null,
+                    heartbeatIntervalMs = 45_000L
+                )
+
+                val receivedEvents = Collections.synchronizedList(ArrayList<DanmakuEvent>())
+                val twoMessagesDone = CompletableDeferred<Unit>()
+                val collectJob = launch(Dispatchers.Default) {
+                    client.events.collect { event ->
+                        receivedEvents.add(event)
+                        if (receivedEvents.count { it is DanmakuEvent.Message } >= 2) {
+                            twoMessagesDone.complete(Unit)
+                        }
+                    }
+                }
+
+                client.connect()
+                withTimeout(5_000L) {
+                    twoMessagesDone.await()
+                }
+                assertTrue("Timed out waiting for mrkl reply", mrklLatch.await(5, TimeUnit.SECONDS))
+                client.disconnect()
+
+                withTimeout(3_000L) {
+                    collectJob.cancel()
+                }
+                serverThread.join(2_000L)
+
+                assertEquals("type@=loginreq/roomid@=6496945/", serverReceived[0])
+                assertEquals("type@=joingroup/rid@=6496945/gid@=-9999/", serverReceived[1])
+                assertEquals("type@=mrkl/", serverReceived[2])
+
+                assertTrue(receivedEvents.any { it is DanmakuEvent.Connected })
+                val messages = receivedEvents.filterIsInstance<DanmakuEvent.Message>().map { it.message }
+                assertEquals(2, messages.size)
+                assertEquals("水友@一号", messages[0].userName)
+                assertEquals("666/牛逼@S", messages[0].content)
+                assertEquals(0x00CCFF, messages[0].colorRgb)
+                assertEquals(1797238000123L, messages[0].timestampMs)
+
+                assertEquals("榜一大哥", messages[1].userName)
+                assertEquals("大气！", messages[1].content)
+                assertEquals(0xF6447F, messages[1].colorRgb)
+            }
+        }
+}
