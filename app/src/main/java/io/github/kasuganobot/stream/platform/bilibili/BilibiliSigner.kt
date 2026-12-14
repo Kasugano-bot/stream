@@ -1,0 +1,368 @@
+package io.github.kasuganobot.stream.platform.bilibili
+
+import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.util.Base64
+
+data class WbiKeys(
+    val imgKey: String,
+    val subKey: String,
+    val fetchedAtMs: Long
+) {
+    val mixinKey: String = BilibiliSigner.computeMixinKey(imgKey, subKey)
+}
+
+data class AccessIdTicket(
+    val accessId: String,
+    val boundBuvid3: String?,
+    val fetchedAtMs: Long
+)
+
+class BilibiliSigner(
+    private val httpClient: OkHttpClient = NetworkClientFactory.apiClient,
+    private val clockMs: () -> Long = { System.currentTimeMillis() }
+) {
+    private val wbiMutex = Mutex()
+    private val accessIdMutex = Mutex()
+
+    @Volatile
+    private var cachedWbiKeys: WbiKeys? = null
+
+    @Volatile
+    private var cachedAccessId: AccessIdTicket? = null
+
+    fun invalidateWbiKeys() {
+        cachedWbiKeys = null
+    }
+
+    fun invalidateAccessId() {
+        cachedAccessId = null
+    }
+
+    suspend fun getWbiKeys(cookieHeader: String, forceRefresh: Boolean = false): WbiKeys {
+        val now = clockMs()
+        val current = cachedWbiKeys
+        if (!forceRefresh && current != null && (now - current.fetchedAtMs) < CACHE_TTL_MS) {
+            return current
+        }
+
+        return wbiMutex.withLock {
+            val recheckNow = clockMs()
+            val existing = cachedWbiKeys
+            if (!forceRefresh && existing != null && (recheckNow - existing.fetchedAtMs) < CACHE_TTL_MS) {
+                return@withLock existing
+            }
+
+            val fetched = withContext(Dispatchers.IO) {
+                fetchWbiKeysBlocking(cookieHeader)
+            }
+            if (fetched != null) {
+                cachedWbiKeys = fetched
+                fetched
+            } else if (existing != null) {
+                existing
+            } else {
+                WbiKeys(
+                    imgKey = FALLBACK_IMG_KEY,
+                    subKey = FALLBACK_SUB_KEY,
+                    fetchedAtMs = recheckNow
+                )
+            }
+        }
+    }
+
+    suspend fun signUrl(
+        baseUrl: String,
+        params: Map<String, String>,
+        cookieHeader: String,
+        forceRefreshKeys: Boolean = false
+    ): String {
+        val keys = getWbiKeys(cookieHeader = cookieHeader, forceRefresh = forceRefreshKeys)
+        val wts = clockMs() / 1000L
+        val signedQuery = buildWbiSignedQuery(
+            params = params,
+            imgKey = keys.imgKey,
+            subKey = keys.subKey,
+            wtsEpochSec = wts
+        )
+        return "$baseUrl?$signedQuery"
+    }
+
+    suspend fun getAccessIdTicket(cookieHeader: String, forceRefresh: Boolean = false): AccessIdTicket? {
+        val now = clockMs()
+        val current = cachedAccessId
+        if (!forceRefresh && current != null && (now - current.fetchedAtMs) < CACHE_TTL_MS) {
+            return current
+        }
+
+        return accessIdMutex.withLock {
+            val recheckNow = clockMs()
+            val existing = cachedAccessId
+            if (!forceRefresh && existing != null && (recheckNow - existing.fetchedAtMs) < CACHE_TTL_MS) {
+                return@withLock existing
+            }
+
+            val fetched = withContext(Dispatchers.IO) {
+                fetchAccessIdBlocking(cookieHeader)
+            }
+            if (fetched != null) {
+                cachedAccessId = fetched
+                fetched
+            } else {
+                existing
+            }
+        }
+    }
+
+    private fun fetchWbiKeysBlocking(cookieHeader: String): WbiKeys? {
+        for (attempt in 0..1) {
+            try {
+                val reqBuilder = Request.Builder()
+                    .url(URL_WBI_NAV)
+                    .header("User-Agent", NetworkClientFactory.DESKTOP_CHROME_UA)
+                    .header("Referer", "https://live.bilibili.com/")
+                    .header("Origin", "https://live.bilibili.com")
+                if (cookieHeader.isNotBlank()) {
+                    reqBuilder.header("Cookie", cookieHeader)
+                }
+
+                httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    val body = resp.body.string()
+                    if (!resp.isSuccessful || body.isBlank()) return@use
+                    val root = BilibiliJson.parseObject(body)
+                    val wbiImg = root.obj("data")?.obj("wbi_img") ?: return@use
+                    val imgKey = extractWbiKeyFromUrl(wbiImg.str("img_url"))
+                    val subKey = extractWbiKeyFromUrl(wbiImg.str("sub_url"))
+                    if (imgKey.length >= 32 && subKey.length >= 32) {
+                        return WbiKeys(
+                            imgKey = imgKey,
+                            subKey = subKey,
+                            fetchedAtMs = clockMs()
+                        )
+                    }
+                }
+            } catch (_: Exception) {
+                // Retry once on transient socket error
+            }
+        }
+        return null
+    }
+
+    private fun fetchAccessIdBlocking(cookieHeader: String): AccessIdTicket? {
+        for (pageUrl in ACCESS_ID_PAGES) {
+            try {
+                val reqBuilder = Request.Builder()
+                    .url(pageUrl)
+                    .header("User-Agent", NetworkClientFactory.DESKTOP_CHROME_UA)
+                    .header("Referer", "https://live.bilibili.com/")
+                if (cookieHeader.isNotBlank()) {
+                    reqBuilder.header("Cookie", cookieHeader)
+                }
+
+                httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use
+                    val html = resp.body.string()
+                    val accessId = extractAccessIdFromHtml(html)
+                    if (!accessId.isNullOrBlank()) {
+                        val jwtBuvid = extractBuvidFromAccessIdJwt(accessId)
+                        val setCookieBuvid = resp.headers("Set-Cookie")
+                            .asSequence()
+                            .map { it.substringBefore(';').trim() }
+                            .firstOrNull { it.startsWith("buvid3=") }
+                            ?.substringAfter('=')
+                            ?.trim()
+                            ?.takeIf { it.isNotEmpty() }
+                        return AccessIdTicket(
+                            accessId = accessId,
+                            boundBuvid3 = jwtBuvid ?: setCookieBuvid,
+                            fetchedAtMs = clockMs()
+                        )
+                    }
+                }
+            } catch (_: Exception) {
+                // Try next SSR entry page
+            }
+        }
+        return null
+    }
+
+    companion object {
+        const val URL_WBI_NAV = "https://api.bilibili.com/x/web-interface/nav"
+        const val CACHE_TTL_MS = 30 * 60 * 1000L
+
+        const val FALLBACK_IMG_KEY = "7cd084941338484aae1ad9425b84077c"
+        const val FALLBACK_SUB_KEY = "4932caff0ff746eab6f01bf08b70ac45"
+        const val FALLBACK_LIST_SIGN_SECRET = "ea1db124af3c7062474693fa704f4ff8"
+
+        private val ACCESS_ID_PAGES = listOf(
+            "https://live.bilibili.com/lol",
+            "https://live.bilibili.com/",
+            "https://live.bilibili.com/p/eden/area-tags"
+        )
+
+        val MIXIN_KEY_ENC_TAB: IntArray = intArrayOf(
+            46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
+            27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13,
+            37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4,
+            22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52
+        )
+
+        private const val BANNED_WBI_CHARS = "!'()*"
+        private const val HEX_UPPER = "0123456789ABCDEF"
+
+        private val accessIdRegex = Regex(""""access_id"\s*:\s*"([^"]+)"""")
+
+        fun extractWbiKeyFromUrl(url: String): String {
+            val trimmed = url.trim().substringBefore('?')
+            val slashIdx = trimmed.lastIndexOf('/')
+            val fileName = if (slashIdx >= 0) trimmed.substring(slashIdx + 1) else trimmed
+            return fileName.substringBefore('.').trim()
+        }
+
+        fun computeMixinKey(imgKey: String, subKey: String): String {
+            val raw = imgKey + subKey
+            val sb = StringBuilder(32)
+            for (idx in MIXIN_KEY_ENC_TAB) {
+                if (idx < raw.length) {
+                    sb.append(raw[idx])
+                    if (sb.length == 32) break
+                }
+            }
+            return sb.toString()
+        }
+
+        /**
+         * Strips `!'()*` characters and applies uppercase RFC-3986 percent-encoding (` ` -> `%20`).
+         */
+        fun wbiEncode(input: String): String {
+            if (input.isEmpty()) return ""
+            val filtered = buildString(input.length) {
+                for (ch in input) {
+                    if (BANNED_WBI_CHARS.indexOf(ch) < 0) {
+                        append(ch)
+                    }
+                }
+            }
+            val bytes = filtered.toByteArray(Charsets.UTF_8)
+            val sb = StringBuilder(bytes.size + 16)
+            for (b in bytes) {
+                val u = b.toInt() and 0xFF
+                val isUnreserved = (u in 'a'.code..'z'.code) ||
+                    (u in 'A'.code..'Z'.code) ||
+                    (u in '0'.code..'9'.code) ||
+                    u == '-'.code || u == '_'.code || u == '.'.code || u == '~'.code
+                if (isUnreserved) {
+                    sb.append(u.toChar())
+                } else {
+                    sb.append('%')
+                    sb.append(HEX_UPPER[u ushr 4])
+                    sb.append(HEX_UPPER[u and 0x0F])
+                }
+            }
+            return sb.toString()
+        }
+
+        fun signWbiParams(
+            params: Map<String, String>,
+            imgKey: String,
+            subKey: String,
+            wtsEpochSec: Long
+        ): LinkedHashMap<String, String> {
+            val mixinKey = computeMixinKey(imgKey, subKey)
+            val withWts = LinkedHashMap<String, String>(params.size + 2)
+            for ((k, v) in params) {
+                if (k != "w_rid" && k != "wts") {
+                    withWts[k] = v
+                }
+            }
+            withWts["wts"] = wtsEpochSec.toString()
+
+            val sortedKeys = withWts.keys.sorted()
+            val queryToSign = sortedKeys.joinToString("&") { key ->
+                val rawVal = withWts[key].orEmpty()
+                "${wbiEncode(key)}=${wbiEncode(rawVal)}"
+            }
+            val wRid = NetworkClientFactory.md5Hex(queryToSign + mixinKey)
+
+            val out = LinkedHashMap<String, String>(sortedKeys.size + 1)
+            for (key in sortedKeys) {
+                val cleanedValue = withWts[key].orEmpty().filterNot { BANNED_WBI_CHARS.indexOf(it) >= 0 }
+                out[key] = cleanedValue
+            }
+            out["w_rid"] = wRid
+            return out
+        }
+
+        fun buildWbiSignedQuery(
+            params: Map<String, String>,
+            imgKey: String,
+            subKey: String,
+            wtsEpochSec: Long
+        ): String {
+            val mixinKey = computeMixinKey(imgKey, subKey)
+            val withWts = HashMap<String, String>(params.size + 1)
+            for ((k, v) in params) {
+                if (k != "w_rid" && k != "wts") {
+                    withWts[k] = v
+                }
+            }
+            withWts["wts"] = wtsEpochSec.toString()
+
+            val sortedKeys = withWts.keys.sorted()
+            val query = sortedKeys.joinToString("&") { key ->
+                "${wbiEncode(key)}=${wbiEncode(withWts[key].orEmpty())}"
+            }
+            val wRid = NetworkClientFactory.md5Hex(query + mixinKey)
+            return "$query&w_rid=$wRid"
+        }
+
+        /**
+         * Static list signing (`second/getList`) preserving ordered parameters + `wts` + fixed list secret.
+         */
+        fun buildStaticListSignedQuery(
+            orderedParams: List<Pair<String, String>>,
+            wtsEpochSec: Long,
+            secret: String = FALLBACK_LIST_SIGN_SECRET
+        ): String {
+            val allPairs = ArrayList<Pair<String, String>>(orderedParams.size + 1)
+            allPairs.addAll(orderedParams)
+            allPairs.add("wts" to wtsEpochSec.toString())
+            val rawQuery = allPairs.joinToString("&") { (k, v) -> "$k=$v" }
+            val wRid = NetworkClientFactory.md5Hex(rawQuery + secret)
+            return "$rawQuery&w_rid=$wRid"
+        }
+
+        fun extractAccessIdFromHtml(html: String): String? {
+            if (html.isBlank()) return null
+            val match = accessIdRegex.find(html) ?: return null
+            val value = match.groupValues.getOrNull(1)?.replace("\\", "")?.trim().orEmpty()
+            return value.ifEmpty { null }
+        }
+
+        /**
+         * Decodes the `buvid` claim embedded inside Bilibili's `w_webid` (`access_id`) JWT payload so
+         * `second/getList` sends the exact `buvid3` cookie bound to the signed token (preventing `-352`).
+         */
+        fun extractBuvidFromAccessIdJwt(accessId: String): String? {
+            val parts = accessId.split('.')
+            if (parts.size < 2) return null
+            return try {
+                var payloadPart = parts[1].trim()
+                val pad = (4 - (payloadPart.length % 4)) % 4
+                if (pad > 0) {
+                    payloadPart += "=".repeat(pad)
+                }
+                val jsonBytes = Base64.getUrlDecoder().decode(payloadPart)
+                val obj = BilibiliJson.parseObject(String(jsonBytes, Charsets.UTF_8))
+                obj.str("buvid").trim().ifEmpty { null }
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+}

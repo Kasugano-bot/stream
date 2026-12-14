@@ -1,0 +1,1339 @@
+package io.github.kasuganobot.stream.platform.bilibili
+
+import io.github.kasuganobot.stream.core.model.LiveCategory
+import io.github.kasuganobot.stream.core.model.LiveCategoryGroup
+import io.github.kasuganobot.stream.core.model.LiveRoom
+import io.github.kasuganobot.stream.core.model.LiveStatus
+import io.github.kasuganobot.stream.core.model.Platform
+import io.github.kasuganobot.stream.core.model.PlayableStream
+import io.github.kasuganobot.stream.core.model.StreamCandidateUrl
+import io.github.kasuganobot.stream.core.model.StreamFormat
+import io.github.kasuganobot.stream.core.model.StreamLine
+import io.github.kasuganobot.stream.core.model.StreamQuality
+import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.platform.DanmakuClient
+import io.github.kasuganobot.stream.core.platform.LivePlatformExtractor
+import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
+import io.github.kasuganobot.stream.core.platform.QrLoginCapable
+import io.github.kasuganobot.stream.core.platform.QrLoginSession
+import io.github.kasuganobot.stream.core.platform.QrPollStatus
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.io.IOException
+
+class BilibiliExtractor(
+    private val authStore: PlatformAuthStore,
+    private val httpClient: OkHttpClient = NetworkClientFactory.apiClient
+) : LivePlatformExtractor, QrLoginCapable {
+
+    override val platform: Platform = Platform.BILIBILI
+
+    internal val signer: BilibiliSigner = BilibiliSigner(httpClient = httpClient)
+
+    private val buvidMutex = Mutex()
+    private val categoryMutex = Mutex()
+
+    @Volatile
+    private var cachedBuvid: BuvidPair? = null
+
+    @Volatile
+    private var cachedCategories: CachedCategories? = null
+
+    private data class BuvidPair(
+        val buvid3: String,
+        val buvid4: String,
+        val fetchedAtMs: Long
+    )
+
+    private data class CachedCategories(
+        val groups: List<LiveCategoryGroup>,
+        val fetchedAtMs: Long
+    )
+
+    internal data class DanmuServerInfo(
+        val token: String,
+        val hosts: List<String>
+    )
+
+    internal data class RawPlayUrlEntry(
+        val url: String,
+        val host: String,
+        val protocolName: String,
+        val formatName: String,
+        val codecName: String,
+        val currentQn: Int
+    )
+
+    internal data class ParsedPlayInfo(
+        val realRoomId: String,
+        val liveStatus: Int,
+        val currentQn: Int,
+        val qnDescriptions: Map<Int, String>,
+        val acceptQns: List<Int>,
+        val entries: List<RawPlayUrlEntry>
+    )
+
+    data class ScoredStreamCandidate(
+        val url: String,
+        val hostDomain: String,
+        val tierLabel: String,
+        val format: StreamFormat,
+        val formatLabel: String,
+        val formatKey: String,
+        val codecKey: String,
+        val codecLabel: String,
+        val score: Int
+    )
+
+    fun getLoggedInUid(): Long =
+        BilibiliCookieHelper.extractDedeUserId(authStore.getCookie(Platform.BILIBILI))
+
+    suspend fun getEffectiveBuvid3(): String {
+        val rawAuthCookie = authStore.getCookie(Platform.BILIBILI)
+        val cookieBuvid = BilibiliCookieHelper.extractCookieValue(rawAuthCookie, "buvid3")
+        if (!cookieBuvid.isNullOrBlank()) {
+            return cookieBuvid
+        }
+        return ensureBuvid().buvid3.ifBlank { "i" }
+    }
+
+    suspend fun getEffectiveCookieHeader(overrideBuvid3: String? = null): String {
+        val rawAuthCookie = authStore.getCookie(Platform.BILIBILI)
+        val hasB3 = !BilibiliCookieHelper.extractCookieValue(rawAuthCookie, "buvid3").isNullOrBlank()
+        val hasB4 = !BilibiliCookieHelper.extractCookieValue(rawAuthCookie, "buvid4").isNullOrBlank()
+        val pair = if (hasB3 && hasB4) {
+            BuvidPair("", "", System.currentTimeMillis())
+        } else {
+            ensureBuvid()
+        }
+        return BilibiliCookieHelper.mergeCookieHeader(
+            authCookie = rawAuthCookie,
+            buvid3 = pair.buvid3,
+            buvid4 = pair.buvid4,
+            overrideBuvid3 = overrideBuvid3
+        )
+    }
+
+    private suspend fun ensureBuvid(): BuvidPair {
+        val now = System.currentTimeMillis()
+        val existing = cachedBuvid
+        if (existing != null && (now - existing.fetchedAtMs) < BUVID_CACHE_TTL_MS) {
+            return existing
+        }
+
+        return buvidMutex.withLock {
+            val recheckNow = System.currentTimeMillis()
+            val rechecked = cachedBuvid
+            if (rechecked != null && (recheckNow - rechecked.fetchedAtMs) < BUVID_CACHE_TTL_MS) {
+                return@withLock rechecked
+            }
+
+            val fetched = withContext(Dispatchers.IO) {
+                runCatching {
+                    val rawAuth = authStore.getCookie(Platform.BILIBILI)
+                    val reqBuilder = Request.Builder()
+                        .url(URL_FINGER_SPI)
+                        .header("User-Agent", NetworkClientFactory.DESKTOP_CHROME_UA)
+                        .header("Referer", DEFAULT_LIVE_REFERER)
+                    if (rawAuth.isNotBlank()) {
+                        reqBuilder.header("Cookie", rawAuth)
+                    }
+                    httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                        val body = resp.body.string()
+                        if (!resp.isSuccessful || body.isBlank()) return@use null
+                        val data = BilibiliJson.parseObject(body).obj("data") ?: return@use null
+                        val b3 = data.str("b_3").trim()
+                        val b4 = data.str("b_4").trim()
+                        if (b3.isNotEmpty()) {
+                            BuvidPair(buvid3 = b3, buvid4 = b4, fetchedAtMs = System.currentTimeMillis())
+                        } else {
+                            null
+                        }
+                    }
+                }.getOrNull()
+            }
+
+            val resolved = fetched ?: rechecked ?: BuvidPair("i", "", recheckNow)
+            cachedBuvid = resolved
+            resolved
+        }
+    }
+
+    override suspend fun getPopularRooms(page: Int): Result<List<LiveRoom>> = runCatching {
+        val safePage = page.coerceAtLeast(1)
+        val params = mapOf(
+            "platform" to "web",
+            "sort" to "online",
+            "page_size" to "30",
+            "page" to safePage.toString()
+        )
+        val root = executeWbiGetJson(URL_LIST_BY_AREA, params)
+        val code = root.int("code", -1)
+        if (code == 0) {
+            val list = root.obj("data")?.arr("list")
+            val rooms = parseLiveRoomArray(list)
+            if (rooms.isNotEmpty() || safePage > 1) {
+                return@runCatching rooms
+            }
+        }
+
+        // Graceful fallback to room/v3/area/getRoomList
+        fetchAreaRoomListFallback(parentId = "0", areaId = "0", page = safePage)
+    }
+
+    override suspend fun getCategories(): Result<List<LiveCategoryGroup>> = runCatching {
+        val now = System.currentTimeMillis()
+        cachedCategories?.takeIf { (now - it.fetchedAtMs) < CATEGORY_CACHE_TTL_MS }?.let {
+            return@runCatching it.groups
+        }
+
+        categoryMutex.withLock {
+            val recheckNow = System.currentTimeMillis()
+            cachedCategories?.takeIf { (recheckNow - it.fetchedAtMs) < CATEGORY_CACHE_TTL_MS }?.let {
+                return@withLock it.groups
+            }
+
+            val cookie = getEffectiveCookieHeader()
+            val url = "$URL_AREA_GET_LIST?need_entrance=1&parent_id=0"
+            val root = executeGetJson(url, cookieHeader = cookie)
+            val code = root.int("code", -1)
+            if (code != 0) {
+                throw IllegalStateException("Area/getList 返回错误 code=$code (${root.str("message")})")
+            }
+
+            val dataArr = root.arr("data") ?: throw IllegalStateException("Area/getList data 为空")
+            val groups = buildList {
+                for (el in dataArr) {
+                    val gObj = el as? JsonObject ?: continue
+                    val groupId = gObj.str("id").trim()
+                    val groupName = gObj.str("name").trim()
+                    val subArr = gObj.arr("list") ?: continue
+                    val children = buildList {
+                        for (subEl in subArr) {
+                            val subObj = subEl as? JsonObject ?: continue
+                            val subId = subObj.str("id").trim()
+                            if (subId.isEmpty()) continue
+                            val parentId = subObj.str("parent_id").trim().ifEmpty { groupId }
+                            val subName = subObj.str("name").trim()
+                            val iconUrl = NetworkClientFactory.normalizeImageUrl(subObj.str("pic"), widthPx = 120)
+                            add(
+                                LiveCategory(
+                                    platform = Platform.BILIBILI,
+                                    id = subId,
+                                    parentId = parentId,
+                                    name = subName,
+                                    parentName = groupName,
+                                    iconUrl = iconUrl
+                                )
+                            )
+                        }
+                    }
+                    if (groupId.isNotEmpty() && children.isNotEmpty()) {
+                        add(
+                            LiveCategoryGroup(
+                                platform = Platform.BILIBILI,
+                                id = groupId,
+                                name = groupName,
+                                children = children
+                            )
+                        )
+                    }
+                }
+            }
+            if (groups.isEmpty()) {
+                throw IllegalStateException("Bilibili 分区列表为空")
+            }
+            cachedCategories = CachedCategories(groups = groups, fetchedAtMs = System.currentTimeMillis())
+            groups
+        }
+    }
+
+    override suspend fun getCategoryRooms(category: LiveCategory, page: Int): Result<List<LiveRoom>> = runCatching {
+        val safePage = page.coerceAtLeast(1)
+        val (parentId, areaId) = resolveCategoryIds(category)
+
+        val baseCookie = getEffectiveCookieHeader()
+        var ticket = signer.getAccessIdTicket(cookieHeader = baseCookie, forceRefresh = false)
+
+        if (ticket != null) {
+            for (attempt in 0..1) {
+                val activeTicket = ticket ?: break
+                val boundCookie = getEffectiveCookieHeader(overrideBuvid3 = activeTicket.boundBuvid3)
+                val params = mapOf(
+                    "area_id" to areaId,
+                    "page" to safePage.toString(),
+                    "parent_area_id" to parentId,
+                    "platform" to "web",
+                    "sort_type" to "",
+                    "vajra_business_key" to "",
+                    "w_webid" to activeTicket.accessId,
+                    "web_location" to "444.253"
+                )
+                val signedUrl = signer.signUrl(
+                    baseUrl = URL_SECOND_GET_LIST,
+                    params = params,
+                    cookieHeader = boundCookie,
+                    forceRefreshKeys = attempt > 0
+                )
+                val root = runCatching { executeGetJson(signedUrl, cookieHeader = boundCookie) }.getOrNull()
+                if (root != null && root.int("code", -1) == 0) {
+                    return@runCatching parseLiveRoomArray(root.obj("data")?.arr("list"))
+                }
+                if (attempt == 0) {
+                    signer.invalidateAccessId()
+                    ticket = signer.getAccessIdTicket(cookieHeader = baseCookie, forceRefresh = true)
+                }
+            }
+        }
+
+        // Graceful fallback when SSR w_webid is unavailable or blocked
+        fetchAreaRoomListFallback(parentId = parentId, areaId = areaId, page = safePage)
+    }
+
+    private suspend fun fetchAreaRoomListFallback(parentId: String, areaId: String, page: Int): List<LiveRoom> {
+        val cookie = getEffectiveCookieHeader()
+        val url = URL_AREA_GET_ROOM_LIST.toHttpUrl().newBuilder()
+            .addQueryParameter("platform", "web")
+            .addQueryParameter("parent_area_id", parentId)
+            .addQueryParameter("cate_id", "0")
+            .addQueryParameter("area_id", areaId)
+            .addQueryParameter("sort_type", "online")
+            .addQueryParameter("page", page.toString())
+            .addQueryParameter("page_size", "30")
+            .build()
+            .toString()
+        val root = executeGetJson(url, cookieHeader = cookie)
+        val code = root.int("code", -1)
+        if (code != 0) {
+            throw IllegalStateException("获取分区直播间失败 code=$code (${root.str("message")})")
+        }
+        val list = root.obj("data")?.arr("list") ?: root.arr("data")
+        return parseLiveRoomArray(list)
+    }
+
+    private fun resolveCategoryIds(category: LiveCategory): Pair<String, String> {
+        val rawId = category.id.trim()
+        if (category.parentId.isNotBlank() && !rawId.contains('_')) {
+            return category.parentId.trim() to rawId
+        }
+        if (rawId.contains('_')) {
+            val parent = rawId.substringBefore('_').ifBlank { category.parentId.trim() }
+            val child = rawId.substringAfter('_')
+            if (parent.isNotBlank() && child.isNotBlank()) {
+                return parent to child
+            }
+        }
+        return category.parentId.trim().ifBlank { "0" } to rawId.ifBlank { "0" }
+    }
+
+    override suspend fun searchRooms(keyword: String, page: Int): Result<List<LiveRoom>> = runCatching {
+        val trimmedKeyword = keyword.trim()
+        if (trimmedKeyword.isEmpty()) return@runCatching emptyList()
+        val safePage = page.coerceAtLeast(1)
+
+        val params = linkedMapOf(
+            "context" to "",
+            "search_type" to "live",
+            "cover_type" to "user_cover",
+            "order" to "",
+            "keyword" to trimmedKeyword,
+            "category_id" to "",
+            "__refresh__" to "",
+            "_extra" to "",
+            "highlight" to "0",
+            "single_column" to "0",
+            "page" to safePage.toString()
+        )
+
+        val cookie = getEffectiveCookieHeader()
+        val urlBuilder = URL_SEARCH_TYPE.toHttpUrl().newBuilder()
+        for ((k, v) in params) {
+            urlBuilder.addQueryParameter(k, v)
+        }
+        var root = runCatching {
+            executeGetJson(
+                url = urlBuilder.build().toString(),
+                cookieHeader = cookie,
+                referer = "https://search.bilibili.com/"
+            )
+        }.getOrNull()
+
+        if (root == null || root.int("code", -1) != 0) {
+            // Retry with WBI signature if plain search was rate-gated
+            root = executeWbiGetJson(
+                baseUrl = URL_SEARCH_TYPE,
+                params = params,
+                referer = "https://search.bilibili.com/"
+            )
+        }
+
+        val code = root.int("code", -1)
+        if (code != 0) {
+            throw IllegalStateException("Bilibili 搜索失败 code=$code (${root.str("message")})")
+        }
+
+        val resultObj = root.obj("data")?.obj("result")
+        val liveRoomsArr = resultObj?.arr("live_room")
+        val liveUsersArr = resultObj?.arr("live_user")
+
+        val rooms = ArrayList<LiveRoom>()
+        val seenIds = HashSet<String>()
+
+        if (liveRoomsArr != null) {
+            for (el in liveRoomsArr) {
+                val item = el as? JsonObject ?: continue
+                val roomId = BilibiliJson.firstNonBlank(item.str("roomid"), item.str("id"))
+                if (roomId.isEmpty() || roomId == "0" || !seenIds.add(roomId)) continue
+
+                val status = mapLiveStatus(item.int("live_status", 1))
+                val cover = NetworkClientFactory.normalizeImageUrl(
+                    BilibiliJson.firstNonBlank(
+                        item.str("user_cover"),
+                        item.str("cover"),
+                        item.str("uface")
+                    )
+                )
+                val avatar = NetworkClientFactory.normalizeImageUrl(item.str("uface"), widthPx = 200)
+                val viewerCount = item.long("online", 0L).takeIf { it > 0L }
+                    ?: item.obj("watched_show")?.long("num", 0L)
+                    ?: 0L
+
+                rooms.add(
+                    LiveRoom(
+                        platform = Platform.BILIBILI,
+                        roomId = roomId,
+                        realRoomId = roomId,
+                        title = BilibiliJson.cleanText(item.str("title")).ifEmpty {
+                            BilibiliJson.cleanText(item.str("uname"))
+                        },
+                        coverUrl = cover,
+                        streamerName = BilibiliJson.cleanText(item.str("uname")),
+                        streamerAvatar = avatar,
+                        areaName = BilibiliJson.cleanText(
+                            BilibiliJson.firstNonBlank(item.str("cate_name"), item.str("tags"))
+                        ),
+                        viewerCount = viewerCount,
+                        status = status
+                    )
+                )
+            }
+        }
+
+        if (rooms.isEmpty() && liveUsersArr != null) {
+            for (el in liveUsersArr) {
+                val item = el as? JsonObject ?: continue
+                val roomId = item.str("roomid").trim()
+                if (roomId.isEmpty() || roomId == "0" || !seenIds.add(roomId)) continue
+                val isLive = item.bool("is_live", false) || item.int("live_status", 0) == 1
+                val uname = BilibiliJson.cleanText(item.str("uname"))
+                val avatar = NetworkClientFactory.normalizeImageUrl(item.str("uface"), widthPx = 200)
+                rooms.add(
+                    LiveRoom(
+                        platform = Platform.BILIBILI,
+                        roomId = roomId,
+                        realRoomId = roomId,
+                        title = uname,
+                        coverUrl = avatar,
+                        streamerName = uname,
+                        streamerAvatar = avatar,
+                        areaName = BilibiliJson.cleanText(item.str("cate_name")),
+                        viewerCount = item.long("attentions", 0L),
+                        status = if (isLive) LiveStatus.LIVE else LiveStatus.OFFLINE
+                    )
+                )
+            }
+        }
+
+        rooms.sortedBy { room ->
+            when (room.status) {
+                LiveStatus.LIVE -> 0
+                LiveStatus.REPLAY -> 1
+                LiveStatus.OFFLINE -> 2
+            }
+        }
+    }
+
+    /**
+     * Resolves room details using `Room/get_info` + WBI-signed `getInfoByRoom`.
+     * Never calls `/room/v1/Room/room_init` (HTTP 412 banned in late 2026).
+     */
+    override suspend fun getRoomDetail(roomId: String): Result<LiveRoom> = runCatching {
+        val normalizedId = BilibiliJson.normalizeRoomId(roomId)
+        require(normalizedId.isNotEmpty()) { "无效的 Bilibili 房间号: $roomId" }
+
+        val cookie = getEffectiveCookieHeader()
+        val getInfoUrl = "$URL_ROOM_GET_INFO?room_id=$normalizedId"
+        val getInfoRoot = executeGetJson(getInfoUrl, cookieHeader = cookie)
+        val getInfoCode = getInfoRoot.int("code", -1)
+        if (getInfoCode != 0) {
+            val msg = BilibiliJson.firstNonBlank(getInfoRoot.str("msg"), getInfoRoot.str("message"))
+            throw IllegalStateException("Room/get_info 失败 (roomId=$normalizedId, code=$getInfoCode, msg=$msg)")
+        }
+
+        val basicData = getInfoRoot.obj("data")
+            ?: throw IllegalStateException("Room/get_info data 为空 (roomId=$normalizedId)")
+        val realRoomId = basicData.str("room_id").trim().ifEmpty { normalizedId }
+        val uid = basicData.str("uid").trim()
+
+        val detailedData = runCatching {
+            val wbiRoot = executeWbiGetJson(
+                baseUrl = URL_GET_INFO_BY_ROOM,
+                params = mapOf(
+                    "room_id" to realRoomId,
+                    "web_location" to "444.8"
+                ),
+                referer = "https://live.bilibili.com/$realRoomId"
+            )
+            if (wbiRoot.int("code", -1) == 0) wbiRoot.obj("data") else null
+        }.getOrNull()
+
+        val roomInfoObj = detailedData?.obj("room_info") ?: basicData
+        val anchorBaseObj = detailedData?.obj("anchor_info")?.obj("base_info")
+
+        var streamerName = BilibiliJson.cleanText(
+            BilibiliJson.firstNonBlank(
+                anchorBaseObj?.str("uname"),
+                basicData.str("uname")
+            )
+        )
+        var streamerAvatar = NetworkClientFactory.normalizeImageUrl(
+            BilibiliJson.firstNonBlank(
+                anchorBaseObj?.str("face"),
+                basicData.str("face")
+            ),
+            widthPx = 200
+        )
+
+        if (streamerName.isEmpty() && uid.isNotEmpty() && uid != "0") {
+            runCatching {
+                val masterRoot = executeGetJson("$URL_MASTER_INFO?uid=$uid", cookieHeader = cookie)
+                val masterInfo = masterRoot.obj("data")?.obj("info")
+                if (masterInfo != null) {
+                    streamerName = BilibiliJson.cleanText(masterInfo.str("uname"))
+                    if (streamerAvatar.isEmpty()) {
+                        streamerAvatar = NetworkClientFactory.normalizeImageUrl(masterInfo.str("face"), widthPx = 200)
+                    }
+                }
+            }
+        }
+
+        val liveStatusInt = roomInfoObj.int("live_status", basicData.int("live_status", 0))
+        val title = BilibiliJson.cleanText(
+            BilibiliJson.firstNonBlank(roomInfoObj.str("title"), basicData.str("title"))
+        )
+        val coverUrl = NetworkClientFactory.normalizeImageUrl(
+            BilibiliJson.firstNonBlank(
+                roomInfoObj.str("user_cover"),
+                roomInfoObj.str("keyframe"),
+                roomInfoObj.str("cover"),
+                basicData.str("user_cover"),
+                basicData.str("keyframe")
+            )
+        )
+        val areaName = BilibiliJson.firstNonBlank(
+            roomInfoObj.str("area_name"),
+            basicData.str("area_name"),
+            roomInfoObj.str("parent_area_name"),
+            basicData.str("parent_area_name")
+        )
+        val viewerCount = roomInfoObj.long("online", basicData.long("online", 0L)).takeIf { it > 0L }
+            ?: detailedData?.obj("watched_show")?.long("num", 0L)
+            ?: basicData.long("online", 0L)
+        val introduction = BilibiliJson.cleanText(
+            BilibiliJson.firstNonBlank(
+                roomInfoObj.str("description"),
+                basicData.str("description")
+            )
+        )
+
+        LiveRoom(
+            platform = Platform.BILIBILI,
+            roomId = normalizedId,
+            realRoomId = realRoomId,
+            title = title,
+            coverUrl = coverUrl,
+            streamerName = streamerName.ifEmpty { "B站主播 $realRoomId" },
+            streamerAvatar = streamerAvatar,
+            areaName = areaName,
+            viewerCount = viewerCount,
+            status = mapLiveStatus(liveStatusInt),
+            introduction = introduction,
+            extraData = buildMap {
+                if (uid.isNotEmpty()) put("uid", uid)
+                val shortId = basicData.str("short_id")
+                if (shortId.isNotEmpty() && shortId != "0") put("short_id", shortId)
+            }
+        )
+    }
+
+    /**
+     * Resolves multi-bitrate qualities and multi-CDN stream lines in at most 2 HTTP calls (never N+1).
+     */
+    override suspend fun resolvePlayableStream(
+        roomId: String,
+        preferredQualityId: String?,
+        preferredLineId: String?
+    ): Result<PlayableStream> = runCatching {
+        val normalizedId = BilibiliJson.normalizeRoomId(roomId)
+        require(normalizedId.isNotEmpty()) { "无效的 Bilibili 房间号: $roomId" }
+
+        val initialTargetQn = parseRequestedQn(preferredQualityId) ?: QN_ORIGIN
+        val firstPlayInfo = fetchRoomPlayInfo(roomId = normalizedId, qn = initialTargetQn)
+        val realRoomId = firstPlayInfo.realRoomId.ifEmpty { normalizedId }
+
+        if (firstPlayInfo.entries.isEmpty()) {
+            val statusMsg = if (firstPlayInfo.liveStatus == 1) "未获取到可用流地址" else "直播间暂未开播"
+            throw IllegalStateException("$statusMsg (roomId=$normalizedId, realRoomId=$realRoomId)")
+        }
+
+        val qualities = buildQualities(firstPlayInfo.qnDescriptions, firstPlayInfo.acceptQns)
+        val availableQns = qualities.mapNotNull { it.id.toIntOrNull() }
+
+        var activePlayInfo = firstPlayInfo
+        if (!preferredQualityId.isNullOrBlank()) {
+            val resolvedTargetQn = matchAvailableQn(preferredQualityId, qualities, availableQns)
+            if (
+                resolvedTargetQn != null &&
+                resolvedTargetQn != firstPlayInfo.currentQn &&
+                resolvedTargetQn != initialTargetQn
+            ) {
+                // At most 1 follow-up fetch for the exact single target QN
+                val secondPlayInfo = runCatching {
+                    fetchRoomPlayInfo(roomId = realRoomId, qn = resolvedTargetQn)
+                }.getOrNull()
+                if (secondPlayInfo != null && secondPlayInfo.entries.isNotEmpty()) {
+                    activePlayInfo = secondPlayInfo
+                }
+            }
+        }
+
+        val streamHeaders = mapOf(
+            "Referer" to "https://live.bilibili.com/$realRoomId",
+            "Origin" to "https://live.bilibili.com",
+            "User-Agent" to NetworkClientFactory.DESKTOP_CHROME_UA
+        )
+
+        val candidateUrls = buildRankedCandidates(
+            entries = activePlayInfo.entries,
+            headers = streamHeaders
+        )
+        if (candidateUrls.isEmpty()) {
+            throw IllegalStateException("Bilibili 直播间 $realRoomId 无可播放 CDN 线路")
+        }
+
+        val lines = candidateUrls.map { it.line }
+        val selectedCandidate = if (!preferredLineId.isNullOrBlank()) {
+            candidateUrls.firstOrNull {
+                it.line.id.equals(preferredLineId, ignoreCase = true) ||
+                    it.line.cdnTag.equals(preferredLineId, ignoreCase = true) ||
+                    it.line.name.equals(preferredLineId, ignoreCase = true)
+            } ?: candidateUrls.first()
+        } else {
+            candidateUrls.first()
+        }
+
+        val orderedCandidates = if (selectedCandidate == candidateUrls.first()) {
+            candidateUrls
+        } else {
+            buildList(candidateUrls.size) {
+                add(selectedCandidate)
+                for (c in candidateUrls) {
+                    if (c != selectedCandidate) add(c)
+                }
+            }
+        }
+
+        val finalQualities = if (qualities.isNotEmpty()) {
+            qualities
+        } else {
+            val qn = activePlayInfo.currentQn.takeIf { it > 0 } ?: QN_ORIGIN
+            listOf(
+                StreamQuality(
+                    id = qn.toString(),
+                    name = defaultQnName(qn),
+                    bitrate = estimateBitrateKbps(qn),
+                    sortOrder = qn
+                )
+            )
+        }
+
+        val currentQuality = finalQualities.firstOrNull { it.id == activePlayInfo.currentQn.toString() }
+            ?: finalQualities.first()
+
+        val expiresAtEpochSec = selectedCandidate.url.toHttpUrlOrNull()
+            ?.queryParameter("expires")
+            ?.toLongOrNull()
+
+        PlayableStream(
+            platform = Platform.BILIBILI,
+            roomId = normalizedId,
+            realRoomId = realRoomId,
+            qualities = finalQualities,
+            lines = lines,
+            currentQuality = currentQuality,
+            currentLine = selectedCandidate.line,
+            url = selectedCandidate.url,
+            candidateUrls = orderedCandidates,
+            headers = streamHeaders,
+            format = selectedCandidate.format,
+            expiresAtEpochSec = expiresAtEpochSec
+        )
+    }
+
+    override fun createDanmakuClient(room: LiveRoom): DanmakuClient =
+        BilibiliDanmakuClient(
+            room = room,
+            extractor = this,
+            httpClient = httpClient
+        )
+
+    override suspend fun createQrLoginSession(): Result<QrLoginSession> = runCatching {
+        val root = executeGetJson(
+            url = URL_QR_GENERATE,
+            cookieHeader = "",
+            referer = WWW_BILIBILI_REFERER,
+            origin = WWW_BILIBILI_ORIGIN
+        )
+        val code = root.int("code", -1)
+        if (code != 0) {
+            throw IllegalStateException("申请 Bilibili 登录二维码失败 code=$code (${root.str("message")})")
+        }
+        val data = root.obj("data") ?: throw IllegalStateException("二维码响应缺少 data")
+        val qrUrl = data.str("url").trim()
+        val pollKey = data.str("qrcode_key").trim()
+        if (qrUrl.isEmpty() || pollKey.isEmpty()) {
+            throw IllegalStateException("Bilibili 未返回有效二维码内容")
+        }
+        QrLoginSession(
+            platform = Platform.BILIBILI,
+            qrContentUrl = qrUrl,
+            pollKey = pollKey
+        )
+    }
+
+    override suspend fun pollQrLoginSession(session: QrLoginSession): Result<QrPollStatus> = runCatching {
+        val key = session.pollKey.trim()
+        require(key.isNotEmpty()) { "缺少 qrcode_key" }
+
+        val pollUrl = URL_QR_POLL.toHttpUrl().newBuilder()
+            .addQueryParameter("qrcode_key", key)
+            .addQueryParameter("source", "main-fe-header")
+            .build()
+            .toString()
+
+        val (body, setCookies) = withContext(Dispatchers.IO) {
+            val req = Request.Builder()
+                .url(pollUrl)
+                .header("User-Agent", NetworkClientFactory.DESKTOP_CHROME_UA)
+                .header("Referer", WWW_BILIBILI_REFERER)
+                .header("Origin", WWW_BILIBILI_ORIGIN)
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    throw IOException("查询扫码状态失败 HTTP ${resp.code}")
+                }
+                val text = resp.body.string()
+                text to resp.headers("Set-Cookie")
+            }
+        }
+
+        val root = BilibiliJson.parseObject(body)
+        val topCode = root.int("code", -1)
+        if (topCode != 0) {
+            return@runCatching QrPollStatus.Error("查询扫码状态异常 ($topCode): ${root.str("message")}")
+        }
+
+        val data = root.obj("data")
+            ?: return@runCatching QrPollStatus.Error("扫码状态响应缺少 data")
+        val statusCode = data.int("code", -1)
+        val statusMessage = data.str("message")
+
+        when (statusCode) {
+            86101 -> QrPollStatus.WaitingScan
+            86090 -> QrPollStatus.ScannedWaitingConfirm
+            86038 -> QrPollStatus.Expired(statusMessage.ifBlank { "二维码已过期" })
+            0 -> {
+                val buvidPair = ensureBuvid()
+                val callbackUrl = data.str("url")
+                val cookie = BilibiliCookieHelper.extractQrLoginCookie(
+                    setCookieHeaders = setCookies,
+                    callbackUrl = callbackUrl,
+                    existingBuvid3 = buvidPair.buvid3.takeIf { it != "i" }.orEmpty(),
+                    existingBuvid4 = buvidPair.buvid4
+                )
+                if (cookie.isBlank()) {
+                    return@runCatching QrPollStatus.Error("扫码确认成功但未能提取登录 Cookie")
+                }
+
+                authStore.setCookie(Platform.BILIBILI, cookie)
+                signer.invalidateWbiKeys()
+                signer.invalidateAccessId()
+
+                val userSummary = fetchLoggedInUserSummary(cookie)
+                    .ifBlank {
+                        val uid = BilibiliCookieHelper.extractDedeUserId(cookie)
+                        if (uid > 0L) "UID:$uid" else "B站已登录用户"
+                    }
+                QrPollStatus.Success(cookie = cookie, userSummary = userSummary)
+            }
+            else -> QrPollStatus.Error("未知扫码状态 ($statusCode): $statusMessage")
+        }
+    }
+
+    private suspend fun fetchLoggedInUserSummary(cookie: String): String =
+        runCatching {
+            val navRoot = executeGetJson(
+                url = BilibiliSigner.URL_WBI_NAV,
+                cookieHeader = cookie,
+                referer = WWW_BILIBILI_REFERER,
+                origin = WWW_BILIBILI_ORIGIN
+            )
+            val data = navRoot.obj("data")
+            if (data?.bool("isLogin", false) == true) {
+                data.str("uname").trim()
+            } else {
+                ""
+            }
+        }.getOrDefault("")
+
+    internal suspend fun fetchDanmuServerInfo(realRoomId: String): DanmuServerInfo {
+        val root = executeWbiGetJson(
+            baseUrl = URL_GET_DANMU_INFO,
+            params = mapOf(
+                "id" to realRoomId,
+                "type" to "0",
+                "web_location" to "444.8"
+            ),
+            referer = "https://live.bilibili.com/$realRoomId"
+        )
+        val code = root.int("code", -1)
+        if (code != 0) {
+            throw IllegalStateException("getDanmuInfo 失败 code=$code (${BilibiliJson.firstNonBlank(root.str("msg"), root.str("message"))})")
+        }
+        val data = root.obj("data") ?: throw IllegalStateException("getDanmuInfo data 为空")
+        val token = data.str("token").trim()
+        val hostArr = data.arr("host_list")
+        val hosts = ArrayList<String>()
+        val seen = HashSet<String>()
+        if (hostArr != null) {
+            for (el in hostArr) {
+                val h = (el as? JsonObject)?.str("host")?.trim().orEmpty()
+                if (h.isNotEmpty() && seen.add(h)) {
+                    hosts.add(h)
+                }
+            }
+        }
+        if (seen.add(DEFAULT_DANMAKU_HOST)) {
+            hosts.add(DEFAULT_DANMAKU_HOST)
+        }
+        if (token.isEmpty()) {
+            throw IllegalStateException("getDanmuInfo 未返回有效 token")
+        }
+        return DanmuServerInfo(token = token, hosts = hosts)
+    }
+
+    private suspend fun fetchRoomPlayInfo(roomId: String, qn: Int): ParsedPlayInfo {
+        val cookie = getEffectiveCookieHeader()
+        val url = URL_ROOM_PLAY_INFO.toHttpUrl().newBuilder()
+            .addQueryParameter("room_id", roomId)
+            .addQueryParameter("protocol", "0,1")
+            .addQueryParameter("format", "0,1,2")
+            .addQueryParameter("codec", "0,1")
+            .addQueryParameter("platform", "web")
+            .addQueryParameter("ptype", "8")
+            .addQueryParameter("qn", qn.toString())
+            .build()
+            .toString()
+
+        val root = executeGetJson(
+            url = url,
+            cookieHeader = cookie,
+            referer = "https://live.bilibili.com/$roomId"
+        )
+        val code = root.int("code", -1)
+        if (code != 0) {
+            val msg = BilibiliJson.firstNonBlank(root.str("message"), root.str("msg"))
+            throw IllegalStateException("getRoomPlayInfo 失败 code=$code ($msg)")
+        }
+        val data = root.obj("data") ?: throw IllegalStateException("getRoomPlayInfo data 为空")
+        val realRoomId = data.str("room_id").trim().ifEmpty { roomId }
+        val liveStatus = data.int("live_status", 0)
+        val playurl = data.obj("playurl_info")?.obj("playurl")
+            ?: return ParsedPlayInfo(
+                realRoomId = realRoomId,
+                liveStatus = liveStatus,
+                currentQn = 0,
+                qnDescriptions = emptyMap(),
+                acceptQns = emptyList(),
+                entries = emptyList()
+            )
+
+        val qnDescMap = LinkedHashMap<Int, String>()
+        playurl.arr("g_qn_desc")?.forEach { el ->
+            val obj = el as? JsonObject ?: return@forEach
+            val q = obj.int("qn", 0)
+            val desc = obj.str("desc").trim()
+            if (q > 0 && desc.isNotEmpty()) {
+                qnDescMap[q] = desc
+            }
+        }
+
+        val acceptQnSet = LinkedHashSet<Int>()
+        val entries = ArrayList<RawPlayUrlEntry>()
+        var detectedCurrentQn = playurl.int("current_qn", 0)
+
+        playurl.arr("stream")?.forEach { streamEl ->
+            val streamObj = streamEl as? JsonObject ?: return@forEach
+            val protocolName = streamObj.str("protocol_name").trim()
+            streamObj.arr("format")?.forEach { formatEl ->
+                val formatObj = formatEl as? JsonObject ?: return@forEach
+                val formatName = formatObj.str("format_name").trim()
+                formatObj.arr("codec")?.forEach { codecEl ->
+                    val codecObj = codecEl as? JsonObject ?: return@forEach
+                    val codecName = codecObj.str("codec_name").trim()
+                    val codecCurrentQn = codecObj.int("current_qn", 0)
+                    if (detectedCurrentQn <= 0 && codecCurrentQn > 0) {
+                        detectedCurrentQn = codecCurrentQn
+                    }
+                    codecObj.arr("accept_qn")?.forEach { qEl ->
+                        val qVal = qEl.asInt(0)
+                        if (qVal > 0) acceptQnSet.add(qVal)
+                    }
+                    val baseUrl = codecObj.str("base_url").trim()
+                    if (baseUrl.isNotEmpty()) {
+                        codecObj.arr("url_info")?.forEach { urlEl ->
+                            val urlObj = urlEl as? JsonObject ?: return@forEach
+                            val host = urlObj.str("host").trim()
+                            val extra = urlObj.str("extra").trim()
+                            val fullUrl = joinStreamUrl(host = host, baseUrl = baseUrl, extra = extra)
+                            if (fullUrl.isNotEmpty()) {
+                                entries.add(
+                                    RawPlayUrlEntry(
+                                        url = fullUrl,
+                                        host = host,
+                                        protocolName = protocolName,
+                                        formatName = formatName,
+                                        codecName = codecName,
+                                        currentQn = codecCurrentQn
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        return ParsedPlayInfo(
+            realRoomId = realRoomId,
+            liveStatus = liveStatus,
+            currentQn = detectedCurrentQn,
+            qnDescriptions = qnDescMap,
+            acceptQns = acceptQnSet.sortedDescending(),
+            entries = entries
+        )
+    }
+
+    private fun parseLiveRoomArray(list: JsonArray?): List<LiveRoom> {
+        if (list == null || list.isEmpty()) return emptyList()
+        return buildList(list.size) {
+            val seen = HashSet<String>(list.size)
+            for (el in list) {
+                val item = el as? JsonObject ?: continue
+                val roomId = BilibiliJson.firstNonBlank(item.str("roomid"), item.str("room_id"))
+                if (roomId.isEmpty() || roomId == "0" || !seen.add(roomId)) continue
+
+                val uname = BilibiliJson.cleanText(item.str("uname"))
+                val title = BilibiliJson.cleanText(item.str("title")).ifEmpty { uname }
+                val coverUrl = NetworkClientFactory.normalizeImageUrl(
+                    BilibiliJson.firstNonBlank(
+                        item.str("cover"),
+                        item.str("user_cover"),
+                        item.str("system_cover"),
+                        item.str("show_cover")
+                    )
+                )
+                val avatarUrl = NetworkClientFactory.normalizeImageUrl(item.str("face"), widthPx = 200)
+                val areaName = BilibiliJson.firstNonBlank(
+                    item.str("area_name"),
+                    item.str("area_v2_name"),
+                    item.str("parent_name")
+                )
+                val viewerCount = item.long("online", 0L).takeIf { it > 0L }
+                    ?: item.obj("watched_show")?.long("num", 0L)
+                    ?: 0L
+
+                add(
+                    LiveRoom(
+                        platform = Platform.BILIBILI,
+                        roomId = roomId,
+                        realRoomId = roomId,
+                        title = title,
+                        coverUrl = coverUrl,
+                        streamerName = uname,
+                        streamerAvatar = avatarUrl,
+                        areaName = areaName,
+                        viewerCount = viewerCount,
+                        status = LiveStatus.LIVE
+                    )
+                )
+            }
+        }
+    }
+
+    private suspend fun executeWbiGetJson(
+        baseUrl: String,
+        params: Map<String, String>,
+        referer: String = DEFAULT_LIVE_REFERER
+    ): JsonObject {
+        val cookie = getEffectiveCookieHeader()
+        val firstUrl = signer.signUrl(
+            baseUrl = baseUrl,
+            params = params,
+            cookieHeader = cookie,
+            forceRefreshKeys = false
+        )
+        val firstObj = runCatching {
+            executeGetJson(url = firstUrl, cookieHeader = cookie, referer = referer)
+        }.getOrNull()
+
+        if (firstObj != null) {
+            val code = firstObj.int("code", 0)
+            if (code != -352 && code != -403) {
+                return firstObj
+            }
+        }
+
+        // Refresh WBI keys once on signature rejection or transient failure
+        signer.invalidateWbiKeys()
+        val retryUrl = signer.signUrl(
+            baseUrl = baseUrl,
+            params = params,
+            cookieHeader = cookie,
+            forceRefreshKeys = true
+        )
+        return executeGetJson(url = retryUrl, cookieHeader = cookie, referer = referer)
+    }
+
+    private suspend fun executeGetJson(
+        url: String,
+        cookieHeader: String,
+        referer: String = DEFAULT_LIVE_REFERER,
+        origin: String = DEFAULT_LIVE_ORIGIN
+    ): JsonObject = withContext(Dispatchers.IO) {
+        var lastException: Exception? = null
+        for (attempt in 0..1) {
+            try {
+                val reqBuilder = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", NetworkClientFactory.DESKTOP_CHROME_UA)
+                    .header("Referer", referer)
+                    .header("Origin", origin)
+                if (cookieHeader.isNotBlank()) {
+                    reqBuilder.header("Cookie", cookieHeader)
+                }
+
+                httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    val body = resp.body.string()
+                    if (!resp.isSuccessful) {
+                        throw IOException("HTTP ${resp.code} from ${url.substringBefore('?')}")
+                    }
+                    return@withContext BilibiliJson.parseObject(body)
+                }
+            } catch (e: IOException) {
+                lastException = e
+                if (attempt == 0) {
+                    delay(150L)
+                }
+            } catch (e: Exception) {
+                throw e
+            }
+        }
+        throw (lastException ?: IOException("Bilibili 请求失败: ${url.substringBefore('?')}"))
+    }
+
+    companion object {
+        const val URL_FINGER_SPI = "https://api.bilibili.com/x/frontend/finger/spi"
+        const val URL_AREA_GET_LIST = "https://api.live.bilibili.com/room/v1/Area/getList"
+        const val URL_AREA_GET_ROOM_LIST = "https://api.live.bilibili.com/room/v3/area/getRoomList"
+        const val URL_LIST_BY_AREA = "https://api.live.bilibili.com/xlive/web-interface/v1/second/getListByArea"
+        const val URL_SECOND_GET_LIST = "https://api.live.bilibili.com/xlive/web-interface/v1/second/getList"
+        const val URL_ROOM_GET_INFO = "https://api.live.bilibili.com/room/v1/Room/get_info"
+        const val URL_GET_INFO_BY_ROOM = "https://api.live.bilibili.com/xlive/web-room/v1/index/getInfoByRoom"
+        const val URL_MASTER_INFO = "https://api.live.bilibili.com/live_user/v1/Master/info"
+        const val URL_ROOM_PLAY_INFO = "https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo"
+        const val URL_GET_DANMU_INFO = "https://api.live.bilibili.com/xlive/web-room/v1/index/getDanmuInfo"
+        const val URL_SEARCH_TYPE = "https://api.bilibili.com/x/web-interface/search/type"
+        const val URL_QR_GENERATE = "https://passport.bilibili.com/x/passport-login/web/qrcode/generate"
+        const val URL_QR_POLL = "https://passport.bilibili.com/x/passport-login/web/qrcode/poll"
+
+        private const val DEFAULT_LIVE_REFERER = "https://live.bilibili.com/"
+        private const val DEFAULT_LIVE_ORIGIN = "https://live.bilibili.com"
+        private const val WWW_BILIBILI_REFERER = "https://www.bilibili.com/"
+        private const val WWW_BILIBILI_ORIGIN = "https://www.bilibili.com"
+        private const val DEFAULT_DANMAKU_HOST = "broadcastlv.chat.bilibili.com"
+
+        private const val BUVID_CACHE_TTL_MS = 30 * 60 * 1000L
+        private const val CATEGORY_CACHE_TTL_MS = 30 * 60 * 1000L
+
+        const val QN_DOLBY = 30000
+        const val QN_4K = 20000
+        const val QN_2K = 15000
+        const val QN_ORIGIN = 10000
+        const val QN_BLURAY = 400
+        const val QN_ULTRA = 250
+        const val QN_HIGH = 150
+        const val QN_SMOOTH = 80
+
+        private val backupGotchaMirrorRegex = Regex("""gotcha\d+[a-z]\.""", RegexOption.IGNORE_CASE)
+
+        fun mapLiveStatus(liveStatus: Int): LiveStatus = when (liveStatus) {
+            1 -> LiveStatus.LIVE
+            2 -> LiveStatus.REPLAY
+            else -> LiveStatus.OFFLINE
+        }
+
+        fun defaultQnName(qn: Int): String = when (qn) {
+            QN_DOLBY -> "杜比"
+            QN_4K -> "4K"
+            QN_2K -> "2K"
+            QN_ORIGIN -> "原画"
+            QN_BLURAY -> "蓝光"
+            QN_ULTRA -> "超清"
+            QN_HIGH -> "高清"
+            QN_SMOOTH -> "流畅"
+            else -> "画质 $qn"
+        }
+
+        fun estimateBitrateKbps(qn: Int): Int = when (qn) {
+            QN_DOLBY -> 25_000
+            QN_4K -> 20_000
+            QN_2K -> 12_000
+            QN_ORIGIN -> 8_000
+            QN_BLURAY -> 4_000
+            QN_ULTRA -> 2_500
+            QN_HIGH -> 1_500
+            QN_SMOOTH -> 800
+            else -> qn * 10
+        }
+
+        fun parseRequestedQn(preferredQualityId: String?): Int? {
+            val trimmed = preferredQualityId?.trim().orEmpty()
+            if (trimmed.isEmpty()) return null
+            trimmed.toIntOrNull()?.takeIf { it > 0 }?.let { return it }
+            return when (trimmed.lowercase()) {
+                "杜比", "dolby" -> QN_DOLBY
+                "4k" -> QN_4K
+                "2k" -> QN_2K
+                "原画", "蓝光原画", "source", "origin" -> QN_ORIGIN
+                "蓝光", "bluray", "fhd", "1080p" -> QN_BLURAY
+                "超清", "high", "hd", "720p" -> QN_ULTRA
+                "高清", "standard", "sd", "480p" -> QN_HIGH
+                "流畅", "标清", "low", "smooth", "360p" -> QN_SMOOTH
+                else -> null
+            }
+        }
+
+        internal fun buildQualities(
+            qnDescriptions: Map<Int, String>,
+            acceptQns: List<Int>
+        ): List<StreamQuality> {
+            val qns = if (acceptQns.isNotEmpty()) {
+                acceptQns.distinct().sortedDescending()
+            } else {
+                qnDescriptions.keys.sortedDescending()
+            }
+            return qns.map { qn ->
+                StreamQuality(
+                    id = qn.toString(),
+                    name = qnDescriptions[qn]?.ifBlank { null } ?: defaultQnName(qn),
+                    bitrate = estimateBitrateKbps(qn),
+                    sortOrder = qn
+                )
+            }
+        }
+
+        internal fun matchAvailableQn(
+            preferredQualityId: String,
+            qualities: List<StreamQuality>,
+            availableQns: List<Int>
+        ): Int? {
+            if (availableQns.isEmpty()) return parseRequestedQn(preferredQualityId)
+            val exactByName = qualities.firstOrNull {
+                it.id.equals(preferredQualityId.trim(), ignoreCase = true) ||
+                    it.name.equals(preferredQualityId.trim(), ignoreCase = true)
+            }?.id?.toIntOrNull()
+            if (exactByName != null) return exactByName
+
+            val target = parseRequestedQn(preferredQualityId) ?: return availableQns.first()
+            return availableQns.firstOrNull { it <= target } ?: availableQns.last()
+        }
+
+        internal fun joinStreamUrl(host: String, baseUrl: String, extra: String): String {
+            if (host.isBlank() || baseUrl.isBlank()) return ""
+            val cleanHost = BilibiliJson.enforceHttps(host.trim().trimEnd('/'))
+            val cleanBase = if (baseUrl.startsWith('/')) baseUrl else "/$baseUrl"
+            val sb = StringBuilder(cleanHost.length + cleanBase.length + extra.length + 2)
+            sb.append(cleanHost).append(cleanBase)
+            if (extra.isNotBlank()) {
+                val baseHasQuery = cleanBase.contains('?')
+                val extraStartsWithQ = extra.startsWith('?')
+                when {
+                    !baseHasQuery && !extraStartsWithQ -> sb.append('?').append(extra)
+                    baseHasQuery && extraStartsWithQ -> sb.append('&').append(extra.substring(1))
+                    else -> sb.append(extra)
+                }
+            }
+            return sb.toString()
+        }
+
+        /**
+         * Scores a single CDN stream URL candidate:
+         * - Ranks Tier-1 backbone `d1--cn-gotcha*` / `cn-gotcha*` highest
+         * - Ranks cloud CDN nodes (`bilivideo.com` non-mcdn) next
+         * - Demotes P2P `mcdn` nodes dead last
+         */
+        fun scoreCandidate(
+            url: String,
+            host: String,
+            protocolName: String,
+            formatName: String,
+            codecName: String
+        ): ScoredStreamCandidate {
+            val hostDomain = host.trim()
+                .removePrefix("https://")
+                .removePrefix("http://")
+                .substringBefore('/')
+                .lowercase()
+                .ifEmpty {
+                    url.toHttpUrlOrNull()?.host?.lowercase().orEmpty()
+                }
+
+            val isMcdn = hostDomain.contains("mcdn") ||
+                hostDomain.contains("p2p") ||
+                url.contains("mcdn", ignoreCase = true)
+
+            val (tierScore, tierLabel) = when {
+                isMcdn -> -1000 to "P2P"
+                hostDomain.contains("d1--cn-gotcha") -> {
+                    if (backupGotchaMirrorRegex.containsMatchIn(hostDomain)) {
+                        1000 to "主干备用"
+                    } else {
+                        1050 to "主干"
+                    }
+                }
+                hostDomain.contains("cn-gotcha") -> {
+                    if (backupGotchaMirrorRegex.containsMatchIn(hostDomain)) {
+                        920 to "主干备用"
+                    } else {
+                        960 to "主干"
+                    }
+                }
+                hostDomain.contains("ov-gotcha") -> 860 to "海外主干"
+                hostDomain.contains("bilivideo.com") -> 600 to "云端"
+                else -> 300 to "备用"
+            }
+
+            val normFormat = formatName.trim().lowercase()
+            val normProto = protocolName.trim().lowercase()
+            val (streamFormat, formatScore, formatLabel, formatKey) = when {
+                normFormat == "flv" || (!url.contains(".m3u8", ignoreCase = true) && normFormat.isEmpty() && !normProto.contains("hls")) -> {
+                    Quad(StreamFormat.FLV, 80, "FLV", "flv")
+                }
+                normFormat == "fmp4" -> {
+                    Quad(StreamFormat.HLS, 65, "HLS fMP4", "fmp4")
+                }
+                normFormat == "ts" || normProto.contains("hls") || url.contains(".m3u8", ignoreCase = true) -> {
+                    Quad(StreamFormat.HLS, 50, "HLS TS", "ts")
+                }
+                else -> {
+                    val fmt = if (url.contains(".m3u8", ignoreCase = true)) StreamFormat.HLS else StreamFormat.FLV
+                    val lbl = if (fmt == StreamFormat.HLS) "HLS" else "FLV"
+                    Quad(fmt, 40, lbl, lbl.lowercase())
+                }
+            }
+
+            val normCodec = codecName.trim().lowercase()
+            val (codecScore, codecLabel, codecKey) = when (normCodec) {
+                "avc", "" -> Triple(30, "", "avc")
+                "hevc" -> Triple(10, " HEVC", "hevc")
+                else -> Triple(0, " ${normCodec.uppercase()}", normCodec)
+            }
+
+            return ScoredStreamCandidate(
+                url = url,
+                hostDomain = hostDomain,
+                tierLabel = tierLabel,
+                format = streamFormat,
+                formatLabel = formatLabel,
+                formatKey = formatKey,
+                codecKey = codecKey,
+                codecLabel = codecLabel,
+                score = tierScore + formatScore + codecScore
+            )
+        }
+
+        internal fun buildRankedCandidates(
+            entries: List<RawPlayUrlEntry>,
+            headers: Map<String, String>
+        ): List<StreamCandidateUrl> {
+            if (entries.isEmpty()) return emptyList()
+
+            val uniqueByUrl = ArrayList<ScoredStreamCandidate>(entries.size)
+            val seenUrls = HashSet<String>(entries.size)
+            for (entry in entries) {
+                if (seenUrls.add(entry.url)) {
+                    uniqueByUrl.add(
+                        scoreCandidate(
+                            url = entry.url,
+                            host = entry.host,
+                            protocolName = entry.protocolName,
+                            formatName = entry.formatName,
+                            codecName = entry.codecName
+                        )
+                    )
+                }
+            }
+
+            val sorted = uniqueByUrl.sortedByDescending { it.score }
+            val usedLineIds = HashSet<String>(sorted.size)
+
+            return sorted.mapIndexed { index, scored ->
+                val lineNumber = index + 1
+                var lineId = "${scored.hostDomain}_${scored.formatKey}_${scored.codecKey}"
+                if (!usedLineIds.add(lineId)) {
+                    lineId = "${lineId}_$lineNumber"
+                    usedLineIds.add(lineId)
+                }
+                val lineName = "线路 $lineNumber · ${scored.tierLabel} ${scored.formatLabel}${scored.codecLabel}"
+                val line = StreamLine(
+                    id = lineId,
+                    name = lineName,
+                    cdnTag = scored.hostDomain
+                )
+                StreamCandidateUrl(
+                    line = line,
+                    url = scored.url,
+                    format = scored.format,
+                    headers = headers
+                )
+            }
+        }
+
+        private data class Quad<A, B, C, D>(
+            val first: A,
+            val second: B,
+            val third: C,
+            val fourth: D
+        )
+    }
+}
