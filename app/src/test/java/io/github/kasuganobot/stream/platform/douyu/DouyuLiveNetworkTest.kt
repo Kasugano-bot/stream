@@ -15,6 +15,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeFalse
 import org.junit.Test
 import java.io.InputStream
 
@@ -24,6 +25,10 @@ class DouyuLiveNetworkTest {
 
     @Test
     fun `live Douyu APIs stream FLV magic bytes and raw TCP danmaku end-to-end`() = runBlocking {
+        assumeFalse(
+            "Skip live domestic CDN probe on overseas GitHub Actions runner unless RUN_LIVE_TESTS=true",
+            System.getenv("GITHUB_ACTIONS") == "true" && System.getenv("RUN_LIVE_TESTS") != "true"
+        )
         // 1. Popular rooms: japi/weblist/apinc/allpage/6/1
         val popularRooms = extractor.getPopularRooms(page = 1).getOrThrow()
         assertTrue("Expected non-empty Douyu popular rooms", popularRooms.isNotEmpty())

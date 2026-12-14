@@ -19,6 +19,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeFalse
 import org.junit.Test
 import java.util.Collections
 
@@ -41,6 +42,10 @@ class BilibiliLiveNetworkVerificationTest {
 
     @Test
     fun `live Bilibili APIs stream reachability and Danmaku WebSocket handshake succeed end to end`() = runBlocking {
+        assumeFalse(
+            "Skip live domestic CDN probe on overseas GitHub Actions runner unless RUN_LIVE_TESTS=true",
+            System.getenv("GITHUB_ACTIONS") == "true" && System.getenv("RUN_LIVE_TESTS") != "true"
+        )
         val authStore = InMemoryAuthStore()
         val extractor = BilibiliExtractor(authStore = authStore)
 

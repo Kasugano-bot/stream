@@ -1,0 +1,899 @@
+package io.github.kasuganobot.stream.di
+
+import android.content.Context
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Modifier
+import io.github.kasuganobot.stream.BuildConfig
+import io.github.kasuganobot.stream.core.model.AppPreferences
+import io.github.kasuganobot.stream.core.model.DanmakuConfig
+import io.github.kasuganobot.stream.core.model.DanmakuEvent
+import io.github.kasuganobot.stream.core.model.DanmakuMessage
+import io.github.kasuganobot.stream.core.model.DecodeMode
+import io.github.kasuganobot.stream.core.model.LiveCategory
+import io.github.kasuganobot.stream.core.model.LiveCategoryGroup
+import io.github.kasuganobot.stream.core.model.LiveRoom
+import io.github.kasuganobot.stream.core.model.LiveStatus
+import io.github.kasuganobot.stream.core.model.Platform
+import io.github.kasuganobot.stream.core.model.PlayableStream
+import io.github.kasuganobot.stream.core.model.RecordedVideoItem
+import io.github.kasuganobot.stream.core.model.RecordingState
+import io.github.kasuganobot.stream.core.model.ReleaseUpdateInfo
+import io.github.kasuganobot.stream.core.model.StreamLine
+import io.github.kasuganobot.stream.core.model.StreamQuality
+import io.github.kasuganobot.stream.core.model.VideoAspectMode
+import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.platform.DanmakuClient
+import io.github.kasuganobot.stream.core.platform.LivePlatformRegistry
+import io.github.kasuganobot.stream.core.platform.QrLoginCapable
+import io.github.kasuganobot.stream.core.platform.QrLoginSession
+import io.github.kasuganobot.stream.core.platform.QrPollStatus
+import io.github.kasuganobot.stream.danmaku.DanmakuStage
+import io.github.kasuganobot.stream.data.AppPreferencesRepository
+import io.github.kasuganobot.stream.data.BackupManager
+import io.github.kasuganobot.stream.data.UserLibraryRepository
+import io.github.kasuganobot.stream.platform.bilibili.BilibiliExtractor
+import io.github.kasuganobot.stream.platform.douyu.DouyuExtractor
+import io.github.kasuganobot.stream.platform.huya.HuyaExtractor
+import io.github.kasuganobot.stream.player.LiveVideoSurface
+import io.github.kasuganobot.stream.player.StreamPlayerController
+import io.github.kasuganobot.stream.recorder.LiveStreamRecorder
+import io.github.kasuganobot.stream.ui.LiveRoomUiState
+import io.github.kasuganobot.stream.ui.StreamUiBridge
+import io.github.kasuganobot.stream.ui.UiUpdateState
+import io.github.kasuganobot.stream.updater.GithubReleaseUpdater
+import io.github.kasuganobot.stream.updater.UpdateDownloadState
+import java.io.File
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+class RealStreamUiBridge(
+    context: Context
+) : StreamUiBridge {
+
+    private val appContext: Context = context.applicationContext
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    val prefsRepo = AppPreferencesRepository(appContext)
+    val libraryRepo = UserLibraryRepository(appContext)
+    val backupManager = BackupManager(prefsRepo, libraryRepo)
+    val updater = GithubReleaseUpdater(appContext, NetworkClientFactory.apiClient)
+
+    val bilibiliExtractor = BilibiliExtractor(prefsRepo, NetworkClientFactory.apiClient)
+    val huyaExtractor = HuyaExtractor(prefsRepo, NetworkClientFactory.apiClient)
+    val douyuExtractor = DouyuExtractor(prefsRepo, NetworkClientFactory.apiClient)
+
+    val registry = LivePlatformRegistry(
+        listOf(bilibiliExtractor, huyaExtractor, douyuExtractor)
+    )
+
+    val playerController = StreamPlayerController(appContext, NetworkClientFactory.streamCallFactory)
+    val streamRecorder = LiveStreamRecorder(appContext, NetworkClientFactory.streamCallFactory)
+
+    override val preferences: StateFlow<AppPreferences> = prefsRepo.preferencesFlow
+    override val platformCookies: StateFlow<Map<Platform, String>> = prefsRepo.cookiesFlow
+    override val followedRooms: StateFlow<List<LiveRoom>> = libraryRepo.followedRooms
+    override val favoriteCategories: StateFlow<List<LiveCategory>> = libraryRepo.favoriteCategories
+    override val watchHistory: StateFlow<List<LiveRoom>> = libraryRepo.watchHistory
+    override val searchHistory: StateFlow<List<String>> = libraryRepo.searchHistory
+    override val recordings: StateFlow<List<RecordedVideoItem>> = libraryRepo.recordings
+
+    private val _liveRoomState = MutableStateFlow(
+        LiveRoomUiState(decodeMode = prefsRepo.preferencesFlow.value.decodeMode)
+    )
+    override val liveRoomState: StateFlow<LiveRoomUiState> = _liveRoomState.asStateFlow()
+
+    private val _danmakuBus = MutableSharedFlow<DanmakuMessage>(
+        replay = 0,
+        extraBufferCapacity = 256,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
+    override val incomingDanmakuFlow: Flow<DanmakuMessage> = _danmakuBus.asSharedFlow()
+
+    private val _updateState = MutableStateFlow<UiUpdateState>(UiUpdateState.Idle)
+    override val updateState: StateFlow<UiUpdateState> = _updateState.asStateFlow()
+
+    //Callbacks bound by MainActivity for Activity-scoped actions (PiP, high refresh rate, install Intent)
+    @Volatile
+    var onApplyHighRefreshRate: ((Boolean) -> Unit)? = null
+
+    @Volatile
+    var onEnterPiP: (() -> Unit)? = null
+
+    @Volatile
+    var onLaunchIntent: ((android.content.Intent) -> Unit)? = null
+
+    private var roomSessionJob: Job? = null
+    private var streamResolveJob: Job? = null
+    private var danmakuSessionJob: Job? = null
+    private var activeDanmakuClient: DanmakuClient? = null
+    private var persistedRecordingIds = HashSet<String>()
+
+    override val videoAndDanmakuContent: @androidx.compose.runtime.Composable (Modifier) -> Unit = { modifier ->
+        val prefs by preferences.collectAsState()
+        val roomState by liveRoomState.collectAsState()
+        Box(modifier = modifier) {
+            LiveVideoSurface(
+                controller = playerController,
+                modifier = Modifier.fillMaxSize()
+            )
+            DanmakuStage(
+                messages = incomingDanmakuFlow,
+                config = prefs.danmakuConfig,
+                isPaused = !roomState.isPlaying || roomState.isInPictureInPicture,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+    }
+
+    init {
+        // Sync initial decode mode from persisted user preferences
+        playerController.setDecodeMode(prefsRepo.preferencesFlow.value.decodeMode)
+
+        // Mirror player controller reactive state into LiveRoomUiState
+        appScope.launch {
+            playerController.isPlaying.collect { playing ->
+                _liveRoomState.update { it.copy(isPlaying = playing) }
+            }
+        }
+        appScope.launch {
+            playerController.isBuffering.collect { buffering ->
+                _liveRoomState.update { it.copy(isBuffering = buffering) }
+            }
+        }
+        appScope.launch {
+            playerController.playerError.collect { err ->
+                _liveRoomState.update { it.copy(errorMessage = err) }
+            }
+        }
+        appScope.launch {
+            playerController.videoSize.collect { size ->
+                _liveRoomState.update { it.copy(videoSize = size) }
+            }
+        }
+        appScope.launch {
+            playerController.decodeMode.collect { mode ->
+                _liveRoomState.update { it.copy(decodeMode = mode) }
+            }
+        }
+        appScope.launch {
+            playerController.activeVideoDecoderName.collect { codec ->
+                _liveRoomState.update { it.copy(activeVideoDecoderName = codec) }
+            }
+        }
+        appScope.launch {
+            playerController.isSoftwareDecodingActive.collect { soft ->
+                _liveRoomState.update { it.copy(isSoftwareDecodingActive = soft) }
+            }
+        }
+        appScope.launch {
+            playerController.aspectMode.collect { aspect ->
+                _liveRoomState.update { it.copy(aspectMode = aspect) }
+            }
+        }
+        appScope.launch {
+            playerController.sleepTimerRemainingSec.collect { rem ->
+                _liveRoomState.update { it.copy(sleepTimerRemainingSec = rem) }
+            }
+        }
+        appScope.launch {
+            playerController.currentStream.collect { activeStream ->
+                if (activeStream != null) {
+                    _liveRoomState.update { state ->
+                        if (state.room != null) state.copy(stream = activeStream) else state
+                    }
+                }
+            }
+        }
+
+        // Mirror recorder state and auto-persist completed recordings into UserLibraryRepository
+        appScope.launch {
+            streamRecorder.state.collect { recState ->
+                _liveRoomState.update { it.copy(recordingState = recState) }
+                if (recState is RecordingState.Saved && persistedRecordingIds.add(recState.item.id)) {
+                    libraryRepo.addRecording(recState.item)
+                }
+            }
+        }
+
+        // Mirror GitHub Release updater state into UI contract
+        appScope.launch {
+            updater.state.collect { st ->
+                _updateState.value = when (st) {
+                    is UpdateDownloadState.Idle -> UiUpdateState.Idle
+                    is UpdateDownloadState.Checking -> UiUpdateState.Checking
+                    is UpdateDownloadState.UpToDate -> UiUpdateState.UpToDate(st.version)
+                    is UpdateDownloadState.Available -> UiUpdateState.Available(st.info)
+                    is UpdateDownloadState.Downloading -> UiUpdateState.Downloading(
+                        info = st.info,
+                        bytesRead = st.bytesRead,
+                        totalBytes = st.totalBytes,
+                        progress = st.progress
+                    )
+                    is UpdateDownloadState.ReadyToInstall -> UiUpdateState.ReadyToInstall(
+                        info = st.info,
+                        apkFilePath = st.apkFile.absolutePath
+                    )
+                    is UpdateDownloadState.Error -> UiUpdateState.Error(
+                        message = st.message,
+                        isPrivateOrNotFound = st.isPrivateOrNotFound
+                    )
+                }
+            }
+        }
+
+        // Periodic followed-rooms live status polling
+        appScope.launch {
+            prefsRepo.preferencesFlow
+                .map { it.favoritesRefreshIntervalSec.coerceIn(15, 300) }
+                .distinctUntilChanged()
+                .collectLatest { intervalSec ->
+                    while (isActive) {
+                        if (libraryRepo.followedRooms.value.isNotEmpty()) {
+                            runCatching { refreshFollowedRooms() }
+                        }
+                        delay(intervalSec * 1000L)
+                    }
+                }
+        }
+
+        // Optional silent startup GitHub update check when enabled
+        appScope.launch {
+            prefsRepo.awaitLoaded()
+            val prefs = prefsRepo.preferencesFlow.value
+            if (prefs.autoCheckUpdate) {
+                delay(2500L)
+                val owner = prefs.githubOwner.ifBlank { BuildConfig.GITHUB_OWNER }
+                val repo = prefs.githubRepo.ifBlank { BuildConfig.GITHUB_REPO }
+                // Silent check: only surface Available banner, don't nag on private-repo 404 at startup
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        val tempUpdater = GithubReleaseUpdater(appContext, NetworkClientFactory.apiClient)
+                        val res = tempUpdater.checkForUpdate(owner, repo, prefs.githubToken)
+                        res.getOrNull()?.takeIf { it.hasUpdate }?.let { available ->
+                            _updateState.value = UiUpdateState.Available(available)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun setPictureInPictureState(inPiP: Boolean) {
+        _liveRoomState.update { it.copy(isInPictureInPicture = inPiP) }
+    }
+
+    fun onAppBackgrounded(inPiP: Boolean) {
+        if (!inPiP && !preferences.value.backgroundPlay) {
+            playerController.pause()
+        }
+    }
+
+    private fun annotateFollowState(rooms: List<LiveRoom>): List<LiveRoom> {
+        return rooms.map { room ->
+            val followed = libraryRepo.isFollowed(room.platform, room.roomId) ||
+                libraryRepo.isFollowed(room.platform, room.realRoomId)
+            val pinned = libraryRepo.isPinned(room.platform, room.roomId) ||
+                libraryRepo.isPinned(room.platform, room.realRoomId)
+            if (room.isFollowed == followed && room.isPinned == pinned) {
+                room
+            } else {
+                room.copy(isFollowed = followed, isPinned = pinned)
+            }
+        }
+    }
+
+    override suspend fun loadExploreRooms(platform: Platform?, page: Int): Result<List<LiveRoom>> =
+        withContext(Dispatchers.IO) {
+            if (platform == null) {
+                runCatching {
+                    val rooms = registry.getAggregatedPopularRooms(page)
+                    annotateFollowState(rooms)
+                }
+            } else {
+                registry.get(platform).getPopularRooms(page).map { annotateFollowState(it) }
+            }
+        }
+
+    override suspend fun loadCategories(platform: Platform): Result<List<LiveCategoryGroup>> =
+        withContext(Dispatchers.IO) {
+            registry.get(platform).getCategories()
+        }
+
+    override suspend fun loadCategoryRooms(category: LiveCategory, page: Int): Result<List<LiveRoom>> =
+        withContext(Dispatchers.IO) {
+            registry.get(category.platform).getCategoryRooms(category, page).map { annotateFollowState(it) }
+        }
+
+    override suspend fun searchAllPlatforms(
+        keyword: String,
+        page: Int
+    ): Result<Map<Platform, List<LiveRoom>>> = withContext(Dispatchers.IO) {
+        runCatching {
+            registry.searchAllPlatforms(keyword, page).mapValues { (_, list) ->
+                annotateFollowState(list)
+            }
+        }
+    }
+
+    override suspend fun searchPlatform(
+        platform: Platform,
+        keyword: String,
+        page: Int
+    ): Result<List<LiveRoom>> = withContext(Dispatchers.IO) {
+        registry.get(platform).searchRooms(keyword, page).map { annotateFollowState(it) }
+    }
+
+    override suspend fun fetchRoomDetail(platform: Platform, roomId: String): Result<LiveRoom> =
+        withContext(Dispatchers.IO) {
+            registry.get(platform).getRoomDetail(roomId).map { room ->
+                annotateFollowState(listOf(room)).first()
+            }
+        }
+
+    override suspend fun refreshFollowedRooms(): Result<List<LiveRoom>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val saved = libraryRepo.followedRooms.value
+                if (saved.isEmpty()) return@runCatching emptyList()
+                val refreshed = registry.refreshRoomsStatus(saved, concurrency = 6)
+                libraryRepo.updateRefreshedRooms(refreshed)
+                libraryRepo.followedRooms.value
+            }
+        }
+
+    override fun toggleFollow(room: LiveRoom) {
+        appScope.launch {
+            val nowFollowed = libraryRepo.toggleFollow(room)
+            _liveRoomState.update { st ->
+                val active = st.room
+                if (active != null && active.platform == room.platform &&
+                    (active.roomId == room.roomId || active.realRoomId == room.realRoomId)
+                ) {
+                    st.copy(room = active.copy(isFollowed = nowFollowed))
+                } else {
+                    st
+                }
+            }
+        }
+    }
+
+    override fun togglePinRoom(platform: Platform, roomId: String) {
+        appScope.launch {
+            val nowPinned = libraryRepo.togglePin(platform, roomId)
+            _liveRoomState.update { st ->
+                val active = st.room
+                if (active != null && active.platform == platform &&
+                    (active.roomId == roomId || active.realRoomId == roomId)
+                ) {
+                    st.copy(room = active.copy(isPinned = nowPinned))
+                } else {
+                    st
+                }
+            }
+        }
+    }
+
+    override fun toggleFavoriteCategory(category: LiveCategory) {
+        appScope.launch {
+            libraryRepo.toggleFavoriteCategory(category)
+        }
+    }
+
+    override fun clearWatchHistory() {
+        appScope.launch {
+            libraryRepo.clearHistory()
+        }
+    }
+
+    override fun addSearchQuery(query: String) {
+        appScope.launch {
+            libraryRepo.addSearchQuery(query)
+        }
+    }
+
+    override fun removeSearchQuery(query: String) {
+        appScope.launch {
+            libraryRepo.removeSearchQuery(query)
+        }
+    }
+
+    override fun clearSearchHistory() {
+        appScope.launch {
+            libraryRepo.clearSearchHistory()
+        }
+    }
+
+    override fun deleteRecording(item: RecordedVideoItem) {
+        appScope.launch {
+            libraryRepo.deleteRecording(appContext, item)
+        }
+    }
+
+    override fun openLiveRoom(platform: Platform, roomId: String, initialRoom: LiveRoom?) {
+        val cleanId = roomId.trim()
+        if (cleanId.isEmpty()) return
+
+        // Stop any previous room playback, recording, and danmaku cleanly
+        roomSessionJob?.cancel()
+        streamResolveJob?.cancel()
+        stopDanmakuSession()
+        if (streamRecorder.isRecording) {
+            appScope.launch(Dispatchers.IO) {
+                streamRecorder.stopRecording()?.let { item ->
+                    if (persistedRecordingIds.add(item.id)) {
+                        libraryRepo.addRecording(item)
+                    }
+                }
+                streamRecorder.resetState()
+            }
+        } else {
+            streamRecorder.resetState()
+        }
+        playerController.stop()
+
+        val placeholder = initialRoom ?: LiveRoom(
+            platform = platform,
+            roomId = cleanId,
+            realRoomId = cleanId,
+            title = "${platform.shortName} 直播间 #$cleanId",
+            streamerName = "加载中..."
+        )
+
+        val prefDecode = preferences.value.decodeMode
+        playerController.setDecodeMode(prefDecode)
+
+        _liveRoomState.value = LiveRoomUiState(
+            room = placeholder,
+            isLoadingRoom = true,
+            isResolvingStream = true,
+            decodeMode = prefDecode,
+            aspectMode = playerController.aspectMode.value,
+            sleepTimerRemainingSec = playerController.sleepTimerRemainingSec.value
+        )
+
+        roomSessionJob = appScope.launch {
+            val extractor = registry.get(platform)
+            val detailResult = withContext(Dispatchers.IO) {
+                extractor.getRoomDetail(cleanId)
+            }
+
+            val resolvedRoom = detailResult.getOrElse { err ->
+                if (initialRoom == null) {
+                    _liveRoomState.update {
+                        it.copy(
+                            isLoadingRoom = false,
+                            isResolvingStream = false,
+                            errorMessage = "获取直播间信息失败：${err.message ?: "网络异常"}"
+                        )
+                    }
+                    return@launch
+                }
+                initialRoom
+            }.let { fresh ->
+                fresh.copy(
+                    isFollowed = libraryRepo.isFollowed(platform, fresh.roomId) ||
+                        libraryRepo.isFollowed(platform, fresh.realRoomId),
+                    isPinned = libraryRepo.isPinned(platform, fresh.roomId) ||
+                        libraryRepo.isPinned(platform, fresh.realRoomId)
+                )
+            }
+
+            _liveRoomState.update {
+                it.copy(
+                    room = resolvedRoom,
+                    isLoadingRoom = false,
+                    livePopularity = resolvedRoom.viewerCount
+                )
+            }
+
+            // Record into Watch History
+            appScope.launch {
+                libraryRepo.recordWatch(resolvedRoom)
+            }
+
+            if (resolvedRoom.status == LiveStatus.OFFLINE) {
+                _liveRoomState.update {
+                    it.copy(
+                        isResolvingStream = false,
+                        errorMessage = "主播当前未开播"
+                    )
+                }
+                return@launch
+            }
+
+            // Connect real-time Danmaku session in parallel with stream URL resolution
+            startDanmakuSession(resolvedRoom)
+
+            // Resolve playable stream for user's preferred quality rank
+            resolveAndPlayStream(
+                room = resolvedRoom,
+                preferredQualityId = null,
+                preferredLineId = null,
+                applyRankPreference = true
+            )
+        }
+    }
+
+    private fun resolveAndPlayStream(
+        room: LiveRoom,
+        preferredQualityId: String?,
+        preferredLineId: String?,
+        applyRankPreference: Boolean = false
+    ) {
+        streamResolveJob?.cancel()
+        _liveRoomState.update { it.copy(isResolvingStream = true, errorMessage = null) }
+
+        streamResolveJob = appScope.launch {
+            val extractor = registry.get(room.platform)
+            val targetId = room.realRoomId.ifBlank { room.roomId }
+
+            var streamResult = withContext(Dispatchers.IO) {
+                extractor.resolvePlayableStream(
+                    roomId = targetId,
+                    preferredQualityId = preferredQualityId,
+                    preferredLineId = preferredLineId
+                )
+            }
+
+            // Apply preferred quality rank (0=原画/最高, 1=蓝光, 2=超清, 3=流畅) if user didn't pick highest
+            val rank = preferences.value.preferredQualityRank
+            if (applyRankPreference && rank > 0 && preferredQualityId == null) {
+                val initial = streamResult.getOrNull()
+                if (initial != null && initial.qualities.size > 1) {
+                    val chosenQuality = initial.qualities[rank.coerceAtMost(initial.qualities.lastIndex)]
+                    if (chosenQuality.id != initial.currentQuality.id) {
+                        val rankedResult = withContext(Dispatchers.IO) {
+                            extractor.resolvePlayableStream(
+                                roomId = targetId,
+                                preferredQualityId = chosenQuality.id,
+                                preferredLineId = preferredLineId
+                            )
+                        }
+                        if (rankedResult.isSuccess) {
+                            streamResult = rankedResult
+                        }
+                    }
+                }
+            }
+
+            streamResult.fold(
+                onSuccess = { playable ->
+                    _liveRoomState.update {
+                        it.copy(
+                            stream = playable,
+                            isResolvingStream = false,
+                            errorMessage = null
+                        )
+                    }
+                    playerController.playStream(
+                        stream = playable,
+                        onRenewStream = {
+                            val active = _liveRoomState.value.stream ?: playable
+                            extractor.resolvePlayableStream(
+                                roomId = targetId,
+                                preferredQualityId = active.currentQuality.id,
+                                preferredLineId = active.currentLine.id
+                            ).getOrNull()
+                        }
+                    )
+                },
+                onFailure = { err ->
+                    _liveRoomState.update {
+                        it.copy(
+                            isResolvingStream = false,
+                            errorMessage = "解析直播流失败：${err.message ?: "请尝试切换线路或登录账号"}"
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    private fun startDanmakuSession(room: LiveRoom) {
+        stopDanmakuSession()
+        val client = registry.get(room.platform).createDanmakuClient(room)
+        activeDanmakuClient = client
+
+        danmakuSessionJob = appScope.launch {
+            launch {
+                client.events.collect { event ->
+                    when (event) {
+                        is DanmakuEvent.Connected -> {
+                            _liveRoomState.update { it.copy(danmakuConnected = true) }
+                        }
+                        is DanmakuEvent.Disconnected -> {
+                            _liveRoomState.update { it.copy(danmakuConnected = false) }
+                        }
+                        is DanmakuEvent.Popularity -> {
+                            if (event.count > 0L) {
+                                _liveRoomState.update { it.copy(livePopularity = event.count) }
+                            }
+                        }
+                        is DanmakuEvent.Message -> {
+                            _danmakuBus.tryEmit(event.message)
+                            _liveRoomState.update { current ->
+                                val nextList = if (current.chatMessages.size >= 300) {
+                                    current.chatMessages.drop(current.chatMessages.size - 299) + event.message
+                                } else {
+                                    current.chatMessages + event.message
+                                }
+                                current.copy(chatMessages = nextList)
+                            }
+                        }
+                        is DanmakuEvent.Error -> {
+                            // Keep stream playing cleanly even if chat reconnects
+                        }
+                    }
+                }
+            }
+            withContext(Dispatchers.IO) {
+                client.connect()
+            }
+        }
+    }
+
+    private fun stopDanmakuSession() {
+        danmakuSessionJob?.cancel()
+        danmakuSessionJob = null
+        val oldClient = activeDanmakuClient
+        activeDanmakuClient = null
+        if (oldClient != null) {
+            appScope.launch(Dispatchers.IO) {
+                runCatching { oldClient.disconnect() }
+            }
+        }
+    }
+
+    override fun closeLiveRoom() {
+        roomSessionJob?.cancel()
+        streamResolveJob?.cancel()
+        stopDanmakuSession()
+        if (streamRecorder.isRecording) {
+            appScope.launch(Dispatchers.IO) {
+                streamRecorder.stopRecording()?.let { item ->
+                    if (persistedRecordingIds.add(item.id)) {
+                        libraryRepo.addRecording(item)
+                    }
+                }
+                streamRecorder.resetState()
+            }
+        } else {
+            streamRecorder.resetState()
+        }
+        playerController.stop()
+        _liveRoomState.value = LiveRoomUiState(decodeMode = preferences.value.decodeMode)
+    }
+
+    override fun togglePlayPause() {
+        playerController.togglePlayPause()
+    }
+
+    override fun reloadStream() {
+        val currentRoom = _liveRoomState.value.room ?: return
+        val currentStream = _liveRoomState.value.stream
+        resolveAndPlayStream(
+            room = currentRoom,
+            preferredQualityId = currentStream?.currentQuality?.id,
+            preferredLineId = currentStream?.currentLine?.id
+        )
+    }
+
+    override fun selectQuality(quality: StreamQuality) {
+        val currentRoom = _liveRoomState.value.room ?: return
+        val currentStream = _liveRoomState.value.stream
+        resolveAndPlayStream(
+            room = currentRoom,
+            preferredQualityId = quality.id,
+            preferredLineId = currentStream?.currentLine?.id
+        )
+    }
+
+    override fun selectLine(line: StreamLine) {
+        val currentRoom = _liveRoomState.value.room ?: return
+        val currentStream = _liveRoomState.value.stream
+        // Fast path: if candidateUrls already has a signed URL for this line at the current quality, switch directly or re-resolve
+        val candidate = currentStream?.candidateUrls?.firstOrNull { it.line.id == line.id }
+        if (currentStream != null && candidate != null && currentRoom.platform != Platform.DOUYU) {
+            val reorderedCandidates = listOf(candidate) + currentStream.candidateUrls.filterNot { it.line.id == line.id }
+            val updatedStream = currentStream.copy(
+                currentLine = line,
+                url = candidate.url,
+                format = candidate.format,
+                headers = currentStream.headers + candidate.headers,
+                candidateUrls = reorderedCandidates
+            )
+            _liveRoomState.update { it.copy(stream = updatedStream, errorMessage = null) }
+            val extractor = registry.get(currentRoom.platform)
+            val targetId = currentRoom.realRoomId.ifBlank { currentRoom.roomId }
+            playerController.playStream(
+                stream = updatedStream,
+                onRenewStream = {
+                    extractor.resolvePlayableStream(
+                        roomId = targetId,
+                        preferredQualityId = updatedStream.currentQuality.id,
+                        preferredLineId = updatedStream.currentLine.id
+                    ).getOrNull()
+                }
+            )
+        } else {
+            resolveAndPlayStream(
+                room = currentRoom,
+                preferredQualityId = currentStream?.currentQuality?.id,
+                preferredLineId = line.id
+            )
+        }
+    }
+
+    override fun setDecodeMode(mode: DecodeMode) {
+        playerController.setDecodeMode(mode)
+        appScope.launch {
+            prefsRepo.updatePreferences { it.copy(decodeMode = mode) }
+        }
+    }
+
+    override fun setAspectMode(mode: VideoAspectMode) {
+        playerController.setAspectMode(mode)
+    }
+
+    override fun setSleepTimer(minutes: Int?) {
+        if (minutes == null || minutes <= 0) {
+            playerController.cancelSleepTimer()
+        } else {
+            playerController.setSleepTimer(minutes)
+        }
+    }
+
+    override fun toggleRecording() {
+        val room = _liveRoomState.value.room ?: return
+        val stream = _liveRoomState.value.stream ?: return
+
+        if (streamRecorder.isRecording) {
+            appScope.launch(Dispatchers.IO) {
+                val saved = streamRecorder.stopRecording()
+                if (saved != null && persistedRecordingIds.add(saved.id)) {
+                    libraryRepo.addRecording(saved)
+                }
+            }
+        } else {
+            val extractor = registry.get(room.platform)
+            val targetId = room.realRoomId.ifBlank { room.roomId }
+            streamRecorder.startRecording(
+                room = room,
+                stream = stream,
+                streamRenewer = {
+                    val active = _liveRoomState.value.stream ?: stream
+                    extractor.resolvePlayableStream(
+                        roomId = targetId,
+                        preferredQualityId = active.currentQuality.id,
+                        preferredLineId = active.currentLine.id
+                    ).getOrNull()
+                }
+            )
+        }
+    }
+
+    override fun enterPictureInPicture() {
+        onEnterPiP?.invoke()
+    }
+
+    override fun updatePreferences(transform: (AppPreferences) -> AppPreferences) {
+        appScope.launch {
+            val previousDecode = prefsRepo.preferencesFlow.value.decodeMode
+            val previousHighRefresh = prefsRepo.preferencesFlow.value.highRefreshRate
+            prefsRepo.updatePreferences(transform)
+            val updated = prefsRepo.preferencesFlow.value
+            if (updated.decodeMode != previousDecode) {
+                playerController.setDecodeMode(updated.decodeMode)
+            }
+            if (updated.highRefreshRate != previousHighRefresh) {
+                onApplyHighRefreshRate?.invoke(updated.highRefreshRate)
+            }
+        }
+    }
+
+    override fun updateDanmakuConfig(transform: (DanmakuConfig) -> DanmakuConfig) {
+        appScope.launch {
+            prefsRepo.updateDanmakuConfig(transform)
+        }
+    }
+
+    override fun applyHighRefreshRate(enabled: Boolean) {
+        onApplyHighRefreshRate?.invoke(enabled)
+    }
+
+    override suspend fun savePlatformCookie(platform: Platform, cookie: String) {
+        prefsRepo.setCookie(platform, cookie)
+    }
+
+    override suspend fun clearPlatformCookie(platform: Platform) {
+        prefsRepo.clearCookie(platform)
+    }
+
+    override fun supportsQrLogin(platform: Platform): Boolean {
+        return registry.get(platform) is QrLoginCapable
+    }
+
+    override suspend fun createQrLoginSession(platform: Platform): Result<QrLoginSession> =
+        withContext(Dispatchers.IO) {
+            val qrCapable = registry.get(platform) as? QrLoginCapable
+                ?: return@withContext Result.failure(UnsupportedOperationException("${platform.displayName}暂不支持扫码登录，请使用网页登录"))
+            qrCapable.createQrLoginSession()
+        }
+
+    override suspend fun pollQrLoginSession(
+        platform: Platform,
+        session: QrLoginSession
+    ): Result<QrPollStatus> = withContext(Dispatchers.IO) {
+        val qrCapable = registry.get(platform) as? QrLoginCapable
+            ?: return@withContext Result.failure(UnsupportedOperationException("${platform.displayName}暂不支持扫码登录"))
+        val res = qrCapable.pollQrLoginSession(session)
+        res.getOrNull()?.let { status ->
+            if (status is QrPollStatus.Success && status.cookie.isNotBlank()) {
+                prefsRepo.setCookie(platform, status.cookie)
+            }
+        }
+        res
+    }
+
+    override suspend fun exportBackupJson(): Result<String> = withContext(Dispatchers.IO) {
+        runCatching { backupManager.exportBackupJson() }
+    }
+
+    override suspend fun importBackupJson(jsonString: String): Result<Int> =
+        withContext(Dispatchers.IO) {
+            backupManager.importBackupJson(jsonString)
+        }
+
+    override fun checkForUpdate(githubToken: String) {
+        appScope.launch {
+            val prefs = preferences.value
+            val token = githubToken.ifBlank { prefs.githubToken }
+            if (githubToken.isNotBlank() && githubToken != prefs.githubToken) {
+                prefsRepo.updatePreferences { it.copy(githubToken = githubToken.trim()) }
+            }
+            val owner = prefs.githubOwner.ifBlank { BuildConfig.GITHUB_OWNER }
+            val repo = prefs.githubRepo.ifBlank { BuildConfig.GITHUB_REPO }
+            updater.checkForUpdate(owner = owner, repo = repo, githubToken = token)
+        }
+    }
+
+    override fun downloadUpdate(info: ReleaseUpdateInfo, githubToken: String) {
+        appScope.launch {
+            val prefs = preferences.value
+            val token = githubToken.ifBlank { prefs.githubToken }
+            updater.downloadUpdate(info = info, githubToken = token)
+        }
+    }
+
+    override fun installUpdate(apkFilePath: String) {
+        val apkFile = File(apkFilePath)
+        if (!apkFile.exists()) return
+        val intent = updater.installApk(apkFile)
+        val launcher = onLaunchIntent
+        if (launcher != null) {
+            launcher(intent)
+        } else {
+            appContext.startActivity(intent)
+        }
+    }
+}
