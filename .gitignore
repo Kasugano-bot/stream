@@ -1,0 +1,23 @@
+# Android / Gradle
+.gradle/
+build/
+*/build/
+local.properties
+*.iml
+.idea/
+.DS_Store
+captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# Keystore secrets (release signing uses env vars or untracked keystore)
+*.jks
+*.keystore
+keystore.properties
+
+# Swarm temporary worktrees
+.worktrees/
