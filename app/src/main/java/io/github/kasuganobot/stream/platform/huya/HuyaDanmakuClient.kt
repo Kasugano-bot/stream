@@ -1,0 +1,447 @@
+package io.github.kasuganobot.stream.platform.huya
+
+import io.github.kasuganobot.stream.core.model.DanmakuEvent
+import io.github.kasuganobot.stream.core.model.DanmakuMessage
+import io.github.kasuganobot.stream.core.model.DanmakuType
+import io.github.kasuganobot.stream.core.model.LiveRoom
+import io.github.kasuganobot.stream.core.model.Platform
+import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.platform.DanmakuClient
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okio.ByteString
+import okio.ByteString.Companion.toByteString
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Huya Live Tars binary WebSocket Danmaku client (`wss://cdnws.api.huya.com`).
+ *
+ * Subscribes using 64-bit `lChannelId` via both `WSUserInfo` (`cmdType = 1`) and topic group
+ * registration (`cmdType = 16`, `live:<lChannelId>` & `chat:<lChannelId>`), decoding live chat
+ * messages (`uri == 1400L`) and online popularity (`uri == 8006L`) with a 60-second Tars heartbeat.
+ */
+class HuyaDanmakuClient internal constructor(
+    private val room: LiveRoom,
+    private val httpClient: OkHttpClient = NetworkClientFactory.apiClient,
+    private val wsUrl: String = WS_DANMAKU_URL,
+    private val heartbeatIntervalMs: Long = DEFAULT_HEARTBEAT_INTERVAL_MS,
+    private val roomResolver: (suspend (String) -> HuyaExtractor.HuyaRoomSnapshot)? = null
+) : DanmakuClient {
+
+    constructor(
+        room: LiveRoom,
+        httpClient: OkHttpClient = NetworkClientFactory.apiClient
+    ) : this(
+        room = room,
+        httpClient = httpClient,
+        wsUrl = WS_DANMAKU_URL,
+        heartbeatIntervalMs = DEFAULT_HEARTBEAT_INTERVAL_MS,
+        roomResolver = { roomId -> HuyaExtractor(httpClient = httpClient).fetchRoomSnapshot(roomId) }
+    )
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val _events = MutableSharedFlow<DanmakuEvent>(
+        replay = 0,
+        extraBufferCapacity = 256,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
+    override val events: Flow<DanmakuEvent> = _events.asSharedFlow()
+
+    private val running = AtomicBoolean(false)
+    private val lock = Any()
+
+    @Volatile
+    private var activeWebSocket: WebSocket? = null
+    private var connectJob: Job? = null
+    private var heartbeatJob: Job? = null
+    private var reconnectJob: Job? = null
+    private var reconnectAttempt: Int = 0
+
+    override fun connect() {
+        if (!running.compareAndSet(false, true)) return
+        reconnectAttempt = 0
+        launchConnectionAttempt(delayMs = 0L)
+    }
+
+    override fun disconnect() {
+        val wasRunning = running.getAndSet(false)
+        val socketToClose: WebSocket?
+        synchronized(lock) {
+            connectJob?.cancel()
+            connectJob = null
+            heartbeatJob?.cancel()
+            heartbeatJob = null
+            reconnectJob?.cancel()
+            reconnectJob = null
+            socketToClose = activeWebSocket
+            activeWebSocket = null
+        }
+        socketToClose?.close(1000, "Client disconnect")
+        if (wasRunning) {
+            _events.tryEmit(DanmakuEvent.Disconnected)
+        }
+    }
+
+    private fun launchConnectionAttempt(delayMs: Long) {
+        synchronized(lock) {
+            connectJob?.cancel()
+            connectJob = scope.launch {
+                if (delayMs > 0L) {
+                    delay(delayMs)
+                }
+                if (!running.get()) return@launch
+
+                val subIds = runCatching { resolveSubscriptionIds() }.getOrElse { err ->
+                    _events.tryEmit(
+                        DanmakuEvent.Error("解析虎牙弹幕频道失败: ${err.message ?: "unknown"}")
+                    )
+                    scheduleReconnect()
+                    return@launch
+                }
+
+                if (!running.get()) return@launch
+                openWebSocket(subIds)
+            }
+        }
+    }
+
+    private suspend fun resolveSubscriptionIds(): SubscriptionIds {
+        val extraCh = room.extraData["lChannelId"]?.let { HuyaTarsCodec.parseFlexLong(it) } ?: 0L
+        val extraSubCh = room.extraData["lSubChannelId"]?.let { HuyaTarsCodec.parseFlexLong(it) } ?: 0L
+        val extraYyid = room.extraData["lYyid"]?.let { HuyaTarsCodec.parseFlexLong(it) } ?: 0L
+
+        if (extraCh != 0L) {
+            return SubscriptionIds(
+                lChannelId = extraCh,
+                lSubChannelId = if (extraSubCh != 0L) extraSubCh else extraCh,
+                lYyid = if (extraYyid != 0L) extraYyid else extraCh,
+                initialPopularity = room.viewerCount
+            )
+        }
+
+        val targetId = room.realRoomId.ifBlank { room.roomId }
+        val resolved = roomResolver?.invoke(targetId)
+        if (resolved != null && resolved.lChannelId != 0L) {
+            return SubscriptionIds(
+                lChannelId = resolved.lChannelId,
+                lSubChannelId = if (resolved.lSubChannelId != 0L) resolved.lSubChannelId else resolved.lChannelId,
+                lYyid = if (resolved.lYyid != 0L) resolved.lYyid else resolved.lChannelId,
+                initialPopularity = resolved.room.viewerCount.takeIf { it > 0L } ?: room.viewerCount
+            )
+        }
+
+        val fallbackNumeric = targetId.toLongOrNull() ?: 0L
+        if (fallbackNumeric == 0L) {
+            throw IllegalStateException("无法获取虎牙直播间 lChannelId ($targetId)")
+        }
+        return SubscriptionIds(
+            lChannelId = fallbackNumeric,
+            lSubChannelId = fallbackNumeric,
+            lYyid = fallbackNumeric,
+            initialPopularity = room.viewerCount
+        )
+    }
+
+    private fun openWebSocket(ids: SubscriptionIds) {
+        val request = Request.Builder()
+            .url(wsUrl)
+            .header("User-Agent", NetworkClientFactory.DESKTOP_CHROME_UA)
+            .header("Origin", HuyaAntiCodeSigner.HUYA_WEB_ORIGIN)
+            .build()
+
+        val userInfoReg = encodeUserInfoRegisterCommand(
+            ayyuid = ids.lYyid,
+            lChannelId = ids.lChannelId,
+            lSubChannelId = ids.lSubChannelId
+        ).toByteString()
+        val groupTopicReg = encodeTopicGroupRegisterCommand(
+            lChannelId = ids.lChannelId
+        ).toByteString()
+
+        val ws = httpClient.newWebSocket(
+            request,
+            object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    if (!running.get() || webSocket !== activeWebSocket) {
+                        webSocket.close(1000, "Stale socket")
+                        return
+                    }
+                    reconnectAttempt = 0
+                    webSocket.send(userInfoReg)
+                    webSocket.send(groupTopicReg)
+                    _events.tryEmit(DanmakuEvent.Connected)
+                    if (ids.initialPopularity > 0L) {
+                        _events.tryEmit(DanmakuEvent.Popularity(ids.initialPopularity))
+                    }
+                    startHeartbeat(webSocket)
+                }
+
+                override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                    if (!running.get() || webSocket !== activeWebSocket) return
+                    val parsedEvents = decodeIncomingFrame(bytes.toByteArray())
+                    for (ev in parsedEvents) {
+                        _events.tryEmit(ev)
+                    }
+                }
+
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    webSocket.close(code, reason)
+                }
+
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    if (webSocket !== activeWebSocket) return
+                    stopHeartbeat()
+                    if (running.get()) {
+                        _events.tryEmit(DanmakuEvent.Disconnected)
+                        scheduleReconnect()
+                    }
+                }
+
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    if (webSocket !== activeWebSocket) return
+                    stopHeartbeat()
+                    if (running.get()) {
+                        _events.tryEmit(
+                            DanmakuEvent.Error("虎牙弹幕连接异常: ${t.message ?: t::class.simpleName}")
+                        )
+                        scheduleReconnect()
+                    }
+                }
+            }
+        )
+
+        synchronized(lock) {
+            activeWebSocket?.cancel()
+            activeWebSocket = ws
+        }
+    }
+
+    private fun startHeartbeat(webSocket: WebSocket) {
+        synchronized(lock) {
+            heartbeatJob?.cancel()
+            heartbeatJob = scope.launch {
+                while (isActive && running.get()) {
+                    delay(heartbeatIntervalMs)
+                    if (!running.get() || webSocket !== activeWebSocket) break
+                    val sent = webSocket.send(HEARTBEAT_BYTE_STRING)
+                    if (!sent) break
+                }
+            }
+        }
+    }
+
+    private fun stopHeartbeat() {
+        synchronized(lock) {
+            heartbeatJob?.cancel()
+            heartbeatJob = null
+        }
+    }
+
+    private fun scheduleReconnect() {
+        if (!running.get()) return
+        synchronized(lock) {
+            reconnectJob?.cancel()
+            val shift = reconnectAttempt.coerceAtMost(4)
+            reconnectAttempt++
+            val backoffMs = (2_000L shl shift).coerceAtMost(MAX_RECONNECT_BACKOFF_MS)
+            reconnectJob = scope.launch {
+                launchConnectionAttempt(delayMs = backoffMs)
+            }
+        }
+    }
+
+    private data class SubscriptionIds(
+        val lChannelId: Long,
+        val lSubChannelId: Long,
+        val lYyid: Long,
+        val initialPopularity: Long
+    )
+
+    companion object {
+        const val WS_DANMAKU_URL = "wss://cdnws.api.huya.com"
+        const val DEFAULT_HEARTBEAT_INTERVAL_MS = 60_000L
+        private const val MAX_RECONNECT_BACKOFF_MS = 30_000L
+
+        const val CMD_REGISTER_USER_INFO = 1
+        const val CMD_WUP_HEARTBEAT = 3
+        const val CMD_S2C_MSG_PUSH = 7
+        const val CMD_REGISTER_GROUP = 16
+        const val CMD_S2C_MSG_PUSH_V2 = 22
+
+        const val URI_MESSAGE_NOTICE = 1400L
+        const val URI_ONLINE_POPULARITY = 8006L
+
+        private val messageIdGenerator = AtomicLong(1L)
+
+        /**
+         * Official Huya client Tars `onlineui.OnUserHeartBeat` binary command (`cmdType = 3`).
+         */
+        internal val HEARTBEAT_TARS_BYTES = byteArrayOf(
+            0x00, 0x03, 0x1d, 0x00, 0x00, 0x69, 0x00, 0x00, 0x00, 0x69, 0x10, 0x03,
+            0x2c, 0x3c, 0x4c, 0x56, 0x08, 0x6f, 0x6e, 0x6c, 0x69, 0x6e, 0x65, 0x75,
+            0x69, 0x66, 0x0f, 0x4f, 0x6e, 0x55, 0x73, 0x65, 0x72, 0x48, 0x65, 0x61,
+            0x72, 0x74, 0x42, 0x65, 0x61, 0x74, 0x7d, 0x00, 0x00, 0x3c, 0x08, 0x00,
+            0x01, 0x06, 0x04, 0x74, 0x52, 0x65, 0x71, 0x1d, 0x00, 0x00, 0x2f, 0x0a,
+            0x0a, 0x0c, 0x16, 0x00, 0x26, 0x00, 0x36, 0x07, 0x61, 0x64, 0x72, 0x5f,
+            0x77, 0x61, 0x70, 0x46, 0x00, 0x0b, 0x12, 0x03, 0xae.toByte(), 0xf0.toByte(), 0x0f, 0x22,
+            0x03, 0xae.toByte(), 0xf0.toByte(), 0x0f, 0x3c, 0x42, 0x6d, 0x52, 0x02, 0x60, 0x5c, 0x60,
+            0x01, 0x7c, 0x82.toByte(), 0x00, 0x0b, 0xb0.toByte(), 0x1f, 0x9c.toByte(), 0xac.toByte(), 0x0b,
+            0x8c.toByte(), 0x98.toByte(), 0x0c, 0xa8.toByte(), 0x0c
+        )
+        private val HEARTBEAT_BYTE_STRING: ByteString = HEARTBEAT_TARS_BYTES.toByteString()
+
+        /**
+         * Encodes `EWSCmd_RegisterReq` (`cmdType = 1`) wrapping `WSUserInfo`.
+         */
+        fun encodeUserInfoRegisterCommand(
+            ayyuid: Long,
+            lChannelId: Long,
+            lSubChannelId: Long = lChannelId
+        ): ByteArray {
+            val wsUserInfo = HuyaTarsCodec.buildBytes { w ->
+                w.writeLong(0, ayyuid) // lUid
+                w.writeBoolean(1, true) // bAnonymous
+                w.writeString(2, "") // sGuid
+                w.writeString(3, "") // sToken
+                w.writeLong(4, lChannelId) // lTid
+                w.writeLong(5, lSubChannelId) // lSid
+                w.writeLong(6, 0L) // lGroupId
+                w.writeLong(7, 0L) // lGroupType
+            }
+            return HuyaTarsCodec.buildBytes { cmd ->
+                cmd.writeInt(0, CMD_REGISTER_USER_INFO)
+                cmd.writeBytes(1, wsUserInfo)
+            }
+        }
+
+        /**
+         * Encodes `EWSCmdC2S_RegisterGroupReq` (`cmdType = 16`) subscribing to
+         * `live:<lChannelId>` and `chat:<lChannelId>`.
+         */
+        fun encodeTopicGroupRegisterCommand(lChannelId: Long): ByteArray {
+            val topics = listOf("live:$lChannelId", "chat:$lChannelId")
+            val regGroupReq = HuyaTarsCodec.buildBytes { w ->
+                w.writeStringList(0, topics)
+                w.writeString(1, "")
+            }
+            return HuyaTarsCodec.buildBytes { cmd ->
+                cmd.writeInt(0, CMD_REGISTER_GROUP)
+                cmd.writeBytes(1, regGroupReq)
+            }
+        }
+
+        /**
+         * Decodes an incoming `WebSocketCommand` Tars frame into zero or more [DanmakuEvent]s.
+         */
+        fun decodeIncomingFrame(data: ByteArray): List<DanmakuEvent> {
+            if (data.isEmpty()) return emptyList()
+            return runCatching {
+                val outer = HuyaTarsCodec.Reader(data)
+                val cmdType = outer.readInt(0, -1)
+                val vData = outer.readBytes(1) ?: return emptyList()
+
+                when (cmdType) {
+                    CMD_S2C_MSG_PUSH -> {
+                        val push = HuyaTarsCodec.Reader(vData)
+                        val uri = push.readLong(1, -1L)
+                        val msgBytes = push.readBytes(2) ?: return emptyList()
+                        listOfNotNull(decodePushPayload(uri, msgBytes))
+                    }
+                    CMD_S2C_MSG_PUSH_V2 -> {
+                        val pushV2 = HuyaTarsCodec.Reader(vData)
+                        pushV2.readList(1) { itemReader ->
+                            itemReader.readStruct(0) { s ->
+                                val uri = s.readLong(0, -1L)
+                                val msgBytes = s.readBytes(1) ?: ByteArray(0)
+                                uri to msgBytes
+                            }
+                        }.mapNotNull { pair ->
+                            pair?.let { (uri, msgBytes) -> decodePushPayload(uri, msgBytes) }
+                        }
+                    }
+                    else -> emptyList()
+                }
+            }.getOrDefault(emptyList())
+        }
+
+        internal fun decodePushPayload(uri: Long, msgBytes: ByteArray): DanmakuEvent? {
+            if (msgBytes.isEmpty()) return null
+            return when (uri) {
+                URI_MESSAGE_NOTICE -> decodeChatMessageNotice(msgBytes)
+                URI_ONLINE_POPULARITY -> {
+                    val count = HuyaTarsCodec.Reader(msgBytes).readLong(0, 0L)
+                    if (count > 0L) DanmakuEvent.Popularity(count) else null
+                }
+                else -> null
+            }
+        }
+
+        private fun decodeChatMessageNotice(msgBytes: ByteArray): DanmakuEvent.Message? {
+            val reader = HuyaTarsCodec.Reader(msgBytes)
+            val nickName = reader.readStruct(0) { sender ->
+                // HYSender: tag0=lUid, tag1=lImid, tag2=sNickName, tag3=iGender
+                sender.readLong(0, 0L)
+                sender.readLong(1, 0L)
+                sender.readString(2, "")
+            }.orEmpty().trim().ifEmpty { "虎牙用户" }
+
+            val content = reader.readString(3, "").trim()
+            if (content.isEmpty()) return null
+
+            var rawColor = -1
+            var transitionType = 1
+            reader.readStruct(6) { bulletFormat ->
+                rawColor = bulletFormat.readInt(0, -1)
+                transitionType = bulletFormat.readInt(3, 1)
+            }
+            if (rawColor <= 0) {
+                reader.readStruct(5) { contentFormat ->
+                    val fallbackColor = contentFormat.readInt(0, -1)
+                    if (fallbackColor > 0) {
+                        rawColor = fallbackColor
+                    }
+                }
+            }
+
+            val colorRgb = normalizeHuyaFontColor(rawColor)
+            val danmakuType = when (transitionType) {
+                2 -> DanmakuType.TOP
+                3 -> DanmakuType.BOTTOM
+                else -> DanmakuType.SCROLL
+            }
+
+            val now = System.currentTimeMillis()
+            return DanmakuEvent.Message(
+                DanmakuMessage(
+                    id = messageIdGenerator.getAndIncrement(),
+                    platform = Platform.HUYA,
+                    userName = nickName,
+                    content = content,
+                    colorRgb = colorRgb,
+                    type = danmakuType,
+                    timestampMs = now
+                )
+            )
+        }
+
+        internal fun normalizeHuyaFontColor(rawColor: Int): Int {
+            if (rawColor <= 0) return 0xFFFFFF
+            return rawColor and 0xFFFFFF
+        }
+    }
+}
