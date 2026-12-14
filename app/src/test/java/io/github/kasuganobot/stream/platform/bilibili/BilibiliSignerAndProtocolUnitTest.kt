@@ -1,0 +1,493 @@
+package io.github.kasuganobot.stream.platform.bilibili
+
+import io.github.kasuganobot.stream.core.model.DanmakuEvent
+import io.github.kasuganobot.stream.core.model.DanmakuType
+import io.github.kasuganobot.stream.core.model.Platform
+import io.github.kasuganobot.stream.core.model.StreamFormat
+import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
+import io.github.kasuganobot.stream.core.platform.QrLoginSession
+import io.github.kasuganobot.stream.core.platform.QrPollStatus
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.runBlocking
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.Base64
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.zip.DeflaterOutputStream
+
+class BilibiliSignerAndProtocolUnitTest {
+
+    @Test
+    fun `wbi mixin key and official signature vector match specification`() {
+        assertEquals(64, BilibiliSigner.MIXIN_KEY_ENC_TAB.size)
+        assertEquals(64, BilibiliSigner.MIXIN_KEY_ENC_TAB.toSet().size)
+
+        val imgKey = BilibiliSigner.extractWbiKeyFromUrl(
+            "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png"
+        )
+        val subKey = BilibiliSigner.extractWbiKeyFromUrl(
+            "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png?x=1"
+        )
+        assertEquals("7cd084941338484aae1ad9425b84077c", imgKey)
+        assertEquals("4932caff0ff746eab6f01bf08b70ac45", subKey)
+
+        val mixinKey = BilibiliSigner.computeMixinKey(imgKey, subKey)
+        assertEquals("ea1db124af3c7062474693fa704f4ff8", mixinKey)
+
+        // Deterministic WBI signature vector:
+        // md5("bar=514&baz=1919810&foo=114&wts=1702204169ea1db124af3c7062474693fa704f4ff8")
+        //   == "6149fdadf571698ca7e6a567265cd0ee"
+        val query = BilibiliSigner.buildWbiSignedQuery(
+            params = mapOf(
+                "foo" to "114",
+                "bar" to "514",
+                "baz" to "1919810"
+            ),
+            imgKey = imgKey,
+            subKey = subKey,
+            wtsEpochSec = 1702204169L
+        )
+        assertEquals(
+            "bar=514&baz=1919810&foo=114&wts=1702204169&w_rid=6149fdadf571698ca7e6a567265cd0ee",
+            query
+        )
+    }
+
+    @Test
+    fun `resolvePlayableStream caps playinfo fetches at 2 calls and QR poll saves cookie to authStore`() = runBlocking {
+        val playInfoCalls = AtomicInteger(0)
+        val storedCookies = MutableStateFlow<Map<Platform, String>>(
+            mapOf(Platform.BILIBILI to "buvid3=B3-PRE; buvid4=B4-PRE")
+        )
+        val fakeStore = object : PlatformAuthStore {
+            override val cookiesFlow: StateFlow<Map<Platform, String>> = storedCookies
+            override fun getCookie(platform: Platform): String = storedCookies.value[platform].orEmpty()
+            override suspend fun setCookie(platform: Platform, cookie: String) {
+                storedCookies.value = storedCookies.value + (platform to cookie)
+            }
+            override suspend fun clearCookie(platform: Platform) {
+                storedCookies.value = storedCookies.value - platform
+            }
+        }
+
+        val mockClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                val path = req.url.encodedPath
+                when {
+                    path.endsWith("/getRoomPlayInfo") -> {
+                        playInfoCalls.incrementAndGet()
+                        val reqQn = req.url.queryParameter("qn")?.toIntOrNull() ?: 10000
+                        // Simulate room only supporting [10000, 250, 150]; requesting 400 initially returns 10000,
+                        // triggering single clean fallback fetch for qn=250 (nearest <= 400).
+                        val returnedQn = if (reqQn == 250) 250 else 10000
+                        val json = """
+                            {
+                              "code": 0,
+                              "data": {
+                                "room_id": 7734200,
+                                "live_status": 1,
+                                "playurl_info": {
+                                  "playurl": {
+                                    "current_qn": $returnedQn,
+                                    "g_qn_desc": [
+                                      {"qn": 10000, "desc": "原画"},
+                                      {"qn": 250, "desc": "超清"},
+                                      {"qn": 150, "desc": "高清"}
+                                    ],
+                                    "stream": [
+                                      {
+                                        "protocol_name": "http_stream",
+                                        "format": [
+                                          {
+                                            "format_name": "flv",
+                                            "codec": [
+                                              {
+                                                "codec_name": "avc",
+                                                "current_qn": $returnedQn,
+                                                "accept_qn": [10000, 250, 150],
+                                                "base_url": "/live-bvc/test_$returnedQn.flv",
+                                                "url_info": [
+                                                  {"host": "https://xy1.mcdn.bilivideo.cn", "extra": "?expires=1900000000"},
+                                                  {"host": "https://d1--cn-gotcha08.bilivideo.com", "extra": "?expires=1900000000"}
+                                                ]
+                                              }
+                                            ]
+                                          }
+                                        ]
+                                      }
+                                    ]
+                                  }
+                                }
+                              }
+                            }
+                        """.trimIndent()
+                        Response.Builder()
+                            .request(req)
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .body(json.toResponseBody("application/json".toMediaType()))
+                            .build()
+                    }
+                    path.endsWith("/qrcode/poll") -> {
+                        val json = """
+                            {
+                              "code": 0,
+                              "data": {
+                                "code": 0,
+                                "message": "",
+                                "url": "https://passport.biligame.com/crossDomain?DedeUserID=987654321&sid=sid_ok"
+                              }
+                            }
+                        """.trimIndent()
+                        Response.Builder()
+                            .request(req)
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .addHeader("Set-Cookie", "SESSDATA=sess_abc; Path=/; Domain=.bilibili.com; HttpOnly")
+                            .addHeader("Set-Cookie", "bili_jct=csrf_def; Path=/; Domain=.bilibili.com")
+                            .addHeader("Set-Cookie", "DedeUserID=987654321; Path=/; Domain=.bilibili.com")
+                            .body(json.toResponseBody("application/json".toMediaType()))
+                            .build()
+                    }
+                    path.endsWith("/x/web-interface/nav") -> {
+                        val json = """{"code":0,"data":{"isLogin":true,"uname":"测试大会员"}}"""
+                        Response.Builder()
+                            .request(req)
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .body(json.toResponseBody("application/json".toMediaType()))
+                            .build()
+                    }
+                    else -> error("Unexpected mock path: $path")
+                }
+            }
+            .build()
+
+        val extractor = BilibiliExtractor(authStore = fakeStore, httpClient = mockClient)
+
+        val stream = extractor.resolvePlayableStream(roomId = "6", preferredQualityId = "400").getOrThrow()
+        assertEquals("Expected at most 2 getRoomPlayInfo calls", 2, playInfoCalls.get())
+        assertEquals("250", stream.currentQuality.id)
+        assertTrue(stream.url.startsWith("https://d1--cn-gotcha08.bilivideo.com/live-bvc/test_250.flv"))
+        assertEquals(1900000000L, stream.expiresAtEpochSec)
+
+        val pollStatus = extractor.pollQrLoginSession(
+            QrLoginSession(Platform.BILIBILI, "https://passport.bilibili.com/qr", "key_123")
+        ).getOrThrow()
+        assertTrue(pollStatus is QrPollStatus.Success)
+        val success = pollStatus as QrPollStatus.Success
+        assertEquals("测试大会员", success.userSummary)
+        assertEquals(987654321L, extractor.getLoggedInUid())
+        assertTrue(fakeStore.getCookie(Platform.BILIBILI).contains("SESSDATA=sess_abc"))
+    }
+
+    @Test
+    fun `wbiEncode strips forbidden punctuation and applies uppercase RFC3986 encoding`() {
+        val raw = "Hello! 'World' (2026)* 英雄~_.-"
+        val encoded = BilibiliSigner.wbiEncode(raw)
+        assertFalse(encoded.contains("!"))
+        assertFalse(encoded.contains("'"))
+        assertFalse(encoded.contains("("))
+        assertFalse(encoded.contains(")"))
+        assertFalse(encoded.contains("*"))
+        assertFalse(encoded.contains("+"))
+        assertEquals("Hello%20World%202026%20%E8%8B%B1%E9%9B%84~_.-", encoded)
+    }
+
+    @Test
+    fun `accessId HTML extraction and JWT buvid claim decoding work accurately`() {
+        val jwtPayload = """{"spm_id":"444.253","buvid":"762CA514-TEST-BUVID-INFOC","ttl":86400}"""
+        val encodedPayload = Base64.getUrlEncoder().withoutPadding()
+            .encodeToString(jwtPayload.toByteArray(Charsets.UTF_8))
+        val fakeJwt = "eyJhbGciOiJSUzI1NiJ9.$encodedPayload.signaturePart123"
+        val html = """<script>window.__NEPTUNE_IS_MY_WAIFU__={"access_id": "$fakeJwt", "other": 1}</script>"""
+
+        val extractedId = BilibiliSigner.extractAccessIdFromHtml(html)
+        assertEquals(fakeJwt, extractedId)
+        assertEquals(
+            "762CA514-TEST-BUVID-INFOC",
+            BilibiliSigner.extractBuvidFromAccessIdJwt(extractedId!!)
+        )
+    }
+
+    @Test
+    fun `cookie helper extracts DedeUserID merges buvid and parses QR Set-Cookie headers`() {
+        assertEquals(0L, BilibiliCookieHelper.extractDedeUserId(""))
+        assertEquals(0L, BilibiliCookieHelper.extractDedeUserId("buvid3=abc;"))
+
+        val setCookies = listOf(
+            "SESSDATA=sess_token_xyz%2C123; Path=/; Domain=bilibili.com; Max-Age=15552000; HttpOnly; Secure",
+            "bili_jct=csrf_token_987; Path=/; Domain=.bilibili.com",
+            "DedeUserID=349311083912; Path=/; Domain=.bilibili.com",
+            "DedeUserID__ckMd5=deadbeef1234; Path=/; Domain=.bilibili.com",
+            "other_tracker=ignore_me; Path=/; Domain=example.org"
+        )
+        val callbackUrl =
+            "https://passport.biligame.com/x/passport-login/web/crossDomain?DedeUserID=349311083912&sid=sid_from_query_555"
+
+        val qrCookie = BilibiliCookieHelper.extractQrLoginCookie(
+            setCookieHeaders = setCookies,
+            callbackUrl = callbackUrl,
+            existingBuvid3 = "B3-UUID-1",
+            existingBuvid4 = "B4-UUID-2"
+        )
+        assertTrue(BilibiliCookieHelper.hasLoginSession(qrCookie))
+        assertEquals(349311083912L, BilibiliCookieHelper.extractDedeUserId(qrCookie))
+        assertEquals("sid_from_query_555", BilibiliCookieHelper.extractCookieValue(qrCookie, "sid"))
+        assertEquals("B3-UUID-1", BilibiliCookieHelper.extractCookieValue(qrCookie, "buvid3"))
+        assertEquals("B4-UUID-2", BilibiliCookieHelper.extractCookieValue(qrCookie, "buvid4"))
+        assertEquals(null, BilibiliCookieHelper.extractCookieValue(qrCookie, "other_tracker"))
+
+        val overridden = BilibiliCookieHelper.mergeCookieHeader(
+            authCookie = qrCookie,
+            buvid3 = "FALLBACK-B3",
+            buvid4 = "FALLBACK-B4",
+            overrideBuvid3 = "JWT-BOUND-B3"
+        )
+        assertEquals("JWT-BOUND-B3", BilibiliCookieHelper.extractCookieValue(overridden, "buvid3"))
+        assertEquals(349311083912L, BilibiliCookieHelper.extractDedeUserId(overridden))
+    }
+
+    @Test
+    fun `CDN host scoring ranks Tier-1 d1--cn-gotcha and cn-gotcha highest and demotes mcdn last`() {
+        val headers = mapOf("Referer" to "https://live.bilibili.com/7734200")
+        val rawEntries = listOf(
+            BilibiliExtractor.RawPlayUrlEntry(
+                url = "https://xy118x202.mcdn.bilivideo.cn:4483/live-bvc/123/live_1.flv?expires=1800000000",
+                host = "https://xy118x202.mcdn.bilivideo.cn:4483",
+                protocolName = "http_stream",
+                formatName = "flv",
+                codecName = "avc",
+                currentQn = 10000
+            ),
+            BilibiliExtractor.RawPlayUrlEntry(
+                url = "https://upos-sz-live.bilivideo.com/live-bvc/123/live_1.flv?expires=1800000000",
+                host = "https://upos-sz-live.bilivideo.com",
+                protocolName = "http_stream",
+                formatName = "flv",
+                codecName = "avc",
+                currentQn = 10000
+            ),
+            BilibiliExtractor.RawPlayUrlEntry(
+                url = "https://d1--cn-gotcha209.bilivideo.com/live-bvc/123/live_1/index.m3u8?expires=1800000000",
+                host = "https://d1--cn-gotcha209.bilivideo.com",
+                protocolName = "http_hls",
+                formatName = "fmp4",
+                codecName = "avc",
+                currentQn = 10000
+            ),
+            BilibiliExtractor.RawPlayUrlEntry(
+                url = "https://cn-gotcha04.bilivideo.com/live-bvc/123/live_1.flv?expires=1800000000",
+                host = "https://cn-gotcha04.bilivideo.com",
+                protocolName = "http_stream",
+                formatName = "flv",
+                codecName = "avc",
+                currentQn = 10000
+            ),
+            BilibiliExtractor.RawPlayUrlEntry(
+                url = "https://d1--cn-gotcha08.bilivideo.com/live-bvc/123/live_1.flv?expires=1800000000",
+                host = "https://d1--cn-gotcha08.bilivideo.com",
+                protocolName = "http_stream",
+                formatName = "flv",
+                codecName = "avc",
+                currentQn = 10000
+            )
+        )
+
+        val candidates = BilibiliExtractor.buildRankedCandidates(rawEntries, headers)
+        assertEquals(5, candidates.size)
+
+        // First two are d1--cn-gotcha08 FLV and d1--cn-gotcha209 HLS fMP4, third is cn-gotcha04, last is mcdn
+        assertEquals("d1--cn-gotcha08.bilivideo.com", candidates[0].line.cdnTag)
+        assertEquals(StreamFormat.FLV, candidates[0].format)
+        assertEquals("线路 1 · 主干 FLV", candidates[0].line.name)
+
+        assertEquals("d1--cn-gotcha209.bilivideo.com", candidates[1].line.cdnTag)
+        assertEquals(StreamFormat.HLS, candidates[1].format)
+        assertEquals("线路 2 · 主干 HLS fMP4", candidates[1].line.name)
+
+        assertEquals("cn-gotcha04.bilivideo.com", candidates[2].line.cdnTag)
+        assertEquals("upos-sz-live.bilivideo.com", candidates[3].line.cdnTag)
+
+        assertTrue(candidates.last().line.cdnTag.contains("mcdn"))
+        assertTrue(candidates.last().line.name.contains("P2P"))
+    }
+
+    @Test
+    fun `16-byte binary framing encodes auth join and decodes popularity plus Zlib sub-packets`() {
+        val joinPacket = BilibiliDanmakuCodec.encodeJoinPacket(
+            uid = 12345678L,
+            realRoomId = 7734200L,
+            token = "tok_abc",
+            buvid = "BUVID-XYZ",
+            protover = 3
+        )
+        val unpackedJoin = BilibiliDanmakuCodec.unpackPackets(joinPacket)
+        assertEquals(1, unpackedJoin.size)
+        assertEquals(BilibiliDanmakuCodec.OP_AUTH_JOIN, unpackedJoin[0].operation)
+        val joinJson = BilibiliJson.parseObject(String(unpackedJoin[0].body, Charsets.UTF_8))
+        assertEquals(12345678L, joinJson.long("uid"))
+        assertEquals(7734200L, joinJson.long("roomid"))
+        assertEquals(3, joinJson.int("protover"))
+        assertEquals("BUVID-XYZ", joinJson.str("buvid"))
+        assertEquals("web", joinJson.str("platform"))
+        assertEquals(2, joinJson.int("type"))
+        assertEquals("tok_abc", joinJson.str("key"))
+
+        // op=3 popularity (4-byte Big-Endian 520_131)
+        val popBody = ByteBuffer.allocate(4).order(ByteOrder.BIG_ENDIAN).putInt(520_131).array()
+        val popFrame = BilibiliDanmakuCodec.encodePacket(
+            operation = BilibiliDanmakuCodec.OP_HEARTBEAT_REPLY,
+            payload = popBody,
+            protocolVersion = BilibiliDanmakuCodec.PROTO_VER_CONTROL
+        )
+        val popEvent = BilibiliDanmakuCodec.decodePacketToEvent(BilibiliDanmakuCodec.unpackPackets(popFrame).single())
+        assertEquals(DanmakuEvent.Popularity(520_131L), popEvent)
+
+        // op=5 protover=2 Zlib container holding 3 sub-packets (scroll, top, bottom DANMU_MSG*)
+        val sub1 = BilibiliDanmakuCodec.encodePacket(
+            operation = BilibiliDanmakuCodec.OP_NOTIFICATION,
+            payload = """{"cmd":"DANMU_MSG","info":[[0,1,25,16777215,1797238000000],"第一条滚动弹幕",[1001,"舰长甲"]]}"""
+                .toByteArray(Charsets.UTF_8),
+            protocolVersion = BilibiliDanmakuCodec.PROTO_VER_JSON
+        )
+        val sub2 = BilibiliDanmakuCodec.encodePacket(
+            operation = BilibiliDanmakuCodec.OP_NOTIFICATION,
+            payload = """{"cmd":"DANMU_MSG:4:0:2:2:2:0","info":[[0,5,25,16711680,1797238001000],"顶部红字提示",[1002,"房管乙"]]}"""
+                .toByteArray(Charsets.UTF_8),
+            protocolVersion = BilibiliDanmakuCodec.PROTO_VER_JSON
+        )
+        val sub3 = BilibiliDanmakuCodec.encodePacket(
+            operation = BilibiliDanmakuCodec.OP_NOTIFICATION,
+            payload = """{"cmd":"DANMU_MSG","info":[[0,4,25,65280,1797238002000],"底部绿字打卡",[1003,"观众丙"]]}"""
+                .toByteArray(Charsets.UTF_8),
+            protocolVersion = BilibiliDanmakuCodec.PROTO_VER_JSON
+        )
+
+        val concatenated = sub1 + sub2 + sub3
+        val zlibOut = ByteArrayOutputStream()
+        DeflaterOutputStream(zlibOut).use { it.write(concatenated) }
+
+        val outerZlibPacket = BilibiliDanmakuCodec.encodePacket(
+            operation = BilibiliDanmakuCodec.OP_NOTIFICATION,
+            payload = zlibOut.toByteArray(),
+            protocolVersion = BilibiliDanmakuCodec.PROTO_VER_ZLIB
+        )
+
+        val unpacked = BilibiliDanmakuCodec.unpackPackets(outerZlibPacket)
+        assertEquals(3, unpacked.size)
+        val messages = unpacked.mapNotNull {
+            (BilibiliDanmakuCodec.decodePacketToEvent(it) as? DanmakuEvent.Message)?.message
+        }
+        assertEquals(3, messages.size)
+
+        assertEquals(Platform.BILIBILI, messages[0].platform)
+        assertEquals(DanmakuType.SCROLL, messages[0].type)
+        assertEquals(0xFFFFFF, messages[0].colorRgb)
+        assertEquals("舰长甲", messages[0].userName)
+        assertEquals("第一条滚动弹幕", messages[0].content)
+
+        assertEquals(DanmakuType.TOP, messages[1].type)
+        assertEquals(0xFF0000, messages[1].colorRgb)
+        assertEquals("房管乙", messages[1].userName)
+        assertEquals("顶部红字提示", messages[1].content)
+
+        assertEquals(DanmakuType.BOTTOM, messages[2].type)
+        assertEquals(0x00FF00, messages[2].colorRgb)
+        assertEquals("观众丙", messages[2].userName)
+        assertEquals("底部绿字打卡", messages[2].content)
+    }
+
+    @Test
+    fun `16-byte binary framing decodes Brotli protover=3 sub-packets including SUPER_CHAT_MESSAGE`() {
+        val dmSub = BilibiliDanmakuCodec.encodePacket(
+            operation = BilibiliDanmakuCodec.OP_NOTIFICATION,
+            payload = """{"cmd":"DANMU_MSG","info":[[0,1,25,5592575,1797238100000],"Brotli子包弹幕\n含换行",[2001,"B站老用户"]]}"""
+                .toByteArray(Charsets.UTF_8),
+            protocolVersion = BilibiliDanmakuCodec.PROTO_VER_JSON
+        )
+        val scSub = BilibiliDanmakuCodec.encodePacket(
+            operation = BilibiliDanmakuCodec.OP_NOTIFICATION,
+            payload = """{"cmd":"SUPER_CHAT_MESSAGE","data":{"id":998877,"price":100,"message":"主播加油冲冲冲！","background_bottom_color":"#E65100","start_time":1797238105,"user_info":{"uname":"总督大佬"}}}"""
+                .toByteArray(Charsets.UTF_8),
+            protocolVersion = BilibiliDanmakuCodec.PROTO_VER_JSON
+        )
+
+        val brotliPayload = encodeRfc7932UncompressedBrotli(dmSub + scSub)
+        val outerBrotliFrame = BilibiliDanmakuCodec.encodePacket(
+            operation = BilibiliDanmakuCodec.OP_NOTIFICATION,
+            payload = brotliPayload,
+            protocolVersion = BilibiliDanmakuCodec.PROTO_VER_BROTLI
+        )
+
+        val authReplyFrame = BilibiliDanmakuCodec.encodePacket(
+            operation = BilibiliDanmakuCodec.OP_AUTH_REPLY,
+            payload = """{"code":0}""".toByteArray(Charsets.UTF_8),
+            protocolVersion = BilibiliDanmakuCodec.PROTO_VER_CONTROL
+        )
+
+        // Concatenate two top-level frames in a single WebSocket binary message
+        val unpacked = BilibiliDanmakuCodec.unpackPackets(authReplyFrame + outerBrotliFrame)
+        assertEquals(3, unpacked.size)
+
+        val events = unpacked.mapNotNull { BilibiliDanmakuCodec.decodePacketToEvent(it) }
+        assertEquals(3, events.size)
+        assertEquals(DanmakuEvent.Connected, events[0])
+
+        val msg1 = (events[1] as DanmakuEvent.Message).message
+        assertNotNull(msg1)
+        assertEquals("B站老用户", msg1.userName)
+        assertEquals("Brotli子包弹幕\n含换行", msg1.content)
+        assertEquals(5592575, msg1.colorRgb)
+        assertEquals(DanmakuType.SCROLL, msg1.type)
+
+        val scMsg = (events[2] as DanmakuEvent.Message).message
+        assertEquals(998877L, scMsg.id)
+        assertEquals(DanmakuType.SUPER_CHAT, scMsg.type)
+        assertEquals("总督大佬", scMsg.userName)
+        assertEquals("主播加油冲冲冲！", scMsg.content)
+        assertEquals("¥100", scMsg.priceText)
+        assertEquals(0xE65100, scMsg.colorRgb)
+    }
+
+    /**
+     * Generates a valid RFC 7932 Section 9.2 Brotli stream containing an uncompressed meta-block
+     * followed by a final empty meta-block (`ISLAST=1, ISEMPTY=1`), decoded by `BrotliInputStream`.
+     */
+    private fun encodeRfc7932UncompressedBrotli(raw: ByteArray): ByteArray {
+        require(raw.isNotEmpty() && raw.size <= 65536)
+        val mlenMinusOne = raw.size - 1
+        // Bits [0..23] LSB-first:
+        // bit 0 = 0 (WBITS = 16)
+        // bit 1 = 0 (ISLAST = 0)
+        // bits 2..3 = 00 (MNIBBLES = 4 nibbles -> 16-bit length)
+        // bits 4..19 = mlenMinusOne
+        // bit 20 = 1 (ISUNCOMPRESSED = 1)
+        // bits 21..23 = 000 (alignment zero bits)
+        val header24 = ((mlenMinusOne and 0xFFFF) shl 4) or (1 shl 20)
+        val out = ByteArray(3 + raw.size + 1)
+        out[0] = (header24 and 0xFF).toByte()
+        out[1] = ((header24 ushr 8) and 0xFF).toByte()
+        out[2] = ((header24 ushr 16) and 0xFF).toByte()
+        System.arraycopy(raw, 0, out, 3, raw.size)
+        // Final empty meta-block: bit 0 = 1 (ISLAST), bit 1 = 1 (ISEMPTY) -> 0x03
+        out[3 + raw.size] = 0x03
+        return out
+    }
+}
