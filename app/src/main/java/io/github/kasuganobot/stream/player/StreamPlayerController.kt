@@ -8,18 +8,24 @@ import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Looper
 import android.os.SystemClock
+import android.view.SurfaceView
 import android.view.TextureView
+import android.view.View
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DecoderReuseEvaluation
+import androidx.media3.exoplayer.DefaultLivePlaybackSpeedControl
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
@@ -126,6 +132,15 @@ class StreamPlayerController internal constructor(
     private val _videoSize = MutableStateFlow(0 to 0)
     val videoSize: StateFlow<Pair<Int, Int>> = _videoSize.asStateFlow()
 
+    private val _isFirstFrameRendered = MutableStateFlow(false)
+    val isFirstFrameRendered: StateFlow<Boolean> = _isFirstFrameRendered.asStateFlow()
+
+    private val _videoFrameRate = MutableStateFlow(0f)
+    val videoFrameRate: StateFlow<Float> = _videoFrameRate.asStateFlow()
+
+    private val _activePlaybackSpeed = MutableStateFlow(1.0f)
+    val activePlaybackSpeed: StateFlow<Float> = _activePlaybackSpeed.asStateFlow()
+
     private var preferredDecodeMode: DecodeMode = DecodeMode.HARDWARE_DEFAULT
     private val _decodeMode = MutableStateFlow(DecodeMode.HARDWARE_DEFAULT)
     val decodeMode: StateFlow<DecodeMode> = _decodeMode.asStateFlow()
@@ -162,13 +177,21 @@ class StreamPlayerController internal constructor(
 
     private val playbackGeneration = AtomicLong(0L)
     private val mediaSourceGeneration = AtomicLong(0L)
+    private var attachedSurfaceView: SurfaceView? = null
     private var attachedTextureView: TextureView? = null
     private var activeCandidates: List<StreamCandidateUrl> = emptyList()
     private var activeCandidateIndex: Int = 0
+    @Volatile
+    private var activeCandidateIsHls: Boolean = false
+    @Volatile
+    private var appliedCatchUpSpeed: Float = 1.0f
+    private var consecutiveHighBufferSamples: Int = 0
+    private var lastBufferingStateAtMs: Long = -1L
     private var onRenewCallback: (suspend () -> PlayableStream?)? = null
     private var networkRenewAttempts: Int = 0
     private var pendingAsyncPlayJob: Job? = null
     private var hlsRenewalJob: Job? = null
+    private var flvCatchUpJob: Job? = null
     private var sleepTimerJob: Job? = null
     private var bufferingStallJob: Job? = null
     private var stallWatchdogJob: Job? = null
@@ -227,8 +250,10 @@ class StreamPlayerController internal constructor(
                 }
             } else {
                 smoothRenderStartedAtMs = -1L
+                resetCatchUpPlaybackSpeed(cancelPollJob = true)
             }
             syncStallWatchdogState()
+            syncLiveCatchUpState()
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
@@ -241,6 +266,8 @@ class StreamPlayerController internal constructor(
             }
             when (playbackState) {
                 Player.STATE_BUFFERING -> {
+                    lastBufferingStateAtMs = clockMs()
+                    resetCatchUpPlaybackSpeed(cancelPollJob = true)
                     smoothRenderStartedAtMs = -1L
                     if (!isAudioFocusSuppressed()) {
                         startBufferingStallTimer(forceRestart = prevState != Player.STATE_BUFFERING)
@@ -249,6 +276,9 @@ class StreamPlayerController internal constructor(
                     }
                 }
                 Player.STATE_READY -> {
+                    if (prevState == Player.STATE_BUFFERING || lastBufferingStateAtMs < 0L) {
+                        lastBufferingStateAtMs = clockMs()
+                    }
                     if (!hasEnteredReadyForAttempt) {
                         readyEnteredAtMs = clockMs()
                     }
@@ -265,6 +295,7 @@ class StreamPlayerController internal constructor(
                     }
                 }
                 Player.STATE_ENDED -> {
+                    resetCatchUpPlaybackSpeed(cancelPollJob = true)
                     bufferingStallJob?.cancel()
                     bufferingStallJob = null
                     activeBufferingTimeoutMs = 0L
@@ -273,6 +304,7 @@ class StreamPlayerController internal constructor(
                     handleLiveStreamEnded()
                 }
                 Player.STATE_IDLE -> {
+                    resetCatchUpPlaybackSpeed(cancelPollJob = true)
                     bufferingStallJob?.cancel()
                     bufferingStallJob = null
                     activeBufferingTimeoutMs = 0L
@@ -280,6 +312,11 @@ class StreamPlayerController internal constructor(
                 }
             }
             syncStallWatchdogState()
+            syncLiveCatchUpState()
+        }
+
+        override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) {
+            _activePlaybackSpeed.value = playbackParameters.speed
         }
 
         override fun onPlaybackSuppressionReasonChanged(playbackSuppressionReason: Int) {
@@ -289,6 +326,7 @@ class StreamPlayerController internal constructor(
                 currentSuppressionReason = playbackSuppressionReason
                 _isAudioFocusInterrupted.value = true
                 smoothRenderStartedAtMs = -1L
+                resetCatchUpPlaybackSpeed(cancelPollJob = true)
                 if (!wasSuppressed || pausedOrInterruptedSinceMs < 0L) {
                     pausedOrInterruptedSinceMs = clockMs()
                 }
@@ -343,6 +381,7 @@ class StreamPlayerController internal constructor(
                             startBufferingStallTimer(forceRestart = true)
                         }
                         syncStallWatchdogState()
+                        syncLiveCatchUpState()
                     }
                 } else {
                     pendingResyncAfterAudioFocusGain = false
@@ -353,6 +392,7 @@ class StreamPlayerController internal constructor(
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
             if (released || liveEdgeResyncInFlight) return
             if (!playWhenReady) {
+                resetCatchUpPlaybackSpeed(cancelPollJob = true)
                 val isSystemOrExternalPause =
                     reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS ||
                         reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY ||
@@ -414,6 +454,7 @@ class StreamPlayerController internal constructor(
                         startBufferingStallTimer(forceRestart = true)
                     }
                     syncStallWatchdogState()
+                    syncLiveCatchUpState()
                     AppLog.i("Player", "Playback resumed on ${stream.platform.id}/${stream.roomId} (reason=$reason, pausedMs=$pausedMs)")
                 }
             }
@@ -444,6 +485,14 @@ class StreamPlayerController internal constructor(
             renderTimeMs: Long
         ) {
             onVideoFrameRendered()
+        }
+
+        override fun onVideoInputFormatChanged(
+            eventTime: AnalyticsListener.EventTime,
+            format: Format,
+            decoderReuseEvaluation: DecoderReuseEvaluation?
+        ) {
+            _videoFrameRate.value = format.frameRate.takeIf { it in 10f..240f } ?: 0f
         }
 
         override fun onVideoDecoderInitialized(
@@ -477,6 +526,21 @@ class StreamPlayerController internal constructor(
         lastVideoFrameAtMs = now
         if (smoothRenderStartedAtMs < 0L) {
             smoothRenderStartedAtMs = now
+        }
+        if (!_isFirstFrameRendered.value) {
+            _isFirstFrameRendered.value = true
+        }
+        if (appliedCatchUpSpeed != 1.0f && flvInPlaceRecoveryActive.get()) {
+            val mainLooper = runCatching { Looper.getMainLooper() }.getOrNull()
+            if (mainLooper == null || Looper.myLooper() === mainLooper) {
+                resetCatchUpPlaybackSpeed(cancelPollJob = false)
+            } else {
+                controllerScope.launch {
+                    if (!released && flvInPlaceRecoveryActive.get()) {
+                        resetCatchUpPlaybackSpeed(cancelPollJob = false)
+                    }
+                }
+            }
         }
         if (hasRenderedFirstFrameForAttempt.compareAndSet(false, true)) {
             controllerScope.launch {
@@ -720,7 +784,18 @@ class StreamPlayerController internal constructor(
         pendingAsyncPlayJob = null
         hlsRenewalJob?.cancel()
         hlsRenewalJob = null
+        resetCatchUpPlaybackSpeed(cancelPollJob = true)
         cancelStallWatchdogJobs()
+
+        val previousStream = _currentStream.value
+        val isSameRoom = previousStream != null &&
+            previousStream.platform == stream.platform &&
+            (previousStream.roomId == stream.roomId ||
+                (previousStream.realRoomId.isNotEmpty() && previousStream.realRoomId == stream.realRoomId))
+        if (!isSameRoom) {
+            _isFirstFrameRendered.value = false
+            _videoFrameRate.value = 0f
+        }
 
         userWantsPlay = true
         currentSuppressionReason = Player.PLAYBACK_SUPPRESSION_REASON_NONE
@@ -792,6 +867,7 @@ class StreamPlayerController internal constructor(
             startBufferingStallTimer(forceRestart = true)
         }
         syncStallWatchdogState()
+        syncLiveCatchUpState()
     }
 
     fun pause() {
@@ -803,6 +879,7 @@ class StreamPlayerController internal constructor(
         _isAudioFocusInterrupted.value = false
         pendingResyncAfterAudioFocusGain = false
         smoothRenderStartedAtMs = -1L
+        resetCatchUpPlaybackSpeed(cancelPollJob = true)
         if (stallRefreshInFlight || liveEdgeResyncInFlight || pendingAsyncPlayJob != null) {
             playbackGeneration.incrementAndGet()
             pendingAsyncPlayJob?.cancel()
@@ -885,6 +962,7 @@ class StreamPlayerController internal constructor(
         pendingAsyncPlayJob = null
         hlsRenewalJob?.cancel()
         hlsRenewalJob = null
+        resetCatchUpPlaybackSpeed(cancelPollJob = true)
         cancelStallWatchdogJobs()
 
         stallRefreshInFlight = false
@@ -896,6 +974,7 @@ class StreamPlayerController internal constructor(
         hasEnteredReadyForAttempt = false
         readyEnteredAtMs = -1L
         hasRenderedFirstFrameForAttempt.set(false)
+        _isFirstFrameRendered.value = false
         flvInPlaceRecoveryActive.set(false)
         smoothRenderStartedAtMs = -1L
         lastVideoFrameAtMs = clockMs()
@@ -971,6 +1050,9 @@ class StreamPlayerController internal constructor(
         pendingAsyncPlayJob = null
         hlsRenewalJob?.cancel()
         hlsRenewalJob = null
+        resetCatchUpPlaybackSpeed(cancelPollJob = true)
+        activeCandidateIsHls = false
+        lastBufferingStateAtMs = -1L
         userWantsPlay = false
         currentSuppressionReason = Player.PLAYBACK_SUPPRESSION_REASON_NONE
         _isAudioFocusInterrupted.value = false
@@ -986,6 +1068,7 @@ class StreamPlayerController internal constructor(
         hasEnteredReadyForAttempt = false
         readyEnteredAtMs = -1L
         hasRenderedFirstFrameForAttempt.set(false)
+        _isFirstFrameRendered.value = false
         flvInPlaceRecoveryActive.set(false)
         smoothRenderStartedAtMs = -1L
         cancelStallWatchdogJobs()
@@ -1002,9 +1085,21 @@ class StreamPlayerController internal constructor(
         _isBuffering.value = false
         _activeVideoDecoderName.value = ""
         _videoSize.value = 0 to 0
+        _videoFrameRate.value = 0f
+        _activePlaybackSpeed.value = 1.0f
 
         val old = _exoPlayer.value
         _exoPlayer.value = null
+        attachedSurfaceView?.let { sv ->
+            sv.keepScreenOn = false
+            sv.visibility = View.GONE
+            old?.clearVideoSurfaceView(sv)
+        }
+        attachedTextureView?.let { tv ->
+            tv.keepScreenOn = false
+            tv.visibility = View.GONE
+            old?.clearVideoTextureView(tv)
+        }
         if (old != null) {
             AppLog.i("Player", "Stopping and releasing ExoPlayer instance")
             old.removeListener(playerListener)
@@ -1013,7 +1108,6 @@ class StreamPlayerController internal constructor(
             old.playWhenReady = false
             old.stop()
             old.clearMediaItems()
-            attachedTextureView?.let { old.clearVideoTextureView(it) }
             old.release()
         }
     }
@@ -1112,19 +1206,52 @@ class StreamPlayerController internal constructor(
 
     fun cancelSleepTimer() = setSleepTimer(0)
 
+    internal fun bindSurfaceView(surfaceView: SurfaceView) {
+        attachedTextureView?.let { tv ->
+            _exoPlayer.value?.clearVideoTextureView(tv)
+            attachedTextureView = null
+        }
+        if (attachedSurfaceView != null && attachedSurfaceView !== surfaceView) {
+            _exoPlayer.value?.clearVideoSurfaceView(attachedSurfaceView)
+        }
+        attachedSurfaceView = surfaceView
+        if (_currentStream.value != null && surfaceView.visibility != View.VISIBLE) {
+            surfaceView.visibility = View.VISIBLE
+        }
+        _exoPlayer.value?.setVideoSurfaceView(surfaceView)
+    }
+
+    internal fun unbindSurfaceView(surfaceView: SurfaceView) {
+        if (attachedSurfaceView === surfaceView) {
+            attachedSurfaceView = null
+            _exoPlayer.value?.clearVideoSurfaceView(surfaceView)
+        } else if (attachedSurfaceView == null && attachedTextureView == null) {
+            _exoPlayer.value?.clearVideoSurfaceView(surfaceView)
+        }
+    }
+
     internal fun bindTextureView(textureView: TextureView) {
+        attachedSurfaceView?.let { sv ->
+            _exoPlayer.value?.clearVideoSurfaceView(sv)
+            attachedSurfaceView = null
+        }
         if (attachedTextureView != null && attachedTextureView !== textureView) {
             _exoPlayer.value?.clearVideoTextureView(attachedTextureView)
         }
         attachedTextureView = textureView
+        if (_currentStream.value != null && textureView.visibility != View.VISIBLE) {
+            textureView.visibility = View.VISIBLE
+        }
         _exoPlayer.value?.setVideoTextureView(textureView)
     }
 
     internal fun unbindTextureView(textureView: TextureView) {
         if (attachedTextureView === textureView) {
             attachedTextureView = null
+            _exoPlayer.value?.clearVideoTextureView(textureView)
+        } else if (attachedTextureView == null && attachedSurfaceView == null) {
+            _exoPlayer.value?.clearVideoTextureView(textureView)
         }
-        _exoPlayer.value?.clearVideoTextureView(textureView)
     }
 
     fun release() {
@@ -1146,6 +1273,7 @@ class StreamPlayerController internal constructor(
         hasEnteredReadyForAttempt = false
         readyEnteredAtMs = -1L
         hasRenderedFirstFrameForAttempt.set(false)
+        _isFirstFrameRendered.value = false
         flvInPlaceRecoveryActive.set(false)
         smoothRenderStartedAtMs = -1L
         playbackGeneration.incrementAndGet()
@@ -1153,6 +1281,9 @@ class StreamPlayerController internal constructor(
         pendingAsyncPlayJob = null
         hlsRenewalJob?.cancel()
         hlsRenewalJob = null
+        resetCatchUpPlaybackSpeed(cancelPollJob = true)
+        activeCandidateIsHls = false
+        lastBufferingStateAtMs = -1L
         sleepTimerJob?.cancel()
         sleepTimerJob = null
         cancelStallWatchdogJobs()
@@ -1167,6 +1298,18 @@ class StreamPlayerController internal constructor(
         _playerError.value = null
         val old = _exoPlayer.value
         _exoPlayer.value = null
+        attachedSurfaceView?.let { sv ->
+            sv.keepScreenOn = false
+            sv.visibility = View.GONE
+            old?.clearVideoSurfaceView(sv)
+        }
+        attachedSurfaceView = null
+        attachedTextureView?.let { tv ->
+            tv.keepScreenOn = false
+            tv.visibility = View.GONE
+            old?.clearVideoTextureView(tv)
+        }
+        attachedTextureView = null
         if (old != null) {
             old.removeListener(playerListener)
             old.removeAnalyticsListener(analyticsListener)
@@ -1174,13 +1317,14 @@ class StreamPlayerController internal constructor(
             old.playWhenReady = false
             old.stop()
             old.clearMediaItems()
-            attachedTextureView?.let { old.clearVideoTextureView(it) }
             old.release()
         }
-        attachedTextureView = null
         _isPlaying.value = false
         _isBuffering.value = false
         _activeVideoDecoderName.value = ""
+        _videoSize.value = 0 to 0
+        _videoFrameRate.value = 0f
+        _activePlaybackSpeed.value = 1.0f
     }
 
     private fun ensurePlayer(): ExoPlayer {
@@ -1191,6 +1335,25 @@ class StreamPlayerController internal constructor(
         return created
     }
 
+    private fun attachActiveVideoView(exo: ExoPlayer) {
+        val sv = attachedSurfaceView
+        val tv = attachedTextureView
+        when {
+            sv != null -> {
+                if (_currentStream.value != null && sv.visibility != View.VISIBLE) {
+                    sv.visibility = View.VISIBLE
+                }
+                exo.setVideoSurfaceView(sv)
+            }
+            tv != null -> {
+                if (_currentStream.value != null && tv.visibility != View.VISIBLE) {
+                    tv.visibility = View.VISIBLE
+                }
+                exo.setVideoTextureView(tv)
+            }
+        }
+    }
+
     private fun buildExoPlayer(mode: DecodeMode): ExoPlayer {
         codecSelector.mode = mode
         exoPlayerFactory?.let { factory ->
@@ -1199,7 +1362,7 @@ class StreamPlayerController internal constructor(
                 exo.addListener(playerListener)
                 exo.addAnalyticsListener(analyticsListener)
                 exo.setVideoFrameMetadataListener(videoFrameMetadataListener)
-                attachedTextureView?.let { exo.setVideoTextureView(it) }
+                attachActiveVideoView(exo)
             }
         }
         val renderersFactory = DefaultRenderersFactory(appContext)
@@ -1208,12 +1371,21 @@ class StreamPlayerController internal constructor(
 
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                /* minBufferMs = */ 2_500,
-                /* maxBufferMs = */ 15_000,
-                /* bufferForPlaybackMs = */ 800,
-                /* bufferForPlaybackAfterRebufferMs = */ 1_500
+                /* minBufferMs = */ LOAD_CONTROL_MIN_BUFFER_MS,
+                /* maxBufferMs = */ LOAD_CONTROL_MAX_BUFFER_MS,
+                /* bufferForPlaybackMs = */ LOAD_CONTROL_BUFFER_FOR_PLAYBACK_MS,
+                /* bufferForPlaybackAfterRebufferMs = */ LOAD_CONTROL_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS
             )
+            .setTargetBufferBytes(LOAD_CONTROL_TARGET_BUFFER_BYTES)
+            .setBackBuffer(/* backBufferDurationMs = */ 0, /* retainBackBufferFromKeyframe = */ false)
             .setPrioritizeTimeOverSizeThresholds(true)
+            .build()
+
+        val livePlaybackSpeedControl = DefaultLivePlaybackSpeedControl.Builder()
+            .setFallbackMinPlaybackSpeed(1.0f)
+            .setFallbackMaxPlaybackSpeed(LIVE_CATCH_UP_SPEED)
+            .setMaxLiveOffsetErrorMsForUnitSpeed(500L)
+            .setMinUpdateIntervalMs(1_000L)
             .build()
 
         val audioAttributes = AudioAttributes.Builder()
@@ -1223,6 +1395,8 @@ class StreamPlayerController internal constructor(
 
         return ExoPlayer.Builder(appContext, renderersFactory)
             .setLoadControl(loadControl)
+            .setLivePlaybackSpeedControl(livePlaybackSpeedControl)
+            .setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS)
             .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ true)
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_NETWORK)
@@ -1232,17 +1406,19 @@ class StreamPlayerController internal constructor(
                 exo.addListener(playerListener)
                 exo.addAnalyticsListener(analyticsListener)
                 exo.setVideoFrameMetadataListener(videoFrameMetadataListener)
-                attachedTextureView?.let { exo.setVideoTextureView(it) }
+                attachActiveVideoView(exo)
             }
     }
 
     private fun rebuildPlayerPreservingSurface(mode: DecodeMode): ExoPlayer {
+        val surfaceView = attachedSurfaceView
         val textureView = attachedTextureView
         val old = _exoPlayer.value
         if (old != null) {
             old.removeListener(playerListener)
             old.removeAnalyticsListener(analyticsListener)
             old.clearVideoFrameMetadataListener(videoFrameMetadataListener)
+            surfaceView?.let { old.clearVideoSurfaceView(it) }
             textureView?.let { old.clearVideoTextureView(it) }
         }
         val fresh = buildExoPlayer(mode)
@@ -1254,6 +1430,12 @@ class StreamPlayerController internal constructor(
     private fun prepareCurrentCandidate(baseStream: PlayableStream) {
         val candidate = activeCandidates.getOrNull(activeCandidateIndex) ?: return
         val exo = ensurePlayer()
+        val wasHlsWithNonUnitSpeed = activeCandidateIsHls && _activePlaybackSpeed.value != 1.0f
+        resetCatchUpPlaybackSpeed(cancelPollJob = true)
+        if (wasHlsWithNonUnitSpeed) {
+            exo.setPlaybackParameters(PlaybackParameters.DEFAULT)
+            _activePlaybackSpeed.value = 1.0f
+        }
         stallRefreshInFlight = false
         liveEdgeResyncInFlight = false
         hasEnteredReadyForAttempt = false
@@ -1261,7 +1443,9 @@ class StreamPlayerController internal constructor(
         hasRenderedFirstFrameForAttempt.set(false)
         flvInPlaceRecoveryActive.set(false)
         smoothRenderStartedAtMs = -1L
-        lastVideoFrameAtMs = clockMs()
+        val now = clockMs()
+        lastVideoFrameAtMs = now
+        lastBufferingStateAtMs = now
         currentPlaybackState = Player.STATE_BUFFERING
         _isBuffering.value = !isAudioFocusSuppressed()
         _playerError.value = null
@@ -1380,6 +1564,9 @@ class StreamPlayerController internal constructor(
         val gen = playbackGeneration.get()
         stallWatchdogJob = controllerScope.launch {
             while (isActive && playbackGeneration.get() == gen && shouldRunFrameWatchdogLoop()) {
+                if (appliedCatchUpSpeed != 1.0f && flvInPlaceRecoveryActive.get()) {
+                    resetCatchUpPlaybackSpeed(cancelPollJob = false)
+                }
                 val now = clockMs()
                 val sinceLastFrameMs = (now - lastVideoFrameAtMs).coerceAtLeast(0L)
                 val smoothStart = smoothRenderStartedAtMs
@@ -1429,9 +1616,104 @@ class StreamPlayerController internal constructor(
         }
     }
 
+    private fun shouldRunFlvCatchUpLoop(): Boolean {
+        return !released &&
+            !activeCandidateIsHls &&
+            userWantsPlay &&
+            _currentStream.value != null &&
+            _exoPlayer.value != null &&
+            currentPlaybackState == Player.STATE_READY &&
+            _isPlaying.value &&
+            !_isBuffering.value &&
+            !isAudioFocusSuppressed() &&
+            !liveEdgeResyncInFlight &&
+            !stallRefreshInFlight
+    }
+
+    private fun resetCatchUpPlaybackSpeed(cancelPollJob: Boolean = false) {
+        if (cancelPollJob) {
+            flvCatchUpJob?.cancel()
+            flvCatchUpJob = null
+        }
+        consecutiveHighBufferSamples = 0
+        val neededReset = appliedCatchUpSpeed != 1.0f || (!activeCandidateIsHls && _activePlaybackSpeed.value != 1.0f)
+        appliedCatchUpSpeed = 1.0f
+        if (!activeCandidateIsHls || _exoPlayer.value == null || cancelPollJob) {
+            _activePlaybackSpeed.value = 1.0f
+        }
+        if (neededReset && !activeCandidateIsHls) {
+            _exoPlayer.value?.setPlaybackParameters(PlaybackParameters.DEFAULT)
+        }
+    }
+
+    internal fun syncLiveCatchUpState() {
+        if (!shouldRunFlvCatchUpLoop()) {
+            resetCatchUpPlaybackSpeed(cancelPollJob = true)
+            return
+        }
+        if (flvInPlaceRecoveryActive.get()) {
+            resetCatchUpPlaybackSpeed(cancelPollJob = false)
+        }
+        if (flvCatchUpJob?.isActive == true) return
+
+        val gen = playbackGeneration.get()
+        flvCatchUpJob = controllerScope.launch {
+            while (isActive && playbackGeneration.get() == gen && shouldRunFlvCatchUpLoop()) {
+                delay(FLV_CATCH_UP_POLL_INTERVAL_MS)
+                if (released || playbackGeneration.get() != gen || !shouldRunFlvCatchUpLoop()) {
+                    resetCatchUpPlaybackSpeed(cancelPollJob = false)
+                    break
+                }
+                if (flvInPlaceRecoveryActive.get()) {
+                    resetCatchUpPlaybackSpeed(cancelPollJob = false)
+                    continue
+                }
+                val exo = _exoPlayer.value ?: break
+                val bufferedDurationMs = exo.totalBufferedDuration.coerceAtLeast(0L)
+                evaluateFlvCatchUpSample(exo, bufferedDurationMs, clockMs())
+            }
+        }
+    }
+
+    private fun evaluateFlvCatchUpSample(
+        exo: ExoPlayer,
+        bufferedDurationMs: Long,
+        nowMs: Long
+    ) {
+        if (bufferedDurationMs < FLV_CATCH_UP_EMERGENCY_RESET_BUFFER_MS) {
+            resetCatchUpPlaybackSpeed(cancelPollJob = false)
+            return
+        }
+        if (appliedCatchUpSpeed > 1.0f) {
+            if (bufferedDurationMs <= FLV_CATCH_UP_SETTLE_BUFFER_MS) {
+                resetCatchUpPlaybackSpeed(cancelPollJob = false)
+            }
+            return
+        }
+        if (bufferedDurationMs >= FLV_CATCH_UP_ENTER_BUFFER_MS) {
+            consecutiveHighBufferSamples += 1
+            val sinceLastBufferingMs = if (lastBufferingStateAtMs >= 0L) {
+                (nowMs - lastBufferingStateAtMs).coerceAtLeast(0L)
+            } else {
+                Long.MAX_VALUE
+            }
+            if (consecutiveHighBufferSamples >= FLV_CATCH_UP_REQUIRED_CONSECUTIVE_SAMPLES &&
+                sinceLastBufferingMs >= FLV_CATCH_UP_POST_REBUFFER_HOLD_MS
+            ) {
+                appliedCatchUpSpeed = LIVE_CATCH_UP_SPEED
+                _activePlaybackSpeed.value = LIVE_CATCH_UP_SPEED
+                exo.setPlaybackParameters(CATCH_UP_PLAYBACK_PARAMETERS)
+            }
+        } else {
+            consecutiveHighBufferSamples = 0
+        }
+    }
+
     private fun triggerStallAutoRefresh(reason: String) {
         if (!shouldRunStallWatchdog()) return
         val stream = _currentStream.value ?: return
+
+        resetCatchUpPlaybackSpeed(cancelPollJob = true)
 
         if (consecutiveStallRecoveries >= MAX_CONSECUTIVE_STALL_RECOVERIES) {
             stallWatchdogExhausted = true
@@ -1441,6 +1723,7 @@ class StreamPlayerController internal constructor(
             _stallRecoveryNotice.value = null
             _isBuffering.value = false
             _isPlaying.value = false
+            _isFirstFrameRendered.value = false
             currentPlaybackState = Player.STATE_IDLE
             _exoPlayer.value?.let { exo ->
                 exo.playWhenReady = false
@@ -1535,6 +1818,7 @@ class StreamPlayerController internal constructor(
     ): MediaSource {
         val isHls = candidate.format == StreamFormat.HLS ||
             candidate.url.substringBefore('?').endsWith(".m3u8", ignoreCase = true)
+        activeCandidateIsHls = isHls
 
         if (isHls) {
             scheduleHlsProactiveRenewalIfNeeded(baseStream)
@@ -1556,9 +1840,17 @@ class StreamPlayerController internal constructor(
             val okHttpFactory = OkHttpDataSource.Factory(callFactory)
                 .setUserAgent(userAgent)
                 .setDefaultRequestProperties(candidate.headers)
+            val liveConfiguration = MediaItem.LiveConfiguration.Builder()
+                .setTargetOffsetMs(HLS_LIVE_TARGET_OFFSET_MS)
+                .setMinOffsetMs(HLS_LIVE_MIN_OFFSET_MS)
+                .setMaxOffsetMs(HLS_LIVE_MAX_OFFSET_MS)
+                .setMinPlaybackSpeed(1.0f)
+                .setMaxPlaybackSpeed(LIVE_CATCH_UP_SPEED)
+                .build()
             val mediaItem = MediaItem.Builder()
                 .setUri(Uri.parse(candidate.url))
                 .setMimeType(MimeTypes.APPLICATION_M3U8)
+                .setLiveConfiguration(liveConfiguration)
                 .setMediaMetadata(mediaMetadata)
                 .build()
             HlsMediaSource.Factory(okHttpFactory)
@@ -1615,6 +1907,13 @@ class StreamPlayerController internal constructor(
                         pendingResyncAfterAudioFocusGain = true
                         true
                     } else {
+                        if (appliedCatchUpSpeed != 1.0f) {
+                            controllerScope.launch {
+                                if (!released) {
+                                    resetCatchUpPlaybackSpeed(cancelPollJob = false)
+                                }
+                            }
+                        }
                         false
                     }
                 }
@@ -1663,6 +1962,7 @@ class StreamPlayerController internal constructor(
 
     private fun handlePlaybackError(error: PlaybackException) {
         if (released) return
+        resetCatchUpPlaybackSpeed(cancelPollJob = true)
         val stream = _currentStream.value ?: return
 
         // While suppressed by a phone call / transient audio focus loss, never retry or steal audio focus mid-call
@@ -1816,6 +2116,22 @@ class StreamPlayerController internal constructor(
 
     companion object {
         private const val MAX_CONTROLLER_RENEW_ATTEMPTS = 2
+        internal const val LOAD_CONTROL_MIN_BUFFER_MS = 3_000
+        internal const val LOAD_CONTROL_MAX_BUFFER_MS = 10_000
+        internal const val LOAD_CONTROL_BUFFER_FOR_PLAYBACK_MS = 350
+        internal const val LOAD_CONTROL_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS = 1_200
+        internal const val LOAD_CONTROL_TARGET_BUFFER_BYTES = 24 * 1024 * 1024
+        internal const val HLS_LIVE_TARGET_OFFSET_MS = 4_500L
+        internal const val HLS_LIVE_MIN_OFFSET_MS = 2_500L
+        internal const val HLS_LIVE_MAX_OFFSET_MS = 10_000L
+        internal const val LIVE_CATCH_UP_SPEED = 1.04f
+        internal const val FLV_CATCH_UP_POLL_INTERVAL_MS = 1_000L
+        internal const val FLV_CATCH_UP_ENTER_BUFFER_MS = 6_500L
+        internal const val FLV_CATCH_UP_SETTLE_BUFFER_MS = 3_000L
+        internal const val FLV_CATCH_UP_EMERGENCY_RESET_BUFFER_MS = 2_500L
+        internal const val FLV_CATCH_UP_REQUIRED_CONSECUTIVE_SAMPLES = 3
+        internal const val FLV_CATCH_UP_POST_REBUFFER_HOLD_MS = 5_000L
+        private val CATCH_UP_PLAYBACK_PARAMETERS = PlaybackParameters(LIVE_CATCH_UP_SPEED, 1.0f)
         internal const val STALL_AUTO_REFRESH_TIMEOUT_MS = 2_000L
         internal const val IN_PLACE_RECOVERY_STALL_TIMEOUT_MS = 5_500L
         internal const val LIVE_PAUSE_RESYNC_THRESHOLD_MS = 4_500L

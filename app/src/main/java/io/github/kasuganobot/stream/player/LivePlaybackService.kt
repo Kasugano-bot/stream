@@ -18,6 +18,7 @@ import androidx.core.content.ContextCompat
 import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
@@ -85,6 +86,14 @@ class LiveSessionForwardingPlayer(
         onCloseRoom()
     }
 
+    override fun setPlaybackParameters(playbackParameters: PlaybackParameters) {
+        // Ignore external speed/pitch override requests; live-edge catch-up speed is owned internally.
+    }
+
+    override fun setPlaybackSpeed(speed: Float) {
+        // Ignore external speed override requests; live-edge catch-up speed is owned internally.
+    }
+
     override fun release() {
         // Underlying ExoPlayer lifecycle is owned exclusively by StreamPlayerController.
     }
@@ -101,7 +110,8 @@ class LiveSessionForwardingPlayer(
                 Player.COMMAND_SEEK_TO_PREVIOUS,
                 Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM,
                 Player.COMMAND_SEEK_TO_NEXT,
-                Player.COMMAND_SEEK_TO_MEDIA_ITEM
+                Player.COMMAND_SEEK_TO_MEDIA_ITEM,
+                Player.COMMAND_SET_SPEED_AND_PITCH
             )
             .addAll(
                 Player.COMMAND_PLAY_PAUSE,
@@ -122,7 +132,8 @@ class LiveSessionForwardingPlayer(
             Player.COMMAND_SEEK_TO_PREVIOUS,
             Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM,
             Player.COMMAND_SEEK_TO_NEXT,
-            Player.COMMAND_SEEK_TO_MEDIA_ITEM -> false
+            Player.COMMAND_SEEK_TO_MEDIA_ITEM,
+            Player.COMMAND_SET_SPEED_AND_PITCH -> false
             Player.COMMAND_PLAY_PAUSE,
             Player.COMMAND_STOP -> true
             else -> super.isCommandAvailable(command)
