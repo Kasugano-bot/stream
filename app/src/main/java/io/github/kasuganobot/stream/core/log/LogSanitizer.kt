@@ -1,0 +1,90 @@
+package io.github.kasuganobot.stream.core.log
+
+/**
+ * Scrubs authentication tokens, session cookies, API keys, and sensitive query parameters
+ * from log messages, headers, JSON payloads, and URLs before they touch memory buffers,
+ * rolling log files, or exported/uploaded diagnostic reports.
+ */
+object LogSanitizer {
+
+    // Header: Authorization: Bearer <token> / Basic <token> / token <token>
+    private val authorizationHeaderRegex = Regex(
+        pattern = """(?i)\b(Authorization\s*:\s*)(Bearer|Basic|Token)\s+([^\s,;'"\]}\r\n]+)""",
+    )
+
+    // Standalone Bearer tokens (e.g. logged header value without header name)
+    private val standaloneBearerRegex = Regex(
+        pattern = """\b(Bearer)\s+([A-Za-z0-9._~+/=-]{8,})"""
+    )
+
+    // Raw GitHub Personal Access Tokens anywhere in free text
+    private val rawGithubPatRegex = Regex(
+        pattern = """\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{12,}\b|\bgithub_pat_[A-Za-z0-9_]{12,}\b"""
+    )
+
+    // Explicit header format: X-Paste-Token: <secret>
+    private val secretHeaderColonRegex = Regex(
+        pattern = """(?i)\b(X-Paste-Token|X-Api-Token|Api-Key)\s*:\s*([^\s,;'"\]}\r\n]+)"""
+    )
+
+    // Key=Value format in Cookies, query strings, form bodies, and diagnostic key=value logs
+    private val secretKeyEqualsRegex = Regex(
+        pattern = """(?i)\b(SESSDATA|bili_jct|DedeUserID__ckMd5|bili_ticket|acf_auth|acf_jwt_token|acf_stk|wan_auth37wan|udb_biztoken|udb_cred|udb_l|udb_oar|udb_passdata|X-Paste-Token|githubToken|github_token|access_token|refresh_token|access_key|apiToken|api_token)\s*=\s*([^&\s;,'"\]}\r\n]*)"""
+    )
+
+    // JSON string property format: "SESSDATA": "secret", "githubToken": "secret"
+    private val secretJsonFieldRegex = Regex(
+        pattern = """(?i)"(SESSDATA|bili_jct|DedeUserID__ckMd5|bili_ticket|acf_auth|acf_jwt_token|acf_stk|wan_auth37wan|udb_biztoken|udb_cred|udb_l|udb_oar|udb_passdata|X-Paste-Token|githubToken|github_token|access_token|refresh_token|access_key|apiToken|api_token)"\s*:\s*"([^"]*)""""
+    )
+
+    // Stream anti-hotlink / ephemeral signature query params (partially redacted in URLs so
+    // engineers can still correlate token rotation across FLV/HLS renewals without leaking usable URLs).
+    private val streamSignatureQueryRegex = Regex(
+        pattern = """(?i)([?&])(wsSecret|txSecret|auth|sign|w_rid|upsig|fm|fs|token|jwt|secret|sig)=([^&#\s]+)"""
+    )
+
+    /**
+     * Scrubs all known credentials, cookies, and tokens from an arbitrary log string.
+     */
+    fun sanitize(input: String?): String {
+        if (input.isNullOrEmpty()) return ""
+        var out = input
+        out = authorizationHeaderRegex.replace(out) { m ->
+            "${m.groupValues[1]}${m.groupValues[2]} ***"
+        }
+        out = standaloneBearerRegex.replace(out) { m ->
+            "${m.groupValues[1]} ***"
+        }
+        out = rawGithubPatRegex.replace(out, "***")
+        out = secretHeaderColonRegex.replace(out) { m ->
+            "${m.groupValues[1]}: ***"
+        }
+        out = secretJsonFieldRegex.replace(out) { m ->
+            "\"${m.groupValues[1]}\":\"***\""
+        }
+        out = secretKeyEqualsRegex.replace(out) { m ->
+            "${m.groupValues[1]}=***"
+        }
+        return out
+    }
+
+    /**
+     * Scrubs full credentials from [url] and partially redacts ephemeral stream signature
+     * query parameters (`wsSecret`, `txSecret`, `auth`, `sign`, `w_rid`, etc.).
+     */
+    fun sanitizeUrl(url: String?): String {
+        if (url.isNullOrEmpty()) return ""
+        val credentialScrubbed = sanitize(url)
+        return streamSignatureQueryRegex.replace(credentialScrubbed) { m ->
+            val prefix = m.groupValues[1]
+            val key = m.groupValues[2]
+            val rawVal = m.groupValues[3]
+            val masked = when {
+                rawVal == "***" -> "***"
+                rawVal.length > 8 -> "${rawVal.take(4)}...***"
+                else -> "***"
+            }
+            "$prefix$key=$masked"
+        }
+    }
+}
