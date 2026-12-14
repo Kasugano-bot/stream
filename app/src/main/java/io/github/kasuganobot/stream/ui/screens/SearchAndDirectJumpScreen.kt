@@ -1,0 +1,704 @@
+package io.github.kasuganobot.stream.ui.screens
+
+import android.content.ClipboardManager
+import android.content.Context
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.AnimatedVisibilityScope
+import androidx.compose.animation.SharedTransitionScope
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.RocketLaunch
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LoadingIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import io.github.kasuganobot.stream.core.model.DirectRoomTarget
+import io.github.kasuganobot.stream.core.model.LiveRoom
+import io.github.kasuganobot.stream.core.model.LiveStatus
+import io.github.kasuganobot.stream.core.model.Platform
+import io.github.kasuganobot.stream.core.model.RoomInputParser
+import io.github.kasuganobot.stream.ui.StreamUiBridge
+import io.github.kasuganobot.stream.ui.components.LiveRoomCard
+import io.github.kasuganobot.stream.ui.components.PlatformBrandPill
+import io.github.kasuganobot.stream.ui.components.PlatformFilterRow
+import io.github.kasuganobot.stream.ui.components.RoomQuickActionsSheet
+import io.github.kasuganobot.stream.ui.theme.brandColor
+import kotlinx.coroutines.launch
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun SearchAndDirectJumpScreen(
+    bridge: StreamUiBridge,
+    onBack: () -> Unit,
+    onDirectJumpToRoom: (Platform, String) -> Unit,
+    onEnterRoom: (LiveRoom) -> Unit,
+    sharedTransitionScope: SharedTransitionScope? = null,
+    animatedVisibilityScope: AnimatedVisibilityScope? = null
+) {
+    val context = LocalContext.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val focusRequester = remember { FocusRequester() }
+    val scope = rememberCoroutineScope()
+
+    val searchHistory by bridge.searchHistory.collectAsState()
+    val followedRooms by bridge.followedRooms.collectAsState()
+    val followedMap = remember(followedRooms) { followedRooms.associateBy { it.uniqueKey } }
+
+    var query by rememberSaveable { mutableStateOf("") }
+    var submittedQuery by rememberSaveable { mutableStateOf("") }
+    var selectedPlatformId by rememberSaveable { mutableStateOf("") } // "" = 全部平台
+    val selectedPlatform = if (selectedPlatformId.isEmpty()) null else Platform.fromId(selectedPlatformId)
+    var onlyLive by rememberSaveable { mutableStateOf(false) }
+
+    var resultsByPlatform by remember { mutableStateOf<Map<Platform, List<LiveRoom>>>(emptyMap()) }
+    var isSearching by remember { mutableStateOf(false) }
+    var searchError by remember { mutableStateOf<String?>(null) }
+    var quickActionRoom by remember { mutableStateOf<LiveRoom?>(null) }
+
+    // Smart URL / Prefixed / Pure Room Number Detection
+    val parsedDirectTarget: DirectRoomTarget? = remember(query) {
+        RoomInputParser.parseUrlOrPrefixed(query)
+    }
+    val candidatePureRoomId: String? = remember(query, parsedDirectTarget) {
+        val trimmed = query.trim()
+        if (parsedDirectTarget == null && RoomInputParser.isCandidateRoomId(trimmed)) trimmed else null
+    }
+
+    LaunchedEffect(Unit) {
+        if (query.isEmpty() && submittedQuery.isEmpty()) {
+            val _ = runCatching { focusRequester.requestFocus() }
+        }
+    }
+
+    fun executeKeywordSearch(rawKeyword: String) {
+        val keyword = rawKeyword.trim()
+        if (keyword.isEmpty()) return
+        keyboardController?.hide()
+
+        // If user hit Enter on an unambiguous URL, also record query and allow direct jump or search
+        val direct = RoomInputParser.parseUrlOrPrefixed(keyword)
+        if (direct != null && keyword.contains("://")) {
+            bridge.addSearchQuery(keyword)
+            onDirectJumpToRoom(direct.platform, direct.roomId)
+            return
+        }
+
+        submittedQuery = keyword
+        bridge.addSearchQuery(keyword)
+        isSearching = true
+        searchError = null
+
+        scope.launch {
+            bridge.searchAllPlatforms(keyword = keyword, page = 1).fold(
+                onSuccess = { map ->
+                    resultsByPlatform = map
+                    isSearching = false
+                },
+                onFailure = { err ->
+                    searchError = err.message ?: "跨平台搜索请求失败"
+                    isSearching = false
+                }
+            )
+        }
+    }
+
+    val interleavedAllResults = remember(resultsByPlatform) {
+        val lists = Platform.entries.map { resultsByPlatform[it].orEmpty() }
+        val maxLen = lists.maxOfOrNull { it.size } ?: 0
+        val seen = HashSet<String>()
+        val combined = buildList {
+            for (i in 0 until maxLen) {
+                for (list in lists) {
+                    if (i < list.size) {
+                        val r = list[i]
+                        if (seen.add(r.uniqueKey)) add(r)
+                    }
+                }
+            }
+        }
+        combined.sortedBy { it.status.ordinal }
+    }
+
+    val countsByTab = remember(resultsByPlatform, interleavedAllResults, onlyLive) {
+        val filterFn: (LiveRoom) -> Boolean = { !onlyLive || it.status == LiveStatus.LIVE }
+        buildMap<Platform?, Int> {
+            put(null, interleavedAllResults.count(filterFn))
+            Platform.entries.forEach { p ->
+                put(p, resultsByPlatform[p].orEmpty().count(filterFn))
+            }
+        }
+    }
+
+    val displayedRooms = remember(selectedPlatform, resultsByPlatform, interleavedAllResults, onlyLive) {
+        val raw = if (selectedPlatform == null) {
+            interleavedAllResults
+        } else {
+            resultsByPlatform[selectedPlatform].orEmpty()
+        }
+        if (onlyLive) raw.filter { it.status == LiveStatus.LIVE } else raw
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .windowInsetsPadding(WindowInsets.statusBars)
+    ) {
+        // Top Smart Search & Direct-Jump Input Bar
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            IconButton(onClick = onBack) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
+            }
+
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                placeholder = {
+                    Text(
+                        text = "主播名 / 房间号 / 直播链接 (如 b站 6)",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                },
+                singleLine = true,
+                shape = RoundedCornerShape(24.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                    focusedBorderColor = MaterialTheme.colorScheme.primary,
+                    unfocusedBorderColor = Color.Transparent
+                ),
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Filled.Search,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                },
+                trailingIcon = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (query.isNotEmpty()) {
+                            IconButton(onClick = { query = "" }) {
+                                Icon(Icons.Filled.Clear, contentDescription = "清空输入")
+                            }
+                        } else {
+                            IconButton(
+                                onClick = {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    val pasted = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim()
+                                    if (!pasted.isNullOrEmpty()) {
+                                        query = pasted
+                                    }
+                                }
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.ContentPaste,
+                                    contentDescription = "粘贴剪贴板链接",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                },
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { executeKeywordSearch(query) }),
+                modifier = Modifier
+                    .weight(1f)
+                    .focusRequester(focusRequester)
+            )
+
+            FilledTonalButton(
+                onClick = { executeKeywordSearch(query) },
+                enabled = query.isNotBlank(),
+                shape = RoundedCornerShape(18.dp),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)
+            ) {
+                Text("搜索", fontWeight = FontWeight.Bold)
+            }
+        }
+
+        // 1. Instant URL / Prefixed ID "直达直播间" Card
+        AnimatedVisibility(visible = parsedDirectTarget != null) {
+            parsedDirectTarget?.let { target ->
+                val brand = target.platform.brandColor()
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = brand.copy(alpha = 0.14f),
+                    border = BorderStroke(1.4.dp, brand.copy(alpha = 0.72f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp)
+                        .clip(RoundedCornerShape(20.dp))
+                        .clickable {
+                            bridge.addSearchQuery(query.trim())
+                            keyboardController?.hide()
+                            onDirectJumpToRoom(target.platform, target.roomId)
+                        }
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Surface(
+                                shape = CircleShape,
+                                color = brand,
+                                modifier = Modifier.size(40.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Filled.RocketLaunch,
+                                        contentDescription = null,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            }
+                            Column {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    PlatformBrandPill(platform = target.platform, useFullName = true)
+                                    Text(
+                                        text = "识别到直播间链接 / 指令",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    text = "直达直播间 #${target.roomId}",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+
+                        Button(
+                            onClick = {
+                                bridge.addSearchQuery(query.trim())
+                                keyboardController?.hide()
+                                onDirectJumpToRoom(target.platform, target.roomId)
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = brand),
+                            shape = RoundedCornerShape(14.dp)
+                        ) {
+                            Text("立即直达", color = Color.White, fontWeight = FontWeight.Bold)
+                            Spacer(Modifier.width(4.dp))
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Pure Room Number / Slug Quick Action Chips: B站 / 虎牙 / 斗鱼
+        AnimatedVisibility(visible = candidatePureRoomId != null) {
+            candidatePureRoomId?.let { roomSlug ->
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "按房间号直达「$roomSlug」：",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Platform.entries.forEach { platform ->
+                                val brand = platform.brandColor()
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = brand.copy(alpha = 0.16f),
+                                    border = BorderStroke(1.dp, brand.copy(alpha = 0.65f)),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .clickable {
+                                            bridge.addSearchQuery("${platform.shortName} $roomSlug")
+                                            keyboardController?.hide()
+                                            onDirectJumpToRoom(platform, roomSlug)
+                                        }
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(8.dp)
+                                                .clip(CircleShape)
+                                                .background(brand)
+                                        )
+                                        Text(
+                                            text = "${platform.shortName} #$roomSlug",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.onSurface
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Recent Search History (shown before search submission or while typing empty)
+        if (submittedQuery.isEmpty() && !isSearching) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                if (searchHistory.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.History,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "最近搜索与直达记录",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        TextButton(onClick = { bridge.clearSearchHistory() }) {
+                            Icon(Icons.Filled.DeleteSweep, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("清空")
+                        }
+                    }
+
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        searchHistory.forEach { item ->
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainer,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .clickable {
+                                        query = item
+                                        val direct = RoomInputParser.parseUrlOrPrefixed(item)
+                                        if (direct != null) {
+                                            onDirectJumpToRoom(direct.platform, direct.roomId)
+                                        } else {
+                                            executeKeywordSearch(item)
+                                        }
+                                    }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Text(
+                                        text = item,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1
+                                    )
+                                    Icon(
+                                        imageVector = Icons.Filled.Clear,
+                                        contentDescription = "移除该条记录",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier
+                                            .size(16.dp)
+                                            .clip(CircleShape)
+                                            .clickable { bridge.removeSearchQuery(item) }
+                                            .padding(1.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    Surface(
+                        shape = RoundedCornerShape(18.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = "支持三种快捷方式：",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "1. 粘贴直播链接：live.bilibili.com/6、huya.com/lpl、douyu.com/9999\n" +
+                                    "2. 平台前缀 + 房间号：b站 6、虎牙 lpl、斗鱼 9999\n" +
+                                    "3. 关键词并发搜索：同时检索 B站 · 虎牙 · 斗鱼 全网主播",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
+            // Search Results Section: Platform Tabs + "仅看直播中" Switch + Adaptive Grid
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(end = 16.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                PlatformFilterRow(
+                    selectedPlatform = selectedPlatform,
+                    onSelectPlatform = { p -> selectedPlatformId = p?.id ?: "" },
+                    includeAggregated = true,
+                    aggregatedLabel = "全部平台",
+                    countsByPlatform = if (isSearching) null else countsByTab,
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "关键词「$submittedQuery」搜索结果",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = "仅看直播中",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Switch(
+                        checked = onlyLive,
+                        onCheckedChange = { onlyLive = it }
+                    )
+                }
+            }
+
+            when {
+                isSearching -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .weight(1f),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            LoadingIndicator()
+                            Text(
+                                text = "正在并发检索 B站 · 虎牙 · 斗鱼...",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+
+                displayedRooms.isEmpty() -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .weight(1f)
+                            .padding(32.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = searchError ?: if (onlyLive) "未找到正在直播的匹配主播" else "未找到相关直播间",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            if (onlyLive) {
+                                FilledTonalButton(onClick = { onlyLive = false }) {
+                                    Text("显示包含未开播主播")
+                                }
+                            }
+                        }
+                    }
+                }
+
+                else -> {
+                    BoxWithConstraints(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .weight(1f)
+                    ) {
+                        val minCell = if (maxWidth >= 680.dp) 216.dp else 164.dp
+                        LazyVerticalGrid(
+                            columns = GridCells.Adaptive(minSize = minCell),
+                            contentPadding = PaddingValues(14.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier.fillMaxSize()
+                        ) {
+                            items(
+                                items = displayedRooms,
+                                key = { it.uniqueKey }
+                            ) { room ->
+                                val saved = followedMap[room.uniqueKey]
+                                val display = room.copy(
+                                    isFollowed = saved != null,
+                                    isPinned = saved?.isPinned == true
+                                )
+                                LiveRoomCard(
+                                    room = display,
+                                    isFollowed = saved != null,
+                                    sharedTransitionScope = sharedTransitionScope,
+                                    animatedVisibilityScope = animatedVisibilityScope,
+                                    onClick = { onEnterRoom(display) },
+                                    onLongClick = { quickActionRoom = display }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    quickActionRoom?.let { target ->
+        val saved = followedMap[target.uniqueKey]
+        RoomQuickActionsSheet(
+            room = target,
+            isFollowed = saved != null,
+            isPinned = saved?.isPinned == true,
+            onDismiss = { quickActionRoom = null },
+            onEnterRoom = { onEnterRoom(target) },
+            onToggleFollow = { bridge.toggleFollow(target) },
+            onTogglePin = { bridge.togglePinRoom(target.platform, target.roomId) }
+        )
+    }
+}
