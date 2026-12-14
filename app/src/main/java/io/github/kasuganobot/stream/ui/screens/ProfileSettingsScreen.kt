@@ -1,0 +1,1493 @@
+package io.github.kasuganobot.stream.ui.screens
+
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Login
+import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.filled.AccountCircle
+import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.CloudUpload
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.FileDownload
+import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.Palette
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.SystemUpdate
+import androidx.compose.material.icons.filled.VideoLibrary
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.LoadingIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.core.content.FileProvider
+import io.github.kasuganobot.stream.BuildConfig
+import io.github.kasuganobot.stream.core.model.DecodeMode
+import io.github.kasuganobot.stream.core.model.LiveRoom
+import io.github.kasuganobot.stream.core.model.Platform
+import io.github.kasuganobot.stream.core.model.RecordedVideoItem
+import io.github.kasuganobot.stream.core.model.ReleaseUpdateInfo
+import io.github.kasuganobot.stream.core.model.ThemeModePreference
+import io.github.kasuganobot.stream.ui.StreamUiBridge
+import io.github.kasuganobot.stream.ui.UiUpdateState
+import io.github.kasuganobot.stream.ui.components.ExpressiveMorphChip
+import io.github.kasuganobot.stream.ui.components.LiveStatusBadge
+import io.github.kasuganobot.stream.ui.components.PlatformAsyncImage
+import io.github.kasuganobot.stream.ui.components.PlatformBrandPill
+import io.github.kasuganobot.stream.ui.components.UiFormatters
+import io.github.kasuganobot.stream.ui.theme.brandColor
+import io.github.kasuganobot.stream.ui.theme.findActivity
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.math.roundToInt
+
+private enum class ProfileModalSheet {
+    NONE,
+    RECORDINGS,
+    HISTORY,
+    UPDATE
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun ProfileSettingsScreen(
+    bridge: StreamUiBridge,
+    onEnterRoom: (LiveRoom) -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    val preferences by bridge.preferences.collectAsState()
+    val cookies by bridge.platformCookies.collectAsState()
+    val followedRooms by bridge.followedRooms.collectAsState()
+    val recordings by bridge.recordings.collectAsState()
+    val watchHistory by bridge.watchHistory.collectAsState()
+    val updateState by bridge.updateState.collectAsState()
+
+    var activeLoginPlatform by remember { mutableStateOf<Platform?>(null) }
+    var activeModal by remember { mutableStateOf(ProfileModalSheet.NONE) }
+
+    // SAF Backup Export Launcher (CreateDocument)
+    val exportBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            bridge.exportBackupJson().fold(
+                onSuccess = { json ->
+                    val ok = withContext(Dispatchers.IO) {
+                        runCatching {
+                            context.contentResolver.openOutputStream(uri)?.use { out ->
+                                out.write(json.toByteArray(Charsets.UTF_8))
+                                out.flush()
+                            } != null
+                        }.getOrDefault(false)
+                    }
+                    Toast.makeText(
+                        context,
+                        if (ok) "配置与关注列表备份导出成功！" else "写入备份文件失败",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                },
+                onFailure = { err ->
+                    Toast.makeText(context, "导出备份失败: ${err.message}", Toast.LENGTH_SHORT).show()
+                }
+            )
+        }
+    }
+
+    // SAF Backup Restore Launcher (OpenDocument)
+    val importBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val jsonResult = withContext(Dispatchers.IO) {
+                runCatching {
+                    context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use {
+                        it.readText()
+                    } ?: error("无法读取所选备份文件")
+                }
+            }
+            jsonResult.fold(
+                onSuccess = { rawJson ->
+                    bridge.importBackupJson(rawJson).fold(
+                        onSuccess = { restoredCount ->
+                            Toast.makeText(
+                                context,
+                                "备份恢复成功！已同步 $restoredCount 项收藏与历史数据",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        },
+                        onFailure = { err ->
+                            Toast.makeText(context, "备份文件格式无效: ${err.message}", Toast.LENGTH_LONG).show()
+                        }
+                    )
+                },
+                onFailure = { err ->
+                    Toast.makeText(context, "读取备份失败: ${err.message}", Toast.LENGTH_SHORT).show()
+                }
+            )
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .windowInsetsPadding(WindowInsets.statusBars)
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+        // 1. Expressive Brand & Stats Hero Card
+        Surface(
+            shape = RoundedCornerShape(24.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(46.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(
+                                Brush.linearGradient(
+                                    colors = listOf(
+                                        MaterialTheme.colorScheme.primary,
+                                        MaterialTheme.colorScheme.secondary
+                                    )
+                                )
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Bolt,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onPrimary,
+                            modifier = Modifier.size(26.dp)
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "流光直播 PureStream",
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "v${BuildConfig.VERSION_NAME} · 轻量 · 120Hz · 零广告纯享聚合",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                // Quick Entry Grid: 直播录像库 / 观看历史 / 应用升级
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    QuickFeatureStatCard(
+                        icon = Icons.Filled.VideoLibrary,
+                        title = "直播录像",
+                        subtitle = "${recordings.size} 个文件",
+                        onClick = { activeModal = ProfileModalSheet.RECORDINGS },
+                        modifier = Modifier.weight(1f)
+                    )
+                    QuickFeatureStatCard(
+                        icon = Icons.Filled.History,
+                        title = "观看历史",
+                        subtitle = "${watchHistory.size} 条记录",
+                        onClick = { activeModal = ProfileModalSheet.HISTORY },
+                        modifier = Modifier.weight(1f)
+                    )
+                    val hasUpdate = updateState is UiUpdateState.Available || updateState is UiUpdateState.ReadyToInstall
+                    QuickFeatureStatCard(
+                        icon = Icons.Filled.SystemUpdate,
+                        title = "在线升级",
+                        subtitle = if (hasUpdate) "发现新版本!" else "v${BuildConfig.VERSION_NAME}",
+                        highlight = hasUpdate,
+                        onClick = { activeModal = ProfileModalSheet.UPDATE },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        }
+
+        // 2. 平台账号登录管理 (Bilibili 扫码+网页 / Huya 网页 / Douyu 网页)
+        SettingsGroupCard(
+            title = "平台账号登录",
+            subtitle = "登录以解锁原画 / 4K 高清流与完整弹幕昵称",
+            icon = Icons.Filled.AccountCircle
+        ) {
+            Platform.entries.forEachIndexed { idx, platform ->
+                val cookie = cookies[platform].orEmpty()
+                val loggedIn = cookie.isNotBlank()
+                if (idx > 0) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(10.dp)
+                                .clip(CircleShape)
+                                .background(platform.brandColor())
+                        )
+                        Column {
+                            Text(
+                                text = platform.displayName,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = when {
+                                    loggedIn -> "已登录 · Cookie 凭证已就绪"
+                                    bridge.supportsQrLogin(platform) -> "未登录 · 支持 App 扫码 / 网页登录"
+                                    else -> "未登录 · 支持网页登录提取 Cookie"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (loggedIn) Color(0xFF2EE59D) else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (loggedIn) {
+                            IconButton(
+                                onClick = {
+                                    scope.launch {
+                                        bridge.clearPlatformCookie(platform)
+                                        Toast.makeText(context, "已退出${platform.displayName}登录", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.Logout,
+                                    contentDescription = "退出登录",
+                                    tint = MaterialTheme.colorScheme.error
+                                )
+                            }
+                        }
+                        FilledTonalButton(
+                            onClick = { activeLoginPlatform = platform },
+                            shape = RoundedCornerShape(14.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.Login,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(if (loggedIn) "更新登录" else "去登录")
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. 外观与省电主题 (ThemeModePreference + AMOLED #000000 + Dynamic Color)
+        SettingsGroupCard(
+            title = "主题外观与 AMOLED 省电",
+            subtitle = "Material 3 Expressive 动态配色与纯黑像素级省电",
+            icon = Icons.Filled.Palette
+        ) {
+            Text(
+                text = "主题色彩模式",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.padding(top = 6.dp, bottom = 10.dp)
+            ) {
+                ThemeModePreference.entries.forEach { mode ->
+                    ExpressiveMorphChip(
+                        selected = preferences.themeMode == mode,
+                        label = mode.displayName,
+                        onClick = {
+                            bridge.updatePreferences { it.copy(themeMode = mode) }
+                        }
+                    )
+                }
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                SettingsSwitchRow(
+                    title = "Material You 系统动态取色",
+                    subtitle = "跟随壁纸主色调生成 Expressive 配色方案",
+                    checked = preferences.dynamicColor,
+                    onCheckedChange = { enabled ->
+                        bridge.updatePreferences { it.copy(dynamicColor = enabled) }
+                    }
+                )
+            }
+        }
+
+        // 4. 播放解码与 120Hz 高刷屏幕设置
+        SettingsGroupCard(
+            title = "播放解码与高刷显示",
+            subtitle = "硬件加速解码优先，异常自动无缝回退软解",
+            icon = Icons.Filled.Memory
+        ) {
+            Text(
+                text = "默认视频解码引擎",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(top = 6.dp, bottom = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                DecodeMode.entries.forEach { mode ->
+                    ExpressiveMorphChip(
+                        selected = preferences.decodeMode == mode,
+                        label = mode.displayName,
+                        onClick = {
+                            bridge.updatePreferences { it.copy(decodeMode = mode) }
+                            bridge.setDecodeMode(mode)
+                        }
+                    )
+                }
+            }
+
+            Text(
+                text = "默认首选清晰度",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            val qualityRanks = listOf(
+                0 to "原画 / 最高",
+                1 to "蓝光 1080P",
+                2 to "超清 720P",
+                3 to "流畅省流"
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(top = 6.dp, bottom = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                qualityRanks.forEach { (rank, label) ->
+                    ExpressiveMorphChip(
+                        selected = preferences.preferredQualityRank == rank,
+                        label = label,
+                        onClick = {
+                            bridge.updatePreferences { it.copy(preferredQualityRank = rank) }
+                        }
+                    )
+                }
+            }
+
+            Text(
+                text = "分区页默认展示平台",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(top = 6.dp, bottom = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Platform.entries.forEach { p ->
+                    ExpressiveMorphChip(
+                        selected = preferences.defaultPlatform == p,
+                        label = p.displayName,
+                        accentColor = p.brandColor(),
+                        leadingDotColor = p.brandColor(),
+                        onClick = {
+                            bridge.updatePreferences { it.copy(defaultPlatform = p) }
+                        }
+                    )
+                }
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+
+            SettingsSwitchRow(
+                title = "120Hz 高刷屏幕适配",
+                subtitle = "开启最高屏幕刷新率以获得丝滑 120fps 弹幕与动画体验",
+                checked = preferences.highRefreshRate,
+                onCheckedChange = { enabled ->
+                    bridge.updatePreferences { it.copy(highRefreshRate = enabled) }
+                    bridge.applyHighRefreshRate(enabled)
+                    applyWindowHighRefreshMode(context.findActivity(), enabled)
+                }
+            )
+
+            SettingsSwitchRow(
+                title = "后台持续播放",
+                subtitle = "切至后台或息屏时保持直播音频不中断",
+                checked = preferences.backgroundPlay,
+                onCheckedChange = { enabled ->
+                    bridge.updatePreferences { it.copy(backgroundPlay = enabled) }
+                }
+            )
+
+            SettingsSwitchRow(
+                title = "返回桌面自动画中画 (PiP)",
+                subtitle = "在直播间按 Home 键或上滑回桌面时自动进入悬浮小窗",
+                checked = preferences.autoPiP,
+                onCheckedChange = { enabled ->
+                    bridge.updatePreferences { it.copy(autoPiP = enabled) }
+                }
+            )
+        }
+
+        // 5. 数据备份导出与恢复 + GitHub Release 升级入口
+        SettingsGroupCard(
+            title = "数据备份与版本升级",
+            subtitle = "零存储权限 SAF 本地 JSON 备份（已关注 ${followedRooms.size} 位主播）",
+            icon = Icons.Filled.Speed
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                FilledTonalButton(
+                    onClick = {
+                        val dateTag = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
+                        exportBackupLauncher.launch("PureStream_backup_$dateTag.json")
+                    },
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Filled.FileDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("导出备份 JSON")
+                }
+
+                OutlinedButton(
+                    onClick = {
+                        importBackupLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                    },
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Filled.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("恢复备份")
+                }
+            }
+
+            Spacer(Modifier.height(6.dp))
+
+            Button(
+                onClick = { activeModal = ProfileModalSheet.UPDATE },
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+            ) {
+                Icon(Icons.Filled.SystemUpdate, contentDescription = null, modifier = Modifier.size(19.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("检查 GitHub Release 在线更新 (当前 v${BuildConfig.VERSION_NAME})")
+            }
+        }
+
+        Spacer(Modifier.height(16.dp))
+    }
+
+    // Platform Login Sheet (QR Code + WebView Cookie Extractor)
+    activeLoginPlatform?.let { targetPlatform ->
+        PlatformLoginSheet(
+            platform = targetPlatform,
+            existingCookie = cookies[targetPlatform].orEmpty(),
+            bridge = bridge,
+            onDismiss = { activeLoginPlatform = null }
+        )
+    }
+
+    // Recordings, History, and GitHub Release Update Sheets
+    when (activeModal) {
+        ProfileModalSheet.NONE -> Unit
+        ProfileModalSheet.RECORDINGS -> {
+            RecordingsSheet(
+                recordings = recordings,
+                onDelete = { bridge.deleteRecording(it) },
+                onDismiss = { activeModal = ProfileModalSheet.NONE }
+            )
+        }
+        ProfileModalSheet.HISTORY -> {
+            HistorySheet(
+                history = watchHistory,
+                onEnterRoom = { room ->
+                    activeModal = ProfileModalSheet.NONE
+                    onEnterRoom(room)
+                },
+                onClearHistory = { bridge.clearWatchHistory() },
+                onDismiss = { activeModal = ProfileModalSheet.NONE }
+            )
+        }
+        ProfileModalSheet.UPDATE -> {
+            UpdateSheet(
+                bridge = bridge,
+                onDismiss = { activeModal = ProfileModalSheet.NONE }
+            )
+        }
+    }
+}
+
+private fun applyWindowHighRefreshMode(activity: android.app.Activity?, enabled: Boolean) {
+    if (activity == null) return
+    val display = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        activity.display
+    } else {
+        @Suppress("DEPRECATION")
+        activity.windowManager.defaultDisplay
+    } ?: return
+
+    val active = display.mode
+    val candidates = display.supportedModes.filter {
+        it.physicalWidth == active.physicalWidth && it.physicalHeight == active.physicalHeight
+    }
+    val target = if (enabled) {
+        candidates.maxByOrNull { it.refreshRate }
+    } else {
+        candidates.minByOrNull { it.refreshRate }
+    } ?: return
+
+    val attrs = activity.window.attributes
+    if (attrs.preferredDisplayModeId != target.modeId) {
+        attrs.preferredDisplayModeId = target.modeId
+        attrs.preferredRefreshRate = target.refreshRate
+        activity.window.attributes = attrs
+    }
+}
+
+@Composable
+private fun QuickFeatureStatCard(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    highlight: Boolean = false,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = if (highlight) {
+            MaterialTheme.colorScheme.primaryContainer
+        } else {
+            MaterialTheme.colorScheme.surfaceContainer
+        },
+        border = if (highlight) {
+            BorderStroke(1.dp, MaterialTheme.colorScheme.primary)
+        } else {
+            null
+        },
+        modifier = modifier
+            .clip(RoundedCornerShape(16.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(20.dp)
+            )
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.labelSmall,
+                color = if (highlight) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun SettingsGroupCard(
+    title: String,
+    subtitle: String,
+    icon: ImageVector,
+    content: @Composable () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(22.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    modifier = Modifier.size(34.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+                Column {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            Spacer(Modifier.height(4.dp))
+            content()
+        }
+    }
+}
+
+@Composable
+private fun SettingsSwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onCheckedChange(!checked) }
+            .padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange
+        )
+    }
+}
+
+/**
+ * 直播录像库 Bottom Sheet: Play via Intent, Share, and Delete with confirmation.
+ */
+@Composable
+fun RecordingsSheet(
+    recordings: List<RecordedVideoItem>,
+    onDelete: (RecordedVideoItem) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var pendingDelete by remember { mutableStateOf<RecordedVideoItem?>(null) }
+
+    fun resolveVideoUri(item: RecordedVideoItem): Uri? {
+        if (item.uriString.startsWith("content://")) {
+            return Uri.parse(item.uriString)
+        }
+        if (item.filePath.isNotBlank()) {
+            val file = File(item.filePath)
+            if (file.exists()) {
+                return runCatching {
+                    FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                }.getOrNull()
+            }
+        }
+        return item.uriString.takeIf { it.isNotBlank() }?.let { Uri.parse(it) }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                text = "直播录像库 (${recordings.size})",
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold
+            )
+
+            if (recordings.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 36.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "暂无直播录像 · 在直播间右上角点击「● 录像」即可边看边录",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            } else {
+                val dateFmt = remember { SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()) }
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(420.dp)
+                ) {
+                    items(items = recordings, key = { it.id }) { rec ->
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    PlatformBrandPill(platform = rec.platform)
+                                    Text(
+                                        text = rec.title.ifBlank { rec.fileName },
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+
+                                Text(
+                                    text = "${rec.streamerName} · 时长 ${UiFormatters.formatDurationClock(rec.durationSec)} · ${UiFormatters.formatByteSize(rec.sizeBytes)} · ${dateFmt.format(Date(rec.createdAtMs))}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    FilledTonalButton(
+                                        onClick = {
+                                            val uri = resolveVideoUri(rec)
+                                            if (uri == null) {
+                                                Toast.makeText(context, "录像文件不存在或已被移除", Toast.LENGTH_SHORT).show()
+                                            } else {
+                                                val playIntent = Intent(Intent.ACTION_VIEW).apply {
+                                                    setDataAndType(uri, "video/*")
+                                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                                }
+                                                runCatching { context.startActivity(playIntent) }.onFailure {
+                                                    Toast.makeText(context, "未找到支持播放该封装格式的视频播放器", Toast.LENGTH_SHORT).show()
+                                                }
+                                            }
+                                        },
+                                        shape = RoundedCornerShape(12.dp),
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                                    ) {
+                                        Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("播放")
+                                    }
+
+                                    OutlinedButton(
+                                        onClick = {
+                                            val uri = resolveVideoUri(rec) ?: return@OutlinedButton
+                                            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                                type = "video/*"
+                                                putExtra(Intent.EXTRA_STREAM, uri)
+                                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                            }
+                                            val _ = runCatching {
+                                                context.startActivity(Intent.createChooser(shareIntent, "分享直播录像"))
+                                            }
+                                        },
+                                        shape = RoundedCornerShape(12.dp),
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                                    ) {
+                                        Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(15.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("分享")
+                                    }
+
+                                    Spacer(Modifier.weight(1f))
+
+                                    IconButton(onClick = { pendingDelete = rec }) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Delete,
+                                            contentDescription = "删除录像",
+                                            tint = MaterialTheme.colorScheme.error
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pendingDelete?.let { item ->
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            title = { Text("删除直播录像") },
+            text = { Text("确定要彻底删除「${item.fileName}」吗？此操作不可撤销。") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onDelete(item)
+                        pendingDelete = null
+                    }
+                ) {
+                    Text("删除", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDelete = null }) {
+                    Text("取消")
+                }
+            }
+        )
+    }
+}
+
+/**
+ * 观看历史 Bottom Sheet: Lists recently watched rooms with quick re-entry & clear action.
+ */
+@Composable
+fun HistorySheet(
+    history: List<LiveRoom>,
+    onEnterRoom: (LiveRoom) -> Unit,
+    onClearHistory: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "观看历史 (${history.size})",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold
+                )
+                if (history.isNotEmpty()) {
+                    TextButton(onClick = onClearHistory) {
+                        Icon(Icons.Filled.DeleteSweep, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("清空历史")
+                    }
+                }
+            }
+
+            if (history.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 36.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "暂无观看记录",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            } else {
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(420.dp)
+                ) {
+                    items(items = history, key = { it.uniqueKey }) { room ->
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(16.dp))
+                                .clickable { onEnterRoom(room) }
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                PlatformAsyncImage(
+                                    url = room.coverUrl.ifBlank { room.streamerAvatar },
+                                    contentDescription = room.title,
+                                    platform = room.platform,
+                                    widthPx = 280,
+                                    fallbackText = room.streamerName,
+                                    modifier = Modifier
+                                        .width(104.dp)
+                                        .aspectRatio(16f / 9f)
+                                        .clip(RoundedCornerShape(10.dp))
+                                )
+
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        PlatformBrandPill(platform = room.platform)
+                                        LiveStatusBadge(status = room.status)
+                                    }
+                                    Text(
+                                        text = room.title.ifBlank { "${room.streamerName} 的直播间" },
+                                        style = MaterialTheme.typography.titleSmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "${room.streamerName} · #${room.roomId}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * GitHub Release 内置在线升级 Bottom Sheet:
+ * - Current version (`BuildConfig.VERSION_NAME`)
+ * - "检查 GitHub Release 更新" button
+ * - Optional GitHub Token configuration for private repository releases
+ * - Formatted Release Notes changelog
+ * - LinearProgressIndicator download progress + "安装更新" CTA
+ */
+@Composable
+fun UpdateSheet(
+    bridge: StreamUiBridge,
+    onDismiss: () -> Unit
+) {
+    val preferences by bridge.preferences.collectAsState()
+    val updateState by bridge.updateState.collectAsState()
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    var tokenInput by remember(preferences.githubToken) { mutableStateOf(preferences.githubToken) }
+    var showTokenSection by remember { mutableStateOf(preferences.githubToken.isNotBlank()) }
+    var tokenVisible by remember { mutableStateOf(false) }
+
+    LaunchedEffect(updateState) {
+        val st = updateState
+        if (st is UiUpdateState.Error && st.isPrivateOrNotFound) {
+            showTokenSection = true
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column {
+                    Text(
+                        text = "GitHub Release 在线升级",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "当前版本 v${BuildConfig.VERSION_NAME} · 仓库 ${preferences.githubOwner}/${preferences.githubRepo}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                IconButton(onClick = { showTokenSection = !showTokenSection }) {
+                    Icon(
+                        imageVector = Icons.Filled.Key,
+                        contentDescription = "配置私有仓库 GitHub Token",
+                        tint = if (tokenInput.isNotBlank()) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                    )
+                }
+            }
+
+            SettingsSwitchRow(
+                title = "启动时自动检查新版本",
+                subtitle = "通过 GitHub Releases API 检测最新稳定版 APK",
+                checked = preferences.autoCheckUpdate,
+                onCheckedChange = { enabled ->
+                    bridge.updatePreferences { it.copy(autoCheckUpdate = enabled) }
+                }
+            )
+
+            // Optional GitHub Token section for Private Repository Releases
+            if (showTokenSection) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "GitHub 访问令牌 (私有仓库可选)",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "若仓库设为公开 (Public) 无需填写；若为私有仓库 (Private)，可配置只读 Contents Fine-grained Token 以拉取 Release 与 APK。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        OutlinedTextField(
+                            value = tokenInput,
+                            onValueChange = { newVal ->
+                                tokenInput = newVal.trim()
+                                bridge.updatePreferences { it.copy(githubToken = newVal.trim()) }
+                            },
+                            placeholder = { Text("github_pat_... 或 ghp_...") },
+                            singleLine = true,
+                            visualTransformation = if (tokenVisible) {
+                                VisualTransformation.None
+                            } else {
+                                PasswordVisualTransformation()
+                            },
+                            trailingIcon = {
+                                IconButton(onClick = { tokenVisible = !tokenVisible }) {
+                                    Icon(
+                                        imageVector = if (tokenVisible) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                                        contentDescription = "切换令牌可见性"
+                                    )
+                                }
+                            },
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+            }
+
+            when (val st = updateState) {
+                UiUpdateState.Idle -> {
+                    Button(
+                        onClick = { bridge.checkForUpdate(githubToken = tokenInput) },
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                    ) {
+                        Icon(Icons.Filled.SystemUpdate, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text("检查 GitHub Release 更新")
+                    }
+                }
+
+                UiUpdateState.Checking -> {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 18.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        LoadingIndicator(modifier = Modifier.size(28.dp))
+                        Spacer(Modifier.width(12.dp))
+                        Text("正在向 GitHub Releases 查询最新版本...")
+                    }
+                }
+
+                is UiUpdateState.UpToDate -> {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = Color(0xFF2EE59D).copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, Color(0xFF2EE59D).copy(alpha = 0.55f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.CheckCircle,
+                                contentDescription = null,
+                                tint = Color(0xFF2EE59D)
+                            )
+                            Text(
+                                text = "当前 v${st.currentVersion} 已是最新版本！",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = { bridge.checkForUpdate(githubToken = tokenInput) },
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("重新检查")
+                    }
+                }
+
+                is UiUpdateState.Available -> {
+                    ReleaseChangelogCard(info = st.info)
+                    Button(
+                        onClick = { bridge.downloadUpdate(st.info, githubToken = tokenInput) },
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                    ) {
+                        Icon(Icons.Filled.Download, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        val sizeHint = if (st.info.apkSizeBytes > 0L) {
+                            " (${UiFormatters.formatByteSize(st.info.apkSizeBytes)})"
+                        } else {
+                            ""
+                        }
+                        Text("下载新版本 v${st.info.latestVersionName}$sizeHint")
+                    }
+                }
+
+                is UiUpdateState.Downloading -> {
+                    ReleaseChangelogCard(info = st.info)
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "正在下载更新包...",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            val pct = (st.progress.coerceIn(0f, 1f) * 100).roundToInt()
+                            val bytesLabel = if (st.totalBytes > 0L) {
+                                "${UiFormatters.formatByteSize(st.bytesRead)} / ${UiFormatters.formatByteSize(st.totalBytes)} ($pct%)"
+                            } else {
+                                UiFormatters.formatByteSize(st.bytesRead)
+                            }
+                            Text(
+                                text = bytesLabel,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        LinearProgressIndicator(
+                            progress = { st.progress.coerceIn(0f, 1f) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(8.dp)
+                                .clip(RoundedCornerShape(99.dp))
+                        )
+                    }
+                }
+
+                is UiUpdateState.ReadyToInstall -> {
+                    ReleaseChangelogCard(info = st.info)
+                    Button(
+                        onClick = { bridge.installUpdate(st.apkFilePath) },
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                    ) {
+                        Icon(Icons.Filled.SystemUpdate, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text("安装更新 (v${st.info.latestVersionName})")
+                    }
+                }
+
+                is UiUpdateState.Error -> {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = st.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.padding(14.dp)
+                        )
+                    }
+                    Button(
+                        onClick = { bridge.checkForUpdate(githubToken = tokenInput) },
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("重新检查 GitHub Release 更新")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReleaseChangelogCard(info: ReleaseUpdateInfo) {
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = info.releaseTitle.ifBlank { "PureStream ${info.latestTagName}" },
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer
+                ) {
+                    Text(
+                        text = info.latestTagName,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
+            }
+
+            if (info.publishedAt.isNotBlank()) {
+                Text(
+                    text = "发布时间: ${info.publishedAt.take(16).replace('T', ' ')}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+
+            val notes = info.releaseNotes.ifBlank { "• 性能优化与直播协议兼容性更新" }
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                notes.lines().filter { it.isNotBlank() }.forEach { rawLine ->
+                    val trimmed = rawLine.trim()
+                    when {
+                        trimmed.startsWith("### ") || trimmed.startsWith("## ") || trimmed.startsWith("# ") -> {
+                            Text(
+                                text = trimmed.trimStart('#', ' '),
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(top = 4.dp)
+                            )
+                        }
+                        trimmed.startsWith("- ") || trimmed.startsWith("* ") -> {
+                            Text(
+                                text = "• ${trimmed.drop(2)}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        else -> {
+                            Text(
+                                text = trimmed,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
