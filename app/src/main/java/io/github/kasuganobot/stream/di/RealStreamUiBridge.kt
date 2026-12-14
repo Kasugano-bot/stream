@@ -47,6 +47,7 @@ import io.github.kasuganobot.stream.ui.UiUpdateState
 import io.github.kasuganobot.stream.updater.GithubReleaseUpdater
 import io.github.kasuganobot.stream.updater.UpdateDownloadState
 import java.io.File
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -137,11 +138,21 @@ class RealStreamUiBridge(
     @Volatile
     var onLaunchIntent: ((android.content.Intent) -> Unit)? = null
 
+    private val roomSessionTokenSeq = AtomicLong(0L)
+    @Volatile
+    private var activeRoomSessionToken: Long = 0L
+
     private var roomSessionJob: Job? = null
     private var streamResolveJob: Job? = null
     private var danmakuSessionJob: Job? = null
     private var activeDanmakuClient: DanmakuClient? = null
     private var persistedRecordingIds = HashSet<String>()
+
+    private fun nextRoomSessionToken(): Long {
+        val next = roomSessionTokenSeq.incrementAndGet()
+        activeRoomSessionToken = next
+        return next
+    }
 
     override val videoAndDanmakuContent: @androidx.compose.runtime.Composable (Modifier) -> Unit = { modifier ->
         val prefs by preferences.collectAsState()
@@ -448,9 +459,13 @@ class RealStreamUiBridge(
         val cleanId = roomId.trim()
         if (cleanId.isEmpty()) return
 
+        val token = nextRoomSessionToken()
+
         // Stop any previous room playback, recording, and danmaku cleanly
         roomSessionJob?.cancel()
+        roomSessionJob = null
         streamResolveJob?.cancel()
+        streamResolveJob = null
         stopDanmakuSession()
         if (streamRecorder.isRecording) {
             appScope.launch(Dispatchers.IO) {
@@ -487,10 +502,12 @@ class RealStreamUiBridge(
         )
 
         roomSessionJob = appScope.launch {
+            if (token != activeRoomSessionToken) return@launch
             val extractor = registry.get(platform)
             val detailResult = withContext(Dispatchers.IO) {
                 extractor.getRoomDetail(cleanId)
             }
+            if (token != activeRoomSessionToken) return@launch
 
             val resolvedRoom = detailResult.getOrElse { err ->
                 if (initialRoom == null) {
@@ -512,6 +529,8 @@ class RealStreamUiBridge(
                         libraryRepo.isPinned(platform, fresh.realRoomId)
                 )
             }
+
+            if (token != activeRoomSessionToken) return@launch
 
             _liveRoomState.update {
                 it.copy(
@@ -537,14 +556,15 @@ class RealStreamUiBridge(
             }
 
             // Connect real-time Danmaku session in parallel with stream URL resolution
-            startDanmakuSession(resolvedRoom)
+            startDanmakuSession(resolvedRoom, token = token)
 
             // Resolve playable stream for user's preferred quality rank
             resolveAndPlayStream(
                 room = resolvedRoom,
                 preferredQualityId = null,
                 preferredLineId = null,
-                applyRankPreference = true
+                applyRankPreference = true,
+                token = token
             )
         }
     }
@@ -553,12 +573,15 @@ class RealStreamUiBridge(
         room: LiveRoom,
         preferredQualityId: String?,
         preferredLineId: String?,
-        applyRankPreference: Boolean = false
+        applyRankPreference: Boolean = false,
+        token: Long = activeRoomSessionToken
     ) {
+        if (token != activeRoomSessionToken) return
         streamResolveJob?.cancel()
         _liveRoomState.update { it.copy(isResolvingStream = true, errorMessage = null) }
 
         streamResolveJob = appScope.launch {
+            if (token != activeRoomSessionToken) return@launch
             val extractor = registry.get(room.platform)
             val targetId = room.realRoomId.ifBlank { room.roomId }
 
@@ -569,6 +592,7 @@ class RealStreamUiBridge(
                     preferredLineId = preferredLineId
                 )
             }
+            if (token != activeRoomSessionToken) return@launch
 
             // Apply preferred quality rank (0=原画/最高, 1=蓝光, 2=超清, 3=流畅) if user didn't pick highest
             val rank = preferences.value.preferredQualityRank
@@ -584,6 +608,7 @@ class RealStreamUiBridge(
                                 preferredLineId = preferredLineId
                             )
                         }
+                        if (token != activeRoomSessionToken) return@launch
                         if (rankedResult.isSuccess) {
                             streamResult = rankedResult
                         }
@@ -591,8 +616,11 @@ class RealStreamUiBridge(
                 }
             }
 
+            if (token != activeRoomSessionToken || _liveRoomState.value.room == null) return@launch
+
             streamResult.fold(
                 onSuccess = { playable ->
+                    if (token != activeRoomSessionToken || _liveRoomState.value.room == null) return@fold
                     _liveRoomState.update {
                         it.copy(
                             stream = playable,
@@ -603,16 +631,21 @@ class RealStreamUiBridge(
                     playerController.playStream(
                         stream = playable,
                         onRenewStream = {
-                            val active = _liveRoomState.value.stream ?: playable
-                            extractor.resolvePlayableStream(
-                                roomId = targetId,
-                                preferredQualityId = active.currentQuality.id,
-                                preferredLineId = active.currentLine.id
-                            ).getOrNull()
+                            if (token != activeRoomSessionToken) {
+                                null
+                            } else {
+                                val active = _liveRoomState.value.stream ?: playable
+                                extractor.resolvePlayableStream(
+                                    roomId = targetId,
+                                    preferredQualityId = active.currentQuality.id,
+                                    preferredLineId = active.currentLine.id
+                                ).getOrNull()?.takeIf { token == activeRoomSessionToken }
+                            }
                         }
                     )
                 },
                 onFailure = { err ->
+                    if (token != activeRoomSessionToken || _liveRoomState.value.room == null) return@fold
                     _liveRoomState.update {
                         it.copy(
                             isResolvingStream = false,
@@ -624,7 +657,8 @@ class RealStreamUiBridge(
         }
     }
 
-    private fun startDanmakuSession(room: LiveRoom) {
+    private fun startDanmakuSession(room: LiveRoom, token: Long = activeRoomSessionToken) {
+        if (token != activeRoomSessionToken) return
         stopDanmakuSession()
         val client = registry.get(room.platform).createDanmakuClient(room)
         activeDanmakuClient = client
@@ -632,6 +666,7 @@ class RealStreamUiBridge(
         danmakuSessionJob = appScope.launch {
             launch {
                 client.events.collect { event ->
+                    if (token != activeRoomSessionToken) return@collect
                     when (event) {
                         is DanmakuEvent.Connected -> {
                             _liveRoomState.update { it.copy(danmakuConnected = true) }
@@ -662,7 +697,12 @@ class RealStreamUiBridge(
                 }
             }
             withContext(Dispatchers.IO) {
-                client.connect()
+                if (token == activeRoomSessionToken) {
+                    client.connect()
+                }
+                if (token != activeRoomSessionToken) {
+                    runCatching { client.disconnect() }
+                }
             }
         }
     }
@@ -680,8 +720,11 @@ class RealStreamUiBridge(
     }
 
     override fun closeLiveRoom() {
+        nextRoomSessionToken()
         roomSessionJob?.cancel()
+        roomSessionJob = null
         streamResolveJob?.cancel()
+        streamResolveJob = null
         stopDanmakuSession()
         if (streamRecorder.isRecording) {
             appScope.launch(Dispatchers.IO) {
@@ -704,26 +747,31 @@ class RealStreamUiBridge(
     }
 
     override fun reloadStream() {
+        val token = activeRoomSessionToken
         val currentRoom = _liveRoomState.value.room ?: return
         val currentStream = _liveRoomState.value.stream
         resolveAndPlayStream(
             room = currentRoom,
             preferredQualityId = currentStream?.currentQuality?.id,
-            preferredLineId = currentStream?.currentLine?.id
+            preferredLineId = currentStream?.currentLine?.id,
+            token = token
         )
     }
 
     override fun selectQuality(quality: StreamQuality) {
+        val token = activeRoomSessionToken
         val currentRoom = _liveRoomState.value.room ?: return
         val currentStream = _liveRoomState.value.stream
         resolveAndPlayStream(
             room = currentRoom,
             preferredQualityId = quality.id,
-            preferredLineId = currentStream?.currentLine?.id
+            preferredLineId = currentStream?.currentLine?.id,
+            token = token
         )
     }
 
     override fun selectLine(line: StreamLine) {
+        val token = activeRoomSessionToken
         val currentRoom = _liveRoomState.value.room ?: return
         val currentStream = _liveRoomState.value.stream
         // Fast path: if candidateUrls already has a signed URL for this line at the current quality, switch directly or re-resolve
@@ -743,18 +791,23 @@ class RealStreamUiBridge(
             playerController.playStream(
                 stream = updatedStream,
                 onRenewStream = {
-                    extractor.resolvePlayableStream(
-                        roomId = targetId,
-                        preferredQualityId = updatedStream.currentQuality.id,
-                        preferredLineId = updatedStream.currentLine.id
-                    ).getOrNull()
+                    if (token != activeRoomSessionToken) {
+                        null
+                    } else {
+                        extractor.resolvePlayableStream(
+                            roomId = targetId,
+                            preferredQualityId = updatedStream.currentQuality.id,
+                            preferredLineId = updatedStream.currentLine.id
+                        ).getOrNull()?.takeIf { token == activeRoomSessionToken }
+                    }
                 }
             )
         } else {
             resolveAndPlayStream(
                 room = currentRoom,
                 preferredQualityId = currentStream?.currentQuality?.id,
-                preferredLineId = line.id
+                preferredLineId = line.id,
+                token = token
             )
         }
     }

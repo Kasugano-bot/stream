@@ -8,6 +8,8 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.AnimatedVisibilityScope
+import androidx.compose.animation.EnterExitState
+import androidx.compose.animation.ExperimentalAnimationApi
 import androidx.compose.animation.SharedTransitionScope
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -117,6 +119,9 @@ import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import io.github.kasuganobot.stream.core.model.DanmakuMessage
 import io.github.kasuganobot.stream.core.model.DanmakuType
 import io.github.kasuganobot.stream.core.model.DecodeMode
@@ -160,6 +165,7 @@ private data class GestureHudState(
     val fraction: Float
 )
 
+@OptIn(ExperimentalAnimationApi::class)
 @Composable
 fun LiveRoomScreen(
     platform: Platform,
@@ -172,9 +178,16 @@ fun LiveRoomScreen(
 ) {
     val context = LocalContext.current
     val view = LocalView.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val preferences by bridge.preferences.collectAsState()
     val liveState by bridge.liveRoomState.collectAsState()
     val followedRooms by bridge.followedRooms.collectAsState()
+
+    var isExitingRoom by remember(platform, roomId) { mutableStateOf(false) }
+    val isTransitionExiting = animatedVisibilityScope?.transition?.let {
+        it.targetState != EnterExitState.Visible
+    } == true
+    val hidePlayerForExit = isExitingRoom || isTransitionExiting || liveState.room == null
 
     val currentRoomKey = "${platform.id}:$roomId"
     val followedEntry = remember(followedRooms, currentRoomKey, liveState.room) {
@@ -184,11 +197,35 @@ fun LiveRoomScreen(
     val isFollowed = followedEntry != null
     val isPinned = followedEntry?.isPinned == true
 
-    // Ensure bridge opens the target room if not already opened
+    // Final lifecycle safety net: when NavBackStackEntry is popped & destroyed (not a config change), ensure room session closes
+    DisposableEffect(lifecycleOwner, platform, roomId) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_DESTROY) {
+                val activity = context.findActivity()
+                if (activity?.isChangingConfigurations != true) {
+                    val active = bridge.liveRoomState.value.room
+                    if (active != null &&
+                        active.platform == platform &&
+                        (active.roomId == roomId || active.realRoomId == roomId)
+                    ) {
+                        bridge.closeLiveRoom()
+                    }
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    // Ensure bridge opens the target room if not already opened (and not currently exiting)
     LaunchedEffect(platform, roomId) {
-        val opened = liveState.room
-        if (opened == null || opened.platform != platform || (opened.roomId != roomId && opened.realRoomId != roomId)) {
-            bridge.openLiveRoom(platform = platform, roomId = roomId)
+        if (!isExitingRoom && !isTransitionExiting) {
+            val opened = liveState.room
+            if (opened == null || opened.platform != platform || (opened.roomId != roomId && opened.realRoomId != roomId)) {
+                bridge.openLiveRoom(platform = platform, roomId = roomId)
+            }
         }
     }
 
@@ -285,7 +322,9 @@ fun LiveRoomScreen(
                 .fillMaxSize()
                 .background(Color.Black)
         ) {
-            bridge.videoAndDanmakuContent(Modifier.fillMaxSize())
+            if (!hidePlayerForExit) {
+                bridge.videoAndDanmakuContent(Modifier.fillMaxSize())
+            }
         }
         return
     }
@@ -327,12 +366,23 @@ fun LiveRoomScreen(
         }
     }
 
+    fun exitLiveRoom() {
+        if (isExitingRoom) return
+        isExitingRoom = true
+        bridge.closeLiveRoom()
+        onNavigateBack()
+    }
+
     BackHandler(enabled = isFullscreen) {
         updateFullscreenMode(false)
     }
 
+    BackHandler(enabled = !isFullscreen) {
+        exitLiveRoom()
+    }
+
     val roomForShareKey = liveState.room?.uniqueKey ?: currentRoomKey
-    val sharedVideoModifier = if (sharedTransitionScope != null && animatedVisibilityScope != null) {
+    val sharedVideoModifier = if (!hidePlayerForExit && sharedTransitionScope != null && animatedVisibilityScope != null) {
         with(sharedTransitionScope) {
             Modifier.sharedBounds(
                 sharedContentState = rememberSharedContentState(key = "room-container-$roomForShareKey"),
@@ -365,6 +415,7 @@ fun LiveRoomScreen(
                 liveState = liveState,
                 danmakuEnabled = preferences.danmakuConfig.enabled,
                 isFullscreen = true,
+                isExiting = hidePlayerForExit,
                 activeSheet = activeSheet,
                 videoAndDanmakuContent = bridge.videoAndDanmakuContent,
                 onBack = { updateFullscreenMode(false) },
@@ -406,12 +457,10 @@ fun LiveRoomScreen(
                         liveState = liveState,
                         danmakuEnabled = preferences.danmakuConfig.enabled,
                         isFullscreen = false,
+                        isExiting = hidePlayerForExit,
                         activeSheet = activeSheet,
                         videoAndDanmakuContent = bridge.videoAndDanmakuContent,
-                        onBack = {
-                            bridge.closeLiveRoom()
-                            onNavigateBack()
-                        },
+                        onBack = { exitLiveRoom() },
                         onTogglePlayPause = { bridge.togglePlayPause() },
                         onReload = { bridge.reloadStream() },
                         onToggleDanmaku = {
@@ -480,12 +529,10 @@ fun LiveRoomScreen(
                         liveState = liveState,
                         danmakuEnabled = preferences.danmakuConfig.enabled,
                         isFullscreen = false,
+                        isExiting = hidePlayerForExit,
                         activeSheet = activeSheet,
                         videoAndDanmakuContent = bridge.videoAndDanmakuContent,
-                        onBack = {
-                            bridge.closeLiveRoom()
-                            onNavigateBack()
-                        },
+                        onBack = { exitLiveRoom() },
                         onTogglePlayPause = { bridge.togglePlayPause() },
                         onReload = { bridge.reloadStream() },
                         onToggleDanmaku = {
@@ -586,6 +633,7 @@ private fun PlayerViewportWithGesturesAndChrome(
     liveState: LiveRoomUiState,
     danmakuEnabled: Boolean,
     isFullscreen: Boolean,
+    isExiting: Boolean = false,
     activeSheet: ActivePlayerSheet,
     videoAndDanmakuContent: @Composable (Modifier) -> Unit,
     onBack: () -> Unit,
@@ -700,11 +748,14 @@ private fun PlayerViewportWithGesturesAndChrome(
                 )
             }
     ) {
-        // 1. Underlying Zero-Copy Video Surface + 120Hz Danmaku Stage
-        videoAndDanmakuContent(Modifier.fillMaxSize())
+        // 1. Underlying Zero-Copy GPU SurfaceTexture Video + 120Hz Danmaku Stage (immediately unmounted on room exit)
+        if (!isExiting) {
+            videoAndDanmakuContent(Modifier.fillMaxSize())
+        }
 
         // 2. Buffering / Stream Resolving Center Indicator
-        if ((liveState.isLoadingRoom || liveState.isResolvingStream || liveState.isBuffering) &&
+        if (!isExiting &&
+            (liveState.isLoadingRoom || liveState.isResolvingStream || liveState.isBuffering) &&
             liveState.errorMessage == null
         ) {
             Surface(

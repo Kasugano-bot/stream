@@ -1,6 +1,7 @@
 package io.github.kasuganobot.stream.player
 
-import android.view.SurfaceView
+import android.view.TextureView
+import android.view.View
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.runtime.Composable
@@ -22,10 +23,12 @@ import io.github.kasuganobot.stream.core.model.VideoAspectMode
 import kotlin.math.roundToInt
 
 /**
- * Zero-copy hardware Composer (`SurfaceView`) video presentation composable for [StreamPlayerController].
+ * Zero-copy GPU `SurfaceTexture` (`TextureView`) video presentation composable for [StreamPlayerController].
  *
- * - Uses `SurfaceView` rather than `TextureView` so decoded video buffers scan out directly via
- *   Android's Hardware Composer (HWC) overlay plane with minimal GPU bandwidth and battery usage.
+ * - Uses `TextureView` rather than `SurfaceView` so hardware-decoded `MediaCodec` GPU buffers composite
+ *   directly inside Android's `RenderThread` / Compose `RenderNode` alpha, scale, and clip hierarchy,
+ *   eliminating `SurfaceFlinger` `SurfaceControl` punch-through frame ghosting during Back transitions.
+ * - Immediately hides and unmounts `TextureView` whenever `currentStream == null`.
  * - Maintains `keepScreenOn` strictly while actively playing or buffering, releasing screen wake lock
  *   immediately when paused or stopped by the sleep timer.
  * - Applies all 5 [VideoAspectMode] layouts instantaneously without re-initializing decoders.
@@ -35,25 +38,39 @@ fun LiveVideoSurface(
     controller: StreamPlayerController,
     modifier: Modifier = Modifier
 ) {
+    val currentStream by controller.currentStream.collectAsState()
     val exoPlayer by controller.exoPlayer.collectAsState()
     val isPlaying by controller.isPlaying.collectAsState()
     val isBuffering by controller.isBuffering.collectAsState()
     val videoSize by controller.videoSize.collectAsState()
     val aspectMode by controller.aspectMode.collectAsState()
 
-    val keepAwake = isPlaying || isBuffering
-    var surfaceViewRef by remember { mutableStateOf<SurfaceView?>(null) }
+    val keepAwake = currentStream != null && (isPlaying || isBuffering)
+    var textureViewRef by remember { mutableStateOf<TextureView?>(null) }
 
-    LaunchedEffect(exoPlayer, surfaceViewRef) {
-        val sv = surfaceViewRef
-        if (sv != null && exoPlayer != null) {
-            controller.bindSurfaceView(sv)
+    LaunchedEffect(exoPlayer, textureViewRef, currentStream) {
+        val tv = textureViewRef ?: return@LaunchedEffect
+        if (currentStream == null) {
+            tv.keepScreenOn = false
+            tv.alpha = 0f
+            tv.visibility = View.GONE
+            controller.unbindTextureView(tv)
+        } else if (exoPlayer != null) {
+            tv.alpha = 1f
+            tv.visibility = View.VISIBLE
+            controller.bindTextureView(tv)
         }
     }
 
     DisposableEffect(controller) {
         onDispose {
-            surfaceViewRef?.let { controller.unbindSurfaceView(it) }
+            textureViewRef?.let { tv ->
+                tv.keepScreenOn = false
+                tv.alpha = 0f
+                tv.visibility = View.GONE
+                controller.unbindTextureView(tv)
+            }
+            textureViewRef = null
         }
     }
 
@@ -63,32 +80,45 @@ fun LiveVideoSurface(
             .clipToBounds(),
         contentAlignment = Alignment.Center
     ) {
-        AndroidView(
-            factory = { ctx ->
-                SurfaceView(ctx).also { sv ->
-                    sv.keepScreenOn = keepAwake
-                    surfaceViewRef = sv
-                    controller.bindSurfaceView(sv)
-                }
-            },
-            update = { sv ->
-                if (sv.keepScreenOn != keepAwake) {
-                    sv.keepScreenOn = keepAwake
-                }
-            },
-            onRelease = { sv ->
-                sv.keepScreenOn = false
-                controller.unbindSurfaceView(sv)
-                if (surfaceViewRef === sv) {
-                    surfaceViewRef = null
-                }
-            },
-            modifier = Modifier.videoAspectLayout(
-                aspectMode = aspectMode,
-                videoWidth = videoSize.first,
-                videoHeight = videoSize.second
+        if (currentStream != null) {
+            AndroidView(
+                factory = { ctx ->
+                    TextureView(ctx).also { tv ->
+                        tv.isOpaque = false
+                        tv.alpha = 1f
+                        tv.visibility = View.VISIBLE
+                        tv.keepScreenOn = keepAwake
+                        textureViewRef = tv
+                        controller.bindTextureView(tv)
+                    }
+                },
+                update = { tv ->
+                    if (tv.alpha != 1f) {
+                        tv.alpha = 1f
+                    }
+                    if (tv.visibility != View.VISIBLE) {
+                        tv.visibility = View.VISIBLE
+                    }
+                    if (tv.keepScreenOn != keepAwake) {
+                        tv.keepScreenOn = keepAwake
+                    }
+                },
+                onRelease = { tv ->
+                    tv.keepScreenOn = false
+                    tv.alpha = 0f
+                    tv.visibility = View.GONE
+                    controller.unbindTextureView(tv)
+                    if (textureViewRef === tv) {
+                        textureViewRef = null
+                    }
+                },
+                modifier = Modifier.videoAspectLayout(
+                    aspectMode = aspectMode,
+                    videoWidth = videoSize.first,
+                    videoHeight = videoSize.second
+                )
             )
-        )
+        }
     }
 }
 

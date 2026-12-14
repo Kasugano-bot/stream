@@ -3,7 +3,7 @@ package io.github.kasuganobot.stream.player
 import android.content.Context
 import android.media.MediaCodec
 import android.net.Uri
-import android.view.SurfaceView
+import android.view.TextureView
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -28,6 +28,8 @@ import io.github.kasuganobot.stream.core.model.StreamCandidateUrl
 import io.github.kasuganobot.stream.core.model.StreamFormat
 import io.github.kasuganobot.stream.core.model.VideoAspectMode
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -51,12 +53,28 @@ import okhttp3.Call
  * - Instant [VideoAspectMode] switching and non-destructive [setSleepTimer] auto-pause
  */
 @OptIn(UnstableApi::class)
-class StreamPlayerController(
+class StreamPlayerController internal constructor(
     context: Context,
-    private val callFactory: Call.Factory = NetworkClientFactory.streamCallFactory
+    private val callFactory: Call.Factory,
+    private val mainDispatcher: CoroutineDispatcher,
+    private val ioDispatcher: CoroutineDispatcher,
+    private val exoPlayerFactory: ((DecodeMode) -> ExoPlayer)? = null,
+    private val mediaSourceBuilder: ((PlayableStream, StreamCandidateUrl) -> MediaSource)? = null
 ) {
-    private val appContext: Context = context.applicationContext
-    private val controllerScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    constructor(
+        context: Context,
+        callFactory: Call.Factory = NetworkClientFactory.streamCallFactory
+    ) : this(
+        context = context,
+        callFactory = callFactory,
+        mainDispatcher = Dispatchers.Main.immediate,
+        ioDispatcher = Dispatchers.IO,
+        exoPlayerFactory = null,
+        mediaSourceBuilder = null
+    )
+
+    private val appContext: Context = context.applicationContext ?: context
+    private val controllerScope = CoroutineScope(SupervisorJob() + mainDispatcher)
 
     val codecSelector = AdaptiveDecodeCodecSelector(DecodeMode.HARDWARE_DEFAULT)
 
@@ -97,11 +115,13 @@ class StreamPlayerController(
     val player: ExoPlayer?
         get() = _exoPlayer.value
 
-    private var attachedSurfaceView: SurfaceView? = null
+    private val playbackGeneration = AtomicLong(0L)
+    private var attachedTextureView: TextureView? = null
     private var activeCandidates: List<StreamCandidateUrl> = emptyList()
     private var activeCandidateIndex: Int = 0
     private var onRenewCallback: (suspend () -> PlayableStream?)? = null
     private var networkRenewAttempts: Int = 0
+    private var pendingAsyncPlayJob: Job? = null
     private var hlsRenewalJob: Job? = null
     private var sleepTimerJob: Job? = null
     private var currentVolume: Float = 1.0f
@@ -154,10 +174,6 @@ class StreamPlayerController(
         }
     }
 
-    init {
-        _exoPlayer.value = buildExoPlayer(_decodeMode.value)
-    }
-
     /**
      * Starts or switches playback to [stream], supporting both HTTP-FLV (with seamless Douyu 290s
      * FLV tag splicing via [SeamlessFlvRenewalDataSource]) and HLS (`.m3u8`).
@@ -167,6 +183,9 @@ class StreamPlayerController(
         onRenewStream: (suspend () -> PlayableStream?)? = null
     ) {
         if (released) return
+        playbackGeneration.incrementAndGet()
+        pendingAsyncPlayJob?.cancel()
+        pendingAsyncPlayJob = null
         hlsRenewalJob?.cancel()
         hlsRenewalJob = null
 
@@ -190,9 +209,9 @@ class StreamPlayerController(
     }
 
     fun play() {
-        if (released) return
-        val exo = ensurePlayer()
-        if (exo.playbackState == Player.STATE_IDLE && _currentStream.value != null) {
+        if (released || _currentStream.value == null) return
+        val exo = _exoPlayer.value
+        if (exo == null || exo.playbackState == Player.STATE_IDLE) {
             reload()
             return
         }
@@ -209,8 +228,9 @@ class StreamPlayerController(
     }
 
     fun togglePlayPause() {
-        val exo = _exoPlayer.value ?: return
-        if (exo.isPlaying || exo.playWhenReady) {
+        if (released || _currentStream.value == null) return
+        val exo = _exoPlayer.value
+        if (exo != null && (exo.isPlaying || exo.playWhenReady)) {
             pause()
         } else {
             play()
@@ -222,12 +242,16 @@ class StreamPlayerController(
         val stream = _currentStream.value ?: return
         val renewer = onRenewCallback
         if (renewer != null) {
+            pendingAsyncPlayJob?.cancel()
+            val gen = playbackGeneration.get()
             _isBuffering.value = true
             _playerError.value = null
-            controllerScope.launch {
-                val fresh = withContext(Dispatchers.IO) {
+            pendingAsyncPlayJob = controllerScope.launch {
+                val fresh = withContext(ioDispatcher) {
                     runCatching { renewer.invoke() }.getOrNull()
                 }
+                if (released || playbackGeneration.get() != gen) return@launch
+                pendingAsyncPlayJob = null
                 playStream(fresh ?: stream, renewer)
             }
         } else {
@@ -236,25 +260,57 @@ class StreamPlayerController(
     }
 
     fun stop() {
+        playbackGeneration.incrementAndGet()
+        pendingAsyncPlayJob?.cancel()
+        pendingAsyncPlayJob = null
         hlsRenewalJob?.cancel()
         hlsRenewalJob = null
-        _exoPlayer.value?.let { exo ->
-            exo.stop()
-            exo.clearMediaItems()
-        }
+
+        _currentStream.value = null
+        activeCandidates = emptyList()
+        activeCandidateIndex = 0
+        onRenewCallback = null
+        networkRenewAttempts = 0
+        _playerError.value = null
         _isPlaying.value = false
         _isBuffering.value = false
         _activeVideoDecoderName.value = ""
+        _videoSize.value = 0 to 0
+
+        val old = _exoPlayer.value
+        _exoPlayer.value = null
+        if (old != null) {
+            old.removeListener(playerListener)
+            old.removeAnalyticsListener(analyticsListener)
+            old.playWhenReady = false
+            old.stop()
+            old.clearMediaItems()
+            attachedTextureView?.let { old.clearVideoTextureView(it) }
+            old.release()
+        }
     }
 
     /**
      * Switches between [DecodeMode.HARDWARE_DEFAULT] and [DecodeMode.SOFTWARE_ONLY] at runtime,
-     * rebuilding the renderer pipeline and seamlessly resuming the active stream.
+     * rebuilding the renderer pipeline and seamlessly resuming the active stream when one is open.
      */
     fun setDecodeMode(mode: DecodeMode) {
         if (released) return
         preferredDecodeMode = mode
+        val stream = _currentStream.value
+        if (stream == null) {
+            _decodeMode.value = mode
+            codecSelector.mode = mode
+            _activeVideoDecoderName.value = ""
+            _isSoftwareDecodingActive.value = mode == DecodeMode.SOFTWARE_ONLY
+            _playerError.value = null
+            return
+        }
         if (_decodeMode.value == mode && _exoPlayer.value != null) return
+
+        playbackGeneration.incrementAndGet()
+        pendingAsyncPlayJob?.cancel()
+        pendingAsyncPlayJob = null
 
         _decodeMode.value = mode
         codecSelector.mode = mode
@@ -263,10 +319,7 @@ class StreamPlayerController(
         _playerError.value = null
 
         rebuildPlayerPreservingSurface(mode)
-        val stream = _currentStream.value
-        if (stream != null) {
-            prepareCurrentCandidate(stream)
-        }
+        prepareCurrentCandidate(stream)
     }
 
     fun toggleDecodeMode() {
@@ -331,33 +384,53 @@ class StreamPlayerController(
 
     fun cancelSleepTimer() = setSleepTimer(0)
 
-    internal fun bindSurfaceView(surfaceView: SurfaceView) {
-        attachedSurfaceView = surfaceView
-        _exoPlayer.value?.setVideoSurfaceView(surfaceView)
+    internal fun bindTextureView(textureView: TextureView) {
+        if (attachedTextureView != null && attachedTextureView !== textureView) {
+            _exoPlayer.value?.clearVideoTextureView(attachedTextureView)
+        }
+        attachedTextureView = textureView
+        _exoPlayer.value?.setVideoTextureView(textureView)
     }
 
-    internal fun unbindSurfaceView(surfaceView: SurfaceView) {
-        if (attachedSurfaceView === surfaceView) {
-            attachedSurfaceView = null
+    internal fun unbindTextureView(textureView: TextureView) {
+        if (attachedTextureView === textureView) {
+            attachedTextureView = null
         }
-        _exoPlayer.value?.clearVideoSurfaceView(surfaceView)
+        _exoPlayer.value?.clearVideoTextureView(textureView)
     }
 
     fun release() {
         if (released) return
         released = true
+        playbackGeneration.incrementAndGet()
+        pendingAsyncPlayJob?.cancel()
+        pendingAsyncPlayJob = null
         hlsRenewalJob?.cancel()
+        hlsRenewalJob = null
         sleepTimerJob?.cancel()
+        sleepTimerJob = null
         controllerScope.cancel()
+        _currentStream.value = null
+        activeCandidates = emptyList()
+        activeCandidateIndex = 0
+        onRenewCallback = null
+        networkRenewAttempts = 0
+        _playerError.value = null
         val old = _exoPlayer.value
         _exoPlayer.value = null
-        attachedSurfaceView?.let { old?.clearVideoSurfaceView(it) }
-        attachedSurfaceView = null
-        old?.removeListener(playerListener)
-        old?.removeAnalyticsListener(analyticsListener)
-        old?.release()
+        if (old != null) {
+            old.removeListener(playerListener)
+            old.removeAnalyticsListener(analyticsListener)
+            old.playWhenReady = false
+            old.stop()
+            old.clearMediaItems()
+            attachedTextureView?.let { old.clearVideoTextureView(it) }
+            old.release()
+        }
+        attachedTextureView = null
         _isPlaying.value = false
         _isBuffering.value = false
+        _activeVideoDecoderName.value = ""
     }
 
     private fun ensurePlayer(): ExoPlayer {
@@ -370,6 +443,14 @@ class StreamPlayerController(
 
     private fun buildExoPlayer(mode: DecodeMode): ExoPlayer {
         codecSelector.mode = mode
+        exoPlayerFactory?.let { factory ->
+            return factory(mode).also { exo ->
+                exo.volume = if (isMuted) 0f else currentVolume
+                exo.addListener(playerListener)
+                exo.addAnalyticsListener(analyticsListener)
+                attachedTextureView?.let { exo.setVideoTextureView(it) }
+            }
+        }
         val renderersFactory = DefaultRenderersFactory(appContext)
             .setMediaCodecSelector(codecSelector)
             .setEnableDecoderFallback(true)
@@ -399,17 +480,17 @@ class StreamPlayerController(
                 exo.volume = if (isMuted) 0f else currentVolume
                 exo.addListener(playerListener)
                 exo.addAnalyticsListener(analyticsListener)
-                attachedSurfaceView?.let { exo.setVideoSurfaceView(it) }
+                attachedTextureView?.let { exo.setVideoTextureView(it) }
             }
     }
 
     private fun rebuildPlayerPreservingSurface(mode: DecodeMode): ExoPlayer {
-        val surface = attachedSurfaceView
+        val textureView = attachedTextureView
         val old = _exoPlayer.value
         if (old != null) {
             old.removeListener(playerListener)
             old.removeAnalyticsListener(analyticsListener)
-            surface?.let { old.clearVideoSurfaceView(it) }
+            textureView?.let { old.clearVideoTextureView(it) }
             old.release()
         }
         val fresh = buildExoPlayer(mode)
@@ -436,8 +517,18 @@ class StreamPlayerController(
         val isHls = candidate.format == StreamFormat.HLS ||
             candidate.url.substringBefore('?').endsWith(".m3u8", ignoreCase = true)
 
-        return if (isHls) {
+        if (isHls) {
             scheduleHlsProactiveRenewalIfNeeded(baseStream)
+        } else {
+            hlsRenewalJob?.cancel()
+            hlsRenewalJob = null
+        }
+
+        mediaSourceBuilder?.let { customBuilder ->
+            return customBuilder(baseStream, candidate)
+        }
+
+        return if (isHls) {
             val userAgent = candidate.headers["User-Agent"]
                 ?: baseStream.headers["User-Agent"]
                 ?: NetworkClientFactory.DESKTOP_CHROME_UA
@@ -452,8 +543,6 @@ class StreamPlayerController(
                 .setAllowChunklessPreparation(true)
                 .createMediaSource(mediaItem)
         } else {
-            hlsRenewalJob?.cancel()
-            hlsRenewalJob = null
             val remainingFlvCandidates = activeCandidates
                 .drop(activeCandidateIndex)
                 .filter {
@@ -466,10 +555,20 @@ class StreamPlayerController(
                 format = StreamFormat.FLV,
                 candidateUrls = remainingFlvCandidates
             )
+            val gen = playbackGeneration.get()
+            val guardedRenewer: (suspend () -> PlayableStream?)? = onRenewCallback?.let { cb ->
+                {
+                    if (released || playbackGeneration.get() != gen) {
+                        null
+                    } else {
+                        cb.invoke()?.takeIf { !released && playbackGeneration.get() == gen }
+                    }
+                }
+            }
             val flvDataSourceFactory = SeamlessFlvRenewalDataSource.Factory(
                 callFactory = callFactory,
                 initialStream = effectiveStream,
-                onRenewStream = onRenewCallback
+                onRenewStream = guardedRenewer
             )
             val mediaItem = MediaItem.Builder()
                 .setUri(Uri.parse(candidate.url))
@@ -485,14 +584,17 @@ class StreamPlayerController(
         val expiresAtSec = stream.expiresAtEpochSec ?: return
         val renewer = onRenewCallback ?: return
 
+        val gen = playbackGeneration.get()
         val nowMs = System.currentTimeMillis()
         val delayMs = (expiresAtSec * 1000L - nowMs - 12_000L).coerceAtLeast(15_000L)
         hlsRenewalJob = controllerScope.launch {
             delay(delayMs)
-            val fresh = withContext(Dispatchers.IO) {
+            if (released || playbackGeneration.get() != gen) return@launch
+            val fresh = withContext(ioDispatcher) {
                 runCatching { renewer.invoke() }.getOrNull()
             } ?: return@launch
-            if (!released && _currentStream.value?.roomId == stream.roomId) {
+            if (released || playbackGeneration.get() != gen) return@launch
+            if (_currentStream.value?.roomId == stream.roomId) {
                 _currentStream.value = fresh
                 activeCandidates = buildOrderedCandidates(fresh)
                 activeCandidateIndex = 0
@@ -503,10 +605,10 @@ class StreamPlayerController(
 
     private fun handlePlaybackError(error: PlaybackException) {
         if (released) return
-        val stream = _currentStream.value
+        val stream = _currentStream.value ?: return
 
         // 1. Automatic Hardware -> Software decoder fallback!
-        if (isDecoderPlaybackError(error) && _decodeMode.value == DecodeMode.HARDWARE_DEFAULT && stream != null) {
+        if (isDecoderPlaybackError(error) && _decodeMode.value == DecodeMode.HARDWARE_DEFAULT) {
             _decodeMode.value = DecodeMode.SOFTWARE_ONLY
             codecSelector.mode = DecodeMode.SOFTWARE_ONLY
             _activeVideoDecoderName.value = ""
@@ -518,7 +620,7 @@ class StreamPlayerController(
         }
 
         // 2. Automatic CDN candidate failover (HTTP 403/404/network stall or format fallback FLV -> HLS)
-        if (stream != null && activeCandidateIndex + 1 < activeCandidates.size) {
+        if (activeCandidateIndex + 1 < activeCandidates.size) {
             activeCandidateIndex += 1
             prepareCurrentCandidate(stream)
             return
@@ -526,20 +628,26 @@ class StreamPlayerController(
 
         // 3. Automatic stream URL renewal via extractor callback
         val renewer = onRenewCallback
-        if (stream != null && renewer != null && networkRenewAttempts < MAX_CONTROLLER_RENEW_ATTEMPTS) {
+        if (renewer != null && networkRenewAttempts < MAX_CONTROLLER_RENEW_ATTEMPTS) {
             networkRenewAttempts += 1
             _isBuffering.value = true
-            controllerScope.launch {
-                delay(400L * networkRenewAttempts)
-                val fresh = withContext(Dispatchers.IO) {
+            pendingAsyncPlayJob?.cancel()
+            val gen = playbackGeneration.get()
+            val attempt = networkRenewAttempts
+            pendingAsyncPlayJob = controllerScope.launch {
+                delay(400L * attempt)
+                if (released || playbackGeneration.get() != gen) return@launch
+                val fresh = withContext(ioDispatcher) {
                     runCatching { renewer.invoke() }.getOrNull()
                 }
-                if (fresh != null && !released) {
+                if (released || playbackGeneration.get() != gen) return@launch
+                pendingAsyncPlayJob = null
+                if (fresh != null) {
                     _currentStream.value = fresh
                     activeCandidates = buildOrderedCandidates(fresh)
                     activeCandidateIndex = 0
                     prepareCurrentCandidate(fresh)
-                } else if (!released) {
+                } else {
                     _isBuffering.value = false
                     _isPlaying.value = false
                     _playerError.value = formatPlaybackError(error)
@@ -554,15 +662,20 @@ class StreamPlayerController(
     }
 
     private fun handleLiveStreamEnded() {
+        if (released) return
         val stream = _currentStream.value ?: return
         val renewer = onRenewCallback ?: return
         if (networkRenewAttempts >= MAX_CONTROLLER_RENEW_ATTEMPTS) return
         networkRenewAttempts += 1
-        controllerScope.launch {
-            val fresh = withContext(Dispatchers.IO) {
+        pendingAsyncPlayJob?.cancel()
+        val gen = playbackGeneration.get()
+        pendingAsyncPlayJob = controllerScope.launch {
+            val fresh = withContext(ioDispatcher) {
                 runCatching { renewer.invoke() }.getOrNull()
-            } ?: return@launch
-            if (!released) {
+            }
+            if (released || playbackGeneration.get() != gen) return@launch
+            pendingAsyncPlayJob = null
+            if (fresh != null && _currentStream.value?.roomId == stream.roomId) {
                 _currentStream.value = fresh
                 activeCandidates = buildOrderedCandidates(fresh)
                 activeCandidateIndex = 0
