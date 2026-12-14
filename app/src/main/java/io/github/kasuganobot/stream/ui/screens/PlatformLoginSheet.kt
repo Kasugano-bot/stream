@@ -2,6 +2,7 @@ package io.github.kasuganobot.stream.ui.screens
 
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
@@ -59,6 +60,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
@@ -73,9 +75,11 @@ import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import io.github.kasuganobot.stream.core.platform.QrLoginSession
 import io.github.kasuganobot.stream.core.platform.QrPollStatus
+import io.github.kasuganobot.stream.platform.huya.HuyaCookieHelper
 import io.github.kasuganobot.stream.ui.StreamUiBridge
 import io.github.kasuganobot.stream.ui.components.ExpressiveMorphChip
 import io.github.kasuganobot.stream.ui.components.PlatformBrandPill
+import java.util.Base64
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -86,8 +90,37 @@ import kotlinx.coroutines.withContext
  * Pure ZXing QR Code encoder + Android [ImageBitmap] converter.
  */
 object QrCodeGenerator {
+    const val DATA_IMAGE_PNG_BASE64_PREFIX = "data:image/png;base64,"
     private const val BLACK_ARGB = 0xFF000000.toInt()
     private const val WHITE_ARGB = 0xFFFFFFFF.toInt()
+
+    fun isBase64PngDataUri(content: String): Boolean =
+        content.trim().startsWith(DATA_IMAGE_PNG_BASE64_PREFIX, ignoreCase = true)
+
+    /**
+     * Decodes a `"data:image/png;base64,..."` URI into verified raw PNG bytes (`\x89PNG` header).
+     * Pure JVM-compatible for fast unit testing.
+     */
+    fun decodeBase64PngDataUri(content: String): ByteArray {
+        val trimmed = content.trim()
+        require(isBase64PngDataUri(trimmed)) {
+            "Expected data:image/png;base64, prefix"
+        }
+        val rawBase64 = trimmed.substring(DATA_IMAGE_PNG_BASE64_PREFIX.length)
+            .filterNot { it.isWhitespace() }
+        require(rawBase64.isNotEmpty()) { "Empty base64 PNG payload" }
+        val bytes = Base64.getDecoder().decode(rawBase64)
+        require(
+            bytes.size >= 4 &&
+                bytes[0] == 0x89.toByte() &&
+                bytes[1] == 0x50.toByte() &&
+                bytes[2] == 0x4E.toByte() &&
+                bytes[3] == 0x47.toByte()
+        ) {
+            "Decoded QR payload does not carry a valid PNG header"
+        }
+        return bytes
+    }
 
     /**
      * Generates a square ARGB_8888 pixel array from [content] using [QRCodeWriter].
@@ -119,16 +152,39 @@ object QrCodeGenerator {
         val bitmap = Bitmap.createBitmap(pixels, sizePx, sizePx, Bitmap.Config.ARGB_8888)
         return bitmap.asImageBitmap()
     }
+
+    /**
+     * Renders either an official server-issued `"data:image/png;base64,..."` PNG QR image (Huya UDB)
+     * or a ZXing-encoded QR matrix for URL strings (Bilibili & Douyu).
+     */
+    fun resolveQrImageBitmap(qrContentUrl: String, sizePx: Int = 512): ImageBitmap {
+        if (isBase64PngDataUri(qrContentUrl)) {
+            val pngBytes = decodeBase64PngDataUri(qrContentUrl)
+            val decoded = BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size)
+                ?: throw IllegalArgumentException("Unable to decode base64 PNG QR bitmap")
+            return decoded.asImageBitmap()
+        }
+        return generateQrImageBitmap(qrContentUrl, sizePx = sizePx)
+    }
 }
 
 /**
- * Platform WebView login URLs, cookie probe domains, and cookie normalization utilities.
+ * Platform WebView login URLs, User-Agent selection, cookie probe domains, and cookie normalization utilities.
  */
 object PlatformWebLoginHelper {
     fun loginUrlFor(platform: Platform): String = when (platform) {
         Platform.BILIBILI -> "https://passport.bilibili.com/h5-app/passport/login"
-        Platform.HUYA -> "https://m.huya.com"
+        Platform.HUYA -> "https://www.huya.com/"
         Platform.DOUYU -> "https://passport.douyu.com/index/login"
+    }
+
+    /**
+     * Huya's mobile site (`m.huya.com` / mobile UA) blocks browser login and forces an "打开App" prompt;
+     * use Desktop Chrome UA so WebView renders the full official desktop UDB login modal cleanly.
+     */
+    fun userAgentFor(platform: Platform): String = when (platform) {
+        Platform.HUYA -> NetworkClientFactory.DESKTOP_CHROME_UA
+        Platform.BILIBILI, Platform.DOUYU -> NetworkClientFactory.MOBILE_ANDROID_UA
     }
 
     fun cookieProbeUrlsFor(platform: Platform): List<String> = when (platform) {
@@ -140,8 +196,10 @@ object PlatformWebLoginHelper {
         )
         Platform.HUYA -> listOf(
             "https://www.huya.com",
-            "https://m.huya.com",
-            "https://udblgn.huya.com"
+            "https://lgn.huya.com",
+            "https://udblgn.huya.com",
+            "https://l.huya.com",
+            "https://m.huya.com"
         )
         Platform.DOUYU -> listOf(
             "https://www.douyu.com",
@@ -179,7 +237,7 @@ object PlatformWebLoginHelper {
         if (cookie.isBlank()) return false
         return when (platform) {
             Platform.BILIBILI -> cookie.contains("SESSDATA=") && cookie.contains("DedeUserID=")
-            Platform.HUYA -> cookie.contains("yyuid=") || cookie.contains("udb_biztoken=") || cookie.contains("udb_n=")
+            Platform.HUYA -> HuyaCookieHelper.hasAuthenticatedToken(cookie)
             Platform.DOUYU -> cookie.contains("acf_auth=") || cookie.contains("acf_uid=") || cookie.contains("wan_auth37wan=")
         }
     }
@@ -344,7 +402,7 @@ private fun QrCodeLoginSection(
             onSuccess = { created ->
                 val bmp = runCatching {
                     withContext(Dispatchers.Default) {
-                        QrCodeGenerator.generateQrImageBitmap(created.qrContentUrl, sizePx = 512)
+                        QrCodeGenerator.resolveQrImageBitmap(created.qrContentUrl, sizePx = 512)
                     }
                 }.getOrNull()
                 if (bmp != null) {
@@ -427,6 +485,7 @@ private fun QrCodeLoginSection(
                         Image(
                             bitmap = qrBitmap!!,
                             contentDescription = "${platform.displayName}登录二维码",
+                            filterQuality = FilterQuality.None,
                             modifier = Modifier.fillMaxSize()
                         )
                         if (isExpiredOrError) {
@@ -562,8 +621,11 @@ private fun WebViewCookieLoginSection(
                             domStorageEnabled = true
                             useWideViewPort = true
                             loadWithOverviewMode = true
+                            setSupportZoom(true)
+                            builtInZoomControls = true
+                            displayZoomControls = false
                             mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-                            userAgentString = NetworkClientFactory.MOBILE_ANDROID_UA
+                            userAgentString = PlatformWebLoginHelper.userAgentFor(platform)
                         }
 
                         webChromeClient = object : WebChromeClient() {
@@ -650,7 +712,7 @@ private fun ManualCookieLoginSection(
     ) {
         val hint = when (platform) {
             Platform.BILIBILI -> "支持粘贴包含 SESSDATA=...; bili_jct=...; DedeUserID=... 的完整 Cookie 字符串"
-            Platform.HUYA -> "支持粘贴包含 yyuid=...; udb_biztoken=... 的虎牙网页 Cookie 字符串"
+            Platform.HUYA -> "支持粘贴包含 yyuid=... / udb_uid=... 与 udb_biztoken=... / udb_cred=... 的虎牙网页 Cookie 字符串"
             Platform.DOUYU -> "支持粘贴包含 acf_auth=...; acf_uid=... 的斗鱼网页 Cookie 字符串"
         }
         Text(

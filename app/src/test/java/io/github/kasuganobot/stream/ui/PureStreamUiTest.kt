@@ -9,10 +9,13 @@ import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.RecordingState
 import io.github.kasuganobot.stream.core.model.RoomInputParser
 import io.github.kasuganobot.stream.core.model.ThemeModePreference
+import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import io.github.kasuganobot.stream.ui.components.UiFormatters
 import io.github.kasuganobot.stream.ui.screens.PlatformWebLoginHelper
 import io.github.kasuganobot.stream.ui.screens.QrCodeGenerator
+import io.github.kasuganobot.stream.ui.screens.formatAccountLoginSubtitle
 import io.github.kasuganobot.stream.ui.theme.resolvePureStreamColorScheme
+import java.util.Base64
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -58,6 +61,14 @@ class PureStreamUiTest {
         assertEquals(pixels.size, blackCount + whiteCount)
         assertTrue("QR matrix must contain dark modules", blackCount > 2_000)
         assertTrue("QR matrix must contain quiet zone & light modules", whiteCount > 2_000)
+
+        // Verify base64 PNG data URI decoding for Huya official QR images
+        val fakePng = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x01, 0x02)
+        val dataUri = "data:image/png;base64," + Base64.getEncoder().encodeToString(fakePng)
+        assertTrue(QrCodeGenerator.isBase64PngDataUri(dataUri))
+        assertFalse(QrCodeGenerator.isBase64PngDataUri(url))
+        val decoded = QrCodeGenerator.decodeBase64PngDataUri(dataUri)
+        assertTrue(fakePng.contentEquals(decoded))
     }
 
     @Test
@@ -73,12 +84,49 @@ class PureStreamUiTest {
         assertTrue(PlatformWebLoginHelper.hasAuthenticatedToken(Platform.BILIBILI, mergedBili))
         assertFalse(PlatformWebLoginHelper.hasAuthenticatedToken(Platform.BILIBILI, "buvid3=guest_only"))
 
+        // Huya desktop login URL, Desktop Chrome UA, lgn.huya.com probe domain, and broadened (uid + proof) check
+        assertEquals("https://www.huya.com/", PlatformWebLoginHelper.loginUrlFor(Platform.HUYA))
+        assertEquals(NetworkClientFactory.DESKTOP_CHROME_UA, PlatformWebLoginHelper.userAgentFor(Platform.HUYA))
+        assertEquals(NetworkClientFactory.MOBILE_ANDROID_UA, PlatformWebLoginHelper.userAgentFor(Platform.BILIBILI))
+        assertEquals(NetworkClientFactory.MOBILE_ANDROID_UA, PlatformWebLoginHelper.userAgentFor(Platform.DOUYU))
+        assertTrue(PlatformWebLoginHelper.cookieProbeUrlsFor(Platform.HUYA).contains("https://lgn.huya.com"))
+        assertTrue(PlatformWebLoginHelper.cookieProbeUrlsFor(Platform.HUYA).contains("https://udblgn.huya.com"))
+
         assertTrue(
             PlatformWebLoginHelper.hasAuthenticatedToken(
                 Platform.HUYA,
                 "yyuid=102938; udb_biztoken=huya_tok"
             )
         )
+        assertTrue(
+            PlatformWebLoginHelper.hasAuthenticatedToken(
+                Platform.HUYA,
+                "udb_uid=1199573670219; udb_cred=huya_cred_tok"
+            )
+        )
+        assertTrue(
+            PlatformWebLoginHelper.hasAuthenticatedToken(
+                Platform.HUYA,
+                "udb_uid=1199573670219; udb_l=huya_l_tok"
+            )
+        )
+        assertFalse(
+            "Anonymous device cookie with only guid or unpaired yyuid must not count as logged in",
+            PlatformWebLoginHelper.hasAuthenticatedToken(Platform.HUYA, "yyuid=102938; guid=device_only")
+        )
+
+        // All three platforms advertise App QR scan + Web login in ProfileSettingsScreen
+        for (p in Platform.entries) {
+            assertEquals(
+                "未登录 · 支持 App 扫码 / 网页登录",
+                formatAccountLoginSubtitle(platform = p, loggedIn = false, supportsQr = p != Platform.HUYA)
+            )
+            assertEquals(
+                "已登录 · Cookie 凭证已就绪",
+                formatAccountLoginSubtitle(platform = p, loggedIn = true)
+            )
+        }
+
         assertTrue(
             PlatformWebLoginHelper.hasAuthenticatedToken(
                 Platform.DOUYU,

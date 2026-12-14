@@ -15,6 +15,9 @@ import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
 import io.github.kasuganobot.stream.core.platform.LivePlatformExtractor
 import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
+import io.github.kasuganobot.stream.core.platform.QrLoginCapable
+import io.github.kasuganobot.stream.core.platform.QrLoginSession
+import io.github.kasuganobot.stream.core.platform.QrPollStatus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -33,9 +36,14 @@ import okhttp3.Request
 class HuyaExtractor(
     private val authStore: PlatformAuthStore? = null,
     private val httpClient: OkHttpClient = NetworkClientFactory.apiClient
-) : LivePlatformExtractor {
+) : LivePlatformExtractor, QrLoginCapable {
 
     override val platform: Platform = Platform.HUYA
+
+    internal val qrLoginClient: HuyaQrLoginClient = HuyaQrLoginClient(
+        httpClient = httpClient,
+        authStore = authStore
+    )
 
     @Volatile
     private var cachedCategories: List<LiveCategoryGroup>? = null
@@ -226,6 +234,8 @@ class HuyaExtractor(
             }
         }
 
+        val authCookie = HuyaCookieHelper.sanitizeCookieHeader(authStore?.getCookie(Platform.HUYA))
+        val loginUid = HuyaCookieHelper.extractLoginUid(authCookie)
         val tokenCache = HashMap<String, HuyaAntiCodeSigner.TokenResult?>()
         var activeHeaders: Map<String, String> = HuyaAntiCodeSigner.wupPlaybackHeaders
         var minExpireEpochSec: Long? = null
@@ -245,7 +255,9 @@ class HuyaExtractor(
                 val fetched = HuyaAntiCodeSigner.fetchWupFlvToken(
                     httpClient = httpClient,
                     flvUrl = cand.flvUrl,
-                    streamName = cand.streamName
+                    streamName = cand.streamName,
+                    loginUid = loginUid,
+                    cookie = authCookie
                 ).getOrNull()
                 tokenCache[cand.streamName] = fetched
                 fetched
@@ -315,6 +327,12 @@ class HuyaExtractor(
             roomResolver = { targetRoomId -> fetchRoomSnapshot(targetRoomId) }
         )
     }
+
+    override suspend fun createQrLoginSession(): Result<QrLoginSession> =
+        qrLoginClient.createQrLoginSession()
+
+    override suspend fun pollQrLoginSession(session: QrLoginSession): Result<QrPollStatus> =
+        qrLoginClient.pollQrLoginSession(session)
 
     /**
      * Resolves full Huya room metadata, 64-bit `lChannelId` / `presenterUid`, CDN lines, and bitrates.
@@ -400,7 +418,7 @@ class HuyaExtractor(
             .header("Origin", referer.trimEnd('/'))
             .header("Accept", "*/*")
 
-        val cookie = authStore?.getCookie(Platform.HUYA)?.trim().orEmpty()
+        val cookie = HuyaCookieHelper.sanitizeCookieHeader(authStore?.getCookie(Platform.HUYA))
         if (cookie.isNotEmpty()) {
             builder.header("Cookie", cookie)
         }
