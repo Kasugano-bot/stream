@@ -6,6 +6,25 @@
 
 ---
 
+## [1.1.0] - 2026-12-15 — 抖音直播 & 快手直播全功能接入、五大平台三种登录方式大一统与 6.1MB 零膨胀架构版 (Douyin & Kuaishou Live Five-Platform Expansion Release)
+
+### 新增 (Added)
+- **全新接入抖音直播（`Platform.DOUYIN`），纯 Kotlin 零 JS 全协议栈支持 (`platform/douyin/`)**：
+  - **纯算法 `ABogusV2` 与设备指纹自举 (`DouyinCrypto` / `DouyinCookieHelper`)**：零 QuickJS / WebView 背景开销，纯 Kotlin 实现国密 **SM3 (`GB/T 32905-2016`)**、降序 S 盒乘法 RC4 与 `bdms.js v1.0.1.19-fix.01` (`salt="dhzx"`) 签名器，配合 `ttwid.bytedance.com` 80ms 轻量匿名令牌自举与 `__ac_signature` 计算。
+  - **全量发现、分区、搜索与防登录墙双通道流解析 (`DouyinExtractor`)**：支持抖音直播八大品类全部分区、热门直播分页、已登录关键词搜索及未登录房间号/分享短链直达；采用 `/webcast/room/web/enter/` 主通道 + **零 Cookie H5 `/webcast/room/reflow/info/` 自动穿透回退**（攻克部分房间网页端 `enter_mode=1` 强制登录墙及 19 位场次 ID 解析），自动识别并剔除游客模式虚标重复原画（按 `unique_id` 档位后缀升序去重），并对 AVC（FLV 低延迟优先 + HLS 备线）与 HEVC（自动路由 HLS `.m3u8` 规避 Media3 `FlvExtractor` `codecId=12` 限制）智能分流。
+  - **40 行纯算法 WebSocket 签名与 Protobuf 实时弹幕 (`DouyinDanmakuClient` / `DouyinDanmakuCodec`)**：摒弃 630KB `webmssdk.js`，以 40 行双 MD5 + 单字节 RC4 生成 WebSocket `signature`，接入 2026 活跃 `webcast5/webcast3` 集群（自动剔除 TLS 失效的 `webcast100` 节点），支持 `PushFrame` GZIP 有界解压、`needAck` 毫秒级 `ack` 回执、10 秒 `hb` 心跳、`rtfContent` 富文本表情回退及 `RoomUserSeqMessage` 真实在线人数（`total` 字段）实时同步。
+  - **抖音三种登录方式全覆盖 (`DouyinQrLoginClient` / `PlatformLoginSheet`)**：原生对接 `login.douyin.com` 官方纯 HTTP 扫码协议（临时 NIST P-256 `secp256r1` 票据卫士公钥 + UTC 正午 HMAC `x-tt-passport-aid-sign` + 多跳安全 Cookie 收割），同步提供桌面级内置 WebView 网页登录自动提取与手动 Cookie 导入。
+- **全新接入快手直播（`Platform.KUAISHOU`），双引擎弹幕与防频控高画质解析 (`platform/kuaishou/`)**：
+  - **单次访问防频控访客会话与平衡括号 SSR 解析 (`KuaishouExtractor` / `KuaishouInitialStateParser`)**：公开目录/分区/主播搜索全程免 Cookie 零配额损耗；进入直播间单次请求同步完成流解析与 30 分钟访客 `did` 会话缓存（附 1.2 秒 SSR 请求节流器，彻底杜绝并发刷新触发 `errorType=2`「请求过快」频控）；内置引号感知平衡括号词法器精准提取 `window.__INITIAL_STATE__`（仅在字符串外部替换裸 `undefined`，保留含分号标题与 URL），并支持 `gameboard` 与 `non-gameboard`（`cursor` 游标无重复翻页）全部分区及 `search/author` + 已登录 `search/liveStream` 并发检索。
+  - **最高 8Mbps「蓝光 质臻」H.264 多 CDN 选路与网宿 HLS 修复**：解析腾讯、阿里、华为、网宿、百度多 CDN H.264 FLV 线路及 HLS 备用线路（自动过滤非标 `codecId=12` HEVC FLV，自动剥离快手 SSR 拼接在 `&sidc=` 尾部的畸形 `tsc=origin` 参数根治网宿 HLS HTTP 403，并过滤网宿 `wsTime` 签发时间戳防止播放与录像误触发循环续期）。
+  - **WebSocket Protobuf（含 AES-128-CBC 解密）+ 移动端增量 Feed 双引擎弹幕 (`KuaishouDanmakuClient` / `KuaishouDanmakuCodec`)**：已登录态优先连接快手 WebSocket 二进制通道（完整支持 `NONE`、`GZIP` 及 2026 线上 `AES-128-CBC` `compressionType=3` 载荷解密与 `SC_FEED_PUSH` / `SC_WEB_COMMENT_FEED`）；未登录访客或风控环境下**零感知自动回退至移动端增量 HTTP Feed (`livev.m.chenzhongtech.com` / `m.gifshow.com`)**，支持三层嵌套 JSON 字符串解包与 256 槽位环形去重，确保免登录同样畅享实时弹幕与在线人数。
+  - **快手三种登录方式全覆盖 (`KuaishouQrLoginClient` / `PlatformLoginSheet`)**：原生实现 `id.kuaishou.com` 官方扫码登录（内置 4 秒独立长轮询超时切片将服务端阻塞优雅映射为等待扫码/待确认状态，确认后自动完成 `qr/callback` 与双跳 `/rest/infra/sts` 跨站凭证签发），同步提供桌面级内置 WebView 网页登录自动提取与手动 Cookie 导入。
+- **零第三方依赖二进制 Protobuf 编解码器与五平台直达生态 (`ProtoWireCodec` / `LiveModels` / `ui/`)**：
+  - 新增 `core/proto/ProtoWireCodec`（零反射、零拷贝子切片 `readSlice()`、长度字段前置边界校验防 OOM 与 8MB GZIP 炸弹保护），在不引入任何第三方 Protobuf 运行库的前提下同时支撑抖音与快手高速弹幕解包，**新增两大完整直播平台后正式签名 Release APK 体积仅 `6.10 MiB`（较 `v1.0.5` 仅增加 `176 KB`）**。
+  - `RoomInputParser`、`SearchAndDirectJumpScreen` 与 `AndroidManifest.xml` 全面支持粘贴抖音/快手 App 完整中文分享口令、短链（`v.douyin.com/*`、`v.kuaishou.com/*`、`iesdouyin.com/share/live/*`、`m.gifshow.com/fw/live/*`）及前缀快捷指令（`抖音 <房间号>`、`快手 <ID>`）一键直达，修复短链进房后屏幕旋转防重载匹配、大小写无关主播 ID 关注去重，并扩展 `LogSanitizer` 完整脱敏抖音/快手全系登录凭证与流签名参数。
+
+---
+
 ## [1.0.5] - 2026-12-15 — 虎牙腾讯云原画无声根治、五秒均值真实码率/网速顶栏、全面屏手势防误触与竖屏弹幕回底增强版 (TX 20M Audio Fix, 5s Real Bitrate/Speed HUD & Gesture Guard Release)
 
 ### 新增 (Added)

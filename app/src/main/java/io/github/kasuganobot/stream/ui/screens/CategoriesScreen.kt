@@ -202,7 +202,7 @@ fun CategoriesScreen(
                     }
                 }
 
-                // Platform Tabs: 哔哩哔哩 / 虎牙直播 / 斗鱼直播
+                // Platform Tabs: 哔哩哔哩 / 虎牙直播 / 斗鱼直播 / 抖音直播 / 快手直播
                 PlatformFilterRow(
                     selectedPlatform = selectedPlatform,
                     onSelectPlatform = { p ->

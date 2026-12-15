@@ -312,10 +312,10 @@ fun ProfileSettingsScreen(
             }
         }
 
-        // 2. 平台账号登录管理 (Bilibili / Huya / Douyu 原生扫码 + 网页登录)
+        // 2. 五大平台账号登录管理 (Bilibili / Huya / Douyu / Douyin / Kuaishou 扫码 + 网页 + Cookie 登录)
         SettingsGroupCard(
             title = "平台账号登录",
-            subtitle = "登录以解锁原画 / 4K 高清流与完整弹幕昵称",
+            subtitle = "五大平台均支持扫码 / 网页 / Cookie 导入，解锁原画 / 4K 高清流与实名弹幕",
             icon = Icons.Filled.AccountCircle
         ) {
             Platform.entries.forEachIndexed { idx, platform ->
@@ -629,7 +629,7 @@ fun ProfileSettingsScreen(
         Spacer(Modifier.height(16.dp))
     }
 
-    // Platform Login Sheet (QR Code + WebView Cookie Extractor)
+    // Platform Login Sheet (QR Code + WebView + Manual Cookie Import)
     activeLoginPlatform?.let { targetPlatform ->
         PlatformLoginSheet(
             platform = targetPlatform,
@@ -675,14 +675,13 @@ fun ProfileSettingsScreen(
 }
 
 internal fun formatAccountLoginSubtitle(
-    platform: Platform,
+    @Suppress("UNUSED_PARAMETER") platform: Platform,
     loggedIn: Boolean,
     supportsQr: Boolean = true
 ): String = when {
     loggedIn -> "已登录 · Cookie 凭证已就绪"
-    supportsQr || platform == Platform.HUYA || platform == Platform.DOUYU || platform == Platform.BILIBILI ->
-        "未登录 · 支持 App 扫码 / 网页登录"
-    else -> "未登录 · 支持 App 扫码 / 网页登录"
+    supportsQr -> "未登录 · 支持扫码 / 网页 / Cookie 登录"
+    else -> "未登录 · 支持网页 / Cookie 登录"
 }
 
 @Composable
@@ -725,7 +724,9 @@ private fun QuickFeatureStatCard(
                 style = MaterialTheme.typography.labelLarge,
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
             )
             Text(
                 text = subtitle,

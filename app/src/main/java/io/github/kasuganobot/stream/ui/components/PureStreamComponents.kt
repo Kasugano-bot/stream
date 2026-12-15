@@ -149,12 +149,16 @@ object UiFormatters {
         Platform.BILIBILI -> "https://live.bilibili.com/$roomId"
         Platform.HUYA -> "https://www.huya.com/$roomId"
         Platform.DOUYU -> "https://www.douyu.com/$roomId"
+        Platform.DOUYIN -> "https://live.douyin.com/$roomId"
+        Platform.KUAISHOU -> "https://live.kuaishou.com/u/$roomId"
     }
 
     fun platformReferer(platform: Platform?): String = when (platform) {
         Platform.BILIBILI -> "https://live.bilibili.com/"
         Platform.HUYA -> "https://www.huya.com/"
         Platform.DOUYU -> "https://www.douyu.com/"
+        Platform.DOUYIN -> "https://live.douyin.com/"
+        Platform.KUAISHOU -> "https://live.kuaishou.com/"
         null -> "https://live.bilibili.com/"
     }
 
@@ -377,6 +381,8 @@ fun ExpressiveMorphChip(
  * - [Platform.BILIBILI] -> 哔哩哔哩 (#FB7299)
  * - [Platform.HUYA] -> 虎牙直播 (#FF9500)
  * - [Platform.DOUYU] -> 斗鱼直播 (#FF5D23)
+ * - [Platform.DOUYIN] -> 抖音直播 (#FE2C55)
+ * - [Platform.KUAISHOU] -> 快手直播 (#FF4906)
  */
 @Composable
 fun PlatformFilterRow(

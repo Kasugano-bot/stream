@@ -2251,6 +2251,8 @@ class StreamPlayerController internal constructor(
 
         val gen = playbackGeneration.get()
         val nowMs = System.currentTimeMillis()
+        val nowSec = nowMs / 1000L
+        if (expiresAtSec !in (nowSec + 25L)..(nowSec + 30L * 86_400L)) return
         val delayMs = (expiresAtSec * 1000L - nowMs - 12_000L).coerceAtLeast(15_000L)
         hlsRenewalJob = controllerScope.launch {
             delay(delayMs)

@@ -424,22 +424,28 @@ class UserLibraryRepository(
             LiveStatus.OFFLINE -> 2
         }
 
+        private fun isMeaningfulRealId(id: String): Boolean =
+            id.isNotBlank() && id != "0"
+
         private fun matchesRoomId(room: LiveRoom, platform: Platform, roomId: String): Boolean {
             if (room.platform != platform) return false
             val target = roomId.trim()
             if (target.isEmpty()) return false
-            return room.roomId == target ||
-                (room.realRoomId.isNotBlank() && room.realRoomId == target)
+            return room.roomId.equals(target, ignoreCase = true) ||
+                (isMeaningfulRealId(room.realRoomId) && room.realRoomId.equals(target, ignoreCase = true))
         }
 
         private fun matchesSameRoom(a: LiveRoom, b: LiveRoom): Boolean {
             if (a.platform != b.platform) return false
-            if (a.roomId == b.roomId) return true
-            if (a.realRoomId.isNotBlank() && b.realRoomId.isNotBlank() && a.realRoomId == b.realRoomId) {
+            if (a.roomId.equals(b.roomId, ignoreCase = true)) return true
+            if (isMeaningfulRealId(a.realRoomId) &&
+                isMeaningfulRealId(b.realRoomId) &&
+                a.realRoomId.equals(b.realRoomId, ignoreCase = true)
+            ) {
                 return true
             }
-            if (a.realRoomId.isNotBlank() && a.realRoomId == b.roomId) return true
-            if (b.realRoomId.isNotBlank() && b.realRoomId == a.roomId) return true
+            if (isMeaningfulRealId(a.realRoomId) && a.realRoomId.equals(b.roomId, ignoreCase = true)) return true
+            if (isMeaningfulRealId(b.realRoomId) && b.realRoomId.equals(a.roomId, ignoreCase = true)) return true
             return false
         }
 

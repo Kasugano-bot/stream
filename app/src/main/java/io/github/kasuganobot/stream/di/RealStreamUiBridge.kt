@@ -44,8 +44,10 @@ import io.github.kasuganobot.stream.data.AppPreferencesRepository
 import io.github.kasuganobot.stream.data.BackupManager
 import io.github.kasuganobot.stream.data.UserLibraryRepository
 import io.github.kasuganobot.stream.platform.bilibili.BilibiliExtractor
+import io.github.kasuganobot.stream.platform.douyin.DouyinExtractor
 import io.github.kasuganobot.stream.platform.douyu.DouyuExtractor
 import io.github.kasuganobot.stream.platform.huya.HuyaExtractor
+import io.github.kasuganobot.stream.platform.kuaishou.KuaishouExtractor
 import io.github.kasuganobot.stream.player.LivePlaybackServiceController
 import io.github.kasuganobot.stream.player.LiveVideoSurface
 import io.github.kasuganobot.stream.player.StreamPlayerController
@@ -101,9 +103,11 @@ class RealStreamUiBridge(
     val bilibiliExtractor = BilibiliExtractor(prefsRepo, NetworkClientFactory.apiClient)
     val huyaExtractor = HuyaExtractor(prefsRepo, NetworkClientFactory.apiClient)
     val douyuExtractor = DouyuExtractor(prefsRepo, NetworkClientFactory.apiClient)
+    val douyinExtractor = DouyinExtractor(prefsRepo, NetworkClientFactory.apiClient)
+    val kuaishouExtractor = KuaishouExtractor(prefsRepo, NetworkClientFactory.apiClient)
 
     val registry = LivePlatformRegistry(
-        listOf(bilibiliExtractor, huyaExtractor, douyuExtractor)
+        listOf(bilibiliExtractor, huyaExtractor, douyuExtractor, douyinExtractor, kuaishouExtractor)
     )
 
     val playerController = StreamPlayerController(appContext, NetworkClientFactory.streamCallFactory)
@@ -823,11 +827,19 @@ class RealStreamUiBridge(
                 }
                 initialRoom
             }.let { fresh ->
+                val enrichedExtra = if (!fresh.roomId.equals(cleanId, ignoreCase = true) &&
+                    !fresh.realRoomId.equals(cleanId, ignoreCase = true)
+                ) {
+                    fresh.extraData + ("requestedRoomId" to cleanId)
+                } else {
+                    fresh.extraData
+                }
                 fresh.copy(
                     isFollowed = libraryRepo.isFollowed(platform, fresh.roomId) ||
                         libraryRepo.isFollowed(platform, fresh.realRoomId),
                     isPinned = libraryRepo.isPinned(platform, fresh.roomId) ||
-                        libraryRepo.isPinned(platform, fresh.realRoomId)
+                        libraryRepo.isPinned(platform, fresh.realRoomId),
+                    extraData = enrichedExtra
                 )
             }
 
@@ -879,6 +891,11 @@ class RealStreamUiBridge(
         }
     }
 
+    private fun streamTargetRoomId(room: LiveRoom): String = when (room.platform) {
+        Platform.DOUYIN -> room.roomId.ifBlank { room.realRoomId }
+        else -> room.realRoomId.ifBlank { room.roomId }
+    }
+
     private fun resolveAndPlayStream(
         room: LiveRoom,
         preferredQualityId: String?,
@@ -893,7 +910,7 @@ class RealStreamUiBridge(
         streamResolveJob = appScope.launch {
             if (token != activeRoomSessionToken) return@launch
             val extractor = registry.get(room.platform)
-            val targetId = room.realRoomId.ifBlank { room.roomId }
+            val targetId = streamTargetRoomId(room)
             val rank = preferences.value.preferredQualityRank
 
             // Pre-select preferredQualityId when rank > 0 so Huya/Bilibili resolve directly in one pass
@@ -907,7 +924,7 @@ class RealStreamUiBridge(
                         2 -> BilibiliExtractor.QN_ULTRA.toString()
                         else -> BilibiliExtractor.QN_SMOOTH.toString()
                     }
-                    Platform.DOUYU -> null
+                    Platform.DOUYU, Platform.DOUYIN, Platform.KUAISHOU -> null
                 }
             } else {
                 preferredQualityId
@@ -1219,6 +1236,8 @@ class RealStreamUiBridge(
             bilibiliExtractor.clearMemoryCaches()
             huyaExtractor.clearMemoryCaches()
             douyuExtractor.clearMemoryCaches()
+            douyinExtractor.clearMemoryCaches()
+            kuaishouExtractor.clearMemoryCaches()
         }
         if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN && _liveRoomState.value.room == null) {
             _liveChatMessages.value = emptyList()
@@ -1266,16 +1285,22 @@ class RealStreamUiBridge(
             currentRoom.platform != Platform.HUYA
         ) {
             val reorderedCandidates = listOf(candidate) + currentStream.candidateUrls.filterNot { it.line.id == line.id }
+            val updatedExpiresAt = when (currentRoom.platform) {
+                Platform.DOUYIN -> DouyinExtractor.resolveFutureStreamExpireEpochSec(candidate.url)
+                Platform.KUAISHOU -> KuaishouExtractor.resolveFutureStreamExpiryEpochSec(candidate.url)
+                else -> currentStream.expiresAtEpochSec
+            }
             val updatedStream = currentStream.copy(
                 currentLine = line,
                 url = candidate.url,
                 format = candidate.format,
                 headers = currentStream.headers + candidate.headers,
-                candidateUrls = reorderedCandidates
+                candidateUrls = reorderedCandidates,
+                expiresAtEpochSec = updatedExpiresAt
             )
             _liveRoomState.update { it.copy(stream = updatedStream, errorMessage = null) }
             val extractor = registry.get(currentRoom.platform)
-            val targetId = currentRoom.realRoomId.ifBlank { currentRoom.roomId }
+            val targetId = streamTargetRoomId(currentRoom)
             playerController.playStream(
                 stream = updatedStream,
                 onRenewStream = {
@@ -1332,7 +1357,7 @@ class RealStreamUiBridge(
             }
         } else {
             val extractor = registry.get(room.platform)
-            val targetId = room.realRoomId.ifBlank { room.roomId }
+            val targetId = streamTargetRoomId(room)
             streamRecorder.startRecording(
                 room = room,
                 stream = stream,

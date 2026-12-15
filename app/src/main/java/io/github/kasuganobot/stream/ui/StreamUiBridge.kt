@@ -268,7 +268,7 @@ interface StreamUiBridge {
 
     suspend fun savePlatformCookie(platform: Platform, cookie: String)
     suspend fun clearPlatformCookie(platform: Platform)
-    fun supportsQrLogin(platform: Platform): Boolean = platform == Platform.BILIBILI
+    fun supportsQrLogin(platform: Platform): Boolean = true
     suspend fun createQrLoginSession(platform: Platform): Result<QrLoginSession>
     suspend fun pollQrLoginSession(platform: Platform, session: QrLoginSession): Result<QrPollStatus>
 

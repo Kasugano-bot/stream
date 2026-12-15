@@ -11,7 +11,9 @@ enum class Platform(
 ) {
     BILIBILI("bilibili", "哔哩哔哩", "B站", 0xFFFB7299),
     HUYA("huya", "虎牙直播", "虎牙", 0xFFFF9500),
-    DOUYU("douyu", "斗鱼直播", "斗鱼", 0xFFFF5D23);
+    DOUYU("douyu", "斗鱼直播", "斗鱼", 0xFFFF5D23),
+    DOUYIN("douyin", "抖音直播", "抖音", 0xFFFE2C55),
+    KUAISHOU("kuaishou", "快手直播", "快手", 0xFFFF4906);
 
     companion object {
         fun fromId(id: String): Platform? =
@@ -248,10 +250,12 @@ data class ReleaseUpdateInfo(
 )
 
 /**
- * Parses pasted URLs or shorthand inputs like:
- * - "https://live.bilibili.com/6" / "b站 6" / "bili:6"
- * - "https://www.huya.com/lpl" / "虎牙 lpl" / "huya:880205"
- * - "https://www.douyu.com/9999" / "斗鱼 9999" / "douyu:9999"
+ * Parses pasted URLs, mobile App share texts, or shorthand inputs across all 5 platforms:
+ * - Bilibili: "https://live.bilibili.com/6" / "b站 6" / "bili:6"
+ * - Huya: "https://www.huya.com/lpl" / "虎牙 lpl" / "huya:880205"
+ * - Douyu: "https://www.douyu.com/9999" / "斗鱼 9999" / "douyu:9999"
+ * - Douyin: "https://live.douyin.com/954422906607" / "https://v.douyin.com/iYAbCd/" / "抖音 954422906607"
+ * - Kuaishou: "https://live.kuaishou.com/u/3xabtjri8u2svtg" / "https://v.kuaishou.com/2y3z4A" / "快手 3xabtjri8u2svtg"
  */
 data class DirectRoomTarget(val platform: Platform, val roomId: String)
 
@@ -259,8 +263,43 @@ object RoomInputParser {
     private val biliUrlRegex = Regex("""live\.bilibili\.com/(?:blanc/|h5/)?(\d+)""", RegexOption.IGNORE_CASE)
     private val huyaUrlRegex = Regex("""(?:www\.|m\.)?huya\.com/([A-Za-z0-9_-]+)""", RegexOption.IGNORE_CASE)
     private val douyuUrlRegex = Regex("""(?:www\.|m\.)?douyu\.com/(?:topic/[^?]+\?rid=|beta/)?(\d+)""", RegexOption.IGNORE_CASE)
-    private val prefixRegex = Regex("""^(b站|bilibili|bili|虎牙|huya|hy|斗鱼|douyu|dy)[\s:/：#-]+([A-Za-z0-9_-]+)$""", RegexOption.IGNORE_CASE)
-    private val pureRoomRegex = Regex("""^[A-Za-z0-9_-]{1,24}$""")
+
+    // Douyin URL & share short-link patterns
+    private val douyinShortUrlRegex = Regex("""v\.douyin\.com/([A-Za-z0-9_-]+)""", RegexOption.IGNORE_CASE)
+    private val douyinLiveWebRegex = Regex("""live\.douyin\.com/(\d{5,22})""", RegexOption.IGNORE_CASE)
+    private val douyinMainLiveRegex = Regex(
+        """(?:www\.|m\.)?douyin\.com/(?:(?:root/|follow/)?live/|\+)(\d{5,22})""",
+        RegexOption.IGNORE_CASE
+    )
+    private val douyinReflowOrShareRegex = Regex(
+        """(?:webcast\.amemv\.com/douyin/webcast/reflow|iesdouyin\.com/share/live)/(\d{10,22})""",
+        RegexOption.IGNORE_CASE
+    )
+    private val douyinSecUidParamRegex = Regex("""[?&]sec_user_id=([A-Za-z0-9_-]+)""")
+
+    // Kuaishou URL & share short-link patterns
+    private val kuaishouShortUrlRegex = Regex("""v\.kuaishou\.com/([A-Za-z0-9_-]+)""", RegexOption.IGNORE_CASE)
+    private val kuaishouPrincipalParamRegex = Regex(
+        """(?:kuaishou|gifshow|chenzhongtech)\.com/[^\s]*?[?&](?:principalId|userId|eid)=([A-Za-z0-9_-]{3,48})""",
+        RegexOption.IGNORE_CASE
+    )
+    private val kuaishouLivePathRegex = Regex(
+        """(?:live\.kuaishou\.com/(?:u|profile)|(?:www\.|m\.|c\.)?(?:kuaishou|gifshow)\.com/(?:fw/live|u|profile))/([A-Za-z0-9_-]{3,48})""",
+        RegexOption.IGNORE_CASE
+    )
+    private val kuaishouShareTokenRegex = Regex(
+        """(?:www\.|m\.)?kuaishou\.com/f/([A-Za-z0-9_-]+)""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val prefixRegex = Regex(
+        """^(b站|bilibili|bili|虎牙|huya|hy|斗鱼|douyu|dy|抖音|douyin|tiktok|快手|kuaishou|ks)[\s:/：#-]+([A-Za-z0-9_.:-]{1,64})$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val pureRoomRegex = Regex("""^[A-Za-z0-9_-]{1,32}$""")
+
+    private val huyaReservedPaths = setOf("g", "l", "cache.php")
+    private val kuaishouReservedPaths = setOf("cate", "search", "live_api", "rest", "404", "undefined", "null")
 
     fun parseUrlOrPrefixed(raw: String): DirectRoomTarget? {
         val text = raw.trim()
@@ -273,15 +312,52 @@ object RoomInputParser {
             return DirectRoomTarget(Platform.DOUYU, it)
         }
         huyaUrlRegex.find(text)?.groupValues?.getOrNull(1)?.takeIf {
-            it.lowercase() !in setOf("g", "l", "cache.php")
+            it.lowercase() !in huyaReservedPaths
         }?.let {
             return DirectRoomTarget(Platform.HUYA, it)
         }
+
+        // Douyin URLs & share links
+        douyinLiveWebRegex.find(text)?.groupValues?.getOrNull(1)?.let {
+            return DirectRoomTarget(Platform.DOUYIN, it)
+        }
+        douyinMainLiveRegex.find(text)?.groupValues?.getOrNull(1)?.let {
+            return DirectRoomTarget(Platform.DOUYIN, it)
+        }
+        douyinReflowOrShareRegex.find(text)?.groupValues?.getOrNull(1)?.let { roomId ->
+            val secUid = douyinSecUidParamRegex.find(text)?.groupValues?.getOrNull(1).orEmpty()
+            val encodedTarget = if (secUid.isNotEmpty()) "reflow:$roomId:$secUid" else roomId
+            return DirectRoomTarget(Platform.DOUYIN, encodedTarget)
+        }
+        douyinShortUrlRegex.find(text)?.groupValues?.getOrNull(1)?.let { code ->
+            return DirectRoomTarget(Platform.DOUYIN, "v.douyin.com:$code")
+        }
+
+        // Kuaishou URLs & share links
+        kuaishouPrincipalParamRegex.find(text)?.groupValues?.getOrNull(1)?.takeIf {
+            it.lowercase() !in kuaishouReservedPaths
+        }?.let {
+            return DirectRoomTarget(Platform.KUAISHOU, it)
+        }
+        kuaishouLivePathRegex.find(text)?.groupValues?.getOrNull(1)?.takeIf {
+            it.lowercase() !in kuaishouReservedPaths
+        }?.let {
+            return DirectRoomTarget(Platform.KUAISHOU, it)
+        }
+        kuaishouShareTokenRegex.find(text)?.groupValues?.getOrNull(1)?.let { token ->
+            return DirectRoomTarget(Platform.KUAISHOU, "ks_f:$token")
+        }
+        kuaishouShortUrlRegex.find(text)?.groupValues?.getOrNull(1)?.let { code ->
+            return DirectRoomTarget(Platform.KUAISHOU, "v.kuaishou.com:$code")
+        }
+
         prefixRegex.find(text)?.let { match ->
             val p = when (match.groupValues[1].lowercase()) {
                 "b站", "bilibili", "bili" -> Platform.BILIBILI
                 "虎牙", "huya", "hy" -> Platform.HUYA
                 "斗鱼", "douyu", "dy" -> Platform.DOUYU
+                "抖音", "douyin", "tiktok" -> Platform.DOUYIN
+                "快手", "kuaishou", "ks" -> Platform.KUAISHOU
                 else -> null
             }
             if (p != null) return DirectRoomTarget(p, match.groupValues[2])

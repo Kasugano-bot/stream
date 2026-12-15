@@ -1,8 +1,8 @@
 # PureStream · 流光直播
 
 <p align="center">
-  <strong>面向 Android 17 (API 37.2) 原生打造的超轻量、高刷、零广告三合一聚合直播客户端</strong><br/>
-  <sub>哔哩哔哩 (Bilibili) · 虎牙直播 (Huya) · 斗鱼直播 (Douyu) ｜ Material 3 Expressive 1.5.0 ｜ ~8.6 MB 纯 Kotlin R8 架构</sub>
+  <strong>面向 Android 17 (API 37.2) 原生打造的超轻量、高刷、零广告五合一聚合直播客户端</strong><br/>
+  <sub>哔哩哔哩 (Bilibili) · 虎牙直播 (Huya) · 斗鱼直播 (Douyu) · 抖音直播 (Douyin) · 快手直播 (Kuaishou) ｜ Material 3 Expressive 1.5.0 ｜ ~6.1 MB 纯 Kotlin R8 架构</sub>
 </p>
 
 <p align="center">
@@ -11,7 +11,7 @@
   <img alt="Kotlin 2.5" src="https://img.shields.io/badge/Kotlin-2.5.0-7F52FF?logo=kotlin&logoColor=white" />
   <img alt="Compose M3 Expressive" src="https://img.shields.io/badge/Material_3_Expressive-1.5.0-0061A4?logo=jetpackcompose&logoColor=white" />
   <img alt="Media3 1.11.1" src="https://img.shields.io/badge/Media3-1.11.1-FF6F00" />
-  <img alt="APK Size ~8.6MB" src="https://img.shields.io/badge/Release_APK-~8.6_MB-00BFA5" />
+  <img alt="APK Size ~6.1MB" src="https://img.shields.io/badge/Release_APK-~6.1_MB-00BFA5" />
   <img alt="16KB Page Size" src="https://img.shields.io/badge/Page_Size-16_KB_Compliant-6200EA" />
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/License-MIT-blue.svg" /></a>
 </p>
@@ -20,9 +20,9 @@
 
 ## 项目简介
 
-**PureStream (`流光直播`)** 是一款专为现代 Android 设备设计的开源多平台直播聚合播放器。项目直接面向最新的 **Android 17 (API 37.2)** 与 **Jetpack Compose Material 3 Expressive (`1.5.0`)** 规范构建，在 **零广告、零后台追踪、零臃肿原生依赖** 的前提下，将 **哔哩哔哩、虎牙直播、斗鱼直播** 三大平台的实时看播、120Hz 满帧弹幕、多线路无感切换、长时不断流续期与无损直播录像融于一体。
+**PureStream (`流光直播`)** 是一款专为现代 Android 设备设计的开源多平台直播聚合播放器。项目直接面向最新的 **Android 17 (API 37.2)** 与 **Jetpack Compose Material 3 Expressive (`1.5.0`)** 规范构建，在 **零广告、零后台追踪、零臃肿原生依赖** 的前提下，将 **哔哩哔哩、虎牙直播、斗鱼直播、抖音直播、快手直播** 五大主流直播平台的实时看播、120Hz 满帧精灵弹幕、多线路无感切换、长时不断流续期与无损直播录像融于一体。
 
-得益于纯 Kotlin 零依赖实现的腾讯 JCE/Tars 编解码器、斗鱼 2026 白盒密钥 MD5 签名链、B 站动态 WBI/`w_webid` 令牌绑定以及进程内 FLV 标签关键帧拼接器，开启 R8 混淆与资源压缩后的全功能 Release 安装包体积仅 **~8.6 MB**。
+得益于纯 Kotlin 零依赖实现的 Protobuf 线格式编解码器、抖音国密 SM3 `ABogusV2` 与 40 行 WebSocket 签名、快手双引擎弹幕与平衡括号 SSR 解析、腾讯 JCE/Tars 编解码器、斗鱼 2026 白盒密钥 MD5 签名链、B 站动态 WBI/`w_webid` 令牌绑定以及进程内 FLV 标签关键帧拼接器，开启 R8 混淆与资源压缩后的五平台全功能 Release 安装包体积仅 **~6.1 MB**。
 
 > 深入阅读底层协议与多媒体管线设计请参阅：[**架构设计与 2026 协议工程白皮书 (`docs/ARCHITECTURE.md`)**](docs/ARCHITECTURE.md) ｜ 版本演进记录请参阅：[**更新日志 (`CHANGELOG.md`)**](CHANGELOG.md)。
 
@@ -32,12 +32,12 @@
 
 - **Android 17 (API 37.2) & Material 3 Expressive 1.5.0 视觉体系**
   采用 `MotionScheme.expressive()` 物理弹性过渡曲线、Android 12–17 动态壁纸取色（Dynamic Color）与 `#000000` **纯黑省电 (AMOLED)** 模式。基于 `NavigationSuiteScaffold` 自适应手机底栏（`< 680.dp`）与平板/折叠屏侧边导航双栏布局（`>= 680.dp`），支持卡片共享元素过渡（`SharedTransitionLayout`）、预测性返回手势（Predictive Back）以及无缝缩放 **自动画中画 (Auto-PiP)**。
-- **~8.6 MB 极致轻量级 R8 安装包**
-  彻底摒弃嵌入式 JavaScript 引擎（QuickJS / V8）与数十 MB 的第三方播放器 SDK，全套签名与二进制协议栈均由纯 Kotlin 编写，启动迅速、内存占用极低。
+- **~6.1 MB 极致轻量级 R8 安装包**
+  彻底摒弃嵌入式 JavaScript 引擎（QuickJS / V8）、重型 Protobuf 运行库与数十 MB 的第三方播放器 SDK，全套签名与二进制协议栈均由纯 Kotlin 编写，启动迅速、内存占用极低。
 - **16 KB 内存页大小 & 120Hz LTPO 高刷原生支持**
-  配置 `useLegacyPackaging = false` 完全符合 Android 17 **16 KB Page Size** 硬件规范；支持 **120Hz / 144Hz / 165Hz LTPO 高刷新率显示投票**，并兼容单物理模式 LTPO 面板一键回落 60Hz 省电模式。
-- **B 站 / 虎牙 / 斗鱼 三平台深度聚合**
-  提供三平台交错「精选聚合」流、四大品类全部分区浏览、全网跨平台并发搜索、`Semaphore(6)` 有界并发关注状态刷新（置顶优先 -> 直播中 -> 轮播 -> 未开播），以及粘贴链接或快捷口令直达直播间（如 `https://live.bilibili.com/6`、`虎牙 lpl`、`douyu:9999`）。
+  配置 `useLegacyPackaging = false` 完全符合 Android 17 **16 KB Page Size** 硬件规范；支持 **120Hz / 144Hz / 165Hz LTPO 高刷新率显示投票**，全屏无弹幕沉浸观看时自动无闪烁回落 60Hz 降温省电。
+- **B 站 / 虎牙 / 斗鱼 / 抖音 / 快手 五大平台深度聚合**
+  提供五平台交错「精选聚合」流、全品类分区浏览、全网跨平台并发搜索、`Semaphore(6)` 有界并发关注状态刷新（置顶优先 -> 直播中 -> 轮播 -> 未开播），以及粘贴 App 分享口令短链或快捷指令一键直达直播间（如 `https://v.douyin.com/...`、`https://v.kuaishou.com/...`、`https://live.bilibili.com/6`、`抖音 954422906607`、`快手 jiutianhu`、`虎牙 lpl`、`douyu:9999`）。
 - **硬件解码默认优先 + 软件解码兼容回退 + 零残影同帧合成**
   自定义 Media3 `AdaptiveDecodeCodecSelector` 默认优先调度芯片硬件加速解码器（零拷贝输出至 GPU `SurfaceTexture` / `TextureView`，与 Compose `RenderNode` 同帧合成，彻底杜绝 `SurfaceView` 退场画面残影）；当遇到特殊编码流或设备硬解异常时，自动无感回退至现代 Codec2 软件解码器（`c2.android.avc/hevc.decoder`），同时支持在直播间内一键手动切换软/硬解并实时显示当前激活的解码器名称。
 - **120fps 满帧无碰撞弹幕（支持区域与不透明度实时调节）**
@@ -50,8 +50,8 @@
   内置轻量级 `StallWatchdog`（暂停或退房时 0% CPU 开销）：无论是播放中途持续缓冲满 **2 秒**，还是 `VideoFrameMetadataListener` 检测到上游静默断流导致画面卡住无新视频帧满 **2 秒**，均会自动与底层 FLV 原地拼接器协同并在 **2 秒** 后自动重签直播流、轮换候选 CDN 线路快速恢复画面（可在设置中自由开关）。
 - **崩溃安全 FLV / HLS 无损直播录像**
   支持边看边录原始音视频流（无重编码画质损耗）：HTTP-FLV 录制同样内置 `FlvTagSplicer` 突破斗鱼 5 分钟断流截断限制；HLS (`.m3u8`) 录制自动追踪最高码率子流并支持 `#EXT-X-MAP` fMP4 (`.mp4`) 与 MPEG-TS (`.ts`) 分片去重。周期性高频 `flush()` 直写系统相册 `Movies/PureStream`，意外强退亦不丢失已录画面。
-- **三平台全量官方扫码 & 桌面级 WebView 双模账号登录**
-  支持 **B 站、虎牙（官方 UDB 扫码协议）、斗鱼 全平台应用内扫码登录**，同时提供 **三大平台内置 WebView 网页登录自动提取 Cookie**（虎牙自动切换桌面端 UA 杜绝移动端“打开 App”拦截）与手动导入。登录后自动解锁高码率原画并注入实名弹幕 `uid`，内置斗鱼 H5 Cookie 白名单净化器杜绝边缘节点 403 报错。
+- **五大平台统一三种账号登录方式（官方扫码 / 桌面级 WebView 提取 / Cookie 导入）**
+  **B 站、虎牙（UDB 官方扫码）、斗鱼、抖音（`login.douyin.com` P-256 官方纯 HTTP 扫码）、快手（`id.kuaishou.com` 长轮询官方扫码）五大平台全部支持应用内二维码扫码登录、内置 WebView 网页登录自动提取 Cookie（自动匹配平台桌面 UA 并拦截自定义唤起协议）与手动 Cookie 导入**。登录后自动解锁最高码率原画、跨全网搜索与实名弹幕通道。
 - **3MB 严格上限详细滚动日志与双通道诊断导出**
   内置双段 $O(1)$ 原子轮转持久化诊断日志引擎（严格限制总大小 `<= 3.00 MB`，按 UTF-8 行边界无损裁剪），详尽记录网络请求状态/耗时（流媒体响应零缓冲）、软硬解码器状态、直播间会话生命周期与崩溃堆栈，并自动脱敏所有 Cookie 与 Token 密钥；支持应用内实时查看筛选、**免权限导出 `.log` 文件** 及 **一键上传至 `paste.debian.net`** 生成分享链接。
 - **免权限 SAF JSON 备份与恢复**
@@ -77,28 +77,32 @@ flowchart LR
         Bili["BilibiliExtractor\nWBI + w_webid + Brotli WS"]
         Huya["HuyaExtractor\n纯 Kotlin Tars/TUP3 WUP 重签"]
         Douyu["DouyuExtractor\n零 JS 白盒 MD5 链 + Raw-TCP STT"]
+        Douyin["DouyinExtractor\n零 JS ABogusV2 + 40行签名 Protobuf WS"]
+        Kuaishou["KuaishouExtractor\n防频控 SSR + AES/HTTP 双引擎弹幕"]
     end
 
     subgraph Engine["多媒体与持久化子系统"]
-        Exo["Media3 ExoPlayer\n硬解优先/软解回退 + 285s FLV 关键帧拼接"]
-        Stage["120Hz DanmakuStage\n防碰撞轨道 + 零 CPU 空闲挂起"]
+        Exo["Media3 ExoPlayer\nHWC SurfaceView + 285s FLV 关键帧拼接"]
+        Stage["120Hz DanmakuStage\n12MB 预烘焙精灵 + 零 CPU 空闲挂起"]
         Rec["LiveStreamRecorder\nFLV 跨续期 / HLS fMP4 崩溃安全落盘"]
         Store["DataStore + SAF JSON 备份\nGitHub 公私仓通用自更新"]
     end
 
     UI <--> Bridge
     Bridge --> Reg
-    Reg --> Bili & Huya & Douyu
+    Reg --> Bili & Huya & Douyu & Douyin & Kuaishou
     Bridge --> Exo & Stage & Rec & Store
 ```
 
-### 2026 三大平台协议能力矩阵
+### 2026 五大平台协议能力矩阵
 
-| 平台 | 直播流签名与防断流机制 | CDN 选路策略 | 弹幕传输与二进制协议 | 账号登录方式 |
+| 平台 | 直播流签名与防断流机制 | CDN 选路策略 | 弹幕传输与二进制协议 | 账号登录方式（三模统一） |
 | :--- | :--- | :--- | :--- | :--- |
-| **哔哩哔哩** | `finger/spi` `buvid3/4` 自举 + 动态 64 位混淆表 WBI 签名 + `w_webid` JWT `buvid` 对齐（零 `-352` 风控，弃用封禁的 `room_init`） | Tier-1 `d1--cn-gotcha*` / `cn-gotcha*` 置顶，P2P `mcdn` 降权垫底（`<= 2` 次请求） | `wss://<host>/sub` 16 字节大端帧，`protover=3` Brotli / `protover=2` Zlib 精确字节步进解包 | 官方二维码扫码 / WebView 提取 / Cookie 导入 |
-| **虎牙直播** | 纯 Kotlin TUP3 WUP RPC (`liveui.getCdnTokenInfoEx`) + `hysdk-m` (`t=103`) 降级重签；64 位 `rotl32By8`；原画严格省略 `&ratio=` 彻底根治 30s 403 断流 | 强制升级 `https://`，按 `TX > AL > HS > HW` 排序并强绑定 `HYSDK` / 移动请求头 | `wss://cdnws.api.huya.com` 64 位 `lChannelId` 双指令注册，Tars `uri=1400/8006` 解码 + 60s Tars 心跳 | WebView 网页登录自动提取 / Cookie 导入 |
-| **斗鱼直播** | 零 JS `getEncryption` 白盒密钥迭代 MD5 链 + H5 Cookie 白名单净化（剥离 `dy_auth`/`LTP0`）+ **285s 后台预连 & FLV 关键帧无缝拼接** | 默认优选骨干 `hw-h5`，P2P `scdn*` 排末尾；`*.edgesrv.com` 智能路由兼容 RSA TLS | `danmuproxy.douyu.com:8601..8603` 原生 TCP（含 `wss:8506` 兜底）小端 UTF-8 STT 帧 + 45s `mrkl` 心跳 | 官方二维码扫码 / WebView 提取 / Cookie 导入 |
+| **哔哩哔哩** | `finger/spi` `buvid3/4` 自举 + 动态 64 位混淆表 WBI 签名 + `w_webid` JWT `buvid` 对齐（零 `-352` 风控，按 `deliveredQn` 解锁 4K/原画PRO） | Tier-1 `d1--cn-gotcha*` / `cn-gotcha*` 置顶，P2P `mcdn`/`.szbdyd.com` 降权垫底 | `wss://<host>/sub` 16 字节大端帧，`protover=3` Brotli / `protover=2` Zlib 精确字节步进解包 | 官方二维码扫码 / WebView 提取 / Cookie 导入 |
+| **虎牙直播** | 纯 Kotlin TUP3 WUP RPC (`liveui.getCdnTokenInfoEx`, `24h wsTime`) + 匿名 WUP 回退；剥离 `-imgplus` 解锁 20M–30M 原画；`FlvTagSplicer` 修正腾讯云 `0x01->0x05` 音轨头 | 强制升级 `https://`，按 `iWebPriorityRate` 与骨干 CDN 优选，剔除 `HY/HYZJ` 限速节点 | `wss://cdnws.api.huya.com` 64 位 `lChannelId` 双指令注册，Tars `uri=1400/8006` 解码 + 60s 心跳 | 官方 UDB 二维码扫码 / WebView 提取 / Cookie 导入 |
+| **斗鱼直播** | 零 JS `getEncryption` 白盒密钥迭代 MD5 链（`<= 10,000` 轮）+ H5 Cookie 白名单净化 + 匿名 **285s 后台预连 & FLV 关键帧无缝拼接** | 默认优选骨干云 CDN，自动重签驱逐 `scdn*` P2P 节点；`*.edgesrv.com` 双栈兼容 RSA TLS | `danmuproxy.douyu.com:8601..8603` 原生 TCP（含 `wss:8506` 兜底）小端 UTF-8 STT 帧 + 45s `mrkl` 心跳 | 官方二维码扫码 / WebView 提取 / Cookie 导入 |
+| **抖音直播** | 零 JS 国密 SM3 + 降序乘法 RC4 **`ABogusV2` (`dhzx`)** + `ttwid` 自举；`web/enter` 主通道 + **零 Cookie H5 `reflow/info` 穿透登录墙**；`unique_id` 剔除游客虚标原画 | AVC 优选主/备 HTTP-FLV 低延迟直连 + HLS 备线；HEVC 自动路由 HLS `.m3u8` | `wss://webcast5-ws-web-*.douyin.com` **40 行纯算法 `signature`** + `PushFrame` GZIP Protobuf + `needAck` 回执 + 10s `hb` 心跳 | 官方 `login.douyin.com` 二维码扫码 / WebView 提取 / Cookie 导入 |
+| **快手直播** | 公开目录零 Cookie 免损耗 + 单次访问 30 分钟访客 `did` 复用 + 1.2s SSR 节流；平衡括号 `__INITIAL_STATE__` 解析；过滤网宿签发时戳 `wsTime` 防误续期 | 最高 8Mbps H.264 多 CDN（腾讯/阿里/华为/网宿/百度）FLV + 修复 `sidc` 尾参的网宿 HLS 备线 | **双引擎无缝切换**：已登录 WebSocket Protobuf（含 `AES-128-CBC` 解密）+ 未登录访客移动端增量 HTTP Feed | 官方 `id.kuaishou.com` 二维码扫码 / WebView 提取 / Cookie 导入 |
 
 ---
 
@@ -161,12 +165,15 @@ keyPassword=your_key_password
 # 安装 APK 至连接设备或 Android 17 模拟器
 adb install -r app/build/outputs/apk/release/app-release.apk
 
-# 通过 Intent 参数直接拉起指定平台直播间（支持 bilibili / huya / douyu）
+# 通过 Intent 参数直接拉起指定平台直播间（支持 bilibili / huya / douyu / douyin / kuaishou）
 adb shell am start -n io.github.kasuganobot.stream/.MainActivity \
   --es platform bilibili --es room_id 6
 
 adb shell am start -n io.github.kasuganobot.stream/.MainActivity \
-  --es platform huya --es room_id lpl
+  --es platform douyin --es room_id 954422906607
+
+adb shell am start -n io.github.kasuganobot.stream/.MainActivity \
+  --es platform kuaishou --es room_id jiutianhu
 ```
 
 ---
@@ -223,11 +230,13 @@ adb shell am start -n io.github.kasuganobot.stream/.MainActivity \
 │   ├── proguard-rules.pro           # R8 / ProGuard 序列化与网络混淆保留规则
 │   └── src/
 │       ├── main/java/io/github/kasuganobot/stream/
-│       │   ├── core/                # 统一模型 (LiveModels)、解析契约、并发注册表与智能 TLS 客户端
+│       │   ├── core/                # 统一模型 (LiveModels)、解析契约、零依赖 Protobuf (ProtoWireCodec) 与智能 TLS 客户端
 │       │   ├── platform/
 │       │   │   ├── bilibili/        # B 站 WBI / w_webid 签名器、骨干选路、扫码与 Brotli 弹幕编解码
-│       │   │   ├── huya/            # 虎牙零依赖 JCE/Tars 引擎、TUP3 WUP 防断流重签与双指令弹幕
-│       │   │   └── douyu/           # 斗鱼零 JS 白盒密钥 MD5 链、Cookie 净化与原生 TCP STT 弹幕
+│       │   │   ├── huya/            # 虎牙零依赖 JCE/Tars 引擎、TUP3 WUP 防断流重签、UDB 扫码与双指令弹幕
+│       │   │   ├── douyu/           # 斗鱼零 JS 白盒密钥 MD5 链、Cookie 净化、扫码与原生 TCP STT 弹幕
+│       │   │   ├── douyin/          # 抖音零 JS SM3 ABogusV2、H5 reflow 双通道、40 行签名 Protobuf 弹幕与官方扫码
+│       │   │   └── kuaishou/        # 快手平衡括号 SSR、防频控访客会话、AES/HTTP 双引擎弹幕与长轮询官方扫码
 │       │   ├── player/              # Media3 控制器、软硬解选择器、285s 无缝续期数据源与 FLV 拼接器
 │       │   ├── danmaku/             # 120Hz withFrameNanos 弹幕舞台、防碰撞轨道分配与空闲零 CPU 挂起
 │       │   ├── recorder/            # HTTP-FLV 跨续期拼接与 HLS (MPEG-TS / fMP4) 崩溃安全直播录像器
@@ -252,7 +261,7 @@ adb shell am start -n io.github.kasuganobot.stream/.MainActivity \
 ## 免责声明 (Legal & Educational Disclaimer)
 
 1. **仅供技术研究与学习交流**：本项目（PureStream / `流光直播`）仅作为 Android 17 现代客户端架构、Jetpack Compose Material 3 Expressive 界面设计、Media3 音视频解码管线及网络二进制协议学习的开源教学示例，**严禁用于任何商业用途或非法牟利**。
-2. **数据与版权归属**：应用本身不存储、不托管、不转播任何音视频流媒体或弹幕内容；所有直播画面、封面图像、主播信息与弹幕数据的著作权及商标权均归对应原平台（哔哩哔哩、虎牙直播、斗鱼直播）及内容创作者所有。
+2. **数据与版权归属**：应用本身不存储、不托管、不转播任何音视频流媒体或弹幕内容；所有直播画面、封面图像、主播信息与弹幕数据的著作权及商标权均归对应原平台（哔哩哔哩、虎牙直播、斗鱼直播、抖音直播、快手直播）及内容创作者所有。
 3. **合规使用责任**：直播录像功能仅限个人在获得合法授权或合理使用（Fair Use）范围内用于个人离线时移观看，请勿在未经权利人许可的情况下二次分发、盗播或上传录制内容。使用者因违反所在地区法律法规或原平台服务条款所产生的一切后果由使用者自行承担，项目作者与贡献者不承担任何连带责任。
 
 ---

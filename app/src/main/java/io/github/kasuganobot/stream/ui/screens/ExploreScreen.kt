@@ -182,7 +182,7 @@ fun ExploreScreen(
         // Top Expressive Brand + Search & Direct-Jump Bar
         ExpressiveExploreTopBar(onOpenSearch = onOpenSearch)
 
-        // Platform Filter Row: 精选聚合 / 哔哩哔哩 / 虎牙直播 / 斗鱼直播
+        // Platform Filter Row: 精选聚合 / 哔哩哔哩 / 虎牙直播 / 斗鱼直播 / 抖音直播 / 快手直播
         PlatformFilterRow(
             selectedPlatform = selectedPlatform,
             onSelectPlatform = { platform ->
@@ -389,7 +389,7 @@ private fun ExpressiveExploreTopBar(
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -420,20 +420,30 @@ private fun ExpressiveExploreTopBar(
                     text = "流光直播",
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onBackground
+                    color = MaterialTheme.colorScheme.onBackground,
+                    maxLines = 1,
+                    softWrap = false
                 )
             }
 
-            Surface(
-                shape = RoundedCornerShape(999.dp),
-                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f)
+            Box(
+                modifier = Modifier.weight(1f),
+                contentAlignment = Alignment.CenterEnd
             ) {
-                Text(
-                    text = "B站 · 虎牙 · 斗鱼 聚合",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSecondaryContainer,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                )
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f)
+                ) {
+                    Text(
+                        text = "B站 · 虎牙 · 斗鱼 · 抖音 · 快手",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
             }
         }
 

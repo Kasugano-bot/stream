@@ -78,7 +78,10 @@ import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import io.github.kasuganobot.stream.core.platform.QrLoginSession
 import io.github.kasuganobot.stream.core.platform.QrPollStatus
+import io.github.kasuganobot.stream.platform.douyin.DouyinCookieHelper
+import io.github.kasuganobot.stream.platform.douyin.DouyinCrypto
 import io.github.kasuganobot.stream.platform.huya.HuyaCookieHelper
+import io.github.kasuganobot.stream.platform.kuaishou.KuaishouCookieHelper
 import io.github.kasuganobot.stream.ui.StreamUiBridge
 import io.github.kasuganobot.stream.ui.components.ExpressiveMorphChip
 import io.github.kasuganobot.stream.ui.components.PlatformBrandPill
@@ -157,8 +160,8 @@ object QrCodeGenerator {
     }
 
     /**
-     * Renders either an official server-issued `"data:image/png;base64,..."` PNG QR image (Huya UDB)
-     * or a ZXing-encoded QR matrix for URL strings (Bilibili & Douyu).
+     * Renders either an official server-issued `"data:image/png;base64,..."` PNG QR image (Huya / Douyin / Kuaishou)
+     * or a ZXing-encoded QR matrix for URL strings (Bilibili / Douyu / Kuaishou).
      */
     fun resolveQrImageBitmap(qrContentUrl: String, sizePx: Int = 512): ImageBitmap {
         if (isBase64PngDataUri(qrContentUrl)) {
@@ -179,14 +182,19 @@ object PlatformWebLoginHelper {
         Platform.BILIBILI -> "https://passport.bilibili.com/h5-app/passport/login"
         Platform.HUYA -> "https://www.huya.com/"
         Platform.DOUYU -> "https://passport.douyu.com/index/login"
+        Platform.DOUYIN -> "https://live.douyin.com/"
+        Platform.KUAISHOU -> "https://passport.kuaishou.com/pc/account/login/?sid=kuaishou.live.web&callback=https%3A%2F%2Flive.kuaishou.com%2F"
     }
 
     /**
-     * Huya's mobile site (`m.huya.com` / mobile UA) blocks browser login and forces an "打开App" prompt;
-     * use Desktop Chrome UA so WebView renders the full official desktop UDB login modal cleanly.
+     * Huya, Douyin, and Kuaishou mobile sites block browser login or force an "打开App" prompt;
+     * use platform-matched Desktop UA so WebView renders the official desktop login modal cleanly
+     * and any UA-bound anti-abuse cookies (`__ac_signature`) match the extractor's HTTP UA.
      */
     fun userAgentFor(platform: Platform): String = when (platform) {
         Platform.HUYA -> NetworkClientFactory.DESKTOP_CHROME_UA
+        Platform.DOUYIN -> DouyinCrypto.DOUYIN_USER_AGENT
+        Platform.KUAISHOU -> KuaishouCookieHelper.KUAISHOU_DESKTOP_UA
         Platform.BILIBILI, Platform.DOUYU -> NetworkClientFactory.MOBILE_ANDROID_UA
     }
 
@@ -209,10 +217,41 @@ object PlatformWebLoginHelper {
             "https://m.douyu.com",
             "https://passport.douyu.com"
         )
+        Platform.DOUYIN -> listOf(
+            "https://live.douyin.com",
+            "https://www.douyin.com",
+            "https://login.douyin.com",
+            "https://sso.douyin.com"
+        )
+        Platform.KUAISHOU -> listOf(
+            "https://live.kuaishou.com",
+            "https://id.kuaishou.com",
+            "https://passport.kuaishou.com",
+            "https://www.kuaishou.com"
+        )
+    }
+
+    fun appClientNameFor(platform: Platform): String = when (platform) {
+        Platform.BILIBILI -> "哔哩哔哩"
+        Platform.HUYA -> "虎牙直播"
+        Platform.DOUYU -> "斗鱼直播"
+        Platform.DOUYIN -> "抖音"
+        Platform.KUAISHOU -> "快手"
     }
 
     /**
-     * Deduplicates and merges raw cookie strings across subdomains into a clean `k1=v1; k2=v2` header.
+     * Keeps standard `http`/`https` navigation inside WebView while blocking custom App-jump schemes
+     * (`snssdk1128://`, `aweme://`, `kwai://`, `ksnebula://`, `bilibili://`, etc.).
+     */
+    fun shouldBlockNavigationScheme(scheme: String?): Boolean {
+        val normalized = scheme?.trim()?.lowercase().orEmpty()
+        return normalized != "http" && normalized != "https"
+    }
+
+    /**
+     * Deduplicates and merges raw cookie strings across subdomains into a clean `k1=v1; k2=v2` header,
+     * ignoring blank or `"deleted"` placeholder values so logout tombstones on secondary domains
+     * do not overwrite valid credentials.
      */
     fun mergeCookieStrings(rawCookies: Iterable<String?>): String {
         val map = LinkedHashMap<String, String>()
@@ -224,7 +263,7 @@ object PlatformWebLoginHelper {
                 if (eq > 0) {
                     val key = trimmed.substring(0, eq).trim()
                     val value = trimmed.substring(eq + 1).trim()
-                    if (key.isNotEmpty() && value.isNotEmpty()) {
+                    if (key.isNotEmpty() && isValidCookieValue(value)) {
                         map[key] = value
                     }
                 }
@@ -234,15 +273,40 @@ object PlatformWebLoginHelper {
     }
 
     /**
-     * Checks whether extracted cookie string contains authenticated session credentials for [platform].
+     * Checks whether extracted cookie string contains authenticated session credentials for [platform],
+     * ignoring empty or `"deleted"` values.
      */
     fun hasAuthenticatedToken(platform: Platform, cookie: String): Boolean {
         if (cookie.isBlank()) return false
         return when (platform) {
-            Platform.BILIBILI -> cookie.contains("SESSDATA=") && cookie.contains("DedeUserID=")
+            Platform.BILIBILI ->
+                hasNonEmptyCookieKey(cookie, "SESSDATA") && hasNonEmptyCookieKey(cookie, "DedeUserID")
             Platform.HUYA -> HuyaCookieHelper.hasAuthenticatedToken(cookie)
-            Platform.DOUYU -> cookie.contains("acf_auth=") || cookie.contains("acf_uid=") || cookie.contains("wan_auth37wan=")
+            Platform.DOUYU ->
+                hasNonEmptyCookieKey(cookie, "acf_auth", "acf_uid", "wan_auth37wan")
+            Platform.DOUYIN -> DouyinCookieHelper.hasAuthenticatedToken(cookie)
+            Platform.KUAISHOU -> KuaishouCookieHelper.hasAuthenticatedToken(cookie)
         }
+    }
+
+    private fun isValidCookieValue(rawValue: String): Boolean {
+        val unquoted = rawValue.trim().trim('"')
+        return unquoted.isNotEmpty() && !unquoted.equals("deleted", ignoreCase = true)
+    }
+
+    private fun hasNonEmptyCookieKey(cookie: String, vararg keys: String): Boolean {
+        for (segment in cookie.split(';')) {
+            val trimmed = segment.trim()
+            val eq = trimmed.indexOf('=')
+            if (eq > 0) {
+                val k = trimmed.substring(0, eq).trim()
+                val v = trimmed.substring(eq + 1).trim()
+                if (isValidCookieValue(v) && keys.any { it.equals(k, ignoreCase = true) }) {
+                    return true
+                }
+            }
+        }
+        return false
     }
 }
 
@@ -391,6 +455,7 @@ private fun QrCodeLoginSection(
     bridge: StreamUiBridge,
     onLoginSuccess: (String) -> Unit
 ) {
+    val appClientName = remember(platform) { PlatformWebLoginHelper.appClientNameFor(platform) }
     var session by remember { mutableStateOf<QrLoginSession?>(null) }
     var qrBitmap by remember { mutableStateOf<ImageBitmap?>(null) }
     var isLoadingQr by remember { mutableStateOf(false) }
@@ -415,7 +480,7 @@ private fun QrCodeLoginSection(
                 if (bmp != null) {
                     session = created
                     qrBitmap = bmp
-                    statusText = "请打开${platform.displayName}手机客户端扫码登录"
+                    statusText = "请使用${appClientName} App 扫描二维码登录"
                 } else {
                     isExpiredOrError = true
                     statusText = "生成二维码图像失败，请点击刷新重试"
@@ -438,7 +503,7 @@ private fun QrCodeLoginSection(
                 onSuccess = { poll ->
                     when (poll) {
                         QrPollStatus.WaitingScan -> {
-                            statusText = "等待扫码中 · 请使用${platform.displayName} App 扫描二维码"
+                            statusText = "等待扫码中 · 请使用${appClientName} App 扫描二维码"
                         }
                         QrPollStatus.ScannedWaitingConfirm -> {
                             statusText = "已扫码！请在手机上点击「确认登录」"
@@ -634,6 +699,7 @@ private fun WebViewCookieLoginSection(
                         settings.apply {
                             javaScriptEnabled = true
                             domStorageEnabled = true
+                            javaScriptCanOpenWindowsAutomatically = true
                             useWideViewPort = true
                             loadWithOverviewMode = true
                             setSupportZoom(true)
@@ -654,9 +720,8 @@ private fun WebViewCookieLoginSection(
                                 view: WebView?,
                                 request: WebResourceRequest?
                             ): Boolean {
-                                val scheme = request?.url?.scheme?.lowercase().orEmpty()
                                 // Keep http/https inside WebView; block custom app-jump schemes
-                                return scheme != "http" && scheme != "https"
+                                return PlatformWebLoginHelper.shouldBlockNavigationScheme(request?.url?.scheme)
                             }
 
                             override fun onPageFinished(view: WebView?, url: String?) {
@@ -730,6 +795,8 @@ private fun ManualCookieLoginSection(
             Platform.BILIBILI -> "支持粘贴包含 SESSDATA=...; bili_jct=...; DedeUserID=... 的完整 Cookie 字符串"
             Platform.HUYA -> "支持粘贴包含 yyuid=... / udb_uid=... 与 udb_biztoken=... / udb_cred=... 的虎牙网页 Cookie 字符串"
             Platform.DOUYU -> "支持粘贴包含 acf_auth=...; acf_uid=... 的斗鱼网页 Cookie 字符串"
+            Platform.DOUYIN -> "支持粘贴包含 sessionid=... / sid_tt=... 与 ttwid=... 的抖音网页 Cookie 字符串"
+            Platform.KUAISHOU -> "支持粘贴包含 kuaishou.live.web_st=... / passToken=...; userId=...; did=... 的快手网页 Cookie 字符串"
         }
         Text(
             text = hint,

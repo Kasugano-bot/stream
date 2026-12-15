@@ -3,6 +3,7 @@ package io.github.kasuganobot.stream.ui
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import io.github.kasuganobot.stream.core.model.DecodeMode
+import io.github.kasuganobot.stream.core.model.DirectRoomTarget
 import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.LiveStatus
 import io.github.kasuganobot.stream.core.model.Platform
@@ -10,6 +11,8 @@ import io.github.kasuganobot.stream.core.model.RecordingState
 import io.github.kasuganobot.stream.core.model.RoomInputParser
 import io.github.kasuganobot.stream.core.model.ThemeModePreference
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.platform.douyin.DouyinCrypto
+import io.github.kasuganobot.stream.platform.kuaishou.KuaishouCookieHelper
 import io.github.kasuganobot.stream.ui.components.UiFormatters
 import io.github.kasuganobot.stream.ui.screens.ChatAutoScrollLogic
 import io.github.kasuganobot.stream.ui.screens.DragActivationDecision
@@ -17,6 +20,9 @@ import io.github.kasuganobot.stream.ui.screens.PlatformWebLoginHelper
 import io.github.kasuganobot.stream.ui.screens.PlayerGestureGuard
 import io.github.kasuganobot.stream.ui.screens.QrCodeGenerator
 import io.github.kasuganobot.stream.ui.screens.formatAccountLoginSubtitle
+import io.github.kasuganobot.stream.ui.screens.formatDirectJumpTargetTitle
+import io.github.kasuganobot.stream.ui.screens.matchesRouteRoomId
+import io.github.kasuganobot.stream.ui.theme.brandColor
 import io.github.kasuganobot.stream.ui.theme.resolvePureStreamColorScheme
 import java.util.Base64
 import org.junit.Assert.assertEquals
@@ -80,21 +86,54 @@ class PureStreamUiTest {
         val mergedBili = PlatformWebLoginHelper.mergeCookieStrings(
             listOf(
                 "buvid3=abc; SESSDATA=old_val",
-                "SESSDATA=real_sess_123; DedeUserID=987654; bili_jct=csrf_tok"
+                "SESSDATA=real_sess_123; DedeUserID=987654; bili_jct=csrf_tok",
+                "SESSDATA=deleted"
             )
         )
         assertTrue(mergedBili.contains("SESSDATA=real_sess_123"))
         assertFalse(mergedBili.contains("old_val"))
+        assertFalse(mergedBili.contains("deleted"))
         assertTrue(PlatformWebLoginHelper.hasAuthenticatedToken(Platform.BILIBILI, mergedBili))
         assertFalse(PlatformWebLoginHelper.hasAuthenticatedToken(Platform.BILIBILI, "buvid3=guest_only"))
+        assertFalse(PlatformWebLoginHelper.hasAuthenticatedToken(Platform.BILIBILI, "SESSDATA=deleted; DedeUserID=987654"))
 
-        // Huya desktop login URL, Desktop Chrome UA, lgn.huya.com probe domain, and broadened (uid + proof) check
+        // Login URLs, User-Agents, and cookie probe domains across all 5 platforms
+        assertEquals("https://passport.bilibili.com/h5-app/passport/login", PlatformWebLoginHelper.loginUrlFor(Platform.BILIBILI))
         assertEquals("https://www.huya.com/", PlatformWebLoginHelper.loginUrlFor(Platform.HUYA))
+        assertEquals("https://passport.douyu.com/index/login", PlatformWebLoginHelper.loginUrlFor(Platform.DOUYU))
+        assertEquals("https://live.douyin.com/", PlatformWebLoginHelper.loginUrlFor(Platform.DOUYIN))
+        assertTrue(PlatformWebLoginHelper.loginUrlFor(Platform.KUAISHOU).startsWith("https://passport.kuaishou.com/pc/account/login/"))
+
         assertEquals(NetworkClientFactory.DESKTOP_CHROME_UA, PlatformWebLoginHelper.userAgentFor(Platform.HUYA))
+        assertEquals(DouyinCrypto.DOUYIN_USER_AGENT, PlatformWebLoginHelper.userAgentFor(Platform.DOUYIN))
+        assertEquals(KuaishouCookieHelper.KUAISHOU_DESKTOP_UA, PlatformWebLoginHelper.userAgentFor(Platform.KUAISHOU))
         assertEquals(NetworkClientFactory.MOBILE_ANDROID_UA, PlatformWebLoginHelper.userAgentFor(Platform.BILIBILI))
         assertEquals(NetworkClientFactory.MOBILE_ANDROID_UA, PlatformWebLoginHelper.userAgentFor(Platform.DOUYU))
+
+        assertTrue(PlatformWebLoginHelper.cookieProbeUrlsFor(Platform.BILIBILI).contains("https://live.bilibili.com"))
         assertTrue(PlatformWebLoginHelper.cookieProbeUrlsFor(Platform.HUYA).contains("https://lgn.huya.com"))
         assertTrue(PlatformWebLoginHelper.cookieProbeUrlsFor(Platform.HUYA).contains("https://udblgn.huya.com"))
+        assertTrue(PlatformWebLoginHelper.cookieProbeUrlsFor(Platform.DOUYU).contains("https://passport.douyu.com"))
+        assertTrue(PlatformWebLoginHelper.cookieProbeUrlsFor(Platform.DOUYIN).contains("https://live.douyin.com"))
+        assertTrue(PlatformWebLoginHelper.cookieProbeUrlsFor(Platform.DOUYIN).contains("https://sso.douyin.com"))
+        assertTrue(PlatformWebLoginHelper.cookieProbeUrlsFor(Platform.KUAISHOU).contains("https://live.kuaishou.com"))
+        assertTrue(PlatformWebLoginHelper.cookieProbeUrlsFor(Platform.KUAISHOU).contains("https://passport.kuaishou.com"))
+
+        // Natural App client names for QR scan instructions
+        assertEquals("哔哩哔哩", PlatformWebLoginHelper.appClientNameFor(Platform.BILIBILI))
+        assertEquals("虎牙直播", PlatformWebLoginHelper.appClientNameFor(Platform.HUYA))
+        assertEquals("斗鱼直播", PlatformWebLoginHelper.appClientNameFor(Platform.DOUYU))
+        assertEquals("抖音", PlatformWebLoginHelper.appClientNameFor(Platform.DOUYIN))
+        assertEquals("快手", PlatformWebLoginHelper.appClientNameFor(Platform.KUAISHOU))
+
+        // WebView navigation scheme blocker blocks custom App-jump schemes
+        assertFalse(PlatformWebLoginHelper.shouldBlockNavigationScheme("https"))
+        assertFalse(PlatformWebLoginHelper.shouldBlockNavigationScheme("HTTP"))
+        assertTrue(PlatformWebLoginHelper.shouldBlockNavigationScheme("snssdk1128"))
+        assertTrue(PlatformWebLoginHelper.shouldBlockNavigationScheme("aweme"))
+        assertTrue(PlatformWebLoginHelper.shouldBlockNavigationScheme("kwai"))
+        assertTrue(PlatformWebLoginHelper.shouldBlockNavigationScheme("ksnebula"))
+        assertTrue(PlatformWebLoginHelper.shouldBlockNavigationScheme(null))
 
         assertTrue(
             PlatformWebLoginHelper.hasAuthenticatedToken(
@@ -119,24 +158,75 @@ class PureStreamUiTest {
             PlatformWebLoginHelper.hasAuthenticatedToken(Platform.HUYA, "yyuid=102938; guid=device_only")
         )
 
-        // All three platforms advertise App QR scan + Web login in ProfileSettingsScreen
-        for (p in Platform.entries) {
-            assertEquals(
-                "未登录 · 支持 App 扫码 / 网页登录",
-                formatAccountLoginSubtitle(platform = p, loggedIn = false, supportsQr = p != Platform.HUYA)
-            )
-            assertEquals(
-                "已登录 · Cookie 凭证已就绪",
-                formatAccountLoginSubtitle(platform = p, loggedIn = true)
-            )
-        }
-
         assertTrue(
             PlatformWebLoginHelper.hasAuthenticatedToken(
                 Platform.DOUYU,
                 "acf_uid=5566; acf_auth=douyu_tok"
             )
         )
+        assertFalse(
+            PlatformWebLoginHelper.hasAuthenticatedToken(
+                Platform.DOUYU,
+                "acf_auth=deleted; acf_uid="
+            )
+        )
+
+        // Douyin authenticated tokens (sessionid / sessionid_ss / sid_tt / uid_tt + sid_guard)
+        assertTrue(PlatformWebLoginHelper.hasAuthenticatedToken(Platform.DOUYIN, "ttwid=guest; sessionid=dy_sess_99"))
+        assertTrue(PlatformWebLoginHelper.hasAuthenticatedToken(Platform.DOUYIN, "sessionid_ss=dy_sess_ss_88"))
+        assertTrue(PlatformWebLoginHelper.hasAuthenticatedToken(Platform.DOUYIN, "sid_tt=dy_sid_77"))
+        assertTrue(
+            PlatformWebLoginHelper.hasAuthenticatedToken(
+                Platform.DOUYIN,
+                "uid_tt=554433; sid_guard=guard_tok%7C1750000000"
+            )
+        )
+        assertFalse(
+            "Unpaired uid_tt or deleted/empty Douyin cookies must not count as logged in",
+            PlatformWebLoginHelper.hasAuthenticatedToken(
+                Platform.DOUYIN,
+                "ttwid=1%7Cguest; sessionid=deleted; sessionid_ss=; sid_tt=\"deleted\"; uid_tt=554433"
+            )
+        )
+
+        // Kuaishou authenticated tokens (kuaishou.live.web_st / passToken)
+        assertTrue(
+            PlatformWebLoginHelper.hasAuthenticatedToken(
+                Platform.KUAISHOU,
+                "did=web_1234; kuaishou.live.web_st=ks_web_st_token"
+            )
+        )
+        assertTrue(
+            PlatformWebLoginHelper.hasAuthenticatedToken(
+                Platform.KUAISHOU,
+                "did=web_1234; passToken=ks_pass_token"
+            )
+        )
+        assertFalse(
+            "Guest did or deleted/empty Kuaishou tokens must not count as logged in",
+            PlatformWebLoginHelper.hasAuthenticatedToken(
+                Platform.KUAISHOU,
+                "did=web_1234; kuaishou.live.web_st=deleted; passToken="
+            )
+        )
+
+        // All 5 platforms support QR + WebView + Cookie login modes
+        val previewBridge = PreviewStreamUiBridge()
+        for (p in Platform.entries) {
+            assertTrue("Expected supportsQrLogin(true) for $p", previewBridge.supportsQrLogin(p))
+            assertEquals(
+                "未登录 · 支持扫码 / 网页 / Cookie 登录",
+                formatAccountLoginSubtitle(platform = p, loggedIn = false, supportsQr = previewBridge.supportsQrLogin(p))
+            )
+            assertEquals(
+                "未登录 · 支持网页 / Cookie 登录",
+                formatAccountLoginSubtitle(platform = p, loggedIn = false, supportsQr = false)
+            )
+            assertEquals(
+                "已登录 · Cookie 凭证已就绪",
+                formatAccountLoginSubtitle(platform = p, loggedIn = true)
+            )
+        }
     }
 
     @Test
@@ -520,5 +610,160 @@ class PureStreamUiTest {
         ))
         bridge.closeLiveRoom()
         assertFalse(bridge.streamTelemetry.value.hasSample)
+    }
+
+    @Test
+    fun fivePlatformMetadataBrandColorsShareUrlsAndReferersAreComplete() {
+        assertEquals(
+            listOf(
+                Platform.BILIBILI,
+                Platform.HUYA,
+                Platform.DOUYU,
+                Platform.DOUYIN,
+                Platform.KUAISHOU
+            ),
+            Platform.entries
+        )
+
+        assertEquals(Platform.BILIBILI, Platform.fromId("bilibili"))
+        assertEquals(Platform.HUYA, Platform.fromId("HUYA"))
+        assertEquals(Platform.DOUYU, Platform.fromId("douyu"))
+        assertEquals(Platform.DOUYIN, Platform.fromId("Douyin"))
+        assertEquals(Platform.KUAISHOU, Platform.fromId("KUAISHOU"))
+        assertNull(Platform.fromId("unknown"))
+
+        assertEquals(Color(0xFFFB7299), Platform.BILIBILI.brandColor())
+        assertEquals(Color(0xFFFF9500), Platform.HUYA.brandColor())
+        assertEquals(Color(0xFFFF5D23), Platform.DOUYU.brandColor())
+        assertEquals(Color(0xFFFE2C55), Platform.DOUYIN.brandColor())
+        assertEquals(Color(0xFFFF4906), Platform.KUAISHOU.brandColor())
+
+        assertEquals("https://live.bilibili.com/6", UiFormatters.platformRoomShareUrl(Platform.BILIBILI, "6"))
+        assertEquals("https://www.huya.com/lpl", UiFormatters.platformRoomShareUrl(Platform.HUYA, "lpl"))
+        assertEquals("https://www.douyu.com/9999", UiFormatters.platformRoomShareUrl(Platform.DOUYU, "9999"))
+        assertEquals(
+            "https://live.douyin.com/954422906607",
+            UiFormatters.platformRoomShareUrl(Platform.DOUYIN, "954422906607")
+        )
+        assertEquals(
+            "https://live.kuaishou.com/u/3xabtjri8u2svtg",
+            UiFormatters.platformRoomShareUrl(Platform.KUAISHOU, "3xabtjri8u2svtg")
+        )
+
+        assertEquals("https://live.bilibili.com/", UiFormatters.platformReferer(Platform.BILIBILI))
+        assertEquals("https://www.huya.com/", UiFormatters.platformReferer(Platform.HUYA))
+        assertEquals("https://www.douyu.com/", UiFormatters.platformReferer(Platform.DOUYU))
+        assertEquals("https://live.douyin.com/", UiFormatters.platformReferer(Platform.DOUYIN))
+        assertEquals("https://live.kuaishou.com/", UiFormatters.platformReferer(Platform.KUAISHOU))
+        assertEquals("https://live.bilibili.com/", UiFormatters.platformReferer(null))
+    }
+
+    @Test
+    fun roomInputParserAndDirectJumpFormatterHandleAllFivePlatformUrlsShareTextsAndPrefixes() {
+        // Douyin URLs, share paragraphs, reflow links, and prefixes
+        assertEquals(
+            DirectRoomTarget(Platform.DOUYIN, "954422906607"),
+            RoomInputParser.parseUrlOrPrefixed("https://live.douyin.com/954422906607")
+        )
+        assertEquals(
+            DirectRoomTarget(Platform.DOUYIN, "954422906607"),
+            RoomInputParser.parseUrlOrPrefixed("https://www.douyin.com/live/954422906607")
+        )
+        assertEquals(
+            DirectRoomTarget(Platform.DOUYIN, "954422906607"),
+            RoomInputParser.parseUrlOrPrefixed("https://www.douyin.com/+954422906607")
+        )
+        val douyinShare = RoomInputParser.parseUrlOrPrefixed(
+            "4.82 复制打开抖音，看看【测试主播】的直播 https://v.douyin.com/iYAbCd_9/ 08/15"
+        )
+        assertEquals(DirectRoomTarget(Platform.DOUYIN, "v.douyin.com:iYAbCd_9"), douyinShare)
+        assertEquals("直达分享直播间 (iYAbCd_9)", formatDirectJumpTargetTitle(douyinShare!!))
+
+        val douyinReflow = RoomInputParser.parseUrlOrPrefixed(
+            "https://webcast.amemv.com/douyin/webcast/reflow/7719369248673729280?sec_user_id=MS4wLjAB"
+        )
+        assertEquals(
+            DirectRoomTarget(Platform.DOUYIN, "reflow:7719369248673729280:MS4wLjAB"),
+            douyinReflow
+        )
+        assertEquals("直达分享直播间 (7719369248673729280)", formatDirectJumpTargetTitle(douyinReflow!!))
+
+        assertEquals(
+            DirectRoomTarget(Platform.DOUYIN, "7719369248673729280"),
+            RoomInputParser.parseUrlOrPrefixed("https://www.iesdouyin.com/share/live/7719369248673729280")
+        )
+        assertEquals(
+            DirectRoomTarget(Platform.DOUYIN, "954422906607"),
+            RoomInputParser.parseUrlOrPrefixed("抖音 954422906607")
+        )
+        assertEquals(
+            DirectRoomTarget(Platform.DOUYIN, "954422906607"),
+            RoomInputParser.parseUrlOrPrefixed("douyin:954422906607")
+        )
+
+        // Kuaishou URLs, mobile gifshow links, share paragraphs, /f/ tokens, and prefixes
+        assertEquals(
+            DirectRoomTarget(Platform.KUAISHOU, "3xabtjri8u2svtg"),
+            RoomInputParser.parseUrlOrPrefixed("https://live.kuaishou.com/u/3xabtjri8u2svtg")
+        )
+        assertEquals(
+            DirectRoomTarget(Platform.KUAISHOU, "KPL704668133"),
+            RoomInputParser.parseUrlOrPrefixed("https://m.gifshow.com/fw/live/KPL704668133?cc=share_copylink")
+        )
+        assertEquals(
+            DirectRoomTarget(Platform.KUAISHOU, "jiutianhu"),
+            RoomInputParser.parseUrlOrPrefixed("https://live.kuaishou.com/profile/jiutianhu")
+        )
+        val ksShare = RoomInputParser.parseUrlOrPrefixed("来快手看直播 https://v.kuaishou.com/2y3z4A")
+        assertEquals(DirectRoomTarget(Platform.KUAISHOU, "v.kuaishou.com:2y3z4A"), ksShare)
+        assertEquals("直达分享直播间 (2y3z4A)", formatDirectJumpTargetTitle(ksShare!!))
+
+        val ksFToken = RoomInputParser.parseUrlOrPrefixed("https://www.kuaishou.com/f/X-123_abc")
+        assertEquals(DirectRoomTarget(Platform.KUAISHOU, "ks_f:X-123_abc"), ksFToken)
+        assertEquals("直达分享直播间 (X-123_abc)", formatDirectJumpTargetTitle(ksFToken!!))
+
+        assertEquals(
+            DirectRoomTarget(Platform.KUAISHOU, "3xabtjri8u2svtg"),
+            RoomInputParser.parseUrlOrPrefixed("快手 3xabtjri8u2svtg")
+        )
+        assertEquals(
+            DirectRoomTarget(Platform.KUAISHOU, "jiutianhu"),
+            RoomInputParser.parseUrlOrPrefixed("ks:jiutianhu")
+        )
+        assertEquals(
+            "直达直播间 #954422906607",
+            formatDirectJumpTargetTitle(DirectRoomTarget(Platform.DOUYIN, "954422906607"))
+        )
+    }
+
+    @Test
+    fun liveRoomMatchesRouteRoomIdGuardsShortLinkRotationAndCaseInsensitivePrincipalIds() {
+        val douyinShortLinkResolved = LiveRoom(
+            platform = Platform.DOUYIN,
+            roomId = "954422906607",
+            realRoomId = "7391827364512345678",
+            title = "抖音测试直播间",
+            streamerName = "抖音主播",
+            extraData = mapOf("requestedRoomId" to "v.douyin.com:iYAbCd_9")
+        )
+        assertTrue(douyinShortLinkResolved.matchesRouteRoomId(Platform.DOUYIN, "v.douyin.com:iYAbCd_9"))
+        assertTrue(douyinShortLinkResolved.matchesRouteRoomId(Platform.DOUYIN, "v.douyin.com:iyabcd_9"))
+        assertTrue(douyinShortLinkResolved.matchesRouteRoomId(Platform.DOUYIN, "954422906607"))
+        assertTrue(douyinShortLinkResolved.matchesRouteRoomId(Platform.DOUYIN, "7391827364512345678"))
+        assertFalse(douyinShortLinkResolved.matchesRouteRoomId(Platform.KUAISHOU, "v.douyin.com:iYAbCd_9"))
+        assertFalse(douyinShortLinkResolved.matchesRouteRoomId(Platform.DOUYIN, "v.douyin.com:otherLink"))
+
+        val kuaishouRoom = LiveRoom(
+            platform = Platform.KUAISHOU,
+            roomId = "KPL704668133",
+            realRoomId = "ks_stream_9988",
+            title = "KPL 快手官方直播",
+            streamerName = "KPL王者荣耀职业联赛",
+            extraData = mapOf("requestedRoomId" to "v.kuaishou.com:2y3z4A")
+        )
+        assertTrue(kuaishouRoom.matchesRouteRoomId(Platform.KUAISHOU, "kpl704668133"))
+        assertTrue(kuaishouRoom.matchesRouteRoomId(Platform.KUAISHOU, "KPL704668133"))
+        assertTrue(kuaishouRoom.matchesRouteRoomId(Platform.KUAISHOU, "v.kuaishou.com:2y3z4A"))
+        assertFalse(kuaishouRoom.matchesRouteRoomId(Platform.KUAISHOU, "  "))
     }
 }
