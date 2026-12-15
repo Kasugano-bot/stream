@@ -91,15 +91,21 @@ class BilibiliDanmakuClient(
 
     private suspend fun runReconnectLoop(clientScope: CoroutineScope) {
         var backoffMs = INITIAL_BACKOFF_MS
+        var forceGuestAfterWsReject = false
         while (running.get() && clientScope.isActive) {
             val attemptStartedAt = System.currentTimeMillis()
             try {
                 val realRoomId = resolveRealRoomId()
                 val danmuServer = extractor.fetchDanmuServerInfo(realRoomId.toString())
-                // Force uid = 0L when getDanmuInfo fell back to guest token so broadcastlv never drops WS for uid/token mismatch
-                val uid = if (danmuServer.usedGuestFallback) 0L else extractor.getLoggedInUid()
+                val useGuest =
+                    danmuServer.usedGuestFallback ||
+                        extractor.isAuthMarkedExpired() ||
+                        forceGuestAfterWsReject
+                // Force uid = 0L when getDanmuInfo fell back to guest token or auth is marked expired
+                // so broadcastlv never drops WS for uid/token mismatch.
+                val uid = if (useGuest) 0L else extractor.getLoggedInUid()
                 val buvid = extractor.getEffectiveBuvid3()
-                val cookieHeader = if (danmuServer.usedGuestFallback) {
+                val cookieHeader = if (useGuest) {
                     extractor.getGuestCookieHeader()
                 } else {
                     extractor.getEffectiveCookieHeader()
@@ -115,7 +121,13 @@ class BilibiliDanmakuClient(
                         uid = uid,
                         buvid = buvid,
                         token = danmuServer.token,
-                        cookieHeader = cookieHeader
+                        cookieHeader = cookieHeader,
+                        onAuthenticatedWsRejected = {
+                            if (!useGuest && uid > 0L) {
+                                forceGuestAfterWsReject = true
+                                extractor.notifySessionExpiredAnomalyIfLoggedIn()
+                            }
+                        }
                     )
                     if (!running.get() || cleanExit) return
 
@@ -166,18 +178,20 @@ class BilibiliDanmakuClient(
         uid: Long,
         buvid: String,
         token: String,
-        cookieHeader: String
+        cookieHeader: String,
+        onAuthenticatedWsRejected: () -> Unit = {}
     ): Boolean = coroutineScope {
         val closedDeferred = CompletableDeferred<Throwable?>()
         val openedDeferred = CompletableDeferred<WebSocket>()
+        val outboundCookie = BilibiliCookieHelper.sanitizeOutboundCookieHeader(cookieHeader)
 
         val requestBuilder = Request.Builder()
             .url("wss://$host/sub")
             .header("User-Agent", NetworkClientFactory.DESKTOP_CHROME_UA)
             .header("Origin", "https://live.bilibili.com")
             .header("Referer", "https://live.bilibili.com/$realRoomId")
-        if (cookieHeader.isNotBlank()) {
-            requestBuilder.header("Cookie", cookieHeader)
+        if (outboundCookie.isNotBlank()) {
+            requestBuilder.header("Cookie", outboundCookie)
         }
 
         val listener = object : WebSocketListener() {
@@ -220,6 +234,7 @@ class BilibiliDanmakuClient(
                         val event = BilibiliDanmakuCodec.decodePacketToEvent(pkt) ?: continue
                         _events.tryEmit(event)
                         if (event is DanmakuEvent.Error && pkt.operation == BilibiliDanmakuCodec.OP_AUTH_REPLY) {
+                            onAuthenticatedWsRejected()
                             webSocket.close(1008, "Auth rejected")
                         }
                     }

@@ -5,9 +5,18 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonObject
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.security.KeyFactory
+import java.security.spec.MGF1ParameterSpec
+import java.security.spec.X509EncodedKeySpec
 import java.util.Base64
+import javax.crypto.Cipher
+import javax.crypto.Mac
+import javax.crypto.spec.OAEPParameterSpec
+import javax.crypto.spec.PSource
+import javax.crypto.spec.SecretKeySpec
 
 data class WbiKeys(
     val imgKey: String,
@@ -42,6 +51,19 @@ class BilibiliSigner(
 
     fun invalidateAccessId() {
         cachedAccessId = null
+    }
+
+    internal fun seedWbiKeysFromNavData(navData: JsonObject?) {
+        val wbiImg = navData?.obj("wbi_img") ?: return
+        val imgKey = extractWbiKeyFromUrl(wbiImg.str("img_url"))
+        val subKey = extractWbiKeyFromUrl(wbiImg.str("sub_url"))
+        if (imgKey.length >= 32 && subKey.length >= 32) {
+            cachedWbiKeys = WbiKeys(
+                imgKey = imgKey,
+                subKey = subKey,
+                fetchedAtMs = clockMs()
+            )
+        }
     }
 
     suspend fun getWbiKeys(cookieHeader: String, forceRefresh: Boolean = false): WbiKeys {
@@ -120,6 +142,7 @@ class BilibiliSigner(
     }
 
     private fun fetchWbiKeysBlocking(cookieHeader: String): WbiKeys? {
+        val outboundCookie = BilibiliCookieHelper.sanitizeOutboundCookieHeader(cookieHeader)
         for (attempt in 0..1) {
             try {
                 val reqBuilder = Request.Builder()
@@ -127,8 +150,8 @@ class BilibiliSigner(
                     .header("User-Agent", NetworkClientFactory.DESKTOP_CHROME_UA)
                     .header("Referer", "https://live.bilibili.com/")
                     .header("Origin", "https://live.bilibili.com")
-                if (cookieHeader.isNotBlank()) {
-                    reqBuilder.header("Cookie", cookieHeader)
+                if (outboundCookie.isNotBlank()) {
+                    reqBuilder.header("Cookie", outboundCookie)
                 }
 
                 httpClient.newCall(reqBuilder.build()).execute().use { resp ->
@@ -154,14 +177,15 @@ class BilibiliSigner(
     }
 
     private fun fetchAccessIdBlocking(cookieHeader: String): AccessIdTicket? {
+        val outboundCookie = BilibiliCookieHelper.sanitizeOutboundCookieHeader(cookieHeader)
         for (pageUrl in ACCESS_ID_PAGES) {
             try {
                 val reqBuilder = Request.Builder()
                     .url(pageUrl)
                     .header("User-Agent", NetworkClientFactory.DESKTOP_CHROME_UA)
                     .header("Referer", "https://live.bilibili.com/")
-                if (cookieHeader.isNotBlank()) {
-                    reqBuilder.header("Cookie", cookieHeader)
+                if (outboundCookie.isNotBlank()) {
+                    reqBuilder.header("Cookie", outboundCookie)
                 }
 
                 httpClient.newCall(reqBuilder.build()).execute().use { resp ->
@@ -214,8 +238,75 @@ class BilibiliSigner(
 
         private const val BANNED_WBI_CHARS = "!'()*"
         private const val HEX_UPPER = "0123456789ABCDEF"
+        private const val HEX_LOWER = "0123456789abcdef"
+
+        const val BILI_TICKET_HMAC_KEY = "XgwSnGZ1p"
+        const val BILIBILI_CORRESPOND_PUBLIC_KEY_B64 =
+            "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDLgd2OAkcGVtoE3ThUREbio0EgUc/prcajMKXvkCKFCWhJYJcLkcM2DKKcSeFpD/j6Boy538YXnR6VhcuUJOhH2x71nzPjfdTcqMz7djHum0qSZA0AyCBDABUqCrfNgCiJ00Ra7GmRj+YCK1NJEuewlb40JNrRuoEUXpabUzGB8QIDAQAB"
 
         private val accessIdRegex = Regex(""""access_id"\s*:\s*"([^"]+)"""")
+        private val correspondRefreshCsrfRegex =
+            Regex("""<div\s+id=["']1-name["'][^>]*>([^<]+)</div>""", RegexOption.IGNORE_CASE)
+
+        /**
+         * Computes the `hexsign` query parameter for Bilibili's `GenWebTicket` endpoint:
+         * lowercase HMAC-SHA256 of `"ts$tsSec"` keyed with `"XgwSnGZ1p"`.
+         */
+        fun computeBiliTicketHexSign(tsSec: Long): String {
+            val mac = Mac.getInstance("HmacSHA256")
+            mac.init(SecretKeySpec(BILI_TICKET_HMAC_KEY.toByteArray(Charsets.UTF_8), "HmacSHA256"))
+            val digest = mac.doFinal("ts$tsSec".toByteArray(Charsets.UTF_8))
+            return bytesToLowerHex(digest)
+        }
+
+        /**
+         * Generates Bilibili's Web Cookie refresh `correspondPath` by encrypting `"refresh_$timestampMs"`
+         * with RSA-OAEP using **SHA-256 for both main digest and MGF1** (`MGF1ParameterSpec.SHA256`),
+         * encoded as lowercase hexadecimal.
+         */
+        fun generateCorrespondPath(
+            timestampMs: Long,
+            publicKeyBase64: String = BILIBILI_CORRESPOND_PUBLIC_KEY_B64
+        ): String {
+            val cleanBase64 = publicKeyBase64
+                .replace("-----BEGIN PUBLIC KEY-----", "")
+                .replace("-----END PUBLIC KEY-----", "")
+                .replace(Regex("\\s+"), "")
+            val keyBytes = Base64.getDecoder().decode(cleanBase64)
+            val publicKey = KeyFactory.getInstance("RSA").generatePublic(X509EncodedKeySpec(keyBytes))
+            val oaepSpec = OAEPParameterSpec(
+                "SHA-256",
+                "MGF1",
+                MGF1ParameterSpec.SHA256,
+                PSource.PSpecified.DEFAULT
+            )
+            val cipher = Cipher.getInstance("RSA/ECB/OAEPWithSHA-256AndMGF1Padding")
+            cipher.init(Cipher.ENCRYPT_MODE, publicKey, oaepSpec)
+            val encrypted = cipher.doFinal("refresh_$timestampMs".toByteArray(Charsets.UTF_8))
+            return bytesToLowerHex(encrypted)
+        }
+
+        /**
+         * Extracts `refresh_csrf` from `<div id="1-name">...</div>` returned by `/correspond/1/{correspondPath}`.
+         */
+        fun extractRefreshCsrfFromHtml(html: String): String? {
+            if (html.isBlank()) return null
+            return correspondRefreshCsrfRegex.find(html)
+                ?.groupValues
+                ?.getOrNull(1)
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+        }
+
+        internal fun bytesToLowerHex(bytes: ByteArray): String {
+            val chars = CharArray(bytes.size * 2)
+            for (i in bytes.indices) {
+                val u = bytes[i].toInt() and 0xFF
+                chars[i * 2] = HEX_LOWER[u ushr 4]
+                chars[i * 2 + 1] = HEX_LOWER[u and 0x0F]
+            }
+            return String(chars)
+        }
 
         fun extractWbiKeyFromUrl(url: String): String {
             val trimmed = url.trim().substringBefore('?')
