@@ -34,6 +34,21 @@ object HlsPlaylistParser {
         val byteRange: HlsByteRange? = null
     )
 
+    /**
+     * Apple Low-Latency HLS (`#EXT-X-PART` / `#EXT-X-PRELOAD-HINT:TYPE=PART`) partial segment
+     * belonging to [parentSequenceNumber] at zero-based [partIndex].
+     */
+    data class HlsPartSegment(
+        val parentSequenceNumber: Long,
+        val partIndex: Int,
+        val url: String,
+        val durationSec: Double,
+        val independent: Boolean = false,
+        val isPreloadHint: Boolean = false,
+        val initMap: HlsInitSegment? = null,
+        val byteRange: HlsByteRange? = null
+    )
+
     private val VIDEO_CODEC_TOKENS = listOf(
         "avc", "hev", "hvc", "av01", "vp09", "vp08", "vp9", "dvh1", "dvhe"
     )
@@ -43,7 +58,8 @@ object HlsPlaylistParser {
         val bandwidth: Long,
         val resolution: String? = null,
         val codecs: String? = null,
-        val videoGroupId: String? = null
+        val videoGroupId: String? = null,
+        val audioGroupId: String? = null
     ) {
         val hasVideoCodec: Boolean
             get() {
@@ -77,8 +93,12 @@ object HlsPlaylistParser {
     sealed interface HlsParsedPlaylist {
         data class Master(
             val baseUrl: String,
-            val variants: List<HlsVariantStream>
+            val variants: List<HlsVariantStream>,
+            val externalAudioUrls: Set<String> = emptySet()
         ) : HlsParsedPlaylist {
+            val hasExternalDemuxedAudio: Boolean
+                get() = externalAudioUrls.isNotEmpty()
+
             fun bestVariant(): HlsVariantStream? {
                 val pool = variants.filterNot { it.isAudioOnly }.ifEmpty { variants }
                 return pool.maxWithOrNull(
@@ -93,10 +113,13 @@ object HlsPlaylistParser {
             val targetDurationSec: Double,
             val mediaSequence: Long,
             val isEndList: Boolean,
-            val segments: List<HlsMediaSegment>
+            val segments: List<HlsMediaSegment>,
+            val partSegments: List<HlsPartSegment> = emptyList(),
+            val latestInitMap: HlsInitSegment? = segments.lastOrNull { it.initMap != null }?.initMap
+                ?: partSegments.lastOrNull { it.initMap != null }?.initMap
         ) : HlsParsedPlaylist {
             val hasInitMap: Boolean
-                get() = segments.any { it.initMap != null }
+                get() = latestInitMap != null || segments.any { it.initMap != null } || partSegments.any { it.initMap != null }
         }
     }
 
@@ -117,10 +140,23 @@ object HlsPlaylistParser {
 
     private fun parseMaster(lines: List<String>, baseUrl: String): HlsParsedPlaylist.Master {
         val variants = ArrayList<HlsVariantStream>()
+        val audioGroupUris = LinkedHashMap<String, MutableSet<String>>()
         var pendingAttrs: Map<String, String>? = null
 
         for (line in lines) {
-            if (line.startsWith("#EXT-X-STREAM-INF:", ignoreCase = true)) {
+            if (line.startsWith("#EXT-X-MEDIA:", ignoreCase = true)) {
+                val mediaAttrs = parseAttributeList(line.substringAfter(':'))
+                val type = mediaAttrs["TYPE"]?.trim()
+                val groupId = mediaAttrs["GROUP-ID"]?.trim()
+                val rawUri = mediaAttrs["URI"]?.trim()
+                if (type.equals("AUDIO", ignoreCase = true) &&
+                    !groupId.isNullOrEmpty() &&
+                    !rawUri.isNullOrEmpty()
+                ) {
+                    audioGroupUris.getOrPut(groupId.lowercase(Locale.US)) { LinkedHashSet() }
+                        .add(resolveUrl(baseUrl, rawUri))
+                }
+            } else if (line.startsWith("#EXT-X-STREAM-INF:", ignoreCase = true)) {
                 pendingAttrs = parseAttributeList(line.substringAfter(':'))
             } else if (!line.startsWith("#")) {
                 val attrs = pendingAttrs
@@ -134,14 +170,32 @@ object HlsPlaylistParser {
                             bandwidth = bw,
                             resolution = attrs["RESOLUTION"],
                             codecs = attrs["CODECS"],
-                            videoGroupId = attrs["VIDEO"]
+                            videoGroupId = attrs["VIDEO"],
+                            audioGroupId = attrs["AUDIO"]
                         )
                     )
                     pendingAttrs = null
                 }
             }
         }
-        return HlsParsedPlaylist.Master(baseUrl = baseUrl, variants = variants)
+
+        val referencedExternalAudioUrls = LinkedHashSet<String>()
+        for (variant in variants) {
+            if (variant.isAudioOnly) continue
+            val audioGroup = variant.audioGroupId?.trim()?.lowercase(Locale.US) ?: continue
+            val groupUrls = audioGroupUris[audioGroup] ?: continue
+            for (audioUrl in groupUrls) {
+                if (!audioUrl.equals(variant.url, ignoreCase = true)) {
+                    referencedExternalAudioUrls.add(audioUrl)
+                }
+            }
+        }
+
+        return HlsParsedPlaylist.Master(
+            baseUrl = baseUrl,
+            variants = variants,
+            externalAudioUrls = referencedExternalAudioUrls
+        )
     }
 
     private fun parseMedia(lines: List<String>, baseUrl: String): HlsParsedPlaylist.Media {
@@ -154,8 +208,11 @@ object HlsPlaylistParser {
         var pendingByteRange: HlsByteRange? = null
         var nextAutoByteRangeOffset = 0L
         var nextMapByteRangeOffset = 0L
+        var nextPartByteRangeOffset = 0L
+        var currentPartIndex = 0
 
         val segments = ArrayList<HlsMediaSegment>()
+        val partSegments = ArrayList<HlsPartSegment>()
 
         for (line in lines) {
             when {
@@ -188,6 +245,71 @@ object HlsPlaylistParser {
                     }
                 }
 
+                line.startsWith("#EXT-X-PART:", ignoreCase = true) -> {
+                    val attrs = parseAttributeList(line.substringAfter(':'))
+                    val rawUri = attrs["URI"]
+                    if (!rawUri.isNullOrBlank()) {
+                        val dur = attrs["DURATION"]?.trim()?.toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.5
+                        val indep = attrs["INDEPENDENT"].equals("YES", ignoreCase = true)
+                        val partRange = attrs["BYTERANGE"]?.let { rawRange ->
+                            val parsed = parseByteRangeSpec(rawRange, nextPartByteRangeOffset)
+                            if (parsed != null) {
+                                nextPartByteRangeOffset = parsed.offset + parsed.length
+                            }
+                            parsed
+                        }
+                        val parentSeq = mediaSequence + segments.size.toLong()
+                        partSegments.add(
+                            HlsPartSegment(
+                                parentSequenceNumber = parentSeq,
+                                partIndex = currentPartIndex,
+                                url = resolveUrl(baseUrl, rawUri),
+                                durationSec = dur,
+                                independent = indep,
+                                isPreloadHint = false,
+                                initMap = currentInitMap,
+                                byteRange = partRange
+                            )
+                        )
+                        currentPartIndex += 1
+                    }
+                }
+
+                line.startsWith("#EXT-X-PRELOAD-HINT:", ignoreCase = true) -> {
+                    val attrs = parseAttributeList(line.substringAfter(':'))
+                    val hintType = attrs["TYPE"]?.trim()
+                    val rawUri = attrs["URI"]
+                    if (hintType.equals("PART", ignoreCase = true) && !rawUri.isNullOrBlank()) {
+                        val hasByteRangeStart = attrs.containsKey("BYTERANGE-START")
+                        val byteRangeStart = attrs["BYTERANGE-START"]?.trim()?.toLongOrNull() ?: 0L
+                        val byteRangeLength = attrs["BYTERANGE-LENGTH"]?.trim()?.toLongOrNull()
+                        // Match Media3 HlsPlaylistParser: skip open-ended byte-ranged preload hints
+                        // where BYTERANGE-START is specified without a positive BYTERANGE-LENGTH,
+                        // preventing an un-ranged key from colliding with the parent file URI.
+                        if (!hasByteRangeStart || (byteRangeLength != null && byteRangeLength > 0L)) {
+                            val hintRange = if (byteRangeLength != null && byteRangeLength > 0L) {
+                                HlsByteRange(length = byteRangeLength, offset = byteRangeStart)
+                            } else {
+                                null
+                            }
+                            val parentSeq = mediaSequence + segments.size.toLong()
+                            partSegments.add(
+                                HlsPartSegment(
+                                    parentSequenceNumber = parentSeq,
+                                    partIndex = currentPartIndex,
+                                    url = resolveUrl(baseUrl, rawUri),
+                                    durationSec = 0.0,
+                                    independent = attrs["INDEPENDENT"].equals("YES", ignoreCase = true),
+                                    isPreloadHint = true,
+                                    initMap = currentInitMap,
+                                    byteRange = hintRange
+                                )
+                            )
+                            currentPartIndex += 1
+                        }
+                    }
+                }
+
                 line.startsWith("#EXT-X-BYTERANGE:", ignoreCase = true) -> {
                     val spec = line.substringAfter(':').trim()
                     val parsed = parseByteRangeSpec(spec, nextAutoByteRangeOffset)
@@ -216,6 +338,7 @@ object HlsPlaylistParser {
                     )
                     pendingExtInfDuration = null
                     pendingByteRange = null
+                    currentPartIndex = 0
                 }
             }
         }
@@ -225,7 +348,11 @@ object HlsPlaylistParser {
             targetDurationSec = targetDurationSec,
             mediaSequence = mediaSequence,
             isEndList = isEndList,
-            segments = segments
+            segments = segments,
+            partSegments = partSegments,
+            latestInitMap = currentInitMap
+                ?: segments.lastOrNull { it.initMap != null }?.initMap
+                ?: partSegments.lastOrNull { it.initMap != null }?.initMap
         )
     }
 

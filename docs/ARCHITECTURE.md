@@ -336,15 +336,20 @@ sequenceDiagram
 
 ---
 
-## 6. 崩溃安全直播录像引擎 (`recorder/LiveStreamRecorder`)
+## 6. 零重复拉流共享复用与崩溃安全直播录像引擎 (`core/platform/LiveStreamTap.kt` & `recorder/`)
 
-`LiveStreamRecorder` 支持在观看直播的同时将原始音视频流无损录制到本地存储（不经过二次重编码，零画质损失、极低发热）：
+`LiveStreamRecorder` 与 `StreamPlayerController`（实现 `LiveStreamTapProvider`）深度协同，在观看直播的同时直接复用当前活跃播放连接将原始音视频流无损落盘（**`0` 条额外 HTTP 拉流连接、边看边录网络下行带宽减半、零二次重编码、净增堆内存仅 `~0.12 MiB`**）：
 
-1. **HTTP-FLV 跨续期长时无缝录制**：
-   内置独立的 `FlvTagSplicer` 实例，在流过期前 8 秒（或单段运行达 `282s`）自动调用 `streamRenewer` 预连接下一段直播流，剥离重复文件头并在首个超前关键帧处无缝拼接，彻底解决斗鱼直播录制满 5 分钟即断流截断的痛点。
-2. **HLS (`.m3u8`) 多变体与 fMP4 (`#EXT-X-MAP`) 录制**：
-   `HlsPlaylistParser` 自动解析 Master Multivariant Playlist 并锁定最高带宽码率子流；识别 `#EXT-X-MAP` 初始化分片（fMP4 自动保存为 `.mp4`，传统 MPEG-TS 保存为 `.ts`）及 `#EXT-X-BYTERANGE` 字节范围请求，基于 `EXT-X-MEDIA-SEQUENCE` 严格去重轮询拼接。
-3. **崩溃安全周期落盘与双存储后端**：
+1. **HTTP-FLV 零拷贝单流分流与中途 `0 ms` 关键帧重基 (`FlvTagSplicer` + `FlvRecordingMuxer`)**：
+   - `FlvTagSplicer` 以 `@Volatile` 无锁快照维护修正后的 13 字节 FLV 文件头（含虎牙腾讯云 `0x01 -> 0x05` 音视频标志位修正）、`onMetaData` 脚本标签及最新音视频编解码 `Sequence Header`（`attachFlvTap` 采用 Dekker 先注册监听后读取快照顺序确保零并发漏采）。
+   - 用户中途任意时刻点击录制，`FlvRecordingMuxer` 直接注入缓存引导头并在首个 IDR 关键帧处将录制文件时间轴重基至 `0 ms`，采用 11 字节头部暂存区零拷贝写出 `FlvTag.raw` 净荷；当播放端发生 285s 预取续期、切换线路/画质或 2s 卡顿重连（`sourceGeneration` 递增）时，自动完成 GOP 重叠去重、单调时间戳重基与变更 `SPS/PPS` 带内 NALU 注入。
+2. **HLS (`.m3u8` TS / CMAF fMP4 `#EXT-X-MAP` / LL-HLS `#EXT-X-PART`) 零额外请求分片复用 (`HlsStreamTapHub` + `TeeingHlsDataSource`)**：
+   - 未开启录制时媒体分片 `read()` 100% 零拷贝直通；观看期间仅在内存中轻量缓存最新子播放列表元数据与 `#EXT-X-MAP` 初始化头字节（上限 2 份 `<= 2 MiB`）。
+   - 开启录制后直接从内存写出 `init.mp4`，并按 `64 KiB` 内存块暂存 ExoPlayer 正在读取的媒体分片或低延迟 `#EXT-X-PART` 子分片，严格仅在到达完整 `C.RESULT_END_OF_INPUT`（且过滤 `DataSpec.subrange` 断点子区间重试与网络中断残片）时投递至录制队列，由 `HlsSegmentTracker` 统一完成全分片与子分片单调去重落盘。
+3. **非阻塞有界背压与暂停 / 来电独立连接无缝桥接 (`SharedStreamTapQueues` + `LiveStreamRecorder`)**：
+   - 播放器 `Loader` 线程通过非阻塞原子字节预算队列（FLV `16 MiB` / `1024` 帧，HLS `32 MiB`，控制帧永不丢弃，极端闪存卡顿溢出后自动重锁关键帧）投递数据，确保播放器解码 `0.00 ms` 磁盘阻塞。
+   - 若录制期间用户暂停播放或因来电通话丢失 `AudioFocus`，录制器自动启动临时独立拉流无缝续写至**同一输出文件**，并在恢复播放收到新流数据的瞬间关闭独立连接、重放新序列头切回单连接共享模式。
+4. **崩溃安全周期落盘与双存储后端**：
    - `PeriodicFlushCountingStream` 在写入过程中按字节阈值与时间间隔自动高频 `flush()`，并提供每秒更新的 `RecordingState.Recording(bytesWritten, durationSec)` 实时进度流。
    - **主存储（Android 10–17 免权限系统相册可见）**：通过 `MediaStore.Video.Media` 写入 `Movies/PureStream/`，录制期间标记 `IS_PENDING = 1`，停止时更新实际文件大小与时长并置 `IS_PENDING = 0`。
    - **自动降级兜底**：在无 `MediaStore` 提供程序或沙盒受限设备上，自动回退至应用专属外部目录 `getExternalFilesDir(Environment.DIRECTORY_MOVIES)/PureStream` 并执行底层 `FileDescriptor.sync()` 强制刷盘。

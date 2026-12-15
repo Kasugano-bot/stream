@@ -1,5 +1,6 @@
 package io.github.kasuganobot.stream.player
 
+import io.github.kasuganobot.stream.core.platform.FlvTapBootstrap
 import java.io.ByteArrayOutputStream
 import java.io.OutputStream
 import java.util.concurrent.atomic.AtomicBoolean
@@ -55,6 +56,11 @@ class FlvDemuxer {
         writePos = 0
         headerDone = false
         headerBytes = ByteArray(0)
+    }
+
+    fun releaseStorage() {
+        buffer = ByteArray(0)
+        reset()
     }
 
     fun push(chunk: ByteArray, offset: Int = 0, length: Int = chunk.size - offset) {
@@ -251,11 +257,13 @@ class FlvDemuxer {
 class FlvTimeline {
     var lastVideoTs: Long = 0L
         private set
+    @Volatile
     var hasVideo: Boolean = false
         private set
 
     var lastAudioTs: Long = 0L
         private set
+    @Volatile
     var hasAudio: Boolean = false
         private set
 
@@ -417,9 +425,23 @@ class FlvTelemetryCounters {
  */
 class FlvTagSplicer(
     private val enableAvSync: Boolean = false,
-    private val telemetryCounters: FlvTelemetryCounters? = null
+    private val telemetryCounters: FlvTelemetryCounters? = null,
+    private val onHeaderEmitted: ((ByteArray) -> Unit)? = null,
+    private val onTagEmitted: ((FlvTag) -> Unit)? = null
 ) {
     val timeline = FlvTimeline()
+
+    @Volatile
+    private var lastEmittedHeaderBytes: ByteArray? = null
+
+    @Volatile
+    private var latestScriptTagRaw: ByteArray? = null
+
+    @Volatile
+    private var latestVideoSeqHeaderTagRaw: ByteArray? = null
+
+    @Volatile
+    private var latestAudioSeqHeaderTagRaw: ByteArray? = null
 
     private val demuxer = FlvDemuxer()
     private val normalizer: FlvAvSyncNormalizer? = if (enableAvSync) FlvAvSyncNormalizer() else null
@@ -450,6 +472,37 @@ class FlvTagSplicer(
 
     var segmentIndex: Int = 0
         private set
+
+    /**
+     * Releases transient multi-MiB demux / probe buffers when a `DataSource` closes while preserving
+     * lightweight `@Volatile` bootstrap header snapshots (`lastEmittedHeaderBytes`, sequence headers).
+     */
+    fun releaseTransientBuffers() {
+        demuxer.releaseStorage()
+        resetHeaderProbeState()
+        deferredFlushBuffer = null
+        normalizer?.let { norm ->
+            norm.pendingTags.clear()
+            norm.pendingBytes = 0
+        }
+    }
+
+    fun snapshotBootstrap(sourceGeneration: Long): FlvTapBootstrap {
+        val header = lastEmittedHeaderBytes
+        val script = latestScriptTagRaw
+        val videoSeq = latestVideoSeqHeaderTagRaw
+        val audioSeq = latestAudioSeqHeaderTagRaw
+        val headerFlags = header?.getOrNull(4)?.toInt() ?: 0
+        return FlvTapBootstrap(
+            sourceGeneration = sourceGeneration,
+            flvHeaderBytes = header,
+            scriptTagRaw = script,
+            videoSeqHeaderTagRaw = videoSeq,
+            audioSeqHeaderTagRaw = audioSeq,
+            hasVideoTrack = timeline.hasVideo || videoSeq != null || (headerFlags and FLV_HEADER_FLAG_VIDEO) != 0,
+            hasAudioTrack = timeline.hasAudio || audioSeq != null || (headerFlags and FLV_HEADER_FLAG_AUDIO) != 0
+        )
+    }
 
     fun beginContinuationSegment() {
         if (!headerWritten && pendingHeaderBytes != null) {
@@ -539,6 +592,7 @@ class FlvTagSplicer(
             normalizer?.apply(tag)
 
             if (tag.type == FlvConstants.TAG_SCRIPT) {
+                latestScriptTagRaw = tag.raw.copyOf()
                 continue
             }
 
@@ -712,6 +766,9 @@ class FlvTagSplicer(
                     headerWritten = true
                     out.write(hdr)
                     hasEmittedOutput = true
+                    val headerCopy = hdr.copyOf()
+                    lastEmittedHeaderBytes = headerCopy
+                    onHeaderEmitted?.invoke(headerCopy)
                 } else {
                     // Track-discovery probe path (e.g. Huya TX/HS flags = 0x01, 0x04, or 0x00)
                     pendingHeaderBytes = hdr.copyOf()
@@ -720,6 +777,9 @@ class FlvTagSplicer(
                 headerWritten = true
                 out.write(hdr)
                 hasEmittedOutput = true
+                val headerCopy = hdr.copyOf()
+                lastEmittedHeaderBytes = headerCopy
+                onHeaderEmitted?.invoke(headerCopy)
             }
         }
 
@@ -799,6 +859,9 @@ class FlvTagSplicer(
         headerWritten = true
         out.write(patchedHeader)
         hasEmittedOutput = true
+        val headerCopy = patchedHeader.copyOf()
+        lastEmittedHeaderBytes = headerCopy
+        onHeaderEmitted?.invoke(headerCopy)
 
         val buffered = ArrayList(headerProbeTags)
         resetHeaderProbeState()
@@ -869,17 +932,29 @@ class FlvTagSplicer(
     }
 
     private fun writeEmittedTag(tag: FlvTag, out: OutputStream) {
+        if (tag.type == FlvConstants.TAG_SCRIPT) {
+            latestScriptTagRaw = tag.raw.copyOf()
+        }
         telemetryCounters?.onMediaTagEmitted(tag)
         out.write(tag.raw)
         hasEmittedOutput = true
+        onTagEmitted?.invoke(tag)
     }
 
     private fun recordEmittedSequenceHeaderIfPresent(tag: FlvTag) {
         if (!tag.isSequenceHeader) return
         val config = extractTagPayload(tag)
+        val rawCopy = tag.raw.copyOf()
         when (tag.type) {
-            FlvConstants.TAG_VIDEO -> lastVideoSeqHeaderConfig = config
-            FlvConstants.TAG_AUDIO -> lastAudioSeqHeaderConfig = config
+            FlvConstants.TAG_VIDEO -> {
+                lastVideoSeqHeaderConfig = config
+                latestVideoSeqHeaderTagRaw = rawCopy
+            }
+
+            FlvConstants.TAG_AUDIO -> {
+                lastAudioSeqHeaderConfig = config
+                latestAudioSeqHeaderTagRaw = rawCopy
+            }
         }
     }
 
@@ -889,6 +964,7 @@ class FlvTagSplicer(
             FlvConstants.TAG_VIDEO -> {
                 val prev = lastVideoSeqHeaderConfig
                 if (prev == null) {
+                    latestVideoSeqHeaderTagRaw = tag.raw.copyOf()
                     pendingVideoSeqHeaderTag = tag
                     pendingInBandAvcSpsPps = null
                 } else if (!config.contentEquals(prev)) {
@@ -902,7 +978,10 @@ class FlvTagSplicer(
 
             FlvConstants.TAG_AUDIO -> {
                 val prev = lastAudioSeqHeaderConfig
-                if (prev == null || !config.contentEquals(prev)) {
+                if (prev == null) {
+                    latestAudioSeqHeaderTagRaw = tag.raw.copyOf()
+                    pendingAudioSeqHeaderTag = tag
+                } else if (!config.contentEquals(prev)) {
                     pendingAudioSeqHeaderTag = tag
                 } else {
                     pendingAudioSeqHeaderTag = null
@@ -924,6 +1003,7 @@ class FlvTagSplicer(
                     rewriteTagTimestamp(seqTag, rebasedTs)
                 }
                 lastVideoSeqHeaderConfig = extractTagPayload(seqTag)
+                latestVideoSeqHeaderTagRaw = seqTag.raw.copyOf()
                 writeEmittedTag(seqTag, out)
             }
 
@@ -934,6 +1014,7 @@ class FlvTagSplicer(
                     rewriteTagTimestamp(seqTag, rebasedTs)
                 }
                 lastAudioSeqHeaderConfig = extractTagPayload(seqTag)
+                latestAudioSeqHeaderTagRaw = seqTag.raw.copyOf()
                 writeEmittedTag(seqTag, out)
             }
         }
@@ -977,7 +1058,7 @@ class FlvTagSplicer(
             return tag.raw.copyOfRange(11, tag.raw.size - 4)
         }
 
-        private fun isStandardAvcNaluPacket(tag: FlvTag): Boolean {
+        internal fun isStandardAvcNaluPacket(tag: FlvTag): Boolean {
             if (tag.raw.size < 11 + 5 + 4) return false
             val first = tag.raw[11].toInt() and 0xFF
             val packetType = tag.raw[12].toInt() and 0xFF
@@ -1063,7 +1144,7 @@ class FlvTagSplicer(
             return out
         }
 
-        private fun prependAvcInBandNalUnits(tag: FlvTag, inBandPrefix: ByteArray): FlvTag {
+        internal fun prependAvcInBandNalUnits(tag: FlvTag, inBandPrefix: ByteArray): FlvTag {
             if (inBandPrefix.isEmpty() || tag.raw.size < 11 + 5 + 4) return tag
             val oldDataSize = tag.raw.size - 15
             val newDataSize = oldDataSize + inBandPrefix.size

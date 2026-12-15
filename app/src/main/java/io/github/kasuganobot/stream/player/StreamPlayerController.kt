@@ -42,11 +42,19 @@ import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.video.VideoFrameMetadataListener
 import io.github.kasuganobot.stream.core.log.AppLog
 import io.github.kasuganobot.stream.core.model.DecodeMode
+import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.PlayableStream
 import io.github.kasuganobot.stream.core.model.StreamCandidateUrl
 import io.github.kasuganobot.stream.core.model.StreamFormat
 import io.github.kasuganobot.stream.core.model.VideoAspectMode
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.platform.FlvStreamTapListener
+import io.github.kasuganobot.stream.core.platform.FlvTapAttachment
+import io.github.kasuganobot.stream.core.platform.FlvTapBootstrap
+import io.github.kasuganobot.stream.core.platform.HlsStreamTapListener
+import io.github.kasuganobot.stream.core.platform.HlsTapAttachment
+import io.github.kasuganobot.stream.core.platform.LiveStreamTapProvider
+import io.github.kasuganobot.stream.core.platform.LiveStreamTapSubscription
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -106,7 +114,7 @@ class StreamPlayerController internal constructor(
     private val exoPlayerFactory: ((DecodeMode) -> ExoPlayer)? = null,
     private val mediaSourceBuilder: ((PlayableStream, StreamCandidateUrl) -> MediaSource)? = null,
     private val clockMs: () -> Long = ::defaultMonotonicClockMs
-) {
+) : LiveStreamTapProvider {
     constructor(
         context: Context,
         callFactory: Call.Factory = NetworkClientFactory.streamCallFactory
@@ -196,6 +204,19 @@ class StreamPlayerController internal constructor(
 
     private val playbackGeneration = AtomicLong(0L)
     private val mediaSourceGeneration = AtomicLong(0L)
+    internal val currentPlaybackGeneration: Long
+        get() = playbackGeneration.get()
+    internal val currentMediaSourceGeneration: Long
+        get() = mediaSourceGeneration.get()
+
+    private val tapLock = Any()
+    @Volatile
+    private var activeFlvTapListener: FlvStreamTapListener? = null
+    private var activeFlvTapSubscription: FlvTapSubscriptionHandle? = null
+    private var activeFlvSplicer: FlvTagSplicer? = null
+    private var activeFlvSourceGeneration: Long = 0L
+    internal val hlsTapHub = HlsStreamTapHub()
+    private var activeHlsTapSubscription: HlsTapSubscriptionHandle? = null
     private var attachedSurfaceView: SurfaceView? = null
     private var attachedTextureView: TextureView? = null
     private var activeCandidates: List<StreamCandidateUrl> = emptyList()
@@ -233,6 +254,9 @@ class StreamPlayerController internal constructor(
             field = value
             _wantsActivePlayback.value = value
         }
+    @Volatile
+    private var lastKnownExoPlayWhenReady: Boolean = false
+    @Volatile
     private var currentPlaybackState: Int = Player.STATE_IDLE
     @Volatile
     private var currentSuppressionReason: Int = Player.PLAYBACK_SUPPRESSION_REASON_NONE
@@ -425,6 +449,7 @@ class StreamPlayerController internal constructor(
         }
 
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            lastKnownExoPlayWhenReady = playWhenReady
             if (released || liveEdgeResyncInFlight) return
             if (!playWhenReady) {
                 resetCatchUpPlaybackSpeed(cancelPollJob = true)
@@ -455,6 +480,7 @@ class StreamPlayerController internal constructor(
                     syncStreamTelemetryState()
                     _exoPlayer.value?.let { exo ->
                         if (exo.playWhenReady) {
+                            lastKnownExoPlayWhenReady = false
                             exo.playWhenReady = false
                         }
                     }
@@ -484,6 +510,7 @@ class StreamPlayerController internal constructor(
                     lastVideoFrameAtMs = clockMs()
                     _exoPlayer.value?.let { exo ->
                         if (!exo.playWhenReady) {
+                            lastKnownExoPlayWhenReady = true
                             exo.playWhenReady = true
                         }
                     }
@@ -878,10 +905,14 @@ class StreamPlayerController internal constructor(
         cancelStallWatchdogJobs()
 
         val previousStream = _currentStream.value
-        val isSameRoom = previousStream != null &&
-            previousStream.platform == stream.platform &&
-            (previousStream.roomId == stream.roomId ||
-                (previousStream.realRoomId.isNotEmpty() && previousStream.realRoomId == stream.realRoomId))
+        val isSameRoom = isSameLiveRoom(previousStream, stream)
+        val orderedCandidates = buildOrderedCandidates(stream)
+        val nextPrimaryIsHls = orderedCandidates.firstOrNull()?.let(::isHlsCandidate) ?: isHlsStream(stream)
+        if (previousStream != null && !isSameRoom) {
+            detachActiveTap(REASON_TAP_DETACHED_ROOM_CHANGED, clearHlsCache = true)
+        } else if (previousStream != null && activeCandidateIsHls != nextPrimaryIsHls) {
+            detachActiveTap(REASON_TAP_DETACHED_FORMAT_CHANGED, clearHlsCache = true)
+        }
         if (!isSameRoom) {
             _isFirstFrameRendered.value = false
             _videoFrameRate.value = 0f
@@ -901,11 +932,14 @@ class StreamPlayerController internal constructor(
         readyEnteredAtMs = -1L
         flvInPlaceRecoveryActive.set(false)
         _stallRecoveryNotice.value = null
-        _currentStream.value = stream
+        activeCandidates = orderedCandidates
+        activeCandidateIndex = 0
+        activeCandidateIsHls = nextPrimaryIsHls
         onRenewCallback = onRenewStream
         networkRenewAttempts = 0
         _playerError.value = null
         _activeVideoDecoderName.value = ""
+        _currentStream.value = stream
 
         // Restore user's preferred decode mode on fresh stream load if previously auto-degraded
         if (_decodeMode.value != preferredDecodeMode) {
@@ -919,8 +953,6 @@ class StreamPlayerController internal constructor(
             "Player",
             "playStream: platform=${stream.platform.id} room=${stream.roomId} quality=${stream.currentQuality.name} line=${stream.currentLine.name} format=${stream.format} mode=$preferredDecodeMode"
         )
-        activeCandidates = buildOrderedCandidates(stream)
-        activeCandidateIndex = 0
         prepareCurrentCandidate(stream)
     }
 
@@ -951,6 +983,7 @@ class StreamPlayerController internal constructor(
             return
         }
         lastVideoFrameAtMs = clockMs()
+        lastKnownExoPlayWhenReady = true
         exo.playWhenReady = true
         exo.play()
         if (_isBuffering.value || currentPlaybackState == Player.STATE_BUFFERING) {
@@ -981,6 +1014,7 @@ class StreamPlayerController internal constructor(
         }
         cancelStallWatchdogJobs()
         _stallRecoveryNotice.value = null
+        lastKnownExoPlayWhenReady = false
         _exoPlayer.value?.let { exo ->
             exo.playWhenReady = false
             exo.pause()
@@ -1079,6 +1113,7 @@ class StreamPlayerController internal constructor(
         // Synchronously halt & flush ExoPlayer so 0 ms of stale pre-call/pre-pause buffer can play
         liveEdgeResyncInFlight = true
         try {
+            lastKnownExoPlayWhenReady = false
             _exoPlayer.value?.let { exo ->
                 exo.playWhenReady = false
                 exo.stop()
@@ -1140,6 +1175,8 @@ class StreamPlayerController internal constructor(
 
     fun stop() {
         playbackGeneration.incrementAndGet()
+        lastKnownExoPlayWhenReady = false
+        detachActiveTap(REASON_TAP_DETACHED_STOPPED, clearHlsCache = true)
         pendingAsyncPlayJob?.cancel()
         pendingAsyncPlayJob = null
         hlsRenewalJob?.cancel()
@@ -1352,6 +1389,8 @@ class StreamPlayerController internal constructor(
     fun release() {
         if (released) return
         released = true
+        lastKnownExoPlayWhenReady = false
+        detachActiveTap(REASON_TAP_DETACHED_RELEASED, clearHlsCache = true)
         unregisterNetworkCallbackIfNeeded()
         userWantsPlay = false
         currentSuppressionReason = Player.PLAYBACK_SUPPRESSION_REASON_NONE
@@ -1550,6 +1589,7 @@ class StreamPlayerController internal constructor(
         stallWatchdogJob = null
 
         val mediaSource = createMediaSourceForCandidate(baseStream, candidate)
+        lastKnownExoPlayWhenReady = userWantsPlay
         exo.playWhenReady = userWantsPlay
         exo.setMediaSource(mediaSource)
         exo.prepare()
@@ -2022,6 +2062,7 @@ class StreamPlayerController internal constructor(
             _isFirstFrameRendered.value = false
             currentPlaybackState = Player.STATE_IDLE
             resetStreamTelemetryState()
+            lastKnownExoPlayWhenReady = false
             _exoPlayer.value?.let { exo ->
                 exo.playWhenReady = false
                 exo.stop()
@@ -2109,29 +2150,257 @@ class StreamPlayerController internal constructor(
         }
     }
 
-    private fun createMediaSourceForCandidate(
-        baseStream: PlayableStream,
-        candidate: StreamCandidateUrl
-    ): MediaSource {
-        val isHls = candidate.format == StreamFormat.HLS ||
-            candidate.url.substringBefore('?').endsWith(".m3u8", ignoreCase = true)
-        activeCandidateIsHls = isHls
-        val sourceGen = mediaSourceGeneration.incrementAndGet()
+    private inner class FlvTapSubscriptionHandle(
+        val listener: FlvStreamTapListener
+    ) : LiveStreamTapSubscription {
+        private val attached = AtomicBoolean(true)
 
-        if (isHls) {
-            scheduleHlsProactiveRenewalIfNeeded(baseStream)
+        override val isAttached: Boolean
+            get() = attached.get()
+
+        fun markDetached(): Boolean = attached.getAndSet(false)
+
+        override fun close() {
+            if (!markDetached()) return
+            synchronized(tapLock) {
+                if (activeFlvTapSubscription === this) {
+                    activeFlvTapSubscription = null
+                    activeFlvTapListener = null
+                }
+            }
+        }
+    }
+
+    private inner class HlsTapSubscriptionHandle(
+        val listener: HlsStreamTapListener
+    ) : LiveStreamTapSubscription {
+        private val attached = AtomicBoolean(true)
+
+        override val isAttached: Boolean
+            get() = attached.get()
+
+        fun markDetached(): Boolean = attached.getAndSet(false)
+
+        override fun close() {
+            if (!markDetached()) return
+            synchronized(tapLock) {
+                if (activeHlsTapSubscription === this) {
+                    activeHlsTapSubscription = null
+                    hlsTapHub.detachListener(listener)
+                }
+            }
+        }
+    }
+
+    private fun isExoPlayWhenReadyActive(): Boolean {
+        val exo = _exoPlayer.value ?: return true
+        val mainLooper = runCatching { Looper.getMainLooper() }.getOrNull()
+        val canReadExoDirectly = mainLooper == null || Looper.myLooper() === mainLooper
+        return if (canReadExoDirectly) {
+            runCatching { exo.playWhenReady }.getOrDefault(lastKnownExoPlayWhenReady)
         } else {
-            hlsRenewalJob?.cancel()
-            hlsRenewalJob = null
+            lastKnownExoPlayWhenReady
         }
+    }
 
-        mediaSourceBuilder?.let { customBuilder ->
-            return customBuilder(baseStream, candidate)
+    override fun isActivelyStreamingForTap(room: LiveRoom, stream: PlayableStream): Boolean {
+        if (released) return false
+        val current = _currentStream.value ?: return false
+        if (!isSameLiveRoom(current, room, stream)) return false
+        if (isHlsStream(stream) != activeCandidateIsHls) return false
+        if (!userWantsPlay || isAudioFocusSuppressed()) return false
+        val state = currentPlaybackState
+        if (state == Player.STATE_IDLE || state == Player.STATE_ENDED) return false
+        return isExoPlayWhenReadyActive()
+    }
+
+    override fun attachFlvTap(
+        room: LiveRoom,
+        stream: PlayableStream,
+        listener: FlvStreamTapListener
+    ): FlvTapAttachment? {
+        if (released || isHlsStream(stream)) return null
+        var replacedFlv: FlvStreamTapListener? = null
+        var replacedHls: HlsStreamTapListener? = null
+        val attachment: FlvTapAttachment?
+        synchronized(tapLock) {
+            val current = _currentStream.value
+            if (released ||
+                current == null ||
+                activeCandidateIsHls ||
+                !isSameLiveRoom(current, room, stream) ||
+                !isActivelyStreamingForTap(room, stream)
+            ) {
+                return null
+            }
+            activeFlvTapSubscription?.let { prev ->
+                activeFlvTapSubscription = null
+                activeFlvTapListener = null
+                if (prev.markDetached()) {
+                    replacedFlv = prev.listener
+                }
+            }
+            activeHlsTapSubscription?.let { prev ->
+                activeHlsTapSubscription = null
+                hlsTapHub.detachListener(prev.listener)
+                if (prev.markDetached()) {
+                    replacedHls = prev.listener
+                }
+            }
+
+            val sourceGen = mediaSourceGeneration.get()
+            // Dekker store-before-load ordering: publish activeFlvTapListener BEFORE taking
+            // snapshotBootstrap so concurrent Segment-0 header / codec sequence-header commits
+            // on ExoPlayer's Loader thread can never slip between snapshot and listener publish!
+            val sub = FlvTapSubscriptionHandle(listener)
+            activeFlvTapSubscription = sub
+            activeFlvTapListener = listener
+            val splicer = activeFlvSplicer?.takeIf { activeFlvSourceGeneration == sourceGen }
+            val bootstrap = splicer?.snapshotBootstrap(sourceGen)
+                ?: FlvTapBootstrap(
+                    sourceGeneration = sourceGen,
+                    flvHeaderBytes = null,
+                    scriptTagRaw = null,
+                    videoSeqHeaderTagRaw = null,
+                    audioSeqHeaderTagRaw = null,
+                    hasVideoTrack = false,
+                    hasAudioTrack = false
+                )
+            attachment = FlvTapAttachment(
+                subscription = sub,
+                initialBootstrap = bootstrap
+            )
         }
+        replacedFlv?.onTapDetached(REASON_TAP_DETACHED_REPLACED)
+        replacedHls?.onTapDetached(REASON_TAP_DETACHED_REPLACED)
+        return attachment
+    }
 
-        val mediaMetadata = buildMedia3Metadata(_roomMetadata.value, baseStream)
+    override fun attachHlsTap(
+        room: LiveRoom,
+        stream: PlayableStream,
+        listener: HlsStreamTapListener
+    ): HlsTapAttachment? {
+        if (released || !isHlsStream(stream)) return null
+        var replacedFlv: FlvStreamTapListener? = null
+        var replacedHls: HlsStreamTapListener? = null
+        val attachment: HlsTapAttachment?
+        synchronized(tapLock) {
+            val current = _currentStream.value
+            if (released ||
+                current == null ||
+                !activeCandidateIsHls ||
+                !isSameLiveRoom(current, room, stream) ||
+                !isActivelyStreamingForTap(room, stream)
+            ) {
+                return null
+            }
+            activeFlvTapSubscription?.let { prev ->
+                activeFlvTapSubscription = null
+                activeFlvTapListener = null
+                if (prev.markDetached()) {
+                    replacedFlv = prev.listener
+                }
+            }
+            activeHlsTapSubscription?.let { prev ->
+                activeHlsTapSubscription = null
+                hlsTapHub.detachListener(prev.listener)
+                if (prev.markDetached()) {
+                    replacedHls = prev.listener
+                }
+            }
 
-        return if (isHls) {
+            val sourceGen = mediaSourceGeneration.get()
+            val bootstrap = hlsTapHub.attachListener(listener, fallbackSourceGeneration = sourceGen)
+            val sub = HlsTapSubscriptionHandle(listener)
+            activeHlsTapSubscription = sub
+            attachment = HlsTapAttachment(
+                subscription = sub,
+                initialBootstrap = bootstrap
+            )
+        }
+        replacedFlv?.onTapDetached(REASON_TAP_DETACHED_REPLACED)
+        replacedHls?.onTapDetached(REASON_TAP_DETACHED_REPLACED)
+        return attachment
+    }
+
+    private fun detachActiveTap(reason: String, clearHlsCache: Boolean) {
+        var flvToNotify: FlvStreamTapListener? = null
+        var hlsToNotify: HlsStreamTapListener? = null
+        synchronized(tapLock) {
+            val flvSub = activeFlvTapSubscription
+            activeFlvTapSubscription = null
+            activeFlvTapListener = null
+            if (flvSub != null && flvSub.markDetached()) {
+                flvToNotify = flvSub.listener
+            }
+
+            val hlsSub = activeHlsTapSubscription
+            activeHlsTapSubscription = null
+            if (clearHlsCache) {
+                mediaSourceGeneration.incrementAndGet()
+                activeFlvSplicer = null
+                activeFlvSourceGeneration = 0L
+                hlsTapHub.clear(detachActiveListener = true)
+            } else if (hlsSub != null) {
+                hlsTapHub.detachListener(hlsSub.listener)
+            }
+            if (hlsSub != null && hlsSub.markDetached()) {
+                hlsToNotify = hlsSub.listener
+            }
+        }
+        flvToNotify?.onTapDetached(reason)
+        hlsToNotify?.onTapDetached(reason)
+    }
+
+    internal fun onFlvSplicerReady(sourceGen: Long, splicer: FlvTagSplicer) {
+        if (released || activeCandidateIsHls || mediaSourceGeneration.get() != sourceGen) return
+        var notifyListener: FlvStreamTapListener? = null
+        var bootstrap: FlvTapBootstrap? = null
+        synchronized(tapLock) {
+            if (released || activeCandidateIsHls || mediaSourceGeneration.get() != sourceGen) return
+            activeFlvSplicer = splicer
+            activeFlvSourceGeneration = sourceGen
+            val listener = activeFlvTapSubscription?.listener
+            if (listener != null) {
+                notifyListener = listener
+                bootstrap = splicer.snapshotBootstrap(sourceGen)
+            }
+        }
+        val listener = notifyListener
+        val boot = bootstrap
+        if (listener != null && boot != null && activeFlvTapListener === listener) {
+            listener.onSourceReset(boot)
+        }
+    }
+
+    private fun onFlvHeaderFromSplicer(sourceGen: Long, headerBytes: ByteArray) {
+        val listener = activeFlvTapListener ?: return
+        if (released || activeCandidateIsHls || mediaSourceGeneration.get() != sourceGen) return
+        listener.onFlvHeader(sourceGen, headerBytes)
+    }
+
+    private fun onFlvTagFromSplicer(sourceGen: Long, tag: FlvTag) {
+        val listener = activeFlvTapListener ?: return
+        if (released || activeCandidateIsHls || mediaSourceGeneration.get() != sourceGen) return
+        listener.onFlvTag(
+            sourceGeneration = sourceGen,
+            raw = tag.raw,
+            type = tag.type,
+            timestampMs = tag.timestampMs,
+            ptsMs = tag.ptsMs,
+            isKeyframe = tag.isKeyframe,
+            isSequenceHeader = tag.isSequenceHeader
+        )
+    }
+
+    internal fun buildHlsDataSourceFactory(
+        baseStream: PlayableStream,
+        candidate: StreamCandidateUrl,
+        sourceGen: Long,
+        upstreamFactoryOverride: DataSource.Factory? = null
+    ): DataSource.Factory {
+        val upstreamFactory = upstreamFactoryOverride ?: run {
             val userAgent = candidate.headers["User-Agent"]
                 ?: baseStream.headers["User-Agent"]
                 ?: NetworkClientFactory.DESKTOP_CHROME_UA
@@ -2151,10 +2420,138 @@ class StreamPlayerController internal constructor(
 
                 override fun onTransferEnd(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
             }
-            val okHttpFactory = OkHttpDataSource.Factory(callFactory)
+            OkHttpDataSource.Factory(callFactory)
                 .setUserAgent(userAgent)
                 .setDefaultRequestProperties(candidate.headers)
                 .setTransferListener(hlsTransferListener)
+        }
+        return TeeingHlsDataSource.Factory(
+            delegateFactory = upstreamFactory,
+            hub = hlsTapHub,
+            sourceGeneration = sourceGen
+        )
+    }
+
+    internal fun buildFlvDataSourceFactory(
+        baseStream: PlayableStream,
+        candidate: StreamCandidateUrl,
+        playbackGen: Long,
+        sourceGen: Long
+    ): SeamlessFlvRenewalDataSource.Factory {
+        val remainingFlvCandidates = activeCandidates
+            .drop(activeCandidateIndex)
+            .filter {
+                it.format == StreamFormat.FLV &&
+                    !it.url.substringBefore('?').endsWith(".m3u8", ignoreCase = true)
+            }
+        val effectiveStream = baseStream.copy(
+            url = candidate.url,
+            headers = candidate.headers,
+            format = StreamFormat.FLV,
+            candidateUrls = remainingFlvCandidates
+        )
+        val guardedRenewer: (suspend () -> PlayableStream?)? = onRenewCallback?.let { cb ->
+            {
+                if (released ||
+                    playbackGeneration.get() != playbackGen ||
+                    mediaSourceGeneration.get() != sourceGen ||
+                    !userWantsPlay ||
+                    isAudioFocusSuppressed()
+                ) {
+                    if (isAudioFocusSuppressed()) {
+                        pendingResyncAfterAudioFocusGain = true
+                    }
+                    null
+                } else {
+                    cb.invoke()?.takeIf {
+                        !released &&
+                            playbackGeneration.get() == playbackGen &&
+                            mediaSourceGeneration.get() == sourceGen &&
+                            userWantsPlay &&
+                            !isAudioFocusSuppressed()
+                    }
+                }
+            }
+        }
+        return SeamlessFlvRenewalDataSource.Factory(
+            callFactory = callFactory,
+            initialStream = effectiveStream,
+            onRenewStream = guardedRenewer,
+            inPlaceRecoveryActive = flvInPlaceRecoveryActive,
+            isCancelled = {
+                released || playbackGeneration.get() != playbackGen || mediaSourceGeneration.get() != sourceGen
+            },
+            shouldSuppressRecovery = {
+                if (isAudioFocusSuppressed()) {
+                    pendingResyncAfterAudioFocusGain = true
+                    true
+                } else {
+                    if (appliedCatchUpSpeed != 1.0f) {
+                        controllerScope.launch {
+                            if (!released) {
+                                resetCatchUpPlaybackSpeed(cancelPollJob = false)
+                            }
+                        }
+                    }
+                    false
+                }
+            },
+            onNetworkBytesRead = { bytes ->
+                if (bytes > 0 && !released && mediaSourceGeneration.get() == sourceGen) {
+                    networkBytesReceived.addAndGet(bytes.toLong())
+                }
+            },
+            flvTelemetryCounters = flvTelemetryCounters,
+            sourceGeneration = sourceGen,
+            onSplicerReady = ::onFlvSplicerReady,
+            onFlvHeaderEmitted = ::onFlvHeaderFromSplicer,
+            onFlvTagEmitted = ::onFlvTagFromSplicer
+        )
+    }
+
+    private fun createMediaSourceForCandidate(
+        baseStream: PlayableStream,
+        candidate: StreamCandidateUrl
+    ): MediaSource {
+        val isHls = isHlsCandidate(candidate)
+        val hasIncompatibleAttachedTap = synchronized(tapLock) {
+            (isHls && activeFlvTapSubscription != null) || (!isHls && activeHlsTapSubscription != null)
+        }
+        if (hasIncompatibleAttachedTap) {
+            detachActiveTap(REASON_TAP_DETACHED_FORMAT_CHANGED, clearHlsCache = true)
+        }
+        activeCandidateIsHls = isHls
+        val sourceGen = mediaSourceGeneration.incrementAndGet()
+
+        if (isHls) {
+            synchronized(tapLock) {
+                activeFlvSplicer = null
+                activeFlvSourceGeneration = 0L
+            }
+            hlsTapHub.advanceSourceGeneration(sourceGen)
+            scheduleHlsProactiveRenewalIfNeeded(baseStream)
+        } else {
+            synchronized(tapLock) {
+                activeFlvSplicer = null
+                activeFlvSourceGeneration = sourceGen
+            }
+            hlsTapHub.clear(detachActiveListener = false)
+            hlsRenewalJob?.cancel()
+            hlsRenewalJob = null
+        }
+
+        mediaSourceBuilder?.let { customBuilder ->
+            return customBuilder(baseStream, candidate)
+        }
+
+        val mediaMetadata = buildMedia3Metadata(_roomMetadata.value, baseStream)
+
+        return if (isHls) {
+            val hlsDataSourceFactory = buildHlsDataSourceFactory(
+                baseStream = baseStream,
+                candidate = candidate,
+                sourceGen = sourceGen
+            )
             val liveConfiguration = MediaItem.LiveConfiguration.Builder()
                 .setTargetOffsetMs(HLS_LIVE_TARGET_OFFSET_MS)
                 .setMinOffsetMs(HLS_LIVE_MIN_OFFSET_MS)
@@ -2168,75 +2565,15 @@ class StreamPlayerController internal constructor(
                 .setLiveConfiguration(liveConfiguration)
                 .setMediaMetadata(mediaMetadata)
                 .build()
-            HlsMediaSource.Factory(okHttpFactory)
+            HlsMediaSource.Factory(hlsDataSourceFactory)
                 .setAllowChunklessPreparation(true)
                 .createMediaSource(mediaItem)
         } else {
-            val remainingFlvCandidates = activeCandidates
-                .drop(activeCandidateIndex)
-                .filter {
-                    it.format == StreamFormat.FLV &&
-                        !it.url.substringBefore('?').endsWith(".m3u8", ignoreCase = true)
-                }
-            val effectiveStream = baseStream.copy(
-                url = candidate.url,
-                headers = candidate.headers,
-                format = StreamFormat.FLV,
-                candidateUrls = remainingFlvCandidates
-            )
-            val gen = playbackGeneration.get()
-            val guardedRenewer: (suspend () -> PlayableStream?)? = onRenewCallback?.let { cb ->
-                {
-                    if (released ||
-                        playbackGeneration.get() != gen ||
-                        mediaSourceGeneration.get() != sourceGen ||
-                        !userWantsPlay ||
-                        isAudioFocusSuppressed()
-                    ) {
-                        if (isAudioFocusSuppressed()) {
-                            pendingResyncAfterAudioFocusGain = true
-                        }
-                        null
-                    } else {
-                        cb.invoke()?.takeIf {
-                            !released &&
-                                playbackGeneration.get() == gen &&
-                                mediaSourceGeneration.get() == sourceGen &&
-                                userWantsPlay &&
-                                !isAudioFocusSuppressed()
-                        }
-                    }
-                }
-            }
-            val flvDataSourceFactory = SeamlessFlvRenewalDataSource.Factory(
-                callFactory = callFactory,
-                initialStream = effectiveStream,
-                onRenewStream = guardedRenewer,
-                inPlaceRecoveryActive = flvInPlaceRecoveryActive,
-                isCancelled = {
-                    released || playbackGeneration.get() != gen || mediaSourceGeneration.get() != sourceGen
-                },
-                shouldSuppressRecovery = {
-                    if (isAudioFocusSuppressed()) {
-                        pendingResyncAfterAudioFocusGain = true
-                        true
-                    } else {
-                        if (appliedCatchUpSpeed != 1.0f) {
-                            controllerScope.launch {
-                                if (!released) {
-                                    resetCatchUpPlaybackSpeed(cancelPollJob = false)
-                                }
-                            }
-                        }
-                        false
-                    }
-                },
-                onNetworkBytesRead = { bytes ->
-                    if (bytes > 0 && !released && mediaSourceGeneration.get() == sourceGen) {
-                        networkBytesReceived.addAndGet(bytes.toLong())
-                    }
-                },
-                flvTelemetryCounters = flvTelemetryCounters
+            val flvDataSourceFactory = buildFlvDataSourceFactory(
+                baseStream = baseStream,
+                candidate = candidate,
+                playbackGen = playbackGeneration.get(),
+                sourceGen = sourceGen
             )
             val mediaItem = MediaItem.Builder()
                 .setUri(Uri.parse(candidate.url))
@@ -2473,6 +2810,50 @@ class StreamPlayerController internal constructor(
         private const val REASON_FROZEN_FRAME_STALL = "frozen_frame_2000ms"
         internal const val REASON_OS_CGROUP_UNFREEZE = "os_cgroup_unfreeze"
         internal const val REASON_NETWORK_RESTORED = "network_restored"
+        internal const val REASON_TAP_DETACHED_STOPPED = "player_stopped"
+        internal const val REASON_TAP_DETACHED_RELEASED = "player_released"
+        internal const val REASON_TAP_DETACHED_ROOM_CHANGED = "room_changed"
+        internal const val REASON_TAP_DETACHED_FORMAT_CHANGED = "format_changed"
+        internal const val REASON_TAP_DETACHED_REPLACED = "tap_replaced"
+
+        internal fun isHlsCandidate(candidate: StreamCandidateUrl): Boolean =
+            candidate.format == StreamFormat.HLS ||
+                candidate.url.substringBefore('?').endsWith(".m3u8", ignoreCase = true)
+
+        internal fun isHlsStream(stream: PlayableStream): Boolean =
+            stream.format == StreamFormat.HLS ||
+                stream.url.substringBefore('?').endsWith(".m3u8", ignoreCase = true)
+
+        internal fun isSameLiveRoom(
+            current: PlayableStream?,
+            room: LiveRoom,
+            stream: PlayableStream
+        ): Boolean {
+            if (current == null || current.platform != room.platform) return false
+            val c0 = current.roomId.trim()
+            val c1 = current.realRoomId.trim()
+            if (c0.isEmpty() && c1.isEmpty()) return false
+
+            fun matchesCurrent(candidateId: String): Boolean {
+                val id = candidateId.trim()
+                return id.isNotEmpty() && (id == c0 || id == c1)
+            }
+
+            return matchesCurrent(room.roomId) ||
+                matchesCurrent(room.realRoomId) ||
+                matchesCurrent(stream.roomId) ||
+                matchesCurrent(stream.realRoomId)
+        }
+
+        internal fun isSameLiveRoom(first: PlayableStream?, second: PlayableStream?): Boolean {
+            if (first == null || second == null || first.platform != second.platform) return false
+            val a0 = first.roomId.trim()
+            val a1 = first.realRoomId.trim()
+            val b0 = second.roomId.trim()
+            val b1 = second.realRoomId.trim()
+            return (a0.isNotEmpty() && (a0 == b0 || a0 == b1)) ||
+                (a1.isNotEmpty() && (a1 == b0 || a1 == b1))
+        }
 
         internal fun defaultMonotonicClockMs(): Long {
             val bootTimeMs = runCatching { SystemClock.elapsedRealtime() }.getOrDefault(0L)

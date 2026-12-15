@@ -38,6 +38,18 @@ import java.util.concurrent.atomic.AtomicBoolean
  * 3. Proactive pre-expiry stream renewal (anonymous Douyu 285s CDN cutoff + token `expiresAtEpochSec` lead)
  *    with timestamp-rebasing keyframe splicing via [FlvTagSplicer], presenting one uninterrupted FLV stream to Media3.
  */
+fun interface FlvSplicerReadyCallback {
+    fun onReady(sourceGeneration: Long, splicer: FlvTagSplicer)
+}
+
+fun interface FlvHeaderTapCallback {
+    fun onHeader(sourceGeneration: Long, headerBytes: ByteArray)
+}
+
+fun interface FlvTagTapCallback {
+    fun onTag(sourceGeneration: Long, tag: FlvTag)
+}
+
 @OptIn(UnstableApi::class)
 @kotlin.OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class SeamlessFlvRenewalDataSource(
@@ -50,7 +62,11 @@ class SeamlessFlvRenewalDataSource(
     private val isCancelled: (() -> Boolean)? = null,
     private val shouldSuppressRecovery: (() -> Boolean)? = null,
     private val onNetworkBytesRead: ((Int) -> Unit)? = null,
-    flvTelemetryCounters: FlvTelemetryCounters? = null
+    flvTelemetryCounters: FlvTelemetryCounters? = null,
+    private val sourceGeneration: Long = 0L,
+    private val onSplicerReady: FlvSplicerReadyCallback? = null,
+    private val onFlvHeaderEmitted: FlvHeaderTapCallback? = null,
+    private val onFlvTagEmitted: FlvTagTapCallback? = null
 ) : BaseDataSource(/* isNetwork = */ true) {
 
     class Factory(
@@ -63,7 +79,11 @@ class SeamlessFlvRenewalDataSource(
         private val isCancelled: (() -> Boolean)? = null,
         private val shouldSuppressRecovery: (() -> Boolean)? = null,
         private val onNetworkBytesRead: ((Int) -> Unit)? = null,
-        private val flvTelemetryCounters: FlvTelemetryCounters? = null
+        private val flvTelemetryCounters: FlvTelemetryCounters? = null,
+        private val sourceGeneration: Long = 0L,
+        private val onSplicerReady: FlvSplicerReadyCallback? = null,
+        private val onFlvHeaderEmitted: FlvHeaderTapCallback? = null,
+        private val onFlvTagEmitted: FlvTagTapCallback? = null
     ) : DataSource.Factory {
         override fun createDataSource(): DataSource =
             SeamlessFlvRenewalDataSource(
@@ -76,7 +96,11 @@ class SeamlessFlvRenewalDataSource(
                 isCancelled = isCancelled,
                 shouldSuppressRecovery = shouldSuppressRecovery,
                 onNetworkBytesRead = onNetworkBytesRead,
-                flvTelemetryCounters = flvTelemetryCounters
+                flvTelemetryCounters = flvTelemetryCounters,
+                sourceGeneration = sourceGeneration,
+                onSplicerReady = onSplicerReady,
+                onFlvHeaderEmitted = onFlvHeaderEmitted,
+                onFlvTagEmitted = onFlvTagEmitted
             )
     }
 
@@ -162,7 +186,21 @@ class SeamlessFlvRenewalDataSource(
 
     private val splicer = FlvTagSplicer(
         enableAvSync = enableAvSync,
-        telemetryCounters = flvTelemetryCounters
+        telemetryCounters = flvTelemetryCounters,
+        onHeaderEmitted = onFlvHeaderEmitted?.let { cb ->
+            { headerBytes ->
+                if (!isCancelledOrInterrupted()) {
+                    cb.onHeader(sourceGeneration, headerBytes)
+                }
+            }
+        },
+        onTagEmitted = onFlvTagEmitted?.let { cb ->
+            { tag ->
+                if (!isCancelledOrInterrupted()) {
+                    cb.onTag(sourceGeneration, tag)
+                }
+            }
+        }
     )
     private val readScratch = ByteArray(READ_CHUNK_SIZE)
     internal val splicedBuffer = ZeroCopySplicedBuffer(READ_CHUNK_SIZE * 2)
@@ -213,6 +251,9 @@ class SeamlessFlvRenewalDataSource(
         splicedReadPos = 0
         splicedBuffer.reset()
         baseDataSpecHeaders = dataSpec.httpRequestHeaders
+        if (!isCancelledOrInterrupted()) {
+            onSplicerReady?.onReady(sourceGeneration, splicer)
+        }
 
         transferInitializing(dataSpec)
         val dsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -370,6 +411,7 @@ class SeamlessFlvRenewalDataSource(
 
         splicedReadPos = 0
         splicedBuffer.releaseStorage()
+        splicer.releaseTransientBuffers()
 
         if (opened) {
             opened = false
