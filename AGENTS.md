@@ -35,8 +35,8 @@ description: "PureStream (流光直播) 项目工程索引、分支生命周期�
 | `player/` | Media3 `StreamPlayerController`（2s 双模卡顿自愈、通话 `AudioFocus` 暂挂与挂断追直播边沿、HLS/FLV `1.04x` 锁音高无感追帧）、`LiveVideoSurface`（`SurfaceView` HWC 零拷贝叠加层 + `COVER` `TextureView` 回退）、`LivePlaybackService`（Android 16/17 `mediaPlayback` 前台服务）、`SeamlessFlvRenewalDataSource` + `FlvTagSplicer`（首段 Tag 对齐与带内 `SPS/PPS` 拼接）。 | `player/` |
 | `danmaku/` | `DanmakuSpriteCache`（12MB 字节上限预烘焙 `ImageBitmap` 精灵缓存）、`DanmakuLaneAllocator`（纯 Kotlin 对象池、满轨 O(1) 短路与刷屏合并）、`DanmakuStage`（单次 Quad Blit、固定弹幕零 VSYNC 空转与空闲 0% CPU 挂起）。 | `danmaku/` |
 | `recorder/` | `LiveStreamRecorder` 与 `HlsPlaylistParser`（HTTP-FLV 跨续期帧对齐单文件录制、HLS TS/fMP4 分片去重录制）。 | `recorder/` |
-| `data/`、`updater/` | DataStore 偏好与用户库（`AppPreferencesRepository`、`UserLibraryRepository`）、SAF JSON 备份（`BackupManager`）、公私仓通用应用内更新器（`GithubReleaseUpdater`）。 | `data/`、`updater/` |
-| `ui/`、`di/`、`MainActivity.kt`、`PureStreamApp.kt` | Material 3 Expressive 自适应界面、`movableContentOf` 无损全屏/PiP 迁移、`BoundLiveChatPanel` 批处理零重组隔离、3 态无闪烁 LTPO 动态帧率、Coil 3 降采样与 `onTrimMemory` 显存回收。 | `ui/` |
+| `data/`、`updater/` | DataStore 偏好、登录健康度 CAS 持久化与用户库（`AppPreferencesRepository`、`UserLibraryRepository`）、SAF JSON 备份（`BackupManager`）、公私仓通用应用内更新器（`GithubReleaseUpdater`）。 | `data/`、`updater/` |
+| `ui/`、`di/`、`MainActivity.kt`、`PureStreamApp.kt` | Material 3 Expressive 自适应界面、五平台零轮询会话巡检与原地热升级协调器（`PlatformSessionCoordinator`、`RealStreamUiBridge`）、`movableContentOf` 无损全屏/PiP 迁移、`BoundLiveChatPanel` 批处理零重组隔离、3 态无闪烁 LTPO 动态帧率、Coil 3 降采样与 `onTrimMemory` 显存回收。 | `ui/` |
 
 ---
 

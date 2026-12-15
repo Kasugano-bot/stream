@@ -50,8 +50,8 @@
   内置轻量级 `StallWatchdog`（暂停或退房时 0% CPU 开销）：无论是播放中途持续缓冲满 **2 秒**，还是 `VideoFrameMetadataListener` 检测到上游静默断流导致画面卡住无新视频帧满 **2 秒**，均会自动与底层 FLV 原地拼接器协同并在 **2 秒** 后自动重签直播流、轮换候选 CDN 线路快速恢复画面（可在设置中自由开关）。
 - **崩溃安全 FLV / HLS 无损直播录像**
   支持边看边录原始音视频流（无重编码画质损耗）：HTTP-FLV 录制同样内置 `FlvTagSplicer` 突破斗鱼 5 分钟断流截断限制；HLS (`.m3u8`) 录制自动追踪最高码率子流并支持 `#EXT-X-MAP` fMP4 (`.mp4`) 与 MPEG-TS (`.ts`) 分片去重。周期性高频 `flush()` 直写系统相册 `Movies/PureStream`，意外强退亦不丢失已录画面。
-- **五大平台统一三种账号登录方式（官方扫码 / 内置 WebView 自动提取 / Cookie 导入）**
-  **B 站、虎牙（UDB 官方扫码）、斗鱼、抖音（`login.douyin.com` P-256 官方纯 HTTP 跨设备扫码 + `www.douyin.com/login_page` 7.7KB 官方独立 H5 免扫码验证码/密码直登自动提取）、快手（`id.kuaishou.com` 长轮询官方扫码）五大平台全部支持应用内二维码扫码登录、内置 WebView 网页登录自动嗅探保存 Cookie（拦截自定义唤起协议并防滑块手势冲突）与手动 Cookie 导入**。登录后自动解锁最高码率原画、跨全网搜索与实名弹幕通道。
+- **五大平台统一三种账号登录方式 + 凭证自动静默续期与失效提醒**
+  **B 站、虎牙（UDB 官方扫码）、斗鱼、抖音（`login.douyin.com` P-256 官方纯 HTTP 跨设备扫码 + `www.douyin.com/login_page` 7.7KB 官方独立 H5 免扫码验证码/密码直登自动提取）、快手（`id.kuaishou.com` 长轮询官方扫码）五大平台全部支持应用内二维码扫码登录、内置 WebView 网页登录自动嗅探保存 Cookie（拦截自定义唤起协议并防滑块手势冲突）与手动 Cookie 导入**。内置零后台轮询的**五平台官方协议级会话自动续期与零误杀失效检测协调器**（B 站 RSA-OAEP `cookie/refresh` + `bili_ticket`、虎牙 UDB `cookieExchange` + `credLogin`、斗鱼 `LTP0` `safeAuth`、抖音 `passport/token/beat/v2` 心跳续期、快手 `passToken` 双跳 STS 换票），支持底栏角标、「我的」账号中心一键检测与直播间内原地重登热升级原画/实名弹幕。
 - **3MB 严格上限详细滚动日志与双通道诊断导出**
   内置双段 $O(1)$ 原子轮转持久化诊断日志引擎（严格限制总大小 `<= 3.00 MB`，按 UTF-8 行边界无损裁剪），详尽记录网络请求状态/耗时（流媒体响应零缓冲）、软硬解码器状态、直播间会话生命周期与崩溃堆栈，并自动脱敏所有 Cookie 与 Token 密钥；支持应用内实时查看筛选、**免权限导出 `.log` 文件** 及 **一键上传至 `paste.debian.net`** 生成分享链接。
 - **免权限 SAF JSON 备份与恢复**
