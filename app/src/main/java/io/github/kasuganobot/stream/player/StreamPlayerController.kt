@@ -248,6 +248,7 @@ class StreamPlayerController internal constructor(
     private val lastRenderedFrameWallMs = AtomicLong(-1L)
     private var lastFlvAvgBytesPerFrame: Double = 0.0
     private var activeBufferingTimeoutMs: Long = 0L
+    private var activeBufferingIsMidPlayback: Boolean = false
     @Volatile
     private var userWantsPlay: Boolean = false
         set(value) {
@@ -344,6 +345,7 @@ class StreamPlayerController internal constructor(
                     bufferingStallJob?.cancel()
                     bufferingStallJob = null
                     activeBufferingTimeoutMs = 0L
+                    activeBufferingIsMidPlayback = false
                     _playerError.value = null
                     networkRenewAttempts = 0
                     if (prevState != Player.STATE_READY) {
@@ -355,6 +357,7 @@ class StreamPlayerController internal constructor(
                     bufferingStallJob?.cancel()
                     bufferingStallJob = null
                     activeBufferingTimeoutMs = 0L
+                    activeBufferingIsMidPlayback = false
                     smoothRenderStartedAtMs = -1L
                     // Live stream unexpected EOF (e.g. HLS playlist ended or CDN disconnect): attempt renewal
                     handleLiveStreamEnded()
@@ -364,6 +367,7 @@ class StreamPlayerController internal constructor(
                     bufferingStallJob?.cancel()
                     bufferingStallJob = null
                     activeBufferingTimeoutMs = 0L
+                    activeBufferingIsMidPlayback = false
                     smoothRenderStartedAtMs = -1L
                 }
             }
@@ -1339,6 +1343,7 @@ class StreamPlayerController internal constructor(
     fun cancelSleepTimer() = setSleepTimer(0)
 
     internal fun bindSurfaceView(surfaceView: SurfaceView) {
+        val switchingView = attachedSurfaceView !== surfaceView || attachedTextureView != null
         attachedTextureView?.let { tv ->
             _exoPlayer.value?.clearVideoTextureView(tv)
             attachedTextureView = null
@@ -1351,6 +1356,10 @@ class StreamPlayerController internal constructor(
             surfaceView.visibility = View.VISIBLE
         }
         _exoPlayer.value?.setVideoSurfaceView(surfaceView)
+        if (switchingView && _isPlaying.value) {
+            lastVideoFrameAtMs = clockMs()
+        }
+        syncStallWatchdogState()
     }
 
     internal fun unbindSurfaceView(surfaceView: SurfaceView) {
@@ -1360,9 +1369,11 @@ class StreamPlayerController internal constructor(
         } else if (attachedSurfaceView == null && attachedTextureView == null) {
             _exoPlayer.value?.clearVideoSurfaceView(surfaceView)
         }
+        syncStallWatchdogState()
     }
 
     internal fun bindTextureView(textureView: TextureView) {
+        val switchingView = attachedTextureView !== textureView || attachedSurfaceView != null
         attachedSurfaceView?.let { sv ->
             _exoPlayer.value?.clearVideoSurfaceView(sv)
             attachedSurfaceView = null
@@ -1375,6 +1386,10 @@ class StreamPlayerController internal constructor(
             textureView.visibility = View.VISIBLE
         }
         _exoPlayer.value?.setVideoTextureView(textureView)
+        if (switchingView && _isPlaying.value) {
+            lastVideoFrameAtMs = clockMs()
+        }
+        syncStallWatchdogState()
     }
 
     internal fun unbindTextureView(textureView: TextureView) {
@@ -1384,6 +1399,7 @@ class StreamPlayerController internal constructor(
         } else if (attachedTextureView == null && attachedSurfaceView == null) {
             _exoPlayer.value?.clearVideoTextureView(textureView)
         }
+        syncStallWatchdogState()
     }
 
     fun release() {
@@ -1615,9 +1631,22 @@ class StreamPlayerController internal constructor(
             !liveEdgeResyncInFlight
     }
 
+    private fun hasValidRenderSurfaceForWatchdog(): Boolean {
+        val sv = attachedSurfaceView
+        if (sv != null) {
+            return sv.holder?.surface?.isValid == true
+        }
+        val tv = attachedTextureView
+        if (tv != null) {
+            return tv.isAvailable
+        }
+        return exoPlayerFactory != null
+    }
+
     private fun shouldRunFrameWatchdogLoop(): Boolean {
         return shouldRunStallWatchdog() &&
             _isHostInForeground.value &&
+            hasValidRenderSurfaceForWatchdog() &&
             currentPlaybackState == Player.STATE_READY &&
             !_isBuffering.value &&
             _isPlaying.value &&
@@ -1629,6 +1658,7 @@ class StreamPlayerController internal constructor(
         bufferingStallJob?.cancel()
         bufferingStallJob = null
         activeBufferingTimeoutMs = 0L
+        activeBufferingIsMidPlayback = false
         stallWatchdogJob?.cancel()
         stallWatchdogJob = null
     }
@@ -1641,6 +1671,7 @@ class StreamPlayerController internal constructor(
             bufferingStallJob?.cancel()
             bufferingStallJob = null
             activeBufferingTimeoutMs = 0L
+            activeBufferingIsMidPlayback = false
             return
         }
         val isMidPlayback = hasEnteredReadyForAttempt || hasRenderedFirstFrameForAttempt.get()
@@ -1649,20 +1680,28 @@ class StreamPlayerController internal constructor(
         } else {
             INITIAL_CONNECT_STALL_TIMEOUT_MS
         }
-        val reason = if (isMidPlayback) {
-            REASON_BUFFERING_STALL
+        val initialReason = if (isMidPlayback) {
+            "buffering_stall_${initialTimeoutMs}ms"
         } else {
             REASON_INITIAL_CONNECT_STALL
         }
-        if (!forceRestart && bufferingStallJob?.isActive == true && activeBufferingTimeoutMs == initialTimeoutMs) {
+        if (!forceRestart &&
+            bufferingStallJob?.isActive == true &&
+            activeBufferingIsMidPlayback == isMidPlayback &&
+            activeBufferingTimeoutMs >= initialTimeoutMs
+        ) {
             return
         }
         bufferingStallJob?.cancel()
         activeBufferingTimeoutMs = initialTimeoutMs
+        activeBufferingIsMidPlayback = isMidPlayback
         val startedAtMs = clockMs()
+        val bytesAtStart = networkBytesReceived.get()
         val gen = playbackGeneration.get()
         bufferingStallJob = controllerScope.launch {
             var targetTimeoutMs = initialTimeoutMs
+            var finalReason = initialReason
+            var activeNetGraceApplied = false
             var waitedMs = 0L
             while (waitedMs < targetTimeoutMs) {
                 val expectedDelay = targetTimeoutMs - waitedMs
@@ -1679,13 +1718,26 @@ class StreamPlayerController internal constructor(
                 if (!stillBuffering) return@launch
                 waitedMs = (clockMs() - startedAtMs).coerceAtLeast(targetTimeoutMs)
                 if (isMidPlayback) {
-                    targetTimeoutMs = maxOf(targetTimeoutMs, currentMidPlaybackStallTimeoutMs())
+                    val inPlaceTimeoutMs = currentMidPlaybackStallTimeoutMs()
+                    if (inPlaceTimeoutMs > targetTimeoutMs) {
+                        targetTimeoutMs = inPlaceTimeoutMs
+                        finalReason = "buffering_stall_${targetTimeoutMs}ms"
+                    }
+                    val bytesDelta = (networkBytesReceived.get() - bytesAtStart).coerceAtLeast(0L)
+                    if (!activeNetGraceApplied && bytesDelta >= ACTIVE_REBUFFER_MIN_BYTES_THRESHOLD) {
+                        activeNetGraceApplied = true
+                        val extendedTimeoutMs = STALL_AUTO_REFRESH_TIMEOUT_MS + ACTIVE_REBUFFER_GRACE_EXTENSION_MS
+                        if (extendedTimeoutMs > targetTimeoutMs) {
+                            targetTimeoutMs = extendedTimeoutMs
+                            finalReason = "buffering_stall_${extendedTimeoutMs}ms"
+                        }
+                    }
                     activeBufferingTimeoutMs = targetTimeoutMs
                 }
             }
             val stillBuffering = _isBuffering.value || currentPlaybackState == Player.STATE_BUFFERING
             if (stillBuffering && clockMs() - startedAtMs >= targetTimeoutMs) {
-                triggerStallAutoRefresh(reason)
+                triggerStallAutoRefresh(finalReason)
             }
         }
     }
@@ -1700,9 +1752,21 @@ class StreamPlayerController internal constructor(
 
         val gen = playbackGeneration.get()
         stallWatchdogJob = controllerScope.launch {
+            var lastObservedRenderedFrames = renderedVideoFrames.get()
+            var lastObservedFrameAtMs = lastVideoFrameAtMs
+            var bytesAtStallWindowStart = networkBytesReceived.get()
             while (isActive && playbackGeneration.get() == gen && shouldRunFrameWatchdogLoop()) {
                 if (appliedCatchUpSpeed != 1.0f && flvInPlaceRecoveryActive.get()) {
                     resetCatchUpPlaybackSpeed(cancelPollJob = false)
+                }
+                val currentRenderedFrames = renderedVideoFrames.get()
+                val currentLastFrameAtMs = lastVideoFrameAtMs
+                if (currentRenderedFrames != lastObservedRenderedFrames ||
+                    currentLastFrameAtMs != lastObservedFrameAtMs
+                ) {
+                    lastObservedRenderedFrames = currentRenderedFrames
+                    lastObservedFrameAtMs = currentLastFrameAtMs
+                    bytesAtStallWindowStart = networkBytesReceived.get()
                 }
                 val now = clockMs()
                 val sinceLastFrameMs = (now - lastVideoFrameAtMs).coerceAtLeast(0L)
@@ -1724,9 +1788,15 @@ class StreamPlayerController internal constructor(
                     consecutiveStallRecoveries = 0
                 }
 
-                val effectiveStallTimeoutMs = currentMidPlaybackStallTimeoutMs()
+                val bytesDelta = (networkBytesReceived.get() - bytesAtStallWindowStart).coerceAtLeast(0L)
+                val networkAwareTimeoutMs = if (bytesDelta >= ACTIVE_REBUFFER_MIN_BYTES_THRESHOLD) {
+                    ACTIVE_NET_FROZEN_FRAME_TIMEOUT_MS
+                } else {
+                    STALL_AUTO_REFRESH_TIMEOUT_MS
+                }
+                val effectiveStallTimeoutMs = maxOf(currentMidPlaybackStallTimeoutMs(), networkAwareTimeoutMs)
                 if (_videoSize.value.first > 0 && sinceLastFrameMs >= effectiveStallTimeoutMs) {
-                    triggerStallAutoRefresh(REASON_FROZEN_FRAME_STALL)
+                    triggerStallAutoRefresh("frozen_frame_${effectiveStallTimeoutMs}ms")
                     break
                 }
 
@@ -2779,9 +2849,9 @@ class StreamPlayerController internal constructor(
         private const val MAX_CONTROLLER_RENEW_ATTEMPTS = 2
         internal const val LOAD_CONTROL_MIN_BUFFER_MS = 3_000
         internal const val LOAD_CONTROL_MAX_BUFFER_MS = 10_000
-        internal const val LOAD_CONTROL_BUFFER_FOR_PLAYBACK_MS = 350
+        internal const val LOAD_CONTROL_BUFFER_FOR_PLAYBACK_MS = 500
         internal const val LOAD_CONTROL_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS = 1_200
-        internal const val LOAD_CONTROL_TARGET_BUFFER_BYTES = 24 * 1024 * 1024
+        internal const val LOAD_CONTROL_TARGET_BUFFER_BYTES = 32 * 1024 * 1024
         internal const val HLS_LIVE_TARGET_OFFSET_MS = 4_500L
         internal const val HLS_LIVE_MIN_OFFSET_MS = 2_500L
         internal const val HLS_LIVE_MAX_OFFSET_MS = 10_000L
@@ -2796,6 +2866,9 @@ class StreamPlayerController internal constructor(
         internal const val STREAM_TELEMETRY_INTERVAL_MS = 5_000L
         private val CATCH_UP_PLAYBACK_PARAMETERS = PlaybackParameters(LIVE_CATCH_UP_SPEED, 1.0f)
         internal const val STALL_AUTO_REFRESH_TIMEOUT_MS = 2_000L
+        internal const val ACTIVE_REBUFFER_MIN_BYTES_THRESHOLD = 32 * 1024L
+        internal const val ACTIVE_REBUFFER_GRACE_EXTENSION_MS = 2_500L
+        internal const val ACTIVE_NET_FROZEN_FRAME_TIMEOUT_MS = 3_500L
         internal const val IN_PLACE_RECOVERY_STALL_TIMEOUT_MS = 5_500L
         internal const val LIVE_PAUSE_RESYNC_THRESHOLD_MS = 4_500L
         internal const val STALE_CANDIDATE_SKIP_THRESHOLD_MS = 20_000L
@@ -2805,9 +2878,7 @@ class StreamPlayerController internal constructor(
         internal const val SMOOTH_PLAYBACK_RESET_MS = 8_000L
         internal const val MAX_CONSECUTIVE_STALL_RECOVERIES = 5
         internal const val STALL_RECOVERY_NOTICE_TEXT = "检测到直播卡顿，正在自动刷新恢复..."
-        private const val REASON_BUFFERING_STALL = "buffering_stall_2000ms"
         private const val REASON_INITIAL_CONNECT_STALL = "initial_connect_stall_6000ms"
-        private const val REASON_FROZEN_FRAME_STALL = "frozen_frame_2000ms"
         internal const val REASON_OS_CGROUP_UNFREEZE = "os_cgroup_unfreeze"
         internal const val REASON_NETWORK_RESTORED = "network_restored"
         internal const val REASON_TAP_DETACHED_STOPPED = "player_stopped"

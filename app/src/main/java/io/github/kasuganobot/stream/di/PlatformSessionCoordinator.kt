@@ -11,12 +11,17 @@ import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 
 /**
  * Event-driven, zero-polling platform authentication health & silent renewal coordinator.
@@ -109,13 +114,27 @@ internal class PlatformSessionCoordinator(
 
         val checkResult = try {
             withContext(ioDispatcher) {
-                registry.get(platform).inspectAndRenewSession(
-                    rawCookie = snapshotCookie,
-                    allowRenewal = true
-                )
+                withTimeout(PER_PLATFORM_VERIFY_TIMEOUT_MS) {
+                    registry.get(platform).inspectAndRenewSession(
+                        rawCookie = snapshotCookie,
+                        allowRenewal = true
+                    )
+                }
             }
+        } catch (_: TimeoutCancellationException) {
+            try {
+                currentCoroutineContext().ensureActive()
+            } catch (ce: CancellationException) {
+                withContext(NonCancellable) {
+                    authStore.updateAuthHealth(platform, expectedCookie = snapshotCookie) { priorDurableHealth }
+                }
+                throw ce
+            }
+            PlatformSessionCheckResult.TransientError("会话巡检超时")
         } catch (ce: CancellationException) {
-            authStore.updateAuthHealth(platform, expectedCookie = snapshotCookie) { priorDurableHealth }
+            withContext(NonCancellable) {
+                authStore.updateAuthHealth(platform, expectedCookie = snapshotCookie) { priorDurableHealth }
+            }
             throw ce
         } catch (t: Throwable) {
             PlatformSessionCheckResult.TransientError(t.message ?: "网络请求异常")
@@ -216,6 +235,7 @@ internal class PlatformSessionCoordinator(
 
     companion object {
         const val STARTUP_AUTH_INSPECT_DELAY_MS = 2_500L
+        const val PER_PLATFORM_VERIFY_TIMEOUT_MS = 10_000L
         const val FOREGROUND_FULL_RECHECK_INTERVAL_MS = 30 * 60_000L
         const val FOREGROUND_EXPIRY_SOON_THRESHOLD_SEC = 15 * 60L
         const val ANOMALY_VERIFY_COOLDOWN_MS = 60_000L

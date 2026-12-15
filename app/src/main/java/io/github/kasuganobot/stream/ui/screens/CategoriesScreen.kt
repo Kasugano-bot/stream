@@ -110,7 +110,11 @@ fun CategoriesScreen(
     val errorMap = remember { mutableStateMapOf<Platform, String?>() }
     val selectedGroupIdMap = remember { mutableStateMapOf<Platform, String>() }
 
-    var activeCategory by remember { mutableStateOf<LiveCategory?>(null) }
+    var savedActiveCategory by rememberSaveable { mutableStateOf<List<String>>(emptyList()) }
+    val activeCategory = remember(savedActiveCategory) { decodeSavedCategory(savedActiveCategory) }
+    fun setActiveCategory(category: LiveCategory?) {
+        savedActiveCategory = encodeSavedCategory(category)
+    }
     val scope = rememberCoroutineScope()
 
     fun fetchPlatformCategories(platform: Platform, force: Boolean = false) {
@@ -119,7 +123,7 @@ fun CategoriesScreen(
         loadingMap[platform] = true
         errorMap[platform] = null
         scope.launch {
-            bridge.loadCategories(platform).fold(
+            bridge.loadCategories(platform = platform, forceRefresh = force).fold(
                 onSuccess = { groups ->
                     groupsCache[platform] = groups
                     if (selectedGroupIdMap[platform] == null && groups.isNotEmpty()) {
@@ -140,7 +144,7 @@ fun CategoriesScreen(
     }
 
     BackHandler(enabled = activeCategory != null) {
-        activeCategory = null
+        setActiveCategory(null)
     }
 
     AnimatedContent(
@@ -161,7 +165,7 @@ fun CategoriesScreen(
                 category = openedCategory,
                 isFavorited = openedCategory.uniqueKey in favKeySet,
                 bridge = bridge,
-                onBack = { activeCategory = null },
+                onBack = { setActiveCategory(null) },
                 onToggleFavorite = { bridge.toggleFavoriteCategory(openedCategory) },
                 onEnterRoom = onEnterRoom,
                 sharedTransitionScope = sharedTransitionScope,
@@ -248,7 +252,7 @@ fun CategoriesScreen(
                             ) { fav ->
                                 PinnedCategoryPill(
                                     category = fav,
-                                    onClick = { activeCategory = fav },
+                                    onClick = { setActiveCategory(fav) },
                                     onUnfavorite = { bridge.toggleFavoriteCategory(fav) }
                                 )
                             }
@@ -360,11 +364,13 @@ fun CategoriesScreen(
                                         category = sub,
                                         isFavorite = isFav,
                                         onClick = {
-                                            activeCategory = if (sub.parentName.isBlank() && activeGroup != null) {
-                                                sub.copy(parentName = activeGroup.name)
-                                            } else {
-                                                sub
-                                            }
+                                            setActiveCategory(
+                                                if (sub.parentName.isBlank() && activeGroup != null) {
+                                                    sub.copy(parentName = activeGroup.name)
+                                                } else {
+                                                    sub
+                                                }
+                                            )
                                         },
                                         onToggleFavorite = {
                                             val enriched = if (sub.parentName.isBlank() && activeGroup != null) {
@@ -528,7 +534,11 @@ fun CategoryRoomsScreen(
     val pullRefreshState = rememberPullToRefreshState()
     val scope = rememberCoroutineScope()
 
-    fun loadCategoryPage(page: Int, pullRefresh: Boolean = false) {
+    fun loadCategoryPage(
+        page: Int,
+        pullRefresh: Boolean = false,
+        forceRefresh: Boolean = pullRefresh
+    ) {
         if (page == 1 && (isInitialLoading || isRefreshing)) return
         if (page > 1 && (isLoadingMore || !hasMore)) return
 
@@ -538,7 +548,11 @@ fun CategoryRoomsScreen(
         errorMsg = null
 
         scope.launch {
-            bridge.loadCategoryRooms(category = category, page = page).fold(
+            bridge.loadCategoryRooms(
+                category = category,
+                page = page,
+                forceRefresh = forceRefresh
+            ).fold(
                 onSuccess = { fetched ->
                     rooms = if (page == 1) {
                         fetched.distinctBy { it.uniqueKey.lowercase(Locale.ROOT) }
@@ -674,7 +688,9 @@ fun CategoryRoomsScreen(
                                 style = MaterialTheme.typography.titleMedium,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
-                            FilledTonalButton(onClick = { loadCategoryPage(page = 1) }) {
+                            FilledTonalButton(
+                                onClick = { loadCategoryPage(page = 1, forceRefresh = true) }
+                            ) {
                                 Text("重试")
                             }
                         }
@@ -742,4 +758,33 @@ fun CategoryRoomsScreen(
             onTogglePin = { bridge.togglePinRoom(target.platform, target.roomId) }
         )
     }
+}
+
+internal fun encodeSavedCategory(category: LiveCategory?): List<String> =
+    if (category == null) {
+        emptyList()
+    } else {
+        listOf(
+            category.platform.id,
+            category.id,
+            category.name,
+            category.parentId,
+            category.parentName,
+            category.iconUrl
+        )
+    }
+
+internal fun decodeSavedCategory(saved: List<String>): LiveCategory? {
+    if (saved.size < 6) return null
+    val platform = Platform.fromId(saved[0]) ?: return null
+    val id = saved[1]
+    if (id.isBlank()) return null
+    return LiveCategory(
+        platform = platform,
+        id = id,
+        name = saved[2],
+        parentId = saved[3],
+        parentName = saved[4],
+        iconUrl = saved[5]
+    )
 }

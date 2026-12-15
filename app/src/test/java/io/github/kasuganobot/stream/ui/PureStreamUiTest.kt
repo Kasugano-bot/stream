@@ -28,6 +28,8 @@ import io.github.kasuganobot.stream.platform.kuaishou.KuaishouCookieHelper
 import io.github.kasuganobot.stream.ui.components.UiFormatters
 import io.github.kasuganobot.stream.ui.screens.ChatAutoScrollLogic
 import io.github.kasuganobot.stream.ui.screens.DragActivationDecision
+import io.github.kasuganobot.stream.ui.screens.decodeSavedCategory
+import io.github.kasuganobot.stream.ui.screens.encodeSavedCategory
 import io.github.kasuganobot.stream.ui.screens.LoginHeaderBadgeTone
 import io.github.kasuganobot.stream.ui.screens.PlatformWebLoginHelper
 import io.github.kasuganobot.stream.ui.screens.PlayerGestureGuard
@@ -1596,5 +1598,45 @@ class PureStreamUiTest {
                 isDisplayedResultEmpty = true
             )
         )
+    }
+
+    @Test
+    fun previewBridgeForceRefreshDefaultsAndSavedCategoryCodecRoundTripCleanly() = runBlocking {
+        val douyinRoom = LiveRoom(
+            platform = Platform.DOUYIN,
+            roomId = "889900",
+            title = "抖音高清直播",
+            streamerName = "测试主播"
+        )
+        val bridge: StreamUiBridge = PreviewStreamUiBridge(
+            initialFollowed = listOf(douyinRoom.copy(isFollowed = true)),
+            initialExplore = listOf(douyinRoom)
+        )
+
+        // Default & explicit forceRefresh / force arguments compile and execute cleanly
+        assertEquals(1, bridge.loadExploreRooms(platform = null).getOrThrow().size)
+        assertEquals(1, bridge.loadExploreRooms(platform = Platform.DOUYIN, page = 1, forceRefresh = true).getOrThrow().size)
+        assertTrue(bridge.loadCategories(Platform.DOUYIN).getOrThrow().isEmpty())
+        assertTrue(bridge.loadCategories(Platform.DOUYIN, forceRefresh = true).getOrThrow().isEmpty())
+
+        val category = LiveCategory(
+            platform = Platform.DOUYIN,
+            id = "cat_fps",
+            parentId = "grp_game",
+            name = "无畏契约",
+            parentName = "游戏竞技",
+            iconUrl = "https://example.com/icon.png"
+        )
+        assertTrue(bridge.loadCategoryRooms(category).getOrThrow().isEmpty())
+        assertTrue(bridge.loadCategoryRooms(category, page = 1, forceRefresh = true).getOrThrow().isEmpty())
+        assertEquals(1, bridge.refreshFollowedRooms().getOrThrow().size)
+        assertEquals(1, bridge.refreshFollowedRooms(force = false).getOrThrow().size)
+
+        // CategoriesScreen rememberSaveable codec preserves exact sub-category across navigation Back
+        assertTrue(encodeSavedCategory(null).isEmpty())
+        assertNull(decodeSavedCategory(emptyList()))
+        val encoded = encodeSavedCategory(category)
+        assertEquals(6, encoded.size)
+        assertEquals(category, decodeSavedCategory(encoded))
     }
 }

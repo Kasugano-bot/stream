@@ -232,15 +232,26 @@ interface StreamUiBridge {
     /**
      * Loads trending rooms. When [platform] is `null`, returns cross-platform interleaved trending rooms ("精选聚合").
      */
-    suspend fun loadExploreRooms(platform: Platform?, page: Int = 1): Result<List<LiveRoom>>
-    suspend fun loadCategories(platform: Platform): Result<List<LiveCategoryGroup>>
-    suspend fun loadCategoryRooms(category: LiveCategory, page: Int = 1): Result<List<LiveRoom>>
+    suspend fun loadExploreRooms(
+        platform: Platform?,
+        page: Int = 1,
+        forceRefresh: Boolean = false
+    ): Result<List<LiveRoom>>
+    suspend fun loadCategories(
+        platform: Platform,
+        forceRefresh: Boolean = false
+    ): Result<List<LiveCategoryGroup>>
+    suspend fun loadCategoryRooms(
+        category: LiveCategory,
+        page: Int = 1,
+        forceRefresh: Boolean = false
+    ): Result<List<LiveRoom>>
     suspend fun searchAllPlatforms(keyword: String, page: Int = 1): Result<Map<Platform, List<LiveRoom>>>
     suspend fun searchPlatform(platform: Platform, keyword: String, page: Int = 1): Result<List<LiveRoom>>
     suspend fun fetchRoomDetail(platform: Platform, roomId: String): Result<LiveRoom>
 
     // --- Library & Persistence Actions ---
-    suspend fun refreshFollowedRooms(): Result<List<LiveRoom>>
+    suspend fun refreshFollowedRooms(force: Boolean = true): Result<List<LiveRoom>>
     fun toggleFollow(room: LiveRoom)
     fun togglePinRoom(platform: Platform, roomId: String)
     fun toggleFavoriteCategory(category: LiveCategory)
@@ -341,15 +352,26 @@ class PreviewStreamUiBridge(
         }
     }
 
-    override suspend fun loadExploreRooms(platform: Platform?, page: Int): Result<List<LiveRoom>> {
+    override suspend fun loadExploreRooms(
+        platform: Platform?,
+        page: Int,
+        forceRefresh: Boolean
+    ): Result<List<LiveRoom>> {
         val list = if (platform == null) exploreRooms else exploreRooms.filter { it.platform == platform }
         return Result.success(if (page == 1) list else emptyList())
     }
 
-    override suspend fun loadCategories(platform: Platform): Result<List<LiveCategoryGroup>> =
+    override suspend fun loadCategories(
+        platform: Platform,
+        forceRefresh: Boolean
+    ): Result<List<LiveCategoryGroup>> =
         Result.success(emptyList())
 
-    override suspend fun loadCategoryRooms(category: LiveCategory, page: Int): Result<List<LiveRoom>> =
+    override suspend fun loadCategoryRooms(
+        category: LiveCategory,
+        page: Int,
+        forceRefresh: Boolean
+    ): Result<List<LiveRoom>> =
         Result.success(emptyList())
 
     override suspend fun searchAllPlatforms(keyword: String, page: Int): Result<Map<Platform, List<LiveRoom>>> =
@@ -380,7 +402,7 @@ class PreviewStreamUiBridge(
         return Result.success(found)
     }
 
-    override suspend fun refreshFollowedRooms(): Result<List<LiveRoom>> =
+    override suspend fun refreshFollowedRooms(force: Boolean): Result<List<LiveRoom>> =
         Result.success(followedRooms.value)
 
     override fun toggleFollow(room: LiveRoom) {

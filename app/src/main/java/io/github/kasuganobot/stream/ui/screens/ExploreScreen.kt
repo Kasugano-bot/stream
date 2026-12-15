@@ -110,7 +110,13 @@ fun ExploreScreen(
 
     var quickActionRoom by remember { mutableStateOf<LiveRoom?>(null) }
 
-    fun loadPage(key: String, platform: Platform?, page: Int, isPullRefresh: Boolean = false) {
+    fun loadPage(
+        key: String,
+        platform: Platform?,
+        page: Int,
+        isPullRefresh: Boolean = false,
+        forceRefresh: Boolean = isPullRefresh
+    ) {
         val existing = buckets[key] ?: FeedBucket()
         if (page == 1 && (existing.isInitialLoading || existing.isRefreshing)) return
         if (page > 1 && (existing.isLoadingMore || !existing.hasMore)) return
@@ -123,7 +129,11 @@ fun ExploreScreen(
         }
 
         scope.launch {
-            val result = bridge.loadExploreRooms(platform = platform, page = page)
+            val result = bridge.loadExploreRooms(
+                platform = platform,
+                page = page,
+                forceRefresh = forceRefresh
+            )
             val prev = buckets[key] ?: FeedBucket()
             result.fold(
                 onSuccess = { fetched ->
@@ -269,7 +279,14 @@ fun ExploreScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                             FilledTonalButton(
-                                onClick = { loadPage(key = currentKey, platform = selectedPlatform, page = 1) }
+                                onClick = {
+                                    loadPage(
+                                        key = currentKey,
+                                        platform = selectedPlatform,
+                                        page = 1,
+                                        forceRefresh = true
+                                    )
+                                }
                             ) {
                                 Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(6.dp))
@@ -348,7 +365,8 @@ fun ExploreScreen(
                                                 loadPage(
                                                     key = currentKey,
                                                     platform = selectedPlatform,
-                                                    page = (bucket.currentPage + 1).coerceAtLeast(1)
+                                                    page = (bucket.currentPage + 1).coerceAtLeast(1),
+                                                    forceRefresh = true
                                                 )
                                             }
                                         ) {
