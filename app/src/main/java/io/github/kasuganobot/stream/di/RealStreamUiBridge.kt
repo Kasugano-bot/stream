@@ -134,7 +134,11 @@ class RealStreamUiBridge(
     )
 
     val playerController = StreamPlayerController(appContext, NetworkClientFactory.streamCallFactory)
-    val streamRecorder = LiveStreamRecorder(appContext, NetworkClientFactory.streamCallFactory)
+    val streamRecorder = LiveStreamRecorder(
+        context = appContext,
+        callFactory = NetworkClientFactory.streamCallFactory,
+        tapProvider = playerController
+    )
 
     override val preferences: StateFlow<AppPreferences> = prefsRepo.preferencesFlow
     override val platformCookies: StateFlow<Map<Platform, String>> = prefsRepo.cookiesFlow
@@ -829,6 +833,7 @@ class RealStreamUiBridge(
         streamResolveJob = null
         stopDanmakuSession()
         if (streamRecorder.isRecording) {
+            streamRecorder.prepareStop()
             appScope.launch(Dispatchers.IO) {
                 streamRecorder.stopRecording()?.let { item ->
                     if (persistedRecordingIds.add(item.id)) {
@@ -1205,6 +1210,7 @@ class RealStreamUiBridge(
         streamResolveJob = null
         stopDanmakuSession()
         if (streamRecorder.isRecording) {
+            streamRecorder.prepareStop()
             appScope.launch(Dispatchers.IO) {
                 streamRecorder.stopRecording()?.let { item ->
                     if (persistedRecordingIds.add(item.id)) {
@@ -1455,6 +1461,7 @@ class RealStreamUiBridge(
         val stream = _liveRoomState.value.stream ?: return
 
         if (streamRecorder.isRecording) {
+            streamRecorder.prepareStop()
             appScope.launch(Dispatchers.IO) {
                 val saved = streamRecorder.stopRecording()
                 if (saved != null && persistedRecordingIds.add(saved.id)) {
