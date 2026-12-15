@@ -18,6 +18,7 @@ import io.github.kasuganobot.stream.platform.kuaishou.KuaishouInitialStateParser
 import io.github.kasuganobot.stream.platform.kuaishou.KuaishouInitialStateParser.stringOrEmpty
 import io.github.kasuganobot.stream.ui.screens.QrCodeGenerator
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -491,7 +492,7 @@ class KuaishouUnitTest {
         val popularities = Collections.synchronizedList(ArrayList<Long>())
         val secondMsgSignal = CompletableDeferred<Boolean>()
 
-        val job = launch(Dispatchers.IO) {
+        val job = launch(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
             client.events.collect { ev ->
                 when (ev) {
                     is DanmakuEvent.Connected -> connected.complete(true)
@@ -1729,7 +1730,7 @@ class KuaishouUnitTest {
                 authStore = ws601Store
             )
             val fallbackMsg = CompletableDeferred<String>()
-            val collectJob = launch(Dispatchers.IO) {
+            val collectJob = launch(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
                 danmaku601.events.collect { ev ->
                     if (ev is DanmakuEvent.Message) {
                         fallbackMsg.complete("${ev.message.userName}:${ev.message.content}")
@@ -1792,7 +1793,7 @@ class KuaishouUnitTest {
             authStore = omittedStore
         )
         val msg1 = CompletableDeferred<String>()
-        val job1 = launch(Dispatchers.IO) {
+        val job1 = launch(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
             clientOmitted.events.collect { ev ->
                 if (ev is DanmakuEvent.Message) msg1.complete(ev.message.content)
             }
@@ -1824,7 +1825,7 @@ class KuaishouUnitTest {
             authStore = omittedStore
         )
         val msg2 = CompletableDeferred<String>()
-        val job2 = launch(Dispatchers.IO) {
+        val job2 = launch(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
             clientBypass.events.collect { ev ->
                 if (ev is DanmakuEvent.Message) msg2.complete(ev.message.content)
             }
