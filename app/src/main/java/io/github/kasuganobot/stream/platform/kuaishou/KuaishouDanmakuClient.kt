@@ -141,10 +141,23 @@ class KuaishouDanmakuClient internal constructor(
             return
         }
 
+        if (authStore?.getAuthHealth(Platform.KUAISHOU)?.hasExpiredAlert == true) {
+            // Fast bypass: skip expired user cookie & WebSocket bootstrap, poll mobile HTTP feed directly
+            runMobileHttpFeedEngine(
+                liveStreamId = liveStreamId,
+                alreadyConnected = false
+            )
+            return
+        }
+
         var hasEmittedConnected = false
-        val rawCookie = KuaishouCookieHelper.sanitizeCookieHeader(
-            authStore?.getCookie(Platform.KUAISHOU)
-        )
+        val resolvedAuth = extractor?.resolveEffectiveUserAuth()
+        val rawStoredCookie = resolvedAuth?.rawStoredCookie
+            ?: authStore?.getCookie(Platform.KUAISHOU).orEmpty()
+        val sanitizedCookie = resolvedAuth?.sanitizedCookie
+            ?: KuaishouCookieHelper.sanitizeCookieHeader(rawStoredCookie)
+        val hasUserAuthCookie = KuaishouCookieHelper.hasAuthenticatedToken(sanitizedCookie)
+
         val prefilledToken = room.extraData["wsToken"]?.trim().orEmpty()
         val prefilledUrls = room.extraData["wsUrls"]
             ?.split(',')
@@ -156,8 +169,20 @@ class KuaishouDanmakuClient internal constructor(
             prefilledToken.isNotEmpty() && prefilledUrls.isNotEmpty() ->
                 WsBootstrapInfo(token = prefilledToken, wsUrls = prefilledUrls)
 
-            KuaishouCookieHelper.hasAuthenticatedToken(rawCookie) ->
-                fetchWebSocketInfoOrNull(liveStreamId, rawCookie)
+            hasUserAuthCookie -> {
+                when (val fetchResult = fetchWebSocketInfo(liveStreamId, sanitizedCookie)) {
+                    is WsInfoFetchResult.Success -> fetchResult.info
+                    is WsInfoFetchResult.ServerOmitted -> {
+                        authStore?.notifyAuthAnomaly(
+                            Platform.KUAISHOU,
+                            rawStoredCookie,
+                            KuaishouExtractor.AUTH_ANOMALY_REASON_DEGRADED
+                        )
+                        null
+                    }
+                    is WsInfoFetchResult.TransientFailure -> null
+                }
+            }
 
             else -> null
         }
@@ -168,6 +193,13 @@ class KuaishouDanmakuClient internal constructor(
             }
             if (!running.get() || !currentCoroutineContext().isActive) return
             if (wsOutcome == WsSessionOutcome.STOPPED_BY_CLIENT) return
+            if (wsOutcome == WsSessionOutcome.AUTH_REJECTED_601 && hasUserAuthCookie) {
+                authStore?.notifyAuthAnomaly(
+                    Platform.KUAISHOU,
+                    rawStoredCookie,
+                    KuaishouExtractor.AUTH_ANOMALY_REASON_DEGRADED
+                )
+            }
             // On WS handshake failure, token rejection (601), or drop without fresh token,
             // fall through seamlessly to Engine B (Mobile Incremental HTTP Feed)!
         }
@@ -198,10 +230,16 @@ class KuaishouDanmakuClient internal constructor(
         }
     }
 
-    private suspend fun fetchWebSocketInfoOrNull(
+    private sealed interface WsInfoFetchResult {
+        data class Success(val info: WsBootstrapInfo) : WsInfoFetchResult
+        data object ServerOmitted : WsInfoFetchResult
+        data object TransientFailure : WsInfoFetchResult
+    }
+
+    private suspend fun fetchWebSocketInfo(
         liveStreamId: String,
         sanitizedCookie: String
-    ): WsBootstrapInfo? {
+    ): WsInfoFetchResult {
         val roomIdForReferer = room.realRoomId.ifBlank { room.roomId }
         val encodedStreamId = URLEncoder.encode(liveStreamId, Charsets.UTF_8.name())
         val url = "${liveBaseUrl.trimEnd('/')}/live_api/liveroom/websocketinfo" +
@@ -219,20 +257,34 @@ class KuaishouDanmakuClient internal constructor(
         }
 
         return try {
-            val bodyText = withContext(Dispatchers.IO) {
+            val (code, bodyText) = withContext(Dispatchers.IO) {
                 httpClient.newCall(reqBuilder.build()).execute().use { resp ->
-                    if (!resp.isSuccessful) return@use ""
+                    val statusCode = resp.code
+                    if (statusCode !in 200..299) {
+                        return@use statusCode to ""
+                    }
                     val bytes = resp.body.bytes()
-                    if (bytes.size > MAX_DANMAKU_HTTP_BYTES) return@use ""
-                    String(bytes, Charsets.UTF_8)
+                    if (bytes.size > MAX_DANMAKU_HTTP_BYTES) return@use statusCode to ""
+                    statusCode to String(bytes, Charsets.UTF_8)
                 }
             }
-            if (bodyText.isBlank()) return null
-            parseWebSocketInfoJson(bodyText)
+            if (code == 401 || code == 403) {
+                return WsInfoFetchResult.ServerOmitted
+            }
+            if (code !in 200..299) {
+                return WsInfoFetchResult.TransientFailure
+            }
+            if (bodyText.isBlank()) return WsInfoFetchResult.ServerOmitted
+            val parsed = parseWebSocketInfoJson(bodyText)
+            if (parsed != null) {
+                WsInfoFetchResult.Success(parsed)
+            } else {
+                WsInfoFetchResult.ServerOmitted
+            }
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Throwable) {
-            null
+            WsInfoFetchResult.TransientFailure
         }
     }
 
@@ -242,6 +294,7 @@ class KuaishouDanmakuClient internal constructor(
 
     private enum class WsSessionOutcome {
         STOPPED_BY_CLIENT,
+        AUTH_REJECTED_601,
         FALLBACK_TO_HTTP_FEED
     }
 
@@ -312,12 +365,17 @@ class KuaishouDanmakuClient internal constructor(
                         }
 
                         is KuaishouDanmakuCodec.DecodedWsPacket.ErrorPacket -> {
-                            // code 601 = token invalid/expired -> fall back to mobile HTTP feed
+                            // code 601 = token invalid/expired -> report auth degradation & fall back to mobile HTTP feed
+                            val errOutcome = if (packet.error.code == WS_ERROR_CODE_TOKEN_INVALID) {
+                                WsSessionOutcome.AUTH_REJECTED_601
+                            } else {
+                                WsSessionOutcome.FALLBACK_TO_HTTP_FEED
+                            }
+                            termination.complete(errOutcome)
                             try {
                                 webSocket.close(1000, "WS Error ${packet.error.code}")
                             } catch (_: Throwable) {
                             }
-                            termination.complete(WsSessionOutcome.FALLBACK_TO_HTTP_FEED)
                         }
 
                         is KuaishouDanmakuCodec.DecodedWsPacket.FeedPacket -> {
@@ -368,8 +426,10 @@ class KuaishouDanmakuClient internal constructor(
             if (!opened) return WsSessionOutcome.STOPPED_BY_CLIENT
 
             val outcome = termination.await()
-            if (outcome == WsSessionOutcome.STOPPED_BY_CLIENT) {
-                return WsSessionOutcome.STOPPED_BY_CLIENT
+            if (outcome == WsSessionOutcome.STOPPED_BY_CLIENT ||
+                outcome == WsSessionOutcome.AUTH_REJECTED_601
+            ) {
+                return outcome
             }
             // Try next wsUrl if available before falling back to mobile HTTP feed
         }
@@ -552,6 +612,7 @@ class KuaishouDanmakuClient internal constructor(
         private const val DEDUP_RING_CAPACITY = 256
         private const val DEFAULT_PULL_CYCLE_SEC = 3
         private const val MAX_DANMAKU_HTTP_BYTES = 2 * 1024 * 1024
+        private const val WS_ERROR_CODE_TOKEN_INVALID = 601
 
         private const val MIN_VALID_EPOCH_MS = 946_684_800_000L // 2000-01-01
         private const val MAX_VALID_EPOCH_MS = 4_102_444_800_000L // 2100-01-01

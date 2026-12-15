@@ -3,6 +3,7 @@ package io.github.kasuganobot.stream.platform.kuaishou
 import okhttp3.Headers
 import okhttp3.Response
 import java.net.URLDecoder
+import java.net.URLEncoder
 import java.security.SecureRandom
 
 /**
@@ -25,9 +26,31 @@ object KuaishouCookieHelper {
     const val KUAISHOU_LIVE_ORIGIN = "https://live.kuaishou.com"
     const val KUAISHOU_LIVE_REFERER = "https://live.kuaishou.com/"
 
+    const val COOKIE_KEY_LIVE_WEB_ST = "kuaishou.live.web_st"
+    const val COOKIE_KEY_LIVE_WEB_PH = "kuaishou.live.web_ph"
+    const val COOKIE_KEY_PASS_TOKEN = "passToken"
+
+    const val DEFAULT_CLIENT_ID = "3"
+    const val DEFAULT_CLIENT_KEY = "65890b29"
+    const val DEFAULT_KPN = "GAME_ZONE"
+
     private val AUTH_TOKEN_KEYS = listOf(
-        "kuaishou.live.web_st",
-        "passToken"
+        COOKIE_KEY_LIVE_WEB_ST,
+        COOKIE_KEY_PASS_TOKEN
+    )
+
+    private val COOKIE_ATTR_NAMES = setOf(
+        "path",
+        "domain",
+        "expires",
+        "max-age",
+        "secure",
+        "httponly",
+        "samesite",
+        "priority",
+        "partitioned",
+        "version",
+        "comment"
     )
 
     private val USER_ID_KEYS = listOf(
@@ -58,20 +81,28 @@ object KuaishouCookieHelper {
 
     /**
      * Parses semicolon-separated `k=v` cookie pairs into an insertion-ordered map,
-     * stripping CR/LF and skipping malformed or deleted entries.
+     * stripping accidental `Cookie:` prefix, CR/LF, HTTP `Set-Cookie` attributes, and deleted entries.
      */
     fun parseCookieMap(rawCookie: String?): LinkedHashMap<String, String> {
         val map = LinkedHashMap<String, String>()
         if (rawCookie.isNullOrBlank()) return map
-        val cleaned = rawCookie.replace('\r', ';').replace('\n', ';')
+        val cleaned = rawCookie
+            .replace('\r', ';')
+            .replace('\n', ';')
+            .trim()
+            .removePrefix("Cookie:")
+            .removePrefix("cookie:")
+            .trim()
+        if (cleaned.isEmpty()) return map
         for (segment in cleaned.split(';')) {
             val trimmed = segment.trim()
             if (trimmed.isEmpty()) continue
             val eqIdx = trimmed.indexOf('=')
             if (eqIdx <= 0) continue
             val key = trimmed.substring(0, eqIdx).trim()
+            if (key.isEmpty() || key.lowercase() in COOKIE_ATTR_NAMES) continue
             val value = trimmed.substring(eqIdx + 1).trim()
-            if (key.isEmpty() || value.isEmpty() || value.equals("deleted", ignoreCase = true)) {
+            if (value.isEmpty() || value.equals("deleted", ignoreCase = true)) {
                 continue
             }
             if (isValidHeaderToken(key) && isValidCookieValue(value)) {
@@ -112,6 +143,28 @@ object KuaishouCookieHelper {
     }
 
     /**
+     * Checks whether [rawCookie] carries a non-empty value for [targetKey] (excluding `deleted`/`null`).
+     */
+    fun hasNonEmptyToken(rawCookie: String?, targetKey: String): Boolean {
+        if (rawCookie.isNullOrBlank() || targetKey.isBlank()) return false
+        val map = parseCookieMap(rawCookie)
+        if (map.isEmpty()) return false
+        return map.entries.any { (k, v) ->
+            val cleaned = v.trim().trim('"').trim()
+            k.equals(targetKey, ignoreCase = true) &&
+                cleaned.isNotEmpty() &&
+                !cleaned.equals("deleted", ignoreCase = true) &&
+                !cleaned.equals("null", ignoreCase = true)
+        }
+    }
+
+    fun hasLiveWebSt(rawCookie: String?): Boolean =
+        hasNonEmptyToken(rawCookie, COOKIE_KEY_LIVE_WEB_ST)
+
+    fun hasPassToken(rawCookie: String?): Boolean =
+        hasNonEmptyToken(rawCookie, COOKIE_KEY_PASS_TOKEN)
+
+    /**
      * Checks whether [rawCookie] carries an authenticated Kuaishou web session token
      * (`kuaishou.live.web_st` or master SSO `passToken`).
      */
@@ -129,6 +182,18 @@ object KuaishouCookieHelper {
             }
         }
     }
+
+    /**
+     * Percent-encodes a display string (e.g. `userName`) so UTF-8 characters, spaces, and semicolons
+     * can be safely persisted as a synthetic `Cookie` pair and losslessly decoded back.
+     */
+    fun encodeCookieComponent(raw: String): String =
+        URLEncoder.encode(raw.trim(), Charsets.UTF_8.name()).replace("+", "%20")
+
+    fun decodeCookieComponent(raw: String): String =
+        runCatching {
+            URLDecoder.decode(raw.replace("+", "%2B"), Charsets.UTF_8.name()).trim()
+        }.getOrDefault(raw.trim())
 
     /**
      * Extracts the logged-in Kuaishou numeric/string `userId` from [rawCookie], or `""` when absent.
@@ -150,22 +215,70 @@ object KuaishouCookieHelper {
     }
 
     /**
-     * Extracts a human-readable user summary (decoded nickname or `UID: <userId>`) from [rawCookie].
+     * Extracts URL-decoded display nickname from [rawCookie], prioritizing synthetic `userName`.
+     */
+    fun extractDecodedNickname(rawCookie: String?): String {
+        if (rawCookie.isNullOrBlank()) return ""
+        for (nickKey in NICKNAME_KEYS) {
+            val rawNick = getCookieValue(rawCookie, nickKey)?.trim().orEmpty()
+            if (rawNick.isNotEmpty() &&
+                !rawNick.equals("null", ignoreCase = true) &&
+                !rawNick.equals("undefined", ignoreCase = true) &&
+                !rawNick.equals("deleted", ignoreCase = true)
+            ) {
+                val decoded = decodeCookieComponent(rawNick)
+                if (decoded.isNotEmpty() &&
+                    !decoded.equals("null", ignoreCase = true) &&
+                    !decoded.equals("undefined", ignoreCase = true)
+                ) {
+                    return decoded
+                }
+            }
+        }
+        return ""
+    }
+
+    /**
+     * Extracts a human-readable user summary (decoded `userName` nickname or `UID: <userId>`) from [rawCookie].
      */
     fun extractUserSummary(rawCookie: String?): String {
         if (rawCookie.isNullOrBlank()) return ""
-        for (nickKey in NICKNAME_KEYS) {
-            val rawNick = getCookieValue(rawCookie, nickKey)
-            if (!rawNick.isNullOrBlank()) {
-                val decoded = runCatching {
-                    URLDecoder.decode(rawNick.replace("+", "%2B"), Charsets.UTF_8.name()).trim()
-                }.getOrDefault(rawNick.trim())
-                if (decoded.isNotEmpty()) return decoded
-            }
-        }
+        val decodedNick = extractDecodedNickname(rawCookie)
+        if (decodedNick.isNotEmpty()) return decodedNick
         val uid = extractUserId(rawCookie)
         if (uid.isNotEmpty()) return "UID: $uid"
         return if (hasAuthenticatedToken(rawCookie)) "快手已登录用户" else ""
+    }
+
+    /**
+     * Populates missing base Kuaishou Live PC environment cookies
+     * (`did`, `didv`, `clientid=3`, `client_key=65890b29`, `kpn=GAME_ZONE`) onto [targetMap].
+     */
+    fun ensureBaseEnvironmentCookies(
+        targetMap: MutableMap<String, String>,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        fun hasKey(name: String): Boolean =
+            targetMap.entries.any { (k, v) -> k.equals(name, ignoreCase = true) && v.isNotBlank() }
+
+        if (!hasKey("did")) {
+            val (did, didv) = generateSyntheticDidPair(nowMs)
+            targetMap["did"] = did
+            if (!hasKey("didv")) {
+                targetMap["didv"] = didv
+            }
+        } else if (!hasKey("didv")) {
+            targetMap["didv"] = nowMs.toString()
+        }
+        if (!hasKey("clientid")) {
+            targetMap["clientid"] = DEFAULT_CLIENT_ID
+        }
+        if (!hasKey("client_key")) {
+            targetMap["client_key"] = DEFAULT_CLIENT_KEY
+        }
+        if (!hasKey("kpn")) {
+            targetMap["kpn"] = DEFAULT_KPN
+        }
     }
 
     /**
