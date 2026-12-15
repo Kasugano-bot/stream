@@ -32,6 +32,8 @@ description: "PureStream (流光直播) 项目工程索引、分支生命周期�
 | `platform/douyu/` | 零 JS 白盒密钥 MD5 链、Cookie 卫生与 3 段 JWT 过期校验、`scdn*` P2P 自动驱逐、游客高码率回退与原生 TCP 小端 STT 弹幕。 | `platform/douyu/` |
 | `platform/douyin/` | 零 JS 国密 SM3 + 降序乘法 RC4 `ABogusV2`（`dhzx`）、`ttwid` 自举、`web/enter` + 零 Cookie H5 `reflow` 双通道解析、虚标原画去重、40 行纯算法 WebSocket Protobuf 弹幕与 `login.douyin.com` P-256 官方纯 HTTP 扫码登录。 | `platform/douyin/` |
 | `platform/kuaishou/` | 平衡括号 `__INITIAL_STATE__` 解析、防频控单次访问 30 分钟访客 `did` 会话与 1.2s SSR 节流、最高 8M H.264 多 CDN + 网宿 HLS `sidc` 修复、WebSocket Protobuf（含 AES-128-CBC）+ 移动增量 Feed 双引擎弹幕与 `id.kuaishou.com` 4s 长轮询官方扫码登录。 | `platform/kuaishou/` |
+| `platform/twitch/` | 100% 免登录双公开 `Client-Id` Raw GraphQL、`popout` 零前贴片播放令牌、`usher/v2` `av1,h265,h264` 不封顶多编码（4K/2K/1080p60）HLS 原画解析与匿名 `justinfan` IRCv3 WebSocket 弹幕。 | `platform/twitch/` |
+| `platform/kick/` | 100% 免登录双通道发现、`search.kick.com` 聚合搜索、AWS IVS `chunked` 无损 Source 原画不封顶 HLS 解析与 2026 `realtime/connection` 动态密钥协商 Pusher WebSocket 弹幕。 | `platform/kick/` |
 | `player/` | Media3 `StreamPlayerController`（2s 双模卡顿自愈、通话 `AudioFocus` 暂挂与挂断追直播边沿、HLS/FLV `1.04x` 锁音高无感追帧）、`LiveVideoSurface`（`SurfaceView` HWC 零拷贝叠加层 + `COVER` `TextureView` 回退）、`LivePlaybackService`（Android 16/17 `mediaPlayback` 前台服务）、`SeamlessFlvRenewalDataSource` + `FlvTagSplicer`（首段 Tag 对齐与带内 `SPS/PPS` 拼接）。 | `player/` |
 | `danmaku/` | `DanmakuSpriteCache`（12MB 字节上限预烘焙 `ImageBitmap` 精灵缓存）、`DanmakuLaneAllocator`（纯 Kotlin 对象池、满轨 O(1) 短路与刷屏合并）、`DanmakuStage`（单次 Quad Blit、固定弹幕零 VSYNC 空转与空闲 0% CPU 挂起）。 | `danmaku/` |
 | `recorder/` | `LiveStreamRecorder` 与 `HlsPlaylistParser`（HTTP-FLV 跨续期帧对齐单文件录制、HLS TS/fMP4 分片去重录制）。 | `recorder/` |
