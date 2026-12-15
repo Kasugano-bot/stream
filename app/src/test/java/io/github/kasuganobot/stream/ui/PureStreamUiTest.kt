@@ -11,7 +11,6 @@ import io.github.kasuganobot.stream.core.model.RecordingState
 import io.github.kasuganobot.stream.core.model.RoomInputParser
 import io.github.kasuganobot.stream.core.model.ThemeModePreference
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
-import io.github.kasuganobot.stream.platform.douyin.DouyinCrypto
 import io.github.kasuganobot.stream.platform.kuaishou.KuaishouCookieHelper
 import io.github.kasuganobot.stream.ui.components.UiFormatters
 import io.github.kasuganobot.stream.ui.screens.ChatAutoScrollLogic
@@ -101,11 +100,14 @@ class PureStreamUiTest {
         assertEquals("https://passport.bilibili.com/h5-app/passport/login", PlatformWebLoginHelper.loginUrlFor(Platform.BILIBILI))
         assertEquals("https://www.huya.com/", PlatformWebLoginHelper.loginUrlFor(Platform.HUYA))
         assertEquals("https://passport.douyu.com/index/login", PlatformWebLoginHelper.loginUrlFor(Platform.DOUYU))
-        assertEquals("https://live.douyin.com/", PlatformWebLoginHelper.loginUrlFor(Platform.DOUYIN))
+        assertEquals(
+            "https://www.douyin.com/login_page?service=https%3A%2F%2Flive.douyin.com%2F",
+            PlatformWebLoginHelper.loginUrlFor(Platform.DOUYIN)
+        )
         assertTrue(PlatformWebLoginHelper.loginUrlFor(Platform.KUAISHOU).startsWith("https://passport.kuaishou.com/pc/account/login/"))
 
         assertEquals(NetworkClientFactory.DESKTOP_CHROME_UA, PlatformWebLoginHelper.userAgentFor(Platform.HUYA))
-        assertEquals(DouyinCrypto.DOUYIN_USER_AGENT, PlatformWebLoginHelper.userAgentFor(Platform.DOUYIN))
+        assertEquals(NetworkClientFactory.MOBILE_ANDROID_UA, PlatformWebLoginHelper.userAgentFor(Platform.DOUYIN))
         assertEquals(KuaishouCookieHelper.KUAISHOU_DESKTOP_UA, PlatformWebLoginHelper.userAgentFor(Platform.KUAISHOU))
         assertEquals(NetworkClientFactory.MOBILE_ANDROID_UA, PlatformWebLoginHelper.userAgentFor(Platform.BILIBILI))
         assertEquals(NetworkClientFactory.MOBILE_ANDROID_UA, PlatformWebLoginHelper.userAgentFor(Platform.DOUYU))
@@ -114,8 +116,17 @@ class PureStreamUiTest {
         assertTrue(PlatformWebLoginHelper.cookieProbeUrlsFor(Platform.HUYA).contains("https://lgn.huya.com"))
         assertTrue(PlatformWebLoginHelper.cookieProbeUrlsFor(Platform.HUYA).contains("https://udblgn.huya.com"))
         assertTrue(PlatformWebLoginHelper.cookieProbeUrlsFor(Platform.DOUYU).contains("https://passport.douyu.com"))
-        assertTrue(PlatformWebLoginHelper.cookieProbeUrlsFor(Platform.DOUYIN).contains("https://live.douyin.com"))
-        assertTrue(PlatformWebLoginHelper.cookieProbeUrlsFor(Platform.DOUYIN).contains("https://sso.douyin.com"))
+        assertEquals(
+            listOf(
+                "https://douyin.com",
+                "https://www.douyin.com",
+                "https://live.douyin.com",
+                "https://login.douyin.com",
+                "https://sso.douyin.com",
+                "https://passport.douyin.com"
+            ),
+            PlatformWebLoginHelper.cookieProbeUrlsFor(Platform.DOUYIN)
+        )
         assertTrue(PlatformWebLoginHelper.cookieProbeUrlsFor(Platform.KUAISHOU).contains("https://live.kuaishou.com"))
         assertTrue(PlatformWebLoginHelper.cookieProbeUrlsFor(Platform.KUAISHOU).contains("https://passport.kuaishou.com"))
 
@@ -765,5 +776,134 @@ class PureStreamUiTest {
         assertTrue(kuaishouRoom.matchesRouteRoomId(Platform.KUAISHOU, "KPL704668133"))
         assertTrue(kuaishouRoom.matchesRouteRoomId(Platform.KUAISHOU, "v.kuaishou.com:2y3z4A"))
         assertFalse(kuaishouRoom.matchesRouteRoomId(Platform.KUAISHOU, "  "))
+    }
+
+    @Test
+    fun shouldDefaultToWebLoginSelectsMobileDirectLoginOnlyForDouyinOnPhones() {
+        for (phoneWidthDp in listOf(360, 411, 599)) {
+            assertTrue(
+                "Douyin on phone ($phoneWidthDp dp) should default to built-in mobile WebView login",
+                PlatformWebLoginHelper.shouldDefaultToWebLogin(Platform.DOUYIN, phoneWidthDp)
+            )
+            assertFalse(PlatformWebLoginHelper.shouldDefaultToWebLogin(Platform.BILIBILI, phoneWidthDp))
+            assertFalse(PlatformWebLoginHelper.shouldDefaultToWebLogin(Platform.HUYA, phoneWidthDp))
+            assertFalse(PlatformWebLoginHelper.shouldDefaultToWebLogin(Platform.DOUYU, phoneWidthDp))
+            assertFalse(PlatformWebLoginHelper.shouldDefaultToWebLogin(Platform.KUAISHOU, phoneWidthDp))
+        }
+
+        for (tabletWidthDp in listOf(600, 840)) {
+            for (platform in Platform.entries) {
+                assertFalse(
+                    "Large screen ($tabletWidthDp dp) for $platform should keep QR scan as default",
+                    PlatformWebLoginHelper.shouldDefaultToWebLogin(platform, tabletWidthDp)
+                )
+            }
+        }
+    }
+
+    @Test
+    fun extractAuthFingerprintAndAutoCompleteWebLoginHandleFreshUnchangedAndSwitchedSessions() {
+        // Unauthenticated / guest / deleted cookies produce empty fingerprint across all platforms
+        assertEquals("", PlatformWebLoginHelper.extractAuthFingerprint(Platform.DOUYIN, ""))
+        assertEquals("", PlatformWebLoginHelper.extractAuthFingerprint(Platform.DOUYIN, "ttwid=1%7Cguest; sessionid=deleted"))
+        assertEquals("", PlatformWebLoginHelper.extractAuthFingerprint(Platform.BILIBILI, "buvid3=guest; SESSDATA=deleted; DedeUserID=123"))
+        assertEquals("", PlatformWebLoginHelper.extractAuthFingerprint(Platform.HUYA, "yyuid=102938; guid=device_only"))
+        assertEquals("", PlatformWebLoginHelper.extractAuthFingerprint(Platform.DOUYU, "acf_auth=deleted"))
+        assertEquals("", PlatformWebLoginHelper.extractAuthFingerprint(Platform.KUAISHOU, "did=web_123; passToken=deleted"))
+
+        // Canonical sorted lowercase core-auth fingerprints ignore volatile anti-bot / tracking cookies
+        assertEquals(
+            "dedeuserid=987654;sessdata=bili_sess_1",
+            PlatformWebLoginHelper.extractAuthFingerprint(
+                Platform.BILIBILI,
+                "buvid3=abc; SESSDATA=bili_sess_1; bili_jct=csrf_1; DedeUserID=987654"
+            )
+        )
+        assertEquals(
+            "udb_biztoken=huya_tok_1;yyuid=102938",
+            PlatformWebLoginHelper.extractAuthFingerprint(
+                Platform.HUYA,
+                "guid=dev_1; YYUID=102938; udb_biztoken=huya_tok_1; udb_cred=deleted"
+            )
+        )
+        assertEquals(
+            "acf_auth=douyu_tok_1;acf_uid=5566",
+            PlatformWebLoginHelper.extractAuthFingerprint(
+                Platform.DOUYU,
+                "dy_did=dev_1; acf_uid=5566; ACF_AUTH=douyu_tok_1"
+            )
+        )
+        assertEquals(
+            "sessionid=dy_sess_a;sid_tt=dy_sid_a;uid_tt=10001",
+            PlatformWebLoginHelper.extractAuthFingerprint(
+                Platform.DOUYIN,
+                "ttwid=1%7Cguest_v1; msToken=ms_v1; UID_TT=10001; SessionId=dy_sess_a; sid_tt=dy_sid_a; sessionid_ss=deleted"
+            )
+        )
+        assertEquals(
+            "kuaishou.live.web_st=ks_st_1;userid=778899",
+            PlatformWebLoginHelper.extractAuthFingerprint(
+                Platform.KUAISHOU,
+                "did=web_1234; UserId=778899; kuaishou.live.web_st=ks_st_1; didv=1750000"
+            )
+        )
+
+        // Scenario 1: Unauthenticated / guest -> New login => auto-completes (true)
+        assertTrue(
+            PlatformWebLoginHelper.shouldAutoCompleteWebLogin(
+                platform = Platform.DOUYIN,
+                initialCookie = "",
+                currentCookie = "ttwid=1%7Cg; sessionid=dy_fresh_token; uid_tt=10001"
+            )
+        )
+        assertTrue(
+            PlatformWebLoginHelper.shouldAutoCompleteWebLogin(
+                platform = Platform.DOUYIN,
+                initialCookie = "ttwid=1%7Cg; __ac_nonce=06789; sessionid=deleted",
+                currentCookie = "ttwid=1%7Cg; __ac_nonce=06789; sid_tt=dy_fresh_sid"
+            )
+        )
+        assertTrue(
+            PlatformWebLoginHelper.shouldAutoCompleteWebLogin(
+                platform = Platform.BILIBILI,
+                initialCookie = "buvid3=guest_only",
+                currentCookie = "buvid3=guest_only; SESSDATA=bili_new; DedeUserID=667788"
+            )
+        )
+
+        // Scenario 2: Already logged in & core auth session unchanged (even if volatile tokens rotate) => does NOT auto-dismiss (false)
+        val initialLoggedInDouyin =
+            "ttwid=ttwid_old; msToken=ms_old; __ac_signature=sig_old; sessionid=dy_user_a; sid_tt=dy_sid_a; uid_tt=10001"
+        val refreshedSameSessionDouyin =
+            "ttwid=ttwid_new; msToken=ms_new; __ac_signature=sig_new; SESSIONID=dy_user_a; sid_tt=dy_sid_a; uid_tt=10001"
+        assertFalse(
+            "Opening WebView with an existing session must not prematurely auto-close before account switch",
+            PlatformWebLoginHelper.shouldAutoCompleteWebLogin(
+                platform = Platform.DOUYIN,
+                initialCookie = initialLoggedInDouyin,
+                currentCookie = refreshedSameSessionDouyin
+            )
+        )
+
+        // Scenario 3: Already logged in -> Switched to a new account token => auto-completes (true)
+        val switchedAccountDouyin =
+            "ttwid=ttwid_new; sessionid=dy_user_b; sid_tt=dy_sid_b; uid_tt=20002"
+        assertTrue(
+            "Switching to a new account inside WebView must trigger auto-completion",
+            PlatformWebLoginHelper.shouldAutoCompleteWebLogin(
+                platform = Platform.DOUYIN,
+                initialCookie = initialLoggedInDouyin,
+                currentCookie = switchedAccountDouyin
+            )
+        )
+
+        // Scenario 4: Already logged in -> Logged out in WebView => does NOT auto-complete (false)
+        assertFalse(
+            PlatformWebLoginHelper.shouldAutoCompleteWebLogin(
+                platform = Platform.DOUYIN,
+                initialCookie = initialLoggedInDouyin,
+                currentCookie = "ttwid=ttwid_new; sessionid=deleted; sid_tt=deleted"
+            )
+        )
     }
 }
