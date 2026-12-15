@@ -211,12 +211,22 @@ class DouyuExtractor internal constructor(
                 .build()
                 .toString()
 
-            val root = executeGetJson(
+            var root = executeGetJson(
                 url = url,
                 referer = "https://www.douyu.com/search/",
                 cookie = auth.cookieHeader
             )
-            val error = root.intField("error") ?: root.intField("code") ?: 0
+            var error = root.intField("error") ?: root.intField("code") ?: 0
+            if (error == 1 && trimmed.isNotEmpty()) {
+                // Guard against transient Douyu edge gateway glitch dropping query params on cold connection
+                kotlinx.coroutines.delay(150L)
+                root = executeGetJson(
+                    url = url,
+                    referer = "https://www.douyu.com/search/",
+                    cookie = auth.cookieHeader
+                )
+                error = root.intField("error") ?: root.intField("code") ?: 0
+            }
             if (error != 0) {
                 throw IOException("Douyu searchShow failed with error=$error msg=${root.stringField("msg")}")
             }
