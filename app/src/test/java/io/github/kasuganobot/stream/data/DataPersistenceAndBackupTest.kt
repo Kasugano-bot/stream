@@ -446,4 +446,41 @@ class DataPersistenceAndBackupTest {
         assertEquals(listOf(douyinCat, kuaishouCat), targetLib.favoriteCategories.value)
         assertEquals(listOf("douyin:954422906607"), targetLib.watchHistory.value.map { it.uniqueKey })
     }
+
+    @Test
+    fun `UserLibraryRepository matches case-insensitive principalIds and never collides offline zero realRoomIds`() = runBlocking {
+        val lib = createLibraryRepo("case_and_zero_id_lib.preferences_pb")
+        lib.awaitLoaded()
+
+        val ksRoomLower = LiveRoom(
+            platform = Platform.KUAISHOU,
+            roomId = "3xabtjri8u2svtg",
+            realRoomId = "3xabtjri8u2svtg",
+            title = "快手小写房间",
+            streamerName = "主播A"
+        )
+        lib.toggleFollow(ksRoomLower)
+        assertTrue(lib.isFollowed(Platform.KUAISHOU, "3XABTJRI8U2SVTG"))
+
+        val offlineDouyinA = LiveRoom(
+            platform = Platform.DOUYIN,
+            roomId = "11111111",
+            realRoomId = "0",
+            title = "离线主播A",
+            streamerName = "A",
+            status = LiveStatus.OFFLINE
+        )
+        val offlineDouyinB = LiveRoom(
+            platform = Platform.DOUYIN,
+            roomId = "22222222",
+            realRoomId = "0",
+            title = "离线主播B",
+            streamerName = "B",
+            status = LiveStatus.OFFLINE
+        )
+        lib.toggleFollow(offlineDouyinA)
+        assertEquals(false, lib.isFollowed(Platform.DOUYIN, "22222222"))
+        lib.toggleFollow(offlineDouyinB)
+        assertEquals(3, lib.followedRooms.value.size)
+    }
 }
