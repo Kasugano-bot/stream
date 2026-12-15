@@ -453,7 +453,7 @@ class FlvTagSplicer(
 
     fun beginContinuationSegment() {
         if (!headerWritten && pendingHeaderBytes != null) {
-            if (headerProbeTags.isNotEmpty()) {
+            if (probeNonSeqMediaTagCount > 0) {
                 val deferred = deferredFlushBuffer ?: ByteArrayOutputStream()
                 deferredFlushBuffer = null
                 flushPendingHeader(deferred)
@@ -462,6 +462,13 @@ class FlvTagSplicer(
                 }
             } else {
                 resetHeaderProbeState()
+            }
+        } else if (headerWritten && normalizer != null && !normalizer.decided && normalizer.pendingTags.isNotEmpty()) {
+            val deferred = deferredFlushBuffer ?: ByteArrayOutputStream()
+            deferredFlushBuffer = null
+            flushPendingHeader(deferred)
+            if (deferred.size() > 0) {
+                deferredFlushBuffer = deferred
             }
         }
         demuxer.reset()
@@ -950,7 +957,7 @@ class FlvTagSplicer(
         private const val FLV_HEADER_FLAGS_AV = FLV_HEADER_FLAG_VIDEO or FLV_HEADER_FLAG_AUDIO
         private const val HEADER_PROBE_MAX_SINGLE_TRACK_FRAMES = 8
         private const val HEADER_PROBE_MAX_SPAN_MS = 250L
-        private const val HEADER_PROBE_MAX_BYTES = 512 * 1024
+        private const val HEADER_PROBE_MAX_BYTES = 2 * 1024 * 1024
 
         private const val CONTINUOUS_AHEAD_WINDOW_MS = 12_000L
         private const val OVERLAP_WINDOW_MS = 10_000L

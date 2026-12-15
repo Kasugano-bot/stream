@@ -52,6 +52,7 @@ import io.github.kasuganobot.stream.player.StreamPlayerController
 import io.github.kasuganobot.stream.recorder.LiveStreamRecorder
 import io.github.kasuganobot.stream.ui.DisplayRefreshPolicy
 import io.github.kasuganobot.stream.ui.LiveRoomUiState
+import io.github.kasuganobot.stream.ui.LiveStreamTelemetryUi
 import io.github.kasuganobot.stream.ui.StreamUiBridge
 import io.github.kasuganobot.stream.ui.UiUpdateState
 import io.github.kasuganobot.stream.updater.GithubReleaseUpdater
@@ -123,6 +124,9 @@ class RealStreamUiBridge(
 
     private val _liveChatMessages = MutableStateFlow<List<DanmakuMessage>>(emptyList())
     override val liveChatMessages: StateFlow<List<DanmakuMessage>> = _liveChatMessages.asStateFlow()
+
+    private val _streamTelemetry = MutableStateFlow(LiveStreamTelemetryUi())
+    override val streamTelemetry: StateFlow<LiveStreamTelemetryUi> = _streamTelemetry.asStateFlow()
 
     private val _isCinemaVideoOnly = MutableStateFlow(false)
     private val _isDanmakuActivelyAnimating = MutableStateFlow(false)
@@ -337,6 +341,16 @@ class RealStreamUiBridge(
         appScope.launch {
             playerController.sleepTimerRemainingSec.collect { rem ->
                 _liveRoomState.update { it.copy(sleepTimerRemainingSec = rem) }
+            }
+        }
+        appScope.launch {
+            playerController.streamTelemetry.collect { sample ->
+                _streamTelemetry.value = LiveStreamTelemetryUi(
+                    mediaBitrateBps = sample.mediaBitrateBps,
+                    networkBytesPerSec = sample.networkBytesPerSec,
+                    renderedFps = sample.renderedFps,
+                    hasSample = sample.hasSample
+                )
             }
         }
         appScope.launch {
@@ -776,6 +790,7 @@ class RealStreamUiBridge(
             _isDanmakuActivelyAnimating.value = false
         }
         _activeVideoFps.value = 0f
+        _streamTelemetry.value = LiveStreamTelemetryUi()
         _liveChatMessages.value = emptyList()
 
         _liveRoomState.value = LiveRoomUiState(
@@ -1114,6 +1129,7 @@ class RealStreamUiBridge(
         _isDanmakuActivelyAnimating.value = false
         _activeVideoFps.value = 0f
         _videoBoundsInWindow.value = null
+        _streamTelemetry.value = LiveStreamTelemetryUi()
         _liveChatMessages.value = emptyList()
         _liveRoomState.value = LiveRoomUiState(decodeMode = preferences.value.decodeMode)
     }

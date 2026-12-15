@@ -65,7 +65,10 @@ class DouyuLiveNetworkTest {
         // 4. Room detail: betard/$roomId + vanity ID resolution
         val detail = extractor.getRoomDetail(firstRoom.realRoomId).getOrThrow()
         assertEquals(firstRoom.realRoomId, detail.realRoomId)
-        assertEquals(LiveStatus.LIVE, detail.status)
+        assertTrue(
+            "Expected active popular room status LIVE or REPLAY (videoLoop), got ${detail.status}",
+            detail.status == LiveStatus.LIVE || detail.status == LiveStatus.REPLAY
+        )
         assertTrue(detail.streamerName.isNotBlank())
 
         // Verify vanity short ID resolution (e.g., vipId "123" -> real numeric room_id != "123")

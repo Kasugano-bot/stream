@@ -1917,10 +1917,14 @@ private fun BoundLiveChatPanel(
             programmaticScrollJob = null
             isProgrammaticScrollToBottom = false
             hasActiveUserScrollGesture = true
-        } else {
-            if (!listState.isScrollInProgress) {
-                hasActiveUserScrollGesture = false
-            }
+        } else if (!listState.isScrollInProgress) {
+            hasActiveUserScrollGesture = false
+        }
+    }
+
+    LaunchedEffect(listState.isScrollInProgress, isUserDragging) {
+        if (!listState.isScrollInProgress && !isUserDragging) {
+            hasActiveUserScrollGesture = false
             if (isPinnedToBottom && !isProgrammaticScrollToBottom && currentMessages.value.isNotEmpty()) {
                 val targetIdx = currentMessages.value.lastIndex
                 val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
@@ -1928,12 +1932,6 @@ private fun BoundLiveChatPanel(
                     listState.animateScrollToItem(targetIdx)
                 }
             }
-        }
-    }
-
-    LaunchedEffect(listState.isScrollInProgress, isUserDragging) {
-        if (!listState.isScrollInProgress && !isUserDragging) {
-            hasActiveUserScrollGesture = false
         }
     }
 

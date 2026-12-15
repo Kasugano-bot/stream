@@ -1,5 +1,6 @@
-# Android / Gradle
+# Android / Gradle / Kotlin
 .gradle/
+.kotlin/
 build/
 */build/
 dist/
