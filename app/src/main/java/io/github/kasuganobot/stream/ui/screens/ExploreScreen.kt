@@ -1,7 +1,5 @@
 package io.github.kasuganobot.stream.ui.screens
 
-import androidx.compose.animation.AnimatedVisibilityScope
-import androidx.compose.animation.SharedTransitionScope
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -85,9 +83,7 @@ private data class FeedBucket(
 fun ExploreScreen(
     bridge: StreamUiBridge,
     onOpenSearch: () -> Unit,
-    onEnterRoom: (LiveRoom) -> Unit,
-    sharedTransitionScope: SharedTransitionScope? = null,
-    animatedVisibilityScope: AnimatedVisibilityScope? = null
+    onEnterRoom: (LiveRoom) -> Unit
 ) {
     val followedRooms by bridge.followedRooms.collectAsState()
     val followedMap = remember(followedRooms) {
@@ -324,8 +320,6 @@ fun ExploreScreen(
                                 LiveRoomCard(
                                     room = displayRoom,
                                     isFollowed = saved != null,
-                                    sharedTransitionScope = sharedTransitionScope,
-                                    animatedVisibilityScope = animatedVisibilityScope,
                                     onClick = { onEnterRoom(displayRoom) },
                                     onLongClick = { quickActionRoom = displayRoom }
                                 )

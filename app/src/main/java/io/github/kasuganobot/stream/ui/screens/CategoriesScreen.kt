@@ -2,8 +2,6 @@ package io.github.kasuganobot.stream.ui.screens
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.AnimatedVisibilityScope
-import androidx.compose.animation.SharedTransitionScope
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
@@ -94,9 +92,7 @@ import kotlinx.coroutines.launch
 @Composable
 fun CategoriesScreen(
     bridge: StreamUiBridge,
-    onEnterRoom: (LiveRoom) -> Unit,
-    sharedTransitionScope: SharedTransitionScope? = null,
-    animatedVisibilityScope: AnimatedVisibilityScope? = null
+    onEnterRoom: (LiveRoom) -> Unit
 ) {
     val preferences by bridge.preferences.collectAsState()
     val favoriteCategories by bridge.favoriteCategories.collectAsState()
@@ -167,9 +163,7 @@ fun CategoriesScreen(
                 bridge = bridge,
                 onBack = { setActiveCategory(null) },
                 onToggleFavorite = { bridge.toggleFavoriteCategory(openedCategory) },
-                onEnterRoom = onEnterRoom,
-                sharedTransitionScope = sharedTransitionScope,
-                animatedVisibilityScope = animatedVisibilityScope
+                onEnterRoom = onEnterRoom
             )
         } else {
             val groups = groupsCache[selectedPlatform].orEmpty()
@@ -512,9 +506,7 @@ fun CategoryRoomsScreen(
     bridge: StreamUiBridge,
     onBack: () -> Unit,
     onToggleFavorite: () -> Unit,
-    onEnterRoom: (LiveRoom) -> Unit,
-    sharedTransitionScope: SharedTransitionScope? = null,
-    animatedVisibilityScope: AnimatedVisibilityScope? = null
+    onEnterRoom: (LiveRoom) -> Unit
 ) {
     val followedRooms by bridge.followedRooms.collectAsState()
     val followedMap = remember(followedRooms) {
@@ -720,8 +712,6 @@ fun CategoryRoomsScreen(
                                 LiveRoomCard(
                                     room = display,
                                     isFollowed = saved != null,
-                                    sharedTransitionScope = sharedTransitionScope,
-                                    animatedVisibilityScope = animatedVisibilityScope,
                                     onClick = { onEnterRoom(display) },
                                     onLongClick = { quickActionRoom = display }
                                 )
