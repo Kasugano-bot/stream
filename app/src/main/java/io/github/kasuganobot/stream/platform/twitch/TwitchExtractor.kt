@@ -1,0 +1,1222 @@
+package io.github.kasuganobot.stream.platform.twitch
+
+import io.github.kasuganobot.stream.core.model.LiveCategory
+import io.github.kasuganobot.stream.core.model.LiveCategoryGroup
+import io.github.kasuganobot.stream.core.model.LiveRoom
+import io.github.kasuganobot.stream.core.model.LiveStatus
+import io.github.kasuganobot.stream.core.model.Platform
+import io.github.kasuganobot.stream.core.model.PlayableStream
+import io.github.kasuganobot.stream.core.model.RoomInputParser
+import io.github.kasuganobot.stream.core.model.StreamCandidateUrl
+import io.github.kasuganobot.stream.core.model.StreamFormat
+import io.github.kasuganobot.stream.core.model.StreamLine
+import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.platform.DanmakuClient
+import io.github.kasuganobot.stream.core.platform.LivePlatformExtractor
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.IOException
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
+import java.security.SecureRandom
+import java.util.Base64
+import java.util.Locale
+import java.util.concurrent.ThreadLocalRandom
+
+/**
+ * 100% guest/anonymous [LivePlatformExtractor] for Twitch (`twitch.tv`).
+ *
+ * Key capabilities:
+ * - Dual first-party `Client-Id` automatic failover: primary WebTV `ue6666qo983tsx6so1t0vnawi233wa`
+ *   (zero `Client-Integrity` challenge across full Raw GQL pagination), automatically falling back
+ *   to Android `kd1unb4b3q4t58fwlpcbzcbnm76a8fp` on HTTP 400/401/403 or GQL client errors.
+ * - Popular streams (`streams(first: 24, after: $after)`), Top 60 categories (`games(first: 30)` × 2
+ *   cached 10 minutes) + per-slug category streams, stateless Base64-offset `searchFor` channel search
+ *   supporting Chinese & English queries, and `user(login)` room detail resolution.
+ * - Ad-free full-bitrate `streamPlaybackAccessToken` (`playerType = "popout"` -> `"embed"` ->
+ *   PersistedQuery `ed230aa1...`) paired with `/api/v2/channel/hls/{login}.m3u8`
+ *   (`supported_codecs=av1,h265,h264&multigroup_video=true`) and [TwitchHlsMasterParser].
+ */
+class TwitchExtractor(
+    private val httpClient: OkHttpClient = NetworkClientFactory.apiClient,
+    private val gqlUrl: String = DEFAULT_GQL_URL,
+    private val usherBaseUrl: String = DEFAULT_USHER_BASE_URL,
+    private val ircWsUrl: String = DEFAULT_IRC_WS_URL
+) : LivePlatformExtractor {
+
+    override val platform: Platform = Platform.TWITCH
+
+    /** Fixed 32-character lowercase alphanumeric `X-Device-Id` for this extractor session. */
+    internal val deviceId: String = generateDeviceId()
+
+    private val cacheLock = Any()
+    private val popularCursors = BoundedPageCursorCache(maxPages = MAX_CACHED_PAGES)
+    private val categoryCursorsBySlug = object : LinkedHashMap<String, BoundedPageCursorCache>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, BoundedPageCursorCache>?): Boolean =
+            size > MAX_CACHED_CATEGORY_SLUGS
+    }
+
+    private var cachedCategories: List<LiveCategoryGroup>? = null
+    private var categoriesCachedAtMs: Long = 0L
+
+    fun clearMemoryCaches() {
+        synchronized(cacheLock) {
+            popularCursors.clear()
+            categoryCursorsBySlug.clear()
+            cachedCategories = null
+            categoriesCachedAtMs = 0L
+        }
+    }
+
+    override suspend fun getPopularRooms(page: Int): Result<List<LiveRoom>> = runIoResult {
+        val safePage = page.coerceAtLeast(1)
+        fetchPaginatedStreams(
+            targetPage = safePage,
+            cursorCacheKeySlug = null
+        ) { afterCursor ->
+            val payload = buildJsonObject {
+                put("query", GQL_POPULAR_STREAMS)
+                putJsonObject("variables") {
+                    put("first", STREAMS_PAGE_SIZE)
+                    if (afterCursor != null) put("after", afterCursor) else put("after", JsonNull)
+                }
+            }.toString()
+            val root = executeGql(payload)
+            root.objectField("data")?.objectField("streams")
+        }
+    }
+
+    override suspend fun getCategories(): Result<List<LiveCategoryGroup>> = runIoResult {
+        val nowMs = System.currentTimeMillis()
+        synchronized(cacheLock) {
+            val existing = cachedCategories
+            if (!existing.isNullOrEmpty() && nowMs - categoriesCachedAtMs < CATEGORIES_CACHE_TTL_MS) {
+                return@runIoResult existing
+            }
+        }
+
+        val page1Conn = fetchGamesConnection(afterCursor = null)
+        val seenSlugs = HashSet<String>(64)
+        val categories = ArrayList<LiveCategory>(60)
+
+        var lastPage1Cursor = ""
+        val page1Edges = page1Conn?.arrayField("edges").orEmpty()
+        for (edgeElem in page1Edges) {
+            val edge = edgeElem as? JsonObject ?: continue
+            val cursor = edge.stringField("cursor")
+            if (cursor.isNotEmpty()) lastPage1Cursor = cursor
+            val node = edge.objectField("node") ?: continue
+            parseGameCategoryNode(node)?.let { cat ->
+                if (seenSlugs.add(cat.id.lowercase(Locale.ROOT))) {
+                    categories.add(cat)
+                }
+            }
+        }
+
+        val hasNextPage = page1Conn?.objectField("pageInfo")?.booleanField("hasNextPage")
+            ?: (page1Edges.size >= CATEGORIES_PAGE_SIZE)
+
+        if (hasNextPage && categories.size < TOP_CATEGORIES_TARGET_COUNT) {
+            val page2Cursor = lastPage1Cursor.ifBlank { DETERMINISTIC_GAMES_CURSOR_30 }
+            val page2Conn = runCatching { fetchGamesConnection(afterCursor = page2Cursor) }.getOrNull()
+            val page2Edges = page2Conn?.arrayField("edges").orEmpty()
+            for (edgeElem in page2Edges) {
+                if (categories.size >= TOP_CATEGORIES_TARGET_COUNT) break
+                val edge = edgeElem as? JsonObject ?: continue
+                val node = edge.objectField("node") ?: continue
+                parseGameCategoryNode(node)?.let { cat ->
+                    if (seenSlugs.add(cat.id.lowercase(Locale.ROOT))) {
+                        categories.add(cat)
+                    }
+                }
+            }
+        }
+
+        val groups = listOf(
+            LiveCategoryGroup(
+                platform = Platform.TWITCH,
+                id = CATEGORY_GROUP_ID,
+                name = CATEGORY_GROUP_NAME,
+                children = categories
+            )
+        )
+
+        if (categories.isNotEmpty()) {
+            synchronized(cacheLock) {
+                cachedCategories = groups
+                categoriesCachedAtMs = System.currentTimeMillis()
+            }
+        }
+        groups
+    }
+
+    override suspend fun getCategoryRooms(
+        category: LiveCategory,
+        page: Int
+    ): Result<List<LiveRoom>> = runIoResult {
+        val slug = category.id.trim()
+        if (slug.isEmpty()) return@runIoResult emptyList()
+        val safePage = page.coerceAtLeast(1)
+
+        fetchPaginatedStreams(
+            targetPage = safePage,
+            cursorCacheKeySlug = slug.lowercase(Locale.ROOT)
+        ) { afterCursor ->
+            val payload = buildJsonObject {
+                put("query", GQL_CATEGORY_STREAMS)
+                putJsonObject("variables") {
+                    put("slug", slug)
+                    put("first", STREAMS_PAGE_SIZE)
+                    if (afterCursor != null) put("after", afterCursor) else put("after", JsonNull)
+                }
+            }.toString()
+            val root = executeGql(payload)
+            val gameObj = root.objectField("data")?.objectField("game") ?: return@fetchPaginatedStreams null
+            gameObj.objectField("streams")
+        }
+    }
+
+    override suspend fun searchRooms(keyword: String, page: Int): Result<List<LiveRoom>> = runIoResult {
+        val rawTrimmed = keyword.trim()
+        if (rawTrimmed.isEmpty()) return@runIoResult emptyList()
+
+        val effectiveQuery = extractTwitchLoginFromUrlOrPrefixed(rawTrimmed) ?: rawTrimmed
+
+        val safePage = page.coerceAtLeast(1)
+        val statelessCursor: String? = if (safePage == 1) {
+            null
+        } else {
+            val offset = (safePage - 1) * SEARCH_PAGE_SIZE
+            Base64.getEncoder().encodeToString(offset.toString().toByteArray(StandardCharsets.UTF_8))
+        }
+
+        val payload = buildJsonObject {
+            put("query", GQL_SEARCH_CHANNELS)
+            putJsonObject("variables") {
+                put("query", effectiveQuery)
+                if (statelessCursor != null) put("cursor", statelessCursor) else put("cursor", JsonNull)
+                put("limit", SEARCH_PAGE_SIZE)
+            }
+        }.toString()
+
+        val root = executeGql(payload)
+        val edges = root.objectField("data")
+            ?.objectField("searchFor")
+            ?.objectField("channels")
+            ?.arrayField("edges")
+            .orEmpty()
+
+        val seenLogins = HashSet<String>(edges.size)
+        val parsedRooms = ArrayList<LiveRoom>(edges.size)
+        for (edgeElem in edges) {
+            val item = (edgeElem as? JsonObject)?.objectField("item") ?: continue
+            val room = mapUserNodeToRoom(item, requireExists = false) ?: continue
+            if (seenLogins.add(room.roomId)) {
+                parsedRooms.add(room)
+            }
+        }
+
+        val normalizedQueryLower = effectiveQuery.trim().lowercase(Locale.ROOT)
+        // Stable sort: Exact login match pinned to top -> LIVE ahead of REPLAY ahead of OFFLINE
+        parsedRooms.sortedWith(
+            compareByDescending<LiveRoom> { it.roomId == normalizedQueryLower }
+                .thenByDescending { statusSortRank(it.status) }
+        )
+    }
+
+    override suspend fun getRoomDetail(roomId: String): Result<LiveRoom> = runIoResult {
+        val login = normalizeChannelLogin(roomId)
+        val payload = buildJsonObject {
+            put("query", GQL_ROOM_DETAIL)
+            putJsonObject("variables") {
+                put("login", login)
+            }
+        }.toString()
+
+        val root = executeGql(payload)
+        val userObj = root.objectField("data")?.objectField("user")
+            ?: throw IllegalArgumentException("Twitch 频道不存在: $login")
+
+        mapUserNodeToRoom(userObj, requireExists = true)
+            ?: throw IllegalArgumentException("Twitch 频道信息无效: $login")
+    }
+
+    override suspend fun resolvePlayableStream(
+        roomId: String,
+        preferredQualityId: String?,
+        preferredLineId: String?
+    ): Result<PlayableStream> = runIoResult {
+        val login = normalizeChannelLogin(roomId)
+
+        // Step 1: Resolve streamPlaybackAccessToken with 3-tier anti-preroll cascade:
+        //   1) Raw GQL (playerType = "popout", platform = "web") -> full bitrate, skips 30s preroll ads
+        //   2) Raw GQL (playerType = "embed", platform = "site")
+        //   3) PersistedQuery PlaybackAccessToken (ed230aa1e33e07eebb8928504583da78a5173989fadfb1ac94be06a04f3cdbe9)
+        val playbackToken = fetchPlaybackAccessTokenWithFallback(login)
+
+        // Inspect signed token JSON for geoblock / forbidden / subscriber-only gates before hitting Usher
+        verifyTokenPlaybackAllowed(playbackToken.value)
+
+        // Step 2: Request Usher /api/v2/channel/hls/{login}.m3u8 with supported_codecs=av1,h265,h264
+        val randP = ThreadLocalRandom.current().nextInt(100_000, 1_000_000)
+        val encodedSig = urlEncodeComponent(playbackToken.signature)
+        val encodedToken = urlEncodeComponent(playbackToken.value)
+        val base = usherBaseUrl.trimEnd('/')
+        val masterUrl = "$base/api/v2/channel/hls/$login.m3u8" +
+            "?platform=web" +
+            "&p=$randP" +
+            "&allow_source=true" +
+            "&allow_audio_only=true" +
+            "&playlist_include_framerate=true" +
+            "&multigroup_video=true" +
+            "&supported_codecs=av1,h265,h264" +
+            "&fast_bread=true" +
+            "&sig=$encodedSig" +
+            "&token=$encodedToken"
+
+        val masterM3u8 = fetchUsherMasterPlaylist(masterUrl, login)
+
+        // Step 3: Parse & sort uncapped multi-codec HLS variants
+        val parsedMaster = TwitchHlsMasterParser.parse(masterM3u8, baseUrl = masterUrl)
+        val selectedVariant = parsedMaster.selectVariant(preferredQualityId)
+            ?: throw IllegalStateException("Twitch 直播间暂未返回可用视频流 ($login)")
+
+        val defaultLine = StreamLine(
+            id = DEFAULT_LINE_ID,
+            name = "Twitch 官方线路",
+            cdnTag = "ttvnw"
+        )
+        val lines = listOf(defaultLine)
+        val activeLine = lines.firstOrNull { it.id == preferredLineId } ?: defaultLine
+
+        val playbackHeaders = mapOf(
+            "User-Agent" to NetworkClientFactory.DESKTOP_CHROME_UA,
+            "Referer" to PLAYER_REFERER_HEADER,
+            "Origin" to PLAYER_ORIGIN_HEADER
+        )
+
+        PlayableStream(
+            platform = Platform.TWITCH,
+            roomId = login,
+            realRoomId = login,
+            qualities = parsedMaster.qualities,
+            lines = lines,
+            currentQuality = selectedVariant.quality,
+            currentLine = activeLine,
+            url = selectedVariant.url,
+            candidateUrls = listOf(
+                StreamCandidateUrl(
+                    line = activeLine,
+                    url = selectedVariant.url,
+                    format = StreamFormat.HLS,
+                    headers = playbackHeaders
+                )
+            ),
+            headers = playbackHeaders,
+            format = StreamFormat.HLS,
+            expiresAtEpochSec = null
+        )
+    }
+
+    override fun createDanmakuClient(room: LiveRoom): DanmakuClient =
+        TwitchDanmakuClient(
+            room = room,
+            extractor = this,
+            httpClient = httpClient,
+            ircWsUrl = ircWsUrl
+        )
+
+    /**
+     * Lightweight 45s viewer-count query used by [TwitchDanmakuClient] to emit `DanmakuEvent.Popularity`.
+     * Returns `null` when the channel is offline or unreachable.
+     */
+    internal suspend fun fetchViewerCount(loginOrRoomId: String): Long? = withContext(Dispatchers.IO) {
+        val login = normalizeChannelLogin(loginOrRoomId)
+        val payload = buildJsonObject {
+            put("query", GQL_VIEWER_COUNT)
+            putJsonObject("variables") {
+                put("login", login)
+            }
+        }.toString()
+        val root = executeGql(payload)
+        val streamObj = root.objectField("data")
+            ?.objectField("user")
+            ?.objectField("stream")
+            ?: return@withContext null
+        streamObj.longField("viewersCount").coerceAtLeast(0L)
+    }
+
+    // -------------------------------------------------------------------------
+    // Internal GraphQL & Usher Execution Helpers
+    // -------------------------------------------------------------------------
+
+    private data class PlaybackAccessToken(
+        val value: String,
+        val signature: String
+    )
+
+    private fun fetchGamesConnection(afterCursor: String?): JsonObject? {
+        val payload = buildJsonObject {
+            put("query", GQL_TOP_CATEGORIES)
+            putJsonObject("variables") {
+                put("first", CATEGORIES_PAGE_SIZE)
+                if (afterCursor != null) put("after", afterCursor) else put("after", JsonNull)
+            }
+        }.toString()
+        val root = executeGql(payload)
+        return root.objectField("data")?.objectField("games")
+    }
+
+    private fun fetchPaginatedStreams(
+        targetPage: Int,
+        cursorCacheKeySlug: String?,
+        fetchConnection: (afterCursor: String?) -> JsonObject?
+    ): List<LiveRoom> {
+        // Check cached cursor for targetPage (page 1 always uses null)
+        if (targetPage > 1) {
+            val cachedState = synchronized(cacheLock) {
+                cursorCacheFor(cursorCacheKeySlug).lookupCursor(targetPage)
+            }
+            when (cachedState) {
+                is CursorLookup.ReachedEnd -> return emptyList()
+                is CursorLookup.Found -> {
+                    return executeStreamPageFetch(
+                        page = targetPage,
+                        afterCursor = cachedState.cursor,
+                        cursorCacheKeySlug = cursorCacheKeySlug,
+                        fetchConnection = fetchConnection
+                    )
+                }
+                is CursorLookup.Missing -> {
+                    // Cold random-page jump: walk forward from highest cached predecessor (bounded)
+                    val startWalkPage = synchronized(cacheLock) {
+                        cursorCacheFor(cursorCacheKeySlug).highestKnownPageBelow(targetPage)
+                    }
+                    if (targetPage - startWalkPage <= MAX_COLD_PAGE_WALK) {
+                        for (walkPage in startWalkPage until targetPage) {
+                            val walkCursor = if (walkPage == 1) {
+                                null
+                            } else {
+                                val st = synchronized(cacheLock) {
+                                    cursorCacheFor(cursorCacheKeySlug).lookupCursor(walkPage)
+                                }
+                                when (st) {
+                                    is CursorLookup.Found -> st.cursor
+                                    else -> return emptyList()
+                                }
+                            }
+                            val walkedRooms = executeStreamPageFetch(
+                                page = walkPage,
+                                afterCursor = walkCursor,
+                                cursorCacheKeySlug = cursorCacheKeySlug,
+                                fetchConnection = fetchConnection
+                            )
+                            if (walkedRooms.isEmpty()) return emptyList()
+                        }
+                        val resolvedAfter = synchronized(cacheLock) {
+                            cursorCacheFor(cursorCacheKeySlug).lookupCursor(targetPage)
+                        }
+                        return when (resolvedAfter) {
+                            is CursorLookup.Found -> executeStreamPageFetch(
+                                page = targetPage,
+                                afterCursor = resolvedAfter.cursor,
+                                cursorCacheKeySlug = cursorCacheKeySlug,
+                                fetchConnection = fetchConnection
+                            )
+                            else -> emptyList()
+                        }
+                    } else {
+                        return emptyList()
+                    }
+                }
+            }
+        }
+
+        return executeStreamPageFetch(
+            page = 1,
+            afterCursor = null,
+            cursorCacheKeySlug = cursorCacheKeySlug,
+            fetchConnection = fetchConnection
+        )
+    }
+
+    private fun executeStreamPageFetch(
+        page: Int,
+        afterCursor: String?,
+        cursorCacheKeySlug: String?,
+        fetchConnection: (afterCursor: String?) -> JsonObject?
+    ): List<LiveRoom> {
+        val streamsConn = fetchConnection(afterCursor) ?: return emptyList()
+        val edges = streamsConn.arrayField("edges").orEmpty()
+        val hasNextPage = streamsConn.objectField("pageInfo")?.booleanField("hasNextPage") ?: false
+
+        val previousPageLogins: Set<String> = if (page > 1) {
+            synchronized(cacheLock) {
+                cursorCacheFor(cursorCacheKeySlug).loginsOnPage(page - 1)
+            }
+        } else {
+            emptySet()
+        }
+
+        val currentPageLogins = LinkedHashSet<String>(edges.size)
+        val rooms = ArrayList<LiveRoom>(edges.size)
+        var lastCursor = ""
+
+        for (edgeElem in edges) {
+            val edge = edgeElem as? JsonObject ?: continue
+            val c = edge.stringField("cursor")
+            if (c.isNotEmpty()) lastCursor = c
+            val node = edge.objectField("node") ?: continue
+            val room = mapStreamNodeToRoom(node) ?: continue
+            if (currentPageLogins.add(room.roomId) && room.roomId !in previousPageLogins) {
+                rooms.add(room)
+            }
+        }
+
+        synchronized(cacheLock) {
+            val tracker = cursorCacheFor(cursorCacheKeySlug)
+            if (page == 1) {
+                tracker.clear()
+            }
+            tracker.recordPageResult(
+                page = page,
+                logins = currentPageLogins,
+                nextCursor = if (hasNextPage && lastCursor.isNotEmpty()) lastCursor else null
+            )
+        }
+
+        return rooms
+    }
+
+    private fun cursorCacheFor(slug: String?): BoundedPageCursorCache {
+        if (slug == null) return popularCursors
+        return categoryCursorsBySlug.getOrPut(slug) {
+            BoundedPageCursorCache(maxPages = MAX_CACHED_PAGES)
+        }
+    }
+
+    private fun fetchPlaybackAccessTokenWithFallback(login: String): PlaybackAccessToken {
+        var lastError: Throwable? = null
+
+        // Attempt 1: Raw GQL with playerType = "popout", platform = "web" (zero preroll ads + full quality)
+        try {
+            requestRawPlaybackToken(login = login, playerType = "popout", platform = "web")?.let {
+                return it
+            }
+        } catch (t: Throwable) {
+            lastError = t
+        }
+
+        // Attempt 2: Raw GQL with playerType = "embed", platform = "site"
+        try {
+            requestRawPlaybackToken(login = login, playerType = "embed", platform = "site")?.let {
+                return it
+            }
+        } catch (t: Throwable) {
+            lastError = t
+        }
+
+        // Attempt 3: PersistedQuery PlaybackAccessToken sha256 fallback
+        try {
+            requestPersistedPlaybackToken(login = login, playerType = "embed", platform = "site")?.let {
+                return it
+            }
+        } catch (t: Throwable) {
+            lastError = t
+        }
+
+        throw IllegalStateException(
+            "获取 Twitch 播放授权令牌失败 ($login)${lastError?.message?.let { ": $it" }.orEmpty()}",
+            lastError
+        )
+    }
+
+    private fun requestRawPlaybackToken(
+        login: String,
+        playerType: String,
+        platform: String
+    ): PlaybackAccessToken? {
+        val payload = buildJsonObject {
+            put("query", GQL_PLAYBACK_ACCESS_TOKEN)
+            putJsonObject("variables") {
+                put("login", login)
+                put("playerType", playerType)
+                put("platform", platform)
+            }
+        }.toString()
+        val root = executeGql(payload)
+        return extractPlaybackToken(root)
+    }
+
+    private fun requestPersistedPlaybackToken(
+        login: String,
+        playerType: String,
+        platform: String
+    ): PlaybackAccessToken? {
+        val payload = buildJsonObject {
+            put("operationName", "PlaybackAccessToken")
+            putJsonObject("extensions") {
+                putJsonObject("persistedQuery") {
+                    put("version", 1)
+                    put("sha256Hash", PERSISTED_QUERY_PLAYBACK_TOKEN_SHA256)
+                }
+            }
+            putJsonObject("variables") {
+                put("isLive", true)
+                put("login", login)
+                put("isVod", false)
+                put("vodID", "")
+                put("playerType", playerType)
+                put("platform", platform)
+            }
+        }.toString()
+        val root = executeGql(payload)
+        return extractPlaybackToken(root)
+    }
+
+    private fun extractPlaybackToken(root: JsonObject): PlaybackAccessToken? {
+        val tokObj = root.objectField("data")?.objectField("streamPlaybackAccessToken") ?: return null
+        val value = tokObj.stringField("value")
+        val signature = tokObj.stringField("signature").trim()
+        if (value.isBlank() || signature.isBlank()) return null
+        return PlaybackAccessToken(value = value, signature = signature)
+    }
+
+    /**
+     * Checks `authorization.forbidden`, `geoblock_reason`, and `private.allowed_to_view` inside
+     * the signed `streamPlaybackAccessToken.value` JSON payload and throws a clear Chinese error
+     * when the stream is geo-restricted, subscriber-only, or forbidden.
+     */
+    internal fun verifyTokenPlaybackAllowed(rawTokenValueJson: String) {
+        val tokenObj = runCatching {
+            jsonParser.parseToJsonElement(rawTokenValueJson) as? JsonObject
+        }.getOrNull() ?: return
+
+        val geoblockReason = tokenObj.stringField("geoblock_reason").trim()
+        if (geoblockReason.isNotEmpty()) {
+            throw IllegalStateException("该 Twitch 直播间受地区限制无法观看 ($geoblockReason)")
+        }
+
+        val authObj = tokenObj.objectField("authorization")
+        if (authObj?.booleanField("forbidden") == true) {
+            val reason = authObj.stringField("reason").trim()
+            val reasonLower = reason.lowercase(Locale.ROOT)
+            val message = when {
+                reasonLower.contains("geo") || reasonLower.contains("country") ->
+                    "该 Twitch 直播间受地区限制无法观看${if (reason.isNotEmpty()) " ($reason)" else ""}"
+                reasonLower.contains("sub") || reasonLower.contains("chansub") ->
+                    "该 Twitch 直播间仅限订阅者观看${if (reason.isNotEmpty()) " ($reason)" else ""}"
+                reason.isNotEmpty() ->
+                    "该 Twitch 直播间暂无法观看: $reason"
+                else ->
+                    "该 Twitch 直播间访问受限，无法观看"
+            }
+            throw IllegalStateException(message)
+        }
+
+        val privateObj = tokenObj.objectField("private")
+        if (privateObj != null && privateObj["allowed_to_view"] != null && !privateObj.booleanField("allowed_to_view")) {
+            throw IllegalStateException("该 Twitch 直播间仅限订阅者或授权用户观看")
+        }
+    }
+
+    private fun fetchUsherMasterPlaylist(masterUrl: String, login: String): String {
+        val request = Request.Builder()
+            .url(masterUrl)
+            .get()
+            .header("User-Agent", NetworkClientFactory.DESKTOP_CHROME_UA)
+            .header("Referer", PLAYER_REFERER_HEADER)
+            .header("Origin", PLAYER_ORIGIN_HEADER)
+            .header("Accept", "application/vnd.apple.mpegurl, application/x-mpegURL, */*")
+            .build()
+
+        httpClient.newCall(request).execute().use { resp ->
+            val bodyText = resp.body.string()
+            when {
+                resp.isSuccessful -> {
+                    if (!bodyText.trimStart().startsWith("#EXTM3U")) {
+                        throw IllegalStateException("Twitch Usher 返回了无效的播放列表 ($login)")
+                    }
+                    return bodyText
+                }
+                resp.code == 404 ->
+                    throw IllegalStateException("该 Twitch 频道当前未开播 ($login)")
+                resp.code == 403 ->
+                    throw IllegalStateException("该 Twitch 直播间受订阅或地区权限限制无法播放 (HTTP 403)")
+                else ->
+                    throw IOException("获取 Twitch 直播流失败 (HTTP ${resp.code})")
+            }
+        }
+    }
+
+    /**
+     * Executes a GraphQL POST against [gqlUrl] using primary WebTV `Client-Id`, automatically
+     * retrying once with Android `Client-Id` on HTTP 400/401/403 or GraphQL client-level `errors`.
+     */
+    internal fun executeGql(payloadJson: String): JsonObject {
+        val primaryOutcome = executeSingleGqlAttempt(payloadJson, CLIENT_ID_WEBTV)
+        if (primaryOutcome.shouldFallbackToBackupClientId) {
+            val backupOutcome = executeSingleGqlAttempt(payloadJson, CLIENT_ID_ANDROID)
+            if (backupOutcome.parsedJson != null && !backupOutcome.hasBlockingGqlErrors) {
+                return backupOutcome.parsedJson
+            }
+            // If backup returned partial data without HTTP error while primary had HTTP error, prefer backup
+            if (backupOutcome.parsedJson != null && primaryOutcome.parsedJson == null) {
+                if (backupOutcome.hasBlockingGqlErrors) {
+                    throw IOException("Twitch GQL 错误: ${backupOutcome.errorSummary}")
+                }
+                return backupOutcome.parsedJson
+            }
+            val errMsg = backupOutcome.errorSummary.ifBlank { primaryOutcome.errorSummary }
+            throw IOException("Twitch GQL 请求失败: $errMsg")
+        }
+
+        return primaryOutcome.parsedJson
+            ?: throw IOException("Twitch GQL 请求失败: ${primaryOutcome.errorSummary}")
+    }
+
+    private data class GqlAttemptOutcome(
+        val httpCode: Int,
+        val parsedJson: JsonObject?,
+        val hasBlockingGqlErrors: Boolean,
+        val shouldFallbackToBackupClientId: Boolean,
+        val errorSummary: String
+    )
+
+    private fun executeSingleGqlAttempt(payloadJson: String, clientId: String): GqlAttemptOutcome {
+        val request = Request.Builder()
+            .url(gqlUrl)
+            .post(payloadJson.toRequestBody(JSON_MEDIA_TYPE))
+            .header("Client-Id", clientId)
+            .header("X-Device-Id", deviceId)
+            .header("Accept", "application/json")
+            .header("User-Agent", NetworkClientFactory.DESKTOP_CHROME_UA)
+            .build()
+
+        httpClient.newCall(request).execute().use { resp ->
+            val code = resp.code
+            val rawBody = resp.body.string()
+
+            if (code == 400 || code == 401 || code == 403) {
+                return GqlAttemptOutcome(
+                    httpCode = code,
+                    parsedJson = null,
+                    hasBlockingGqlErrors = true,
+                    shouldFallbackToBackupClientId = true,
+                    errorSummary = "HTTP $code (${rawBody.take(160)})"
+                )
+            }
+
+            if (!resp.isSuccessful) {
+                return GqlAttemptOutcome(
+                    httpCode = code,
+                    parsedJson = null,
+                    hasBlockingGqlErrors = true,
+                    shouldFallbackToBackupClientId = false,
+                    errorSummary = "HTTP $code"
+                )
+            }
+
+            val obj = runCatching {
+                jsonParser.parseToJsonElement(rawBody) as? JsonObject
+            }.getOrNull() ?: return GqlAttemptOutcome(
+                httpCode = code,
+                parsedJson = null,
+                hasBlockingGqlErrors = true,
+                shouldFallbackToBackupClientId = false,
+                errorSummary = "Invalid GQL JSON response"
+            )
+
+            val errorsArray = obj.arrayField("errors")
+            if (!errorsArray.isNullOrEmpty()) {
+                val errMsg = errorsArray.mapNotNull { (it as? JsonObject)?.stringField("message")?.takeIf(String::isNotBlank) }
+                    .joinToString("; ")
+                    .ifBlank { "Unknown GraphQL error" }
+                val dataObj = obj.objectField("data")
+                val hasUsableData = dataObj != null && dataObj.values.any { it !is JsonNull }
+                val isClientError = isClientLevelGqlError(errMsg) || !hasUsableData
+                return GqlAttemptOutcome(
+                    httpCode = code,
+                    parsedJson = obj,
+                    hasBlockingGqlErrors = !hasUsableData || isClientLevelGqlError(errMsg),
+                    shouldFallbackToBackupClientId = isClientError,
+                    errorSummary = errMsg
+                )
+            }
+
+            return GqlAttemptOutcome(
+                httpCode = code,
+                parsedJson = obj,
+                hasBlockingGqlErrors = false,
+                shouldFallbackToBackupClientId = false,
+                errorSummary = ""
+            )
+        }
+    }
+
+    private fun isClientLevelGqlError(message: String): Boolean {
+        val lower = message.lowercase(Locale.ROOT)
+        return lower.contains("integrity") ||
+            lower.contains("client-id") ||
+            lower.contains("client id") ||
+            lower.contains("unauthorized") ||
+            lower.contains("unauthenticated") ||
+            lower.contains("forbidden") ||
+            lower.contains("bad request") ||
+            lower.contains("persistedquery") ||
+            lower.contains("service timeout") ||
+            lower.contains("service error")
+    }
+
+    // -------------------------------------------------------------------------
+    // Domain Mapping Helpers
+    // -------------------------------------------------------------------------
+
+    private fun parseGameCategoryNode(node: JsonObject): LiveCategory? {
+        val slug = node.stringField("slug").trim()
+            .ifBlank { node.stringField("name").trim() }
+        if (slug.isEmpty()) return null
+
+        val rawName = node.stringField("displayName").trim()
+            .ifBlank { node.stringField("name").trim() }
+            .ifBlank { slug }
+        val iconUrl = resolveTwitchImageTemplate(
+            raw = node.stringField("boxArtURL"),
+            width = 285,
+            height = 380
+        )
+
+        return LiveCategory(
+            platform = Platform.TWITCH,
+            id = slug,
+            parentId = CATEGORY_GROUP_ID,
+            name = rawName,
+            parentName = CATEGORY_GROUP_NAME,
+            iconUrl = iconUrl
+        )
+    }
+
+    private fun mapStreamNodeToRoom(streamNode: JsonObject): LiveRoom? {
+        val broadcaster = streamNode.objectField("broadcaster") ?: return null
+        val login = broadcaster.stringField("login").trim().lowercase(Locale.ROOT)
+        if (!CHANNEL_LOGIN_REGEX.matches(login)) return null
+
+        val channelId = broadcaster.stringField("id").trim()
+        val streamerName = broadcaster.stringField("displayName").trim().ifBlank { login }
+        val avatarUrl = resolveTwitchImageTemplate(
+            raw = broadcaster.stringField("profileImageURL"),
+            width = 150,
+            height = 150
+        )
+        val coverUrl = resolveTwitchImageTemplate(
+            raw = streamNode.stringField("previewImageURL"),
+            width = 640,
+            height = 360
+        ).ifBlank { avatarUrl }
+
+        val gameObj = streamNode.objectField("game")
+        val areaName = gameObj?.stringField("displayName")?.trim()
+            ?.ifBlank { gameObj.stringField("name").trim() }
+            .orEmpty()
+
+        val streamType = streamNode.stringField("type").trim()
+        val status = if (streamType.equals("rerun", ignoreCase = true)) {
+            LiveStatus.REPLAY
+        } else {
+            LiveStatus.LIVE
+        }
+        val title = streamNode.stringField("title").trim().ifBlank { streamerName }
+        val viewers = streamNode.longField("viewersCount").coerceAtLeast(0L)
+
+        return LiveRoom(
+            platform = Platform.TWITCH,
+            roomId = login,
+            realRoomId = login,
+            title = title,
+            coverUrl = coverUrl,
+            streamerName = streamerName,
+            streamerAvatar = avatarUrl,
+            areaName = areaName,
+            viewerCount = viewers,
+            status = status,
+            extraData = if (channelId.isNotEmpty()) mapOf("channelId" to channelId) else emptyMap()
+        )
+    }
+
+    private fun mapUserNodeToRoom(userNode: JsonObject, requireExists: Boolean): LiveRoom? {
+        val login = userNode.stringField("login").trim().lowercase(Locale.ROOT)
+        if (!CHANNEL_LOGIN_REGEX.matches(login)) {
+            if (requireExists) throw IllegalArgumentException("无效的 Twitch 频道响应")
+            return null
+        }
+
+        val channelId = userNode.stringField("id").trim()
+        val streamerName = userNode.stringField("displayName").trim().ifBlank { login }
+        val description = userNode.stringField("description").trim()
+        val avatarUrl = resolveTwitchImageTemplate(
+            raw = userNode.stringField("profileImageURL"),
+            width = 300,
+            height = 300
+        )
+        val offlineImage = resolveTwitchImageTemplate(
+            raw = userNode.stringField("offlineImageURL"),
+            width = 640,
+            height = 360
+        )
+
+        val broadcastSettings = userNode.objectField("broadcastSettings")
+        val settingsTitle = broadcastSettings?.stringField("title")?.trim().orEmpty()
+        val settingsGame = extractGameName(broadcastSettings?.objectField("game"))
+
+        val lastBroadcast = userNode.objectField("lastBroadcast")
+        val lastBroadcastTitle = lastBroadcast?.stringField("title")?.trim().orEmpty()
+        val lastBroadcastGame = extractGameName(lastBroadcast?.objectField("game"))
+
+        val streamObj = userNode.objectField("stream")
+        val extra = if (channelId.isNotEmpty()) mapOf("channelId" to channelId) else emptyMap()
+
+        return if (streamObj != null) {
+            val streamType = streamObj.stringField("type").trim()
+            val status = if (streamType.equals("rerun", ignoreCase = true)) {
+                LiveStatus.REPLAY
+            } else {
+                LiveStatus.LIVE
+            }
+            val title = streamObj.stringField("title").trim()
+                .ifBlank { settingsTitle }
+                .ifBlank { lastBroadcastTitle }
+                .ifBlank { streamerName }
+            val coverUrl = resolveTwitchImageTemplate(
+                raw = streamObj.stringField("previewImageURL"),
+                width = 640,
+                height = 360
+            ).ifBlank { offlineImage }.ifBlank { avatarUrl }
+            val areaName = extractGameName(streamObj.objectField("game"))
+                .ifBlank { settingsGame }
+                .ifBlank { lastBroadcastGame }
+            val viewers = streamObj.longField("viewersCount").coerceAtLeast(0L)
+
+            LiveRoom(
+                platform = Platform.TWITCH,
+                roomId = login,
+                realRoomId = login,
+                title = title,
+                coverUrl = coverUrl,
+                streamerName = streamerName,
+                streamerAvatar = avatarUrl,
+                areaName = areaName,
+                viewerCount = viewers,
+                status = status,
+                introduction = description,
+                extraData = extra
+            )
+        } else {
+            val title = settingsTitle
+                .ifBlank { lastBroadcastTitle }
+                .ifBlank { description }
+                .ifBlank { streamerName }
+            val coverUrl = offlineImage.ifBlank { avatarUrl }
+            val areaName = settingsGame.ifBlank { lastBroadcastGame }
+
+            LiveRoom(
+                platform = Platform.TWITCH,
+                roomId = login,
+                realRoomId = login,
+                title = title,
+                coverUrl = coverUrl,
+                streamerName = streamerName,
+                streamerAvatar = avatarUrl,
+                areaName = areaName,
+                viewerCount = 0L,
+                status = LiveStatus.OFFLINE,
+                introduction = description,
+                extraData = extra
+            )
+        }
+    }
+
+    private fun extractGameName(gameObj: JsonObject?): String {
+        if (gameObj == null) return ""
+        return gameObj.stringField("displayName").trim()
+            .ifBlank { gameObj.stringField("name").trim() }
+    }
+
+    private fun statusSortRank(status: LiveStatus): Int = when (status) {
+        LiveStatus.LIVE -> 2
+        LiveStatus.REPLAY -> 1
+        LiveStatus.OFFLINE -> 0
+    }
+
+    // -------------------------------------------------------------------------
+    // Bounded Cursor Pagination State
+    // -------------------------------------------------------------------------
+
+    private sealed interface CursorLookup {
+        data class Found(val cursor: String) : CursorLookup
+        data object ReachedEnd : CursorLookup
+        data object Missing : CursorLookup
+    }
+
+    private class BoundedPageCursorCache(private val maxPages: Int) {
+        private val nextCursorByTargetPage = object : LinkedHashMap<Int, String>(16, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, String>?): Boolean =
+                size > maxPages
+        }
+        private val loginsByPage = object : LinkedHashMap<Int, Set<String>>(16, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, Set<String>>?): Boolean =
+                size > maxPages
+        }
+
+        fun lookupCursor(targetPage: Int): CursorLookup {
+            val raw = nextCursorByTargetPage[targetPage] ?: return CursorLookup.Missing
+            return if (raw == END_SENTINEL) CursorLookup.ReachedEnd else CursorLookup.Found(raw)
+        }
+
+        fun highestKnownPageBelow(targetPage: Int): Int {
+            var best = 1
+            for (p in nextCursorByTargetPage.keys) {
+                if (p in 2 until targetPage && nextCursorByTargetPage[p] != END_SENTINEL && p > best) {
+                    best = p
+                }
+            }
+            return best
+        }
+
+        fun loginsOnPage(page: Int): Set<String> = loginsByPage[page].orEmpty()
+
+        fun recordPageResult(page: Int, logins: Set<String>, nextCursor: String?) {
+            loginsByPage[page] = logins
+            nextCursorByTargetPage[page + 1] = nextCursor ?: END_SENTINEL
+        }
+
+        fun clear() {
+            nextCursorByTargetPage.clear()
+            loginsByPage.clear()
+        }
+
+        companion object {
+            private const val END_SENTINEL = "__END_OF_FEED__"
+        }
+    }
+
+    private suspend inline fun <T> runIoResult(crossinline block: suspend () -> T): Result<T> {
+        return try {
+            Result.success(withContext(Dispatchers.IO) { block() })
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
+
+    companion object {
+        const val DEFAULT_GQL_URL = "https://gql.twitch.tv/gql"
+        const val DEFAULT_USHER_BASE_URL = "https://usher.ttvnw.net"
+        const val DEFAULT_IRC_WS_URL = "wss://irc-ws.chat.twitch.tv:443"
+
+        const val CLIENT_ID_WEBTV = "ue6666qo983tsx6so1t0vnawi233wa"
+        const val CLIENT_ID_ANDROID = "kd1unb4b3q4t58fwlpcbzcbnm76a8fp"
+        const val PERSISTED_QUERY_PLAYBACK_TOKEN_SHA256 =
+            "ed230aa1e33e07eebb8928504583da78a5173989fadfb1ac94be06a04f3cdbe9"
+        const val DETERMINISTIC_GAMES_CURSOR_30 = "eyJzIjozMCwiZCI6ZmFsc2UsInQiOnRydWV9"
+
+        private const val PLAYER_REFERER_HEADER = "https://player.twitch.tv/"
+        private const val PLAYER_ORIGIN_HEADER = "https://player.twitch.tv"
+        private const val DEFAULT_LINE_ID = "ttvnw_hls"
+
+        private const val CATEGORY_GROUP_ID = "twitch_top"
+        private const val CATEGORY_GROUP_NAME = "热门品类"
+
+        private const val STREAMS_PAGE_SIZE = 24
+        private const val CATEGORIES_PAGE_SIZE = 30
+        private const val TOP_CATEGORIES_TARGET_COUNT = 60
+        private const val SEARCH_PAGE_SIZE = 20
+
+        private const val CATEGORIES_CACHE_TTL_MS = 10 * 60 * 1_000L
+        private const val MAX_CACHED_PAGES = 64
+        private const val MAX_CACHED_CATEGORY_SLUGS = 32
+        private const val MAX_COLD_PAGE_WALK = 5
+
+        private const val DEVICE_ID_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz"
+        private const val DEVICE_ID_LENGTH = 32
+
+        private val CHANNEL_LOGIN_REGEX = Regex("^[a-z0-9_]{2,25}$")
+        private val TWITCH_PLAYER_URL_REGEX = Regex(
+            """player\.twitch\.tv/?\?(?:[^\s#]*?&)?channel=([A-Za-z0-9_]{2,25})(?:[&#\s]|$)""",
+            RegexOption.IGNORE_CASE
+        )
+        private val TWITCH_CHANNEL_URL_REGEX = Regex(
+            """(?:^|https?://)(?:(?:www\.|m\.|go\.)?twitch\.tv)/(?:(?:popout|moderator)/)?([A-Za-z0-9_]{2,25})(?:[/?#\s]|$)""",
+            RegexOption.IGNORE_CASE
+        )
+        private val TWITCH_RESERVED_PATHS = setOf(
+            "directory", "videos", "video", "clip", "clips", "downloads", "jobs", "p", "products",
+            "search", "settings", "subscriptions", "subs", "turbo", "user", "u", "wallet", "inventory",
+            "drops", "friends", "messages", "prime", "store", "team", "teams", "login", "signup",
+            "logout", "activate", "broadcast", "dashboard", "popout", "moderator", "embed", "bits",
+            "privacy", "terms", "security", "about", "annual-recap"
+        )
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private val jsonParser = Json {
+            ignoreUnknownKeys = true
+            isLenient = true
+        }
+
+        private const val GQL_POPULAR_STREAMS =
+            "query PopularStreams(\$first: Int!, \$after: Cursor) { " +
+                "streams(first: \$first, after: \$after) { " +
+                "pageInfo { hasNextPage } " +
+                "edges { cursor node { id title type viewersCount previewImageURL(width: 640, height: 360) " +
+                "broadcaster { id login displayName profileImageURL(width: 150) } " +
+                "game { id slug name displayName } } } } }"
+
+        private const val GQL_TOP_CATEGORIES =
+            "query TopCategories(\$first: Int!, \$after: Cursor) { " +
+                "games(first: \$first, after: \$after) { " +
+                "pageInfo { hasNextPage } " +
+                "edges { cursor node { id slug name displayName boxArtURL(width: 285, height: 380) } } } }"
+
+        private const val GQL_CATEGORY_STREAMS =
+            "query CategoryStreams(\$slug: String, \$first: Int!, \$after: Cursor) { " +
+                "game(slug: \$slug) { id slug displayName " +
+                "streams(first: \$first, after: \$after) { " +
+                "pageInfo { hasNextPage } " +
+                "edges { cursor node { id title type viewersCount previewImageURL(width: 640, height: 360) " +
+                "broadcaster { id login displayName profileImageURL(width: 150) } " +
+                "game { id slug name displayName } } } } } }"
+
+        private const val GQL_SEARCH_CHANNELS =
+            "query SearchChannels(\$query: String!, \$cursor: String, \$limit: Int!) { " +
+                "searchFor(userQuery: \$query, platform: \"web\", target: { index: CHANNEL, cursor: \$cursor, limit: \$limit }) { " +
+                "channels { cursor edges { item { ... on User { " +
+                "id login displayName description profileImageURL(width: 150) " +
+                "broadcastSettings { title game { id slug name displayName } } " +
+                "stream { id title type viewersCount previewImageURL(width: 640, height: 360) " +
+                "game { id slug name displayName } } } } } } } }"
+
+        private const val GQL_ROOM_DETAIL =
+            "query RoomDetail(\$login: String!) { " +
+                "user(login: \$login) { " +
+                "id login displayName description profileImageURL(width: 300) offlineImageURL " +
+                "broadcastSettings { title game { id slug name displayName } } " +
+                "lastBroadcast { id title startedAt game { id slug name displayName } } " +
+                "stream { id title type viewersCount createdAt previewImageURL(width: 640, height: 360) " +
+                "game { id slug name displayName } } } }"
+
+        private const val GQL_PLAYBACK_ACCESS_TOKEN =
+            "query PlaybackToken(\$login: String!, \$playerType: String!, \$platform: String!) { " +
+                "streamPlaybackAccessToken(channelName: \$login, params: { platform: \$platform, playerBackend: \"mediaplayer\", playerType: \$playerType }) { " +
+                "value signature } }"
+
+        private const val GQL_VIEWER_COUNT =
+            "query ViewerCount(\$login: String!) { user(login: \$login) { stream { viewersCount } } }"
+
+        private fun extractTwitchLoginFromUrlOrPrefixed(trimmed: String): String? {
+            val parsedTarget = RoomInputParser.parseUrlOrPrefixed(trimmed)
+            if (parsedTarget != null) {
+                return if (parsedTarget.platform == Platform.TWITCH) {
+                    parsedTarget.roomId.lowercase(Locale.ROOT)
+                } else {
+                    null
+                }
+            }
+            TWITCH_PLAYER_URL_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.let { ch ->
+                val lower = ch.lowercase(Locale.ROOT)
+                if (lower !in TWITCH_RESERVED_PATHS) return lower
+            }
+            TWITCH_CHANNEL_URL_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.let { ch ->
+                val lower = ch.lowercase(Locale.ROOT)
+                if (lower !in TWITCH_RESERVED_PATHS) return lower
+            }
+            return null
+        }
+
+        /**
+         * Normalizes a raw Twitch channel login, prefixed command (`twitch:shroud`), or full Twitch URL
+         * (`https://www.twitch.tv/shroud`, `https://player.twitch.tv/?channel=shroud`) into a validated
+         * lowercase `^[a-z0-9_]{2,25}$` login.
+         */
+        fun normalizeChannelLogin(rawRoomId: String): String {
+            val trimmed = rawRoomId.trim()
+            if (trimmed.isEmpty()) {
+                throw IllegalArgumentException("Twitch 频道名不能为空")
+            }
+            val parsedTarget = RoomInputParser.parseUrlOrPrefixed(trimmed)
+            if (parsedTarget != null && parsedTarget.platform != Platform.TWITCH) {
+                throw IllegalArgumentException("非 Twitch 直播间地址: $rawRoomId")
+            }
+            val extractedUrlLogin = extractTwitchLoginFromUrlOrPrefixed(trimmed)
+            val candidate = (extractedUrlLogin ?: trimmed.removePrefix("@").removePrefix("#"))
+                .trim()
+                .lowercase(Locale.ROOT)
+            if (!CHANNEL_LOGIN_REGEX.matches(candidate)) {
+                throw IllegalArgumentException("无效的 Twitch 频道名: $rawRoomId")
+            }
+            return candidate
+        }
+
+        internal fun generateDeviceId(): String {
+            val rng = SecureRandom()
+            val chars = CharArray(DEVICE_ID_LENGTH) {
+                DEVICE_ID_ALPHABET[rng.nextInt(DEVICE_ID_ALPHABET.length)]
+            }
+            return String(chars)
+        }
+
+        private fun urlEncodeComponent(raw: String): String =
+            URLEncoder.encode(raw, StandardCharsets.UTF_8.name()).replace("+", "%20")
+
+        private fun resolveTwitchImageTemplate(raw: String, width: Int, height: Int): String {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return ""
+            val resolved = if (trimmed.contains('{')) {
+                trimmed
+                    .replace("{width}", width.toString())
+                    .replace("{height}", height.toString())
+                    .replace("%7Bwidth%7D", width.toString(), ignoreCase = true)
+                    .replace("%7Bheight%7D", height.toString(), ignoreCase = true)
+            } else {
+                trimmed
+            }
+            return NetworkClientFactory.normalizeImageUrl(resolved)
+        }
+
+        private fun JsonObject.objectField(key: String): JsonObject? =
+            this[key] as? JsonObject
+
+        private fun JsonObject.arrayField(key: String): JsonArray? =
+            this[key] as? JsonArray
+
+        private fun JsonObject.stringField(key: String): String {
+            val elem: JsonElement = this[key] ?: return ""
+            if (elem is JsonNull) return ""
+            return (elem as? JsonPrimitive)?.content.orEmpty()
+        }
+
+        private fun JsonObject.longField(key: String): Long {
+            val prim = this[key] as? JsonPrimitive ?: return 0L
+            if (prim is JsonNull) return 0L
+            return prim.content.toLongOrNull() ?: 0L
+        }
+
+        private fun JsonObject.booleanField(key: String): Boolean {
+            val prim = this[key] as? JsonPrimitive ?: return false
+            if (prim is JsonNull) return false
+            return prim.content.equals("true", ignoreCase = true)
+        }
+    }
+}
