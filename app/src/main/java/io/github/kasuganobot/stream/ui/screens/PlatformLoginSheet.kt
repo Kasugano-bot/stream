@@ -3,6 +3,7 @@ package io.github.kasuganobot.stream.ui.screens
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.view.MotionEvent
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
@@ -38,6 +39,7 @@ import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
@@ -71,6 +73,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
@@ -79,18 +84,21 @@ import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import io.github.kasuganobot.stream.core.platform.QrLoginSession
 import io.github.kasuganobot.stream.core.platform.QrPollStatus
 import io.github.kasuganobot.stream.platform.douyin.DouyinCookieHelper
-import io.github.kasuganobot.stream.platform.douyin.DouyinCrypto
 import io.github.kasuganobot.stream.platform.huya.HuyaCookieHelper
 import io.github.kasuganobot.stream.platform.kuaishou.KuaishouCookieHelper
 import io.github.kasuganobot.stream.ui.StreamUiBridge
 import io.github.kasuganobot.stream.ui.components.ExpressiveMorphChip
 import io.github.kasuganobot.stream.ui.components.PlatformBrandPill
 import java.util.Base64
+import java.util.Locale
+import java.util.TreeMap
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Pure ZXing QR Code encoder + Android [ImageBitmap] converter.
@@ -178,24 +186,32 @@ object QrCodeGenerator {
  * Platform WebView login URLs, User-Agent selection, cookie probe domains, and cookie normalization utilities.
  */
 object PlatformWebLoginHelper {
+    private val BILIBILI_AUTH_KEYS = setOf("sessdata", "dedeuserid")
+    private val HUYA_AUTH_KEYS = setOf("yyuid", "udb_uid", "udb_biztoken", "udb_n", "udb_cred", "udb_l")
+    private val DOUYU_AUTH_KEYS = setOf("acf_auth", "acf_uid", "wan_auth37wan")
+    private val DOUYIN_AUTH_KEYS = setOf("sessionid", "sessionid_ss", "sid_tt", "uid_tt", "sid_guard")
+    private val KUAISHOU_AUTH_KEYS = setOf("kuaishou.live.web_st", "passtoken", "userid")
+
     fun loginUrlFor(platform: Platform): String = when (platform) {
         Platform.BILIBILI -> "https://passport.bilibili.com/h5-app/passport/login"
         Platform.HUYA -> "https://www.huya.com/"
         Platform.DOUYU -> "https://passport.douyu.com/index/login"
-        Platform.DOUYIN -> "https://live.douyin.com/"
+        Platform.DOUYIN -> "https://www.douyin.com/login_page?service=https%3A%2F%2Flive.douyin.com%2F"
         Platform.KUAISHOU -> "https://passport.kuaishou.com/pc/account/login/?sid=kuaishou.live.web&callback=https%3A%2F%2Flive.kuaishou.com%2F"
     }
 
     /**
-     * Huya, Douyin, and Kuaishou mobile sites block browser login or force an "打开App" prompt;
-     * use platform-matched Desktop UA so WebView renders the official desktop login modal cleanly
-     * and any UA-bound anti-abuse cookies (`__ac_signature`) match the extractor's HTTP UA.
+     * Huya and Kuaishou mobile sites block browser login or force an "打开App" prompt, so they use
+     * platform-matched Desktop UA to render the official desktop login modal cleanly.
+     * Douyin uses [NetworkClientFactory.MOBILE_ANDROID_UA] paired with `www.douyin.com/login_page`
+     * so its `isH5` mode renders a 1:1 native mobile SMS/password login panel without background
+     * `<video>` streams or `snssdk1128://` app-jump overlays (backend [DouyinCookieHelper]
+     * automatically recomputes Desktop-UA `__ac_signature` when needed).
      */
     fun userAgentFor(platform: Platform): String = when (platform) {
         Platform.HUYA -> NetworkClientFactory.DESKTOP_CHROME_UA
-        Platform.DOUYIN -> DouyinCrypto.DOUYIN_USER_AGENT
         Platform.KUAISHOU -> KuaishouCookieHelper.KUAISHOU_DESKTOP_UA
-        Platform.BILIBILI, Platform.DOUYU -> NetworkClientFactory.MOBILE_ANDROID_UA
+        Platform.BILIBILI, Platform.DOUYU, Platform.DOUYIN -> NetworkClientFactory.MOBILE_ANDROID_UA
     }
 
     fun cookieProbeUrlsFor(platform: Platform): List<String> = when (platform) {
@@ -218,10 +234,12 @@ object PlatformWebLoginHelper {
             "https://passport.douyu.com"
         )
         Platform.DOUYIN -> listOf(
-            "https://live.douyin.com",
+            "https://douyin.com",
             "https://www.douyin.com",
+            "https://live.douyin.com",
             "https://login.douyin.com",
-            "https://sso.douyin.com"
+            "https://sso.douyin.com",
+            "https://passport.douyin.com"
         )
         Platform.KUAISHOU -> listOf(
             "https://live.kuaishou.com",
@@ -230,6 +248,14 @@ object PlatformWebLoginHelper {
             "https://www.kuaishou.com"
         )
     }
+
+    /**
+     * Defaults Douyin login on single-screen phones (`smallestScreenWidthDp < 600`) to the
+     * built-in mobile WebView SMS/password login tab, avoiding Douyin's anti-phishing restriction
+     * that blocks local screenshot / gallery QR scanning on the same phone.
+     */
+    fun shouldDefaultToWebLogin(platform: Platform, smallestScreenWidthDp: Int): Boolean =
+        platform == Platform.DOUYIN && smallestScreenWidthDp < 600
 
     fun appClientNameFor(platform: Platform): String = when (platform) {
         Platform.BILIBILI -> "哔哩哔哩"
@@ -289,9 +315,68 @@ object PlatformWebLoginHelper {
         }
     }
 
+    /**
+     * Extracts a canonical `"k=v;..."` fingerprint sorted by lowercase core authentication cookie
+     * keys for [platform], or `""` when [cookie] is not authenticated.
+     * Ignores volatile non-auth cookies (`ttwid`, `msToken`, `__ac_signature`, `buvid3`, `did`, etc.)
+     * so background anti-bot token refreshes do not count as account switches.
+     */
+    fun extractAuthFingerprint(platform: Platform, cookie: String): String {
+        if (!hasAuthenticatedToken(platform, cookie)) return ""
+        val allowedKeys = coreAuthKeysFor(platform)
+        val sorted = TreeMap<String, String>()
+        val cleaned = cookie.replace('\r', ';').replace('\n', ';')
+        for (segment in cleaned.split(';')) {
+            val trimmed = segment.trim()
+            if (trimmed.isEmpty()) continue
+            val eq = trimmed.indexOf('=')
+            if (eq <= 0) continue
+            val normalizedKey = trimmed.substring(0, eq).trim().lowercase(Locale.ROOT)
+            val rawVal = trimmed.substring(eq + 1).trim()
+            if (normalizedKey in allowedKeys && isValidAuthFingerprintValue(rawVal)) {
+                sorted[normalizedKey] = rawVal.trim().trim('"').trim()
+            }
+        }
+        if (sorted.isEmpty()) return ""
+        return sorted.entries.joinToString(";") { "${it.key}=${it.value}" }
+    }
+
+    /**
+     * Returns `true` only when [currentCookie] carries valid authenticated credentials for [platform]
+     * whose [extractAuthFingerprint] is non-empty and differs from [initialCookie]'s fingerprint.
+     * This auto-completes fresh logins and account switches within ~1s while preventing premature
+     * sheet dismissal when an already-logged-in user opens WebView to switch accounts.
+     */
+    fun shouldAutoCompleteWebLogin(
+        platform: Platform,
+        initialCookie: String,
+        currentCookie: String
+    ): Boolean {
+        if (!hasAuthenticatedToken(platform, currentCookie)) return false
+        val currentFingerprint = extractAuthFingerprint(platform, currentCookie)
+        if (currentFingerprint.isEmpty()) return false
+        val initialFingerprint = extractAuthFingerprint(platform, initialCookie)
+        return currentFingerprint != initialFingerprint
+    }
+
+    private fun coreAuthKeysFor(platform: Platform): Set<String> = when (platform) {
+        Platform.BILIBILI -> BILIBILI_AUTH_KEYS
+        Platform.HUYA -> HUYA_AUTH_KEYS
+        Platform.DOUYU -> DOUYU_AUTH_KEYS
+        Platform.DOUYIN -> DOUYIN_AUTH_KEYS
+        Platform.KUAISHOU -> KUAISHOU_AUTH_KEYS
+    }
+
     private fun isValidCookieValue(rawValue: String): Boolean {
         val unquoted = rawValue.trim().trim('"')
         return unquoted.isNotEmpty() && !unquoted.equals("deleted", ignoreCase = true)
+    }
+
+    private fun isValidAuthFingerprintValue(rawValue: String): Boolean {
+        val unquoted = rawValue.trim().trim('"').trim()
+        if (unquoted.isEmpty()) return false
+        val lower = unquoted.lowercase(Locale.ROOT)
+        return lower != "deleted" && lower != "null" && lower != "undefined" && lower != "0"
     }
 
     private fun hasNonEmptyCookieKey(cookie: String, vararg keys: String): Boolean {
@@ -324,26 +409,39 @@ fun PlatformLoginSheet(
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
+    val configuration = LocalConfiguration.current
     val scope = rememberCoroutineScope()
     val supportsQr = remember(platform) { bridge.supportsQrLogin(platform) }
+    val defaultToWebLogin = PlatformWebLoginHelper.shouldDefaultToWebLogin(
+        platform = platform,
+        smallestScreenWidthDp = configuration.smallestScreenWidthDp
+    )
 
     var selectedTab by remember(platform) {
-        mutableStateOf(if (supportsQr) LoginTabMode.QR_SCAN else LoginTabMode.WEBVIEW)
+        mutableStateOf(
+            when {
+                defaultToWebLogin -> LoginTabMode.WEBVIEW
+                supportsQr -> LoginTabMode.QR_SCAN
+                else -> LoginTabMode.WEBVIEW
+            }
+        )
     }
 
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val screenHeightDp = LocalConfiguration.current.screenHeightDp
+    val screenHeightDp = configuration.screenHeightDp
     val isCompactHeight = screenHeightDp < 480
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
+        sheetGesturesEnabled = selectedTab != LoginTabMode.WEBVIEW,
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
+                .imePadding()
                 .padding(horizontal = 20.dp)
                 .padding(bottom = if (isCompactHeight) 12.dp else 20.dp),
             verticalArrangement = Arrangement.spacedBy(if (isCompactHeight) 10.dp else 14.dp)
@@ -408,6 +506,7 @@ fun PlatformLoginSheet(
                     QrCodeLoginSection(
                         platform = platform,
                         bridge = bridge,
+                        onSwitchToWebLogin = { selectedTab = LoginTabMode.WEBVIEW },
                         onLoginSuccess = { cookie ->
                             scope.launch {
                                 bridge.savePlatformCookie(platform, cookie)
@@ -453,22 +552,48 @@ fun PlatformLoginSheet(
 private fun QrCodeLoginSection(
     platform: Platform,
     bridge: StreamUiBridge,
+    onSwitchToWebLogin: () -> Unit,
     onLoginSuccess: (String) -> Unit
 ) {
+    val lifecycleOwner = LocalLifecycleOwner.current
     val appClientName = remember(platform) { PlatformWebLoginHelper.appClientNameFor(platform) }
-    var session by remember { mutableStateOf<QrLoginSession?>(null) }
-    var qrBitmap by remember { mutableStateOf<ImageBitmap?>(null) }
-    var isLoadingQr by remember { mutableStateOf(false) }
-    var statusText by remember { mutableStateOf("正在申请登录二维码...") }
-    var isExpiredOrError by remember { mutableStateOf(false) }
-    var refreshNonce by remember { mutableIntStateOf(0) }
+    var session by remember(platform) { mutableStateOf<QrLoginSession?>(null) }
+    var qrBitmap by remember(platform) { mutableStateOf<ImageBitmap?>(null) }
+    var isLoadingQr by remember(platform) { mutableStateOf(false) }
+    var statusText by remember(platform) { mutableStateOf("正在申请登录二维码...") }
+    var isExpiredOrError by remember(platform) { mutableStateOf(false) }
+    var refreshNonce by remember(platform) { mutableIntStateOf(0) }
+    var hasScannedOnce by remember(platform, refreshNonce) { mutableStateOf(false) }
+    var autoRefreshCount by remember(platform) { mutableIntStateOf(0) }
+    val resumePollChannel = remember { Channel<Unit>(Channel.CONFLATED) }
+
+    val triggerManualRefresh: () -> Unit = {
+        autoRefreshCount = 0
+        refreshNonce += 1
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                resumePollChannel.trySend(Unit)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
 
     LaunchedEffect(platform, refreshNonce) {
         isLoadingQr = true
         isExpiredOrError = false
         qrBitmap = null
         session = null
-        statusText = "正在生成${platform.displayName}安全登录二维码..."
+        statusText = if (autoRefreshCount > 0 && platform == Platform.DOUYIN) {
+            "二维码已满 60 秒，正在自动刷新安全二维码..."
+        } else {
+            "正在生成${platform.displayName}安全登录二维码..."
+        }
 
         bridge.createQrLoginSession(platform).fold(
             onSuccess = { created ->
@@ -497,8 +622,13 @@ private fun QrCodeLoginSection(
 
     LaunchedEffect(session) {
         val activeSession = session ?: return@LaunchedEffect
+        // Drain any initial ON_RESUME event emitted before this session was created
+        resumePollChannel.tryReceive()
         while (isActive && !isExpiredOrError) {
-            delay(2_000L)
+            withTimeoutOrNull(2_000L) {
+                resumePollChannel.receive()
+            }
+            if (!isActive || isExpiredOrError) break
             bridge.pollQrLoginSession(platform, activeSession).fold(
                 onSuccess = { poll ->
                     when (poll) {
@@ -506,7 +636,12 @@ private fun QrCodeLoginSection(
                             statusText = "等待扫码中 · 请使用${appClientName} App 扫描二维码"
                         }
                         QrPollStatus.ScannedWaitingConfirm -> {
-                            statusText = "已扫码！请在手机上点击「确认登录」"
+                            hasScannedOnce = true
+                            statusText = if (platform == Platform.DOUYIN) {
+                                "已扫码！请在抖音 App 点击「确认登录」（如遇安全验证请按提示完成）"
+                            } else {
+                                "已扫码！请在手机上点击「确认登录」"
+                            }
                         }
                         is QrPollStatus.Success -> {
                             statusText = "登录成功！${poll.userSummary}"
@@ -514,6 +649,11 @@ private fun QrCodeLoginSection(
                             return@LaunchedEffect
                         }
                         is QrPollStatus.Expired -> {
+                            if (platform == Platform.DOUYIN && !hasScannedOnce && autoRefreshCount < 3) {
+                                autoRefreshCount++
+                                refreshNonce++
+                                return@LaunchedEffect
+                            }
                             isExpiredOrError = true
                             statusText = poll.message
                         }
@@ -532,7 +672,11 @@ private fun QrCodeLoginSection(
 
     val screenHeightDp = LocalConfiguration.current.screenHeightDp
     val isCompactHeight = screenHeightDp < 480
-    val qrBoxSize = if (isCompactHeight) 188.dp else 228.dp
+    val qrBoxSize = when {
+        isCompactHeight -> 184.dp
+        platform == Platform.DOUYIN -> 208.dp
+        else -> 228.dp
+    }
 
     Column(
         modifier = Modifier
@@ -540,7 +684,7 @@ private fun QrCodeLoginSection(
             .verticalScroll(rememberScrollState())
             .padding(vertical = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(if (isCompactHeight) 10.dp else 14.dp)
+        verticalArrangement = Arrangement.spacedBy(if (isCompactHeight) 10.dp else 12.dp)
     ) {
         Surface(
             shape = RoundedCornerShape(24.dp),
@@ -572,7 +716,7 @@ private fun QrCodeLoginSection(
                                     .background(Color.Black.copy(alpha = 0.68f)),
                                 contentAlignment = Alignment.Center
                             ) {
-                                FilledTonalButton(onClick = { refreshNonce++ }) {
+                                FilledTonalButton(onClick = triggerManualRefresh) {
                                     Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(Modifier.width(4.dp))
                                     Text("刷新二维码")
@@ -581,7 +725,7 @@ private fun QrCodeLoginSection(
                         }
                     }
                     else -> {
-                        FilledTonalButton(onClick = { refreshNonce++ }) {
+                        FilledTonalButton(onClick = triggerManualRefresh) {
                             Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(4.dp))
                             Text("重新获取")
@@ -599,6 +743,47 @@ private fun QrCodeLoginSection(
             textAlign = TextAlign.Center
         )
 
+        if (platform == Platform.DOUYIN) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "抖音安全策略禁止本机截屏 / 相册选图扫码（会提示“请使用抖音扫一扫”）。二维码仅供另一台手机或平板摄像头对屏扫描；单手机本机请直接用验证码或密码登录。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        textAlign = TextAlign.Start,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    FilledTonalButton(
+                        onClick = onSwitchToWebLogin,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Language,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "本机免扫码 · 验证码 / 密码登录",
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+        }
+
         Text(
             text = "登录后可解锁原画 / 4K 高码率画质以及实名弹幕流（避免昵称打码）",
             style = MaterialTheme.typography.bodySmall,
@@ -607,7 +792,7 @@ private fun QrCodeLoginSection(
         )
 
         OutlinedButton(
-            onClick = { refreshNonce++ },
+            onClick = triggerManualRefresh,
             shape = RoundedCornerShape(14.dp)
         ) {
             Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -617,7 +802,7 @@ private fun QrCodeLoginSection(
     }
 }
 
-@SuppressLint("SetJavaScriptEnabled")
+@SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
 @Composable
 private fun WebViewCookieLoginSection(
     platform: Platform,
@@ -627,23 +812,50 @@ private fun WebViewCookieLoginSection(
     val loginUrl = remember(platform) { PlatformWebLoginHelper.loginUrlFor(platform) }
     val probeUrls = remember(platform) { PlatformWebLoginHelper.cookieProbeUrlsFor(platform) }
 
-    var pageProgress by remember { mutableIntStateOf(0) }
-    var currentUrl by remember { mutableStateOf(loginUrl) }
-    var latestMergedCookie by remember { mutableStateOf("") }
-    var hasDetectedAuthToken by remember { mutableStateOf(false) }
+    var pageProgress by remember(platform) { mutableIntStateOf(0) }
+    var currentUrl by remember(platform) { mutableStateOf(loginUrl) }
+    var hasDetectedAuthToken by remember(platform) { mutableStateOf(false) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var initialManagerCookie by remember(platform) { mutableStateOf<String?>(null) }
+    var hasAutoCompleted by remember(platform) { mutableStateOf(false) }
 
-    fun pollCookiesFromManager(): String {
+    fun readCookiesFromManager(flushToDisk: Boolean): String {
         val cm = CookieManager.getInstance()
-        cm.flush()
+        if (flushToDisk) {
+            cm.flush()
+        }
         val rawList = buildList {
             add(cm.getCookie(currentUrl))
+            add(cm.getCookie(loginUrl))
             probeUrls.forEach { add(cm.getCookie(it)) }
         }
         val merged = PlatformWebLoginHelper.mergeCookieStrings(rawList)
-        latestMergedCookie = merged
         hasDetectedAuthToken = PlatformWebLoginHelper.hasAuthenticatedToken(platform, merged)
         return merged
+    }
+
+    fun tryAutoCompleteIfNewSession(merged: String) {
+        if (hasAutoCompleted) return
+        val baseline = initialManagerCookie ?: return
+        if (PlatformWebLoginHelper.shouldAutoCompleteWebLogin(
+                platform = platform,
+                initialCookie = baseline,
+                currentCookie = merged
+            )
+        ) {
+            hasAutoCompleted = true
+            val finalCookie = readCookiesFromManager(flushToDisk = true)
+            onCookieExtracted(finalCookie.ifBlank { merged })
+        }
+    }
+
+    LaunchedEffect(platform) {
+        while (isActive && !hasAutoCompleted) {
+            delay(1_200L)
+            if (hasAutoCompleted || initialManagerCookie == null) continue
+            val merged = readCookiesFromManager(flushToDisk = false)
+            tryAutoCompleteIfNewSession(merged)
+        }
     }
 
     DisposableEffect(Unit) {
@@ -655,14 +867,19 @@ private fun WebViewCookieLoginSection(
     }
 
     val screenHeightDp = LocalConfiguration.current.screenHeightDp
-    val webViewHeightDp = (screenHeightDp - 230).coerceIn(144, 380)
+    val webViewHeightDp = (screenHeightDp - 210).coerceIn(220, 460)
+    val guideText = if (platform == Platform.DOUYIN) {
+        "支持本机手机号验证码或密码直接登录，登录成功后将自动提取并保存状态："
+    } else {
+        "在下方官方网页完成登录后将自动识别并保存，也可点击底部按钮手动提取 Cookie："
+    }
 
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         Text(
-            text = "在下方官方网页完成登录后，点击「提取并保存登录状态」即可自动读取 Cookie：",
+            text = guideText,
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -695,6 +912,17 @@ private fun WebViewCookieLoginSection(
                         val cm = CookieManager.getInstance()
                         cm.setAcceptCookie(true)
                         cm.setAcceptThirdPartyCookies(this, true)
+                        if (initialManagerCookie == null) {
+                            initialManagerCookie = readCookiesFromManager(flushToDisk = false)
+                        }
+
+                        setOnTouchListener { v, event ->
+                            when (event.actionMasked) {
+                                MotionEvent.ACTION_DOWN,
+                                MotionEvent.ACTION_MOVE -> v.parent?.requestDisallowInterceptTouchEvent(true)
+                            }
+                            false
+                        }
 
                         settings.apply {
                             javaScriptEnabled = true
@@ -726,7 +954,8 @@ private fun WebViewCookieLoginSection(
 
                             override fun onPageFinished(view: WebView?, url: String?) {
                                 if (!url.isNullOrBlank()) currentUrl = url
-                                pollCookiesFromManager()
+                                val merged = readCookiesFromManager(flushToDisk = false)
+                                tryAutoCompleteIfNewSession(merged)
                             }
                         }
 
@@ -754,12 +983,21 @@ private fun WebViewCookieLoginSection(
 
             Button(
                 onClick = {
-                    val extracted = pollCookiesFromManager()
+                    val extracted = readCookiesFromManager(flushToDisk = true)
                     if (extracted.isBlank()) {
                         Toast.makeText(context, "尚未检测到网页 Cookie，请先在页面中登录", Toast.LENGTH_SHORT).show()
                     } else {
+                        hasAutoCompleted = true
                         onCookieExtracted(extracted)
                     }
+                },
+                colors = if (hasDetectedAuthToken) {
+                    ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFF2EE59D),
+                        contentColor = Color(0xFF002114)
+                    )
+                } else {
+                    ButtonDefaults.buttonColors()
                 },
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier.weight(1f)
@@ -767,7 +1005,7 @@ private fun WebViewCookieLoginSection(
                 if (hasDetectedAuthToken) {
                     Icon(Icons.Filled.CheckCircle, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("已检测到登录态 · 立即保存")
+                    Text("已检测到登录态 · 立即保存", fontWeight = FontWeight.Bold)
                 } else {
                     Text("提取并保存当前网页 Cookie")
                 }
