@@ -14,6 +14,8 @@ import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
 import io.github.kasuganobot.stream.core.platform.LivePlatformExtractor
 import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
+import io.github.kasuganobot.stream.core.platform.PlatformCookieUtils
+import io.github.kasuganobot.stream.core.platform.PlatformSessionCheckResult
 import io.github.kasuganobot.stream.core.platform.QrLoginCapable
 import io.github.kasuganobot.stream.core.platform.QrLoginSession
 import io.github.kasuganobot.stream.core.platform.QrPollStatus
@@ -25,21 +27,26 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import okhttp3.FormBody
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 
 class BilibiliExtractor(
     private val authStore: PlatformAuthStore,
-    private val httpClient: OkHttpClient = NetworkClientFactory.apiClient
+    private val httpClient: OkHttpClient = NetworkClientFactory.apiClient,
+    private val clockMs: () -> Long = { System.currentTimeMillis() }
 ) : LivePlatformExtractor, QrLoginCapable {
 
     override val platform: Platform = Platform.BILIBILI
 
-    internal val signer: BilibiliSigner = BilibiliSigner(httpClient = httpClient)
+    internal val signer: BilibiliSigner = BilibiliSigner(httpClient = httpClient, clockMs = clockMs)
+
+    internal var correspondPublicKeyBase64: String = BilibiliSigner.BILIBILI_CORRESPOND_PUBLIC_KEY_B64
 
     private val buvidMutex = Mutex()
     private val categoryMutex = Mutex()
@@ -109,8 +116,20 @@ class BilibiliExtractor(
         val score: Int
     )
 
-    fun getLoggedInUid(): Long =
-        BilibiliCookieHelper.extractDedeUserId(authStore.getCookie(Platform.BILIBILI))
+    internal fun isAuthMarkedExpired(): Boolean =
+        authStore.getAuthHealth(Platform.BILIBILI).hasExpiredAlert
+
+    internal fun notifySessionExpiredAnomalyIfLoggedIn(reason: String = AUTH_ANOMALY_REASON_MINUS_101) {
+        val rawAuthCookie = authStore.getCookie(Platform.BILIBILI)
+        if (BilibiliCookieHelper.hasLoginSession(rawAuthCookie)) {
+            authStore.notifyAuthAnomaly(Platform.BILIBILI, rawAuthCookie, reason)
+        }
+    }
+
+    fun getLoggedInUid(): Long {
+        if (isAuthMarkedExpired()) return 0L
+        return BilibiliCookieHelper.extractDedeUserId(authStore.getCookie(Platform.BILIBILI))
+    }
 
     suspend fun getEffectiveBuvid3(): String {
         val rawAuthCookie = authStore.getCookie(Platform.BILIBILI)
@@ -122,11 +141,14 @@ class BilibiliExtractor(
     }
 
     suspend fun getEffectiveCookieHeader(overrideBuvid3: String? = null): String {
+        if (isAuthMarkedExpired()) {
+            return getGuestCookieHeader(overrideBuvid3 = overrideBuvid3)
+        }
         val rawAuthCookie = authStore.getCookie(Platform.BILIBILI)
         val hasB3 = !BilibiliCookieHelper.extractCookieValue(rawAuthCookie, "buvid3").isNullOrBlank()
         val hasB4 = !BilibiliCookieHelper.extractCookieValue(rawAuthCookie, "buvid4").isNullOrBlank()
         val pair = if (hasB3 && hasB4) {
-            BuvidPair("", "", System.currentTimeMillis())
+            BuvidPair("", "", clockMs())
         } else {
             ensureBuvid()
         }
@@ -138,12 +160,12 @@ class BilibiliExtractor(
         )
     }
 
-    internal suspend fun getGuestCookieHeader(): String {
+    internal suspend fun getGuestCookieHeader(overrideBuvid3: String? = null): String {
         val rawAuthCookie = authStore.getCookie(Platform.BILIBILI)
         val existingB3 = BilibiliCookieHelper.extractCookieValue(rawAuthCookie, "buvid3").orEmpty()
         val existingB4 = BilibiliCookieHelper.extractCookieValue(rawAuthCookie, "buvid4").orEmpty()
         val pair = if (existingB3.isNotBlank() && existingB4.isNotBlank()) {
-            BuvidPair(existingB3, existingB4, System.currentTimeMillis())
+            BuvidPair(existingB3, existingB4, clockMs())
         } else {
             ensureBuvid()
         }
@@ -152,7 +174,8 @@ class BilibiliExtractor(
         return BilibiliCookieHelper.mergeCookieHeader(
             authCookie = "",
             buvid3 = b3,
-            buvid4 = b4
+            buvid4 = b4,
+            overrideBuvid3 = overrideBuvid3
         )
     }
 
@@ -163,14 +186,14 @@ class BilibiliExtractor(
     }
 
     private suspend fun ensureBuvid(): BuvidPair {
-        val now = System.currentTimeMillis()
+        val now = clockMs()
         val existing = cachedBuvid
         if (existing != null && (now - existing.fetchedAtMs) < BUVID_CACHE_TTL_MS) {
             return existing
         }
 
         return buvidMutex.withLock {
-            val recheckNow = System.currentTimeMillis()
+            val recheckNow = clockMs()
             val rechecked = cachedBuvid
             if (rechecked != null && (recheckNow - rechecked.fetchedAtMs) < BUVID_CACHE_TTL_MS) {
                 return@withLock rechecked
@@ -179,12 +202,13 @@ class BilibiliExtractor(
             val fetched = withContext(Dispatchers.IO) {
                 runCatching {
                     val rawAuth = authStore.getCookie(Platform.BILIBILI)
+                    val outboundAuth = BilibiliCookieHelper.sanitizeOutboundCookieHeader(rawAuth)
                     val reqBuilder = Request.Builder()
                         .url(URL_FINGER_SPI)
                         .header("User-Agent", NetworkClientFactory.DESKTOP_CHROME_UA)
                         .header("Referer", DEFAULT_LIVE_REFERER)
-                    if (rawAuth.isNotBlank()) {
-                        reqBuilder.header("Cookie", rawAuth)
+                    if (outboundAuth.isNotBlank()) {
+                        reqBuilder.header("Cookie", outboundAuth)
                     }
                     httpClient.newCall(reqBuilder.build()).execute().use { resp ->
                         val body = resp.body.string()
@@ -193,7 +217,7 @@ class BilibiliExtractor(
                         val b3 = data.str("b_3").trim()
                         val b4 = data.str("b_4").trim()
                         if (b3.isNotEmpty()) {
-                            BuvidPair(buvid3 = b3, buvid4 = b4, fetchedAtMs = System.currentTimeMillis())
+                            BuvidPair(buvid3 = b3, buvid4 = b4, fetchedAtMs = clockMs())
                         } else {
                             null
                         }
@@ -842,13 +866,22 @@ class BilibiliExtractor(
             86090 -> QrPollStatus.ScannedWaitingConfirm
             86038 -> QrPollStatus.Expired(statusMessage.ifBlank { "二维码已过期" })
             0 -> {
-                val buvidPair = ensureBuvid()
+                val existingRaw = authStore.getCookie(Platform.BILIBILI)
+                val existingB3 = BilibiliCookieHelper.extractCookieValue(existingRaw, "buvid3").orEmpty()
+                val existingB4 = BilibiliCookieHelper.extractCookieValue(existingRaw, "buvid4").orEmpty()
+                val buvidPair = if (existingB3.isNotBlank() && existingB4.isNotBlank()) {
+                    BuvidPair(existingB3, existingB4, clockMs())
+                } else {
+                    ensureBuvid()
+                }
                 val callbackUrl = data.str("url")
+                val refreshToken = data.str("refresh_token").trim()
                 val cookie = BilibiliCookieHelper.extractQrLoginCookie(
                     setCookieHeaders = setCookies,
                     callbackUrl = callbackUrl,
-                    existingBuvid3 = buvidPair.buvid3.takeIf { it != "i" }.orEmpty(),
-                    existingBuvid4 = buvidPair.buvid4
+                    existingBuvid3 = existingB3.ifBlank { buvidPair.buvid3.takeIf { it != "i" }.orEmpty() },
+                    existingBuvid4 = existingB4.ifBlank { buvidPair.buvid4 },
+                    refreshToken = refreshToken
                 )
                 if (cookie.isBlank()) {
                     return@runCatchingSuspend QrPollStatus.Error("扫码确认成功但未能提取登录 Cookie")
@@ -869,15 +902,370 @@ class BilibiliExtractor(
         }
     }
 
+    override suspend fun enrichSavedCookie(rawCookie: String): String {
+        if (rawCookie.isBlank()) return ""
+        val cookies = BilibiliCookieHelper.parseCookieMap(rawCookie)
+        if (cookies.isEmpty()) return rawCookie.trim()
+
+        if (cookies["buvid3"].isNullOrBlank() || cookies["buvid4"].isNullOrBlank()) {
+            val existingRaw = authStore.getCookie(Platform.BILIBILI)
+            val existingB3 = BilibiliCookieHelper.extractCookieValue(existingRaw, "buvid3").orEmpty()
+            val existingB4 = BilibiliCookieHelper.extractCookieValue(existingRaw, "buvid4").orEmpty()
+            val buvidPair = if (
+                (cookies["buvid3"] ?: existingB3).isNotBlank() &&
+                (cookies["buvid4"] ?: existingB4).isNotBlank()
+            ) {
+                BuvidPair(existingB3, existingB4, clockMs())
+            } else {
+                ensureBuvid()
+            }
+            if (cookies["buvid3"].isNullOrBlank()) {
+                val resolvedB3 = existingB3.ifBlank { buvidPair.buvid3.takeIf { it != "i" }.orEmpty() }
+                if (resolvedB3.isNotBlank()) {
+                    cookies["buvid3"] = resolvedB3
+                }
+            }
+            if (cookies["buvid4"].isNullOrBlank()) {
+                val resolvedB4 = existingB4.ifBlank { buvidPair.buvid4 }
+                if (resolvedB4.isNotBlank()) {
+                    cookies["buvid4"] = resolvedB4
+                }
+            }
+        }
+
+        refreshBiliTicketIfNeeded(cookies)
+        return BilibiliCookieHelper.formatCookieMap(cookies)
+    }
+
+    override suspend fun inspectAndRenewSession(
+        rawCookie: String,
+        allowRenewal: Boolean
+    ): PlatformSessionCheckResult {
+        if (rawCookie.isBlank()) {
+            return PlatformSessionCheckResult.NotLoggedIn
+        }
+
+        val workingCookies = BilibiliCookieHelper.parseCookieMap(rawCookie)
+        if (workingCookies["SESSDATA"].isNullOrBlank()) {
+            return PlatformSessionCheckResult.InvalidFormat("缺少 B站核心登录凭证 SESSDATA")
+        }
+
+        val initialPersistedSnapshot = BilibiliCookieHelper.formatCookieMap(workingCookies)
+        val normalizedRefreshKey =
+            !workingCookies[BilibiliCookieHelper.KEY_AC_TIME_VALUE].isNullOrBlank() &&
+                !rawCookie.contains("${BilibiliCookieHelper.KEY_AC_TIME_VALUE}=")
+        val prevUid = workingCookies["DedeUserID"]?.trim().orEmpty()
+        val localExpiry = BilibiliCookieHelper.parseSessdataExpiryEpochSec(workingCookies)
+        val hasRefreshToken = !workingCookies[BilibiliCookieHelper.KEY_AC_TIME_VALUE].isNullOrBlank()
+
+        fun resolveTransientOrLocallyExpired(reason: String): PlatformSessionCheckResult {
+            val nowSec = clockMs() / 1000L
+            return if (localExpiry != null && nowSec > localExpiry + SESSDATA_LOCAL_EXPIRY_GRACE_SEC && !hasRefreshToken) {
+                PlatformSessionCheckResult.Expired(
+                    reason = "B站 SESSDATA 已超过有效期",
+                    previousAccountId = prevUid
+                )
+            } else {
+                PlatformSessionCheckResult.TransientError(reason)
+            }
+        }
+
+        val outboundNavCookie = BilibiliCookieHelper.formatOutboundCookieMap(workingCookies)
+        val navRoot = try {
+            executeGetJson(
+                url = BilibiliSigner.URL_WBI_NAV,
+                cookieHeader = outboundNavCookie,
+                referer = WWW_BILIBILI_REFERER,
+                origin = WWW_BILIBILI_ORIGIN
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            return resolveTransientOrLocallyExpired(
+                "B站登录态校验网络异常: ${t.message ?: t::class.simpleName}"
+            )
+        }
+
+        val navCode = navRoot.int("code", -1)
+        val navData = navRoot.obj("data")
+        signer.seedWbiKeysFromNavData(navData)
+
+        val explicitNotLoggedIn = navData != null && "isLogin" in navData && !navData.bool("isLogin", false)
+        if (navCode == -101 || explicitNotLoggedIn || (navCode == 0 && navData?.bool("isLogin", false) != true)) {
+            return PlatformSessionCheckResult.Expired(
+                reason = "B站登录凭证已失效 (-101)，请重新登录",
+                previousAccountId = prevUid
+            )
+        }
+        if (navCode != 0) {
+            return resolveTransientOrLocallyExpired(
+                "B站登录态校验响应异常 ($navCode): ${navRoot.str("message")}"
+            )
+        }
+
+        val uname = navData?.str("uname")?.trim().orEmpty()
+        val mid = navData?.str("mid")?.trim()?.takeIf { it.isNotEmpty() && it != "0" } ?: prevUid
+
+        var ticketRotated = false
+        var cookieRefreshed = false
+        if (allowRenewal) {
+            ticketRotated = refreshBiliTicketIfNeeded(workingCookies)
+            cookieRefreshed = tryFiveStepWebCookieRefresh(workingCookies)
+        }
+
+        val finalPersistedSnapshot = BilibiliCookieHelper.formatCookieMap(workingCookies)
+        val updatedCookie = if (
+            cookieRefreshed ||
+            ticketRotated ||
+            normalizedRefreshKey ||
+            finalPersistedSnapshot != initialPersistedSnapshot
+        ) {
+            finalPersistedSnapshot
+        } else {
+            null
+        }
+
+        return PlatformSessionCheckResult.Valid(
+            updatedCookie = updatedCookie,
+            autoRenewed = cookieRefreshed,
+            accountName = uname,
+            accountId = mid,
+            expiresAtEpochSec = BilibiliCookieHelper.parseSessdataExpiryEpochSec(workingCookies)
+        )
+    }
+
+    /**
+     * Issues or rotates `bili_ticket` via Bilibili's pure-JVM `GenWebTicket` HMAC-SHA256 endpoint
+     * whenever `bili_ticket` is missing or has fewer than 12 hours (`43200s`) remaining.
+     * Never throws on network/server failure so main session checks are not blocked.
+     */
+    private suspend fun refreshBiliTicketIfNeeded(cookies: MutableMap<String, String>): Boolean {
+        val nowSec = clockMs() / 1000L
+        val existingTicket = cookies[BilibiliCookieHelper.KEY_BILI_TICKET]?.trim().orEmpty()
+        val existingExpSec = BilibiliCookieHelper.parseBiliTicketExpiryEpochSec(cookies)
+        if (existingTicket.isNotEmpty() && existingExpSec != null &&
+            (existingExpSec - nowSec) >= BILI_TICKET_REFRESH_THRESHOLD_SEC
+        ) {
+            if (cookies[BilibiliCookieHelper.KEY_BILI_TICKET_EXPIRES].isNullOrBlank()) {
+                cookies[BilibiliCookieHelper.KEY_BILI_TICKET_EXPIRES] = existingExpSec.toString()
+                return true
+            }
+            return false
+        }
+
+        return try {
+            val tsSec = clockMs() / 1000L
+            val hexSign = BilibiliSigner.computeBiliTicketHexSign(tsSec)
+            val csrf = cookies["bili_jct"]?.trim().orEmpty()
+            val url = URL_GEN_WEB_TICKET.toHttpUrl().newBuilder()
+                .addQueryParameter("key_id", "ec02")
+                .addQueryParameter("hexsign", hexSign)
+                .addEncodedQueryParameter("context%5Bts%5D", tsSec.toString())
+                .addQueryParameter("csrf", csrf)
+                .build()
+                .toString()
+            val outboundCookie = BilibiliCookieHelper.formatOutboundCookieMap(cookies)
+
+            val root = withContext(Dispatchers.IO) {
+                val reqBuilder = Request.Builder()
+                    .url(url)
+                    .post(ByteArray(0).toRequestBody(null))
+                    .header("User-Agent", NetworkClientFactory.DESKTOP_CHROME_UA)
+                    .header("Referer", WWW_BILIBILI_REFERER)
+                    .header("Origin", WWW_BILIBILI_ORIGIN)
+                if (outboundCookie.isNotBlank()) {
+                    reqBuilder.header("Cookie", outboundCookie)
+                }
+                httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    val body = resp.body.string()
+                    if (!resp.isSuccessful || body.isBlank()) return@use null
+                    BilibiliJson.parseObject(body)
+                }
+            } ?: return false
+
+            if (root.int("code", -1) != 0) return false
+            val data = root.obj("data") ?: return false
+            val ticket = data.str("ticket").trim()
+            if (ticket.isEmpty()) return false
+
+            val createdAt = data.long("created_at", 0L).takeIf { it > 0L } ?: tsSec
+            val ttl = data.long("ttl", 0L).takeIf { it > 0L } ?: BILI_TICKET_DEFAULT_TTL_SEC
+            val expiresAt = createdAt + ttl
+
+            cookies[BilibiliCookieHelper.KEY_BILI_TICKET] = ticket
+            cookies[BilibiliCookieHelper.KEY_BILI_TICKET_EXPIRES] = expiresAt.toString()
+            true
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /**
+     * Executes Bilibili's official 5-step Web Cookie renewal flow:
+     * 1. `GET /x/passport-login/web/cookie/info?csrf=$oldBiliJct`
+     * 2. RSA-OAEP (`SHA-256` + `MGF1ParameterSpec.SHA256`) encryption of `"refresh_$timestampMs"`
+     * 3. `GET https://www.bilibili.com/correspond/1/$correspondPath` -> `<div id="1-name">` (`refreshCsrf`)
+     * 4. `POST /x/passport-login/web/cookie/refresh` -> new `Set-Cookie` (`SESSDATA`, `bili_jct`, ...) + new `refresh_token`
+     * 5. `POST /x/passport-login/web/confirm/refresh` with new outbound `Cookie`, `csrf=$newBiliJct`, `refresh_token=$oldAcTimeValue`
+     */
+    private suspend fun tryFiveStepWebCookieRefresh(cookies: MutableMap<String, String>): Boolean {
+        val oldAcTimeValue = cookies[BilibiliCookieHelper.KEY_AC_TIME_VALUE]?.trim().orEmpty()
+        val oldBiliJct = cookies["bili_jct"]?.trim().orEmpty()
+        if (oldAcTimeValue.isEmpty() || oldBiliJct.isEmpty()) return false
+
+        return try {
+            val nowSec = clockMs() / 1000L
+            val localExpiry = BilibiliCookieHelper.parseSessdataExpiryEpochSec(cookies)
+            val oldOutboundCookie = BilibiliCookieHelper.formatOutboundCookieMap(cookies)
+
+            // Step 1: cookie/info
+            val infoUrl = URL_COOKIE_INFO.toHttpUrl().newBuilder()
+                .addQueryParameter("csrf", oldBiliJct)
+                .build()
+                .toString()
+            val infoRoot = executeGetJson(
+                url = infoUrl,
+                cookieHeader = oldOutboundCookie,
+                referer = WWW_BILIBILI_REFERER,
+                origin = WWW_BILIBILI_ORIGIN
+            )
+            if (infoRoot.int("code", -1) != 0) return false
+            val infoData = infoRoot.obj("data")
+            val serverRequestsRefresh = infoData?.bool("refresh", false) == true
+            val withinProactiveWindow =
+                localExpiry != null && (localExpiry - nowSec) < SESSDATA_PROACTIVE_REFRESH_WINDOW_SEC
+            if (!serverRequestsRefresh && !withinProactiveWindow) {
+                return false
+            }
+
+            // Step 2: RSA-OAEP SHA-256 MGF1 correspondPath
+            val timestampMs = infoData?.long("timestamp", 0L)?.takeIf { it > 0L } ?: clockMs()
+            val correspondPath = BilibiliSigner.generateCorrespondPath(
+                timestampMs = timestampMs,
+                publicKeyBase64 = correspondPublicKeyBase64
+            )
+
+            // Step 3: correspond/1/{correspondPath} (preserve OkHttp default GZIP decompression by NOT setting Accept-Encoding)
+            val correspondUrl = "$URL_CORRESPOND_PREFIX$correspondPath"
+            val correspondHtml = withContext(Dispatchers.IO) {
+                val reqBuilder = Request.Builder()
+                    .url(correspondUrl)
+                    .header("User-Agent", NetworkClientFactory.DESKTOP_CHROME_UA)
+                    .header("Referer", WWW_BILIBILI_REFERER)
+                if (oldOutboundCookie.isNotBlank()) {
+                    reqBuilder.header("Cookie", oldOutboundCookie)
+                }
+                httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    val html = resp.body.string()
+                    if (!resp.isSuccessful || html.isBlank()) return@use null
+                    html
+                }
+            } ?: return false
+
+            val refreshCsrf = BilibiliSigner.extractRefreshCsrfFromHtml(correspondHtml) ?: return false
+
+            // Step 4: cookie/refresh
+            val (refreshBody, setCookies) = withContext(Dispatchers.IO) {
+                val formBody = FormBody.Builder()
+                    .add("csrf", oldBiliJct)
+                    .add("refresh_csrf", refreshCsrf)
+                    .add("source", "main_web")
+                    .add("refresh_token", oldAcTimeValue)
+                    .build()
+                val reqBuilder = Request.Builder()
+                    .url(URL_COOKIE_REFRESH)
+                    .post(formBody)
+                    .header("User-Agent", NetworkClientFactory.DESKTOP_CHROME_UA)
+                    .header("Referer", WWW_BILIBILI_REFERER)
+                    .header("Origin", WWW_BILIBILI_ORIGIN)
+                if (oldOutboundCookie.isNotBlank()) {
+                    reqBuilder.header("Cookie", oldOutboundCookie)
+                }
+                httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    val body = resp.body.string()
+                    if (!resp.isSuccessful || body.isBlank()) return@use null
+                    body to PlatformCookieUtils.collectRedirectChainSetCookies(resp)
+                }
+            } ?: return false
+
+            val refreshRoot = BilibiliJson.parseObject(refreshBody)
+            if (refreshRoot.int("code", -1) != 0) return false
+            val newRefreshToken = refreshRoot.obj("data")?.str("refresh_token")?.trim().orEmpty()
+            if (newRefreshToken.isEmpty()) return false
+
+            val harvestedSetCookies = LinkedHashMap<String, String>()
+            PlatformCookieUtils.applySetCookieHeaders(
+                target = harvestedSetCookies,
+                setCookieHeaders = setCookies,
+                honorDeletions = false
+            )
+            if (harvestedSetCookies["SESSDATA"].isNullOrBlank()) {
+                return false
+            }
+
+            val candidateCookies = LinkedHashMap(cookies)
+            PlatformCookieUtils.applySetCookieHeaders(
+                target = candidateCookies,
+                setCookieHeaders = setCookies,
+                honorDeletions = true,
+                protectedKeys = PROTECTED_PERSISTED_COOKIE_KEYS
+            )
+            candidateCookies[BilibiliCookieHelper.KEY_AC_TIME_VALUE] = newRefreshToken
+
+            cookies.clear()
+            cookies.putAll(candidateCookies)
+            signer.invalidateAccessId()
+
+            // Step 5: confirm/refresh using Step 4's NEW outbound Cookie + NEW bili_jct + OLD refresh_token
+            val newBiliJct = cookies["bili_jct"]?.trim().orEmpty()
+            val newOutboundCookie = BilibiliCookieHelper.formatOutboundCookieMap(cookies)
+            if (newBiliJct.isNotEmpty()) {
+                try {
+                    withContext(Dispatchers.IO) {
+                        val confirmForm = FormBody.Builder()
+                            .add("csrf", newBiliJct)
+                            .add("refresh_token", oldAcTimeValue)
+                            .build()
+                        val reqBuilder = Request.Builder()
+                            .url(URL_CONFIRM_REFRESH)
+                            .post(confirmForm)
+                            .header("User-Agent", NetworkClientFactory.DESKTOP_CHROME_UA)
+                            .header("Referer", WWW_BILIBILI_REFERER)
+                            .header("Origin", WWW_BILIBILI_ORIGIN)
+                        if (newOutboundCookie.isNotBlank()) {
+                            reqBuilder.header("Cookie", newOutboundCookie)
+                        }
+                        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                            resp.body.string()
+                        }
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    // Step 4 already rotated SESSDATA and refresh_token; keep the new credentials
+                }
+            }
+
+            true
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     private suspend fun fetchLoggedInUserSummary(cookie: String): String =
         runCatchingSuspend {
             val navRoot = executeGetJson(
                 url = BilibiliSigner.URL_WBI_NAV,
-                cookieHeader = cookie,
+                cookieHeader = BilibiliCookieHelper.sanitizeOutboundCookieHeader(cookie),
                 referer = WWW_BILIBILI_REFERER,
                 origin = WWW_BILIBILI_ORIGIN
             )
             val data = navRoot.obj("data")
+            signer.seedWbiKeysFromNavData(data)
             if (data?.bool("isLogin", false) == true) {
                 data.str("uname").trim()
             } else {
@@ -892,18 +1280,39 @@ class BilibiliExtractor(
             "web_location" to "444.8"
         )
         val referer = "https://live.bilibili.com/$realRoomId"
-        val hasLogin = hasPersistedLoginSession()
+        val rawAuthCookie = authStore.getCookie(Platform.BILIBILI)
+        val hasSessdata = BilibiliCookieHelper.hasLoginSession(rawAuthCookie)
+        val hasLogin = hasSessdata || BilibiliCookieHelper.extractDedeUserId(rawAuthCookie) > 0L
 
+        if (isAuthMarkedExpired()) {
+            val guestCookie = getGuestCookieHeader()
+            val guestRoot = executeWbiGetJson(
+                baseUrl = URL_GET_DANMU_INFO,
+                params = params,
+                referer = referer,
+                cookieOverride = guestCookie
+            )
+            return parseDanmuServerInfoRoot(guestRoot, usedGuestFallback = true)
+        }
+
+        var hitMinus101 = false
         val primaryAttempt = runCatchingSuspend {
             val root = executeWbiGetJson(
                 baseUrl = URL_GET_DANMU_INFO,
                 params = params,
                 referer = referer
             )
+            if (root.int("code", -1) == -101) {
+                hitMinus101 = true
+            }
             parseDanmuServerInfoRoot(root, usedGuestFallback = false)
         }
         if (primaryAttempt.isSuccess) {
             return primaryAttempt.getOrThrow()
+        }
+
+        if (hitMinus101 && hasSessdata) {
+            authStore.notifyAuthAnomaly(Platform.BILIBILI, rawAuthCookie, AUTH_ANOMALY_REASON_MINUS_101)
         }
 
         if (hasLogin) {
@@ -967,8 +1376,12 @@ class BilibiliExtractor(
         qn: Int,
         forceGuest: Boolean = false
     ): ParsedPlayInfo {
-        val canFallbackToGuest = !forceGuest && hasPersistedLoginSession()
-        val initialCookie = if (forceGuest) getGuestCookieHeader() else getEffectiveCookieHeader()
+        val rawAuthCookie = authStore.getCookie(Platform.BILIBILI)
+        val hasSessdata = BilibiliCookieHelper.hasLoginSession(rawAuthCookie)
+        val effectiveForceGuest = forceGuest || isAuthMarkedExpired()
+        val canFallbackToGuest = !effectiveForceGuest &&
+            (hasSessdata || BilibiliCookieHelper.extractDedeUserId(rawAuthCookie) > 0L)
+        val initialCookie = if (effectiveForceGuest) getGuestCookieHeader() else getEffectiveCookieHeader()
         val primaryRoot = fetchRoomPlayInfoRawRoot(
             roomId = roomId,
             qn = qn,
@@ -981,7 +1394,7 @@ class BilibiliExtractor(
                 roomId = roomId,
                 targetQn = qn,
                 root = primaryRoot,
-                usedGuestFallback = forceGuest
+                usedGuestFallback = effectiveForceGuest
             )
             if (primaryParsed.entries.isNotEmpty() || !canFallbackToGuest) {
                 return primaryParsed
@@ -1002,6 +1415,10 @@ class BilibiliExtractor(
                 }
             }
             return primaryParsed
+        }
+
+        if (primaryCode == -101 && !effectiveForceGuest && hasSessdata) {
+            authStore.notifyAuthAnomaly(Platform.BILIBILI, rawAuthCookie, AUTH_ANOMALY_REASON_MINUS_101)
         }
 
         if (canFallbackToGuest && primaryCode in setOf(-101, -352)) {
@@ -1161,6 +1578,7 @@ class BilibiliExtractor(
         referer: String = DEFAULT_LIVE_REFERER,
         origin: String = DEFAULT_LIVE_ORIGIN
     ): JsonObject = withContext(Dispatchers.IO) {
+        val outboundCookie = BilibiliCookieHelper.sanitizeOutboundCookieHeader(cookieHeader)
         var lastException: Exception? = null
         for (attempt in 0..1) {
             try {
@@ -1169,8 +1587,8 @@ class BilibiliExtractor(
                     .header("User-Agent", NetworkClientFactory.DESKTOP_CHROME_UA)
                     .header("Referer", referer)
                     .header("Origin", origin)
-                if (cookieHeader.isNotBlank()) {
-                    reqBuilder.header("Cookie", cookieHeader)
+                if (outboundCookie.isNotBlank()) {
+                    reqBuilder.header("Cookie", outboundCookie)
                 }
 
                 httpClient.newCall(reqBuilder.build()).execute().use { resp ->
@@ -1216,6 +1634,30 @@ class BilibiliExtractor(
         const val URL_SEARCH_TYPE = "https://api.bilibili.com/x/web-interface/search/type"
         const val URL_QR_GENERATE = "https://passport.bilibili.com/x/passport-login/web/qrcode/generate"
         const val URL_QR_POLL = "https://passport.bilibili.com/x/passport-login/web/qrcode/poll"
+        const val URL_GEN_WEB_TICKET = "https://api.bilibili.com/bapis/bilibili.api.ticket.v1.Ticket/GenWebTicket"
+        const val URL_COOKIE_INFO = "https://passport.bilibili.com/x/passport-login/web/cookie/info"
+        const val URL_CORRESPOND_PREFIX = "https://www.bilibili.com/correspond/1/"
+        const val URL_COOKIE_REFRESH = "https://passport.bilibili.com/x/passport-login/web/cookie/refresh"
+        const val URL_CONFIRM_REFRESH = "https://passport.bilibili.com/x/passport-login/web/confirm/refresh"
+
+        const val BILI_TICKET_DEFAULT_TTL_SEC = 259_200L
+        const val BILI_TICKET_REFRESH_THRESHOLD_SEC = 43_200L
+        const val SESSDATA_PROACTIVE_REFRESH_WINDOW_SEC = 15L * 86_400L
+        const val SESSDATA_LOCAL_EXPIRY_GRACE_SEC = 60L
+        const val AUTH_ANOMALY_REASON_MINUS_101 = "bili_api_-101"
+
+        private val PROTECTED_PERSISTED_COOKIE_KEYS = setOf(
+            "SESSDATA",
+            "bili_jct",
+            "DedeUserID",
+            "DedeUserID__ckMd5",
+            "sid",
+            "buvid3",
+            "buvid4",
+            BilibiliCookieHelper.KEY_BILI_TICKET,
+            BilibiliCookieHelper.KEY_BILI_TICKET_EXPIRES,
+            BilibiliCookieHelper.KEY_AC_TIME_VALUE
+        )
 
         private const val DEFAULT_LIVE_REFERER = "https://live.bilibili.com/"
         private const val DEFAULT_LIVE_ORIGIN = "https://live.bilibili.com"
