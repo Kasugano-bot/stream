@@ -92,7 +92,10 @@ import io.github.kasuganobot.stream.ui.components.LiveRoomCard
 import io.github.kasuganobot.stream.ui.components.PlatformBrandPill
 import io.github.kasuganobot.stream.ui.components.PlatformFilterRow
 import io.github.kasuganobot.stream.ui.components.RoomQuickActionsSheet
+import io.github.kasuganobot.stream.ui.theme.adaptiveBrandColor
 import io.github.kasuganobot.stream.ui.theme.brandColor
+import io.github.kasuganobot.stream.ui.theme.onBrandContentColor
+import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -118,7 +121,9 @@ fun SearchAndDirectJumpScreen(
     val followedRooms by bridge.followedRooms.collectAsState()
     val cookies by bridge.platformCookies.collectAsState()
     val authHealthMap by bridge.platformAuthHealth.collectAsState()
-    val followedMap = remember(followedRooms) { followedRooms.associateBy { it.uniqueKey } }
+    val followedMap = remember(followedRooms) {
+        followedRooms.associateBy { it.uniqueKey.lowercase(Locale.ROOT) }
+    }
 
     var query by rememberSaveable { mutableStateOf("") }
     var submittedQuery by rememberSaveable { mutableStateOf("") }
@@ -214,7 +219,7 @@ fun SearchAndDirectJumpScreen(
                 for (list in lists) {
                     if (i < list.size) {
                         val r = list[i]
-                        if (seen.add(r.uniqueKey)) add(r)
+                        if (seen.add(r.uniqueKey.lowercase(Locale.ROOT))) add(r)
                     }
                 }
             }
@@ -236,7 +241,7 @@ fun SearchAndDirectJumpScreen(
         val raw = if (selectedPlatform == null) {
             interleavedAllResults
         } else {
-            resultsByPlatform[selectedPlatform].orEmpty()
+            resultsByPlatform[selectedPlatform].orEmpty().distinctBy { it.uniqueKey.lowercase(Locale.ROOT) }
         }
         if (onlyLive) raw.filter { it.status == LiveStatus.LIVE } else raw
     }
@@ -264,7 +269,7 @@ fun SearchAndDirectJumpScreen(
                 onValueChange = { query = it },
                 placeholder = {
                     Text(
-                        text = "主播名 / 房间号 / 分享直播链接",
+                        text = "搜索七平台主播 / 房间号 / 直播链接",
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -329,11 +334,13 @@ fun SearchAndDirectJumpScreen(
         // 1. Instant URL / Prefixed ID "直达直播间" Card
         AnimatedVisibility(visible = parsedDirectTarget != null) {
             parsedDirectTarget?.let { target ->
-                val brand = target.platform.brandColor()
+                val solidBrand = target.platform.brandColor()
+                val onSolidBrand = solidBrand.onBrandContentColor()
+                val surfaceBrand = target.platform.adaptiveBrandColor()
                 Surface(
                     shape = RoundedCornerShape(20.dp),
-                    color = brand.copy(alpha = 0.14f),
-                    border = BorderStroke(1.4.dp, brand.copy(alpha = 0.72f)),
+                    color = surfaceBrand.copy(alpha = 0.14f),
+                    border = BorderStroke(1.4.dp, surfaceBrand.copy(alpha = 0.72f)),
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp, vertical = 6.dp)
@@ -358,14 +365,14 @@ fun SearchAndDirectJumpScreen(
                         ) {
                             Surface(
                                 shape = CircleShape,
-                                color = brand,
+                                color = solidBrand,
                                 modifier = Modifier.size(40.dp)
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(
                                         imageVector = Icons.Filled.RocketLaunch,
                                         contentDescription = null,
-                                        tint = Color.White,
+                                        tint = onSolidBrand,
                                         modifier = Modifier.size(20.dp)
                                     )
                                 }
@@ -402,15 +409,18 @@ fun SearchAndDirectJumpScreen(
                                 keyboardController?.hide()
                                 onDirectJumpToRoom(target.platform, target.roomId)
                             },
-                            colors = ButtonDefaults.buttonColors(containerColor = brand),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = solidBrand,
+                                contentColor = onSolidBrand
+                            ),
                             shape = RoundedCornerShape(14.dp)
                         ) {
-                            Text("立即直达", color = Color.White, fontWeight = FontWeight.Bold)
+                            Text("立即直达", color = onSolidBrand, fontWeight = FontWeight.Bold)
                             Spacer(Modifier.width(4.dp))
                             Icon(
                                 imageVector = Icons.AutoMirrored.Filled.OpenInNew,
                                 contentDescription = null,
-                                tint = Color.White,
+                                tint = onSolidBrand,
                                 modifier = Modifier.size(16.dp)
                             )
                         }
@@ -419,7 +429,7 @@ fun SearchAndDirectJumpScreen(
             }
         }
 
-        // 2. Pure Room Number / Slug Quick Action Chips: B站 / 虎牙 / 斗鱼 / 抖音 / 快手
+        // 2. Pure Room Number / Slug Quick Action Chips across all 7 platforms
         AnimatedVisibility(visible = candidatePureRoomId != null) {
             candidatePureRoomId?.let { roomSlug ->
                 Surface(
@@ -435,7 +445,7 @@ fun SearchAndDirectJumpScreen(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = "按房间号直达「$roomSlug」：",
+                            text = "按房间号 / 频道 ID 直达「$roomSlug」：",
                             style = MaterialTheme.typography.labelLarge,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -446,7 +456,7 @@ fun SearchAndDirectJumpScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Platform.entries.forEach { platform ->
-                                val brand = platform.brandColor()
+                                val brand = platform.adaptiveBrandColor()
                                 Surface(
                                     shape = RoundedCornerShape(14.dp),
                                     color = brand.copy(alpha = 0.16f),
@@ -584,9 +594,9 @@ fun SearchAndDirectJumpScreen(
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = "1. 粘贴直播链接或分享口令：live.bilibili.com/6、huya.com/lpl、douyu.com/9999、live.douyin.com/... (或 v.douyin.com/...)、live.kuaishou.com/u/... (或 v.kuaishou.com/...)\n" +
-                                    "2. 平台前缀 + 房间号：b站 6、虎牙 lpl、斗鱼 9999、抖音 <房间号>、快手 <ID>\n" +
-                                    "3. 关键词并发搜索：同时检索 B站 · 虎牙 · 斗鱼 · 抖音 · 快手 全网主播",
+                                text = "1. 粘贴直播链接或分享口令：live.bilibili.com/6、huya.com/lpl、douyu.com/9999、live.douyin.com/... (或 v.douyin.com/...)、live.kuaishou.com/u/... (或 v.kuaishou.com/...)、twitch.tv/shroud、kick.com/xqc\n" +
+                                    "2. 平台前缀 + 房间号 / 频道 ID：b站 6、虎牙 lpl、斗鱼 9999、抖音 <房间号>、快手 <ID>、twitch shroud、kick xqc\n" +
+                                    "3. 关键词并发搜索：同时检索 B站 · 虎牙 · 斗鱼 · 抖音 · 快手 · Twitch · Kick 全网七大平台主播",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -658,9 +668,11 @@ fun SearchAndDirectJumpScreen(
                         ) {
                             LoadingIndicator()
                             Text(
-                                text = "正在并发检索 B站 · 虎牙 · 斗鱼 · 抖音 · 快手...",
+                                text = "正在并发检索 B站 · 虎牙 · 斗鱼 · 抖音 · 快手 · Twitch · Kick...",
                                 style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.padding(horizontal = 24.dp)
                             )
                         }
                     }
@@ -677,7 +689,9 @@ fun SearchAndDirectJumpScreen(
                     )
                     val emptyPromptText = when {
                         !activePlatformError.isNullOrBlank() -> activePlatformError
-                        selectedPlatform != null && authHealthMap[selectedPlatform]?.hasExpiredAlert == true ->
+                        selectedPlatform != null &&
+                            selectedPlatform.supportsAccountLogin &&
+                            authHealthMap[selectedPlatform]?.hasExpiredAlert == true ->
                             "${selectedPlatform.displayName}登录凭证已过期，搜索结果受限，请重新登录后重试"
                         onlyLive -> "未找到正在直播的匹配主播"
                         else -> "未找到相关直播间"
@@ -748,7 +762,7 @@ fun SearchAndDirectJumpScreen(
 
                 else -> {
                     val expiredSelectedPlatform = selectedPlatform?.takeIf {
-                        authHealthMap[it]?.hasExpiredAlert == true
+                        it.supportsAccountLogin && authHealthMap[it]?.hasExpiredAlert == true
                     }
                     if (expiredSelectedPlatform != null) {
                         Surface(
@@ -810,9 +824,9 @@ fun SearchAndDirectJumpScreen(
                         ) {
                             items(
                                 items = displayedRooms,
-                                key = { it.uniqueKey }
+                                key = { it.uniqueKey.lowercase(Locale.ROOT) }
                             ) { room ->
-                                val saved = followedMap[room.uniqueKey]
+                                val saved = followedMap[room.uniqueKey.lowercase(Locale.ROOT)]
                                 val display = room.copy(
                                     isFollowed = saved != null,
                                     isPinned = saved?.isPinned == true
@@ -834,7 +848,7 @@ fun SearchAndDirectJumpScreen(
     }
 
     quickActionRoom?.let { target ->
-        val saved = followedMap[target.uniqueKey]
+        val saved = followedMap[target.uniqueKey.lowercase(Locale.ROOT)]
         RoomQuickActionsSheet(
             room = target,
             isFollowed = saved != null,
@@ -846,7 +860,7 @@ fun SearchAndDirectJumpScreen(
         )
     }
 
-    activeLoginPlatform?.let { targetPlatform ->
+    activeLoginPlatform?.takeIf { it.supportsAccountLogin }?.let { targetPlatform ->
         PlatformLoginSheet(
             platform = targetPlatform,
             existingCookie = cookies[targetPlatform].orEmpty(),
@@ -870,6 +884,7 @@ internal fun resolveSearchLoginPromptPlatform(
     isDisplayedResultEmpty: Boolean
 ): Platform? {
     if (selectedPlatform != null) {
+        if (!selectedPlatform.supportsAccountLogin) return null
         val err = platformErrors[selectedPlatform] ?: globalError
         if (err?.contains("登录") == true) return selectedPlatform
         if (authHealthMap[selectedPlatform]?.hasExpiredAlert == true &&
@@ -880,7 +895,7 @@ internal fun resolveSearchLoginPromptPlatform(
         return null
     }
     if (isDisplayedResultEmpty) {
-        Platform.entries.firstOrNull { p ->
+        Platform.loginSupportedEntries.firstOrNull { p ->
             platformErrors[p]?.contains("登录") == true
         }?.let { return it }
     }

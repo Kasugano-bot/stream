@@ -103,11 +103,15 @@ fun PureStreamRootApp(
     val updateState by bridge.updateState.collectAsState()
     val hasAuthAlertFlow = remember(bridge) {
         bridge.platformAuthHealth
-            .map { healthMap -> healthMap.values.any { it.hasExpiredAlert } }
+            .map { healthMap ->
+                Platform.loginSupportedEntries.any { healthMap[it]?.hasExpiredAlert == true }
+            }
             .distinctUntilChanged()
     }
     val hasAuthAlert by hasAuthAlertFlow.collectAsState(
-        initial = bridge.platformAuthHealth.value.values.any { it.hasExpiredAlert }
+        initial = Platform.loginSupportedEntries.any {
+            bridge.platformAuthHealth.value[it]?.hasExpiredAlert == true
+        }
     )
 
     val navController = rememberNavController()

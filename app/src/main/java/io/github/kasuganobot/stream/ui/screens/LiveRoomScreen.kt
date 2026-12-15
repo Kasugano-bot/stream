@@ -151,8 +151,10 @@ import io.github.kasuganobot.stream.ui.components.PlatformBrandPill
 import io.github.kasuganobot.stream.ui.components.UiFormatters
 import io.github.kasuganobot.stream.ui.theme.ExpressiveMotionSpecs
 import io.github.kasuganobot.stream.ui.theme.LocalIsDarkTheme
+import io.github.kasuganobot.stream.ui.theme.adaptiveBrandColor
 import io.github.kasuganobot.stream.ui.theme.brandColor
 import io.github.kasuganobot.stream.ui.theme.findActivity
+import io.github.kasuganobot.stream.ui.theme.onBrandContentColor
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -560,7 +562,7 @@ fun LiveRoomScreen(
         exitLiveRoom()
     }
 
-    val roomForShareKey = liveState.room?.uniqueKey ?: currentRoomKey
+    val roomForShareKey = (liveState.room?.uniqueKey ?: currentRoomKey).lowercase(Locale.ROOT)
     val sharedVideoModifier = if (!hidePlayerForExit && sharedTransitionScope != null && animatedVisibilityScope != null) {
         with(sharedTransitionScope) {
             Modifier.sharedBounds(
@@ -825,7 +827,7 @@ fun LiveRoomScreen(
         }
     }
 
-    reloginSheetPlatform?.let { targetPlatform ->
+    reloginSheetPlatform?.takeIf { it.supportsAccountLogin }?.let { targetPlatform ->
         BoundRoomReloginSheetHost(
             platform = targetPlatform,
             bridge = bridge,
@@ -847,6 +849,7 @@ internal fun BoundRoomAuthExpiredBanner(
     onDismissBanner: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    if (!platform.supportsAccountLogin) return
     val hasExpiredFlow = remember(bridge, platform) {
         bridge.platformAuthHealth
             .map { it[platform]?.hasExpiredAlert == true }
@@ -1931,7 +1934,7 @@ private fun StreamerInfoHeaderBar(
                 modifier = Modifier
                     .size(40.dp)
                     .clip(CircleShape)
-                    .border(1.5.dp, room.platform.brandColor(), CircleShape)
+                    .border(1.5.dp, room.platform.adaptiveBrandColor(), CircleShape)
             )
 
             Column(modifier = Modifier.weight(1f)) {
@@ -1986,27 +1989,32 @@ private fun StreamerInfoHeaderBar(
                 }
             }
 
+            val followSolidBrand = room.platform.brandColor()
+            val onFollowSolidBrand = followSolidBrand.onBrandContentColor()
             Button(
                 onClick = onToggleFollow,
                 shape = RoundedCornerShape(14.dp),
                 colors = if (isFollowed) {
                     ButtonDefaults.filledTonalButtonColors()
                 } else {
-                    ButtonDefaults.buttonColors(containerColor = room.platform.brandColor())
+                    ButtonDefaults.buttonColors(
+                        containerColor = followSolidBrand,
+                        contentColor = onFollowSolidBrand
+                    )
                 },
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
             ) {
                 Icon(
                     imageVector = if (isFollowed) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
                     contentDescription = null,
-                    tint = if (isFollowed) MaterialTheme.colorScheme.primary else Color.White,
+                    tint = if (isFollowed) MaterialTheme.colorScheme.primary else onFollowSolidBrand,
                     modifier = Modifier.size(16.dp)
                 )
                 Spacer(Modifier.width(4.dp))
                 Text(
                     text = if (isFollowed) "已关注" else "关注",
                     style = MaterialTheme.typography.labelLarge,
-                    color = if (isFollowed) MaterialTheme.colorScheme.onSecondaryContainer else Color.White
+                    color = if (isFollowed) MaterialTheme.colorScheme.onSecondaryContainer else onFollowSolidBrand
                 )
             }
         }

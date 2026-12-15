@@ -37,10 +37,13 @@ import io.github.kasuganobot.stream.ui.screens.formatDirectJumpTargetTitle
 import io.github.kasuganobot.stream.ui.screens.formatPlatformAuthPrimaryLine
 import io.github.kasuganobot.stream.ui.screens.formatRelativeCheckTime
 import io.github.kasuganobot.stream.ui.screens.matchesRouteRoomId
+import io.github.kasuganobot.stream.ui.screens.resolveExploreTopBadgeLabel
 import io.github.kasuganobot.stream.ui.screens.resolveLoginSheetHeaderBadge
 import io.github.kasuganobot.stream.ui.screens.resolveSearchLoginPromptPlatform
 import io.github.kasuganobot.stream.ui.screens.summarizeManualAuthCheckResults
+import io.github.kasuganobot.stream.ui.theme.adaptiveBrandColorForTheme
 import io.github.kasuganobot.stream.ui.theme.brandColor
+import io.github.kasuganobot.stream.ui.theme.onBrandContentColor
 import io.github.kasuganobot.stream.ui.theme.resolvePureStreamColorScheme
 import java.io.File
 import java.io.IOException
@@ -290,9 +293,10 @@ class PureStreamUiTest {
             )
         )
 
-        // All 5 platforms support QR + WebView + Cookie login modes
+        // Login-supported 5 domestic platforms support QR + WebView + Cookie login modes;
+        // Login-free Twitch & Kick return supportsQrLogin == false and ignore cookie login
         val previewBridge = PreviewStreamUiBridge()
-        for (p in Platform.entries) {
+        for (p in Platform.loginSupportedEntries) {
             assertTrue("Expected supportsQrLogin(true) for $p", previewBridge.supportsQrLogin(p))
             assertEquals(
                 "未登录 · 支持扫码 / 网页 / Cookie 登录",
@@ -307,6 +311,12 @@ class PureStreamUiTest {
                 formatAccountLoginSubtitle(platform = p, loggedIn = true)
             )
         }
+        assertFalse(previewBridge.supportsQrLogin(Platform.TWITCH))
+        assertFalse(previewBridge.supportsQrLogin(Platform.KICK))
+        assertFalse(PlatformWebLoginHelper.hasAuthenticatedToken(Platform.TWITCH, "auth-token=abc123"))
+        assertFalse(PlatformWebLoginHelper.hasAuthenticatedToken(Platform.KICK, "session_token=abc123"))
+        assertTrue(PlatformWebLoginHelper.cookieProbeUrlsFor(Platform.TWITCH).isEmpty())
+        assertTrue(PlatformWebLoginHelper.cookieProbeUrlsFor(Platform.KICK).isEmpty())
     }
 
     @Test
@@ -367,6 +377,33 @@ class PureStreamUiTest {
         assertNotNull(parsed)
         assertEquals(Platform.HUYA, parsed?.platform)
         assertEquals("lpl", parsed?.roomId)
+
+        // Case-insensitive follow & pin matching for Twitch / Kick slugs in PreviewStreamUiBridge
+        val twitchUpper = LiveRoom(
+            platform = Platform.TWITCH,
+            roomId = "Shroud",
+            title = "VALORANT Ranked",
+            streamerName = "shroud",
+            status = LiveStatus.LIVE
+        )
+        val twitchLower = twitchUpper.copy(roomId = "shroud")
+        bridge.toggleFollow(twitchUpper)
+        assertTrue(bridge.followedRooms.value.any { it.platform == Platform.TWITCH && it.roomId == "Shroud" })
+        bridge.togglePinRoom(Platform.TWITCH, "shroud")
+        assertTrue(bridge.followedRooms.value.first { it.platform == Platform.TWITCH }.isPinned)
+        bridge.toggleFollow(twitchLower)
+        assertFalse(bridge.followedRooms.value.any { it.platform == Platform.TWITCH })
+
+        // Login-free platforms ignore savePlatformCookie and verifyAllPlatformSessions in PreviewStreamUiBridge
+        runBlocking {
+            bridge.savePlatformCookie(Platform.TWITCH, "auth-token=ignored")
+            bridge.savePlatformCookie(Platform.KICK, "session=ignored")
+            assertNull(bridge.platformCookies.value[Platform.TWITCH])
+            assertNull(bridge.platformCookies.value[Platform.KICK])
+            val verified = bridge.verifyAllPlatformSessions(force = true)
+            assertEquals(PlatformAuthStatus.NOT_LOGGED_IN, verified[Platform.TWITCH]?.status)
+            assertEquals(PlatformAuthStatus.NOT_LOGGED_IN, verified[Platform.KICK]?.status)
+        }
     }
 
     @Test
@@ -693,7 +730,19 @@ class PureStreamUiTest {
     }
 
     @Test
-    fun fivePlatformMetadataBrandColorsShareUrlsAndReferersAreComplete() {
+    fun sevenPlatformMetadataAdaptiveBrandColorsShareUrlsAndReferersAreComplete() {
+        assertEquals(
+            listOf(
+                Platform.BILIBILI,
+                Platform.HUYA,
+                Platform.DOUYU,
+                Platform.DOUYIN,
+                Platform.KUAISHOU,
+                Platform.TWITCH,
+                Platform.KICK
+            ),
+            Platform.entries
+        )
         assertEquals(
             listOf(
                 Platform.BILIBILI,
@@ -702,14 +751,23 @@ class PureStreamUiTest {
                 Platform.DOUYIN,
                 Platform.KUAISHOU
             ),
-            Platform.entries
+            Platform.loginSupportedEntries
         )
+        for (p in Platform.loginSupportedEntries) {
+            assertTrue(p.supportsAccountLogin)
+        }
+        assertFalse(Platform.TWITCH.supportsAccountLogin)
+        assertFalse(Platform.KICK.supportsAccountLogin)
 
         assertEquals(Platform.BILIBILI, Platform.fromId("bilibili"))
         assertEquals(Platform.HUYA, Platform.fromId("HUYA"))
         assertEquals(Platform.DOUYU, Platform.fromId("douyu"))
         assertEquals(Platform.DOUYIN, Platform.fromId("Douyin"))
         assertEquals(Platform.KUAISHOU, Platform.fromId("KUAISHOU"))
+        assertEquals(Platform.TWITCH, Platform.fromId("twitch"))
+        assertEquals(Platform.TWITCH, Platform.fromId("TWITCH"))
+        assertEquals(Platform.KICK, Platform.fromId("kick"))
+        assertEquals(Platform.KICK, Platform.fromId("KICK"))
         assertNull(Platform.fromId("unknown"))
 
         assertEquals(Color(0xFFFB7299), Platform.BILIBILI.brandColor())
@@ -717,6 +775,27 @@ class PureStreamUiTest {
         assertEquals(Color(0xFFFF5D23), Platform.DOUYU.brandColor())
         assertEquals(Color(0xFFFE2C55), Platform.DOUYIN.brandColor())
         assertEquals(Color(0xFFFF4906), Platform.KUAISHOU.brandColor())
+        assertEquals(Color(0xFF9146FF), Platform.TWITCH.brandColor())
+        assertEquals(Color(0xFF53FC18), Platform.KICK.brandColor())
+
+        // Adaptive brand colors across dark & light themes
+        assertEquals(Color(0xFF53FC18), Platform.KICK.adaptiveBrandColorForTheme(isDark = true))
+        assertEquals(Color(0xFF158800), Platform.KICK.adaptiveBrandColorForTheme(isDark = false))
+        assertEquals(Color(0xFFA970FF), Platform.TWITCH.adaptiveBrandColorForTheme(isDark = true))
+        assertEquals(Color(0xFF9146FF), Platform.TWITCH.adaptiveBrandColorForTheme(isDark = false))
+        for (domestic in Platform.loginSupportedEntries) {
+            assertEquals(domestic.brandColor(), domestic.adaptiveBrandColorForTheme(isDark = true))
+            assertEquals(domestic.brandColor(), domestic.adaptiveBrandColorForTheme(isDark = false))
+        }
+
+        // High-contrast foreground content color on solid brand fills
+        assertEquals(Color(0xFF071A04), Platform.KICK.brandColor().onBrandContentColor())
+        assertEquals(Color.White, Platform.KICK.adaptiveBrandColorForTheme(isDark = false).onBrandContentColor())
+        assertEquals(Color.White, Platform.TWITCH.brandColor().onBrandContentColor())
+        assertEquals(Color.White, Platform.TWITCH.adaptiveBrandColorForTheme(isDark = true).onBrandContentColor())
+        for (domestic in Platform.loginSupportedEntries) {
+            assertEquals(Color.White, domestic.brandColor().onBrandContentColor())
+        }
 
         assertEquals("https://live.bilibili.com/6", UiFormatters.platformRoomShareUrl(Platform.BILIBILI, "6"))
         assertEquals("https://www.huya.com/lpl", UiFormatters.platformRoomShareUrl(Platform.HUYA, "lpl"))
@@ -729,13 +808,26 @@ class PureStreamUiTest {
             "https://live.kuaishou.com/u/3xabtjri8u2svtg",
             UiFormatters.platformRoomShareUrl(Platform.KUAISHOU, "3xabtjri8u2svtg")
         )
+        assertEquals("https://www.twitch.tv/shroud", UiFormatters.platformRoomShareUrl(Platform.TWITCH, "shroud"))
+        assertEquals("https://kick.com/xqc", UiFormatters.platformRoomShareUrl(Platform.KICK, "xqc"))
 
         assertEquals("https://live.bilibili.com/", UiFormatters.platformReferer(Platform.BILIBILI))
         assertEquals("https://www.huya.com/", UiFormatters.platformReferer(Platform.HUYA))
         assertEquals("https://www.douyu.com/", UiFormatters.platformReferer(Platform.DOUYU))
         assertEquals("https://live.douyin.com/", UiFormatters.platformReferer(Platform.DOUYIN))
         assertEquals("https://live.kuaishou.com/", UiFormatters.platformReferer(Platform.KUAISHOU))
+        assertEquals("https://www.twitch.tv/", UiFormatters.platformReferer(Platform.TWITCH))
+        assertEquals("https://kick.com/", UiFormatters.platformReferer(Platform.KICK))
         assertEquals("https://live.bilibili.com/", UiFormatters.platformReferer(null))
+
+        // Explore top-bar responsive badge prevents 360dp small-screen ellipsis truncation
+        assertEquals("全网七大平台聚合", resolveExploreTopBadgeLabel(availableWidthDp = 208f, fontScale = 1f))
+        assertEquals("全网七大平台聚合", resolveExploreTopBadgeLabel(availableWidthDp = 240f, fontScale = 1.15f))
+        assertEquals("B站·虎牙·斗鱼·抖音·快手·Twitch·Kick", resolveExploreTopBadgeLabel(availableWidthDp = 250f, fontScale = 1f))
+        assertEquals(
+            "B站 · 虎牙 · 斗鱼 · 抖音 · 快手 · Twitch · Kick",
+            resolveExploreTopBadgeLabel(availableWidthDp = 320f, fontScale = 1f)
+        )
     }
 
     @Test
@@ -814,6 +906,75 @@ class PureStreamUiTest {
             "直达直播间 #954422906607",
             formatDirectJumpTargetTitle(DirectRoomTarget(Platform.DOUYIN, "954422906607"))
         )
+
+        // Twitch URLs, player embeds, shorthand prefixes, lowercase normalization, and reserved/non-live filtering
+        assertEquals(
+            DirectRoomTarget(Platform.TWITCH, "shroud"),
+            RoomInputParser.parseUrlOrPrefixed("https://www.twitch.tv/Shroud")
+        )
+        assertEquals(
+            DirectRoomTarget(Platform.TWITCH, "shroud"),
+            RoomInputParser.parseUrlOrPrefixed("twitch.tv/Shroud")
+        )
+        assertEquals(
+            DirectRoomTarget(Platform.TWITCH, "caedrel"),
+            RoomInputParser.parseUrlOrPrefixed("https://m.twitch.tv/caedrel")
+        )
+        assertEquals(
+            DirectRoomTarget(Platform.TWITCH, "riotgames"),
+            RoomInputParser.parseUrlOrPrefixed("https://player.twitch.tv/?parent=twitch.tv&channel=riotgames")
+        )
+        assertEquals(
+            DirectRoomTarget(Platform.TWITCH, "riotgames"),
+            RoomInputParser.parseUrlOrPrefixed("player.twitch.tv/?parent=twitch.tv&channel=RiotGames")
+        )
+        assertEquals(
+            DirectRoomTarget(Platform.TWITCH, "shroud"),
+            RoomInputParser.parseUrlOrPrefixed("https://www.twitch.tv/popout/Shroud/chat")
+        )
+        assertNull(RoomInputParser.parseUrlOrPrefixed("https://www.twitch.tv/directory"))
+        assertNull(RoomInputParser.parseUrlOrPrefixed("twitch.tv/directory"))
+        assertNull(RoomInputParser.parseUrlOrPrefixed("https://www.twitch.tv/shroud/clip/abc"))
+        assertNull(RoomInputParser.parseUrlOrPrefixed("twitch.tv/shroud/clip/abc"))
+        assertNull(RoomInputParser.parseUrlOrPrefixed("https://www.twitch.tv/shroud/videos"))
+        assertEquals(
+            DirectRoomTarget(Platform.TWITCH, "shroud"),
+            RoomInputParser.parseUrlOrPrefixed("twitch:Shroud")
+        )
+        assertEquals(
+            DirectRoomTarget(Platform.TWITCH, "caedrel"),
+            RoomInputParser.parseUrlOrPrefixed("tw Caedrel")
+        )
+        assertEquals(
+            DirectRoomTarget(Platform.TWITCH, "faker"),
+            RoomInputParser.parseUrlOrPrefixed("ttv:Faker")
+        )
+
+        // Kick URLs, shorthand prefixes, lowercase normalization, and reserved/non-live filtering
+        assertEquals(
+            DirectRoomTarget(Platform.KICK, "xqc"),
+            RoomInputParser.parseUrlOrPrefixed("https://kick.com/xQc")
+        )
+        assertEquals(
+            DirectRoomTarget(Platform.KICK, "xqc"),
+            RoomInputParser.parseUrlOrPrefixed("kick.com/xQc")
+        )
+        assertNull(RoomInputParser.parseUrlOrPrefixed("https://kick.com/categories"))
+        assertNull(RoomInputParser.parseUrlOrPrefixed("kick.com/categories"))
+        assertNull(RoomInputParser.parseUrlOrPrefixed("https://kick.com/xqc/clips"))
+        assertNull(RoomInputParser.parseUrlOrPrefixed("https://kick.com/xqc/videos"))
+        assertEquals(
+            DirectRoomTarget(Platform.KICK, "xqc"),
+            RoomInputParser.parseUrlOrPrefixed("kick xQc")
+        )
+        assertEquals(
+            DirectRoomTarget(Platform.KICK, "xqc"),
+            RoomInputParser.parseUrlOrPrefixed("kick:xQc")
+        )
+        assertEquals(
+            DirectRoomTarget(Platform.KICK, "trainwreckstv"),
+            RoomInputParser.parseUrlOrPrefixed("kk:TrainwrecksTV")
+        )
     }
 
     @Test
@@ -858,6 +1019,8 @@ class PureStreamUiTest {
             assertFalse(PlatformWebLoginHelper.shouldDefaultToWebLogin(Platform.HUYA, phoneWidthDp))
             assertFalse(PlatformWebLoginHelper.shouldDefaultToWebLogin(Platform.DOUYU, phoneWidthDp))
             assertFalse(PlatformWebLoginHelper.shouldDefaultToWebLogin(Platform.KUAISHOU, phoneWidthDp))
+            assertFalse(PlatformWebLoginHelper.shouldDefaultToWebLogin(Platform.TWITCH, phoneWidthDp))
+            assertFalse(PlatformWebLoginHelper.shouldDefaultToWebLogin(Platform.KICK, phoneWidthDp))
         }
 
         for (tabletWidthDp in listOf(600, 840)) {
@@ -1350,6 +1513,82 @@ class PureStreamUiTest {
                 platformErrors = emptyMap(),
                 globalError = null,
                 authHealthMap = healthyMap,
+                isDisplayedResultEmpty = true
+            )
+        )
+
+        // Login-free platforms (Twitch & Kick) 100% never report auth alerts or prompt login
+        val bogusTwitchExpired = PlatformAuthHealth(
+            platform = Platform.TWITCH,
+            status = PlatformAuthStatus.EXPIRED,
+            statusMessage = "ignored"
+        )
+        val bogusKickInvalid = PlatformAuthHealth(
+            platform = Platform.KICK,
+            status = PlatformAuthStatus.INVALID_FORMAT,
+            statusMessage = "ignored"
+        )
+        assertEquals(
+            "当前尚未登录任何平台账号",
+            summarizeManualAuthCheckResults(
+                mapOf(
+                    Platform.TWITCH to bogusTwitchExpired,
+                    Platform.KICK to bogusKickInvalid
+                )
+            )
+        )
+        assertEquals(
+            "检测完成：已登录的 1 个平台均有效（1 个已自动续期）",
+            summarizeManualAuthCheckResults(
+                healthyMap + mapOf(
+                    Platform.TWITCH to bogusTwitchExpired,
+                    Platform.KICK to bogusKickInvalid
+                )
+            )
+        )
+        val nonRenewedHealthyMap = mapOf(
+            Platform.BILIBILI to healthyMap.getValue(Platform.BILIBILI).copy(lastAutoRenewedAtEpochMs = 0L)
+        )
+        assertEquals(
+            "检测完成：已登录的 1 个平台凭证均有效",
+            summarizeManualAuthCheckResults(
+                nonRenewedHealthyMap + mapOf(
+                    Platform.TWITCH to bogusTwitchExpired,
+                    Platform.KICK to bogusKickInvalid
+                )
+            )
+        )
+
+        assertNull(
+            resolveSearchLoginPromptPlatform(
+                selectedPlatform = Platform.TWITCH,
+                platformErrors = mapOf(Platform.TWITCH to "请先登录 Twitch 账号"),
+                globalError = "需要登录",
+                authHealthMap = mapOf(Platform.TWITCH to bogusTwitchExpired),
+                isDisplayedResultEmpty = true
+            )
+        )
+        assertNull(
+            resolveSearchLoginPromptPlatform(
+                selectedPlatform = Platform.KICK,
+                platformErrors = mapOf(Platform.KICK to "Kick 搜索需要登录"),
+                globalError = "需要登录",
+                authHealthMap = mapOf(Platform.KICK to bogusKickInvalid),
+                isDisplayedResultEmpty = true
+            )
+        )
+        assertNull(
+            resolveSearchLoginPromptPlatform(
+                selectedPlatform = null,
+                platformErrors = mapOf(
+                    Platform.TWITCH to "请先登录 Twitch",
+                    Platform.KICK to "请先登录 Kick"
+                ),
+                globalError = "需要登录",
+                authHealthMap = mapOf(
+                    Platform.TWITCH to bogusTwitchExpired,
+                    Platform.KICK to bogusKickInvalid
+                ),
                 isDisplayedResultEmpty = true
             )
         )
