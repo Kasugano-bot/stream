@@ -22,25 +22,25 @@ object LogSanitizer {
         pattern = """\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{12,}\b|\bgithub_pat_[A-Za-z0-9_]{12,}\b"""
     )
 
-    // Explicit header format: X-Paste-Token: <secret>
+    // Explicit header format: X-Paste-Token: <secret>, x-tt-passport-csrf-token: <secret>
     private val secretHeaderColonRegex = Regex(
-        pattern = """(?i)\b(X-Paste-Token|X-Api-Token|Api-Key)\s*:\s*([^\s,;'"\]}\r\n]+)"""
+        pattern = """(?i)\b(X-Paste-Token|X-Api-Token|Api-Key|x-tt-passport-csrf-token|x-tt-passport-aid-sign|x-tt-session-dtrait)\s*:\s*([^\s,;'"\]}\r\n]+)"""
     )
 
     // Key=Value format in Cookies, query strings, form bodies, and diagnostic key=value logs
     private val secretKeyEqualsRegex = Regex(
-        pattern = """(?i)\b(SESSDATA|bili_jct|DedeUserID__ckMd5|bili_ticket|acf_auth|acf_jwt_token|acf_stk|wan_auth37wan|udb_biztoken|udb_cred|udb_l|udb_oar|udb_passdata|X-Paste-Token|githubToken|github_token|access_token|refresh_token|access_key|apiToken|api_token)\s*=\s*([^&\s;,'"\]}\r\n]*)"""
+        pattern = """(?i)(?<![A-Za-z0-9_.-])(SESSDATA|bili_jct|DedeUserID__ckMd5|bili_ticket|acf_auth|acf_jwt_token|acf_stk|wan_auth37wan|udb_biztoken|udb_cred|udb_l|udb_oar|udb_passdata|sessionid|sessionid_ss|sid_tt|sid_guard|sid_ucp_v1|ssid_ucp_v1|passport_csrf_token|passport_csrf_token_default|passport_auth_mix_state|d_ticket|odin_tt|passToken|ssecurity|kuaishou\.live\.web_st|kuaishou\.live\.web_ph|kuaishou\.live\.web\.at|kuaishou\.server\.webday7_st|authToken|qrToken|qrLoginToken|qrLoginSignature|X-Paste-Token|githubToken|github_token|access_token|refresh_token|access_key|apiToken|api_token)\s*=\s*([^&\s;,'"\]}\r\n]*)"""
     )
 
     // JSON string property format: "SESSDATA": "secret", "githubToken": "secret"
     private val secretJsonFieldRegex = Regex(
-        pattern = """(?i)"(SESSDATA|bili_jct|DedeUserID__ckMd5|bili_ticket|acf_auth|acf_jwt_token|acf_stk|wan_auth37wan|udb_biztoken|udb_cred|udb_l|udb_oar|udb_passdata|X-Paste-Token|githubToken|github_token|access_token|refresh_token|access_key|apiToken|api_token)"\s*:\s*"([^"]*)""""
+        pattern = """(?i)"(SESSDATA|bili_jct|DedeUserID__ckMd5|bili_ticket|acf_auth|acf_jwt_token|acf_stk|wan_auth37wan|udb_biztoken|udb_cred|udb_l|udb_oar|udb_passdata|sessionid|sessionid_ss|sid_tt|sid_guard|sid_ucp_v1|ssid_ucp_v1|passport_csrf_token|passport_csrf_token_default|passport_auth_mix_state|d_ticket|odin_tt|passToken|ssecurity|kuaishou\.live\.web_st|kuaishou\.live\.web_ph|kuaishou\.live\.web\.at|kuaishou\.server\.webday7_st|authToken|qrToken|qrLoginToken|qrLoginSignature|X-Paste-Token|githubToken|github_token|access_token|refresh_token|access_key|apiToken|api_token)"\s*:\s*"([^"]*)""""
     )
 
     // Stream anti-hotlink / ephemeral signature query params (partially redacted in URLs so
     // engineers can still correlate token rotation across FLV/HLS renewals without leaking usable URLs).
     private val streamSignatureQueryRegex = Regex(
-        pattern = """(?i)([?&])(wsSecret|txSecret|auth|sign|w_rid|upsig|fm|fs|token|jwt|secret|sig)=([^&#\s]+)"""
+        pattern = """(?i)([?&])(wsSecret|txSecret|hwSecret|aliSecret|auth|auth_key|sign|w_rid|upsig|fm|fs|token|jwt|secret|sig|a_bogus|msToken|signature|__NS_hxfalcon)=([^&#\s]+)"""
     )
 
     // R8 release stacktrace map IDs (64-char SHA-256 hex -> compact 8-char prefix so logs stay

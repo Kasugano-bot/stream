@@ -149,12 +149,16 @@ object UiFormatters {
         Platform.BILIBILI -> "https://live.bilibili.com/$roomId"
         Platform.HUYA -> "https://www.huya.com/$roomId"
         Platform.DOUYU -> "https://www.douyu.com/$roomId"
+        Platform.DOUYIN -> "https://live.douyin.com/$roomId"
+        Platform.KUAISHOU -> "https://live.kuaishou.com/u/$roomId"
     }
 
     fun platformReferer(platform: Platform?): String = when (platform) {
         Platform.BILIBILI -> "https://live.bilibili.com/"
         Platform.HUYA -> "https://www.huya.com/"
         Platform.DOUYU -> "https://www.douyu.com/"
+        Platform.DOUYIN -> "https://live.douyin.com/"
+        Platform.KUAISHOU -> "https://live.kuaishou.com/"
         null -> "https://live.bilibili.com/"
     }
 

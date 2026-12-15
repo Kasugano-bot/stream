@@ -907,7 +907,7 @@ class RealStreamUiBridge(
                         2 -> BilibiliExtractor.QN_ULTRA.toString()
                         else -> BilibiliExtractor.QN_SMOOTH.toString()
                     }
-                    Platform.DOUYU -> null
+                    Platform.DOUYU, Platform.DOUYIN, Platform.KUAISHOU -> null
                 }
             } else {
                 preferredQualityId

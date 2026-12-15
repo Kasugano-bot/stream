@@ -179,14 +179,16 @@ object PlatformWebLoginHelper {
         Platform.BILIBILI -> "https://passport.bilibili.com/h5-app/passport/login"
         Platform.HUYA -> "https://www.huya.com/"
         Platform.DOUYU -> "https://passport.douyu.com/index/login"
+        Platform.DOUYIN -> "https://live.douyin.com/"
+        Platform.KUAISHOU -> "https://passport.kuaishou.com/pc/account/login/?sid=kuaishou.live.web&callback=https%3A%2F%2Flive.kuaishou.com%2F"
     }
 
     /**
-     * Huya's mobile site (`m.huya.com` / mobile UA) blocks browser login and forces an "打开App" prompt;
-     * use Desktop Chrome UA so WebView renders the full official desktop UDB login modal cleanly.
+     * Huya, Douyin, and Kuaishou mobile sites block browser login or force an "打开App" prompt;
+     * use Desktop Chrome UA so WebView renders the full official desktop login modal cleanly.
      */
     fun userAgentFor(platform: Platform): String = when (platform) {
-        Platform.HUYA -> NetworkClientFactory.DESKTOP_CHROME_UA
+        Platform.HUYA, Platform.DOUYIN, Platform.KUAISHOU -> NetworkClientFactory.DESKTOP_CHROME_UA
         Platform.BILIBILI, Platform.DOUYU -> NetworkClientFactory.MOBILE_ANDROID_UA
     }
 
@@ -208,6 +210,18 @@ object PlatformWebLoginHelper {
             "https://www.douyu.com",
             "https://m.douyu.com",
             "https://passport.douyu.com"
+        )
+        Platform.DOUYIN -> listOf(
+            "https://live.douyin.com",
+            "https://www.douyin.com",
+            "https://login.douyin.com",
+            "https://sso.douyin.com"
+        )
+        Platform.KUAISHOU -> listOf(
+            "https://live.kuaishou.com",
+            "https://id.kuaishou.com",
+            "https://passport.kuaishou.com",
+            "https://www.kuaishou.com"
         )
     }
 
@@ -242,7 +256,24 @@ object PlatformWebLoginHelper {
             Platform.BILIBILI -> cookie.contains("SESSDATA=") && cookie.contains("DedeUserID=")
             Platform.HUYA -> HuyaCookieHelper.hasAuthenticatedToken(cookie)
             Platform.DOUYU -> cookie.contains("acf_auth=") || cookie.contains("acf_uid=") || cookie.contains("wan_auth37wan=")
+            Platform.DOUYIN -> hasNonEmptyCookieKey(cookie, "sessionid", "sessionid_ss", "sid_tt")
+            Platform.KUAISHOU -> hasNonEmptyCookieKey(cookie, "kuaishou.live.web_st", "passToken")
         }
+    }
+
+    private fun hasNonEmptyCookieKey(cookie: String, vararg keys: String): Boolean {
+        for (segment in cookie.split(';')) {
+            val trimmed = segment.trim()
+            val eq = trimmed.indexOf('=')
+            if (eq > 0) {
+                val k = trimmed.substring(0, eq).trim()
+                val v = trimmed.substring(eq + 1).trim()
+                if (v.isNotEmpty() && keys.any { it.equals(k, ignoreCase = true) }) {
+                    return true
+                }
+            }
+        }
+        return false
     }
 }
 
@@ -730,6 +761,8 @@ private fun ManualCookieLoginSection(
             Platform.BILIBILI -> "支持粘贴包含 SESSDATA=...; bili_jct=...; DedeUserID=... 的完整 Cookie 字符串"
             Platform.HUYA -> "支持粘贴包含 yyuid=... / udb_uid=... 与 udb_biztoken=... / udb_cred=... 的虎牙网页 Cookie 字符串"
             Platform.DOUYU -> "支持粘贴包含 acf_auth=...; acf_uid=... 的斗鱼网页 Cookie 字符串"
+            Platform.DOUYIN -> "支持粘贴包含 sessionid=... / sid_tt=... 与 ttwid=... 的抖音网页 Cookie 字符串"
+            Platform.KUAISHOU -> "支持粘贴包含 kuaishou.live.web_st=... / passToken=...; userId=...; did=... 的快手网页 Cookie 字符串"
         }
         Text(
             text = hint,
