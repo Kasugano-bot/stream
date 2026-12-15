@@ -112,16 +112,28 @@ object DouyuCookieSanitizer {
     }
 
     /**
-     * Checks JWT `exp` ONLY when [jwtToken] is a 3-part dot-separated JWT whose JSON payload
-     * contains a numeric `"exp" > 0`. Non-3-part tokens (e.g. unit-test placeholders like `"goodJwt"`)
-     * or tokens without numeric `"exp"` are treated as non-expired.
+     * Parses numeric `"exp"` (epoch seconds `> 0`) from a 3-part dot-separated JWT payload.
+     * Returns `null` for non-3-part tokens or tokens without a positive numeric `"exp"`.
      */
-    internal fun isJwtExpired(
-        jwtToken: String,
-        nowEpochSec: Long = System.currentTimeMillis() / 1000L
-    ): Boolean {
-        val parts = jwtToken.trim().split('.')
-        if (parts.size != 3) return false
+    fun parseJwtExpiryEpochSec(jwt: String): Long? {
+        val root = decodeJwtPayloadObject(jwt) ?: return null
+        val expPrimitive = root["exp"]?.jsonPrimitive ?: return null
+        if (expPrimitive.isString) return null
+        val exp = expPrimitive.longOrNull
+            ?: expPrimitive.content.toDoubleOrNull()?.toLong()
+            ?: return null
+        return exp.takeIf { it > 0L }
+    }
+
+    internal fun parseJwtUid(jwt: String): String? {
+        val root = decodeJwtPayloadObject(jwt) ?: return null
+        val prim = (root["uid"] ?: root["userid"])?.jsonPrimitive ?: return null
+        return prim.content.trim().takeIf { it.isNotEmpty() && it != "0" }
+    }
+
+    private fun decodeJwtPayloadObject(jwt: String): kotlinx.serialization.json.JsonObject? {
+        val parts = jwt.trim().split('.')
+        if (parts.size != 3) return null
         return try {
             var payloadB64 = parts[1].trim()
                 .replace('-', '+')
@@ -131,17 +143,33 @@ object DouyuCookieSanitizer {
                 payloadB64 += "=".repeat(4 - rem)
             }
             val payloadText = String(Base64.getDecoder().decode(payloadB64), Charsets.UTF_8)
-            val root = jwtJson.parseToJsonElement(payloadText).jsonObject
-            val expPrimitive = root["exp"]?.jsonPrimitive ?: return false
-            if (expPrimitive.isString) return false
-            val exp = expPrimitive.longOrNull
-                ?: expPrimitive.content.toDoubleOrNull()?.toLong()
-                ?: return false
-            if (exp <= 0L) return false
-            exp < (nowEpochSec - JWT_CLOCK_SKEW_GRACE_SEC)
+            jwtJson.parseToJsonElement(payloadText).jsonObject
         } catch (_: Throwable) {
-            false
+            null
         }
+    }
+
+    /**
+     * Checks JWT `exp` ONLY when [jwtToken] is a 3-part dot-separated JWT whose JSON payload
+     * contains a numeric `"exp" > 0`. Non-3-part tokens (e.g. unit-test placeholders like `"goodJwt"`)
+     * or tokens without numeric `"exp"` are treated as non-expired.
+     */
+    internal fun isJwtExpired(
+        jwtToken: String,
+        nowEpochSec: Long = System.currentTimeMillis() / 1000L
+    ): Boolean {
+        val exp = parseJwtExpiryEpochSec(jwtToken) ?: return false
+        return exp < (nowEpochSec - JWT_CLOCK_SKEW_GRACE_SEC)
+    }
+
+    fun extractUid(rawCookie: String?): String {
+        val fields = parseCookieMap(rawCookie)
+        fields["acf_uid"]?.trim()?.takeIf { it.isNotEmpty() && it != "0" }?.let { return it }
+        val jwt = fields["acf_jwt_token"]?.trim().orEmpty()
+        if (jwt.isNotEmpty()) {
+            parseJwtUid(jwt)?.let { return it }
+        }
+        return ""
     }
 
     fun extractUserSummary(rawCookie: String?): String {
@@ -150,7 +178,7 @@ object DouyuCookieSanitizer {
             ?: fields["acf_username"]?.takeIf { it.isNotBlank() }
             ?: return ""
         return try {
-            URLDecoder.decode(rawName, Charsets.UTF_8.name()).trim()
+            URLDecoder.decode(rawName.replace("+", "%2B"), Charsets.UTF_8.name()).trim()
         } catch (_: Throwable) {
             rawName.trim()
         }

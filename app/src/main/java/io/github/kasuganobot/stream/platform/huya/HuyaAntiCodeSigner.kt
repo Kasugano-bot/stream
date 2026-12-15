@@ -54,7 +54,8 @@ object HuyaAntiCodeSigner {
         val expireTimeSec: Int,
         val isWupToken: Boolean,
         val playbackHeaders: Map<String, String>,
-        val resolvedUid: Long = 0L
+        val resolvedUid: Long = 0L,
+        val fellBackToAnonymous: Boolean = false
     )
 
     val wupPlaybackHeaders: Map<String, String> = mapOf(
@@ -264,7 +265,7 @@ object HuyaAntiCodeSigner {
                     cleanCookie = ""
                 )
                 if (anonymousRetry.isSuccess) {
-                    return@withContext anonymousRetry
+                    return@withContext anonymousRetry.map { it.copy(fellBackToAnonymous = true) }
                 }
             }
 
