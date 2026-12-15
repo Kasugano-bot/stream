@@ -10,6 +10,9 @@ import androidx.datastore.preferences.preferencesDataStore
 import io.github.kasuganobot.stream.core.model.AppPreferences
 import io.github.kasuganobot.stream.core.model.DanmakuConfig
 import io.github.kasuganobot.stream.core.model.Platform
+import io.github.kasuganobot.stream.core.model.PlatformAuthHealth
+import io.github.kasuganobot.stream.core.model.PlatformAuthStatus
+import io.github.kasuganobot.stream.core.platform.PlatformAuthAnomaly
 import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
 import java.io.IOException
 import kotlinx.coroutines.CompletableDeferred
@@ -17,8 +20,12 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
@@ -45,11 +52,30 @@ class AppPreferencesRepository(
         preloadInitial = true
     )
 
+    private val stateLock = Any()
+    private val verifyingOverlay = LinkedHashMap<Platform, PlatformAuthHealth>()
+
     private val _preferencesFlow = MutableStateFlow(AppPreferences())
     val preferencesFlow: StateFlow<AppPreferences> = _preferencesFlow.asStateFlow()
 
     private val _cookiesFlow = MutableStateFlow<Map<Platform, String>>(emptyMap())
     override val cookiesFlow: StateFlow<Map<Platform, String>> = _cookiesFlow.asStateFlow()
+
+    private val _authHealthFlow = MutableStateFlow<Map<Platform, PlatformAuthHealth>>(
+        buildCompleteAuthHealthMap(
+            cookies = emptyMap(),
+            durableHealth = emptyMap(),
+            verifying = emptyMap()
+        )
+    )
+    override val authHealthFlow: StateFlow<Map<Platform, PlatformAuthHealth>> = _authHealthFlow.asStateFlow()
+
+    private val _authAnomalyEvents = MutableSharedFlow<PlatformAuthAnomaly>(
+        replay = 0,
+        extraBufferCapacity = 16,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
+    override val authAnomalyEvents: Flow<PlatformAuthAnomaly> = _authAnomalyEvents.asSharedFlow()
 
     private val initialLoadComplete = CompletableDeferred<Unit>()
 
@@ -66,8 +92,7 @@ class AppPreferencesRepository(
                     }
                 }
             }.getOrNull()?.let { snapshot ->
-                _preferencesFlow.value = decodePreferences(snapshot)
-                _cookiesFlow.value = decodeCookies(snapshot)
+                applyPreferencesSnapshot(snapshot)
                 initialLoadComplete.complete(Unit)
             }
         }
@@ -78,10 +103,40 @@ class AppPreferencesRepository(
                     if (e is IOException) emit(emptyPreferences()) else throw e
                 }
                 .collect { prefs ->
-                    _preferencesFlow.value = decodePreferences(prefs)
-                    _cookiesFlow.value = decodeCookies(prefs)
+                    applyPreferencesSnapshot(prefs)
                     initialLoadComplete.complete(Unit)
                 }
+        }
+    }
+
+    private fun applyPreferencesSnapshot(prefs: Preferences) {
+        val decodedPreferences = decodePreferences(prefs)
+        val decodedCookies = decodeCookies(prefs)
+        val decodedHealth = decodeAuthHealth(prefs)
+        synchronized(stateLock) {
+            verifyingOverlay.keys.removeAll { platform -> decodedCookies[platform].isNullOrBlank() }
+            _preferencesFlow.value = decodedPreferences
+            _cookiesFlow.value = decodedCookies
+            _authHealthFlow.value = buildCompleteAuthHealthMap(
+                cookies = decodedCookies,
+                durableHealth = decodedHealth,
+                verifying = verifyingOverlay
+            )
+        }
+    }
+
+    private fun updateCachedCookieAndHealthState(
+        cookies: Map<Platform, String>,
+        durableHealth: Map<Platform, PlatformAuthHealth>
+    ) {
+        synchronized(stateLock) {
+            verifyingOverlay.keys.removeAll { platform -> cookies[platform].isNullOrBlank() }
+            _cookiesFlow.value = cookies
+            _authHealthFlow.value = buildCompleteAuthHealthMap(
+                cookies = cookies,
+                durableHealth = durableHealth,
+                verifying = verifyingOverlay
+            )
         }
     }
 
@@ -114,31 +169,192 @@ class AppPreferencesRepository(
         return _cookiesFlow.value[platform].orEmpty()
     }
 
+    override fun getAuthHealth(platform: Platform): PlatformAuthHealth {
+        _authHealthFlow.value[platform]?.let { return it }
+        val hasCookie = getCookie(platform).isNotBlank()
+        return PlatformAuthHealth(
+            platform = platform,
+            status = if (hasCookie) PlatformAuthStatus.UNVERIFIED else PlatformAuthStatus.NOT_LOGGED_IN
+        )
+    }
+
     override suspend fun setCookie(platform: Platform, cookie: String) {
         val cleaned = cookie.trim()
         var updatedCookies = _cookiesFlow.value
+        var updatedDurableHealth: Map<Platform, PlatformAuthHealth> = emptyMap()
         dataStore.edit { prefs ->
-            val current = decodeCookies(prefs).toMutableMap()
+            val currentCookies = decodeCookies(prefs).toMutableMap()
+            val prevDurableHealth = decodeAuthHealth(prefs)
+            val currentHealth = prevDurableHealth.toMutableMap()
+            val oldCookie = currentCookies[platform].orEmpty()
+
             if (cleaned.isEmpty()) {
-                current.remove(platform)
+                currentCookies.remove(platform)
+                currentHealth.remove(platform)
+                synchronized(stateLock) {
+                    verifyingOverlay.remove(platform)
+                }
             } else {
-                current[platform] = cleaned
+                currentCookies[platform] = cleaned
+                if (cleaned != oldCookie) {
+                    synchronized(stateLock) {
+                        verifyingOverlay.remove(platform)
+                    }
+                    // Unconditionally reset durable health to clean UNVERIFIED whenever a distinct
+                    // cookie is explicitly saved (account switch or fresh login), preventing stale
+                    // accountName / accountId / auto-renewed metadata from leaking across accounts.
+                    currentHealth[platform] = PlatformAuthHealth(
+                        platform = platform,
+                        status = PlatformAuthStatus.UNVERIFIED
+                    )
+                }
             }
-            prefs[KEY_PLATFORM_COOKIES] = encodeCookies(current)
-            updatedCookies = current.toMap()
+            prefs[KEY_PLATFORM_COOKIES] = encodeCookies(currentCookies)
+            prefs[KEY_PLATFORM_AUTH_HEALTH] = encodeAuthHealth(currentHealth, prevDurableHealth)
+            updatedCookies = currentCookies.toMap()
+            updatedDurableHealth = currentHealth.toMap()
         }
-        _cookiesFlow.value = updatedCookies
+        updateCachedCookieAndHealthState(updatedCookies, updatedDurableHealth)
+    }
+
+    override suspend fun updateCookieIfMatch(
+        platform: Platform,
+        expectedCookie: String,
+        newCookie: String
+    ): Boolean {
+        val expected = expectedCookie.trim()
+        val replacement = newCookie.trim()
+        var matched = false
+        var updatedCookies = _cookiesFlow.value
+        var updatedDurableHealth: Map<Platform, PlatformAuthHealth> = emptyMap()
+
+        dataStore.edit { prefs ->
+            val currentCookies = decodeCookies(prefs).toMutableMap()
+            val prevDurableHealth = decodeAuthHealth(prefs)
+            val currentHealth = prevDurableHealth.toMutableMap()
+            val stored = currentCookies[platform].orEmpty().trim()
+            if (stored == expected) {
+                matched = true
+                if (replacement.isEmpty()) {
+                    currentCookies.remove(platform)
+                    currentHealth.remove(platform)
+                    synchronized(stateLock) {
+                        verifyingOverlay.remove(platform)
+                    }
+                    prefs[KEY_PLATFORM_AUTH_HEALTH] = encodeAuthHealth(currentHealth, prevDurableHealth)
+                } else {
+                    currentCookies[platform] = replacement
+                }
+                prefs[KEY_PLATFORM_COOKIES] = encodeCookies(currentCookies)
+                updatedCookies = currentCookies.toMap()
+                updatedDurableHealth = currentHealth.toMap()
+            }
+        }
+
+        if (matched) {
+            updateCachedCookieAndHealthState(updatedCookies, updatedDurableHealth)
+        }
+        return matched
     }
 
     override suspend fun clearCookie(platform: Platform) {
         var updatedCookies = _cookiesFlow.value
+        var updatedDurableHealth: Map<Platform, PlatformAuthHealth> = emptyMap()
         dataStore.edit { prefs ->
-            val current = decodeCookies(prefs).toMutableMap()
-            current.remove(platform)
-            prefs[KEY_PLATFORM_COOKIES] = encodeCookies(current)
-            updatedCookies = current.toMap()
+            val currentCookies = decodeCookies(prefs).toMutableMap()
+            val prevDurableHealth = decodeAuthHealth(prefs)
+            val currentHealth = prevDurableHealth.toMutableMap()
+            currentCookies.remove(platform)
+            currentHealth.remove(platform)
+            synchronized(stateLock) {
+                verifyingOverlay.remove(platform)
+            }
+            prefs[KEY_PLATFORM_COOKIES] = encodeCookies(currentCookies)
+            prefs[KEY_PLATFORM_AUTH_HEALTH] = encodeAuthHealth(currentHealth, prevDurableHealth)
+            updatedCookies = currentCookies.toMap()
+            updatedDurableHealth = currentHealth.toMap()
         }
-        _cookiesFlow.value = updatedCookies
+        updateCachedCookieAndHealthState(updatedCookies, updatedDurableHealth)
+    }
+
+    override suspend fun updateAuthHealth(
+        platform: Platform,
+        transform: (PlatformAuthHealth) -> PlatformAuthHealth
+    ) {
+        updateAuthHealth(platform = platform, expectedCookie = null, transform = transform)
+    }
+
+    override suspend fun updateAuthHealth(
+        platform: Platform,
+        expectedCookie: String?,
+        transform: (PlatformAuthHealth) -> PlatformAuthHealth
+    ) {
+        var applied = true
+        var updatedCookies = _cookiesFlow.value
+        var updatedDurableHealth: Map<Platform, PlatformAuthHealth> = emptyMap()
+        dataStore.edit { prefs ->
+            val currentCookies = decodeCookies(prefs)
+            val prevDurableHealth = decodeAuthHealth(prefs)
+            val currentHealth = prevDurableHealth.toMutableMap()
+            val storedCookie = currentCookies[platform].orEmpty().trim()
+            val hasCookie = storedCookie.isNotEmpty()
+
+            if (expectedCookie != null && storedCookie != expectedCookie.trim()) {
+                applied = false
+                return@edit
+            }
+
+            if (!hasCookie) {
+                currentHealth.remove(platform)
+                synchronized(stateLock) {
+                    verifyingOverlay.remove(platform)
+                }
+                prefs[KEY_PLATFORM_AUTH_HEALTH] = encodeAuthHealth(currentHealth, prevDurableHealth)
+            } else {
+                val baseHealth = synchronized(stateLock) { verifyingOverlay[platform] }
+                    ?: currentHealth[platform]
+                    ?: PlatformAuthHealth(platform = platform, status = PlatformAuthStatus.UNVERIFIED)
+                val next = transform(baseHealth).copy(platform = platform)
+
+                if (next.status == PlatformAuthStatus.VERIFYING) {
+                    synchronized(stateLock) {
+                        verifyingOverlay[platform] = next
+                    }
+                    val fallbackDurableStatus = prevDurableHealth[platform]?.status
+                        ?.takeIf {
+                            it != PlatformAuthStatus.VERIFYING &&
+                                it != PlatformAuthStatus.NOT_LOGGED_IN
+                        }
+                        ?: PlatformAuthStatus.UNVERIFIED
+                    currentHealth[platform] = next.copy(status = fallbackDurableStatus)
+                } else {
+                    synchronized(stateLock) {
+                        verifyingOverlay.remove(platform)
+                    }
+                    if (next.status == PlatformAuthStatus.NOT_LOGGED_IN) {
+                        currentHealth.remove(platform)
+                    } else {
+                        currentHealth[platform] = next
+                    }
+                }
+                prefs[KEY_PLATFORM_AUTH_HEALTH] = encodeAuthHealth(currentHealth, prevDurableHealth)
+            }
+            updatedCookies = currentCookies
+            updatedDurableHealth = currentHealth.toMap()
+        }
+        if (applied) {
+            updateCachedCookieAndHealthState(updatedCookies, updatedDurableHealth)
+        }
+    }
+
+    override fun notifyAuthAnomaly(platform: Platform, failedCookie: String, reason: String) {
+        _authAnomalyEvents.tryEmit(
+            PlatformAuthAnomaly(
+                platform = platform,
+                failedCookie = failedCookie,
+                reason = reason
+            )
+        )
     }
 
     private fun decodePreferences(prefs: Preferences): AppPreferences {
@@ -156,8 +372,7 @@ class AppPreferencesRepository(
 
         return buildMap {
             for ((platformId, cookieValue) in rawMap) {
-                val platform = Platform.fromId(platformId)
-                    ?: Platform.entries.firstOrNull { it.name.equals(platformId, ignoreCase = true) }
+                val platform = resolvePlatformKey(platformId)
                 val trimmed = cookieValue.trim()
                 if (platform != null && trimmed.isNotEmpty()) {
                     put(platform, trimmed)
@@ -173,18 +388,104 @@ class AppPreferencesRepository(
         return json.encodeToString(cookieMapSerializer, serializable)
     }
 
+    private fun decodeAuthHealth(prefs: Preferences): Map<Platform, PlatformAuthHealth> {
+        val raw = prefs[KEY_PLATFORM_AUTH_HEALTH] ?: return emptyMap()
+        val rawMap = runCatching {
+            json.decodeFromString(authHealthMapSerializer, raw)
+        }.getOrElse { return emptyMap() }
+
+        return buildMap {
+            for ((platformId, record) in rawMap) {
+                val platform = resolvePlatformKey(platformId) ?: continue
+                val durableStatus = when (record.status) {
+                    PlatformAuthStatus.VERIFYING -> PlatformAuthStatus.UNVERIFIED
+                    else -> record.status
+                }
+                if (durableStatus != PlatformAuthStatus.NOT_LOGGED_IN) {
+                    put(platform, record.copy(platform = platform, status = durableStatus))
+                }
+            }
+        }
+    }
+
+    private fun encodeAuthHealth(
+        healthMap: Map<Platform, PlatformAuthHealth>,
+        previousDurable: Map<Platform, PlatformAuthHealth>
+    ): String {
+        val serializable = LinkedHashMap<String, PlatformAuthHealth>()
+        for ((platform, record) in healthMap) {
+            val sanitizedStatus = if (record.status == PlatformAuthStatus.VERIFYING) {
+                previousDurable[platform]?.status
+                    ?.takeIf {
+                        it != PlatformAuthStatus.VERIFYING &&
+                            it != PlatformAuthStatus.NOT_LOGGED_IN
+                    }
+                    ?: PlatformAuthStatus.UNVERIFIED
+            } else {
+                record.status
+            }
+            if (sanitizedStatus != PlatformAuthStatus.NOT_LOGGED_IN) {
+                serializable[platform.id] = record.copy(
+                    platform = platform,
+                    status = sanitizedStatus
+                )
+            }
+        }
+        return json.encodeToString(authHealthMapSerializer, serializable)
+    }
+
+    private fun resolvePlatformKey(platformId: String): Platform? =
+        Platform.fromId(platformId)
+            ?: Platform.entries.firstOrNull { it.name.equals(platformId, ignoreCase = true) }
+
     companion object {
         private const val PRELOAD_TIMEOUT_MS = 500L
 
-        private val KEY_APP_PREFERENCES = stringPreferencesKey("app_preferences_json")
-        private val KEY_PLATFORM_COOKIES = stringPreferencesKey("platform_cookies_json")
+        internal val KEY_APP_PREFERENCES = stringPreferencesKey("app_preferences_json")
+        internal val KEY_PLATFORM_COOKIES = stringPreferencesKey("platform_cookies_json")
+        internal val KEY_PLATFORM_AUTH_HEALTH = stringPreferencesKey("platform_auth_health_json")
 
         private val cookieMapSerializer = MapSerializer(String.serializer(), String.serializer())
+        private val authHealthMapSerializer =
+            MapSerializer(String.serializer(), PlatformAuthHealth.serializer())
 
         internal val json = Json {
             ignoreUnknownKeys = true
             encodeDefaults = true
             coerceInputValues = true
+        }
+
+        internal fun buildCompleteAuthHealthMap(
+            cookies: Map<Platform, String>,
+            durableHealth: Map<Platform, PlatformAuthHealth>,
+            verifying: Map<Platform, PlatformAuthHealth>
+        ): Map<Platform, PlatformAuthHealth> {
+            return Platform.entries.associateWith { platform ->
+                val cookie = cookies[platform].orEmpty()
+                if (cookie.isBlank()) {
+                    PlatformAuthHealth(
+                        platform = platform,
+                        status = PlatformAuthStatus.NOT_LOGGED_IN
+                    )
+                } else {
+                    val transient = verifying[platform]
+                    val persisted = durableHealth[platform]
+                    when {
+                        transient != null -> transient.copy(
+                            platform = platform,
+                            status = PlatformAuthStatus.VERIFYING
+                        )
+                        persisted != null &&
+                            persisted.status != PlatformAuthStatus.NOT_LOGGED_IN &&
+                            persisted.status != PlatformAuthStatus.VERIFYING ->
+                            persisted.copy(platform = platform)
+                        else -> PlatformAuthHealth(
+                            platform = platform,
+                            status = PlatformAuthStatus.UNVERIFIED
+                        )
+                    }
+                }
+            }
         }
     }
 }

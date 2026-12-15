@@ -2,6 +2,7 @@ package io.github.kasuganobot.stream.data
 
 import android.content.ContextWrapper
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.datastore.preferences.core.edit
 import io.github.kasuganobot.stream.core.model.AppPreferences
 import io.github.kasuganobot.stream.core.model.DanmakuConfig
 import io.github.kasuganobot.stream.core.model.DecodeMode
@@ -9,13 +10,19 @@ import io.github.kasuganobot.stream.core.model.LiveCategory
 import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.LiveStatus
 import io.github.kasuganobot.stream.core.model.Platform
+import io.github.kasuganobot.stream.core.model.PlatformAuthHealth
+import io.github.kasuganobot.stream.core.model.PlatformAuthStatus
 import io.github.kasuganobot.stream.core.model.RecordedVideoItem
 import io.github.kasuganobot.stream.core.model.ThemeModePreference
+import io.github.kasuganobot.stream.core.platform.PlatformAuthAnomaly
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -482,5 +489,163 @@ class DataPersistenceAndBackupTest {
         assertEquals(false, lib.isFollowed(Platform.DOUYIN, "22222222"))
         lib.toggleFollow(offlineDouyinB)
         assertEquals(3, lib.followedRooms.value.size)
+    }
+
+    @Test
+    fun `AppPreferencesRepository maps legacy non-blank cookies to UNVERIFIED and persists authHealthFlow without saving VERIFYING`() = runBlocking {
+        val dsFile = File(tempFolder.root, "legacy_upgrade_auth.preferences_pb")
+        val rawStore = PreferenceDataStoreFactory.create(scope = dsScope) { dsFile }
+
+        // Simulate upgrade from legacy app version: cookies exist in DataStore without platform_auth_health_json
+        rawStore.edit { prefs ->
+            prefs[AppPreferencesRepository.KEY_PLATFORM_COOKIES] =
+                """{"bilibili":"SESSDATA=legacy_bili; DedeUserID=1001","douyu":"acf_auth=legacy_dy; acf_jwt_token=jwt_1"}"""
+        }
+
+        val repo = AppPreferencesRepository(dataStore = rawStore, scope = dsScope)
+        repo.awaitLoaded()
+
+        val initialHealth = repo.authHealthFlow.value
+        assertEquals(Platform.entries.toSet(), initialHealth.keys)
+        assertEquals(PlatformAuthStatus.UNVERIFIED, initialHealth.getValue(Platform.BILIBILI).status)
+        assertEquals(PlatformAuthStatus.UNVERIFIED, initialHealth.getValue(Platform.DOUYU).status)
+        assertEquals(PlatformAuthStatus.NOT_LOGGED_IN, initialHealth.getValue(Platform.HUYA).status)
+        assertEquals(PlatformAuthStatus.NOT_LOGGED_IN, initialHealth.getValue(Platform.DOUYIN).status)
+        assertEquals(PlatformAuthStatus.NOT_LOGGED_IN, initialHealth.getValue(Platform.KUAISHOU).status)
+
+        // Persist VALID health for Bilibili and EXPIRED for Douyu
+        repo.updateAuthHealth(Platform.BILIBILI) {
+            it.copy(
+                status = PlatformAuthStatus.VALID,
+                accountName = "流光测试员",
+                accountId = "1001",
+                lastCheckedAtEpochMs = 1_760_000_000_000L,
+                lastVerifiedValidAtEpochMs = 1_760_000_000_000L,
+                lastAutoRenewedAtEpochMs = 1_760_000_000_000L,
+                expiresAtEpochSec = 1_765_000_000L,
+                statusMessage = "凭证已自动续期"
+            )
+        }
+        repo.updateAuthHealth(Platform.DOUYU) {
+            it.copy(
+                status = PlatformAuthStatus.EXPIRED,
+                accountName = "旧斗鱼号",
+                statusMessage = "JWT 已过期",
+                lastCheckedAtEpochMs = 1_760_000_001_000L
+            )
+        }
+        assertEquals(PlatformAuthStatus.VALID, repo.getAuthHealth(Platform.BILIBILI).status)
+        assertEquals(PlatformAuthStatus.EXPIRED, repo.getAuthHealth(Platform.DOUYU).status)
+
+        // Mark Bilibili as transient VERIFYING in memory, then simulate process death / restart
+        repo.updateAuthHealth(Platform.BILIBILI) {
+            it.copy(status = PlatformAuthStatus.VERIFYING)
+        }
+        assertEquals(
+            "In-memory flow must expose VERIFYING for UI spinner",
+            PlatformAuthStatus.VERIFYING,
+            repo.authHealthFlow.value.getValue(Platform.BILIBILI).status
+        )
+        val rawPersistedHealthJson = rawStore.data.first()[AppPreferencesRepository.KEY_PLATFORM_AUTH_HEALTH].orEmpty()
+        assertFalse(
+            "Transient VERIFYING must never be serialized onto disk",
+            rawPersistedHealthJson.contains("VERIFYING")
+        )
+
+        // Reload fresh repository on the same DataStore: must fall back to previous durable VALID (never stuck on VERIFYING!)
+        val reloadedRepo = AppPreferencesRepository(dataStore = rawStore, scope = dsScope)
+        reloadedRepo.awaitLoaded()
+        val reloadedBili = reloadedRepo.getAuthHealth(Platform.BILIBILI)
+        assertEquals(PlatformAuthStatus.VALID, reloadedBili.status)
+        assertEquals("流光测试员", reloadedBili.accountName)
+        assertEquals("1001", reloadedBili.accountId)
+        assertEquals(1_765_000_000L, reloadedBili.expiresAtEpochSec)
+
+        val reloadedDouyu = reloadedRepo.getAuthHealth(Platform.DOUYU)
+        assertEquals(PlatformAuthStatus.EXPIRED, reloadedDouyu.status)
+        assertEquals("旧斗鱼号", reloadedDouyu.accountName)
+    }
+
+    @Test
+    fun `AppPreferencesRepository enforces CAS updateCookieIfMatch clearCookie cleanup and setCookie reset`() = runBlocking {
+        val repo = createPrefsRepo("cas_and_clear_auth.preferences_pb")
+        repo.awaitLoaded()
+
+        repo.setCookie(Platform.KUAISHOU, "passToken=old_pt; kuaishou.live.web_st=old_st")
+        repo.updateAuthHealth(Platform.KUAISHOU) {
+            it.copy(
+                status = PlatformAuthStatus.VALID,
+                accountName = "快手老用户",
+                accountId = "8899"
+            )
+        }
+
+        // 1. CAS succeeds when expectedCookie matches (trimmed), keeping health record for coordinator update
+        val casOk = repo.updateCookieIfMatch(
+            platform = Platform.KUAISHOU,
+            expectedCookie = "  passToken=old_pt; kuaishou.live.web_st=old_st  ",
+            newCookie = "passToken=old_pt; kuaishou.live.web_st=renewed_st_v2"
+        )
+        assertTrue(casOk)
+        assertEquals("passToken=old_pt; kuaishou.live.web_st=renewed_st_v2", repo.getCookie(Platform.KUAISHOU))
+        assertEquals(PlatformAuthStatus.VALID, repo.getAuthHealth(Platform.KUAISHOU).status)
+        assertEquals("快手老用户", repo.getAuthHealth(Platform.KUAISHOU).accountName)
+
+        // 2. CAS fails if user switched account concurrently via setCookie (even directly from VALID Account A -> Account B)
+        repo.setCookie(Platform.KUAISHOU, "passToken=new_user_pt; kuaishou.live.web_st=new_user_st")
+        val switchedHealth = repo.getAuthHealth(Platform.KUAISHOU)
+        assertEquals(
+            "User switching directly from VALID Account A to Account B via setCookie must reset status to clean UNVERIFIED",
+            PlatformAuthStatus.UNVERIFIED,
+            switchedHealth.status
+        )
+        assertEquals(
+            "Stale Account A nickname must never leak onto freshly switched Account B",
+            "",
+            switchedHealth.accountName
+        )
+
+        // Stale updateAuthHealth bound to Account A's cookie must be rejected
+        repo.updateAuthHealth(
+            platform = Platform.KUAISHOU,
+            expectedCookie = "passToken=old_pt; kuaishou.live.web_st=renewed_st_v2"
+        ) {
+            it.copy(status = PlatformAuthStatus.VALID, accountName = "幽灵老账号")
+        }
+        assertEquals(PlatformAuthStatus.UNVERIFIED, repo.getAuthHealth(Platform.KUAISHOU).status)
+        assertEquals("", repo.getAuthHealth(Platform.KUAISHOU).accountName)
+
+        val staleCasAfterSwitch = repo.updateCookieIfMatch(
+            platform = Platform.KUAISHOU,
+            expectedCookie = "passToken=old_pt; kuaishou.live.web_st=renewed_st_v2",
+            newCookie = "passToken=old_pt; kuaishou.live.web_st=stale_bg_renewal"
+        )
+        assertFalse("Stale background renewal must not overwrite switched account cookie", staleCasAfterSwitch)
+        assertEquals("passToken=new_user_pt; kuaishou.live.web_st=new_user_st", repo.getCookie(Platform.KUAISHOU))
+
+        // 3. clearCookie atomically removes both cookie and health record -> NOT_LOGGED_IN, and rejects late CAS
+        repo.clearCookie(Platform.KUAISHOU)
+        assertEquals("", repo.getCookie(Platform.KUAISHOU))
+        assertEquals(
+            PlatformAuthHealth(platform = Platform.KUAISHOU, status = PlatformAuthStatus.NOT_LOGGED_IN),
+            repo.getAuthHealth(Platform.KUAISHOU)
+        )
+        val staleCasAfterLogout = repo.updateCookieIfMatch(
+            platform = Platform.KUAISHOU,
+            expectedCookie = "passToken=new_user_pt; kuaishou.live.web_st=new_user_st",
+            newCookie = "passToken=new_user_pt; kuaishou.live.web_st=zombie_cookie"
+        )
+        assertFalse("Stale background renewal must not resurrect cleared cookie after logout", staleCasAfterLogout)
+        assertEquals("", repo.getCookie(Platform.KUAISHOU))
+
+        // 4. Non-blocking passive auth anomaly stream emits events
+        val anomalyDeferred = async(start = CoroutineStart.UNDISPATCHED) {
+            repo.authAnomalyEvents.first()
+        }
+        repo.notifyAuthAnomaly(Platform.DOUYIN, "sessionid=expired_dy", "HTTP 401 guest fallback")
+        val anomaly: PlatformAuthAnomaly = anomalyDeferred.await()
+        assertEquals(Platform.DOUYIN, anomaly.platform)
+        assertEquals("sessionid=expired_dy", anomaly.failedCookie)
+        assertEquals("HTTP 401 guest fallback", anomaly.reason)
     }
 }

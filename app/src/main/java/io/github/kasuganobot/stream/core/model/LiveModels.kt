@@ -249,6 +249,44 @@ data class ReleaseUpdateInfo(
     val htmlReleaseUrl: String
 )
 
+@Serializable
+enum class PlatformAuthStatus {
+    NOT_LOGGED_IN,
+    UNVERIFIED,
+    VERIFYING,
+    VALID,
+    EXPIRED,
+    INVALID_FORMAT
+}
+
+@Serializable
+data class PlatformAuthHealth(
+    val platform: Platform,
+    val status: PlatformAuthStatus = PlatformAuthStatus.NOT_LOGGED_IN,
+    val accountName: String = "",
+    val accountId: String = "",
+    val statusMessage: String = "",
+    val lastCheckedAtEpochMs: Long = 0L,
+    val lastVerifiedValidAtEpochMs: Long = 0L,
+    val lastAutoRenewedAtEpochMs: Long = 0L,
+    val expiresAtEpochSec: Long? = null
+) {
+    val hasExpiredAlert: Boolean
+        get() = status == PlatformAuthStatus.EXPIRED || status == PlatformAuthStatus.INVALID_FORMAT
+
+    val isAuthenticatedValid: Boolean
+        get() = status == PlatformAuthStatus.VALID
+
+    val displayAccountSummary: String
+        get() = when {
+            accountName.isNotBlank() && accountId.isNotBlank() && accountName != accountId ->
+                "$accountName ($accountId)"
+            accountName.isNotBlank() -> accountName
+            accountId.isNotBlank() -> "UID $accountId"
+            else -> ""
+        }
+}
+
 /**
  * Parses pasted URLs, mobile App share texts, or shorthand inputs across all 5 platforms:
  * - Bilibili: "https://live.bilibili.com/6" / "b站 6" / "bili:6"

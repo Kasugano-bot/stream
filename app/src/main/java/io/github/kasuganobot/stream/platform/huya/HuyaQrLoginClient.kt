@@ -37,7 +37,20 @@ import java.util.Base64
  */
 object HuyaCookieHelper {
     private val UID_KEYS = listOf("yyuid", "udb_uid")
-    private val AUTH_PROOF_KEYS = listOf("udb_biztoken", "udb_n", "udb_cred", "udb_l")
+    internal val AUTH_PROOF_KEYS = listOf("udb_biztoken", "udb_cred", "udb_l", "udb_oar", "udb_c")
+    private val COOKIE_ATTR_NAMES = setOf(
+        "path",
+        "domain",
+        "expires",
+        "max-age",
+        "secure",
+        "httponly",
+        "samesite",
+        "priority",
+        "partitioned",
+        "version",
+        "comment"
+    )
 
     /**
      * Strips CR/LF control characters and normalizes semicolon-delimited cookie pairs.
@@ -55,13 +68,20 @@ object HuyaCookieHelper {
     fun parseCookieMap(rawCookie: String?): LinkedHashMap<String, String> {
         val map = LinkedHashMap<String, String>()
         if (rawCookie.isNullOrBlank()) return map
-        val cleaned = rawCookie.replace("\r", ";").replace("\n", ";")
+        val cleaned = rawCookie
+            .replace("\r", ";")
+            .replace("\n", ";")
+            .trim()
+            .removePrefix("Cookie:")
+            .removePrefix("cookie:")
+            .trim()
         for (segment in cleaned.split(';')) {
             val trimmed = segment.trim()
             if (trimmed.isEmpty()) continue
             val eqIdx = trimmed.indexOf('=')
             if (eqIdx <= 0) continue
             val key = trimmed.substring(0, eqIdx).trim()
+            if (key.lowercase() in COOKIE_ATTR_NAMES) continue
             val value = trimmed.substring(eqIdx + 1).trim()
             if (key.isNotEmpty() && value.isNotEmpty() && isValidHeaderToken(key) && isValidCookieValue(value)) {
                 map[key] = value
@@ -107,7 +127,9 @@ object HuyaCookieHelper {
     }
 
     /**
-     * Verifies `(yyuid || udb_uid)` AND `(udb_biztoken || udb_n || udb_cred || udb_l)`.
+     * Verifies `(yyuid || udb_uid)` AND `(udb_biztoken || udb_cred || udb_l || udb_oar || udb_c)`.
+     * Pure display nickname `udb_n` is intentionally excluded to avoid false-positive login states
+     * after business tokens expire or get cleared.
      */
     fun hasAuthenticatedToken(rawCookie: String?): Boolean {
         if (rawCookie.isNullOrBlank()) return false
@@ -123,18 +145,24 @@ object HuyaCookieHelper {
     }
 
     /**
-     * Extracts a human-readable user summary (decoded `udb_n` nickname or `UID: <uid>`) from cookie.
+     * Extracts URL-decoded `udb_n` (or `username`) nickname from cookie, or `""` when absent.
      */
-    fun extractUserSummary(rawCookie: String?): String {
+    fun extractDecodedNickname(rawCookie: String?): String {
         if (rawCookie.isNullOrBlank()) return ""
         val rawNick = getCookieValue(rawCookie, "udb_n")
             ?: getCookieValue(rawCookie, "username")
-        if (!rawNick.isNullOrBlank()) {
-            val decoded = runCatching {
-                URLDecoder.decode(rawNick.replace("+", "%2B"), Charsets.UTF_8.name()).trim()
-            }.getOrDefault(rawNick.trim())
-            if (decoded.isNotEmpty()) return decoded
-        }
+            ?: return ""
+        return runCatching {
+            URLDecoder.decode(rawNick.replace("+", "%2B"), Charsets.UTF_8.name()).trim()
+        }.getOrDefault(rawNick.trim())
+    }
+
+    /**
+     * Extracts a human-readable user summary (decoded `udb_n` nickname or `UID: <uid>`) from cookie.
+     */
+    fun extractUserSummary(rawCookie: String?): String {
+        val decodedNick = extractDecodedNickname(rawCookie)
+        if (decodedNick.isNotEmpty()) return decodedNick
         val uid = extractLoginUid(rawCookie)
         return if (uid > 0L) "UID: $uid" else ""
     }

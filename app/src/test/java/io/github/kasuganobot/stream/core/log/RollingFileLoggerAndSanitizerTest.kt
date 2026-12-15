@@ -53,6 +53,33 @@ class RollingFileLoggerAndSanitizerTest {
         assertFalse(scrubbed.contains("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"))
         assertFalse(scrubbed.contains("9f8e7d6c"))
         assertFalse(scrubbed.contains("csrf_secret_9988"))
+
+        val renewalSecrets =
+            "ac_time_value=bili_long_refresh_tok_123; LTP0=douyu_ltp0_secret_456; dy_auth=douyu_dy_auth_789; udb_passport=huya_pass_999; refresh_csrf=csrf_html_111; {\"ac_time_value\":\"json_ac_222\",\"LTP0\":\"json_ltp0_333\",\"serviceToken\":\"json_st_444\"}"
+        val scrubbedRenewal = LogSanitizer.sanitize(renewalSecrets)
+        assertFalse(scrubbedRenewal.contains("bili_long_refresh_tok_123"))
+        assertFalse(scrubbedRenewal.contains("douyu_ltp0_secret_456"))
+        assertFalse(scrubbedRenewal.contains("douyu_dy_auth_789"))
+        assertFalse(scrubbedRenewal.contains("huya_pass_999"))
+        assertFalse(scrubbedRenewal.contains("csrf_html_111"))
+        assertFalse(scrubbedRenewal.contains("json_ac_222"))
+        assertFalse(scrubbedRenewal.contains("json_ltp0_333"))
+        assertFalse(scrubbedRenewal.contains("json_st_444"))
+        assertTrue(scrubbedRenewal.contains("ac_time_value=***"))
+        assertTrue(scrubbedRenewal.contains("LTP0=***"))
+        assertTrue(scrubbedRenewal.contains("udb_passport=***"))
+
+        val biliTicketAndRefreshUrls =
+            "https://api.bilibili.com/bapis/bilibili.api.ticket.v1.Ticket/GenWebTicket?key_id=ec02&hexsign=9876543210fedcba9988&context%5Bts%5D=1797315131&csrf=real_bili_jct_secret_999 " +
+                "https://passport.bilibili.com/x/passport-login/web/cookie/info?csrf=real_bili_jct_secret_888&qrcode_key=bili_qr_key_secret_777"
+        val scrubbedBiliUrls = LogSanitizer.sanitizeUrl(biliTicketAndRefreshUrls)
+        assertFalse(scrubbedBiliUrls.contains("real_bili_jct_secret_999"))
+        assertFalse(scrubbedBiliUrls.contains("real_bili_jct_secret_888"))
+        assertFalse(scrubbedBiliUrls.contains("bili_qr_key_secret_777"))
+        assertFalse(scrubbedBiliUrls.contains("9876543210fedcba9988"))
+        assertTrue(scrubbedBiliUrls.contains("csrf=***"))
+        assertTrue(scrubbedBiliUrls.contains("qrcode_key=***"))
+        assertTrue(scrubbedBiliUrls.contains("hexsign=9876...***"))
         assertFalse(scrubbed.contains("douyu_auth_secret_val"))
         assertFalse(scrubbed.contains("douyu_jwt_xyz"))
         assertFalse(scrubbed.contains("huya_biz_111"))

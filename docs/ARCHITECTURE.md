@@ -351,8 +351,9 @@ sequenceDiagram
 
 ## 7. 持久化、SAF 备份与公私仓通用自更新 (`data/` & `updater/`)
 
-### 7.1 首帧预热持久化与 SAF 免权限 JSON 备份
-- `AppPreferencesRepository`（实现 `PlatformAuthStore`）与 `UserLibraryRepository` 基于 Jetpack `DataStore<Preferences>` 构建，在初始化阶段通过 `Dispatchers.IO` 预热内存 `StateFlow`，确保应用冷启动首帧即准确呈现用户选定的主题（含 `#000000` AMOLED 纯黑模式）与登录态。
+### 7.1 首帧预热持久化、五平台会话自动续期协调与 SAF 免权限 JSON 备份
+- `AppPreferencesRepository`（实现 `PlatformAuthStore`）与 `UserLibraryRepository` 基于 Jetpack `DataStore<Preferences>` 构建，在初始化阶段通过 `Dispatchers.IO` 预热内存 `StateFlow`，确保应用冷启动首帧即准确呈现用户选定的主题（含 `#000000` AMOLED 纯黑模式）、五平台 Cookie 与 `PlatformAuthHealth` 六态健康档案（`NOT_LOGGED_IN` / `UNVERIFIED` / `VERIFYING` / `VALID` / `EXPIRED` / `INVALID_FORMAT`，瞬态 `VERIFYING` 仅驻留内存不落盘，所有自动续期回写与状态更新均采用绑定 `expectedCookie` 的事务级 CAS 校验）。
+- `PlatformSessionCoordinator` 采用**零后台定时器**的离散事件驱动架构（冷启动延迟 2.5s 巡检、回前台 30 分钟冷却/15 分钟临期复核、业务请求游客降级 60s 防抖被动上报、「我的」页手动一键检测），统一编排五大平台官方静默续期与权威验活（B 站 RSA-OAEP `MGF1-SHA256` `CorrespondPath` 5 步 `cookie/refresh` + `GenWebTicket`；虎牙 `checkLogin` + UDB `cookieExchange`/`credLogin`；斗鱼全量保留 `LTP0` `safeAuth` 换新 H5 JWT + `specialHeadList`；抖音 `sid_guard` 硬过期预检 + `webcast/user/me` + `passport/token/beat/v2` 滑动续期 + 双接口失效确认；快手零 SSR `baseuser/userinfo` + `passToken` 双跳 STS 换发 `web_st`/`web_ph`），严格执行断网/5xx/风控 `TransientError` 零误杀保护，并与全屏/PiP 播放器状态彻底解耦以保持 `0.0 次/秒` 额外重组。
 - `BackupManager` 将全局偏好、弹幕参数、关注列表（含置顶状态）、收藏分区、观看历史与搜索历史序列化为带 `schemaVersion` 校验的标准 UTF-8 JSON，通过 Android **Storage Access Framework (SAF)** 系统文件选择器完成零存储权限跨设备导入/导出。
 
 ### 7.2 Public / Private 双模 GitHub Releases 自更新 (`GithubReleaseUpdater`)

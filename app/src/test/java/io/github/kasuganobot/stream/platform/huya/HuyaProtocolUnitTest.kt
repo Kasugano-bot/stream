@@ -940,9 +940,11 @@ class HuyaProtocolUnitTest {
     @Test
     fun extractor_retriesAnonymousWupOnExpiredCookieAndPrefetchesMatchingUnstrippedImgplusToken() = runBlocking {
         val fakeClockMs = 1_797_248_000_000L
+        val rawExpiredCookie = "yyuid=77889900; udb_uid=77889900; udb_biztoken=expired_tok; udb_n=expiredUser"
         val storedCookies = MutableStateFlow(
-            mapOf(Platform.HUYA to "yyuid=77889900; udb_uid=77889900; udb_n=expiredUser")
+            mapOf(Platform.HUYA to rawExpiredCookie)
         )
+        val reportedAnomalies = Collections.synchronizedList(ArrayList<Pair<String, String>>())
         val fakeAuthStore = object : PlatformAuthStore {
             override val cookiesFlow: StateFlow<Map<Platform, String>> = storedCookies
             override fun getCookie(platform: Platform): String = storedCookies.value[platform].orEmpty()
@@ -951,6 +953,11 @@ class HuyaProtocolUnitTest {
             }
             override suspend fun clearCookie(platform: Platform) {
                 storedCookies.value = storedCookies.value - platform
+            }
+            override fun notifyAuthAnomaly(platform: Platform, failedCookie: String, reason: String) {
+                if (platform == Platform.HUYA) {
+                    reportedAnomalies.add(failedCookie to reason)
+                }
             }
         }
 
@@ -1071,6 +1078,7 @@ class HuyaProtocolUnitTest {
         )
         assertTrue(primaryFm.startsWith("StrippedSalt_"))
         assertTrue(fallbackFm.startsWith("ImgPlusSalt_"))
+        assertEquals(listOf(rawExpiredCookie to "huya_wup_auth_fallback"), reportedAnomalies)
     }
 
     @Test

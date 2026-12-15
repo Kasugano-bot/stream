@@ -6,6 +6,25 @@
 
 ---
 
+## [1.1.2] - 2026-12-15 — 五大平台登录凭证自动静默续期、零误判失效检测与全链路过期提醒热升级版 (Five-Platform Session Auto-Renewal, Zero-False-Positive Expiry Detection & Hot-Upgrade Release)
+
+### 新增 (Added)
+- **五大平台官方协议级 Cookie 与登录会话自动静默续期 (`platform/*` / `PlatformSessionCoordinator`)**：
+  - **哔哩哔哩 (`BilibiliExtractor` / `BilibiliCookieHelper` / `BilibiliSigner`)**：扫码与导入支持保存持久刷新令牌 `ac_time_value`（`refresh_token`）及 `SESSDATA` 本地过期时间戳预检，出站 HTTP/WebSocket 请求头 100% 自动剥离内部刷新凭证防外泄；实现官方 5 步纯 JVM **RSA-OAEP (`SHA-256` + 显式 `MGF1ParameterSpec.SHA256`) `CorrespondPath` -> `cookie/refresh` -> `confirm/refresh` 自动换发新 `SESSDATA`/`bili_jct`**，并配备 `HmacSHA256` `GenWebTicket` 自动轮换 `bili_ticket`。
+  - **虎牙直播 (`HuyaExtractor` / `HuyaQrLoginClient`)**：对接 `l.huya.com` 官方 `HuyaLogin.checkLogin` 权威验活（精准识别异地踢下线与改密 `isChanged`），活跃期通过 `udblgn.huya.com/web/cookieExchange`（`uri=70015`）滚动续期 `Set-Cookie`，短期会话过期后自动凭借 `udb_cred` 调用 `web/credLogin`（`uri=70017`）静默复活重签 `udb_biztoken` 并二次复验；剔除 `AUTH_PROOF_KEYS` 中的纯昵称字段 `udb_n` 根治假阳性。
+  - **斗鱼直播 (`DouyuExtractor` / `DouyuCookieSanitizer`)**：修复扫码落盘前提前裁剪导致长效 SSO 凭证 `LTP0` 与昵称丢失的问题（持久化保留全重定向链完整 Cookie，仅在 H5 拉流出口净化为 4 键请求头）；支持本地 JWT `exp` 12 小时临期预警与过期内联快速续期，自动调用 `passport.douyu.com` `safeAuth` 静默换取全新 `acf_auth` + `acf_jwt_token` 并联动刷新签名缓存，配合 `follow/specialHeadList` 识别服务端主动吊销令牌。
+  - **抖音直播 (`DouyinQrLoginClient` / `DouyinCookieHelper` / `DouyinExtractor`)**：新增 `sid_guard` 明文签发时间 + TTL 本地秒级硬过期预检与持久化瞬态 `__ac_nonce` 清洗；通过 `live.douyin.com/webcast/user/me/` 在线验活并调用 ByteDance Passport 官方心跳 `passport/token/beat/v2/` 吸收滑动续期 `Set-Cookie`、按 7 天周期自动轮换老化 `ttwid`；遇 `20003` 未登录响应时执行 `beat/v2` (`401`) / `www` `account/info/v2` (`13`) 双接口交叉确认，彻底规避风控限流误判。
+  - **快手直播 (`KuaishouExtractor` / `KuaishouCookieHelper` / `KuaishouDanmakuClient`)**：采用零 HTML SSR、零 `sig4`、零频控的官方 `POST /live_api/baseuser/userinfo` 校验直播会话并同步展示账号昵称；当短期 `kuaishou.live.web_st` 过期（`6001` / `109`）或内置 WebView 早关仅捕获 `passToken` 时，自动在隔离副本上通过 `id.kuaishou.com/pass/kuaishou/login/passToken` + 双跳不跟随首页的 `/rest/infra/sts` **零感换取全新 `kuaishou.live.web_st` 与 `kuaishou.live.web_ph`**，仅在主令牌返回 `100110000` 时判定彻底过期。
+- **零后台轮询的四时机登录健康度巡检、事务级 CAS 防串号与零误杀机制 (`AppPreferencesRepository` / `PlatformSessionCoordinator` / `RealStreamUiBridge`)**：
+  - 新增 `PlatformAuthHealth` 六态健康档案（`NOT_LOGGED_IN` / `UNVERIFIED` / `VERIFYING` / `VALID` / `EXPIRED` / `INVALID_FORMAT`）DataStore 持久化（瞬态 `VERIFYING` 仅内存展示不落盘，防止强退重启卡死；旧版升级存量 Cookie 自动纳入首轮巡检），所有自动续期回写与健康度落盘均绑定 `expectedCookie` 事务级 CAS 校验，杜绝退出登录“诈尸”或切号信息残留。
+  - **零误杀保护铁律**：飞行模式、DNS 超时、HTTP 5xx 或平台风控限流统一收敛为 `TransientError`，严禁将已验证的 `VALID` 账号误降级为 `EXPIRED`。
+  - **零定时器事件驱动**：仅在①冷启动延迟 2.5 秒、②切回前台（满 30 分钟冷却或距过期不足 15 分钟）、③观看/搜索/弹幕触发游客降级（单平台 60 秒防抖被动上报）及④设置页手动点击「立即检测」四个离散时机运行，0% 后台空转耗电；已确认 `EXPIRED` 的平台进房直走游客快速旁路，省去必败鉴权请求延迟。
+- **全链路 Material 3 Expressive 登录状态可视化与直播间免退房原地热升级 (`ui/`)**：
+  - **底栏/侧栏角标与「我的」账号中心 (`PureStreamRootApp` / `ProfileSettingsScreen`)**：任一平台凭证过期时在「我的」导航图标点亮醒目错误红点角标；「平台账号登录」卡片新增右上角 **`「立即检测」`** 一键巡检续期按钮、顶部聚合过期告警横幅，以及单平台账号昵称/UID、上次校验相对时间、**`「已自动续期」`** 标签与高亮 **`「重新登录」`** 引导（彻底告别此前仅凭非空字符串常驻显示绿字「已登录」的盲区）。
+  - **直播间与清晰度面板原地重登热升级 (`LiveRoomScreen` / `LiveRoomSheets` / `SearchAndDirectJumpScreen`)**：严守全屏沉浸与画中画（PiP）**0 订阅 / 0.0 次每秒重组**与 3.5 秒 LTPO 60Hz 降频红线，仅在竖屏/双栏非全屏主播栏下方（可关闭轻提示条）及打开「切换清晰度」面板时提示“登录已过期，当前为游客画质”，支持直播间内一键拉起登录并在成功后**自动重载原画/4K 高码率流与实名弹幕**；同步修复斗鱼/虎牙/快手 WebView 登录早关判定并补齐 URL `?csrf=` / `qrcode_key` / `hexsign` 诊断日志脱敏。
+
+---
+
 ## [1.1.1] - 2026-12-15 — 抖音手机端免扫码直登适配、防钓鱼相册扫码拦截引导与官方扫码状态机加固版 (Douyin Single-Phone Direct Login & QR State Machine Hardening Release)
 
 ### 修复与优化 (Fixed & Improved)
