@@ -104,6 +104,9 @@ class DouyinExtractor internal constructor(
     override suspend fun pollQrLoginSession(session: QrLoginSession): Result<QrPollStatus> =
         qrLoginClient.pollQrLoginSession(session)
 
+    suspend fun enrichSavedCookie(rawCookie: String): String =
+        qrLoginClient.enrichAuthenticatedCookie(rawCookie)
+
     override fun createDanmakuClient(room: LiveRoom): DanmakuClient =
         DouyinDanmakuClient(
             room = room,

@@ -10,6 +10,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -49,6 +50,7 @@ class DouyinQrLoginClient(
     private val authStore: PlatformAuthStore? = null,
     private val loginBaseUrl: String = DEFAULT_LOGIN_BASE_URL,
     private val userMeUrl: String = DEFAULT_USER_ME_URL,
+    private val accountInfoUrl: String = DEFAULT_ACCOUNT_INFO_URL,
     private val clockMs: () -> Long = System::currentTimeMillis
 ) {
     private val sessionLock = Any()
@@ -71,8 +73,12 @@ class DouyinQrLoginClient(
         val rawPubKeyBase64: String,
         val sourceInfoEncoded: String,
         val createdAtMs: Long,
+        val expireAtMs: Long,
         initialCookies: Map<String, String>
     ) {
+        @Volatile
+        var hasScanned: Boolean = false
+
         private val cookieMap = LinkedHashMap<String, String>(initialCookies)
 
         @Synchronized
@@ -114,9 +120,7 @@ class DouyinQrLoginClient(
             put("bd-ticket-guard-web-version", 2)
         }.toString()
         val guardClientB64 = Base64.getEncoder().encodeToString(guardClientJson.toByteArray(Charsets.UTF_8))
-        val guardClientCookieVal = guardClientB64
-            .replace("+", "%2B")
-            .replace("=", "%3D")
+        val guardClientCookieVal = encodeTicketGuardCookieValue(guardClientB64)
 
         val seedCookies = LinkedHashMap<String, String>()
         seedCookies["s_v_web_id"] = fp
@@ -146,6 +150,7 @@ class DouyinQrLoginClient(
             rawPubKeyBase64 = rawPubB64,
             sourceInfoEncoded = sourceInfo,
             createdAtMs = now,
+            expireAtMs = now + DEFAULT_QR_CODE_TTL_MS,
             initialCookies = seedCookies
         )
 
@@ -215,6 +220,9 @@ class DouyinQrLoginClient(
             ?: qrIndexUrl.takeIf { it.startsWith("https://", ignoreCase = true) || it.startsWith("http://", ignoreCase = true) }
             ?: throw IOException("抖音二维码接口未返回有效的 PNG 图片或扫码链接")
 
+        val rawExpire = parseJsonLong(dataObj["expire_time"], 0L)
+        val expireAtMs = resolveQrExpireAtMs(rawExpire = rawExpire, createdAtMs = now)
+
         val finalState = QrSessionState(
             pollKey = pollKey,
             qrToken = token,
@@ -225,6 +233,7 @@ class DouyinQrLoginClient(
             rawPubKeyBase64 = rawPubB64,
             sourceInfoEncoded = sourceInfo,
             createdAtMs = now,
+            expireAtMs = expireAtMs,
             initialCookies = DouyinCookieHelper.parseCookieMap(tempState.buildCookieHeader())
         )
         storeSession(finalState, now)
@@ -243,6 +252,10 @@ class DouyinQrLoginClient(
         val pollKey = session.pollKey.trim()
         val state = getSession(pollKey)
             ?: return@runCatchingSuspend QrPollStatus.Expired(EXPIRED_MESSAGE)
+        if (!state.hasScanned && now >= state.expireAtMs) {
+            removeSession(pollKey)
+            return@runCatchingSuspend QrPollStatus.Expired(EXPIRED_MESSAGE)
+        }
 
         val bodyParams = linkedMapOf(
             "need_logo" to "false",
@@ -291,13 +304,34 @@ class DouyinQrLoginClient(
             }
         }
 
+        if (bodyText.isBlank()) {
+            return@runCatchingSuspend if (state.hasScanned) {
+                QrPollStatus.ScannedWaitingConfirm
+            } else {
+                QrPollStatus.WaitingScan
+            }
+        }
+
         val root = jsonParser.parseToJsonElement(bodyText).jsonObject
         val dataObj = root["data"] as? JsonObject
             ?: return@runCatchingSuspend QrPollStatus.Error("抖音扫码状态响应缺少 data 字段")
 
         val errorCode = parseJsonLong(dataObj["error_code"], 0L)
-        if (errorCode == 2046L) {
+        if (errorCode == 7L) {
+            // Rate-limited ("访问太频繁"): keep QR session alive without killing poll loop
+            return@runCatchingSuspend if (state.hasScanned) {
+                QrPollStatus.ScannedWaitingConfirm
+            } else {
+                QrPollStatus.WaitingScan
+            }
+        }
+        if (
+            errorCode == 2046L ||
+            hasNonEmptyDecisionConf(dataObj["verify_center_decision_conf"]) ||
+            hasNonEmptyDecisionConf(dataObj["shark_decision_conf"])
+        ) {
             // App secondary security verification prompt while user is confirming in Douyin App
+            state.hasScanned = true
             return@runCatchingSuspend QrPollStatus.ScannedWaitingConfirm
         }
 
@@ -305,12 +339,16 @@ class DouyinQrLoginClient(
         val redirectUrl = parseJsonString(dataObj["redirect_url"]).trim()
 
         if (status == "confirmed" || status == "3" || redirectUrl.isNotEmpty()) {
+            state.hasScanned = true
             return@runCatchingSuspend completeConfirmedLogin(pollKey, state, dataObj, redirectUrl)
         }
 
         when (status) {
             "new", "1" -> QrPollStatus.WaitingScan
-            "scanned", "2" -> QrPollStatus.ScannedWaitingConfirm
+            "scanned", "2" -> {
+                state.hasScanned = true
+                QrPollStatus.ScannedWaitingConfirm
+            }
             "expired", "refused", "canceled", "cancelled", "4", "5" -> {
                 removeSession(pollKey)
                 QrPollStatus.Expired(EXPIRED_MESSAGE)
@@ -325,9 +363,55 @@ class DouyinQrLoginClient(
                         QrPollStatus.Error(desc.ifBlank { "抖音扫码登录异常 ($errorCode)" })
                     }
                 } else {
-                    QrPollStatus.WaitingScan
+                    if (state.hasScanned) QrPollStatus.ScannedWaitingConfirm else QrPollStatus.WaitingScan
                 }
             }
+        }
+    }
+
+    /**
+     * Sanitizes and enriches an authenticated Douyin Cookie header (from H5/WebView login,
+     * manual Cookie import, or QR login) with `ttwid` and `douyin_nick` on a best-effort basis.
+     */
+    suspend fun enrichAuthenticatedCookie(rawCookie: String): String {
+        val sanitized = DouyinCookieHelper.sanitizeCookieHeader(rawCookie)
+        if (sanitized.isEmpty() || !DouyinCookieHelper.hasAuthenticatedToken(sanitized)) {
+            return sanitized
+        }
+
+        val withTtwid = if (DouyinCookieHelper.getCookieValue(sanitized, "ttwid").isNullOrBlank()) {
+            val ttwid = try {
+                DouyinCookieHelper.getOrFetchTtwid(httpClient = httpClient, clockMs = clockMs)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                ""
+            }
+            if (ttwid.isNotEmpty()) {
+                DouyinCookieHelper.mergeCookieStrings(sanitized, "ttwid=$ttwid", overwriteExisting = false)
+            } else {
+                sanitized
+            }
+        } else {
+            sanitized
+        }
+
+        val hasExistingNick = !DouyinCookieHelper.getCookieValue(withTtwid, "douyin_nick").isNullOrBlank() ||
+            !DouyinCookieHelper.getCookieValue(withTtwid, "nickname").isNullOrBlank() ||
+            !DouyinCookieHelper.getCookieValue(withTtwid, "screen_name").isNullOrBlank()
+        if (hasExistingNick) {
+            return withTtwid
+        }
+
+        val nick = fetchLoggedInNickname(withTtwid)
+        return if (nick.isNotEmpty()) {
+            DouyinCookieHelper.mergeCookieStrings(
+                withTtwid,
+                "douyin_nick=${DouyinCrypto.percentEncode(nick)}",
+                overwriteExisting = true
+            )
+        } else {
+            withTtwid
         }
     }
 
@@ -426,7 +510,7 @@ class DouyinQrLoginClient(
     }
 
     private suspend fun fetchLoggedInNickname(cookieHeader: String): String = withContext(Dispatchers.IO) {
-        try {
+        val primaryNick = try {
             val req = Request.Builder()
                 .url(userMeUrl)
                 .get()
@@ -436,15 +520,52 @@ class DouyinQrLoginClient(
                 .header("Cookie", cookieHeader)
                 .build()
             val text = httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@withContext ""
-                readBoundedUtf8(resp, "webcast/user/me")
+                if (!resp.isSuccessful) "" else readBoundedUtf8(resp, "webcast/user/me")
             }
+            if (text.isBlank()) {
+                ""
+            } else {
+                val root = jsonParser.parseToJsonElement(text).jsonObject
+                val data = root["data"] as? JsonObject
+                if (data == null) {
+                    ""
+                } else {
+                    firstNonBlank(
+                        parseJsonString(data["nickname"]),
+                        parseJsonString(data["screen_name"]),
+                        parseJsonString((data["user"] as? JsonObject)?.get("nickname"))
+                    )
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            ""
+        }
+
+        if (primaryNick.isNotEmpty()) return@withContext primaryNick
+
+        try {
+            val req = Request.Builder()
+                .url(accountInfoUrl)
+                .get()
+                .header("User-Agent", DouyinCrypto.DOUYIN_USER_AGENT)
+                .header("Referer", WWW_REFERER)
+                .header("Accept", "application/json, text/plain, */*")
+                .header("Cookie", cookieHeader)
+                .build()
+            val text = httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@withContext ""
+                readBoundedUtf8(resp, "passport/account/info/v2")
+            }
+            if (text.isBlank()) return@withContext ""
             val root = jsonParser.parseToJsonElement(text).jsonObject
             val data = root["data"] as? JsonObject ?: return@withContext ""
             firstNonBlank(
-                parseJsonString(data["nickname"]),
                 parseJsonString(data["screen_name"]),
-                parseJsonString((data["user"] as? JsonObject)?.get("nickname"))
+                parseJsonString(data["nickname"]),
+                parseJsonString(data["name"]),
+                parseJsonString(data["username"])
             )
         } catch (ce: CancellationException) {
             throw ce
@@ -602,6 +723,8 @@ class DouyinQrLoginClient(
     companion object {
         const val DEFAULT_LOGIN_BASE_URL = "https://login.douyin.com"
         const val DEFAULT_USER_ME_URL = "https://live.douyin.com/webcast/user/me/?aid=6383"
+        const val DEFAULT_ACCOUNT_INFO_URL =
+            "https://www.douyin.com/passport/account/info/v2/?aid=6383&account_sdk_source=web"
         const val WWW_ORIGIN = "https://www.douyin.com"
         const val WWW_REFERER = "https://www.douyin.com/"
         const val PATH_GET_QRCODE = "/passport/web/get_qrcode/"
@@ -611,6 +734,7 @@ class DouyinQrLoginClient(
 
         internal const val APP_KEY = "163e7ce78d58971a41f5b969996d85c2"
         private const val AID_DOUYIN_WEB = 6383
+        internal const val DEFAULT_QR_CODE_TTL_MS = 60_000L
         internal const val SESSION_TTL_MS = 15 * 60 * 1_000L
         private const val MAX_ACTIVE_SESSIONS = 32
         private const val MAX_TOKEN_LENGTH = 256
@@ -809,6 +933,29 @@ class DouyinQrLoginClient(
                 throw IOException("抖音 $tag 响应体积超限 (${bytes.size} bytes)")
             }
             return String(bytes, Charsets.UTF_8)
+        }
+
+        internal fun encodeTicketGuardCookieValue(guardClientB64: String): String =
+            DouyinCrypto.percentEncode(guardClientB64)
+
+        internal fun resolveQrExpireAtMs(rawExpire: Long, createdAtMs: Long): Long {
+            if (rawExpire <= 0L) return createdAtMs + DEFAULT_QR_CODE_TTL_MS
+            val expireMs = if (rawExpire < 10_000_000_000L) {
+                rawExpire * 1_000L
+            } else {
+                rawExpire
+            }
+            return if (expireMs > createdAtMs) {
+                expireMs
+            } else {
+                createdAtMs + DEFAULT_QR_CODE_TTL_MS
+            }
+        }
+
+        private fun hasNonEmptyDecisionConf(elem: JsonElement?): Boolean = when (elem) {
+            null, JsonNull -> false
+            is JsonPrimitive -> elem.content.isNotBlank()
+            else -> true
         }
 
         private fun parseJsonString(elem: JsonElement?): String =

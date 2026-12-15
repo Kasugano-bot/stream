@@ -806,6 +806,261 @@ class DouyinUnitTest {
         assertFalse(DouyinExtractor.isLikelyHevcFlvUrl("https://pull-flv.douyincdn.com/stage/stream_or4.flv"))
     }
 
+    @Test
+    fun `buildWwwSearchCookieHeader recomputes __ac_signature for DOUYIN_USER_AGENT from existing __ac_nonce without network IO`() =
+        runBlocking {
+            val networkCalls = AtomicInteger(0)
+            val noNetworkClient = OkHttpClient.Builder()
+                .addInterceptor(Interceptor { chain ->
+                    networkCalls.incrementAndGet()
+                    throw AssertionError("Unexpected network call to ${chain.request().url}")
+                })
+                .build()
+
+            val existingNonce = "06759a1b2c3d4e5f60718"
+            val staleMobileSig = DouyinCrypto.generateAcSignature(
+                siteHost = "www.douyin.com",
+                acNonce = existingNonce,
+                ua = "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 Mobile Safari/537.36",
+                epochSec = 1_797_000_000L
+            )
+            val fixedNowMs = 1_797_300_000_000L
+            val expectedDesktopSig = DouyinCrypto.generateAcSignature(
+                siteHost = "www.douyin.com",
+                acNonce = existingNonce,
+                ua = DouyinCrypto.DOUYIN_USER_AGENT,
+                epochSec = fixedNowMs / 1_000L
+            )
+            assertFalse(staleMobileSig == expectedDesktopSig)
+
+            val mobileWebViewCookie =
+                "sessionid=mob_sess_2026; ttwid=1%7Cmobile_ttwid; __ac_nonce=$existingNonce; __ac_signature=$staleMobileSig"
+
+            DouyinCookieHelper.clearMemoryCaches()
+            val header = DouyinCookieHelper.buildWwwSearchCookieHeader(
+                httpClient = noNetworkClient,
+                rawUserCookie = mobileWebViewCookie,
+                clockMs = { fixedNowMs }
+            )
+
+            assertEquals(0, networkCalls.get())
+            val parsed = DouyinCookieHelper.parseCookieMap(header)
+            assertEquals(existingNonce, parsed["__ac_nonce"])
+            assertEquals(expectedDesktopSig, parsed["__ac_signature"])
+            assertEquals("__ac_blank", parsed["__ac_referer"])
+            assertTrue(parsed["s_v_web_id"].orEmpty().startsWith("verify_"))
+        }
+
+    @Test
+    fun `DouyinQrLoginClient encodes slash as %2F handles expire_time rate-limit 7 security gates and accountInfo nickname fallback`() =
+        runBlocking {
+            // 1. Verify '+' -> %2B, '/' -> %2F, '=' -> %3D percent-encoding for bd_ticket_guard_client_data
+            assertEquals(
+                "ab%2Bcd%2Fef%3D%3D",
+                DouyinQrLoginClient.encodeTicketGuardCookieValue("ab+cd/ef==")
+            )
+
+            var currentNowMs = 1_797_300_000_000L
+            val checkPollCalls = AtomicInteger(0)
+            val pollStep = AtomicInteger(0)
+            val userMeCalls = AtomicInteger(0)
+            val accountInfoCalls = AtomicInteger(0)
+            val authStore = FakeAuthStore()
+            val pngBase64 = Base64.getEncoder().encodeToString(samplePngBytes)
+
+            val mockClient = OkHttpClient.Builder()
+                .addInterceptor(Interceptor { chain ->
+                    val req = chain.request()
+                    when {
+                        req.url.host == "ttwid.bytedance.com" -> {
+                            jsonResponse(
+                                req,
+                                """{"status_code":0}""",
+                                setCookies = listOf("ttwid=1%7Chardened_qr_ttwid; Domain=.douyin.com; Path=/")
+                            )
+                        }
+                        req.url.encodedPath == "/passport/web/get_qrcode/" -> {
+                            val cookieMap = DouyinCookieHelper.parseCookieMap(req.header("Cookie"))
+                            val guardCookie = cookieMap["bd_ticket_guard_client_data"].orEmpty()
+                            assertTrue(guardCookie.isNotEmpty())
+                            assertFalse("Raw '+' must be percent-encoded", guardCookie.contains('+'))
+                            assertFalse("Raw '/' must be percent-encoded", guardCookie.contains('/'))
+                            assertFalse("Raw '=' must be percent-encoded", guardCookie.contains('='))
+
+                            val expireEpochSec = (currentNowMs / 1_000L) + 60L
+                            jsonResponse(
+                                req,
+                                """{"message":"success","data":{"error_code":0,"token":"tok_hardened","expire_time":$expireEpochSec,"qrcode":"$pngBase64"}}""",
+                                setCookies = listOf("passport_csrf_token=csrf_h1; Domain=.douyin.com; Path=/")
+                            )
+                        }
+                        req.url.encodedPath == "/passport/web/check_qrconnect/" -> {
+                            checkPollCalls.incrementAndGet()
+                            when (pollStep.incrementAndGet()) {
+                                // Session 1 polls (unscanned):
+                                1 -> jsonResponse(
+                                    req,
+                                    """{"message":"success","data":{"error_code":7,"description":"访问太频繁"}}"""
+                                )
+                                2 -> jsonResponse(req, "   ")
+                                // Session 2 polls (scanned + security verification gates + past 60s initial TTL):
+                                3 -> jsonResponse(
+                                    req,
+                                    """{"message":"success","data":{"error_code":1105,"verify_center_decision_conf":"{\"verify\":\"sms\"}"}}"""
+                                )
+                                4 -> jsonResponse(
+                                    req,
+                                    """{"message":"success","data":{"error_code":7,"description":"访问太频繁"}}"""
+                                )
+                                5 -> jsonResponse(
+                                    req,
+                                    """{"message":"success","data":{"error_code":2046,"description":"请在App完成验证"}}"""
+                                )
+                                6 -> jsonResponse(req, "")
+                                7 -> jsonResponse(
+                                    req,
+                                    """{"message":"success","data":{"error_code":0,"status":"confirmed","redirect_url":"https://login.douyin.com/passport/web/login_callback/?ticket=t_fallback"}}"""
+                                )
+                                else -> jsonResponse(req, """{"message":"success","data":{"error_code":0,"status":"expired"}}""")
+                            }
+                        }
+                        req.url.encodedPath == "/passport/web/login_callback/" -> {
+                            jsonResponse(
+                                req,
+                                "{}",
+                                setCookies = listOf(
+                                    "sessionid=sess_fallback_2026; Domain=.douyin.com; Path=/; HttpOnly",
+                                    "sid_tt=sess_fallback_2026; Domain=.douyin.com; Path=/",
+                                    "uid_tt=55667788; Domain=.douyin.com; Path=/"
+                                )
+                            )
+                        }
+                        req.url.encodedPath == "/webcast/user/me/" -> {
+                            userMeCalls.incrementAndGet()
+                            // Simulate webcast/user/me failure -> must fall back to passport/account/info/v2!
+                            jsonResponse(req, """{"status_code":4001}""", code = 500)
+                        }
+                        req.url.encodedPath == "/passport/account/info/v2/" -> {
+                            accountInfoCalls.incrementAndGet()
+                            assertTrue(req.header("Cookie").orEmpty().contains("sessionid=sess_fallback_2026"))
+                            jsonResponse(
+                                req,
+                                """{"message":"success","data":{"error_code":0,"screen_name":"Passport回退昵称"}}"""
+                            )
+                        }
+                        else -> jsonResponse(req, "{}")
+                    }
+                })
+                .build()
+
+            DouyinCookieHelper.clearMemoryCaches()
+            val qrClient = DouyinQrLoginClient(
+                httpClient = mockClient,
+                authStore = authStore,
+                clockMs = { currentNowMs }
+            )
+
+            // --- Part A: Unscanned session survives error_code=7 & blank packet, then auto-expires at expire_time ---
+            val unscannedSession = qrClient.createQrLoginSession().getOrThrow()
+            currentNowMs += 15_000L
+            assertEquals(QrPollStatus.WaitingScan, qrClient.pollQrLoginSession(unscannedSession).getOrThrow())
+            currentNowMs += 10_000L
+            assertEquals(QrPollStatus.WaitingScan, qrClient.pollQrLoginSession(unscannedSession).getOrThrow())
+            assertEquals(2, checkPollCalls.get())
+            assertEquals(1, qrClient.activeSessionCountForTest())
+
+            // Advance past 60s expire_time while still unscanned -> returns Expired locally without network poll!
+            currentNowMs += 36_000L // total +61s >= 60s expire_time
+            assertTrue(qrClient.pollQrLoginSession(unscannedSession).getOrThrow() is QrPollStatus.Expired)
+            assertEquals("Expired unscanned session must not issue extra check_qrconnect call", 2, checkPollCalls.get())
+            assertEquals(0, qrClient.activeSessionCountForTest())
+
+            // --- Part B: Scanned session is NOT killed by 60s initial TTL and falls back to accountInfoUrl ---
+            currentNowMs = 1_797_400_000_000L
+            val scannedSession = qrClient.createQrLoginSession().getOrThrow()
+
+            // Poll step 3 at +20s: verify_center_decision_conf marks hasScanned=true -> ScannedWaitingConfirm
+            currentNowMs += 20_000L
+            assertEquals(QrPollStatus.ScannedWaitingConfirm, qrClient.pollQrLoginSession(scannedSession).getOrThrow())
+
+            // Advance to +75s (past initial 60s QR scan TTL!): must stay alive while user confirms in App!
+            currentNowMs += 55_000L
+            // Poll step 4: error_code=7 while hasScanned=true -> ScannedWaitingConfirm
+            assertEquals(QrPollStatus.ScannedWaitingConfirm, qrClient.pollQrLoginSession(scannedSession).getOrThrow())
+            // Poll step 5: error_code=2046 -> ScannedWaitingConfirm
+            assertEquals(QrPollStatus.ScannedWaitingConfirm, qrClient.pollQrLoginSession(scannedSession).getOrThrow())
+            // Poll step 6: blank edge packet while hasScanned=true -> ScannedWaitingConfirm
+            assertEquals(QrPollStatus.ScannedWaitingConfirm, qrClient.pollQrLoginSession(scannedSession).getOrThrow())
+
+            // Poll step 7: confirmed -> userMeUrl fails (HTTP 500) -> falls back to accountInfoUrl!
+            val confirmed = qrClient.pollQrLoginSession(scannedSession).getOrThrow() as QrPollStatus.Success
+            assertEquals(1, userMeCalls.get())
+            assertEquals(1, accountInfoCalls.get())
+            assertEquals("Passport回退昵称", confirmed.userSummary)
+            assertEquals("Passport回退昵称", DouyinCookieHelper.extractUserSummary(confirmed.cookie))
+            assertTrue(confirmed.cookie.contains("ttwid=1%7Chardened_qr_ttwid"))
+            assertTrue(confirmed.cookie.contains("douyin_nick="))
+        }
+
+    @Test
+    fun `DouyinExtractor enrichSavedCookie merges ttwid and douyin_nick across WebView and manual cookie imports`() =
+        runBlocking {
+            val ttwidCalls = AtomicInteger(0)
+            val userMeCalls = AtomicInteger(0)
+            val accountInfoCalls = AtomicInteger(0)
+
+            val mockClient = OkHttpClient.Builder()
+                .addInterceptor(Interceptor { chain ->
+                    val req = chain.request()
+                    when {
+                        req.url.host == "ttwid.bytedance.com" -> {
+                            ttwidCalls.incrementAndGet()
+                            jsonResponse(
+                                req,
+                                """{"status_code":0}""",
+                                setCookies = listOf("ttwid=1%7Cenriched_webview_ttwid; Domain=.douyin.com; Path=/")
+                            )
+                        }
+                        req.url.encodedPath == "/webcast/user/me/" -> {
+                            userMeCalls.incrementAndGet()
+                            jsonResponse(req, """{"status_code":0,"data":{}}""")
+                        }
+                        req.url.encodedPath == "/passport/account/info/v2/" -> {
+                            accountInfoCalls.incrementAndGet()
+                            assertTrue(req.header("Cookie").orEmpty().contains("ttwid=1%7Cenriched_webview_ttwid"))
+                            jsonResponse(
+                                req,
+                                """{"message":"success","data":{"nickname":"网页登录达人"}}"""
+                            )
+                        }
+                        else -> jsonResponse(req, "{}")
+                    }
+                })
+                .build()
+
+            DouyinCookieHelper.clearMemoryCaches()
+            val extractor = DouyinExtractor(httpClient = mockClient, clockMs = { 1_797_300_000_000L })
+
+            // Unauthenticated cookie is sanitized and returned as-is without network calls
+            assertEquals("msToken=guest_only", extractor.enrichSavedCookie("msToken=guest_only\r\n"))
+            assertEquals(0, ttwidCalls.get())
+            assertEquals(0, userMeCalls.get())
+            assertEquals(0, accountInfoCalls.get())
+
+            // Authenticated WebView/imported cookie lacking ttwid & nickname gets both merged
+            val rawImported = "sessionid=webview_2026; sid_tt=webview_2026; uid_tt=11223344\r\n"
+            val enriched = extractor.enrichSavedCookie(rawImported)
+
+            assertEquals(1, ttwidCalls.get())
+            assertEquals(1, userMeCalls.get())
+            assertEquals(1, accountInfoCalls.get())
+            assertFalse(enriched.contains('\r') || enriched.contains('\n'))
+            assertTrue(enriched.contains("sessionid=webview_2026"))
+            assertTrue(enriched.contains("ttwid=1%7Cenriched_webview_ttwid"))
+            assertTrue(enriched.contains("douyin_nick=${DouyinCrypto.percentEncode("网页登录达人")}"))
+            assertEquals("网页登录达人", DouyinCookieHelper.extractUserSummary(enriched))
+        }
+
     private fun jsonResponse(
         request: Request,
         body: String,

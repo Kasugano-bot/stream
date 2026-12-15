@@ -29,6 +29,7 @@ object DouyinCookieHelper {
 
     internal const val TTWID_TTL_MS = 30 * 60 * 1_000L
     private const val AC_COOKIE_TTL_MS = 20 * 60 * 1_000L
+    private const val MIN_AC_NONCE_LENGTH = 16
 
     private const val TTWID_REGISTER_JSON =
         """{"region":"cn","aid":6383,"needFid":false,"service":"https://live.douyin.com","union":true,"fid":""}"""
@@ -298,8 +299,13 @@ object DouyinCookieHelper {
     }
 
     /**
-     * Ensures `www.douyin.com` `__ac_nonce` + `__ac_signature` cookies are present for endpoints
-     * on `www.douyin.com` (such as `/aweme/v1/web/live/search/`).
+     * Ensures `www.douyin.com` `__ac_nonce` + `__ac_signature` cookies are present and freshly
+     * signed against [DouyinCrypto.DOUYIN_USER_AGENT] for endpoints on `www.douyin.com`
+     * (such as `/aweme/v1/web/live/search/`).
+     *
+     * When [rawUserCookie] originates from a Mobile WebView login or another browser, any existing
+     * `__ac_signature` is bound to a different User-Agent or expired timestamp; when `__ac_nonce`
+     * is valid (`length >= 16`), we always recompute `__ac_signature` locally without extra network IO.
      */
     suspend fun buildWwwSearchCookieHeader(
         httpClient: OkHttpClient,
@@ -309,18 +315,23 @@ object DouyinCookieHelper {
     ): String {
         val baseHeader = buildEffectiveCookieHeader(httpClient, rawUserCookie, clockMs)
         val map = parseCookieMap(baseHeader)
-        if (!map["__ac_nonce"].isNullOrBlank() && !map["__ac_signature"].isNullOrBlank()) {
-            if (!map.containsKey("s_v_web_id")) {
-                map["s_v_web_id"] = DouyinCrypto.generateVerifyFp(clockMs())
-            }
-            return formatCookieMap(map)
-        }
-
-        val (nonce, sig) = getOrFetchWwwAcPair(httpClient, baseHeader, clockMs, wwwHomeUrl)
-        if (nonce.isNotEmpty() && sig.isNotEmpty()) {
-            map["__ac_nonce"] = nonce
-            map["__ac_signature"] = sig
+        val existingNonce = map["__ac_nonce"]?.trim().orEmpty()
+        if (existingNonce.length >= MIN_AC_NONCE_LENGTH) {
+            map["__ac_nonce"] = existingNonce
+            map["__ac_signature"] = DouyinCrypto.generateAcSignature(
+                siteHost = "www.douyin.com",
+                acNonce = existingNonce,
+                ua = DouyinCrypto.DOUYIN_USER_AGENT,
+                epochSec = clockMs() / 1_000L
+            )
             map["__ac_referer"] = "__ac_blank"
+        } else {
+            val (nonce, sig) = getOrFetchWwwAcPair(httpClient, baseHeader, clockMs, wwwHomeUrl)
+            if (nonce.isNotEmpty() && sig.isNotEmpty()) {
+                map["__ac_nonce"] = nonce
+                map["__ac_signature"] = sig
+                map["__ac_referer"] = "__ac_blank"
+            }
         }
         if (!map.containsKey("s_v_web_id")) {
             map["s_v_web_id"] = DouyinCrypto.generateVerifyFp(clockMs())
