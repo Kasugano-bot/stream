@@ -6,6 +6,31 @@
 
 ---
 
+## [1.0.5] - 2026-12-15 — 虎牙腾讯云原画无声根治、五秒均值真实码率/网速顶栏、全面屏手势防误触与竖屏弹幕回底增强版 (TX 20M Audio Fix, 5s Real Bitrate/Speed HUD & Gesture Guard Release)
+
+### 新增 (Added)
+- **顶栏 5 秒均值真实码率与实时接收网速监测 (`StreamPlayerController` / `RealStreamUiBridge` / `LiveRoomScreen`)**：
+  - 在直播间顶栏（与 `时间`、`硬解`、`录像` 同一栏；竖屏/双栏自适应双行右对齐排布，不挤压 360dp 小屏房间标题）新增 **5 秒滑动平均真实码率与网速胶囊**（如 `码率 18.6 Mbps · 网速 2.35 MB/s`，首帧后 `1.5s` 快速预热，随后严格**每 5 秒刷新一次平均值**）。
+  - **真实网速**：基于 HTTP-FLV Socket 底层读取钩子与 HLS `TransferListener` 统计直播流实际网络接收吞吐量（`MB/s` / `KB/s`）。
+  - **真实画面码率**：结合解封装音视频净荷数据量（`FlvTelemetryCounters` 单帧净荷 / HLS `DATA_TYPE_MEDIA` 分片净荷与媒体时长）与 `VideoFrameMetadataListener` 实际渲染画面帧率及 PTS 媒体时长联合计算（`单帧净荷 × 实际渲染帧率 × 8`），既不受 CDN 首包突发预缓冲与 `1.04x` 追帧倍速虚高影响，又能在画面停帧时即时归零真实反映画质。
+  - 状态流与全局 `LiveRoomUiState` 彻底解耦，仅由控制栏展开态叶子组件 `BoundStreamTelemetryPill` 按需订阅，全屏沉浸隐藏与画中画（PiP）模式下保持 **0.0 次/秒重组与零定时器唤醒**。
+
+### 修复 (Fixed)
+- **彻底根治虎牙腾讯云（`tx.flv.huya.com`）及部分火山节点原画 20M 无声音的问题 (`FlvTagSplicer` / `SeamlessFlvRenewalDataSource` / `LiveStreamRecorder`)**：
+  - **根因**：虎牙腾讯云等边缘节点在直推原画 HTTP-FLV 流的 9 字节文件头第 5 字节下发 `flags = 0x01`（漏标 `0x04` 音频标志位），但紧随其后正常下发 `AAC Sequence Header`（`0xAF 0x00 0x12 0x10`）与 AAC 音频帧；Media3 原生 `FlvExtractor.readFlvHeader()` 仅凭第 5 字节未置 `0x04` 即跳过创建 `AudioTagPayloadReader` 并调用 `endTracks()`，导致后续所有音频 Tag 被永久静默丢弃（刷新、重进或暂停恢复均无效）。
+  - **修复**：在 `FlvTagSplicer` 首段输出文件头前对非 `0x05` 头部执行零延迟音视频轨自适应探测（在首个网络块约前 570 字节检出 `TAG_AUDIO` 后即时将第 5 字节修正为 `0x05`，同时通过 8 帧单轨放行兜底确保纯视频监控/静音流不挂起，2MB 探测上限兼容 20M 超大 IDR 关键帧），同步保证在线播放与 `.flv` 直播录像音画完整。
+- **修复全面屏下拉通知栏与上滑回桌面误触调节屏幕亮度/媒体音量的问题 (`LiveRoomScreen`)**：
+  - 新增 `PlayerGestureGuard`，结合 `WindowInsets.systemBarsIgnoringVisibility` 与 `WindowInsets.systemGestures` 对初始触点（`awaitFirstDown`）划定顶部通知栏、底部回桌面手势条及左右侧滑返回安全禁区（横屏全屏顶/底 `>= 48.dp`、左右 `>= 28.dp`；竖屏内嵌顶 `28.dp`、底 `24.dp`、左右 `>= 24.dp`）。
+  - 增加 `1.5x` 垂直角度主导锁定与多指触控即刻中止机制，并在系统手势接管下发 `MotionEvent.ACTION_CANCEL` 时自动将窗口亮度（含 `-1f` 系统自动亮度态）与媒体音量无损回滚至手势前原值。
+- **修复竖屏/双栏聊天区手动点击回到底部及弹幕自动滚动失效的问题 (`LiveRoomScreen`)**：
+  - 改用 `listState.interactionSource.collectIsDraggedAsState()` 精准区分真实手指拖拽与程序化滚底动画（消除此前点击回底触发 `isScrollInProgress` 反向将 `isPinnedToBottom` 误置回 `false` 的竞态，同时保留快速上滑浏览历史弹幕的惯性滑动）。
+  - 只要离开底部（即使暂无新未读弹幕 `unreadCount == 0`）均常驻显示 `↓ 回到底部 · 自动滚动` / `↓ N 条新弹幕 · 回到底部` 悬浮胶囊，点击后跨长列表分段瞬跳 + 平滑回底并自动对齐动画期间新增弹幕，100% 恢复自动滚动。
+- **修复 URL 密集型诊断日志上传 `paste.debian.net` 触发 HTTP 500 反垃圾拦截及 B 站 `gotcha104` 冷流首连挂起 (`DebianPasteUploader` / `BilibiliExtractor`)**：
+  - `DebianPasteUploader` 触发反垃圾重试时同步脱敏协议头与域名点号（`hxxps://mp[.]huya[.]com/...`）并保留完整路径与查询参数，实网验证高密度 HTTP 日志一键上传成功返回 HTTP `200`。
+  - `BilibiliExtractor` 微调 `d1--cn-gotcha*b` 主干镜像 FLV 评分使其优先于 `d1--cn-gotcha104` HLS TS，消除部分房间 HLS TS 冷流首连 6 秒超时才切回 FLV 的等待。
+
+---
+
 ## [1.0.4] - 2026-12-15 — HWC 零拷贝降温、预烘焙精灵弹幕、双协议低延迟追帧、多平台真原画与 5.9MB 极致瘦身版 (Thermal, Low-Latency, Sprite Danmaku & Picture Quality Overhaul)
 
 ### 性能、画质、低延迟与手机降温深度优化 (Performance, Picture Quality, Anti-Lag & Thermal Engineering)
