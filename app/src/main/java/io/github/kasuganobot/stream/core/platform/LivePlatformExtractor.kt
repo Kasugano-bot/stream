@@ -6,12 +6,16 @@ import io.github.kasuganobot.stream.core.model.LiveCategoryGroup
 import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.LiveStatus
 import io.github.kasuganobot.stream.core.model.Platform
+import io.github.kasuganobot.stream.core.model.PlatformAuthHealth
+import io.github.kasuganobot.stream.core.model.PlatformAuthStatus
 import io.github.kasuganobot.stream.core.model.PlayableStream
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 
@@ -21,11 +25,94 @@ interface DanmakuClient {
     fun disconnect()
 }
 
+data class PlatformAuthAnomaly(
+    val platform: Platform,
+    val failedCookie: String,
+    val reason: String,
+    val timestampMs: Long = System.currentTimeMillis()
+)
+
+sealed interface PlatformSessionCheckResult {
+    /** Cookie string is blank / not configured. */
+    data object NotLoggedIn : PlatformSessionCheckResult
+
+    /** Non-blank cookie string, but missing every required authentication key for this platform. */
+    data class InvalidFormat(
+        val reason: String = "凭证缺少核心登录字段"
+    ) : PlatformSessionCheckResult
+
+    /** Confirmed valid login session (either already valid or silently auto-renewed). */
+    data class Valid(
+        val updatedCookie: String? = null,
+        val autoRenewed: Boolean = false,
+        val accountName: String = "",
+        val accountId: String = "",
+        val expiresAtEpochSec: Long? = null,
+        val statusMessage: String = ""
+    ) : PlatformSessionCheckResult
+
+    /** Confirmed expired, revoked, or kicked offline on the server (after any renewal attempt also failed). */
+    data class Expired(
+        val reason: String = "登录凭证已过期，请重新登录",
+        val previousAccountName: String = "",
+        val previousAccountId: String = ""
+    ) : PlatformSessionCheckResult
+
+    /** Transient network timeout, DNS error, HTTP 5xx, or rate-limit: must never mark a valid session expired. */
+    data class TransientError(
+        val reason: String
+    ) : PlatformSessionCheckResult
+}
+
+private val EmptyPlatformAuthHealthStateFlow: StateFlow<Map<Platform, PlatformAuthHealth>> =
+    MutableStateFlow(emptyMap())
+
 interface PlatformAuthStore {
     val cookiesFlow: StateFlow<Map<Platform, String>>
     fun getCookie(platform: Platform): String
     suspend fun setCookie(platform: Platform, cookie: String)
     suspend fun clearCookie(platform: Platform)
+
+    val authHealthFlow: StateFlow<Map<Platform, PlatformAuthHealth>>
+        get() = EmptyPlatformAuthHealthStateFlow
+
+    val authAnomalyEvents: Flow<PlatformAuthAnomaly>
+        get() = emptyFlow()
+
+    fun getAuthHealth(platform: Platform): PlatformAuthHealth {
+        authHealthFlow.value[platform]?.let { return it }
+        val hasCookie = getCookie(platform).isNotBlank()
+        return PlatformAuthHealth(
+            platform = platform,
+            status = if (hasCookie) PlatformAuthStatus.UNVERIFIED else PlatformAuthStatus.NOT_LOGGED_IN
+        )
+    }
+
+    suspend fun updateAuthHealth(
+        platform: Platform,
+        transform: (PlatformAuthHealth) -> PlatformAuthHealth
+    ) {}
+
+    /**
+     * Atomically replaces [platform]'s cookie with [newCookie] only when the currently stored
+     * cookie still matches [expectedCookie] (trimmed), preventing background auto-renewal from
+     * overwriting a concurrent logout or fresh login.
+     */
+    suspend fun updateCookieIfMatch(
+        platform: Platform,
+        expectedCookie: String,
+        newCookie: String
+    ): Boolean {
+        if (getCookie(platform).trim() != expectedCookie.trim()) return false
+        setCookie(platform, newCookie)
+        return true
+    }
+
+    /**
+     * Reports that an authenticated API/WebSocket request using [failedCookie] hit an auth rejection
+     * or fell back to guest mode, triggering background renewal / authoritative expiration check.
+     */
+    fun notifyAuthAnomaly(platform: Platform, failedCookie: String, reason: String) {}
 }
 
 data class QrLoginSession(
@@ -67,6 +154,23 @@ interface LivePlatformExtractor {
     ): Result<PlayableStream>
 
     fun createDanmakuClient(room: LiveRoom): DanmakuClient
+
+    /**
+     * Normalizes and enriches a newly saved cookie string (e.g., bootstrapping device tokens,
+     * exchanging passToken for service tokens, or fetching display nickname) before persisting.
+     */
+    suspend fun enrichSavedCookie(rawCookie: String): String = rawCookie.trim()
+
+    /**
+     * Verifies whether [rawCookie] represents an active login session on [platform],
+     * performing silent credential renewal / Set-Cookie rotation when supported and needed.
+     */
+    suspend fun inspectAndRenewSession(
+        rawCookie: String,
+        allowRenewal: Boolean = true
+    ): PlatformSessionCheckResult =
+        if (rawCookie.isBlank()) PlatformSessionCheckResult.NotLoggedIn
+        else PlatformSessionCheckResult.TransientError("Not implemented")
 }
 
 class LivePlatformRegistry(
