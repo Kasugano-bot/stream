@@ -3,6 +3,8 @@ package io.github.kasuganobot.stream.platform.douyin
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
+import io.github.kasuganobot.stream.core.platform.PlatformCookieUtils
+import io.github.kasuganobot.stream.core.platform.PlatformSessionCheckResult
 import io.github.kasuganobot.stream.core.platform.QrLoginSession
 import io.github.kasuganobot.stream.core.platform.QrPollStatus
 import kotlinx.coroutines.CancellationException
@@ -51,6 +53,9 @@ class DouyinQrLoginClient(
     private val loginBaseUrl: String = DEFAULT_LOGIN_BASE_URL,
     private val userMeUrl: String = DEFAULT_USER_ME_URL,
     private val accountInfoUrl: String = DEFAULT_ACCOUNT_INFO_URL,
+    private val tokenBeatUrl: String = DEFAULT_TOKEN_BEAT_URL,
+    private val ttwidRegisterUrl: String = DouyinCookieHelper.URL_TTWID_REGISTER,
+    private val ttwidFallbackHomeUrl: String = DouyinCookieHelper.URL_LIVE_HOME,
     private val clockMs: () -> Long = System::currentTimeMillis
 ) {
     private val sessionLock = Any()
@@ -371,17 +376,23 @@ class DouyinQrLoginClient(
 
     /**
      * Sanitizes and enriches an authenticated Douyin Cookie header (from H5/WebView login,
-     * manual Cookie import, or QR login) with `ttwid` and `douyin_nick` on a best-effort basis.
+     * manual Cookie import, or QR login) with `ttwid` and `douyin_nick` on a best-effort basis,
+     * stripping short-lived `__ac_nonce` / `__ac_signature` / `__ac_referer` challenge cookies.
      */
     suspend fun enrichAuthenticatedCookie(rawCookie: String): String {
-        val sanitized = DouyinCookieHelper.sanitizeCookieHeader(rawCookie)
+        val sanitized = DouyinCookieHelper.stripTransientAcCookies(rawCookie)
         if (sanitized.isEmpty() || !DouyinCookieHelper.hasAuthenticatedToken(sanitized)) {
             return sanitized
         }
 
         val withTtwid = if (DouyinCookieHelper.getCookieValue(sanitized, "ttwid").isNullOrBlank()) {
             val ttwid = try {
-                DouyinCookieHelper.getOrFetchTtwid(httpClient = httpClient, clockMs = clockMs)
+                DouyinCookieHelper.getOrFetchTtwid(
+                    httpClient = httpClient,
+                    clockMs = clockMs,
+                    registerUrl = ttwidRegisterUrl,
+                    fallbackHomeUrl = ttwidFallbackHomeUrl
+                )
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Throwable) {
@@ -400,11 +411,11 @@ class DouyinQrLoginClient(
             !DouyinCookieHelper.getCookieValue(withTtwid, "nickname").isNullOrBlank() ||
             !DouyinCookieHelper.getCookieValue(withTtwid, "screen_name").isNullOrBlank()
         if (hasExistingNick) {
-            return withTtwid
+            return DouyinCookieHelper.stripTransientAcCookies(withTtwid)
         }
 
         val nick = fetchLoggedInNickname(withTtwid)
-        return if (nick.isNotEmpty()) {
+        val enriched = if (nick.isNotEmpty()) {
             DouyinCookieHelper.mergeCookieStrings(
                 withTtwid,
                 "douyin_nick=${DouyinCrypto.percentEncode(nick)}",
@@ -413,6 +424,394 @@ class DouyinQrLoginClient(
         } else {
             withTtwid
         }
+        return DouyinCookieHelper.stripTransientAcCookies(enriched)
+    }
+
+    /**
+     * Verifies Douyin login session health and performs official ByteDance Passport heartbeat
+     * renewal (`POST /passport/token/beat/v2/`) + 7-day `ttwid` rotation without false-positive
+     * logouts under transient rate limits (`7`, `16`, `2156`) or 5xx edge errors.
+     */
+    suspend fun inspectAndRenewSession(
+        rawCookie: String,
+        allowRenewal: Boolean = true
+    ): PlatformSessionCheckResult {
+        if (rawCookie.isBlank()) {
+            return PlatformSessionCheckResult.NotLoggedIn
+        }
+        if (!DouyinCookieHelper.hasAuthenticatedToken(rawCookie)) {
+            return PlatformSessionCheckResult.InvalidFormat("缺少抖音核心会话凭证 sessionid / sid_tt")
+        }
+
+        val prevNick = DouyinCookieHelper.extractSavedNickname(rawCookie)
+        val nowMs = clockMs()
+        val nowSec = nowMs.floorDiv(1_000L)
+        val sidGuardExpiry = DouyinCookieHelper.parseSidGuardExpiryEpochSec(rawCookie)
+        if (sidGuardExpiry != null && nowSec > sidGuardExpiry + SID_GUARD_CLOCK_SKEW_GRACE_SEC) {
+            return PlatformSessionCheckResult.Expired(
+                reason = "抖音登录会话已超过有效期，请重新登录",
+                previousAccountName = prevNick
+            )
+        }
+
+        val workingCookies = DouyinCookieHelper.parseCookieMap(rawCookie)
+        val probeCookies = LinkedHashMap(workingCookies)
+        var bootstrappedTtwid = ""
+        if (DouyinCookieHelper.getCookieFromMapIgnoreCase(probeCookies, "ttwid").isNullOrBlank()) {
+            bootstrappedTtwid = try {
+                DouyinCookieHelper.getOrFetchTtwid(
+                    httpClient = httpClient,
+                    clockMs = clockMs,
+                    registerUrl = ttwidRegisterUrl,
+                    fallbackHomeUrl = ttwidFallbackHomeUrl
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                ""
+            }
+            if (bootstrappedTtwid.isNotEmpty()) {
+                probeCookies["ttwid"] = bootstrappedTtwid
+            }
+        }
+        val probeCookieHeader = DouyinCookieHelper.formatCookieMap(probeCookies)
+
+        val probeOutcome = withContext(Dispatchers.IO) {
+            try {
+                val req = Request.Builder()
+                    .url(userMeUrl)
+                    .get()
+                    .header("User-Agent", DouyinCrypto.DOUYIN_USER_AGENT)
+                    .header("Referer", DouyinCookieHelper.URL_LIVE_HOME)
+                    .header("Accept", "application/json, text/plain, */*")
+                    .header("Cookie", probeCookieHeader)
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        return@withContext ProbeHttpOutcome.TransientFailure(
+                            "抖音会话探活接口异常 (HTTP ${resp.code})"
+                        )
+                    }
+                    val body = readBoundedUtf8(resp, "webcast/user/me")
+                    if (body.isBlank()) {
+                        return@withContext ProbeHttpOutcome.TransientFailure("抖音会话探活返回空响应")
+                    }
+                    ProbeHttpOutcome.SuccessBody(body)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                ProbeHttpOutcome.TransientFailure(
+                    "抖音会话探活网络异常: ${t.message ?: t::class.java.simpleName}"
+                )
+            }
+        }
+
+        val userMeBody = when (probeOutcome) {
+            is ProbeHttpOutcome.TransientFailure -> {
+                return PlatformSessionCheckResult.TransientError(probeOutcome.reason)
+            }
+            is ProbeHttpOutcome.SuccessBody -> probeOutcome.body
+        }
+
+        val userMeRoot = try {
+            jsonParser.parseToJsonElement(userMeBody).jsonObject
+        } catch (_: Throwable) {
+            return PlatformSessionCheckResult.TransientError("抖音会话探活响应格式异常")
+        }
+
+        return when (val statusCode = parseJsonLong(userMeRoot["status_code"], -1L)) {
+            0L -> {
+                val dataObj = userMeRoot["data"] as? JsonObject
+                val userObj = dataObj?.get("user") as? JsonObject
+                val idStr = firstNonBlank(
+                    parseJsonString(dataObj?.get("id_str")).takeIf { it != "0" }.orEmpty(),
+                    parseJsonString(userObj?.get("id_str")).takeIf { it != "0" }.orEmpty(),
+                    parseJsonString(dataObj?.get("id")).takeIf { it != "0" }.orEmpty(),
+                    parseJsonString(userObj?.get("id")).takeIf { it != "0" }.orEmpty()
+                )
+                val secUid = firstNonBlank(
+                    parseJsonString(dataObj?.get("sec_uid")),
+                    parseJsonString(userObj?.get("sec_uid"))
+                )
+                val fetchedNickname = firstNonBlank(
+                    parseJsonString(dataObj?.get("nickname")),
+                    parseJsonString(dataObj?.get("screen_name")),
+                    parseJsonString(userObj?.get("nickname")),
+                    parseJsonString(userObj?.get("screen_name"))
+                )
+                val displayId = firstNonBlank(
+                    parseJsonString(dataObj?.get("display_id")),
+                    parseJsonString(userObj?.get("display_id"))
+                )
+
+                val hasValidIdentity = idStr.isNotEmpty() || secUid.isNotEmpty() || fetchedNickname.isNotEmpty()
+                if (!hasValidIdentity) {
+                    return confirmExpiredViaPassport(
+                        probeCookieHeader = probeCookieHeader,
+                        cookiesForCsrf = workingCookies,
+                        prevNick = prevNick
+                    )
+                }
+
+                val effectiveNickname = fetchedNickname.ifBlank { prevNick }
+                val accountId = displayId.ifBlank { idStr }
+                if (fetchedNickname.isNotEmpty()) {
+                    DouyinCookieHelper.putCookieIgnoreCase(
+                        workingCookies,
+                        "douyin_nick",
+                        DouyinCrypto.percentEncode(fetchedNickname)
+                    )
+                }
+
+                var authRotated = false
+                if (allowRenewal) {
+                    authRotated = performPassportTokenBeatRenewal(
+                        workingCookies = workingCookies,
+                        bootstrappedTtwid = bootstrappedTtwid
+                    )
+
+                    val currentTtwid = DouyinCookieHelper.getCookieFromMapIgnoreCase(workingCookies, "ttwid")
+                    val currentTtwidIssuedSec = DouyinCookieHelper.parseTtwidIssuedAtEpochSec(currentTtwid)
+                    val isMissingTtwid = currentTtwid.isNullOrBlank()
+                    val isAgedTtwid = !isMissingTtwid &&
+                        currentTtwidIssuedSec != null &&
+                        (nowSec - currentTtwidIssuedSec) > TTWID_MAX_AGE_SEC
+
+                    if (isMissingTtwid || isAgedTtwid) {
+                        val bootIssuedSec = DouyinCookieHelper.parseTtwidIssuedAtEpochSec(bootstrappedTtwid)
+                        val reusableBoot = bootstrappedTtwid.takeIf {
+                            isMissingTtwid &&
+                                it.isNotEmpty() &&
+                                (bootIssuedSec == null || (nowSec - bootIssuedSec) <= TTWID_MAX_AGE_SEC)
+                        }
+                        val refreshedTtwid = reusableBoot ?: try {
+                            DouyinCookieHelper.getOrFetchTtwid(
+                                httpClient = httpClient,
+                                forceRefresh = true,
+                                clockMs = clockMs,
+                                registerUrl = ttwidRegisterUrl,
+                                fallbackHomeUrl = ttwidFallbackHomeUrl
+                            )
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (_: Throwable) {
+                            ""
+                        }
+                        if (refreshedTtwid.isNotEmpty()) {
+                            DouyinCookieHelper.putCookieIgnoreCase(workingCookies, "ttwid", refreshedTtwid)
+                        }
+                    }
+                }
+
+                DouyinCookieHelper.removeTransientAcCookies(workingCookies)
+                val finalCookie = DouyinCookieHelper.formatCookieMap(workingCookies)
+                val updatedCookie = finalCookie.takeIf { it.isNotEmpty() && it != rawCookie.trim() }
+                val updatedSidGuardExpiry = DouyinCookieHelper.parseSidGuardExpiryEpochSec(finalCookie)
+
+                PlatformSessionCheckResult.Valid(
+                    updatedCookie = updatedCookie,
+                    autoRenewed = authRotated,
+                    accountName = effectiveNickname,
+                    accountId = accountId,
+                    expiresAtEpochSec = updatedSidGuardExpiry
+                )
+            }
+            20003L -> {
+                confirmExpiredViaPassport(
+                    probeCookieHeader = probeCookieHeader,
+                    cookiesForCsrf = workingCookies,
+                    prevNick = prevNick
+                )
+            }
+            else -> {
+                PlatformSessionCheckResult.TransientError(
+                    "抖音会话探活返回非常规状态 (status_code=$statusCode)"
+                )
+            }
+        }
+    }
+
+    private sealed interface ProbeHttpOutcome {
+        data class SuccessBody(val body: String) : ProbeHttpOutcome
+        data class TransientFailure(val reason: String) : ProbeHttpOutcome
+    }
+
+    private suspend fun performPassportTokenBeatRenewal(
+        workingCookies: MutableMap<String, String>,
+        bootstrappedTtwid: String
+    ): Boolean = withContext(Dispatchers.IO) {
+        val outboundCookies = LinkedHashMap(workingCookies)
+        if (DouyinCookieHelper.getCookieFromMapIgnoreCase(outboundCookies, "ttwid").isNullOrBlank() &&
+            bootstrappedTtwid.isNotEmpty()
+        ) {
+            outboundCookies["ttwid"] = bootstrappedTtwid
+        }
+        val req = buildTokenBeatRequest(
+            cookieHeader = DouyinCookieHelper.formatCookieMap(outboundCookies),
+            cookiesForCsrf = outboundCookies
+        )
+        try {
+            httpClient.newCall(req).execute().use { resp ->
+                val rawSetCookies = if (resp.isSuccessful) {
+                    PlatformCookieUtils.collectRedirectChainSetCookies(resp)
+                } else {
+                    emptyList()
+                }
+                val _ = runCatching { resp.body.bytes() }
+                if (rawSetCookies.isEmpty()) return@withContext false
+
+                val safeSetCookies = rawSetCookies.filter { hdr ->
+                    val parsed = PlatformCookieUtils.parseSetCookieHeader(hdr)
+                    parsed == null ||
+                        parsed.name.lowercase() !in TRACKED_ROTATION_AUTH_KEYS ||
+                        parsed.value.trim().trim('"').lowercase() !in INVALID_ROTATION_AUTH_VALUES
+                }
+                val beforeAuth = TRACKED_ROTATION_AUTH_KEYS.associateWith { key ->
+                    DouyinCookieHelper.getCookieFromMapIgnoreCase(workingCookies, key)
+                }
+                PlatformCookieUtils.applySetCookieHeaders(
+                    target = workingCookies,
+                    setCookieHeaders = safeSetCookies,
+                    honorDeletions = false
+                )
+                TRACKED_ROTATION_AUTH_KEYS.any { key ->
+                    DouyinCookieHelper.getCookieFromMapIgnoreCase(workingCookies, key) != beforeAuth[key]
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private suspend fun confirmExpiredViaPassport(
+        probeCookieHeader: String,
+        cookiesForCsrf: Map<String, String>,
+        prevNick: String
+    ): PlatformSessionCheckResult = withContext(Dispatchers.IO) {
+        val beatReq = buildTokenBeatRequest(
+            cookieHeader = probeCookieHeader,
+            cookiesForCsrf = cookiesForCsrf
+        )
+        try {
+            httpClient.newCall(beatReq).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    return@withContext PlatformSessionCheckResult.TransientError(
+                        "抖音 Passport 心跳确认服务异常 (HTTP ${resp.code})"
+                    )
+                }
+                val body = readBoundedUtf8(resp, "passport/token/beat/v2")
+                if (body.isBlank()) {
+                    return@withContext PlatformSessionCheckResult.TransientError(
+                        "抖音 Passport 心跳确认返回空响应"
+                    )
+                }
+                val beatRoot = try {
+                    jsonParser.parseToJsonElement(body).jsonObject
+                } catch (_: Throwable) {
+                    return@withContext PlatformSessionCheckResult.TransientError(
+                        "抖音 Passport 心跳确认响应格式异常"
+                    )
+                }
+                val msg = parseJsonString(beatRoot["message"])
+                val dataObj = beatRoot["data"] as? JsonObject
+                val errorCode = parseJsonLong(dataObj?.get("error_code"), -1L)
+                if (msg.equals("error", ignoreCase = true) && errorCode == 401L) {
+                    return@withContext PlatformSessionCheckResult.Expired(
+                        reason = "抖音登录凭证已过期，请重新登录",
+                        previousAccountName = prevNick
+                    )
+                }
+                return@withContext PlatformSessionCheckResult.TransientError(
+                    "抖音 Passport 心跳未确认会话失效 (message=$msg, error_code=$errorCode)"
+                )
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (beatNetworkErr: Throwable) {
+            // Network exception on live.douyin.com/passport/token/beat/v2 -> fallback to www account/info/v2
+            // (Never query login.douyin.com/passport/account/info/v2 which permanently returns error_code=16!)
+            val fallbackHttpUrl = accountInfoUrl.toHttpUrlOrNull()
+            if (fallbackHttpUrl == null || fallbackHttpUrl.host.equals("login.douyin.com", ignoreCase = true)) {
+                return@withContext PlatformSessionCheckResult.TransientError(
+                    "抖音 Passport 校验网络异常: ${beatNetworkErr.message ?: beatNetworkErr::class.java.simpleName}"
+                )
+            }
+            try {
+                val infoReq = Request.Builder()
+                    .url(fallbackHttpUrl)
+                    .get()
+                    .header("User-Agent", DouyinCrypto.DOUYIN_USER_AGENT)
+                    .header("Referer", WWW_REFERER)
+                    .header("Accept", "application/json, text/plain, */*")
+                    .header("Cookie", probeCookieHeader)
+                    .build()
+                httpClient.newCall(infoReq).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        return@withContext PlatformSessionCheckResult.TransientError(
+                            "抖音账号信息回退校验异常 (HTTP ${resp.code})"
+                        )
+                    }
+                    val body = readBoundedUtf8(resp, "passport/account/info/v2")
+                    if (body.isBlank()) {
+                        return@withContext PlatformSessionCheckResult.TransientError(
+                            "抖音账号信息回退校验返回空响应"
+                        )
+                    }
+                    val infoRoot = try {
+                        jsonParser.parseToJsonElement(body).jsonObject
+                    } catch (_: Throwable) {
+                        return@withContext PlatformSessionCheckResult.TransientError(
+                            "抖音账号信息回退校验响应格式异常"
+                        )
+                    }
+                    val infoMsg = parseJsonString(infoRoot["message"])
+                    val infoData = infoRoot["data"] as? JsonObject
+                    val infoErrorCode = parseJsonLong(infoData?.get("error_code"), -1L)
+                    if ((infoMsg.isEmpty() || infoMsg.equals("error", ignoreCase = true)) && infoErrorCode == 13L) {
+                        return@withContext PlatformSessionCheckResult.Expired(
+                            reason = "抖音登录凭证已过期，请重新登录",
+                            previousAccountName = prevNick
+                        )
+                    }
+                    return@withContext PlatformSessionCheckResult.TransientError(
+                        "抖音账号信息回退校验未确认会话失效 (error_code=$infoErrorCode)"
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (fallbackErr: Throwable) {
+                return@withContext PlatformSessionCheckResult.TransientError(
+                    "抖音登录态双接口校验网络异常: ${fallbackErr.message ?: fallbackErr::class.java.simpleName}"
+                )
+            }
+        }
+    }
+
+    private fun buildTokenBeatRequest(
+        cookieHeader: String,
+        cookiesForCsrf: Map<String, String>
+    ): Request {
+        val csrf = DouyinCookieHelper.getCookieFromMapIgnoreCase(cookiesForCsrf, "passport_csrf_token")
+            ?.takeIf { it.isNotBlank() }
+            ?: DouyinCookieHelper.getCookieFromMapIgnoreCase(cookiesForCsrf, "passport_csrf_token_default")
+                ?.takeIf { it.isNotBlank() }
+
+        val builder = Request.Builder()
+            .url(tokenBeatUrl)
+            .post("".toRequestBody(FORM_URLENCODED_MEDIA_TYPE))
+            .header("User-Agent", DouyinCrypto.DOUYIN_USER_AGENT)
+            .header("Referer", DouyinCookieHelper.URL_LIVE_HOME)
+            .header("Origin", LIVE_ORIGIN)
+            .header("Accept", "application/json, text/plain, */*")
+            .header("Cookie", cookieHeader)
+
+        if (!csrf.isNullOrBlank()) {
+            builder.header("x-tt-passport-csrf-token", csrf)
+        }
+        return builder.build()
     }
 
     internal fun activeSessionCountForTest(): Int = synchronized(sessionLock) { sessions.size }
@@ -453,7 +852,7 @@ class DouyinQrLoginClient(
         } else {
             fetchLoggedInNickname(mergedCookie)
         }
-        val finalCookie = if (fetchedNick.isNotEmpty()) {
+        val rawFinalCookie = if (fetchedNick.isNotEmpty()) {
             DouyinCookieHelper.mergeCookieStrings(
                 mergedCookie,
                 "douyin_nick=${DouyinCrypto.percentEncode(fetchedNick)}",
@@ -462,6 +861,7 @@ class DouyinQrLoginClient(
         } else {
             mergedCookie
         }
+        val finalCookie = DouyinCookieHelper.stripTransientAcCookies(rawFinalCookie)
         val userSummary = fetchedNick.ifBlank { DouyinCookieHelper.extractUserSummary(finalCookie) }
 
         removeSession(pollKey)
@@ -725,6 +1125,9 @@ class DouyinQrLoginClient(
         const val DEFAULT_USER_ME_URL = "https://live.douyin.com/webcast/user/me/?aid=6383"
         const val DEFAULT_ACCOUNT_INFO_URL =
             "https://www.douyin.com/passport/account/info/v2/?aid=6383&account_sdk_source=web"
+        const val DEFAULT_TOKEN_BEAT_URL =
+            "https://live.douyin.com/passport/token/beat/v2/?aid=6383&account_sdk_source=web"
+        const val LIVE_ORIGIN = "https://live.douyin.com"
         const val WWW_ORIGIN = "https://www.douyin.com"
         const val WWW_REFERER = "https://www.douyin.com/"
         const val PATH_GET_QRCODE = "/passport/web/get_qrcode/"
@@ -736,11 +1139,16 @@ class DouyinQrLoginClient(
         private const val AID_DOUYIN_WEB = 6383
         internal const val DEFAULT_QR_CODE_TTL_MS = 60_000L
         internal const val SESSION_TTL_MS = 15 * 60 * 1_000L
+        internal const val SID_GUARD_CLOCK_SKEW_GRACE_SEC = 60L
+        internal const val TTWID_MAX_AGE_SEC = 7 * 86_400L
         private const val MAX_ACTIVE_SESSIONS = 32
         private const val MAX_TOKEN_LENGTH = 256
         private const val MAX_REDIRECT_HOPS = 6
         private const val MAX_RESPONSE_BYTES = 2 * 1024 * 1024
         private const val ACCEPT_LANGUAGE_ZH = "zh-CN,zh;q=0.9"
+
+        private val TRACKED_ROTATION_AUTH_KEYS = listOf("sessionid", "sessionid_ss", "sid_tt", "sid_guard")
+        private val INVALID_ROTATION_AUTH_VALUES = setOf("0", "deleted", "null", "undefined", "\"\"")
 
         private val P_NO_CANDIDATE_KEYS = listOf(
             "passport_jssdk_version", "p_bd", "p_ca", "p_ts", "p_ver", "p_zt"
