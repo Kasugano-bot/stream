@@ -48,7 +48,9 @@ class SeamlessFlvRenewalDataSource(
     private val inPlaceRecoveryActive: AtomicBoolean? = null,
     private val clockMs: () -> Long = DEFAULT_WALL_CLOCK_MS,
     private val isCancelled: (() -> Boolean)? = null,
-    private val shouldSuppressRecovery: (() -> Boolean)? = null
+    private val shouldSuppressRecovery: (() -> Boolean)? = null,
+    private val onNetworkBytesRead: ((Int) -> Unit)? = null,
+    flvTelemetryCounters: FlvTelemetryCounters? = null
 ) : BaseDataSource(/* isNetwork = */ true) {
 
     class Factory(
@@ -59,7 +61,9 @@ class SeamlessFlvRenewalDataSource(
         private val inPlaceRecoveryActive: AtomicBoolean? = null,
         private val clockMs: () -> Long = DEFAULT_WALL_CLOCK_MS,
         private val isCancelled: (() -> Boolean)? = null,
-        private val shouldSuppressRecovery: (() -> Boolean)? = null
+        private val shouldSuppressRecovery: (() -> Boolean)? = null,
+        private val onNetworkBytesRead: ((Int) -> Unit)? = null,
+        private val flvTelemetryCounters: FlvTelemetryCounters? = null
     ) : DataSource.Factory {
         override fun createDataSource(): DataSource =
             SeamlessFlvRenewalDataSource(
@@ -70,7 +74,9 @@ class SeamlessFlvRenewalDataSource(
                 inPlaceRecoveryActive = inPlaceRecoveryActive,
                 clockMs = clockMs,
                 isCancelled = isCancelled,
-                shouldSuppressRecovery = shouldSuppressRecovery
+                shouldSuppressRecovery = shouldSuppressRecovery,
+                onNetworkBytesRead = onNetworkBytesRead,
+                flvTelemetryCounters = flvTelemetryCounters
             )
     }
 
@@ -153,7 +159,10 @@ class SeamlessFlvRenewalDataSource(
     private val elapsedClockMs: () -> Long =
         if (clockMs === DEFAULT_WALL_CLOCK_MS) DEFAULT_MONOTONIC_CLOCK_MS else clockMs
 
-    private val splicer = FlvTagSplicer(enableAvSync = enableAvSync)
+    private val splicer = FlvTagSplicer(
+        enableAvSync = enableAvSync,
+        telemetryCounters = flvTelemetryCounters
+    )
     private val readScratch = ByteArray(READ_CHUNK_SIZE)
     internal val splicedBuffer = ZeroCopySplicedBuffer(READ_CHUNK_SIZE * 2)
     private var splicedReadPos: Int = 0
@@ -291,6 +300,7 @@ class SeamlessFlvRenewalDataSource(
             }
 
             if (bytesRead > 0) {
+                onNetworkBytesRead?.invoke(bytesRead)
                 consecutiveRenewFailures = 0
                 splicedReadPos = 0
                 splicedBuffer.reset()
@@ -310,6 +320,23 @@ class SeamlessFlvRenewalDataSource(
 
             // Upstream reached EOF or mid-stream network error: attempt seamless failover or renewal!
             if (!recoverOrRenewUpstream(active)) {
+                active.closeQuietly()
+                if (upstream === active) {
+                    upstream = null
+                }
+                if (!isCancelledOrInterrupted()) {
+                    splicedReadPos = 0
+                    splicedBuffer.reset()
+                    splicer.flushPendingHeader(splicedBuffer)
+                    if (splicedBuffer.count > 0) {
+                        val drained = drainSpliced(buffer, offset, length)
+                        if (drained > 0) {
+                            inPlaceRecoveryActive?.set(false)
+                            bytesTransferred(drained)
+                            return drained
+                        }
+                    }
+                }
                 inPlaceRecoveryActive?.set(false)
                 return C.RESULT_END_OF_INPUT
             }

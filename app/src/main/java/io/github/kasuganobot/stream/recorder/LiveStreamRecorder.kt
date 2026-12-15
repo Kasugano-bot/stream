@@ -345,6 +345,7 @@ class LiveStreamRecorder private constructor(
                 }
             }
             opened.closeQuietly(session)
+            quietly { splicer.flushPendingHeader(countingWriter) }
             quietly { countingWriter.flush() }
         }
     }

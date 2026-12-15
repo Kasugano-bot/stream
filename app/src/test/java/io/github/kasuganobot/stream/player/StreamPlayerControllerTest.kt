@@ -5,6 +5,7 @@ import android.view.SurfaceView
 import android.view.TextureView
 import android.view.View
 import androidx.annotation.OptIn
+import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
@@ -14,6 +15,8 @@ import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.source.LoadEventInfo
+import androidx.media3.exoplayer.source.MediaLoadData
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.video.VideoFrameMetadataListener
 import io.github.kasuganobot.stream.core.model.DecodeMode
@@ -24,6 +27,7 @@ import io.github.kasuganobot.stream.core.model.StreamFormat
 import io.github.kasuganobot.stream.core.model.StreamLine
 import io.github.kasuganobot.stream.core.model.StreamQuality
 import java.lang.reflect.Proxy
+import sun.misc.Unsafe
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -101,6 +105,43 @@ class StreamPlayerControllerTest {
             val format = Format.Builder().setFrameRate(frameRate).build()
             ArrayList(analyticsListeners).forEach {
                 it.onVideoInputFormatChanged(eventTime, format, null)
+            }
+        }
+
+        @Suppress("DEPRECATION")
+        fun emitHlsMediaLoadCompleted(
+            bytesLoaded: Long,
+            mediaStartTimeMs: Long,
+            mediaEndTimeMs: Long
+        ) {
+            val eventTime = AnalyticsListener.EventTime(
+                /* realtimeMs = */ 0L,
+                /* currentTimeline = */ Timeline.EMPTY,
+                /* windowIndex = */ 0,
+                /* mediaPeriodId = */ null,
+                /* eventPlaybackPositionMs = */ 0L,
+                /* currentTimeline = */ Timeline.EMPTY,
+                /* currentWindowIndex = */ 0,
+                /* currentMediaPeriodId = */ null,
+                /* currentPlaybackPositionMs = */ 0L,
+                /* totalBufferedDurationMs = */ totalBufferedDurationMs
+            )
+            val unsafeField = Unsafe::class.java.getDeclaredField("theUnsafe").apply { isAccessible = true }
+            val unsafe = unsafeField.get(null) as Unsafe
+            val loadEventInfo = unsafe.allocateInstance(LoadEventInfo::class.java) as LoadEventInfo
+            val bytesLoadedField = LoadEventInfo::class.java.getDeclaredField("bytesLoaded")
+            unsafe.putLong(loadEventInfo, unsafe.objectFieldOffset(bytesLoadedField), bytesLoaded)
+            val mediaLoadData = MediaLoadData(
+                /* dataType = */ C.DATA_TYPE_MEDIA,
+                /* trackType = */ C.TRACK_TYPE_DEFAULT,
+                /* trackFormat = */ null,
+                /* trackSelectionReason = */ C.SELECTION_REASON_INITIAL,
+                /* trackSelectionData = */ null,
+                /* mediaStartTimeMs = */ mediaStartTimeMs,
+                /* mediaEndTimeMs = */ mediaEndTimeMs
+            )
+            ArrayList(analyticsListeners).forEach {
+                it.onLoadCompleted(eventTime, loadEventInfo, mediaLoadData)
             }
         }
 
@@ -2118,5 +2159,129 @@ class StreamPlayerControllerTest {
         assertEquals(1.0f, controller.activePlaybackSpeed.value, 0.001f)
 
         controller.release()
+    }
+
+    @Test
+    fun `streamTelemetry computes 1_5s warmup and 5s average bitrate and speed freezes to 0 on 0 frames and resets on stop`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val createdPlayers = ArrayList<FakeExoPlayerHandle>()
+
+        val controller = StreamPlayerController(
+            context = ContextWrapper(null),
+            callFactory = dummyCallFactory,
+            mainDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            exoPlayerFactory = { mode ->
+                FakeExoPlayerHandle(mode).also { createdPlayers.add(it) }.proxy
+            },
+            mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+            clockMs = { testScheduler.currentTime }
+        )
+
+        try {
+            // Disable stall auto-refresh so we can also deterministically test a full 5s frozen-frame window
+            controller.setAutoRefreshOnStall(false)
+            assertEquals(PlayerStreamTelemetry(), controller.streamTelemetry.value)
+
+            // 1. Start HTTP-FLV playback -> initial 1.5s warmup window
+            controller.playStream(sampleStream(url = "https://tx.flv.huya.com/src/60066.flv", format = StreamFormat.FLV))
+            val player = createdPlayers.single()
+            player.emitVideoSize(1920, 1080)
+            player.emitPlaybackState(Player.STATE_READY)
+            player.emitIsPlaying(true)
+            runCurrent()
+
+            var ptsUs = 0L
+            // Over 1,500ms: receive 1,875,000 socket bytes (= 1,250,000 B/s),
+            // demux 90 frames * 16,000 bytes/frame (= 1,440,000 elementary bytes), and render 90 frames at 60fps
+            controller.recordSimulatedNetworkBytesForTest(1_875_000L)
+            controller.recordSimulatedFlvDemuxForTest(mediaBytes = 1_440_000L, videoFrames = 90L, mediaDurationMs = 1_500L)
+            repeat(90) {
+                controller.onVideoFrameRendered(presentationTimeUs = ptsUs)
+                ptsUs += 16_667L
+            }
+
+            // Before 1,500ms warmup completes, hasSample must still be false
+            advanceTimeBy(1_499L)
+            runCurrent()
+            assertFalse(controller.streamTelemetry.value.hasSample)
+
+            // At 1,500ms warmup tick: first sample emitted!
+            advanceTimeBy(1L)
+            runCurrent()
+            val warmupSample = controller.streamTelemetry.value
+            assertTrue(warmupSample.hasSample)
+            assertEquals(1_250_000L, warmupSample.networkBytesPerSec)
+            assertTrue("Warmup FPS should be ~60fps, got ${warmupSample.renderedFps}", warmupSample.renderedFps in 59.0f..61.5f)
+            // 16,000 bytes/frame * ~60.67 fps * 8 ≈ 7.68..7.77 Mbps
+            assertTrue(
+                "Warmup media bitrate should be ~7.68 Mbps, got ${warmupSample.mediaBitrateBps}",
+                warmupSample.mediaBitrateBps in 7_550_000L..7_850_000L
+            )
+
+            // 2. Next window strictly refreshes every 5,000ms (NOT before 5s!) and decouples mediaBitrateBps from CDN burst!
+            // Simulate CDN burst: 15,000,000 socket bytes over 5s (= 3,000,000 B/s network speed),
+            // 450 demuxed frames * 20,000 bytes/frame (= 9,000,000 bytes, 7.5s of burst media),
+            // while screen renders 300 frames at exact 60.0fps (300 * 16,667us = 5,000,100us = 5,000ms)!
+            controller.recordSimulatedNetworkBytesForTest(15_000_000L)
+            controller.recordSimulatedFlvDemuxForTest(mediaBytes = 9_000_000L, videoFrames = 450L, mediaDurationMs = 7_500L)
+            repeat(300) {
+                controller.onVideoFrameRendered(presentationTimeUs = ptsUs)
+                ptsUs += 16_667L
+            }
+
+            advanceTimeBy(4_999L)
+            runCurrent()
+            assertEquals("Telemetry must NOT refresh before full 5,000ms interval", warmupSample, controller.streamTelemetry.value)
+
+            advanceTimeBy(1L)
+            runCurrent()
+            val fiveSecSample = controller.streamTelemetry.value
+            assertTrue(fiveSecSample.hasSample)
+            assertEquals(3_000_000L, fiveSecSample.networkBytesPerSec)
+            assertEquals(60.0f, fiveSecSample.renderedFps, 0.05f)
+            // avgBytesPerFrame = 20,000 * 60.0 fps * 8 = 9,600,000 bps (unaffected by 7.5s CDN burst!)
+            assertEquals(9_600_000L, fiveSecSample.mediaBitrateBps)
+
+            // 3. Picture freeze in foreground: 0 frames rendered over next 5s -> mediaBitrateBps drops to 0L & renderedFps to 0f!
+            controller.recordSimulatedNetworkBytesForTest(500_000L) // socket still trickling 100 KB/s
+            advanceTimeBy(5_000L)
+            runCurrent()
+            val frozenSample = controller.streamTelemetry.value
+            assertTrue(frozenSample.hasSample)
+            assertEquals(100_000L, frozenSample.networkBytesPerSec)
+            assertEquals(0L, frozenSample.mediaBitrateBps)
+            assertEquals(0f, frozenSample.renderedFps, 0.001f)
+
+            // 4. Switch to HLS stream -> immediately resets telemetry, then computes HLS segment bitrate & frame-drop scaling!
+            controller.playStream(sampleStream(url = "https://d1.bilivideo.com/live/6.m3u8", format = StreamFormat.HLS))
+            assertEquals("playStream must reset streamTelemetry immediately", PlayerStreamTelemetry(), controller.streamTelemetry.value)
+            player.emitVideoSize(1920, 1080)
+            player.emitVideoInputFormat(60f)
+            player.emitPlaybackState(Player.STATE_READY)
+            player.emitIsPlaying(true)
+            runCurrent()
+
+            // Complete a 2,000ms HLS media segment of 2,500,000 bytes (= 10,000,000 bps = 10 Mbps) during 1.5s warmup
+            controller.recordSimulatedNetworkBytesForTest(2_550_000L)
+            player.emitHlsMediaLoadCompleted(bytesLoaded = 2_500_000L, mediaStartTimeMs = 0L, mediaEndTimeMs = 2_000L)
+            var hlsPtsUs = 0L
+            repeat(91) { // 90 intervals * 16,667us = 1,500ms -> ~60fps
+                controller.onVideoFrameRendered(presentationTimeUs = hlsPtsUs)
+                hlsPtsUs += 16_667L
+            }
+            advanceTimeBy(1_500L)
+            runCurrent()
+            val hlsSample = controller.streamTelemetry.value
+            assertTrue(hlsSample.hasSample)
+            assertEquals(1_700_000L, hlsSample.networkBytesPerSec)
+            assertTrue("HLS bitrate should be ~10 Mbps, got ${hlsSample.mediaBitrateBps}", hlsSample.mediaBitrateBps in 9_900_000L..10_500_000L)
+
+            // 5. stop() synchronously resets streamTelemetry to PlayerStreamTelemetry()
+            controller.stop()
+            assertEquals(PlayerStreamTelemetry(), controller.streamTelemetry.value)
+        } finally {
+            controller.release()
+        }
     }
 }
