@@ -170,7 +170,7 @@ class DouyinDanmakuClient internal constructor(
             }
 
             if (!running.get()) return@launch
-            openWebSocket(sessionContext)
+            openWebSocket(sessionContext, clientScope)
         }
     }
 
@@ -328,7 +328,7 @@ class DouyinDanmakuClient internal constructor(
         }
     }
 
-    private fun openWebSocket(ctx: WsSessionContext) {
+    private fun openWebSocket(ctx: WsSessionContext, clientScope: CoroutineScope) {
         val reqBuilder = Request.Builder()
             .url(ctx.wsUrl)
             .header("User-Agent", DouyinCrypto.DOUYIN_USER_AGENT)
@@ -475,7 +475,7 @@ class DouyinDanmakuClient internal constructor(
         }
 
         synchronized(lock) {
-            if (!running.get() || scope == null) return
+            if (!running.get() || scope !== clientScope) return
             val oldWs = activeWebSocket
             activeWebSocket = null
             activeListener = listener

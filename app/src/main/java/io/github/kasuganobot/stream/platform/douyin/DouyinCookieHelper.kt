@@ -131,10 +131,16 @@ object DouyinCookieHelper {
         if (rawCookie.isNullOrBlank()) return false
         val map = parseCookieMap(rawCookie)
         if (map.isEmpty()) return false
-        return AUTH_SESSION_KEYS.any { key ->
-            val value = map.entries.firstOrNull { it.key.equals(key, ignoreCase = true) }?.value?.trim()
-            !value.isNullOrEmpty() && value.lowercase() !in INVALID_TOKEN_VALUES
+        fun hasValidKey(key: String): Boolean {
+            val value = map.entries.firstOrNull { it.key.equals(key, ignoreCase = true) }
+                ?.value
+                ?.trim()
+                ?.trim('"')
+                ?.trim()
+            return !value.isNullOrEmpty() && value.lowercase() !in INVALID_TOKEN_VALUES
         }
+        return AUTH_SESSION_KEYS.any(::hasValidKey) ||
+            (hasValidKey("uid_tt") && hasValidKey("sid_guard"))
     }
 
     /**

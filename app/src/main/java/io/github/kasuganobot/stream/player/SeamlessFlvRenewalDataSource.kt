@@ -138,7 +138,8 @@ class SeamlessFlvRenewalDataSource(
         val response: Response,
         val bodyStream: InputStream,
         val uri: Uri?,
-        val startedAtMs: Long
+        val startedAtMs: Long,
+        val openedWallMs: Long
     ) {
         fun closeQuietly() {
             try {
@@ -400,7 +401,9 @@ class SeamlessFlvRenewalDataSource(
 
         val isAnonDouyu = isAnonymousDouyuStream(active.stream)
         val douyuSwitchReady = isAnonDouyu && elapsedMs >= DOUYU_PROACTIVE_SWITCH_MS
+        val openedWallSec = active.openedWallMs / 1000L
         val expiresAtSec = active.stream.expiresAtEpochSec
+            ?.takeIf { it in (openedWallSec + 25L)..(openedWallSec + 30L * 86_400L) }
         val ttlSwitchReady = expiresAtSec != null &&
             clockMs() >= (expiresAtSec * 1000L - PROACTIVE_RENEW_LEAD_MS)
         if (!douyuSwitchReady && !ttlSwitchReady) return
@@ -622,7 +625,8 @@ class SeamlessFlvRenewalDataSource(
                     response = response,
                     bodyStream = body.byteStream(),
                     uri = runCatching { Uri.parse(candidate.url) }.getOrNull(),
-                    startedAtMs = elapsedClockMs()
+                    startedAtMs = elapsedClockMs(),
+                    openedWallMs = clockMs()
                 )
             } catch (e: InterruptedException) {
                 call.cancel()
@@ -670,7 +674,9 @@ class SeamlessFlvRenewalDataSource(
             startedAtMs: Long
         ): Long? {
             val isAnonDouyu = isAnonymousDouyuStream(stream)
+            val startedSec = startedAtMs / 1000L
             val expiresAtSec = stream.expiresAtEpochSec
+                ?.takeIf { it in (startedSec + 25L)..(startedSec + 30L * 86_400L) }
             val ttlTriggerMs = expiresAtSec?.let { it * 1000L - PROACTIVE_RENEW_LEAD_MS }
             val rawTriggerMs = when {
                 isAnonDouyu && ttlTriggerMs != null -> minOf(ttlTriggerMs, startedAtMs + DOUYU_PROACTIVE_SWITCH_MS)

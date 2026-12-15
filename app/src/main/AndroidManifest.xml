@@ -60,10 +60,12 @@
                 <data android:scheme="http" android:host="v.douyin.com" />
                 <data android:scheme="https" android:host="www.iesdouyin.com" />
                 <data android:scheme="http" android:host="www.iesdouyin.com" />
+                <data android:scheme="https" android:host="webcast.amemv.com" />
                 <data android:scheme="https" android:host="live.kuaishou.com" />
                 <data android:scheme="http" android:host="live.kuaishou.com" />
                 <data android:scheme="https" android:host="v.kuaishou.com" />
                 <data android:scheme="http" android:host="v.kuaishou.com" />
+                <data android:scheme="https" android:host="m.gifshow.com" />
             </intent-filter>
         </activity>
 

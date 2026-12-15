@@ -1069,6 +1069,36 @@ class KuaishouUnitTest {
         assertTrue(expClient.pollQrLoginSession(expSession).getOrThrow() is QrPollStatus.Expired)
     }
 
+    @Test
+    fun `resolveFutureStreamExpiryEpochSec discards Wangsu issue-time wsTime while keeping future txTime and auth_key`() {
+        val nowSec = 1_800_000_000L
+        val issueHex = java.lang.Long.toHexString(nowSec)
+        val futureHex = java.lang.Long.toHexString(nowSec + 86_400L)
+
+        // Wangsu wsTime == issue-time (~= nowSec) must be filtered to null so HLS/FLV never enters a 15s/30s renewal loop
+        assertNull(
+            KuaishouExtractor.resolveFutureStreamExpiryEpochSec(
+                "https://ws-origin.hlspull.yximgs.com/gifshow/stream.m3u8?wsSecret=abc&wsTime=$issueHex",
+                nowEpochSec = nowSec
+            )
+        )
+        // Tencent txTime (+24h) and Ali auth_key (+2h) are preserved
+        assertEquals(
+            nowSec + 86_400L,
+            KuaishouExtractor.resolveFutureStreamExpiryEpochSec(
+                "https://tx-origin.pull.yximgs.com/gifshow/stream.flv?txSecret=abc&txTime=$futureHex",
+                nowEpochSec = nowSec
+            )
+        )
+        assertEquals(
+            nowSec + 7200L,
+            KuaishouExtractor.resolveFutureStreamExpiryEpochSec(
+                "https://ali-origin.pull.yximgs.com/gifshow/stream.flv?auth_key=${nowSec + 7200L}-0-0-deadbeef",
+                nowEpochSec = nowSec
+            )
+        )
+    }
+
     // -------------------------------------------------------------------------
     // Test Helpers
     // -------------------------------------------------------------------------

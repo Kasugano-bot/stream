@@ -378,14 +378,21 @@ class LiveStreamRecorder private constructor(
         var lastSequence = Long.MIN_VALUE
         var isFirstPoll = true
         var consecutiveErrors = 0
+        var lastProactiveHlsRenewAtMs = System.currentTimeMillis()
 
         try {
             while (!session.stopRequested.get()) {
-                // Proactive token renewal before expiresAtEpochSec
+                // Proactive token renewal before expiresAtEpochSec (with sanity bounds & 30s min interval)
                 val expiresAt = currentStream.expiresAtEpochSec
-                if (expiresAt != null && session.streamRenewer != null &&
-                    System.currentTimeMillis() >= expiresAt * 1000L - 12_000L
+                val nowMs = System.currentTimeMillis()
+                val baseSec = lastProactiveHlsRenewAtMs / 1000L
+                if (expiresAt != null &&
+                    session.streamRenewer != null &&
+                    expiresAt in (baseSec + 25L)..(baseSec + 30L * 86_400L) &&
+                    nowMs - lastProactiveHlsRenewAtMs >= RECORDER_MIN_SEGMENT_BEFORE_PREFETCH_MS &&
+                    nowMs >= expiresAt * 1000L - 12_000L
                 ) {
+                    lastProactiveHlsRenewAtMs = nowMs
                     val renewed = runCatching { session.streamRenewer.invoke() }.getOrNull()
                     if (renewed != null) {
                         currentStream = renewed
@@ -872,7 +879,10 @@ class LiveStreamRecorder private constructor(
                 .firstOrNull { it.key.equals("Cookie", ignoreCase = true) }
                 ?.value
             val isAnonDouyu = stream.platform == Platform.DOUYU && cookie.isNullOrBlank()
-            val ttlTriggerMs = stream.expiresAtEpochSec?.let { it * 1000L - RECORDER_PROACTIVE_RENEW_LEAD_MS }
+            val startedSec = startedAtMs / 1000L
+            val validExpiresSec = stream.expiresAtEpochSec
+                ?.takeIf { it in (startedSec + 25L)..(startedSec + 30L * 86_400L) }
+            val ttlTriggerMs = validExpiresSec?.let { it * 1000L - RECORDER_PROACTIVE_RENEW_LEAD_MS }
             val rawTriggerMs = when {
                 isAnonDouyu && ttlTriggerMs != null -> minOf(ttlTriggerMs, startedAtMs + DOUYU_RECORDER_PROACTIVE_SWITCH_MS)
                 isAnonDouyu -> startedAtMs + DOUYU_RECORDER_PROACTIVE_SWITCH_MS

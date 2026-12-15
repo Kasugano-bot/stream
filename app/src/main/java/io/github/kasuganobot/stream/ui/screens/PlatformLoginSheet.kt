@@ -78,7 +78,10 @@ import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import io.github.kasuganobot.stream.core.platform.QrLoginSession
 import io.github.kasuganobot.stream.core.platform.QrPollStatus
+import io.github.kasuganobot.stream.platform.douyin.DouyinCookieHelper
+import io.github.kasuganobot.stream.platform.douyin.DouyinCrypto
 import io.github.kasuganobot.stream.platform.huya.HuyaCookieHelper
+import io.github.kasuganobot.stream.platform.kuaishou.KuaishouCookieHelper
 import io.github.kasuganobot.stream.ui.StreamUiBridge
 import io.github.kasuganobot.stream.ui.components.ExpressiveMorphChip
 import io.github.kasuganobot.stream.ui.components.PlatformBrandPill
@@ -185,10 +188,13 @@ object PlatformWebLoginHelper {
 
     /**
      * Huya, Douyin, and Kuaishou mobile sites block browser login or force an "打开App" prompt;
-     * use Desktop Chrome UA so WebView renders the full official desktop login modal cleanly.
+     * use platform-matched Desktop UA so WebView renders the official desktop login modal cleanly
+     * and any UA-bound anti-abuse cookies (`__ac_signature`) match the extractor's HTTP UA.
      */
     fun userAgentFor(platform: Platform): String = when (platform) {
-        Platform.HUYA, Platform.DOUYIN, Platform.KUAISHOU -> NetworkClientFactory.DESKTOP_CHROME_UA
+        Platform.HUYA -> NetworkClientFactory.DESKTOP_CHROME_UA
+        Platform.DOUYIN -> DouyinCrypto.DOUYIN_USER_AGENT
+        Platform.KUAISHOU -> KuaishouCookieHelper.KUAISHOU_DESKTOP_UA
         Platform.BILIBILI, Platform.DOUYU -> NetworkClientFactory.MOBILE_ANDROID_UA
     }
 
@@ -278,11 +284,8 @@ object PlatformWebLoginHelper {
             Platform.HUYA -> HuyaCookieHelper.hasAuthenticatedToken(cookie)
             Platform.DOUYU ->
                 hasNonEmptyCookieKey(cookie, "acf_auth", "acf_uid", "wan_auth37wan")
-            Platform.DOUYIN ->
-                hasNonEmptyCookieKey(cookie, "sessionid", "sessionid_ss", "sid_tt") ||
-                    (hasNonEmptyCookieKey(cookie, "uid_tt") && hasNonEmptyCookieKey(cookie, "sid_guard"))
-            Platform.KUAISHOU ->
-                hasNonEmptyCookieKey(cookie, "kuaishou.live.web_st", "passToken")
+            Platform.DOUYIN -> DouyinCookieHelper.hasAuthenticatedToken(cookie)
+            Platform.KUAISHOU -> KuaishouCookieHelper.hasAuthenticatedToken(cookie)
         }
     }
 

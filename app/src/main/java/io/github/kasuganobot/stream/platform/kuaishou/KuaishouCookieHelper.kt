@@ -121,10 +121,11 @@ object KuaishouCookieHelper {
         if (map.isEmpty()) return false
         return AUTH_TOKEN_KEYS.any { authKey ->
             map.entries.any { (k, v) ->
+                val cleaned = v.trim().trim('"').trim()
                 k.equals(authKey, ignoreCase = true) &&
-                    v.isNotBlank() &&
-                    !v.equals("deleted", ignoreCase = true) &&
-                    !v.equals("null", ignoreCase = true)
+                    cleaned.isNotEmpty() &&
+                    !cleaned.equals("deleted", ignoreCase = true) &&
+                    !cleaned.equals("null", ignoreCase = true)
             }
         }
     }

@@ -388,7 +388,7 @@ class DouyinExtractor internal constructor(
             candidateUrls = orderedCandidates,
             headers = PLAYBACK_HEADERS,
             format = primaryCandidate.format,
-            expiresAtEpochSec = parseStreamExpireEpochSec(primaryCandidate.url)
+            expiresAtEpochSec = resolveFutureStreamExpireEpochSec(primaryCandidate.url, clockMs() / 1000L)
         )
     }
 
@@ -977,7 +977,7 @@ class DouyinExtractor internal constructor(
 
         /**
          * Parses `expire=` query parameter supporting BOTH base-10 decimal Unix timestamps
-         * (10+ digits, e.g. `1797911659`) and 8-char base-16 hex timestamps (e.g. `6b29f60d` or `67591234`).
+         * (10-digit sec or 13-digit ms, e.g. `1797911659`) and 8-char base-16 hex timestamps (e.g. `6b29f60d` or `67591234`).
          */
         internal fun parseStreamExpireEpochSec(url: String): Long? {
             val httpUrl = url.trim().toHttpUrlOrNull() ?: return null
@@ -988,15 +988,35 @@ class DouyinExtractor internal constructor(
                 ?.removePrefix("0x")
                 ?.removePrefix("0X")
                 .orEmpty()
-            if (raw.isEmpty()) return null
-            val parsed = if (raw.length == 8) {
-                // 8-char timestamps are always 32-bit hex epoch seconds (even when all 8 chars are '0'..'9')
-                raw.toLongOrNull(16)
-            } else {
-                raw.toLongOrNull(10) ?: raw.toLongOrNull(16)
-            }
-            return parsed?.takeIf { it > 1_000_000_000L }
+            if (raw.isEmpty() || raw.length > 16) return null
+            val rawParsed = when {
+                raw.length == 8 -> raw.toLongOrNull(16)
+                raw.length == 13 && raw.all(Char::isDigit) -> raw.toLongOrNull(10)?.div(1000L)
+                raw.all(Char::isDigit) -> raw.toLongOrNull(10)
+                else -> raw.toLongOrNull(16)
+            } ?: return null
+            return rawParsed.takeIf { it in 1_000_000_001L..4_500_000_000L }
         }
+
+        /**
+         * Filters parsed CDN timestamp strictly to a future expiry window `[nowEpochSec + 60s, nowEpochSec + 30d]`,
+         * discarding Wangsu `wsTime` issue-time stamps (`~= nowEpochSec`) or clock-skewed past timestamps.
+         */
+        internal fun resolveFutureStreamExpireEpochSec(
+            url: String,
+            nowEpochSec: Long = System.currentTimeMillis() / 1000L
+        ): Long? {
+            val parsed = parseStreamExpireEpochSec(url) ?: return null
+            return parsed.takeIf { it in (nowEpochSec + 60L)..(nowEpochSec + 30L * 86_400L) }
+        }
+
+        private val HEVC_FLV_URL_TOKEN_REGEX = Regex(
+            """(?:[/_.-](?:h265|hevc|265)(?:[/_.-]|\.flv)|[?&](?:vcodec|codec)=(?:h265|hevc|265)\b)""",
+            RegexOption.IGNORE_CASE
+        )
+
+        internal fun isLikelyHevcFlvUrl(url: String): Boolean =
+            url.isNotEmpty() && HEVC_FLV_URL_TOKEN_REGEX.containsMatchIn(url)
 
         internal fun normalizeHttpsStreamUrl(rawUrl: String?): String {
             val trimmed = rawUrl?.trim().orEmpty()
@@ -1146,7 +1166,8 @@ class DouyinExtractor internal constructor(
                     parseJsonString(sdkParamsObj?.get("vcodec")),
                     meta.vCodec
                 )
-                val isHevc = isHevcCodecToken(sdkCodec)
+                val isHevc = isHevcCodecToken(sdkCodec) ||
+                    (sdkCodec.isBlank() && isLikelyHevcFlvUrl(mainFlv.ifEmpty { backupFlv }))
                 val signature = extractStreamTierSignature(
                     flvUrl = mainFlv.ifEmpty { backupFlv },
                     hlsUrl = mainHls.ifEmpty { backupHls }
@@ -1221,6 +1242,7 @@ class DouyinExtractor internal constructor(
                 val flv = normalizeHttpsStreamUrl(parseJsonString(flvMap?.get(legacyKey)))
                 val hls = normalizeHttpsStreamUrl(parseJsonString(hlsMap?.get(legacyKey)))
                 if (flv.isEmpty() && hls.isEmpty()) continue
+                val legacyIsHevc = isLikelyHevcFlvUrl(flv)
                 val sig = extractStreamTierSignature(flv, hls)
                 rawTiers.add(
                     RawParsedTier(
@@ -1228,7 +1250,7 @@ class DouyinExtractor internal constructor(
                         displayName = def.displayName,
                         level = def.level,
                         bitrate = 0,
-                        isHevc = false,
+                        isHevc = legacyIsHevc,
                         mainFlv = flv,
                         backupFlv = "",
                         mainHls = hls,
@@ -1242,7 +1264,7 @@ class DouyinExtractor internal constructor(
             val tiers = ArrayList<DouyinQualityTier>(rawTiers.size)
             for (tier in rawTiers.sortedBy { it.level }) {
                 val candidates = buildCodecGuardedCandidates(
-                    isHevc = false,
+                    isHevc = tier.isHevc,
                     mainFlv = tier.mainFlv,
                     backupFlv = "",
                     mainHls = tier.mainHls,
@@ -1259,7 +1281,7 @@ class DouyinExtractor internal constructor(
                             sortOrder = tier.level
                         ),
                         candidates = candidates,
-                        isHevc = false
+                        isHevc = tier.isHevc
                     )
                 )
             }

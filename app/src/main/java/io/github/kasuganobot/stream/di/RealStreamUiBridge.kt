@@ -1285,12 +1285,18 @@ class RealStreamUiBridge(
             currentRoom.platform != Platform.HUYA
         ) {
             val reorderedCandidates = listOf(candidate) + currentStream.candidateUrls.filterNot { it.line.id == line.id }
+            val updatedExpiresAt = when (currentRoom.platform) {
+                Platform.DOUYIN -> DouyinExtractor.resolveFutureStreamExpireEpochSec(candidate.url)
+                Platform.KUAISHOU -> KuaishouExtractor.resolveFutureStreamExpiryEpochSec(candidate.url)
+                else -> currentStream.expiresAtEpochSec
+            }
             val updatedStream = currentStream.copy(
                 currentLine = line,
                 url = candidate.url,
                 format = candidate.format,
                 headers = currentStream.headers + candidate.headers,
-                candidateUrls = reorderedCandidates
+                candidateUrls = reorderedCandidates,
+                expiresAtEpochSec = updatedExpiresAt
             )
             _liveRoomState.update { it.copy(stream = updatedStream, errorMessage = null) }
             val extractor = registry.get(currentRoom.platform)

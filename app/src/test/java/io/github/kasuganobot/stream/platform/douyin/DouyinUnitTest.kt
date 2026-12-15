@@ -765,6 +765,47 @@ class DouyinUnitTest {
         assertTrue(DouyinDanmakuClient.isValid19DigitRoomId("7719369248673729280"))
     }
 
+    @Test
+    fun `resolveFutureStreamExpireEpochSec rejects Wangsu issue-time wsTime and legacy HEVC FLV URLs are detected`() {
+        val nowSec = 1_800_000_000L
+        val issueHex = java.lang.Long.toHexString(nowSec)
+        val futureHex = java.lang.Long.toHexString(nowSec + 7200L)
+
+        // Issue-time wsTime (~= nowSec) or past expire must return null so player/recorder never loop
+        assertNull(
+            DouyinExtractor.resolveFutureStreamExpireEpochSec(
+                "https://pull-flv.douyincdn.com/third/stream_or4.flv?wsTime=$issueHex",
+                nowEpochSec = nowSec
+            )
+        )
+        assertNull(
+            DouyinExtractor.resolveFutureStreamExpireEpochSec(
+                "https://pull-flv.douyincdn.com/third/stream_or4.flv?expire=9999999999999999",
+                nowEpochSec = nowSec
+            )
+        )
+        // Genuine future expiry (+2h) and 13-digit ms timestamp (+1h) are preserved
+        assertEquals(
+            nowSec + 7200L,
+            DouyinExtractor.resolveFutureStreamExpireEpochSec(
+                "https://pull-flv.douyincdn.com/third/stream_or4.flv?expire=$futureHex",
+                nowEpochSec = nowSec
+            )
+        )
+        assertEquals(
+            nowSec + 3600L,
+            DouyinExtractor.resolveFutureStreamExpireEpochSec(
+                "https://pull-flv.douyincdn.com/third/stream_or4.flv?expire=${(nowSec + 3600L) * 1000L}",
+                nowEpochSec = nowSec
+            )
+        )
+
+        // Legacy HEVC FLV URL token heuristic
+        assertTrue(DouyinExtractor.isLikelyHevcFlvUrl("https://pull-flv.douyincdn.com/stage/stream_uhd_h265.flv"))
+        assertTrue(DouyinExtractor.isLikelyHevcFlvUrl("https://pull-flv.douyincdn.com/stage/stream.flv?vcodec=hevc"))
+        assertFalse(DouyinExtractor.isLikelyHevcFlvUrl("https://pull-flv.douyincdn.com/stage/stream_or4.flv"))
+    }
+
     private fun jsonResponse(
         request: Request,
         body: String,

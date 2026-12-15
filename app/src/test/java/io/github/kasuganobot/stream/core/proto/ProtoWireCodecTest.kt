@@ -114,4 +114,13 @@ class ProtoWireCodecTest {
         }
         assertTrue("Expected IOException when gzip output exceeds maxOutputBytes", rejected)
     }
+
+    @Test(expected = IOException::class)
+    fun `positive 33-bit tag varint throws IOException instead of truncating modulo 2^32`() {
+        val oversizedTag = ProtoWireWriter().apply {
+            writeVarint(0x1_0000_0008L) // upper 32 bits non-zero
+            writeVarint(1L)
+        }.toByteArray()
+        ProtoWireReader(oversizedTag).nextField()
+    }
 }

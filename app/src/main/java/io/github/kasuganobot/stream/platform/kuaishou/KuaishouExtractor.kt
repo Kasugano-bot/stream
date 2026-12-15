@@ -1,5 +1,6 @@
 package io.github.kasuganobot.stream.platform.kuaishou
 
+import io.github.kasuganobot.stream.core.log.LogSanitizer
 import io.github.kasuganobot.stream.core.model.LiveCategory
 import io.github.kasuganobot.stream.core.model.LiveCategoryGroup
 import io.github.kasuganobot.stream.core.model.LiveRoom
@@ -1131,7 +1132,7 @@ class KuaishouExtractor internal constructor(
                 candidateUrls = candidates,
                 headers = mediaHeaders,
                 format = StreamFormat.HLS,
-                expiresAtEpochSec = parseStreamExpiryEpochSec(primaryHls)
+                expiresAtEpochSec = resolveFutureStreamExpiryEpochSec(primaryHls, clockMs() / 1000L)
             )
         }
 
@@ -1279,7 +1280,7 @@ class KuaishouExtractor internal constructor(
             candidateUrls = orderedCandidates,
             headers = mediaHeaders,
             format = chosenPrimary.format,
-            expiresAtEpochSec = parseStreamExpiryEpochSec(chosenPrimary.url)
+            expiresAtEpochSec = resolveFutureStreamExpiryEpochSec(chosenPrimary.url, clockMs() / 1000L)
         )
     }
 
@@ -1558,7 +1559,7 @@ class KuaishouExtractor internal constructor(
 
         httpClient.newCall(reqBuilder.build()).execute().use { resp: Response ->
             if (!resp.isSuccessful) {
-                throw IOException("快手接口请求失败 (HTTP ${resp.code}): $url")
+                throw IOException("快手接口请求失败 (HTTP ${resp.code}): ${LogSanitizer.sanitizeUrl(url)}")
             }
             val bytes = resp.body.bytes()
             if (bytes.size > MAX_API_JSON_BYTES) {
@@ -2032,6 +2033,18 @@ class KuaishouExtractor internal constructor(
             }
 
             return null
+        }
+
+        /**
+         * Filters parsed CDN timestamp strictly to a future expiry window `[nowEpochSec + 60s, nowEpochSec + 30d]`,
+         * discarding Wangsu `wsTime` issue-time stamps (`~= nowEpochSec`) so player/recorder never enter renewal loops.
+         */
+        internal fun resolveFutureStreamExpiryEpochSec(
+            url: String,
+            nowEpochSec: Long = System.currentTimeMillis() / 1000L
+        ): Long? {
+            val parsed = parseStreamExpiryEpochSec(url) ?: return null
+            return parsed.takeIf { it in (nowEpochSec + 60L)..(nowEpochSec + 30L * 86_400L) }
         }
 
         internal fun buildMediaRequestHeaders(

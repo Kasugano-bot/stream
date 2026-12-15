@@ -11,6 +11,8 @@ import io.github.kasuganobot.stream.core.model.RecordingState
 import io.github.kasuganobot.stream.core.model.RoomInputParser
 import io.github.kasuganobot.stream.core.model.ThemeModePreference
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.platform.douyin.DouyinCrypto
+import io.github.kasuganobot.stream.platform.kuaishou.KuaishouCookieHelper
 import io.github.kasuganobot.stream.ui.components.UiFormatters
 import io.github.kasuganobot.stream.ui.screens.ChatAutoScrollLogic
 import io.github.kasuganobot.stream.ui.screens.DragActivationDecision
@@ -103,8 +105,8 @@ class PureStreamUiTest {
         assertTrue(PlatformWebLoginHelper.loginUrlFor(Platform.KUAISHOU).startsWith("https://passport.kuaishou.com/pc/account/login/"))
 
         assertEquals(NetworkClientFactory.DESKTOP_CHROME_UA, PlatformWebLoginHelper.userAgentFor(Platform.HUYA))
-        assertEquals(NetworkClientFactory.DESKTOP_CHROME_UA, PlatformWebLoginHelper.userAgentFor(Platform.DOUYIN))
-        assertEquals(NetworkClientFactory.DESKTOP_CHROME_UA, PlatformWebLoginHelper.userAgentFor(Platform.KUAISHOU))
+        assertEquals(DouyinCrypto.DOUYIN_USER_AGENT, PlatformWebLoginHelper.userAgentFor(Platform.DOUYIN))
+        assertEquals(KuaishouCookieHelper.KUAISHOU_DESKTOP_UA, PlatformWebLoginHelper.userAgentFor(Platform.KUAISHOU))
         assertEquals(NetworkClientFactory.MOBILE_ANDROID_UA, PlatformWebLoginHelper.userAgentFor(Platform.BILIBILI))
         assertEquals(NetworkClientFactory.MOBILE_ANDROID_UA, PlatformWebLoginHelper.userAgentFor(Platform.DOUYU))
 

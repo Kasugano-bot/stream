@@ -123,8 +123,8 @@ class ProtoWireReader(
 
     private fun readVarint32Unsigned(): Int {
         val v = readVarint()
-        if ((v and -0x1_0000_0000L) != 0L && v < 0L) {
-            // Negative int32 tags are invalid in protobuf
+        if ((v and -0x1_0000_0000L) != 0L) {
+            // Any tag with non-zero upper 32 bits (negative or > 0xFFFF_FFFF) is invalid in protobuf
             throw IOException("Overflowing 32-bit tag varint: $v")
         }
         return v.toInt()
