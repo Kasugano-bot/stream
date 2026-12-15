@@ -54,6 +54,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -71,6 +72,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
@@ -80,11 +82,12 @@ import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
 import io.github.kasuganobot.stream.core.model.Platform
+import io.github.kasuganobot.stream.core.model.PlatformAuthHealth
+import io.github.kasuganobot.stream.core.model.PlatformAuthStatus
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import io.github.kasuganobot.stream.core.platform.QrLoginSession
 import io.github.kasuganobot.stream.core.platform.QrPollStatus
 import io.github.kasuganobot.stream.platform.douyin.DouyinCookieHelper
-import io.github.kasuganobot.stream.platform.huya.HuyaCookieHelper
 import io.github.kasuganobot.stream.platform.kuaishou.KuaishouCookieHelper
 import io.github.kasuganobot.stream.ui.StreamUiBridge
 import io.github.kasuganobot.stream.ui.components.ExpressiveMorphChip
@@ -187,8 +190,8 @@ object QrCodeGenerator {
  */
 object PlatformWebLoginHelper {
     private val BILIBILI_AUTH_KEYS = setOf("sessdata", "dedeuserid")
-    private val HUYA_AUTH_KEYS = setOf("yyuid", "udb_uid", "udb_biztoken", "udb_n", "udb_cred", "udb_l")
-    private val DOUYU_AUTH_KEYS = setOf("acf_auth", "acf_uid", "wan_auth37wan")
+    private val HUYA_AUTH_KEYS = setOf("yyuid", "udb_uid", "udb_biztoken", "udb_cred", "udb_l", "udb_oar", "udb_c")
+    private val DOUYU_AUTH_KEYS = setOf("acf_auth", "acf_jwt_token", "ltp0", "acf_uid")
     private val DOUYIN_AUTH_KEYS = setOf("sessionid", "sessionid_ss", "sid_tt", "uid_tt", "sid_guard")
     private val KUAISHOU_AUTH_KEYS = setOf("kuaishou.live.web_st", "passtoken", "userid")
 
@@ -307,9 +310,12 @@ object PlatformWebLoginHelper {
         return when (platform) {
             Platform.BILIBILI ->
                 hasNonEmptyCookieKey(cookie, "SESSDATA") && hasNonEmptyCookieKey(cookie, "DedeUserID")
-            Platform.HUYA -> HuyaCookieHelper.hasAuthenticatedToken(cookie)
+            Platform.HUYA ->
+                hasValidUidCookieKey(cookie, "yyuid", "udb_uid") &&
+                    hasNonEmptyCookieKey(cookie, "udb_biztoken", "udb_cred", "udb_l", "udb_oar", "udb_c")
             Platform.DOUYU ->
-                hasNonEmptyCookieKey(cookie, "acf_auth", "acf_uid", "wan_auth37wan")
+                hasNonEmptyCookieKey(cookie, "acf_auth") &&
+                    (hasNonEmptyCookieKey(cookie, "acf_jwt_token") || hasNonEmptyCookieKey(cookie, "LTP0"))
             Platform.DOUYIN -> DouyinCookieHelper.hasAuthenticatedToken(cookie)
             Platform.KUAISHOU -> KuaishouCookieHelper.hasAuthenticatedToken(cookie)
         }
@@ -353,6 +359,11 @@ object PlatformWebLoginHelper {
         currentCookie: String
     ): Boolean {
         if (!hasAuthenticatedToken(platform, currentCookie)) return false
+        // Wait for Kuaishou's live service token (kuaishou.live.web_st) after passport redirect before auto-closing
+        // (manual extract button works with either passToken or kuaishou.live.web_st via enrichSavedCookie STS exchange).
+        if (platform == Platform.KUAISHOU && !hasNonEmptyCookieKey(currentCookie, "kuaishou.live.web_st")) {
+            return false
+        }
         val currentFingerprint = extractAuthFingerprint(platform, currentCookie)
         if (currentFingerprint.isEmpty()) return false
         val initialFingerprint = extractAuthFingerprint(platform, initialCookie)
@@ -368,8 +379,11 @@ object PlatformWebLoginHelper {
     }
 
     private fun isValidCookieValue(rawValue: String): Boolean {
-        val unquoted = rawValue.trim().trim('"')
-        return unquoted.isNotEmpty() && !unquoted.equals("deleted", ignoreCase = true)
+        val unquoted = rawValue.trim().trim('"').trim()
+        return unquoted.isNotEmpty() &&
+            !unquoted.equals("deleted", ignoreCase = true) &&
+            !unquoted.equals("null", ignoreCase = true) &&
+            !unquoted.equals("undefined", ignoreCase = true)
     }
 
     private fun isValidAuthFingerprintValue(rawValue: String): Boolean {
@@ -380,7 +394,8 @@ object PlatformWebLoginHelper {
     }
 
     private fun hasNonEmptyCookieKey(cookie: String, vararg keys: String): Boolean {
-        for (segment in cookie.split(';')) {
+        val cleaned = cookie.replace('\r', ';').replace('\n', ';')
+        for (segment in cleaned.split(';')) {
             val trimmed = segment.trim()
             val eq = trimmed.indexOf('=')
             if (eq > 0) {
@@ -392,6 +407,67 @@ object PlatformWebLoginHelper {
             }
         }
         return false
+    }
+
+    private fun hasValidUidCookieKey(cookie: String, vararg keys: String): Boolean {
+        val cleaned = cookie.replace('\r', ';').replace('\n', ';')
+        for (segment in cleaned.split(';')) {
+            val trimmed = segment.trim()
+            val eq = trimmed.indexOf('=')
+            if (eq > 0) {
+                val k = trimmed.substring(0, eq).trim()
+                val v = trimmed.substring(eq + 1).trim()
+                if (isValidAuthFingerprintValue(v) && keys.any { it.equals(k, ignoreCase = true) }) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+}
+
+internal enum class LoginHeaderBadgeTone {
+    VALID,
+    EXPIRED,
+    PENDING
+}
+
+internal data class LoginHeaderBadgeUi(
+    val label: String,
+    val tone: LoginHeaderBadgeTone
+)
+
+internal fun resolveLoginSheetHeaderBadge(
+    existingCookie: String,
+    authHealth: PlatformAuthHealth?
+): LoginHeaderBadgeUi? {
+    return when (authHealth?.status) {
+        PlatformAuthStatus.VALID -> {
+            val summary = authHealth.accountName.trim()
+                .ifBlank { authHealth.displayAccountSummary.trim() }
+            val label = if (summary.isNotEmpty()) "已登录 · $summary" else "当前已登录"
+            LoginHeaderBadgeUi(label = label, tone = LoginHeaderBadgeTone.VALID)
+        }
+        PlatformAuthStatus.EXPIRED,
+        PlatformAuthStatus.INVALID_FORMAT -> LoginHeaderBadgeUi(
+            label = "凭证已过期 · 请重新登录",
+            tone = LoginHeaderBadgeTone.EXPIRED
+        )
+        PlatformAuthStatus.UNVERIFIED,
+        PlatformAuthStatus.VERIFYING -> LoginHeaderBadgeUi(
+            label = "已存凭证 · 校验中",
+            tone = LoginHeaderBadgeTone.PENDING
+        )
+        PlatformAuthStatus.NOT_LOGGED_IN, null -> {
+            if (existingCookie.isNotBlank()) {
+                LoginHeaderBadgeUi(
+                    label = "已存凭证 · 校验中",
+                    tone = LoginHeaderBadgeTone.PENDING
+                )
+            } else {
+                null
+            }
+        }
     }
 }
 
@@ -406,11 +482,18 @@ fun PlatformLoginSheet(
     platform: Platform,
     existingCookie: String,
     bridge: StreamUiBridge,
+    authHealth: PlatformAuthHealth? = null,
+    onLoginSaved: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
     val configuration = LocalConfiguration.current
     val scope = rememberCoroutineScope()
+    val bridgeAuthHealthMap by bridge.platformAuthHealth.collectAsState()
+    val effectiveAuthHealth = authHealth ?: bridgeAuthHealthMap[platform]
+    val headerBadge = remember(existingCookie, effectiveAuthHealth) {
+        resolveLoginSheetHeaderBadge(existingCookie = existingCookie, authHealth = effectiveAuthHealth)
+    }
     val supportsQr = remember(platform) { bridge.supportsQrLogin(platform) }
     val defaultToWebLogin = PlatformWebLoginHelper.shouldDefaultToWebLogin(
         platform = platform,
@@ -453,7 +536,8 @@ fun PlatformLoginSheet(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f, fill = false)
                 ) {
                     PlatformBrandPill(platform = platform, useFullName = true)
                     Text(
@@ -462,12 +546,20 @@ fun PlatformLoginSheet(
                         fontWeight = FontWeight.Bold
                     )
                 }
-                if (existingCookie.isNotBlank()) {
+                headerBadge?.let { badge ->
+                    val badgeColor = when (badge.tone) {
+                        LoginHeaderBadgeTone.VALID -> Color(0xFF2EE59D)
+                        LoginHeaderBadgeTone.EXPIRED -> MaterialTheme.colorScheme.error
+                        LoginHeaderBadgeTone.PENDING -> MaterialTheme.colorScheme.onSurfaceVariant
+                    }
                     Text(
-                        text = "当前已登录",
+                        text = badge.label,
                         style = MaterialTheme.typography.labelMedium,
-                        color = Color(0xFF2EE59D),
-                        fontWeight = FontWeight.Bold
+                        color = badgeColor,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(start = 8.dp)
                     )
                 }
             }
@@ -509,8 +601,14 @@ fun PlatformLoginSheet(
                         onSwitchToWebLogin = { selectedTab = LoginTabMode.WEBVIEW },
                         onLoginSuccess = { cookie ->
                             scope.launch {
-                                bridge.savePlatformCookie(platform, cookie)
+                                val currentSaved = bridge.platformCookies.value[platform].orEmpty().trim()
+                                if (currentSaved.isEmpty() ||
+                                    (currentSaved == existingCookie.trim() && cookie.trim() != existingCookie.trim())
+                                ) {
+                                    bridge.savePlatformCookie(platform, cookie)
+                                }
                                 Toast.makeText(context, "${platform.displayName}扫码登录成功！", Toast.LENGTH_SHORT).show()
+                                onLoginSaved()
                                 onDismiss()
                             }
                         }
@@ -524,6 +622,7 @@ fun PlatformLoginSheet(
                             scope.launch {
                                 bridge.savePlatformCookie(platform, cookie)
                                 Toast.makeText(context, "已提取并保存${platform.displayName}登录 Cookie", Toast.LENGTH_SHORT).show()
+                                onLoginSaved()
                                 onDismiss()
                             }
                         }
@@ -538,6 +637,7 @@ fun PlatformLoginSheet(
                             scope.launch {
                                 bridge.savePlatformCookie(platform, cookie.trim())
                                 Toast.makeText(context, "已保存${platform.displayName} Cookie", Toast.LENGTH_SHORT).show()
+                                onLoginSaved()
                                 onDismiss()
                             }
                         }

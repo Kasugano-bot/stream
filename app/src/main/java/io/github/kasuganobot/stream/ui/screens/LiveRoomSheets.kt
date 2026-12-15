@@ -24,13 +24,17 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Login
 import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Dns
+import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.HighQuality
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.RestartAlt
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -43,6 +47,9 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -52,16 +59,20 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.kasuganobot.stream.core.model.DanmakuConfig
 import io.github.kasuganobot.stream.core.model.DecodeMode
+import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.PlayableStream
 import io.github.kasuganobot.stream.core.model.StreamLine
 import io.github.kasuganobot.stream.core.model.StreamQuality
 import io.github.kasuganobot.stream.core.model.VideoAspectMode
 import io.github.kasuganobot.stream.ui.LiveRoomUiState
+import io.github.kasuganobot.stream.ui.StreamUiBridge
 import io.github.kasuganobot.stream.ui.components.ExpressiveMorphChip
 import io.github.kasuganobot.stream.ui.components.UiFormatters
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 
 internal object SelectorSheetScrollLogic {
     private const val HEIGHT_FRACTION = 0.56f
@@ -107,7 +118,10 @@ internal object SelectorSheetScrollLogic {
 fun QualitySelectorSheet(
     stream: PlayableStream?,
     onSelectQuality: (StreamQuality) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    bridge: StreamUiBridge? = null,
+    platform: Platform? = stream?.platform,
+    onRequestRelogin: (() -> Unit)? = null
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val configuration = LocalConfiguration.current
@@ -175,6 +189,17 @@ fun QualitySelectorSheet(
                         )
                     }
                 }
+            }
+
+            if (bridge != null && platform != null && onRequestRelogin != null) {
+                BoundQualityAuthExpiredPromptCard(
+                    bridge = bridge,
+                    platform = platform,
+                    onClickRelogin = {
+                        onDismiss()
+                        onRequestRelogin()
+                    }
+                )
             }
 
             if (qualities.isEmpty()) {
@@ -271,6 +296,73 @@ fun QualitySelectorSheet(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BoundQualityAuthExpiredPromptCard(
+    bridge: StreamUiBridge,
+    platform: Platform,
+    onClickRelogin: () -> Unit
+) {
+    val hasExpiredFlow = remember(bridge, platform) {
+        bridge.platformAuthHealth
+            .map { it[platform]?.hasExpiredAlert == true }
+            .distinctUntilChanged()
+    }
+    val hasExpired by hasExpiredFlow.collectAsState(
+        initial = bridge.platformAuthHealth.value[platform]?.hasExpiredAlert == true
+    )
+    if (!hasExpired) return
+
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.errorContainer,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.5f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Filled.ErrorOutline,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.error,
+                modifier = Modifier.size(20.dp)
+            )
+            Text(
+                text = "${platform.displayName}登录凭证已过期，重新登录即可解锁原画 / 4K 高码率",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.weight(1f)
+            )
+            Button(
+                onClick = onClickRelogin,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.error,
+                    contentColor = MaterialTheme.colorScheme.onError
+                ),
+                shape = RoundedCornerShape(12.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.Login,
+                    contentDescription = null,
+                    modifier = Modifier.size(15.dp)
+                )
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    text = "立即登录",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold
+                )
             }
         }
     }

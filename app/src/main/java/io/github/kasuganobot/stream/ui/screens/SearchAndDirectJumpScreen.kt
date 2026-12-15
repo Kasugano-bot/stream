@@ -37,10 +37,12 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Login
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.RocketLaunch
 import androidx.compose.material.icons.filled.Search
@@ -76,12 +78,14 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.kasuganobot.stream.core.model.DirectRoomTarget
 import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.LiveStatus
 import io.github.kasuganobot.stream.core.model.Platform
+import io.github.kasuganobot.stream.core.model.PlatformAuthHealth
 import io.github.kasuganobot.stream.core.model.RoomInputParser
 import io.github.kasuganobot.stream.ui.StreamUiBridge
 import io.github.kasuganobot.stream.ui.components.LiveRoomCard
@@ -89,6 +93,10 @@ import io.github.kasuganobot.stream.ui.components.PlatformBrandPill
 import io.github.kasuganobot.stream.ui.components.PlatformFilterRow
 import io.github.kasuganobot.stream.ui.components.RoomQuickActionsSheet
 import io.github.kasuganobot.stream.ui.theme.brandColor
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -108,6 +116,8 @@ fun SearchAndDirectJumpScreen(
 
     val searchHistory by bridge.searchHistory.collectAsState()
     val followedRooms by bridge.followedRooms.collectAsState()
+    val cookies by bridge.platformCookies.collectAsState()
+    val authHealthMap by bridge.platformAuthHealth.collectAsState()
     val followedMap = remember(followedRooms) { followedRooms.associateBy { it.uniqueKey } }
 
     var query by rememberSaveable { mutableStateOf("") }
@@ -117,9 +127,11 @@ fun SearchAndDirectJumpScreen(
     var onlyLive by rememberSaveable { mutableStateOf(false) }
 
     var resultsByPlatform by remember { mutableStateOf<Map<Platform, List<LiveRoom>>>(emptyMap()) }
+    var platformSearchErrors by remember { mutableStateOf<Map<Platform, String>>(emptyMap()) }
     var isSearching by remember { mutableStateOf(false) }
     var searchError by remember { mutableStateOf<String?>(null) }
     var quickActionRoom by remember { mutableStateOf<LiveRoom?>(null) }
+    var activeLoginPlatform by remember { mutableStateOf<Platform?>(null) }
 
     // Smart URL / Prefixed / Pure Room Number Detection
     val parsedDirectTarget: DirectRoomTarget? = remember(query) {
@@ -153,18 +165,43 @@ fun SearchAndDirectJumpScreen(
         bridge.addSearchQuery(keyword)
         isSearching = true
         searchError = null
+        platformSearchErrors = emptyMap()
 
         scope.launch {
-            bridge.searchAllPlatforms(keyword = keyword, page = 1).fold(
-                onSuccess = { map ->
-                    resultsByPlatform = map
-                    isSearching = false
-                },
-                onFailure = { err ->
-                    searchError = err.message ?: "跨平台搜索请求失败"
-                    isSearching = false
+            try {
+                val outcomes = coroutineScope {
+                    Platform.entries.map { p ->
+                        async {
+                            p to bridge.searchPlatform(platform = p, keyword = keyword, page = 1)
+                        }
+                    }.awaitAll()
                 }
-            )
+                val resultMap = LinkedHashMap<Platform, List<LiveRoom>>()
+                val errorMap = LinkedHashMap<Platform, String>()
+                for ((p, res) in outcomes) {
+                    res.fold(
+                        onSuccess = { rooms -> resultMap[p] = rooms },
+                        onFailure = { err ->
+                            resultMap[p] = emptyList()
+                            val msg = err.message?.trim().orEmpty()
+                            if (msg.isNotEmpty()) {
+                                errorMap[p] = msg
+                            }
+                        }
+                    )
+                }
+                resultsByPlatform = resultMap
+                platformSearchErrors = errorMap
+                if (resultMap.values.all { it.isEmpty() } && errorMap.size == Platform.entries.size) {
+                    searchError = errorMap.values.firstOrNull() ?: "跨平台搜索请求失败"
+                }
+                isSearching = false
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                searchError = err.message ?: "跨平台搜索请求失败"
+                isSearching = false
+            }
         }
     }
 
@@ -630,6 +667,21 @@ fun SearchAndDirectJumpScreen(
                 }
 
                 displayedRooms.isEmpty() -> {
+                    val activePlatformError = selectedPlatform?.let { platformSearchErrors[it] } ?: searchError
+                    val loginPromptPlatform = resolveSearchLoginPromptPlatform(
+                        selectedPlatform = selectedPlatform,
+                        platformErrors = platformSearchErrors,
+                        globalError = searchError,
+                        authHealthMap = authHealthMap,
+                        isDisplayedResultEmpty = true
+                    )
+                    val emptyPromptText = when {
+                        !activePlatformError.isNullOrBlank() -> activePlatformError
+                        selectedPlatform != null && authHealthMap[selectedPlatform]?.hasExpiredAlert == true ->
+                            "${selectedPlatform.displayName}登录凭证已过期，搜索结果受限，请重新登录后重试"
+                        onlyLive -> "未找到正在直播的匹配主播"
+                        else -> "未找到相关直播间"
+                    }
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
@@ -639,13 +691,52 @@ fun SearchAndDirectJumpScreen(
                     ) {
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
                             Text(
-                                text = searchError ?: if (onlyLive) "未找到正在直播的匹配主播" else "未找到相关直播间",
+                                text = emptyPromptText,
                                 style = MaterialTheme.typography.titleMedium,
-                                color = MaterialTheme.colorScheme.onSurface
+                                color = if (loginPromptPlatform != null &&
+                                    authHealthMap[loginPromptPlatform]?.hasExpiredAlert == true
+                                ) {
+                                    MaterialTheme.colorScheme.error
+                                } else {
+                                    MaterialTheme.colorScheme.onSurface
+                                },
+                                textAlign = TextAlign.Center
                             )
+                            if (loginPromptPlatform != null) {
+                                val targetHealth = authHealthMap[loginPromptPlatform]
+                                val isRelogin = targetHealth?.hasExpiredAlert == true ||
+                                    !cookies[loginPromptPlatform].isNullOrBlank()
+                                Button(
+                                    onClick = { activeLoginPlatform = loginPromptPlatform },
+                                    colors = if (targetHealth?.hasExpiredAlert == true) {
+                                        ButtonDefaults.buttonColors(
+                                            containerColor = MaterialTheme.colorScheme.error,
+                                            contentColor = MaterialTheme.colorScheme.onError
+                                        )
+                                    } else {
+                                        ButtonDefaults.buttonColors()
+                                    },
+                                    shape = RoundedCornerShape(16.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.Login,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        text = if (isRelogin) {
+                                            "重新登录${loginPromptPlatform.displayName}"
+                                        } else {
+                                            "去登录${loginPromptPlatform.displayName}"
+                                        },
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
                             if (onlyLive) {
                                 FilledTonalButton(onClick = { onlyLive = false }) {
                                     Text("显示包含未开播主播")
@@ -656,6 +747,53 @@ fun SearchAndDirectJumpScreen(
                 }
 
                 else -> {
+                    val showSinglePlatformExpiredNotice = selectedPlatform != null &&
+                        authHealthMap[selectedPlatform]?.hasExpiredAlert == true
+                    if (showSinglePlatformExpiredNotice && selectedPlatform != null) {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.errorContainer,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 4.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.ErrorOutline,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = "${selectedPlatform.displayName}登录已过期，部分搜索结果可能受限",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TextButton(
+                                    onClick = { activeLoginPlatform = selectedPlatform },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                    modifier = Modifier.height(28.dp)
+                                ) {
+                                    Text(
+                                        text = "重新登录",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.error,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     BoxWithConstraints(
                         modifier = Modifier
                             .fillMaxSize()
@@ -706,6 +844,46 @@ fun SearchAndDirectJumpScreen(
             onTogglePin = { bridge.togglePinRoom(target.platform, target.roomId) }
         )
     }
+
+    activeLoginPlatform?.let { targetPlatform ->
+        PlatformLoginSheet(
+            platform = targetPlatform,
+            existingCookie = cookies[targetPlatform].orEmpty(),
+            bridge = bridge,
+            authHealth = authHealthMap[targetPlatform],
+            onLoginSaved = {
+                if (submittedQuery.isNotBlank()) {
+                    executeKeywordSearch(submittedQuery)
+                }
+            },
+            onDismiss = { activeLoginPlatform = null }
+        )
+    }
+}
+
+internal fun resolveSearchLoginPromptPlatform(
+    selectedPlatform: Platform?,
+    platformErrors: Map<Platform, String>,
+    globalError: String?,
+    authHealthMap: Map<Platform, PlatformAuthHealth>,
+    isDisplayedResultEmpty: Boolean
+): Platform? {
+    if (selectedPlatform != null) {
+        val err = platformErrors[selectedPlatform] ?: globalError
+        if (err?.contains("登录") == true) return selectedPlatform
+        if (authHealthMap[selectedPlatform]?.hasExpiredAlert == true &&
+            (isDisplayedResultEmpty || !err.isNullOrBlank())
+        ) {
+            return selectedPlatform
+        }
+        return null
+    }
+    if (isDisplayedResultEmpty) {
+        Platform.entries.firstOrNull { p ->
+            platformErrors[p]?.contains("登录") == true
+        }?.let { return it }
+    }
+    return null
 }
 
 internal fun formatDirectJumpTargetTitle(target: DirectRoomTarget): String {

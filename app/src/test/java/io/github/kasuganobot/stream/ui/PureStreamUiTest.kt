@@ -2,28 +2,58 @@ package io.github.kasuganobot.stream.ui
 
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import io.github.kasuganobot.stream.core.model.DecodeMode
 import io.github.kasuganobot.stream.core.model.DirectRoomTarget
+import io.github.kasuganobot.stream.core.model.LiveCategory
+import io.github.kasuganobot.stream.core.model.LiveCategoryGroup
 import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.LiveStatus
 import io.github.kasuganobot.stream.core.model.Platform
+import io.github.kasuganobot.stream.core.model.PlatformAuthHealth
+import io.github.kasuganobot.stream.core.model.PlatformAuthStatus
+import io.github.kasuganobot.stream.core.model.PlayableStream
 import io.github.kasuganobot.stream.core.model.RecordingState
 import io.github.kasuganobot.stream.core.model.RoomInputParser
 import io.github.kasuganobot.stream.core.model.ThemeModePreference
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.platform.DanmakuClient
+import io.github.kasuganobot.stream.core.platform.LivePlatformExtractor
+import io.github.kasuganobot.stream.core.platform.LivePlatformRegistry
+import io.github.kasuganobot.stream.core.platform.PlatformAuthAnomaly
+import io.github.kasuganobot.stream.core.platform.PlatformSessionCheckResult
+import io.github.kasuganobot.stream.data.AppPreferencesRepository
+import io.github.kasuganobot.stream.di.PlatformSessionCoordinator
 import io.github.kasuganobot.stream.platform.kuaishou.KuaishouCookieHelper
 import io.github.kasuganobot.stream.ui.components.UiFormatters
 import io.github.kasuganobot.stream.ui.screens.ChatAutoScrollLogic
 import io.github.kasuganobot.stream.ui.screens.DragActivationDecision
+import io.github.kasuganobot.stream.ui.screens.LoginHeaderBadgeTone
 import io.github.kasuganobot.stream.ui.screens.PlatformWebLoginHelper
 import io.github.kasuganobot.stream.ui.screens.PlayerGestureGuard
 import io.github.kasuganobot.stream.ui.screens.QrCodeGenerator
 import io.github.kasuganobot.stream.ui.screens.formatAccountLoginSubtitle
 import io.github.kasuganobot.stream.ui.screens.formatDirectJumpTargetTitle
+import io.github.kasuganobot.stream.ui.screens.formatPlatformAuthPrimaryLine
+import io.github.kasuganobot.stream.ui.screens.formatRelativeCheckTime
 import io.github.kasuganobot.stream.ui.screens.matchesRouteRoomId
+import io.github.kasuganobot.stream.ui.screens.resolveLoginSheetHeaderBadge
+import io.github.kasuganobot.stream.ui.screens.resolveSearchLoginPromptPlatform
+import io.github.kasuganobot.stream.ui.screens.summarizeManualAuthCheckResults
 import io.github.kasuganobot.stream.ui.theme.brandColor
 import io.github.kasuganobot.stream.ui.theme.resolvePureStreamColorScheme
+import java.io.File
+import java.io.IOException
+import java.nio.file.Files
 import java.util.Base64
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -164,6 +194,25 @@ class PureStreamUiTest {
                 "udb_uid=1199573670219; udb_l=huya_l_tok"
             )
         )
+        assertTrue(
+            PlatformWebLoginHelper.hasAuthenticatedToken(
+                Platform.HUYA,
+                "yyuid=102938; udb_oar=huya_oar_tok"
+            )
+        )
+        assertTrue(
+            PlatformWebLoginHelper.hasAuthenticatedToken(
+                Platform.HUYA,
+                "yyuid=102938; udb_c=huya_c_tok"
+            )
+        )
+        assertFalse(
+            "Huya nickname cookie udb_n without real credential token must not trigger premature auto-close",
+            PlatformWebLoginHelper.hasAuthenticatedToken(
+                Platform.HUYA,
+                "yyuid=102938; udb_n=NicknameOnly"
+            )
+        )
         assertFalse(
             "Anonymous device cookie with only guid or unpaired yyuid must not count as logged in",
             PlatformWebLoginHelper.hasAuthenticatedToken(Platform.HUYA, "yyuid=102938; guid=device_only")
@@ -172,13 +221,33 @@ class PureStreamUiTest {
         assertTrue(
             PlatformWebLoginHelper.hasAuthenticatedToken(
                 Platform.DOUYU,
+                "acf_uid=5566; acf_auth=douyu_tok; acf_jwt_token=douyu_jwt_tok"
+            )
+        )
+        assertTrue(
+            PlatformWebLoginHelper.hasAuthenticatedToken(
+                Platform.DOUYU,
+                "acf_auth=douyu_tok; LTP0=douyu_passport_ltp0"
+            )
+        )
+        assertFalse(
+            "Douyu passport wan_auth37wan or unpaired acf_auth/acf_uid must not prematurely close WebView",
+            PlatformWebLoginHelper.hasAuthenticatedToken(
+                Platform.DOUYU,
+                "wan_auth37wan=37wan_pre_tok; acf_uid=5566; dy_did=dev1"
+            )
+        )
+        assertFalse(
+            "Douyu acf_auth without acf_jwt_token or LTP0 must wait until complete H5/passport pair arrives",
+            PlatformWebLoginHelper.hasAuthenticatedToken(
+                Platform.DOUYU,
                 "acf_uid=5566; acf_auth=douyu_tok"
             )
         )
         assertFalse(
             PlatformWebLoginHelper.hasAuthenticatedToken(
                 Platform.DOUYU,
-                "acf_auth=deleted; acf_uid="
+                "acf_auth=deleted; acf_jwt_token=douyu_jwt_tok"
             )
         )
 
@@ -827,10 +896,10 @@ class PureStreamUiTest {
             )
         )
         assertEquals(
-            "acf_auth=douyu_tok_1;acf_uid=5566",
+            "acf_auth=douyu_tok_1;acf_jwt_token=douyu_jwt_1;acf_uid=5566",
             PlatformWebLoginHelper.extractAuthFingerprint(
                 Platform.DOUYU,
-                "dy_did=dev_1; acf_uid=5566; ACF_AUTH=douyu_tok_1"
+                "dy_did=dev_1; wan_auth37wan=pre_tok; acf_uid=5566; ACF_AUTH=douyu_tok_1; acf_jwt_token=douyu_jwt_1"
             )
         )
         assertEquals(
@@ -903,6 +972,385 @@ class PureStreamUiTest {
                 platform = Platform.DOUYIN,
                 initialCookie = initialLoggedInDouyin,
                 currentCookie = "ttwid=ttwid_new; sessionid=deleted; sid_tt=deleted"
+            )
+        )
+
+        // Scenario 5: Douyu, Huya, and Kuaishou anti-premature-close protections in WebView
+        assertFalse(
+            "Douyu passport wan_auth37wan intermediate cookie must NOT auto-close WebView",
+            PlatformWebLoginHelper.shouldAutoCompleteWebLogin(
+                platform = Platform.DOUYU,
+                initialCookie = "",
+                currentCookie = "dy_did=dev_1; wan_auth37wan=passport_stage_1"
+            )
+        )
+        assertTrue(
+            PlatformWebLoginHelper.shouldAutoCompleteWebLogin(
+                platform = Platform.DOUYU,
+                initialCookie = "dy_did=dev_1; wan_auth37wan=passport_stage_1",
+                currentCookie = "dy_did=dev_1; wan_auth37wan=passport_stage_1; acf_auth=auth_ok; acf_jwt_token=jwt_ok"
+            )
+        )
+
+        assertFalse(
+            "Huya udb_n nickname cookie alone must NOT auto-close WebView",
+            PlatformWebLoginHelper.shouldAutoCompleteWebLogin(
+                platform = Platform.HUYA,
+                initialCookie = "",
+                currentCookie = "yyuid=102938; udb_n=PureStreamUser"
+            )
+        )
+        assertTrue(
+            PlatformWebLoginHelper.shouldAutoCompleteWebLogin(
+                platform = Platform.HUYA,
+                initialCookie = "",
+                currentCookie = "yyuid=102938; udb_n=PureStreamUser; udb_oar=oar_secret_token"
+            )
+        )
+
+        val ksPassTokenOnly = "did=web_1234; passToken=ks_master_pass_token; userId=7788"
+        assertTrue(
+            "Manual extract button remains enabled when Kuaishou passToken is present",
+            PlatformWebLoginHelper.hasAuthenticatedToken(Platform.KUAISHOU, ksPassTokenOnly)
+        )
+        assertFalse(
+            "Kuaishou WebView auto-close must wait for kuaishou.live.web_st after SSO redirect",
+            PlatformWebLoginHelper.shouldAutoCompleteWebLogin(
+                platform = Platform.KUAISHOU,
+                initialCookie = "",
+                currentCookie = ksPassTokenOnly
+            )
+        )
+        assertTrue(
+            "Kuaishou WebView auto-closes once kuaishou.live.web_st is issued",
+            PlatformWebLoginHelper.shouldAutoCompleteWebLogin(
+                platform = Platform.KUAISHOU,
+                initialCookie = "",
+                currentCookie = "$ksPassTokenOnly; kuaishou.live.web_st=ks_live_web_st_ready"
+            )
+        )
+    }
+
+    @Test
+    fun platformSessionCoordinatorNeverFalseKillsValidSessionOnTransientErrorAndHandlesCasRenewal() = runBlocking {
+        val tempDir = Files.createTempDirectory("purestream_auth_coord_test").toFile()
+        val dsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val store = PreferenceDataStoreFactory.create(scope = dsScope) {
+                File(tempDir, "coord_prefs.preferences_pb")
+            }
+            val prefsRepo = AppPreferencesRepository(dataStore = store, scope = dsScope)
+            prefsRepo.awaitLoaded()
+
+            var nowEpochMs = 1_760_000_000_000L
+            var monoNowMs = 10_000L
+            val inspectHandlers = HashMap<Platform, suspend (String) -> PlatformSessionCheckResult>()
+
+            val extractors = Platform.entries.map { p ->
+                object : LivePlatformExtractor {
+                    override val platform: Platform = p
+                    override suspend fun getPopularRooms(page: Int) = Result.success(emptyList<LiveRoom>())
+                    override suspend fun getCategories() = Result.success(emptyList<LiveCategoryGroup>())
+                    override suspend fun getCategoryRooms(category: LiveCategory, page: Int) = Result.success(emptyList<LiveRoom>())
+                    override suspend fun searchRooms(keyword: String, page: Int) = Result.success(emptyList<LiveRoom>())
+                    override suspend fun getRoomDetail(roomId: String) = Result.failure<LiveRoom>(UnsupportedOperationException())
+                    override suspend fun resolvePlayableStream(
+                        roomId: String,
+                        preferredQualityId: String?,
+                        preferredLineId: String?
+                    ) = Result.failure<PlayableStream>(UnsupportedOperationException())
+                    override fun createDanmakuClient(room: LiveRoom): DanmakuClient = object : DanmakuClient {
+                        override val events = emptyFlow<io.github.kasuganobot.stream.core.model.DanmakuEvent>()
+                        override fun connect() {}
+                        override fun disconnect() {}
+                    }
+                    override suspend fun inspectAndRenewSession(
+                        rawCookie: String,
+                        allowRenewal: Boolean
+                    ): PlatformSessionCheckResult {
+                        val handler = inspectHandlers[p]
+                        return handler?.invoke(rawCookie) ?: PlatformSessionCheckResult.TransientError("unconfigured")
+                    }
+                }
+            }
+
+            val coordinator = PlatformSessionCoordinator(
+                authStore = prefsRepo,
+                registry = LivePlatformRegistry(extractors),
+                ioDispatcher = Dispatchers.Default,
+                nowEpochMsProvider = { nowEpochMs },
+                monotonicNowMsProvider = { monoNowMs }
+            )
+
+            // 1. Valid session verified cleanly
+            prefsRepo.setCookie(Platform.BILIBILI, "SESSDATA=valid_v1; DedeUserID=42")
+            inspectHandlers[Platform.BILIBILI] = {
+                PlatformSessionCheckResult.Valid(
+                    accountName = "春日野穹",
+                    accountId = "42",
+                    expiresAtEpochSec = 1_765_000_000L
+                )
+            }
+            val validHealth = coordinator.verifyPlatformSession(Platform.BILIBILI, force = true)
+            assertEquals(PlatformAuthStatus.VALID, validHealth.status)
+            assertEquals("春日野穹", validHealth.accountName)
+            assertEquals("42", validHealth.accountId)
+
+            // 2. ZERO FALSE-POSITIVE IRON RULE: TransientError or thrown IOException NEVER downgrades VALID to EXPIRED!
+            nowEpochMs += 60_000L
+            monoNowMs += 60_000L
+            inspectHandlers[Platform.BILIBILI] = {
+                PlatformSessionCheckResult.TransientError("DNS timeout / HTTP 503")
+            }
+            val afterTransient = coordinator.verifyPlatformSession(Platform.BILIBILI, force = true)
+            assertEquals(PlatformAuthStatus.VALID, afterTransient.status)
+            assertFalse(afterTransient.hasExpiredAlert)
+            assertEquals("春日野穹", afterTransient.accountName)
+            assertEquals("42", afterTransient.accountId)
+            assertEquals(nowEpochMs, afterTransient.lastCheckedAtEpochMs)
+
+            nowEpochMs += 30_000L
+            monoNowMs += 30_000L
+            inspectHandlers[Platform.BILIBILI] = {
+                throw IOException("Socket timeout")
+            }
+            val afterException = coordinator.verifyPlatformSession(Platform.BILIBILI, force = true)
+            assertEquals(PlatformAuthStatus.VALID, afterException.status)
+            assertEquals("春日野穹", afterException.accountName)
+
+            // 3. Silent auto-renewal atomically updates cookie via CAS and records auto-renewed timestamp & message
+            prefsRepo.setCookie(Platform.DOUYU, "acf_auth=old_auth; acf_jwt_token=old_jwt; LTP0=ltp0_ok")
+            nowEpochMs += 60_000L
+            monoNowMs += 60_000L
+            inspectHandlers[Platform.DOUYU] = {
+                PlatformSessionCheckResult.Valid(
+                    updatedCookie = "acf_auth=renewed_auth; acf_jwt_token=renewed_jwt; LTP0=ltp0_ok",
+                    autoRenewed = true,
+                    accountName = "斗鱼续期用户",
+                    accountId = "9999"
+                )
+            }
+            val renewedHealth = coordinator.verifyPlatformSession(Platform.DOUYU, force = true)
+            assertEquals(PlatformAuthStatus.VALID, renewedHealth.status)
+            assertEquals("acf_auth=renewed_auth; acf_jwt_token=renewed_jwt; LTP0=ltp0_ok", prefsRepo.getCookie(Platform.DOUYU))
+            assertEquals(nowEpochMs, renewedHealth.lastAutoRenewedAtEpochMs)
+            assertEquals("凭证已自动续期", renewedHealth.statusMessage)
+
+            // 4. Concurrent logout mid-inspection discards stale Valid renewal result
+            val enteredInspection = CompletableDeferred<Unit>()
+            val allowFinishInspection = CompletableDeferred<Unit>()
+            inspectHandlers[Platform.DOUYU] = {
+                enteredInspection.complete(Unit)
+                allowFinishInspection.await()
+                PlatformSessionCheckResult.Valid(
+                    updatedCookie = "acf_auth=zombie_auth; acf_jwt_token=zombie_jwt",
+                    autoRenewed = true,
+                    accountName = "僵尸会话"
+                )
+            }
+            val inflightVerify = async {
+                coordinator.verifyPlatformSession(Platform.DOUYU, force = true)
+            }
+            enteredInspection.await()
+            assertEquals(PlatformAuthStatus.VERIFYING, prefsRepo.getAuthHealth(Platform.DOUYU).status)
+            prefsRepo.clearCookie(Platform.DOUYU)
+            allowFinishInspection.complete(Unit)
+            val afterConcurrentLogout = inflightVerify.await()
+            assertEquals(PlatformAuthStatus.NOT_LOGGED_IN, afterConcurrentLogout.status)
+            assertEquals("", prefsRepo.getCookie(Platform.DOUYU))
+
+            // 5. Authoritative Expired preserves previous accountName / accountId for UI alert
+            nowEpochMs += 120_000L
+            monoNowMs += 120_000L
+            inspectHandlers[Platform.BILIBILI] = {
+                PlatformSessionCheckResult.Expired(reason = "账号已在其他设备退出登录")
+            }
+            val expiredBili = coordinator.verifyPlatformSession(Platform.BILIBILI, force = true)
+            assertEquals(PlatformAuthStatus.EXPIRED, expiredBili.status)
+            assertTrue(expiredBili.hasExpiredAlert)
+            assertEquals("春日野穹", expiredBili.accountName)
+            assertEquals("42", expiredBili.accountId)
+            assertEquals("账号已在其他设备退出登录", expiredBili.statusMessage)
+
+            // 6. Passive auth anomaly 60s per-platform debounce & cookie match check
+            prefsRepo.setCookie(Platform.DOUYIN, "sessionid=dy_active")
+            var douyinCheckCalls = 0
+            inspectHandlers[Platform.DOUYIN] = {
+                douyinCheckCalls++
+                PlatformSessionCheckResult.Expired(reason = "抖音 sessionid 已过期", previousAccountName = "抖音达人")
+            }
+            // Mismatched cookie anomaly is ignored
+            assertNull(
+                coordinator.handleAuthAnomaly(
+                    PlatformAuthAnomaly(Platform.DOUYIN, "sessionid=some_other_old_cookie", "mismatch")
+                )
+            )
+            assertEquals(0, douyinCheckCalls)
+
+            // Matching cookie triggers immediate authoritative verification
+            val anomalyRes1 = coordinator.handleAuthAnomaly(
+                PlatformAuthAnomaly(Platform.DOUYIN, "sessionid=dy_active", "guest fallback")
+            )
+            assertEquals(1, douyinCheckCalls)
+            assertEquals(PlatformAuthStatus.EXPIRED, anomalyRes1?.status)
+            assertEquals("抖音达人", anomalyRes1?.accountName)
+
+            // Second anomaly 20s later (< 60s cooldown) is debounced
+            monoNowMs += 20_000L
+            val anomalyResDebounced = coordinator.handleAuthAnomaly(
+                PlatformAuthAnomaly(Platform.DOUYIN, "sessionid=dy_active", "repeated fallback")
+            )
+            assertNull(anomalyResDebounced)
+            assertEquals(1, douyinCheckCalls)
+
+            // After 60s cooldown elapses, next anomaly is allowed
+            monoNowMs += 45_000L
+            val anomalyResAfterCooldown = coordinator.handleAuthAnomaly(
+                PlatformAuthAnomaly(Platform.DOUYIN, "sessionid=dy_active", "post-cooldown check")
+            )
+            assertNotNull(anomalyResAfterCooldown)
+            assertEquals(2, douyinCheckCalls)
+        } finally {
+            dsScope.cancel()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun foregroundRecheckPolicyAndAuthUiFormattersBehaveAsSpecified() {
+        val nowSec = 1_760_000_000L
+        val cookies = mapOf(Platform.BILIBILI to "SESSDATA=ok")
+        val healthyMap = mapOf(
+            Platform.BILIBILI to PlatformAuthHealth(
+                platform = Platform.BILIBILI,
+                status = PlatformAuthStatus.VALID,
+                accountName = "流光用户",
+                accountId = "10086",
+                lastCheckedAtEpochMs = nowSec * 1000L,
+                lastAutoRenewedAtEpochMs = nowSec * 1000L,
+                expiresAtEpochSec = nowSec + 7200L
+            )
+        )
+
+        // Healthy & checked 10 minutes ago -> skip foreground check
+        assertFalse(
+            PlatformSessionCoordinator.shouldRunForegroundAuthCheck(
+                cookies = cookies,
+                healthMap = healthyMap,
+                lastFullCheckMonotonicMs = 100_000L,
+                nowMonotonicMs = 100_000L + 10 * 60_000L,
+                nowEpochSec = nowSec
+            )
+        )
+        // Elapsed >= 30 minutes -> run foreground check
+        assertTrue(
+            PlatformSessionCoordinator.shouldRunForegroundAuthCheck(
+                cookies = cookies,
+                healthMap = healthyMap,
+                lastFullCheckMonotonicMs = 100_000L,
+                nowMonotonicMs = 100_000L + 30 * 60_000L,
+                nowEpochSec = nowSec
+            )
+        )
+        // Expires within <= 15 minutes -> run foreground check even if checked 2 minutes ago
+        val expiringSoonMap = mapOf(
+            Platform.BILIBILI to healthyMap.getValue(Platform.BILIBILI).copy(
+                expiresAtEpochSec = nowSec + 10 * 60L
+            )
+        )
+        assertTrue(
+            PlatformSessionCoordinator.shouldRunForegroundAuthCheck(
+                cookies = cookies,
+                healthMap = expiringSoonMap,
+                lastFullCheckMonotonicMs = 100_000L,
+                nowMonotonicMs = 100_000L + 2 * 60_000L,
+                nowEpochSec = nowSec
+            )
+        )
+        // Configured UNVERIFIED platform -> run foreground check immediately
+        val unverifiedMap = mapOf(
+            Platform.BILIBILI to PlatformAuthHealth(
+                platform = Platform.BILIBILI,
+                status = PlatformAuthStatus.UNVERIFIED
+            )
+        )
+        assertTrue(
+            PlatformSessionCoordinator.shouldRunForegroundAuthCheck(
+                cookies = cookies,
+                healthMap = unverifiedMap,
+                lastFullCheckMonotonicMs = 100_000L,
+                nowMonotonicMs = 100_000L + 1_000L,
+                nowEpochSec = nowSec
+            )
+        )
+
+        // Login sheet header badge alignment
+        val validBadge = resolveLoginSheetHeaderBadge(
+            existingCookie = "SESSDATA=ok",
+            authHealth = healthyMap.getValue(Platform.BILIBILI)
+        )
+        assertEquals(LoginHeaderBadgeTone.VALID, validBadge?.tone)
+        assertEquals("已登录 · 流光用户", validBadge?.label)
+
+        val expiredHealth = PlatformAuthHealth(
+            platform = Platform.DOUYU,
+            status = PlatformAuthStatus.EXPIRED,
+            accountName = "老斗鱼迷",
+            accountId = "5566"
+        )
+        val expiredBadge = resolveLoginSheetHeaderBadge(
+            existingCookie = "acf_auth=old",
+            authHealth = expiredHealth
+        )
+        assertEquals(LoginHeaderBadgeTone.EXPIRED, expiredBadge?.tone)
+        assertEquals("凭证已过期 · 请重新登录", expiredBadge?.label)
+
+        val pendingBadge = resolveLoginSheetHeaderBadge(
+            existingCookie = "acf_auth=unverified",
+            authHealth = PlatformAuthHealth(Platform.DOUYU, PlatformAuthStatus.VERIFYING)
+        )
+        assertEquals(LoginHeaderBadgeTone.PENDING, pendingBadge?.tone)
+        assertEquals("已存凭证 · 校验中", pendingBadge?.label)
+        assertNull(resolveLoginSheetHeaderBadge(existingCookie = "", authHealth = null))
+
+        // Profile row formatters & manual check summary
+        assertEquals("已登录 · 流光用户 (10086)", formatPlatformAuthPrimaryLine(healthyMap.getValue(Platform.BILIBILI)))
+        assertEquals("登录已过期 · 老斗鱼迷 (5566)(已降级游客)", formatPlatformAuthPrimaryLine(expiredHealth))
+        assertEquals("刚刚", formatRelativeCheckTime(checkedAtEpochMs = 1_000_000L, nowEpochMs = 1_025_000L))
+        assertEquals("12分钟前", formatRelativeCheckTime(checkedAtEpochMs = 1_000_000L, nowEpochMs = 1_000_000L + 12 * 60_000L))
+        assertEquals(
+            "检测完成：斗鱼 登录已过期，1 个平台有效",
+            summarizeManualAuthCheckResults(healthyMap + (Platform.DOUYU to expiredHealth))
+        )
+
+        // Search login prompt resolution
+        assertEquals(
+            Platform.DOUYIN,
+            resolveSearchLoginPromptPlatform(
+                selectedPlatform = Platform.DOUYIN,
+                platformErrors = mapOf(Platform.DOUYIN to "抖音搜索需先登录账号"),
+                globalError = null,
+                authHealthMap = emptyMap(),
+                isDisplayedResultEmpty = true
+            )
+        )
+        assertEquals(
+            Platform.DOUYU,
+            resolveSearchLoginPromptPlatform(
+                selectedPlatform = Platform.DOUYU,
+                platformErrors = emptyMap(),
+                globalError = null,
+                authHealthMap = mapOf(Platform.DOUYU to expiredHealth),
+                isDisplayedResultEmpty = true
+            )
+        )
+        assertNull(
+            resolveSearchLoginPromptPlatform(
+                selectedPlatform = Platform.BILIBILI,
+                platformErrors = emptyMap(),
+                globalError = null,
+                authHealthMap = healthyMap,
+                isDisplayedResultEmpty = true
             )
         )
     }

@@ -21,6 +21,8 @@ import io.github.kasuganobot.stream.core.model.LiveCategory
 import io.github.kasuganobot.stream.core.model.LiveCategoryGroup
 import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.Platform
+import io.github.kasuganobot.stream.core.model.PlatformAuthHealth
+import io.github.kasuganobot.stream.core.model.PlatformAuthStatus
 import io.github.kasuganobot.stream.core.model.PlayableStream
 import io.github.kasuganobot.stream.core.model.RecordedVideoItem
 import io.github.kasuganobot.stream.core.model.RecordingState
@@ -80,6 +82,13 @@ private val DefaultDisplayRefreshPolicyStateFlow: StateFlow<DisplayRefreshPolicy
 
 private val EmptyVideoBoundsStateFlow: StateFlow<Rect?> =
     MutableStateFlow(null)
+
+private val DefaultPlatformAuthHealthStateFlow: StateFlow<Map<Platform, PlatformAuthHealth>> =
+    MutableStateFlow(
+        Platform.entries.associateWith { platform ->
+            PlatformAuthHealth(platform = platform, status = PlatformAuthStatus.NOT_LOGGED_IN)
+        }
+    )
 
 /**
  * 5-second rolling-average real stream telemetry (media bitrate, actual network download speed,
@@ -164,6 +173,8 @@ interface StreamUiBridge {
     // --- Reactive Preferences, Auth & Library State ---
     val preferences: StateFlow<AppPreferences>
     val platformCookies: StateFlow<Map<Platform, String>>
+    val platformAuthHealth: StateFlow<Map<Platform, PlatformAuthHealth>>
+        get() = DefaultPlatformAuthHealthStateFlow
     val followedRooms: StateFlow<List<LiveRoom>>
     val favoriteCategories: StateFlow<List<LiveCategory>>
     val watchHistory: StateFlow<List<LiveRoom>>
@@ -268,6 +279,17 @@ interface StreamUiBridge {
 
     suspend fun savePlatformCookie(platform: Platform, cookie: String)
     suspend fun clearPlatformCookie(platform: Platform)
+    suspend fun verifyPlatformSession(
+        platform: Platform,
+        force: Boolean = true
+    ): PlatformAuthHealth =
+        platformAuthHealth.value[platform]
+            ?: PlatformAuthHealth(platform = platform, status = PlatformAuthStatus.NOT_LOGGED_IN)
+
+    suspend fun verifyAllPlatformSessions(
+        force: Boolean = true
+    ): Map<Platform, PlatformAuthHealth> = platformAuthHealth.value
+
     fun supportsQrLogin(platform: Platform): Boolean = true
     suspend fun createQrLoginSession(platform: Platform): Result<QrLoginSession>
     suspend fun pollQrLoginSession(platform: Platform, session: QrLoginSession): Result<QrPollStatus>
@@ -290,6 +312,11 @@ class PreviewStreamUiBridge(
 ) : StreamUiBridge {
     override val preferences = MutableStateFlow(initialPreferences)
     override val platformCookies = MutableStateFlow<Map<Platform, String>>(emptyMap())
+    override val platformAuthHealth = MutableStateFlow(
+        Platform.entries.associateWith { platform ->
+            PlatformAuthHealth(platform = platform, status = PlatformAuthStatus.NOT_LOGGED_IN)
+        }
+    )
     override val followedRooms = MutableStateFlow(initialFollowed)
     override val favoriteCategories = MutableStateFlow<List<LiveCategory>>(emptyList())
     override val watchHistory = MutableStateFlow<List<LiveRoom>>(emptyList())
@@ -484,11 +511,69 @@ class PreviewStreamUiBridge(
     }
 
     override suspend fun savePlatformCookie(platform: Platform, cookie: String) {
-        platformCookies.value = platformCookies.value + (platform to cookie)
+        val trimmed = cookie.trim()
+        if (trimmed.isEmpty()) {
+            clearPlatformCookie(platform)
+            return
+        }
+        platformCookies.value = platformCookies.value + (platform to trimmed)
+        val now = System.currentTimeMillis()
+        platformAuthHealth.value = platformAuthHealth.value + (
+            platform to PlatformAuthHealth(
+                platform = platform,
+                status = PlatformAuthStatus.VALID,
+                accountName = "${platform.shortName}测试用户",
+                lastCheckedAtEpochMs = now,
+                lastVerifiedValidAtEpochMs = now
+            )
+        )
     }
 
     override suspend fun clearPlatformCookie(platform: Platform) {
         platformCookies.value = platformCookies.value - platform
+        platformAuthHealth.value = platformAuthHealth.value + (
+            platform to PlatformAuthHealth(
+                platform = platform,
+                status = PlatformAuthStatus.NOT_LOGGED_IN
+            )
+        )
+    }
+
+    override suspend fun verifyPlatformSession(
+        platform: Platform,
+        force: Boolean
+    ): PlatformAuthHealth {
+        val cookie = platformCookies.value[platform].orEmpty().trim()
+        val now = System.currentTimeMillis()
+        val existing = platformAuthHealth.value[platform]
+            ?: PlatformAuthHealth(platform = platform, status = PlatformAuthStatus.NOT_LOGGED_IN)
+        val updated = if (cookie.isEmpty()) {
+            PlatformAuthHealth(platform = platform, status = PlatformAuthStatus.NOT_LOGGED_IN)
+        } else if (existing.status == PlatformAuthStatus.UNVERIFIED ||
+            existing.status == PlatformAuthStatus.NOT_LOGGED_IN
+        ) {
+            existing.copy(
+                status = PlatformAuthStatus.VALID,
+                accountName = existing.accountName.ifBlank { "${platform.shortName}测试用户" },
+                lastCheckedAtEpochMs = now,
+                lastVerifiedValidAtEpochMs = now
+            )
+        } else {
+            existing.copy(lastCheckedAtEpochMs = now)
+        }
+        platformAuthHealth.value = platformAuthHealth.value + (platform to updated)
+        return updated
+    }
+
+    override suspend fun verifyAllPlatformSessions(
+        force: Boolean
+    ): Map<Platform, PlatformAuthHealth> {
+        for (p in Platform.entries) {
+            if (!platformCookies.value[p].isNullOrBlank()) {
+                verifyPlatformSession(p, force = force)
+            }
+        }
+        return platformAuthHealth.value
     }
 
     override suspend fun createQrLoginSession(platform: Platform): Result<QrLoginSession> =
