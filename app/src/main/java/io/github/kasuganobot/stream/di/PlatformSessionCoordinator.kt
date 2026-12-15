@@ -56,7 +56,14 @@ internal class PlatformSessionCoordinator(
     suspend fun verifyPlatformSession(
         platform: Platform,
         force: Boolean = true
-    ): PlatformAuthHealth = platformMutexes.getValue(platform).withLock {
+    ): PlatformAuthHealth {
+        if (!platform.supportsAccountLogin) {
+            return PlatformAuthHealth(
+                platform = platform,
+                status = PlatformAuthStatus.NOT_LOGGED_IN
+            )
+        }
+        return platformMutexes.getValue(platform).withLock {
         val snapshotCookie = authStore.getCookie(platform).trim()
         if (snapshotCookie.isEmpty()) {
             val notLoggedIn = PlatformAuthHealth(
@@ -157,12 +164,13 @@ internal class PlatformSessionCoordinator(
         authStore.updateAuthHealth(platform, expectedCookie = effectiveCookie) { nextHealth }
         lastInProcessVerifiedAtMs[platform] = monotonicNowMsProvider()
         authStore.getAuthHealth(platform)
+        }
     }
 
     suspend fun verifyAllPlatformSessions(
         force: Boolean = true
     ): Map<Platform, PlatformAuthHealth> = coroutineScope {
-        Platform.entries.map { platform ->
+        Platform.loginSupportedEntries.map { platform ->
             async {
                 if (authStore.getCookie(platform).isNotBlank()) {
                     verifyPlatformSession(platform, force = force)
@@ -186,6 +194,7 @@ internal class PlatformSessionCoordinator(
      * matches the currently active cookie for [anomaly.platform], guarded by a 60s per-platform debounce.
      */
     suspend fun handleAuthAnomaly(anomaly: PlatformAuthAnomaly): PlatformAuthHealth? {
+        if (!anomaly.platform.supportsAccountLogin) return null
         val failed = anomaly.failedCookie.trim()
         if (failed.isEmpty()) return null
         val current = authStore.getCookie(anomaly.platform).trim()
@@ -228,7 +237,7 @@ internal class PlatformSessionCoordinator(
             nowMonotonicMs: Long,
             nowEpochSec: Long
         ): Boolean {
-            val configuredPlatforms = Platform.entries.filter { !cookies[it].isNullOrBlank() }
+            val configuredPlatforms = Platform.loginSupportedEntries.filter { !cookies[it].isNullOrBlank() }
             if (configuredPlatforms.isEmpty()) return false
 
             if (configuredPlatforms.any { p ->

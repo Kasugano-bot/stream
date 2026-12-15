@@ -922,6 +922,10 @@ class PureStreamUiTest {
         )
         assertEquals(
             DirectRoomTarget(Platform.TWITCH, "riotgames"),
+            RoomInputParser.parseUrlOrPrefixed("https://player.twitch.tv/?channel=riotgames")
+        )
+        assertEquals(
+            DirectRoomTarget(Platform.TWITCH, "riotgames"),
             RoomInputParser.parseUrlOrPrefixed("https://player.twitch.tv/?parent=twitch.tv&channel=riotgames")
         )
         assertEquals(
