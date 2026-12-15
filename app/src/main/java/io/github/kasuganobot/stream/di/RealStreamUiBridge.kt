@@ -49,7 +49,9 @@ import io.github.kasuganobot.stream.platform.bilibili.BilibiliExtractor
 import io.github.kasuganobot.stream.platform.douyin.DouyinExtractor
 import io.github.kasuganobot.stream.platform.douyu.DouyuExtractor
 import io.github.kasuganobot.stream.platform.huya.HuyaExtractor
+import io.github.kasuganobot.stream.platform.kick.KickExtractor
 import io.github.kasuganobot.stream.platform.kuaishou.KuaishouExtractor
+import io.github.kasuganobot.stream.platform.twitch.TwitchExtractor
 import io.github.kasuganobot.stream.player.LivePlaybackServiceController
 import io.github.kasuganobot.stream.player.LiveVideoSurface
 import io.github.kasuganobot.stream.player.StreamPlayerController
@@ -108,9 +110,19 @@ class RealStreamUiBridge(
     val douyuExtractor = DouyuExtractor(prefsRepo, NetworkClientFactory.apiClient)
     val douyinExtractor = DouyinExtractor(prefsRepo, NetworkClientFactory.apiClient)
     val kuaishouExtractor = KuaishouExtractor(prefsRepo, NetworkClientFactory.apiClient)
+    val twitchExtractor = TwitchExtractor(NetworkClientFactory.apiClient)
+    val kickExtractor = KickExtractor(NetworkClientFactory.apiClient)
 
     val registry = LivePlatformRegistry(
-        listOf(bilibiliExtractor, huyaExtractor, douyuExtractor, douyinExtractor, kuaishouExtractor)
+        listOf(
+            bilibiliExtractor,
+            huyaExtractor,
+            douyuExtractor,
+            douyinExtractor,
+            kuaishouExtractor,
+            twitchExtractor,
+            kickExtractor
+        )
     )
 
     internal val sessionCoordinator = PlatformSessionCoordinator(
@@ -557,7 +569,7 @@ class RealStreamUiBridge(
             prefsRepo.awaitLoaded()
             delay(PlatformSessionCoordinator.STARTUP_AUTH_INSPECT_DELAY_MS)
             didCompleteColdStartAuthInspect.set(true)
-            if (prefsRepo.cookiesFlow.value.values.any { it.isNotBlank() }) {
+            if (Platform.loginSupportedEntries.any { !prefsRepo.cookiesFlow.value[it].isNullOrBlank() }) {
                 withContext(Dispatchers.IO) {
                     sessionCoordinator.verifyAllPlatformSessions(force = false)
                 }
@@ -737,7 +749,8 @@ class RealStreamUiBridge(
             _liveRoomState.update { st ->
                 val active = st.room
                 if (active != null && active.platform == room.platform &&
-                    (active.roomId == room.roomId || active.realRoomId == room.realRoomId)
+                    (active.roomId.equals(room.roomId, ignoreCase = true) ||
+                        active.realRoomId.equals(room.realRoomId, ignoreCase = true))
                 ) {
                     st.copy(room = active.copy(isFollowed = nowFollowed))
                 } else {
@@ -753,7 +766,8 @@ class RealStreamUiBridge(
             _liveRoomState.update { st ->
                 val active = st.room
                 if (active != null && active.platform == platform &&
-                    (active.roomId == roomId || active.realRoomId == roomId)
+                    (active.roomId.equals(roomId, ignoreCase = true) ||
+                        active.realRoomId.equals(roomId, ignoreCase = true))
                 ) {
                     st.copy(room = active.copy(isPinned = nowPinned))
                 } else {
@@ -948,7 +962,7 @@ class RealStreamUiBridge(
     }
 
     private fun streamTargetRoomId(room: LiveRoom): String = when (room.platform) {
-        Platform.DOUYIN -> room.roomId.ifBlank { room.realRoomId }
+        Platform.DOUYIN, Platform.TWITCH, Platform.KICK -> room.roomId.ifBlank { room.realRoomId }
         else -> room.realRoomId.ifBlank { room.roomId }
     }
 
@@ -980,7 +994,7 @@ class RealStreamUiBridge(
                         2 -> BilibiliExtractor.QN_ULTRA.toString()
                         else -> BilibiliExtractor.QN_SMOOTH.toString()
                     }
-                    Platform.DOUYU, Platform.DOUYIN, Platform.KUAISHOU -> null
+                    Platform.DOUYU, Platform.DOUYIN, Platform.KUAISHOU, Platform.TWITCH, Platform.KICK -> null
                 }
             } else {
                 preferredQualityId
@@ -1000,7 +1014,10 @@ class RealStreamUiBridge(
             if (applyRankPreference && rank > 0 && preselectedQualityId == null) {
                 val initial = streamResult.getOrNull()
                 if (initial != null && initial.qualities.size > 1) {
-                    val chosenQuality = initial.qualities[rank.coerceAtMost(initial.qualities.lastIndex)]
+                    val videoQualities = initial.qualities
+                        .filterNot { it.id.equals("audio_only", ignoreCase = true) }
+                        .ifEmpty { initial.qualities }
+                    val chosenQuality = videoQualities[rank.coerceAtMost(videoQualities.lastIndex)]
                     if (chosenQuality.id != initial.currentQuality.id) {
                         val rankedResult = withContext(Dispatchers.IO) {
                             extractor.resolvePlayableStream(
@@ -1048,10 +1065,15 @@ class RealStreamUiBridge(
                 onFailure = { err ->
                     if (token != activeRoomSessionToken || _liveRoomState.value.room == null) return@fold
                     AppLog.e("LiveRoom", "Failed to resolve stream for ${room.platform.id}#${room.roomId}", err)
+                    val fallbackHint = if (room.platform.supportsAccountLogin) {
+                        "请尝试切换线路或登录账号"
+                    } else {
+                        "请检查网络连接或稍后重试"
+                    }
                     _liveRoomState.update {
                         it.copy(
                             isResolvingStream = false,
-                            errorMessage = "解析直播流失败：${err.message ?: "请尝试切换线路或登录账号"}"
+                            errorMessage = "解析直播流失败：${err.message ?: fallbackHint}"
                         )
                     }
                 }
@@ -1294,6 +1316,8 @@ class RealStreamUiBridge(
             douyuExtractor.clearMemoryCaches()
             douyinExtractor.clearMemoryCaches()
             kuaishouExtractor.clearMemoryCaches()
+            twitchExtractor.clearMemoryCaches()
+            kickExtractor.clearMemoryCaches()
         }
         if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN && _liveRoomState.value.room == null) {
             _liveChatMessages.value = emptyList()
@@ -1508,6 +1532,7 @@ class RealStreamUiBridge(
     }
 
     override suspend fun savePlatformCookie(platform: Platform, cookie: String) {
+        if (!platform.supportsAccountLogin) return
         val cleaned = cookie.trim()
         if (cleaned.isEmpty()) {
             clearPlatformCookie(platform)
@@ -1555,7 +1580,7 @@ class RealStreamUiBridge(
     }
 
     override fun supportsQrLogin(platform: Platform): Boolean {
-        return registry.get(platform) is QrLoginCapable
+        return platform.supportsAccountLogin && registry.get(platform) is QrLoginCapable
     }
 
     override suspend fun createQrLoginSession(platform: Platform): Result<QrLoginSession> =

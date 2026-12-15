@@ -116,6 +116,17 @@ class RollingFileLoggerAndSanitizerTest {
         assertTrue(cleanUrl.contains("wsSecret=abcd...***"))
         assertTrue(cleanUrl.contains("SESSDATA=***"))
         assertTrue(cleanUrl.contains("qn=10000"))
+
+        // Exception messages passing through LogSanitizer.sanitize (without explicit sanitizeUrl)
+        // must also redact Kick/Twitch HLS ?token= & &sig= query parameters!
+        val kickTwitchExceptionLog =
+            "java.io.IOException: Kick HTTP 403 for https://fa723fc1b171.us-west-2.playback.live-video.net/api/video/v1/master.m3u8?token=eyJhbGciOiJFUzM4NCJ9.SuperSecretKickJwtPayload " +
+                "Twitch: https://usher.ttvnw.net/api/v2/channel/hls/shroud.m3u8?sig=99887766554433221100abcdef&token=%7B%22channel%22%3A%22shroud%22%7D"
+        val scrubbedEx = LogSanitizer.sanitize(kickTwitchExceptionLog)
+        assertFalse(scrubbedEx.contains("SuperSecretKickJwtPayload"))
+        assertFalse(scrubbedEx.contains("99887766554433221100abcdef"))
+        assertTrue(scrubbedEx.contains("?token=eyJh...***"))
+        assertTrue(scrubbedEx.contains("?sig=9988...***"))
     }
 
     @Test

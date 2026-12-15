@@ -1,6 +1,6 @@
 # PureStream (`流光直播`) 架构设计与 2026 协议工程白皮书
 
-本文档深入阐述 **PureStream (`流光直播`)** 的整体分层架构、统一跨平台抽象契约、2026 年国内五大直播平台（哔哩哔哩、虎牙、斗鱼、抖音、快手）核心协议突破、Media3 软硬解自适应与 FLV 标签级无缝续期管线、120Hz LTPO 高刷零 CPU 空闲休眠精灵弹幕引擎，以及崩溃安全直播录像与公私仓通用自更新机制。
+本文档深入阐述 **PureStream (`流光直播`)** 的整体分层架构、统一跨平台抽象契约、2026 年海内外七大直播平台（哔哩哔哩、虎牙、斗鱼、抖音、快手、Twitch、Kick）核心协议突破、Media3 软硬解自适应与 FLV 标签级无缝续期管线、120Hz LTPO 高刷零 CPU 空闲休眠精灵弹幕引擎，以及崩溃安全直播录像与公私仓通用自更新机制。
 
 ---
 
@@ -85,6 +85,8 @@ flowchart TD
 | `platform.douyu` | 零 JS 2026 白盒密钥迭代 MD5 签名链、H5 Cookie 严格卫生隔离、单请求多码率解析与 `scdn*` P2P 驱逐、原生 TCP `danmuproxy` 小端 STT 弹幕引擎。 |
 | `platform.douyin` | 零 JS 国密 SM3 + 降序乘法 RC4 `ABogusV2` (`dhzx`)、`ttwid` 自举、`web/enter` + 零 Cookie H5 `reflow/info` 双通道解析、虚标画质去重、40 行纯算法签名 Protobuf WebSocket 弹幕与 `login.douyin.com` P-256 官方纯 HTTP 扫码登录。 |
 | `platform.kuaishou` | 引号感知平衡括号 `__INITIAL_STATE__` 词法器、防频控单次访问 30 分钟访客 `did` 复用与 1.2s SSR 节流、最高 8M H.264 多 CDN + 网宿 HLS `sidc` 修复、WebSocket Protobuf（含 AES-128-CBC）+ 移动增量 Feed 双引擎弹幕与 `id.kuaishou.com` 4s 长轮询官方扫码登录。 |
+| `platform.twitch` | 100% 免登录双公开 `Client-Id` Raw GraphQL 容错、`popout` 免前贴片播放令牌、`usher/v2` `av1,h265,h264` + `multigroup_video` 不封顶多编码（4K/2K/1080p60 CMAF fMP4 & TS）最高原画解析与匿名 `justinfan` IRCv3 WebSocket 实时彩色弹幕。 |
+| `platform.kick` | 100% 免登录双通道发现与 `search.kick.com` 聚合搜索、`/api/v2/channels` ES384 JWT 签名 AWS IVS `chunked` 无损 Source 原画不封顶解析、2026 `realtime/connection` 动态协商（含 `4001` 轮换自愈）Pusher WebSocket 实时彩色弹幕。 |
 | `player` | Media3 `StreamPlayerController`、软硬解动态选择器 `AdaptiveDecodeCodecSelector`、进程内 FLV 关键帧拼接续期数据源 `SeamlessFlvRenewalDataSource` + `FlvTagSplicer`、`LiveVideoSurface`。 |
 | `danmaku` | 120Hz `withFrameNanos` 高刷渲染层 `DanmakuStage`、LRU 字形测量缓存、追尾防碰撞运动学分配器 `DanmakuLaneAllocator`、空闲零 CPU 挂起唤醒通道。 |
 | `recorder` | 支持 HTTP-FLV 跨 290s 续期无缝拼接与 HLS (`.m3u8` MPEG-TS / `#EXT-X-MAP` fMP4) 的崩溃安全录像器 `LiveStreamRecorder`。 |

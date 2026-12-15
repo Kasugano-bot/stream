@@ -93,6 +93,7 @@ import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import io.github.kasuganobot.stream.ui.theme.ExpressiveMotionSpecs
 import io.github.kasuganobot.stream.ui.theme.LocalIsAmoledTheme
+import io.github.kasuganobot.stream.ui.theme.adaptiveBrandColor
 import io.github.kasuganobot.stream.ui.theme.brandColor
 import java.util.Locale
 
@@ -151,6 +152,8 @@ object UiFormatters {
         Platform.DOUYU -> "https://www.douyu.com/$roomId"
         Platform.DOUYIN -> "https://live.douyin.com/$roomId"
         Platform.KUAISHOU -> "https://live.kuaishou.com/u/$roomId"
+        Platform.TWITCH -> "https://www.twitch.tv/$roomId"
+        Platform.KICK -> "https://kick.com/$roomId"
     }
 
     fun platformReferer(platform: Platform?): String = when (platform) {
@@ -159,6 +162,8 @@ object UiFormatters {
         Platform.DOUYU -> "https://www.douyu.com/"
         Platform.DOUYIN -> "https://live.douyin.com/"
         Platform.KUAISHOU -> "https://live.kuaishou.com/"
+        Platform.TWITCH -> "https://www.twitch.tv/"
+        Platform.KICK -> "https://kick.com/"
         null -> "https://live.bilibili.com/"
     }
 
@@ -205,7 +210,7 @@ fun PlatformAsyncImage(
     }
     var loadFailed by remember(normalized) { mutableStateOf(normalized.isBlank()) }
 
-    val accent = platform?.brandColor() ?: MaterialTheme.colorScheme.primary
+    val accent = platform?.adaptiveBrandColor() ?: MaterialTheme.colorScheme.primary
 
     Box(modifier = modifier) {
         if (normalized.isNotBlank() && !loadFailed) {
@@ -383,6 +388,8 @@ fun ExpressiveMorphChip(
  * - [Platform.DOUYU] -> 斗鱼直播 (#FF5D23)
  * - [Platform.DOUYIN] -> 抖音直播 (#FE2C55)
  * - [Platform.KUAISHOU] -> 快手直播 (#FF4906)
+ * - [Platform.TWITCH] -> Twitch (#9146FF / #A970FF)
+ * - [Platform.KICK] -> Kick (#158800 light / #53FC18 dark)
  */
 @Composable
 fun PlatformFilterRow(
@@ -413,7 +420,7 @@ fun PlatformFilterRow(
             )
         }
         Platform.entries.forEach { platform ->
-            val brand = platform.brandColor()
+            val brand = platform.adaptiveBrandColor()
             ExpressiveMorphChip(
                 selected = selectedPlatform == platform,
                 label = platform.displayName,
@@ -573,10 +580,11 @@ fun LiveRoomCard(
     val isAmoled = LocalIsAmoledTheme.current
     val cardShape = RoundedCornerShape(if (compact) 14.dp else 18.dp)
 
+    val sharedKey = remember(room.uniqueKey) { room.uniqueKey.lowercase(Locale.ROOT) }
     val sharedModifier = if (sharedTransitionScope != null && animatedVisibilityScope != null) {
         with(sharedTransitionScope) {
             Modifier.sharedBounds(
-                sharedContentState = rememberSharedContentState(key = "room-container-${room.uniqueKey}"),
+                sharedContentState = rememberSharedContentState(key = "room-container-$sharedKey"),
                 animatedVisibilityScope = animatedVisibilityScope,
                 boundsTransform = { _, _ -> ExpressiveMotionSpecs.bouncySpatialSpring() },
                 clipInOverlayDuringTransition = OverlayClip(cardShape)
@@ -709,6 +717,7 @@ fun LiveRoomCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 val avatarSize: Dp = if (compact) 26.dp else 34.dp
+                val adaptiveBrand = room.platform.adaptiveBrandColor()
                 PlatformAsyncImage(
                     url = room.streamerAvatar,
                     contentDescription = room.streamerName,
@@ -719,7 +728,7 @@ fun LiveRoomCard(
                     modifier = Modifier
                         .size(avatarSize)
                         .clip(CircleShape)
-                        .border(1.dp, room.platform.brandColor().copy(alpha = 0.45f), CircleShape)
+                        .border(1.dp, adaptiveBrand.copy(alpha = 0.45f), CircleShape)
                 )
 
                 Spacer(modifier = Modifier.width(8.dp))
@@ -749,7 +758,7 @@ fun LiveRoomCard(
                             Icon(
                                 imageVector = Icons.Filled.Favorite,
                                 contentDescription = "已关注",
-                                tint = room.platform.brandColor(),
+                                tint = adaptiveBrand,
                                 modifier = Modifier.size(12.dp)
                             )
                         }

@@ -74,22 +74,23 @@ object LogSanitizer {
         out = secretKeyEqualsRegex.replace(out) { m ->
             "${m.groupValues[1]}=***"
         }
+        out = redactStreamQuerySignatures(out)
         return out
     }
 
     /**
      * Scrubs full credentials from [url] and partially redacts ephemeral stream signature
-     * query parameters (`wsSecret`, `txSecret`, `auth`, `sign`, `w_rid`, etc.).
+     * query parameters (`wsSecret`, `txSecret`, `auth`, `sign`, `w_rid`, `token`, `sig`, etc.).
      */
-    fun sanitizeUrl(url: String?): String {
-        if (url.isNullOrEmpty()) return ""
-        val credentialScrubbed = sanitize(url)
-        return streamSignatureQueryRegex.replace(credentialScrubbed) { m ->
+    fun sanitizeUrl(url: String?): String = sanitize(url)
+
+    private fun redactStreamQuerySignatures(text: String): String {
+        return streamSignatureQueryRegex.replace(text) { m ->
             val prefix = m.groupValues[1]
             val key = m.groupValues[2]
             val rawVal = m.groupValues[3]
             val masked = when {
-                rawVal == "***" -> "***"
+                rawVal == "***" || rawVal.endsWith("...***") -> rawVal
                 rawVal.length > 8 -> "${rawVal.take(4)}...***"
                 else -> "***"
             }

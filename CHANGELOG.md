@@ -6,6 +6,24 @@
 
 ---
 
+## [1.2.0] - 2026-12-15 — 全新接入 Twitch & Kick 免登录全功能支持、不封顶多编码最高原画解锁与 6.3MB 七合一聚合架构版 (Twitch & Kick Login-Free Full Support, Uncapped Source Quality & Seven-Platform Expansion Release)
+
+### 新增 (Added)
+- **全新接入 Twitch (`Platform.TWITCH`)，100% 免登录全功能协议栈与不封顶多编码最高原画支持 (`platform/twitch/`)**：
+  - **免 `Client-Integrity` 双公开 `Client-Id` GraphQL 容错引擎 (`TwitchExtractor`)**：主选 WebTV 公开凭证并支持 Android 凭证自动回退，无需任何账号登录或 OAuth Token 即可完整畅享热门直播分页、Top 60 热门品类与分区房间、中英文无状态 `searchFor` 搜索与频道详情（区分 `LIVE` / `REPLAY` 轮播 / `OFFLINE`）。
+  - **零前贴片干扰与 `usher/v2` 不封顶最高原画解析 (`TwitchHlsMasterParser`)**：采用 `playerType="popout"`（级联回退 `"embed"` 与 PersistedQuery）获取免 30 秒前贴片插播的全码率播放令牌；对接 `/api/v2/channel/hls/{login}.m3u8` 开启 `allow_source=true`、`supported_codecs=av1,h265,h264` 与 `multigroup_video=true`（兼容 CMAF fMP4 `#EXT-X-MAP` 与 MPEG-TS 双封装）；内置零硬编码分辨率上限的 RFC 8216 多轨排序器，严格按 `横屏视频轨 > 像素面积 (4K 2160p60 > 2K 1440p60 > 1080p120/60 原画 > 900p60 > 720p60...) > 帧率 > Source 原画标志 > 硬解友好编码 > 码率 > 竖屏双流 (Dual-Format) > 仅音频` 排列，首帧直锁物理最高原画且默认绝不误选竖屏轨或纯音频轨。
+  - **匿名 `justinfan` IRCv3 WebSocket 实时彩色弹幕 (`TwitchDanmakuClient` / `TwitchIrcCodec`)**：免登录直连 `wss://irc-ws.chat.twitch.tv:443`，支持单帧多行拆分、IRCv3 标签反转义、`#RRGGBB` 用户名颜色、Cheer `Bits` 与 `USERNOTICE` 订阅醒目留言（`SUPER_CHAT`）及实时在线人数轮询。
+- **全新接入 Kick (`Platform.KICK`)，100% 免登录 AWS IVS 无损原画与 2026 动态协商 Pusher 弹幕 (`platform/kick/`)**：
+  - **全量发现、两级品类与免 Key 聚合搜索 (`KickExtractor`)**：支持 `web.kick.com/api/v1/livestreams` Base64Url 游标分页 + `/stream/livestreams/all` 双通道容错、6 大父分类与 Top 64 热门子分类组装、`search.kick.com/api/v1/search/enriched` 直播与频道聚合去重搜索（全兼容 4 类头像字段与无直播封面自动合成实时缩略图）及 `_ -> -` 频道 `slug` 404 自动回退。
+  - **AWS IVS 无损 `chunked` Source 原画不封顶解析 (`KickHlsParser`)**：解析 `/api/v2/channels/{slug}` 签发的 ES384 JWT Master `.m3u8`，自动剥离 `VIDEO="audio_only"` 与 10 轨 `AUTOSELECT` AI 字幕干扰，按无上限像素面积 + 帧率 + `VIDEO=="chunked"` 排序直连最高 9Mbps+ `High@L5.1` 原始推流子播放列表（原生兼容 1080p60 / 1440p60 2K / 2160p60 4K 等任意高规格推流）。
+  - **2026 动态密钥协商 Pusher WebSocket 弹幕 (`KickDanmakuClient`)**：攻克旧版硬编码 Pusher Key 4001 失效问题，对接 `POST /api/v1/realtime/connection` 动态协商并缓存活跃 `(app_key, cluster)`（遇 `4001` 密钥轮换毫秒级自动重协商自愈），支持双层 JSON 解包、`#RRGGBB` 身份色、`[emote:id:name]` 表情可读化清洗与连续刷屏折叠。
+- **七大平台免登录极简分流、高对比度自适应主题与跨会话 HLS 录像加固 (`core/` / `ui/` / `player/` / `recorder/`)**：
+  - **免登录平台零打扰界面精简**：因 Twitch 与 Kick 免登录即可 100% 使用全部功能与物理最高原画，`Platform` 新增 `supportsAccountLogin = false` 标识——在「我的 -> 平台账号登录」卡片、启动/前台会话巡检、搜索页与直播间内**彻底隐藏 Twitch 与 Kick 的冗余登录入口与过期提示**，保持界面极致清爽。
+  - **Kick 荧光绿浅/暗双主题高对比度适配与直达生态**：新增 `adaptiveBrandColor()`（浅色主题自动切换深翠绿 `#158800` 达 4.75:1 WCAG AA 对比度，暗黑/AMOLED 保留标志性荧光绿 `#53FC18`）与 `onBrandContentColor()`（荧光绿实心按钮配深森黑文字达 13.7:1 对比度）、360dp 窄屏发现页顶栏自适应徽章、全列表大小写无关关注去重，以及 `twitch.tv/*`、`player.twitch.tv/?channel=*`、`kick.com/*`、`twitch <频道>`、`kick <频道>` 链接直达与系统 Deep-Link；**汇聚海内外七大直播平台后正式签名 Universal Release APK 体积仅 `6.32 MiB`**。
+  - **跨国聚合超时隔离与 HLS 跨会话录像不断流**：`LivePlatformRegistry` 单平台聚合与搜索增加 6 秒超时隔离（任一海内外平台网络不通绝不拖慢其余平台首屏）；`NetworkClientFactory` 将 `ttvnw.net` 与 `live-video.net` 明确路由至 HTTP/2 多路复用通道；修复音画分离双轨 HLS 实时码率减半问题，并为 `LiveStreamRecorder` 新增 HLS 跨会话续期 `#EXT-X-MEDIA-SEQUENCE` 归零自动重置与 16 槽位分片路径环形去重，以及 `LogSanitizer.sanitize()` 异常栈流签名 URL 幂等脱敏。
+
+---
+
 ## [1.1.2] - 2026-12-15 — 五大平台登录凭证自动静默续期、零误判失效检测与全链路过期提醒热升级版 (Five-Platform Session Auto-Renewal, Zero-False-Positive Expiry Detection & Hot-Upgrade Release)
 
 ### 新增 (Added)

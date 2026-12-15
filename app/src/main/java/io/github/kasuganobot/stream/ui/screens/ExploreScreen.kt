@@ -58,6 +58,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -67,6 +68,7 @@ import io.github.kasuganobot.stream.ui.StreamUiBridge
 import io.github.kasuganobot.stream.ui.components.LiveRoomCard
 import io.github.kasuganobot.stream.ui.components.PlatformFilterRow
 import io.github.kasuganobot.stream.ui.components.RoomQuickActionsSheet
+import java.util.Locale
 import kotlinx.coroutines.launch
 
 private data class FeedBucket(
@@ -88,7 +90,9 @@ fun ExploreScreen(
     animatedVisibilityScope: AnimatedVisibilityScope? = null
 ) {
     val followedRooms by bridge.followedRooms.collectAsState()
-    val followedMap = remember(followedRooms) { followedRooms.associateBy { it.uniqueKey } }
+    val followedMap = remember(followedRooms) {
+        followedRooms.associateBy { it.uniqueKey.lowercase(Locale.ROOT) }
+    }
 
     // "" = 精选聚合 (null platform), otherwise platform.id
     var selectedFilterId by rememberSaveable { mutableStateOf("") }
@@ -124,10 +128,10 @@ fun ExploreScreen(
             result.fold(
                 onSuccess = { fetched ->
                     val merged = if (page == 1) {
-                        fetched.distinctBy { it.uniqueKey }
+                        fetched.distinctBy { it.uniqueKey.lowercase(Locale.ROOT) }
                     } else {
-                        val seen = prev.rooms.mapTo(HashSet()) { it.uniqueKey }
-                        prev.rooms + fetched.filter { seen.add(it.uniqueKey) }
+                        val seen = prev.rooms.mapTo(HashSet()) { it.uniqueKey.lowercase(Locale.ROOT) }
+                        prev.rooms + fetched.filter { seen.add(it.uniqueKey.lowercase(Locale.ROOT)) }
                     }
                     buckets[key] = prev.copy(
                         rooms = merged,
@@ -182,7 +186,7 @@ fun ExploreScreen(
         // Top Expressive Brand + Search & Direct-Jump Bar
         ExpressiveExploreTopBar(onOpenSearch = onOpenSearch)
 
-        // Platform Filter Row: 精选聚合 / 哔哩哔哩 / 虎牙直播 / 斗鱼直播 / 抖音直播 / 快手直播
+        // Platform Filter Row: 精选聚合 / 哔哩哔哩 / 虎牙直播 / 斗鱼直播 / 抖音直播 / 快手直播 / Twitch / Kick
         PlatformFilterRow(
             selectedPlatform = selectedPlatform,
             onSelectPlatform = { platform ->
@@ -293,9 +297,9 @@ fun ExploreScreen(
                         ) {
                             items(
                                 items = bucket.rooms,
-                                key = { it.uniqueKey }
+                                key = { it.uniqueKey.lowercase(Locale.ROOT) }
                             ) { room ->
-                                val saved = followedMap[room.uniqueKey]
+                                val saved = followedMap[room.uniqueKey.lowercase(Locale.ROOT)]
                                 val displayRoom = room.copy(
                                     isFollowed = saved != null,
                                     isPinned = saved?.isPinned == true
@@ -361,7 +365,7 @@ fun ExploreScreen(
     }
 
     quickActionRoom?.let { target ->
-        val saved = followedMap[target.uniqueKey]
+        val saved = followedMap[target.uniqueKey.lowercase(Locale.ROOT)]
         val isFollowed = saved != null
         val isPinned = saved?.isPinned == true
         RoomQuickActionsSheet(
@@ -426,22 +430,27 @@ private fun ExpressiveExploreTopBar(
                 )
             }
 
-            Box(
+            val fontScale = LocalDensity.current.fontScale
+            BoxWithConstraints(
                 modifier = Modifier.weight(1f),
                 contentAlignment = Alignment.CenterEnd
             ) {
+                val badgeLabel = resolveExploreTopBadgeLabel(
+                    availableWidthDp = maxWidth.value,
+                    fontScale = fontScale
+                )
                 Surface(
                     shape = RoundedCornerShape(999.dp),
                     color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f)
                 ) {
                     Text(
-                        text = "B站 · 虎牙 · 斗鱼 · 抖音 · 快手",
+                        text = badgeLabel,
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSecondaryContainer,
                         maxLines = 1,
                         softWrap = false,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
                     )
                 }
             }
@@ -496,5 +505,17 @@ private fun ExpressiveExploreTopBar(
                 }
             }
         }
+    }
+}
+
+internal fun resolveExploreTopBadgeLabel(
+    availableWidthDp: Float,
+    fontScale: Float = 1f
+): String {
+    val scale = fontScale.coerceAtLeast(0.85f)
+    return when {
+        availableWidthDp >= 276f * scale -> "B站 · 虎牙 · 斗鱼 · 抖音 · 快手 · Twitch · Kick"
+        availableWidthDp >= 226f * scale -> "B站·虎牙·斗鱼·抖音·快手·Twitch·Kick"
+        else -> "全网七大平台聚合"
     }
 }

@@ -1,5 +1,6 @@
 package io.github.kasuganobot.stream.core.model
 
+import java.util.Locale
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -7,15 +8,20 @@ enum class Platform(
     val id: String,
     val displayName: String,
     val shortName: String,
-    val brandColorArgb: Long
+    val brandColorArgb: Long,
+    val supportsAccountLogin: Boolean = true
 ) {
     BILIBILI("bilibili", "哔哩哔哩", "B站", 0xFFFB7299),
     HUYA("huya", "虎牙直播", "虎牙", 0xFFFF9500),
     DOUYU("douyu", "斗鱼直播", "斗鱼", 0xFFFF5D23),
     DOUYIN("douyin", "抖音直播", "抖音", 0xFFFE2C55),
-    KUAISHOU("kuaishou", "快手直播", "快手", 0xFFFF4906);
+    KUAISHOU("kuaishou", "快手直播", "快手", 0xFFFF4906),
+    TWITCH("twitch", "Twitch", "Twitch", 0xFF9146FF, supportsAccountLogin = false),
+    KICK("kick", "Kick", "Kick", 0xFF53FC18, supportsAccountLogin = false);
 
     companion object {
+        val loginSupportedEntries: List<Platform> = entries.filter { it.supportsAccountLogin }
+
         fun fromId(id: String): Platform? =
             entries.firstOrNull { it.id.equals(id, ignoreCase = true) }
     }
@@ -288,12 +294,14 @@ data class PlatformAuthHealth(
 }
 
 /**
- * Parses pasted URLs, mobile App share texts, or shorthand inputs across all 5 platforms:
+ * Parses pasted URLs, mobile App share texts, or shorthand inputs across all 7 platforms:
  * - Bilibili: "https://live.bilibili.com/6" / "b站 6" / "bili:6"
  * - Huya: "https://www.huya.com/lpl" / "虎牙 lpl" / "huya:880205"
  * - Douyu: "https://www.douyu.com/9999" / "斗鱼 9999" / "douyu:9999"
  * - Douyin: "https://live.douyin.com/954422906607" / "https://v.douyin.com/iYAbCd/" / "抖音 954422906607"
  * - Kuaishou: "https://live.kuaishou.com/u/3xabtjri8u2svtg" / "https://v.kuaishou.com/2y3z4A" / "快手 3xabtjri8u2svtg"
+ * - Twitch: "https://www.twitch.tv/shroud" / "https://m.twitch.tv/caedrel" / "twitch shroud" / "twitch:shroud"
+ * - Kick: "https://kick.com/xqc" / "kick xqc" / "kick:xqc"
  */
 data class DirectRoomTarget(val platform: Platform, val roomId: String)
 
@@ -330,14 +338,45 @@ object RoomInputParser {
         RegexOption.IGNORE_CASE
     )
 
+    // Twitch URL patterns (channel path, popout/moderator path, and player.twitch.tv/?channel=...)
+    private val twitchPlayerParamRegex = Regex(
+        """player\.twitch\.tv/\?(?:[^\s#]*?&)?channel=([A-Za-z0-9_]{2,25})(?:[&#\s]|$)""",
+        RegexOption.IGNORE_CASE
+    )
+    private val twitchChannelUrlRegex = Regex(
+        """(?:(?:www\.|m\.|go\.)?twitch\.tv)/(?:(?:popout|moderator)/)?([A-Za-z0-9_]{2,25})(?:/([A-Za-z0-9_-]+))?(?:[/?#\s]|$)""",
+        RegexOption.IGNORE_CASE
+    )
+
+    // Kick URL patterns
+    private val kickChannelUrlRegex = Regex(
+        """(?:(?:www\.|m\.|player\.)?kick\.com)/(?:popout/)?([A-Za-z0-9_-]{2,32})(?:/([A-Za-z0-9_-]+))?(?:[/?#\s]|$)""",
+        RegexOption.IGNORE_CASE
+    )
+
     private val prefixRegex = Regex(
-        """^(b站|bilibili|bili|虎牙|huya|hy|斗鱼|douyu|dy|抖音|douyin|tiktok|快手|kuaishou|ks)[\s:/：#-]+([A-Za-z0-9_.:-]{1,64})$""",
+        """^(b站|bilibili|bili|虎牙|huya|hy|斗鱼|douyu|dy|抖音|douyin|tiktok|快手|kuaishou|ks|twitch|tw|ttv|kick|kk)[\s:/：#-]+([A-Za-z0-9_.:-]{1,64})$""",
         RegexOption.IGNORE_CASE
     )
     private val pureRoomRegex = Regex("""^[A-Za-z0-9_-]{1,32}$""")
 
     private val huyaReservedPaths = setOf("g", "l", "cache.php")
     private val kuaishouReservedPaths = setOf("cate", "search", "live_api", "rest", "404", "undefined", "null")
+    private val twitchReservedPaths = setOf(
+        "directory", "videos", "video", "clip", "clips", "downloads", "jobs", "p", "products",
+        "search", "settings", "subscriptions", "subs", "turbo", "user", "u", "wallet", "inventory",
+        "drops", "friends", "messages", "prime", "store", "team", "teams", "login", "signup",
+        "logout", "activate", "broadcast", "dashboard", "popout", "moderator", "embed", "bits",
+        "privacy", "terms", "security", "about", "annual-recap"
+    )
+    private val twitchNonLiveSubpaths = setOf("clip", "clips", "video", "videos")
+    private val kickReservedPaths = setOf(
+        "categories", "category", "browse", "search", "video", "videos", "clip", "clips",
+        "following", "leaderboards", "transactions", "dashboard", "settings", "auth", "login",
+        "register", "signup", "terms-of-service", "privacy-policy", "dmca-policy",
+        "community-guidelines", "help", "about", "api", "sanctum", "cdn-cgi", "popout", "embed"
+    )
+    private val kickNonLiveSubpaths = setOf("clip", "clips", "video", "videos")
 
     fun parseUrlOrPrefixed(raw: String): DirectRoomTarget? {
         val text = raw.trim()
@@ -389,16 +428,49 @@ object RoomInputParser {
             return DirectRoomTarget(Platform.KUAISHOU, "v.kuaishou.com:$code")
         }
 
+        // Twitch URLs
+        twitchPlayerParamRegex.find(text)?.groupValues?.getOrNull(1)?.let { ch ->
+            val lower = ch.lowercase(Locale.ROOT)
+            if (lower !in twitchReservedPaths) {
+                return DirectRoomTarget(Platform.TWITCH, lower)
+            }
+        }
+        twitchChannelUrlRegex.find(text)?.let { match ->
+            val ch = match.groupValues[1].lowercase(Locale.ROOT)
+            val subpath = match.groupValues.getOrNull(2).orEmpty().lowercase(Locale.ROOT)
+            if (ch !in twitchReservedPaths && subpath !in twitchNonLiveSubpaths) {
+                return DirectRoomTarget(Platform.TWITCH, ch)
+            }
+        }
+
+        // Kick URLs
+        kickChannelUrlRegex.find(text)?.let { match ->
+            val slug = match.groupValues[1].lowercase(Locale.ROOT)
+            val subpath = match.groupValues.getOrNull(2).orEmpty().lowercase(Locale.ROOT)
+            if (slug !in kickReservedPaths && subpath !in kickNonLiveSubpaths) {
+                return DirectRoomTarget(Platform.KICK, slug)
+            }
+        }
+
         prefixRegex.find(text)?.let { match ->
-            val p = when (match.groupValues[1].lowercase()) {
+            val p = when (match.groupValues[1].lowercase(Locale.ROOT)) {
                 "b站", "bilibili", "bili" -> Platform.BILIBILI
                 "虎牙", "huya", "hy" -> Platform.HUYA
                 "斗鱼", "douyu", "dy" -> Platform.DOUYU
                 "抖音", "douyin", "tiktok" -> Platform.DOUYIN
                 "快手", "kuaishou", "ks" -> Platform.KUAISHOU
+                "twitch", "tw", "ttv" -> Platform.TWITCH
+                "kick", "kk" -> Platform.KICK
                 else -> null
             }
-            if (p != null) return DirectRoomTarget(p, match.groupValues[2])
+            if (p != null) {
+                val targetId = if (p == Platform.TWITCH || p == Platform.KICK) {
+                    match.groupValues[2].lowercase(Locale.ROOT)
+                } else {
+                    match.groupValues[2]
+                }
+                return DirectRoomTarget(p, targetId)
+            }
         }
         return null
     }

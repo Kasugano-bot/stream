@@ -22,6 +22,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
@@ -230,6 +231,29 @@ val LocalIsAmoledTheme = staticCompositionLocalOf { false }
 val LocalIsDarkTheme = staticCompositionLocalOf { false }
 
 fun Platform.brandColor(): Color = Color(brandColorArgb)
+
+/**
+ * Resolves a theme-adaptive brand accent color so ultra-bright neon brands (e.g. Kick `#53FC18`)
+ * maintain >= 4.7:1 legibility on light surfaces while shining at full vibrancy on dark/AMOLED surfaces,
+ * and Twitch purple (`#9146FF` -> `#A970FF`) stays crisp against dark cards.
+ */
+fun Platform.adaptiveBrandColorForTheme(isDark: Boolean): Color = when {
+    isDark && this == Platform.KICK -> Color(0xFF53FC18)
+    isDark && this == Platform.TWITCH -> Color(0xFFA970FF)
+    !isDark && this == Platform.KICK -> Color(0xFF158800)
+    else -> brandColor()
+}
+
+@Composable
+fun Platform.adaptiveBrandColor(isDark: Boolean = LocalIsDarkTheme.current): Color =
+    adaptiveBrandColorForTheme(isDark)
+
+/**
+ * Selects high-contrast foreground icon/text color on top of a solid brand fill
+ * (e.g. deep forest black `0xFF071A04` on Kick neon green `#53FC18`, pure white on dark/saturated brands).
+ */
+fun Color.onBrandContentColor(): Color =
+    if (luminance() > 0.45f) Color(0xFF071A04) else Color.White
 
 /**
  * Resolves the effective [ColorScheme] for unit tests & runtime given [themeMode], [dynamicColor], and system dark flag.

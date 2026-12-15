@@ -1,0 +1,1129 @@
+package io.github.kasuganobot.stream.platform.twitch
+
+import io.github.kasuganobot.stream.core.model.DanmakuEvent
+import io.github.kasuganobot.stream.core.model.DanmakuType
+import io.github.kasuganobot.stream.core.model.LiveCategory
+import io.github.kasuganobot.stream.core.model.LiveRoom
+import io.github.kasuganobot.stream.core.model.LiveStatus
+import io.github.kasuganobot.stream.core.model.Platform
+import io.github.kasuganobot.stream.core.model.StreamFormat
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
+import okhttp3.Interceptor
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.BufferedReader
+import java.io.EOFException
+import java.io.InputStream
+import java.io.InputStreamReader
+import java.io.OutputStream
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.util.Base64
+import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
+
+class TwitchUnitTest {
+
+    private val json = Json { ignoreUnknownKeys = true }
+
+    // -------------------------------------------------------------------------
+    // 1. GQL Parsing, Dual Client-Id Fallback, Popular, Categories, Search, Detail
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun gqlDualClientIdFallback_recoversFromHttp401AndIntegrityCheckFailed_withFixed32CharDeviceId() = runBlocking {
+        val observedClientIds = CopyOnWriteArrayList<String>()
+        val observedDeviceIds = CopyOnWriteArrayList<String>()
+        var mode = "http_401"
+
+        val client = OkHttpClient.Builder()
+            .addInterceptor(Interceptor { chain ->
+                val req = chain.request()
+                val cid = req.header("Client-Id").orEmpty()
+                val did = req.header("X-Device-Id").orEmpty()
+                observedClientIds.add(cid)
+                observedDeviceIds.add(did)
+
+                if (cid == TwitchExtractor.CLIENT_ID_WEBTV) {
+                    if (mode == "http_401") {
+                        return@Interceptor jsonResponse(req, """{"error":"Unauthorized","status":401}""", code = 401)
+                    } else {
+                        return@Interceptor jsonResponse(
+                            req,
+                            """{"errors":[{"message":"IntegrityCheckFailed"}],"data":{"user":null}}""",
+                            code = 200
+                        )
+                    }
+                }
+
+                assertEquals(TwitchExtractor.CLIENT_ID_ANDROID, cid)
+                jsonResponse(
+                    req,
+                    """
+                    {
+                      "data": {
+                        "user": {
+                          "id": "26490481",
+                          "login": "Summit1G",
+                          "displayName": "summit1g",
+                          "description": "Variety streamer",
+                          "profileImageURL": "https://static-cdn.jtvnw.net/avatar-300x300.png",
+                          "offlineImageURL": "https://static-cdn.jtvnw.net/offline.png",
+                          "stream": {
+                            "id": "999111",
+                            "title": "Live CS2 matches",
+                            "type": "live",
+                            "viewersCount": 14520,
+                            "previewImageURL": "https://static-cdn.jtvnw.net/previews-ttv/live_user_summit1g-640x360.jpg",
+                            "game": { "id": "32399", "slug": "counter-strike", "name": "Counter-Strike", "displayName": "Counter-Strike" }
+                          }
+                        }
+                      }
+                    }
+                    """.trimIndent()
+                )
+            })
+            .build()
+
+        val extractor = TwitchExtractor(httpClient = client)
+        assertTrue(
+            "Expected fixed 32-char lowercase alphanumeric X-Device-Id, got ${extractor.deviceId}",
+            extractor.deviceId.matches(Regex("^[a-z0-9]{32}$"))
+        )
+
+        // Case A: HTTP 401 on WebTV Client-Id -> falls back to Android Client-Id
+        val roomA = extractor.getRoomDetail("https://www.twitch.tv/Summit1G").getOrThrow()
+        assertEquals(Platform.TWITCH, roomA.platform)
+        assertEquals("summit1g", roomA.roomId)
+        assertEquals("summit1g", roomA.realRoomId)
+        assertEquals("26490481", roomA.extraData["channelId"])
+        assertEquals(LiveStatus.LIVE, roomA.status)
+        assertEquals(14520L, roomA.viewerCount)
+        assertEquals(
+            listOf(TwitchExtractor.CLIENT_ID_WEBTV, TwitchExtractor.CLIENT_ID_ANDROID),
+            observedClientIds.toList()
+        )
+
+        // Case B: GraphQL IntegrityCheckFailed on WebTV Client-Id -> falls back to Android Client-Id
+        observedClientIds.clear()
+        mode = "gql_integrity"
+        val roomB = extractor.getRoomDetail("twitch:SUMMIT1G").getOrThrow()
+        assertEquals("summit1g", roomB.roomId)
+        assertEquals(
+            listOf(TwitchExtractor.CLIENT_ID_WEBTV, TwitchExtractor.CLIENT_ID_ANDROID),
+            observedClientIds.toList()
+        )
+
+        // Every request used the exact same 32-char session deviceId
+        assertEquals(4, observedDeviceIds.size)
+        assertTrue(observedDeviceIds.all { it == extractor.deviceId })
+    }
+
+    @Test
+    fun popularCategoriesAndCategoryRooms_supportCursorPaginationCacheAndDeduplication() = runBlocking {
+        val popularCalls = AtomicInteger(0)
+        val gamesCalls = AtomicInteger(0)
+        val catStreamCalls = CopyOnWriteArrayList<String>()
+
+        val client = OkHttpClient.Builder()
+            .addInterceptor(Interceptor { chain ->
+                val req = chain.request()
+                val body = readBody(req)
+                val bodyObj = json.parseToJsonElement(body).jsonObject
+                val query = (bodyObj["query"] as? JsonPrimitive)?.content.orEmpty()
+                val vars = bodyObj["variables"]!!.jsonObject
+
+                when {
+                    query.contains("PopularStreams") -> {
+                        popularCalls.incrementAndGet()
+                        assertEquals("24", (vars["first"] as JsonPrimitive).content)
+                        val after = (vars["after"] as? JsonPrimitive)?.takeUnless { it is JsonNull }?.content
+                        if (after == null) {
+                            jsonResponse(
+                                req,
+                                """
+                                {
+                                  "data": {
+                                    "streams": {
+                                      "pageInfo": { "hasNextPage": true },
+                                      "edges": [
+                                        {
+                                          "cursor": "cur_p1_a",
+                                          "node": {
+                                            "id": "1",
+                                            "title": "Worlds Watch Party",
+                                            "type": "live",
+                                            "viewersCount": 42000,
+                                            "previewImageURL": "https://static-cdn.jtvnw.net/previews-ttv/live_user_caedrel-640x360.jpg",
+                                            "broadcaster": { "id": "1001", "login": "Caedrel", "displayName": "Caedrel", "profileImageURL": "https://static-cdn.jtvnw.net/av1.png" },
+                                            "game": { "id": "21779", "slug": "league-of-legends", "name": "League of Legends", "displayName": "英雄联盟" }
+                                          }
+                                        },
+                                        {
+                                          "cursor": "cur_p1_tail",
+                                          "node": {
+                                            "id": "2",
+                                            "title": "Overwatch Ranked",
+                                            "type": "live",
+                                            "viewersCount": 9500,
+                                            "previewImageURL": "https://static-cdn.jtvnw.net/previews-ttv/live_user_supertf-{width}x{height}.jpg",
+                                            "broadcaster": { "id": "1002", "login": "SuperTF", "displayName": "supertf", "profileImageURL": "https://static-cdn.jtvnw.net/av2.png" },
+                                            "game": { "id": "515025", "slug": "overwatch-2", "name": "Overwatch 2", "displayName": "Overwatch 2" }
+                                          }
+                                        }
+                                      ]
+                                    }
+                                  }
+                                }
+                                """.trimIndent()
+                            )
+                        } else {
+                            assertEquals("cur_p1_tail", after)
+                            // Includes boundary overlap "supertf" to verify boundary deduplication
+                            jsonResponse(
+                                req,
+                                """
+                                {
+                                  "data": {
+                                    "streams": {
+                                      "pageInfo": { "hasNextPage": false },
+                                      "edges": [
+                                        {
+                                          "cursor": "cur_p2_dup",
+                                          "node": {
+                                            "id": "2",
+                                            "title": "Overwatch Ranked",
+                                            "type": "live",
+                                            "viewersCount": 9500,
+                                            "previewImageURL": "https://static-cdn.jtvnw.net/previews-ttv/live_user_supertf-640x360.jpg",
+                                            "broadcaster": { "id": "1002", "login": "supertf", "displayName": "supertf", "profileImageURL": "https://static-cdn.jtvnw.net/av2.png" },
+                                            "game": { "id": "515025", "slug": "overwatch-2", "name": "Overwatch 2", "displayName": "Overwatch 2" }
+                                          }
+                                        },
+                                        {
+                                          "cursor": "cur_p2_end",
+                                          "node": {
+                                            "id": "3",
+                                            "title": "ESL Rerun Broadcast",
+                                            "type": "rerun",
+                                            "viewersCount": 1200,
+                                            "previewImageURL": "https://static-cdn.jtvnw.net/previews-ttv/live_user_eslcs-640x360.jpg",
+                                            "broadcaster": { "id": "1003", "login": "ESLCS", "displayName": "ESLCS", "profileImageURL": "https://static-cdn.jtvnw.net/av3.png" },
+                                            "game": { "id": "32399", "slug": "counter-strike", "name": "Counter-Strike", "displayName": "" }
+                                          }
+                                        }
+                                      ]
+                                    }
+                                  }
+                                }
+                                """.trimIndent()
+                            )
+                        }
+                    }
+
+                    query.contains("TopCategories") -> {
+                        gamesCalls.incrementAndGet()
+                        val after = (vars["after"] as? JsonPrimitive)?.takeUnless { it is JsonNull }?.content
+                        if (after == null) {
+                            // Omit edge cursor deliberately to verify deterministic fallback cursor eyJzIjozMCwiZCI6ZmFsc2UsInQiOnRydWV9
+                            jsonResponse(
+                                req,
+                                """
+                                {
+                                  "data": {
+                                    "games": {
+                                      "pageInfo": { "hasNextPage": true },
+                                      "edges": [
+                                        {
+                                          "cursor": "",
+                                          "node": {
+                                            "id": "509658",
+                                            "slug": "just-chatting",
+                                            "name": "Just Chatting",
+                                            "displayName": "Just Chatting",
+                                            "boxArtURL": "https://static-cdn.jtvnw.net/ttv-boxart/509658-285x380.jpg"
+                                          }
+                                        }
+                                      ]
+                                    }
+                                  }
+                                }
+                                """.trimIndent()
+                            )
+                        } else {
+                            assertEquals(TwitchExtractor.DETERMINISTIC_GAMES_CURSOR_30, after)
+                            jsonResponse(
+                                req,
+                                """
+                                {
+                                  "data": {
+                                    "games": {
+                                      "pageInfo": { "hasNextPage": false },
+                                      "edges": [
+                                        {
+                                          "cursor": "g_31",
+                                          "node": {
+                                            "id": "21779",
+                                            "slug": "league-of-legends",
+                                            "name": "League of Legends",
+                                            "displayName": "",
+                                            "boxArtURL": "https://static-cdn.jtvnw.net/ttv-boxart/21779-{width}x{height}.jpg"
+                                          }
+                                        }
+                                      ]
+                                    }
+                                  }
+                                }
+                                """.trimIndent()
+                            )
+                        }
+                    }
+
+                    query.contains("CategoryStreams") -> {
+                        val slug = (vars["slug"] as JsonPrimitive).content
+                        val after = (vars["after"] as? JsonPrimitive)?.takeUnless { it is JsonNull }?.content
+                        catStreamCalls.add("$slug:${after ?: "NULL"}")
+                        jsonResponse(
+                            req,
+                            """
+                            {
+                              "data": {
+                                "game": {
+                                  "id": "21779",
+                                  "slug": "$slug",
+                                  "displayName": "$slug",
+                                  "streams": {
+                                    "pageInfo": { "hasNextPage": true },
+                                    "edges": [
+                                      {
+                                        "cursor": "cat_${slug}_c1",
+                                        "node": {
+                                          "id": "88",
+                                          "title": "Category Stream $slug ${after ?: "p1"}",
+                                          "type": "live",
+                                          "viewersCount": 3300,
+                                          "previewImageURL": "https://static-cdn.jtvnw.net/previews-ttv/live_user_${slug}_1-640x360.jpg",
+                                          "broadcaster": { "id": "5501", "login": "p_${slug.replace('-', '_').take(12)}_${if (after == null) "1" else "2"}", "displayName": "Player", "profileImageURL": "" },
+                                          "game": { "id": "21779", "slug": "$slug", "name": "$slug", "displayName": "$slug" }
+                                        }
+                                      }
+                                    ]
+                                  }
+                                }
+                              }
+                            }
+                            """.trimIndent()
+                        )
+                    }
+
+                    else -> error("Unexpected query: $query")
+                }
+            })
+            .build()
+
+        val extractor = TwitchExtractor(httpClient = client)
+
+        // 1) Popular rooms page 1 & page 2 + end-of-feed page 3
+        val p1 = extractor.getPopularRooms(1).getOrThrow()
+        assertEquals(2, p1.size)
+        assertEquals("caedrel", p1[0].roomId)
+        assertEquals("caedrel", p1[0].realRoomId)
+        assertEquals("1001", p1[0].extraData["channelId"])
+        assertEquals("英雄联盟", p1[0].areaName)
+        assertEquals("https://static-cdn.jtvnw.net/previews-ttv/live_user_supertf-640x360.jpg", p1[1].coverUrl)
+
+        val p2 = extractor.getPopularRooms(2).getOrThrow()
+        assertEquals("Boundary duplicate supertf should be filtered out on page 2", 1, p2.size)
+        assertEquals("eslcs", p2[0].roomId)
+        assertEquals(LiveStatus.REPLAY, p2[0].status)
+        assertEquals("Counter-Strike", p2[0].areaName)
+
+        // Page 3 knows hasNextPage == false without issuing an extra network call
+        val callsBeforeP3 = popularCalls.get()
+        val p3 = extractor.getPopularRooms(3).getOrThrow()
+        assertTrue(p3.isEmpty())
+        assertEquals(callsBeforeP3, popularCalls.get())
+
+        // 2) Categories Top 60 + 10-minute memory cache + clearMemoryCaches()
+        val catGroups = extractor.getCategories().getOrThrow()
+        assertEquals(1, catGroups.size)
+        assertEquals("twitch_top", catGroups[0].id)
+        assertEquals("热门品类", catGroups[0].name)
+        assertEquals(2, catGroups[0].children.size)
+        assertEquals("just-chatting", catGroups[0].children[0].id)
+        assertEquals("league-of-legends", catGroups[0].children[1].id)
+        assertEquals("League of Legends", catGroups[0].children[1].name)
+        assertEquals("https://static-cdn.jtvnw.net/ttv-boxart/21779-285x380.jpg", catGroups[0].children[1].iconUrl)
+        assertEquals(2, gamesCalls.get())
+
+        // Second call hits 10-minute cache (zero additional GQL calls)
+        assertEquals(1, extractor.getCategories().getOrThrow().size)
+        assertEquals(2, gamesCalls.get())
+
+        // 3) Per-slug isolated category cursor pagination
+        val lolCat = catGroups[0].children[1]
+        val jcCat = catGroups[0].children[0]
+        assertEquals(1, extractor.getCategoryRooms(lolCat, 1).getOrThrow().size)
+        assertEquals(1, extractor.getCategoryRooms(jcCat, 1).getOrThrow().size)
+        assertEquals(1, extractor.getCategoryRooms(lolCat, 2).getOrThrow().size)
+        assertEquals(1, extractor.getCategoryRooms(jcCat, 2).getOrThrow().size)
+        assertEquals(
+            listOf(
+                "league-of-legends:NULL",
+                "just-chatting:NULL",
+                "league-of-legends:cat_league-of-legends_c1",
+                "just-chatting:cat_just-chatting_c1"
+            ),
+            catStreamCalls.toList()
+        )
+
+        // clearMemoryCaches() resets category cache & cursor caches
+        extractor.clearMemoryCaches()
+        assertEquals(1, extractor.getCategories().getOrThrow().size)
+        assertEquals(4, gamesCalls.get())
+    }
+
+    @Test
+    fun searchRooms_usesStatelessBase64OffsetCursor_andSortsExactLoginFirstThenLiveBeforeOffline() = runBlocking {
+        val observedCursors = CopyOnWriteArrayList<String>()
+
+        val client = OkHttpClient.Builder()
+            .addInterceptor(Interceptor { chain ->
+                val req = chain.request()
+                val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                assertEquals("20", (vars["limit"] as JsonPrimitive).content)
+                val cursorElem = vars["cursor"]
+                val cursorStr = if (cursorElem == null || cursorElem is JsonNull) "NULL" else (cursorElem as JsonPrimitive).content
+                observedCursors.add(cursorStr)
+
+                jsonResponse(
+                    req,
+                    """
+                    {
+                      "data": {
+                        "searchFor": {
+                          "channels": {
+                            "cursor": "MjA=",
+                            "edges": [
+                              {
+                                "item": {
+                                  "id": "10",
+                                  "login": "shroud_fan_offline",
+                                  "displayName": "Shroud Fan Offline",
+                                  "description": "Offline fan channel",
+                                  "profileImageURL": "https://static-cdn.jtvnw.net/p1.png",
+                                  "broadcastSettings": { "title": "Last Title", "game": { "name": "VALORANT", "displayName": "VALORANT" } },
+                                  "stream": null
+                                }
+                              },
+                              {
+                                "item": {
+                                  "id": "20",
+                                  "login": "other_live_pro",
+                                  "displayName": "OtherLivePro",
+                                  "description": "",
+                                  "profileImageURL": "https://static-cdn.jtvnw.net/p2.png",
+                                  "broadcastSettings": null,
+                                  "stream": {
+                                    "id": "s20",
+                                    "title": "英雄联盟排位赛",
+                                    "type": "live",
+                                    "viewersCount": 50000,
+                                    "previewImageURL": "https://static-cdn.jtvnw.net/live2.jpg",
+                                    "game": { "name": "League of Legends", "displayName": "League of Legends" }
+                                  }
+                                }
+                              },
+                              {
+                                "item": {
+                                  "id": "30",
+                                  "login": "Shroud",
+                                  "displayName": "shroud",
+                                  "description": "Official shroud",
+                                  "profileImageURL": "https://static-cdn.jtvnw.net/p3.png",
+                                  "broadcastSettings": { "title": "Offline chill", "game": { "name": "Deadlock", "displayName": "Deadlock" } },
+                                  "stream": null
+                                }
+                              }
+                            ]
+                          }
+                        }
+                      }
+                    }
+                    """.trimIndent()
+                )
+            })
+            .build()
+
+        val extractor = TwitchExtractor(httpClient = client)
+        val page1 = extractor.searchRooms("shroud", page = 1).getOrThrow()
+        val page2 = extractor.searchRooms("英雄联盟", page = 2).getOrThrow()
+        val page3 = extractor.searchRooms("英雄联盟", page = 3).getOrThrow()
+        assertEquals(3, page3.size)
+
+        // Page 1 -> null; Page 2 -> Base64("20") == "MjA="; Page 3 -> Base64("40") == "NDA="
+        assertEquals(listOf("NULL", "MjA=", "NDA="), observedCursors.toList())
+
+        // Sorting on page1 (query = "shroud"):
+        // 1st: exact login match "shroud" (pinned to top even when OFFLINE!)
+        // 2nd: LIVE room "other_live_pro"
+        // 3rd: OFFLINE non-exact room "shroud_fan_offline"
+        assertEquals(listOf("shroud", "other_live_pro", "shroud_fan_offline"), page1.map { it.roomId })
+        assertEquals(LiveStatus.OFFLINE, page1[0].status)
+        assertEquals(LiveStatus.LIVE, page1[1].status)
+        assertEquals(LiveStatus.OFFLINE, page1[2].status)
+
+        // Sorting on page2 (query = "英雄联盟", no exact login match): LIVE ahead of OFFLINE
+        assertEquals(LiveStatus.LIVE, page2[0].status)
+        assertEquals("other_live_pro", page2[0].roomId)
+    }
+
+    @Test
+    fun roomDetail_handlesOfflineFallbackRerunMissingUserAndUrlNormalization() = runBlocking {
+        val client = OkHttpClient.Builder()
+            .addInterceptor(Interceptor { chain ->
+                val req = chain.request()
+                val login = (json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!
+                    .jsonObject["login"] as JsonPrimitive).content
+
+                when (login) {
+                    "offline_chan" -> jsonResponse(
+                        req,
+                        """
+                        {
+                          "data": {
+                            "user": {
+                              "id": "777",
+                              "login": "offline_chan",
+                              "displayName": "OfflineStreamer",
+                              "description": "See you tomorrow",
+                              "profileImageURL": "https://static-cdn.jtvnw.net/avatar.png",
+                              "offlineImageURL": "https://static-cdn.jtvnw.net/offline-banner.png",
+                              "broadcastSettings": { "title": "", "game": null },
+                              "lastBroadcast": { "id": "lb1", "title": "Last Night Elden Ring", "game": { "name": "Elden Ring", "displayName": "Elden Ring" } },
+                              "stream": null
+                            }
+                          }
+                        }
+                        """.trimIndent()
+                    )
+                    "rerun_chan" -> jsonResponse(
+                        req,
+                        """
+                        {
+                          "data": {
+                            "user": {
+                              "id": "778",
+                              "login": "rerun_chan",
+                              "displayName": "RerunChannel",
+                              "description": "",
+                              "profileImageURL": "https://static-cdn.jtvnw.net/avatar2.png",
+                              "offlineImageURL": "",
+                              "stream": {
+                                "id": "s_rerun",
+                                "title": "24/7 Classic VOD Rerun",
+                                "type": "rerun",
+                                "viewersCount": 420,
+                                "previewImageURL": "https://static-cdn.jtvnw.net/rerun-640x360.jpg",
+                                "game": { "name": "Retro", "displayName": "Retro" }
+                              }
+                            }
+                          }
+                        }
+                        """.trimIndent()
+                    )
+                    else -> jsonResponse(req, """{"data":{"user":null}}""")
+                }
+            })
+            .build()
+
+        val extractor = TwitchExtractor(httpClient = client)
+
+        val offline = extractor.getRoomDetail("https://player.twitch.tv/?channel=OFFLINE_CHAN&parent=twitch.tv").getOrThrow()
+        assertEquals("offline_chan", offline.roomId)
+        assertEquals(LiveStatus.OFFLINE, offline.status)
+        assertEquals("Last Night Elden Ring", offline.title)
+        assertEquals("https://static-cdn.jtvnw.net/offline-banner.png", offline.coverUrl)
+        assertEquals("Elden Ring", offline.areaName)
+
+        val rerun = extractor.getRoomDetail("https://m.twitch.tv/popout/ReRuN_ChAn/chat").getOrThrow()
+        assertEquals("rerun_chan", rerun.roomId)
+        assertEquals(LiveStatus.REPLAY, rerun.status)
+
+        val missing = extractor.getRoomDetail("ghost_nonexistent_user")
+        assertTrue("Expected failure when user == null", missing.isFailure)
+
+        val invalid = extractor.getRoomDetail("invalid channel name!!!")
+        assertTrue("Expected failure on invalid channel syntax", invalid.isFailure)
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. TwitchHlsMasterParser & resolvePlayableStream 4K/2K/HEVC/AV1/Portrait/Audio
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun hlsMasterParser_sortsUncapped4k2k1080pMultiCodecPortraitAndAudioOnly_andNeverAutoSelectsAudio() {
+        // Deliberately shuffled Master M3U8 covering 4K AV1, 2K HEVC, 1080p120, 1080p60 HEVC/AVC/AV1/transcode,
+        // 900p60, 720p60, 480p, 360p, 160p, Dual-Format Portrait, and audio_only.
+        val masterM3u8 = """
+            #EXTM3U
+            #EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="chunked",NAME="1080p60 (source)",AUTOSELECT=YES,DEFAULT=YES
+            #EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="audio_only",NAME="Audio Only",AUTOSELECT=NO,DEFAULT=NO
+            #EXT-X-STREAM-INF:BANDWIDTH=211109,CODECS="mp4a.40.2",STABLE-VARIANT-ID="audio_only",IVS-NAME="audio_only",IVS-GROUPS="landscape,portrait",IVS-VARIANT-SOURCE="source"
+            https://edge.ttvnw.net/v1/playlist/audio_only.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=6200000,RESOLUTION=1080x1920,CODECS="avc1.64002A,mp4a.40.2",FRAME-RATE=60.000,STABLE-VARIANT-ID="1080p60-portrait",IVS-NAME="1080p60-portrait",IVS-GROUPS="portrait",IVS-VARIANT-SOURCE="source"
+            https://edge.ttvnw.net/v1/playlist/portrait_1080p60_h264.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=5800000,RESOLUTION=1080x1920,CODECS="hev1.1.6.L123.B0,mp4a.40.2",FRAME-RATE=60.000,STABLE-VARIANT-ID="1080p60-portrait",IVS-NAME="1080p60-portrait",IVS-GROUPS="portrait",IVS-VARIANT-SOURCE="source"
+            https://edge.ttvnw.net/v1/playlist/portrait_1080p60_hevc.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=216299,RESOLUTION=284x160,CODECS="avc1.4D400C,mp4a.40.2",FRAME-RATE=30.000,STABLE-VARIANT-ID="160p30",IVS-NAME="160p30",IVS-GROUPS="landscape",IVS-VARIANT-SOURCE="source"
+            https://edge.ttvnw.net/v1/playlist/160p30.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=627900,RESOLUTION=640x360,CODECS="avc1.4D401E,mp4a.40.2",FRAME-RATE=30.000,STABLE-VARIANT-ID="360p30",IVS-NAME="360p30",IVS-GROUPS="landscape",IVS-VARIANT-SOURCE="source"
+            https://edge.ttvnw.net/v1/playlist/360p30.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=1327200,RESOLUTION=852x480,CODECS="avc1.4D401F,mp4a.40.2",FRAME-RATE=30.000,STABLE-VARIANT-ID="480p30",IVS-NAME="480p30",IVS-GROUPS="landscape",IVS-VARIANT-SOURCE="source"
+            https://edge.ttvnw.net/v1/playlist/480p30.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=3322199,RESOLUTION=1280x720,CODECS="avc1.4D4020,mp4a.40.2",FRAME-RATE=60.000,STABLE-VARIANT-ID="720p60",IVS-NAME="720p60",IVS-GROUPS="landscape",IVS-VARIANT-SOURCE="source"
+            https://edge.ttvnw.net/v1/playlist/720p60.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=4800000,RESOLUTION=1600x900,CODECS="avc1.64002A,mp4a.40.2",FRAME-RATE=60.000,STABLE-VARIANT-ID="900p60",IVS-NAME="900p60",IVS-GROUPS="landscape",IVS-VARIANT-SOURCE="transcode"
+            https://edge.ttvnw.net/v1/playlist/900p60.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=6100000,RESOLUTION=1920x1080,CODECS="avc1.64002A,mp4a.40.2",FRAME-RATE=60.000,STABLE-VARIANT-ID="1080p60",IVS-NAME="1080p60",IVS-GROUPS="landscape",IVS-VARIANT-SOURCE="transcode"
+            https://edge.ttvnw.net/v1/playlist/1080p60_transcode.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=6500000,RESOLUTION=1920x1080,CODECS="av01.0.08M.08,mp4a.40.2",FRAME-RATE=60.000,STABLE-VARIANT-ID="1080p60",IVS-NAME="1080p60",IVS-GROUPS="landscape",IVS-VARIANT-SOURCE="source"
+            https://edge.ttvnw.net/v1/playlist/1080p60_av1.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=8400000,RESOLUTION=1920x1080,CODECS="avc1.64002A,mp4a.40.2",FRAME-RATE=60.000,STABLE-VARIANT-ID="1080p60",IVS-NAME="1080p60",IVS-GROUPS="landscape",IVS-VARIANT-SOURCE="source",VIDEO="chunked"
+            https://edge.ttvnw.net/v1/playlist/1080p60_h264_source.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=7600000,RESOLUTION=1920x1080,CODECS="hev1.1.6.L123.B0,mp4a.40.2",FRAME-RATE=59.940,STABLE-VARIANT-ID="1080p60",IVS-NAME="1080p60",IVS-GROUPS="landscape",IVS-VARIANT-SOURCE="source"
+            https://edge.ttvnw.net/v1/playlist/1080p60_hevc_source.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=10500000,RESOLUTION=1920x1080,CODECS="hev1.1.6.L150.B0,mp4a.40.2",FRAME-RATE=120.000,STABLE-VARIANT-ID="1080p120",IVS-NAME="1080p120",IVS-GROUPS="landscape",IVS-VARIANT-SOURCE="source"
+            https://edge.ttvnw.net/v1/playlist/1080p120_hevc.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=11200000,RESOLUTION=2560x1440,CODECS="hvc1.1.6.L150.90,mp4a.40.2",FRAME-RATE=60.000,STABLE-VARIANT-ID="1440p60",IVS-NAME="1440p60",IVS-GROUPS="landscape",IVS-VARIANT-SOURCE="source"
+            https://edge.ttvnw.net/v1/playlist/1440p60_hevc.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=15500000,AVERAGE-BANDWIDTH=14800000,RESOLUTION=3840x2160,CODECS="av01.0.13M.08,mp4a.40.2",FRAME-RATE=60.000,STABLE-VARIANT-ID="2160p60",IVS-NAME="2160p60",IVS-GROUPS="landscape",IVS-VARIANT-SOURCE="source"
+            https://edge.ttvnw.net/v1/playlist/2160p60_av1.m3u8
+        """.trimIndent()
+
+        val parsed = TwitchHlsMasterParser.parse(masterM3u8)
+        assertEquals(15, parsed.variants.size)
+
+        // All quality IDs and display names must be unique
+        assertEquals(15, parsed.qualities.map { it.id }.toSet().size)
+        assertEquals(15, parsed.qualities.map { it.name }.toSet().size)
+
+        val orderedUrls = parsed.variants.map { it.url.substringAfterLast('/') }
+        assertEquals(
+            listOf(
+                "2160p60_av1.m3u8",          // 1. 4K60 AV1 (highest pixel area beats 2K HEVC!)
+                "1440p60_hevc.m3u8",         // 2. 2K60 HEVC
+                "1080p120_hevc.m3u8",        // 3. 1080p120 > 1080p60
+                "1080p60_hevc_source.m3u8",  // 4. 1080p60 source HEVC >= AVC (even though AVC has higher bitrate!)
+                "1080p60_h264_source.m3u8",  // 5. 1080p60 source AVC >= AV1
+                "1080p60_av1.m3u8",          // 6. 1080p60 source AV1 > transcode
+                "1080p60_transcode.m3u8",    // 7. 1080p60 transcode AVC
+                "900p60.m3u8",               // 8. 900p60
+                "720p60.m3u8",               // 9. 720p60
+                "480p30.m3u8",               // 10. 480p
+                "360p30.m3u8",               // 11. 360p
+                "160p30.m3u8",               // 12. 160p
+                "portrait_1080p60_hevc.m3u8",// 13. Dual-format portrait HEVC (strictly after all landscape!)
+                "portrait_1080p60_h264.m3u8",// 14. Dual-format portrait AVC
+                "audio_only.m3u8"            // 15. Audio only strictly last!
+            ),
+            orderedUrls
+        )
+
+        // Verify expected Chinese labels
+        assertEquals("原画 4K60 (AV1)", parsed.qualities[0].name)
+        assertEquals("原画 2K60 (HEVC)", parsed.qualities[1].name)
+        assertEquals("原画 1080p120 (HEVC)", parsed.qualities[2].name)
+        assertEquals("原画 1080p60 (HEVC)", parsed.qualities[3].name)
+        assertEquals("原画 1080p60", parsed.qualities[4].name)
+        assertEquals("原画 1080p60 (AV1)", parsed.qualities[5].name)
+        assertEquals("1080p60", parsed.qualities[6].name)
+        assertEquals("720p60", parsed.qualities[8].name)
+        assertEquals("480p", parsed.qualities[9].name)
+        assertEquals("360p", parsed.qualities[10].name)
+        assertEquals("160p", parsed.qualities[11].name)
+        assertEquals("竖屏 1080p60 (HEVC)", parsed.qualities[12].name)
+        assertEquals("竖屏 1080p60", parsed.qualities[13].name)
+        assertEquals("仅音频", parsed.qualities[14].name)
+        assertEquals("audio_only", parsed.qualities[14].id)
+
+        // Default selection (null or unknown ID) picks 4K60 AV1, NEVER audio_only
+        assertEquals("2160p60_av1.m3u8", parsed.selectVariant(null)!!.url.substringAfterLast('/'))
+        assertEquals("2160p60_av1.m3u8", parsed.selectVariant("nonexistent_id")!!.url.substringAfterLast('/'))
+
+        // Base ID "1080p60" selects exact AVC "1080p60", while "1080p60_hevc" selects HEVC
+        assertEquals("1080p60_hevc_source.m3u8", parsed.selectVariant("1080p60_hevc")!!.url.substringAfterLast('/'))
+        assertEquals("1080p60_h264_source.m3u8", parsed.selectVariant("1080p60")!!.url.substringAfterLast('/'))
+
+        // Only explicit "audio_only" selects audio stream
+        assertEquals("audio_only.m3u8", parsed.selectVariant("audio_only")!!.url.substringAfterLast('/'))
+    }
+
+    @Test
+    fun resolvePlayableStream_cascadesPopoutToEmbedToPersistedQuery_checksTokenRestrictions_andBuildsUsherV2Stream() = runBlocking {
+        val tokenAttempts = CopyOnWriteArrayList<String>()
+        var capturedUsherUrl = ""
+
+        val sampleM3u8 = """
+            #EXTM3U
+            #EXT-X-STREAM-INF:BANDWIDTH=8200000,RESOLUTION=1920x1080,CODECS="hev1.1.6.L123.B0,mp4a.40.2",FRAME-RATE=60.000,STABLE-VARIANT-ID="1080p60",IVS-GROUPS="landscape",IVS-VARIANT-SOURCE="source"
+            https://aps13.playlist.ttvnw.net/v1/playlist/child_1080p60_hevc.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=3300000,RESOLUTION=1280x720,CODECS="avc1.4D4020,mp4a.40.2",FRAME-RATE=60.000,STABLE-VARIANT-ID="720p60",IVS-GROUPS="landscape",IVS-VARIANT-SOURCE="source"
+            https://aps13.playlist.ttvnw.net/v1/playlist/child_720p60.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=211000,CODECS="mp4a.40.2",STABLE-VARIANT-ID="audio_only",IVS-GROUPS="landscape,portrait",IVS-VARIANT-SOURCE="source"
+            https://aps13.playlist.ttvnw.net/v1/playlist/child_audio.m3u8
+        """.trimIndent()
+
+        var scenario = "persisted_fallback"
+
+        val client = OkHttpClient.Builder()
+            .addInterceptor(Interceptor { chain ->
+                val req = chain.request()
+                if (req.url.host == "usher.ttvnw.net") {
+                    capturedUsherUrl = req.url.toString()
+                    return@Interceptor Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(sampleM3u8.toResponseBody("application/vnd.apple.mpegurl".toMediaType()))
+                        .build()
+                }
+
+                val bodyObj = json.parseToJsonElement(readBody(req)).jsonObject
+                val opName = (bodyObj["operationName"] as? JsonPrimitive)?.content.orEmpty()
+                val vars = bodyObj["variables"]!!.jsonObject
+                val playerType = (vars["playerType"] as? JsonPrimitive)?.content.orEmpty()
+                val platform = (vars["platform"] as? JsonPrimitive)?.content.orEmpty()
+
+                if (opName == "PlaybackAccessToken") {
+                    val sha = bodyObj["extensions"]!!.jsonObject["persistedQuery"]!!
+                        .jsonObject["sha256Hash"]!!.let { (it as JsonPrimitive).content }
+                    tokenAttempts.add("PQ:$sha:$playerType:$platform")
+                } else {
+                    tokenAttempts.add("RAW:$playerType:$platform")
+                }
+
+                when (scenario) {
+                    "persisted_fallback" -> {
+                        if (opName != "PlaybackAccessToken") {
+                            jsonResponse(req, """{"data":{"streamPlaybackAccessToken":null}}""")
+                        } else {
+                            val tokVal = """{"channel":"jbottg","expires":1999999999,"authorization":{"forbidden":false,"reason":""},"geoblock_reason":"","private":{"allowed_to_view":true}}"""
+                            val escapedVal = tokVal.replace("\"", "\\\"")
+                            jsonResponse(
+                                req,
+                                """{"data":{"streamPlaybackAccessToken":{"value":"$escapedVal","signature":"abcdef123456"}}}"""
+                            )
+                        }
+                    }
+                    "geoblocked" -> {
+                        val tokVal = """{"channel":"locked","authorization":{"forbidden":true,"reason":"Geo-Blocked"},"geoblock_reason":"COUNTRY_RESTRICTED","private":{"allowed_to_view":true}}"""
+                        val escapedVal = tokVal.replace("\"", "\\\"")
+                        jsonResponse(
+                            req,
+                            """{"data":{"streamPlaybackAccessToken":{"value":"$escapedVal","signature":"sig1"}}}"""
+                        )
+                    }
+                    "sub_only" -> {
+                        val tokVal = """{"channel":"subchan","authorization":{"forbidden":false,"reason":""},"geoblock_reason":"","private":{"allowed_to_view":false}}"""
+                        val escapedVal = tokVal.replace("\"", "\\\"")
+                        jsonResponse(
+                            req,
+                            """{"data":{"streamPlaybackAccessToken":{"value":"$escapedVal","signature":"sig2"}}}"""
+                        )
+                    }
+                    else -> error("Unknown scenario $scenario")
+                }
+            })
+            .build()
+
+        val extractor = TwitchExtractor(httpClient = client)
+
+        // 1) Verify popout -> embed -> PersistedQuery fallback + Usher v2 query params + stream contract
+        val stream = extractor.resolvePlayableStream("jbottg").getOrThrow()
+        assertEquals(
+            listOf(
+                "RAW:popout:web",
+                "RAW:embed:site",
+                "PQ:${TwitchExtractor.PERSISTED_QUERY_PLAYBACK_TOKEN_SHA256}:embed:site"
+            ),
+            tokenAttempts.toList()
+        )
+        assertTrue(capturedUsherUrl.contains("/api/v2/channel/hls/jbottg.m3u8?"))
+        assertTrue(
+            "Usher must receive supported_codecs=av1,h265,h264 (never FourCC)",
+            capturedUsherUrl.contains("supported_codecs=av1,h265,h264")
+        )
+        assertTrue(capturedUsherUrl.contains("multigroup_video=true"))
+        assertTrue(capturedUsherUrl.contains("allow_source=true"))
+        assertTrue(capturedUsherUrl.contains("allow_audio_only=true"))
+        assertTrue(capturedUsherUrl.contains("playlist_include_framerate=true"))
+        assertTrue(capturedUsherUrl.contains("fast_bread=true"))
+
+        assertEquals(StreamFormat.HLS, stream.format)
+        assertNull("expiresAtEpochSec MUST be null to prevent 20-min rebuffer interrupts", stream.expiresAtEpochSec)
+        assertEquals("https://aps13.playlist.ttvnw.net/v1/playlist/child_1080p60_hevc.m3u8", stream.url)
+        assertEquals("1080p60_hevc", stream.currentQuality.id)
+        assertEquals("https://player.twitch.tv/", stream.headers["Referer"])
+        assertEquals("https://player.twitch.tv", stream.headers["Origin"])
+        assertTrue(!stream.headers["User-Agent"].isNullOrBlank())
+
+        // Switch quality to 720p60 and audio_only
+        val stream720 = extractor.resolvePlayableStream("jbottg", preferredQualityId = "720p60").getOrThrow()
+        assertEquals("https://aps13.playlist.ttvnw.net/v1/playlist/child_720p60.m3u8", stream720.url)
+
+        val streamAudio = extractor.resolvePlayableStream("jbottg", preferredQualityId = "audio_only").getOrThrow()
+        assertEquals("https://aps13.playlist.ttvnw.net/v1/playlist/child_audio.m3u8", streamAudio.url)
+
+        // 2) Geoblocked token returns clear Chinese error
+        scenario = "geoblocked"
+        val geoRes = extractor.resolvePlayableStream("locked")
+        assertTrue(geoRes.isFailure)
+        assertTrue(
+            "Expected Chinese geoblock hint, got ${geoRes.exceptionOrNull()?.message}",
+            geoRes.exceptionOrNull()?.message.orEmpty().contains("地区限制")
+        )
+
+        // 3) Subscriber-only (private.allowed_to_view == false) returns clear Chinese error
+        scenario = "sub_only"
+        val subRes = extractor.resolvePlayableStream("subchan")
+        assertTrue(subRes.isFailure)
+        assertTrue(
+            "Expected Chinese subscriber hint, got ${subRes.exceptionOrNull()?.message}",
+            subRes.exceptionOrNull()?.message.orEmpty().contains("订阅")
+        )
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. TwitchIrcCodec & TwitchDanmakuClient Unit + Local WebSocket Tests
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun ircCodec_parsesMultiLineFramesTagEscapesColorsActionBitsSuperChatAndUserNotice() {
+        // Single-pass tag unescape verification (including tricky "\\s" -> "\s", NOT space!)
+        assertEquals("Rasmir X;VIP\\Path", TwitchIrcCodec.unescapeTagValue("Rasmir\\sX\\:VIP\\\\Path"))
+        assertEquals("Semi;Alt\\sLiteral", TwitchIrcCodec.unescapeTagValue("Semi\\;Alt\\\\sLiteral"))
+        assertEquals("NoCrLf", TwitchIrcCodec.unescapeTagValue("No\\rCr\\nLf\r\n"))
+
+        val multiLineFrame = listOf(
+            "PING :tmi.twitch.tv",
+            ":tmi.twitch.tv 366 justinfan12345 #summit1g :End of /NAMES list",
+            "@badge-info=;color=#00FFEC;display-name=Rasmir\\sX;tmi-sent-ts=1797321401123 :rasmirx!rasmirx@rasmirx.tmi.twitch.tv PRIVMSG #summit1g :\u0001ACTION waves to chat!\u0001",
+            "@bits=500;color=;display-name=;tmi-sent-ts=1797321402000 :cheerer99!cheerer99@cheerer99.tmi.twitch.tv PRIVMSG #summit1g :Cheer500 great clutch!",
+            "@color=#9146FF;display-name=SubHero;msg-id=resub;msg-param-cumulative-months=24;system-msg=SubHero\\ssubscribed\\sfor\\s24\\smonths! :tmi.twitch.tv USERNOTICE #summit1g :Love the stream!",
+            "@display-name=RaiderBoss;msg-id=raid;msg-param-displayName=RaiderBoss;msg-param-viewerCount=350;system-msg=350\\sraiders\\sfrom\\sRaiderBoss\\shave\\sjoined! :tmi.twitch.tv USERNOTICE #summit1g"
+        ).joinToString("\r\n") + "\r\n"
+
+        val actions = TwitchIrcCodec.parseFrame(multiLineFrame, targetChannelLogin = "summit1g")
+        assertEquals(6, actions.size)
+
+        // 0: PING -> PONG
+        assertEquals(
+            TwitchIrcCodec.TwitchIrcAction.ReplyPong("PONG :tmi.twitch.tv"),
+            actions[0]
+        )
+        // 1: 366 -> SessionJoined
+        assertEquals(TwitchIrcCodec.TwitchIrcAction.SessionJoined, actions[1])
+
+        // 2: PRIVMSG with unescaped display-name, #00FFEC color, and stripped \u0001ACTION ...\u0001
+        val actionMsg = (actions[2] as TwitchIrcCodec.TwitchIrcAction.ChatDanmaku).message
+        assertEquals("Rasmir X", actionMsg.userName)
+        assertEquals("waves to chat!", actionMsg.content)
+        assertEquals(0x00FFEC, actionMsg.colorRgb)
+        assertEquals(DanmakuType.SCROLL, actionMsg.type)
+        assertNull(actionMsg.priceText)
+        assertEquals(1797321401123L, actionMsg.timestampMs)
+
+        // 3: PRIVMSG with empty display-name (falls back to prefixNick), empty color (0xFFFFFF), bits=500 -> SUPER_CHAT
+        val bitsMsg = (actions[3] as TwitchIrcCodec.TwitchIrcAction.ChatDanmaku).message
+        assertEquals("cheerer99", bitsMsg.userName)
+        assertEquals("Cheer500 great clutch!", bitsMsg.content)
+        assertEquals(0xFFFFFF, bitsMsg.colorRgb)
+        assertEquals(DanmakuType.SUPER_CHAT, bitsMsg.type)
+        assertEquals("500 Bits", bitsMsg.priceText)
+
+        // 4: USERNOTICE resub -> SUPER_CHAT with system-msg + comment
+        val resubMsg = (actions[4] as TwitchIrcCodec.TwitchIrcAction.ChatDanmaku).message
+        assertEquals("SubHero", resubMsg.userName)
+        assertEquals(DanmakuType.SUPER_CHAT, resubMsg.type)
+        assertEquals("Resub ×24", resubMsg.priceText)
+        assertEquals("SubHero subscribed for 24 months!: Love the stream!", resubMsg.content)
+
+        // 5: USERNOTICE raid -> SYSTEM
+        val raidMsg = (actions[5] as TwitchIrcCodec.TwitchIrcAction.ChatDanmaku).message
+        assertEquals("RaiderBoss", raidMsg.userName)
+        assertEquals(DanmakuType.SYSTEM, raidMsg.type)
+        assertEquals("350 raiders from RaiderBoss have joined!", raidMsg.content)
+    }
+
+    @Test
+    fun danmakuClient_completesAnonymousHandshakePongKeepalivePopularityReconnectAndCleanDisconnect() = runBlocking {
+        val handshakeFrames = CopyOnWriteArrayList<String>()
+        val pongSignal = CompletableDeferred<String>()
+        val activePingSignal = CompletableDeferred<String>()
+        val connectionAttempts = AtomicInteger(0)
+
+        ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).use { server ->
+            val wsPort = server.localPort
+            val serverThread = Thread {
+                try {
+                    // Connection #1: drops right after ROOMSTATE to verify exponential backoff reconnect
+                    server.accept().use { sock1 ->
+                        connectionAttempts.incrementAndGet()
+                        sock1.soTimeout = 4_000
+                        performWsServerHandshake(sock1.getInputStream(), sock1.getOutputStream())
+                        repeat(4) {
+                            readClientTextFrame(sock1.getInputStream())?.let { handshakeFrames.add(it) }
+                        }
+                        writeServerTextFrame(
+                            sock1.getOutputStream(),
+                            "@room-id=123 :tmi.twitch.tv ROOMSTATE #caedrel\r\n"
+                        )
+                        // Abruptly close socket #1 to trigger client reconnect
+                    }
+
+                    // Connection #2: full session with PING -> PONG, multi-line PRIVMSG, and active keepalive PING
+                    server.accept().use { sock2 ->
+                        connectionAttempts.incrementAndGet()
+                        sock2.soTimeout = 5_000
+                        val input = sock2.getInputStream()
+                        val output = sock2.getOutputStream()
+                        performWsServerHandshake(input, output)
+
+                        val conn2Handshake = ArrayList<String>(4)
+                        repeat(4) {
+                            readClientTextFrame(input)?.let { conn2Handshake.add(it) }
+                        }
+
+                        writeServerTextFrame(
+                            output,
+                            ":tmi.twitch.tv 366 ${conn2Handshake[2].removePrefix("NICK ")} #caedrel :End of /NAMES list\r\n" +
+                                "PING :tmi.twitch.tv\r\n" +
+                                "@color=#FF5500;display-name=LeagueFan :leaguefan!leaguefan@leaguefan.tmi.twitch.tv PRIVMSG #caedrel :GGWP T1!\r\n"
+                        )
+
+                        // Read client's PONG reply and active keepalive PING
+                        val deadline = System.currentTimeMillis() + 4_000L
+                        while (System.currentTimeMillis() < deadline && (!pongSignal.isCompleted || !activePingSignal.isCompleted)) {
+                            val frame = readClientTextFrame(input) ?: break
+                            if (frame.startsWith("PONG")) {
+                                pongSignal.complete(frame)
+                            } else if (frame.startsWith("PING")) {
+                                activePingSignal.complete(frame)
+                            }
+                        }
+
+                        // Wait until client disconnects
+                        while (readClientTextFrame(input) != null) {
+                            // drain
+                        }
+                    }
+                } catch (_: Throwable) {
+                }
+            }.apply {
+                isDaemon = true
+                start()
+            }
+
+            val wsAndGqlHttpClient = OkHttpClient.Builder()
+                .addInterceptor(Interceptor { chain ->
+                    val req = chain.request()
+                    if (req.url.host == "127.0.0.1") {
+                        return@Interceptor chain.proceed(req)
+                    }
+                    // Mock 45s viewerCount GQL query
+                    jsonResponse(req, """{"data":{"user":{"stream":{"viewersCount":67890}}}}""")
+                })
+                .build()
+
+            val extractor = TwitchExtractor(
+                httpClient = wsAndGqlHttpClient,
+                ircWsUrl = "ws://127.0.0.1:$wsPort"
+            )
+            val room = LiveRoom(
+                platform = Platform.TWITCH,
+                roomId = "Caedrel",
+                realRoomId = "Caedrel",
+                title = "LCK Watchparty",
+                streamerName = "Caedrel"
+            )
+
+            val client = TwitchDanmakuClient(
+                room = room,
+                extractor = extractor,
+                httpClient = wsAndGqlHttpClient,
+                ircWsUrl = "ws://127.0.0.1:$wsPort",
+                heartbeatIntervalMs = 120L,
+                popularityPollIntervalMs = 150L,
+                initialBackoffMs = 80L,
+                maxBackoffMs = 300L
+            )
+
+            val connectedCount = AtomicInteger(0)
+            val popularityDeferred = CompletableDeferred<Long>()
+            val chatDeferred = CompletableDeferred<DanmakuEvent.Message>()
+            val disconnectedDeferred = CompletableDeferred<Boolean>()
+
+            val collectJob = launch(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
+                client.events.collect { ev ->
+                    when (ev) {
+                        is DanmakuEvent.Connected -> connectedCount.incrementAndGet()
+                        is DanmakuEvent.Popularity -> popularityDeferred.complete(ev.count)
+                        is DanmakuEvent.Message -> chatDeferred.complete(ev)
+                        is DanmakuEvent.Disconnected -> disconnectedDeferred.complete(true)
+                        else -> Unit
+                    }
+                }
+            }
+
+            try {
+                client.connect()
+
+                val chatEv = withTimeoutOrNull(5_000L) { chatDeferred.await() }
+                assertNotNull("Expected live PRIVMSG after reconnect", chatEv)
+                assertEquals("LeagueFan", chatEv!!.message.userName)
+                assertEquals("GGWP T1!", chatEv.message.content)
+                assertEquals(0xFF5500, chatEv.message.colorRgb)
+
+                assertEquals("PONG :tmi.twitch.tv", withTimeoutOrNull(3_000L) { pongSignal.await() })
+                assertEquals("PING :purestream", withTimeoutOrNull(3_000L) { activePingSignal.await() })
+                assertEquals(67890L, withTimeoutOrNull(3_000L) { popularityDeferred.await() })
+                assertTrue("Expected reconnect to establish 2nd connection", connectionAttempts.get() >= 2)
+                assertTrue("Expected Connected event emitted", connectedCount.get() >= 1)
+
+                // Verify exact 4-step anonymous handshake order
+                assertEquals("CAP REQ :twitch.tv/tags twitch.tv/commands", handshakeFrames[0])
+                assertEquals("PASS SCHMOOPIIE", handshakeFrames[1])
+                assertTrue(
+                    "Expected NICK justinfan<5 digits>, got ${handshakeFrames[2]}",
+                    handshakeFrames[2].matches(Regex("^NICK justinfan\\d{5}$"))
+                )
+                assertEquals("JOIN #caedrel", handshakeFrames[3])
+            } finally {
+                client.disconnect()
+                assertEquals(true, withTimeoutOrNull(2_000L) { disconnectedDeferred.await() })
+                assertFalse("Client CoroutineScope must stop immediately without leaking", client.isScopeActiveForTest)
+                val attemptsAfterDisconnect = connectionAttempts.get()
+                delay(200L)
+                assertEquals("No reconnect attempts may occur after disconnect()", attemptsAfterDisconnect, connectionAttempts.get())
+                collectJob.cancel()
+                serverThread.join(2_000L)
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Local HTTP & RFC 6455 WebSocket Test Helpers
+    // -------------------------------------------------------------------------
+
+    private fun readBody(req: Request): String {
+        val buf = Buffer()
+        req.body?.writeTo(buf)
+        return buf.readUtf8()
+    }
+
+    private fun jsonResponse(req: Request, body: String, code: Int = 200): Response =
+        Response.Builder()
+            .request(req)
+            .protocol(Protocol.HTTP_1_1)
+            .code(code)
+            .message(if (code == 200) "OK" else "Error")
+            .body(body.toResponseBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+
+    private fun performWsServerHandshake(input: InputStream, output: OutputStream) {
+        val reader = BufferedReader(InputStreamReader(input, StandardCharsets.US_ASCII))
+        var wsKey = ""
+        while (true) {
+            val line = reader.readLine() ?: throw EOFException("EOF during WS HTTP upgrade")
+            if (line.isEmpty()) break
+            if (line.startsWith("Sec-WebSocket-Key:", ignoreCase = true)) {
+                wsKey = line.substringAfter(':').trim()
+            }
+        }
+        val acceptSha1 = MessageDigest.getInstance("SHA-1").digest(
+            "${wsKey}258EAFA5-E914-47DA-95CA-C5AB0DC85B11".toByteArray(StandardCharsets.US_ASCII)
+        )
+        val acceptB64 = Base64.getEncoder().encodeToString(acceptSha1)
+        val resp = "HTTP/1.1 101 Switching Protocols\r\n" +
+            "Upgrade: websocket\r\n" +
+            "Connection: Upgrade\r\n" +
+            "Sec-WebSocket-Accept: $acceptB64\r\n\r\n"
+        output.write(resp.toByteArray(StandardCharsets.US_ASCII))
+        output.flush()
+    }
+
+    private fun readClientTextFrame(input: InputStream): String? {
+        val b0 = input.read()
+        if (b0 < 0) return null
+        val opcode = b0 and 0x0F
+        if (opcode == 0x8) return null // CLOSE frame
+        val b1 = input.read()
+        if (b1 < 0) return null
+        val masked = (b1 and 0x80) != 0
+        var length = b1 and 0x7F
+        if (length == 126) {
+            length = ((input.read() and 0xFF) shl 8) or (input.read() and 0xFF)
+        } else if (length == 127) {
+            var len64 = 0L
+            repeat(8) { len64 = (len64 shl 8) or (input.read().toLong() and 0xFFL) }
+            length = len64.toInt()
+        }
+        val maskKey = if (masked) ByteArray(4) { input.read().toByte() } else null
+        val payload = ByteArray(length)
+        var offset = 0
+        while (offset < length) {
+            val r = input.read(payload, offset, length - offset)
+            if (r < 0) return null
+            offset += r
+        }
+        if (maskKey != null) {
+            for (i in payload.indices) {
+                payload[i] = (payload[i].toInt() xor maskKey[i % 4].toInt()).toByte()
+            }
+        }
+        return if (opcode == 0x1) String(payload, StandardCharsets.UTF_8) else ""
+    }
+
+    private fun writeServerTextFrame(output: OutputStream, text: String) {
+        val bytes = text.toByteArray(StandardCharsets.UTF_8)
+        output.write(0x81) // FIN + TEXT
+        when {
+            bytes.size < 126 -> output.write(bytes.size)
+            bytes.size <= 0xFFFF -> {
+                output.write(126)
+                output.write((bytes.size ushr 8) and 0xFF)
+                output.write(bytes.size and 0xFF)
+            }
+            else -> error("Frame too large for test helper")
+        }
+        output.write(bytes)
+        output.flush()
+    }
+}

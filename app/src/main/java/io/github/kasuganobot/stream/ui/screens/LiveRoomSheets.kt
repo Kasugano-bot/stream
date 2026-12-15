@@ -307,6 +307,7 @@ private fun BoundQualityAuthExpiredPromptCard(
     platform: Platform,
     onClickRelogin: () -> Unit
 ) {
+    if (!platform.supportsAccountLogin) return
     val hasExpiredFlow = remember(bridge, platform) {
         bridge.platformAuthHealth
             .map { it[platform]?.hasExpiredAlert == true }

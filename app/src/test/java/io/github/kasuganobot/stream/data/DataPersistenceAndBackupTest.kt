@@ -7,23 +7,33 @@ import io.github.kasuganobot.stream.core.model.AppPreferences
 import io.github.kasuganobot.stream.core.model.DanmakuConfig
 import io.github.kasuganobot.stream.core.model.DecodeMode
 import io.github.kasuganobot.stream.core.model.LiveCategory
+import io.github.kasuganobot.stream.core.model.LiveCategoryGroup
 import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.LiveStatus
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.PlatformAuthHealth
 import io.github.kasuganobot.stream.core.model.PlatformAuthStatus
+import io.github.kasuganobot.stream.core.model.PlayableStream
 import io.github.kasuganobot.stream.core.model.RecordedVideoItem
 import io.github.kasuganobot.stream.core.model.ThemeModePreference
+import io.github.kasuganobot.stream.core.platform.DanmakuClient
+import io.github.kasuganobot.stream.core.platform.LivePlatformExtractor
+import io.github.kasuganobot.stream.core.platform.LivePlatformRegistry
 import io.github.kasuganobot.stream.core.platform.PlatformAuthAnomaly
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.currentTime
+import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -647,5 +657,179 @@ class DataPersistenceAndBackupTest {
         assertEquals(Platform.DOUYIN, anomaly.platform)
         assertEquals("sessionid=expired_dy", anomaly.failedCookie)
         assertEquals("HTTP 401 guest fallback", anomaly.reason)
+    }
+
+    @Test
+    fun `AppPreferencesRepository isolates login-free Twitch and Kick platforms from cookies authHealth and anomaly alerts`() = runBlocking {
+        val dsFile = File(tempFolder.root, "login_free_isolation.preferences_pb")
+        val rawStore = PreferenceDataStoreFactory.create(scope = dsScope) { dsFile }
+
+        // Seed dirty historical cookies & EXPIRED/INVALID_FORMAT health records for Twitch & Kick alongside valid Bilibili
+        rawStore.edit { prefs ->
+            prefs[AppPreferencesRepository.KEY_PLATFORM_COOKIES] =
+                """{"bilibili":"SESSDATA=bili_ok; DedeUserID=7","twitch":"auth-token=dirty_twitch","kick":"session_token=dirty_kick"}"""
+            prefs[AppPreferencesRepository.KEY_PLATFORM_AUTH_HEALTH] =
+                """{
+                    "bilibili":{"platform":"BILIBILI","status":"VALID","accountName":"BiliTester","accountId":"7"},
+                    "twitch":{"platform":"TWITCH","status":"EXPIRED","accountName":"DirtyTw","statusMessage":"expired"},
+                    "kick":{"platform":"KICK","status":"INVALID_FORMAT","accountName":"DirtyKk","statusMessage":"invalid"}
+                }""".trimIndent()
+        }
+
+        val repo = AppPreferencesRepository(dataStore = rawStore, scope = dsScope)
+        repo.awaitLoaded()
+
+        // 1. decodeCookies & decodeAuthHealth filter out supportsAccountLogin == false platforms
+        assertEquals(mapOf(Platform.BILIBILI to "SESSDATA=bili_ok; DedeUserID=7"), repo.cookiesFlow.value)
+        assertEquals("", repo.getCookie(Platform.TWITCH))
+        assertEquals("", repo.getCookie(Platform.KICK))
+        assertEquals("SESSDATA=bili_ok; DedeUserID=7", repo.getCookie(Platform.BILIBILI))
+
+        // 2. buildCompleteAuthHealthMap includes all Platform.entries keys with NOT_LOGGED_IN and hasExpiredAlert == false for Twitch/Kick
+        val healthMap = repo.authHealthFlow.value
+        assertEquals(Platform.entries.toSet(), healthMap.keys)
+        for (platform in listOf(Platform.TWITCH, Platform.KICK)) {
+            val health = healthMap.getValue(platform)
+            assertEquals(PlatformAuthHealth(platform = platform, status = PlatformAuthStatus.NOT_LOGGED_IN), health)
+            assertFalse(health.hasExpiredAlert)
+            assertEquals(health, repo.getAuthHealth(platform))
+        }
+        assertEquals(PlatformAuthStatus.VALID, healthMap.getValue(Platform.BILIBILI).status)
+
+        // 3. setCookie, updateCookieIfMatch, updateAuthHealth, clearCookie, and notifyAuthAnomaly safely short-circuit
+        repo.setCookie(Platform.TWITCH, "auth-token=should_be_ignored")
+        repo.setCookie(Platform.KICK, "session_token=should_be_ignored")
+        assertFalse(repo.updateCookieIfMatch(Platform.TWITCH, "", "auth-token=cas_ignored"))
+        assertFalse(repo.updateCookieIfMatch(Platform.KICK, "session_token=dirty_kick", "session_token=cas_ignored"))
+        repo.updateAuthHealth(Platform.TWITCH) {
+            it.copy(status = PlatformAuthStatus.EXPIRED, accountName = "ShouldNeverApply")
+        }
+        repo.updateAuthHealth(Platform.KICK, expectedCookie = "") {
+            it.copy(status = PlatformAuthStatus.VALID, accountName = "ShouldNeverApply")
+        }
+        repo.clearCookie(Platform.TWITCH)
+
+        assertEquals("", repo.getCookie(Platform.TWITCH))
+        assertEquals("", repo.getCookie(Platform.KICK))
+        assertEquals(
+            PlatformAuthHealth(platform = Platform.TWITCH, status = PlatformAuthStatus.NOT_LOGGED_IN),
+            repo.getAuthHealth(Platform.TWITCH)
+        )
+        assertEquals(
+            PlatformAuthHealth(platform = Platform.KICK, status = PlatformAuthStatus.NOT_LOGGED_IN),
+            repo.getAuthHealth(Platform.KICK)
+        )
+        assertFalse(repo.authHealthFlow.value.values.any { !it.platform.supportsAccountLogin && it.hasExpiredAlert })
+
+        // Direct buildCompleteAuthHealthMap call with dirty maps must also neutralize login-free platforms
+        val directBuilt = AppPreferencesRepository.buildCompleteAuthHealthMap(
+            cookies = mapOf(Platform.TWITCH to "dirty", Platform.KICK to "dirty"),
+            durableHealth = mapOf(
+                Platform.TWITCH to PlatformAuthHealth(Platform.TWITCH, PlatformAuthStatus.EXPIRED),
+                Platform.KICK to PlatformAuthHealth(Platform.KICK, PlatformAuthStatus.VERIFYING)
+            ),
+            verifying = mapOf(
+                Platform.TWITCH to PlatformAuthHealth(Platform.TWITCH, PlatformAuthStatus.VERIFYING)
+            )
+        )
+        assertEquals(Platform.entries.toSet(), directBuilt.keys)
+        assertEquals(PlatformAuthStatus.NOT_LOGGED_IN, directBuilt.getValue(Platform.TWITCH).status)
+        assertEquals(PlatformAuthStatus.NOT_LOGGED_IN, directBuilt.getValue(Platform.KICK).status)
+
+        // notifyAuthAnomaly must ignore Twitch/Kick and only emit login-supported platforms
+        val nextAnomaly = async(start = CoroutineStart.UNDISPATCHED) {
+            repo.authAnomalyEvents.first()
+        }
+        repo.notifyAuthAnomaly(Platform.TWITCH, "auth-token=tw", "HTTP 401")
+        repo.notifyAuthAnomaly(Platform.KICK, "session_token=kk", "HTTP 403")
+        repo.notifyAuthAnomaly(Platform.BILIBILI, "SESSDATA=bili_expired", "code=-101")
+        val emitted = nextAnomaly.await()
+        assertEquals(Platform.BILIBILI, emitted.platform)
+        assertEquals("SESSDATA=bili_expired", emitted.failedCookie)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `LivePlatformRegistry bounds getAggregatedPopularRooms and searchAllPlatforms to 6000ms per platform`() = runTest {
+        fun stubExtractor(
+            platform: Platform,
+            delayMs: Long,
+            roomId: String,
+            shouldThrow: Boolean = false
+        ): LivePlatformExtractor = object : LivePlatformExtractor {
+            override val platform: Platform = platform
+            override suspend fun getPopularRooms(page: Int): Result<List<LiveRoom>> {
+                delay(delayMs)
+                if (shouldThrow) throw IllegalStateException("Network unreachable for ${platform.id}")
+                return Result.success(
+                    listOf(
+                        LiveRoom(
+                            platform = platform,
+                            roomId = roomId,
+                            title = "${platform.displayName} Popular",
+                            streamerName = "Anchor_${platform.id}"
+                        )
+                    )
+                )
+            }
+
+            override suspend fun getCategories(): Result<List<LiveCategoryGroup>> = Result.success(emptyList())
+            override suspend fun getCategoryRooms(category: LiveCategory, page: Int): Result<List<LiveRoom>> =
+                Result.success(emptyList())
+
+            override suspend fun searchRooms(keyword: String, page: Int): Result<List<LiveRoom>> {
+                delay(delayMs)
+                if (shouldThrow) throw IllegalStateException("Search unreachable for ${platform.id}")
+                return Result.success(
+                    listOf(
+                        LiveRoom(
+                            platform = platform,
+                            roomId = roomId,
+                            title = "$keyword on ${platform.displayName}",
+                            streamerName = "Anchor_${platform.id}"
+                        )
+                    )
+                )
+            }
+
+            override suspend fun getRoomDetail(roomId: String): Result<LiveRoom> =
+                Result.failure(UnsupportedOperationException())
+
+            override suspend fun resolvePlayableStream(
+                roomId: String,
+                preferredQualityId: String?,
+                preferredLineId: String?
+            ): Result<PlayableStream> = Result.failure(UnsupportedOperationException())
+
+            override fun createDanmakuClient(room: LiveRoom): DanmakuClient = object : DanmakuClient {
+                override val events = emptyFlow<io.github.kasuganobot.stream.core.model.DanmakuEvent>()
+                override fun connect() = Unit
+                override fun disconnect() = Unit
+            }
+        }
+
+        val registry = LivePlatformRegistry(
+            listOf(
+                stubExtractor(Platform.BILIBILI, delayMs = 120L, roomId = "6"),
+                stubExtractor(Platform.KICK, delayMs = 250L, roomId = "xqc"),
+                stubExtractor(Platform.TWITCH, delayMs = 12_000L, roomId = "shroud"), // hangs 12s (> 6s budget)
+                stubExtractor(Platform.HUYA, delayMs = 80L, roomId = "lpl", shouldThrow = true)
+            )
+        )
+
+        val startPopular = currentTime
+        val popular = registry.getAggregatedPopularRooms(page = 1)
+        val elapsedPopular = currentTime - startPopular
+        assertEquals(6_000L, elapsedPopular)
+        assertEquals(listOf("bilibili:6", "kick:xqc"), popular.map { it.uniqueKey })
+
+        val startSearch = currentTime
+        val searched = registry.searchAllPlatforms(keyword = "esports", page = 1)
+        val elapsedSearch = currentTime - startSearch
+        assertEquals(6_000L, elapsedSearch)
+        assertEquals(listOf("6"), searched.getValue(Platform.BILIBILI).map { it.roomId })
+        assertEquals(listOf("xqc"), searched.getValue(Platform.KICK).map { it.roomId })
+        assertTrue(searched.getValue(Platform.TWITCH).isEmpty())
+        assertTrue(searched.getValue(Platform.HUYA).isEmpty())
     }
 }

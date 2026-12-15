@@ -1,8 +1,8 @@
 # PureStream · 流光直播
 
 <p align="center">
-  <strong>面向 Android 17 (API 37.2) 原生打造的超轻量、高刷、零广告五合一聚合直播客户端</strong><br/>
-  <sub>哔哩哔哩 (Bilibili) · 虎牙直播 (Huya) · 斗鱼直播 (Douyu) · 抖音直播 (Douyin) · 快手直播 (Kuaishou) ｜ Material 3 Expressive 1.5.0 ｜ ~6.1 MB 纯 Kotlin R8 架构</sub>
+  <strong>面向 Android 17 (API 37.2) 原生打造的超轻量、高刷、零广告七合一聚合直播客户端</strong><br/>
+  <sub>哔哩哔哩 (Bilibili) · 虎牙直播 (Huya) · 斗鱼直播 (Douyu) · 抖音直播 (Douyin) · 快手直播 (Kuaishou) · Twitch · Kick ｜ Material 3 Expressive 1.5.0 ｜ ~6.3 MB 纯 Kotlin R8 架构</sub>
 </p>
 
 <p align="center">
@@ -11,7 +11,7 @@
   <img alt="Kotlin 2.5" src="https://img.shields.io/badge/Kotlin-2.5.0-7F52FF?logo=kotlin&logoColor=white" />
   <img alt="Compose M3 Expressive" src="https://img.shields.io/badge/Material_3_Expressive-1.5.0-0061A4?logo=jetpackcompose&logoColor=white" />
   <img alt="Media3 1.11.1" src="https://img.shields.io/badge/Media3-1.11.1-FF6F00" />
-  <img alt="APK Size ~6.1MB" src="https://img.shields.io/badge/Release_APK-~6.1_MB-00BFA5" />
+  <img alt="APK Size ~6.3MB" src="https://img.shields.io/badge/Release_APK-~6.3_MB-00BFA5" />
   <img alt="16KB Page Size" src="https://img.shields.io/badge/Page_Size-16_KB_Compliant-6200EA" />
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/License-MIT-blue.svg" /></a>
 </p>
@@ -20,9 +20,9 @@
 
 ## 项目简介
 
-**PureStream (`流光直播`)** 是一款专为现代 Android 设备设计的开源多平台直播聚合播放器。项目直接面向最新的 **Android 17 (API 37.2)** 与 **Jetpack Compose Material 3 Expressive (`1.5.0`)** 规范构建，在 **零广告、零后台追踪、零臃肿原生依赖** 的前提下，将 **哔哩哔哩、虎牙直播、斗鱼直播、抖音直播、快手直播** 五大主流直播平台的实时看播、120Hz 满帧精灵弹幕、多线路无感切换、长时不断流续期与无损直播录像融于一体。
+**PureStream (`流光直播`)** 是一款专为现代 Android 设备设计的开源多平台直播聚合播放器。项目直接面向最新的 **Android 17 (API 37.2)** 与 **Jetpack Compose Material 3 Expressive (`1.5.0`)** 规范构建，在 **零广告、零后台追踪、零臃肿原生依赖** 的前提下，将 **哔哩哔哩、虎牙直播、斗鱼直播、抖音直播、快手直播、Twitch、Kick** 海内外七大主流直播平台的实时看播、120Hz 满帧精灵弹幕、多线路无感切换、长时不断流续期与无损直播录像融于一体。
 
-得益于纯 Kotlin 零依赖实现的 Protobuf 线格式编解码器、抖音国密 SM3 `ABogusV2` 与 40 行 WebSocket 签名、快手双引擎弹幕与平衡括号 SSR 解析、腾讯 JCE/Tars 编解码器、斗鱼 2026 白盒密钥 MD5 签名链、B 站动态 WBI/`w_webid` 令牌绑定以及进程内 FLV 标签关键帧拼接器，开启 R8 混淆与资源压缩后的五平台全功能 Release 安装包体积仅 **~6.1 MB**。
+得益于纯 Kotlin 零依赖实现的 Protobuf 线格式编解码器、抖音国密 SM3 `ABogusV2` 与 40 行 WebSocket 签名、快手双引擎弹幕与平衡括号 SSR 解析、Twitch 免 `Client-Integrity` GQL + `usher/v2` 多编码原画与 IRCv3 弹幕、Kick AWS IVS 无损原画与 2026 动态协商 Pusher 弹幕、腾讯 JCE/Tars 编解码器、斗鱼 2026 白盒密钥 MD5 签名链、B 站动态 WBI/`w_webid` 令牌绑定以及进程内 FLV 标签关键帧拼接器，开启 R8 混淆与资源压缩后的七平台全功能 Release 安装包体积仅 **~6.3 MB**。
 
 > 深入阅读底层协议与多媒体管线设计请参阅：[**架构设计与 2026 协议工程白皮书 (`docs/ARCHITECTURE.md`)**](docs/ARCHITECTURE.md) ｜ 版本演进记录请参阅：[**更新日志 (`CHANGELOG.md`)**](CHANGELOG.md)。
 
@@ -36,8 +36,8 @@
   彻底摒弃嵌入式 JavaScript 引擎（QuickJS / V8）、重型 Protobuf 运行库与数十 MB 的第三方播放器 SDK，全套签名与二进制协议栈均由纯 Kotlin 编写，启动迅速、内存占用极低。
 - **16 KB 内存页大小 & 120Hz LTPO 高刷原生支持**
   配置 `useLegacyPackaging = false` 完全符合 Android 17 **16 KB Page Size** 硬件规范；支持 **120Hz / 144Hz / 165Hz LTPO 高刷新率显示投票**，全屏无弹幕沉浸观看时自动无闪烁回落 60Hz 降温省电。
-- **B 站 / 虎牙 / 斗鱼 / 抖音 / 快手 五大平台深度聚合**
-  提供五平台交错「精选聚合」流、全品类分区浏览、全网跨平台并发搜索、`Semaphore(6)` 有界并发关注状态刷新（置顶优先 -> 直播中 -> 轮播 -> 未开播），以及粘贴 App 分享口令短链或快捷指令一键直达直播间（如 `https://v.douyin.com/...`、`https://v.kuaishou.com/...`、`https://live.bilibili.com/6`、`抖音 954422906607`、`快手 jiutianhu`、`虎牙 lpl`、`douyu:9999`）。
+- **B 站 / 虎牙 / 斗鱼 / 抖音 / 快手 / Twitch / Kick 海内外七大平台深度聚合**
+  提供七平台交错「精选聚合」流（内置 6 秒单平台网络超时隔离）、全品类分区浏览、全网跨平台并发搜索、`Semaphore(6)` 有界并发关注状态刷新（置顶优先 -> 直播中 -> 轮播 -> 未开播），以及粘贴 App 分享口令短链或快捷指令一键直达直播间（如 `https://www.twitch.tv/shroud`、`https://kick.com/xqc`、`https://v.douyin.com/...`、`https://v.kuaishou.com/...`、`https://live.bilibili.com/6`、`twitch shroud`、`kick xqc`、`抖音 954422906607`、`快手 jiutianhu`、`虎牙 lpl`、`douyu:9999`）。Twitch 与 Kick 全程 **100% 免登录**直享不封顶物理最高原画（含 `usher/v2` `av1,h265,h264` 多编码原画与 AWS IVS `chunked` 无损原画）、全网搜索与实时彩色弹幕，应用内自动隐藏冗余登录入口保持界面纯净。
 - **硬件解码默认优先 + 软件解码兼容回退 + 零残影同帧合成**
   自定义 Media3 `AdaptiveDecodeCodecSelector` 默认优先调度芯片硬件加速解码器（零拷贝输出至 GPU `SurfaceTexture` / `TextureView`，与 Compose `RenderNode` 同帧合成，彻底杜绝 `SurfaceView` 退场画面残影）；当遇到特殊编码流或设备硬解异常时，自动无感回退至现代 Codec2 软件解码器（`c2.android.avc/hevc.decoder`），同时支持在直播间内一键手动切换软/硬解并实时显示当前激活的解码器名称。
 - **120fps 满帧无碰撞弹幕（支持区域与不透明度实时调节）**

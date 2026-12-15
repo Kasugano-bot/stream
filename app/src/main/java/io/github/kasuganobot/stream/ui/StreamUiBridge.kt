@@ -290,7 +290,7 @@ interface StreamUiBridge {
         force: Boolean = true
     ): Map<Platform, PlatformAuthHealth> = platformAuthHealth.value
 
-    fun supportsQrLogin(platform: Platform): Boolean = true
+    fun supportsQrLogin(platform: Platform): Boolean = platform.supportsAccountLogin
     suspend fun createQrLoginSession(platform: Platform): Result<QrLoginSession>
     suspend fun pollQrLoginSession(platform: Platform, session: QrLoginSession): Result<QrPollStatus>
 
@@ -369,13 +369,14 @@ class PreviewStreamUiBridge(
         )
 
     override suspend fun fetchRoomDetail(platform: Platform, roomId: String): Result<LiveRoom> {
-        val found = exploreRooms.firstOrNull { it.platform == platform && it.roomId == roomId }
-            ?: LiveRoom(
-                platform = platform,
-                roomId = roomId,
-                title = "${platform.displayName} #$roomId",
-                streamerName = "主播 $roomId"
-            )
+        val found = exploreRooms.firstOrNull {
+            it.platform == platform && it.roomId.equals(roomId, ignoreCase = true)
+        } ?: LiveRoom(
+            platform = platform,
+            roomId = roomId,
+            title = "${platform.displayName} #$roomId",
+            streamerName = "主播 $roomId"
+        )
         return Result.success(found)
     }
 
@@ -384,7 +385,7 @@ class PreviewStreamUiBridge(
 
     override fun toggleFollow(room: LiveRoom) {
         val current = followedRooms.value.toMutableList()
-        val idx = current.indexOfFirst { it.uniqueKey == room.uniqueKey }
+        val idx = current.indexOfFirst { it.uniqueKey.equals(room.uniqueKey, ignoreCase = true) }
         if (idx >= 0) {
             current.removeAt(idx)
         } else {
@@ -395,7 +396,11 @@ class PreviewStreamUiBridge(
 
     override fun togglePinRoom(platform: Platform, roomId: String) {
         followedRooms.value = followedRooms.value.map {
-            if (it.platform == platform && it.roomId == roomId) it.copy(isPinned = !it.isPinned) else it
+            if (it.platform == platform && it.roomId.equals(roomId, ignoreCase = true)) {
+                it.copy(isPinned = !it.isPinned)
+            } else {
+                it
+            }
         }.sortedWith(compareByDescending<LiveRoom> { it.isPinned }.thenBy { it.status.ordinal })
     }
 
@@ -511,6 +516,7 @@ class PreviewStreamUiBridge(
     }
 
     override suspend fun savePlatformCookie(platform: Platform, cookie: String) {
+        if (!platform.supportsAccountLogin) return
         val trimmed = cookie.trim()
         if (trimmed.isEmpty()) {
             clearPlatformCookie(platform)
@@ -543,6 +549,9 @@ class PreviewStreamUiBridge(
         platform: Platform,
         force: Boolean
     ): PlatformAuthHealth {
+        if (!platform.supportsAccountLogin) {
+            return PlatformAuthHealth(platform = platform, status = PlatformAuthStatus.NOT_LOGGED_IN)
+        }
         val cookie = platformCookies.value[platform].orEmpty().trim()
         val now = System.currentTimeMillis()
         val existing = platformAuthHealth.value[platform]
@@ -568,7 +577,7 @@ class PreviewStreamUiBridge(
     override suspend fun verifyAllPlatformSessions(
         force: Boolean
     ): Map<Platform, PlatformAuthHealth> {
-        for (p in Platform.entries) {
+        for (p in Platform.loginSupportedEntries) {
             if (!platformCookies.value[p].isNullOrBlank()) {
                 verifyPlatformSession(p, force = force)
             }

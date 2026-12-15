@@ -1,5 +1,6 @@
 package io.github.kasuganobot.stream.recorder
 
+import java.util.Locale
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 /**
@@ -33,20 +34,58 @@ object HlsPlaylistParser {
         val byteRange: HlsByteRange? = null
     )
 
+    private val VIDEO_CODEC_TOKENS = listOf(
+        "avc", "hev", "hvc", "av01", "vp09", "vp08", "vp9", "dvh1", "dvhe"
+    )
+
     data class HlsVariantStream(
         val url: String,
         val bandwidth: Long,
         val resolution: String? = null,
-        val codecs: String? = null
-    )
+        val codecs: String? = null,
+        val videoGroupId: String? = null
+    ) {
+        val hasVideoCodec: Boolean
+            get() {
+                val c = codecs?.lowercase(Locale.US)?.trim().orEmpty()
+                if (c.isEmpty()) return false
+                return VIDEO_CODEC_TOKENS.any { token -> c.contains(token) }
+            }
+
+        val pixelCount: Long
+            get() {
+                val res = resolution?.trim().orEmpty()
+                val xIdx = res.indexOf('x', ignoreCase = true)
+                if (xIdx <= 0 || xIdx >= res.length - 1) return 0L
+                val w = res.substring(0, xIdx).trim().toLongOrNull() ?: return 0L
+                val h = res.substring(xIdx + 1).trim().toLongOrNull() ?: return 0L
+                return if (w > 0L && h > 0L) w * h else 0L
+            }
+
+        val isAudioOnly: Boolean
+            get() {
+                if (pixelCount > 0L) return false
+                val trimmedRes = resolution?.trim().orEmpty()
+                if (trimmedRes.isNotEmpty() && !trimmedRes.equals("0x0", ignoreCase = true)) return false
+                if (hasVideoCodec) return false
+                if (!codecs.isNullOrBlank()) return true
+                if (videoGroupId.equals("audio_only", ignoreCase = true)) return true
+                return false
+            }
+    }
 
     sealed interface HlsParsedPlaylist {
         data class Master(
             val baseUrl: String,
             val variants: List<HlsVariantStream>
         ) : HlsParsedPlaylist {
-            fun bestVariant(): HlsVariantStream? =
-                variants.maxByOrNull { it.bandwidth } ?: variants.firstOrNull()
+            fun bestVariant(): HlsVariantStream? {
+                val pool = variants.filterNot { it.isAudioOnly }.ifEmpty { variants }
+                return pool.maxWithOrNull(
+                    compareBy<HlsVariantStream> { it.bandwidth }
+                        .thenBy { it.pixelCount }
+                ) ?: variants.firstOrNull()
+            }
         }
 
         data class Media(
@@ -94,7 +133,8 @@ object HlsPlaylistParser {
                             url = resolveUrl(baseUrl, line),
                             bandwidth = bw,
                             resolution = attrs["RESOLUTION"],
-                            codecs = attrs["CODECS"]
+                            codecs = attrs["CODECS"],
+                            videoGroupId = attrs["VIDEO"]
                         )
                     )
                     pendingAttrs = null

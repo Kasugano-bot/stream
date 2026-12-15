@@ -87,7 +87,8 @@ import io.github.kasuganobot.stream.ui.components.PlatformBrandPill
 import io.github.kasuganobot.stream.ui.components.PlatformFilterRow
 import io.github.kasuganobot.stream.ui.components.RoomQuickActionsSheet
 import io.github.kasuganobot.stream.ui.theme.ExpressiveMotionSpecs
-import io.github.kasuganobot.stream.ui.theme.brandColor
+import io.github.kasuganobot.stream.ui.theme.adaptiveBrandColor
+import java.util.Locale
 import kotlinx.coroutines.launch
 
 @Composable
@@ -202,7 +203,7 @@ fun CategoriesScreen(
                     }
                 }
 
-                // Platform Tabs: 哔哩哔哩 / 虎牙直播 / 斗鱼直播 / 抖音直播 / 快手直播
+                // Platform Tabs: 哔哩哔哩 / 虎牙直播 / 斗鱼直播 / 抖音直播 / 快手直播 / Twitch / Kick
                 PlatformFilterRow(
                     selectedPlatform = selectedPlatform,
                     onSelectPlatform = { p ->
@@ -323,7 +324,7 @@ fun CategoriesScreen(
                                 ExpressiveMorphChip(
                                     selected = activeGroup?.id == group.id,
                                     label = group.name,
-                                    accentColor = selectedPlatform.brandColor(),
+                                    accentColor = selectedPlatform.adaptiveBrandColor(),
                                     trailingBadge = group.children.size.toString(),
                                     onClick = { selectedGroupIdMap[selectedPlatform] = group.id }
                                 )
@@ -390,7 +391,7 @@ private fun PinnedCategoryPill(
     onClick: () -> Unit,
     onUnfavorite: () -> Unit
 ) {
-    val brand = category.platform.brandColor()
+    val brand = category.platform.adaptiveBrandColor()
     Surface(
         shape = RoundedCornerShape(16.dp),
         color = MaterialTheme.colorScheme.surfaceContainer,
@@ -510,7 +511,9 @@ fun CategoryRoomsScreen(
     animatedVisibilityScope: AnimatedVisibilityScope? = null
 ) {
     val followedRooms by bridge.followedRooms.collectAsState()
-    val followedMap = remember(followedRooms) { followedRooms.associateBy { it.uniqueKey } }
+    val followedMap = remember(followedRooms) {
+        followedRooms.associateBy { it.uniqueKey.lowercase(Locale.ROOT) }
+    }
 
     var rooms by remember(category.uniqueKey) { mutableStateOf<List<LiveRoom>>(emptyList()) }
     var currentPage by remember(category.uniqueKey) { mutableIntStateOf(0) }
@@ -538,10 +541,10 @@ fun CategoryRoomsScreen(
             bridge.loadCategoryRooms(category = category, page = page).fold(
                 onSuccess = { fetched ->
                     rooms = if (page == 1) {
-                        fetched.distinctBy { it.uniqueKey }
+                        fetched.distinctBy { it.uniqueKey.lowercase(Locale.ROOT) }
                     } else {
-                        val seen = rooms.mapTo(HashSet()) { it.uniqueKey }
-                        rooms + fetched.filter { seen.add(it.uniqueKey) }
+                        val seen = rooms.mapTo(HashSet()) { it.uniqueKey.lowercase(Locale.ROOT) }
+                        rooms + fetched.filter { seen.add(it.uniqueKey.lowercase(Locale.ROOT)) }
                     }
                     currentPage = page
                     hasMore = fetched.isNotEmpty()
@@ -689,8 +692,11 @@ fun CategoryRoomsScreen(
                             verticalArrangement = Arrangement.spacedBy(12.dp),
                             modifier = Modifier.fillMaxSize()
                         ) {
-                            items(items = rooms, key = { it.uniqueKey }) { room ->
-                                val saved = followedMap[room.uniqueKey]
+                            items(
+                                items = rooms,
+                                key = { it.uniqueKey.lowercase(Locale.ROOT) }
+                            ) { room ->
+                                val saved = followedMap[room.uniqueKey.lowercase(Locale.ROOT)]
                                 val display = room.copy(
                                     isFollowed = saved != null,
                                     isPinned = saved?.isPinned == true
@@ -725,7 +731,7 @@ fun CategoryRoomsScreen(
     }
 
     quickActionRoom?.let { target ->
-        val saved = followedMap[target.uniqueKey]
+        val saved = followedMap[target.uniqueKey.lowercase(Locale.ROOT)]
         RoomQuickActionsSheet(
             room = target,
             isFollowed = saved != null,

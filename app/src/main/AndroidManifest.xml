@@ -43,7 +43,7 @@
                 <data android:mimeType="text/plain" />
             </intent-filter>
 
-            <!-- Open Bilibili, Huya, Douyu, Douyin, and Kuaishou live URLs directly -->
+            <!-- Open Bilibili, Huya, Douyu, Douyin, Kuaishou, Twitch, and Kick live URLs directly -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -66,6 +66,20 @@
                 <data android:scheme="https" android:host="v.kuaishou.com" />
                 <data android:scheme="http" android:host="v.kuaishou.com" />
                 <data android:scheme="https" android:host="m.gifshow.com" />
+                <data android:scheme="https" android:host="www.twitch.tv" />
+                <data android:scheme="http" android:host="www.twitch.tv" />
+                <data android:scheme="https" android:host="twitch.tv" />
+                <data android:scheme="http" android:host="twitch.tv" />
+                <data android:scheme="https" android:host="m.twitch.tv" />
+                <data android:scheme="http" android:host="m.twitch.tv" />
+                <data android:scheme="https" android:host="go.twitch.tv" />
+                <data android:scheme="https" android:host="player.twitch.tv" />
+                <data android:scheme="https" android:host="kick.com" />
+                <data android:scheme="http" android:host="kick.com" />
+                <data android:scheme="https" android:host="www.kick.com" />
+                <data android:scheme="http" android:host="www.kick.com" />
+                <data android:scheme="https" android:host="m.kick.com" />
+                <data android:scheme="https" android:host="player.kick.com" />
             </intent-filter>
         </activity>
 
