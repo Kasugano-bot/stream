@@ -9,10 +9,12 @@ import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.PlatformAuthHealth
 import io.github.kasuganobot.stream.core.model.PlatformAuthStatus
 import io.github.kasuganobot.stream.core.model.PlayableStream
+import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -261,29 +263,44 @@ class LivePlatformRegistry(
         }
 
     /**
-     * Parallel bounded status refresh (10x faster than sequential loops in pure_live).
+     * Parallel bounded status refresh bounded per-room by [CROSS_PLATFORM_QUERY_TIMEOUT_MS].
+     * Preserves the last known room snapshot on transient timeouts or errors instead of falsely
+     * overwriting followed streamers as [LiveStatus.OFFLINE].
      */
     suspend fun refreshRoomsStatus(
         rooms: List<LiveRoom>,
         concurrency: Int = 6
     ): List<LiveRoom> = coroutineScope {
-        val semaphore = Semaphore(concurrency)
+        val semaphore = Semaphore(concurrency.coerceAtLeast(1))
         rooms.map { saved ->
             async {
                 semaphore.withPermit {
                     val extractor = extractorMap[saved.platform] ?: return@withPermit saved
-                    extractor.getRoomDetail(saved.roomId).fold(
-                        onSuccess = { fresh ->
-                            fresh.copy(
-                                roomId = saved.roomId,
-                                isFollowed = saved.isFollowed,
-                                isPinned = saved.isPinned
-                            )
-                        },
-                        onFailure = {
-                            saved.copy(status = LiveStatus.OFFLINE)
+                    try {
+                        withTimeoutOrNull(CROSS_PLATFORM_QUERY_TIMEOUT_MS) {
+                            extractor.getRoomDetail(saved.roomId)
+                        }?.fold(
+                            onSuccess = { fresh ->
+                                fresh.copy(
+                                    roomId = saved.roomId,
+                                    isFollowed = saved.isFollowed,
+                                    isPinned = saved.isPinned
+                                )
+                            },
+                            onFailure = {
+                                coroutineContext.ensureActive()
+                                saved
+                            }
+                        ) ?: run {
+                            coroutineContext.ensureActive()
+                            saved
                         }
-                    )
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        coroutineContext.ensureActive()
+                        saved
+                    }
                 }
             }
         }.awaitAll()

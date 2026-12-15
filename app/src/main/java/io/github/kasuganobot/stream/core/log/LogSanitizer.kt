@@ -40,7 +40,18 @@ object LogSanitizer {
     // Stream anti-hotlink / ephemeral signature query params (partially redacted in URLs so
     // engineers can still correlate token rotation across FLV/HLS renewals without leaking usable URLs).
     private val streamSignatureQueryRegex = Regex(
-        pattern = """(?i)([?&])(wsSecret|txSecret|hwSecret|aliSecret|auth|auth_key|sign|hexsign|w_rid|upsig|fm|fs|token|jwt|secret|sig|a_bogus|msToken|signature|__NS_hxfalcon)=([^&#\s]+)"""
+        pattern = """(?i)([?&])(wsSecret|txSecret|hwSecret|aliSecret|wsAuth|dna|x-signature|Policy|Signature|Key-Pair-Id|hdnts|hyau|auth|auth_key|sign|hexsign|w_rid|upsig|fm|fs|token|jwt|secret|sig|a_bogus|msToken|__NS_hxfalcon)=([^&#\s]+)"""
+    )
+
+    // Long opaque capability blobs in URL path segments immediately before HLS/media extensions
+    // (e.g. Twitch /v1/playlist/<900-char>.m3u8, CloudFront /v1/segment/<800-char>.ts, AWS IVS tokens).
+    private val urlPathExtensionCapabilityRegex = Regex(
+        pattern = """(?i)(?<!/)/([A-Za-z0-9._~+-]{48,})={0,2}(\.(?:m3u8|ts|m4s|mp4|aac|cmfv|cmfa))(?=[/?#\s'"<>)\]},;]|$)"""
+    )
+
+    // Long opaque capability blobs immediately after /playlist/ or /segment/ even without a media extension.
+    private val urlPathDirCapabilityRegex = Regex(
+        pattern = """(?i)(/(?:playlist|segment)/)([A-Za-z0-9._~+-]{48,})={0,2}(?=[/?#\s'"<>)\]},;]|$)"""
     )
 
     // R8 release stacktrace map IDs (64-char SHA-256 hex -> compact 8-char prefix so logs stay
@@ -74,15 +85,30 @@ object LogSanitizer {
         out = secretKeyEqualsRegex.replace(out) { m ->
             "${m.groupValues[1]}=***"
         }
+        out = compactUrlCapabilityPaths(out)
         out = redactStreamQuerySignatures(out)
         return out
     }
 
     /**
-     * Scrubs full credentials from [url] and partially redacts ephemeral stream signature
-     * query parameters (`wsSecret`, `txSecret`, `auth`, `sign`, `w_rid`, `token`, `sig`, etc.).
+     * Scrubs full credentials from [url], compacts long signed HLS capability path segments,
+     * and partially redacts ephemeral stream signature query parameters.
      */
     fun sanitizeUrl(url: String?): String = sanitize(url)
+
+    private fun compactUrlCapabilityPaths(text: String): String {
+        var compacted = urlPathExtensionCapabilityRegex.replace(text) { m ->
+            val token = m.groupValues[1]
+            val ext = m.groupValues[2]
+            "/${token.take(8)}...***$ext"
+        }
+        compacted = urlPathDirCapabilityRegex.replace(compacted) { m ->
+            val dirPrefix = m.groupValues[1]
+            val token = m.groupValues[2]
+            "$dirPrefix${token.take(8)}...***"
+        }
+        return compacted
+    }
 
     private fun redactStreamQuerySignatures(text: String): String {
         return streamSignatureQueryRegex.replace(text) { m ->

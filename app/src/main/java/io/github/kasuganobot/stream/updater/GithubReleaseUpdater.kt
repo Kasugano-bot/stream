@@ -8,6 +8,7 @@ import androidx.core.content.FileProvider
 import io.github.kasuganobot.stream.BuildConfig
 import io.github.kasuganobot.stream.core.model.ReleaseUpdateInfo
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.network.awaitCancellable
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -32,19 +33,41 @@ class GithubReleaseUpdater internal constructor(
     private val context: Context,
     private val httpClient: OkHttpClient,
     private val currentVersionName: String,
-    private val apiBaseUrl: String
+    private val apiBaseUrl: String,
+    private val monotonicClockMs: () -> Long = { System.nanoTime() / 1_000_000L }
 ) {
 
     @JvmOverloads
     constructor(
         context: Context,
-        httpClient: OkHttpClient = NetworkClientFactory.apiClient
+        httpClient: OkHttpClient = NetworkClientFactory.apiClient,
+        monotonicClockMs: () -> Long = { System.nanoTime() / 1_000_000L }
     ) : this(
         context = context,
         httpClient = httpClient,
         currentVersionName = BuildConfig.VERSION_NAME,
-        apiBaseUrl = DEFAULT_GITHUB_API_BASE_URL
+        apiBaseUrl = DEFAULT_GITHUB_API_BASE_URL,
+        monotonicClockMs = monotonicClockMs
     )
+
+    private data class CheckCacheKey(
+        val owner: String,
+        val repo: String,
+        val githubToken: String,
+        val currentVersionName: String
+    )
+
+    private data class CachedCheckEntry(
+        val info: ReleaseUpdateInfo,
+        val cachedAtMs: Long
+    )
+
+    private val checkCacheLock = Any()
+    private val checkCache = object : LinkedHashMap<CheckCacheKey, CachedCheckEntry>(8, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<CheckCacheKey, CachedCheckEntry>?): Boolean {
+            return size > MAX_CHECK_CACHE_ENTRIES
+        }
+    }
 
     private val _state = MutableStateFlow<UpdateDownloadState>(UpdateDownloadState.Idle)
     val state: StateFlow<UpdateDownloadState> = _state.asStateFlow()
@@ -53,16 +76,38 @@ class GithubReleaseUpdater internal constructor(
         _state.value = UpdateDownloadState.Idle
     }
 
+    private fun applyCheckSuccessState(info: ReleaseUpdateInfo) {
+        if (info.hasUpdate) {
+            _state.value = UpdateDownloadState.Available(info)
+        } else {
+            _state.value = UpdateDownloadState.UpToDate(
+                info.latestVersionName.ifBlank { currentVersionName }
+            )
+        }
+    }
+
+    private fun cacheCheckSuccess(key: CheckCacheKey, info: ReleaseUpdateInfo) {
+        synchronized(checkCacheLock) {
+            checkCache[key] = CachedCheckEntry(
+                info = info,
+                cachedAtMs = monotonicClockMs()
+            )
+        }
+    }
+
     /**
      * Checks GitHub Releases for a newer APK build.
      *
      * Supports both Public repositories (zero token required) and Private repositories
      * (via optional read-only Fine-Grained Personal Access Token with Contents: Read-only).
+     * Caches successful [ReleaseUpdateInfo] snapshots for [CHECK_CACHE_TTL_MS] (`60s`) when
+     * `force == false` and aborts underlying OkHttp sockets immediately on coroutine cancellation.
      */
     suspend fun checkForUpdate(
         owner: String = BuildConfig.GITHUB_OWNER,
         repo: String = BuildConfig.GITHUB_REPO,
-        githubToken: String = ""
+        githubToken: String = "",
+        force: Boolean = false
     ): Result<ReleaseUpdateInfo> {
         val cleanOwner = owner.trim()
         val cleanRepo = repo.trim()
@@ -72,6 +117,34 @@ class GithubReleaseUpdater internal constructor(
             val msg = "GitHub 仓库 Owner 或 Repo 不能为空"
             _state.value = UpdateDownloadState.Error(msg, isPrivateOrNotFound = false)
             return Result.failure(IllegalArgumentException(msg))
+        }
+
+        val cacheKey = CheckCacheKey(
+            owner = cleanOwner,
+            repo = cleanRepo,
+            githubToken = cleanToken,
+            currentVersionName = currentVersionName
+        )
+
+        if (!force) {
+            val cached = synchronized(checkCacheLock) {
+                val entry = checkCache[cacheKey]
+                if (entry != null) {
+                    val ageMs = monotonicClockMs() - entry.cachedAtMs
+                    if (ageMs in 0L until CHECK_CACHE_TTL_MS) {
+                        entry.info
+                    } else {
+                        checkCache.remove(cacheKey)
+                        null
+                    }
+                } else {
+                    null
+                }
+            }
+            if (cached != null) {
+                applyCheckSuccessState(cached)
+                return Result.success(cached)
+            }
         }
 
         _state.value = UpdateDownloadState.Checking
@@ -145,6 +218,7 @@ class GithubReleaseUpdater internal constructor(
                         apiAssetUrl = null,
                         htmlReleaseUrl = "https://github.com/$cleanOwner/$cleanRepo/releases"
                     )
+                    cacheCheckSuccess(cacheKey, upToDateInfo)
                     _state.value = UpdateDownloadState.UpToDate(normalizedCurrent)
                     return@withContext Result.success(upToDateInfo)
                 }
@@ -154,15 +228,11 @@ class GithubReleaseUpdater internal constructor(
                     currentVersion = currentVersionName,
                     fallbackHtmlUrl = "https://github.com/$cleanOwner/$cleanRepo/releases"
                 )
-                if (info.hasUpdate) {
-                    _state.value = UpdateDownloadState.Available(info)
-                } else {
-                    _state.value = UpdateDownloadState.UpToDate(
-                        info.latestVersionName.ifBlank { currentVersionName }
-                    )
-                }
+                cacheCheckSuccess(cacheKey, info)
+                applyCheckSuccessState(info)
                 Result.success(info)
             } catch (ce: CancellationException) {
+                _state.compareAndSet(UpdateDownloadState.Checking, UpdateDownloadState.Idle)
                 throw ce
             } catch (e: Exception) {
                 val msg = "检查更新失败：${e.message ?: e.javaClass.simpleName}"
@@ -376,7 +446,7 @@ class GithubReleaseUpdater internal constructor(
         val rateLimitRemaining: String?
     )
 
-    private fun executeApiGet(url: String, token: String): ApiResponseSnapshot {
+    private suspend fun executeApiGet(url: String, token: String): ApiResponseSnapshot {
         val reqBuilder = Request.Builder()
             .url(url)
             .get()
@@ -388,7 +458,7 @@ class GithubReleaseUpdater internal constructor(
             reqBuilder.header("Authorization", "Bearer $token")
         }
 
-        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+        httpClient.newCall(reqBuilder.build()).awaitCancellable().use { resp ->
             return ApiResponseSnapshot(
                 code = resp.code,
                 body = resp.body.string(),
@@ -429,6 +499,8 @@ class GithubReleaseUpdater internal constructor(
         const val UPDATES_CACHE_SUBDIR = "updates"
         const val DEFAULT_APK_FILE_NAME = "PureStream-update.apk"
         const val APK_MIME_TYPE = "application/vnd.android.package-archive"
+        internal const val CHECK_CACHE_TTL_MS = 60_000L
+        private const val MAX_CHECK_CACHE_ENTRIES = 16
         private const val GITHUB_API_VERSION = "2022-11-28"
 
         private const val DOWNLOAD_BUFFER_BYTES = 32 * 1024

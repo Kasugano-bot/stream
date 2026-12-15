@@ -3,8 +3,15 @@ package io.github.kasuganobot.stream.updater
 import android.content.ContextWrapper
 import com.sun.net.httpserver.HttpServer
 import java.io.File
+import java.io.IOException
 import java.net.InetSocketAddress
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -346,5 +353,149 @@ class GithubReleaseUpdaterTest {
         assertTrue(res.isFailure)
         assertTrue(updater.state.value is UpdateDownloadState.Error)
         assertFalse(File(cacheDir, "updates/PureStream-v1.1.0.apk").exists())
+    }
+
+    @Test
+    fun `checkForUpdate caches successful responses for 60s by owner repo trimmed token and version without caching failures`() = runBlocking {
+        var clockMs = 1_000L
+        val networkCalls = AtomicInteger(0)
+        var shouldFail = true
+        var returnedTag = "v1.2.1"
+
+        val client = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val count = networkCalls.incrementAndGet()
+                if (shouldFail) {
+                    Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(502)
+                        .message("Bad Gateway")
+                        .body("""{"message":"upstream error $count"}""".toResponseBody("application/json".toMediaType()))
+                        .build()
+                } else {
+                    Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(
+                            """
+                            {
+                              "tag_name": "$returnedTag",
+                              "name": "PureStream $returnedTag",
+                              "draft": false,
+                              "prerelease": false,
+                              "assets": []
+                            }
+                            """.trimIndent().toResponseBody("application/json".toMediaType())
+                        )
+                        .build()
+                }
+            }
+            .build()
+
+        val updater = GithubReleaseUpdater(
+            context = TestCacheContext(tempFolder.newFolder("cache_60s")),
+            httpClient = client,
+            currentVersionName = "1.0.0",
+            apiBaseUrl = "https://api.github.com",
+            monotonicClockMs = { clockMs }
+        )
+
+        // 1. Failure must NEVER be cached -> immediate retry hits network cleanly
+        val failRes = updater.checkForUpdate(owner = "Kasugano-bot", repo = "stream", githubToken = " tok_a ")
+        assertTrue(failRes.isFailure)
+        assertEquals(1, networkCalls.get())
+
+        shouldFail = false
+        val firstOk = updater.checkForUpdate(owner = "Kasugano-bot", repo = "stream", githubToken = "tok_a")
+        assertTrue(firstOk.isSuccess)
+        assertEquals("v1.2.1", firstOk.getOrThrow().latestTagName)
+        assertEquals(2, networkCalls.get())
+
+        // 2. Within 60s (59,999ms later) with whitespace-trimmed token -> returns cached Result with ZERO HTTP calls
+        clockMs += 59_999L
+        returnedTag = "v1.3.0"
+        updater.resetState()
+        val cachedOk = updater.checkForUpdate(owner = "Kasugano-bot", repo = "stream", githubToken = "  tok_a  ")
+        assertTrue(cachedOk.isSuccess)
+        assertEquals("v1.2.1", cachedOk.getOrThrow().latestTagName)
+        assertEquals(2, networkCalls.get())
+        assertTrue("Cache hit must still restore Available state", updater.state.value is UpdateDownloadState.Available)
+
+        // 3. Different key (different token or repo) misses cache and queries network
+        val otherRepoOk = updater.checkForUpdate(owner = "Kasugano-bot", repo = "other-repo", githubToken = "tok_a")
+        assertTrue(otherRepoOk.isSuccess)
+        assertEquals("v1.3.0", otherRepoOk.getOrThrow().latestTagName)
+        assertEquals(3, networkCalls.get())
+
+        // 4. force = true bypasses and refreshes the cache immediately even before 60s expires
+        val forcedOk = updater.checkForUpdate(
+            owner = "Kasugano-bot",
+            repo = "stream",
+            githubToken = "tok_a",
+            force = true
+        )
+        assertTrue(forcedOk.isSuccess)
+        assertEquals("v1.3.0", forcedOk.getOrThrow().latestTagName)
+        assertEquals(4, networkCalls.get())
+
+        // Subsequent non-forced call within 60s of the forced refresh gets the refreshed v1.3.0
+        returnedTag = "v1.4.0"
+        val afterForceCached = updater.checkForUpdate(owner = "Kasugano-bot", repo = "stream", githubToken = "tok_a")
+        assertEquals("v1.3.0", afterForceCached.getOrThrow().latestTagName)
+        assertEquals(4, networkCalls.get())
+
+        // 5. Advancing >= 60,000ms expires the cache and fetches v1.4.0
+        clockMs += 60_000L
+        val expiredRefresh = updater.checkForUpdate(owner = "Kasugano-bot", repo = "stream", githubToken = "tok_a")
+        assertEquals("v1.4.0", expiredRefresh.getOrThrow().latestTagName)
+        assertEquals(5, networkCalls.get())
+    }
+
+    @Test
+    fun `checkForUpdate uses awaitCancellable to abort in-flight OkHttp call on coroutine cancellation`() = runBlocking {
+        val enteredInterceptor = CountDownLatch(1)
+        val callCanceledObserved = AtomicBoolean(false)
+        val unblockLatch = CountDownLatch(1)
+
+        val hangingClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                enteredInterceptor.countDown()
+                unblockLatch.await(5, TimeUnit.SECONDS)
+                if (chain.call().isCanceled()) {
+                    callCanceledObserved.set(true)
+                    throw IOException("Canceled")
+                }
+                error("Expected OkHttp Call to be canceled")
+            }
+            .build()
+
+        val updater = GithubReleaseUpdater(
+            context = TestCacheContext(tempFolder.newFolder("cancel_check_cache")),
+            httpClient = hangingClient,
+            currentVersionName = "1.0.0",
+            apiBaseUrl = "https://api.github.com"
+        )
+
+        val job = launch(Dispatchers.Default) {
+            updater.checkForUpdate(owner = "Kasugano-bot", repo = "stream")
+        }
+
+        assertTrue("Expected request to enter OkHttp interceptor", enteredInterceptor.await(3, TimeUnit.SECONDS))
+        job.cancel()
+        unblockLatch.countDown()
+        job.join()
+
+        assertTrue(job.isCancelled)
+        // Wait briefly for OkHttp worker thread to observe cancel before returning
+        var spins = 0
+        while (!callCanceledObserved.get() && spins < 50) {
+            Thread.sleep(10)
+            spins++
+        }
+        assertTrue("Cancelling checkForUpdate must immediately cancel the OkHttp Call", callCanceledObserved.get())
+        assertEquals(UpdateDownloadState.Idle, updater.state.value)
     }
 }

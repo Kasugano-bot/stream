@@ -592,4 +592,103 @@ class RollingFileLoggerAndSanitizerTest {
             NetworkClientFactory.normalizeImageUrl("https://i0.hdslb.com/bfs/face/avatar.jpg@200w.webp", widthPx = 540)
         )
     }
+
+    @Test
+    fun `LogSanitizer redacts extended CDN query signatures and compacts long HLS capability path blobs`() {
+        val playlistBlob = "CtoFN4WU" + "A1b2C3d4E5f6G7h8I9j0".repeat(45) // 908 chars
+        val segmentBlob = "CvMC74JU" + "Z9y8X7w6V5u4T3s2R1q0".repeat(40) // 808 chars
+        val dnaBlob = "CnbJ" + "0123456789abcdef".repeat(16)
+
+        val twitchPlaylistUrl = "https://aps13.playlist.ttvnw.net/v1/playlist/$playlistBlob.m3u8"
+        assertEquals(
+            "https://aps13.playlist.ttvnw.net/v1/playlist/CtoFN4WU...***.m3u8",
+            LogSanitizer.sanitizeUrl(twitchPlaylistUrl)
+        )
+
+        val twitchSegmentUrl =
+            "https://53a366344fbb.j.cloudfront.hls.ttvnw.net/v1/segment/$segmentBlob.ts?dna=$dnaBlob"
+        assertEquals(
+            "https://53a366344fbb.j.cloudfront.hls.ttvnw.net/v1/segment/CvMC74JU...***.ts?dna=CnbJ...***",
+            LogSanitizer.sanitizeUrl(twitchSegmentUrl)
+        )
+
+        // Verify all new streamSignatureQueryRegex keys: wsAuth, dna, x-signature, Policy, Signature, Key-Pair-Id, hdnts, hyau
+        val multiCdnUrl =
+            "https://openflv.douyucdn2.cn/live/9999r.flv?wsAuth=9876abcdef543210&hyau=huyaAuthToken998877" +
+                "&x-signature=xsig_secret_123456&Policy=eyJQb2xpY3kiOiJTZWNyZXQifQ&Signature=CloudFrontSig987654" +
+                "&Key-Pair-Id=APKAIOSFODNN7EXAMPLE&hdnts=exp=1790000000~acl=/*~hmac=deadbeef"
+        val cleanMultiCdn = LogSanitizer.sanitizeUrl(multiCdnUrl)
+        assertTrue(cleanMultiCdn.contains("wsAuth=9876...***"))
+        assertTrue(cleanMultiCdn.contains("hyau=huya...***"))
+        assertTrue(cleanMultiCdn.contains("x-signature=xsig...***"))
+        assertTrue(cleanMultiCdn.contains("Policy=eyJQ...***"))
+        assertTrue(cleanMultiCdn.contains("Signature=Clou...***"))
+        assertTrue(cleanMultiCdn.contains("Key-Pair-Id=APKA...***"))
+        assertTrue(cleanMultiCdn.contains("hdnts=exp=...***"))
+        assertFalse(cleanMultiCdn.contains("9876abcdef543210"))
+        assertFalse(cleanMultiCdn.contains("huyaAuthToken998877"))
+        assertFalse(cleanMultiCdn.contains("APKAIOSFODNN7EXAMPLE"))
+
+        // Verify other media extensions (.m4s, .mp4, .aac, .cmfv, .cmfa) and extensionless /playlist/ & /segment/
+        val longToken48 = "Tok48Pre_" + "x".repeat(39) // exactly 48 chars
+        for (ext in listOf(".m3u8", ".ts", ".m4s", ".mp4", ".aac", ".cmfv", ".cmfa")) {
+            assertEquals(
+                "https://edge.cdn.example.com/live/v2/Tok48Pre...***$ext",
+                LogSanitizer.sanitizeUrl("https://edge.cdn.example.com/live/v2/$longToken48$ext")
+            )
+        }
+        assertEquals(
+            "https://edge.cdn.example.com/v1/segment/Tok48Pre...***?seq=42",
+            LogSanitizer.sanitizeUrl("https://edge.cdn.example.com/v1/segment/$longToken48?seq=42")
+        )
+
+        // Normal readable multi-segment paths and < 48-char filenames must NEVER be mangled
+        val shortToken47 = "Short47_" + "y".repeat(39) // 47 chars (< 48)
+        val readableUrl = "https://cdn.example.com/2026/12/15/live/room_12345/$shortToken47.m3u8?qn=10000"
+        assertEquals(readableUrl, LogSanitizer.sanitizeUrl(readableUrl))
+        val normalChunkUrl = "https://pull-hls.douyincdn.com/third/stream-115482938472_or4/chunk_00042.ts"
+        assertEquals(normalChunkUrl, LogSanitizer.sanitizeUrl(normalChunkUrl))
+    }
+
+    @Test
+    fun `NetworkClientFactory normalizeImageUrl rewrites Douyu dy1 covers to dy2 only when widthPx is at most 720`() {
+        assertEquals("", NetworkClientFactory.normalizeImageUrl(null, widthPx = 480))
+        assertEquals("", NetworkClientFactory.normalizeImageUrl("   ", widthPx = 480))
+
+        assertEquals(
+            "https://rpic.douyucdn.cn/asrpic/261215/9999_src_1710.avif/dy2",
+            NetworkClientFactory.normalizeImageUrl(
+                "https://rpic.douyucdn.cn/asrpic/261215/9999_src_1710.avif/dy1",
+                widthPx = 540
+            )
+        )
+        // Boundary widthPx == 720, HTTP -> HTTPS, uppercase host, and preserving ?query
+        assertEquals(
+            "https://RPIC.DOUYUCDN.CN/asrpic/261215/9999_src_1710.avif/dy2?ver=2&from=card",
+            NetworkClientFactory.normalizeImageUrl(
+                "http://RPIC.DOUYUCDN.CN/asrpic/261215/9999_src_1710.avif/dy1?ver=2&from=card",
+                widthPx = 720
+            )
+        )
+        // widthPx > 720 keeps raw 1080p /dy1 untouched
+        assertEquals(
+            "https://rpic.douyucdn.cn/asrpic/261215/9999_src_1710.avif/dy1",
+            NetworkClientFactory.normalizeImageUrl(
+                "https://rpic.douyucdn.cn/asrpic/261215/9999_src_1710.avif/dy1",
+                widthPx = 721
+            )
+        )
+        // Non-douyucdn.cn hosts or non-/dy1 suffixes are untouched
+        assertEquals(
+            "https://img.example.com/asrpic/9999.avif/dy1",
+            NetworkClientFactory.normalizeImageUrl("https://img.example.com/asrpic/9999.avif/dy1", widthPx = 480)
+        )
+        assertEquals(
+            "https://rpic.douyucdn.cn/asrpic/261215/9999_src_1710.avif/dy10",
+            NetworkClientFactory.normalizeImageUrl(
+                "https://rpic.douyucdn.cn/asrpic/261215/9999_src_1710.avif/dy10",
+                widthPx = 480
+            )
+        )
+    }
 }

@@ -148,14 +148,43 @@ object NetworkClientFactory {
 
     private val HDSLB_WIDTH_WEBP_SUFFIX_REGEX = Regex("""@(\d+)w(?:_\d+h(?:_1c)?)?\.webp$""", RegexOption.IGNORE_CASE)
 
-    fun normalizeImageUrl(raw: String, widthPx: Int = 480): String {
-        val trimmed = raw.trim()
+    fun normalizeImageUrl(raw: String?, widthPx: Int = 480): String {
+        val trimmed = raw?.trim().orEmpty()
         if (trimmed.isEmpty()) return ""
         val targetWidth = widthPx.coerceAtLeast(64)
         val https = when {
             trimmed.startsWith("//") -> "https:$trimmed"
-            trimmed.startsWith("http://") -> "https://" + trimmed.removePrefix("http://")
+            trimmed.startsWith("http://", ignoreCase = true) -> "https://" + trimmed.substring(7)
+            trimmed.startsWith("https://", ignoreCase = true) -> "https://" + trimmed.substring(8)
             else -> trimmed
+        }
+        if (targetWidth <= 720 && https.startsWith("https://")) {
+            val authorityStart = 8
+            val pathStart = https.indexOf('/', authorityStart)
+            if (pathStart > authorityStart) {
+                val host = https.substring(authorityStart, pathStart)
+                    .substringBefore(':')
+                    .lowercase(Locale.US)
+                if (host.endsWith("douyucdn.cn")) {
+                    val queryIdx = https.indexOf('?', pathStart)
+                    val fragIdx = https.indexOf('#', pathStart)
+                    val pathEnd = when {
+                        queryIdx >= 0 && fragIdx >= 0 -> minOf(queryIdx, fragIdx)
+                        queryIdx >= 0 -> queryIdx
+                        fragIdx >= 0 -> fragIdx
+                        else -> https.length
+                    }
+                    if (pathEnd - pathStart >= 4 &&
+                        https.regionMatches(pathEnd - 4, "/dy1", 0, 4, ignoreCase = false)
+                    ) {
+                        return buildString(https.length) {
+                            append(https, 0, pathEnd - 4)
+                            append("/dy2")
+                            append(https, pathEnd, https.length)
+                        }
+                    }
+                }
+            }
         }
         if (!https.contains("hdslb.com")) return https
         if (!https.contains("@")) {

@@ -25,24 +25,39 @@ import okhttp3.Response
  * - Never buffers or peeks streaming video/audio/binary bodies (`.flv`, `.m3u8`, `.ts`, `.m4s`,
  *   `video/` media types, `audio/` media types, `image/` media types, `application/octet-stream`),
  *   preserving 100% zero-copy playback and live recording throughput.
- * - Captures status codes, elapsed latency in milliseconds, content types, small sanitized error
- *   snippets on non-streaming 4xx/5xx API failures, and network failure stacktraces.
+ * - Samples steady-state fast 2xx HLS `.m3u8` playlist refreshes and `.ts`/`.m4s` segment fetches
+ *   once per [hlsSteadyStateSampleIntervalMs] per `(host, kind)` after logging the initial connection,
+ *   while logging 100% of errors, non-2xx responses, slow requests (`>= 1500ms`), API calls, images,
+ *   and `.flv` streams.
  */
-class DiagnosticHttpInterceptor(
-    private val logger: RollingFileLogger? = null
+class DiagnosticHttpInterceptor @JvmOverloads constructor(
+    private val logger: RollingFileLogger? = null,
+    private val hlsSteadyStateSampleIntervalMs: Long = DEFAULT_HLS_STEADY_STATE_SAMPLE_INTERVAL_MS,
+    private val monotonicClockMs: () -> Long = { System.nanoTime() / 1_000_000L }
 ) : Interceptor {
+
+    private val hlsSampleLock = Any()
+    private val hlsSampleStates = object : LinkedHashMap<HlsSampleKey, HlsSampleState>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<HlsSampleKey, HlsSampleState>?): Boolean {
+            return size > MAX_HLS_SAMPLE_BUCKETS
+        }
+    }
+
+    internal fun trackedHlsBucketCountForTest(): Int = synchronized(hlsSampleLock) {
+        hlsSampleStates.size
+    }
 
     override fun intercept(chain: Interceptor.Chain): Response {
         val request = chain.request()
         val method = request.method
-        val sanitizedUrl = LogSanitizer.sanitizeUrl(request.url.toString())
-        val startNs = System.nanoTime()
+        val startMs = monotonicClockMs()
 
         val response: Response
         try {
             response = chain.proceed(request)
         } catch (e: IOException) {
-            val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+            val elapsedMs = (monotonicClockMs() - startMs).coerceAtLeast(0L)
+            val sanitizedUrl = LogSanitizer.sanitizeUrl(request.url.toString())
             if (isCancellationOrInterrupt(chain.call(), e)) {
                 emit(
                     level = LogLevel.DEBUG,
@@ -64,7 +79,8 @@ class DiagnosticHttpInterceptor(
             }
             throw e
         } catch (t: Throwable) {
-            val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+            val elapsedMs = (monotonicClockMs() - startMs).coerceAtLeast(0L)
+            val sanitizedUrl = LogSanitizer.sanitizeUrl(request.url.toString())
             if (isCancellationOrInterrupt(chain.call(), t)) {
                 emit(
                     level = LogLevel.DEBUG,
@@ -81,13 +97,15 @@ class DiagnosticHttpInterceptor(
             throw t
         }
 
-        val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+        val nowMs = monotonicClockMs()
+        val elapsedMs = (nowMs - startMs).coerceAtLeast(0L)
         val code = response.code
         val rawContentType = response.header("Content-Type").orEmpty()
         val shortContentType = rawContentType.substringBefore(';').trim().ifEmpty { "-" }
         val trafficKind = classifyTraffic(request, shortContentType)
 
         if (code >= 400) {
+            val sanitizedUrl = LogSanitizer.sanitizeUrl(request.url.toString())
             val errorSnippet = if (trafficKind == TrafficKind.API_TEXT) {
                 peekSanitizedErrorSnippet(response)
             } else {
@@ -102,11 +120,29 @@ class DiagnosticHttpInterceptor(
             return response
         }
 
+        val sampleDecision = evaluateHlsSampleDecision(
+            request = request,
+            shortContentType = shortContentType,
+            code = code,
+            elapsedMs = elapsedMs,
+            nowMs = nowMs
+        )
+        if (!sampleDecision.shouldLog) {
+            return response
+        }
+
+        val sanitizedUrl = LogSanitizer.sanitizeUrl(request.url.toString())
+        val suppressedSuffix = if (sampleDecision.suppressedCount > 0L) {
+            ", +${sampleDecision.suppressedCount} similar suppressed"
+        } else {
+            ""
+        }
+
         when (trafficKind) {
             TrafficKind.LIVE_STREAM_OPEN -> {
                 emit(
                     level = LogLevel.INFO,
-                    message = "<-- $code [STREAM] $method $sanitizedUrl (${elapsedMs}ms, ct=$shortContentType)",
+                    message = "<-- $code [STREAM] $method $sanitizedUrl (${elapsedMs}ms, ct=$shortContentType$suppressedSuffix)",
                     throwable = null
                 )
             }
@@ -114,7 +150,7 @@ class DiagnosticHttpInterceptor(
             TrafficKind.MEDIA_SEGMENT_OR_ASSET -> {
                 emit(
                     level = LogLevel.DEBUG,
-                    message = "<-- $code [MEDIA] $method $sanitizedUrl (${elapsedMs}ms, ct=$shortContentType)",
+                    message = "<-- $code [MEDIA] $method $sanitizedUrl (${elapsedMs}ms, ct=$shortContentType$suppressedSuffix)",
                     throwable = null
                 )
             }
@@ -123,13 +159,55 @@ class DiagnosticHttpInterceptor(
                 val contentLen = response.header("Content-Length")?.trim().orEmpty().ifEmpty { "-" }
                 emit(
                     level = LogLevel.INFO,
-                    message = "<-- $code $method $sanitizedUrl (${elapsedMs}ms, ct=$shortContentType, len=$contentLen)",
+                    message = "<-- $code $method $sanitizedUrl (${elapsedMs}ms, ct=$shortContentType, len=$contentLen$suppressedSuffix)",
                     throwable = null
                 )
             }
         }
 
         return response
+    }
+
+    private fun evaluateHlsSampleDecision(
+        request: Request,
+        shortContentType: String,
+        code: Int,
+        elapsedMs: Long,
+        nowMs: Long
+    ): HlsSampleDecision {
+        if (code !in 200..299 || hlsSteadyStateSampleIntervalMs <= 0L) {
+            return HlsSampleDecision.LOG_IMMEDIATELY
+        }
+        val hlsKind = classifyHlsSampleKind(request, shortContentType)
+            ?: return HlsSampleDecision.LOG_IMMEDIATELY
+
+        val key = HlsSampleKey(
+            host = request.url.host.lowercase(Locale.US),
+            kind = hlsKind
+        )
+        val isSlow = elapsedMs >= SLOW_RESPONSE_THRESHOLD_MS
+
+        synchronized(hlsSampleLock) {
+            val state = hlsSampleStates[key]
+            if (state == null) {
+                hlsSampleStates[key] = HlsSampleState(
+                    lastLoggedAtMs = nowMs,
+                    suppressedCount = 0L
+                )
+                return HlsSampleDecision.LOG_IMMEDIATELY
+            }
+            if (isSlow ||
+                nowMs < state.lastLoggedAtMs ||
+                nowMs - state.lastLoggedAtMs >= hlsSteadyStateSampleIntervalMs
+            ) {
+                val drained = state.suppressedCount
+                state.lastLoggedAtMs = nowMs
+                state.suppressedCount = 0L
+                return HlsSampleDecision(shouldLog = true, suppressedCount = drained)
+            }
+            state.suppressedCount += 1L
+            return HlsSampleDecision.SUPPRESS
+        }
     }
 
     private fun peekSanitizedErrorSnippet(response: Response): String {
@@ -164,14 +242,44 @@ class DiagnosticHttpInterceptor(
         API_TEXT
     }
 
+    private enum class HlsSampleKind {
+        PLAYLIST,
+        SEGMENT
+    }
+
+    private data class HlsSampleKey(
+        val host: String,
+        val kind: HlsSampleKind
+    )
+
+    private class HlsSampleState(
+        var lastLoggedAtMs: Long,
+        var suppressedCount: Long
+    )
+
+    private data class HlsSampleDecision(
+        val shouldLog: Boolean,
+        val suppressedCount: Long
+    ) {
+        companion object {
+            val LOG_IMMEDIATELY = HlsSampleDecision(shouldLog = true, suppressedCount = 0L)
+            val SUPPRESS = HlsSampleDecision(shouldLog = false, suppressedCount = 0L)
+        }
+    }
+
     companion object {
         const val TAG = "Http"
+        const val DEFAULT_HLS_STEADY_STATE_SAMPLE_INTERVAL_MS = 30_000L
+        const val SLOW_RESPONSE_THRESHOLD_MS = 1_500L
+        internal const val MAX_HLS_SAMPLE_BUCKETS = 64
+
         private const val MAX_ERROR_PEEK_BYTES = 384L
         private const val MAX_CAUSE_GRAPH_NODES = 64
 
         private val STREAM_OPEN_EXTENSIONS = listOf(".flv", ".m3u8", ".mpd")
+        private val HLS_SEGMENT_EXTENSIONS = listOf(".ts", ".m4s", ".cmfv", ".cmfa", ".aac")
         private val SEGMENT_OR_BINARY_EXTENSIONS = listOf(
-            ".ts", ".m4s", ".mp4", ".aac", ".m4a",
+            ".ts", ".m4s", ".mp4", ".aac", ".m4a", ".cmfv", ".cmfa",
             ".webp", ".png", ".jpg", ".jpeg", ".gif", ".avif", ".apk", ".bin"
         )
 
@@ -280,6 +388,24 @@ class DiagnosticHttpInterceptor(
             }
 
             return TrafficKind.API_TEXT
+        }
+
+        private fun classifyHlsSampleKind(request: Request, contentType: String): HlsSampleKind? {
+            val pathLower = request.url.encodedPath.lowercase(Locale.US)
+            val ctLower = contentType.lowercase(Locale.US)
+
+            if (pathLower.endsWith(".m3u8") || ctLower.contains("mpegurl")) {
+                return HlsSampleKind.PLAYLIST
+            }
+
+            if (HLS_SEGMENT_EXTENSIONS.any { pathLower.endsWith(it) } ||
+                (pathLower.contains("/segment/") &&
+                    (ctLower.startsWith("application/octet-stream") || ctLower.startsWith("video/mp2t")))
+            ) {
+                return HlsSampleKind.SEGMENT
+            }
+
+            return null
         }
     }
 }

@@ -12,8 +12,12 @@ import java.nio.channels.ClosedByInterruptException
 import javax.net.ssl.SSLException
 import javax.net.ssl.SSLHandshakeException
 import kotlinx.coroutines.CancellationException
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -208,6 +212,121 @@ class DiagnosticHttpInterceptorTest {
             assertTrue(entries[2].message.contains("<-- ERROR GET https://edge.example.com/runtime-bug"))
             assertTrue(entries[2].message.contains("IllegalStateException: Unexpected parser bug"))
             assertTrue("Runtime bug must retain stack trace", entries[2].message.contains("\n"))
+        } finally {
+            logger.close()
+        }
+    }
+
+    @Test
+    fun throttlesSteadyStateHlsPlaylistsAndSegmentsWhileLoggingFirstErrorsSlowApiImagesFlvAnd101() {
+        val logDir = tempFolder.newFolder("diag_hls_throttle")
+        val logger = RollingFileLogger(logDir = logDir, ringBufferCapacity = 500, asyncDiskWrites = false)
+        var nowMs = 10_000L
+        var simulatedLatencyMs = 40L
+        var nextStatusCode = 200
+
+        try {
+            val interceptor = DiagnosticHttpInterceptor(
+                logger = logger,
+                hlsSteadyStateSampleIntervalMs = 30_000L,
+                monotonicClockMs = { nowMs }
+            )
+            val client = OkHttpClient.Builder()
+                .addInterceptor(interceptor)
+                .addInterceptor { chain ->
+                    val req = chain.request()
+                    nowMs += simulatedLatencyMs
+                    val path = req.url.encodedPath
+                    val ct = when {
+                        path.endsWith(".m3u8") -> "application/vnd.apple.mpegurl"
+                        path.endsWith(".ts") -> "video/mp2t"
+                        path.contains("/segment/") -> "application/octet-stream"
+                        path.endsWith(".flv") -> "video/x-flv"
+                        path.endsWith(".webp") -> "image/webp"
+                        path == "/ws" -> "-"
+                        else -> "application/json"
+                    }
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(nextStatusCode)
+                        .message("Status $nextStatusCode")
+                        .header("Content-Type", ct)
+                        .body("ok".toResponseBody(ct.takeIf { it != "-" }?.toMediaType()))
+                        .build()
+                }
+                .build()
+
+            fun get(url: String) {
+                client.newCall(Request.Builder().url(url).build()).execute().close()
+            }
+
+            // 1. Initial 403 on playlist must be logged AND must NOT consume the "first 2xx" slot!
+            nextStatusCode = 403
+            get("https://aps13.playlist.ttvnw.net/v1/playlist/master.m3u8")
+            assertEquals(1, logger.entries.value.size)
+            assertTrue(logger.entries.value.last().message.contains("<-- 403 GET"))
+
+            // 2. First 2xx playlist + first 2xx segment (/segment/ + application/octet-stream) both log immediately
+            nextStatusCode = 200
+            get("https://aps13.playlist.ttvnw.net/v1/playlist/master.m3u8")
+            get("https://edge1.cloudfront.hls.ttvnw.net/v1/segment/seg001")
+            assertEquals(3, logger.entries.value.size)
+            assertTrue(logger.entries.value[1].message.contains("<-- 200 [STREAM] GET"))
+            assertFalse(logger.entries.value[1].message.contains("suppressed"))
+            assertTrue(logger.entries.value[2].message.contains("<-- 200 [MEDIA] GET"))
+
+            // 3. Five fast (< 1500ms) 2xx segment fetches within 30s are suppressed
+            repeat(5) { idx ->
+                nowMs += 300L
+                get("https://edge1.cloudfront.hls.ttvnw.net/v1/segment/seg_fast_$idx.ts")
+            }
+            assertEquals("Fast steady-state segments within 30s must be suppressed", 3, logger.entries.value.size)
+
+            // 4. Advance >= 30_000ms -> next fast 2xx segment logs with ", +5 similar suppressed" and resets counter!
+            nowMs += 30_000L
+            get("https://edge1.cloudfront.hls.ttvnw.net/v1/segment/seg_sampled.ts")
+            assertEquals(4, logger.entries.value.size)
+            val sampledMsg = logger.entries.value.last().message
+            assertTrue(
+                "Expected ', +5 similar suppressed' inside parentheses, got: $sampledMsg",
+                sampledMsg.contains("ct=video/mp2t, +5 similar suppressed)")
+            )
+
+            // 5. Suppress 2 more fast segments, then trigger a slow segment (elapsedMs >= 1500ms) -> logs immediately!
+            get("https://edge1.cloudfront.hls.ttvnw.net/v1/segment/seg_after_1.ts")
+            get("https://edge1.cloudfront.hls.ttvnw.net/v1/segment/seg_after_2.ts")
+            assertEquals(4, logger.entries.value.size)
+
+            simulatedLatencyMs = 1_600L
+            get("https://edge1.cloudfront.hls.ttvnw.net/v1/segment/seg_slow.ts")
+            simulatedLatencyMs = 40L
+            assertEquals(5, logger.entries.value.size)
+            assertTrue(
+                logger.entries.value.last().message.contains("(1600ms, ct=video/mp2t, +2 similar suppressed)")
+            )
+
+            // 6. API calls, cover images, .flv streams, and 101 WebSocket upgrades ALWAYS log 100% even within 10ms
+            repeat(3) {
+                get("https://api.live.bilibili.com/room/v1/Room/get_info")
+                get("https://i0.hdslb.com/bfs/live/cover.webp")
+                get("https://al.flv.huya.com/src/live.flv")
+            }
+            nextStatusCode = 101
+            get("https://irc-ws.chat.twitch.tv/ws")
+            nextStatusCode = 200
+            assertEquals(5 + 3 * 3 + 1, logger.entries.value.size)
+            assertTrue(logger.entries.value.last().message.contains("<-- 101 GET"))
+
+            // 7. Bound tracking map strictly to <= 64 entries across 90 distinct CDN hosts
+            for (hostIdx in 1..90) {
+                get("https://cdn-$hostIdx.hls.ttvnw.net/live/chunk.ts")
+            }
+            assertTrue(
+                "Tracked HLS buckets (${interceptor.trackedHlsBucketCountForTest()}) must be <= 64",
+                interceptor.trackedHlsBucketCountForTest() <= DiagnosticHttpInterceptor.MAX_HLS_SAMPLE_BUCKETS
+            )
+            assertEquals(DiagnosticHttpInterceptor.MAX_HLS_SAMPLE_BUCKETS, interceptor.trackedHlsBucketCountForTest())
         } finally {
             logger.close()
         }
