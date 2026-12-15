@@ -948,7 +948,7 @@ class RealStreamUiBridge(
     }
 
     private fun streamTargetRoomId(room: LiveRoom): String = when (room.platform) {
-        Platform.DOUYIN -> room.roomId.ifBlank { room.realRoomId }
+        Platform.DOUYIN, Platform.TWITCH, Platform.KICK -> room.roomId.ifBlank { room.realRoomId }
         else -> room.realRoomId.ifBlank { room.roomId }
     }
 
@@ -980,7 +980,7 @@ class RealStreamUiBridge(
                         2 -> BilibiliExtractor.QN_ULTRA.toString()
                         else -> BilibiliExtractor.QN_SMOOTH.toString()
                     }
-                    Platform.DOUYU, Platform.DOUYIN, Platform.KUAISHOU -> null
+                    Platform.DOUYU, Platform.DOUYIN, Platform.KUAISHOU, Platform.TWITCH, Platform.KICK -> null
                 }
             } else {
                 preferredQualityId

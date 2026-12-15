@@ -201,6 +201,8 @@ object PlatformWebLoginHelper {
         Platform.DOUYU -> "https://passport.douyu.com/index/login"
         Platform.DOUYIN -> "https://www.douyin.com/login_page?service=https%3A%2F%2Flive.douyin.com%2F"
         Platform.KUAISHOU -> "https://passport.kuaishou.com/pc/account/login/?sid=kuaishou.live.web&callback=https%3A%2F%2Flive.kuaishou.com%2F"
+        Platform.TWITCH -> "https://www.twitch.tv/"
+        Platform.KICK -> "https://kick.com/"
     }
 
     /**
@@ -214,6 +216,7 @@ object PlatformWebLoginHelper {
     fun userAgentFor(platform: Platform): String = when (platform) {
         Platform.HUYA -> NetworkClientFactory.DESKTOP_CHROME_UA
         Platform.KUAISHOU -> KuaishouCookieHelper.KUAISHOU_DESKTOP_UA
+        Platform.TWITCH, Platform.KICK -> NetworkClientFactory.DESKTOP_CHROME_UA
         Platform.BILIBILI, Platform.DOUYU, Platform.DOUYIN -> NetworkClientFactory.MOBILE_ANDROID_UA
     }
 
@@ -250,6 +253,7 @@ object PlatformWebLoginHelper {
             "https://passport.kuaishou.com",
             "https://www.kuaishou.com"
         )
+        Platform.TWITCH, Platform.KICK -> emptyList()
     }
 
     /**
@@ -266,6 +270,8 @@ object PlatformWebLoginHelper {
         Platform.DOUYU -> "斗鱼直播"
         Platform.DOUYIN -> "抖音"
         Platform.KUAISHOU -> "快手"
+        Platform.TWITCH -> "Twitch"
+        Platform.KICK -> "Kick"
     }
 
     /**
@@ -318,6 +324,7 @@ object PlatformWebLoginHelper {
                     (hasNonEmptyCookieKey(cookie, "acf_jwt_token") || hasNonEmptyCookieKey(cookie, "LTP0"))
             Platform.DOUYIN -> DouyinCookieHelper.hasAuthenticatedToken(cookie)
             Platform.KUAISHOU -> KuaishouCookieHelper.hasAuthenticatedToken(cookie)
+            Platform.TWITCH, Platform.KICK -> false
         }
     }
 
@@ -376,6 +383,7 @@ object PlatformWebLoginHelper {
         Platform.DOUYU -> DOUYU_AUTH_KEYS
         Platform.DOUYIN -> DOUYIN_AUTH_KEYS
         Platform.KUAISHOU -> KUAISHOU_AUTH_KEYS
+        Platform.TWITCH, Platform.KICK -> emptySet()
     }
 
     private fun isValidCookieValue(rawValue: String): Boolean {
@@ -1139,6 +1147,7 @@ private fun ManualCookieLoginSection(
             Platform.DOUYU -> "支持粘贴包含 acf_auth=...; acf_uid=... 的斗鱼网页 Cookie 字符串"
             Platform.DOUYIN -> "支持粘贴包含 sessionid=... / sid_tt=... 与 ttwid=... 的抖音网页 Cookie 字符串"
             Platform.KUAISHOU -> "支持粘贴包含 kuaishou.live.web_st=... / passToken=...; userId=...; did=... 的快手网页 Cookie 字符串"
+            Platform.TWITCH, Platform.KICK -> "${platform.displayName} 免登录即可完整使用全部功能，无需配置 Cookie"
         }
         Text(
             text = hint,

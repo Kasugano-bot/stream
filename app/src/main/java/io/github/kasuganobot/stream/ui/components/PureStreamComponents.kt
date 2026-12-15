@@ -151,6 +151,8 @@ object UiFormatters {
         Platform.DOUYU -> "https://www.douyu.com/$roomId"
         Platform.DOUYIN -> "https://live.douyin.com/$roomId"
         Platform.KUAISHOU -> "https://live.kuaishou.com/u/$roomId"
+        Platform.TWITCH -> "https://www.twitch.tv/$roomId"
+        Platform.KICK -> "https://kick.com/$roomId"
     }
 
     fun platformReferer(platform: Platform?): String = when (platform) {
@@ -159,6 +161,8 @@ object UiFormatters {
         Platform.DOUYU -> "https://www.douyu.com/"
         Platform.DOUYIN -> "https://live.douyin.com/"
         Platform.KUAISHOU -> "https://live.kuaishou.com/"
+        Platform.TWITCH -> "https://www.twitch.tv/"
+        Platform.KICK -> "https://kick.com/"
         null -> "https://live.bilibili.com/"
     }
 
