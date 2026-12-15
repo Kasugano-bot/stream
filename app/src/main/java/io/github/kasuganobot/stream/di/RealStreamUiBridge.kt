@@ -261,6 +261,7 @@ class RealStreamUiBridge(
     private var roomSessionJob: Job? = null
     private var streamResolveJob: Job? = null
     private var danmakuSessionJob: Job? = null
+    @Volatile
     private var activeDanmakuClient: DanmakuClient? = null
     private var persistedRecordingIds = HashSet<String>()
 
@@ -1245,10 +1246,10 @@ class RealStreamUiBridge(
                 }
             }
             withContext(Dispatchers.IO) {
-                if (token == activeRoomSessionToken) {
+                if (isActive && token == activeRoomSessionToken && activeDanmakuClient === client) {
                     client.connect()
                 }
-                if (token != activeRoomSessionToken) {
+                if (!isActive || token != activeRoomSessionToken || activeDanmakuClient !== client) {
                     try {
                         client.disconnect()
                     } catch (_: Throwable) {
@@ -1648,6 +1649,9 @@ class RealStreamUiBridge(
     override suspend fun clearPlatformCookie(platform: Platform) {
         sessionCoordinator.resetPlatformCooldowns(platform)
         feedCacheCoordinator.invalidatePlatform(platform)
+        if (platform == Platform.BILIBILI) {
+            (registry.get(Platform.BILIBILI) as? BilibiliExtractor)?.clearMemoryCaches()
+        }
         prefsRepo.clearCookie(platform)
     }
 
@@ -1747,6 +1751,7 @@ class RealStreamUiBridge(
         }
 
     override fun checkForUpdate(githubToken: String) {
+        silentStartupUpdateCheckActive = false
         appScope.launch {
             val prefs = preferences.value
             val token = githubToken.ifBlank { prefs.githubToken }
@@ -1755,7 +1760,7 @@ class RealStreamUiBridge(
             }
             val owner = prefs.githubOwner.ifBlank { BuildConfig.GITHUB_OWNER }
             val repo = prefs.githubRepo.ifBlank { BuildConfig.GITHUB_REPO }
-            updater.checkForUpdate(owner = owner, repo = repo, githubToken = token)
+            updater.checkForUpdate(owner = owner, repo = repo, githubToken = token, force = true)
         }
     }
 
@@ -1808,6 +1813,7 @@ internal class UiFeedCacheCoordinator(
 
     private val cacheLock = Any()
     private var globalEpoch: Long = 0L
+    private var anyPlatformEpoch: Long = 0L
     private val platformEpochs = HashMap<Platform, Long>()
 
     private val explorePage1Cache = HashMap<Platform?, TimedEntry<List<LiveRoom>>>()
@@ -1841,35 +1847,51 @@ internal class UiFeedCacheCoordinator(
 
     private fun currentEpochFor(platform: Platform?): Pair<Long, Long> {
         val g = globalEpoch
-        val p = if (platform != null) (platformEpochs[platform] ?: 0L) else 0L
+        val p = if (platform != null) (platformEpochs[platform] ?: 0L) else anyPlatformEpoch
         return g to p
     }
 
     private fun isSameEpoch(platform: Platform?, snapshot: Pair<Long, Long>): Boolean {
         if (globalEpoch != snapshot.first) return false
-        if (platform != null && (platformEpochs[platform] ?: 0L) != snapshot.second) return false
+        val currentPlatformEpoch =
+            if (platform != null) (platformEpochs[platform] ?: 0L) else anyPlatformEpoch
+        if (currentPlatformEpoch != snapshot.second) return false
         return true
     }
 
     fun clearAll() {
         synchronized(cacheLock) {
             globalEpoch += 1L
+            anyPlatformEpoch += 1L
             explorePage1Cache.clear()
+            inFlightExplorePage1.clear()
             categoriesCache.clear()
+            inFlightCategories.clear()
             categoryRoomsPage1Cache.clear()
+            inFlightCategoryRoomsPage1.clear()
         }
     }
 
     fun invalidatePlatform(platform: Platform) {
         synchronized(cacheLock) {
             platformEpochs[platform] = (platformEpochs[platform] ?: 0L) + 1L
+            anyPlatformEpoch += 1L
             explorePage1Cache.remove(platform)
             explorePage1Cache.remove(null)
+            inFlightExplorePage1.remove(platform)
+            inFlightExplorePage1.remove(null)
             categoriesCache.remove(platform)
+            inFlightCategories.remove(platform)
             val iter = categoryRoomsPage1Cache.entries.iterator()
             while (iter.hasNext()) {
                 if (iter.next().key.first == platform) {
                     iter.remove()
+                }
+            }
+            val inFlightIter = inFlightCategoryRoomsPage1.entries.iterator()
+            while (inFlightIter.hasNext()) {
+                if (inFlightIter.next().key.first == platform) {
+                    inFlightIter.remove()
                 }
             }
         }

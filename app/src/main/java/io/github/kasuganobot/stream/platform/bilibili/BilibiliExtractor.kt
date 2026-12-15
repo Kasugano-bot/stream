@@ -122,6 +122,7 @@ class BilibiliExtractor(
         authStore.getAuthHealth(Platform.BILIBILI).hasExpiredAlert
 
     internal fun notifySessionExpiredAnomalyIfLoggedIn(reason: String = AUTH_ANOMALY_REASON_MINUS_101) {
+        signer.invalidateNavCache()
         val rawAuthCookie = authStore.getCookie(Platform.BILIBILI)
         if (BilibiliCookieHelper.hasLoginSession(rawAuthCookie)) {
             authStore.notifyAuthAnomaly(Platform.BILIBILI, rawAuthCookie, reason)
@@ -1310,6 +1311,7 @@ class BilibiliExtractor(
         }
 
         if (hitMinus101 && hasSessdata) {
+            signer.invalidateNavCache()
             authStore.notifyAuthAnomaly(Platform.BILIBILI, rawAuthCookie, AUTH_ANOMALY_REASON_MINUS_101)
         }
 
@@ -1416,6 +1418,7 @@ class BilibiliExtractor(
         }
 
         if (primaryCode == -101 && !effectiveForceGuest && hasSessdata) {
+            signer.invalidateNavCache()
             authStore.notifyAuthAnomaly(Platform.BILIBILI, rawAuthCookie, AUTH_ANOMALY_REASON_MINUS_101)
         }
 

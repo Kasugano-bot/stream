@@ -146,6 +146,10 @@ class StreamPlayerControllerTest {
             }
         }
 
+        fun emitSurfaceSizeChanged(width: Int, height: Int) {
+            ArrayList(listeners).forEach { it.onSurfaceSizeChanged(width, height) }
+        }
+
         fun emitPlaybackSuppressionReason(reason: Int) {
             playbackSuppressionReason = reason
             if (reason != Player.PLAYBACK_SUPPRESSION_REASON_NONE) {
@@ -2530,11 +2534,13 @@ class StreamPlayerControllerTest {
             runCurrent()
             assertEquals(0, controller.stallRecoveryCount.value)
 
-            // 2. Surface becomes available again and renders a frame, then freezes while network bytes pour in ->
-            //    waits 3,500 ms (does NOT fire at 2,000 ms), then triggers at 3,500 ms!
-            textureView.available = true
-            controller.onVideoFrameRendered()
+            // 2. Bind new TextureView while surface is NOT yet created (AndroidView factory order),
+            //    then surface attaches and Media3 emits onSurfaceSizeChanged (without re-calling bindTextureView!) ->
+            //    watchdog revives automatically, waits 3,500 ms on active network bytes, then triggers!
             controller.bindTextureView(textureView)
+            runCurrent()
+            textureView.available = true
+            player.emitSurfaceSizeChanged(1080, 1920)
             runCurrent()
 
             controller.recordSimulatedNetworkBytesForTest(64 * 1024L)

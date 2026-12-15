@@ -264,4 +264,72 @@ class UiFeedCacheCoordinatorTest {
         advanceTimeBy(60_000L)
         assertTrue(coordinator.tryAcquireSilentUpdateCheckSlot("kasuganobot/PureStream#ghp_newtoken"))
     }
+
+    @Test
+    fun `invalidatePlatform evicts in-flight aggregated null explore Deferred and blocks stale epoch overwrite`() = runTest {
+        val testDispatcher = StandardTestDispatcher(testScheduler)
+        val coordinator = UiFeedCacheCoordinator(
+            scope = backgroundScope,
+            ioDispatcher = testDispatcher,
+            clockMs = { testScheduler.currentTime + 1_000L }
+        )
+
+        val preLoginRoom = LiveRoom(platform = Platform.DOUYIN, roomId = "pre", title = "PreLogin", streamerName = "Pre")
+        val postLoginRoom = LiveRoom(platform = Platform.DOUYIN, roomId = "post", title = "PostLogin", streamerName = "Post")
+        val fetchCalls = java.util.concurrent.atomic.AtomicInteger(0)
+
+        val inFlightPreLogin = async {
+            coordinator.loadExploreRooms(
+                platform = null,
+                page = 1,
+                forceRefresh = false,
+                annotator = { it }
+            ) {
+                fetchCalls.incrementAndGet()
+                delay(500L)
+                Result.success(listOf(preLoginRoom))
+            }
+        }
+        advanceTimeBy(100L)
+        runCurrent()
+        assertEquals(1, fetchCalls.get())
+
+        // User logs into Douyin while aggregated (platform = null) explore fetch is still in flight
+        coordinator.invalidatePlatform(Platform.DOUYIN)
+
+        // Immediate post-login loadExploreRooms(platform = null) must NOT coalesce onto pre-login Deferred
+        val postLoginFetch = async {
+            coordinator.loadExploreRooms(
+                platform = null,
+                page = 1,
+                forceRefresh = false,
+                annotator = { it }
+            ) {
+                fetchCalls.incrementAndGet()
+                delay(200L)
+                Result.success(listOf(postLoginRoom))
+            }
+        }
+        advanceTimeBy(200L)
+        runCurrent()
+        assertEquals("post", postLoginFetch.await().getOrThrow().single().roomId)
+        assertEquals(2, fetchCalls.get())
+
+        // Let the slower pre-login aggregated fetch finish — its stale epoch must NOT overwrite postLoginRoom!
+        advanceTimeBy(300L)
+        runCurrent()
+        inFlightPreLogin.await()
+
+        val cachedAfterBoth = coordinator.loadExploreRooms(
+            platform = null,
+            page = 1,
+            forceRefresh = false,
+            annotator = { it }
+        ) {
+            fetchCalls.incrementAndGet()
+            Result.success(emptyList())
+        }
+        assertEquals("post", cachedAfterBoth.getOrThrow().single().roomId)
+        assertEquals(2, fetchCalls.get())
+    }
 }

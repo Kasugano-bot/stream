@@ -534,6 +534,16 @@ class StreamPlayerController internal constructor(
                 presentationTimeUs = C.TIME_UNSET,
                 countForTelemetry = renderedVideoFrames.get() == 0L
             )
+            syncStallWatchdogState()
+        }
+
+        override fun onSurfaceSizeChanged(width: Int, height: Int) {
+            if (!released && width > 0 && height > 0) {
+                if (_isPlaying.value) {
+                    lastVideoFrameAtMs = clockMs()
+                }
+                syncStallWatchdogState()
+            }
         }
 
         override fun onVideoSizeChanged(videoSize: VideoSize) {
@@ -1716,7 +1726,12 @@ class StreamPlayerController internal constructor(
                 }
                 val stillBuffering = _isBuffering.value || currentPlaybackState == Player.STATE_BUFFERING
                 if (!stillBuffering) return@launch
-                waitedMs = (clockMs() - startedAtMs).coerceAtLeast(targetTimeoutMs)
+                val elapsedSinceStart = (clockMs() - startedAtMs).coerceAtLeast(0L)
+                waitedMs = if (elapsedSinceStart in (targetTimeoutMs - 50L) until targetTimeoutMs) {
+                    elapsedSinceStart
+                } else {
+                    elapsedSinceStart.coerceAtLeast(targetTimeoutMs)
+                }
                 if (isMidPlayback) {
                     val inPlaceTimeoutMs = currentMidPlaybackStallTimeoutMs()
                     if (inPlaceTimeoutMs > targetTimeoutMs) {
