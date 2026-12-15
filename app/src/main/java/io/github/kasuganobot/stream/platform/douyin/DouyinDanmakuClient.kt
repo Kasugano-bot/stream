@@ -176,11 +176,7 @@ class DouyinDanmakuClient internal constructor(
 
     private suspend fun prepareConnectionSession(): WsSessionContext {
         val realId = ensure19DigitRealRoomId()
-        val rawUserCookie = authStore?.getCookie(Platform.DOUYIN).orEmpty()
-        val cookieHeader = DouyinCookieHelper.buildEffectiveCookieHeader(
-            httpClient = httpClient,
-            rawUserCookie = rawUserCookie
-        )
+        val cookieHeader = buildSessionCookieHeader()
         val userUniqueId = DouyinCrypto.generateUserUniqueId()
         val nowMs = System.currentTimeMillis()
 
@@ -230,6 +226,18 @@ class DouyinDanmakuClient internal constructor(
             cookieHeader = cookieHeader,
             candidateHostCount = candidateHosts.size,
             prefetchedEvents = prefetch?.initialEvents.orEmpty()
+        )
+    }
+
+    internal suspend fun buildSessionCookieHeader(): String {
+        val rawUserCookie = if (authStore?.getAuthHealth(Platform.DOUYIN)?.hasExpiredAlert == true) {
+            ""
+        } else {
+            authStore?.getCookie(Platform.DOUYIN).orEmpty()
+        }
+        return DouyinCookieHelper.buildEffectiveCookieHeader(
+            httpClient = httpClient,
+            rawUserCookie = rawUserCookie
         )
     }
 

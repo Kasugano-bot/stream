@@ -15,6 +15,7 @@ import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
 import io.github.kasuganobot.stream.core.platform.LivePlatformExtractor
 import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
+import io.github.kasuganobot.stream.core.platform.PlatformSessionCheckResult
 import io.github.kasuganobot.stream.core.platform.QrLoginCapable
 import io.github.kasuganobot.stream.core.platform.QrLoginSession
 import io.github.kasuganobot.stream.core.platform.QrPollStatus
@@ -106,6 +107,21 @@ class DouyinExtractor internal constructor(
 
     override suspend fun enrichSavedCookie(rawCookie: String): String =
         qrLoginClient.enrichAuthenticatedCookie(rawCookie)
+
+    override suspend fun inspectAndRenewSession(
+        rawCookie: String,
+        allowRenewal: Boolean
+    ): PlatformSessionCheckResult = qrLoginClient.inspectAndRenewSession(
+        rawCookie = rawCookie,
+        allowRenewal = allowRenewal
+    )
+
+    private fun activeUserCookieOrEmpty(): String {
+        if (authStore?.getAuthHealth(Platform.DOUYIN)?.hasExpiredAlert == true) {
+            return ""
+        }
+        return authStore?.getCookie(Platform.DOUYIN).orEmpty()
+    }
 
     override fun createDanmakuClient(room: LiveRoom): DanmakuClient =
         DouyinDanmakuClient(
@@ -285,7 +301,8 @@ class DouyinExtractor internal constructor(
         }
 
         val now = clockMs()
-        val rawUserCookie = authStore?.getCookie(Platform.DOUYIN).orEmpty()
+        val rawUserCookie = activeUserCookieOrEmpty()
+        val hasUserAuth = DouyinCookieHelper.hasAuthenticatedToken(rawUserCookie)
         val searchCookie = DouyinCookieHelper.buildWwwSearchCookieHeader(
             httpClient = httpClient,
             rawUserCookie = rawUserCookie,
@@ -336,7 +353,14 @@ class DouyinExtractor internal constructor(
         if (body.isBlank()) {
             throw IOException("抖音搜索接口返回空响应")
         }
-        parseSearchRoomsJson(body)
+        try {
+            parseSearchRoomsJson(body)
+        } catch (e: SearchLoginRequiredException) {
+            if (hasUserAuth) {
+                authStore?.notifyAuthAnomaly(Platform.DOUYIN, rawUserCookie, AUTH_ANOMALY_REASON_DEGRADED)
+            }
+            throw e
+        }
     }
 
     // =========================================================================
@@ -427,7 +451,7 @@ class DouyinExtractor internal constructor(
         require(trimmed.isNotEmpty()) { "抖音房间号不能为空" }
 
         val target = resolveNormalizedTarget(trimmed)
-        val rawUserCookie = authStore?.getCookie(Platform.DOUYIN).orEmpty()
+        val rawUserCookie = activeUserCookieOrEmpty()
         val cookieHash = rawUserCookie.hashCode()
         val now = clockMs()
 
@@ -624,8 +648,11 @@ class DouyinExtractor internal constructor(
             null
         }
 
+        var anomalyReported = false
         // If authenticated cookie triggered risk control / empty response, retry cleanly as guest
         if (hasUserAuth && !isUsableWebEnterResponse(enterJson)) {
+            anomalyReported = true
+            authStore?.notifyAuthAnomaly(Platform.DOUYIN, rawUserCookie, AUTH_ANOMALY_REASON_DEGRADED)
             val guestCookie = DouyinCookieHelper.buildEffectiveCookieHeader(
                 httpClient = httpClient,
                 rawUserCookie = null,
@@ -646,6 +673,11 @@ class DouyinExtractor internal constructor(
             parseJsonString(userObj?.get("sec_uid")),
             parseJsonString((firstRoomObj?.get("owner") as? JsonObject)?.get("sec_uid"))
         )
+
+        if (hasUserAuth && !anomalyReported && enterMode == 1) {
+            anomalyReported = true
+            authStore?.notifyAuthAnomaly(Platform.DOUYIN, rawUserCookie, AUTH_ANOMALY_REASON_DEGRADED)
+        }
 
         // Login wall (enter_mode == 1 or empty data.data with valid user.sec_uid) -> zero-cookie H5 Reflow bypass!
         if ((enterMode == 1 || firstRoomObj == null) && secUid.isNotEmpty()) {
@@ -817,7 +849,7 @@ class DouyinExtractor internal constructor(
     }
 
     private suspend fun buildLiveCookieHeader(): String {
-        val rawUserCookie = authStore?.getCookie(Platform.DOUYIN).orEmpty()
+        val rawUserCookie = activeUserCookieOrEmpty()
         return DouyinCookieHelper.buildEffectiveCookieHeader(
             httpClient = httpClient,
             rawUserCookie = rawUserCookie,
@@ -910,6 +942,9 @@ class DouyinExtractor internal constructor(
 
         const val SEARCH_LOGIN_REQUIRED_MESSAGE =
             "抖音关键词搜索需登录账号，请在「我的 → 抖音直播」扫码或网页登录（可直接输入房间号或粘贴分享链接直达）"
+        internal const val AUTH_ANOMALY_REASON_DEGRADED = "douyin_auth_degraded"
+
+        private class SearchLoginRequiredException(message: String) : IOException(message)
 
         private const val CATEGORIES_TTL_MS = 30 * 60 * 1_000L
         private const val SNAPSHOT_CACHE_TTL_MS = 3_500L
@@ -1731,7 +1766,7 @@ class DouyinExtractor internal constructor(
             val root = jsonParser.parseToJsonElement(jsonText).jsonObject
             val statusCode = parseJsonInt(root["status_code"], 0)
             if (statusCode == 2483) {
-                throw IOException(SEARCH_LOGIN_REQUIRED_MESSAGE)
+                throw SearchLoginRequiredException(SEARCH_LOGIN_REQUIRED_MESSAGE)
             }
             if (statusCode != 0) {
                 val msg = parseJsonString(root["status_msg"]).ifBlank { "抖音搜索失败 ($statusCode)" }

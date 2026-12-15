@@ -22,6 +22,12 @@ object DouyinCookieHelper {
 
     private val AUTH_SESSION_KEYS = listOf("sessionid", "sessionid_ss", "sid_tt")
     private val INVALID_TOKEN_VALUES = setOf("0", "deleted", "null", "undefined", "\"\"")
+    private val TRANSIENT_AC_COOKIE_KEYS = setOf(
+        "__ac_nonce",
+        "__ac_signature",
+        "__ac_referer"
+    )
+    private const val MIN_VALID_ISSUED_EPOCH_SEC = 1_600_000_000L
 
     const val URL_TTWID_REGISTER = "https://ttwid.bytedance.com/ttwid/union/register/"
     const val URL_LIVE_HOME = "https://live.douyin.com/"
@@ -145,25 +151,114 @@ object DouyinCookieHelper {
     }
 
     /**
-     * Extracts a human-readable user summary from [rawCookie] (`nickname` / `uid_tt` / `sid_guard`).
+     * Strips short-lived (~30 min) anti-crawler challenge cookies (`__ac_nonce`, `__ac_signature`,
+     * `__ac_referer`) before persisting user credentials, while keeping [buildWwwSearchCookieHeader]
+     * compatible with real-time explicit `__ac_nonce` inputs.
+     */
+    fun stripTransientAcCookies(rawCookie: String?): String {
+        if (rawCookie.isNullOrBlank()) return ""
+        val map = parseCookieMap(rawCookie)
+        if (map.isEmpty()) return ""
+        removeTransientAcCookies(map)
+        return formatCookieMap(map)
+    }
+
+    fun removeTransientAcCookies(cookies: MutableMap<String, String>): Boolean {
+        var removed = false
+        val iter = cookies.keys.iterator()
+        while (iter.hasNext()) {
+            if (iter.next().lowercase() in TRANSIENT_AC_COOKIE_KEYS) {
+                iter.remove()
+                removed = true
+            }
+        }
+        return removed
+    }
+
+    internal fun getCookieFromMapIgnoreCase(cookies: Map<String, String>, targetName: String): String? {
+        cookies[targetName]?.let { return it }
+        return cookies.entries.firstOrNull { it.key.equals(targetName, ignoreCase = true) }?.value
+    }
+
+    internal fun putCookieIgnoreCase(
+        cookies: MutableMap<String, String>,
+        targetName: String,
+        value: String
+    ) {
+        val existingKey = cookies.keys.firstOrNull { it.equals(targetName, ignoreCase = true) }
+        if (existingKey != null && existingKey != targetName) {
+            cookies.remove(existingKey)
+        }
+        cookies[targetName] = value
+    }
+
+    /**
+     * Extracts and URL-decodes any persisted Douyin display nickname (`douyin_nick` / `nickname` /
+     * `screen_name`), preserving literal `+` characters.
+     */
+    fun extractSavedNickname(rawCookie: String?): String {
+        if (rawCookie.isNullOrBlank()) return ""
+        val map = parseCookieMap(rawCookie)
+        if (map.isEmpty()) return ""
+        val rawNick = getCookieFromMapIgnoreCase(map, "douyin_nick")
+            ?: getCookieFromMapIgnoreCase(map, "nickname")
+            ?: getCookieFromMapIgnoreCase(map, "screen_name")
+            ?: return ""
+        return decodeUrlComponentPreservingPlus(rawNick).trim()
+    }
+
+    /**
+     * Parses the exact expiration epoch seconds (`issuedAt + ttl`) from ByteDance Passport `sid_guard`
+     * (`<32-hex-sid>|<issuedAtEpochSec>|<ttlSec>|<expiresGmt>`, often URL-encoded with `%7C` and `+`).
+     */
+    fun parseSidGuardExpiryEpochSec(rawCookie: String?): Long? {
+        if (rawCookie.isNullOrBlank()) return null
+        val rawSidGuard = getCookieValue(rawCookie, "sid_guard")
+            ?: extractDirectPipeTokenCandidate(rawCookie)
+            ?: return null
+        val decoded = decodeUrlComponentPreservingPlus(rawSidGuard.trim().trim('"'))
+        val parts = decoded.split('|')
+        if (parts.size < 3) return null
+        val issuedAt = parts[1].trim().toLongOrNull() ?: return null
+        val ttl = parts[2].trim().toLongOrNull() ?: return null
+        if (issuedAt < MIN_VALID_ISSUED_EPOCH_SEC || ttl <= 0L || issuedAt > Long.MAX_VALUE - ttl) {
+            return null
+        }
+        return issuedAt + ttl
+    }
+
+    /**
+     * Parses the issue timestamp (epoch seconds) from `ttwid` (`1|<deviceToken>|<issuedAtEpochSec>|<hmacHex>`),
+     * accepting either a full `Cookie:` header string or a bare `ttwid` value.
+     */
+    fun parseTtwidIssuedAtEpochSec(rawCookie: String?): Long? {
+        if (rawCookie.isNullOrBlank()) return null
+        val rawTtwid = getCookieValue(rawCookie, "ttwid")
+            ?: extractDirectPipeTokenCandidate(rawCookie)
+            ?: return null
+        val decoded = decodeUrlComponentPreservingPlus(rawTtwid.trim().trim('"'))
+        val issuedAt = decoded.split('|').getOrNull(2)?.trim()?.toLongOrNull() ?: return null
+        return issuedAt.takeIf { it > 0L }
+    }
+
+    /**
+     * Extracts a human-readable user summary from [rawCookie] (`douyin_nick` / `uid_tt`).
+     *
+     * Note: Production `sid_guard` segment 0 is a 32-char hex session token (`sid`), never a numeric
+     * Douyin user ID, so `sid_guard` must never be misinterpreted or displayed as a UID.
      */
     fun extractUserSummary(rawCookie: String?): String {
         if (rawCookie.isNullOrBlank()) return ""
         val map = parseCookieMap(rawCookie)
         if (map.isEmpty()) return ""
 
-        val rawNick = map["douyin_nick"]
-            ?: map["nickname"]
-            ?: map["screen_name"]
-        if (!rawNick.isNullOrBlank()) {
-            val decoded = runCatching {
-                URLDecoder.decode(rawNick.replace("+", "%2B"), Charsets.UTF_8.name()).trim()
-            }.getOrDefault(rawNick.trim())
-            if (decoded.isNotEmpty()) return decoded
-        }
+        val decodedNick = extractSavedNickname(rawCookie)
+        if (decodedNick.isNotEmpty()) return decodedNick
 
-        val uid = map["uid_tt"]?.takeIf { it.isNotBlank() && it != "0" }
-            ?: extractUidFromSidGuard(map["sid_guard"])
+        val uid = getCookieFromMapIgnoreCase(map, "uid_tt")
+            ?.trim()
+            ?.trim('"')
+            ?.takeIf { it.isNotBlank() && it.lowercase() !in INVALID_TOKEN_VALUES }
         if (!uid.isNullOrBlank()) {
             val shortUid = if (uid.length > 12) "${uid.take(6)}...${uid.takeLast(4)}" else uid
             return "UID: $shortUid"
@@ -172,15 +267,19 @@ object DouyinCookieHelper {
         return if (hasAuthenticatedToken(rawCookie)) "已登录抖音账号" else ""
     }
 
-    private fun extractUidFromSidGuard(sidGuard: String?): String? {
-        if (sidGuard.isNullOrBlank()) return null
-        val decoded = runCatching {
-            URLDecoder.decode(sidGuard, Charsets.UTF_8.name())
-        }.getOrDefault(sidGuard)
-        // sid_guard format is often "<sid>|<timestamp>|<ttl>|<date>"
-        val token = decoded.substringBefore('|').trim()
-        return token.takeIf { it.all(Char::isDigit) && it.length >= 5 }
+    private fun extractDirectPipeTokenCandidate(rawInput: String): String? {
+        val trimmed = rawInput.trim()
+        if (trimmed.isEmpty() || ';' in trimmed) return null
+        val decoded = decodeUrlComponentPreservingPlus(trimmed.trim('"'))
+        if ('|' !in decoded) return null
+        if ('=' in decoded.substringBefore('|')) return null
+        return trimmed
     }
+
+    internal fun decodeUrlComponentPreservingPlus(raw: String): String =
+        runCatching {
+            URLDecoder.decode(raw.replace("+", "%2B"), Charsets.UTF_8.name())
+        }.getOrDefault(raw)
 
     /**
      * Absorbs `Set-Cookie` headers across an entire OkHttp redirect chain into [targetMap],
