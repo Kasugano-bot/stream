@@ -1,0 +1,1113 @@
+package io.github.kasuganobot.stream.platform.kick
+
+import io.github.kasuganobot.stream.core.model.DanmakuEvent
+import io.github.kasuganobot.stream.core.model.DanmakuMessage
+import io.github.kasuganobot.stream.core.model.LiveCategory
+import io.github.kasuganobot.stream.core.model.LiveRoom
+import io.github.kasuganobot.stream.core.model.LiveStatus
+import io.github.kasuganobot.stream.core.model.Platform
+import io.github.kasuganobot.stream.core.model.StreamFormat
+import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.platform.LivePlatformExtractor
+import io.github.kasuganobot.stream.core.platform.QrLoginCapable
+import java.io.IOException
+import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import okhttp3.Interceptor
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okio.Buffer
+import okio.ByteString
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+
+class KickUnitTest {
+
+    @Before
+    fun setUp() {
+        KickExtractor.invalidateCachedPusherCredentials()
+    }
+
+    // =========================================================================
+    // 1. Popular Rooms Dual-Channel & Unpadded Base64Url Cursor
+    // =========================================================================
+
+    @Test
+    fun `getPopularRooms uses web api v1 livestreams with Base64Url cursor and falls back to stream livestreams all`() =
+        runBlocking {
+            assertEquals("eyJvIjoyNH0", KickJson.encodePopularCursor(page = 2, limit = 24))
+            assertEquals("eyJvIjo0OH0", KickJson.encodePopularCursor(page = 3, limit = 24))
+
+            val failPrimary = AtomicBoolean(false)
+            val capturedUrls = Collections.synchronizedList(ArrayList<String>())
+
+            val mockClient = OkHttpClient.Builder()
+                .addInterceptor(Interceptor { chain ->
+                    val req = chain.request()
+                    capturedUrls.add(req.url.toString())
+                    assertEquals(NetworkClientFactory.DESKTOP_CHROME_UA, req.header("User-Agent"))
+                    assertEquals("application/json", req.header("Accept"))
+                    assertEquals("https://kick.com", req.header("Origin"))
+                    assertEquals("https://kick.com/", req.header("Referer"))
+
+                    when {
+                        req.url.host == "web.kick.com" && req.url.encodedPath == "/api/v1/livestreams" -> {
+                            if (failPrimary.get()) {
+                                return@Interceptor jsonResponse(req, """{"message":"Service Unavailable"}""", code = 503)
+                            }
+                            val after = req.url.queryParameter("after")
+                            if (after == null) {
+                                jsonResponse(
+                                    req,
+                                    """
+                                    {
+                                      "data": {
+                                        "livestreams": [
+                                          {
+                                            "id": "01a275e8-uuid",
+                                            "title": "SUBATHON DAY 5",
+                                            "viewer_count": 48210,
+                                            "thumbnail": { "src": "https://web.kick.com/api/v1/channels/668/thumbnail.jpeg?height=720" },
+                                            "channel": {
+                                              "id": 668,
+                                              "slug": "xQc",
+                                              "username": "xQc",
+                                              "profile_pic": "https://files.kick.com/images/user/676/avatar.webp"
+                                            },
+                                            "category": { "id": 15, "name": "Just Chatting", "slug": "just-chatting" }
+                                          }
+                                        ]
+                                      }
+                                    }
+                                    """.trimIndent()
+                                )
+                            } else {
+                                assertEquals("eyJvIjoyNH0", after)
+                                jsonResponse(
+                                    req,
+                                    """
+                                    {
+                                      "data": {
+                                        "livestreams": [
+                                          {
+                                            "id": "01a275e9-uuid",
+                                            "title": "CS2 Major Watchparty",
+                                            "viewer_count": 12900,
+                                            "thumbnail": null,
+                                            "channel": {
+                                              "id": 991122,
+                                              "slug": "Trainwreckstv",
+                                              "username": "Trainwreckstv",
+                                              "profile_picture": "https://files.kick.com/images/user/991122/avatar2.webp"
+                                            },
+                                            "category": { "id": 22, "name": "Counter-Strike 2", "slug": "counter-strike-2" }
+                                          }
+                                        ]
+                                      }
+                                    }
+                                    """.trimIndent()
+                                )
+                            }
+                        }
+
+                        req.url.host == "kick.com" && req.url.encodedPath == "/stream/livestreams/all" -> {
+                            assertEquals("2", req.url.queryParameter("page"))
+                            assertEquals("24", req.url.queryParameter("limit"))
+                            assertEquals("desc", req.url.queryParameter("sort"))
+                            jsonResponse(
+                                req,
+                                """
+                                {
+                                  "current_page": 2,
+                                  "data": [
+                                    {
+                                      "id": 143786746,
+                                      "slug": "c644dc7d-broadcast-session-slug-not-channel",
+                                      "channel_id": 26869410,
+                                      "session_title": "Fallback Channel Stream",
+                                      "is_live": true,
+                                      "viewer_count": 34037,
+                                      "categories": [{ "id": 15, "name": "Just Chatting", "slug": "just-chatting" }],
+                                      "channel": {
+                                        "id": 26869410,
+                                        "slug": "Absi",
+                                        "user": {
+                                          "username": "Absi",
+                                          "profilepic": "https://files.kick.com/images/user/27894320/fallback.webp"
+                                        }
+                                      }
+                                    }
+                                  ]
+                                }
+                                """.trimIndent()
+                            )
+                        }
+
+                        else -> jsonResponse(req, "{}", code = 404)
+                    }
+                })
+                .build()
+
+            val extractor = KickExtractor(httpClient = mockClient)
+            val asBaseExtractor: LivePlatformExtractor = extractor
+            assertFalse("KickExtractor is 100% login-free and must NOT implement QrLoginCapable", asBaseExtractor is QrLoginCapable)
+            assertFalse(Platform.KICK.supportsAccountLogin)
+            assertEquals(Platform.KICK, extractor.platform)
+
+            // Page 1 via primary channel
+            val page1 = extractor.getPopularRooms(1).getOrThrow()
+            assertEquals(1, page1.size)
+            assertEquals("xqc", page1[0].roomId)
+            assertEquals("668", page1[0].realRoomId)
+            assertEquals("SUBATHON DAY 5", page1[0].title)
+            assertEquals("xQc", page1[0].streamerName)
+            assertEquals("Just Chatting", page1[0].areaName)
+            assertEquals(48_210L, page1[0].viewerCount)
+            assertEquals("https://files.kick.com/images/user/676/avatar.webp", page1[0].streamerAvatar)
+
+            // Page 2 via primary channel with `&after=eyJvIjoyNH0`
+            val page2 = extractor.getPopularRooms(2).getOrThrow()
+            assertEquals(1, page2.size)
+            assertEquals("trainwreckstv", page2[0].roomId)
+            assertEquals("991122", page2[0].realRoomId)
+            assertEquals(
+                "https://web.kick.com/api/v1/channels/991122/thumbnail.jpeg?height=720",
+                page2[0].coverUrl
+            )
+            assertTrue(capturedUrls.any { it.contains("after=eyJvIjoyNH0") })
+
+            // Primary fails -> automatic fallback to /stream/livestreams/all
+            failPrimary.set(true)
+            val fallbackPage2 = extractor.getPopularRooms(2).getOrThrow()
+            assertEquals(1, fallbackPage2.size)
+            assertEquals("absi", fallbackPage2[0].roomId) // Must use channel.slug, never broadcast session slug!
+            assertEquals("26869410", fallbackPage2[0].realRoomId)
+            assertEquals("Fallback Channel Stream", fallbackPage2[0].title)
+            assertEquals("https://files.kick.com/images/user/27894320/fallback.webp", fallbackPage2[0].streamerAvatar)
+        }
+
+    // =========================================================================
+    // 2. Two-Level Categories Assembly, 10-Min Cache & Category Rooms Routing
+    // =========================================================================
+
+    @Test
+    fun `getCategories groups Top 64 subcategories under 6 parents inserts parent All child caches 10m and routes getCategoryRooms`() =
+        runBlocking {
+            var nowMs = 1_800_000_000_000L
+            val categoriesApiCalls = AtomicInteger(0)
+            val capturedCategoryRoomQueries = Collections.synchronizedList(ArrayList<String>())
+
+            // Build 40 page-1 subcategories + 35 page-2 subcategories (75 total -> must cap at Top 64)
+            val subPage1Items = (1..40).joinToString(",") { idx ->
+                val catId = if (idx % 2 == 1) 1 else 2
+                val bannerField = if (idx % 2 == 1) {
+                    """"url":"https://files.kick.com/sub/$idx/banner.webp""""
+                } else {
+                    """"src":"https://files.kick.com/sub/$idx/banner_src.webp""""
+                }
+                """{"id":$idx,"category_id":$catId,"name":"Sub $idx","slug":"sub-$idx","banner":{$bannerField}}"""
+            }
+            val subPage2Items = (41..75).joinToString(",") { idx ->
+                val catId = ((idx - 1) % 6) + 1
+                """{"id":$idx,"category_id":$catId,"name":"Sub $idx","slug":"sub-$idx","banner":{"url":"https://files.kick.com/sub/$idx/banner.webp"}}"""
+            }
+
+            val mockClient = OkHttpClient.Builder()
+                .addInterceptor(Interceptor { chain ->
+                    val req = chain.request()
+                    when (req.url.encodedPath) {
+                        "/api/v1/categories" -> {
+                            categoriesApiCalls.incrementAndGet()
+                            jsonResponse(
+                                req,
+                                """
+                                [
+                                  {"id":1,"name":"Games","slug":"games"},
+                                  {"id":2,"name":"IRL","slug":"irl"},
+                                  {"id":3,"name":"Music","slug":"music"},
+                                  {"id":4,"name":"Gambling","slug":"gambling"},
+                                  {"id":5,"name":"Creative","slug":"creative"},
+                                  {"id":6,"name":"Alternative","slug":"alternative"}
+                                ]
+                                """.trimIndent()
+                            )
+                        }
+                        "/api/v1/subcategories" -> {
+                            when (req.url.queryParameter("page")) {
+                                "1" -> jsonResponse(req, """{"current_page":1,"data":[$subPage1Items]}""")
+                                "2" -> jsonResponse(req, """{"current_page":2,"data":[$subPage2Items]}""")
+                                else -> jsonResponse(req, """{"data":[]}""")
+                            }
+                        }
+                        "/stream/livestreams/all" -> {
+                            capturedCategoryRoomQueries.add(req.url.encodedQuery.orEmpty())
+                            jsonResponse(
+                                req,
+                                """{"data":[{"id":1,"channel_id":77,"session_title":"Cat Room","viewer_count":500,"channel":{"id":77,"slug":"gamer77","username":"Gamer77"}}]}"""
+                            )
+                        }
+                        else -> jsonResponse(req, "{}", code = 404)
+                    }
+                })
+                .build()
+
+            val extractor = KickExtractor(httpClient = mockClient, clockMs = { nowMs })
+            val groups = extractor.getCategories().getOrThrow()
+
+            assertEquals(6, groups.size)
+            assertEquals(1, categoriesApiCalls.get())
+
+            // Every group must start with `parent:${parent.slug}` ("全部 ${parent.name}")
+            for (group in groups) {
+                val firstChild = group.children.first()
+                assertEquals(Platform.KICK, firstChild.platform)
+                assertEquals("parent:${group.id}", firstChild.id)
+                assertEquals(group.id, firstChild.parentId)
+                assertEquals("全部 ${group.name}", firstChild.name)
+                assertEquals(group.name, firstChild.parentName)
+            }
+
+            // Total non-parent subcategories across all 6 groups must be capped at Top 64
+            val allSubs = groups.flatMap { it.children.drop(1) }
+            assertEquals(64, allSubs.size)
+            val sub1 = allSubs.first { it.id == "sub-1" }
+            assertEquals("https://files.kick.com/sub/1/banner.webp", sub1.iconUrl)
+            val sub2 = allSubs.first { it.id == "sub-2" }
+            assertEquals("https://files.kick.com/sub/2/banner_src.webp", sub2.iconUrl)
+
+            // Within 10-minute TTL -> served from memory cache with zero network calls
+            nowMs += 9 * 60 * 1000L
+            assertEquals(6, extractor.getCategories().getOrThrow().size)
+            assertEquals(1, categoriesApiCalls.get())
+
+            // After 10-minute TTL -> refreshes from network
+            nowMs += 2 * 60 * 1000L
+            assertEquals(6, extractor.getCategories().getOrThrow().size)
+            assertEquals(2, categoriesApiCalls.get())
+
+            // clearMemoryCaches() forces refresh immediately
+            extractor.clearMemoryCaches()
+            assertEquals(6, extractor.getCategories().getOrThrow().size)
+            assertEquals(3, categoriesApiCalls.get())
+
+            // Routing for parent vs subcategory in getCategoryRooms
+            val gamesAllCategory = groups.first { it.id == "games" }.children.first()
+            val subCategory = LiveCategory(
+                platform = Platform.KICK,
+                id = "just-chatting",
+                parentId = "irl",
+                name = "Just Chatting",
+                parentName = "IRL"
+            )
+            assertEquals(1, extractor.getCategoryRooms(gamesAllCategory, page = 1).getOrThrow().size)
+            assertEquals(1, extractor.getCategoryRooms(subCategory, page = 2).getOrThrow().size)
+
+            assertTrue(capturedCategoryRoomQueries[0].contains("category=games"))
+            assertFalse(capturedCategoryRoomQueries[0].contains("subcategory="))
+            assertTrue(capturedCategoryRoomQueries[1].contains("subcategory=just-chatting"))
+            assertTrue(capturedCategoryRoomQueries[1].contains("page=2"))
+        }
+
+    // =========================================================================
+    // 3. Enriched Search Deduplication, 4 Avatar Field Variants & Fallback
+    // =========================================================================
+
+    @Test
+    fun `searchRooms returns empty on page greater than 1 deduplicates enriched results supports 4 avatar keys and falls back`() =
+        runBlocking {
+            val failEnriched = AtomicBoolean(false)
+            val httpCalls = AtomicInteger(0)
+
+            val mockClient = OkHttpClient.Builder()
+                .addInterceptor(Interceptor { chain ->
+                    val req = chain.request()
+                    httpCalls.incrementAndGet()
+                    when {
+                        req.url.host == "search.kick.com" && req.url.encodedPath == "/api/v1/search/enriched" -> {
+                            assertEquals("web", req.header("x-app-platform"))
+                            if (failEnriched.get()) {
+                                return@Interceptor jsonResponse(req, """{"error":"down"}""", code = 502)
+                            }
+                            jsonResponse(
+                                req,
+                                """
+                                {
+                                  "data": {
+                                    "livestreams": [
+                                      {
+                                        "id": "ls-1",
+                                        "title": "LIVE FROM ENRICHED LIVESTREAMS",
+                                        "viewer_count": 21500,
+                                        "category": { "name": "Grand Theft Auto V" },
+                                        "thumbnail": { "src": "https://web.kick.com/api/v1/channels/101/thumbnail.jpeg?height=720" },
+                                        "channel": {
+                                          "id": 101,
+                                          "slug": "StreamerOne",
+                                          "username": "StreamerOne",
+                                          "profile_pic": "https://files.kick.com/avatars/1_profile_pic.webp"
+                                        }
+                                      }
+                                    ],
+                                    "channels": [
+                                      {
+                                        "id": 101,
+                                        "slug": "streamerone",
+                                        "username": "StreamerOne",
+                                        "is_live": true,
+                                        "profile_picture": "https://files.kick.com/avatars/duplicate_should_dedup.webp"
+                                      },
+                                      {
+                                        "id": 202,
+                                        "slug": "StreamerTwo",
+                                        "username": "StreamerTwo",
+                                        "is_live": true,
+                                        "profile_picture": "https://files.kick.com/avatars/2_profile_picture.webp"
+                                      },
+                                      {
+                                        "id": 303,
+                                        "slug": "StreamerThree",
+                                        "username": "StreamerThree",
+                                        "is_live": false,
+                                        "profilePic": "https://files.kick.com/avatars/3_profilePic.webp"
+                                      },
+                                      {
+                                        "id": 404,
+                                        "slug": "StreamerFour",
+                                        "username": "StreamerFour",
+                                        "is_live": false,
+                                        "user": {
+                                          "profilepic": "https://files.kick.com/avatars/4_profilepic.webp"
+                                        }
+                                      }
+                                    ]
+                                  }
+                                }
+                                """.trimIndent()
+                            )
+                        }
+
+                        req.url.host == "kick.com" && req.url.encodedPath == "/api/search" -> {
+                            assertEquals("xqc", req.url.queryParameter("searched_word"))
+                            jsonResponse(
+                                req,
+                                """
+                                {
+                                  "channels": [
+                                    {
+                                      "id": 668,
+                                      "slug": "xQc",
+                                      "isLive": true,
+                                      "user": {
+                                        "username": "xQc",
+                                        "profilePic": "https://files.kick.com/avatars/xqc_fallback.webp"
+                                      }
+                                    }
+                                  ]
+                                }
+                                """.trimIndent()
+                            )
+                        }
+
+                        else -> jsonResponse(req, "{}", code = 404)
+                    }
+                })
+                .build()
+
+            val extractor = KickExtractor(httpClient = mockClient)
+
+            // Page > 1 must short-circuit to emptyList() without any HTTP call
+            val page2 = extractor.searchRooms("xqc", page = 2).getOrThrow()
+            assertTrue(page2.isEmpty())
+            assertEquals(0, httpCalls.get())
+
+            // Page 1 enriched search with slug deduplication & all 4 avatar field variants
+            val results = extractor.searchRooms("streamer", page = 1).getOrThrow()
+            assertEquals(4, results.size)
+
+            assertEquals("streamerone", results[0].roomId)
+            assertEquals(LiveStatus.LIVE, results[0].status)
+            assertEquals("LIVE FROM ENRICHED LIVESTREAMS", results[0].title)
+            assertEquals(21_500L, results[0].viewerCount)
+            assertEquals("https://files.kick.com/avatars/1_profile_pic.webp", results[0].streamerAvatar)
+
+            assertEquals("streamertwo", results[1].roomId)
+            assertEquals(LiveStatus.LIVE, results[1].status)
+            assertEquals(
+                "https://web.kick.com/api/v1/channels/202/thumbnail.jpeg?height=720",
+                results[1].coverUrl
+            )
+            assertEquals("https://files.kick.com/avatars/2_profile_picture.webp", results[1].streamerAvatar)
+
+            assertEquals("streamerthree", results[2].roomId)
+            assertEquals(LiveStatus.OFFLINE, results[2].status)
+            assertEquals("https://files.kick.com/avatars/3_profilePic.webp", results[2].streamerAvatar)
+
+            assertEquals("streamerfour", results[3].roomId)
+            assertEquals(LiveStatus.OFFLINE, results[3].status)
+            assertEquals("https://files.kick.com/avatars/4_profilepic.webp", results[3].streamerAvatar)
+
+            // Fallback to /api/search?searched_word=...
+            failEnriched.set(true)
+            val fallbackResults = extractor.searchRooms("xqc", page = 1).getOrThrow()
+            assertEquals(1, fallbackResults.size)
+            assertEquals("xqc", fallbackResults[0].roomId)
+            assertEquals(LiveStatus.LIVE, fallbackResults[0].status)
+            assertEquals("https://web.kick.com/api/v1/channels/668/thumbnail.jpeg?height=720", fallbackResults[0].coverUrl)
+            assertEquals("https://files.kick.com/avatars/xqc_fallback.webp", fallbackResults[0].streamerAvatar)
+        }
+
+    // =========================================================================
+    // 4. Room Detail (_ -> - 404 Retry, chatroom.id != channel.id, Thumbnail Fallback)
+    // =========================================================================
+
+    @Test
+    fun `getRoomDetail normalizes URLs retries underscore to hyphen on 404 separates chatroomId from channelId and falls back thumbnail`() =
+        runBlocking {
+            val requestedPaths = Collections.synchronizedList(ArrayList<String>())
+
+            val mockClient = OkHttpClient.Builder()
+                .addInterceptor(Interceptor { chain ->
+                    val req = chain.request()
+                    requestedPaths.add(req.url.encodedPath)
+                    when (req.url.encodedPath) {
+                        "/api/v2/channels/adin_ross" -> {
+                            jsonResponse(req, """{"message":"Not Found"}""", code = 404)
+                        }
+                        "/api/v2/channels/adin-ross" -> {
+                            jsonResponse(
+                                req,
+                                """
+                                {
+                                  "id": 70707,
+                                  "slug": "adin-ross",
+                                  "user": {
+                                    "username": "AdinRoss",
+                                    "bio": "Welcome to Kick!",
+                                    "profile_pic": "https://files.kick.com/images/user/70707/avatar.webp"
+                                  },
+                                  "chatroom": {
+                                    "id": 989898,
+                                    "channel_id": 70707
+                                  },
+                                  "livestream": {
+                                    "id": 555111,
+                                    "session_title": "IRL STREAM IN MIAMI",
+                                    "is_live": true,
+                                    "viewer_count": 64200,
+                                    "thumbnail": null,
+                                    "categories": [{ "name": "IRL" }]
+                                  }
+                                }
+                                """.trimIndent()
+                            )
+                        }
+                        else -> jsonResponse(req, "{}", code = 404)
+                    }
+                })
+                .build()
+
+            val extractor = KickExtractor(httpClient = mockClient)
+            val detail = extractor.getRoomDetail("https://kick.com/Adin_Ross?ref=share").getOrThrow()
+
+            assertEquals(
+                listOf("/api/v2/channels/adin_ross", "/api/v2/channels/adin-ross"),
+                requestedPaths
+            )
+            assertEquals("adin-ross", detail.roomId)
+            assertEquals("70707", detail.realRoomId)
+            assertEquals("AdinRoss", detail.streamerName)
+            assertEquals("IRL STREAM IN MIAMI", detail.title)
+            assertEquals("IRL", detail.areaName)
+            assertEquals(64_200L, detail.viewerCount)
+            assertEquals(LiveStatus.LIVE, detail.status)
+            assertEquals(
+                "https://web.kick.com/api/v1/channels/70707/thumbnail.jpeg?height=720",
+                detail.coverUrl
+            )
+            // Crucial invariant: chatroom.id != channel.id
+            assertEquals("70707", detail.extraData["channelId"])
+            assertEquals("989898", detail.extraData["chatroomId"])
+            assertNotEquals(detail.extraData["channelId"], detail.extraData["chatroomId"])
+        }
+
+    // =========================================================================
+    // 5. AWS IVS Master .m3u8 Uncapped 4K/2K/1080p60/900p60 Source Resolution
+    // =========================================================================
+
+    @Test
+    fun `resolvePlayableStream sorts uncapped 4K 2K 1080p60 900p60 Source tiers and filters audio_only and SUBTITLES`() =
+        runBlocking {
+            val signedMasterUrl =
+                "https://fa723fc1b171.us-west-2.playback.live-video.net/api/video/v1/us-west-2.196.channel.TEST.m3u8?token=eyJhbGciOiJFUzM4NCJ9.payload.sig"
+
+            // Master playlist deliberately puts lower tiers first + audio_only + pure mp4a audio + SUBTITLES
+            val masterM3u8 = """
+                #EXTM3U
+                #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subtitles",NAME="English",LANGUAGE="en",URI="https://fa723fc1b171.aps12.playlist.live-video.net/v1/subtitle/en.m3u8"
+                #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio_only",NAME="audio_only",AUTOSELECT=YES,DEFAULT=NO
+                #EXT-X-STREAM-INF:BANDWIDTH=160000,CODECS="mp4a.40.2",VIDEO="audio_only"
+                https://fa723fc1b171.aps12.playlist.live-video.net/v1/playlist/audio_only.m3u8
+                #EXT-X-STREAM-INF:BANDWIDTH=128000,CODECS="mp4a.40.2"
+                https://fa723fc1b171.aps12.playlist.live-video.net/v1/playlist/pure_audio_no_res.m3u8
+                #EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="160p30",NAME="160p",AUTOSELECT=YES,DEFAULT=YES
+                #EXT-X-STREAM-INF:BANDWIDTH=230000,RESOLUTION=284x160,CODECS="avc1.4D401F,mp4a.40.2",VIDEO="160p30",FRAME-RATE=30.000
+                /v1/playlist/160p30.m3u8
+                #EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="360p30",NAME="360p",AUTOSELECT=YES,DEFAULT=YES
+                #EXT-X-STREAM-INF:BANDWIDTH=630000,RESOLUTION=640x360,CODECS="avc1.4D401F,mp4a.40.2",VIDEO="360p30",FRAME-RATE=30.000
+                /v1/playlist/360p30.m3u8
+                #EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="480p30",NAME="480p",AUTOSELECT=YES,DEFAULT=YES
+                #EXT-X-STREAM-INF:BANDWIDTH=1427999,RESOLUTION=852x480,CODECS="avc1.4D401F,mp4a.40.2",VIDEO="480p30",FRAME-RATE=30.000
+                /v1/playlist/480p30.m3u8
+                #EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="720p60",NAME="720p60",AUTOSELECT=YES,DEFAULT=YES
+                #EXT-X-STREAM-INF:BANDWIDTH=3422999,RESOLUTION=1280x720,CODECS="avc1.4D401F,mp4a.40.2",VIDEO="720p60",FRAME-RATE=60.000
+                /v1/playlist/720p60.m3u8
+                #EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="900p60",NAME="900p60",AUTOSELECT=YES,DEFAULT=YES
+                #EXT-X-STREAM-INF:BANDWIDTH=6100000,RESOLUTION=1600x900,CODECS="avc1.64002A,mp4a.40.2",VIDEO="900p60",FRAME-RATE=60.000
+                /v1/playlist/900p60.m3u8
+                #EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="1080p60",NAME="1080p60",AUTOSELECT=YES,DEFAULT=YES
+                #EXT-X-STREAM-INF:BANDWIDTH=9035000,RESOLUTION=1920x1080,CODECS="avc1.640033,mp4a.40.2",VIDEO="1080p60",FRAME-RATE=60.000,SUBTITLES="subtitles"
+                /v1/playlist/1080p60_high51.m3u8
+                #EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="1440p60",NAME="1440p60",AUTOSELECT=YES,DEFAULT=YES
+                #EXT-X-STREAM-INF:BANDWIDTH=14500000,RESOLUTION=2560x1440,CODECS="hev1.1.6.L150.90,mp4a.40.2",VIDEO="1440p60",FRAME-RATE=60.000
+                /v1/playlist/1440p60_2k.m3u8
+                #EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="chunked",NAME="2160p60",AUTOSELECT=YES,DEFAULT=YES
+                #EXT-X-STREAM-INF:BANDWIDTH=24800000,RESOLUTION=3840x2160,CODECS="av01.0.13M.08,mp4a.40.2",VIDEO="chunked",FRAME-RATE=60.000,SUBTITLES="subtitles"
+                /v1/playlist/2160p60_source.m3u8
+            """.trimIndent()
+
+            val mockClient = OkHttpClient.Builder()
+                .addInterceptor(Interceptor { chain ->
+                    val req = chain.request()
+                    when {
+                        req.url.encodedPath == "/api/v2/channels/shroud" -> {
+                            jsonResponse(
+                                req,
+                                """
+                                {
+                                  "id": 888,
+                                  "slug": "shroud",
+                                  "playback_url": "$signedMasterUrl",
+                                  "livestream": { "id": 9001, "is_live": true, "session_title": "4K60 Source Test" }
+                                }
+                                """.trimIndent()
+                            )
+                        }
+                        req.url.encodedPath == "/api/v2/channels/offlineguy" -> {
+                            jsonResponse(
+                                req,
+                                """
+                                {
+                                  "id": 889,
+                                  "slug": "offlineguy",
+                                  "playback_url": "",
+                                  "livestream": null
+                                }
+                                """.trimIndent()
+                            )
+                        }
+                        req.url.host.endsWith("live-video.net") -> {
+                            Response.Builder()
+                                .request(req)
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(200)
+                                .message("OK")
+                                .body(masterM3u8.toResponseBody("application/vnd.apple.mpegurl".toMediaType()))
+                                .build()
+                        }
+                        else -> jsonResponse(req, "{}", code = 404)
+                    }
+                })
+                .build()
+
+            val extractor = KickExtractor(httpClient = mockClient)
+
+            // Default selection picks uncapped 4K60 `chunked` Source tier
+            val playable = extractor.resolvePlayableStream("kick:Shroud").getOrThrow()
+            assertEquals(Platform.KICK, playable.platform)
+            assertEquals("shroud", playable.roomId)
+            assertEquals("888", playable.realRoomId)
+            assertEquals(StreamFormat.HLS, playable.format)
+            assertNull("expiresAtEpochSec must be null to prevent 10-minute playback interruption", playable.expiresAtEpochSec)
+            assertEquals("https://kick.com", playable.headers["Origin"])
+            assertEquals("https://kick.com/", playable.headers["Referer"])
+            assertEquals(NetworkClientFactory.DESKTOP_CHROME_UA, playable.headers["User-Agent"])
+
+            val qualityNames = playable.qualities.map { it.name }
+            assertEquals(
+                listOf(
+                    "原画 (2160p60)",
+                    "1440p60",
+                    "1080p60",
+                    "900p60",
+                    "720p60",
+                    "480p",
+                    "360p",
+                    "160p"
+                ),
+                qualityNames
+            )
+            assertFalse(playable.qualities.any { it.id.contains("audio", ignoreCase = true) })
+            assertFalse(playable.url.contains("subtitle", ignoreCase = true))
+            assertEquals(
+                "https://fa723fc1b171.us-west-2.playback.live-video.net/v1/playlist/2160p60_source.m3u8",
+                playable.url
+            )
+
+            // Selecting a specific lower tier resolves its relative URL properly
+            val q720 = extractor.resolvePlayableStream("shroud", preferredQualityId = "720p60").getOrThrow()
+            assertEquals("720p60", q720.currentQuality.name)
+            assertEquals(
+                "https://fa723fc1b171.us-west-2.playback.live-video.net/v1/playlist/720p60.m3u8",
+                q720.url
+            )
+
+            // Offline channel returns explicit Chinese offline failure message
+            val offlineResult = extractor.resolvePlayableStream("offlineguy")
+            assertTrue(offlineResult.isFailure)
+            assertTrue(
+                "Expected Chinese offline prompt, got: ${offlineResult.exceptionOrNull()?.message}",
+                offlineResult.exceptionOrNull()?.message.orEmpty().contains("未开播")
+            )
+        }
+
+    // =========================================================================
+    // 6. Dynamic Pusher Negotiation, 4001 Key Rotation Self-Healing & Danmaku
+    // =========================================================================
+
+    @Test
+    fun `KickDanmakuClient negotiates Pusher key heals on 4001 rotation sends ping polls popularity and cleans emotes`() =
+        runBlocking {
+            val realtimeCalls = AtomicInteger(0)
+            val channelDetailCalls = AtomicInteger(0)
+            val wsConnectUrls = CopyOnWriteArrayList<String>()
+            val sentWsFrames = CopyOnWriteArrayList<String>()
+
+            val firstSessionKey = "stale_rotated_key_001"
+            val secondSessionKey = "fresh_2026_key_002"
+
+            val wsAndHttpMock = object : OkHttpClient() {
+                private val delegate = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val req = chain.request()
+                        when {
+                            req.url.host == "web.kick.com" && req.url.encodedPath == "/api/v1/realtime/connection" -> {
+                                assertEquals("POST", req.method)
+                                val reqBodyBuf = Buffer()
+                                req.body?.writeTo(reqBodyBuf)
+                                val bodyStr = reqBodyBuf.readUtf8()
+                                assertTrue(
+                                    "realtime/connection POST must declare pusher provider, got: $bodyStr",
+                                    bodyStr.contains(""""accepted_providers":[{"provider":"pusher"}]""")
+                                )
+                                assertFalse("Must not declare centrifugo", bodyStr.contains("centrifugo"))
+
+                                val callIdx = realtimeCalls.incrementAndGet()
+                                val keyToReturn = if (callIdx == 1) firstSessionKey else secondSessionKey
+                                val clusterToReturn = if (callIdx == 1) "us2" else "eu"
+                                jsonResponse(
+                                    req,
+                                    """
+                                    {
+                                      "data": {
+                                        "connections": [
+                                          {
+                                            "provider": "pusher",
+                                            "credentials": {
+                                              "app_key": "$keyToReturn",
+                                              "cluster": "$clusterToReturn"
+                                            }
+                                          }
+                                        ],
+                                        "mode": "websocket"
+                                      },
+                                      "message": "success"
+                                    }
+                                    """.trimIndent()
+                                )
+                            }
+
+                            req.url.host == "kick.com" && req.url.encodedPath == "/api/v2/channels/xqc" -> {
+                                channelDetailCalls.incrementAndGet()
+                                jsonResponse(
+                                    req,
+                                    """
+                                    {
+                                      "id": 668,
+                                      "slug": "xqc",
+                                      "user": { "username": "xQc" },
+                                      "chatroom": { "id": 667788 },
+                                      "livestream": { "id": 143000, "is_live": true, "viewer_count": 51234 }
+                                    }
+                                    """.trimIndent()
+                                )
+                            }
+
+                            req.url.host == "kick.com" && req.url.encodedPath == "/current-viewers" -> {
+                                jsonResponse(req, """[{"livestream_id":143000,"viewers":52345,"show_view_count":true}]""")
+                            }
+
+                            else -> jsonResponse(req, "{}", code = 404)
+                        }
+                    })
+                    .build()
+
+                override fun newCall(request: Request) = delegate.newCall(request)
+
+                override fun newWebSocket(request: Request, listener: WebSocketListener): WebSocket {
+                    val urlStr = request.url.toString()
+                    wsConnectUrls.add(urlStr)
+                    assertEquals("https://kick.com", request.header("Origin"))
+
+                    val fakeWs = object : WebSocket {
+                        override fun request(): Request = request
+                        override fun queueSize(): Long = 0L
+                        override fun send(bytes: ByteString): Boolean = true
+                        override fun cancel() {}
+                        override fun close(code: Int, reason: String?): Boolean = true
+
+                        override fun send(text: String): Boolean {
+                            sentWsFrames.add(text)
+                            if (text.contains(""""event":"pusher:subscribe"""")) {
+                                listener.onMessage(
+                                    this,
+                                    """{"event":"pusher_internal:subscription_succeeded","data":"{}","channel":"chatrooms.667788.v2"}"""
+                                )
+                                // Push a normal message with 6 consecutive unspaced emotes + color
+                                val innerChat1 = """{"id":"msg-uuid-1","chatroom_id":667788,"content":" Pog [emote:37226:KEKW][emote:37226:KEKW][emote:37226:KEKW][emote:37226:KEKW][emote:37226:KEKW][emote:37226:KEKW] ","type":"message","sender":{"id":1,"username":"ViewerA","identity":{"color":"#53FC18"}}}"""
+                                    .replace("\\", "\\\\")
+                                    .replace("\"", "\\\"")
+                                listener.onMessage(
+                                    this,
+                                    """{"event":"App\\Events\\ChatMessageEvent","data":"$innerChat1","channel":"chatrooms.667788.v2"}"""
+                                )
+
+                                // Push a reply message with 5 space-separated identical emotes
+                                val innerChat2 = """{"id":"msg-uuid-2","chatroom_id":667788,"content":"true [emote:99:EZ] [emote:99:EZ] [emote:99:EZ] [emote:99:EZ] [emote:99:EZ]","type":"reply","sender":{"id":2,"username":"ViewerB","identity":{"color":"#00F1FF"}},"metadata":{"original_sender":{"id":1,"username":"ViewerA"}}}"""
+                                    .replace("\\", "\\\\")
+                                    .replace("\"", "\\\"")
+                                listener.onMessage(
+                                    this,
+                                    """{"event":"App\\Events\\ChatMessageEvent","data":"$innerChat2","channel":"chatrooms.667788.v2"}"""
+                                )
+                            }
+                            return true
+                        }
+                    }
+
+                    val handshakeResp = Response.Builder()
+                        .request(request)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(101)
+                        .message("Switching Protocols")
+                        .body(ByteArray(0).toResponseBody(null))
+                        .build()
+
+                    listener.onOpen(fakeWs, handshakeResp)
+                    if (urlStr.contains(firstSessionKey)) {
+                        // Simulate Pusher 4001 key rotation rejection on first key!
+                        listener.onMessage(
+                            fakeWs,
+                            """{"event":"pusher:error","data":"{\"message\":\"Application does not exist\",\"code\":4001}"}"""
+                        )
+                    } else {
+                        listener.onMessage(
+                            fakeWs,
+                            """{"event":"pusher:connection_established","data":"{\"socket_id\":\"123.456\",\"activity_timeout\":120}"}"""
+                        )
+                    }
+                    return fakeWs
+                }
+            }
+
+            val extractor = KickExtractor(httpClient = wsAndHttpMock)
+            // Room intentionally omits extraData["chatroomId"] to verify Step 1 auto-fetch of /api/v2/channels/xqc
+            val roomWithoutChatroomId = LiveRoom(
+                platform = Platform.KICK,
+                roomId = "xqc",
+                realRoomId = "668",
+                title = "Live",
+                streamerName = "xQc",
+                extraData = emptyMap()
+            )
+
+            val danmakuClient = KickDanmakuClient(
+                room = roomWithoutChatroomId,
+                extractor = extractor,
+                httpClient = wsAndHttpMock,
+                pingIntervalMs = 40L,
+                popularityIntervalMs = 40L
+            )
+
+            val connectedDef = CompletableDeferred<Unit>()
+            val popularityDef = CompletableDeferred<Long>()
+            val receivedMessages = CopyOnWriteArrayList<DanmakuMessage>()
+            val twoMessagesDef = CompletableDeferred<Unit>()
+
+            val collectJob = launch(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
+                danmakuClient.events.collect { ev ->
+                    when (ev) {
+                        is DanmakuEvent.Connected -> connectedDef.complete(Unit)
+                        is DanmakuEvent.Popularity -> popularityDef.complete(ev.count)
+                        is DanmakuEvent.Message -> {
+                            receivedMessages.add(ev.message)
+                            if (receivedMessages.size >= 2) {
+                                twoMessagesDef.complete(Unit)
+                            }
+                        }
+                        else -> Unit
+                    }
+                }
+            }
+
+            danmakuClient.connect()
+            val observedPopularity = withTimeout(4_000L) {
+                connectedDef.await()
+                twoMessagesDef.await()
+                popularityDef.await()
+            }
+            // Wait briefly for at least one 40ms pusher:ping keepalive frame
+            withTimeout(2_000L) {
+                while (sentWsFrames.none { it == KickDanmakuClient.PUSHER_PING_FRAME }) {
+                    kotlinx.coroutines.delay(15L)
+                }
+            }
+            danmakuClient.disconnect()
+            collectJob.cancel()
+
+            // Verify Step 1 fetched /api/v2/channels/xqc once and subscribed to chatrooms.667788.v2 (NOT 668!)
+            assertEquals(1, channelDetailCalls.get())
+            assertTrue(
+                sentWsFrames.any {
+                    it == """{"event":"pusher:subscribe","data":{"auth":"","channel":"chatrooms.667788.v2"}}"""
+                }
+            )
+
+            // Verify Step 2 negotiated key, hit 4001 on first key, invalidated cache, re-negotiated second key & cluster
+            assertEquals(2, realtimeCalls.get())
+            assertEquals(2, wsConnectUrls.size)
+            assertEquals(
+                "wss://ws-us2.pusher.com/app/$firstSessionKey?protocol=7&client=js&version=8.4.0&flash=false",
+                KickDanmakuClient.buildDefaultPusherWsUrl(KickPusherCredentials(firstSessionKey, "us2"))
+            )
+            // Note: OkHttp Request.Builder().url("wss://...") canonicalizes request.url scheme to "https://"
+            assertEquals(
+                "https://ws-us2.pusher.com/app/$firstSessionKey?protocol=7&client=js&version=8.4.0&flash=false",
+                wsConnectUrls[0]
+            )
+            assertEquals(
+                "https://ws-eu.pusher.com/app/$secondSessionKey?protocol=7&client=js&version=8.4.0&flash=false",
+                wsConnectUrls[1]
+            )
+
+            // Verify Step 3 keepalive ping, popularity, sender color, emote cleaning/folding, and @origUser reply prefix
+            assertTrue(sentWsFrames.contains("""{"event":"pusher:ping","data":{}}"""))
+            assertEquals(52_345L, observedPopularity)
+
+            assertEquals(2, receivedMessages.size)
+            val msg1 = receivedMessages[0]
+            assertEquals("ViewerA", msg1.userName)
+            assertEquals(0x53FC18, msg1.colorRgb)
+            assertEquals("Pog [KEKW][KEKW][KEKW]", msg1.content)
+
+            val msg2 = receivedMessages[1]
+            assertEquals("ViewerB", msg2.userName)
+            assertEquals(0x00F1FF, msg2.colorRgb)
+            assertEquals("@ViewerA true [EZ] [EZ] [EZ]", msg2.content)
+        }
+
+    @Test
+    fun `negotiatePusherCredentials falls back to 2026 production key 34bf7a0ff419a2a775b9 on network failure`() =
+        runBlocking {
+            val failingClient = OkHttpClient.Builder()
+                .addInterceptor(Interceptor {
+                    throw IOException("Simulated offline network")
+                })
+                .build()
+
+            val extractor = KickExtractor(httpClient = failingClient)
+            val creds = extractor.negotiatePusherCredentials(forceRefresh = true)
+            assertEquals("34bf7a0ff419a2a775b9", creds.appKey)
+            assertEquals("us2", creds.cluster)
+            assertNotEquals("32cbd69e4b950bf97679", creds.appKey) // Defunct pre-2026 key must never be used
+        }
+
+    @Test
+    fun `thumbnail parser supports string url-object src-object and standard 1080p60 chunked Source plus cached chatroomId & Pusher key`() =
+        runBlocking {
+            // 1. Thumbnail string / {url} / {src} / null fallback compatibility
+            assertEquals(
+                "https://files.kick.com/string_thumb.jpg",
+                KickJson.extractThumbnailUrl(
+                    KickJson.parseElement(""""https://files.kick.com/string_thumb.jpg""""),
+                    channelId = "10",
+                    isLive = true
+                )
+            )
+            assertEquals(
+                "https://files.kick.com/url_obj_thumb.jpg",
+                KickJson.extractThumbnailUrl(
+                    KickJson.parseElement("""{"url":"https://files.kick.com/url_obj_thumb.jpg"}"""),
+                    channelId = "10",
+                    isLive = true
+                )
+            )
+            assertEquals(
+                "https://files.kick.com/src_obj_thumb.jpg",
+                KickJson.extractThumbnailUrl(
+                    KickJson.parseElement("""{"src":"https://files.kick.com/src_obj_thumb.jpg"}"""),
+                    channelId = "10",
+                    isLive = true
+                )
+            )
+
+            // 2. Standard 1080p60 High@L5.1 9.03 Mbps Source + missing EXT-X-MEDIA fallback label
+            val standard1080p60M3u8 = """
+                #EXTM3U
+                #EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="chunked",NAME="1080p60",AUTOSELECT=YES,DEFAULT=YES
+                #EXT-X-STREAM-INF:BANDWIDTH=9032000,RESOLUTION=1920x1080,CODECS="avc1.640033,mp4a.40.2",VIDEO="chunked",FRAME-RATE=60.000
+                chunked.m3u8
+                #EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="720p60",NAME="720p60",AUTOSELECT=YES,DEFAULT=YES
+                #EXT-X-STREAM-INF:BANDWIDTH=3422999,RESOLUTION=1280x720,CODECS="avc1.4D401F,mp4a.40.2",VIDEO="720p60",FRAME-RATE=60.000
+                720p60.m3u8
+            """.trimIndent()
+            val parsed1080 = KickHlsParser.parseMasterPlaylist(
+                standard1080p60M3u8,
+                "https://fa723.us-west-2.playback.live-video.net/api/video/v1/master.m3u8?token=jwt"
+            )
+            assertEquals(listOf("原画 (1080p60)", "720p60"), parsed1080.map { it.quality.name })
+            assertEquals(
+                "https://fa723.us-west-2.playback.live-video.net/api/video/v1/chunked.m3u8",
+                parsed1080.first().url
+            )
+
+            val noExtMediaM3u8 = """
+                #EXTM3U
+                #EXT-X-STREAM-INF:BANDWIDTH=4500000,RESOLUTION=1920x1080,CODECS="avc1.64002A,mp4a.40.2",VIDEO="chunked"
+                source_1080.m3u8
+            """.trimIndent()
+            val parsedNoMedia = KickHlsParser.parseMasterPlaylist(
+                noExtMediaM3u8,
+                "https://fa723.us-west-2.playback.live-video.net/api/video/v1/master.m3u8"
+            )
+            assertEquals("原画 (1080p)", parsedNoMedia.single().quality.name)
+
+            // 3. When room.extraData["chatroomId"] is present & Pusher key is already cached -> 0 channel/realtime HTTP calls
+            val channelCalls = AtomicInteger(0)
+            val realtimeCalls = AtomicInteger(0)
+            val subscribedChannels = CopyOnWriteArrayList<String>()
+
+            val cachingMock = object : OkHttpClient() {
+                private val delegate = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val req = chain.request()
+                        when (req.url.encodedPath) {
+                            "/api/v1/realtime/connection" -> {
+                                realtimeCalls.incrementAndGet()
+                                jsonResponse(
+                                    req,
+                                    """{"data":{"connections":[{"provider":"pusher","credentials":{"app_key":"cached_key_777","cluster":"us2"}}]}}"""
+                                )
+                            }
+                            else -> {
+                                channelCalls.incrementAndGet()
+                                jsonResponse(req, "{}", code = 500)
+                            }
+                        }
+                    })
+                    .build()
+
+                override fun newCall(request: Request) = delegate.newCall(request)
+
+                override fun newWebSocket(request: Request, listener: WebSocketListener): WebSocket {
+                    val ws = object : WebSocket {
+                        override fun request(): Request = request
+                        override fun queueSize(): Long = 0L
+                        override fun send(bytes: ByteString): Boolean = true
+                        override fun cancel() {}
+                        override fun close(code: Int, reason: String?): Boolean = true
+                        override fun send(text: String): Boolean {
+                            if (text.contains("pusher:subscribe")) {
+                                subscribedChannels.add(text)
+                                listener.onMessage(this, """{"event":"pusher_internal:subscription_succeeded","data":"{}"}""")
+                            }
+                            return true
+                        }
+                    }
+                    listener.onOpen(
+                        ws,
+                        Response.Builder()
+                            .request(request)
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(101)
+                            .message("Switching Protocols")
+                            .body(ByteArray(0).toResponseBody(null))
+                            .build()
+                    )
+                    listener.onMessage(ws, """{"event":"pusher:connection_established","data":"{}"}""")
+                    return ws
+                }
+            }
+
+            val extractor = KickExtractor(httpClient = cachingMock)
+            extractor.clearMemoryCaches()
+
+            val roomWithChatroom = LiveRoom(
+                platform = Platform.KICK,
+                roomId = "xqc",
+                realRoomId = "668",
+                title = "Live",
+                streamerName = "xQc",
+                extraData = mapOf("channelId" to "668", "chatroomId" to "999888")
+            )
+
+            // First Danmaku connection negotiates Pusher key once and makes 0 channel detail calls
+            for (round in 1..2) {
+                val client = extractor.createDanmakuClient(roomWithChatroom)
+                val connected = CompletableDeferred<Unit>()
+                val job = launch(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
+                    client.events.collect { if (it is DanmakuEvent.Connected) connected.complete(Unit) }
+                }
+                client.connect()
+                withTimeout(3_000L) { connected.await() }
+                client.disconnect()
+                job.cancel()
+            }
+
+            assertEquals(0, channelCalls.get())
+            assertEquals("Second connection must reuse cached Pusher key", 1, realtimeCalls.get())
+            assertEquals(2, subscribedChannels.size)
+            assertTrue(subscribedChannels.all { it.contains("chatrooms.999888.v2") })
+        }
+
+    private fun jsonResponse(
+        request: Request,
+        body: String,
+        code: Int = 200
+    ): Response = Response.Builder()
+        .request(request)
+        .protocol(Protocol.HTTP_1_1)
+        .code(code)
+        .message(if (code in 200..299) "OK" else "Error")
+        .body(body.toResponseBody("application/json; charset=utf-8".toMediaType()))
+        .build()
+}
