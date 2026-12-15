@@ -381,6 +381,8 @@ fun ExpressiveMorphChip(
  * - [Platform.BILIBILI] -> 哔哩哔哩 (#FB7299)
  * - [Platform.HUYA] -> 虎牙直播 (#FF9500)
  * - [Platform.DOUYU] -> 斗鱼直播 (#FF5D23)
+ * - [Platform.DOUYIN] -> 抖音直播 (#FE2C55)
+ * - [Platform.KUAISHOU] -> 快手直播 (#FF4906)
  */
 @Composable
 fun PlatformFilterRow(

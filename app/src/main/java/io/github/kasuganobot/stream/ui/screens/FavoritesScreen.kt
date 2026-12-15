@@ -290,7 +290,7 @@ fun FavoritesScreen(
             if (sortedRooms.isEmpty()) {
                 FavoritesEmptyIllustration(
                     title = "你的关注列表还是空的",
-                    subtitle = "在热门发现、分区或直播间中点击关注，即可在此一键并发刷新 B站 · 虎牙 · 斗鱼 主播开播状态，并支持置顶常看主播。",
+                    subtitle = "在热门发现、分区或直播间中点击关注，即可在此一键并发刷新 B站 · 虎牙 · 斗鱼 · 抖音 · 快手 主播开播状态，并支持置顶常看主播。",
                     onJumpToExplore = onJumpToExplore,
                     onJumpToSearch = onJumpToSearch
                 )
