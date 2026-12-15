@@ -214,20 +214,20 @@ class DouyuDanmakuClient(
 
     private suspend fun runTcpSession(socket: Socket, targetRoomId: String) = coroutineScope {
         val writeLock = Any()
+        val notifiedConnected = AtomicBoolean(false)
         try {
             val output = socket.getOutputStream()
             val input = BufferedInputStream(socket.getInputStream(), 16 * 1024)
 
             val escapedRid = DouyuSttCodec.escape(targetRoomId)
+            val joinGroupStt = "type@=joingroup/rid@=$escapedRid/gid@=-9999/"
             writeSttSynchronized(output, writeLock, "type@=loginreq/roomid@=$escapedRid/")
-            writeSttSynchronized(output, writeLock, "type@=joingroup/rid@=$escapedRid/gid@=-9999/")
-
-            eventsFlow.tryEmit(DanmakuEvent.Connected)
 
             val heartbeatJob = launch {
                 while (isActive && running.get()) {
                     delay(heartbeatIntervalMs)
                     if (!isActive || !running.get()) break
+                    if (!notifiedConnected.get()) continue
                     try {
                         writeSttSynchronized(output, writeLock, HEARTBEAT_STT)
                     } catch (_: Throwable) {
@@ -245,8 +245,20 @@ class DouyuDanmakuClient(
                     val sttBody = DouyuSttCodec.readPacket(input) ?: break
                     handleSttPacket(
                         sttBody = sttBody,
+                        onLoginSuccess = {
+                            writeSttSynchronized(output, writeLock, joinGroupStt)
+                            writeSttSynchronized(output, writeLock, HEARTBEAT_STT)
+                            if (notifiedConnected.compareAndSet(false, true)) {
+                                eventsFlow.tryEmit(DanmakuEvent.Connected)
+                            }
+                        },
                         replyHeartbeat = {
                             writeSttSynchronized(output, writeLock, HEARTBEAT_STT)
+                        },
+                        ensureConnectedEmitted = {
+                            if (notifiedConnected.compareAndSet(false, true)) {
+                                eventsFlow.tryEmit(DanmakuEvent.Connected)
+                            }
                         }
                     )
                 }
@@ -272,6 +284,10 @@ class DouyuDanmakuClient(
     ) = coroutineScope {
         val closedDeferred = CompletableDeferred<Throwable?>()
         val opened = AtomicBoolean(false)
+        val notifiedConnected = AtomicBoolean(false)
+        val escapedRid = DouyuSttCodec.escape(targetRoomId)
+        val joinGroupPacket = DouyuSttCodec.encodePacket("type@=joingroup/rid@=$escapedRid/gid@=-9999/").toByteString()
+        val heartbeatPacket = DouyuSttCodec.encodePacket(HEARTBEAT_STT).toByteString()
 
         val request = Request.Builder()
             .url(wsUrl)
@@ -289,14 +305,9 @@ class DouyuDanmakuClient(
                         return
                     }
                     opened.set(true)
-                    val escapedRid = DouyuSttCodec.escape(targetRoomId)
                     webSocket.send(
                         DouyuSttCodec.encodePacket("type@=loginreq/roomid@=$escapedRid/").toByteString()
                     )
-                    webSocket.send(
-                        DouyuSttCodec.encodePacket("type@=joingroup/rid@=$escapedRid/gid@=-9999/").toByteString()
-                    )
-                    eventsFlow.tryEmit(DanmakuEvent.Connected)
                 }
 
                 override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
@@ -305,8 +316,20 @@ class DouyuDanmakuClient(
                         for (sttBody in packets) {
                             handleSttPacket(
                                 sttBody = sttBody,
+                                onLoginSuccess = {
+                                    webSocket.send(joinGroupPacket)
+                                    webSocket.send(heartbeatPacket)
+                                    if (notifiedConnected.compareAndSet(false, true)) {
+                                        eventsFlow.tryEmit(DanmakuEvent.Connected)
+                                    }
+                                },
                                 replyHeartbeat = {
-                                    webSocket.send(DouyuSttCodec.encodePacket(HEARTBEAT_STT).toByteString())
+                                    webSocket.send(heartbeatPacket)
+                                },
+                                ensureConnectedEmitted = {
+                                    if (notifiedConnected.compareAndSet(false, true)) {
+                                        eventsFlow.tryEmit(DanmakuEvent.Connected)
+                                    }
                                 }
                             )
                         }
@@ -345,8 +368,8 @@ class DouyuDanmakuClient(
             while (isActive && running.get()) {
                 delay(heartbeatIntervalMs)
                 if (!isActive || !running.get()) break
-                if (opened.get()) {
-                    val sent = ws.send(DouyuSttCodec.encodePacket(HEARTBEAT_STT).toByteString())
+                if (opened.get() && notifiedConnected.get()) {
+                    val sent = ws.send(heartbeatPacket)
                     if (!sent) {
                         ws.cancel()
                         break
@@ -376,10 +399,16 @@ class DouyuDanmakuClient(
 
     internal fun handleSttPacket(
         sttBody: String,
-        replyHeartbeat: () -> Unit
+        onLoginSuccess: () -> Unit = {},
+        replyHeartbeat: () -> Unit,
+        ensureConnectedEmitted: () -> Unit = {}
     ) {
         val fields = DouyuSttCodec.parseMap(sttBody)
         when (fields["type"]) {
+            "loginres" -> {
+                onLoginSuccess()
+            }
+
             "pingreq" -> {
                 // Server keepalive challenge: must answer `type@=mrkl/` immediately
                 try {
@@ -394,6 +423,7 @@ class DouyuDanmakuClient(
                 val content = fields["txt"].orEmpty()
                 if (content.isEmpty()) return
 
+                ensureConnectedEmitted()
                 val userName = fields["nn"]?.takeIf { it.isNotBlank() } ?: "斗鱼用户"
                 val colorRgb = DouyuSttCodec.mapColorRgb(fields["col"])
                 val timestampMs = fields["cst"]?.toLongOrNull()?.takeIf { it > 0L }

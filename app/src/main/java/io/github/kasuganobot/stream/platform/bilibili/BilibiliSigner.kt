@@ -1,13 +1,17 @@
 package io.github.kasuganobot.stream.platform.bilibili
 
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.network.awaitCancellable
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.IOException
 import java.security.KeyFactory
 import java.security.spec.MGF1ParameterSpec
 import java.security.spec.X509EncodedKeySpec
@@ -53,6 +57,24 @@ class BilibiliSigner(
         cachedAccessId = null
     }
 
+    fun invalidateNavCache() {
+        invalidateSharedNavCache(httpClient)
+    }
+
+    internal suspend fun fetchNavResponseObject(
+        cookieHeader: String,
+        forceRefresh: Boolean = false
+    ): JsonObject {
+        val entry = fetchNavResponseEntry(
+            httpClient = httpClient,
+            cookie = cookieHeader,
+            forceRefresh = forceRefresh,
+            clockMs = clockMs
+        )
+        seedWbiKeysFromNavData(entry.parsedRoot.obj("data"))
+        return entry.parsedRoot
+    }
+
     internal fun seedWbiKeysFromNavData(navData: JsonObject?) {
         val wbiImg = navData?.obj("wbi_img") ?: return
         val imgKey = extractWbiKeyFromUrl(wbiImg.str("img_url"))
@@ -80,9 +102,7 @@ class BilibiliSigner(
                 return@withLock existing
             }
 
-            val fetched = withContext(Dispatchers.IO) {
-                fetchWbiKeysBlocking(cookieHeader)
-            }
+            val fetched = fetchWbiKeysSuspend(cookieHeader = cookieHeader, forceRefresh = forceRefresh)
             if (fetched != null) {
                 cachedWbiKeys = fetched
                 fetched
@@ -130,7 +150,7 @@ class BilibiliSigner(
             }
 
             val fetched = withContext(Dispatchers.IO) {
-                fetchAccessIdBlocking(cookieHeader)
+                fetchAccessIdSuspend(cookieHeader)
             }
             if (fetched != null) {
                 cachedAccessId = fetched
@@ -141,42 +161,29 @@ class BilibiliSigner(
         }
     }
 
-    private fun fetchWbiKeysBlocking(cookieHeader: String): WbiKeys? {
-        val outboundCookie = BilibiliCookieHelper.sanitizeOutboundCookieHeader(cookieHeader)
-        for (attempt in 0..1) {
-            try {
-                val reqBuilder = Request.Builder()
-                    .url(URL_WBI_NAV)
-                    .header("User-Agent", NetworkClientFactory.DESKTOP_CHROME_UA)
-                    .header("Referer", "https://live.bilibili.com/")
-                    .header("Origin", "https://live.bilibili.com")
-                if (outboundCookie.isNotBlank()) {
-                    reqBuilder.header("Cookie", outboundCookie)
-                }
-
-                httpClient.newCall(reqBuilder.build()).execute().use { resp ->
-                    val body = resp.body.string()
-                    if (!resp.isSuccessful || body.isBlank()) return@use
-                    val root = BilibiliJson.parseObject(body)
-                    val wbiImg = root.obj("data")?.obj("wbi_img") ?: return@use
-                    val imgKey = extractWbiKeyFromUrl(wbiImg.str("img_url"))
-                    val subKey = extractWbiKeyFromUrl(wbiImg.str("sub_url"))
-                    if (imgKey.length >= 32 && subKey.length >= 32) {
-                        return WbiKeys(
-                            imgKey = imgKey,
-                            subKey = subKey,
-                            fetchedAtMs = clockMs()
-                        )
-                    }
-                }
-            } catch (_: Exception) {
-                // Retry once on transient socket error
+    private suspend fun fetchWbiKeysSuspend(cookieHeader: String, forceRefresh: Boolean): WbiKeys? {
+        return try {
+            val root = fetchNavResponseObject(cookieHeader = cookieHeader, forceRefresh = forceRefresh)
+            val wbiImg = root.obj("data")?.obj("wbi_img") ?: return null
+            val imgKey = extractWbiKeyFromUrl(wbiImg.str("img_url"))
+            val subKey = extractWbiKeyFromUrl(wbiImg.str("sub_url"))
+            if (imgKey.length >= 32 && subKey.length >= 32) {
+                WbiKeys(
+                    imgKey = imgKey,
+                    subKey = subKey,
+                    fetchedAtMs = clockMs()
+                )
+            } else {
+                null
             }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            null
         }
-        return null
     }
 
-    private fun fetchAccessIdBlocking(cookieHeader: String): AccessIdTicket? {
+    private suspend fun fetchAccessIdSuspend(cookieHeader: String): AccessIdTicket? {
         val outboundCookie = BilibiliCookieHelper.sanitizeOutboundCookieHeader(cookieHeader)
         for (pageUrl in ACCESS_ID_PAGES) {
             try {
@@ -188,7 +195,7 @@ class BilibiliSigner(
                     reqBuilder.header("Cookie", outboundCookie)
                 }
 
-                httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                httpClient.newCall(reqBuilder.build()).awaitCancellable().use { resp ->
                     if (!resp.isSuccessful) return@use
                     val html = resp.body.string()
                     val accessId = extractAccessIdFromHtml(html)
@@ -208,6 +215,8 @@ class BilibiliSigner(
                         )
                     }
                 }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (_: Exception) {
                 // Try next SSR entry page
             }
@@ -218,6 +227,144 @@ class BilibiliSigner(
     companion object {
         const val URL_WBI_NAV = "https://api.bilibili.com/x/web-interface/nav"
         const val CACHE_TTL_MS = 30 * 60 * 1000L
+        internal const val NAV_RESPONSE_CACHE_TTL_MS = 20_000L
+        internal const val MAX_NAV_CACHE_ENTRIES = 8
+        private const val NAV_REFERER = "https://www.bilibili.com/"
+        private const val NAV_ORIGIN = "https://www.bilibili.com"
+
+        private data class NavCacheKey(
+            val clientIdentity: Int,
+            val sanitizedCookie: String
+        )
+
+        internal data class CachedNavResponse(
+            val rawBody: String,
+            val parsedRoot: JsonObject,
+            val fetchedAtMs: Long
+        )
+
+        private val navCacheMutex = Mutex()
+        private val navResponseCache = object : LinkedHashMap<NavCacheKey, CachedNavResponse>(12, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<NavCacheKey, CachedNavResponse>?): Boolean =
+                size > MAX_NAV_CACHE_ENTRIES
+        }
+
+        internal fun invalidateSharedNavCache(httpClient: OkHttpClient? = null) {
+            synchronized(navResponseCache) {
+                if (httpClient == null) {
+                    navResponseCache.clear()
+                } else {
+                    val targetId = System.identityHashCode(httpClient)
+                    val iterator = navResponseCache.keys.iterator()
+                    while (iterator.hasNext()) {
+                        if (iterator.next().clientIdentity == targetId) {
+                            iterator.remove()
+                        }
+                    }
+                }
+            }
+        }
+
+        internal fun sharedNavCacheSizeForTest(): Int = synchronized(navResponseCache) {
+            navResponseCache.size
+        }
+
+        suspend fun fetchNavResponseJson(
+            httpClient: OkHttpClient,
+            cookie: String,
+            forceRefresh: Boolean = false,
+            clockMs: () -> Long = { System.currentTimeMillis() }
+        ): String = fetchNavResponseEntry(
+            httpClient = httpClient,
+            cookie = cookie,
+            forceRefresh = forceRefresh,
+            clockMs = clockMs
+        ).rawBody
+
+        internal suspend fun fetchNavResponseEntry(
+            httpClient: OkHttpClient,
+            cookie: String,
+            forceRefresh: Boolean = false,
+            clockMs: () -> Long = { System.currentTimeMillis() }
+        ): CachedNavResponse = withContext(Dispatchers.IO) {
+            val outboundCookie = BilibiliCookieHelper.sanitizeOutboundCookieHeader(cookie).trim()
+            val cacheKey = NavCacheKey(
+                clientIdentity = System.identityHashCode(httpClient),
+                sanitizedCookie = outboundCookie
+            )
+
+            if (!forceRefresh) {
+                val nowBefore = clockMs()
+                val fastHit = synchronized(navResponseCache) {
+                    navResponseCache[cacheKey]?.takeIf {
+                        (nowBefore - it.fetchedAtMs) in 0L until NAV_RESPONSE_CACHE_TTL_MS
+                    }
+                }
+                if (fastHit != null) {
+                    return@withContext fastHit
+                }
+            }
+
+            navCacheMutex.withLock {
+                if (!forceRefresh) {
+                    val nowLocked = clockMs()
+                    val lockedHit = synchronized(navResponseCache) {
+                        navResponseCache[cacheKey]?.takeIf {
+                            (nowLocked - it.fetchedAtMs) in 0L until NAV_RESPONSE_CACHE_TTL_MS
+                        }
+                    }
+                    if (lockedHit != null) {
+                        return@withLock lockedHit
+                    }
+                }
+
+                var lastException: Exception? = null
+                for (attempt in 0..1) {
+                    try {
+                        val reqBuilder = Request.Builder()
+                            .url(URL_WBI_NAV)
+                            .header("User-Agent", NetworkClientFactory.DESKTOP_CHROME_UA)
+                            .header("Referer", NAV_REFERER)
+                            .header("Origin", NAV_ORIGIN)
+                        if (outboundCookie.isNotBlank()) {
+                            reqBuilder.header("Cookie", outboundCookie)
+                        }
+
+                        httpClient.newCall(reqBuilder.build()).awaitCancellable().use { resp ->
+                            val body = resp.body.string()
+                            if (!resp.isSuccessful || body.isBlank()) {
+                                throw IOException("HTTP ${resp.code} from $URL_WBI_NAV")
+                            }
+                            val parsedRoot = BilibiliJson.parseObject(body)
+                            val fetchedAt = clockMs()
+                            val entry = CachedNavResponse(
+                                rawBody = body,
+                                parsedRoot = parsedRoot,
+                                fetchedAtMs = fetchedAt
+                            )
+                            val navCode = parsedRoot.int("code", -1)
+                            val hasWbiImg = parsedRoot.obj("data")?.obj("wbi_img") != null
+                            if (navCode == 0 || (navCode == -101 && hasWbiImg)) {
+                                synchronized(navResponseCache) {
+                                    navResponseCache[cacheKey] = entry
+                                }
+                            }
+                            return@withLock entry
+                        }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (e: IOException) {
+                        lastException = e
+                        if (attempt == 0) {
+                            delay(150L)
+                        }
+                    } catch (e: Exception) {
+                        throw e
+                    }
+                }
+                throw (lastException ?: IOException("Bilibili 请求失败: $URL_WBI_NAV"))
+            }
+        }
 
         const val FALLBACK_IMG_KEY = "7cd084941338484aae1ad9425b84077c"
         const val FALLBACK_SUB_KEY = "4932caff0ff746eab6f01bf08b70ac45"

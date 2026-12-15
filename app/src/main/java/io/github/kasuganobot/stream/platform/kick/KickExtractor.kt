@@ -11,12 +11,14 @@ import io.github.kasuganobot.stream.core.model.StreamCandidateUrl
 import io.github.kasuganobot.stream.core.model.StreamFormat
 import io.github.kasuganobot.stream.core.model.StreamLine
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.network.awaitCancellable
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
 import io.github.kasuganobot.stream.core.platform.LivePlatformExtractor
 import java.io.IOException
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -27,6 +29,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import okhttp3.Call
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -69,6 +72,16 @@ class KickExtractor(
     )
 
     override val platform: Platform = Platform.KICK
+
+    internal val fastHttpClient: Call.Factory = if (httpClient.javaClass === OkHttpClient::class.java) {
+        httpClient.newBuilder()
+            .connectTimeout(FAST_CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .readTimeout(FAST_READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .writeTimeout(FAST_WRITE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .build()
+    } else {
+        httpClient
+    }
 
     private data class CachedCategories(
         val groups: List<LiveCategoryGroup>,
@@ -115,10 +128,10 @@ class KickExtractor(
     // 1. Popular Rooms (Dual-channel with unpadded Base64Url cursor)
     // =========================================================================
 
-    override suspend fun getPopularRooms(page: Int): Result<List<LiveRoom>> = runCatching {
+    override suspend fun getPopularRooms(page: Int): Result<List<LiveRoom>> = runCatchingCancellable {
         withContext(Dispatchers.IO) {
             val safePage = page.coerceAtLeast(1)
-            val primaryResult = runCatching {
+            val primaryResult = runCatchingCancellable {
                 val urlBuilder = "${webBaseUrl.trimEnd('/')}/api/v1/livestreams"
                     .toHttpUrl()
                     .newBuilder()
@@ -150,7 +163,7 @@ class KickExtractor(
                 parseLivestreamRoomsFromElement(KickJson.parseElement(rawFallback))
             }
         }
-    }.onFailure { if (it is CancellationException) throw it }
+    }
 
     private fun isExplicitEmptyLivestreamsPayload(element: JsonElement): Boolean {
         val obj = element.asObj() ?: return false
@@ -183,7 +196,7 @@ class KickExtractor(
                         executeGetString("${mainBaseUrl.trimEnd('/')}/api/v1/subcategories?limit=100&page=1")
                     }
                     val sub2Def = async {
-                        runCatching {
+                        runCatchingCancellable {
                             executeGetString("${mainBaseUrl.trimEnd('/')}/api/v1/subcategories?limit=100&page=2")
                         }.getOrNull()
                     }
@@ -334,9 +347,9 @@ class KickExtractor(
         val trimmed = keyword.trim()
         if (trimmed.isEmpty()) return Result.success(emptyList())
 
-        return runCatching {
+        return runCatchingCancellable {
             withContext(Dispatchers.IO) {
-                val primaryResult = runCatching {
+                val primaryResult = runCatchingCancellable {
                     val enrichedUrl = "${searchBaseUrl.trimEnd('/')}/api/v1/search/enriched"
                         .toHttpUrl()
                         .newBuilder()
@@ -361,7 +374,7 @@ class KickExtractor(
                     parseSearchPayload(KickJson.parseElement(rawFallback))
                 }
             }
-        }.onFailure { if (it is CancellationException) throw it }
+        }
     }
 
     internal fun parseSearchPayload(element: JsonElement): List<LiveRoom> {
@@ -508,7 +521,7 @@ class KickExtractor(
         }
     }.onFailure { if (it is CancellationException) throw it }
 
-    internal fun fetchChannelV2Json(normalizedSlug: String): Pair<String, JsonObject> {
+    internal suspend fun fetchChannelV2Json(normalizedSlug: String): Pair<String, JsonObject> {
         val primaryUrl = "${mainBaseUrl.trimEnd('/')}/api/v2/channels/$normalizedSlug"
         val primaryResp = executeGetPayload(primaryUrl)
 
@@ -740,7 +753,7 @@ class KickExtractor(
                     cachedPusherCredentials = null
                 }
 
-                val negotiated = runCatching {
+                val negotiated = runCatchingCancellable {
                     val endpoint = "${webBaseUrl.trimEnd('/')}/api/v1/realtime/connection"
                     val requestJson =
                         """{"client":{"id":"${UUID.randomUUID()}","type":"web"},"capabilities":{"accepted_providers":[{"provider":"pusher"}]}}"""
@@ -750,7 +763,7 @@ class KickExtractor(
                         .post(requestJson.toRequestBody(JSON_MEDIA_TYPE))
                         .build()
 
-                    httpClient.newCall(request).execute().use { resp ->
+                    fastHttpClient.newCall(request).awaitCancellable().use { resp ->
                         if (!resp.isSuccessful) {
                             throw IOException("Kick realtime/connection failed: HTTP ${resp.code}")
                         }
@@ -778,7 +791,7 @@ class KickExtractor(
         withContext(Dispatchers.IO) {
             val cleanLsId = livestreamId?.trim().orEmpty()
             if (cleanLsId.isNotEmpty() && cleanLsId.all(Char::isDigit)) {
-                val quickCount = runCatching {
+                val quickCount = runCatchingCancellable {
                     val url = "${mainBaseUrl.trimEnd('/')}/current-viewers?ids[]=$cleanLsId"
                     val raw = executeGetString(url)
                     val arr = KickJson.parseElement(raw).asArr()
@@ -788,9 +801,9 @@ class KickExtractor(
                 if (quickCount != null) return@withContext quickCount
             }
 
-            runCatching {
-                val (_, channelObj) = fetchChannelV2Json(KickJson.normalizeSlug(slug).ifEmpty { return@runCatching null })
-                val ls = channelObj.obj("livestream") ?: return@runCatching 0L
+            runCatchingCancellable {
+                val (_, channelObj) = fetchChannelV2Json(KickJson.normalizeSlug(slug).ifEmpty { return@runCatchingCancellable null })
+                val ls = channelObj.obj("livestream") ?: return@runCatchingCancellable 0L
                 ls.long("viewer_count", ls.long("viewers", 0L)).coerceAtLeast(0L)
             }.getOrNull()
         }
@@ -892,7 +905,7 @@ class KickExtractor(
         )
     }
 
-    private fun executeGetString(
+    private suspend fun executeGetString(
         url: String,
         acceptHeader: String = "application/json",
         extraHeaders: Map<String, String> = emptyMap()
@@ -904,7 +917,7 @@ class KickExtractor(
         return payload.body
     }
 
-    private fun executeGetPayload(
+    private suspend fun executeGetPayload(
         url: String,
         acceptHeader: String = "application/json",
         extraHeaders: Map<String, String> = emptyMap()
@@ -916,8 +929,18 @@ class KickExtractor(
         for ((k, v) in extraHeaders) {
             reqBuilder.header(k, v)
         }
-        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+        fastHttpClient.newCall(reqBuilder.build()).awaitCancellable().use { resp ->
             return HttpResponsePayload(code = resp.code, body = resp.body.string())
+        }
+    }
+
+    private suspend inline fun <T> runCatchingCancellable(crossinline block: suspend () -> T): Result<T> {
+        return try {
+            Result.success(block())
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
         }
     }
 
@@ -937,6 +960,9 @@ class KickExtractor(
         private const val POPULAR_PAGE_LIMIT = 24
         private const val MAX_TOP_SUBCATEGORIES = 64
         private const val CATEGORY_CACHE_TTL_MS = 10 * 60 * 1000L
+        internal const val FAST_CONNECT_TIMEOUT_MS = 5_000L
+        internal const val FAST_READ_TIMEOUT_MS = 8_000L
+        internal const val FAST_WRITE_TIMEOUT_MS = 8_000L
 
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val pusherCredentialsMutex = Mutex()

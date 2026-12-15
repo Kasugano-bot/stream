@@ -1199,4 +1199,186 @@ class HuyaProtocolUnitTest {
 
             extractor.clearMemoryCaches()
         }
+
+    @Test
+    fun extractor_isolatesHungPerCdnWupSocketAndFallsBackToWebAntiCodeWithoutBlockingFastCdns() = runBlocking {
+        assertEquals(4_500L, HuyaExtractor.WUP_PER_CDN_TIMEOUT_MS)
+
+        val baseClient = OkHttpClient()
+        val derived1 = HuyaAntiCodeSigner.wupClientFor(baseClient)
+        val derived2 = HuyaAntiCodeSigner.wupClientFor(baseClient)
+        assertTrue("Derived WUP OkHttpClient must be cached by reference equality", derived1 === derived2)
+        assertEquals(3_000, derived1.connectTimeoutMillis)
+        assertEquals(3_500, derived1.readTimeoutMillis)
+        assertEquals(3_000, derived1.writeTimeoutMillis)
+        assertEquals(4_000, derived1.callTimeoutMillis)
+
+        val hungCallObservedCanceled = CompletableDeferred<Boolean>()
+        val backupHostHits = AtomicInteger(0)
+
+        val profileRoomJson = """
+            {
+              "status": 200,
+              "data": {
+                "liveStatus": "ON",
+                "realLiveStatus": "ON",
+                "chTopId": 77777777,
+                "subChId": 77777777,
+                "profileInfo": {"uid": 1867489698, "yyid": 2120076550, "nick": "超时隔离测试", "profileRoom": 998},
+                "liveData": {
+                  "profileRoom": 998,
+                  "uid": 1867489698,
+                  "bitRate": 8000,
+                  "introduction": "单CDN WUP挂死隔离",
+                  "bitRateInfo": "[{\"sDisplayName\":\"原画\",\"iBitRate\":0,\"iCodecType\":0}]"
+                },
+                "stream": {
+                  "baseSteamInfoList": [
+                    {"sCdnType": "TX", "iWebPriorityRate": 90, "sFlvUrl": "http://tx.flv.huya.com/src", "sStreamName": "s998", "lChannelId": 77777777, "sFlvAntiCode": "wsTime=1&fm=RFdxOEJjSjNoNkRKdDZUWV8kMF8kMV8kMl8kMw%3D%3D&ctype=tars_mp&t=102&fs=bgct"},
+                    {"sCdnType": "AL", "iWebPriorityRate": 80, "sFlvUrl": "http://al.flv.huya.com/src", "sStreamName": "s998", "lChannelId": 77777777, "sFlvAntiCode": "wsTime=1&fm=RFdxOEJjSjNoNkRKdDZUWV8kMF8kMV8kMl8kMw%3D%3D&ctype=tars_mp&t=102&fs=bgct"},
+                    {"sCdnType": "HS", "iWebPriorityRate": 70, "sFlvUrl": "http://hs.flv.huya.com/src", "sStreamName": "s998", "lChannelId": 77777777, "sFlvAntiCode": "wsTime=1&fm=RFdxOEJjSjNoNkRKdDZUWV8kMF8kMV8kMl8kMw%3D%3D&ctype=tars_mp&t=102&fs=bgct"},
+                    {"sCdnType": "HW", "iWebPriorityRate": 60, "sFlvUrl": "http://hw.flv.huya.com/src", "sStreamName": "s998", "lChannelId": 77777777, "sFlvAntiCode": "wsTime=1&fm=RFdxOEJjSjNoNkRKdDZUWV8kMF8kMV8kMl8kMw%3D%3D&ctype=tars_mp&t=102&fs=bgct"}
+                  ]
+                }
+              }
+            }
+        """.trimIndent()
+
+        val mockClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                when (req.url.host) {
+                    "mp.huya.com" -> Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(profileRoomJson.toResponseBody("application/json".toMediaType()))
+                        .build()
+                    "snmhuya.yst.aisee.tv" -> {
+                        backupHostHits.incrementAndGet()
+                        throw java.io.IOException("Backup WUP should NOT be hit on per-CDN timeout cancellation")
+                    }
+                    "wup.huya.com" -> {
+                        val buf = okio.Buffer()
+                        req.body?.writeTo(buf)
+                        val tup = HuyaTarsCodec.decodeTupPacket(buf.readByteArray())
+                        val tReq = tup.attributes["tReq"]!!
+                        val flvUrl = HuyaTarsCodec.Reader(tReq).readStruct(0) { r -> r.readString(0) }!!
+                        if (flvUrl.contains("hw.flv.huya.com")) {
+                            // Simulate 71s hung WUP socket on HW CDN until call is cancelled by per-CDN timeout
+                            val deadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                            while (!chain.call().isCanceled() && System.nanoTime() < deadlineNs) {
+                                Thread.sleep(15L)
+                            }
+                            hungCallObservedCanceled.complete(chain.call().isCanceled())
+                            throw java.io.IOException("Canceled")
+                        }
+                        val wupToken =
+                            "wsSecret=w&wsTime=6b1fae50&fm=RFdxOEJjSjNoNkRKdDZUWV8kMF8kMV8kMl8kMw%3D%3D&ctype=huya_pc_exe&fs=gctex"
+                        val tRsp = HuyaTarsCodec.buildStructPayload(0) { w ->
+                            w.writeString(0, wupToken)
+                            w.writeInt(1, 7200)
+                        }
+                        val tupBytes = HuyaTarsCodec.encodeTup3Request(
+                            servantName = "liveui",
+                            funcName = "getCdnTokenInfoEx",
+                            attributes = mapOf("tRsp" to tRsp),
+                            requestId = tup.requestId,
+                            status = mapOf("STATUS_RESULT_CODE" to "0")
+                        )
+                        Response.Builder()
+                            .request(req)
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .body(tupBytes.toResponseBody("application/octet-stream".toMediaType()))
+                            .build()
+                    }
+                    else -> throw AssertionError("Unexpected host: ${req.url.host}")
+                }
+            }
+            .build()
+
+        val extractor = HuyaExtractor(
+            httpClient = mockClient,
+            clockMs = { 1_797_248_000_000L },
+            wupPerCdnTimeoutMs = 200L
+        )
+        val startedNs = System.nanoTime()
+        val stream = extractor.resolvePlayableStream("998").getOrThrow()
+        val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNs)
+
+        assertTrue("resolvePlayableStream must not block on hung CDN (took ${elapsedMs}ms)", elapsedMs < 2_000L)
+        assertTrue(
+            "Timed-out WUP OkHttp call must be actively cancelled",
+            withTimeout(1_000L) { hungCallObservedCanceled.await() }
+        )
+        assertEquals("Timed-out WUP call must never fall through to backup WUP host", 0, backupHostHits.get())
+
+        val flvCandidatesByLine = stream.candidateUrls
+            .filter { it.format == StreamFormat.FLV }
+            .associateBy { it.line.id }
+        assertEquals(setOf("TX", "AL", "HS", "HW"), flvCandidatesByLine.keys)
+        for (fastCdn in listOf("TX", "AL", "HS")) {
+            val cand = flvCandidatesByLine.getValue(fastCdn)
+            assertTrue("$fastCdn should use WUP gctex token", cand.url.contains("fs=gctex"))
+            assertEquals(HuyaAntiCodeSigner.wupPlaybackHeaders, cand.headers)
+        }
+        val hwCand = flvCandidatesByLine.getValue("HW")
+        assertTrue("Timed-out HW CDN should fall back to web anti-code (fs=bgct)", hwCand.url.contains("fs=bgct"))
+        assertEquals(HuyaAntiCodeSigner.mobileFallbackPlaybackHeaders, hwCand.headers)
+    }
+
+    @Test
+    fun fetchWupFlvToken_coroutineCancellationAbortsActiveCallAndNeverHitsBackupEndpoint() = runBlocking {
+        val primaryEntered = CompletableDeferred<Unit>()
+        val primaryCallCanceled = CompletableDeferred<Boolean>()
+        val backupHits = AtomicInteger(0)
+        val primaryHits = AtomicInteger(0)
+
+        val mockClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                when (req.url.host) {
+                    "wup.huya.com" -> {
+                        primaryHits.incrementAndGet()
+                        primaryEntered.complete(Unit)
+                        val deadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                        while (!chain.call().isCanceled() && System.nanoTime() < deadlineNs) {
+                            Thread.sleep(15L)
+                        }
+                        primaryCallCanceled.complete(chain.call().isCanceled())
+                        throw java.io.IOException("Canceled")
+                    }
+                    "snmhuya.yst.aisee.tv" -> {
+                        backupHits.incrementAndGet()
+                        throw java.io.IOException("Backup endpoint must NOT be called after room close")
+                    }
+                    else -> throw AssertionError("Unexpected host: ${req.url.host}")
+                }
+            }
+            .build()
+
+        val job = launch(Dispatchers.IO) {
+            HuyaAntiCodeSigner.fetchWupFlvToken(
+                httpClient = mockClient,
+                flvUrl = "http://tx.flv.huya.com/src",
+                streamName = "s998",
+                loginUid = 123456L,
+                cookie = "yyuid=123456; udb_uid=123456; udb_biztoken=tok"
+            )
+        }
+
+        withTimeout(1_500L) { primaryEntered.await() }
+        job.cancel()
+        job.join()
+
+        assertTrue(
+            "Cancelling room scope must cancel underlying OkHttp Call immediately",
+            withTimeout(1_000L) { primaryCallCanceled.await() }
+        )
+        assertEquals(1, primaryHits.get())
+        assertEquals("Zombie fallback POST to snmhuya.yst.aisee.tv must never fire", 0, backupHits.get())
+    }
 }

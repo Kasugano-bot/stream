@@ -12,6 +12,7 @@ import io.github.kasuganobot.stream.core.model.StreamFormat
 import io.github.kasuganobot.stream.core.model.StreamLine
 import io.github.kasuganobot.stream.core.model.StreamQuality
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.network.awaitCancellable
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
 import io.github.kasuganobot.stream.core.platform.LivePlatformExtractor
 import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
@@ -28,6 +29,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -48,7 +50,8 @@ import java.util.UUID
 class HuyaExtractor internal constructor(
     private val authStore: PlatformAuthStore? = null,
     private val httpClient: OkHttpClient = NetworkClientFactory.apiClient,
-    private val clockMs: () -> Long = System::currentTimeMillis
+    private val clockMs: () -> Long = System::currentTimeMillis,
+    private val wupPerCdnTimeoutMs: Long = WUP_PER_CDN_TIMEOUT_MS
 ) : LivePlatformExtractor, QrLoginCapable {
 
     constructor(
@@ -57,7 +60,8 @@ class HuyaExtractor internal constructor(
     ) : this(
         authStore = authStore,
         httpClient = httpClient,
-        clockMs = System::currentTimeMillis
+        clockMs = System::currentTimeMillis,
+        wupPerCdnTimeoutMs = WUP_PER_CDN_TIMEOUT_MS
     )
 
     override val platform: Platform = Platform.HUYA
@@ -368,17 +372,21 @@ class HuyaExtractor internal constructor(
             )
         }
 
-        // Pre-fetch unique (cdnType, effectiveStreamName) WUP tokens concurrently (1x RTT instead of 3-4x RTT)
+        // Pre-fetch unique (cdnType, effectiveStreamName) WUP tokens concurrently (1x RTT instead of 3-4x RTT).
+        // Bound each CDN's WUP fetch independently inside async(Dispatchers.IO) so one hung WUP socket
+        // never blocks the other fast CDNs and gracefully falls back to web anti-code.
         val tokenCache: Map<String, HuyaAntiCodeSigner.TokenResult?> = coroutineScope {
             uniqueFetchSpecs.values.map { spec ->
                 async(Dispatchers.IO) {
-                    val fetched = HuyaAntiCodeSigner.fetchWupFlvToken(
-                        httpClient = httpClient,
-                        flvUrl = spec.flvUrl,
-                        streamName = spec.effectiveStreamName,
-                        loginUid = loginUid,
-                        cookie = authCookie
-                    ).getOrNull()
+                    val fetched = withTimeoutOrNull(wupPerCdnTimeoutMs) {
+                        HuyaAntiCodeSigner.fetchWupFlvToken(
+                            httpClient = httpClient,
+                            flvUrl = spec.flvUrl,
+                            streamName = spec.effectiveStreamName,
+                            loginUid = loginUid,
+                            cookie = authCookie
+                        ).getOrNull()
+                    }
                     spec.cacheKey to fetched
                 }
             }.awaitAll().toMap()
@@ -877,7 +885,7 @@ class HuyaExtractor internal constructor(
                 .build()
 
             val bodyText = try {
-                httpClient.newCall(request).execute().use { resp ->
+                httpClient.newCall(request).awaitCancellable().use { resp ->
                     if (!resp.isSuccessful) {
                         return@withContext HuyaCheckLoginOutcome.TransientFailure(
                             "虎牙登录校验服务暂时不可用 (HTTP ${resp.code})"
@@ -961,7 +969,7 @@ class HuyaExtractor internal constructor(
                     .header("Cookie", HuyaCookieHelper.formatCookieMap(cookieMap))
                     .build()
 
-                httpClient.newCall(request).execute().use { resp ->
+                httpClient.newCall(request).awaitCancellable().use { resp ->
                     if (!resp.isSuccessful) return@withContext null
                     val text = resp.body.string().trim()
                     if (!text.startsWith("{")) return@withContext null
@@ -1016,7 +1024,7 @@ class HuyaExtractor internal constructor(
             .build()
 
         val (bodyText, setCookies) = try {
-            httpClient.newCall(request).execute().use { resp ->
+            httpClient.newCall(request).awaitCancellable().use { resp ->
                 if (!resp.isSuccessful) {
                     return@withContext HuyaCredResurrectionOutcome.TransientFailure(
                         "虎牙凭证续期服务暂时不可用 (HTTP ${resp.code})"
@@ -1066,7 +1074,7 @@ class HuyaExtractor internal constructor(
             val dataObj = root["data"] as? JsonObject
             val domainUrls = HuyaQrLoginClient.extractTrustedDomainUrls(dataObj?.get("domainUrlList"))
             for (seedUrl in domainUrls) {
-                val _ = runCatching {
+                val _ = runCatchingSuspend {
                     val seedReq = Request.Builder()
                         .url(seedUrl)
                         .get()
@@ -1074,7 +1082,7 @@ class HuyaExtractor internal constructor(
                         .header("Referer", HuyaAntiCodeSigner.HUYA_WEB_REFERER)
                         .header("Cookie", HuyaCookieHelper.formatCookieMap(tempCopy))
                         .build()
-                    httpClient.newCall(seedReq).execute().use { seedResp ->
+                    httpClient.newCall(seedReq).awaitCancellable().use { seedResp ->
                         val seedSetCookies = PlatformCookieUtils.collectRedirectChainSetCookies(seedResp)
                         if (seedSetCookies.any { hdr ->
                                 val parsed = PlatformCookieUtils.parseSetCookieHeader(hdr)
@@ -1251,7 +1259,7 @@ class HuyaExtractor internal constructor(
             builder.header("Cookie", cookie)
         }
 
-        httpClient.newCall(builder.build()).execute().use { resp ->
+        httpClient.newCall(builder.build()).awaitCancellable().use { resp ->
             if (!resp.isSuccessful) {
                 throw IllegalStateException("Huya HTTP ${resp.code} for $url")
             }
@@ -1282,6 +1290,7 @@ class HuyaExtractor internal constructor(
 
     companion object {
         internal const val SNAPSHOT_CACHE_TTL_MS = 3_000L
+        internal const val WUP_PER_CDN_TIMEOUT_MS = 4_500L
         private const val MAX_CACHED_SNAPSHOTS = 16
         internal val BLACKLISTED_P2P_CDNS = setOf("HY", "HUYA", "HYZJ")
 

@@ -2,8 +2,11 @@ package io.github.kasuganobot.stream.platform.huya
 
 import io.github.kasuganobot.stream.core.model.StreamQuality
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.network.awaitCancellable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -12,6 +15,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.Base64
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.random.Random
 
@@ -43,11 +47,38 @@ object HuyaAntiCodeSigner {
     const val WS_TIME_TTL_SECONDS = 86_400L
     const val WS_TIME_MIN_REMAINING_SECONDS = 7_200L
     const val SDK_SV_VERSION = "2401090219"
+    internal const val WUP_CONNECT_TIMEOUT_MS = 3_000L
+    internal const val WUP_READ_TIMEOUT_MS = 3_500L
+    internal const val WUP_WRITE_TIMEOUT_MS = 3_000L
+    internal const val WUP_CALL_TIMEOUT_MS = 4_000L
     private const val HIGH_BITRATE_ORIGIN_THRESHOLD = 4000
 
     private val OCTET_STREAM_MEDIA_TYPE = "application/octet-stream".toMediaType()
     private val requestSeq = AtomicInteger(1)
     private val fmPlaceholderRegex = Regex("""\$([0-3])""")
+
+    private class CachedWupClient(
+        val base: OkHttpClient,
+        val derived: OkHttpClient
+    )
+
+    @Volatile
+    private var cachedWupClient: CachedWupClient? = null
+
+    internal fun wupClientFor(baseClient: OkHttpClient): OkHttpClient {
+        val existing = cachedWupClient
+        if (existing != null && existing.base === baseClient) {
+            return existing.derived
+        }
+        val derived = baseClient.newBuilder()
+            .connectTimeout(WUP_CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .readTimeout(WUP_READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .writeTimeout(WUP_WRITE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .callTimeout(WUP_CALL_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .build()
+        cachedWupClient = CachedWupClient(base = baseClient, derived = derived)
+        return derived
+    }
 
     data class TokenResult(
         val flvToken: String,
@@ -239,6 +270,7 @@ object HuyaAntiCodeSigner {
         cookie: String = ""
     ): Result<TokenResult> = withContext(Dispatchers.IO) {
         try {
+            val wupClient = wupClientFor(httpClient)
             val cleanCookie = HuyaCookieHelper.sanitizeCookieHeader(cookie)
             val resolvedUid = if (loginUid > 0L) {
                 loginUid
@@ -246,7 +278,7 @@ object HuyaAntiCodeSigner {
                 HuyaCookieHelper.extractLoginUid(cleanCookie)
             }
             val primaryAttempt = tryFetchWupEndpoints(
-                httpClient = httpClient,
+                wupClient = wupClient,
                 flvUrl = flvUrl,
                 streamName = streamName,
                 resolvedUid = resolvedUid,
@@ -256,9 +288,10 @@ object HuyaAntiCodeSigner {
                 return@withContext primaryAttempt
             }
 
+            currentCoroutineContext().ensureActive()
             if (loginUid != 0L || resolvedUid != 0L || cleanCookie.isNotEmpty()) {
                 val anonymousRetry = tryFetchWupEndpoints(
-                    httpClient = httpClient,
+                    wupClient = wupClient,
                     flvUrl = flvUrl,
                     streamName = streamName,
                     resolvedUid = 0L,
@@ -273,12 +306,13 @@ object HuyaAntiCodeSigner {
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
+            currentCoroutineContext().ensureActive()
             Result.failure(t)
         }
     }
 
-    private fun tryFetchWupEndpoints(
-        httpClient: OkHttpClient,
+    private suspend fun tryFetchWupEndpoints(
+        wupClient: OkHttpClient,
         flvUrl: String,
         streamName: String,
         resolvedUid: Long,
@@ -292,9 +326,10 @@ object HuyaAntiCodeSigner {
         )
         var lastError: Throwable? = null
         for (endpointUrl in listOf(WUP_URL, WUP_BACKUP_URL)) {
+            currentCoroutineContext().ensureActive()
             try {
                 val result = executeWupTokenRequest(
-                    httpClient = httpClient,
+                    wupClient = wupClient,
                     endpointUrl = endpointUrl,
                     packet = packet,
                     sanitizedCookie = cleanCookie,
@@ -304,14 +339,15 @@ object HuyaAntiCodeSigner {
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
+                currentCoroutineContext().ensureActive()
                 lastError = t
             }
         }
         return Result.failure(lastError ?: IllegalStateException("All Huya WUP endpoints failed"))
     }
 
-    private fun executeWupTokenRequest(
-        httpClient: OkHttpClient,
+    internal suspend fun executeWupTokenRequest(
+        wupClient: OkHttpClient,
         endpointUrl: String,
         packet: ByteArray,
         sanitizedCookie: String,
@@ -328,7 +364,7 @@ object HuyaAntiCodeSigner {
             requestBuilder.header("Cookie", sanitizedCookie)
         }
 
-        return httpClient.newCall(requestBuilder.build()).execute().use { resp ->
+        return wupClient.newCall(requestBuilder.build()).awaitCancellable().use { resp ->
             if (!resp.isSuccessful) {
                 throw IllegalStateException("Huya WUP HTTP ${resp.code} ($endpointUrl)")
             }

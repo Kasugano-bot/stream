@@ -480,26 +480,30 @@ class DouyuUnitTest {
     }
 
     @Test
-    fun `DouyuDanmakuClient connects over raw TCP sends loginreq joingroup replies mrkl and emits messages`() =
+    fun `DouyuDanmakuClient connects over raw TCP waits for loginres before joingroup and emits single Connected`() =
         runBlocking {
             ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).use { server ->
                 val port = server.localPort
                 val serverReceived = Collections.synchronizedList(ArrayList<String>())
-                val mrklLatch = CountDownLatch(1)
+                val loginReqSeen = CompletableDeferred<Unit>()
+                val proceedWithLoginRes = CompletableDeferred<Unit>()
+                val allClientRepliesLatch = CountDownLatch(1)
 
                 val serverThread = Thread {
                     server.accept().use { conn ->
                         val input = conn.getInputStream()
                         val output = conn.getOutputStream()
 
-                        // Read loginreq + joingroup
+                        // Step 1: Client sends ONLY loginreq before loginres (no premature pipelined joingroup!)
                         val login = DouyuSttCodec.readPacket(input)
-                        val join = DouyuSttCodec.readPacket(input)
                         if (login != null) serverReceived.add(login)
-                        if (join != null) serverReceived.add(join)
+                        loginReqSeen.complete(Unit)
 
-                        // Send coalesced loginres + pingreq + 2 colored chatmsg frames in one TCP write!
+                        runBlocking { proceedWithLoginRes.await() }
+
+                        // Step 2: Server replies with loginres + duplicate loginres + pingreq + 2 colored chatmsg frames
                         val coalesced = ByteArrayOutputStream().apply {
+                            write(DouyuSttCodec.encodePacket("type@=loginres/userid@=0/", DouyuSttCodec.SERVER_MSG_TYPE))
                             write(DouyuSttCodec.encodePacket("type@=loginres/userid@=0/", DouyuSttCodec.SERVER_MSG_TYPE))
                             write(DouyuSttCodec.encodePacket("type@=pingreq/", DouyuSttCodec.SERVER_MSG_TYPE))
                             write(
@@ -518,12 +522,12 @@ class DouyuUnitTest {
                         output.write(coalesced)
                         output.flush()
 
-                        // Read client's immediate mrkl reply to pingreq
-                        val hb = DouyuSttCodec.readPacket(input)
-                        if (hb != null) {
-                            serverReceived.add(hb)
-                            mrklLatch.countDown()
+                        // Step 3: Read client's joingroup + mrkl (for 1st loginres), joingroup + mrkl (for 2nd loginres), + mrkl (for pingreq)
+                        repeat(5) {
+                            val pkt = DouyuSttCodec.readPacket(input) ?: return@repeat
+                            serverReceived.add(pkt)
                         }
+                        allClientRepliesLatch.countDown()
                     }
                 }.apply { isDaemon = true; start() }
 
@@ -547,9 +551,22 @@ class DouyuUnitTest {
 
                 client.connect()
                 withTimeout(5_000L) {
+                    loginReqSeen.await()
+                }
+                // Before loginres arrives, neither Connected nor pre-login joingroup has fired!
+                assertEquals(listOf("type@=loginreq/roomid@=6496945/"), serverReceived.toList())
+                assertEquals(
+                    "Connected must NOT be emitted prematurely before loginres",
+                    0,
+                    receivedEvents.count { it is DanmakuEvent.Connected }
+                )
+
+                proceedWithLoginRes.complete(Unit)
+
+                withTimeout(5_000L) {
                     twoMessagesDone.await()
                 }
-                assertTrue("Timed out waiting for mrkl reply", mrklLatch.await(5, TimeUnit.SECONDS))
+                assertTrue("Timed out waiting for joingroup + mrkl replies", allClientRepliesLatch.await(5, TimeUnit.SECONDS))
                 client.disconnect()
 
                 withTimeout(3_000L) {
@@ -560,8 +577,15 @@ class DouyuUnitTest {
                 assertEquals("type@=loginreq/roomid@=6496945/", serverReceived[0])
                 assertEquals("type@=joingroup/rid@=6496945/gid@=-9999/", serverReceived[1])
                 assertEquals("type@=mrkl/", serverReceived[2])
+                assertEquals("type@=joingroup/rid@=6496945/gid@=-9999/", serverReceived[3])
+                assertEquals("type@=mrkl/", serverReceived[4])
+                assertEquals("type@=mrkl/", serverReceived[5])
 
-                assertTrue(receivedEvents.any { it is DanmakuEvent.Connected })
+                assertEquals(
+                    "Connected must be emitted strictly once per session even on duplicate loginres",
+                    1,
+                    receivedEvents.count { it is DanmakuEvent.Connected }
+                )
                 val messages = receivedEvents.filterIsInstance<DanmakuEvent.Message>().map { it.message }
                 assertEquals(2, messages.size)
                 assertEquals("水友@一号", messages[0].userName)

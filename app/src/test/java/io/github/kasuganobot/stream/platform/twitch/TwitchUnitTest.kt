@@ -35,17 +35,27 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.BufferedReader
 import java.io.EOFException
+import java.io.IOException
 import java.io.InputStream
 import java.io.InputStreamReader
+import java.io.InterruptedIOException
 import java.io.OutputStream
+import java.net.ConnectException
 import java.net.InetAddress
+import java.net.NoRouteToHostException
 import java.net.ServerSocket
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.Base64
 import java.util.Collections
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CancellationException
 
 class TwitchUnitTest {
 
@@ -1036,6 +1046,157 @@ class TwitchUnitTest {
                 serverThread.join(2_000L)
             }
         }
+    }
+
+    @Test
+    fun transportSinkhole_fastFailsWithout3xRetries_enforces15sCircuitBreaker_andLetsResolvePlayableStreamBypass() =
+        runBlocking {
+            assertTrue(TwitchExtractor.isTransportUnreachableError(ConnectException("Failed to connect to 31.13.80.54")))
+            assertTrue(TwitchExtractor.isTransportUnreachableError(UnknownHostException("gql.twitch.tv")))
+            assertTrue(TwitchExtractor.isTransportUnreachableError(NoRouteToHostException("No route")))
+            assertTrue(TwitchExtractor.isTransportUnreachableError(SocketTimeoutException("connect timed out")))
+            assertTrue(TwitchExtractor.isTransportUnreachableError(InterruptedIOException("timeout")))
+            assertFalse(TwitchExtractor.isTransportUnreachableError(CancellationException("cancelled")))
+            assertFalse(TwitchExtractor.isTransportUnreachableError(IOException("Twitch GQL 请求失败: HTTP 500")))
+            assertFalse(TwitchExtractor.isTransportUnreachableError(IllegalStateException("Invalid GQL JSON response")))
+
+            val fakeNowMs = AtomicLong(1_000L)
+            val sinkholeActive = AtomicBoolean(true)
+            val httpAttempts = AtomicInteger(0)
+
+            val sampleMasterM3u8 = """
+                #EXTM3U
+                #EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="chunked",NAME="1080p60 (source)",AUTOSELECT=YES,DEFAULT=YES
+                #EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=1920x1080,CODECS="avc1.64002A,mp4a.40.2",VIDEO="chunked",FRAME-RATE=60.000
+                https://video-weaver.sjc05.hls.ttvnw.net/v1/playlist/source.m3u8
+            """.trimIndent()
+
+            val client = OkHttpClient.Builder()
+                .addInterceptor(Interceptor { chain ->
+                    val req = chain.request()
+                    httpAttempts.incrementAndGet()
+                    if (sinkholeActive.get()) {
+                        throw SocketTimeoutException("connect timed out to poisoned sinkhole 31.13.80.54:443")
+                    }
+                    if (req.url.encodedPath.contains("/api/v2/channel/hls/")) {
+                        return@Interceptor Response.Builder()
+                            .request(req)
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .body(sampleMasterM3u8.toResponseBody("application/vnd.apple.mpegurl".toMediaType()))
+                            .build()
+                    }
+                    val body = readBody(req)
+                    if (body.contains("streamPlaybackAccessToken")) {
+                        jsonResponse(
+                            req,
+                            """{"data":{"streamPlaybackAccessToken":{"value":"{\"authorization\":{\"forbidden\":false}}","signature":"sig_ok"}}}"""
+                        )
+                    } else {
+                        jsonResponse(
+                            req,
+                            """{"data":{"user":{"id":"1001","login":"caedrel","displayName":"Caedrel","stream":{"id":"9","title":"Live","type":"live","viewersCount":35000}}}}"""
+                        )
+                    }
+                })
+                .build()
+
+            val extractor = TwitchExtractor(
+                httpClient = client,
+                monotonicClockMs = { fakeNowMs.get() }
+            )
+            assertEquals(5_000, extractor.gqlClient.connectTimeoutMillis)
+            assertEquals(8_000, extractor.gqlClient.readTimeoutMillis)
+            assertEquals(8_000, extractor.gqlClient.writeTimeoutMillis)
+
+            // 1) Sinkhole during resolvePlayableStream must make EXACTLY 1 GQL attempt (no backup Client-Id, no embed, no PersistedQuery!)
+            val playFail = extractor.resolvePlayableStream("caedrel")
+            assertTrue(playFail.isFailure)
+            assertTrue(playFail.exceptionOrNull() is SocketTimeoutException)
+            assertEquals("Must NOT retry backup Client-Id, embed, or PersistedQuery on sinkhole timeout", 1, httpAttempts.get())
+            assertEquals(1_000L, extractor.lastTransportFailureAtMs)
+
+            // 2) Within 15_000ms cooldown, discovery/search/detail endpoints fail immediately with 0 HTTP calls!
+            fakeNowMs.set(9_500L)
+            val breakerEndpoints = listOf(
+                extractor.getPopularRooms(1),
+                extractor.getCategories(),
+                extractor.getCategoryRooms(LiveCategory(Platform.TWITCH, "just-chatting", "twitch_top", "Just Chatting"), 1),
+                extractor.searchRooms("caedrel", 1),
+                extractor.getRoomDetail("caedrel")
+            )
+            for (res in breakerEndpoints) {
+                assertTrue(res.isFailure)
+                assertEquals(TwitchExtractor.TRANSPORT_CIRCUIT_BREAKER_MESSAGE, res.exceptionOrNull()?.message)
+            }
+            assertEquals("Circuit breaker must prevent redundant sinkhole requests during 15s cooldown", 1, httpAttempts.get())
+
+            // 3) User enables proxy at t=10_000ms (still inside 15s cooldown): resolvePlayableStream ALWAYS attempts live network!
+            fakeNowMs.set(10_000L)
+            sinkholeActive.set(false)
+            val recoveredStream = extractor.resolvePlayableStream("caedrel").getOrThrow()
+            assertEquals("https://video-weaver.sjc05.hls.ttvnw.net/v1/playlist/source.m3u8", recoveredStream.url)
+            assertEquals("Successful GQL call must reset lastTransportFailureAtMs to 0L", 0L, extractor.lastTransportFailureAtMs)
+
+            // 4) Subsequent getRoomDetail succeeds immediately because circuit breaker was reset by live GQL success
+            val roomDetail = extractor.getRoomDetail("caedrel").getOrThrow()
+            assertEquals("caedrel", roomDetail.roomId)
+
+            // 5) Verify 15s expiry + clearMemoryCaches() reset
+            sinkholeActive.set(true)
+            fakeNowMs.set(20_000L)
+            assertTrue(extractor.getPopularRooms(1).isFailure)
+            val attemptsAfterTrip = httpAttempts.get()
+            fakeNowMs.set(34_999L)
+            assertTrue(extractor.getPopularRooms(1).isFailure)
+            assertEquals("Still inside 15s window at +14_999ms", attemptsAfterTrip, httpAttempts.get())
+
+            // At +15_000ms cooldown expires -> live attempt executes
+            sinkholeActive.set(false)
+            fakeNowMs.set(35_000L)
+            val detailAfterCooldown = extractor.getRoomDetail("caedrel").getOrThrow()
+            assertEquals("caedrel", detailAfterCooldown.roomId)
+
+            // Trip once more and verify clearMemoryCaches() resets immediately
+            sinkholeActive.set(true)
+            fakeNowMs.set(50_000L)
+            assertTrue(extractor.getRoomDetail("caedrel").isFailure)
+            assertEquals(50_000L, extractor.lastTransportFailureAtMs)
+            extractor.clearMemoryCaches()
+            assertEquals(0L, extractor.lastTransportFailureAtMs)
+        }
+
+    @Test
+    fun gqlCoroutineCancellation_abortsUnderlyingOkHttpCallImmediatelyWithoutFallbackRetries() = runBlocking {
+        val requestEntered = CompletableDeferred<Unit>()
+        val observedCanceled = CompletableDeferred<Boolean>()
+        val totalAttempts = AtomicInteger(0)
+
+        val client = OkHttpClient.Builder()
+            .addInterceptor(Interceptor { chain ->
+                totalAttempts.incrementAndGet()
+                requestEntered.complete(Unit)
+                val deadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                while (!chain.call().isCanceled() && System.nanoTime() < deadlineNs) {
+                    Thread.sleep(15L)
+                }
+                observedCanceled.complete(chain.call().isCanceled())
+                throw IOException("Canceled")
+            })
+            .build()
+
+        val extractor = TwitchExtractor(httpClient = client)
+        val job = launch(Dispatchers.IO) {
+            extractor.resolvePlayableStream("caedrel")
+        }
+
+        assertNotNull(withTimeoutOrNull(1_500L) { requestEntered.await() })
+        job.cancel()
+        job.join()
+
+        assertEquals(true, withTimeoutOrNull(1_000L) { observedCanceled.await() })
+        assertEquals("Cancelled coroutine must not retry embed or PersistedQuery", 1, totalAttempts.get())
     }
 
     // -------------------------------------------------------------------------
