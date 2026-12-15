@@ -214,7 +214,111 @@ class DebianPasteUploaderTest {
     }
 
     @Test
-    fun `live paste_debian_net health and short-lived diagnostic paste upload succeed end-to-end`() = runBlocking {
+    fun `uploadLog retries HTTP 500 spam filter rejection by defanging URL schemes host dots bare www and 24+ hex digests while preserving paths`() = runBlocking {
+        val callCount = AtomicInteger(0)
+        val capturedCodes = mutableListOf<String>()
+
+        val mockClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val callNum = callCount.incrementAndGet()
+                val req = chain.request()
+                assertEquals("https://paste.debian.net/api/v1/paste", req.url.toString())
+
+                val buf = Buffer()
+                req.body?.writeTo(buf)
+                val bodyJson = Json.parseToJsonElement(buf.readUtf8()).jsonObject
+                val codeText = bodyJson["code"]!!.jsonPrimitive.content
+                capturedCodes.add(codeText)
+
+                if (callNum == 1) {
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(500)
+                        .message("Internal Server Error")
+                        .body(
+                            """{"error":"Spam detected: Content is primarily a list of links or hashes."}"""
+                                .toResponseBody("application/json".toMediaType())
+                        )
+                        .build()
+                } else {
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(
+                            """{"id":"defanged200","url":"https://paste.debian.net/hidden/defanged200/","expires":3600}"""
+                                .toResponseBody("application/json".toMediaType())
+                        )
+                        .build()
+                }
+            }
+            .build()
+
+        val urlDenseLog = """
+            === PureStream Diagnostic Log Report ===
+            App: PureStream v1.0.2 (pkg=io.github.kasuganobot.stream)
+            ========================================
+            2026-12-14 20:46:18.265 I/Http [worker-2]: <-- 200 GET https://mp.huya.com/cache.php?m=Live&do=profileRoom&roomid=60066&showSecret=1 (147ms)
+            2026-12-14 20:46:18.386 I/Http [OkHttp https://cdnws.api.huya.com/..]: <-- 101 GET wss://cdnws.api.huya.com/ (114ms)
+            2026-12-14 20:46:18.400 I/Danmaku [worker-3]: Fallback ws://broadcastlv.chat.bilibili.com:2244/sub & http://112.80.248.75:4483/live.flv
+            2026-12-14 20:46:18.885 I/Http [ExoPlayer]: <-- 200 [STREAM] GET https://tx.flv.huya.com/src/1867489698-1867489698-8020807178526916608-10057.flv?ctype=huya_pc_exe&codec=264&ratio=8000&site=abb547413f956b598529a018686ea85a
+            2026-12-14 20:47:11.977 I/Http [worker-1]: <-- 200 GET https://www.douyu.com/betard/2561707 (referer=www.bilibili.com/blackboard)
+        """.trimIndent()
+
+        val uploader = DebianPasteUploader(httpClient = mockClient)
+        val result = uploader.uploadLog(logText = urlDenseLog, expireSeconds = 3600).getOrThrow()
+
+        assertEquals(2, callCount.get())
+        assertEquals("https://paste.debian.net/hidden/defanged200/", result.url)
+        assertFalse(result.wasTruncated)
+
+        // First attempt sends original sanitized URLs
+        assertTrue(capturedCodes[0].contains("https://mp.huya.com/cache.php?m=Live&do=profileRoom&roomid=60066&showSecret=1"))
+
+        // Second attempt defangs schemes + host dots + bare www + 24+ hex digests while preserving paths & queries
+        val defanged = capturedCodes[1]
+        assertTrue(defanged.contains("hxxps://mp[.]huya[.]com/cache.php?m=Live&do=profileRoom&roomid=60066&showSecret=1"))
+        assertTrue(defanged.contains("wxss://cdnws[.]api[.]huya[.]com/"))
+        assertTrue(defanged.contains("wxs://broadcastlv[.]chat[.]bilibili[.]com:2244/sub"))
+        assertTrue(defanged.contains("hxxp://112[.]80[.]248[.]75:4483/live.flv"))
+        assertTrue(
+            defanged.contains(
+                "hxxps://tx[.]flv[.]huya[.]com/src/1867489698-1867489698-8020807178526916608-10057.flv?ctype=huya_pc_exe&codec=264&ratio=8000&site=abb54741.."
+            )
+        )
+        assertTrue(defanged.contains("hxxps://www[.]douyu[.]com/betard/2561707"))
+        assertTrue(defanged.contains("referer=www[.]bilibili[.]com/blackboard"))
+        assertFalse("No raw https:// URL should remain after defanging", defanged.contains("https://"))
+
+        // Also verify spamRetry error reporting & 503 multipart fallback:
+        val failRetryClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val isFirst = !Buffer().also { chain.request().body?.writeTo(it) }.readUtf8().contains("hxxps://")
+                val (status, errBody) = if (isFirst) {
+                    500 to """{"error":"Spam detected: Content is primarily a list of links or hashes."}"""
+                } else {
+                    429 to """{"error":"Too many paste requests from client IP"}"""
+                }
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(status)
+                    .message("Error")
+                    .body(errBody.toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+        val failRes = DebianPasteUploader(httpClient = failRetryClient).uploadLog(urlDenseLog, expireSeconds = 3600)
+        assertTrue(failRes.isFailure)
+        val failMsg = failRes.exceptionOrNull()?.message.orEmpty()
+        assertTrue("Must report spamRetry HTTP 429 code, got: $failMsg", failMsg.contains("HTTP 429"))
+        assertTrue("Must report spamRetry detail, got: $failMsg", failMsg.contains("Too many paste requests"))
+    }
+
+    @Test
+    fun `live paste_debian_net health and URL-dense diagnostic paste upload succeed end-to-end`() = runBlocking {
         assumeFalse(
             "Skip live paste.debian.net verification on GitHub Actions unless RUN_LIVE_TESTS=true",
             System.getenv("GITHUB_ACTIONS") == "true" && System.getenv("RUN_LIVE_TESTS") != "true"
@@ -227,21 +331,24 @@ class DebianPasteUploaderTest {
         assertTrue("Expected paste.debian.net /api/v1/health to be healthy", healthy)
 
         // 2. Verify live unauthenticated /api/v1/paste creation with short 1-hour expiry (3600s)
-        val sampleDiagnosticLog = """
-            === PureStream Diagnostic Log Report ===
-            ExportedAt: 2026-12-14 18:55:00.000 +0800
-            App: PureStream v1.0.1 (build=debug)
-            Android: 17 (SDK 37) | KernelPageSize: 16384B (16KB)
-            RollingLogDiskBytes: 512 / 3145728 bytes (3.00 MB cap)
-            ========================================
-            2026-12-14 18:54:58.102 I/AppInit [main]: PureStream diagnostic logger initialized
-            2026-12-14 18:54:58.450 I/Http [OkHttp]: <-- 200 GET https://api.live.bilibili.com/xlive/web-interface/v1/second/getList (112ms, ct=application/json)
-            2026-12-14 18:54:59.015 I/StreamPlayer [main]: Hardware MediaCodec 120Hz surface attached (cookie SESSDATA=secret_must_not_leak)
-            2026-12-14 18:54:59.320 I/Danmaku [DefaultDispatcher-worker-2]: Connected heartbeat ok
-        """.trimIndent()
+        //    using a 64-line URL-dense diagnostic log (>90% I/Http URL lines mirroring real failing device logs)
+        val urlDenseDiagnosticLog = buildString {
+            appendLine("=== PureStream Diagnostic Log Report ===")
+            appendLine("ExportedAt: 2026-12-14 21:13:16.520 +0800")
+            appendLine("App: PureStream v1.0.2 (pkg=io.github.kasuganobot.stream, build=debug)")
+            appendLine("Android: 17 (SDK 37) | KernelPageSize: 16384B (16KB)")
+            appendLine("========================================")
+            appendLine("2026-12-14 21:00:00.102 I/AppInit [main]: PureStream diagnostic logger initialized (cookie SESSDATA=secret_must_not_leak)")
+            for (i in 1..20) {
+                val sec = (i % 60).toString().padStart(2, '0')
+                appendLine("2026-12-14 21:01:$sec.120 I/Http [worker-1]: <-- 200 GET https://mp.huya.com/cache.php?m=Live&do=profileRoom&roomid=60066&showSecret=1 (147ms, ct=text/html, len=-)")
+                appendLine("2026-12-14 21:01:$sec.240 I/Http [worker-2]: <-- 200 GET https://www.douyu.com/betard/2561707 (115ms, ct=application/json, len=-)")
+                appendLine("2026-12-14 21:01:$sec.360 I/Http [ExoPlayer]: <-- 200 [STREAM] GET https://tx.flv.huya.com/src/1867489698-1867489698-8020807178526916608-10057.flv?wsTime=6b21369a&seqid=2996907694914&ctype=huya_pc_exe&site=abb547413f956b598529a018686ea85a&codec=264 (249ms, ct=video/x-flv)")
+            }
+        }.trimEnd()
 
         val uploadRes = uploader.uploadLog(
-            logText = sampleDiagnosticLog,
+            logText = urlDenseDiagnosticLog,
             expireSeconds = 3600,
             poster = "PureStreamTest"
         ).getOrThrow()

@@ -143,12 +143,11 @@ class DebianPasteUploader(
                     }
 
                     // 2.5 If unauthenticated spam filter flagged link/hash density in HTTP diagnostic logs,
-                    //     defang URL schemes & compact long hex digests and retry automatically!
-                    if (firstAttempt.detail.contains("links or hashes", ignoreCase = true) ||
-                        firstAttempt.detail.contains("Spam detected", ignoreCase = true)
-                    ) {
+                    //     defang URL schemes + host dots & compact long hex digests and retry automatically!
+                    if (isSpamFilterRejection(firstAttempt.detail)) {
+                        val wasTruncatedForSpamRetry = fullBytes.size > TAIL_FALLBACK_BYTES
                         val defanged = defangLinksAndHashesForSpamFilter(
-                            if (fullBytes.size > TAIL_FALLBACK_BYTES) {
+                            if (wasTruncatedForSpamRetry) {
                                 truncateToLatestTail(sanitized, maxBytes = TAIL_FALLBACK_BYTES)
                             } else {
                                 sanitized
@@ -158,13 +157,27 @@ class DebianPasteUploader(
                         val spamRetry = postJsonApi(
                             codeText = defanged,
                             uploadedBytes = defangedBytes,
-                            wasTruncated = fullBytes.size > TAIL_FALLBACK_BYTES,
+                            wasTruncated = wasTruncatedForSpamRetry,
                             expireSeconds = safeExpire,
                             poster = safePoster,
                             apiToken = cleanToken
                         )
-                        if (spamRetry is ApiAttemptOutcome.Success) {
-                            return@runCatching spamRetry.result
+                        when (spamRetry) {
+                            is ApiAttemptOutcome.Success -> return@runCatching spamRetry.result
+                            is ApiAttemptOutcome.HttpError -> {
+                                if (spamRetry.code in GATEWAY_OR_UNIMPLEMENTED_CODES) {
+                                    return@runCatching postMultipartFallbackWithTailRetry(
+                                        fullText = defanged,
+                                        fullByteSize = defangedBytes,
+                                        wasAlreadyTruncated = wasTruncatedForSpamRetry,
+                                        expireSeconds = safeExpire,
+                                        poster = safePoster
+                                    )
+                                }
+                                throw IllegalStateException(
+                                    "上传至 paste.debian.net 失败 (HTTP ${spamRetry.code}): ${spamRetry.detail}"
+                                )
+                            }
                         }
                     }
 
@@ -186,13 +199,42 @@ class DebianPasteUploader(
                             is ApiAttemptOutcome.Success -> return@runCatching retryAttempt.result
                             is ApiAttemptOutcome.HttpError -> {
                                 if (retryAttempt.code in GATEWAY_OR_UNIMPLEMENTED_CODES) {
-                                    return@runCatching postMultipartForm(
-                                        codeText = truncatedText,
-                                        uploadedBytes = truncatedByteSize,
-                                        wasTruncated = true,
+                                    return@runCatching postMultipartFallbackWithTailRetry(
+                                        fullText = truncatedText,
+                                        fullByteSize = truncatedByteSize,
+                                        wasAlreadyTruncated = true,
                                         expireSeconds = safeExpire,
                                         poster = safePoster
                                     )
+                                }
+                                if (isSpamFilterRejection(retryAttempt.detail)) {
+                                    val defangedTail = defangLinksAndHashesForSpamFilter(truncatedText)
+                                    val defangedTailBytes = defangedTail.toByteArray(Charsets.UTF_8).size
+                                    val tailSpamRetry = postJsonApi(
+                                        codeText = defangedTail,
+                                        uploadedBytes = defangedTailBytes,
+                                        wasTruncated = true,
+                                        expireSeconds = safeExpire,
+                                        poster = safePoster,
+                                        apiToken = cleanToken
+                                    )
+                                    when (tailSpamRetry) {
+                                        is ApiAttemptOutcome.Success -> return@runCatching tailSpamRetry.result
+                                        is ApiAttemptOutcome.HttpError -> {
+                                            if (tailSpamRetry.code in GATEWAY_OR_UNIMPLEMENTED_CODES) {
+                                                return@runCatching postMultipartFallbackWithTailRetry(
+                                                    fullText = defangedTail,
+                                                    fullByteSize = defangedTailBytes,
+                                                    wasAlreadyTruncated = true,
+                                                    expireSeconds = safeExpire,
+                                                    poster = safePoster
+                                                )
+                                            }
+                                            throw IllegalStateException(
+                                                "上传至 paste.debian.net 失败 (HTTP ${tailSpamRetry.code}): ${tailSpamRetry.detail}"
+                                            )
+                                        }
+                                    }
                                 }
                                 throw IllegalStateException(
                                     "上传至 paste.debian.net 失败 (HTTP ${retryAttempt.code}): ${retryAttempt.detail}"
@@ -214,15 +256,9 @@ class DebianPasteUploader(
         data class HttpError(val code: Int, val detail: String) : ApiAttemptOutcome
     }
 
-    private fun defangLinksAndHashesForSpamFilter(text: String): String {
-        val hexCompacted = Regex("""\b([0-9a-fA-F]{8})[0-9a-fA-F]{24,}\b""").replace(text) { m ->
-            "${m.groupValues[1]}.."
-        }
-        return hexCompacted
-            .replace("https://", "https[:]//")
-            .replace("http://", "http[:]//")
-            .replace("wss://", "wss[:]//")
-            .replace("ws://", "ws[:]//")
+    private fun isSpamFilterRejection(detail: String): Boolean {
+        return detail.contains("links or hashes", ignoreCase = true) ||
+            detail.contains("Spam detected", ignoreCase = true)
     }
 
     private fun postJsonApi(
@@ -447,11 +483,48 @@ class DebianPasteUploader(
         private val PAYLOAD_RETRY_CODES = setOf(400, 413, 500)
         private val GATEWAY_OR_UNIMPLEMENTED_CODES = setOf(501, 502, 503)
         private val PASTE_PATH_REGEX = Regex("""^(?:hidden/[A-Za-z0-9]+|[0-9]+)$""")
+        private val URL_SCHEME_AND_AUTHORITY_REGEX = Regex(
+            """(?i)\b(https?|wss?)://(\[[0-9a-fA-F:.]+\](?::\d+)?|[A-Za-z0-9._-]+(?:\[\.\][A-Za-z0-9._-]+)*(?::\d+)?)"""
+        )
+        private val BARE_WWW_HOST_REGEX = Regex("""(?i)\bwww(?:\.[A-Za-z0-9-]+)+""")
+        private val SINGLE_DOMAIN_DOT_REGEX = Regex("""(?<!\[|\.)\.(?!\]|\.)""")
+        private val LONG_HEX_DIGEST_REGEX = Regex(
+            """(?<![0-9a-fA-F])([0-9a-fA-F]{8})[0-9a-fA-F]{16,}(?![0-9a-fA-F])"""
+        )
 
         internal val pasteJson = Json {
             ignoreUnknownKeys = true
             encodeDefaults = true
             isLenient = true
+        }
+
+        /**
+         * Defangs URL schemes (`https` -> `hxxps`, `http` -> `hxxp`, `wss` -> `wxss`, `ws` -> `wxs`)
+         * AND replaces dots `.` with `[.]` inside URL authority/hostnames (plus bare `www.<domain>`
+         * tokens) while keeping URL paths & query strings completely readable, and compacts 24+ char
+         * hex digests to `<first8>..` so `paste.debian.net`'s link/hash spam filter accepts
+         * URL-dense HTTP diagnostic logs.
+         */
+        internal fun defangLinksAndHashesForSpamFilter(text: String): String {
+            val urlDefanged = URL_SCHEME_AND_AUTHORITY_REGEX.replace(text) { match ->
+                val rawScheme = match.groupValues[1]
+                val rawAuthority = match.groupValues[2]
+                val defangedScheme = when (rawScheme.lowercase()) {
+                    "https" -> "hxxps"
+                    "http" -> "hxxp"
+                    "wss" -> "wxss"
+                    "ws" -> "wxs"
+                    else -> rawScheme
+                }
+                val defangedAuthority = rawAuthority.replace(SINGLE_DOMAIN_DOT_REGEX, "[.]")
+                "$defangedScheme://$defangedAuthority"
+            }
+            val bareWwwDefanged = BARE_WWW_HOST_REGEX.replace(urlDefanged) { match ->
+                match.value.replace(SINGLE_DOMAIN_DOT_REGEX, "[.]")
+            }
+            return LONG_HEX_DIGEST_REGEX.replace(bareWwwDefanged) { match ->
+                "${match.groupValues[1]}.."
+            }
         }
 
         /**

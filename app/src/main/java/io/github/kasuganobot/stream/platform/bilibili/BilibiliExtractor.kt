@@ -1507,14 +1507,14 @@ class BilibiliExtractor(
                 isP2pOrMcdn -> -1000 to "P2P"
                 hostOnly.contains("d1--cn-gotcha") -> {
                     if (backupGotchaMirrorRegex.containsMatchIn(hostOnly)) {
-                        1000 to "主干备用"
+                        1025 to "主干备用"
                     } else {
                         1050 to "主干"
                     }
                 }
                 hostOnly.contains("cn-gotcha") -> {
                     if (backupGotchaMirrorRegex.containsMatchIn(hostOnly)) {
-                        920 to "主干备用"
+                        935 to "主干备用"
                     } else {
                         960 to "主干"
                     }

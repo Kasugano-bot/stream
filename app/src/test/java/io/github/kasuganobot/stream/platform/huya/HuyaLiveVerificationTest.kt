@@ -18,6 +18,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Request
+import okio.BufferedSource
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -232,9 +233,28 @@ class HuyaLiveVerificationTest {
         )
     }
 
+    private data class FlvTrackProbeSummary(
+        val headerFlags: Int,
+        val audioTagCount: Int,
+        val aacAudioTagCount: Int,
+        val videoTagCount: Int,
+        val scannedBytes: Long
+    )
+
+    /**
+     * Connects to the live Huya HTTP-FLV CDN (prioritizing `TX` when present in [stream]),
+     * buffers the first 64 KB of the live FLV stream, verifies FLV v1 magic bytes (`0x46 0x4C 0x56 0x01`),
+     * and walks the FLV tag stream to confirm that even when Huya CDN (`TX` / `HS`) reports
+     * FLV header byte 4 `flags = 0x01` (omitting the `0x04` audio bit), actual `TAG_AUDIO (8)`
+     * AAC (`soundFormat = 10`) tags are multiplexed alongside `TAG_VIDEO (9)` tags.
+     */
     private fun assertFlvMagicBytesFromLiveCdn(stream: PlayableStream) {
         var lastError: Throwable? = null
-        for (candidate in stream.candidateUrls.filter { it.format == StreamFormat.FLV }) {
+        val flvCandidates = stream.candidateUrls
+            .filter { it.format == StreamFormat.FLV }
+            .sortedByDescending { it.line.cdnTag.equals("TX", ignoreCase = true) }
+
+        for (candidate in flvCandidates) {
             try {
                 val reqBuilder = Request.Builder().url(candidate.url).get()
                 for ((k, v) in candidate.headers) {
@@ -244,19 +264,107 @@ class HuyaLiveVerificationTest {
                     if (resp.code != 200) {
                         throw AssertionError("HTTP ${resp.code} for ${candidate.line.cdnTag}: ${candidate.url}")
                     }
-                    val source = resp.body.source()
-                    source.request(9)
-                    val header = source.buffer.readByteArray(9)
-                    assertEquals("FLV magic byte 0 ('F')", 0x46.toByte(), header[0])
-                    assertEquals("FLV magic byte 1 ('L')", 0x4C.toByte(), header[1])
-                    assertEquals("FLV magic byte 2 ('V')", 0x56.toByte(), header[2])
-                    assertEquals("FLV version 1", 0x01.toByte(), header[3])
+                    val summary = inspectFlvHeaderAndAvTags(resp.body.source(), candidate.line.cdnTag)
+                    assertTrue(
+                        "Expected TAG_VIDEO (9) in live Huya FLV stream (${candidate.line.cdnTag}, flags=0x${summary.headerFlags.toString(16)}, scanned=${summary.scannedBytes}B)",
+                        summary.videoTagCount > 0
+                    )
+                    assertTrue(
+                        "Expected TAG_AUDIO (8) in live Huya FLV stream even when header flags=0x${summary.headerFlags.toString(16)} (${candidate.line.cdnTag}, scanned=${summary.scannedBytes}B)",
+                        summary.audioTagCount > 0
+                    )
+                    assertTrue(
+                        "Expected AAC (soundFormat=10) TAG_AUDIO (8) in live Huya FLV stream (${candidate.line.cdnTag}, audioTags=${summary.audioTagCount})",
+                        summary.aacAudioTagCount > 0
+                    )
                     return
                 }
             } catch (t: Throwable) {
                 lastError = t
             }
         }
-        throw AssertionError("All Huya CDN candidates failed FLV magic byte verification", lastError)
+        throw AssertionError("All Huya CDN candidates failed FLV magic byte + A/V tag verification", lastError)
+    }
+
+    private fun inspectFlvHeaderAndAvTags(source: BufferedSource, cdnTag: String): FlvTrackProbeSummary {
+        assertTrue("Expected at least 9-byte FLV header from $cdnTag", source.request(9L))
+        // Buffer the first 64 KB of the live FLV stream for tag inspection
+        source.request(INITIAL_FLV_PROBE_BYTES)
+
+        val buf = source.buffer
+        assertEquals("FLV magic byte 0 ('F')", 0x46.toByte(), buf[0L])
+        assertEquals("FLV magic byte 1 ('L')", 0x4C.toByte(), buf[1L])
+        assertEquals("FLV magic byte 2 ('V')", 0x56.toByte(), buf[2L])
+        assertEquals("FLV version 1", 0x01.toByte(), buf[3L])
+
+        val headerFlags = buf[4L].toInt() and 0xFF
+        val dataOffset = ((buf[5L].toInt() and 0xFF) shl 24) or
+            ((buf[6L].toInt() and 0xFF) shl 16) or
+            ((buf[7L].toInt() and 0xFF) shl 8) or
+            (buf[8L].toInt() and 0xFF)
+        assertTrue("Unexpected FLV header dataOffset=$dataOffset on $cdnTag", dataOffset in 9..1024)
+
+        var audioTagCount = 0
+        var aacAudioTagCount = 0
+        var videoTagCount = 0
+        // Skip FLV header (dataOffset bytes) + PreviousTagSize0 (4 bytes)
+        var offset = dataOffset.toLong() + 4L
+
+        while (offset < MAX_FLV_PROBE_BYTES) {
+            if (offset >= INITIAL_FLV_PROBE_BYTES && aacAudioTagCount > 0 && videoTagCount > 0) {
+                break
+            }
+            if (!source.request(offset + 12L)) {
+                break
+            }
+
+            val tagType = buf[offset].toInt() and 0x1F
+            val dataSize = ((buf[offset + 1L].toInt() and 0xFF) shl 16) or
+                ((buf[offset + 2L].toInt() and 0xFF) shl 8) or
+                (buf[offset + 3L].toInt() and 0xFF)
+            assertTrue(
+                "Invalid FLV tag dataSize=$dataSize at offset=$offset (tagType=$tagType) on $cdnTag",
+                dataSize in 0..(8 * 1024 * 1024)
+            )
+
+            if (dataSize >= 1) {
+                val firstPayloadByte = buf[offset + 11L].toInt() and 0xFF
+                when (tagType) {
+                    FLV_TAG_AUDIO -> {
+                        audioTagCount++
+                        val soundFormat = (firstPayloadByte ushr 4) and 0x0F
+                        if (soundFormat == FLV_SOUND_FORMAT_AAC) {
+                            aacAudioTagCount++
+                        }
+                    }
+                    FLV_TAG_VIDEO -> {
+                        videoTagCount++
+                    }
+                }
+            }
+
+            val nextTagOffset = offset + 11L + dataSize.toLong() + 4L
+            if (nextTagOffset >= INITIAL_FLV_PROBE_BYTES && aacAudioTagCount > 0 && videoTagCount > 0) {
+                offset = maxOf(buf.size, offset + 12L)
+                break
+            }
+            offset = nextTagOffset
+        }
+
+        return FlvTrackProbeSummary(
+            headerFlags = headerFlags,
+            audioTagCount = audioTagCount,
+            aacAudioTagCount = aacAudioTagCount,
+            videoTagCount = videoTagCount,
+            scannedBytes = maxOf(buf.size, offset)
+        )
+    }
+
+    companion object {
+        private const val INITIAL_FLV_PROBE_BYTES = 64L * 1024L // 64 KB
+        private const val MAX_FLV_PROBE_BYTES = 512L * 1024L // Safety ceiling if an IDR keyframe > 64 KB precedes first audio tag
+        private const val FLV_TAG_AUDIO = 8
+        private const val FLV_TAG_VIDEO = 9
+        private const val FLV_SOUND_FORMAT_AAC = 10
     }
 }

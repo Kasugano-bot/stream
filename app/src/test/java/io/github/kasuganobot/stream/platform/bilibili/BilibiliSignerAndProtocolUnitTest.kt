@@ -1044,6 +1044,59 @@ class BilibiliSignerAndProtocolUnitTest {
     }
 
     @Test
+    fun `scoreCandidate ranks d1--cn-gotcha04b and gotcha07b mirror FLV ahead of d1--cn-gotcha104 HLS TS avoiding cold-stream stall`() {
+        val headers = mapOf("Referer" to "https://live.bilibili.com/4910271")
+        val rawEntries = listOf(
+            BilibiliExtractor.RawPlayUrlEntry(
+                url = "https://d1--cn-gotcha104.bilivideo.com/live-bvc/487323/live_6sbwn_SKwwaJs_ofhi.m3u8?expires=1797258625",
+                host = "https://d1--cn-gotcha104.bilivideo.com",
+                protocolName = "http_hls",
+                formatName = "ts",
+                codecName = "avc",
+                currentQn = 10000
+            ),
+            BilibiliExtractor.RawPlayUrlEntry(
+                url = "https://d1--cn-gotcha04b.bilivideo.com/live-bvc/135492/live_6sbwn_SKwwaJs_ofhi.flv?expires=1797258631",
+                host = "https://d1--cn-gotcha04b.bilivideo.com",
+                protocolName = "http_stream",
+                formatName = "flv",
+                codecName = "avc",
+                currentQn = 10000
+            )
+        )
+
+        val candidates = BilibiliExtractor.buildRankedCandidates(rawEntries, headers)
+        assertEquals(2, candidates.size)
+        assertEquals("d1--cn-gotcha04b.bilivideo.com", candidates[0].line.cdnTag)
+        assertEquals(StreamFormat.FLV, candidates[0].format)
+        assertEquals("线路 1 · 主干备用 FLV", candidates[0].line.name)
+
+        assertEquals("d1--cn-gotcha104.bilivideo.com", candidates[1].line.cdnTag)
+        assertEquals(StreamFormat.HLS, candidates[1].format)
+        assertEquals("线路 2 · 主干 HLS TS", candidates[1].line.name)
+
+        // Also verify cn-gotcha mirror FLV beats cn-gotcha HLS TS while primary FLV still ranks #1
+        val cnMirrorFlv = BilibiliExtractor.scoreCandidate(
+            url = "https://cn-gotcha07b.bilivideo.com/live-bvc/825388/live_5hvsq.flv?expires=1",
+            host = "https://cn-gotcha07b.bilivideo.com",
+            protocolName = "http_stream",
+            formatName = "flv",
+            codecName = "avc"
+        )
+        val cnPrimaryHlsTs = BilibiliExtractor.scoreCandidate(
+            url = "https://cn-gotcha104.bilivideo.com/live-bvc/157606/live_5hvsq.m3u8?expires=1",
+            host = "https://cn-gotcha104.bilivideo.com",
+            protocolName = "http_hls",
+            formatName = "ts",
+            codecName = "avc"
+        )
+        assertTrue(
+            "cn-gotcha mirror FLV (${cnMirrorFlv.score}) must rank ahead of cn-gotcha HLS TS (${cnPrimaryHlsTs.score})",
+            cnMirrorFlv.score > cnPrimaryHlsTs.score
+        )
+    }
+
+    @Test
     fun `expired login cookie falls back to clean guest buvid3 buvid4 without wiping persisted cookie and danmaku forces uid 0`() =
         runBlocking {
             val persistedCookie = "SESSDATA=expired_sess_999; bili_jct=csrf_1; DedeUserID=88776655; buvid3=B3-CLEAN; buvid4=B4-CLEAN"
