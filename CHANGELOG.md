@@ -6,6 +6,20 @@
 
 ---
 
+## [1.2.3] - 2026-12-15 — 画中画（PiP）零弹幕纯净播放与关闭小窗即刻停播、搜索退场零残影版 (PiP Pure Video & Instant Close-to-Stop, Zero-Ghosting Search Exit Release)
+
+### 修复与优化 (Fixed & Improved)
+- **画中画（PiP）小窗模式彻底隐藏弹幕、消除冻结残影并释放精灵显存 (`RealStreamUiBridge` / `DanmakuStage`)**：
+  - 修复进入 PiP 小窗时仅将 `DanmakuStage` 置为 `isPaused = true` 而未卸载画布导致在飞弹幕冻结卡在小窗画面上的问题：现进入 PiP 瞬间自动卸载 `DanmakuStage` 画布（保留 `LiveVideoSurface` 零闪烁原地复用）、清空飞行弹幕轨道池与最高 `12 MB` 预烘焙 `ImageBitmap` 精灵缓存，并同步挂起后台弹幕长连接（`0%` 弹幕 CPU/网络开销，同时顺畅触发 3.5 秒 LTPO 60Hz 降频省电）；当用户将小窗展开恢复全屏/竖屏界面时，按完整视口尺寸干净重建弹幕层并毫秒级自动重连实时弹幕。
+- **关闭 PiP 小窗立即全链路停播并回收播放器、解码器与前台服务 (`PiPLifecycleTracker` / `MainActivity` / `RealStreamUiBridge` / `PureStreamRootApp`)**：
+  - 新增纯 Kotlin 确定性状态机 `PiPLifecycleTracker`，完整兼容 Android 8–17 原生 AOSP（`onStop(true)` -> `onPictureInPictureModeChanged(false, CREATED)`）与 ColorOS / OxygenOS / OneUI / HyperOS 等定制系统（`onPictureInPictureModeChanged(false, STARTED)` -> `onStop(false)` 及异步标志位收敛）的双向回调时序，并借助 `PowerManager.isInteractive` 严格区分“小窗开启时按电源键锁屏”（保留后台听播配置）与“用户点击 `×` 或下滑关闭小窗”。
+  - 用户关闭 PiP 小窗（或点击媒体通知栏「关闭」）时，立即同步调用 `closeLiveRoom()` -> `playerController.stop()` 停止音频输出、释放 `ExoPlayer` 与软硬件视频解码器、隐藏并解绑渲染 `Surface`、关停 `LivePlaybackService` 前台服务、复位横屏方向与系统栏，并通过 `roomDismissedEvents` 自动弹出后台直播间路由，确保下次打开应用直接回到原列表页。
+- **彻底根除退出搜索页及跨页面切换时的卡片画面残留 (`PureStreamRootApp` / `PureStreamComponents` / `SearchAndDirectJumpScreen`)**：
+  - 移除全局 `SharedTransitionLayout` 与 `LiveRoomCard` 的 `Modifier.sharedBounds` 根级 Overlay 图层提升机制（消除搜索结果卡片与首页/关注页共享键匹配或从搜索进出直播间后，卡片脱离 `NavHost` 退场图层以 100% 不透明度悬停在顶层造成的画面残影）；将 `NavHost` 750ms 欠阻尼长尾弹簧切换替换为 `110ms` 零拖尾有限时长 `tween` 渐隐退场动画。
+  - 为 `SearchAndDirectJumpScreen` 补齐幂等退场清理（统一拦截系统返回手势与左上角返回按钮，退场前同步清除输入框焦点、收起软键盘并卸载底部弹窗，配合 `isActiveSearchDestination` / `isActiveRoomDestination` 路由栈校验杜绝快速双击返回误弹根路由）；同步为斗鱼搜索 `searchShow` 边缘网关瞬态空词缓存抖动增加时间戳穿透重试。
+
+---
+
 ## [1.2.2] - 2026-12-15 — 真机诊断全链路调优：虎牙 WUP 71s 阻塞根治、DNS 污染秒级熔断、列表零流量秒回、50M 动态卡顿自愈与日志脱敏降噪版 (Real-Device Telemetry & Responsiveness Hardening Release)
 
 ### 修复与优化 (Fixed & Improved)
