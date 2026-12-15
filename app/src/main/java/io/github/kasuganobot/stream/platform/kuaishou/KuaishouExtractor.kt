@@ -1619,7 +1619,7 @@ class KuaishouExtractor internal constructor(
     // Internal Data Models
     // -------------------------------------------------------------------------
 
-    private class KuaishouRiskControlException(message: String) : IOException(message)
+    internal class KuaishouRiskControlException(message: String) : IOException(message)
 
     private data class SsrHttpResponse(
         val finalUrl: String,
