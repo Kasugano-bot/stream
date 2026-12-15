@@ -73,6 +73,7 @@ import io.github.kasuganobot.stream.ui.StreamUiBridge
 import io.github.kasuganobot.stream.ui.components.ExpressiveMorphChip
 import io.github.kasuganobot.stream.ui.components.LiveRoomCard
 import io.github.kasuganobot.stream.ui.components.RoomQuickActionsSheet
+import java.util.Locale
 import kotlinx.coroutines.launch
 
 private enum class FavoriteStatusFilter(val label: String) {
@@ -290,7 +291,7 @@ fun FavoritesScreen(
             if (sortedRooms.isEmpty()) {
                 FavoritesEmptyIllustration(
                     title = "你的关注列表还是空的",
-                    subtitle = "在热门发现、分区或直播间中点击关注，即可在此一键并发刷新 B站 · 虎牙 · 斗鱼 · 抖音 · 快手 主播开播状态，并支持置顶常看主播。",
+                    subtitle = "在热门发现、分区或直播间中点击关注，即可在此一键并发刷新 B站 · 虎牙 · 斗鱼 · 抖音 · 快手 · Twitch · Kick 七大平台主播开播状态，并支持置顶常看主播。",
                     onJumpToExplore = onJumpToExplore,
                     onJumpToSearch = onJumpToSearch
                 )
@@ -335,8 +336,8 @@ fun FavoritesScreen(
                         modifier = Modifier.fillMaxSize()
                     ) {
                         items(
-                            items = filteredRooms,
-                            key = { it.uniqueKey }
+                            items = filteredRooms.distinctBy { it.uniqueKey.lowercase(Locale.ROOT) },
+                            key = { it.uniqueKey.lowercase(Locale.ROOT) }
                         ) { room ->
                             LiveRoomCard(
                                 room = room.copy(isFollowed = true),
@@ -355,7 +356,9 @@ fun FavoritesScreen(
     }
 
     quickActionRoom?.let { target ->
-        val current = sortedRooms.firstOrNull { it.uniqueKey == target.uniqueKey }
+        val current = sortedRooms.firstOrNull {
+            it.uniqueKey.equals(target.uniqueKey, ignoreCase = true)
+        }
         val isFollowed = current != null
         val isPinned = current?.isPinned == true
         RoomQuickActionsSheet(

@@ -117,7 +117,7 @@ import io.github.kasuganobot.stream.ui.components.LiveStatusBadge
 import io.github.kasuganobot.stream.ui.components.PlatformAsyncImage
 import io.github.kasuganobot.stream.ui.components.PlatformBrandPill
 import io.github.kasuganobot.stream.ui.components.UiFormatters
-import io.github.kasuganobot.stream.ui.theme.brandColor
+import io.github.kasuganobot.stream.ui.theme.adaptiveBrandColor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -321,11 +321,11 @@ fun ProfileSettingsScreen(
             }
         }
 
-        // 2. 五大平台账号登录管理 (Bilibili / Huya / Douyu / Douyin / Kuaishou 扫码 + 网页 + Cookie 登录 + 生命周期巡检)
+        // 2. 五大平台账号登录管理 (Bilibili / Huya / Douyu / Douyin / Kuaishou 扫码 + 网页 + Cookie 登录 + 生命周期巡检；Twitch & Kick 免登录)
         val isAnyPlatformVerifying = isManualAuthChecking ||
-            Platform.entries.any { authHealthMap[it]?.status == PlatformAuthStatus.VERIFYING }
+            Platform.loginSupportedEntries.any { authHealthMap[it]?.status == PlatformAuthStatus.VERIFYING }
         val expiredPlatforms = remember(authHealthMap) {
-            Platform.entries.filter { authHealthMap[it]?.hasExpiredAlert == true }
+            Platform.loginSupportedEntries.filter { authHealthMap[it]?.hasExpiredAlert == true }
         }
 
         SettingsGroupCard(
@@ -336,7 +336,7 @@ fun ProfileSettingsScreen(
                 OutlinedButton(
                     onClick = {
                         if (isAnyPlatformVerifying) return@OutlinedButton
-                        val hasAnySavedCookie = cookies.values.any { it.isNotBlank() }
+                        val hasAnySavedCookie = Platform.loginSupportedEntries.any { !cookies[it].isNullOrBlank() }
                         if (!hasAnySavedCookie) {
                             val msg = "当前尚未登录任何平台账号"
                             manualAuthCheckSummary = msg
@@ -428,7 +428,7 @@ fun ProfileSettingsScreen(
                 }
             }
 
-            Platform.entries.forEachIndexed { idx, platform ->
+            Platform.loginSupportedEntries.forEachIndexed { idx, platform ->
                 val cookie = cookies[platform].orEmpty()
                 val hasSavedCookie = cookie.isNotBlank()
                 val health = authHealthMap[platform] ?: PlatformAuthHealth(
@@ -463,7 +463,7 @@ fun ProfileSettingsScreen(
                         val indicatorColor = when {
                             isValid -> Color(0xFF2EE59D)
                             isExpiredOrInvalid -> MaterialTheme.colorScheme.error
-                            else -> platform.brandColor()
+                            else -> platform.adaptiveBrandColor()
                         }
                         Box(
                             modifier = Modifier
@@ -601,6 +601,14 @@ fun ProfileSettingsScreen(
                     }
                 }
             }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+            Text(
+                text = "Twitch 与 Kick 免登录即可完整使用最高原画直播、全网搜索与实时弹幕，无需配置账号",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 4.dp)
+            )
         }
 
         // 3. 外观与省电主题 (ThemeModePreference + AMOLED #000000 + Dynamic Color)
@@ -714,11 +722,12 @@ fun ProfileSettingsScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Platform.entries.forEach { p ->
+                    val brand = p.adaptiveBrandColor()
                     ExpressiveMorphChip(
                         selected = preferences.defaultPlatform == p,
                         label = p.displayName,
-                        accentColor = p.brandColor(),
-                        leadingDotColor = p.brandColor(),
+                        accentColor = brand,
+                        leadingDotColor = brand,
                         onClick = {
                             bridge.updatePreferences { it.copy(defaultPlatform = p) }
                         }
@@ -837,7 +846,7 @@ fun ProfileSettingsScreen(
     }
 
     // Platform Login Sheet (QR Code + WebView + Manual Cookie Import)
-    activeLoginPlatform?.let { targetPlatform ->
+    activeLoginPlatform?.takeIf { it.supportsAccountLogin }?.let { targetPlatform ->
         PlatformLoginSheet(
             platform = targetPlatform,
             existingCookie = cookies[targetPlatform].orEmpty(),
@@ -937,7 +946,7 @@ internal fun formatRelativeCheckTime(
 internal fun summarizeManualAuthCheckResults(
     results: Map<Platform, PlatformAuthHealth>
 ): String {
-    val configured = Platform.entries.mapNotNull { p ->
+    val configured = Platform.loginSupportedEntries.mapNotNull { p ->
         results[p]?.takeIf { it.status != PlatformAuthStatus.NOT_LOGGED_IN }
     }
     if (configured.isEmpty()) return "当前尚未登录任何平台账号"
@@ -1364,7 +1373,10 @@ fun HistorySheet(
                         .fillMaxWidth()
                         .height(420.dp)
                 ) {
-                    items(items = history, key = { it.uniqueKey }) { room ->
+                    items(
+                        items = history.distinctBy { it.uniqueKey.lowercase(Locale.ROOT) },
+                        key = { it.uniqueKey.lowercase(Locale.ROOT) }
+                    ) { room ->
                         Surface(
                             shape = RoundedCornerShape(16.dp),
                             color = MaterialTheme.colorScheme.surfaceContainer,

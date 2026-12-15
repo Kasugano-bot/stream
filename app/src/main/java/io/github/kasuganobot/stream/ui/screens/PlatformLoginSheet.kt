@@ -494,6 +494,10 @@ fun PlatformLoginSheet(
     onLoginSaved: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
+    if (!platform.supportsAccountLogin) {
+        LaunchedEffect(platform) { onDismiss() }
+        return
+    }
     val context = LocalContext.current
     val configuration = LocalConfiguration.current
     val scope = rememberCoroutineScope()
