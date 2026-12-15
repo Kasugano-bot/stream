@@ -1,5 +1,6 @@
 package io.github.kasuganobot.stream.platform.kick
 
+import io.github.kasuganobot.stream.core.log.LogSanitizer
 import io.github.kasuganobot.stream.core.model.LiveCategory
 import io.github.kasuganobot.stream.core.model.LiveCategoryGroup
 import io.github.kasuganobot.stream.core.model.LiveRoom
@@ -898,7 +899,7 @@ class KickExtractor(
     ): String {
         val payload = executeGetPayload(url = url, acceptHeader = acceptHeader, extraHeaders = extraHeaders)
         if (payload.code !in 200..299) {
-            throw IOException("Kick HTTP ${payload.code} for $url")
+            throw IOException("Kick HTTP ${payload.code} for ${LogSanitizer.sanitizeUrl(url)}")
         }
         return payload.body
     }

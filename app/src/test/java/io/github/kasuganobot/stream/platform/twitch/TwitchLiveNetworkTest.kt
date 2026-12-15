@@ -8,6 +8,7 @@ import io.github.kasuganobot.stream.core.model.PlayableStream
 import io.github.kasuganobot.stream.core.model.StreamFormat
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -163,7 +164,7 @@ class TwitchLiveNetworkTest {
 
         val clients = targetRooms.map { extractor.createDanmakuClient(it) }
         val jobs = clients.map { client ->
-            launch(Dispatchers.IO) {
+            launch(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
                 client.events.collect { event ->
                     when (event) {
                         is DanmakuEvent.Connected -> connectedSignal.complete(true)

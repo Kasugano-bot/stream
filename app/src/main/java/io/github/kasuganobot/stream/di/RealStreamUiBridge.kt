@@ -1065,10 +1065,15 @@ class RealStreamUiBridge(
                 onFailure = { err ->
                     if (token != activeRoomSessionToken || _liveRoomState.value.room == null) return@fold
                     AppLog.e("LiveRoom", "Failed to resolve stream for ${room.platform.id}#${room.roomId}", err)
+                    val fallbackHint = if (room.platform.supportsAccountLogin) {
+                        "请尝试切换线路或登录账号"
+                    } else {
+                        "请检查网络连接或稍后重试"
+                    }
                     _liveRoomState.update {
                         it.copy(
                             isResolvingStream = false,
-                            errorMessage = "解析直播流失败：${err.message ?: "请尝试切换线路或登录账号"}"
+                            errorMessage = "解析直播流失败：${err.message ?: fallbackHint}"
                         )
                     }
                 }
