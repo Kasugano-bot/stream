@@ -1,7 +1,5 @@
 package io.github.kasuganobot.stream.ui.screens
 
-import androidx.compose.animation.AnimatedVisibilityScope
-import androidx.compose.animation.SharedTransitionScope
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -88,9 +86,7 @@ fun FavoritesScreen(
     bridge: StreamUiBridge,
     onEnterRoom: (LiveRoom) -> Unit,
     onJumpToExplore: () -> Unit,
-    onJumpToSearch: () -> Unit,
-    sharedTransitionScope: SharedTransitionScope? = null,
-    animatedVisibilityScope: AnimatedVisibilityScope? = null
+    onJumpToSearch: () -> Unit
 ) {
     val preferences by bridge.preferences.collectAsState()
     val followedRooms by bridge.followedRooms.collectAsState()
@@ -343,8 +339,6 @@ fun FavoritesScreen(
                                 room = room.copy(isFollowed = true),
                                 isFollowed = true,
                                 compact = compact,
-                                sharedTransitionScope = sharedTransitionScope,
-                                animatedVisibilityScope = animatedVisibilityScope,
                                 onClick = { onEnterRoom(room) },
                                 onLongClick = { quickActionRoom = room }
                             )

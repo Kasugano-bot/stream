@@ -4,8 +4,6 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.widget.Toast
-import androidx.compose.animation.AnimatedVisibilityScope
-import androidx.compose.animation.SharedTransitionScope
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateDpAsState
@@ -563,7 +561,6 @@ fun LiveStatusBadge(
  * - Human-readable viewer count pill & area tag
  * - Platform brand chip
  * - Streamer circular avatar + room title + streamer name + followed indicator
- * - SharedTransition container transform (`room-card-${room.uniqueKey}`) into [LiveRoomScreen]
  * - Long-press callback for quick room info & follow/pin bottom sheet
  */
 @Composable
@@ -571,28 +568,12 @@ fun LiveRoomCard(
     room: LiveRoom,
     isFollowed: Boolean = room.isFollowed,
     compact: Boolean = false,
-    sharedTransitionScope: SharedTransitionScope? = null,
-    animatedVisibilityScope: AnimatedVisibilityScope? = null,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val isAmoled = LocalIsAmoledTheme.current
     val cardShape = RoundedCornerShape(if (compact) 14.dp else 18.dp)
-
-    val sharedKey = remember(room.uniqueKey) { room.uniqueKey.lowercase(Locale.ROOT) }
-    val sharedModifier = if (sharedTransitionScope != null && animatedVisibilityScope != null) {
-        with(sharedTransitionScope) {
-            Modifier.sharedBounds(
-                sharedContentState = rememberSharedContentState(key = "room-container-$sharedKey"),
-                animatedVisibilityScope = animatedVisibilityScope,
-                boundsTransform = { _, _ -> ExpressiveMotionSpecs.bouncySpatialSpring() },
-                clipInOverlayDuringTransition = OverlayClip(cardShape)
-            )
-        }
-    } else {
-        Modifier
-    }
 
     val containerColor = if (isAmoled) {
         MaterialTheme.colorScheme.surfaceContainerLow
@@ -605,7 +586,6 @@ fun LiveRoomCard(
         colors = CardDefaults.elevatedCardColors(containerColor = containerColor),
         elevation = CardDefaults.elevatedCardElevation(defaultElevation = if (isAmoled) 0.dp else 2.dp),
         modifier = modifier
-            .then(sharedModifier)
             .then(
                 if (isAmoled) {
                     Modifier.border(1.dp, MaterialTheme.colorScheme.outlineVariant, cardShape)

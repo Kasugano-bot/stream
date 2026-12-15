@@ -180,8 +180,11 @@ class RealStreamUiBridge(
     private val danmakuConfigFlow: Flow<DanmakuConfig> =
         prefsRepo.preferencesFlow.map { it.danmakuConfig }.distinctUntilChanged()
 
+    private val isInPiPFlow: Flow<Boolean> =
+        _liveRoomState.map { it.isInPictureInPicture }.distinctUntilChanged()
+
     private val isDanmakuPausedFlow: Flow<Boolean> =
-        _liveRoomState.map { !it.isPlaying || it.isInPictureInPicture }.distinctUntilChanged()
+        _liveRoomState.map { !it.isPlaying }.distinctUntilChanged()
 
     val playbackServiceController = LivePlaybackServiceController(
         context = appContext,
@@ -190,7 +193,7 @@ class RealStreamUiBridge(
         roomActiveFlow = _liveRoomState.map { it.room != null }.distinctUntilChanged(),
         initialBackgroundPlay = prefsRepo.preferencesFlow.value.backgroundPlay,
         initialRoomActive = false,
-        onCloseRoom = { closeLiveRoom() },
+        onCloseRoom = { dismissLiveRoomFromSystem("media_notification_close") },
         scope = appScope
     )
 
@@ -207,6 +210,13 @@ class RealStreamUiBridge(
         onBufferOverflow = BufferOverflow.DROP_OLDEST
     )
     override val externalRoomNavigationEvents: Flow<DirectRoomTarget> = _externalRoomNavEvents.asSharedFlow()
+
+    private val _roomDismissedEvents = MutableSharedFlow<Unit>(
+        replay = 0,
+        extraBufferCapacity = 8,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
+    override val roomDismissedEvents: Flow<Unit> = _roomDismissedEvents.asSharedFlow()
 
     fun requestExternalRoomNavigation(platform: Platform, roomId: String) {
         val cleaned = roomId.trim()
@@ -240,6 +250,8 @@ class RealStreamUiBridge(
     private var activeRoomSessionToken: Long = 0L
 
     private val _isAppInForeground = MutableStateFlow(true)
+    @Volatile
+    private var danmakuSuspendedForPiP = false
     @Volatile
     private var danmakuSuspendedForBackground = false
     @Volatile
@@ -299,20 +311,26 @@ class RealStreamUiBridge(
             initial = preferences.value.danmakuConfig
         )
         val isDanmakuPaused by isDanmakuPausedFlow.collectAsState(
-            initial = !_liveRoomState.value.isPlaying || _liveRoomState.value.isInPictureInPicture
+            initial = !_liveRoomState.value.isPlaying
+        )
+        val isInPiP by isInPiPFlow.collectAsState(
+            initial = _liveRoomState.value.isInPictureInPicture
         )
         Box(modifier = modifier) {
             LiveVideoSurface(
                 controller = playerController,
                 modifier = Modifier.fillMaxSize()
             )
-            DanmakuStage(
-                messages = incomingDanmakuFlow,
-                config = danmakuConfig,
-                isPaused = isDanmakuPaused,
-                onActiveStateChanged = { active -> setDanmakuActiveWork(active) },
-                modifier = Modifier.fillMaxSize()
-            )
+            if (!isInPiP) {
+                DanmakuStage(
+                    messages = incomingDanmakuFlow,
+                    config = danmakuConfig,
+                    isPaused = isDanmakuPaused,
+                    isVisible = !isInPiP,
+                    onActiveStateChanged = { active -> setDanmakuActiveWork(active) },
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
         }
     }
 
@@ -642,9 +660,72 @@ class RealStreamUiBridge(
     }
 
     fun setPictureInPictureState(inPiP: Boolean) {
-        _liveRoomState.update { it.copy(isInPictureInPicture = inPiP) }
         if (inPiP) {
-            playerController.setHostForegroundState(inForegroundOrPiP = true)
+            onPictureInPictureEntered()
+        } else {
+            onPictureInPictureExpanded()
+        }
+    }
+
+    fun onPictureInPictureEntered() {
+        _liveRoomState.update { it.copy(isInPictureInPicture = true) }
+        playerController.setHostForegroundState(inForegroundOrPiP = true)
+        danmakuFlightExpiryJob?.cancel()
+        danmakuFlightExpiryJob = null
+        _isDanmakuActivelyAnimating.value = false
+        if (_liveRoomState.value.room != null && (activeDanmakuClient != null || danmakuSessionJob != null)) {
+            danmakuSuspendedForPiP = true
+            AppLog.i("Danmaku", "Entered PiP mode: hiding & suspending danmaku session")
+            stopDanmakuSession()
+            _liveRoomState.update { it.copy(danmakuConnected = false) }
+        }
+    }
+
+    fun onPictureInPictureUiExitedPending() {
+        _liveRoomState.update { it.copy(isInPictureInPicture = false) }
+    }
+
+    fun onPictureInPictureExpanded() {
+        _liveRoomState.update { it.copy(isInPictureInPicture = false) }
+        _isAppInForeground.value = true
+        playerController.onHostForegrounded()
+        val state = _liveRoomState.value
+        val room = state.room
+        if (autoPausedForBackground) {
+            autoPausedForBackground = false
+            if (room != null && (!state.isLoadingRoom || state.stream != null) && room.status != LiveStatus.OFFLINE) {
+                playerController.play()
+            }
+        }
+        if (room != null &&
+            room.status != LiveStatus.OFFLINE &&
+            (!state.isLoadingRoom || danmakuSessionJob != null || danmakuSuspendedForPiP || danmakuSuspendedForBackground) &&
+            (danmakuSuspendedForPiP || danmakuSuspendedForBackground || (!state.isLoadingRoom && activeDanmakuClient == null))
+        ) {
+            danmakuSuspendedForPiP = false
+            danmakuSuspendedForBackground = false
+            AppLog.i("Danmaku", "Expanded from PiP: restoring danmaku immediately for ${room.platform.id}#${room.realRoomId}")
+            startDanmakuSession(room, token = activeRoomSessionToken)
+        }
+    }
+
+    fun onPictureInPictureDismissed() {
+        danmakuSuspendedForPiP = false
+        _isAppInForeground.value = false
+        playerController.setHostForegroundState(inForegroundOrPiP = false)
+        dismissLiveRoomFromSystem("pip_window_dismissed")
+    }
+
+    fun dismissLiveRoomFromSystem(reason: String) {
+        if (_liveRoomState.value.room != null ||
+            _liveRoomState.value.isInPictureInPicture ||
+            playerController.currentStream.value != null
+        ) {
+            AppLog.i("LiveRoom", "System dismissed live room ($reason): stopping playback and closing session")
+            closeLiveRoom()
+            _roomDismissedEvents.tryEmit(Unit)
+        } else {
+            _liveRoomState.update { it.copy(isInPictureInPicture = false) }
         }
     }
 
@@ -659,12 +740,17 @@ class RealStreamUiBridge(
                 playerController.play()
             }
         }
-        if (room != null &&
-            (!state.isLoadingRoom || danmakuSessionJob != null || danmakuSuspendedForBackground) &&
+        if (state.isInPictureInPicture) {
+            if (room != null && !state.isLoadingRoom && room.status != LiveStatus.OFFLINE && activeDanmakuClient == null) {
+                danmakuSuspendedForPiP = true
+            }
+        } else if (room != null &&
+            (!state.isLoadingRoom || danmakuSessionJob != null || danmakuSuspendedForBackground || danmakuSuspendedForPiP) &&
             room.status != LiveStatus.OFFLINE &&
-            (danmakuSuspendedForBackground || (!state.isLoadingRoom && activeDanmakuClient == null))
+            (danmakuSuspendedForBackground || danmakuSuspendedForPiP || (!state.isLoadingRoom && activeDanmakuClient == null))
         ) {
             danmakuSuspendedForBackground = false
+            danmakuSuspendedForPiP = false
             AppLog.i("Danmaku", "App foregrounded: restoring danmaku immediately for ${room.platform.id}#${room.realRoomId}")
             startDanmakuSession(room, token = activeRoomSessionToken)
         }
@@ -689,7 +775,7 @@ class RealStreamUiBridge(
             } else {
                 autoPausedForBackground = false
             }
-            if (_liveRoomState.value.room != null && activeDanmakuClient != null) {
+            if (_liveRoomState.value.room != null && (activeDanmakuClient != null || danmakuSessionJob != null)) {
                 danmakuSuspendedForBackground = true
                 AppLog.i("Danmaku", "App backgrounded (non-PiP): suspending danmaku session")
                 stopDanmakuSession()
@@ -868,6 +954,7 @@ class RealStreamUiBridge(
         if (cleanId.isEmpty()) return
 
         val token = nextRoomSessionToken()
+        danmakuSuspendedForPiP = false
         danmakuSuspendedForBackground = false
         autoPausedForBackground = false
         AppLog.i("LiveRoom", "Opening live room: platform=${platform.id} roomId=$cleanId sessionToken=$token")
@@ -918,13 +1005,15 @@ class RealStreamUiBridge(
         _streamTelemetry.value = LiveStreamTelemetryUi()
         _liveChatMessages.value = emptyList()
 
+        val preservePiP = _liveRoomState.value.isInPictureInPicture
         _liveRoomState.value = LiveRoomUiState(
             room = placeholder,
             isLoadingRoom = true,
             isResolvingStream = initialRoom?.status != LiveStatus.OFFLINE,
             decodeMode = prefDecode,
             aspectMode = playerController.aspectMode.value,
-            sleepTimerRemainingSec = playerController.sleepTimerRemainingSec.value
+            sleepTimerRemainingSec = playerController.sleepTimerRemainingSec.value,
+            isInPictureInPicture = preservePiP
         )
 
         val canFastStart = initialRoom != null &&
@@ -932,7 +1021,9 @@ class RealStreamUiBridge(
             (platform != Platform.BILIBILI || initialRoom.realRoomId.isNotBlank())
 
         if (canFastStart) {
-            if (_isAppInForeground.value || _liveRoomState.value.isInPictureInPicture) {
+            if (_liveRoomState.value.isInPictureInPicture) {
+                danmakuSuspendedForPiP = true
+            } else if (_isAppInForeground.value) {
                 startDanmakuSession(initialRoom, token = token)
             } else {
                 danmakuSuspendedForBackground = true
@@ -1027,7 +1118,9 @@ class RealStreamUiBridge(
                 streamTargetRoomId(resolvedRoom) != streamTargetRoomId(initialRoom)
 
             if (needsSessionStartOrRestart) {
-                if (_isAppInForeground.value || _liveRoomState.value.isInPictureInPicture) {
+                if (_liveRoomState.value.isInPictureInPicture) {
+                    danmakuSuspendedForPiP = true
+                } else if (_isAppInForeground.value) {
                     startDanmakuSession(resolvedRoom, token = token)
                 } else {
                     danmakuSuspendedForBackground = true
@@ -1280,6 +1373,7 @@ class RealStreamUiBridge(
             AppLog.i("LiveRoom", "Closing live room: ${prevRoom.platform.id}#${prevRoom.roomId}")
         }
         nextRoomSessionToken()
+        danmakuSuspendedForPiP = false
         danmakuSuspendedForBackground = false
         autoPausedForBackground = false
         roomSessionJob?.cancel()
@@ -1442,7 +1536,12 @@ class RealStreamUiBridge(
             }
             AppLog.i("Auth", "In-place hot upgrade for ${platform.id}#${currentRoom.realRoomId} after login")
             reloadStreamInternal(upgradeToPreferredQuality = true)
-            if (_isAppInForeground.value || _liveRoomState.value.isInPictureInPicture) {
+            if (_liveRoomState.value.isInPictureInPicture) {
+                danmakuSuspendedForPiP = true
+                stopDanmakuSession()
+                _liveRoomState.update { it.copy(danmakuConnected = false) }
+            } else if (_isAppInForeground.value) {
+                danmakuSuspendedForPiP = false
                 danmakuSuspendedForBackground = false
                 startDanmakuSession(currentRoom, token = token)
             } else {

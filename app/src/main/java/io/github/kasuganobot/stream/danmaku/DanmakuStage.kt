@@ -49,11 +49,13 @@ fun DanmakuStage(
     messages: Flow<DanmakuMessage>,
     config: DanmakuConfig,
     isPaused: Boolean = false,
+    isVisible: Boolean = true,
     modifier: Modifier = Modifier,
     onActiveStateChanged: ((Boolean) -> Unit)? = null
 ) {
     val density = LocalDensity.current
-    val latestConfig by rememberUpdatedState(config)
+    val effectiveEnabled = isDanmakuStageEffectiveEnabled(config, isVisible)
+    val latestEffectiveEnabled by rememberUpdatedState(effectiveEnabled)
     val latestIsPaused by rememberUpdatedState(isPaused)
     val latestOnActiveStateChanged by rememberUpdatedState(onActiveStateChanged)
 
@@ -82,18 +84,24 @@ fun DanmakuStage(
     // Release 100% of sprite RAM and notify inactive state when DanmakuStage leaves composition
     DisposableEffect(Unit) {
         onDispose {
-            spriteCache.clear()
-            allocator.clear()
-            activeStateEmitter.emit(false, latestOnActiveStateChanged)
+            purgeInactiveDanmakuStage(
+                spriteCache = spriteCache,
+                allocator = allocator,
+                activeStateEmitter = activeStateEmitter,
+                onActiveStateChanged = latestOnActiveStateChanged
+            )
         }
     }
 
-    // Apply live DanmakuConfig, font/stroke sizing, & viewport updates immediately
+    // Apply live DanmakuConfig, visibility, font/stroke sizing, & viewport updates immediately
     SideEffect {
-        if (!config.enabled) {
-            spriteCache.clear()
-            allocator.clear()
-            activeStateEmitter.emit(false, latestOnActiveStateChanged)
+        if (!effectiveEnabled) {
+            purgeInactiveDanmakuStage(
+                spriteCache = spriteCache,
+                allocator = allocator,
+                activeStateEmitter = activeStateEmitter,
+                onActiveStateChanged = latestOnActiveStateChanged
+            )
         } else {
             spriteCache.configure(
                 fontSizePx = fontSizePx,
@@ -114,10 +122,10 @@ fun DanmakuStage(
         }
     }
 
-    // Collect incoming real-time danmaku stream using monotonic timestamps, dropping while paused/disabled
+    // Collect incoming real-time danmaku stream using monotonic timestamps, dropping while paused/disabled/hidden
     LaunchedEffect(messages) {
         messages.collect { msg ->
-            if (!latestIsPaused && latestConfig.enabled) {
+            if (shouldAcceptIncomingDanmaku(effectiveEnabled = latestEffectiveEnabled, isPaused = latestIsPaused)) {
                 val nowMonoMs = System.nanoTime() / NANOS_PER_MILLI
                 allocator.enqueue(msg, nowMonoMs)
                 if (allocator.hasWork) {
@@ -128,11 +136,14 @@ fun DanmakuStage(
     }
 
     // 120Hz VSYNC animation loop with stationary-bullet VSYNC suppression & zero-CPU idle suspension
-    LaunchedEffect(config.enabled, isPaused, stageSize) {
-        if (!config.enabled) {
-            spriteCache.clear()
-            allocator.clear()
-            activeStateEmitter.emit(false, latestOnActiveStateChanged)
+    LaunchedEffect(effectiveEnabled, isPaused, stageSize) {
+        if (!effectiveEnabled) {
+            purgeInactiveDanmakuStage(
+                spriteCache = spriteCache,
+                allocator = allocator,
+                activeStateEmitter = activeStateEmitter,
+                onActiveStateChanged = latestOnActiveStateChanged
+            )
             frameTick += 1
             return@LaunchedEffect
         }
@@ -217,12 +228,12 @@ fun DanmakuStage(
             }
             .clipToBounds()
     ) {
-        if (config.enabled) {
+        if (effectiveEnabled) {
             val effectiveOpacity = config.opacity.coerceIn(0.1f, 1.0f)
 
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val tick = frameTick
-                if (tick < 0 || !config.enabled || size.width <= 0f || size.height <= 0f) {
+                if (tick < 0 || !effectiveEnabled || size.width <= 0f || size.height <= 0f) {
                     return@Canvas
                 }
 
@@ -252,7 +263,28 @@ fun DanmakuStage(
     }
 }
 
-private class ActiveStateEmitter {
+internal fun isDanmakuStageEffectiveEnabled(
+    config: DanmakuConfig,
+    isVisible: Boolean
+): Boolean = config.enabled && isVisible
+
+internal fun shouldAcceptIncomingDanmaku(
+    effectiveEnabled: Boolean,
+    isPaused: Boolean
+): Boolean = effectiveEnabled && !isPaused
+
+internal fun purgeInactiveDanmakuStage(
+    spriteCache: DanmakuSpriteCache,
+    allocator: DanmakuLaneAllocator<*>,
+    activeStateEmitter: ActiveStateEmitter,
+    onActiveStateChanged: ((Boolean) -> Unit)?
+) {
+    spriteCache.clear()
+    allocator.clear()
+    activeStateEmitter.emit(false, onActiveStateChanged)
+}
+
+internal class ActiveStateEmitter {
     private var lastEmitted: Boolean? = null
 
     fun emit(active: Boolean, callback: ((Boolean) -> Unit)?) {

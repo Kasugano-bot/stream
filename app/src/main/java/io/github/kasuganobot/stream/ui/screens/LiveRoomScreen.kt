@@ -11,7 +11,6 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.AnimatedVisibilityScope
 import androidx.compose.animation.EnterExitState
 import androidx.compose.animation.ExperimentalAnimationApi
-import androidx.compose.animation.SharedTransitionScope
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -149,7 +148,6 @@ import io.github.kasuganobot.stream.ui.components.LiveStatusBadge
 import io.github.kasuganobot.stream.ui.components.PlatformAsyncImage
 import io.github.kasuganobot.stream.ui.components.PlatformBrandPill
 import io.github.kasuganobot.stream.ui.components.UiFormatters
-import io.github.kasuganobot.stream.ui.theme.ExpressiveMotionSpecs
 import io.github.kasuganobot.stream.ui.theme.LocalIsDarkTheme
 import io.github.kasuganobot.stream.ui.theme.adaptiveBrandColor
 import io.github.kasuganobot.stream.ui.theme.brandColor
@@ -392,7 +390,6 @@ fun LiveRoomScreen(
     bridge: StreamUiBridge,
     onNavigateBack: () -> Unit,
     onFullscreenChanged: (Boolean) -> Unit = {},
-    sharedTransitionScope: SharedTransitionScope? = null,
     animatedVisibilityScope: AnimatedVisibilityScope? = null
 ) {
     val context = LocalContext.current
@@ -562,19 +559,6 @@ fun LiveRoomScreen(
         exitLiveRoom()
     }
 
-    val roomForShareKey = (liveState.room?.uniqueKey ?: currentRoomKey).lowercase(Locale.ROOT)
-    val sharedVideoModifier = if (!hidePlayerForExit && sharedTransitionScope != null && animatedVisibilityScope != null) {
-        with(sharedTransitionScope) {
-            Modifier.sharedBounds(
-                sharedContentState = rememberSharedContentState(key = "room-container-$roomForShareKey"),
-                animatedVisibilityScope = animatedVisibilityScope,
-                boundsTransform = { _, _ -> ExpressiveMotionSpecs.bouncySpatialSpring() }
-            )
-        }
-    } else {
-        Modifier
-    }
-
     val displayRoom = liveState.room ?: LiveRoom(
         platform = platform,
         roomId = roomId,
@@ -620,9 +604,7 @@ fun LiveRoomScreen(
                 onEnterPiP = { bridge.enterPictureInPicture() },
                 onOpenSheet = { activeSheet = it },
                 onToggleFullscreen = { updateFullscreenMode(false) },
-                modifier = Modifier
-                    .fillMaxSize()
-                    .then(sharedVideoModifier)
+                modifier = Modifier.fillMaxSize()
             )
         } else if (isWideWindow) {
             // Tablet / Foldable / Wide Window 2-Pane Layout (100% Android 17 Resizable Compliant!)
@@ -668,7 +650,6 @@ fun LiveRoomScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(1f)
-                            .then(sharedVideoModifier)
                     )
 
                     StreamerInfoHeaderBar(
@@ -747,7 +728,6 @@ fun LiveRoomScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .aspectRatio(16f / 9f)
-                            .then(sharedVideoModifier)
                     )
                 }
 

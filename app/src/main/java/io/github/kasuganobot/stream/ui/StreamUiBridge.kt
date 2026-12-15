@@ -221,6 +221,14 @@ interface StreamUiBridge {
         get() = emptyFlow()
 
     /**
+     * Emits when the active live room is closed externally by system UI (e.g. dismissing the PiP
+     * window via 'X'/swipe or tapping "关闭" on the background media notification), signaling
+     * [PureStreamRootApp] to pop the `room/...` route back to the previous screen immediately.
+     */
+    val roomDismissedEvents: Flow<Unit>
+        get() = emptyFlow()
+
+    /**
      * Composable slot mounting `LiveVideoSurface` + 120Hz `DanmakuStage` directly inside [LiveRoomScreen].
      */
     val videoAndDanmakuContent: @Composable (Modifier) -> Unit

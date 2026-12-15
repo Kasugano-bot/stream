@@ -204,7 +204,8 @@ class DouyuExtractor internal constructor(
 
             val safePage = page.coerceAtLeast(1)
             val auth = currentSanitizedAuth()
-            val url = "https://www.douyu.com/japi/search/api/searchShow".toHttpUrl().newBuilder()
+            val baseUrl = "https://www.douyu.com/japi/search/api/searchShow".toHttpUrl()
+            val url = baseUrl.newBuilder()
                 .addQueryParameter("kw", trimmed)
                 .addQueryParameter("page", safePage.toString())
                 .addQueryParameter("pageSize", "20")
@@ -217,11 +218,20 @@ class DouyuExtractor internal constructor(
                 cookie = auth.cookieHeader
             )
             var error = root.intField("error") ?: root.intField("code") ?: 0
-            if (error == 1 && trimmed.isNotEmpty()) {
-                // Guard against transient Douyu edge gateway glitch dropping query params on cold connection
-                kotlinx.coroutines.delay(150L)
+            var retryAttempt = 0
+            while (error == 1 && trimmed.isNotEmpty() && retryAttempt < 2) {
+                // Guard against transient Douyu CDN edge gateway glitch dropping query params & caching empty-kw error
+                retryAttempt += 1
+                kotlinx.coroutines.delay(150L * retryAttempt)
+                val retryUrl = baseUrl.newBuilder()
+                    .addQueryParameter("kw", trimmed)
+                    .addQueryParameter("page", safePage.toString())
+                    .addQueryParameter("pageSize", "20")
+                    .addQueryParameter("_", (System.currentTimeMillis() + retryAttempt).toString())
+                    .build()
+                    .toString()
                 root = executeGetJson(
-                    url = url,
+                    url = retryUrl,
                     referer = "https://www.douyu.com/search/",
                     cookie = auth.cookieHeader
                 )
