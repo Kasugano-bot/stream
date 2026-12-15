@@ -50,7 +50,11 @@ class SeamlessFlvRenewalDataSource(
     private val isCancelled: (() -> Boolean)? = null,
     private val shouldSuppressRecovery: (() -> Boolean)? = null,
     private val onNetworkBytesRead: ((Int) -> Unit)? = null,
-    flvTelemetryCounters: FlvTelemetryCounters? = null
+    flvTelemetryCounters: FlvTelemetryCounters? = null,
+    private val sourceGeneration: Long = 0L,
+    private val onSplicerReady: ((Long, FlvTagSplicer) -> Unit)? = null,
+    private val onFlvHeaderEmitted: ((Long, ByteArray) -> Unit)? = null,
+    private val onFlvTagEmitted: ((Long, FlvTag) -> Unit)? = null
 ) : BaseDataSource(/* isNetwork = */ true) {
 
     class Factory(
@@ -63,7 +67,11 @@ class SeamlessFlvRenewalDataSource(
         private val isCancelled: (() -> Boolean)? = null,
         private val shouldSuppressRecovery: (() -> Boolean)? = null,
         private val onNetworkBytesRead: ((Int) -> Unit)? = null,
-        private val flvTelemetryCounters: FlvTelemetryCounters? = null
+        private val flvTelemetryCounters: FlvTelemetryCounters? = null,
+        private val sourceGeneration: Long = 0L,
+        private val onSplicerReady: ((Long, FlvTagSplicer) -> Unit)? = null,
+        private val onFlvHeaderEmitted: ((Long, ByteArray) -> Unit)? = null,
+        private val onFlvTagEmitted: ((Long, FlvTag) -> Unit)? = null
     ) : DataSource.Factory {
         override fun createDataSource(): DataSource =
             SeamlessFlvRenewalDataSource(
@@ -76,7 +84,11 @@ class SeamlessFlvRenewalDataSource(
                 isCancelled = isCancelled,
                 shouldSuppressRecovery = shouldSuppressRecovery,
                 onNetworkBytesRead = onNetworkBytesRead,
-                flvTelemetryCounters = flvTelemetryCounters
+                flvTelemetryCounters = flvTelemetryCounters,
+                sourceGeneration = sourceGeneration,
+                onSplicerReady = onSplicerReady,
+                onFlvHeaderEmitted = onFlvHeaderEmitted,
+                onFlvTagEmitted = onFlvTagEmitted
             )
     }
 
@@ -162,7 +174,21 @@ class SeamlessFlvRenewalDataSource(
 
     private val splicer = FlvTagSplicer(
         enableAvSync = enableAvSync,
-        telemetryCounters = flvTelemetryCounters
+        telemetryCounters = flvTelemetryCounters,
+        onHeaderEmitted = onFlvHeaderEmitted?.let { cb ->
+            { headerBytes ->
+                if (!isCancelledOrInterrupted()) {
+                    cb(sourceGeneration, headerBytes)
+                }
+            }
+        },
+        onTagEmitted = onFlvTagEmitted?.let { cb ->
+            { tag ->
+                if (!isCancelledOrInterrupted()) {
+                    cb(sourceGeneration, tag)
+                }
+            }
+        }
     )
     private val readScratch = ByteArray(READ_CHUNK_SIZE)
     internal val splicedBuffer = ZeroCopySplicedBuffer(READ_CHUNK_SIZE * 2)
@@ -213,6 +239,9 @@ class SeamlessFlvRenewalDataSource(
         splicedReadPos = 0
         splicedBuffer.reset()
         baseDataSpecHeaders = dataSpec.httpRequestHeaders
+        if (!isCancelledOrInterrupted()) {
+            onSplicerReady?.invoke(sourceGeneration, splicer)
+        }
 
         transferInitializing(dataSpec)
         val dsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
