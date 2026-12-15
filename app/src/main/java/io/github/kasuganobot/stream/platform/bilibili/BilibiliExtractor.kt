@@ -11,6 +11,7 @@ import io.github.kasuganobot.stream.core.model.StreamFormat
 import io.github.kasuganobot.stream.core.model.StreamLine
 import io.github.kasuganobot.stream.core.model.StreamQuality
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.network.awaitCancellable
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
 import io.github.kasuganobot.stream.core.platform.LivePlatformExtractor
 import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
@@ -60,6 +61,7 @@ class BilibiliExtractor(
     fun clearMemoryCaches() {
         cachedCategories = null
         realRoomIdCache.clear()
+        signer.invalidateNavCache()
     }
 
     @Volatile
@@ -200,7 +202,7 @@ class BilibiliExtractor(
             }
 
             val fetched = withContext(Dispatchers.IO) {
-                runCatching {
+                runCatchingSuspend {
                     val rawAuth = authStore.getCookie(Platform.BILIBILI)
                     val outboundAuth = BilibiliCookieHelper.sanitizeOutboundCookieHeader(rawAuth)
                     val reqBuilder = Request.Builder()
@@ -210,7 +212,7 @@ class BilibiliExtractor(
                     if (outboundAuth.isNotBlank()) {
                         reqBuilder.header("Cookie", outboundAuth)
                     }
-                    httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    httpClient.newCall(reqBuilder.build()).awaitCancellable().use { resp ->
                         val body = resp.body.string()
                         if (!resp.isSuccessful || body.isBlank()) return@use null
                         val data = BilibiliJson.parseObject(body).obj("data") ?: return@use null
@@ -841,7 +843,7 @@ class BilibiliExtractor(
                 .header("Referer", WWW_BILIBILI_REFERER)
                 .header("Origin", WWW_BILIBILI_ORIGIN)
                 .build()
-            httpClient.newCall(req).execute().use { resp ->
+            httpClient.newCall(req).awaitCancellable().use { resp ->
                 if (!resp.isSuccessful) {
                     throw IOException("查询扫码状态失败 HTTP ${resp.code}")
                 }
@@ -890,6 +892,7 @@ class BilibiliExtractor(
                 authStore.setCookie(Platform.BILIBILI, cookie)
                 signer.invalidateWbiKeys()
                 signer.invalidateAccessId()
+                signer.invalidateNavCache()
 
                 val userSummary = fetchLoggedInUserSummary(cookie)
                     .ifBlank {
@@ -972,12 +975,7 @@ class BilibiliExtractor(
 
         val outboundNavCookie = BilibiliCookieHelper.formatOutboundCookieMap(workingCookies)
         val navRoot = try {
-            executeGetJson(
-                url = BilibiliSigner.URL_WBI_NAV,
-                cookieHeader = outboundNavCookie,
-                referer = WWW_BILIBILI_REFERER,
-                origin = WWW_BILIBILI_ORIGIN
-            )
+            signer.fetchNavResponseObject(cookieHeader = outboundNavCookie)
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
@@ -988,10 +986,10 @@ class BilibiliExtractor(
 
         val navCode = navRoot.int("code", -1)
         val navData = navRoot.obj("data")
-        signer.seedWbiKeysFromNavData(navData)
 
         val explicitNotLoggedIn = navData != null && "isLogin" in navData && !navData.bool("isLogin", false)
         if (navCode == -101 || explicitNotLoggedIn || (navCode == 0 && navData?.bool("isLogin", false) != true)) {
+            signer.invalidateNavCache()
             return PlatformSessionCheckResult.Expired(
                 reason = "B站登录凭证已失效 (-101)，请重新登录",
                 previousAccountId = prevUid
@@ -1011,6 +1009,9 @@ class BilibiliExtractor(
         if (allowRenewal) {
             ticketRotated = refreshBiliTicketIfNeeded(workingCookies)
             cookieRefreshed = tryFiveStepWebCookieRefresh(workingCookies)
+            if (cookieRefreshed) {
+                signer.invalidateNavCache()
+            }
         }
 
         val finalPersistedSnapshot = BilibiliCookieHelper.formatCookieMap(workingCookies)
@@ -1076,7 +1077,7 @@ class BilibiliExtractor(
                 if (outboundCookie.isNotBlank()) {
                     reqBuilder.header("Cookie", outboundCookie)
                 }
-                httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                httpClient.newCall(reqBuilder.build()).awaitCancellable().use { resp ->
                     val body = resp.body.string()
                     if (!resp.isSuccessful || body.isBlank()) return@use null
                     BilibiliJson.parseObject(body)
@@ -1157,7 +1158,7 @@ class BilibiliExtractor(
                 if (oldOutboundCookie.isNotBlank()) {
                     reqBuilder.header("Cookie", oldOutboundCookie)
                 }
-                httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                httpClient.newCall(reqBuilder.build()).awaitCancellable().use { resp ->
                     val html = resp.body.string()
                     if (!resp.isSuccessful || html.isBlank()) return@use null
                     html
@@ -1183,7 +1184,7 @@ class BilibiliExtractor(
                 if (oldOutboundCookie.isNotBlank()) {
                     reqBuilder.header("Cookie", oldOutboundCookie)
                 }
-                httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                httpClient.newCall(reqBuilder.build()).awaitCancellable().use { resp ->
                     val body = resp.body.string()
                     if (!resp.isSuccessful || body.isBlank()) return@use null
                     body to PlatformCookieUtils.collectRedirectChainSetCookies(resp)
@@ -1217,6 +1218,7 @@ class BilibiliExtractor(
             cookies.clear()
             cookies.putAll(candidateCookies)
             signer.invalidateAccessId()
+            signer.invalidateNavCache()
 
             // Step 5: confirm/refresh using Step 4's NEW outbound Cookie + NEW bili_jct + OLD refresh_token
             val newBiliJct = cookies["bili_jct"]?.trim().orEmpty()
@@ -1237,7 +1239,7 @@ class BilibiliExtractor(
                         if (newOutboundCookie.isNotBlank()) {
                             reqBuilder.header("Cookie", newOutboundCookie)
                         }
-                        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                        httpClient.newCall(reqBuilder.build()).awaitCancellable().use { resp ->
                             resp.body.string()
                         }
                     }
@@ -1258,14 +1260,10 @@ class BilibiliExtractor(
 
     private suspend fun fetchLoggedInUserSummary(cookie: String): String =
         runCatchingSuspend {
-            val navRoot = executeGetJson(
-                url = BilibiliSigner.URL_WBI_NAV,
-                cookieHeader = BilibiliCookieHelper.sanitizeOutboundCookieHeader(cookie),
-                referer = WWW_BILIBILI_REFERER,
-                origin = WWW_BILIBILI_ORIGIN
+            val navRoot = signer.fetchNavResponseObject(
+                cookieHeader = BilibiliCookieHelper.sanitizeOutboundCookieHeader(cookie)
             )
             val data = navRoot.obj("data")
-            signer.seedWbiKeysFromNavData(data)
             if (data?.bool("isLogin", false) == true) {
                 data.str("uname").trim()
             } else {
@@ -1591,13 +1589,15 @@ class BilibiliExtractor(
                     reqBuilder.header("Cookie", outboundCookie)
                 }
 
-                httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                httpClient.newCall(reqBuilder.build()).awaitCancellable().use { resp ->
                     val body = resp.body.string()
                     if (!resp.isSuccessful) {
                         throw IOException("HTTP ${resp.code} from ${url.substringBefore('?')}")
                     }
                     return@withContext BilibiliJson.parseObject(body)
                 }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: IOException) {
                 lastException = e
                 if (attempt == 0) {

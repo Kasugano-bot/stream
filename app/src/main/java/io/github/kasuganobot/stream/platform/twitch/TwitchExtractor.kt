@@ -11,6 +11,7 @@ import io.github.kasuganobot.stream.core.model.StreamCandidateUrl
 import io.github.kasuganobot.stream.core.model.StreamFormat
 import io.github.kasuganobot.stream.core.model.StreamLine
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.network.awaitCancellable
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
 import io.github.kasuganobot.stream.core.platform.LivePlatformExtractor
 import kotlinx.coroutines.CancellationException
@@ -30,12 +31,18 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.ConnectException
+import java.net.NoRouteToHostException
+import java.net.SocketTimeoutException
 import java.net.URLEncoder
+import java.net.UnknownHostException
 import java.nio.charset.StandardCharsets
 import java.security.SecureRandom
 import java.util.Base64
 import java.util.Locale
 import java.util.concurrent.ThreadLocalRandom
+import java.util.concurrent.TimeUnit
 
 /**
  * 100% guest/anonymous [LivePlatformExtractor] for Twitch (`twitch.tv`).
@@ -55,10 +62,17 @@ class TwitchExtractor(
     private val httpClient: OkHttpClient = NetworkClientFactory.apiClient,
     private val gqlUrl: String = DEFAULT_GQL_URL,
     private val usherBaseUrl: String = DEFAULT_USHER_BASE_URL,
-    private val ircWsUrl: String = DEFAULT_IRC_WS_URL
+    private val ircWsUrl: String = DEFAULT_IRC_WS_URL,
+    private val monotonicClockMs: () -> Long = { System.nanoTime() / 1_000_000L }
 ) : LivePlatformExtractor {
 
     override val platform: Platform = Platform.TWITCH
+
+    internal val gqlClient: OkHttpClient = httpClient.newBuilder()
+        .connectTimeout(GQL_CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        .readTimeout(GQL_READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        .writeTimeout(GQL_WRITE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        .build()
 
     /** Fixed 32-character lowercase alphanumeric `X-Device-Id` for this extractor session. */
     internal val deviceId: String = generateDeviceId()
@@ -73,7 +87,14 @@ class TwitchExtractor(
     private var cachedCategories: List<LiveCategoryGroup>? = null
     private var categoriesCachedAtMs: Long = 0L
 
+    @Volatile
+    internal var lastTransportFailureAtMs: Long = 0L
+
+    @Volatile
+    private var hasTransportFailure: Boolean = false
+
     fun clearMemoryCaches() {
+        resetTransportFailure()
         synchronized(cacheLock) {
             popularCursors.clear()
             categoryCursorsBySlug.clear()
@@ -82,7 +103,26 @@ class TwitchExtractor(
         }
     }
 
+    private fun recordTransportFailure() {
+        lastTransportFailureAtMs = monotonicClockMs()
+        hasTransportFailure = true
+    }
+
+    private fun resetTransportFailure() {
+        hasTransportFailure = false
+        lastTransportFailureAtMs = 0L
+    }
+
+    private fun checkTransportCircuitBreaker() {
+        if (!hasTransportFailure) return
+        val nowMs = monotonicClockMs()
+        if (nowMs - lastTransportFailureAtMs in 0L until TRANSPORT_CIRCUIT_BREAKER_MS) {
+            throw IOException(TRANSPORT_CIRCUIT_BREAKER_MESSAGE)
+        }
+    }
+
     override suspend fun getPopularRooms(page: Int): Result<List<LiveRoom>> = runIoResult {
+        checkTransportCircuitBreaker()
         val safePage = page.coerceAtLeast(1)
         fetchPaginatedStreams(
             targetPage = safePage,
@@ -101,6 +141,7 @@ class TwitchExtractor(
     }
 
     override suspend fun getCategories(): Result<List<LiveCategoryGroup>> = runIoResult {
+        checkTransportCircuitBreaker()
         val nowMs = System.currentTimeMillis()
         synchronized(cacheLock) {
             val existing = cachedCategories
@@ -132,7 +173,13 @@ class TwitchExtractor(
 
         if (hasNextPage && categories.size < TOP_CATEGORIES_TARGET_COUNT) {
             val page2Cursor = lastPage1Cursor.ifBlank { DETERMINISTIC_GAMES_CURSOR_30 }
-            val page2Conn = runCatching { fetchGamesConnection(afterCursor = page2Cursor) }.getOrNull()
+            val page2Conn = try {
+                fetchGamesConnection(afterCursor = page2Cursor)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                null
+            }
             val page2Edges = page2Conn?.arrayField("edges").orEmpty()
             for (edgeElem in page2Edges) {
                 if (categories.size >= TOP_CATEGORIES_TARGET_COUNT) break
@@ -170,6 +217,7 @@ class TwitchExtractor(
     ): Result<List<LiveRoom>> = runIoResult {
         val slug = category.id.trim()
         if (slug.isEmpty()) return@runIoResult emptyList()
+        checkTransportCircuitBreaker()
         val safePage = page.coerceAtLeast(1)
 
         fetchPaginatedStreams(
@@ -193,6 +241,7 @@ class TwitchExtractor(
     override suspend fun searchRooms(keyword: String, page: Int): Result<List<LiveRoom>> = runIoResult {
         val rawTrimmed = keyword.trim()
         if (rawTrimmed.isEmpty()) return@runIoResult emptyList()
+        checkTransportCircuitBreaker()
 
         val effectiveQuery = extractTwitchLoginFromUrlOrPrefixed(rawTrimmed) ?: rawTrimmed
 
@@ -240,6 +289,7 @@ class TwitchExtractor(
 
     override suspend fun getRoomDetail(roomId: String): Result<LiveRoom> = runIoResult {
         val login = normalizeChannelLogin(roomId)
+        checkTransportCircuitBreaker()
         val payload = buildJsonObject {
             put("query", GQL_ROOM_DETAIL)
             putJsonObject("variables") {
@@ -369,7 +419,7 @@ class TwitchExtractor(
         val signature: String
     )
 
-    private fun fetchGamesConnection(afterCursor: String?): JsonObject? {
+    private suspend fun fetchGamesConnection(afterCursor: String?): JsonObject? {
         val payload = buildJsonObject {
             put("query", GQL_TOP_CATEGORIES)
             putJsonObject("variables") {
@@ -381,10 +431,10 @@ class TwitchExtractor(
         return root.objectField("data")?.objectField("games")
     }
 
-    private fun fetchPaginatedStreams(
+    private suspend fun fetchPaginatedStreams(
         targetPage: Int,
         cursorCacheKeySlug: String?,
-        fetchConnection: (afterCursor: String?) -> JsonObject?
+        fetchConnection: suspend (afterCursor: String?) -> JsonObject?
     ): List<LiveRoom> {
         // Check cached cursor for targetPage (page 1 always uses null)
         if (targetPage > 1) {
@@ -454,11 +504,11 @@ class TwitchExtractor(
         )
     }
 
-    private fun executeStreamPageFetch(
+    private suspend fun executeStreamPageFetch(
         page: Int,
         afterCursor: String?,
         cursorCacheKeySlug: String?,
-        fetchConnection: (afterCursor: String?) -> JsonObject?
+        fetchConnection: suspend (afterCursor: String?) -> JsonObject?
     ): List<LiveRoom> {
         val streamsConn = fetchConnection(afterCursor) ?: return emptyList()
         val edges = streamsConn.arrayField("edges").orEmpty()
@@ -509,7 +559,7 @@ class TwitchExtractor(
         }
     }
 
-    private fun fetchPlaybackAccessTokenWithFallback(login: String): PlaybackAccessToken {
+    private suspend fun fetchPlaybackAccessTokenWithFallback(login: String): PlaybackAccessToken {
         var lastError: Throwable? = null
 
         // Attempt 1: Raw GQL with playerType = "popout", platform = "web" (zero preroll ads + full quality)
@@ -517,7 +567,13 @@ class TwitchExtractor(
             requestRawPlaybackToken(login = login, playerType = "popout", platform = "web")?.let {
                 return it
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (t: Throwable) {
+            if (isTransportUnreachableError(t)) {
+                recordTransportFailure()
+                throw t
+            }
             lastError = t
         }
 
@@ -526,7 +582,13 @@ class TwitchExtractor(
             requestRawPlaybackToken(login = login, playerType = "embed", platform = "site")?.let {
                 return it
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (t: Throwable) {
+            if (isTransportUnreachableError(t)) {
+                recordTransportFailure()
+                throw t
+            }
             lastError = t
         }
 
@@ -535,7 +597,13 @@ class TwitchExtractor(
             requestPersistedPlaybackToken(login = login, playerType = "embed", platform = "site")?.let {
                 return it
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (t: Throwable) {
+            if (isTransportUnreachableError(t)) {
+                recordTransportFailure()
+                throw t
+            }
             lastError = t
         }
 
@@ -545,7 +613,7 @@ class TwitchExtractor(
         )
     }
 
-    private fun requestRawPlaybackToken(
+    private suspend fun requestRawPlaybackToken(
         login: String,
         playerType: String,
         platform: String
@@ -562,7 +630,7 @@ class TwitchExtractor(
         return extractPlaybackToken(root)
     }
 
-    private fun requestPersistedPlaybackToken(
+    private suspend fun requestPersistedPlaybackToken(
         login: String,
         playerType: String,
         platform: String
@@ -634,7 +702,7 @@ class TwitchExtractor(
         }
     }
 
-    private fun fetchUsherMasterPlaylist(masterUrl: String, login: String): String {
+    private suspend fun fetchUsherMasterPlaylist(masterUrl: String, login: String): String {
         val request = Request.Builder()
             .url(masterUrl)
             .get()
@@ -644,7 +712,7 @@ class TwitchExtractor(
             .header("Accept", "application/vnd.apple.mpegurl, application/x-mpegURL, */*")
             .build()
 
-        httpClient.newCall(request).execute().use { resp ->
+        gqlClient.newCall(request).awaitCancellable().use { resp ->
             val bodyText = resp.body.string()
             when {
                 resp.isSuccessful -> {
@@ -666,11 +734,35 @@ class TwitchExtractor(
     /**
      * Executes a GraphQL POST against [gqlUrl] using primary WebTV `Client-Id`, automatically
      * retrying once with Android `Client-Id` on HTTP 400/401/403 or GraphQL client-level `errors`.
+     *
+     * Fast-fails immediately without retrying backup `Client-Id` if transport to [gqlUrl] is unreachable
+     * (DNS sinkhole / TCP connect timeout / no route).
      */
-    internal fun executeGql(payloadJson: String): JsonObject {
-        val primaryOutcome = executeSingleGqlAttempt(payloadJson, CLIENT_ID_WEBTV)
+    internal suspend fun executeGql(payloadJson: String): JsonObject {
+        val primaryOutcome = try {
+            executeSingleGqlAttempt(payloadJson, CLIENT_ID_WEBTV)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            if (isTransportUnreachableError(t)) {
+                recordTransportFailure()
+            }
+            throw t
+        }
+        resetTransportFailure()
+
         if (primaryOutcome.shouldFallbackToBackupClientId) {
-            val backupOutcome = executeSingleGqlAttempt(payloadJson, CLIENT_ID_ANDROID)
+            val backupOutcome = try {
+                executeSingleGqlAttempt(payloadJson, CLIENT_ID_ANDROID)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (isTransportUnreachableError(t)) {
+                    recordTransportFailure()
+                }
+                throw t
+            }
+            resetTransportFailure()
             if (backupOutcome.parsedJson != null && !backupOutcome.hasBlockingGqlErrors) {
                 return backupOutcome.parsedJson
             }
@@ -697,7 +789,7 @@ class TwitchExtractor(
         val errorSummary: String
     )
 
-    private fun executeSingleGqlAttempt(payloadJson: String, clientId: String): GqlAttemptOutcome {
+    private suspend fun executeSingleGqlAttempt(payloadJson: String, clientId: String): GqlAttemptOutcome {
         val request = Request.Builder()
             .url(gqlUrl)
             .post(payloadJson.toRequestBody(JSON_MEDIA_TYPE))
@@ -707,7 +799,7 @@ class TwitchExtractor(
             .header("User-Agent", NetworkClientFactory.DESKTOP_CHROME_UA)
             .build()
 
-        httpClient.newCall(request).execute().use { resp ->
+        gqlClient.newCall(request).awaitCancellable().use { resp ->
             val code = resp.code
             val rawBody = resp.body.string()
 
@@ -1033,6 +1125,37 @@ class TwitchExtractor(
         const val PERSISTED_QUERY_PLAYBACK_TOKEN_SHA256 =
             "ed230aa1e33e07eebb8928504583da78a5173989fadfb1ac94be06a04f3cdbe9"
         const val DETERMINISTIC_GAMES_CURSOR_30 = "eyJzIjozMCwiZCI6ZmFsc2UsInQiOnRydWV9"
+
+        internal const val GQL_CONNECT_TIMEOUT_MS = 5_000L
+        internal const val GQL_READ_TIMEOUT_MS = 8_000L
+        internal const val GQL_WRITE_TIMEOUT_MS = 8_000L
+        internal const val TRANSPORT_CIRCUIT_BREAKER_MS = 15_000L
+        internal const val TRANSPORT_CIRCUIT_BREAKER_MESSAGE =
+            "Twitch GQL 节点暂不可达 (处于快速熔断冷却期)"
+
+        internal fun isTransportUnreachableError(t: Throwable): Boolean {
+            if (t is CancellationException) return false
+            var cur: Throwable? = t
+            var depth = 0
+            while (cur != null && depth < 8) {
+                if (cur is CancellationException) return false
+                when (cur) {
+                    is ConnectException,
+                    is UnknownHostException,
+                    is NoRouteToHostException,
+                    is SocketTimeoutException -> return true
+                    is InterruptedIOException -> {
+                        val msg = cur.message?.lowercase(Locale.ROOT).orEmpty()
+                        if (msg.isEmpty() || msg.contains("timeout") || msg.contains("timed out") || msg.contains("connect")) {
+                            return true
+                        }
+                    }
+                }
+                cur = cur.cause
+                depth++
+            }
+            return false
+        }
 
         private const val PLAYER_REFERER_HEADER = "https://player.twitch.tv/"
         private const val PLAYER_ORIGIN_HEADER = "https://player.twitch.tv"

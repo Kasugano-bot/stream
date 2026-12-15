@@ -13,6 +13,7 @@ import io.github.kasuganobot.stream.core.platform.QrPollStatus
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -869,6 +870,105 @@ class BilibiliAuthAndRenewalUnitTest {
             val joinPacket = BilibiliDanmakuCodec.unpackPackets(capturedJoinPackets.last()).first()
             val joinJson = BilibiliJson.parseObject(String(joinPacket.body, Charsets.UTF_8))
             assertEquals("Expired fast-bypass Danmaku MUST join with uid=0", 0L, joinJson.long("uid", -1L))
+        }
+
+    @Test
+    fun `coldStart deduplicates web-interface nav between getWbiKeys and inspectAndRenewSession and bounds cache to 8 entries`() =
+        runBlocking {
+            BilibiliSigner.invalidateSharedNavCache()
+            val fakeNowMs = java.util.concurrent.atomic.AtomicLong(1_770_000_000_000L)
+            val nowSec = fakeNowMs.get() / 1000L
+            val persistedCookie =
+                "SESSDATA=cold_sess%2C${nowSec + 90L * 86_400L}%2Caa; bili_jct=csrf_cold; DedeUserID=889900; " +
+                    "buvid3=B3-COLD; buvid4=B4-COLD; bili_ticket=tok_cold; bili_ticket_expires=${nowSec + 200_000L}"
+
+            val navHits = AtomicInteger(0)
+            val mockClient = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val req = chain.request()
+                    val path = req.url.encodedPath
+                    when {
+                        path.endsWith("/x/web-interface/nav") -> {
+                            navHits.incrementAndGet()
+                            jsonResponse(
+                                req,
+                                """
+                                {
+                                  "code": 0,
+                                  "data": {
+                                    "isLogin": true,
+                                    "uname": "冷启动去重用户",
+                                    "mid": 889900,
+                                    "wbi_img": {
+                                      "img_url": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+                                      "sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"
+                                    }
+                                  }
+                                }
+                                """.trimIndent()
+                            )
+                        }
+                        path.endsWith("/getListByArea") -> {
+                            assertNotNull("WBI w_rid signature must be present", req.url.queryParameter("w_rid"))
+                            jsonResponse(
+                                req,
+                                """{"code":0,"data":{"list":[{"roomid":6,"title":"LPL","uname":"英雄联盟","online":99999}]}}"""
+                            )
+                        }
+                        else -> error("Unexpected path: $path")
+                    }
+                }
+                .build()
+
+            val store = RecordingAuthStore(initialCookie = persistedCookie)
+            val extractor = BilibiliExtractor(
+                authStore = store,
+                httpClient = mockClient,
+                clockMs = { fakeNowMs.get() }
+            )
+
+            // 1) Concurrent cold-start: getPopularRooms(1) (WBI signing) + inspectAndRenewSession fire together -> 1 /nav GET!
+            val popularDeferred = async { extractor.getPopularRooms(1).getOrThrow() }
+            val sessionDeferred = async {
+                extractor.inspectAndRenewSession(persistedCookie, allowRenewal = false)
+            }
+            val rooms = popularDeferred.await()
+            val check1 = sessionDeferred.await()
+            assertEquals(1, rooms.size)
+            assertTrue(check1 is PlatformSessionCheckResult.Valid)
+            assertEquals("冷启动去重用户", (check1 as PlatformSessionCheckResult.Valid).accountName)
+            assertEquals("Concurrent WBI signing + inspectAndRenewSession must hit /nav only once", 1, navHits.get())
+
+            // 2) Within 20_000ms window (+1_800ms), another inspectAndRenewSession reuses cached /nav JSON
+            fakeNowMs.addAndGet(1_800L)
+            val check2 = extractor.inspectAndRenewSession(persistedCookie, allowRenewal = false)
+            assertTrue(check2 is PlatformSessionCheckResult.Valid)
+            assertEquals(1, navHits.get())
+
+            // 3) Past 20_000ms window (+20_500ms), /nav cache expires and refreshes cleanly
+            fakeNowMs.addAndGet(20_500L)
+            val check3 = extractor.inspectAndRenewSession(persistedCookie, allowRenewal = false)
+            assertTrue(check3 is PlatformSessionCheckResult.Valid)
+            assertEquals(2, navHits.get())
+
+            // 4) Bounded LRU eviction (<= 8 entries across multiple test OkHttpClient instances)
+            repeat(12) { idx ->
+                val oneOffClient = OkHttpClient.Builder()
+                    .addInterceptor { chain ->
+                        jsonResponse(chain.request(), """{"code":0,"data":{"isLogin":false}}""")
+                    }
+                    .build()
+                BilibiliSigner.fetchNavResponseJson(
+                    httpClient = oneOffClient,
+                    cookie = "buvid3=B3-$idx",
+                    clockMs = { fakeNowMs.get() }
+                )
+            }
+            assertTrue(
+                "Shared /nav cache must remain bounded <= 8 entries, got ${BilibiliSigner.sharedNavCacheSizeForTest()}",
+                BilibiliSigner.sharedNavCacheSizeForTest() <= BilibiliSigner.MAX_NAV_CACHE_ENTRIES
+            )
+            BilibiliSigner.invalidateSharedNavCache()
         }
 
     private fun jsonResponse(req: Request, json: String): Response =
