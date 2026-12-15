@@ -11,7 +11,9 @@
 #   ./scripts/local-ci.sh test                # 仅运行本机全量单元测试（含实网协议验证）
 #   ./scripts/local-ci.sh build [vX.Y.Z]      # 仅本机编译签名 Release APK 并输出至 dist/
 #   ./scripts/local-ci.sh release <vX.Y.Z> [--skip-tests] [--version-code N] [--notes-file FILE]
-#                                             # 本机测试 + 本机编译签名 APK + 直接通过 gh 上传 GitHub Release
+#                                             # 本机测试 + 本机编译签名 APK + 上传 GitHub Release + 自动清理已合并分支
+#   ./scripts/local-ci.sh prune-branches [--local-only]
+#                                             # 安全清理所有已合并入 main 的本地与远端遗留分支（保护 main 与未合并分支）
 # ==============================================================================
 set -euo pipefail
 
@@ -124,7 +126,48 @@ verify_and_stage_apk() {
 }
 
 usage() {
-  sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+}
+
+prune_merged_branches() {
+  local local_only="${1:-false}"
+  echo "==> 执行已合并分支与失效 Worktree 清理 (local_only=${local_only})..."
+  git worktree prune
+
+  # 收集当前仍挂载在活跃 worktree 中的分支名，避免误删仍在使用的工作树分支
+  local active_wt_branches
+  active_wt_branches="$(git worktree list --porcelain | sed -n 's/^branch refs\/heads\///p')"
+
+  local deleted_local=0
+  while IFS= read -r br; do
+    [[ -z "$br" || "$br" == "main" ]] && continue
+    if printf "%s\n" "$active_wt_branches" | grep -Fxq "$br"; then
+      echo "  [跳过] 本地分支 '$br' 当前挂载于活跃 worktree"
+      continue
+    fi
+    git branch -d "$br"
+    deleted_local=$((deleted_local + 1))
+  done < <(git for-each-ref --format='%(refname:short)' --merged=main refs/heads/)
+
+  local deleted_remote=0
+  if [[ "$local_only" != "true" ]] && git remote get-url origin >/dev/null 2>&1; then
+    git fetch --prune origin
+    local remote_to_delete=()
+    while IFS= read -r rbr; do
+      [[ -z "$rbr" || "$rbr" == "origin" || "$rbr" == "origin/main" || "$rbr" == "origin/HEAD" ]] && continue
+      local short_name="${rbr#origin/}"
+      [[ -z "$short_name" || "$short_name" == "main" || "$short_name" == "HEAD" ]] && continue
+      remote_to_delete+=("$short_name")
+    done < <(git for-each-ref --format='%(refname:short)' --merged=origin/main refs/remotes/origin/)
+
+    if [[ ${#remote_to_delete[@]} -gt 0 ]]; then
+      git push origin --delete "${remote_to_delete[@]}"
+      git fetch --prune origin
+      deleted_remote=${#remote_to_delete[@]}
+    fi
+  fi
+
+  echo "==> 分支清理完成：清理本地已合并分支 ${deleted_local} 个，清理远端已合并分支 ${deleted_remote} 个。"
 }
 
 CMD="${1:-ci}"
@@ -132,6 +175,7 @@ shift || true
 
 SKIP_TESTS=false
 ALLOW_DEBUG_SIGN=false
+LOCAL_ONLY=false
 VERSION_ARG=""
 VERSION_CODE_ARG=""
 NOTES_FILE=""
@@ -144,6 +188,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --allow-debug-sign)
       ALLOW_DEBUG_SIGN=true
+      shift
+      ;;
+    --local-only)
+      LOCAL_ONLY=true
       shift
       ;;
     --version-code)
@@ -269,6 +317,11 @@ case "$CMD" in
     fi
 
     echo "==> 本机发版完成：$(gh release view "$TAG_NAME" --json url -q .url)"
+    prune_merged_branches "false"
+    ;;
+
+  prune-branches)
+    prune_merged_branches "$LOCAL_ONLY"
     ;;
 
   -h|--help|help)

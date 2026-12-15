@@ -184,15 +184,19 @@ adb shell am start -n io.github.kasuganobot.stream/.MainActivity \
   编译与校验通过后，本机产物将自动归档至 `dist/PureStream-v<版本号>-universal-release.apk` 及其 `.sha256` 校验文件。
 - **仅本机快速编译 Release 安装包**：
   ```bash
-  ./scripts/local-ci.sh build v1.0.2
+  ./scripts/local-ci.sh build v1.0.4
   ```
 - **本机一键编译并发布至 GitHub Releases (`v*`)**：
   1. 确保项目根目录已配置正式签名文件 `keystore.properties`（已被 `.gitignore` 忽略，确保跨版本覆盖安装签名一致），且本机 `gh` (GitHub CLI) 已登录。
   2. 执行本机发版命令：
      ```bash
-     ./scripts/local-ci.sh release v1.0.2
+     ./scripts/local-ci.sh release v1.0.4
      ```
-  3. 脚本将在本机执行全量单元测试与正式签名编译，校验 APK 魔数与签名方案，自动提取 `CHANGELOG.md` 对应版本说明，推送 Git 标签并直接将本机编译的 `PureStream-v1.0.2-universal-release.apk` 与 `.sha256` 摘要文件上传至 GitHub Release（若标签名含 `-` 如 `v1.1.0-rc.1`，自动标记为 `Pre-release`）。
+  3. 脚本将在本机执行全量单元测试与正式签名编译，校验 APK 魔数与签名方案，自动提取 `CHANGELOG.md` 对应版本说明，推送 Git 标签并直接将本机编译的 `PureStream-v1.0.4-universal-release.apk` 与 `.sha256` 摘要文件上传至 GitHub Release（若标签名含 `-` 如 `v1.1.0-rc.1`，自动标记为 `Pre-release`），并在发版收尾自动清理所有已合并入 `main` 的历史分支。
+- **一键清理已合并入 `main` 的本地/远端遗留分支**（分支生命周期规范详见 [`docs/BRANCH_MANAGEMENT.md`](docs/BRANCH_MANAGEMENT.md)）：
+  ```bash
+  ./scripts/local-ci.sh prune-branches
+  ```
 
 ### 2. 应用内自更新配置（支持 Public 公开仓与 Private 私有仓）
 
@@ -235,7 +239,9 @@ adb shell am start -n io.github.kasuganobot.stream/.MainActivity \
 │       │   └── MainActivity.kt      # Android 17 Auto-PiP、120Hz LTPO 高刷控制与 Deep-Link 路由
 │       └── test/                    # 全模块 JUnit 单元测试与三大平台实网端到端验证套件
 ├── docs/
-│   └── ARCHITECTURE.md              # 架构设计与 2026 协议工程深度白皮书
+│   ├── ARCHITECTURE.md              # 架构设计与 2026 协议工程深度白皮书
+│   └── BRANCH_MANAGEMENT.md         # Git 主干唯一常驻、合流即删与 Swarm 工作流规范
+├── AGENTS.md                        # 项目智能体工程索引、Swarm 包所有权边界与工程红线
 ├── CHANGELOG.md                     # Keep-a-Changelog 版本演进历史
 ├── LICENSE                          # MIT 开源许可证
 └── README.md                        # 项目主文档
