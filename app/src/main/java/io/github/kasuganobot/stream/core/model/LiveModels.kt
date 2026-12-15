@@ -340,7 +340,7 @@ object RoomInputParser {
 
     // Twitch URL patterns (channel path, popout/moderator path, and player.twitch.tv/?channel=...)
     private val twitchPlayerParamRegex = Regex(
-        """player\.twitch\.tv/\?[^\s]*?(?:^|[?&])channel=([A-Za-z0-9_]{2,25})(?:[&#\s]|$)""",
+        """player\.twitch\.tv/\?(?:[^\s#]*?&)?channel=([A-Za-z0-9_]{2,25})(?:[&#\s]|$)""",
         RegexOption.IGNORE_CASE
     )
     private val twitchChannelUrlRegex = Regex(
