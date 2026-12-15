@@ -698,6 +698,157 @@ class SharedStreamRecorderTest {
         assertTrue(saved.sizeBytes > 0L)
     }
 
+    @Test
+    fun flvStandaloneToTapResume_preservesPostResetFlvHeaderAndChangedSequenceHeadersBeforeFirstKeyframe() {
+        val listenerRef = AtomicReference<FlvStreamTapListener?>(null)
+        val activelyStreaming = AtomicBoolean(true)
+
+        val sps1 = byteArrayOf(0x67, 0x64, 0x00, 0x1F, 0x11)
+        val pps1 = byteArrayOf(0x68, 0xEE.toByte(), 0x3C, 0x80.toByte())
+        val sps2 = byteArrayOf(0x67, 0x64, 0x00, 0x28, 0x77)
+        val pps2 = byteArrayOf(0x68, 0xEB.toByte(), 0xE3.toByte(), 0xCB.toByte())
+        val asc = byteArrayOf(0x12, 0x10)
+
+        val vSeq1 = makeAvcSeqHeaderTag(0L, sps1, pps1)
+        val vSeq2 = makeAvcSeqHeaderTag(0L, sps2, pps2)
+        val aSeq1 = makeAacSeqHeaderTag(0L, asc)
+
+        val tapProvider = object : LiveStreamTapProvider {
+            override fun isActivelyStreamingForTap(room: LiveRoom, stream: PlayableStream): Boolean =
+                activelyStreaming.get()
+
+            override fun attachFlvTap(
+                room: LiveRoom,
+                stream: PlayableStream,
+                listener: FlvStreamTapListener
+            ): FlvTapAttachment {
+                listenerRef.set(listener)
+                return FlvTapAttachment(
+                    subscription = SimpleSubscription { listenerRef.compareAndSet(listener, null) },
+                    initialBootstrap = FlvTapBootstrap(
+                        sourceGeneration = 1L,
+                        flvHeaderBytes = makeFlvHeader(0x05),
+                        scriptTagRaw = null,
+                        videoSeqHeaderTagRaw = vSeq1,
+                        audioSeqHeaderTagRaw = aSeq1,
+                        hasVideoTrack = true,
+                        hasAudioTrack = true
+                    )
+                )
+            }
+
+            override fun attachHlsTap(
+                room: LiveRoom,
+                stream: PlayableStream,
+                listener: HlsStreamTapListener
+            ): HlsTapAttachment? = null
+        }
+
+        val standalonePayload = ByteArrayOutputStream().apply {
+            write(makeFlvHeader(0x05))
+            write(vSeq1)
+            write(aSeq1)
+            write(makeAvcNaluTag(10_000L, isKeyframe = true, nalu = byteArrayOf(0x65, 0x31)))
+            write(makeAacRawTag(10_020L, marker = 0x32))
+        }.toByteArray()
+
+        val standaloneCalls = AtomicInteger(0)
+        var recordedFile: File? = null
+        val recorder = LiveStreamRecorder(
+            callFactory = fakeCallFactory { req ->
+                standaloneCalls.incrementAndGet()
+                binaryResponse(req, standalonePayload)
+            },
+            sinkFactory = createTempSinkFactory { recordedFile = it },
+            tapProvider = tapProvider
+        )
+        val (room, stream) = sampleFlvRoomAndStream()
+        recorder.startRecording(room, stream)
+
+        val listener = listenerRef.get()!!
+        // 1. Emit gen=1 keyframe via tap
+        emitRawTagToListener(listener, 1L, makeAvcNaluTag(1_000L, isKeyframe = true, nalu = byteArrayOf(0x65, 0x01)))
+        awaitBytesAtLeast(recorder, minBytes = 40L)
+
+        // 2. Simulate phone-call pause -> triggers standalone bridge
+        activelyStreaming.set(false)
+        val waitDeadline = System.currentTimeMillis() + 4_000L
+        while (standaloneCalls.get() == 0 && System.currentTimeMillis() < waitDeadline) {
+            Thread.sleep(25L)
+        }
+        assertTrue("Expected standalone bridge during pause", standaloneCalls.get() >= 1)
+
+        // 3. Simulate SeamlessFlvRenewalDataSource.open() on resume (gen=2):
+        //    First emits empty SourceReset(gen=2, sequenceHeaders=null), THEN FlvHeader + changed vSeq2 + aSeq1,
+        //    and finally the first media keyframe!
+        activelyStreaming.set(true)
+        listener.onSourceReset(
+            FlvTapBootstrap(
+                sourceGeneration = 2L,
+                flvHeaderBytes = null,
+                scriptTagRaw = null,
+                videoSeqHeaderTagRaw = null,
+                audioSeqHeaderTagRaw = null,
+                hasVideoTrack = false,
+                hasAudioTrack = false
+            )
+        )
+        listener.onFlvHeader(2L, makeFlvHeader(0x05))
+        emitRawTagToListener(listener, 2L, vSeq2)
+        emitRawTagToListener(listener, 2L, aSeq1)
+        emitRawTagToListener(listener, 2L, makeAvcNaluTag(0L, isKeyframe = true, nalu = byteArrayOf(0x65, 0x7F)))
+
+        Thread.sleep(200L)
+        val saved = recorder.stopRecording()
+        assertNotNull(saved)
+
+        // Parse recorded FLV and verify vSeq2 (SPS2/PPS2) WAS emitted and injected in-band onto the gen=2 keyframe!
+        val demux = FlvDemuxer()
+        demux.push(recordedFile!!.readBytes())
+        assertTrue(demux.skipHeader())
+        val tags = drainAllTags(demux)
+        val videoSeqTags = tags.filter { it.type == FlvConstants.TAG_VIDEO && it.isSequenceHeader }
+        assertEquals("Must emit both initial vSeq1 and post-resume changed vSeq2!", 2, videoSeqTags.size)
+        val lastKeyframe = tags.last { it.type == FlvConstants.TAG_VIDEO && it.isKeyframe && !it.isSequenceHeader }
+        // In-band SPS2 (0x67, 0x64, 0x00, 0x28, 0x77) must appear inside the resumed keyframe payload!
+        val rawStr = lastKeyframe.raw.joinToString(",") { (it.toInt() and 0xFF).toString() }
+        assertTrue("Expected in-band SPS2 inside post-resume keyframe", rawStr.contains("103,100,0,40,119"))
+    }
+
+    @Test
+    fun llHlsPartOnlyTapToStandalonePauseFallback_neverRewindsToOlderDvrFullOrPartSegments() {
+        val tracker = HlsSegmentTracker()
+        // Simulate LL-HLS live edge where ExoPlayer tap ONLY delivered #EXT-X-PART fragments for seq=105 (parts 0, 1)
+        assertTrue(tracker.shouldWritePartSegment(105L, 0, "/live/seg105_p0.ts"))
+        tracker.markPartSegmentWritten(105L, 0, "/live/seg105_p0.ts")
+        assertTrue(tracker.shouldWritePartSegment(105L, 1, "/live/seg105_p1.ts"))
+        tracker.markPartSegmentWritten(105L, 1, "/live/seg105_p1.ts")
+
+        // Playlist max sequence is max(lastFull=104, lastPartParent=105) = 105 -> must NOT reset tracker!
+        tracker.handleMediaSequenceResetIfNeeded(maxOf(104L, 105L))
+        assertEquals(105L, tracker.lastFullSequence)
+
+        // When standalone fallback polls the DVR sliding window (#EXTINF 99..104 + #EXT-X-PART 103, 104, 105):
+        // 1) Older DVR full segments 99..104 (and rolled-up full 105) MUST be rejected!
+        for (oldSeq in 99L..105L) {
+            assertFalse(
+                "Must not rewind to full segment $oldSeq after writing parts of 105",
+                tracker.shouldWriteFullSegment(oldSeq, "/live/seg$oldSeq.ts", enforceMonotonicSequence = true)
+            )
+        }
+        // 2) Older retained #EXT-X-PARTs for 103, 104 and already-written parts 0..1 of 105 MUST be rejected!
+        assertFalse(tracker.shouldWritePartSegment(104L, 3, "/live/seg104_p3.ts", enforceMonotonicSequence = true))
+        assertFalse(tracker.shouldWritePartSegment(105L, 0, "/live/seg105_p0_alt.ts", enforceMonotonicSequence = true))
+        assertFalse(tracker.shouldWritePartSegment(105L, 1, "/live/seg105_p1_alt.ts", enforceMonotonicSequence = true))
+
+        // 3) Remaining forward parts 2, 3 of seq=105 and next full segment seq=106 MUST be accepted!
+        assertTrue(tracker.shouldWritePartSegment(105L, 2, "/live/seg105_p2.ts", enforceMonotonicSequence = true))
+        tracker.markPartSegmentWritten(105L, 2, "/live/seg105_p2.ts")
+        assertTrue(tracker.shouldWritePartSegment(105L, 3, "/live/seg105_p3.ts", enforceMonotonicSequence = true))
+        tracker.markPartSegmentWritten(105L, 3, "/live/seg105_p3.ts")
+        assertTrue(tracker.shouldWriteFullSegment(106L, "/live/seg106.ts", enforceMonotonicSequence = true))
+    }
+
     private class SimpleSubscription(private val onClose: () -> Unit) : LiveStreamTapSubscription {
         private val attached = AtomicBoolean(true)
         override val isAttached: Boolean

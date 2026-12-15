@@ -291,7 +291,19 @@ class LiveStreamRecorder private constructor(
         var standaloneBridge: StandaloneFlvBridgeHandle? = null
         var lastTapMediaAtMs = System.currentTimeMillis()
         var detachedSinceMs = if (tapAttachment == null) System.currentTimeMillis() else 0L
-        var pendingTapBootstrap = tapAttachment?.initialBootstrap
+        var pendingTapBootstrap: io.github.kasuganobot.stream.core.platform.FlvTapBootstrap? = null
+        var pendingTapHeader: FlvTapEvent.FlvHeader? = null
+        var pendingTapScriptTag: FlvTapEvent.Tag? = null
+        var pendingTapVideoSeqTag: FlvTapEvent.Tag? = null
+        var pendingTapAudioSeqTag: FlvTapEvent.Tag? = null
+
+        fun clearPendingTapControlState() {
+            pendingTapBootstrap = null
+            pendingTapHeader = null
+            pendingTapScriptTag = null
+            pendingTapVideoSeqTag = null
+            pendingTapAudioSeqTag = null
+        }
 
         fun stopStandaloneBridge() {
             val active = standaloneBridge
@@ -334,6 +346,16 @@ class LiveStreamRecorder private constructor(
             }
         }
 
+        fun stopStandaloneBridgeAndReplayPendingTapControl() {
+            stopStandaloneBridge()
+            pendingTapBootstrap?.let { muxer.onBootstrap(it) }
+            pendingTapHeader?.let { muxer.onFlvHeader(it.sourceGeneration, it.headerBytes) }
+            pendingTapScriptTag?.let { applyTapEventToMuxer(it) }
+            pendingTapVideoSeqTag?.let { applyTapEventToMuxer(it) }
+            pendingTapAudioSeqTag?.let { applyTapEventToMuxer(it) }
+            clearPendingTapControlState()
+        }
+
         try {
             while (!session.stopRequested.get()) {
                 val now = System.currentTimeMillis()
@@ -355,8 +377,8 @@ class LiveStreamRecorder private constructor(
                         detachedSinceMs = 0L
                         lastTapMediaAtMs = System.currentTimeMillis()
                         stopStandaloneBridge()
+                        clearPendingTapControlState()
                         muxer.onBootstrap(reattached.initialBootstrap)
-                        pendingTapBootstrap = null
                     }
                 }
 
@@ -372,9 +394,10 @@ class LiveStreamRecorder private constructor(
                             detachedSinceMs = 0L
                             lastTapMediaAtMs = System.currentTimeMillis()
                             if (standaloneBridge == null) {
+                                clearPendingTapControlState()
                                 muxer.onBootstrap(ev.bootstrap)
-                                pendingTapBootstrap = null
                             } else {
+                                clearPendingTapControlState()
                                 pendingTapBootstrap = ev.bootstrap
                             }
                         }
@@ -382,6 +405,8 @@ class LiveStreamRecorder private constructor(
                         is FlvTapEvent.FlvHeader -> {
                             if (standaloneBridge == null) {
                                 muxer.onFlvHeader(ev.sourceGeneration, ev.headerBytes)
+                            } else {
+                                pendingTapHeader = ev
                             }
                         }
 
@@ -390,15 +415,20 @@ class LiveStreamRecorder private constructor(
                             if (!isControl) {
                                 lastTapMediaAtMs = System.currentTimeMillis()
                                 if (standaloneBridge != null) {
-                                    stopStandaloneBridge()
-                                    pendingTapBootstrap?.let {
-                                        muxer.onBootstrap(it)
-                                        pendingTapBootstrap = null
-                                    }
+                                    stopStandaloneBridgeAndReplayPendingTapControl()
                                 }
-                            }
-                            if (standaloneBridge == null) {
                                 applyTapEventToMuxer(ev)
+                            } else if (standaloneBridge == null) {
+                                applyTapEventToMuxer(ev)
+                            } else {
+                                when {
+                                    ev.type == io.github.kasuganobot.stream.player.FlvConstants.TAG_SCRIPT ->
+                                        pendingTapScriptTag = ev
+                                    ev.type == io.github.kasuganobot.stream.player.FlvConstants.TAG_VIDEO && ev.isSequenceHeader ->
+                                        pendingTapVideoSeqTag = ev
+                                    ev.type == io.github.kasuganobot.stream.player.FlvConstants.TAG_AUDIO && ev.isSequenceHeader ->
+                                        pendingTapAudioSeqTag = ev
+                                }
                             }
                         }
 
@@ -441,11 +471,7 @@ class LiveStreamRecorder private constructor(
                     standaloneBridge = bridgeHandle
                     session.standalonePullJob = bridgeHandle.job
                 } else if (!shouldRunStandalone && standaloneBridge != null && isCurrentlyAttached && activelyStreamingNow) {
-                    stopStandaloneBridge()
-                    pendingTapBootstrap?.let {
-                        muxer.onBootstrap(it)
-                        pendingTapBootstrap = null
-                    }
+                    stopStandaloneBridgeAndReplayPendingTapControl()
                 }
 
                 if (standaloneBridge != null) {
@@ -909,6 +935,7 @@ class LiveStreamRecorder private constructor(
                 tracker.markFullSegmentWritten(seg.sequenceNumber, dedupKey)
             }
             hasWrittenAnySegments = true
+            prefetchedInitialMedia = null
             countingWriter.flush()
         }
 
@@ -975,6 +1002,7 @@ class LiveStreamRecorder private constructor(
                         } else {
                             detachedSinceMs = 0L
                             lastTapActivityMs = System.currentTimeMillis()
+                            prefetchedInitialMedia = null
                         }
                     }
                 }
@@ -1041,12 +1069,8 @@ class LiveStreamRecorder private constructor(
                     }
                 }
 
-                val mediaPlaylist = if (prefetchedInitialMedia != null) {
-                    val initial = prefetchedInitialMedia
-                    prefetchedInitialMedia = null
-                    initial
-                } else {
-                    try {
+                val mediaPlaylist: HlsPlaylistParser.HlsParsedPlaylist.Media =
+                    prefetchedInitialMedia?.also { prefetchedInitialMedia = null } ?: try {
                         fetchResolvedMediaPlaylist(session, mediaPlaylistUrl, activeHeaders).also {
                             mediaPlaylistUrl = it.baseUrl
                             consecutiveErrors = 0
@@ -1069,10 +1093,13 @@ class LiveStreamRecorder private constructor(
                         awaitSleepOrStop(session, 1_000L)
                         continue
                     }
-                }
 
-                if (mediaPlaylist.segments.isNotEmpty()) {
-                    tracker.handleMediaSequenceResetIfNeeded(mediaPlaylist.segments.last().sequenceNumber)
+                val playlistMaxSequence = maxOf(
+                    mediaPlaylist.segments.lastOrNull()?.sequenceNumber ?: Long.MIN_VALUE,
+                    mediaPlaylist.partSegments.lastOrNull()?.parentSequenceNumber ?: Long.MIN_VALUE
+                )
+                if (playlistMaxSequence != Long.MIN_VALUE) {
+                    tracker.handleMediaSequenceResetIfNeeded(playlistMaxSequence)
                 }
 
                 val candidates = if (isFirstStandalonePoll &&
@@ -1153,7 +1180,13 @@ class LiveStreamRecorder private constructor(
                         rangeOffset = part.byteRange?.offset,
                         rangeLength = part.byteRange?.length
                     )
-                    if (!tracker.shouldWritePartSegment(part.parentSequenceNumber, part.partIndex, partKey)) {
+                    if (!tracker.shouldWritePartSegment(
+                            parentSequenceNumber = part.parentSequenceNumber,
+                            partIndex = part.partIndex,
+                            dedupKey = partKey,
+                            enforceMonotonicSequence = true
+                        )
+                    ) {
                         continue
                     }
 

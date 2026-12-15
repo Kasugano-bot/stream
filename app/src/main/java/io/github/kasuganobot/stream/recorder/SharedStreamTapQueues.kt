@@ -336,12 +336,23 @@ internal class HlsSegmentTracker {
     fun shouldWritePartSegment(
         parentSequenceNumber: Long?,
         partIndex: Int,
-        dedupKey: String
+        dedupKey: String,
+        enforceMonotonicSequence: Boolean = false
     ): Boolean {
         if (dedupKey.isNotEmpty() && recentSegmentKeys.contains(dedupKey)) return false
         if (parentSequenceNumber != null) {
             if (completedFullSequences.containsKey(parentSequenceNumber)) return false
-            if (writtenPartsBySequence[parentSequenceNumber]?.contains(partIndex) == true) return false
+            val existingParts = writtenPartsBySequence[parentSequenceNumber]
+            if (existingParts?.contains(partIndex) == true) return false
+            if (enforceMonotonicSequence && lastFullSequence != Long.MIN_VALUE) {
+                if (parentSequenceNumber < lastFullSequence) return false
+                if (parentSequenceNumber == lastFullSequence &&
+                    existingParts != null &&
+                    existingParts.any { it >= partIndex }
+                ) {
+                    return false
+                }
+            }
         }
         return true
     }
@@ -356,6 +367,9 @@ internal class HlsSegmentTracker {
         }
         if (parentSequenceNumber != null) {
             writtenPartsBySequence.getOrPut(parentSequenceNumber) { HashSet() }.add(partIndex)
+            if (parentSequenceNumber > lastFullSequence) {
+                lastFullSequence = parentSequenceNumber
+            }
         }
     }
 
