@@ -2,9 +2,11 @@ package io.github.kasuganobot.stream.ui.screens
 
 import android.content.ClipboardManager
 import android.content.Context
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.AnimatedVisibilityScope
-import androidx.compose.animation.SharedTransitionScope
+import androidx.compose.animation.EnterExitState
+import androidx.compose.animation.ExperimentalAnimationApi
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -75,6 +77,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -102,20 +105,26 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalAnimationApi::class)
 @Composable
 fun SearchAndDirectJumpScreen(
     bridge: StreamUiBridge,
     onBack: () -> Unit,
     onDirectJumpToRoom: (Platform, String) -> Unit,
     onEnterRoom: (LiveRoom) -> Unit,
-    sharedTransitionScope: SharedTransitionScope? = null,
     animatedVisibilityScope: AnimatedVisibilityScope? = null
 ) {
     val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val focusRequester = remember { FocusRequester() }
     val scope = rememberCoroutineScope()
+
+    var isExitingSearch by remember { mutableStateOf(false) }
+    val isTransitionExiting = animatedVisibilityScope?.transition?.let {
+        it.targetState != EnterExitState.Visible
+    } == true
+    val hideOverlaysForExit = isExitingSearch || isTransitionExiting
 
     val searchHistory by bridge.searchHistory.collectAsState()
     val followedRooms by bridge.followedRooms.collectAsState()
@@ -138,6 +147,24 @@ fun SearchAndDirectJumpScreen(
     var quickActionRoom by remember { mutableStateOf<LiveRoom?>(null) }
     var activeLoginPlatform by remember { mutableStateOf<Platform?>(null) }
 
+    fun dismissKeyboardAndFocus() {
+        focusManager.clearFocus(force = true)
+        keyboardController?.hide()
+    }
+
+    fun exitSearch() {
+        if (isExitingSearch) return
+        isExitingSearch = true
+        quickActionRoom = null
+        activeLoginPlatform = null
+        dismissKeyboardAndFocus()
+        onBack()
+    }
+
+    BackHandler(enabled = !isExitingSearch) {
+        exitSearch()
+    }
+
     // Smart URL / Prefixed / Pure Room Number Detection
     val parsedDirectTarget: DirectRoomTarget? = remember(query) {
         RoomInputParser.parseUrlOrPrefixed(query)
@@ -148,7 +175,7 @@ fun SearchAndDirectJumpScreen(
     }
 
     LaunchedEffect(Unit) {
-        if (query.isEmpty() && submittedQuery.isEmpty()) {
+        if (!hideOverlaysForExit && query.isEmpty() && submittedQuery.isEmpty()) {
             val _ = runCatching { focusRequester.requestFocus() }
         }
     }
@@ -156,7 +183,7 @@ fun SearchAndDirectJumpScreen(
     fun executeKeywordSearch(rawKeyword: String) {
         val keyword = rawKeyword.trim()
         if (keyword.isEmpty()) return
-        keyboardController?.hide()
+        dismissKeyboardAndFocus()
 
         // If user hit Enter on an unambiguous URL, also record query and allow direct jump or search
         val direct = RoomInputParser.parseUrlOrPrefixed(keyword)
@@ -260,7 +287,7 @@ fun SearchAndDirectJumpScreen(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            IconButton(onClick = onBack) {
+            IconButton(onClick = { exitSearch() }) {
                 Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
             }
 
@@ -347,7 +374,7 @@ fun SearchAndDirectJumpScreen(
                         .clip(RoundedCornerShape(20.dp))
                         .clickable {
                             bridge.addSearchQuery(query.trim())
-                            keyboardController?.hide()
+                            dismissKeyboardAndFocus()
                             onDirectJumpToRoom(target.platform, target.roomId)
                         }
                 ) {
@@ -406,7 +433,7 @@ fun SearchAndDirectJumpScreen(
                         Button(
                             onClick = {
                                 bridge.addSearchQuery(query.trim())
-                                keyboardController?.hide()
+                                dismissKeyboardAndFocus()
                                 onDirectJumpToRoom(target.platform, target.roomId)
                             },
                             colors = ButtonDefaults.buttonColors(
@@ -465,7 +492,7 @@ fun SearchAndDirectJumpScreen(
                                         .clip(RoundedCornerShape(14.dp))
                                         .clickable {
                                             bridge.addSearchQuery("${platform.shortName} $roomSlug")
-                                            keyboardController?.hide()
+                                            dismissKeyboardAndFocus()
                                             onDirectJumpToRoom(platform, roomSlug)
                                         }
                                 ) {
@@ -546,6 +573,7 @@ fun SearchAndDirectJumpScreen(
                                         query = item
                                         val direct = RoomInputParser.parseUrlOrPrefixed(item)
                                         if (direct != null) {
+                                            dismissKeyboardAndFocus()
                                             onDirectJumpToRoom(direct.platform, direct.roomId)
                                         } else {
                                             executeKeywordSearch(item)
@@ -834,9 +862,10 @@ fun SearchAndDirectJumpScreen(
                                 LiveRoomCard(
                                     room = display,
                                     isFollowed = saved != null,
-                                    sharedTransitionScope = sharedTransitionScope,
-                                    animatedVisibilityScope = animatedVisibilityScope,
-                                    onClick = { onEnterRoom(display) },
+                                    onClick = {
+                                        dismissKeyboardAndFocus()
+                                        onEnterRoom(display)
+                                    },
                                     onLongClick = { quickActionRoom = display }
                                 )
                             }
@@ -847,32 +876,37 @@ fun SearchAndDirectJumpScreen(
         }
     }
 
-    quickActionRoom?.let { target ->
-        val saved = followedMap[target.uniqueKey.lowercase(Locale.ROOT)]
-        RoomQuickActionsSheet(
-            room = target,
-            isFollowed = saved != null,
-            isPinned = saved?.isPinned == true,
-            onDismiss = { quickActionRoom = null },
-            onEnterRoom = { onEnterRoom(target) },
-            onToggleFollow = { bridge.toggleFollow(target) },
-            onTogglePin = { bridge.togglePinRoom(target.platform, target.roomId) }
-        )
-    }
+    if (!hideOverlaysForExit) {
+        quickActionRoom?.let { target ->
+            val saved = followedMap[target.uniqueKey.lowercase(Locale.ROOT)]
+            RoomQuickActionsSheet(
+                room = target,
+                isFollowed = saved != null,
+                isPinned = saved?.isPinned == true,
+                onDismiss = { quickActionRoom = null },
+                onEnterRoom = {
+                    dismissKeyboardAndFocus()
+                    onEnterRoom(target)
+                },
+                onToggleFollow = { bridge.toggleFollow(target) },
+                onTogglePin = { bridge.togglePinRoom(target.platform, target.roomId) }
+            )
+        }
 
-    activeLoginPlatform?.takeIf { it.supportsAccountLogin }?.let { targetPlatform ->
-        PlatformLoginSheet(
-            platform = targetPlatform,
-            existingCookie = cookies[targetPlatform].orEmpty(),
-            bridge = bridge,
-            authHealth = authHealthMap[targetPlatform],
-            onLoginSaved = {
-                if (submittedQuery.isNotBlank()) {
-                    executeKeywordSearch(submittedQuery)
-                }
-            },
-            onDismiss = { activeLoginPlatform = null }
-        )
+        activeLoginPlatform?.takeIf { it.supportsAccountLogin }?.let { targetPlatform ->
+            PlatformLoginSheet(
+                platform = targetPlatform,
+                existingCookie = cookies[targetPlatform].orEmpty(),
+                bridge = bridge,
+                authHealth = authHealthMap[targetPlatform],
+                onLoginSaved = {
+                    if (submittedQuery.isNotBlank()) {
+                        executeKeywordSearch(submittedQuery)
+                    }
+                },
+                onDismiss = { activeLoginPlatform = null }
+            )
+        }
     }
 }
 

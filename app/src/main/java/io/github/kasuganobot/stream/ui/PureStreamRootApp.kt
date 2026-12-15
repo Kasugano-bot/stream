@@ -1,7 +1,10 @@
 package io.github.kasuganobot.stream.ui
 
 import android.net.Uri
-import androidx.compose.animation.SharedTransitionLayout
+import androidx.compose.animation.core.FastOutLinearInEasing
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
@@ -55,7 +58,6 @@ import io.github.kasuganobot.stream.ui.screens.FavoritesScreen
 import io.github.kasuganobot.stream.ui.screens.LiveRoomScreen
 import io.github.kasuganobot.stream.ui.screens.ProfileSettingsScreen
 import io.github.kasuganobot.stream.ui.screens.SearchAndDirectJumpScreen
-import io.github.kasuganobot.stream.ui.theme.ExpressiveMotionSpecs
 import io.github.kasuganobot.stream.ui.theme.PureStreamExpressiveTheme
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -80,13 +82,19 @@ object PureStreamRoutes {
         "room/${platform.id}/${Uri.encode(roomId)}"
 }
 
+internal fun isActiveSearchDestination(currentRoute: String?): Boolean =
+    currentRoute == PureStreamRoutes.SEARCH
+
+internal fun isActiveRoomDestination(currentRoute: String?): Boolean =
+    currentRoute?.startsWith("room/") == true
+
 /**
  * Top-level Material 3 Expressive root composable for PureStream (`流光直播`).
  *
  * Mounts:
  * - [PureStreamExpressiveTheme] (`MotionScheme.expressive()`, Dynamic Color, Dark/Light, and `#000000` AMOLED Pure Black)
  * - Adaptive [NavigationSuiteScaffold] (`< 680.dp` bottom bar on phones, `>= 680.dp` side rail + 2-pane player on tablets/foldables)
- * - [SharedTransitionLayout] + Predictive-Back scale/fade [NavHost] across all 6 screens.
+ * - Predictive-Back finite scale/fade [NavHost] across all 6 screens.
  */
 @Composable
 fun PureStreamRootApp(
@@ -120,8 +128,8 @@ fun PureStreamRootApp(
 
     var isPlayerFullscreen by rememberSaveable { mutableStateOf(false) }
 
-    val isInRoomRoute = currentRoute.startsWith("room/")
-    val isInSearchRoute = currentRoute == PureStreamRoutes.SEARCH
+    val isInRoomRoute = isActiveRoomDestination(currentRoute)
+    val isInSearchRoute = isActiveSearchDestination(currentRoute)
     val liveFollowedCount = followedRooms.count { it.status == LiveStatus.LIVE }
     val hasUpdateBadge = updateState is UiUpdateState.Available || updateState is UiUpdateState.ReadyToInstall
 
@@ -139,7 +147,9 @@ fun PureStreamRootApp(
         if (isInRoomRoute) {
             isPlayerFullscreen = false
             bridge.closeLiveRoom()
-            navController.popBackStack()
+            if (isActiveRoomDestination(navController.currentBackStackEntry?.destination?.route)) {
+                navController.popBackStack()
+            }
             if (navController.currentBackStackEntry?.destination?.route == tab.route) {
                 return
             }
@@ -172,6 +182,15 @@ fun PureStreamRootApp(
     LaunchedEffect(bridge) {
         bridge.externalRoomNavigationEvents.collect { target ->
             directJumpToRoom(target.platform, target.roomId)
+        }
+    }
+
+    LaunchedEffect(bridge) {
+        bridge.roomDismissedEvents.collect {
+            isPlayerFullscreen = false
+            if (isActiveRoomDestination(navController.currentBackStackEntry?.destination?.route)) {
+                navController.popBackStack()
+            }
         }
     }
 
@@ -258,121 +277,124 @@ fun PureStreamRootApp(
                     color = MaterialTheme.colorScheme.background,
                     modifier = Modifier.fillMaxSize()
                 ) {
-                    SharedTransitionLayout(modifier = Modifier.fillMaxSize()) {
-                        val sharedScope = this
-                        NavHost(
-                            navController = navController,
-                            startDestination = MainNavTab.EXPLORE.route,
-                            enterTransition = {
-                                scaleIn(
-                                    initialScale = 0.94f,
-                                    animationSpec = ExpressiveMotionSpecs.bouncySpatialSpring()
-                                ) + fadeIn(animationSpec = ExpressiveMotionSpecs.smoothEffectsSpring())
-                            },
-                            exitTransition = {
-                                scaleOut(
-                                    targetScale = 0.96f,
-                                    animationSpec = ExpressiveMotionSpecs.smoothEffectsSpring()
-                                ) + fadeOut(animationSpec = ExpressiveMotionSpecs.smoothEffectsSpring())
-                            },
-                            popEnterTransition = {
-                                scaleIn(
-                                    initialScale = 0.96f,
-                                    animationSpec = ExpressiveMotionSpecs.bouncySpatialSpring()
-                                ) + fadeIn(animationSpec = ExpressiveMotionSpecs.smoothEffectsSpring())
-                            },
-                            popExitTransition = {
-                                scaleOut(
-                                    targetScale = 0.92f,
-                                    animationSpec = ExpressiveMotionSpecs.smoothEffectsSpring()
-                                ) + fadeOut(animationSpec = ExpressiveMotionSpecs.smoothEffectsSpring())
-                            },
-                            modifier = Modifier.fillMaxSize()
-                        ) {
-                            composable(MainNavTab.EXPLORE.route) {
-                                ExploreScreen(
-                                    bridge = bridge,
-                                    onOpenSearch = {
-                                        navController.navigate(PureStreamRoutes.SEARCH) {
-                                            launchSingleTop = true
-                                        }
-                                    },
-                                    onEnterRoom = { openRoom(it) },
-                                    sharedTransitionScope = sharedScope,
-                                    animatedVisibilityScope = this@composable
-                                )
-                            }
+                    NavHost(
+                        navController = navController,
+                        startDestination = MainNavTab.EXPLORE.route,
+                        enterTransition = {
+                            fadeIn(
+                                animationSpec = tween(durationMillis = 180, easing = LinearOutSlowInEasing)
+                            ) + scaleIn(
+                                initialScale = 0.96f,
+                                animationSpec = tween(durationMillis = 210, easing = FastOutSlowInEasing)
+                            )
+                        },
+                        exitTransition = {
+                            fadeOut(
+                                animationSpec = tween(durationMillis = 110, easing = FastOutLinearInEasing)
+                            ) + scaleOut(
+                                targetScale = 0.98f,
+                                animationSpec = tween(durationMillis = 150, easing = FastOutLinearInEasing)
+                            )
+                        },
+                        popEnterTransition = {
+                            fadeIn(
+                                animationSpec = tween(durationMillis = 160, easing = LinearOutSlowInEasing)
+                            ) + scaleIn(
+                                initialScale = 0.97f,
+                                animationSpec = tween(durationMillis = 190, easing = FastOutSlowInEasing)
+                            )
+                        },
+                        popExitTransition = {
+                            fadeOut(
+                                animationSpec = tween(durationMillis = 110, easing = FastOutLinearInEasing)
+                            ) + scaleOut(
+                                targetScale = 0.94f,
+                                animationSpec = tween(durationMillis = 140, easing = FastOutLinearInEasing)
+                            )
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        composable(MainNavTab.EXPLORE.route) {
+                            ExploreScreen(
+                                bridge = bridge,
+                                onOpenSearch = {
+                                    navController.navigate(PureStreamRoutes.SEARCH) {
+                                        launchSingleTop = true
+                                    }
+                                },
+                                onEnterRoom = { openRoom(it) }
+                            )
+                        }
 
-                            composable(MainNavTab.FAVORITES.route) {
-                                FavoritesScreen(
-                                    bridge = bridge,
-                                    onEnterRoom = { openRoom(it) },
-                                    onJumpToExplore = { navigateToTab(MainNavTab.EXPLORE) },
-                                    onJumpToSearch = {
-                                        navController.navigate(PureStreamRoutes.SEARCH) {
-                                            launchSingleTop = true
-                                        }
-                                    },
-                                    sharedTransitionScope = sharedScope,
-                                    animatedVisibilityScope = this@composable
-                                )
-                            }
+                        composable(MainNavTab.FAVORITES.route) {
+                            FavoritesScreen(
+                                bridge = bridge,
+                                onEnterRoom = { openRoom(it) },
+                                onJumpToExplore = { navigateToTab(MainNavTab.EXPLORE) },
+                                onJumpToSearch = {
+                                    navController.navigate(PureStreamRoutes.SEARCH) {
+                                        launchSingleTop = true
+                                    }
+                                }
+                            )
+                        }
 
-                            composable(MainNavTab.CATEGORIES.route) {
-                                CategoriesScreen(
-                                    bridge = bridge,
-                                    onEnterRoom = { openRoom(it) },
-                                    sharedTransitionScope = sharedScope,
-                                    animatedVisibilityScope = this@composable
-                                )
-                            }
+                        composable(MainNavTab.CATEGORIES.route) {
+                            CategoriesScreen(
+                                bridge = bridge,
+                                onEnterRoom = { openRoom(it) }
+                            )
+                        }
 
-                            composable(MainNavTab.PROFILE.route) {
-                                ProfileSettingsScreen(
-                                    bridge = bridge,
-                                    onEnterRoom = { openRoom(it) }
-                                )
-                            }
+                        composable(MainNavTab.PROFILE.route) {
+                            ProfileSettingsScreen(
+                                bridge = bridge,
+                                onEnterRoom = { openRoom(it) }
+                            )
+                        }
 
-                            composable(PureStreamRoutes.SEARCH) {
-                                SearchAndDirectJumpScreen(
-                                    bridge = bridge,
-                                    onBack = { navController.popBackStack() },
-                                    onDirectJumpToRoom = { platform, roomId ->
-                                        directJumpToRoom(platform, roomId)
-                                    },
-                                    onEnterRoom = { openRoom(it) },
-                                    sharedTransitionScope = sharedScope,
-                                    animatedVisibilityScope = this@composable
-                                )
-                            }
-
-                            composable(
-                                route = PureStreamRoutes.ROOM_PATTERN,
-                                arguments = listOf(
-                                    navArgument("platformId") { type = NavType.StringType },
-                                    navArgument("roomId") { type = NavType.StringType }
-                                )
-                            ) { entry ->
-                                val platformId = entry.arguments?.getString("platformId").orEmpty()
-                                val encodedRoomId = entry.arguments?.getString("roomId").orEmpty()
-                                val platform = Platform.fromId(platformId) ?: Platform.BILIBILI
-                                val roomId = Uri.decode(encodedRoomId)
-
-                                LiveRoomScreen(
-                                    platform = platform,
-                                    roomId = roomId,
-                                    bridge = bridge,
-                                    onNavigateBack = {
-                                        isPlayerFullscreen = false
-                                        bridge.closeLiveRoom()
+                        composable(PureStreamRoutes.SEARCH) {
+                            SearchAndDirectJumpScreen(
+                                bridge = bridge,
+                                onBack = {
+                                    if (isActiveSearchDestination(navController.currentBackStackEntry?.destination?.route)) {
                                         navController.popBackStack()
-                                    },
-                                    onFullscreenChanged = { isPlayerFullscreen = it },
-                                    sharedTransitionScope = sharedScope,
-                                    animatedVisibilityScope = this@composable
-                                )
-                            }
+                                    }
+                                },
+                                onDirectJumpToRoom = { platform, roomId ->
+                                    directJumpToRoom(platform, roomId)
+                                },
+                                onEnterRoom = { openRoom(it) },
+                                animatedVisibilityScope = this@composable
+                            )
+                        }
+
+                        composable(
+                            route = PureStreamRoutes.ROOM_PATTERN,
+                            arguments = listOf(
+                                navArgument("platformId") { type = NavType.StringType },
+                                navArgument("roomId") { type = NavType.StringType }
+                            )
+                        ) { entry ->
+                            val platformId = entry.arguments?.getString("platformId").orEmpty()
+                            val encodedRoomId = entry.arguments?.getString("roomId").orEmpty()
+                            val platform = Platform.fromId(platformId) ?: Platform.BILIBILI
+                            val roomId = Uri.decode(encodedRoomId)
+
+                            LiveRoomScreen(
+                                platform = platform,
+                                roomId = roomId,
+                                bridge = bridge,
+                                onNavigateBack = {
+                                    isPlayerFullscreen = false
+                                    bridge.closeLiveRoom()
+                                    if (isActiveRoomDestination(navController.currentBackStackEntry?.destination?.route)) {
+                                        navController.popBackStack()
+                                    }
+                                },
+                                onFullscreenChanged = { isPlayerFullscreen = it },
+                                animatedVisibilityScope = this@composable
+                            )
                         }
                     }
                 }
