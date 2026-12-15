@@ -126,7 +126,7 @@ fun FavoritesScreen(
         if (isRefreshing || followedRooms.isEmpty()) return
         isRefreshing = true
         scope.launch {
-            bridge.refreshFollowedRooms()
+            bridge.refreshFollowedRooms(force = true)
             isRefreshing = false
         }
     }

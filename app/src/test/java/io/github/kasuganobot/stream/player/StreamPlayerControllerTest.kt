@@ -2393,4 +2393,160 @@ class StreamPlayerControllerTest {
             controller.release()
         }
     }
+
+    private class ControllableTextureView(
+        var available: Boolean = true
+    ) : TextureView(ContextWrapper(null)) {
+        override fun isAvailable(): Boolean = available
+    }
+
+    @Test
+    fun `active network bytes extend mid-playback buffering stall to 4500ms while zero bytes trigger at 2000ms`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val createdPlayers = ArrayList<FakeExoPlayerHandle>()
+        var renewInvocations = 0
+
+        val controller = StreamPlayerController(
+            context = ContextWrapper(null),
+            callFactory = dummyCallFactory,
+            mainDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            exoPlayerFactory = { mode ->
+                FakeExoPlayerHandle(mode).also { createdPlayers.add(it) }.proxy
+            },
+            mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+            clockMs = { testScheduler.currentTime }
+        )
+
+        val initial = sampleStream(url = "https://cdn1.huya.com/live/998_50m.flv?token=1")
+        val renewed = sampleStream(url = "https://cdn1.huya.com/live/998_50m.flv?token=2")
+
+        try {
+            assertEquals(500, StreamPlayerController.LOAD_CONTROL_BUFFER_FOR_PLAYBACK_MS)
+            assertEquals(32 * 1024 * 1024, StreamPlayerController.LOAD_CONTROL_TARGET_BUFFER_BYTES)
+
+            controller.playStream(
+                stream = initial,
+                onRenewStream = {
+                    renewInvocations += 1
+                    renewed
+                }
+            )
+            val player = createdPlayers.single()
+            player.emitPlaybackState(Player.STATE_READY)
+            player.emitIsPlaying(true)
+            runCurrent()
+
+            // 1. Mid-playback rebuffer where >= 64 KiB actively pours in, recovering to STATE_READY at 3,000 ms:
+            //    must NOT trigger stall auto-refresh!
+            player.emitPlaybackState(Player.STATE_BUFFERING)
+            runCurrent()
+            advanceTimeBy(1_000L)
+            controller.recordSimulatedNetworkBytesForTest(64 * 1024L)
+            advanceTimeBy(2_000L) // t = 3,000 ms into buffering
+            runCurrent()
+            assertEquals(0, controller.stallRecoveryCount.value)
+            assertEquals(0, renewInvocations)
+
+            player.emitPlaybackState(Player.STATE_READY)
+            player.emitIsPlaying(true)
+            runCurrent()
+            advanceTimeBy(5_000L)
+            runCurrent()
+            assertEquals(0, controller.stallRecoveryCount.value)
+
+            // 2. Mid-playback rebuffer with >= 64 KiB arriving that stays stuck in STATE_BUFFERING past 4,500 ms:
+            //    waits past 4,499 ms and triggers at exact 4,500 ms!
+            player.emitPlaybackState(Player.STATE_BUFFERING)
+            runCurrent()
+            advanceTimeBy(500L)
+            controller.recordSimulatedNetworkBytesForTest(64 * 1024L)
+            advanceTimeBy(3_999L) // total 4,499 ms
+            runCurrent()
+            assertEquals(0, controller.stallRecoveryCount.value)
+
+            advanceTimeBy(1L) // total 4,500 ms
+            runCurrent()
+            assertEquals(1, controller.stallRecoveryCount.value)
+            assertEquals(1, renewInvocations)
+
+            // 3. Subsequent mid-playback rebuffer with 0 bytes arriving triggers immediately at 2,000 ms!
+            player.emitPlaybackState(Player.STATE_READY)
+            player.emitIsPlaying(true)
+            runCurrent()
+            player.emitPlaybackState(Player.STATE_BUFFERING)
+            runCurrent()
+
+            advanceTimeBy(1_999L)
+            runCurrent()
+            assertEquals(1, controller.stallRecoveryCount.value)
+
+            advanceTimeBy(1L)
+            runCurrent()
+            assertEquals(2, controller.stallRecoveryCount.value)
+            assertEquals(2, renewInvocations)
+        } finally {
+            controller.release()
+        }
+    }
+
+    @Test
+    fun `frozen-frame watchdog extends to 3500ms on active network bytes and suspends when bound surface becomes unavailable`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val createdPlayers = ArrayList<FakeExoPlayerHandle>()
+
+        val controller = StreamPlayerController(
+            context = ContextWrapper(null),
+            callFactory = dummyCallFactory,
+            mainDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            exoPlayerFactory = { mode ->
+                FakeExoPlayerHandle(mode).also { createdPlayers.add(it) }.proxy
+            },
+            mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+            clockMs = { testScheduler.currentTime }
+        )
+
+        val textureView = ControllableTextureView(available = true)
+        controller.bindTextureView(textureView)
+
+        try {
+            controller.playStream(
+                stream = sampleStream(url = "https://video-edge.hls.ttvnw.net/live/paul.m3u8", format = StreamFormat.HLS),
+                onRenewStream = { sampleStream(url = "https://video-edge.hls.ttvnw.net/live/paul_2.m3u8", format = StreamFormat.HLS) }
+            )
+            val player = createdPlayers.single()
+            player.emitPlaybackState(Player.STATE_READY)
+            player.emitIsPlaying(true)
+            player.emitVideoSize(1920, 1080)
+            controller.onVideoFrameRendered()
+            runCurrent()
+
+            // 1. Surface becomes unavailable during navigation/backgrounding while segments keep downloading ->
+            //    frozen-frame watchdog must NOT fire even after 10,000 ms!
+            textureView.available = false
+            controller.recordSimulatedNetworkBytesForTest(128 * 1024L)
+            advanceTimeBy(10_000L)
+            runCurrent()
+            assertEquals(0, controller.stallRecoveryCount.value)
+
+            // 2. Surface becomes available again and renders a frame, then freezes while network bytes pour in ->
+            //    waits 3,500 ms (does NOT fire at 2,000 ms), then triggers at 3,500 ms!
+            textureView.available = true
+            controller.onVideoFrameRendered()
+            controller.bindTextureView(textureView)
+            runCurrent()
+
+            controller.recordSimulatedNetworkBytesForTest(64 * 1024L)
+            advanceTimeBy(2_500L)
+            runCurrent()
+            assertEquals(0, controller.stallRecoveryCount.value)
+
+            advanceTimeBy(1_000L) // 3,500 ms total
+            runCurrent()
+            assertEquals(1, controller.stallRecoveryCount.value)
+        } finally {
+            controller.release()
+        }
+    }
 }
