@@ -379,7 +379,7 @@ class DouyuUnitTest {
             assertEquals(LiveStatus.REPLAY, replayRoom.status)
             assertEquals("经典赛事轮播 24小时", replayRoom.title)
             assertEquals(125_000L, replayRoom.viewerCount)
-            assertEquals("https://rpic.douyucdn.cn/asrpic/261214/9999_cover.avif/dy1", replayRoom.coverUrl)
+            assertEquals("https://rpic.douyucdn.cn/asrpic/261214/9999_cover.avif/dy2", replayRoom.coverUrl)
             assertEquals(
                 "https://apic.douyucdn.cn/upload/avatar_v3/202009/abcdef123456_big.jpg",
                 replayRoom.streamerAvatar
