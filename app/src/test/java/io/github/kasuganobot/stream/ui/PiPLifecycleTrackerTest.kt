@@ -277,4 +277,21 @@ class PiPLifecycleTrackerTest {
         assertFalse(tracker.inPiPSession)
         assertFalse(tracker.pendingExitResolution)
     }
+
+    @Test
+    fun spuriousFalseModeChangeOutsidePiPSessionIsIgnoredAcrossAllLifecycleStates() {
+        val tracker = PiPLifecycleTracker()
+        for (state in listOf(Lifecycle.State.CREATED, Lifecycle.State.STARTED, Lifecycle.State.RESUMED)) {
+            assertEquals(
+                PiPLifecycleAction.NONE,
+                tracker.onPictureInPictureModeChanged(
+                    isInPiP = false,
+                    lifecycleState = state,
+                    isChangingConfigurations = false
+                )
+            )
+            assertFalse(tracker.inPiPSession)
+            assertFalse(tracker.pendingExitResolution)
+        }
+    }
 }

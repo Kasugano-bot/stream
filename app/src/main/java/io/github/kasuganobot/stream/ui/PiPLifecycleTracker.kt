@@ -41,7 +41,7 @@ class PiPLifecycleTracker {
             return PiPLifecycleAction.ENTERED_PIP
         }
 
-        if (isChangingConfigurations) {
+        if (isChangingConfigurations || (!inPiPSession && !pendingExitResolution)) {
             return PiPLifecycleAction.NONE
         }
         if (!lifecycleState.isAtLeast(Lifecycle.State.STARTED)) {
@@ -50,10 +50,9 @@ class PiPLifecycleTracker {
             return PiPLifecycleAction.PIP_DISMISSED
         }
         if (lifecycleState.isAtLeast(Lifecycle.State.RESUMED)) {
-            val wasInPiP = inPiPSession || pendingExitResolution
             inPiPSession = false
             pendingExitResolution = false
-            return if (wasInPiP) PiPLifecycleAction.PIP_EXPANDED else PiPLifecycleAction.NONE
+            return PiPLifecycleAction.PIP_EXPANDED
         }
 
         pendingExitResolution = true

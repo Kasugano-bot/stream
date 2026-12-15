@@ -2,6 +2,7 @@ package io.github.kasuganobot.stream
 
 import android.app.PictureInPictureParams
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.graphics.Rect
 import android.os.Build
@@ -11,6 +12,8 @@ import android.util.Rational
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.lifecycleScope
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.RoomInputParser
@@ -218,7 +221,12 @@ class MainActivity : ComponentActivity() {
             PiPLifecycleAction.ENTERED_PIP -> bridge.onPictureInPictureEntered()
             PiPLifecycleAction.PIP_UI_EXITED_PENDING -> bridge.onPictureInPictureUiExitedPending()
             PiPLifecycleAction.PIP_EXPANDED -> bridge.onPictureInPictureExpanded()
-            PiPLifecycleAction.PIP_DISMISSED -> bridge.onPictureInPictureDismissed()
+            PiPLifecycleAction.PIP_DISMISSED -> {
+                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                WindowCompat.getInsetsController(window, window.decorView)
+                    .show(WindowInsetsCompat.Type.systemBars())
+                bridge.onPictureInPictureDismissed()
+            }
             PiPLifecycleAction.NONE -> Unit
         }
     }
