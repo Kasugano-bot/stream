@@ -23,6 +23,9 @@ import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.DefaultLivePlaybackSpeedControl
@@ -32,6 +35,8 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.mediacodec.MediaCodecRenderer
+import androidx.media3.exoplayer.source.LoadEventInfo
+import androidx.media3.exoplayer.source.MediaLoadData
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.video.VideoFrameMetadataListener
@@ -68,6 +73,17 @@ data class RoomMediaMetadata(
     val title: String = "",
     val subtitle: String = "",
     val artworkUri: String? = null
+)
+
+/**
+ * 5-second rolling average live stream telemetry combining real CDN socket receive speed,
+ * demuxed elementary media payload, and actual rendered picture cadence.
+ */
+data class PlayerStreamTelemetry(
+    val mediaBitrateBps: Long = 0L,
+    val networkBytesPerSec: Long = 0L,
+    val renderedFps: Float = 0f,
+    val hasSample: Boolean = false
 )
 
 /**
@@ -166,6 +182,9 @@ class StreamPlayerController internal constructor(
     private val _stallRecoveryNotice = MutableStateFlow<String?>(null)
     val stallRecoveryNotice: StateFlow<String?> = _stallRecoveryNotice.asStateFlow()
 
+    private val _streamTelemetry = MutableStateFlow(PlayerStreamTelemetry())
+    val streamTelemetry: StateFlow<PlayerStreamTelemetry> = _streamTelemetry.asStateFlow()
+
     private val _currentStream = MutableStateFlow<PlayableStream?>(null)
     val currentStream: StateFlow<PlayableStream?> = _currentStream.asStateFlow()
 
@@ -192,9 +211,21 @@ class StreamPlayerController internal constructor(
     private var pendingAsyncPlayJob: Job? = null
     private var hlsRenewalJob: Job? = null
     private var flvCatchUpJob: Job? = null
+    private var streamTelemetryJob: Job? = null
     private var sleepTimerJob: Job? = null
     private var bufferingStallJob: Job? = null
     private var stallWatchdogJob: Job? = null
+
+    private val networkBytesReceived = AtomicLong(0L)
+    private val flvTelemetryCounters = FlvTelemetryCounters()
+    private val hlsLoadedMediaBytes = AtomicLong(0L)
+    private val hlsLoadedMediaDurationMs = AtomicLong(0L)
+    private val lastHlsSegmentBitrateBps = AtomicLong(0L)
+    private val renderedVideoFrames = AtomicLong(0L)
+    private val renderedMediaDurationUs = AtomicLong(0L)
+    private val lastRenderedPtsUs = AtomicLong(C.TIME_UNSET)
+    private val lastRenderedFrameWallMs = AtomicLong(-1L)
+    private var lastFlvAvgBytesPerFrame: Double = 0.0
     private var activeBufferingTimeoutMs: Long = 0L
     @Volatile
     private var userWantsPlay: Boolean = false
@@ -234,8 +265,8 @@ class StreamPlayerController internal constructor(
     @Volatile
     private var lastValidatedNetwork: Network? = null
 
-    private val videoFrameMetadataListener = VideoFrameMetadataListener { _, _, _, _ ->
-        onVideoFrameRendered()
+    private val videoFrameMetadataListener = VideoFrameMetadataListener { presentationTimeUs, _, _, _ ->
+        onVideoFrameRendered(presentationTimeUs)
     }
 
     private val playerListener = object : Player.Listener {
@@ -254,6 +285,7 @@ class StreamPlayerController internal constructor(
             }
             syncStallWatchdogState()
             syncLiveCatchUpState()
+            syncStreamTelemetryState()
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
@@ -313,6 +345,7 @@ class StreamPlayerController internal constructor(
             }
             syncStallWatchdogState()
             syncLiveCatchUpState()
+            syncStreamTelemetryState()
         }
 
         override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) {
@@ -345,6 +378,7 @@ class StreamPlayerController internal constructor(
                 _stallRecoveryNotice.value = null
                 _isBuffering.value = false
                 _isPlaying.value = false
+                syncStreamTelemetryState()
                 AppLog.i(
                     "Player",
                     "Playback suppressed by transient audio focus / route event (reason=$playbackSuppressionReason); keeping ExoPlayer suspended without stopping"
@@ -382,6 +416,7 @@ class StreamPlayerController internal constructor(
                         }
                         syncStallWatchdogState()
                         syncLiveCatchUpState()
+                        syncStreamTelemetryState()
                     }
                 } else {
                     pendingResyncAfterAudioFocusGain = false
@@ -417,6 +452,7 @@ class StreamPlayerController internal constructor(
                     _stallRecoveryNotice.value = null
                     _isBuffering.value = false
                     _isPlaying.value = false
+                    syncStreamTelemetryState()
                     _exoPlayer.value?.let { exo ->
                         if (exo.playWhenReady) {
                             exo.playWhenReady = false
@@ -425,6 +461,7 @@ class StreamPlayerController internal constructor(
                     AppLog.i("Player", "Playback paused due to system/external playWhenReady change (reason=$reason)")
                 } else {
                     cancelStallWatchdogJobs()
+                    syncStreamTelemetryState()
                 }
             } else {
                 val stream = _currentStream.value ?: return
@@ -455,13 +492,17 @@ class StreamPlayerController internal constructor(
                     }
                     syncStallWatchdogState()
                     syncLiveCatchUpState()
+                    syncStreamTelemetryState()
                     AppLog.i("Player", "Playback resumed on ${stream.platform.id}/${stream.roomId} (reason=$reason, pausedMs=$pausedMs)")
                 }
             }
         }
 
         override fun onRenderedFirstFrame() {
-            onVideoFrameRendered()
+            onVideoFrameRendered(
+                presentationTimeUs = C.TIME_UNSET,
+                countForTelemetry = renderedVideoFrames.get() == 0L
+            )
         }
 
         override fun onVideoSizeChanged(videoSize: VideoSize) {
@@ -484,7 +525,29 @@ class StreamPlayerController internal constructor(
             output: Any,
             renderTimeMs: Long
         ) {
-            onVideoFrameRendered()
+            onVideoFrameRendered(
+                presentationTimeUs = C.TIME_UNSET,
+                countForTelemetry = renderedVideoFrames.get() == 0L
+            )
+        }
+
+        override fun onLoadCompleted(
+            eventTime: AnalyticsListener.EventTime,
+            loadEventInfo: LoadEventInfo,
+            mediaLoadData: MediaLoadData
+        ) {
+            if (mediaLoadData.dataType == C.DATA_TYPE_MEDIA && loadEventInfo.bytesLoaded > 0L) {
+                hlsLoadedMediaBytes.addAndGet(loadEventInfo.bytesLoaded)
+                val startMs = mediaLoadData.mediaStartTimeMs
+                val endMs = mediaLoadData.mediaEndTimeMs
+                if (startMs != C.TIME_UNSET && endMs != C.TIME_UNSET) {
+                    val segDurMs = endMs - startMs
+                    if (segDurMs in 100L..30_000L) {
+                        hlsLoadedMediaDurationMs.addAndGet(segDurMs)
+                        lastHlsSegmentBitrateBps.set((loadEventInfo.bytesLoaded * 8_000L) / segDurMs)
+                    }
+                }
+            }
         }
 
         override fun onVideoInputFormatChanged(
@@ -517,15 +580,37 @@ class StreamPlayerController internal constructor(
     }
 
     /**
-     * Records a decoded/rendered video frame timestamp for silent frozen-frame stall detection.
+     * Records a decoded/rendered video frame timestamp for silent frozen-frame stall detection
+     * and 5-second average picture telemetry.
      * Allocation-free on steady-state 60/120fps playback and callable directly in unit tests.
      */
-    internal fun onVideoFrameRendered() {
+    internal fun onVideoFrameRendered(
+        presentationTimeUs: Long = C.TIME_UNSET,
+        countForTelemetry: Boolean = true
+    ) {
         if (released) return
         val now = clockMs()
+        val prevFrameWallMs = lastRenderedFrameWallMs.getAndSet(now)
         lastVideoFrameAtMs = now
         if (smoothRenderStartedAtMs < 0L) {
             smoothRenderStartedAtMs = now
+        }
+        if (countForTelemetry) {
+            renderedVideoFrames.incrementAndGet()
+            if (presentationTimeUs != C.TIME_UNSET) {
+                val prevPts = lastRenderedPtsUs.getAndSet(presentationTimeUs)
+                if (prevPts != C.TIME_UNSET) {
+                    val deltaUs = presentationTimeUs - prevPts
+                    if (deltaUs in 1_000L..500_000L) {
+                        renderedMediaDurationUs.addAndGet(deltaUs)
+                    }
+                }
+            } else if (prevFrameWallMs >= 0L) {
+                val deltaWallMs = now - prevFrameWallMs
+                if (deltaWallMs in 1L..500L) {
+                    renderedMediaDurationUs.addAndGet(deltaWallMs * 1_000L)
+                }
+            }
         }
         if (!_isFirstFrameRendered.value) {
             _isFirstFrameRendered.value = true
@@ -785,6 +870,7 @@ class StreamPlayerController internal constructor(
         hlsRenewalJob?.cancel()
         hlsRenewalJob = null
         resetCatchUpPlaybackSpeed(cancelPollJob = true)
+        resetStreamTelemetryState()
         cancelStallWatchdogJobs()
 
         val previousStream = _currentStream.value
@@ -868,6 +954,7 @@ class StreamPlayerController internal constructor(
         }
         syncStallWatchdogState()
         syncLiveCatchUpState()
+        syncStreamTelemetryState()
     }
 
     fun pause() {
@@ -895,6 +982,7 @@ class StreamPlayerController internal constructor(
             exo.pause()
         }
         _isPlaying.value = false
+        syncStreamTelemetryState()
     }
 
     fun togglePlayPause() {
@@ -920,6 +1008,7 @@ class StreamPlayerController internal constructor(
         stallWatchdogExhausted = false
         consecutiveStallRecoveries = 0
         _stallRecoveryNotice.value = null
+        resetStreamTelemetryState()
         cancelStallWatchdogJobs()
         val renewer = onRenewCallback
         if (renewer != null) {
@@ -963,6 +1052,7 @@ class StreamPlayerController internal constructor(
         hlsRenewalJob?.cancel()
         hlsRenewalJob = null
         resetCatchUpPlaybackSpeed(cancelPollJob = true)
+        resetStreamTelemetryState()
         cancelStallWatchdogJobs()
 
         stallRefreshInFlight = false
@@ -1087,6 +1177,7 @@ class StreamPlayerController internal constructor(
         _videoSize.value = 0 to 0
         _videoFrameRate.value = 0f
         _activePlaybackSpeed.value = 1.0f
+        resetStreamTelemetryState()
 
         val old = _exoPlayer.value
         _exoPlayer.value = null
@@ -1325,6 +1416,7 @@ class StreamPlayerController internal constructor(
         _videoSize.value = 0 to 0
         _videoFrameRate.value = 0f
         _activePlaybackSpeed.value = 1.0f
+        resetStreamTelemetryState()
     }
 
     private fun ensurePlayer(): ExoPlayer {
@@ -1449,6 +1541,7 @@ class StreamPlayerController internal constructor(
         currentPlaybackState = Player.STATE_BUFFERING
         _isBuffering.value = !isAudioFocusSuppressed()
         _playerError.value = null
+        resetStreamTelemetryState()
         stallWatchdogJob?.cancel()
         stallWatchdogJob = null
 
@@ -1709,6 +1802,205 @@ class StreamPlayerController internal constructor(
         }
     }
 
+    private fun shouldRunStreamTelemetryLoop(): Boolean {
+        return !released &&
+            userWantsPlay &&
+            _currentStream.value != null &&
+            !isAudioFocusSuppressed() &&
+            !liveEdgeResyncInFlight &&
+            !stallRefreshInFlight &&
+            currentPlaybackState == Player.STATE_READY &&
+            _isPlaying.value &&
+            !_isBuffering.value
+    }
+
+    private fun resetStreamTelemetryState() {
+        streamTelemetryJob?.cancel()
+        streamTelemetryJob = null
+        networkBytesReceived.set(0L)
+        flvTelemetryCounters.reset()
+        hlsLoadedMediaBytes.set(0L)
+        hlsLoadedMediaDurationMs.set(0L)
+        lastHlsSegmentBitrateBps.set(0L)
+        renderedVideoFrames.set(0L)
+        renderedMediaDurationUs.set(0L)
+        lastRenderedPtsUs.set(C.TIME_UNSET)
+        lastRenderedFrameWallMs.set(-1L)
+        lastFlvAvgBytesPerFrame = 0.0
+        if (_streamTelemetry.value != PlayerStreamTelemetry()) {
+            _streamTelemetry.value = PlayerStreamTelemetry()
+        }
+    }
+
+    private fun syncStreamTelemetryState() {
+        if (!shouldRunStreamTelemetryLoop()) {
+            streamTelemetryJob?.cancel()
+            streamTelemetryJob = null
+            return
+        }
+        if (streamTelemetryJob?.isActive == true) return
+
+        val gen = playbackGeneration.get()
+        streamTelemetryJob = controllerScope.launch {
+            var windowStartMs = clockMs()
+            var prevNetBytes = networkBytesReceived.get()
+            var prevDemuxMediaBytes = flvTelemetryCounters.demuxedMediaBytes.get()
+            var prevDemuxFrames = flvTelemetryCounters.demuxedVideoFrames.get()
+            var prevDemuxMediaMs = flvTelemetryCounters.demuxedMediaDurationMs.get()
+            var prevHlsMediaBytes = hlsLoadedMediaBytes.get()
+            var prevHlsMediaDurMs = hlsLoadedMediaDurationMs.get()
+            var prevRenderedFrames = renderedVideoFrames.get()
+            var prevRenderedMediaUs = renderedMediaDurationUs.get()
+            var isInitialWarmup = !_streamTelemetry.value.hasSample
+
+            while (isActive && playbackGeneration.get() == gen && shouldRunStreamTelemetryLoop()) {
+                val intervalMs = if (isInitialWarmup) {
+                    STREAM_TELEMETRY_INITIAL_WARMUP_MS
+                } else {
+                    STREAM_TELEMETRY_INTERVAL_MS
+                }
+                delay(intervalMs)
+                if (released || playbackGeneration.get() != gen || !shouldRunStreamTelemetryLoop()) {
+                    break
+                }
+                isInitialWarmup = false
+
+                val nowMs = clockMs()
+                val deltaWallMs = (nowMs - windowStartMs).coerceAtLeast(1L)
+                windowStartMs = nowMs
+
+                val curNetBytes = networkBytesReceived.get()
+                val deltaNetBytes = (curNetBytes - prevNetBytes).coerceAtLeast(0L)
+                prevNetBytes = curNetBytes
+
+                val curDemuxMediaBytes = flvTelemetryCounters.demuxedMediaBytes.get()
+                val deltaDemuxMediaBytes = (curDemuxMediaBytes - prevDemuxMediaBytes).coerceAtLeast(0L)
+                prevDemuxMediaBytes = curDemuxMediaBytes
+
+                val curDemuxFrames = flvTelemetryCounters.demuxedVideoFrames.get()
+                val deltaDemuxFrames = (curDemuxFrames - prevDemuxFrames).coerceAtLeast(0L)
+                prevDemuxFrames = curDemuxFrames
+
+                val curDemuxMediaMs = flvTelemetryCounters.demuxedMediaDurationMs.get()
+                val deltaDemuxMediaMs = (curDemuxMediaMs - prevDemuxMediaMs).coerceAtLeast(0L)
+                prevDemuxMediaMs = curDemuxMediaMs
+
+                val curHlsMediaBytes = hlsLoadedMediaBytes.get()
+                val deltaHlsMediaBytes = (curHlsMediaBytes - prevHlsMediaBytes).coerceAtLeast(0L)
+                prevHlsMediaBytes = curHlsMediaBytes
+
+                val curHlsMediaDurMs = hlsLoadedMediaDurationMs.get()
+                val deltaHlsMediaDurMs = (curHlsMediaDurMs - prevHlsMediaDurMs).coerceAtLeast(0L)
+                prevHlsMediaDurMs = curHlsMediaDurMs
+
+                val curRenderedFrames = renderedVideoFrames.get()
+                val deltaRenderedFrames = (curRenderedFrames - prevRenderedFrames).coerceAtLeast(0L)
+                prevRenderedFrames = curRenderedFrames
+
+                val curRenderedMediaUs = renderedMediaDurationUs.get()
+                val deltaRenderedMediaUs = (curRenderedMediaUs - prevRenderedMediaUs).coerceAtLeast(0L)
+                prevRenderedMediaUs = curRenderedMediaUs
+
+                val networkBytesPerSec = ((deltaNetBytes * 1_000L) / deltaWallMs).coerceAtLeast(0L)
+                val streamHasVideo = _videoSize.value.first > 0 || deltaDemuxFrames > 0L
+
+                val mediaBitrateBps: Long
+                val renderedFps: Float
+                if (_isHostInForeground.value && streamHasVideo && deltaRenderedFrames == 0L) {
+                    mediaBitrateBps = 0L
+                    renderedFps = 0f
+                } else {
+                    val rawRenderedMediaMs = deltaRenderedMediaUs / 1_000L
+                    val renderedMediaMs = if (deltaRenderedFrames > 0L && rawRenderedMediaMs < 200L) {
+                        deltaWallMs
+                    } else {
+                        rawRenderedMediaMs
+                    }
+                    renderedFps = if (deltaRenderedFrames > 0L && renderedMediaMs > 0L) {
+                        (deltaRenderedFrames * 1_000f) / renderedMediaMs.toFloat()
+                    } else {
+                        0f
+                    }
+
+                    mediaBitrateBps = if (!activeCandidateIsHls) {
+                        if (deltaDemuxFrames > 0L && deltaDemuxMediaBytes > 0L) {
+                            lastFlvAvgBytesPerFrame = deltaDemuxMediaBytes.toDouble() / deltaDemuxFrames.toDouble()
+                        }
+                        when {
+                            deltaDemuxFrames > 0L && deltaRenderedFrames > 0L && renderedMediaMs >= 250L -> {
+                                val avgBytesPerFrame = deltaDemuxMediaBytes.toDouble() / deltaDemuxFrames.toDouble()
+                                val actualFps = (deltaRenderedFrames.toDouble() * 1_000.0) / renderedMediaMs.toDouble()
+                                (avgBytesPerFrame * actualFps * 8.0).toLong().coerceAtLeast(0L)
+                            }
+
+                            deltaDemuxMediaMs >= 250L -> {
+                                ((deltaDemuxMediaBytes * 8_000L) / deltaDemuxMediaMs).coerceAtLeast(0L)
+                            }
+
+                            deltaNetBytes > 0L -> {
+                                ((deltaNetBytes * 8_000L) / deltaWallMs).coerceAtLeast(0L)
+                            }
+
+                            deltaRenderedFrames > 0L && renderedMediaMs >= 250L && lastFlvAvgBytesPerFrame > 0.0 -> {
+                                val actualFps = (deltaRenderedFrames.toDouble() * 1_000.0) / renderedMediaMs.toDouble()
+                                (lastFlvAvgBytesPerFrame * actualFps * 8.0).toLong().coerceAtLeast(0L)
+                            }
+
+                            else -> 0L
+                        }
+                    } else {
+                        when {
+                            deltaHlsMediaDurMs >= 250L -> {
+                                val baseBps = (deltaHlsMediaBytes * 8_000L) / deltaHlsMediaDurMs
+                                val nominalFps = _videoFrameRate.value
+                                if (renderedFps > 0f && nominalFps > 1f) {
+                                    val scale = (renderedFps / nominalFps).coerceIn(0.1f, 1.05f)
+                                    (baseBps.toDouble() * scale.toDouble()).toLong().coerceAtLeast(0L)
+                                } else {
+                                    baseBps.coerceAtLeast(0L)
+                                }
+                            }
+
+                            deltaNetBytes > 0L && renderedMediaMs >= 250L -> {
+                                ((deltaNetBytes * 8_000L) / renderedMediaMs).coerceAtLeast(0L)
+                            }
+
+                            deltaRenderedFrames > 0L && lastHlsSegmentBitrateBps.get() > 0L -> {
+                                lastHlsSegmentBitrateBps.get().coerceAtLeast(0L)
+                            }
+
+                            else -> 0L
+                        }
+                    }
+                }
+
+                _streamTelemetry.value = PlayerStreamTelemetry(
+                    mediaBitrateBps = mediaBitrateBps,
+                    networkBytesPerSec = networkBytesPerSec,
+                    renderedFps = renderedFps,
+                    hasSample = true
+                )
+            }
+        }
+    }
+
+    internal fun recordSimulatedNetworkBytesForTest(bytes: Long) {
+        if (!released && bytes > 0L) {
+            networkBytesReceived.addAndGet(bytes)
+        }
+    }
+
+    internal fun recordSimulatedFlvDemuxForTest(
+        mediaBytes: Long,
+        videoFrames: Long,
+        mediaDurationMs: Long = 0L
+    ) {
+        if (released) return
+        if (mediaBytes > 0L) flvTelemetryCounters.demuxedMediaBytes.addAndGet(mediaBytes)
+        if (videoFrames > 0L) flvTelemetryCounters.demuxedVideoFrames.addAndGet(videoFrames)
+        if (mediaDurationMs > 0L) flvTelemetryCounters.demuxedMediaDurationMs.addAndGet(mediaDurationMs)
+    }
+
     private fun triggerStallAutoRefresh(reason: String) {
         if (!shouldRunStallWatchdog()) return
         val stream = _currentStream.value ?: return
@@ -1725,6 +2017,7 @@ class StreamPlayerController internal constructor(
             _isPlaying.value = false
             _isFirstFrameRendered.value = false
             currentPlaybackState = Player.STATE_IDLE
+            resetStreamTelemetryState()
             _exoPlayer.value?.let { exo ->
                 exo.playWhenReady = false
                 exo.stop()
@@ -1819,6 +2112,7 @@ class StreamPlayerController internal constructor(
         val isHls = candidate.format == StreamFormat.HLS ||
             candidate.url.substringBefore('?').endsWith(".m3u8", ignoreCase = true)
         activeCandidateIsHls = isHls
+        val sourceGen = mediaSourceGeneration.incrementAndGet()
 
         if (isHls) {
             scheduleHlsProactiveRenewalIfNeeded(baseStream)
@@ -1837,9 +2131,26 @@ class StreamPlayerController internal constructor(
             val userAgent = candidate.headers["User-Agent"]
                 ?: baseStream.headers["User-Agent"]
                 ?: NetworkClientFactory.DESKTOP_CHROME_UA
+            val hlsTransferListener = object : TransferListener {
+                override fun onTransferInitializing(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
+                override fun onTransferStart(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
+                override fun onBytesTransferred(
+                    source: DataSource,
+                    dataSpec: DataSpec,
+                    isNetwork: Boolean,
+                    bytesTransferred: Int
+                ) {
+                    if (isNetwork && bytesTransferred > 0 && !released && mediaSourceGeneration.get() == sourceGen) {
+                        networkBytesReceived.addAndGet(bytesTransferred.toLong())
+                    }
+                }
+
+                override fun onTransferEnd(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
+            }
             val okHttpFactory = OkHttpDataSource.Factory(callFactory)
                 .setUserAgent(userAgent)
                 .setDefaultRequestProperties(candidate.headers)
+                .setTransferListener(hlsTransferListener)
             val liveConfiguration = MediaItem.LiveConfiguration.Builder()
                 .setTargetOffsetMs(HLS_LIVE_TARGET_OFFSET_MS)
                 .setMinOffsetMs(HLS_LIVE_MIN_OFFSET_MS)
@@ -1870,7 +2181,6 @@ class StreamPlayerController internal constructor(
                 candidateUrls = remainingFlvCandidates
             )
             val gen = playbackGeneration.get()
-            val sourceGen = mediaSourceGeneration.incrementAndGet()
             val guardedRenewer: (suspend () -> PlayableStream?)? = onRenewCallback?.let { cb ->
                 {
                     if (released ||
@@ -1916,7 +2226,13 @@ class StreamPlayerController internal constructor(
                         }
                         false
                     }
-                }
+                },
+                onNetworkBytesRead = { bytes ->
+                    if (bytes > 0 && !released && mediaSourceGeneration.get() == sourceGen) {
+                        networkBytesReceived.addAndGet(bytes.toLong())
+                    }
+                },
+                flvTelemetryCounters = flvTelemetryCounters
             )
             val mediaItem = MediaItem.Builder()
                 .setUri(Uri.parse(candidate.url))
@@ -2051,6 +2367,7 @@ class StreamPlayerController internal constructor(
                     _stallRecoveryNotice.value = null
                     _isBuffering.value = false
                     _isPlaying.value = false
+                    resetStreamTelemetryState()
                     lastErrorWasNetworkRelated = isNetworkError
                     if (isNetworkError && userWantsPlay) {
                         pendingResyncAfterNetworkRestore = true
@@ -2066,6 +2383,7 @@ class StreamPlayerController internal constructor(
         _stallRecoveryNotice.value = null
         _isBuffering.value = false
         _isPlaying.value = false
+        resetStreamTelemetryState()
         lastErrorWasNetworkRelated = isNetworkError
         if (isNetworkError && userWantsPlay) {
             pendingResyncAfterNetworkRestore = true
@@ -2131,6 +2449,8 @@ class StreamPlayerController internal constructor(
         internal const val FLV_CATCH_UP_EMERGENCY_RESET_BUFFER_MS = 2_500L
         internal const val FLV_CATCH_UP_REQUIRED_CONSECUTIVE_SAMPLES = 3
         internal const val FLV_CATCH_UP_POST_REBUFFER_HOLD_MS = 5_000L
+        internal const val STREAM_TELEMETRY_INITIAL_WARMUP_MS = 1_500L
+        internal const val STREAM_TELEMETRY_INTERVAL_MS = 5_000L
         private val CATCH_UP_PLAYBACK_PARAMETERS = PlaybackParameters(LIVE_CATCH_UP_SPEED, 1.0f)
         internal const val STALL_AUTO_REFRESH_TIMEOUT_MS = 2_000L
         internal const val IN_PLACE_RECOVERY_STALL_TIMEOUT_MS = 5_500L

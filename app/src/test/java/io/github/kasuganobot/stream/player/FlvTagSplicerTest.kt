@@ -1,6 +1,22 @@
 package io.github.kasuganobot.stream.player
 
+import androidx.annotation.OptIn
+import androidx.media3.common.C
+import androidx.media3.common.DataReader
+import androidx.media3.common.Format
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.util.ParsableByteArray
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.extractor.DefaultExtractorInput
+import androidx.media3.extractor.Extractor
+import androidx.media3.extractor.ExtractorOutput
+import androidx.media3.extractor.PositionHolder
+import androidx.media3.extractor.SeekMap
+import androidx.media3.extractor.TrackOutput
+import androidx.media3.extractor.flv.FlvExtractor
+import android.os.Build
 import org.junit.Assert.assertArrayEquals
+import sun.misc.Unsafe
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -827,5 +843,297 @@ class FlvTagSplicerTest {
         assertEquals(285_304L, seg1Tags[2].timestampMs) // Audio 21 -> 285_304 (+21ms, NOT squashed!)
         assertEquals(285_316L, seg1Tags[3].timestampMs) // Video 33 -> 285_316 (+33ms)
         assertEquals(285_325L, seg1Tags[4].timestampMs) // Audio 42 -> 285_325 (+21ms)
+    }
+
+    private fun flvHeaderWithFlags(flags: Int): ByteArray = ByteBuffer.allocate(13).apply {
+        put('F'.code.toByte())
+        put('L'.code.toByte())
+        put('V'.code.toByte())
+        put(1)
+        put((flags and 0xFF).toByte())
+        putInt(9)
+        putInt(0)
+    }.array()
+
+    private fun buildValidOnMetaDataScriptTag(): ByteArray {
+        // Minimal valid AMF0: String("onMetaData") + ECMAArray(count=0) + ObjectEnd(0x00, 0x00, 0x09)
+        val nameBytes = "onMetaData".toByteArray(Charsets.UTF_8)
+        val payload = ByteArrayOutputStream().apply {
+            write(0x02) // AMF_DATA_TYPE_STRING
+            write((nameBytes.size ushr 8) and 0xFF)
+            write(nameBytes.size and 0xFF)
+            write(nameBytes)
+            write(0x08) // AMF_DATA_TYPE_MIXEDARRAY
+            write(byteArrayOf(0x00, 0x00, 0x00, 0x00)) // 0 entries
+            write(byteArrayOf(0x00, 0x00, 0x09)) // ObjectEnd
+        }.toByteArray()
+        return makeFlvTag(FlvConstants.TAG_SCRIPT, 0L, payload)
+    }
+
+    @OptIn(UnstableApi::class)
+    private class CapturingTrackOutput(
+        val id: Int,
+        val type: Int
+    ) : TrackOutput {
+        var format: Format? = null
+        var sampleCount: Int = 0
+        var totalSampleBytes: Int = 0
+
+        override fun format(format: Format) {
+            this.format = format
+        }
+
+        override fun sampleData(
+            input: DataReader,
+            length: Int,
+            allowEndOfInput: Boolean,
+            sampleDataPart: Int
+        ): Int {
+            val buf = ByteArray(length)
+            val read = input.read(buf, 0, length)
+            if (read == C.RESULT_END_OF_INPUT) {
+                if (allowEndOfInput) return C.RESULT_END_OF_INPUT
+                throw java.io.EOFException()
+            }
+            return read
+        }
+
+        override fun sampleData(data: ParsableByteArray, length: Int, sampleDataPart: Int) {
+            data.skipBytes(length)
+        }
+
+        override fun sampleMetadata(
+            timeUs: Long,
+            flags: Int,
+            size: Int,
+            offset: Int,
+            cryptoData: TrackOutput.CryptoData?
+        ) {
+            sampleCount += 1
+            totalSampleBytes += size
+        }
+    }
+
+    @OptIn(UnstableApi::class)
+    private class CapturingExtractorOutput : ExtractorOutput {
+        val tracks = LinkedHashMap<Int, CapturingTrackOutput>()
+        var tracksEnded: Boolean = false
+
+        override fun track(id: Int, type: Int): TrackOutput =
+            tracks.getOrPut(id) { CapturingTrackOutput(id, type) }
+
+        override fun endTracks() {
+            tracksEnded = true
+        }
+
+        override fun seekMap(seekMap: SeekMap) = Unit
+    }
+
+    @OptIn(UnstableApi::class)
+    @Suppress("DEPRECATION")
+    private fun ensureJvmAndroidBuildFieldsInitialized() {
+        val unsafeField = Unsafe::class.java.getDeclaredField("theUnsafe").apply { isAccessible = true }
+        val unsafe = unsafeField.get(null) as Unsafe
+        for (fieldName in listOf("FINGERPRINT", "MANUFACTURER", "MODEL", "DEVICE", "HARDWARE")) {
+            val field = runCatching { Build::class.java.getDeclaredField(fieldName) }.getOrNull() ?: continue
+            val base = unsafe.staticFieldBase(field)
+            val offset = unsafe.staticFieldOffset(field)
+            if (unsafe.getObject(base, offset) == null) {
+                unsafe.putObject(base, offset, "jvm-unit-test")
+            }
+        }
+    }
+
+    @OptIn(UnstableApi::class)
+    private fun extractWithRealMedia3FlvExtractor(flvBytes: ByteArray): CapturingExtractorOutput {
+        ensureJvmAndroidBuildFieldsInitialized()
+        var pos = 0
+        val reader = DataReader { buffer, offset, length ->
+            if (pos >= flvBytes.size) {
+                C.RESULT_END_OF_INPUT
+            } else {
+                val toCopy = minOf(length, flvBytes.size - pos)
+                System.arraycopy(flvBytes, pos, buffer, offset, toCopy)
+                pos += toCopy
+                toCopy
+            }
+        }
+        val input = DefaultExtractorInput(reader, 0L, flvBytes.size.toLong())
+        val output = CapturingExtractorOutput()
+        val extractor = FlvExtractor()
+        assertTrue("Real Media3 FlvExtractor must sniff FLV stream", extractor.sniff(input))
+        input.resetPeekPosition()
+        extractor.init(output)
+        val positionHolder = PositionHolder()
+        while (true) {
+            val res = extractor.read(input, positionHolder)
+            if (res == Extractor.RESULT_END_OF_INPUT) break
+            assertEquals(Extractor.RESULT_CONTINUE, res)
+        }
+        extractor.release()
+        return output
+    }
+
+    @Test
+    @OptIn(UnstableApi::class)
+    fun huyaTencentCloudFlags0x01OriginFlvPatchesHeaderTo0x05AndRealMedia3FlvExtractorExtractsAacAndAvcTracks() {
+        // Real 1920x1080 High Profile H.264 SPS & PPS so Media3 NalUnitUtil.parseSpsNalUnit parses full dimensions
+        val real1080pSps = byteArrayOf(
+            0x67, 0x64, 0x00, 0x2A, 0xAC.toByte(), 0xD9.toByte(), 0x40, 0x78,
+            0x02, 0x27, 0xE5.toByte(), 0xC0.toByte(), 0x44, 0x00, 0x00, 0x03,
+            0x00, 0x04, 0x00, 0x00, 0x03, 0x01, 0xE0.toByte(), 0x3C, 0x60, 0xC6.toByte(), 0x58
+        )
+        val real1080pPps = byteArrayOf(0x68, 0xEB.toByte(), 0xEF.toByte(), 0x2C)
+
+        // Exact reproduction of Huya tx.flv.huya.com / hs.flv.huya.com 20M origin:
+        // 9-byte FLV header has byte 4 flags = 0x01 (hasAudio=false, hasVideo=true),
+        // followed immediately by onMetaData SCRIPT, AVC seqHeader, AAC-LC 44.1kHz stereo seqHeader (0xAF 0x00 0x12 0x10),
+        // video frames, and AAC audio frames!
+        val huyaTxFlags01Stream = ByteArrayOutputStream().apply {
+            write(flvHeaderWithFlags(0x01))
+            write(buildValidOnMetaDataScriptTag())
+            write(buildAvcSequenceHeaderTag(0L, real1080pSps, real1080pPps))
+            write(makeFlvTag(FlvConstants.TAG_AUDIO, 0L, byteArrayOf(0xAF.toByte(), 0x00, 0x12, 0x10)))
+            write(buildAvcNaluTag(0L, ctsMs = 33, keyframe = true, nalu = byteArrayOf(0x65, 0x11, 0x22, 0x33)))
+            write(makeFlvTag(FlvConstants.TAG_AUDIO, 0L, byteArrayOf(0xAF.toByte(), 0x01, 0x21, 0x40, 0x60)))
+            write(buildAvcNaluTag(16L, ctsMs = 16, keyframe = false, nalu = byteArrayOf(0x41, 0x44, 0x55)))
+            write(makeFlvTag(FlvConstants.TAG_AUDIO, 23L, byteArrayOf(0xAF.toByte(), 0x01, 0x22, 0x41, 0x61)))
+            write(buildAvcNaluTag(33L, ctsMs = 0, keyframe = false, nalu = byteArrayOf(0x41, 0x66, 0x77)))
+            write(makeFlvTag(FlvConstants.TAG_AUDIO, 46L, byteArrayOf(0xAF.toByte(), 0x01, 0x23, 0x42, 0x62)))
+        }.toByteArray()
+
+        // 1. Empirical baseline WITHOUT FlvTagSplicer: Media3 FlvExtractor skips ALL audio tags when flags == 0x01!
+        val unpatchedExtraction = extractWithRealMedia3FlvExtractor(huyaTxFlags01Stream)
+        assertNull(
+            "Baseline confirm: raw flags=0x01 causes Media3 FlvExtractor to create NULL audio track",
+            unpatchedExtraction.tracks[FlvConstants.TAG_AUDIO]
+        )
+
+        // 2. Pass through FlvTagSplicer (with telemetry counters): patches header[4] -> 0x05 in the very first chunk!
+        val telemetry = FlvTelemetryCounters()
+        val splicer = FlvTagSplicer(enableAvSync = false, telemetryCounters = telemetry)
+        val splicedBytes = splicer.processChunkToBytes(huyaTxFlags01Stream)
+        assertStrictFlvBinaryFraming(splicedBytes)
+        assertEquals("Patched FLV header byte 4 must declare both audio(0x04) and video(0x01) = 0x05", 0x05, splicedBytes[4].toInt() and 0xFF)
+        assertEquals(3L, telemetry.demuxedVideoFrames.get())
+        assertEquals(33L, telemetry.demuxedMediaDurationMs.get())
+        assertTrue(telemetry.demuxedMediaBytes.get() > 0L)
+
+        // 3. Feed spliced output into real Media3 FlvExtractor: BOTH audio (track 8) and video (track 9) are extracted!
+        val patchedExtraction = extractWithRealMedia3FlvExtractor(splicedBytes)
+        assertTrue(patchedExtraction.tracksEnded)
+
+        val audioTrack = patchedExtraction.tracks[FlvConstants.TAG_AUDIO]
+        assertNotNull("Media3 FlvExtractor MUST create audio track 8 after FlvTagSplicer patches flags to 0x05", audioTrack)
+        assertEquals(C.TRACK_TYPE_AUDIO, audioTrack!!.type)
+        assertEquals(MimeTypes.AUDIO_AAC, audioTrack.format?.sampleMimeType)
+        assertEquals(44_100, audioTrack.format?.sampleRate)
+        assertEquals(2, audioTrack.format?.channelCount)
+        assertEquals(3, audioTrack.sampleCount)
+        assertTrue(audioTrack.totalSampleBytes > 0)
+
+        val videoTrack = patchedExtraction.tracks[FlvConstants.TAG_VIDEO]
+        assertNotNull("Media3 FlvExtractor MUST create video track 9", videoTrack)
+        assertEquals(C.TRACK_TYPE_VIDEO, videoTrack!!.type)
+        assertEquals(MimeTypes.VIDEO_H264, videoTrack.format?.sampleMimeType)
+        assertEquals(1920, videoTrack.format?.width)
+        assertEquals(1080, videoTrack.format?.height)
+        assertEquals(3, videoTrack.sampleCount)
+        assertTrue(videoTrack.totalSampleBytes > 0)
+
+        // 4. Also verify enableAvSync = true path and flags = 0x00 / 0x04 probe paths
+        val normSplicer = FlvTagSplicer(enableAvSync = true)
+        val normOut = ByteArrayOutputStream()
+        val flags00Stream = huyaTxFlags01Stream.copyOf().also { it[4] = 0x00 }
+        normSplicer.processChunk(flags00Stream, out = normOut)
+        normSplicer.flushPendingHeader(normOut)
+        val normBytes = normOut.toByteArray()
+        assertEquals(0x05, normBytes[4].toInt() and 0xFF)
+        val normExtraction = extractWithRealMedia3FlvExtractor(normBytes)
+        assertEquals(3, normExtraction.tracks[FlvConstants.TAG_AUDIO]?.sampleCount)
+        assertEquals(3, normExtraction.tracks[FlvConstants.TAG_VIDEO]?.sampleCount)
+    }
+
+    @Test
+    @OptIn(UnstableApi::class)
+    fun genuineVideoOnlyFlags0x01StreamFlushesAfter8FramesAndShortEofClipsFlushViaFlushPendingHeader() {
+        val sps = byteArrayOf(
+            0x67, 0x64, 0x00, 0x2A, 0xAC.toByte(), 0xD9.toByte(), 0x40, 0x78,
+            0x02, 0x27, 0xE5.toByte(), 0xC0.toByte(), 0x44, 0x00, 0x00, 0x03,
+            0x00, 0x04, 0x00, 0x00, 0x03, 0x01, 0xE0.toByte(), 0x3C, 0x60, 0xC6.toByte(), 0x58
+        )
+        val pps = byteArrayOf(0x68, 0xEB.toByte(), 0xEF.toByte(), 0x2C)
+
+        // 1. Genuine video-only stream (>= 8 video frames within < 250ms, 0 audio tags):
+        //    must flush automatically on frame #8 with flags preserved as 0x01 so Media3 never hangs waiting for audio!
+        run {
+            val splicer = FlvTagSplicer()
+            val out = ByteArrayOutputStream()
+            val headerAndSeq = flvHeaderWithFlags(0x01) + buildAvcSequenceHeaderTag(0L, sps, pps)
+            splicer.processChunk(headerAndSeq, out = out)
+            assertEquals("Must probe while < 8 frames and audio not yet seen", 0, out.size())
+
+            for (i in 0 until 7) {
+                splicer.processChunk(
+                    buildAvcNaluTag(i * 16L, ctsMs = 0, keyframe = i == 0, nalu = byteArrayOf(0x65, i.toByte())),
+                    out = out
+                )
+            }
+            assertEquals("7 video frames (< 8 and < 250ms) stay in probe queue", 0, out.size())
+
+            // Frame #8 triggers single-track flush!
+            splicer.processChunk(
+                buildAvcNaluTag(7 * 16L, ctsMs = 0, keyframe = false, nalu = byteArrayOf(0x41, 0x07)),
+                out = out
+            )
+            val flushed = out.toByteArray()
+            assertTrue("Frame #8 must flush video-only stream immediately", flushed.isNotEmpty())
+            assertEquals("Genuine video-only stream must keep flags = 0x01", 0x01, flushed[4].toInt() and 0xFF)
+            val extracted = extractWithRealMedia3FlvExtractor(flushed)
+            assertTrue(extracted.tracksEnded)
+            assertNull(extracted.tracks[FlvConstants.TAG_AUDIO])
+            assertEquals(8, extracted.tracks[FlvConstants.TAG_VIDEO]?.sampleCount)
+        }
+
+        // 2. Short 1-frame flags = 0x01 clip reaching EOF -> flushPendingHeader(out) emits everything cleanly!
+        run {
+            val splicer = FlvTagSplicer()
+            val out = ByteArrayOutputStream()
+            val tinyClip = flvHeaderWithFlags(0x01) +
+                buildAvcSequenceHeaderTag(0L, sps, pps) +
+                buildAvcNaluTag(0L, ctsMs = 0, keyframe = true, nalu = byteArrayOf(0x65, 0x7F))
+            splicer.processChunk(tinyClip, out = out)
+            assertEquals(0, out.size())
+
+            splicer.flushPendingHeader(out)
+            val flushed = out.toByteArray()
+            val tags = assertStrictFlvBinaryFraming(flushed)
+            assertEquals(0x01, flushed[4].toInt() and 0xFF)
+            assertEquals(2, tags.size)
+
+            // Idempotent second call writes 0 extra bytes
+            val sizeBeforeSecondFlush = out.size()
+            splicer.flushPendingHeader(out)
+            assertEquals(sizeBeforeSecondFlush, out.size())
+        }
+
+        // 3. Early continuation splice while Segment-0 probe tags are still pending preserves Segment-0 tags
+        run {
+            val splicer = FlvTagSplicer()
+            val out = ByteArrayOutputStream()
+            val shortSeg0 = flvHeaderWithFlags(0x01) +
+                buildAvcSequenceHeaderTag(0L, sps, pps) +
+                buildAvcNaluTag(100L, ctsMs = 0, keyframe = true, nalu = byteArrayOf(0x65, 0x01))
+            splicer.processChunk(shortSeg0, out = out)
+            splicer.beginContinuationSegment()
+
+            val seg1 = flvHeaderWithFlags(0x01) +
+                buildAvcSequenceHeaderTag(0L, sps, pps) +
+                buildAvcNaluTag(500L, ctsMs = 0, keyframe = true, nalu = byteArrayOf(0x65, 0x02))
+            splicer.processChunk(seg1, out = out)
+
+            val tags = assertStrictFlvBinaryFraming(out.toByteArray())
+            assertEquals(listOf(0L, 100L, 500L), tags.map { it.timestampMs })
+        }
     }
 }

@@ -998,4 +998,129 @@ class SeamlessFlvRenewalDataSourceTest {
             recorder.release()
         }
     }
+
+    @Test
+    fun dataSourceAndRecorderPatchHuyaFlags0x01AndFlushShortSingleFrameEofClipsCleanly() {
+        val flags01Header = ByteBuffer.allocate(13).apply {
+            put('F'.code.toByte())
+            put('L'.code.toByte())
+            put('V'.code.toByte())
+            put(1)
+            put(1) // flags = 0x01 (video only declared)
+            putInt(9)
+            putInt(0)
+        }.array()
+
+        // 1. Short 1-frame flags=0x01 clip hitting immediate EOF in SeamlessFlvRenewalDataSource:
+        //    must flush buffered probe tags before returning RESULT_END_OF_INPUT and report exact network/demux bytes!
+        val tinyEofClip = flags01Header +
+            makeAvcTag(0L, keyframe = true, seqHeader = true) +
+            makeAvcTag(33L, keyframe = true)
+        val netBytesCounter = AtomicLong(0L)
+        val flvCounters = FlvTelemetryCounters()
+        val eofClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(tinyEofClip.toResponseBody("video/x-flv".toMediaType()))
+                    .build()
+            }
+            .build()
+
+        val ds = SeamlessFlvRenewalDataSource(
+            callFactory = eofClient,
+            initialStream = buildStream(Platform.HUYA, "https://tx.flv.huya.com/src/tiny.flv"),
+            onNetworkBytesRead = { netBytesCounter.addAndGet(it.toLong()) },
+            flvTelemetryCounters = flvCounters
+        )
+        val drainedOut = ByteArrayOutputStream()
+        try {
+            ds.open(testDataSpec())
+            val smallBuf = ByteArray(16) // deliberately tiny buffer to test multi-read draining after EOF flush!
+            while (true) {
+                val n = ds.read(smallBuf, 0, smallBuf.size)
+                if (n == C.RESULT_END_OF_INPUT) break
+                assertTrue(n > 0)
+                drainedOut.write(smallBuf, 0, n)
+            }
+        } finally {
+            ds.close()
+        }
+
+        val drainedBytes = drainedOut.toByteArray()
+        assertEquals(tinyEofClip.size, drainedBytes.size)
+        assertEquals(0x01, drainedBytes[4].toInt() and 0xFF)
+        assertEquals(tinyEofClip.size.toLong(), netBytesCounter.get())
+        assertEquals(1L, flvCounters.demuxedVideoFrames.get())
+
+        // 2. LiveStreamRecorder recording a Huya TX flags=0x01 stream WITH AAC audio patches saved .flv to flags=0x05!
+        val huyaAvClip = flags01Header +
+            makeAvcTag(0L, keyframe = true, seqHeader = true) +
+            makeFlvTag(FlvConstants.TAG_AUDIO, 0L, byteArrayOf(0xAF.toByte(), 0x00, 0x12, 0x10)) +
+            makeAvcTag(0L, keyframe = true) +
+            makeFlvTag(FlvConstants.TAG_AUDIO, 21L, byteArrayOf(0xAF.toByte(), 0x01, 0x55))
+        var recordedFile: java.io.File? = null
+        val recClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(huyaAvClip.toResponseBody("video/x-flv".toMediaType()))
+                    .build()
+            }
+            .build()
+        val recorder = LiveStreamRecorder(
+            callFactory = recClient,
+            sinkFactory = { fileName, _ ->
+                val f = java.io.File(tempFolder.root, fileName)
+                recordedFile = f
+                val fos = java.io.FileOutputStream(f)
+                object : io.github.kasuganobot.stream.recorder.RecordingOutputSink {
+                    override val fileName: String = fileName
+                    override val uriString: String = f.toURI().toString()
+                    override val filePath: String = f.absolutePath
+                    override val outputStream: java.io.OutputStream = fos
+                    override fun finalizeSink(sizeBytes: Long, durationSec: Long) {
+                        try {
+                            fos.close()
+                        } catch (_: Throwable) {
+                        }
+                    }
+                    override fun discardSink() {
+                        try {
+                            fos.close()
+                        } catch (_: Throwable) {
+                        }
+                        f.delete()
+                    }
+                }
+            }
+        )
+        try {
+            recorder.startRecording(
+                room = io.github.kasuganobot.stream.core.model.LiveRoom(
+                    platform = Platform.HUYA,
+                    roomId = "60066",
+                    title = "Huya TX Audio Fix",
+                    streamerName = "Tester"
+                ),
+                stream = buildStream(Platform.HUYA, "https://tx.flv.huya.com/src/60066.flv")
+            )
+            val deadline = System.currentTimeMillis() + 3_000L
+            while (recorder.isRecording && System.currentTimeMillis() < deadline) {
+                Thread.sleep(20L)
+            }
+            val saved = recorder.stopRecording()
+            assertTrue(saved != null && saved.sizeBytes > 0L)
+            val savedBytes = recordedFile!!.readBytes()
+            assertEquals("Recorded Huya .flv header byte 4 MUST be patched to 0x05", 0x05, savedBytes[4].toInt() and 0xFF)
+        } finally {
+            recorder.release()
+        }
+    }
 }
