@@ -1,12 +1,12 @@
 # PureStream (`流光直播`) 架构设计与 2026 协议工程白皮书
 
-本文档深入阐述 **PureStream (`流光直播`)** 的整体分层架构、统一跨平台抽象契约、2026 年国内三大直播平台（哔哩哔哩、虎牙、斗鱼）核心协议突破、Media3 软硬解自适应与 FLV 标签级无缝续期管线、120Hz LTPO 高刷零 CPU 空闲休眠弹幕引擎，以及崩溃安全直播录像与公私仓通用自更新机制。
+本文档深入阐述 **PureStream (`流光直播`)** 的整体分层架构、统一跨平台抽象契约、2026 年国内五大直播平台（哔哩哔哩、虎牙、斗鱼、抖音、快手）核心协议突破、Media3 软硬解自适应与 FLV 标签级无缝续期管线、120Hz LTPO 高刷零 CPU 空闲休眠精灵弹幕引擎，以及崩溃安全直播录像与公私仓通用自更新机制。
 
 ---
 
 ## 1. 总体分层与模块化架构
 
-PureStream 面向 **Android 17 (API 37.2)** 原生构建，采用 **纯 Kotlin + Jetpack Compose (Material 3 Expressive 1.5.0) + Media3 (1.11.1) + OkHttp (5.5.1)** 单模块多包（Clean Package Boundaries）架构。全工程摒弃反射式依赖注入框架与笨重的嵌入式 JS/FFmpeg 原生动态库，使开启 R8 资源压缩与代码混淆后的 V3 签名 Release APK 体积控制在 **~8.6 MB**，并原生满足 Android 17 **16 KB 内存页对齐 (`useLegacyPackaging = false`)** 规范。
+PureStream 面向 **Android 17 (API 37.2)** 原生构建，采用 **纯 Kotlin + Jetpack Compose (Material 3 Expressive 1.5.0) + Media3 (1.11.1) + OkHttp (5.5.1)** 单模块多包（Clean Package Boundaries）架构。全工程摒弃反射式依赖注入框架、笨重的嵌入式 JS 引擎（QuickJS / V8）、重型 Protobuf 运行库与 FFmpeg 原生动态库，使开启 R8 资源压缩与代码混淆后的五平台 V3 签名 Release APK 体积严格控制在 **~6.1 MB**，并原生满足 Android 17 **16 KB 内存页对齐 (`useLegacyPackaging = false`)** 规范。
 
 ```mermaid
 flowchart TD
@@ -23,13 +23,16 @@ flowchart TD
     subgraph Core["核心领域与网络基础设施 (core/)"]
         Registry["LivePlatformRegistry\n并发聚合 / 全网搜索 / Semaphore(6) 状态刷新"]
         Contracts["LivePlatformExtractor / QrLoginCapable\nDanmakuClient / PlatformAuthStore"]
-        Net["NetworkClientFactory\napiClient + legacyCdnStreamClient (*.edgesrv.com)"]
+        Proto["ProtoWireCodec\n零依赖零拷贝二进制 Protobuf 编解码"]
+        Net["NetworkClientFactory\napiClient + flvStreamClient (HTTP/1.1)"]
     end
 
-    subgraph Platforms["2026 三大直播平台协议层 (platform/)"]
+    subgraph Platforms["2026 五大直播平台协议层 (platform/)"]
         Bili["bilibili/\nWBI + w_webid 令牌绑定\n16-Byte Brotli/Zlib WS 弹幕"]
-        Huya["huya/\n纯 Kotlin Tars/TUP3 编解码\nWUP getCdnTokenInfoEx 防断流重签"]
+        Huya["huya/\n纯 Kotlin Tars/TUP3 编解码\nWUP getCdnTokenInfoEx + UDB 扫码"]
         Douyu["douyu/\n零 JS 白盒密钥 MD5 链 + Cookie 净化\nRaw-TCP STT 二进制弹幕"]
+        Douyin["douyin/\n零 JS 国密 SM3 ABogusV2 + H5 reflow\n40行签名 Protobuf WS + 官方扫码"]
+        Kuaishou["kuaishou/\n平衡括号 SSR + 防频控访客会话\nAES/HTTP 双引擎弹幕 + 长轮询扫码"]
     end
 
     subgraph Media["多媒体播放、120Hz 弹幕与录像引擎"]
@@ -58,9 +61,15 @@ flowchart TD
     Contracts <|.. Bili
     Contracts <|.. Huya
     Contracts <|.. Douyu
+    Contracts <|.. Douyin
+    Contracts <|.. Kuaishou
+    Douyin --> Proto
+    Kuaishou --> Proto
     Bili --> Net
     Huya --> Net
     Douyu --> Net
+    Douyin --> Net
+    Kuaishou --> Net
     Player --> Net
     Recorder --> Net
     Updater --> Net
@@ -70,10 +79,12 @@ flowchart TD
 
 | 包路径 | 核心职责 |
 | :--- | :--- |
-| `core.model` / `core.platform` / `core.network` | 平台无关领域模型 (`LiveRoom`, `PlayableStream`, `DanmakuMessage`)、统一解析器与弹幕接口、`LivePlatformRegistry` 并发编排器、智能 TLS 路由 `NetworkClientFactory`。 |
+| `core.model` / `core.platform` / `core.proto` / `core.network` | 平台无关领域模型与五平台短链口令解析器 (`LiveModels`)、统一解析器与弹幕接口、`ProtoWireCodec` 零依赖二进制 Protobuf 编解码器、`LivePlatformRegistry` 并发编排器、智能 HTTP/1.1 与双栈 TLS 路由 `NetworkClientFactory`。 |
 | `platform.bilibili` | B 站 `buvid3/4` 自举、动态 WBI 签名、`w_webid` JWT `buvid` 对齐、骨干 CDN 优选、Web 扫码登录、16 字节大端 Brotli/Zlib WebSocket 弹幕客户端。 |
-| `platform.huya` | 零依赖纯 Kotlin JCE/Tars 全类型编解码器、TUP3 WUP `getCdnTokenInfoEx` 权威流令牌签发与 `hysdk-m` 移动降级重签、64 位 `lChannelId` Tars WebSocket 弹幕。 |
-| `platform.douyu` | 零 JS 2026 白盒密钥迭代 MD5 签名链、H5 Cookie 严格卫生隔离、单请求多码率解析与 `wxapp` 兜底、原生 TCP `danmuproxy` 小端 STT 弹幕引擎。 |
+| `platform.huya` | 零依赖纯 Kotlin JCE/Tars 全类型编解码器、TUP3 WUP `getCdnTokenInfoEx` 24h 权威流令牌签发、UDB 官方扫码登录、64 位 `lChannelId` Tars WebSocket 弹幕。 |
+| `platform.douyu` | 零 JS 2026 白盒密钥迭代 MD5 签名链、H5 Cookie 严格卫生隔离、单请求多码率解析与 `scdn*` P2P 驱逐、原生 TCP `danmuproxy` 小端 STT 弹幕引擎。 |
+| `platform.douyin` | 零 JS 国密 SM3 + 降序乘法 RC4 `ABogusV2` (`dhzx`)、`ttwid` 自举、`web/enter` + 零 Cookie H5 `reflow/info` 双通道解析、虚标画质去重、40 行纯算法签名 Protobuf WebSocket 弹幕与 `login.douyin.com` P-256 官方纯 HTTP 扫码登录。 |
+| `platform.kuaishou` | 引号感知平衡括号 `__INITIAL_STATE__` 词法器、防频控单次访问 30 分钟访客 `did` 复用与 1.2s SSR 节流、最高 8M H.264 多 CDN + 网宿 HLS `sidc` 修复、WebSocket Protobuf（含 AES-128-CBC）+ 移动增量 Feed 双引擎弹幕与 `id.kuaishou.com` 4s 长轮询官方扫码登录。 |
 | `player` | Media3 `StreamPlayerController`、软硬解动态选择器 `AdaptiveDecodeCodecSelector`、进程内 FLV 关键帧拼接续期数据源 `SeamlessFlvRenewalDataSource` + `FlvTagSplicer`、`LiveVideoSurface`。 |
 | `danmaku` | 120Hz `withFrameNanos` 高刷渲染层 `DanmakuStage`、LRU 字形测量缓存、追尾防碰撞运动学分配器 `DanmakuLaneAllocator`、空闲零 CPU 挂起唤醒通道。 |
 | `recorder` | 支持 HTTP-FLV 跨 290s 续期无缝拼接与 HLS (`.m3u8` MPEG-TS / `#EXT-X-MAP` fMP4) 的崩溃安全录像器 `LiveStreamRecorder`。 |
@@ -121,7 +132,7 @@ interface DanmakuClient {
 
 ---
 
-## 3. 2026 三大直播平台协议工程深度解析
+## 3. 2026 五大直播平台协议工程深度解析
 
 ### 3.1 哔哩哔哩 (`platform.bilibili`)：WBI / `w_webid` 令牌绑定与 16 字节 Brotli 子包遍历
 
@@ -203,6 +214,40 @@ interface DanmakuClient {
   `[0..3] uint32 LE (packetLen = utf8Body.size + 9)` + `[4..7] uint32 LE (重复 packetLen)` + `[8..9] uint16 LE (msgType: 689 客户端 / 690 服务端)` + `[10] encrypt(0)` + `[11] reserved(0)` + `[12..N-2] UTF-8 字节串` + `[N-1] 0x00`。帧长严格按 **UTF-8 字节长度**而非 `String.length` 计算，支持含中文昵称/载荷的 TCP 粘包与任意字节切片流式拆包。
 - **反转义顺序不变量**：编码时先 `@ -> @A` 再 `/ -> @S`；解码时**必须先执行 `@S -> /` 再执行 `@A -> @`**，确保字面量 `@S`（编码为 `@AS`）正确还原为 `@S` 而非被误切分为 `/`。
 - **双心跳保活与 7 色调色盘**：进房发送 `type@=loginreq/roomid@=$realRoomId/` 与 `type@=joingroup/rid@=$realRoomId/gid@=-9999/`（海量弹幕组）；维持 45 秒周期 `type@=mrkl/` 定时心跳，并在收到服务端 `pingreq` 时立即同步回复 `mrkl`；将 `col=1..7` 精确映射为斗鱼官方 7 色 RGB，未指定或 `0` 默认映射为纯白 `#FFFFFF`。
+
+---
+
+### 3.4 抖音直播 (`platform.douyin`)：零 JS 国密 SM3 `ABogusV2`、H5 登录墙穿透与 40 行纯算法 Protobuf 弹幕
+
+#### (1) 零 JS `ABogusV2` (`bdms.js v1.0.1.19-fix.01`, `salt="dhzx"`) 与 `ttwid` 自举 (`DouyinCrypto` & `DouyinCookieHelper`)
+- **轻量 `ttwid` 自举**：弃用 2026 年返回 HTTP 404 的 `HEAD live.douyin.com`，改用 `POST https://ttwid.bytedance.com/ttwid/union/register/`（~80ms 返回 `Set-Cookie: ttwid=...`，内存缓存 30 分钟）。
+- **纯 Kotlin `ABogusV2`**：2026 年 `/webcast/room/web/enter/` 已拒绝旧版 `v1` (`salt="cus"`) 签名并返回 0 字节空响应。`DouyinCrypto` 纯 Kotlin 零依赖实现 256 位国密 **SM3 (`GB/T 32905-2016`)**、降序 S 盒（`box[255-i] = i`）乘法 KSA 变体 RC4 与双自定义字母表 Base64，按主机画像（`live.douyin.com`/`login.douyin.com` `pageId=6241, minor=14`；`www.douyin.com` 搜索 `pageId=11881, minor=8`）打包 50 字节标量帧与 3-to-4 噪声掩码扩张，零 JS 引擎通过全站接口校验。
+
+#### (2) `web_rid` / 19 位 `room_id` 双轨建模、H5 `reflow` 登录墙穿透与 Media3 编码守卫 (`DouyinExtractor`)
+- **永久号与场次号分离**：将永久主播号 `web_rid`（8–16 位）存为 `LiveRoom.roomId`（保证关注书签跨场次永久有效），将单场直播 19 位 `id_str` 存为 `LiveRoom.realRoomId`；原生支持 `v.douyin.com/*` 短链多跳重定向解析。
+- **零 Cookie H5 登录墙穿透**：当网页端 `/webcast/room/web/enter/` 触发 `enter_mode == 1` 登录墙仅返回 `user.sec_uid` 时，自动无缝回退至移动端 `GET https://webcast.amemv.com/webcast/room/reflow/info/`（无需 Cookie 与 `a_bogus`），直接提取高达 20Mbps 原画流；同时校验 `status == 2 && finish_time <= 0` 并剔除 `rtm_expr_tag=reflow_room_info` 关播垫片流。
+- **游客虚标原画去重与 Media3 编码路由**：按 `unique_id` 档位后缀由低 `level` 向高 `level` 升序去重，剔除游客模式下指向同一 `_hd` 流的虚标 `origin`；针对 Media3 `FlvExtractor` 仅支持 AVC (`codecId=7`) 的特性，对 AVC 档位优先暴露主/备 HTTP-FLV 低延迟流，对 HEVC (`h265`) 档位自动仅暴露 `.m3u8` HLS 流。
+
+#### (3) 40 行纯算法 WebSocket `signature`、Protobuf 弹幕与 `login.douyin.com` 官方扫码 (`DouyinDanmakuClient` & `DouyinQrLoginClient`)
+- **40 行纯算法 WebSocket 签名**：以双次原始字节 MD5（`MD5(MD5_raw16(tpl))`）末 2 字节构造 10 字节异或校验帧，经单字节密钥标准 RC4 与 16 字符自定义 Base64 生成 `signature`，彻底替代传统客户端 630KB `webmssdk.js`；优先通过 `/webcast/im/fetch/` 动态发现节点并在 2026 活跃集群 `webcast5-ws-web-lf/hl` 与 `webcast3-ws-web-lq/lf` 间自动容灾（剔除 TLS 握手机制失效的 `webcast100`）。
+- **零拷贝 `ProtoWireCodec` 解包与 `needAck` 闭环**：基于共享 `ProtoWireReader.readSlice()` 零中间数组分配解包 GZIP `PushFrame -> Response -> Message`，收到 `needAck == true` 立即回传 `ack` 帧并维持 10s `hb` (`3A 02 68 62`) 心跳；精准读取 `WebcastRoomUserSeqMessage` 字段 `3` (`total` 实时并发在线) 而非字段 `7` (`totalUser` 累计场观)，杜绝人气值 15 倍跳变。
+- **纯 HTTP 官方扫码登录**：对接字节跳动 Passport 源站 `https://login.douyin.com/passport/web/get_qrcode/` 与 `check_qrconnect/`，使用临时生成的 NIST P-256 (`secp256r1`) 非压缩公钥构造 `bd-ticket-guard-ree-public-key`，配合 UTC 正午 HKDF/HMAC-SHA256 `x-tt-passport-aid-sign` 与 `ABogusV2`，无需任何浏览器环境即可完成官方二维码申请与跨站 `sessionid`/`sid_tt` 收割。
+
+---
+
+### 3.5 快手直播 (`platform.kuaishou`)：防频控 SSR 解析、双引擎弹幕与长轮询官方扫码
+
+#### (1) 零配额损耗目录请求、单次访问访客会话与平衡括号词法器 (`KuaishouExtractor` & `KuaishouInitialStateParser`)
+- **防 `errorType=2` 频控体系**：公开接口（`home/list`、`category/data`、`gameboard/list`、`non-gameboard/list`、`search/author`）全程不携带访客 Cookie；首次访问 `/u/<principalId>` 单次请求同时直接解析 `playUrls` 并缓存 `Set-Cookie`（`did=web_<32hex>` 等）30 分钟，配合 1.2s SSR 节流锁与 5s 快照复用，彻底根治传统双次请求触发的「请求过快」拦截；对 `>= 7` 位 ID 的娱乐/才艺分区（`non-gameboard/list`）自动维护跨页 `cursor` 游标实现零重叠翻页。
+- **引号感知平衡括号词法器**：弃用会在含 `;` 标题处截断且会破坏 `"https://.../undefined"` URL 的正则替换，通过单遍状态机追踪引号与转义符精准切出 `window.__INITIAL_STATE__`，仅在字符串字面量外部结合标识符边界将裸 `undefined` 转为 `null`。
+- **H.264 多 CDN 优选、网宿 HLS 畸形参数修复与 `wsTime` 签发时戳过滤**：严格选用标准 AVC (`codecId=7`) 的 `playUrls.h264` 多码率流（访客直达 8000kbps `蓝光 质臻`）加 `hlsPlayUrl` 备线（规避非标 `codecId=12` `playUrls.hevc` FLV）；自动剥离快手 SSR 在 `&sidc=<digits>` 后直接粘连的 `tsc=origin` 尾缀（修复网宿 HLS HTTP 403），并通过未来时间窗 `[now + 60s, now + 30d]` 过滤网宿 `wsTime` 签发时戳，杜绝播放器与录像器误判过期触发循环重连。
+
+#### (2) WebSocket Protobuf（含 AES-128-CBC）+ 移动增量 HTTP Feed 双引擎弹幕 (`KuaishouDanmakuClient`)
+- **引擎 A（已登录 WebSocket 二进制 Protobuf）**：获取 `websocketinfo` 令牌后发送 `CSWebEnterRoom (200)` 与动态周期 `CSWebHeartbeat (1)`，完整支持 `SocketMessage` 的 `NONE (1)`、`GZIP (2)` 以及 2026 线上 `AES (3)`（`AES/CBC/PKCS5Padding` 解密）三种压缩加密模式，实时消费 `SC_FEED_PUSH (310)` 与 `SC_WEB_COMMENT_FEED (111)`。
+- **引擎 B（访客与风控无缝回退 —— 移动端增量 HTTP Feed）**：针对快手 2026 年对未登录访客封锁 `websocketinfo` (`result: 2`) 的限制，自动切换至 `livev.m.chenzhongtech.com/wap/live/feed`（含 `m.gifshow.com` 容灾），自动剥离多达 3 层嵌套 JSON 字符串包装并通过 256 槽位 FIFO 环形集去重，实现零登录实时弹幕与在线人数同步。
+
+#### (3) `id.kuaishou.com` 4 秒长轮询切片官方扫码登录 (`KuaishouQrLoginClient`)
+- 对接 `https://id.kuaishou.com/rest/c/infra/ks/qr/start`（免签名获取官方二维码），针对 `qr/scanResult` 与 `qr/acceptResult` 服务端挂起长轮询特性采用独立 `4s` `callTimeout/readTimeout` 客户端切片，将单次轮询超时精准映射为 `WaitingScan` / `ScannedWaitingConfirm` 状态；手机确认后自动执行 `qr/callback` 与双跳 `passToken -> /rest/infra/sts` 跨站交换，落盘完整 `kuaishou.live.web_st` / `kuaishou.live.web_ph` / `passToken` 凭证。
 
 ---
 
