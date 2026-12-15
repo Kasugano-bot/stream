@@ -363,6 +363,21 @@ private data class GestureHudState(
     val fraction: Float
 )
 
+/**
+ * Checks whether this [LiveRoom] corresponds to the navigation route arguments ([routePlatform], [routeRoomId]),
+ * accounting for:
+ * - permanent `roomId` (`web_rid` / `principalId`) and `realRoomId`,
+ * - short-link / share-token aliases stored in `extraData["requestedRoomId"]` (`v.douyin.com:*`, `v.kuaishou.com:*`, `ks_f:*`, `reflow:*`),
+ * - case-insensitive Kuaishou `principalId` / custom room slugs.
+ */
+fun LiveRoom.matchesRouteRoomId(routePlatform: Platform, routeRoomId: String): Boolean {
+    val target = routeRoomId.trim()
+    if (target.isEmpty() || platform != routePlatform) return false
+    return roomId.equals(target, ignoreCase = true) ||
+        realRoomId.equals(target, ignoreCase = true) ||
+        extraData["requestedRoomId"]?.equals(target, ignoreCase = true) == true
+}
+
 @OptIn(ExperimentalAnimationApi::class)
 @Composable
 fun LiveRoomScreen(
@@ -389,8 +404,14 @@ fun LiveRoomScreen(
 
     val currentRoomKey = "${platform.id}:$roomId"
     val followedEntry = remember(followedRooms, currentRoomKey, liveState.room) {
-        val activeKey = liveState.room?.uniqueKey ?: currentRoomKey
-        followedRooms.firstOrNull { it.uniqueKey == activeKey || (it.platform == platform && it.roomId == roomId) }
+        val activeRoom = liveState.room?.takeIf { it.matchesRouteRoomId(platform, roomId) }
+        followedRooms.firstOrNull { saved ->
+            saved.matchesRouteRoomId(platform, roomId) ||
+                (activeRoom != null && (
+                    saved.matchesRouteRoomId(activeRoom.platform, activeRoom.roomId) ||
+                        saved.matchesRouteRoomId(activeRoom.platform, activeRoom.realRoomId)
+                    ))
+        }
     }
     val isFollowed = followedEntry != null
     val isPinned = followedEntry?.isPinned == true
@@ -402,10 +423,7 @@ fun LiveRoomScreen(
                 val activity = context.findActivity()
                 if (activity?.isChangingConfigurations != true) {
                     val active = bridge.liveRoomState.value.room
-                    if (active != null &&
-                        active.platform == platform &&
-                        (active.roomId == roomId || active.realRoomId == roomId)
-                    ) {
+                    if (active != null && active.matchesRouteRoomId(platform, roomId)) {
                         bridge.closeLiveRoom()
                     }
                 }
@@ -421,7 +439,7 @@ fun LiveRoomScreen(
     LaunchedEffect(platform, roomId) {
         if (!isExitingRoom && !isTransitionExiting) {
             val opened = liveState.room
-            if (opened == null || opened.platform != platform || (opened.roomId != roomId && opened.realRoomId != roomId)) {
+            if (opened == null || !opened.matchesRouteRoomId(platform, roomId)) {
                 bridge.openLiveRoom(platform = platform, roomId = roomId)
             }
         }

@@ -227,7 +227,7 @@ fun SearchAndDirectJumpScreen(
                 onValueChange = { query = it },
                 placeholder = {
                     Text(
-                        text = "主播名 / 房间号 / 直播链接 (如 b站 6)",
+                        text = "主播名 / 房间号 / 分享直播链接",
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -342,15 +342,19 @@ fun SearchAndDirectJumpScreen(
                                     Text(
                                         text = "识别到直播间链接 / 指令",
                                         style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                                 Spacer(Modifier.height(2.dp))
                                 Text(
-                                    text = "直达直播间 #${target.roomId}",
+                                    text = formatDirectJumpTargetTitle(target),
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.onSurface
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
@@ -378,7 +382,7 @@ fun SearchAndDirectJumpScreen(
             }
         }
 
-        // 2. Pure Room Number / Slug Quick Action Chips: B站 / 虎牙 / 斗鱼
+        // 2. Pure Room Number / Slug Quick Action Chips: B站 / 虎牙 / 斗鱼 / 抖音 / 快手
         AnimatedVisibility(visible = candidatePureRoomId != null) {
             candidatePureRoomId?.let { roomSlug ->
                 Surface(
@@ -543,9 +547,9 @@ fun SearchAndDirectJumpScreen(
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = "1. 粘贴直播链接：live.bilibili.com/6、huya.com/lpl、douyu.com/9999\n" +
-                                    "2. 平台前缀 + 房间号：b站 6、虎牙 lpl、斗鱼 9999\n" +
-                                    "3. 关键词并发搜索：同时检索 B站 · 虎牙 · 斗鱼 全网主播",
+                                text = "1. 粘贴直播链接或分享口令：live.bilibili.com/6、huya.com/lpl、douyu.com/9999、live.douyin.com/... (或 v.douyin.com/...)、live.kuaishou.com/u/... (或 v.kuaishou.com/...)\n" +
+                                    "2. 平台前缀 + 房间号：b站 6、虎牙 lpl、斗鱼 9999、抖音 <房间号>、快手 <ID>\n" +
+                                    "3. 关键词并发搜索：同时检索 B站 · 虎牙 · 斗鱼 · 抖音 · 快手 全网主播",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -617,7 +621,7 @@ fun SearchAndDirectJumpScreen(
                         ) {
                             LoadingIndicator()
                             Text(
-                                text = "正在并发检索 B站 · 虎牙 · 斗鱼...",
+                                text = "正在并发检索 B站 · 虎牙 · 斗鱼 · 抖音 · 快手...",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -701,5 +705,21 @@ fun SearchAndDirectJumpScreen(
             onToggleFollow = { bridge.toggleFollow(target) },
             onTogglePin = { bridge.togglePinRoom(target.platform, target.roomId) }
         )
+    }
+}
+
+internal fun formatDirectJumpTargetTitle(target: DirectRoomTarget): String {
+    val id = target.roomId.trim()
+    return when {
+        id.startsWith("reflow:", ignoreCase = true) -> {
+            val reflowRoomId = id.substringAfter(':').substringBefore(':')
+            "直达分享直播间 ($reflowRoomId)"
+        }
+        id.startsWith("v.douyin.com:", ignoreCase = true) ||
+            id.startsWith("v.kuaishou.com:", ignoreCase = true) ||
+            id.startsWith("ks_f:", ignoreCase = true) -> {
+            "直达分享直播间 (${id.substringAfter(':')})"
+        }
+        else -> "直达直播间 #$id"
     }
 }

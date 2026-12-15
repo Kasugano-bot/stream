@@ -157,8 +157,8 @@ object QrCodeGenerator {
     }
 
     /**
-     * Renders either an official server-issued `"data:image/png;base64,..."` PNG QR image (Huya UDB)
-     * or a ZXing-encoded QR matrix for URL strings (Bilibili & Douyu).
+     * Renders either an official server-issued `"data:image/png;base64,..."` PNG QR image (Huya / Douyin / Kuaishou)
+     * or a ZXing-encoded QR matrix for URL strings (Bilibili / Douyu / Kuaishou).
      */
     fun resolveQrImageBitmap(qrContentUrl: String, sizePx: Int = 512): ImageBitmap {
         if (isBase64PngDataUri(qrContentUrl)) {
@@ -225,8 +225,27 @@ object PlatformWebLoginHelper {
         )
     }
 
+    fun appClientNameFor(platform: Platform): String = when (platform) {
+        Platform.BILIBILI -> "哔哩哔哩"
+        Platform.HUYA -> "虎牙直播"
+        Platform.DOUYU -> "斗鱼直播"
+        Platform.DOUYIN -> "抖音"
+        Platform.KUAISHOU -> "快手"
+    }
+
     /**
-     * Deduplicates and merges raw cookie strings across subdomains into a clean `k1=v1; k2=v2` header.
+     * Keeps standard `http`/`https` navigation inside WebView while blocking custom App-jump schemes
+     * (`snssdk1128://`, `aweme://`, `kwai://`, `ksnebula://`, `bilibili://`, etc.).
+     */
+    fun shouldBlockNavigationScheme(scheme: String?): Boolean {
+        val normalized = scheme?.trim()?.lowercase().orEmpty()
+        return normalized != "http" && normalized != "https"
+    }
+
+    /**
+     * Deduplicates and merges raw cookie strings across subdomains into a clean `k1=v1; k2=v2` header,
+     * ignoring blank or `"deleted"` placeholder values so logout tombstones on secondary domains
+     * do not overwrite valid credentials.
      */
     fun mergeCookieStrings(rawCookies: Iterable<String?>): String {
         val map = LinkedHashMap<String, String>()
@@ -238,7 +257,7 @@ object PlatformWebLoginHelper {
                 if (eq > 0) {
                     val key = trimmed.substring(0, eq).trim()
                     val value = trimmed.substring(eq + 1).trim()
-                    if (key.isNotEmpty() && value.isNotEmpty()) {
+                    if (key.isNotEmpty() && isValidCookieValue(value)) {
                         map[key] = value
                     }
                 }
@@ -248,17 +267,28 @@ object PlatformWebLoginHelper {
     }
 
     /**
-     * Checks whether extracted cookie string contains authenticated session credentials for [platform].
+     * Checks whether extracted cookie string contains authenticated session credentials for [platform],
+     * ignoring empty or `"deleted"` values.
      */
     fun hasAuthenticatedToken(platform: Platform, cookie: String): Boolean {
         if (cookie.isBlank()) return false
         return when (platform) {
-            Platform.BILIBILI -> cookie.contains("SESSDATA=") && cookie.contains("DedeUserID=")
+            Platform.BILIBILI ->
+                hasNonEmptyCookieKey(cookie, "SESSDATA") && hasNonEmptyCookieKey(cookie, "DedeUserID")
             Platform.HUYA -> HuyaCookieHelper.hasAuthenticatedToken(cookie)
-            Platform.DOUYU -> cookie.contains("acf_auth=") || cookie.contains("acf_uid=") || cookie.contains("wan_auth37wan=")
-            Platform.DOUYIN -> hasNonEmptyCookieKey(cookie, "sessionid", "sessionid_ss", "sid_tt")
-            Platform.KUAISHOU -> hasNonEmptyCookieKey(cookie, "kuaishou.live.web_st", "passToken")
+            Platform.DOUYU ->
+                hasNonEmptyCookieKey(cookie, "acf_auth", "acf_uid", "wan_auth37wan")
+            Platform.DOUYIN ->
+                hasNonEmptyCookieKey(cookie, "sessionid", "sessionid_ss", "sid_tt") ||
+                    (hasNonEmptyCookieKey(cookie, "uid_tt") && hasNonEmptyCookieKey(cookie, "sid_guard"))
+            Platform.KUAISHOU ->
+                hasNonEmptyCookieKey(cookie, "kuaishou.live.web_st", "passToken")
         }
+    }
+
+    private fun isValidCookieValue(rawValue: String): Boolean {
+        val unquoted = rawValue.trim().trim('"')
+        return unquoted.isNotEmpty() && !unquoted.equals("deleted", ignoreCase = true)
     }
 
     private fun hasNonEmptyCookieKey(cookie: String, vararg keys: String): Boolean {
@@ -268,7 +298,7 @@ object PlatformWebLoginHelper {
             if (eq > 0) {
                 val k = trimmed.substring(0, eq).trim()
                 val v = trimmed.substring(eq + 1).trim()
-                if (v.isNotEmpty() && keys.any { it.equals(k, ignoreCase = true) }) {
+                if (isValidCookieValue(v) && keys.any { it.equals(k, ignoreCase = true) }) {
                     return true
                 }
             }
@@ -422,6 +452,7 @@ private fun QrCodeLoginSection(
     bridge: StreamUiBridge,
     onLoginSuccess: (String) -> Unit
 ) {
+    val appClientName = remember(platform) { PlatformWebLoginHelper.appClientNameFor(platform) }
     var session by remember { mutableStateOf<QrLoginSession?>(null) }
     var qrBitmap by remember { mutableStateOf<ImageBitmap?>(null) }
     var isLoadingQr by remember { mutableStateOf(false) }
@@ -446,7 +477,7 @@ private fun QrCodeLoginSection(
                 if (bmp != null) {
                     session = created
                     qrBitmap = bmp
-                    statusText = "请打开${platform.displayName}手机客户端扫码登录"
+                    statusText = "请使用${appClientName} App 扫描二维码登录"
                 } else {
                     isExpiredOrError = true
                     statusText = "生成二维码图像失败，请点击刷新重试"
@@ -469,7 +500,7 @@ private fun QrCodeLoginSection(
                 onSuccess = { poll ->
                     when (poll) {
                         QrPollStatus.WaitingScan -> {
-                            statusText = "等待扫码中 · 请使用${platform.displayName} App 扫描二维码"
+                            statusText = "等待扫码中 · 请使用${appClientName} App 扫描二维码"
                         }
                         QrPollStatus.ScannedWaitingConfirm -> {
                             statusText = "已扫码！请在手机上点击「确认登录」"
@@ -665,6 +696,7 @@ private fun WebViewCookieLoginSection(
                         settings.apply {
                             javaScriptEnabled = true
                             domStorageEnabled = true
+                            javaScriptCanOpenWindowsAutomatically = true
                             useWideViewPort = true
                             loadWithOverviewMode = true
                             setSupportZoom(true)
@@ -685,9 +717,8 @@ private fun WebViewCookieLoginSection(
                                 view: WebView?,
                                 request: WebResourceRequest?
                             ): Boolean {
-                                val scheme = request?.url?.scheme?.lowercase().orEmpty()
                                 // Keep http/https inside WebView; block custom app-jump schemes
-                                return scheme != "http" && scheme != "https"
+                                return PlatformWebLoginHelper.shouldBlockNavigationScheme(request?.url?.scheme)
                             }
 
                             override fun onPageFinished(view: WebView?, url: String?) {

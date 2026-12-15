@@ -43,7 +43,7 @@
                 <data android:mimeType="text/plain" />
             </intent-filter>
 
-            <!-- Open Bilibili, Huya, and Douyu live URLs directly -->
+            <!-- Open Bilibili, Huya, Douyu, Douyin, and Kuaishou live URLs directly -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -54,6 +54,16 @@
                 <data android:scheme="https" android:host="m.huya.com" />
                 <data android:scheme="https" android:host="www.douyu.com" />
                 <data android:scheme="https" android:host="m.douyu.com" />
+                <data android:scheme="https" android:host="live.douyin.com" />
+                <data android:scheme="http" android:host="live.douyin.com" />
+                <data android:scheme="https" android:host="v.douyin.com" />
+                <data android:scheme="http" android:host="v.douyin.com" />
+                <data android:scheme="https" android:host="www.iesdouyin.com" />
+                <data android:scheme="http" android:host="www.iesdouyin.com" />
+                <data android:scheme="https" android:host="live.kuaishou.com" />
+                <data android:scheme="http" android:host="live.kuaishou.com" />
+                <data android:scheme="https" android:host="v.kuaishou.com" />
+                <data android:scheme="http" android:host="v.kuaishou.com" />
             </intent-filter>
         </activity>
 

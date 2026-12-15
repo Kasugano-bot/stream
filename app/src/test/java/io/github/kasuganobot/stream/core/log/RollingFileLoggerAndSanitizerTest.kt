@@ -92,6 +92,78 @@ class RollingFileLoggerAndSanitizerTest {
     }
 
     @Test
+    fun `LogSanitizer redacts Douyin and Kuaishou cookies, auth headers, JSON tokens, and anti-hotlink URL signatures`() {
+        val rawFivePlatformSecrets = """
+            DouyinHeaders:
+            x-tt-passport-aid-sign: dy_passport_aid_secret_8899
+            x-tt-passport-csrf-token: dy_header_csrf_secret_7766
+            DouyinCookie: ttwid=1%7Cpublic_ttwid_ok; sessionid=dy_sess_secret_111; sid_tt=dy_sid_secret_222; passport_csrf_token=dy_csrf_secret_333
+            KuaishouCookie: did=web_public_did_ok; passToken=ks_pass_secret_444; kuaishou.live.web_st=ks_web_st_secret_555; kuaishou.live.web_ph=ks_web_ph_secret_666
+            KuaishouQr: qrLoginToken=ks_qr_login_tok_777&qrLoginSignature=ks_qr_sig_888
+            JsonPayload: {"sessionid": "json_dy_sess_999", "kuaishou.live.web_st": "json_ks_st_000", "qrLoginToken": "json_ks_qr_123", "web_rid": "954422906607"}
+        """.trimIndent()
+
+        val scrubbed = LogSanitizer.sanitize(rawFivePlatformSecrets)
+
+        // Zero raw Douyin or Kuaishou credentials may survive
+        assertFalse(scrubbed.contains("dy_passport_aid_secret_8899"))
+        assertFalse(scrubbed.contains("dy_header_csrf_secret_7766"))
+        assertFalse(scrubbed.contains("dy_sess_secret_111"))
+        assertFalse(scrubbed.contains("dy_sid_secret_222"))
+        assertFalse(scrubbed.contains("dy_csrf_secret_333"))
+        assertFalse(scrubbed.contains("ks_pass_secret_444"))
+        assertFalse(scrubbed.contains("ks_web_st_secret_555"))
+        assertFalse(scrubbed.contains("ks_web_ph_secret_666"))
+        assertFalse(scrubbed.contains("ks_qr_login_tok_777"))
+        assertFalse(scrubbed.contains("ks_qr_sig_888"))
+        assertFalse(scrubbed.contains("json_dy_sess_999"))
+        assertFalse(scrubbed.contains("json_ks_st_000"))
+        assertFalse(scrubbed.contains("json_ks_qr_123"))
+
+        // Safe diagnostic identifiers & redaction markers remain intact
+        assertTrue(scrubbed.contains("x-tt-passport-aid-sign: ***"))
+        assertTrue(scrubbed.contains("ttwid=1%7Cpublic_ttwid_ok"))
+        assertTrue(scrubbed.contains("sessionid=***"))
+        assertTrue(scrubbed.contains("sid_tt=***"))
+        assertTrue(scrubbed.contains("passport_csrf_token=***"))
+        assertTrue(scrubbed.contains("did=web_public_did_ok"))
+        assertTrue(scrubbed.contains("passToken=***"))
+        assertTrue(scrubbed.contains("kuaishou.live.web_st=***"))
+        assertTrue(scrubbed.contains("kuaishou.live.web_ph=***"))
+        assertTrue(scrubbed.contains("qrLoginToken=***"))
+        assertTrue(scrubbed.contains("\"sessionid\":\"***\""))
+        assertTrue(scrubbed.contains("\"kuaishou.live.web_st\":\"***\""))
+        assertTrue(scrubbed.contains("\"web_rid\": \"954422906607\""))
+
+        // Douyin API/WebSocket URL signatures: a_bogus, msToken, signature
+        val douyinUrl =
+            "https://live.douyin.com/webcast/room/web/enter/?aid=6383&web_rid=954422906607&msToken=MsTokAbcdef1234567890&a_bogus=ABogus9876543210xyz&signature=SigVal1234567890"
+        val cleanDouyinUrl = LogSanitizer.sanitizeUrl(douyinUrl)
+        assertFalse(cleanDouyinUrl.contains("MsTokAbcdef1234567890"))
+        assertFalse(cleanDouyinUrl.contains("ABogus9876543210xyz"))
+        assertFalse(cleanDouyinUrl.contains("SigVal1234567890"))
+        assertTrue(cleanDouyinUrl.contains("web_rid=954422906607"))
+        assertTrue(cleanDouyinUrl.contains("msToken=MsTo...***"))
+        assertTrue(cleanDouyinUrl.contains("a_bogus=ABog...***"))
+        assertTrue(cleanDouyinUrl.contains("signature=SigV...***"))
+
+        // Kuaishou stream & API URL signatures: txSecret, auth_key, __NS_hxfalcon
+        val kuaishouUrl =
+            "https://tx-Adaptive.pull.yximgs.com/gifshow/stream_hd.flv?txSecret=9876abcdef543210&auth_key=1750000000-0-0- deadbeef123456".replace(" ", "") +
+                "&__NS_hxfalcon=HUD_ FalconSecretToken998877".replace(" ", "") +
+                "&passToken=leak_ks_pass"
+        val cleanKuaishouUrl = LogSanitizer.sanitizeUrl(kuaishouUrl)
+        assertFalse(cleanKuaishouUrl.contains("9876abcdef543210"))
+        assertFalse(cleanKuaishouUrl.contains("deadbeef123456"))
+        assertFalse(cleanKuaishouUrl.contains("FalconSecretToken998877"))
+        assertFalse(cleanKuaishouUrl.contains("leak_ks_pass"))
+        assertTrue(cleanKuaishouUrl.contains("txSecret=9876...***"))
+        assertTrue(cleanKuaishouUrl.contains("auth_key=1750...***"))
+        assertTrue(cleanKuaishouUrl.contains("__NS_hxfalcon=HUD_...***"))
+        assertTrue(cleanKuaishouUrl.contains("passToken=***"))
+    }
+
+    @Test
     fun `writing over 5_5 MB strictly caps disk usage and exported output at 3_145_728 bytes on clean UTF-8 line boundaries`() {
         val logDir = tempFolder.newFolder("rolling_5mb_test")
         val logger = RollingFileLogger(logDir = logDir, ringBufferCapacity = 400, asyncDiskWrites = true)

@@ -75,6 +75,8 @@ class DataPersistenceAndBackupTest {
 
         repo.setCookie(Platform.BILIBILI, "  SESSDATA=abc123; DedeUserID=42  ")
         repo.setCookie(Platform.DOUYU, "acf_auth=xyz")
+        repo.setCookie(Platform.DOUYIN, "  sessionid=dy_sess_9988; ttwid=1%7Cdy  ")
+        repo.setCookie(Platform.KUAISHOU, "kuaishou.live.web_st=ks_st_7766; did=web_ks")
 
         assertEquals(Platform.HUYA, repo.preferencesFlow.value.defaultPlatform)
         assertEquals(DecodeMode.SOFTWARE_ONLY, repo.preferencesFlow.value.decodeMode)
@@ -85,11 +87,25 @@ class DataPersistenceAndBackupTest {
 
         assertEquals("SESSDATA=abc123; DedeUserID=42", repo.getCookie(Platform.BILIBILI))
         assertEquals("acf_auth=xyz", repo.getCookie(Platform.DOUYU))
+        assertEquals("sessionid=dy_sess_9988; ttwid=1%7Cdy", repo.getCookie(Platform.DOUYIN))
+        assertEquals("kuaishou.live.web_st=ks_st_7766; did=web_ks", repo.getCookie(Platform.KUAISHOU))
         assertEquals("", repo.getCookie(Platform.HUYA))
+
+        repo.updatePreferences { it.copy(defaultPlatform = Platform.DOUYIN) }
+        assertEquals(Platform.DOUYIN, repo.preferencesFlow.value.defaultPlatform)
+        repo.updatePreferences { it.copy(defaultPlatform = Platform.KUAISHOU) }
+        assertEquals(Platform.KUAISHOU, repo.preferencesFlow.value.defaultPlatform)
 
         repo.clearCookie(Platform.DOUYU)
         assertEquals("", repo.getCookie(Platform.DOUYU))
-        assertEquals(mapOf(Platform.BILIBILI to "SESSDATA=abc123; DedeUserID=42"), repo.cookiesFlow.value)
+        assertEquals(
+            mapOf(
+                Platform.BILIBILI to "SESSDATA=abc123; DedeUserID=42",
+                Platform.DOUYIN to "sessionid=dy_sess_9988; ttwid=1%7Cdy",
+                Platform.KUAISHOU to "kuaishou.live.web_st=ks_st_7766; did=web_ks"
+            ),
+            repo.cookiesFlow.value
+        )
     }
 
     @Test
@@ -353,5 +369,81 @@ class DataPersistenceAndBackupTest {
 
         // Existing preference remains untouched
         assertEquals(Platform.HUYA, prefs.preferencesFlow.value.defaultPlatform)
+    }
+
+    @Test
+    fun `BackupManager and repositories persist and restore Douyin and Kuaishou preferences rooms and categories`() = runBlocking {
+        val prefsFile = File(tempFolder.root, "five_platform_prefs.preferences_pb")
+        val sourcePrefs = AppPreferencesRepository(
+            dataStore = PreferenceDataStoreFactory.create(scope = dsScope) { prefsFile },
+            scope = dsScope
+        )
+        val sourceLib = createLibraryRepo("five_platform_source_lib.preferences_pb")
+        sourcePrefs.awaitLoaded()
+        sourceLib.awaitLoaded()
+
+        sourcePrefs.updatePreferences { it.copy(defaultPlatform = Platform.KUAISHOU) }
+        sourcePrefs.setCookie(Platform.DOUYIN, "sessionid=dy_cookie_persist_1; sid_tt=dy_sid_1")
+        sourcePrefs.setCookie(Platform.KUAISHOU, "passToken=ks_pass_persist_1; kuaishou.live.web_st=ks_st_1")
+
+        val douyinRoom = LiveRoom(
+            platform = Platform.DOUYIN,
+            roomId = "954422906607",
+            realRoomId = "7391827364512345678",
+            title = "抖音无损测试间",
+            streamerName = "抖音技术主播",
+            status = LiveStatus.LIVE
+        )
+        val kuaishouRoom = LiveRoom(
+            platform = Platform.KUAISHOU,
+            roomId = "3xabtjri8u2svtg",
+            title = "快手电竞赛事",
+            streamerName = "快手官方",
+            status = LiveStatus.OFFLINE
+        )
+        val douyinCat = LiveCategory(
+            platform = Platform.DOUYIN,
+            id = "dy_game_101",
+            parentId = "dy_game",
+            name = "英雄联盟",
+            parentName = "游戏"
+        )
+        val kuaishouCat = LiveCategory(
+            platform = Platform.KUAISHOU,
+            id = "ks_WZRY",
+            parentId = "GAME",
+            name = "王者荣耀",
+            parentName = "游戏"
+        )
+
+        sourceLib.toggleFollow(douyinRoom)
+        sourceLib.toggleFollow(kuaishouRoom)
+        sourceLib.togglePin(Platform.KUAISHOU, "3xabtjri8u2svtg")
+        sourceLib.toggleFavoriteCategory(douyinCat)
+        sourceLib.toggleFavoriteCategory(kuaishouCat)
+        sourceLib.recordWatch(douyinRoom)
+
+        val exportedJson = BackupManager(sourcePrefs, sourceLib).exportBackupJson()
+        assertTrue(exportedJson.contains("\"KUAISHOU\""))
+        assertTrue(exportedJson.contains("\"DOUYIN\""))
+        assertTrue(exportedJson.contains("954422906607"))
+        assertTrue(exportedJson.contains("3xabtjri8u2svtg"))
+
+        val targetPrefs = createPrefsRepo("five_platform_target_prefs.preferences_pb")
+        val targetLib = createLibraryRepo("five_platform_target_lib.preferences_pb")
+        targetPrefs.awaitLoaded()
+        targetLib.awaitLoaded()
+
+        val restoredCount = BackupManager(targetPrefs, targetLib).importBackupJson(exportedJson).getOrThrow()
+        // 2 followed rooms + 2 favorite categories + 1 watch history = 5
+        assertEquals(5, restoredCount)
+        assertEquals(Platform.KUAISHOU, targetPrefs.preferencesFlow.value.defaultPlatform)
+        assertEquals(
+            listOf("kuaishou:3xabtjri8u2svtg", "douyin:954422906607"),
+            targetLib.followedRooms.value.map { it.uniqueKey }
+        )
+        assertTrue(targetLib.followedRooms.value.first().isPinned)
+        assertEquals(listOf(douyinCat, kuaishouCat), targetLib.favoriteCategories.value)
+        assertEquals(listOf("douyin:954422906607"), targetLib.watchHistory.value.map { it.uniqueKey })
     }
 }
