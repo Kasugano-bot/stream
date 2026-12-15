@@ -82,6 +82,22 @@ private val EmptyVideoBoundsStateFlow: StateFlow<Rect?> =
     MutableStateFlow(null)
 
 /**
+ * 5-second rolling-average real stream telemetry (media bitrate, actual network download speed,
+ * and rendered video FPS) decoupled from [LiveRoomUiState] so hidden fullscreen chrome & PiP
+ * incur 0.0 recompositions/sec.
+ */
+@Immutable
+data class LiveStreamTelemetryUi(
+    val mediaBitrateBps: Long = 0L,
+    val networkBytesPerSec: Long = 0L,
+    val renderedFps: Float = 0f,
+    val hasSample: Boolean = false
+)
+
+private val EmptyStreamTelemetryStateFlow: StateFlow<LiveStreamTelemetryUi> =
+    MutableStateFlow(LiveStreamTelemetryUi())
+
+/**
  * Complete reactive playback, decoder, recording, and live chat state for [LiveRoomScreen].
  */
 @Immutable
@@ -163,6 +179,13 @@ interface StreamUiBridge {
      */
     val liveChatMessages: StateFlow<List<DanmakuMessage>>
         get() = EmptyDanmakuMessagesStateFlow
+
+    /**
+     * 5-second rolling-average real stream bitrate & network download speed telemetry.
+     * Decoupled from [liveRoomState] so hidden fullscreen chrome and PiP experience 0 recompositions.
+     */
+    val streamTelemetry: StateFlow<LiveStreamTelemetryUi>
+        get() = EmptyStreamTelemetryStateFlow
 
     /**
      * Reactive 3-state display refresh policy computed from user preference, cinema video-only state,
@@ -274,6 +297,7 @@ class PreviewStreamUiBridge(
     override val recordings = MutableStateFlow<List<RecordedVideoItem>>(emptyList())
     override val liveRoomState = MutableStateFlow(LiveRoomUiState())
     override val liveChatMessages = MutableStateFlow<List<DanmakuMessage>>(emptyList())
+    override val streamTelemetry = MutableStateFlow(LiveStreamTelemetryUi())
     override val updateState = MutableStateFlow<UiUpdateState>(UiUpdateState.Idle)
     private val exploreRooms = initialExplore
 
@@ -394,6 +418,7 @@ class PreviewStreamUiBridge(
 
     override fun closeLiveRoom() {
         liveChatMessages.value = emptyList()
+        streamTelemetry.value = LiveStreamTelemetryUi()
         liveRoomState.value = LiveRoomUiState()
     }
 
