@@ -280,27 +280,33 @@ object HlsPlaylistParser {
                     val hintType = attrs["TYPE"]?.trim()
                     val rawUri = attrs["URI"]
                     if (hintType.equals("PART", ignoreCase = true) && !rawUri.isNullOrBlank()) {
+                        val hasByteRangeStart = attrs.containsKey("BYTERANGE-START")
                         val byteRangeStart = attrs["BYTERANGE-START"]?.trim()?.toLongOrNull() ?: 0L
                         val byteRangeLength = attrs["BYTERANGE-LENGTH"]?.trim()?.toLongOrNull()
-                        val hintRange = if (byteRangeLength != null && byteRangeLength > 0L) {
-                            HlsByteRange(length = byteRangeLength, offset = byteRangeStart)
-                        } else {
-                            null
-                        }
-                        val parentSeq = mediaSequence + segments.size.toLong()
-                        partSegments.add(
-                            HlsPartSegment(
-                                parentSequenceNumber = parentSeq,
-                                partIndex = currentPartIndex,
-                                url = resolveUrl(baseUrl, rawUri),
-                                durationSec = 0.0,
-                                independent = attrs["INDEPENDENT"].equals("YES", ignoreCase = true),
-                                isPreloadHint = true,
-                                initMap = currentInitMap,
-                                byteRange = hintRange
+                        // Match Media3 HlsPlaylistParser: skip open-ended byte-ranged preload hints
+                        // where BYTERANGE-START is specified without a positive BYTERANGE-LENGTH,
+                        // preventing an un-ranged key from colliding with the parent file URI.
+                        if (!hasByteRangeStart || (byteRangeLength != null && byteRangeLength > 0L)) {
+                            val hintRange = if (byteRangeLength != null && byteRangeLength > 0L) {
+                                HlsByteRange(length = byteRangeLength, offset = byteRangeStart)
+                            } else {
+                                null
+                            }
+                            val parentSeq = mediaSequence + segments.size.toLong()
+                            partSegments.add(
+                                HlsPartSegment(
+                                    parentSequenceNumber = parentSeq,
+                                    partIndex = currentPartIndex,
+                                    url = resolveUrl(baseUrl, rawUri),
+                                    durationSec = 0.0,
+                                    independent = attrs["INDEPENDENT"].equals("YES", ignoreCase = true),
+                                    isPreloadHint = true,
+                                    initMap = currentInitMap,
+                                    byteRange = hintRange
+                                )
                             )
-                        )
-                        currentPartIndex += 1
+                            currentPartIndex += 1
+                        }
                     }
                 }
 

@@ -1415,6 +1415,122 @@ class PlayerStreamTapTest {
         }
     }
 
+    @Test
+    fun hlsTapHub_rejectsMidSegmentSubrangeRetriesAndDoesNotAliasSharedPathQueryFragments() {
+        val hub = HlsStreamTapHub()
+        val playlistUrl = "https://cdn.example.com/live/index.m3u8"
+        val initUrl = "https://cdn.example.com/live/fragment.mp4?part=init"
+        val seg101Url = "https://cdn.example.com/live/fragment.mp4?part=101"
+        val seg102Url = "https://cdn.example.com/live/ranged.mp4"
+
+        val initBytes = "FTYP_MOOV_INIT_HEADER_BYTES_1234567890".toByteArray()
+        val seg101Bytes = ByteArray(1024) { (it and 0xFF).toByte() }
+        val rangedPoolBytes = ByteArray(2048) { ((it * 7) and 0xFF).toByte() }
+
+        val playlistText = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:101
+            #EXT-X-MAP:URI="fragment.mp4?part=init"
+            #EXTINF:2.0,
+            fragment.mp4?part=101
+            #EXTINF:2.0,
+            #EXT-X-BYTERANGE:1000@200
+            ranged.mp4
+            #EXT-X-PRELOAD-HINT:TYPE=PART,URI="ranged.mp4",BYTERANGE-START=1200
+        """.trimIndent()
+
+        val upstreamFactory = DataSource.Factory {
+            FakeHlsUpstreamDataSource(
+                mapOf(
+                    playlistUrl to FakeHlsResource(playlistText.toByteArray(), contentType = "application/vnd.apple.mpegurl"),
+                    initUrl to FakeHlsResource(initBytes, contentType = "video/mp4"),
+                    seg101Url to FakeHlsResource(seg101Bytes, contentType = "video/mp4"),
+                    seg102Url to FakeHlsResource(rangedPoolBytes, contentType = "video/mp4")
+                )
+            )
+        }
+        val teeFactory = TeeingHlsDataSource.Factory(upstreamFactory, hub, sourceGeneration = 1L)
+
+        // 1. Fetch playlist + full init map + unattached media segment on shared `/live/fragment.mp4` path
+        readFully(teeFactory.createDataSource(), buildTestDataSpec(playlistUrl))
+        // Mid-init subrange retry (`position > 0, length == LENGTH_UNSET`) must NEVER poison init cache!
+        readFully(teeFactory.createDataSource(), buildTestDataSpec(initUrl, position = 8L))
+        assertNull(hub.snapshotBootstrap(1L).initMapBytes)
+
+        // Full init read caches exact `ftyp+moov` bytes
+        readFully(teeFactory.createDataSource(), buildTestDataSpec(initUrl, position = 0L))
+        assertArrayEquals(initBytes, hub.snapshotBootstrap(1L).initMapBytes)
+
+        // Unattached read of `fragment.mp4?part=101` must NOT overwrite cached `fragment.mp4?part=init`!
+        readFully(teeFactory.createDataSource(), buildTestDataSpec(seg101Url, position = 0L))
+        assertArrayEquals(initBytes, hub.snapshotBootstrap(1L).initMapBytes)
+
+        // 2. Attach listener and verify subrange resume retries are rejected while full reads succeed
+        val emittedInits = ArrayList<ByteArray>()
+        val emittedMedia = ArrayList<HlsTappedSegment>()
+        hub.attachListener(
+            object : HlsStreamTapListener by NoopHlsTapListener {
+                override fun onInitSegment(
+                    sourceGeneration: Long,
+                    cacheKey: String,
+                    url: String,
+                    byteRange: HlsTapByteRange?,
+                    bytes: ByteArray
+                ) {
+                    emittedInits.add(bytes)
+                }
+
+                override fun onMediaSegment(segment: HlsTappedSegment) {
+                    emittedMedia.add(segment)
+                }
+            },
+            fallbackSourceGeneration = 1L
+        )
+
+        // Un-ranged mid-segment resume retry (`dataSpec.subrange(256)`) -> must NOT emit headless tail!
+        readFully(teeFactory.createDataSource(), buildTestDataSpec(seg101Url, position = 256L))
+        assertTrue(emittedMedia.isEmpty())
+        assertTrue(emittedInits.isEmpty())
+
+        // Shifted byte-range resume retry (`offset = 200 + 100 = 300, length = 900`) -> must NOT emit headless tail!
+        readFully(teeFactory.createDataSource(), buildTestDataSpec(seg102Url, position = 300L, length = 900L))
+        assertTrue(emittedMedia.isEmpty())
+
+        // Full clean reads of `fragment.mp4?part=101` and `#EXT-X-BYTERANGE:1000@200` emit exact segments!
+        readFully(teeFactory.createDataSource(), buildTestDataSpec(seg101Url, position = 0L))
+        readFully(teeFactory.createDataSource(), buildTestDataSpec(seg102Url, position = 200L, length = 1000L))
+        assertEquals(2, emittedMedia.size)
+        assertEquals(101L, emittedMedia[0].sequenceNumber)
+        assertEquals(1024, emittedMedia[0].totalBytes)
+        assertEquals(102L, emittedMedia[1].sequenceNumber)
+        assertEquals(1000, emittedMedia[1].totalBytes)
+    }
+
+    @Test
+    fun flvTagSplicer_releaseTransientBuffers_preservesBootstrapHeaders() {
+        val splicer = FlvTagSplicer()
+        val script = makeScriptTag(0L, 0x2A)
+        val vSeq = makeAvcSeqHeaderTag(0L, 0x11, 0x22)
+        val aSeq = makeAacTag(0L, seqHeader = true, payloadByte = 0x33)
+        val key = makeAvcFrameTag(100L, keyframe = true)
+        val full = flvHeader(0x01) + script + vSeq + aSeq + key
+
+        splicer.processChunk(full, 0, full.size, ByteArrayOutputStream())
+        splicer.releaseTransientBuffers()
+
+        val snap = splicer.snapshotBootstrap(sourceGeneration = 7L)
+        assertEquals(7L, snap.sourceGeneration)
+        assertNotNull(snap.flvHeaderBytes)
+        assertEquals(0x05, snap.flvHeaderBytes!![4].toInt() and 0xFF)
+        assertArrayEquals(script, snap.scriptTagRaw)
+        assertArrayEquals(vSeq, snap.videoSeqHeaderTagRaw)
+        assertArrayEquals(aSeq, snap.audioSeqHeaderTagRaw)
+        assertTrue(snap.hasVideoTrack)
+        assertTrue(snap.hasAudioTrack)
+    }
+
     private object NoopFlvTapListener : FlvStreamTapListener {
         override fun onSourceReset(bootstrap: FlvTapBootstrap) = Unit
         override fun onFlvHeader(sourceGeneration: Long, headerBytes: ByteArray) = Unit

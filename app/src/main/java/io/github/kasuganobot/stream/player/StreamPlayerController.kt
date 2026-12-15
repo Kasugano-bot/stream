@@ -932,11 +932,14 @@ class StreamPlayerController internal constructor(
         readyEnteredAtMs = -1L
         flvInPlaceRecoveryActive.set(false)
         _stallRecoveryNotice.value = null
-        _currentStream.value = stream
+        activeCandidates = orderedCandidates
+        activeCandidateIndex = 0
+        activeCandidateIsHls = nextPrimaryIsHls
         onRenewCallback = onRenewStream
         networkRenewAttempts = 0
         _playerError.value = null
         _activeVideoDecoderName.value = ""
+        _currentStream.value = stream
 
         // Restore user's preferred decode mode on fresh stream load if previously auto-degraded
         if (_decodeMode.value != preferredDecodeMode) {
@@ -950,8 +953,6 @@ class StreamPlayerController internal constructor(
             "Player",
             "playStream: platform=${stream.platform.id} room=${stream.roomId} quality=${stream.currentQuality.name} line=${stream.currentLine.name} format=${stream.format} mode=$preferredDecodeMode"
         )
-        activeCandidates = orderedCandidates
-        activeCandidateIndex = 0
         prepareCurrentCandidate(stream)
     }
 
@@ -2248,6 +2249,12 @@ class StreamPlayerController internal constructor(
             }
 
             val sourceGen = mediaSourceGeneration.get()
+            // Dekker store-before-load ordering: publish activeFlvTapListener BEFORE taking
+            // snapshotBootstrap so concurrent Segment-0 header / codec sequence-header commits
+            // on ExoPlayer's Loader thread can never slip between snapshot and listener publish!
+            val sub = FlvTapSubscriptionHandle(listener)
+            activeFlvTapSubscription = sub
+            activeFlvTapListener = listener
             val splicer = activeFlvSplicer?.takeIf { activeFlvSourceGeneration == sourceGen }
             val bootstrap = splicer?.snapshotBootstrap(sourceGen)
                 ?: FlvTapBootstrap(
@@ -2259,9 +2266,6 @@ class StreamPlayerController internal constructor(
                     hasVideoTrack = false,
                     hasAudioTrack = false
                 )
-            val sub = FlvTapSubscriptionHandle(listener)
-            activeFlvTapSubscription = sub
-            activeFlvTapListener = listener
             attachment = FlvTapAttachment(
                 subscription = sub,
                 initialBootstrap = bootstrap
@@ -2334,6 +2338,7 @@ class StreamPlayerController internal constructor(
             val hlsSub = activeHlsTapSubscription
             activeHlsTapSubscription = null
             if (clearHlsCache) {
+                mediaSourceGeneration.incrementAndGet()
                 activeFlvSplicer = null
                 activeFlvSourceGeneration = 0L
                 hlsTapHub.clear(detachActiveListener = true)

@@ -215,6 +215,20 @@ internal class HlsStreamTapHub {
     ): RegisteredInitSegment? {
         synchronized(lock) {
             if (registeredInitSegments.isEmpty()) return null
+            // If requestUrl/resolvedUrl matches a registered media segment (exact or path+query),
+            // never allow fuzzy path-only init matching to misclassify query-distinguished media
+            // fragments (e.g. `fragment.mp4?part=101` vs `fragment.mp4?part=init`) as init maps!
+            if (registeredMediaSegments.isNotEmpty() &&
+                lookupInBoundedMapLocked(
+                    map = registeredMediaSegments,
+                    requestUrl = requestUrl,
+                    resolvedUrl = resolvedUrl,
+                    byteRange = byteRange,
+                    enableCrossHostPathFallback = false
+                ) != null
+            ) {
+                return null
+            }
             return lookupInBoundedMapLocked(registeredInitSegments, requestUrl, resolvedUrl, byteRange)
         }
     }
@@ -440,7 +454,8 @@ internal class HlsStreamTapHub {
         map: LinkedHashMap<TapResourceKey, V>,
         requestUrl: String,
         resolvedUrl: String,
-        byteRange: HlsTapByteRange?
+        byteRange: HlsTapByteRange?,
+        enableCrossHostPathFallback: Boolean = true
     ): V? {
         // 1. Prioritize exact pre-redirect DataSpec URL + byteRange
         if (requestUrl.isNotEmpty()) {
@@ -460,20 +475,41 @@ internal class HlsStreamTapHub {
             }
         }
 
-        // 3. Path+query and path fallback across CDN host redirects
+        // 3. Path+query fallback across CDN host redirects, plus path-only fallback ONLY when a
+        //    cross-host redirect occurred AND neither requestUrl nor the registered key uses
+        //    query parameters to distinguish resources on the same path.
         val probeUrl = requestUrl.ifEmpty { resolvedUrl }
         if (probeUrl.isEmpty()) return null
-        val targetPathAndQuery = extractPathAndQuery(probeUrl)
+        val reqPathAndQuery = extractPathAndQuery(probeUrl)
+        val resPathAndQuery = if (resolvedUrl.isNotEmpty() && resolvedUrl != probeUrl) {
+            extractPathAndQuery(resolvedUrl)
+        } else {
+            ""
+        }
+        val isCrossHostRedirect = requestUrl.isNotEmpty() &&
+            resolvedUrl.isNotEmpty() &&
+            resolvedUrl != requestUrl &&
+            extractAuthority(requestUrl) != extractAuthority(resolvedUrl)
+        val reqHasQuery = '?' in probeUrl.substringBefore('#')
         val targetPathOnly = extractPathOnly(probeUrl)
-        val allowPathOnlyFallback = hasNonTrivialFileName(targetPathOnly)
+        val allowPathOnlyFallback = enableCrossHostPathFallback &&
+            isCrossHostRedirect &&
+            !reqHasQuery &&
+            hasNonTrivialFileName(targetPathOnly)
 
         var pathAndQueryMatch: V? = null
         var pathOnlyMatch: V? = null
         for ((key, value) in map.entries) {
             if (key.byteRange != byteRange) continue
-            if (targetPathAndQuery.isNotEmpty() && extractPathAndQuery(key.url) == targetPathAndQuery) {
+            val keyPathAndQuery = extractPathAndQuery(key.url)
+            if ((reqPathAndQuery.isNotEmpty() && keyPathAndQuery == reqPathAndQuery) ||
+                (resPathAndQuery.isNotEmpty() && keyPathAndQuery == resPathAndQuery)
+            ) {
                 pathAndQueryMatch = value
-            } else if (allowPathOnlyFallback && extractPathOnly(key.url) == targetPathOnly) {
+            } else if (allowPathOnlyFallback &&
+                '?' !in key.url.substringBefore('#') &&
+                extractPathOnly(key.url) == targetPathOnly
+            ) {
                 pathOnlyMatch = value
             }
         }
@@ -552,6 +588,16 @@ internal class HlsStreamTapHub {
             if (schemeIdx < 0) return noFragment
             val pathIdx = noFragment.indexOf('/', startIndex = schemeIdx + 3)
             return if (pathIdx >= 0) noFragment.substring(pathIdx) else "/"
+        }
+
+        internal fun extractAuthority(url: String): String {
+            val noFragment = url.substringBefore('#').substringBefore('?')
+            val schemeIdx = noFragment.indexOf("://")
+            if (schemeIdx < 0) return ""
+            val authStart = schemeIdx + 3
+            val pathIdx = noFragment.indexOf('/', startIndex = authStart)
+            return (if (pathIdx >= 0) noFragment.substring(authStart, pathIdx) else noFragment.substring(authStart))
+                .lowercase()
         }
 
         private fun hasNonTrivialFileName(path: String): Boolean {
@@ -652,6 +698,14 @@ internal class TeeingHlsDataSource(
             return openedLength
         }
 
+        // Guard against Media3 HlsMediaChunk mid-segment partial resume retries (`dataSpec.subrange(nextLoadPosition)`
+        // after a transient read failure, which sets `position > 0` with `length == LENGTH_UNSET` or open-ended
+        // `Range: bytes=<offset>-`): never cache or emit a headless partial tail as an init map or media segment!
+        if (byteRange == null && (dataSpec.position > 0L || hasOpenEndedSubrangeHeader(dataSpec))) {
+            mode = CaptureMode.PASS_THROUGH
+            return openedLength
+        }
+
         requestUrl = reqUrl
         resolvedUrl = resUrl
         requestByteRange = byteRange
@@ -705,6 +759,12 @@ internal class TeeingHlsDataSource(
                 return openedLength
             }
             val matchedMedia = hub.findMediaSegment(reqUrl, resUrl, byteRange)
+            if (byteRange != null && matchedMedia == null) {
+                // Shifted sub-range retry on a byte-ranged init or media segment (e.g. `origOffset + nextLoadPosition`):
+                // pass through cleanly so partial tails are never emitted as standalone segments.
+                mode = CaptureMode.PASS_THROUGH
+                return openedLength
+            }
             activeMediaSegment = matchedMedia
             maxCaptureBytes = HlsStreamTapHub.MAX_SINGLE_HLS_SEGMENT_BYTES
             checkMediaForExtM3uPrefix = matchedMedia == null &&
@@ -1060,6 +1120,21 @@ internal class TeeingHlsDataSource(
                 parseHttpRangeHeader(rangeHeader)?.let { return it }
             }
             return null
+        }
+
+        private fun hasOpenEndedSubrangeHeader(dataSpec: DataSpec): Boolean {
+            val rangeHeader = dataSpec.httpRequestHeaders.entries
+                .firstOrNull { it.key.equals("Range", ignoreCase = true) }
+                ?.value
+                ?.trim()
+                ?: return false
+            if (!rangeHeader.startsWith("bytes=", ignoreCase = true)) return false
+            val spec = rangeHeader.substring(6).substringBefore(',').trim()
+            val dashIdx = spec.indexOf('-')
+            if (dashIdx <= 0) return false
+            val start = spec.substring(0, dashIdx).trim().toLongOrNull() ?: return false
+            val endStr = spec.substring(dashIdx + 1).trim()
+            return endStr.isEmpty() && start > 0L
         }
 
         private fun parseHttpRangeHeader(rawHeader: String): HlsTapByteRange? {

@@ -58,6 +58,11 @@ class FlvDemuxer {
         headerBytes = ByteArray(0)
     }
 
+    fun releaseStorage() {
+        buffer = ByteArray(0)
+        reset()
+    }
+
     fun push(chunk: ByteArray, offset: Int = 0, length: Int = chunk.size - offset) {
         if (length <= 0) return
         ensureCapacity(length)
@@ -467,6 +472,20 @@ class FlvTagSplicer(
 
     var segmentIndex: Int = 0
         private set
+
+    /**
+     * Releases transient multi-MiB demux / probe buffers when a `DataSource` closes while preserving
+     * lightweight `@Volatile` bootstrap header snapshots (`lastEmittedHeaderBytes`, sequence headers).
+     */
+    fun releaseTransientBuffers() {
+        demuxer.releaseStorage()
+        resetHeaderProbeState()
+        deferredFlushBuffer = null
+        normalizer?.let { norm ->
+            norm.pendingTags.clear()
+            norm.pendingBytes = 0
+        }
+    }
 
     fun snapshotBootstrap(sourceGeneration: Long): FlvTapBootstrap {
         val header = lastEmittedHeaderBytes

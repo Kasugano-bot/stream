@@ -38,6 +38,18 @@ import java.util.concurrent.atomic.AtomicBoolean
  * 3. Proactive pre-expiry stream renewal (anonymous Douyu 285s CDN cutoff + token `expiresAtEpochSec` lead)
  *    with timestamp-rebasing keyframe splicing via [FlvTagSplicer], presenting one uninterrupted FLV stream to Media3.
  */
+fun interface FlvSplicerReadyCallback {
+    fun onReady(sourceGeneration: Long, splicer: FlvTagSplicer)
+}
+
+fun interface FlvHeaderTapCallback {
+    fun onHeader(sourceGeneration: Long, headerBytes: ByteArray)
+}
+
+fun interface FlvTagTapCallback {
+    fun onTag(sourceGeneration: Long, tag: FlvTag)
+}
+
 @OptIn(UnstableApi::class)
 @kotlin.OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class SeamlessFlvRenewalDataSource(
@@ -52,9 +64,9 @@ class SeamlessFlvRenewalDataSource(
     private val onNetworkBytesRead: ((Int) -> Unit)? = null,
     flvTelemetryCounters: FlvTelemetryCounters? = null,
     private val sourceGeneration: Long = 0L,
-    private val onSplicerReady: ((Long, FlvTagSplicer) -> Unit)? = null,
-    private val onFlvHeaderEmitted: ((Long, ByteArray) -> Unit)? = null,
-    private val onFlvTagEmitted: ((Long, FlvTag) -> Unit)? = null
+    private val onSplicerReady: FlvSplicerReadyCallback? = null,
+    private val onFlvHeaderEmitted: FlvHeaderTapCallback? = null,
+    private val onFlvTagEmitted: FlvTagTapCallback? = null
 ) : BaseDataSource(/* isNetwork = */ true) {
 
     class Factory(
@@ -69,9 +81,9 @@ class SeamlessFlvRenewalDataSource(
         private val onNetworkBytesRead: ((Int) -> Unit)? = null,
         private val flvTelemetryCounters: FlvTelemetryCounters? = null,
         private val sourceGeneration: Long = 0L,
-        private val onSplicerReady: ((Long, FlvTagSplicer) -> Unit)? = null,
-        private val onFlvHeaderEmitted: ((Long, ByteArray) -> Unit)? = null,
-        private val onFlvTagEmitted: ((Long, FlvTag) -> Unit)? = null
+        private val onSplicerReady: FlvSplicerReadyCallback? = null,
+        private val onFlvHeaderEmitted: FlvHeaderTapCallback? = null,
+        private val onFlvTagEmitted: FlvTagTapCallback? = null
     ) : DataSource.Factory {
         override fun createDataSource(): DataSource =
             SeamlessFlvRenewalDataSource(
@@ -178,14 +190,14 @@ class SeamlessFlvRenewalDataSource(
         onHeaderEmitted = onFlvHeaderEmitted?.let { cb ->
             { headerBytes ->
                 if (!isCancelledOrInterrupted()) {
-                    cb(sourceGeneration, headerBytes)
+                    cb.onHeader(sourceGeneration, headerBytes)
                 }
             }
         },
         onTagEmitted = onFlvTagEmitted?.let { cb ->
             { tag ->
                 if (!isCancelledOrInterrupted()) {
-                    cb(sourceGeneration, tag)
+                    cb.onTag(sourceGeneration, tag)
                 }
             }
         }
@@ -240,7 +252,7 @@ class SeamlessFlvRenewalDataSource(
         splicedBuffer.reset()
         baseDataSpecHeaders = dataSpec.httpRequestHeaders
         if (!isCancelledOrInterrupted()) {
-            onSplicerReady?.invoke(sourceGeneration, splicer)
+            onSplicerReady?.onReady(sourceGeneration, splicer)
         }
 
         transferInitializing(dataSpec)
@@ -399,6 +411,7 @@ class SeamlessFlvRenewalDataSource(
 
         splicedReadPos = 0
         splicedBuffer.releaseStorage()
+        splicer.releaseTransientBuffers()
 
         if (opened) {
             opened = false
