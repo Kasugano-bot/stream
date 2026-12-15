@@ -955,6 +955,7 @@ class DouyinQrLoginClient(
         private fun hasNonEmptyDecisionConf(elem: JsonElement?): Boolean = when (elem) {
             null, JsonNull -> false
             is JsonPrimitive -> elem.content.isNotBlank()
+            is JsonObject -> elem.isNotEmpty()
             else -> true
         }
 

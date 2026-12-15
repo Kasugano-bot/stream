@@ -1426,7 +1426,13 @@ class RealStreamUiBridge(
     }
 
     override suspend fun savePlatformCookie(platform: Platform, cookie: String) {
-        prefsRepo.setCookie(platform, cookie)
+        val normalizedCookie = when (platform) {
+            Platform.DOUYIN -> withContext(Dispatchers.IO) {
+                douyinExtractor.enrichSavedCookie(cookie)
+            }
+            else -> cookie
+        }
+        prefsRepo.setCookie(platform, normalizedCookie)
     }
 
     override suspend fun clearPlatformCookie(platform: Platform) {

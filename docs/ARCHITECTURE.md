@@ -231,7 +231,7 @@ interface DanmakuClient {
 #### (3) 40 行纯算法 WebSocket `signature`、Protobuf 弹幕与 `login.douyin.com` 官方扫码 (`DouyinDanmakuClient` & `DouyinQrLoginClient`)
 - **40 行纯算法 WebSocket 签名**：以双次原始字节 MD5（`MD5(MD5_raw16(tpl))`）末 2 字节构造 10 字节异或校验帧，经单字节密钥标准 RC4 与 16 字符自定义 Base64 生成 `signature`，彻底替代传统客户端 630KB `webmssdk.js`；优先通过 `/webcast/im/fetch/` 动态发现节点并在 2026 活跃集群 `webcast5-ws-web-lf/hl` 与 `webcast3-ws-web-lq/lf` 间自动容灾（剔除 TLS 握手机制失效的 `webcast100`）。
 - **零拷贝 `ProtoWireCodec` 解包与 `needAck` 闭环**：基于共享 `ProtoWireReader.readSlice()` 零中间数组分配解包 GZIP `PushFrame -> Response -> Message`，收到 `needAck == true` 立即回传 `ack` 帧并维持 10s `hb` (`3A 02 68 62`) 心跳；精准读取 `WebcastRoomUserSeqMessage` 字段 `3` (`total` 实时并发在线) 而非字段 `7` (`totalUser` 累计场观)，杜绝人气值 15 倍跳变。
-- **纯 HTTP 官方扫码登录**：对接字节跳动 Passport 源站 `https://login.douyin.com/passport/web/get_qrcode/` 与 `check_qrconnect/`，使用临时生成的 NIST P-256 (`secp256r1`) 非压缩公钥构造 `bd-ticket-guard-ree-public-key`，配合 UTC 正午 HKDF/HMAC-SHA256 `x-tt-passport-aid-sign` 与 `ABogusV2`，无需任何浏览器环境即可完成官方二维码申请与跨站 `sessionid`/`sid_tt` 收割。
+- **纯 HTTP 官方扫码登录与手机端独立 H5 免扫码直登**：跨设备扫码对接字节跳动 Passport 源站 `https://login.douyin.com/passport/web/get_qrcode/` 与 `check_qrconnect/`，使用临时生成的 NIST P-256 (`secp256r1`) 非压缩公钥构造 `bd-ticket-guard-ree-public-key`，配合 UTC 正午 HKDF/HMAC-SHA256 `x-tt-passport-aid-sign`、`ABogusV2`、60s 未扫码自动续期及 `error_code=7/2046` 容错轮询收割跨站 `sessionid`/`sid_tt`；针对抖音官方禁止本机相册选图识别登录二维码（`error_code=2166`）的防钓鱼限制，手机端默认启用 7.7KB 官方独立轻量页 `https://www.douyin.com/login_page` 移动端 H5 验证码/密码直登，SPA 异步登录成功后 1.2s 内自动嗅探会话指纹变化、补齐 `ttwid`/昵称并本地重算跨 UA `__ac_signature`。
 
 ---
 

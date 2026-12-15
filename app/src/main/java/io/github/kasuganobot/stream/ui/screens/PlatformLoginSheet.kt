@@ -860,8 +860,10 @@ private fun WebViewCookieLoginSection(
 
     DisposableEffect(Unit) {
         onDispose {
-            webViewRef?.stopLoading()
-            webViewRef?.destroy()
+            val view = webViewRef
+            view?.stopLoading()
+            (view?.parent as? ViewGroup)?.removeView(view)
+            view?.destroy()
             webViewRef = null
         }
     }
@@ -983,6 +985,7 @@ private fun WebViewCookieLoginSection(
 
             Button(
                 onClick = {
+                    if (hasAutoCompleted) return@Button
                     val extracted = readCookiesFromManager(flushToDisk = true)
                     if (extracted.isBlank()) {
                         Toast.makeText(context, "尚未检测到网页 Cookie，请先在页面中登录", Toast.LENGTH_SHORT).show()
@@ -991,6 +994,7 @@ private fun WebViewCookieLoginSection(
                         onCookieExtracted(extracted)
                     }
                 },
+                enabled = !hasAutoCompleted,
                 colors = if (hasDetectedAuthToken) {
                     ButtonDefaults.buttonColors(
                         containerColor = Color(0xFF2EE59D),

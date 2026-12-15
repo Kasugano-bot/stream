@@ -33,7 +33,9 @@ import javax.imageio.ImageIO
 
 class KuaishouLiveNetworkTest {
 
-    private val extractor = KuaishouExtractor()
+    companion object {
+        private val extractor = KuaishouExtractor()
+    }
 
     @Test
     fun liveDiscovery_popularCategoriesGameboardNonGameboardCursorAndSearch() = runBlocking {
@@ -127,7 +129,8 @@ class KuaishouLiveNetworkTest {
         var verifiedStream: PlayableStream? = null
         var lastErr: Throwable? = null
 
-        // Pick up to 3 active rooms in case the first streamer went offline mid-test
+        // Pick up to 3 active rooms in case the first streamer went offline mid-test;
+        // stop hammering /u/<id> immediately if upstream IP hits temporary errorType=2 rate-limit.
         for (candidateRoom in popular.take(3)) {
             try {
                 val detail = extractor.getRoomDetail(candidateRoom.roomId).getOrThrow()
@@ -139,7 +142,17 @@ class KuaishouLiveNetworkTest {
                 }
             } catch (t: Throwable) {
                 lastErr = t
+                if (t is KuaishouExtractor.KuaishouRiskControlException) {
+                    break
+                }
             }
+        }
+
+        if (verifiedRoom == null && lastErr is KuaishouExtractor.KuaishouRiskControlException) {
+            Assume.assumeNoException(
+                "Skip live /u/<id> SSR stream probe under temporary Kuaishou IP rate-limit (errorType=2)",
+                lastErr
+            )
         }
 
         val detail = verifiedRoom

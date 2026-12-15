@@ -6,6 +6,18 @@
 
 ---
 
+## [1.1.1] - 2026-12-15 — 抖音手机端免扫码直登适配、防钓鱼相册扫码拦截引导与官方扫码状态机加固版 (Douyin Single-Phone Direct Login & QR State Machine Hardening Release)
+
+### 修复与优化 (Fixed & Improved)
+- **解决手机端单机登录抖音触发“该抖音二维码用于登录，为保障安全，请使用抖音扫一扫进行扫码”无法完成登录的问题 (`PlatformLoginSheet` / `RealStreamUiBridge`)**：
+  - **根因对齐与交互优化**：抖音客户端与 `douyin_scan_code_login` 服务端（`error_code=2166`）强制校验物理摄像头实时取景源，严禁通过本机截屏后从相册选图识别或外部 `snssdk1128://webview` 协议拉起确认页。现手机端（`< 600dp`）打开抖音登录时默认直达**本机免扫码网页直登模式**（平板/大屏仍默认展示跨设备扫码），并在抖音「扫码登录」页提供清晰的防钓鱼限制说明卡片、**一键切换「本机免扫码 · 验证码 / 密码登录」按钮**、未扫码 60 秒过期无感自动换码以及切回前台即时轮询机制。
+  - **切换抖音 7.7KB 官方独立轻量 H5 登录页与 SPA 登录态自动保存**：将抖音内置网页登录地址由重型直播首页（`live.douyin.com`）升级为官方独立轻量通行证页 `https://www.douyin.com/login_page?service=https%3A%2F%2Flive.douyin.com%2F`（`aid=6383`，零 `<video>` 后台视频流抢占解码器、零唤端遮罩，配合移动端 Android UA 原生渲染 1:1 手机比例的短信验证码 / 密码登录表单）；禁用 WebView 模式下的底部抽屉拖拽手势并向父容器声明触控独占，确保拼图滑块验证码横向拖动零冲突；新增 1.2 秒内存级 SPA Cookie 变更指纹嗅探，新会话登录成功后 **1 秒内自动提取、补齐 `ttwid` 与昵称并保存关闭**（同时保护已登录状态下的切换账号场景不被旧会话误关）。
+- **加固抖音官方纯 HTTP 扫码状态机与跨 UA 搜索签名 (`DouyinQrLoginClient` / `DouyinCookieHelper` / `DouyinExtractor`)**：
+  - 修复 `bd_ticket_guard_client_data` Base64 中 `/` 字符的 `%2F` 百分号编码对齐，新增服务端 `expire_time`（60 秒未扫码 TTL）精准判定（已扫码待确认阶段不被初次扫码 TTL 误中断），并对 `check_qrconnect` 轮询限流（`error_code=7` / 边缘空包）与 App 二次安全验证门（`error_code=2046` / `verify_center_decision_conf`）保持会话存活续轮询，补充 `/passport/account/info/v2/` 昵称查询回退。
+  - `DouyinCookieHelper.buildWwwSearchCookieHeader` 在检测到移动端 WebView 或外部浏览器导入的 `__ac_nonce` 时，零网络开销本地重算与提取器 `DOUYIN_USER_AGENT` 严格匹配的 `__ac_signature`，确保任意渠道登录后的抖音关键词搜索 100% 畅通。
+
+---
+
 ## [1.1.0] - 2026-12-15 — 抖音直播 & 快手直播全功能接入、五大平台三种登录方式大一统与 6.1MB 零膨胀架构版 (Douyin & Kuaishou Live Five-Platform Expansion Release)
 
 ### 新增 (Added)

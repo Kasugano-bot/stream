@@ -852,7 +852,7 @@ class DouyinUnitTest {
         }
 
     @Test
-    fun `DouyinQrLoginClient encodes slash as %2F handles expire_time rate-limit 7 security gates and accountInfo nickname fallback`() =
+    fun `DouyinQrLoginClient encodes slash as percent2F handles expire_time rate-limit 7 security gates and accountInfo nickname fallback`() =
         runBlocking {
             // 1. Verify '+' -> %2B, '/' -> %2F, '=' -> %3D percent-encoding for bd_ticket_guard_client_data
             assertEquals(
