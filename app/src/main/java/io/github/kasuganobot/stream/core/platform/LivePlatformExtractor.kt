@@ -9,6 +9,7 @@ import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.PlatformAuthHealth
 import io.github.kasuganobot.stream.core.model.PlatformAuthStatus
 import io.github.kasuganobot.stream.core.model.PlayableStream
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -18,6 +19,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeoutOrNull
 
 interface DanmakuClient {
     val events: Flow<DanmakuEvent>
@@ -80,6 +82,12 @@ interface PlatformAuthStore {
         get() = emptyFlow()
 
     fun getAuthHealth(platform: Platform): PlatformAuthHealth {
+        if (!platform.supportsAccountLogin) {
+            return PlatformAuthHealth(
+                platform = platform,
+                status = PlatformAuthStatus.NOT_LOGGED_IN
+            )
+        }
         authHealthFlow.value[platform]?.let { return it }
         val hasCookie = getCookie(platform).isNotBlank()
         return PlatformAuthHealth(
@@ -98,6 +106,7 @@ interface PlatformAuthStore {
         expectedCookie: String?,
         transform: (PlatformAuthHealth) -> PlatformAuthHealth
     ) {
+        if (!platform.supportsAccountLogin) return
         if (expectedCookie != null && getCookie(platform).trim() != expectedCookie.trim()) return
         updateAuthHealth(platform, transform)
     }
@@ -112,6 +121,7 @@ interface PlatformAuthStore {
         expectedCookie: String,
         newCookie: String
     ): Boolean {
+        if (!platform.supportsAccountLogin) return false
         if (getCookie(platform).trim() != expectedCookie.trim()) return false
         setCookie(platform, newCookie)
         return true
@@ -195,12 +205,21 @@ class LivePlatformRegistry(
     fun all(): List<LivePlatformExtractor> = Platform.entries.mapNotNull { extractorMap[it] }
 
     /**
-     * Interleaved cross-platform trending feed ("全平台精选") combining Bilibili, Huya, and Douyu in parallel.
+     * Interleaved cross-platform trending feed ("全平台精选") combining all registered platforms in parallel,
+     * bounded per-platform by a 6-second timeout so unreachable domestic/overseas platforms never stall the feed.
      */
     suspend fun getAggregatedPopularRooms(page: Int = 1): List<LiveRoom> = coroutineScope {
         val perPlatform = all().map { extractor ->
             async {
-                extractor.getPopularRooms(page).getOrDefault(emptyList())
+                try {
+                    withTimeoutOrNull(CROSS_PLATFORM_QUERY_TIMEOUT_MS) {
+                        extractor.getPopularRooms(page).getOrDefault(emptyList())
+                    } ?: emptyList()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    emptyList()
+                }
             }
         }.awaitAll()
 
@@ -221,13 +240,22 @@ class LivePlatformRegistry(
     }
 
     /**
-     * Parallel cross-platform search returning unified results sorted with LIVE rooms first.
+     * Parallel cross-platform search returning unified results bounded by a 6-second per-platform timeout.
      */
     suspend fun searchAllPlatforms(keyword: String, page: Int = 1): Map<Platform, List<LiveRoom>> =
         coroutineScope {
             all().map { extractor ->
                 async {
-                    extractor.platform to extractor.searchRooms(keyword, page).getOrDefault(emptyList())
+                    val rooms = try {
+                        withTimeoutOrNull(CROSS_PLATFORM_QUERY_TIMEOUT_MS) {
+                            extractor.searchRooms(keyword, page).getOrDefault(emptyList())
+                        } ?: emptyList()
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        emptyList()
+                    }
+                    extractor.platform to rooms
                 }
             }.awaitAll().toMap()
         }
@@ -259,5 +287,9 @@ class LivePlatformRegistry(
                 }
             }
         }.awaitAll()
+    }
+
+    companion object {
+        internal const val CROSS_PLATFORM_QUERY_TIMEOUT_MS = 6_000L
     }
 }

@@ -29,6 +29,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import okhttp3.Call
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
 import okhttp3.Response
 import java.io.BufferedOutputStream
@@ -374,6 +375,7 @@ class LiveStreamRecorder private constructor(
         )
         session.countingStream = countingWriter
 
+        val recentSegmentKeys = RecentSegmentKeyRing(capacity = RECENT_HLS_SEGMENT_DEDUP_CAPACITY)
         var writtenInitMapKey: String? = null
         var lastSequence = Long.MIN_VALUE
         var isFirstPoll = true
@@ -398,6 +400,7 @@ class LiveStreamRecorder private constructor(
                         currentStream = renewed
                         activeHeaders = mergeStreamHeaders(renewed, emptyMap())
                         mediaPlaylistUrl = renewed.url
+                        lastSequence = Long.MIN_VALUE
                     }
                 }
 
@@ -419,6 +422,7 @@ class LiveStreamRecorder private constructor(
                                 currentStream = renewed
                                 activeHeaders = mergeStreamHeaders(renewed, emptyMap())
                                 mediaPlaylistUrl = renewed.url
+                                lastSequence = Long.MIN_VALUE
                                 delay(500L)
                                 continue
                             }
@@ -429,7 +433,16 @@ class LiveStreamRecorder private constructor(
                     }
                 }
 
+                if (mediaPlaylist.segments.isNotEmpty() &&
+                    mediaPlaylist.segments.last().sequenceNumber < lastSequence
+                ) {
+                    lastSequence = Long.MIN_VALUE
+                }
+
                 val candidates = if (isFirstPoll && !mediaPlaylist.isEndList && mediaPlaylist.segments.size > 3) {
+                    for (skipped in mediaPlaylist.segments.dropLast(3)) {
+                        recentSegmentKeys.add(normalizeHlsSegmentDedupKey(skipped))
+                    }
                     // Start near the live edge on long sliding windows
                     mediaPlaylist.segments.takeLast(3)
                 } else {
@@ -440,6 +453,11 @@ class LiveStreamRecorder private constructor(
                 for (seg in candidates) {
                     if (session.stopRequested.get()) break
                     if (seg.sequenceNumber <= lastSequence) continue
+                    val dedupKey = normalizeHlsSegmentDedupKey(seg)
+                    if (recentSegmentKeys.contains(dedupKey)) {
+                        lastSequence = seg.sequenceNumber
+                        continue
+                    }
 
                     // Write #EXT-X-MAP initialization segment first (and on discontinuity changes)
                     val initMap = seg.initMap
@@ -461,7 +479,10 @@ class LiveStreamRecorder private constructor(
                         byteRange = seg.byteRange,
                         out = countingWriter
                     )
-                    lastSequence = seg.sequenceNumber
+                    if (!session.stopRequested.get()) {
+                        recentSegmentKeys.add(dedupKey)
+                        lastSequence = seg.sequenceNumber
+                    }
                     countingWriter.flush()
                 }
 
@@ -856,6 +877,25 @@ class LiveStreamRecorder private constructor(
         }
     }
 
+    internal class RecentSegmentKeyRing(private val capacity: Int = RECENT_HLS_SEGMENT_DEDUP_CAPACITY) {
+        private val ring = ArrayDeque<String>(capacity)
+        private val set = HashSet<String>(capacity * 2)
+
+        fun contains(key: String): Boolean = key in set
+
+        fun add(key: String) {
+            if (key.isEmpty() || !set.add(key)) return
+            if (ring.size >= capacity) {
+                val evicted = ring.removeFirst()
+                set.remove(evicted)
+            }
+            ring.addLast(key)
+        }
+
+        val size: Int
+            get() = set.size
+    }
+
     companion object {
         private inline fun quietly(block: () -> Unit) {
             try {
@@ -867,9 +907,33 @@ class LiveStreamRecorder private constructor(
         private const val FLUSH_BYTE_INTERVAL = 512 * 1024L
         private const val FLUSH_TIME_INTERVAL_MS = 1_000L
         private const val MAX_RECORDER_RENEW_FAILURES = 5
+        internal const val RECENT_HLS_SEGMENT_DEDUP_CAPACITY = 16
+        private val SEGMENT_ID_QUERY_KEYS = listOf("seq", "segment", "part", "num", "index")
         internal const val RECORDER_PROACTIVE_RENEW_LEAD_MS = 15_000L
         internal const val DOUYU_RECORDER_PROACTIVE_SWITCH_MS = 282_000L
         internal const val RECORDER_MIN_SEGMENT_BEFORE_PREFETCH_MS = 30_000L
+
+        internal fun normalizeHlsSegmentDedupKey(segment: HlsPlaylistParser.HlsMediaSegment): String {
+            val rawUrl = segment.url.trim()
+            val parsed = rawUrl.toHttpUrlOrNull()
+            val basePath = if (parsed != null) {
+                val segQueryPart = SEGMENT_ID_QUERY_KEYS.mapNotNull { key ->
+                    parsed.queryParameter(key)?.takeIf { it.isNotEmpty() }?.let { "$key=$it" }
+                }.joinToString("&")
+                if (segQueryPart.isNotEmpty()) "${parsed.encodedPath}?$segQueryPart" else parsed.encodedPath
+            } else {
+                val withoutQuery = rawUrl.substringBefore('?').substringBefore('#')
+                val schemeEnd = withoutQuery.indexOf("://")
+                val pathStart = if (schemeEnd >= 0) withoutQuery.indexOf('/', schemeEnd + 3) else -1
+                if (pathStart >= 0) withoutQuery.substring(pathStart) else withoutQuery
+            }
+            val range = segment.byteRange
+            return if (range != null) {
+                "$basePath#${range.offset}:${range.length}"
+            } else {
+                basePath
+            }
+        }
 
         internal fun computeRecorderProactiveTriggerAtMs(
             stream: PlayableStream,

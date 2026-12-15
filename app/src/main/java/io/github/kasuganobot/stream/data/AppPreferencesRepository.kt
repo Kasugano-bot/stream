@@ -166,10 +166,17 @@ class AppPreferencesRepository(
     }
 
     override fun getCookie(platform: Platform): String {
+        if (!platform.supportsAccountLogin) return ""
         return _cookiesFlow.value[platform].orEmpty()
     }
 
     override fun getAuthHealth(platform: Platform): PlatformAuthHealth {
+        if (!platform.supportsAccountLogin) {
+            return PlatformAuthHealth(
+                platform = platform,
+                status = PlatformAuthStatus.NOT_LOGGED_IN
+            )
+        }
         _authHealthFlow.value[platform]?.let { return it }
         val hasCookie = getCookie(platform).isNotBlank()
         return PlatformAuthHealth(
@@ -179,6 +186,7 @@ class AppPreferencesRepository(
     }
 
     override suspend fun setCookie(platform: Platform, cookie: String) {
+        if (!platform.supportsAccountLogin) return
         val cleaned = cookie.trim()
         var updatedCookies = _cookiesFlow.value
         var updatedDurableHealth: Map<Platform, PlatformAuthHealth> = emptyMap()
@@ -222,6 +230,7 @@ class AppPreferencesRepository(
         expectedCookie: String,
         newCookie: String
     ): Boolean {
+        if (!platform.supportsAccountLogin) return false
         val expected = expectedCookie.trim()
         val replacement = newCookie.trim()
         var matched = false
@@ -258,6 +267,7 @@ class AppPreferencesRepository(
     }
 
     override suspend fun clearCookie(platform: Platform) {
+        if (!platform.supportsAccountLogin) return
         var updatedCookies = _cookiesFlow.value
         var updatedDurableHealth: Map<Platform, PlatformAuthHealth> = emptyMap()
         dataStore.edit { prefs ->
@@ -281,6 +291,7 @@ class AppPreferencesRepository(
         platform: Platform,
         transform: (PlatformAuthHealth) -> PlatformAuthHealth
     ) {
+        if (!platform.supportsAccountLogin) return
         updateAuthHealth(platform = platform, expectedCookie = null, transform = transform)
     }
 
@@ -289,6 +300,7 @@ class AppPreferencesRepository(
         expectedCookie: String?,
         transform: (PlatformAuthHealth) -> PlatformAuthHealth
     ) {
+        if (!platform.supportsAccountLogin) return
         var applied = true
         var updatedCookies = _cookiesFlow.value
         var updatedDurableHealth: Map<Platform, PlatformAuthHealth> = emptyMap()
@@ -348,6 +360,7 @@ class AppPreferencesRepository(
     }
 
     override fun notifyAuthAnomaly(platform: Platform, failedCookie: String, reason: String) {
+        if (!platform.supportsAccountLogin) return
         _authAnomalyEvents.tryEmit(
             PlatformAuthAnomaly(
                 platform = platform,
@@ -374,7 +387,7 @@ class AppPreferencesRepository(
             for ((platformId, cookieValue) in rawMap) {
                 val platform = resolvePlatformKey(platformId)
                 val trimmed = cookieValue.trim()
-                if (platform != null && trimmed.isNotEmpty()) {
+                if (platform != null && platform.supportsAccountLogin && trimmed.isNotEmpty()) {
                     put(platform, trimmed)
                 }
             }
@@ -383,7 +396,7 @@ class AppPreferencesRepository(
 
     private fun encodeCookies(cookies: Map<Platform, String>): String {
         val serializable = cookies
-            .filterValues { it.isNotBlank() }
+            .filter { (platform, value) -> platform.supportsAccountLogin && value.isNotBlank() }
             .mapKeys { (platform, _) -> platform.id }
         return json.encodeToString(cookieMapSerializer, serializable)
     }
@@ -397,6 +410,7 @@ class AppPreferencesRepository(
         return buildMap {
             for ((platformId, record) in rawMap) {
                 val platform = resolvePlatformKey(platformId) ?: continue
+                if (!platform.supportsAccountLogin) continue
                 val durableStatus = when (record.status) {
                     PlatformAuthStatus.VERIFYING -> PlatformAuthStatus.UNVERIFIED
                     else -> record.status
@@ -414,6 +428,7 @@ class AppPreferencesRepository(
     ): String {
         val serializable = LinkedHashMap<String, PlatformAuthHealth>()
         for ((platform, record) in healthMap) {
+            if (!platform.supportsAccountLogin) continue
             val sanitizedStatus = if (record.status == PlatformAuthStatus.VERIFYING) {
                 previousDurable[platform]?.status
                     ?.takeIf {
@@ -461,6 +476,12 @@ class AppPreferencesRepository(
             verifying: Map<Platform, PlatformAuthHealth>
         ): Map<Platform, PlatformAuthHealth> {
             return Platform.entries.associateWith { platform ->
+                if (!platform.supportsAccountLogin) {
+                    return@associateWith PlatformAuthHealth(
+                        platform = platform,
+                        status = PlatformAuthStatus.NOT_LOGGED_IN
+                    )
+                }
                 val cookie = cookies[platform].orEmpty()
                 if (cookie.isBlank()) {
                     PlatformAuthHealth(

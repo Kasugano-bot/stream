@@ -8,6 +8,7 @@ import io.github.kasuganobot.stream.core.model.RecordingState
 import io.github.kasuganobot.stream.core.model.StreamFormat
 import io.github.kasuganobot.stream.core.model.StreamLine
 import io.github.kasuganobot.stream.core.model.StreamQuality
+import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import io.github.kasuganobot.stream.player.FlvConstants
 import io.github.kasuganobot.stream.player.FlvDemuxer
 import okhttp3.Call
@@ -21,6 +22,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -264,6 +266,312 @@ class HlsPlaylistParserAndRecorderTest {
         assertNotNull(saved)
         assertTrue("fMP4 HLS with #EXT-X-MAP must save as .mp4", saved!!.fileName.endsWith(".mp4"))
         assertArrayEquals("INIT|S100|S101|S102".toByteArray(), writtenFile!!.readBytes())
+    }
+
+    @Test
+    fun networkClientFactoryRoutesTwitchAndKickHlsCdnsToHttp2ApiClient() {
+        val twitchUsher = Request.Builder()
+            .url("https://usher.ttvnw.net/api/channel/hls/shroud.m3u8?token=abc&sig=123")
+            .build()
+        val twitchWeaverExtensionless = Request.Builder()
+            .url("https://video-weaver.sjc05.hls.ttvnw.net/v1/playlist/CpAF7aBcDeFgHiJkLmNoPqRsTuVwXyZ")
+            .build()
+        val twitchEdgeSegmentExtensionless = Request.Builder()
+            .url("https://video-edge-c2a508.pdx01.abs.hls.ttvnw.net/v1/segment/CpEB9zYxWvUtSrQpOnMlKjIhGfEdCbA")
+            .build()
+        val kickIvsPlaylist = Request.Builder()
+            .url("https://fa723fc1b171.us-west-2.playback.live-video.net/api/video/v1/us-west-2.channel.m3u8")
+            .build()
+        val kickIvsOpaqueSegment = Request.Builder()
+            .url("https://edge.us-west-2.playback.live-video.net/v1/segment/opaque_ivs_chunk_001")
+            .build()
+
+        for (req in listOf(
+            twitchUsher,
+            twitchWeaverExtensionless,
+            twitchEdgeSegmentExtensionless,
+            kickIvsPlaylist,
+            kickIvsOpaqueSegment
+        )) {
+            assertFalse("Expected HTTP/2 non-FLV classification for ${req.url}", NetworkClientFactory.isFlvStreamRequest(req))
+            assertSame(NetworkClientFactory.apiClient, NetworkClientFactory.selectStreamClient(req))
+        }
+
+        val flvReq = Request.Builder()
+            .url("https://tx.flv.huya.com/src/12345.flv?wsSecret=abc")
+            .build()
+        assertTrue(NetworkClientFactory.isFlvStreamRequest(flvReq))
+        assertSame(NetworkClientFactory.flvStreamClient, NetworkClientFactory.selectStreamClient(flvReq))
+    }
+
+    @Test
+    fun masterPlaylistBestVariantExcludesAudioOnlyVariantsAndSelects4kOr1080pVideo() {
+        // Case 1: audio_only appears with high/misleading bandwidth alongside 1080p60 AVC and 4K60 AV1/HEVC
+        val twitchAnd4kMaster = """
+            #EXTM3U
+            #EXT-X-STREAM-INF:BANDWIDTH=99000000,CODECS="mp4a.40.2",VIDEO="audio_only"
+            https://video-weaver.sjc05.hls.ttvnw.net/v1/playlist/audio_only.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=6200000,RESOLUTION=1920x1080,CODECS="avc1.64002a,mp4a.40.2",VIDEO="1080p60"
+            https://video-weaver.sjc05.hls.ttvnw.net/v1/playlist/1080p60.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=14500000,RESOLUTION=3840x2160,CODECS="av01.0.12M.08,mp4a.40.2",VIDEO="2160p60"
+            https://video-weaver.sjc05.hls.ttvnw.net/v1/playlist/4k60_av1.m3u8
+        """.trimIndent()
+
+        val parsed4k = HlsPlaylistParser.parse(
+            playlistText = twitchAnd4kMaster,
+            baseUrl = "https://usher.ttvnw.net/api/channel/hls/shroud.m3u8"
+        ) as HlsPlaylistParser.HlsParsedPlaylist.Master
+        val best4k = parsed4k.bestVariant()
+        assertNotNull(best4k)
+        assertFalse(best4k!!.isAudioOnly)
+        assertEquals("3840x2160", best4k.resolution)
+        assertEquals("https://video-weaver.sjc05.hls.ttvnw.net/v1/playlist/4k60_av1.m3u8", best4k.url)
+
+        // Case 2: Video variant omits BANDWIDTH (=0) and RESOLUTION, identified purely via HEVC/VP9 codec, while audio_only has 256kbps
+        val codecOnlyVideoMaster = """
+            #EXTM3U
+            #EXT-X-STREAM-INF:BANDWIDTH=256000,CODECS="mp4a.40.2"
+            audio_aac.m3u8
+            #EXT-X-STREAM-INF:CODECS="hvc1.1.6.L120.90,mp4a.40.2"
+            1080p_hevc.m3u8
+        """.trimIndent()
+        val parsedHevc = HlsPlaylistParser.parse(
+            playlistText = codecOnlyVideoMaster,
+            baseUrl = "https://live-video.net/channel/master.m3u8"
+        ) as HlsPlaylistParser.HlsParsedPlaylist.Master
+        val bestHevc = parsedHevc.bestVariant()
+        assertNotNull(bestHevc)
+        assertEquals("https://live-video.net/channel/1080p_hevc.m3u8", bestHevc!!.url)
+
+        // Case 3: Pure audio radio stream where ALL variants are audio_only falls back to highest-bitrate audio variant
+        val pureAudioMaster = """
+            #EXTM3U
+            #EXT-X-STREAM-INF:BANDWIDTH=64000,CODECS="mp4a.40.5"
+            audio_low.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=160000,CODECS="mp4a.40.2",VIDEO="audio_only"
+            audio_high.m3u8
+        """.trimIndent()
+        val parsedAudio = HlsPlaylistParser.parse(
+            playlistText = pureAudioMaster,
+            baseUrl = "https://usher.ttvnw.net/api/channel/hls/radio.m3u8"
+        ) as HlsPlaylistParser.HlsParsedPlaylist.Master
+        val bestAudio = parsedAudio.bestVariant()
+        assertNotNull(bestAudio)
+        assertTrue(bestAudio!!.isAudioOnly)
+        assertEquals(160_000L, bestAudio.bandwidth)
+        assertEquals("https://usher.ttvnw.net/api/channel/hls/audio_high.m3u8", bestAudio.url)
+    }
+
+    @Test
+    fun recorderContinuesAcrossHlsSessionRenewalAndMediaSequenceResetFrom300To1WithoutDroppingOrDuplicatingSegments() {
+        val session1Polls = AtomicInteger(0)
+        val session2Polls = AtomicInteger(0)
+
+        // Session 1 at #EXT-X-MEDIA-SEQUENCE:300 (segments 300, 301), then expires with HTTP 403
+        val session1MediaPoll1 = """
+            #EXTM3U
+            #EXT-X-TARGETDURATION:1
+            #EXT-X-MEDIA-SEQUENCE:300
+            #EXTINF:1.0,
+            /live/channel/seg_300.ts?sig=old1
+            #EXTINF:1.0,
+            /live/channel/seg_301.ts?sig=old1
+        """.trimIndent()
+
+        // Renewed Session 2 resets #EXT-X-MEDIA-SEQUENCE from 300 -> 1, with seg_301 overlapping across reconnect window!
+        val session2Master = """
+            #EXTM3U
+            #EXT-X-STREAM-INF:BANDWIDTH=256000,CODECS="mp4a.40.2",VIDEO="audio_only"
+            /weaver/session2_audio.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=1920x1080,CODECS="avc1.64002a,mp4a.40.2"
+            /weaver/session2_1080p.m3u8
+        """.trimIndent()
+
+        val session2MediaPoll1 = """
+            #EXTM3U
+            #EXT-X-TARGETDURATION:1
+            #EXT-X-MEDIA-SEQUENCE:1
+            #EXTINF:1.0,
+            https://edge-b.ttvnw.net/live/channel/seg_301.ts?sig=new2
+            #EXTINF:1.0,
+            https://edge-b.ttvnw.net/live/channel/seg_new_1.ts?sig=new2
+            #EXTINF:1.0,
+            https://edge-b.ttvnw.net/live/channel/seg_new_2.ts?sig=new2
+        """.trimIndent()
+
+        val session2MediaPoll2 = """
+            #EXTM3U
+            #EXT-X-TARGETDURATION:1
+            #EXT-X-MEDIA-SEQUENCE:2
+            #EXTINF:1.0,
+            https://edge-b.ttvnw.net/live/channel/seg_new_1.ts?sig=new2
+            #EXTINF:1.0,
+            https://edge-b.ttvnw.net/live/channel/seg_new_2.ts?sig=new2
+            #EXTINF:1.0,
+            https://edge-b.ttvnw.net/live/channel/seg_new_3.ts?sig=new2
+            #EXT-X-ENDLIST
+        """.trimIndent()
+
+        val callFactory = fakeCallFactory { request ->
+            when (request.url.encodedPath) {
+                "/weaver/session1_1080p.m3u8" -> {
+                    if (session1Polls.incrementAndGet() == 1) {
+                        textResponse(request, session1MediaPoll1)
+                    } else {
+                        errorResponse(request, 403)
+                    }
+                }
+                "/usher/master_v2.m3u8" -> textResponse(request, session2Master)
+                "/weaver/session2_1080p.m3u8" -> {
+                    val body = if (session2Polls.incrementAndGet() == 1) session2MediaPoll1 else session2MediaPoll2
+                    textResponse(request, body)
+                }
+                "/live/channel/seg_300.ts" -> binaryResponse(request, "S300|".toByteArray())
+                "/live/channel/seg_301.ts" -> binaryResponse(request, "S301|".toByteArray())
+                "/live/channel/seg_new_1.ts" -> binaryResponse(request, "N1|".toByteArray())
+                "/live/channel/seg_new_2.ts" -> binaryResponse(request, "N2|".toByteArray())
+                "/live/channel/seg_new_3.ts" -> binaryResponse(request, "N3".toByteArray())
+                else -> errorResponse(request, 404)
+            }
+        }
+
+        var writtenFile: File? = null
+        val recorder = LiveStreamRecorder(
+            callFactory = callFactory,
+            sinkFactory = createTempSinkFactory { writtenFile = it }
+        )
+
+        val room = LiveRoom(
+            platform = Platform.TWITCH,
+            roomId = "shroud",
+            title = "Twitch HLS Session Renewal Test",
+            streamerName = "shroud",
+            status = LiveStatus.LIVE
+        )
+        val q = StreamQuality("1080p60", "1080p60")
+        val line = StreamLine("ttvnw", "Twitch HLS")
+        val initialStream = PlayableStream(
+            platform = Platform.TWITCH,
+            roomId = "shroud",
+            realRoomId = "shroud",
+            qualities = listOf(q),
+            lines = listOf(line),
+            currentQuality = q,
+            currentLine = line,
+            url = "https://video-weaver.sjc05.hls.ttvnw.net/weaver/session1_1080p.m3u8",
+            format = StreamFormat.HLS
+        )
+        val renewedStream = initialStream.copy(
+            url = "https://usher.ttvnw.net/usher/master_v2.m3u8"
+        )
+        val renewCount = AtomicInteger(0)
+
+        recorder.startRecording(
+            room = room,
+            stream = initialStream,
+            streamRenewer = {
+                if (renewCount.incrementAndGet() == 1) renewedStream else null
+            }
+        )
+
+        val deadline = System.currentTimeMillis() + 5_000L
+        while (recorder.isRecording && System.currentTimeMillis() < deadline) {
+            Thread.sleep(25L)
+        }
+        val saved = recorder.stopRecording()
+        assertNotNull(saved)
+        assertTrue(saved!!.fileName.endsWith(".ts"))
+        assertEquals(1, renewCount.get())
+        // seg_300 & seg_301 written once, overlapping seg_301 in Session 2 deduplicated, N1..N3 written without deadlock!
+        assertEquals("S300|S301|N1|N2|N3", writtenFile!!.readText())
+
+        // Also verify RecentSegmentKeyRing enforces exact capacity 16 FIFO eviction
+        val ring = LiveStreamRecorder.RecentSegmentKeyRing(capacity = 16)
+        for (i in 1..20) {
+            ring.add("/live/seg_$i.ts")
+        }
+        assertEquals(16, ring.size)
+        for (evictedIdx in 1..4) {
+            assertFalse(ring.contains("/live/seg_$evictedIdx.ts"))
+        }
+        for (keptIdx in 5..20) {
+            assertTrue(ring.contains("/live/seg_$keptIdx.ts"))
+        }
+    }
+
+    @Test
+    fun recorderRecoversWhenUpstreamHlsMediaSequenceResetsFrom300To1InPlace() {
+        val pollCount = AtomicInteger(0)
+        val poll1 = """
+            #EXTM3U
+            #EXT-X-TARGETDURATION:1
+            #EXT-X-MEDIA-SEQUENCE:300
+            #EXTINF:1.0,
+            chunk_300.ts
+            #EXTINF:1.0,
+            chunk_301.ts
+        """.trimIndent()
+
+        val poll2AfterReset = """
+            #EXTM3U
+            #EXT-X-TARGETDURATION:1
+            #EXT-X-MEDIA-SEQUENCE:1
+            #EXTINF:1.0,
+            reset_1.ts
+            #EXTINF:1.0,
+            reset_2.ts
+            #EXT-X-ENDLIST
+        """.trimIndent()
+
+        val callFactory = fakeCallFactory { request ->
+            when (request.url.encodedPath) {
+                "/kick/live.m3u8" -> {
+                    val body = if (pollCount.incrementAndGet() == 1) poll1 else poll2AfterReset
+                    textResponse(request, body)
+                }
+                "/kick/chunk_300.ts" -> binaryResponse(request, "C300|".toByteArray())
+                "/kick/chunk_301.ts" -> binaryResponse(request, "C301|".toByteArray())
+                "/kick/reset_1.ts" -> binaryResponse(request, "R1|".toByteArray())
+                "/kick/reset_2.ts" -> binaryResponse(request, "R2".toByteArray())
+                else -> errorResponse(request, 404)
+            }
+        }
+
+        var writtenFile: File? = null
+        val recorder = LiveStreamRecorder(
+            callFactory = callFactory,
+            sinkFactory = createTempSinkFactory { writtenFile = it }
+        )
+
+        val room = LiveRoom(
+            platform = Platform.KICK,
+            roomId = "xqc",
+            title = "Kick Sequence Reset Test",
+            streamerName = "xQc",
+            status = LiveStatus.LIVE
+        )
+        val q = StreamQuality("1080p60", "1080p60")
+        val line = StreamLine("ivs", "AWS IVS")
+        val stream = PlayableStream(
+            platform = Platform.KICK,
+            roomId = "xqc",
+            realRoomId = "xqc",
+            qualities = listOf(q),
+            lines = listOf(line),
+            currentQuality = q,
+            currentLine = line,
+            url = "https://edge.playback.live-video.net/kick/live.m3u8",
+            format = StreamFormat.HLS
+        )
+
+        recorder.startRecording(room = room, stream = stream)
+        val deadline = System.currentTimeMillis() + 4_000L
+        while (recorder.isRecording && System.currentTimeMillis() < deadline) {
+            Thread.sleep(25L)
+        }
+        val saved = recorder.stopRecording()
+        assertNotNull(saved)
+        assertEquals("C300|C301|R1|R2", writtenFile!!.readText())
     }
 
     private fun createTempSinkFactory(onCreated: (File) -> Unit): RecordingOutputSinkFactory {

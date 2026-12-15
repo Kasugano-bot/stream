@@ -112,7 +112,8 @@ class StreamPlayerControllerTest {
         fun emitHlsMediaLoadCompleted(
             bytesLoaded: Long,
             mediaStartTimeMs: Long,
-            mediaEndTimeMs: Long
+            mediaEndTimeMs: Long,
+            trackType: Int = C.TRACK_TYPE_DEFAULT
         ) {
             val eventTime = AnalyticsListener.EventTime(
                 /* realtimeMs = */ 0L,
@@ -133,7 +134,7 @@ class StreamPlayerControllerTest {
             unsafe.putLong(loadEventInfo, unsafe.objectFieldOffset(bytesLoadedField), bytesLoaded)
             val mediaLoadData = MediaLoadData(
                 /* dataType = */ C.DATA_TYPE_MEDIA,
-                /* trackType = */ C.TRACK_TYPE_DEFAULT,
+                /* trackType = */ trackType,
                 /* trackFormat = */ null,
                 /* trackSelectionReason = */ C.SELECTION_REASON_INITIAL,
                 /* trackSelectionData = */ null,
@@ -2280,6 +2281,114 @@ class StreamPlayerControllerTest {
             // 5. stop() synchronously resets streamTelemetry to PlayerStreamTelemetry()
             controller.stop()
             assertEquals(PlayerStreamTelemetry(), controller.streamTelemetry.value)
+        } finally {
+            controller.release()
+        }
+    }
+
+    @Test
+    fun `streamTelemetry does not double-count duration or overwrite segment bitrate on demuxed audio HLS tracks while preserving pure audio streams`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val createdPlayers = ArrayList<FakeExoPlayerHandle>()
+
+        val controller = StreamPlayerController(
+            context = ContextWrapper(null),
+            callFactory = dummyCallFactory,
+            mainDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            exoPlayerFactory = { mode ->
+                FakeExoPlayerHandle(mode).also { createdPlayers.add(it) }.proxy
+            },
+            mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+            clockMs = { testScheduler.currentTime }
+        )
+
+        try {
+            controller.setAutoRefreshOnStall(false)
+
+            // 1. Demuxed Video + Audio HLS stream (active video 1920x1080):
+            //    Video segment: 2,000,000 bytes over 2,000ms (= 8,000,000 bps)
+            //    Separate Audio rendition: 32,000 bytes over 2,000ms (= 128,000 bps)
+            //    Total media bitrate MUST be ~8.128 Mbps (NOT halved to ~4.064 Mbps, and fallback NOT overwritten by 128 kbps!)
+            controller.playStream(
+                sampleStream(
+                    url = "https://video-weaver.sjc05.hls.ttvnw.net/v1/playlist/demuxed.m3u8",
+                    format = StreamFormat.HLS
+                )
+            )
+            val player = createdPlayers.single()
+            player.emitVideoSize(1920, 1080)
+            player.emitVideoInputFormat(60f)
+            player.emitPlaybackState(Player.STATE_READY)
+            player.emitIsPlaying(true)
+            runCurrent()
+
+            controller.recordSimulatedNetworkBytesForTest(2_032_000L)
+            player.emitHlsMediaLoadCompleted(
+                bytesLoaded = 2_000_000L,
+                mediaStartTimeMs = 0L,
+                mediaEndTimeMs = 2_000L,
+                trackType = C.TRACK_TYPE_VIDEO
+            )
+            player.emitHlsMediaLoadCompleted(
+                bytesLoaded = 32_000L,
+                mediaStartTimeMs = 0L,
+                mediaEndTimeMs = 2_000L,
+                trackType = C.TRACK_TYPE_AUDIO
+            )
+
+            var ptsUs = 0L
+            repeat(91) {
+                controller.onVideoFrameRendered(presentationTimeUs = ptsUs)
+                ptsUs += 16_667L
+            }
+            advanceTimeBy(1_500L)
+            runCurrent()
+
+            val demuxedVideoSample = controller.streamTelemetry.value
+            assertTrue(demuxedVideoSample.hasSample)
+            assertTrue(
+                "Demuxed Video+Audio HLS bitrate must remain ~8.128 Mbps (never halved), got ${demuxedVideoSample.mediaBitrateBps}",
+                demuxedVideoSample.mediaBitrateBps in 7_900_000L..8_550_000L
+            )
+
+            // Next 5s window with 0 new network bytes / segments completed while buffered frames still render:
+            // fallback lastHlsSegmentBitrateBps must retain 8,000,000 bps (video), NOT 128,000 bps (audio)!
+            repeat(300) {
+                controller.onVideoFrameRendered(presentationTimeUs = ptsUs)
+                ptsUs += 16_667L
+            }
+            advanceTimeBy(5_000L)
+            runCurrent()
+            val fallbackSample = controller.streamTelemetry.value
+            assertEquals(8_000_000L, fallbackSample.mediaBitrateBps)
+
+            // 2. Pure audio HLS stream (videoSize == 0x0): C.TRACK_TYPE_AUDIO must still accumulate duration & bitrate
+            controller.stop()
+            controller.playStream(
+                sampleStream(
+                    url = "https://video-weaver.sjc05.hls.ttvnw.net/v1/playlist/audio_only.m3u8",
+                    format = StreamFormat.HLS
+                )
+            )
+            val audioPlayer = createdPlayers.last()
+            audioPlayer.emitPlaybackState(Player.STATE_READY)
+            audioPlayer.emitIsPlaying(true)
+            runCurrent()
+
+            controller.recordSimulatedNetworkBytesForTest(32_000L)
+            audioPlayer.emitHlsMediaLoadCompleted(
+                bytesLoaded = 32_000L,
+                mediaStartTimeMs = 0L,
+                mediaEndTimeMs = 2_000L,
+                trackType = C.TRACK_TYPE_AUDIO
+            )
+            advanceTimeBy(1_500L)
+            runCurrent()
+
+            val pureAudioSample = controller.streamTelemetry.value
+            assertTrue(pureAudioSample.hasSample)
+            assertEquals(128_000L, pureAudioSample.mediaBitrateBps)
         } finally {
             controller.release()
         }

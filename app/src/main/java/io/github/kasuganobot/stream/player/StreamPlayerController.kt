@@ -538,13 +538,17 @@ class StreamPlayerController internal constructor(
         ) {
             if (mediaLoadData.dataType == C.DATA_TYPE_MEDIA && loadEventInfo.bytesLoaded > 0L) {
                 hlsLoadedMediaBytes.addAndGet(loadEventInfo.bytesLoaded)
-                val startMs = mediaLoadData.mediaStartTimeMs
-                val endMs = mediaLoadData.mediaEndTimeMs
-                if (startMs != C.TIME_UNSET && endMs != C.TIME_UNSET) {
-                    val segDurMs = endMs - startMs
-                    if (segDurMs in 100L..30_000L) {
-                        hlsLoadedMediaDurationMs.addAndGet(segDurMs)
-                        lastHlsSegmentBitrateBps.set((loadEventInfo.bytesLoaded * 8_000L) / segDurMs)
+                val isDemuxedAudioOnVideoStream =
+                    mediaLoadData.trackType == C.TRACK_TYPE_AUDIO && _videoSize.value.first > 0
+                if (!isDemuxedAudioOnVideoStream) {
+                    val startMs = mediaLoadData.mediaStartTimeMs
+                    val endMs = mediaLoadData.mediaEndTimeMs
+                    if (startMs != C.TIME_UNSET && endMs != C.TIME_UNSET) {
+                        val segDurMs = endMs - startMs
+                        if (segDurMs in 100L..30_000L) {
+                            hlsLoadedMediaDurationMs.addAndGet(segDurMs)
+                            lastHlsSegmentBitrateBps.set((loadEventInfo.bytesLoaded * 8_000L) / segDurMs)
+                        }
                     }
                 }
             }
