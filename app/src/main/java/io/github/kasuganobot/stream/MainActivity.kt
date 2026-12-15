@@ -6,6 +6,7 @@ import android.content.res.Configuration
 import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.util.Rational
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -15,6 +16,8 @@ import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.RoomInputParser
 import io.github.kasuganobot.stream.di.RealStreamUiBridge
 import io.github.kasuganobot.stream.ui.DisplayRefreshPolicy
+import io.github.kasuganobot.stream.ui.PiPLifecycleAction
+import io.github.kasuganobot.stream.ui.PiPLifecycleTracker
 import io.github.kasuganobot.stream.ui.PureStreamRootApp
 import kotlin.math.abs
 import kotlinx.coroutines.flow.collectLatest
@@ -35,10 +38,21 @@ class MainActivity : ComponentActivity() {
     )
 
     private var lastAppliedPiPSnapshot: PiPParamsSnapshot? = null
+    private val pipTracker = PiPLifecycleTracker()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+
+        if (isInPictureInPictureMode) {
+            dispatchPiPAction(
+                pipTracker.onPictureInPictureModeChanged(
+                    isInPiP = true,
+                    lifecycleState = lifecycle.currentState,
+                    isChangingConfigurations = false
+                )
+            )
+        }
 
         bridge.onApplyDisplayRefreshPolicy = { policy ->
             applyDisplayRefreshPolicy(policy)
@@ -147,7 +161,13 @@ class MainActivity : ComponentActivity() {
         newConfig: Configuration
     ) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
-        bridge.setPictureInPictureState(isInPictureInPictureMode)
+        dispatchPiPAction(
+            pipTracker.onPictureInPictureModeChanged(
+                isInPiP = isInPictureInPictureMode,
+                lifecycleState = lifecycle.currentState,
+                isChangingConfigurations = isChangingConfigurations
+            )
+        )
     }
 
     override fun onStart() {
@@ -155,21 +175,56 @@ class MainActivity : ComponentActivity() {
         bridge.onAppForegrounded()
     }
 
+    override fun onResume() {
+        super.onResume()
+        dispatchPiPAction(pipTracker.onResume(isInPictureInPictureMode))
+    }
+
     override fun onStop() {
         super.onStop()
-        if (!isChangingConfigurations) {
-            bridge.onAppBackgrounded(inPiP = isInPictureInPictureMode)
+        val action = pipTracker.onStop(isInPictureInPictureMode, isChangingConfigurations)
+        if (action == PiPLifecycleAction.PIP_DISMISSED) {
+            dispatchPiPAction(action)
+        } else if (!isChangingConfigurations) {
+            bridge.onAppBackgrounded(inPiP = isInPictureInPictureMode && isDeviceInteractive())
+            if (pipTracker.inPiPSession || pipTracker.pendingExitResolution) {
+                window.decorView.post {
+                    dispatchPiPAction(
+                        pipTracker.onPostStopSettleCheck(
+                            isInPictureInPictureMode,
+                            lifecycle.currentState,
+                            isChangingConfigurations
+                        )
+                    )
+                }
+            }
         }
     }
 
     override fun onDestroy() {
         if (!isChangingConfigurations) {
+            pipTracker.reset()
+            bridge.closeLiveRoom()
             bridge.onApplyDisplayRefreshPolicy = null
             bridge.onApplyHighRefreshRate = null
             bridge.onEnterPiP = null
             bridge.onLaunchIntent = null
         }
         super.onDestroy()
+    }
+
+    private fun dispatchPiPAction(action: PiPLifecycleAction) {
+        when (action) {
+            PiPLifecycleAction.ENTERED_PIP -> bridge.onPictureInPictureEntered()
+            PiPLifecycleAction.PIP_UI_EXITED_PENDING -> bridge.onPictureInPictureUiExitedPending()
+            PiPLifecycleAction.PIP_EXPANDED -> bridge.onPictureInPictureExpanded()
+            PiPLifecycleAction.PIP_DISMISSED -> bridge.onPictureInPictureDismissed()
+            PiPLifecycleAction.NONE -> Unit
+        }
+    }
+
+    private fun isDeviceInteractive(): Boolean {
+        return getSystemService(PowerManager::class.java)?.isInteractive ?: true
     }
 
     private fun buildPiPRational(videoSize: Pair<Int, Int>): Rational {
