@@ -200,17 +200,13 @@ class AppPreferencesRepository(
                     synchronized(stateLock) {
                         verifyingOverlay.remove(platform)
                     }
-                    val oldStatus = currentHealth[platform]?.status
-                    if (oldStatus == null ||
-                        oldStatus == PlatformAuthStatus.EXPIRED ||
-                        oldStatus == PlatformAuthStatus.INVALID_FORMAT ||
-                        oldStatus == PlatformAuthStatus.NOT_LOGGED_IN
-                    ) {
-                        currentHealth[platform] = PlatformAuthHealth(
-                            platform = platform,
-                            status = PlatformAuthStatus.UNVERIFIED
-                        )
-                    }
+                    // Unconditionally reset durable health to clean UNVERIFIED whenever a distinct
+                    // cookie is explicitly saved (account switch or fresh login), preventing stale
+                    // accountName / accountId / auto-renewed metadata from leaking across accounts.
+                    currentHealth[platform] = PlatformAuthHealth(
+                        platform = platform,
+                        status = PlatformAuthStatus.UNVERIFIED
+                    )
                 }
             }
             prefs[KEY_PLATFORM_COOKIES] = encodeCookies(currentCookies)
@@ -285,13 +281,28 @@ class AppPreferencesRepository(
         platform: Platform,
         transform: (PlatformAuthHealth) -> PlatformAuthHealth
     ) {
+        updateAuthHealth(platform = platform, expectedCookie = null, transform = transform)
+    }
+
+    override suspend fun updateAuthHealth(
+        platform: Platform,
+        expectedCookie: String?,
+        transform: (PlatformAuthHealth) -> PlatformAuthHealth
+    ) {
+        var applied = true
         var updatedCookies = _cookiesFlow.value
         var updatedDurableHealth: Map<Platform, PlatformAuthHealth> = emptyMap()
         dataStore.edit { prefs ->
             val currentCookies = decodeCookies(prefs)
             val prevDurableHealth = decodeAuthHealth(prefs)
             val currentHealth = prevDurableHealth.toMutableMap()
-            val hasCookie = !currentCookies[platform].isNullOrBlank()
+            val storedCookie = currentCookies[platform].orEmpty().trim()
+            val hasCookie = storedCookie.isNotEmpty()
+
+            if (expectedCookie != null && storedCookie != expectedCookie.trim()) {
+                applied = false
+                return@edit
+            }
 
             if (!hasCookie) {
                 currentHealth.remove(platform)
@@ -331,7 +342,9 @@ class AppPreferencesRepository(
             updatedCookies = currentCookies
             updatedDurableHealth = currentHealth.toMap()
         }
-        updateCachedCookieAndHealthState(updatedCookies, updatedDurableHealth)
+        if (applied) {
+            updateCachedCookieAndHealthState(updatedCookies, updatedDurableHealth)
+        }
     }
 
     override fun notifyAuthAnomaly(platform: Platform, failedCookie: String, reason: String) {

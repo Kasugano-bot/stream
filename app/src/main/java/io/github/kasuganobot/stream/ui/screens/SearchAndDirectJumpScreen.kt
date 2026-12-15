@@ -747,9 +747,10 @@ fun SearchAndDirectJumpScreen(
                 }
 
                 else -> {
-                    val showSinglePlatformExpiredNotice = selectedPlatform != null &&
-                        authHealthMap[selectedPlatform]?.hasExpiredAlert == true
-                    if (showSinglePlatformExpiredNotice && selectedPlatform != null) {
+                    val expiredSelectedPlatform = selectedPlatform?.takeIf {
+                        authHealthMap[it]?.hasExpiredAlert == true
+                    }
+                    if (expiredSelectedPlatform != null) {
                         Surface(
                             shape = RoundedCornerShape(14.dp),
                             color = MaterialTheme.colorScheme.errorContainer,
@@ -771,7 +772,7 @@ fun SearchAndDirectJumpScreen(
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Text(
-                                    text = "${selectedPlatform.displayName}登录已过期，部分搜索结果可能受限",
+                                    text = "${expiredSelectedPlatform.displayName}登录已过期，部分搜索结果可能受限",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.onErrorContainer,
                                     maxLines = 1,
@@ -779,7 +780,7 @@ fun SearchAndDirectJumpScreen(
                                     modifier = Modifier.weight(1f)
                                 )
                                 TextButton(
-                                    onClick = { activeLoginPlatform = selectedPlatform },
+                                    onClick = { activeLoginPlatform = expiredSelectedPlatform },
                                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                                     modifier = Modifier.height(28.dp)
                                 ) {

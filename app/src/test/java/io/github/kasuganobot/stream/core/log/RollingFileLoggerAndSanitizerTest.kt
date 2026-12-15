@@ -68,6 +68,18 @@ class RollingFileLoggerAndSanitizerTest {
         assertTrue(scrubbedRenewal.contains("ac_time_value=***"))
         assertTrue(scrubbedRenewal.contains("LTP0=***"))
         assertTrue(scrubbedRenewal.contains("udb_passport=***"))
+
+        val biliTicketAndRefreshUrls =
+            "https://api.bilibili.com/bapis/bilibili.api.ticket.v1.Ticket/GenWebTicket?key_id=ec02&hexsign=9876543210fedcba9988&context%5Bts%5D=1797315131&csrf=real_bili_jct_secret_999 " +
+                "https://passport.bilibili.com/x/passport-login/web/cookie/info?csrf=real_bili_jct_secret_888&qrcode_key=bili_qr_key_secret_777"
+        val scrubbedBiliUrls = LogSanitizer.sanitizeUrl(biliTicketAndRefreshUrls)
+        assertFalse(scrubbedBiliUrls.contains("real_bili_jct_secret_999"))
+        assertFalse(scrubbedBiliUrls.contains("real_bili_jct_secret_888"))
+        assertFalse(scrubbedBiliUrls.contains("bili_qr_key_secret_777"))
+        assertFalse(scrubbedBiliUrls.contains("9876543210fedcba9988"))
+        assertTrue(scrubbedBiliUrls.contains("csrf=***"))
+        assertTrue(scrubbedBiliUrls.contains("qrcode_key=***"))
+        assertTrue(scrubbedBiliUrls.contains("hexsign=9876...***"))
         assertFalse(scrubbed.contains("douyu_auth_secret_val"))
         assertFalse(scrubbed.contains("douyu_jwt_xyz"))
         assertFalse(scrubbed.contains("huya_biz_111"))

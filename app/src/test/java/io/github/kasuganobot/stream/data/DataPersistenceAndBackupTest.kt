@@ -591,16 +591,29 @@ class DataPersistenceAndBackupTest {
         assertEquals(PlatformAuthStatus.VALID, repo.getAuthHealth(Platform.KUAISHOU).status)
         assertEquals("快手老用户", repo.getAuthHealth(Platform.KUAISHOU).accountName)
 
-        // 2. CAS fails if user switched account concurrently via setCookie
-        repo.updateAuthHealth(Platform.KUAISHOU) {
-            it.copy(status = PlatformAuthStatus.EXPIRED, statusMessage = "已过期")
-        }
+        // 2. CAS fails if user switched account concurrently via setCookie (even directly from VALID Account A -> Account B)
         repo.setCookie(Platform.KUAISHOU, "passToken=new_user_pt; kuaishou.live.web_st=new_user_st")
+        val switchedHealth = repo.getAuthHealth(Platform.KUAISHOU)
         assertEquals(
-            "User re-login via setCookie after EXPIRED must reset status to UNVERIFIED",
+            "User switching directly from VALID Account A to Account B via setCookie must reset status to clean UNVERIFIED",
             PlatformAuthStatus.UNVERIFIED,
-            repo.getAuthHealth(Platform.KUAISHOU).status
+            switchedHealth.status
         )
+        assertEquals(
+            "Stale Account A nickname must never leak onto freshly switched Account B",
+            "",
+            switchedHealth.accountName
+        )
+
+        // Stale updateAuthHealth bound to Account A's cookie must be rejected
+        repo.updateAuthHealth(
+            platform = Platform.KUAISHOU,
+            expectedCookie = "passToken=old_pt; kuaishou.live.web_st=renewed_st_v2"
+        ) {
+            it.copy(status = PlatformAuthStatus.VALID, accountName = "幽灵老账号")
+        }
+        assertEquals(PlatformAuthStatus.UNVERIFIED, repo.getAuthHealth(Platform.KUAISHOU).status)
+        assertEquals("", repo.getAuthHealth(Platform.KUAISHOU).accountName)
 
         val staleCasAfterSwitch = repo.updateCookieIfMatch(
             platform = Platform.KUAISHOU,

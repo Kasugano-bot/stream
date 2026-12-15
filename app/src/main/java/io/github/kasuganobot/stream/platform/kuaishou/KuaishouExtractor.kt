@@ -488,6 +488,14 @@ class KuaishouExtractor internal constructor(
         if (!KuaishouCookieHelper.hasAuthenticatedToken(normalized)) {
             return normalized
         }
+        // Only run 2-hop STS exchange inside enrichSavedCookie when WebView/manual import captured
+        // passToken without kuaishou.live.web_st or kuaishou.live.web_ph; otherwise leave the single
+        // online userinfo check to PlatformSessionCoordinator.verifyPlatformSession.
+        val hasCompleteLiveTokens = KuaishouCookieHelper.hasLiveWebSt(normalized) &&
+            !cookieMap["kuaishou.live.web_ph"].isNullOrBlank()
+        if (hasCompleteLiveTokens) {
+            return normalized
+        }
 
         val checkResult = try {
             inspectAndRenewSession(normalized, allowRenewal = true)

@@ -213,9 +213,10 @@ class HuyaAuthRenewalUnitTest {
                 rotatedCookie.contains("udb_cred=keep_cred")
             )
 
-            // 3) enrichSavedCookie also enriches with rotated cookie
-            val enriched = extractor.enrichSavedCookie("Cookie: $rawCookie")
-            assertTrue(enriched.contains("udb_biztoken=rotated_biz_2026"))
+            // 3) enrichSavedCookie performs 0-RTT format normalization without duplicate checkLogin/cookieExchange calls
+            val enriched = extractor.enrichSavedCookie("Cookie: $rawCookie\r\n")
+            assertEquals(rawCookie, enriched)
+            assertEquals(1, exchangeCalls.get())
 
             // 4) writeCookieFlag = false -> ignores Set-Cookie headers
             writeCookieFlag = false

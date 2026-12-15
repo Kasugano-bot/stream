@@ -728,16 +728,7 @@ class HuyaExtractor internal constructor(
         qrLoginClient.pollQrLoginSession(session)
 
     override suspend fun enrichSavedCookie(rawCookie: String): String {
-        val sanitized = HuyaCookieHelper.sanitizeCookieHeader(rawCookie)
-        if (sanitized.isEmpty()) return ""
-        if (!HuyaCookieHelper.hasAuthenticatedToken(sanitized)) {
-            return sanitized
-        }
-        val check = inspectAndRenewSession(sanitized, allowRenewal = true)
-        if (check is PlatformSessionCheckResult.Valid && !check.updatedCookie.isNullOrBlank()) {
-            return check.updatedCookie
-        }
-        return sanitized
+        return HuyaCookieHelper.sanitizeCookieHeader(rawCookie)
     }
 
     override suspend fun inspectAndRenewSession(

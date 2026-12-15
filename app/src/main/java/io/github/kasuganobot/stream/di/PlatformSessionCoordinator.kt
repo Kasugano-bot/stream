@@ -96,7 +96,7 @@ internal class PlatformSessionCoordinator(
         }
 
         // Expose transient VERIFYING in memory (DataStore keeps prior durable status on disk)
-        authStore.updateAuthHealth(platform) { prev ->
+        authStore.updateAuthHealth(platform, expectedCookie = snapshotCookie) { prev ->
             prev.copy(platform = platform, status = PlatformAuthStatus.VERIFYING)
         }
 
@@ -108,9 +108,7 @@ internal class PlatformSessionCoordinator(
                 )
             }
         } catch (ce: CancellationException) {
-            if (authStore.getCookie(platform).trim() == snapshotCookie) {
-                authStore.updateAuthHealth(platform) { priorDurableHealth }
-            }
+            authStore.updateAuthHealth(platform, expectedCookie = snapshotCookie) { priorDurableHealth }
             throw ce
         } catch (t: Throwable) {
             PlatformSessionCheckResult.TransientError(t.message ?: "网络请求异常")
@@ -122,7 +120,7 @@ internal class PlatformSessionCoordinator(
             if (afterCookie.isNotEmpty() &&
                 authStore.getAuthHealth(platform).status == PlatformAuthStatus.VERIFYING
             ) {
-                authStore.updateAuthHealth(platform) {
+                authStore.updateAuthHealth(platform, expectedCookie = afterCookie) {
                     it.copy(platform = platform, status = PlatformAuthStatus.UNVERIFIED)
                 }
             }
@@ -130,6 +128,7 @@ internal class PlatformSessionCoordinator(
         }
 
         var didCasUpdateCookie = false
+        var effectiveCookie = snapshotCookie
         if (checkResult is PlatformSessionCheckResult.Valid) {
             val cleanedUpdated = checkResult.updatedCookie?.trim().orEmpty()
             if (cleanedUpdated.isNotEmpty() && cleanedUpdated != snapshotCookie) {
@@ -143,6 +142,7 @@ internal class PlatformSessionCoordinator(
                     return@withLock authStore.getAuthHealth(platform)
                 }
                 didCasUpdateCookie = true
+                effectiveCookie = cleanedUpdated
             }
         }
 
@@ -154,7 +154,7 @@ internal class PlatformSessionCoordinator(
             didCasUpdateCookie = didCasUpdateCookie,
             nowEpochMs = nowEpochMs
         )
-        authStore.updateAuthHealth(platform) { nextHealth }
+        authStore.updateAuthHealth(platform, expectedCookie = effectiveCookie) { nextHealth }
         lastInProcessVerifiedAtMs[platform] = monotonicNowMsProvider()
         authStore.getAuthHealth(platform)
     }

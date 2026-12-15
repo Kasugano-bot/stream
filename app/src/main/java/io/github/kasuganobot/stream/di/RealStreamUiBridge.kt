@@ -1574,33 +1574,51 @@ class RealStreamUiBridge(
         val res = qrCapable.pollQrLoginSession(session)
         res.getOrNull()?.let { status ->
             if (status is QrPollStatus.Success && status.cookie.isNotBlank()) {
-                prefsRepo.awaitLoaded()
-                sessionCoordinator.resetPlatformCooldowns(platform)
-                val rawTrimmed = status.cookie.trim()
-                val enrichedCookie = try {
-                    registry.get(platform).enrichSavedCookie(rawTrimmed).trim().ifEmpty { rawTrimmed }
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (t: Throwable) {
-                    AppLog.w("Auth", "QR enrichSavedCookie fallback for ${platform.id}: ${t.message}")
-                    rawTrimmed
-                }
-                val now = System.currentTimeMillis()
-                prefsRepo.setCookie(platform, enrichedCookie)
-                prefsRepo.updateAuthHealth(platform) { prev ->
-                    prev.copy(
-                        platform = platform,
-                        status = PlatformAuthStatus.VALID,
-                        accountName = status.userSummary.trim().ifBlank { prev.accountName },
-                        statusMessage = "",
-                        lastCheckedAtEpochMs = now,
-                        lastVerifiedValidAtEpochMs = now
-                    )
-                }
-                hotUpgradeActiveRoomForPlatform(platform)
-                appScope.launch(Dispatchers.IO) {
-                    sessionCoordinator.verifyPlatformSession(platform = platform, force = true)
-                }
+                appScope.async(Dispatchers.IO) {
+                    prefsRepo.awaitLoaded()
+                    sessionCoordinator.resetPlatformCooldowns(platform)
+                    val rawTrimmed = status.cookie.trim()
+                    val enrichedCookie = try {
+                        registry.get(platform).enrichSavedCookie(rawTrimmed).trim().ifEmpty { rawTrimmed }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        AppLog.w("Auth", "QR enrichSavedCookie fallback for ${platform.id}: ${t.message}")
+                        rawTrimmed
+                    }
+                    prefsRepo.setCookie(platform, enrichedCookie)
+                    val verified = sessionCoordinator.verifyPlatformSession(platform = platform, force = true)
+                    val qrSummary = status.userSummary.trim()
+                    if (qrSummary.isNotEmpty() && verified.accountName.isBlank()) {
+                        val latestCookie = prefsRepo.getCookie(platform)
+                        prefsRepo.updateAuthHealth(platform, expectedCookie = latestCookie) { prev ->
+                            prev.copy(
+                                platform = platform,
+                                status = if (prev.status == PlatformAuthStatus.UNVERIFIED) {
+                                    PlatformAuthStatus.VALID
+                                } else {
+                                    prev.status
+                                },
+                                accountName = qrSummary
+                            )
+                        }
+                    } else if (verified.status == PlatformAuthStatus.UNVERIFIED) {
+                        // Transient network hiccup right after confirmed QR scan: honor confirmed QR session
+                        val now = System.currentTimeMillis()
+                        val latestCookie = prefsRepo.getCookie(platform)
+                        prefsRepo.updateAuthHealth(platform, expectedCookie = latestCookie) { prev ->
+                            prev.copy(
+                                platform = platform,
+                                status = PlatformAuthStatus.VALID,
+                                accountName = qrSummary.ifBlank { prev.accountName },
+                                statusMessage = "",
+                                lastCheckedAtEpochMs = now,
+                                lastVerifiedValidAtEpochMs = now
+                            )
+                        }
+                    }
+                    hotUpgradeActiveRoomForPlatform(platform)
+                }.await()
             }
         }
         res

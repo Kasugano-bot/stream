@@ -93,6 +93,15 @@ interface PlatformAuthStore {
         transform: (PlatformAuthHealth) -> PlatformAuthHealth
     ) {}
 
+    suspend fun updateAuthHealth(
+        platform: Platform,
+        expectedCookie: String?,
+        transform: (PlatformAuthHealth) -> PlatformAuthHealth
+    ) {
+        if (expectedCookie != null && getCookie(platform).trim() != expectedCookie.trim()) return
+        updateAuthHealth(platform, transform)
+    }
+
     /**
      * Atomically replaces [platform]'s cookie with [newCookie] only when the currently stored
      * cookie still matches [expectedCookie] (trimmed), preventing background auto-renewal from
