@@ -46,12 +46,14 @@ import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.SystemUpdate
@@ -60,6 +62,8 @@ import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -101,6 +105,8 @@ import io.github.kasuganobot.stream.core.log.AppLog
 import io.github.kasuganobot.stream.core.model.DecodeMode
 import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.Platform
+import io.github.kasuganobot.stream.core.model.PlatformAuthHealth
+import io.github.kasuganobot.stream.core.model.PlatformAuthStatus
 import io.github.kasuganobot.stream.core.model.RecordedVideoItem
 import io.github.kasuganobot.stream.core.model.ReleaseUpdateInfo
 import io.github.kasuganobot.stream.core.model.ThemeModePreference
@@ -140,6 +146,7 @@ fun ProfileSettingsScreen(
 
     val preferences by bridge.preferences.collectAsState()
     val cookies by bridge.platformCookies.collectAsState()
+    val authHealthMap by bridge.platformAuthHealth.collectAsState()
     val followedRooms by bridge.followedRooms.collectAsState()
     val recordings by bridge.recordings.collectAsState()
     val watchHistory by bridge.watchHistory.collectAsState()
@@ -148,6 +155,8 @@ fun ProfileSettingsScreen(
 
     var activeLoginPlatform by remember { mutableStateOf<Platform?>(null) }
     var activeModal by remember { mutableStateOf(ProfileModalSheet.NONE) }
+    var isManualAuthChecking by remember { mutableStateOf(false) }
+    var manualAuthCheckSummary by remember { mutableStateOf<String?>(null) }
 
     // SAF Backup Export Launcher (CreateDocument)
     val exportBackupLauncher = rememberLauncherForActivityResult(
@@ -312,15 +321,128 @@ fun ProfileSettingsScreen(
             }
         }
 
-        // 2. 五大平台账号登录管理 (Bilibili / Huya / Douyu / Douyin / Kuaishou 扫码 + 网页 + Cookie 登录)
+        // 2. 五大平台账号登录管理 (Bilibili / Huya / Douyu / Douyin / Kuaishou 扫码 + 网页 + Cookie 登录 + 生命周期巡检)
+        val isAnyPlatformVerifying = isManualAuthChecking ||
+            Platform.entries.any { authHealthMap[it]?.status == PlatformAuthStatus.VERIFYING }
+        val expiredPlatforms = remember(authHealthMap) {
+            Platform.entries.filter { authHealthMap[it]?.hasExpiredAlert == true }
+        }
+
         SettingsGroupCard(
             title = "平台账号登录",
-            subtitle = "五大平台均支持扫码 / 网页 / Cookie 导入，解锁原画 / 4K 高清流与实名弹幕",
-            icon = Icons.Filled.AccountCircle
+            subtitle = "五大平台均支持扫码 / 网页 / Cookie 导入，支持静默自动续期与过期无损降级保护",
+            icon = Icons.Filled.AccountCircle,
+            headerTrailing = {
+                OutlinedButton(
+                    onClick = {
+                        if (isAnyPlatformVerifying) return@OutlinedButton
+                        val hasAnySavedCookie = cookies.values.any { it.isNotBlank() }
+                        if (!hasAnySavedCookie) {
+                            val msg = "当前尚未登录任何平台账号"
+                            manualAuthCheckSummary = msg
+                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                            return@OutlinedButton
+                        }
+                        scope.launch {
+                            isManualAuthChecking = true
+                            try {
+                                val results = bridge.verifyAllPlatformSessions(force = true)
+                                val summary = summarizeManualAuthCheckResults(results)
+                                manualAuthCheckSummary = summary
+                                Toast.makeText(context, summary, Toast.LENGTH_SHORT).show()
+                            } finally {
+                                isManualAuthChecking = false
+                            }
+                        }
+                    },
+                    enabled = !isAnyPlatformVerifying,
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.height(34.dp)
+                ) {
+                    if (isAnyPlatformVerifying) {
+                        CircularProgressIndicator(
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("检测中...", style = MaterialTheme.typography.labelMedium)
+                    } else {
+                        Icon(
+                            imageVector = Icons.Filled.Refresh,
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text("立即检测", style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+            }
         ) {
+            if (expiredPlatforms.isNotEmpty()) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 4.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.ErrorOutline,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Text(
+                            text = "检测到 ${expiredPlatforms.joinToString("、") { it.displayName }} 登录已过期，当前已自动降级为游客模式，请重新登录以恢复高画质与完整功能",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
+            }
+
+            manualAuthCheckSummary?.let { summaryText ->
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 4.dp)
+                ) {
+                    Text(
+                        text = summaryText,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                    )
+                }
+            }
+
             Platform.entries.forEachIndexed { idx, platform ->
                 val cookie = cookies[platform].orEmpty()
-                val loggedIn = cookie.isNotBlank()
+                val hasSavedCookie = cookie.isNotBlank()
+                val health = authHealthMap[platform] ?: PlatformAuthHealth(
+                    platform = platform,
+                    status = if (hasSavedCookie) {
+                        PlatformAuthStatus.UNVERIFIED
+                    } else {
+                        PlatformAuthStatus.NOT_LOGGED_IN
+                    }
+                )
+                val isExpiredOrInvalid = health.hasExpiredAlert
+                val isValid = health.status == PlatformAuthStatus.VALID
+                val isVerifying = health.status == PlatformAuthStatus.VERIFYING
+
                 if (idx > 0) {
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
                 }
@@ -334,15 +456,22 @@ fun ProfileSettingsScreen(
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp)
                     ) {
+                        val indicatorColor = when {
+                            isValid -> Color(0xFF2EE59D)
+                            isExpiredOrInvalid -> MaterialTheme.colorScheme.error
+                            else -> platform.brandColor()
+                        }
                         Box(
                             modifier = Modifier
                                 .size(10.dp)
                                 .clip(CircleShape)
-                                .background(platform.brandColor())
+                                .background(indicatorColor)
                         )
-                        Column {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
                                 text = platform.displayName,
                                 style = MaterialTheme.typography.titleSmall,
@@ -350,46 +479,124 @@ fun ProfileSettingsScreen(
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = formatAccountLoginSubtitle(
-                                    platform = platform,
-                                    loggedIn = loggedIn,
-                                    supportsQr = bridge.supportsQrLogin(platform)
-                                ),
+                                text = formatPlatformAuthPrimaryLine(health),
                                 style = MaterialTheme.typography.bodySmall,
-                                color = if (loggedIn) Color(0xFF2EE59D) else MaterialTheme.colorScheme.onSurfaceVariant
+                                fontWeight = if (isExpiredOrInvalid) FontWeight.SemiBold else FontWeight.Normal,
+                                color = when {
+                                    isValid -> Color(0xFF2EE59D)
+                                    isExpiredOrInvalid -> MaterialTheme.colorScheme.error
+                                    isVerifying -> MaterialTheme.colorScheme.primary
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                }
                             )
+                            if (isValid && (health.lastCheckedAtEpochMs > 0L || health.lastAutoRenewedAtEpochMs > 0L)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    if (health.lastCheckedAtEpochMs > 0L) {
+                                        Text(
+                                            text = "上次校验 ${formatRelativeCheckTime(health.lastCheckedAtEpochMs)}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    if (health.lastAutoRenewedAtEpochMs > 0L) {
+                                        Surface(
+                                            shape = RoundedCornerShape(999.dp),
+                                            color = Color(0xFF2EE59D).copy(alpha = 0.16f)
+                                        ) {
+                                            Text(
+                                                text = "已自动续期",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = Color(0xFF2EE59D),
+                                                fontWeight = FontWeight.SemiBold,
+                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 1.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            } else if (isExpiredOrInvalid &&
+                                health.status == PlatformAuthStatus.EXPIRED &&
+                                health.displayAccountSummary.isNotBlank() &&
+                                health.statusMessage.isNotBlank()
+                            ) {
+                                Text(
+                                    text = health.statusMessage,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.error.copy(alpha = 0.85f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     }
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        if (loggedIn) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        if (hasSavedCookie || isExpiredOrInvalid) {
                             IconButton(
                                 onClick = {
                                     scope.launch {
                                         bridge.clearPlatformCookie(platform)
-                                        Toast.makeText(context, "已退出${platform.displayName}登录", Toast.LENGTH_SHORT).show()
+                                        Toast.makeText(
+                                            context,
+                                            if (isExpiredOrInvalid) {
+                                                "已清除${platform.displayName}过期凭证"
+                                            } else {
+                                                "已退出${platform.displayName}登录"
+                                            },
+                                            Toast.LENGTH_SHORT
+                                        ).show()
                                     }
                                 }
                             ) {
                                 Icon(
-                                    imageVector = Icons.AutoMirrored.Filled.Logout,
-                                    contentDescription = "退出登录",
+                                    imageVector = if (isExpiredOrInvalid) {
+                                        Icons.Filled.Delete
+                                    } else {
+                                        Icons.AutoMirrored.Filled.Logout
+                                    },
+                                    contentDescription = if (isExpiredOrInvalid) "清除过期凭证" else "退出登录",
                                     tint = MaterialTheme.colorScheme.error
                                 )
                             }
                         }
-                        FilledTonalButton(
-                            onClick = { activeLoginPlatform = platform },
-                            shape = RoundedCornerShape(14.dp),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.Login,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(Modifier.width(4.dp))
-                            Text(if (loggedIn) "更新登录" else "去登录")
+
+                        if (isExpiredOrInvalid) {
+                            Button(
+                                onClick = { activeLoginPlatform = platform },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = MaterialTheme.colorScheme.error,
+                                    contentColor = MaterialTheme.colorScheme.onError
+                                ),
+                                shape = RoundedCornerShape(14.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.Login,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text("重新登录", fontWeight = FontWeight.Bold)
+                            }
+                        } else {
+                            FilledTonalButton(
+                                onClick = { activeLoginPlatform = platform },
+                                shape = RoundedCornerShape(14.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.Login,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(if (hasSavedCookie) "更新登录" else "登录")
+                            }
                         }
                     }
                 }
@@ -635,6 +842,7 @@ fun ProfileSettingsScreen(
             platform = targetPlatform,
             existingCookie = cookies[targetPlatform].orEmpty(),
             bridge = bridge,
+            authHealth = authHealthMap[targetPlatform],
             onDismiss = { activeLoginPlatform = null }
         )
     }
@@ -682,6 +890,73 @@ internal fun formatAccountLoginSubtitle(
     loggedIn -> "已登录 · Cookie 凭证已就绪"
     supportsQr -> "未登录 · 支持扫码 / 网页 / Cookie 登录"
     else -> "未登录 · 支持网页 / Cookie 登录"
+}
+
+internal fun formatPlatformAuthPrimaryLine(health: PlatformAuthHealth): String = when (health.status) {
+    PlatformAuthStatus.VALID -> {
+        val summary = health.displayAccountSummary.ifBlank { "Cookie 凭证有效" }
+        "已登录 · $summary"
+    }
+    PlatformAuthStatus.VERIFYING -> "正在校验并尝试自动续期..."
+    PlatformAuthStatus.UNVERIFIED -> {
+        if (health.statusMessage.isNotBlank()) {
+            "已保存凭证 · ${health.statusMessage}"
+        } else {
+            "已保存凭证 · 待联网校验"
+        }
+    }
+    PlatformAuthStatus.EXPIRED -> {
+        val prevAccount = health.displayAccountSummary
+        when {
+            prevAccount.isNotBlank() -> "登录已过期 · $prevAccount(已降级游客)"
+            health.statusMessage.isNotBlank() -> "${health.statusMessage}(已降级游客)"
+            else -> "登录已过期(已降级游客)"
+        }
+    }
+    PlatformAuthStatus.INVALID_FORMAT -> {
+        val reason = health.statusMessage.ifBlank { "凭证缺少核心字段" }
+        "登录已过期 · $reason(已降级游客)"
+    }
+    PlatformAuthStatus.NOT_LOGGED_IN -> "未登录（部分高码率原画需登录）"
+}
+
+internal fun formatRelativeCheckTime(
+    checkedAtEpochMs: Long,
+    nowEpochMs: Long = System.currentTimeMillis()
+): String {
+    if (checkedAtEpochMs <= 0L) return ""
+    val deltaMs = (nowEpochMs - checkedAtEpochMs).coerceAtLeast(0L)
+    return when {
+        deltaMs < 60_000L -> "刚刚"
+        deltaMs < 3_600_000L -> "${deltaMs / 60_000L}分钟前"
+        deltaMs < 86_400_000L -> SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(checkedAtEpochMs))
+        else -> SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(checkedAtEpochMs))
+    }
+}
+
+internal fun summarizeManualAuthCheckResults(
+    results: Map<Platform, PlatformAuthHealth>
+): String {
+    val configured = Platform.entries.mapNotNull { p ->
+        results[p]?.takeIf { it.status != PlatformAuthStatus.NOT_LOGGED_IN }
+    }
+    if (configured.isEmpty()) return "当前尚未登录任何平台账号"
+    val validCount = configured.count { it.status == PlatformAuthStatus.VALID }
+    val renewedCount = configured.count {
+        it.status == PlatformAuthStatus.VALID && it.lastAutoRenewedAtEpochMs > 0L
+    }
+    val expiredNames = configured.filter { it.hasExpiredAlert }.map { it.platform.shortName }
+    val unverifiedCount = configured.count { it.status == PlatformAuthStatus.UNVERIFIED }
+    return when {
+        expiredNames.isNotEmpty() ->
+            "检测完成：${expiredNames.joinToString("、")} 登录已过期，${validCount} 个平台有效"
+        unverifiedCount > 0 ->
+            "检测完成：${validCount} 个平台有效，${unverifiedCount} 个平台因网络波动待稍后复核"
+        renewedCount > 0 ->
+            "检测完成：已登录的 ${validCount} 个平台均有效（${renewedCount} 个已自动续期）"
+        else ->
+            "检测完成：已登录的 ${validCount} 个平台凭证均有效"
+    }
 }
 
 @Composable
@@ -744,6 +1019,7 @@ private fun SettingsGroupCard(
     title: String,
     subtitle: String,
     icon: ImageVector,
+    headerTrailing: (@Composable () -> Unit)? = null,
     content: @Composable () -> Unit
 ) {
     Surface(
@@ -758,7 +1034,8 @@ private fun SettingsGroupCard(
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.fillMaxWidth()
             ) {
                 Surface(
                     shape = RoundedCornerShape(10.dp),
@@ -774,7 +1051,7 @@ private fun SettingsGroupCard(
                         )
                     }
                 }
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = title,
                         style = MaterialTheme.typography.titleMedium,
@@ -787,6 +1064,7 @@ private fun SettingsGroupCard(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
+                headerTrailing?.invoke()
             }
             Spacer(Modifier.height(4.dp))
             content()

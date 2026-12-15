@@ -66,6 +66,7 @@ import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.BrightnessHigh
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
@@ -94,6 +95,7 @@ import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -153,6 +155,8 @@ import io.github.kasuganobot.stream.ui.theme.brandColor
 import io.github.kasuganobot.stream.ui.theme.findActivity
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -477,6 +481,8 @@ fun LiveRoomScreen(
     var isFullscreen by rememberSaveable { mutableStateOf(false) }
     var activeSheet by remember { mutableStateOf(ActivePlayerSheet.NONE) }
     var isPlayerChromeIdle by remember { mutableStateOf(false) }
+    var isAuthBannerDismissedInSession by remember(platform, roomId) { mutableStateOf(false) }
+    var reloginSheetPlatform by remember(platform, roomId) { mutableStateOf<Platform?>(null) }
 
     val isCinemaVideoOnly = !hidePlayerForExit &&
         liveState.isPlaying &&
@@ -672,6 +678,15 @@ fun LiveRoomScreen(
                         onToggleFollow = { bridge.toggleFollow(displayRoom) },
                         onTogglePin = { bridge.togglePinRoom(displayRoom.platform, displayRoom.roomId) }
                     )
+
+                    if (!isAuthBannerDismissedInSession) {
+                        BoundRoomAuthExpiredBanner(
+                            bridge = bridge,
+                            platform = displayRoom.platform,
+                            onClickRelogin = { reloginSheetPlatform = displayRoom.platform },
+                            onDismissBanner = { isAuthBannerDismissedInSession = true }
+                        )
+                    }
                 }
 
                 VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
@@ -744,6 +759,15 @@ fun LiveRoomScreen(
                     onTogglePin = { bridge.togglePinRoom(displayRoom.platform, displayRoom.roomId) }
                 )
 
+                if (!isAuthBannerDismissedInSession) {
+                    BoundRoomAuthExpiredBanner(
+                        bridge = bridge,
+                        platform = displayRoom.platform,
+                        onClickRelogin = { reloginSheetPlatform = displayRoom.platform },
+                        onDismissBanner = { isAuthBannerDismissedInSession = true }
+                    )
+                }
+
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
 
                 BoundLiveChatPanel(
@@ -767,7 +791,10 @@ fun LiveRoomScreen(
             QualitySelectorSheet(
                 stream = liveState.stream,
                 onSelectQuality = { bridge.selectQuality(it) },
-                onDismiss = { activeSheet = ActivePlayerSheet.NONE }
+                onDismiss = { activeSheet = ActivePlayerSheet.NONE },
+                bridge = bridge,
+                platform = displayRoom.platform,
+                onRequestRelogin = { reloginSheetPlatform = displayRoom.platform }
             )
         }
         ActivePlayerSheet.LINE -> {
@@ -797,6 +824,108 @@ fun LiveRoomScreen(
             )
         }
     }
+
+    reloginSheetPlatform?.let { targetPlatform ->
+        BoundRoomReloginSheetHost(
+            platform = targetPlatform,
+            bridge = bridge,
+            onLoginSaved = { isAuthBannerDismissedInSession = false },
+            onDismiss = { reloginSheetPlatform = null }
+        )
+    }
+}
+
+/**
+ * Isolated leaf composable subscribing strictly to [StreamUiBridge.platformAuthHealth] for [platform]
+ * so [LiveRoomScreen] top-level, Fullscreen mode, and PiP mode incur 0 recompositions.
+ */
+@Composable
+internal fun BoundRoomAuthExpiredBanner(
+    bridge: StreamUiBridge,
+    platform: Platform,
+    onClickRelogin: () -> Unit,
+    onDismissBanner: () -> Unit = {},
+    modifier: Modifier = Modifier
+) {
+    val hasExpiredFlow = remember(bridge, platform) {
+        bridge.platformAuthHealth
+            .map { it[platform]?.hasExpiredAlert == true }
+            .distinctUntilChanged()
+    }
+    val hasExpired by hasExpiredFlow.collectAsState(
+        initial = bridge.platformAuthHealth.value[platform]?.hasExpiredAlert == true
+    )
+    if (!hasExpired) return
+
+    Surface(
+        color = MaterialTheme.colorScheme.errorContainer,
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Filled.ErrorOutline,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.error,
+                modifier = Modifier.size(16.dp)
+            )
+            Text(
+                text = "${platform.displayName}登录已过期，已降级游客模式",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            TextButton(
+                onClick = onClickRelogin,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                modifier = Modifier.height(30.dp)
+            ) {
+                Text(
+                    text = "重新登录",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.error,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+            IconButton(
+                onClick = onDismissBanner,
+                modifier = Modifier.size(28.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Close,
+                    contentDescription = "关闭提示",
+                    tint = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.8f),
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun BoundRoomReloginSheetHost(
+    platform: Platform,
+    bridge: StreamUiBridge,
+    onLoginSaved: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val cookies by bridge.platformCookies.collectAsState()
+    val authHealthMap by bridge.platformAuthHealth.collectAsState()
+    PlatformLoginSheet(
+        platform = platform,
+        existingCookie = cookies[platform].orEmpty(),
+        bridge = bridge,
+        authHealth = authHealthMap[platform],
+        onLoginSaved = onLoginSaved,
+        onDismiss = onDismiss
+    )
 }
 
 @OptIn(ExperimentalLayoutApi::class)

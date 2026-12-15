@@ -26,6 +26,8 @@ import io.github.kasuganobot.stream.core.model.LiveCategoryGroup
 import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.LiveStatus
 import io.github.kasuganobot.stream.core.model.Platform
+import io.github.kasuganobot.stream.core.model.PlatformAuthHealth
+import io.github.kasuganobot.stream.core.model.PlatformAuthStatus
 import io.github.kasuganobot.stream.core.model.PlayableStream
 import io.github.kasuganobot.stream.core.model.RecordedVideoItem
 import io.github.kasuganobot.stream.core.model.RecordingState
@@ -68,6 +70,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -110,11 +113,20 @@ class RealStreamUiBridge(
         listOf(bilibiliExtractor, huyaExtractor, douyuExtractor, douyinExtractor, kuaishouExtractor)
     )
 
+    internal val sessionCoordinator = PlatformSessionCoordinator(
+        authStore = prefsRepo,
+        registry = registry,
+        ioDispatcher = Dispatchers.IO,
+        nowEpochMsProvider = { System.currentTimeMillis() },
+        monotonicNowMsProvider = { monotonicNowMs() }
+    )
+
     val playerController = StreamPlayerController(appContext, NetworkClientFactory.streamCallFactory)
     val streamRecorder = LiveStreamRecorder(appContext, NetworkClientFactory.streamCallFactory)
 
     override val preferences: StateFlow<AppPreferences> = prefsRepo.preferencesFlow
     override val platformCookies: StateFlow<Map<Platform, String>> = prefsRepo.cookiesFlow
+    override val platformAuthHealth: StateFlow<Map<Platform, PlatformAuthHealth>> = prefsRepo.authHealthFlow
     override val followedRooms: StateFlow<List<LiveRoom>> = libraryRepo.followedRooms
     override val favoriteCategories: StateFlow<List<LiveCategory>> = libraryRepo.favoriteCategories
     override val watchHistory: StateFlow<List<LiveRoom>> = libraryRepo.watchHistory
@@ -222,6 +234,7 @@ class RealStreamUiBridge(
     private var lastFollowedRefreshAtMs: Long = 0L
 
     private val didRunStartupUpdateCheck = AtomicBoolean(false)
+    private val didCompleteColdStartAuthInspect = AtomicBoolean(false)
 
     private var roomSessionJob: Job? = null
     private var streamResolveJob: Job? = null
@@ -538,6 +551,42 @@ class RealStreamUiBridge(
                 _updateState.value = UiUpdateState.Available(available)
             }
         }
+
+        // ① Cold-start low-frequency platform auth session inspection & silent renewal (zero background timer)
+        appScope.launch {
+            prefsRepo.awaitLoaded()
+            delay(PlatformSessionCoordinator.STARTUP_AUTH_INSPECT_DELAY_MS)
+            didCompleteColdStartAuthInspect.set(true)
+            if (prefsRepo.cookiesFlow.value.values.any { it.isNotBlank() }) {
+                withContext(Dispatchers.IO) {
+                    sessionCoordinator.verifyAllPlatformSessions(force = false)
+                }
+            }
+        }
+
+        // ③ Passive auth degradation / guest-fallback immediate verification (60s per-platform debounce)
+        appScope.launch {
+            prefsRepo.awaitLoaded()
+            prefsRepo.authAnomalyEvents.collect { anomaly ->
+                launch(Dispatchers.IO) {
+                    val updated = sessionCoordinator.handleAuthAnomaly(anomaly) ?: return@launch
+                    if (updated.status == PlatformAuthStatus.VALID && updated.lastAutoRenewedAtEpochMs > 0L) {
+                        val watchingSamePlatform = _liveRoomState.value.room?.platform == anomaly.platform
+                        if (watchingSamePlatform && !streamRecorder.isRecording) {
+                            AppLog.i(
+                                "Auth",
+                                "Auto-renewed ${anomaly.platform.id} session after passive anomaly; fresh credentials ready for next stream renewal"
+                            )
+                        }
+                    } else if (updated.hasExpiredAlert) {
+                        AppLog.w(
+                            "Auth",
+                            "Confirmed ${anomaly.platform.id} session expired after passive anomaly (${anomaly.reason}): ${updated.statusMessage}"
+                        )
+                    }
+                }
+            }
+        }
     }
 
     fun setPictureInPictureState(inPiP: Boolean) {
@@ -566,6 +615,13 @@ class RealStreamUiBridge(
             danmakuSuspendedForBackground = false
             AppLog.i("Danmaku", "App foregrounded: restoring danmaku immediately for ${room.platform.id}#${room.realRoomId}")
             startDanmakuSession(room, token = activeRoomSessionToken)
+        }
+
+        // ② Foreground re-check when >= 30m elapsed, any configured platform is UNVERIFIED, or expires in <= 15m
+        if (didCompleteColdStartAuthInspect.get() && sessionCoordinator.shouldRunForegroundRecheck()) {
+            appScope.launch(Dispatchers.IO) {
+                sessionCoordinator.verifyAllPlatformSessions(force = false)
+            }
         }
     }
 
@@ -1249,15 +1305,41 @@ class RealStreamUiBridge(
     }
 
     override fun reloadStream() {
+        reloadStreamInternal(upgradeToPreferredQuality = false)
+    }
+
+    private fun reloadStreamInternal(upgradeToPreferredQuality: Boolean) {
         val token = activeRoomSessionToken
         val currentRoom = _liveRoomState.value.room ?: return
         val currentStream = _liveRoomState.value.stream
         resolveAndPlayStream(
             room = currentRoom,
-            preferredQualityId = currentStream?.currentQuality?.id,
+            preferredQualityId = if (upgradeToPreferredQuality) null else currentStream?.currentQuality?.id,
             preferredLineId = currentStream?.currentLine?.id,
+            applyRankPreference = upgradeToPreferredQuality,
             token = token
         )
+    }
+
+    private fun hotUpgradeActiveRoomForPlatform(platform: Platform) {
+        appScope.launch {
+            val token = activeRoomSessionToken
+            val currentRoom = _liveRoomState.value.room ?: return@launch
+            if (currentRoom.platform != platform ||
+                _liveRoomState.value.isLoadingRoom ||
+                currentRoom.status == LiveStatus.OFFLINE
+            ) {
+                return@launch
+            }
+            AppLog.i("Auth", "In-place hot upgrade for ${platform.id}#${currentRoom.realRoomId} after login")
+            reloadStreamInternal(upgradeToPreferredQuality = true)
+            if (_isAppInForeground.value || _liveRoomState.value.isInPictureInPicture) {
+                danmakuSuspendedForBackground = false
+                startDanmakuSession(currentRoom, token = token)
+            } else {
+                danmakuSuspendedForBackground = true
+            }
+        }
     }
 
     override fun selectQuality(quality: StreamQuality) {
@@ -1426,17 +1508,50 @@ class RealStreamUiBridge(
     }
 
     override suspend fun savePlatformCookie(platform: Platform, cookie: String) {
-        val normalizedCookie = when (platform) {
-            Platform.DOUYIN -> withContext(Dispatchers.IO) {
-                douyinExtractor.enrichSavedCookie(cookie)
-            }
-            else -> cookie
+        val cleaned = cookie.trim()
+        if (cleaned.isEmpty()) {
+            clearPlatformCookie(platform)
+            return
         }
-        prefsRepo.setCookie(platform, normalizedCookie)
+        appScope.async {
+            prefsRepo.awaitLoaded()
+            sessionCoordinator.resetPlatformCooldowns(platform)
+            val enrichedCookie = withContext(Dispatchers.IO) {
+                try {
+                    registry.get(platform).enrichSavedCookie(cleaned).trim().ifEmpty { cleaned }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    AppLog.w("Auth", "enrichSavedCookie fallback for ${platform.id}: ${t.message}")
+                    cleaned
+                }
+            }
+            prefsRepo.setCookie(platform, enrichedCookie)
+            val health = sessionCoordinator.verifyPlatformSession(platform = platform, force = true)
+            if (!health.hasExpiredAlert && health.status != PlatformAuthStatus.NOT_LOGGED_IN) {
+                hotUpgradeActiveRoomForPlatform(platform)
+            }
+        }.await()
     }
 
     override suspend fun clearPlatformCookie(platform: Platform) {
+        sessionCoordinator.resetPlatformCooldowns(platform)
         prefsRepo.clearCookie(platform)
+    }
+
+    override suspend fun verifyPlatformSession(
+        platform: Platform,
+        force: Boolean
+    ): PlatformAuthHealth {
+        prefsRepo.awaitLoaded()
+        return sessionCoordinator.verifyPlatformSession(platform = platform, force = force)
+    }
+
+    override suspend fun verifyAllPlatformSessions(
+        force: Boolean
+    ): Map<Platform, PlatformAuthHealth> {
+        prefsRepo.awaitLoaded()
+        return sessionCoordinator.verifyAllPlatformSessions(force = force)
     }
 
     override fun supportsQrLogin(platform: Platform): Boolean {
@@ -1459,7 +1574,33 @@ class RealStreamUiBridge(
         val res = qrCapable.pollQrLoginSession(session)
         res.getOrNull()?.let { status ->
             if (status is QrPollStatus.Success && status.cookie.isNotBlank()) {
-                prefsRepo.setCookie(platform, status.cookie)
+                prefsRepo.awaitLoaded()
+                sessionCoordinator.resetPlatformCooldowns(platform)
+                val rawTrimmed = status.cookie.trim()
+                val enrichedCookie = try {
+                    registry.get(platform).enrichSavedCookie(rawTrimmed).trim().ifEmpty { rawTrimmed }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    AppLog.w("Auth", "QR enrichSavedCookie fallback for ${platform.id}: ${t.message}")
+                    rawTrimmed
+                }
+                val now = System.currentTimeMillis()
+                prefsRepo.setCookie(platform, enrichedCookie)
+                prefsRepo.updateAuthHealth(platform) { prev ->
+                    prev.copy(
+                        platform = platform,
+                        status = PlatformAuthStatus.VALID,
+                        accountName = status.userSummary.trim().ifBlank { prev.accountName },
+                        statusMessage = "",
+                        lastCheckedAtEpochMs = now,
+                        lastVerifiedValidAtEpochMs = now
+                    )
+                }
+                hotUpgradeActiveRoomForPlatform(platform)
+                appScope.launch(Dispatchers.IO) {
+                    sessionCoordinator.verifyPlatformSession(platform = platform, force = true)
+                }
             }
         }
         res

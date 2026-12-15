@@ -101,6 +101,14 @@ fun PureStreamRootApp(
         initial = bridge.liveRoomState.value.isInPictureInPicture
     )
     val updateState by bridge.updateState.collectAsState()
+    val hasAuthAlertFlow = remember(bridge) {
+        bridge.platformAuthHealth
+            .map { healthMap -> healthMap.values.any { it.hasExpiredAlert } }
+            .distinctUntilChanged()
+    }
+    val hasAuthAlert by hasAuthAlertFlow.collectAsState(
+        initial = bridge.platformAuthHealth.value.values.any { it.hasExpiredAlert }
+    )
 
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
@@ -227,8 +235,12 @@ fun PureStreamRootApp(
                                         }
                                     }
                                     MainNavTab.PROFILE -> {
-                                        if (hasUpdateBadge) {
-                                            Badge()
+                                        if (hasUpdateBadge || hasAuthAlert) {
+                                            if (hasAuthAlert) {
+                                                Badge(containerColor = MaterialTheme.colorScheme.error)
+                                            } else {
+                                                Badge()
+                                            }
                                         }
                                     }
                                     else -> Unit
