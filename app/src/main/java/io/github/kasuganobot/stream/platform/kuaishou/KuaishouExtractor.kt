@@ -16,6 +16,8 @@ import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
 import io.github.kasuganobot.stream.core.platform.LivePlatformExtractor
 import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
+import io.github.kasuganobot.stream.core.platform.PlatformCookieUtils
+import io.github.kasuganobot.stream.core.platform.PlatformSessionCheckResult
 import io.github.kasuganobot.stream.core.platform.QrLoginCapable
 import io.github.kasuganobot.stream.core.platform.QrLoginSession
 import io.github.kasuganobot.stream.core.platform.QrPollStatus
@@ -68,6 +70,8 @@ class KuaishouExtractor internal constructor(
     private val httpClient: OkHttpClient = NetworkClientFactory.apiClient,
     private val liveBaseUrl: String = DEFAULT_LIVE_BASE_URL,
     private val idBaseUrl: String = KuaishouQrLoginClient.DEFAULT_ID_BASE_URL,
+    private val userinfoUrl: String = "${liveBaseUrl.trimEnd('/')}/live_api/baseuser/userinfo",
+    private val passTokenLoginUrl: String = "${idBaseUrl.trimEnd('/')}/pass/kuaishou/login/passToken",
     private val ssrMinIntervalMs: Long = DEFAULT_SSR_MIN_INTERVAL_MS,
     private val enableMisc2Report: Boolean = true,
     private val clockMs: () -> Long = System::currentTimeMillis
@@ -81,6 +85,8 @@ class KuaishouExtractor internal constructor(
         httpClient = httpClient,
         liveBaseUrl = DEFAULT_LIVE_BASE_URL,
         idBaseUrl = KuaishouQrLoginClient.DEFAULT_ID_BASE_URL,
+        userinfoUrl = DEFAULT_USERINFO_URL,
+        passTokenLoginUrl = DEFAULT_PASSTOKEN_LOGIN_URL,
         ssrMinIntervalMs = DEFAULT_SSR_MIN_INTERVAL_MS,
         enableMisc2Report = true,
         clockMs = System::currentTimeMillis
@@ -144,6 +150,9 @@ class KuaishouExtractor internal constructor(
     // Per-extractor SSR request pacer (~1,200ms min interval on /u/<id> HTML document fetches)
     private val ssrPacerMutex = Mutex()
     private var lastSsrNetworkFetchAtMs: Long = 0L
+
+    // Mutex serializing inline passToken -> kuaishou.live.web_st renewal across concurrent callers
+    private val inlineRenewalMutex = Mutex()
 
     fun clearMemoryCaches() {
         cachedCategories = null
@@ -364,10 +373,9 @@ class KuaishouExtractor internal constructor(
             return@runCatchingSuspend listOf(detail)
         }
 
-        val rawUserCookie = KuaishouCookieHelper.sanitizeCookieHeader(
-            authStore?.getCookie(Platform.KUAISHOU)
-        )
-        val isAuthenticated = KuaishouCookieHelper.hasAuthenticatedToken(rawUserCookie)
+        val userAuth = resolveEffectiveUserAuth()
+        val rawUserCookie = userAuth?.sanitizedCookie.orEmpty()
+        val isAuthenticated = userAuth != null
         val kwKey = trimmed.lowercase()
 
         val prevAuthorUssid: String
@@ -469,6 +477,520 @@ class KuaishouExtractor internal constructor(
 
     override suspend fun pollQrLoginSession(session: QrLoginSession): Result<QrPollStatus> =
         qrLoginClient.pollQrLoginSession(session)
+
+    override suspend fun enrichSavedCookie(rawCookie: String): String {
+        if (rawCookie.isBlank()) return ""
+        val cookieMap = KuaishouCookieHelper.parseCookieMap(rawCookie)
+        if (cookieMap.isEmpty()) return ""
+
+        KuaishouCookieHelper.ensureBaseEnvironmentCookies(cookieMap, clockMs())
+        val normalized = KuaishouCookieHelper.formatCookieMap(cookieMap)
+        if (!KuaishouCookieHelper.hasAuthenticatedToken(normalized)) {
+            return normalized
+        }
+
+        val checkResult = try {
+            inspectAndRenewSession(normalized, allowRenewal = true)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            null
+        }
+
+        return when (checkResult) {
+            is PlatformSessionCheckResult.Valid ->
+                checkResult.updatedCookie?.takeIf { it.isNotBlank() } ?: normalized
+            else -> normalized
+        }
+    }
+
+    override suspend fun inspectAndRenewSession(
+        rawCookie: String,
+        allowRenewal: Boolean
+    ): PlatformSessionCheckResult {
+        if (rawCookie.isBlank()) return PlatformSessionCheckResult.NotLoggedIn
+
+        val baseCookieMap = KuaishouCookieHelper.parseCookieMap(rawCookie)
+        val normalizedCookie = KuaishouCookieHelper.formatCookieMap(baseCookieMap)
+        if (!KuaishouCookieHelper.hasAuthenticatedToken(normalizedCookie)) {
+            return PlatformSessionCheckResult.InvalidFormat(
+                "缺少快手核心登录凭证 passToken / kuaishou.live.web_st"
+            )
+        }
+
+        val prevNick = KuaishouCookieHelper.extractDecodedNickname(normalizedCookie)
+        val prevUid = KuaishouCookieHelper.extractUserId(normalizedCookie)
+
+        // Step 1: Verify short-lived `kuaishou.live.web_st` via lightweight JSON POST /live_api/baseuser/userinfo
+        if (KuaishouCookieHelper.hasLiveWebSt(normalizedCookie)) {
+            when (val step1 = checkLiveUserInfoSession(baseCookieMap)) {
+                is UserInfoCheckOutcome.Active -> {
+                    val updatedMap = LinkedHashMap<String, String>(baseCookieMap)
+                    PlatformCookieUtils.applySetCookieHeaders(
+                        target = updatedMap,
+                        setCookieHeaders = step1.setCookies,
+                        honorDeletions = false,
+                        protectedKeys = PROTECTED_RENEWAL_COOKIE_KEYS
+                    )
+                    if (step1.ownerId.isNotBlank() && prevUid.isEmpty()) {
+                        updatedMap["userId"] = step1.ownerId
+                    }
+                    if (step1.ownerName.isNotBlank()) {
+                        updatedMap["userName"] = KuaishouCookieHelper.encodeCookieComponent(step1.ownerName)
+                    }
+                    val candidateCookie = KuaishouCookieHelper.formatCookieMap(updatedMap)
+                    val ifChanged = if (candidateCookie != rawCookie.trim()) candidateCookie else null
+                    return PlatformSessionCheckResult.Valid(
+                        updatedCookie = ifChanged,
+                        autoRenewed = false,
+                        accountName = step1.ownerName.ifBlank { prevNick },
+                        accountId = step1.ownerId.ifBlank { prevUid }
+                    )
+                }
+
+                is UserInfoCheckOutcome.TransientFailure ->
+                    return PlatformSessionCheckResult.TransientError(step1.reason)
+
+                is UserInfoCheckOutcome.AuthExpired -> {
+                    // Proceed to Step 2 silent passToken STS renewal
+                }
+            }
+        }
+
+        // Step 2: Silent renewal via `passToken` 2-hop STS exchange (zero HTML SSR, zero sig4)
+        if (!allowRenewal || !KuaishouCookieHelper.hasPassToken(normalizedCookie)) {
+            return PlatformSessionCheckResult.Expired(
+                reason = "快手直播会话已过期，请重新登录",
+                previousAccountName = prevNick,
+                previousAccountId = prevUid
+            )
+        }
+
+        // Work strictly on an isolated temporary cookie map so server `Max-Age=0` deletions never pollute rawCookie
+        val tempCookieMap = LinkedHashMap<String, String>(baseCookieMap)
+        KuaishouCookieHelper.ensureBaseEnvironmentCookies(tempCookieMap, clockMs())
+
+        // Step 2.1: POST id.kuaishou.com/pass/kuaishou/login/passToken
+        val passTokenReq = Request.Builder()
+            .url(passTokenLoginUrl)
+            .post(PASSTOKEN_LOGIN_FORM_BODY.toRequestBody(FORM_URLENCODED_MEDIA_TYPE))
+            .header("User-Agent", KuaishouCookieHelper.KUAISHOU_DESKTOP_UA)
+            .header("Accept", "application/json, text/plain, */*")
+            .header("Accept-Language", KuaishouCookieHelper.ACCEPT_LANGUAGE_ZH)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .header("Origin", KuaishouCookieHelper.KUAISHOU_LIVE_ORIGIN)
+            .header("Referer", KuaishouCookieHelper.KUAISHOU_LIVE_REFERER)
+            .header("Cookie", KuaishouCookieHelper.formatCookieMap(tempCookieMap))
+            .build()
+
+        val (passTokenCode, passTokenBody, passTokenSetCookies) = try {
+            withContext(Dispatchers.IO) {
+                noRedirectClient.newCall(passTokenReq).execute().use { resp ->
+                    val setCookies = resp.headers("Set-Cookie")
+                    val bytes = resp.body.bytes()
+                    if (bytes.size > MAX_API_JSON_BYTES) {
+                        throw IOException("快手换票响应超限 (${bytes.size} bytes)")
+                    }
+                    Triple(resp.code, String(bytes, Charsets.UTF_8), setCookies)
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            val safeReason = LogSanitizer.sanitize(t.message ?: t::class.simpleName ?: "network error")
+            return PlatformSessionCheckResult.TransientError("快手换票请求异常: $safeReason")
+        }
+
+        if (passTokenCode !in 200..299) {
+            return PlatformSessionCheckResult.TransientError("快手换票服务异常 (HTTP $passTokenCode)")
+        }
+
+        val passTokenJson = runCatching {
+            KuaishouInitialStateParser.lenientJson.parseToJsonElement(passTokenBody) as? JsonObject
+        }.getOrNull() ?: return PlatformSessionCheckResult.TransientError("快手换票响应格式异常")
+
+        val passResult = passTokenJson.intOrNull("result") ?: -1
+        if (passResult == PASSTOKEN_EXPIRED_RESULT_CODE) {
+            return PlatformSessionCheckResult.Expired(
+                reason = "快手登录凭证已过期，请重新登录",
+                previousAccountName = prevNick,
+                previousAccountId = prevUid
+            )
+        }
+        if (passResult != 1) {
+            return PlatformSessionCheckResult.TransientError("快手换票暂不可用 (result=$passResult)")
+        }
+
+        PlatformCookieUtils.applySetCookieHeaders(
+            target = tempCookieMap,
+            setCookieHeaders = passTokenSetCookies,
+            honorDeletions = false,
+            protectedKeys = PROTECTED_RENEWAL_COOKIE_KEYS
+        )
+        absorbPassTokenJsonFields(passTokenJson, tempCookieMap)
+
+        // Step 2.2: 2-hop STS cookie exchange using noRedirectClient (STRICTLY never visiting `/` HTML homepage!)
+        val stsUrl = passTokenJson.stringOrEmpty("stsUrl").trim()
+        try {
+            if (stsUrl.isNotEmpty() && isTrustedStsUrl(stsUrl)) {
+                executeTwoHopStsExchange(stsUrl, tempCookieMap)
+            } else {
+                val effectiveLiveOrigin = resolveEffectiveLiveOrigin()
+                val liveRoot = "$effectiveLiveOrigin/"
+                val stsCallbackTarget = "$effectiveLiveOrigin/rest/infra/sts" +
+                    "?followUrl=${urlEncode(liveRoot)}&setRootDomain=false"
+                val separator = if (passTokenLoginUrl.contains('?')) '&' else '?'
+                val hop1Url = "$passTokenLoginUrl${separator}callback=${urlEncode(stsCallbackTarget)}" +
+                    "&sid=${KuaishouQrLoginClient.SID_KUAISHOU_LIVE_WEB}"
+                executeTwoHopStsExchange(hop1Url, tempCookieMap)
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            val safeReason = LogSanitizer.sanitize(t.message ?: t::class.simpleName ?: "STS error")
+            return PlatformSessionCheckResult.TransientError("快手 STS 换票异常: $safeReason")
+        }
+
+        // Step 2.3: Re-verify newly minted `kuaishou.live.web_st` via POST /live_api/baseuser/userinfo
+        return when (val recheck = checkLiveUserInfoSession(tempCookieMap)) {
+            is UserInfoCheckOutcome.Active -> {
+                PlatformCookieUtils.applySetCookieHeaders(
+                    target = tempCookieMap,
+                    setCookieHeaders = recheck.setCookies,
+                    honorDeletions = false,
+                    protectedKeys = PROTECTED_RENEWAL_COOKIE_KEYS
+                )
+                val existingUid = KuaishouCookieHelper.extractUserId(
+                    KuaishouCookieHelper.formatCookieMap(tempCookieMap)
+                )
+                if (recheck.ownerId.isNotBlank() && existingUid.isEmpty()) {
+                    tempCookieMap["userId"] = recheck.ownerId
+                }
+                if (recheck.ownerName.isNotBlank()) {
+                    tempCookieMap["userName"] = KuaishouCookieHelper.encodeCookieComponent(recheck.ownerName)
+                }
+                val mergedCookie = KuaishouCookieHelper.formatCookieMap(tempCookieMap)
+                synchronized(ssrCacheLock) {
+                    ssrSnapshotCache.clear()
+                }
+                PlatformSessionCheckResult.Valid(
+                    updatedCookie = mergedCookie,
+                    autoRenewed = true,
+                    accountName = recheck.ownerName.ifBlank { prevNick },
+                    accountId = recheck.ownerId.ifBlank {
+                        KuaishouCookieHelper.extractUserId(mergedCookie).ifBlank { prevUid }
+                    }
+                )
+            }
+
+            else -> PlatformSessionCheckResult.TransientError("快手换票复验未通过")
+        }
+    }
+
+    /**
+     * Resolves the effective authenticated user cookie for outbound Kuaishou requests:
+     * - Immediately returns `null` (fast guest bypass) when [PlatformAuthHealth.hasExpiredAlert] is `true`.
+     * - If the stored cookie carries `passToken` without `kuaishou.live.web_st`, executes an inline
+     *   [inlineRenewalMutex]-protected [inspectAndRenewSession] once and atomically persists via
+     *   [PlatformAuthStore.updateCookieIfMatch].
+     */
+    internal suspend fun resolveEffectiveUserAuth(): ResolvedUserAuth? {
+        if (authStore?.getAuthHealth(Platform.KUAISHOU)?.hasExpiredAlert == true) {
+            return null
+        }
+        val rawStored = authStore?.getCookie(Platform.KUAISHOU).orEmpty()
+        if (rawStored.isBlank()) return null
+        val sanitized = KuaishouCookieHelper.sanitizeCookieHeader(rawStored)
+        if (!KuaishouCookieHelper.hasAuthenticatedToken(sanitized)) return null
+        if (KuaishouCookieHelper.hasLiveWebSt(sanitized)) {
+            return ResolvedUserAuth(
+                rawStoredCookie = rawStored,
+                sanitizedCookie = sanitized
+            )
+        }
+
+        return inlineRenewalMutex.withLock {
+            if (authStore?.getAuthHealth(Platform.KUAISHOU)?.hasExpiredAlert == true) {
+                return@withLock null
+            }
+            val latestRaw = authStore?.getCookie(Platform.KUAISHOU).orEmpty()
+            if (latestRaw.isBlank()) return@withLock null
+            val latestSanitized = KuaishouCookieHelper.sanitizeCookieHeader(latestRaw)
+            if (!KuaishouCookieHelper.hasAuthenticatedToken(latestSanitized)) return@withLock null
+            if (KuaishouCookieHelper.hasLiveWebSt(latestSanitized)) {
+                return@withLock ResolvedUserAuth(
+                    rawStoredCookie = latestRaw,
+                    sanitizedCookie = latestSanitized
+                )
+            }
+            if (!KuaishouCookieHelper.hasPassToken(latestSanitized)) {
+                return@withLock null
+            }
+
+            when (val renewal = inspectAndRenewSession(latestSanitized, allowRenewal = true)) {
+                is PlatformSessionCheckResult.Valid -> {
+                    val renewedCookie = renewal.updatedCookie?.takeIf { it.isNotBlank() } ?: latestSanitized
+                    val updated = authStore?.updateCookieIfMatch(
+                        Platform.KUAISHOU,
+                        latestRaw,
+                        renewedCookie
+                    ) ?: false
+                    val effectiveRaw = if (updated) {
+                        renewedCookie
+                    } else {
+                        authStore?.getCookie(Platform.KUAISHOU)?.takeIf { it.isNotBlank() } ?: renewedCookie
+                    }
+                    val effectiveSanitized = KuaishouCookieHelper.sanitizeCookieHeader(effectiveRaw)
+                    if (KuaishouCookieHelper.hasAuthenticatedToken(effectiveSanitized)) {
+                        ResolvedUserAuth(
+                            rawStoredCookie = effectiveRaw,
+                            sanitizedCookie = effectiveSanitized
+                        )
+                    } else {
+                        null
+                    }
+                }
+
+                is PlatformSessionCheckResult.Expired -> {
+                    authStore?.notifyAuthAnomaly(
+                        Platform.KUAISHOU,
+                        latestRaw,
+                        AUTH_ANOMALY_REASON_DEGRADED
+                    )
+                    null
+                }
+
+                else -> null
+            }
+        }
+    }
+
+    private sealed interface UserInfoCheckOutcome {
+        data class Active(
+            val ownerId: String,
+            val ownerName: String,
+            val setCookies: List<String>
+        ) : UserInfoCheckOutcome
+
+        data class AuthExpired(val code: Int) : UserInfoCheckOutcome
+        data class TransientFailure(val reason: String) : UserInfoCheckOutcome
+    }
+
+    private suspend fun checkLiveUserInfoSession(
+        cookieMap: Map<String, String>
+    ): UserInfoCheckOutcome {
+        val cookieHeader = KuaishouCookieHelper.formatCookieMap(cookieMap)
+        val reqBuilder = Request.Builder()
+            .url(userinfoUrl)
+            .post("{}".toRequestBody(JSON_MEDIA_TYPE))
+            .header("Content-Type", "application/json;charset=UTF-8")
+            .header("Origin", KuaishouCookieHelper.KUAISHOU_LIVE_ORIGIN)
+            .header("Referer", KuaishouCookieHelper.KUAISHOU_LIVE_REFERER)
+            .header("User-Agent", KuaishouCookieHelper.KUAISHOU_DESKTOP_UA)
+            .header("Accept", "application/json, text/plain, */*")
+            .header("Accept-Language", KuaishouCookieHelper.ACCEPT_LANGUAGE_ZH)
+        if (cookieHeader.isNotEmpty()) {
+            reqBuilder.header("Cookie", cookieHeader)
+        }
+
+        val (statusCode, bodyText, setCookies) = try {
+            withContext(Dispatchers.IO) {
+                noRedirectClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    val respSetCookies = resp.headers("Set-Cookie")
+                    val bytes = resp.body.bytes()
+                    if (bytes.size > MAX_API_JSON_BYTES) {
+                        throw IOException("快手会话校验响应超限 (${bytes.size} bytes)")
+                    }
+                    Triple(resp.code, String(bytes, Charsets.UTF_8), respSetCookies)
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            val safeMsg = LogSanitizer.sanitize(t.message ?: t::class.simpleName ?: "network error")
+            return UserInfoCheckOutcome.TransientFailure("快手会话校验网络异常: $safeMsg")
+        }
+
+        if (statusCode !in 200..299) {
+            return UserInfoCheckOutcome.TransientFailure("快手会话校验服务异常 (HTTP $statusCode)")
+        }
+
+        val root = runCatching {
+            KuaishouInitialStateParser.lenientJson.parseToJsonElement(bodyText) as? JsonObject
+        }.getOrNull() ?: return UserInfoCheckOutcome.TransientFailure("快手会话校验响应非预期 JSON")
+
+        val topResult = root.intOrNull("result")
+        val dataObj = root.objectOrNull("data") ?: root
+        val dataResult = dataObj.intOrNull("result")
+        val kshellResult = dataObj.objectOrNull("kshellBalance")?.intOrNull("result")
+
+        if (kshellResult == USERINFO_EXPIRED_KSHELL_CODE ||
+            topResult == USERINFO_UNAUTHENTICATED_CODE ||
+            dataResult == USERINFO_UNAUTHENTICATED_CODE ||
+            topResult == USERINFO_EXPIRED_KSHELL_CODE ||
+            dataResult == USERINFO_EXPIRED_KSHELL_CODE
+        ) {
+            val code = kshellResult ?: dataResult ?: topResult ?: USERINFO_EXPIRED_KSHELL_CODE
+            return UserInfoCheckOutcome.AuthExpired(code)
+        }
+
+        val ownerInfo = dataObj.objectOrNull("ownerInfo")
+        val rawOwnerId = ownerInfo?.stringOrEmpty("id")?.trim().orEmpty()
+            .ifEmpty { ownerInfo?.stringOrEmpty("userId")?.trim().orEmpty() }
+            .ifEmpty { ownerInfo?.stringOrEmpty("principalId")?.trim().orEmpty() }
+        val ownerId = rawOwnerId.takeIf {
+            it.isNotEmpty() &&
+                it != "0" &&
+                !it.equals("null", ignoreCase = true) &&
+                !it.equals("undefined", ignoreCase = true)
+        }.orEmpty()
+
+        if (ownerId.isNotEmpty()) {
+            val rawName = ownerInfo?.stringOrEmpty("name")?.trim().orEmpty()
+                .ifEmpty { ownerInfo?.stringOrEmpty("userName")?.trim().orEmpty() }
+            val cleanName = rawName.takeIf {
+                it.isNotEmpty() &&
+                    !it.equals("null", ignoreCase = true) &&
+                    !it.equals("undefined", ignoreCase = true)
+            }.orEmpty()
+            return UserInfoCheckOutcome.Active(
+                ownerId = ownerId,
+                ownerName = cleanName,
+                setCookies = setCookies
+            )
+        }
+
+        return UserInfoCheckOutcome.TransientFailure("快手会话校验响应缺少用户信息")
+    }
+
+    private fun absorbPassTokenJsonFields(
+        json: JsonObject,
+        targetMap: MutableMap<String, String>
+    ) {
+        for (field in PASSTOKEN_JSON_COOKIE_FIELDS) {
+            val value = json.stringOrEmpty(field).trim()
+            if (value.isNotEmpty() &&
+                value != "0" &&
+                !value.equals("null", ignoreCase = true) &&
+                !value.equals("deleted", ignoreCase = true)
+            ) {
+                targetMap[field] = value
+            }
+        }
+        for ((key, elem) in json) {
+            if (elem is JsonPrimitive && elem.isString) {
+                val value = elem.content.trim()
+                if (value.isNotEmpty() &&
+                    !value.equals("deleted", ignoreCase = true) &&
+                    (key.endsWith("_st") || key.endsWith("_ph") || key.endsWith(".at"))
+                ) {
+                    targetMap[key] = value
+                }
+            }
+        }
+    }
+
+    /**
+     * Executes up to 2 non-redirecting STS GET hops (`passToken` -> `/rest/infra/sts`),
+     * harvesting `kuaishou.live.web_st`, `kuaishou.live.web_ph`, and `userId` while strictly
+     * refusing to follow any redirect onto `/` HTML homepage or `/u/...` SSR pages.
+     */
+    private suspend fun executeTwoHopStsExchange(
+        initialUrl: String,
+        targetCookieMap: MutableMap<String, String>
+    ) {
+        withContext(Dispatchers.IO) {
+            var currentUrl = initialUrl.toHttpUrlOrNull()
+                ?: throw IOException("无效的快手 STS 换票地址")
+
+            for (hop in 0 until 2) {
+                if (!isTrustedStsHttpUrl(currentUrl) || isDisallowedHtmlExchangePath(currentUrl)) {
+                    break
+                }
+
+                val cookieHeader = KuaishouCookieHelper.formatCookieMap(targetCookieMap)
+                val reqBuilder = Request.Builder()
+                    .url(currentUrl)
+                    .get()
+                    .header("User-Agent", KuaishouCookieHelper.KUAISHOU_DESKTOP_UA)
+                    .header("Accept", "application/json, text/plain, */*")
+                    .header("Accept-Language", KuaishouCookieHelper.ACCEPT_LANGUAGE_ZH)
+                    .header("Referer", KuaishouCookieHelper.KUAISHOU_LIVE_REFERER)
+                if (cookieHeader.isNotEmpty()) {
+                    reqBuilder.header("Cookie", cookieHeader)
+                }
+
+                val nextUrl: HttpUrl? = noRedirectClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    PlatformCookieUtils.applySetCookieHeaders(
+                        target = targetCookieMap,
+                        setCookieHeaders = resp.headers("Set-Cookie"),
+                        honorDeletions = false,
+                        protectedKeys = PROTECTED_RENEWAL_COOKIE_KEYS
+                    )
+                    // Stop immediately once `/rest/infra/sts` has responded — NEVER follow its 302 to `/`!
+                    if (currentUrl.encodedPath.contains("/infra/sts")) {
+                        null
+                    } else if (resp.code in 300..399) {
+                        val location = resp.header("Location")?.trim().orEmpty()
+                        if (location.isNotEmpty()) currentUrl.resolve(location) else null
+                    } else {
+                        null
+                    }
+                }
+
+                if (nextUrl == null || !isTrustedStsHttpUrl(nextUrl) || isDisallowedHtmlExchangePath(nextUrl)) {
+                    break
+                }
+                currentUrl = nextUrl
+            }
+        }
+    }
+
+    private fun resolveEffectiveLiveOrigin(): String {
+        if (liveBaseUrl != DEFAULT_LIVE_BASE_URL) {
+            return liveBaseUrl.trimEnd('/')
+        }
+        val parsedUserinfo = userinfoUrl.toHttpUrlOrNull() ?: return DEFAULT_LIVE_BASE_URL
+        val isDefaultPort = (parsedUserinfo.scheme == "https" && parsedUserinfo.port == 443) ||
+            (parsedUserinfo.scheme == "http" && parsedUserinfo.port == 80)
+        return if (isDefaultPort) {
+            "${parsedUserinfo.scheme}://${parsedUserinfo.host}"
+        } else {
+            "${parsedUserinfo.scheme}://${parsedUserinfo.host}:${parsedUserinfo.port}"
+        }
+    }
+
+    private fun isTrustedStsUrl(rawUrl: String): Boolean {
+        val parsed = rawUrl.toHttpUrlOrNull() ?: return false
+        return isTrustedStsHttpUrl(parsed)
+    }
+
+    private fun isTrustedStsHttpUrl(url: HttpUrl): Boolean {
+        val host = url.host.lowercase()
+        val configuredHosts = setOfNotNull(
+            liveBaseUrl.toHttpUrlOrNull()?.host?.lowercase(),
+            idBaseUrl.toHttpUrlOrNull()?.host?.lowercase(),
+            userinfoUrl.toHttpUrlOrNull()?.host?.lowercase(),
+            passTokenLoginUrl.toHttpUrlOrNull()?.host?.lowercase()
+        )
+        if (host in configuredHosts) {
+            return url.scheme.equals("https", ignoreCase = true) ||
+                url.scheme.equals("http", ignoreCase = true)
+        }
+        if (!url.scheme.equals("https", ignoreCase = true)) return false
+        return TRUSTED_STS_DOMAIN_SUFFIXES.any { suffix ->
+            host == suffix || host.endsWith(".$suffix")
+        }
+    }
+
+    private fun isDisallowedHtmlExchangePath(url: HttpUrl): Boolean {
+        val path = url.encodedPath
+        return path.isEmpty() ||
+            path == "/" ||
+            path.startsWith("/u/") ||
+            path.startsWith("/cate") ||
+            path.startsWith("/profile")
+    }
 
     /**
      * Resolves active `liveStreamId` for [roomId] (consulting recent card metadata first, then SSR).
@@ -626,10 +1148,8 @@ class KuaishouExtractor internal constructor(
         val cacheKey = principalId.lowercase()
         val displayRoomId = if (isSyntheticOrUrlRoomInput(cleanInput)) principalId else cleanInput
 
-        val userCookie = KuaishouCookieHelper.sanitizeCookieHeader(
-            authStore?.getCookie(Platform.KUAISHOU)
-        )
-        val hasUserAuth = KuaishouCookieHelper.hasAuthenticatedToken(userCookie)
+        val userAuth = resolveEffectiveUserAuth()
+        val hasUserAuth = userAuth != null
 
         getFreshSsrSnapshot(cacheKey, hasUserAuth)?.let { cached ->
             return cached.withRequestedRoomId(displayRoomId)
@@ -641,8 +1161,8 @@ class KuaishouExtractor internal constructor(
                 return@withLock cached.withRequestedRoomId(displayRoomId)
             }
 
-            val snapshot = if (hasUserAuth) {
-                fetchAuthenticatedWithAnonymousFallback(principalId, userCookie)
+            val snapshot = if (userAuth != null) {
+                fetchAuthenticatedWithAnonymousFallback(principalId, userAuth)
             } else {
                 fetchAnonymousWithGuestBootstrap(principalId)
             }
@@ -669,8 +1189,9 @@ class KuaishouExtractor internal constructor(
 
     private suspend fun fetchAuthenticatedWithAnonymousFallback(
         principalId: String,
-        sanitizedUserCookie: String
+        userAuth: ResolvedUserAuth
     ): SsrRoomSnapshot {
+        val sanitizedUserCookie = userAuth.sanitizedCookie
         try {
             val authedHtml = executePacedSsrGet(principalId, cookieHeader = sanitizedUserCookie)
             val parsed = parseSsrRoomHtml(
@@ -688,9 +1209,19 @@ class KuaishouExtractor internal constructor(
             throw ce
         } catch (notFound: NoSuchElementException) {
             throw notFound
-        } catch (_: Throwable) {
-            // Bounded Anonymous Fallback (Pitfall P9): retry ONCE anonymously without deleting authStore cookie!
+        } catch (_: KuaishouRiskControlException) {
+            // Risk-control / rate-limit fallback: retry ONCE anonymously without reporting auth expiry
             return fetchAnonymousWithGuestBootstrap(principalId)
+        } catch (_: Throwable) {
+            // Bounded Anonymous Fallback (Pitfall P9): retry ONCE anonymously without deleting authStore cookie,
+            // and passively report non-risk-control auth degradation!
+            val anonSnapshot = fetchAnonymousWithGuestBootstrap(principalId)
+            authStore?.notifyAuthAnomaly(
+                Platform.KUAISHOU,
+                userAuth.rawStoredCookie,
+                AUTH_ANOMALY_REASON_DEGRADED
+            )
+            return anonSnapshot
         }
     }
 
@@ -1619,6 +2150,11 @@ class KuaishouExtractor internal constructor(
     // Internal Data Models
     // -------------------------------------------------------------------------
 
+    internal data class ResolvedUserAuth(
+        val rawStoredCookie: String,
+        val sanitizedCookie: String
+    )
+
     internal class KuaishouRiskControlException(message: String) : IOException(message)
 
     private data class SsrHttpResponse(
@@ -1700,7 +2236,16 @@ class KuaishouExtractor internal constructor(
 
     companion object {
         const val DEFAULT_LIVE_BASE_URL = "https://live.kuaishou.com"
+        const val DEFAULT_USERINFO_URL = "https://live.kuaishou.com/live_api/baseuser/userinfo"
+        const val DEFAULT_PASSTOKEN_LOGIN_URL = "https://id.kuaishou.com/pass/kuaishou/login/passToken"
         const val DEFAULT_SSR_MIN_INTERVAL_MS = 1_200L
+        const val AUTH_ANOMALY_REASON_DEGRADED = "kuaishou_auth_degraded"
+
+        private const val USERINFO_EXPIRED_KSHELL_CODE = 6001
+        private const val USERINFO_UNAUTHENTICATED_CODE = 109
+        private const val PASSTOKEN_EXPIRED_RESULT_CODE = 100110000
+        private const val PASSTOKEN_LOGIN_FORM_BODY =
+            "sid=kuaishou.live.web&channelType=UNKNOWN&encryptHeaders="
 
         const val LINE_ID_HLS = "hls"
         const val LINE_NAME_HLS = "HLS 备用线路"
@@ -1725,6 +2270,28 @@ class KuaishouExtractor internal constructor(
         private const val MAX_HTML_BYTES = 4 * 1024 * 1024
 
         private val JSON_MEDIA_TYPE = "application/json;charset=UTF-8".toMediaType()
+        private val FORM_URLENCODED_MEDIA_TYPE = "application/x-www-form-urlencoded".toMediaType()
+
+        private val PROTECTED_RENEWAL_COOKIE_KEYS = setOf(
+            "passToken",
+            "did",
+            "didv"
+        )
+
+        private val TRUSTED_STS_DOMAIN_SUFFIXES = listOf(
+            "kuaishou.com",
+            "gifshow.com"
+        )
+
+        private val PASSTOKEN_JSON_COOKIE_FIELDS = listOf(
+            "userId",
+            "bUserId",
+            "passToken",
+            "ssecurity",
+            "kuaishou.live.web_st",
+            "kuaishou.live.web_ph",
+            "kuaishou.live.web.at"
+        )
 
         val FIXED_CATEGORY_GROUPS: List<Pair<String, String>> = listOf(
             "1" to "热门",
