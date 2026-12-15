@@ -89,12 +89,22 @@ object NetworkClientFactory {
         ".m3u8", ".ts", ".m4s", ".mp4", ".aac", ".m4a", ".cmfv", ".cmfa", ".key"
     )
 
+    private val HLS_HTTP2_CDN_DOMAINS = listOf(
+        "ttvnw.net",
+        "live-video.net"
+    )
+
     internal fun isFlvStreamRequest(request: Request): Boolean {
         val pathLower = request.url.encodedPath.lowercase(Locale.US)
         if (pathLower.endsWith(".flv") || pathLower.contains(".flv/")) return true
         if (pathLower.contains(".m3u8") || HLS_OR_SEGMENT_EXTENSIONS.any { pathLower.endsWith(it) }) return false
         val hostLower = request.url.host.lowercase(Locale.US)
-        if (hostLower.contains("pull-hls") || hostLower.contains(".hlspull.")) return false
+        if (hostLower.contains("pull-hls") ||
+            hostLower.contains(".hlspull.") ||
+            HLS_HTTP2_CDN_DOMAINS.any { domain -> hostLower == domain || hostLower.endsWith(".$domain") }
+        ) {
+            return false
+        }
         val acceptLower = request.header("Accept").orEmpty().lowercase(Locale.US)
         if (acceptLower.contains("mpegurl")) return false
         return true
