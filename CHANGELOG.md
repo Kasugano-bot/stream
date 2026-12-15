@@ -6,6 +6,29 @@
 
 ---
 
+## [1.2.2] - 2026-12-15 — 真机诊断全链路调优：虎牙 WUP 71s 阻塞根治、DNS 污染秒级熔断、列表零流量秒回、50M 动态卡顿自愈与日志脱敏降噪版 (Real-Device Telemetry & Responsiveness Hardening Release)
+
+### 修复与优化 (Fixed & Improved)
+- **根治虎牙 WUP 节点 71 秒长挂阻塞起播与退房残留请求 (`OkHttpCoroutines` / `HuyaAntiCodeSigner` / `HuyaExtractor`)**：
+  - 新增 `Call.awaitCancellable()` 协程可取消 HTTP 调用基座，直播间关闭或超时取消时 **`0 ms` 瞬时中断底层 TCP/TLS 套接字**并安全回收晚期响应流，彻底消灭退房后后台仍继续悬挂数十秒甚至继续串行回退备用节点的“幽灵请求”。
+  - 为虎牙 WUP 并发鉴权配置 `3.5s` 独立读写超时切片与单 CDN `4.5s` 超时隔离——当某一路 WUP 节点发生黑洞挂起时，其余已完成的 3 路高速 CDN 立即起播，超时单路自动平滑降级为 Web 签名兜底，消除此前 `awaitAll()` 被单路异常拖死 71 秒导致无法出画面的问题。
+- **海外平台 DNS 污染黑洞快速失败、15 秒轻量熔断与关注列表零误判下播 (`TwitchExtractor` / `KickExtractor` / `LivePlatformRegistry`)**：
+  - 针对直连网络下 `gql.twitch.tv` 解析至污染黑洞 IP 导致的 `12s × 3 = 36s` 级联超时重试问题：识别传输层不可达错误（`ConnectException` / `SocketTimeoutException` / `UnknownHostException` / `NoRouteToHostException`）后**立即中止同域名备用 `Client-Id`、`embed` 与 `PersistedQuery` 无效重试**，并对发现/搜索/状态轮询开启 `15s` 轻量传输熔断（用户主动点击进入直播间 `resolvePlayableStream` 始终实时直连探测，开启代理后零等待即刻恢复）。
+  - `LivePlatformRegistry.refreshRoomsStatus` 补齐单房间 `6s` 超时上限，并在网络超时或瞬时报错时**严格保留主播原在线状态与标题封面**，根治因网络抖动或未开代理将正在直播的关注主播误改写为“未开播”的问题。
+- **根除退出直播间重复重下 1.1MB 列表、进房并发秒开与会话巡检 10s 兜底 (`RealStreamUiBridge` / `PlatformSessionCoordinator` / `ExploreScreen` / `CategoriesScreen`)**：
+  - 新增有界内存缓存协调器 `UiFeedCacheCoordinator`（探索首屏与分类房间首屏 `90s` TTL + 并发单飞合并 + 读取时动态叠加最新关注/置顶态，分类树 `10m` TTL，`onTrimMemory` 与账号登录/登出 Epoch 自动精准失效）及 `CategoriesScreen` `rememberSaveable` 子分类状态保持——从直播间返回列表页实现 **`0 ms` 瞬时恢复与 `0` 字节重复网络消耗**（消除此前 10 秒内进出抖音直播间重复下载 3 次 `1.10 MB` JSON 的流量与发热浪费；手动下拉刷新始终穿透缓存强制拉新）。
+  - 关注列表刷新支持并发请求单飞合并与 `25s` 自动刷新最小冷却间隔（消除冷启动 2 秒内双刷与每次退房必全量重刷）；`GithubReleaseUpdater` 增加 `60s` 内存缓存（消除启动阶段 11 秒内重复请求 3 次 `/releases/latest`）；B 站冷启动共享 `20s` `/x/web-interface/nav` 缓存（WBI 签名与登录态巡检合二为一，遇到 `-101` 异常即时失效）。
+  - **进房并发起播加速 (`openLiveRoom`)**：携带列表卡片进入直播间时，流地址解析、弹幕连接与 `getRoomDetail` 房间详情刷新改为**三路并发执行**，首帧出画再快 `300～1000 ms`，并修复同会话快速停启弹幕的 `DanmakuClient` 竞态；`PlatformSessionCoordinator` 单平台后台验活增加 `10s` 超时上限（超时自动收敛为零误杀 `TransientError`，消除 `passport/token/beat/v2/` 44.5 秒挂起）。
+- **吞吐量与渲染层感知的智能 `StallWatchdog`、50M 原画缓冲扩容、斗鱼封面降档与弹幕单次握手 (`StreamPlayerController` / `NetworkClientFactory` / `DouyuDanmakuClient`)**：
+  - `StreamPlayerController` 起播缓冲提升至 `500 ms`、目标缓冲池扩容至 `32 MiB`（从容承载虎牙 `原画 · 蓝光50M` 峰值码率）；`STATE_BUFFERING` 卡顿看门狗新增实时网络吞吐感知——断流死连接保持 `2.0s` 极速自愈重连，而正在高速回填缓冲区的正常高码率流自动获得 `4.5s` 宽限期以等待下一 IDR 关键帧，消除起播 10 秒左右误杀健康连接导致的黑屏重连。
+  - `frozen_frame` 冻帧看门狗新增有效渲染 `Surface` 校验与 `onSurfaceSizeChanged` 自动唤醒（消除切入后台销毁 `Surface` 瞬间误触发 `frozen_frame_2000ms` 重载，同时保障 `CONTAIN`/`COVER` 画幅切换与后台听播回前台后冻帧保护 100% 存活）。
+  - `NetworkClientFactory.normalizeImageUrl` 在列表卡片宽度（`<= 720px`）下自动将斗鱼 `douyucdn.cn` 原图 `/dy1` 降档为官方中尺寸缩略图 `/dy2`（解决移动网络下 `/dy1` 高达 13 秒的封面加载延迟）；`DouyuDanmakuClient` 严格在收到 `loginres` 后发送 `joingroup` 入组确认，消除部分斗鱼弹幕代理节点进房 4 秒内断连重握两次的问题。
+- **诊断日志签名全脱敏与 HLS 分片磁盘日志采样限流 (`LogSanitizer` / `DiagnosticHttpInterceptor`)**：
+  - `LogSanitizer` 补齐 `wsAuth`、`dna`、`x-signature`、`Policy`、`Signature`、`Key-Pair-Id`、`hdnts`、`hyau` 流鉴权参数脱敏，并将 `>= 48` 字符的 HLS 签名路径令牌（`/playlist/<blob>.m3u8`、`/segment/<blob>.ts`）压缩为 `<前8位>...***`，杜绝长令牌泄露与单行 1.2KB 日志膨胀。
+  - `DiagnosticHttpInterceptor` 对同域名正常快速（`< 1.5s`、`2xx`）的稳态 HLS `.m3u8` 轮询与 `.ts`/`.m4s` 媒体分片启用 `30s` 周期采样汇总（输出 `, +N similar suppressed`），同时对首包、`.flv` 长流、全部 API 请求、慢请求（`>= 1.5s`）及一切 HTTP/网络异常保持 100% 逐条完整记录，大幅降低长时间观看 HLS 直播的闪存写入与日志滚转覆盖。
+
+---
+
 ## [1.2.1] - 2026-12-15 — 边看边录零重复拉流连接复用、双倍带宽消除与暂停/来电无缝兜底续录版 (Zero-Duplicate-Connection Shared-Stream Recording & Bandwidth Halving Release)
 
 ### 优化与新增 (Improved & Added)

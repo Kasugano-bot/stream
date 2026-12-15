@@ -26,8 +26,8 @@ android {
         applicationId = "io.github.kasuganobot.stream"
         minSdk = 28
         targetSdk = 37
-        versionCode = (project.findProperty("appVersionCode") as? String)?.toIntOrNull() ?: 121
-        versionName = (project.findProperty("appVersionName") as? String) ?: "1.2.1"
+        versionCode = (project.findProperty("appVersionCode") as? String)?.toIntOrNull() ?: 122
+        versionName = (project.findProperty("appVersionName") as? String) ?: "1.2.2"
 
         buildConfigField("String", "GITHUB_OWNER", "\"Kasugano-bot\"")
         buildConfigField("String", "GITHUB_REPO", "\"stream\"")
