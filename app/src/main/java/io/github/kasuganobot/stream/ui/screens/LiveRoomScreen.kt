@@ -25,13 +25,16 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -45,6 +48,9 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.systemBarsIgnoringVisibility
+import androidx.compose.foundation.layout.systemGestures
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -101,6 +107,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -108,10 +115,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -141,14 +151,199 @@ import io.github.kasuganobot.stream.ui.theme.ExpressiveMotionSpecs
 import io.github.kasuganobot.stream.ui.theme.LocalIsDarkTheme
 import io.github.kasuganobot.stream.ui.theme.brandColor
 import io.github.kasuganobot.stream.ui.theme.findActivity
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 private const val CHAT_RING_BUFFER_CAPACITY = 300
+
+internal data class GestureGuardZonesPx(
+    val topGuardPx: Float,
+    val bottomGuardPx: Float,
+    val sideGuardPx: Float
+)
+
+internal enum class DragActivationDecision {
+    WAIT,
+    ACTIVATE,
+    ABORT
+}
+
+/**
+ * Pure, unit-testable edge-to-edge gesture exclusion and vertical drag activation guard.
+ * Protects top notification-shade pull-down, bottom swipe-up to Home/Recents, left/right
+ * system back-swipes, and OS `ACTION_CANCEL` rollbacks from accidentally altering brightness/volume.
+ */
+internal object PlayerGestureGuard {
+    private const val FULLSCREEN_MIN_TOP_DP = 48f
+    private const val FULLSCREEN_TOP_INSET_EXTRA_DP = 12f
+    private const val FULLSCREEN_MIN_BOTTOM_DP = 48f
+    private const val FULLSCREEN_BOTTOM_INSET_EXTRA_DP = 12f
+    private const val FULLSCREEN_MIN_SIDE_DP = 28f
+
+    private const val EMBEDDED_TOP_DP = 28f
+    private const val EMBEDDED_BOTTOM_DP = 24f
+    private const val EMBEDDED_MIN_SIDE_DP = 24f
+
+    private const val ACTIVATION_SLOP_MULTIPLIER = 1.35f
+    private const val MIN_ACTIVATION_SLOP_DP = 14f
+    private const val VERTICAL_DOMINANCE_RATIO = 1.5f
+
+    fun computeGuardZonesPx(
+        isFullscreen: Boolean,
+        densityScale: Float,
+        systemTopInsetPx: Float,
+        systemBottomInsetPx: Float,
+        maxSideGestureInsetPx: Float
+    ): GestureGuardZonesPx {
+        val d = densityScale.coerceAtLeast(0.1f)
+        val sysTop = systemTopInsetPx.coerceAtLeast(0f)
+        val sysBottom = systemBottomInsetPx.coerceAtLeast(0f)
+        val sysSide = maxSideGestureInsetPx.coerceAtLeast(0f)
+        return if (isFullscreen) {
+            GestureGuardZonesPx(
+                topGuardPx = maxOf(FULLSCREEN_MIN_TOP_DP * d, sysTop + FULLSCREEN_TOP_INSET_EXTRA_DP * d),
+                bottomGuardPx = maxOf(
+                    FULLSCREEN_MIN_BOTTOM_DP * d,
+                    sysBottom + FULLSCREEN_BOTTOM_INSET_EXTRA_DP * d
+                ),
+                sideGuardPx = maxOf(FULLSCREEN_MIN_SIDE_DP * d, sysSide)
+            )
+        } else {
+            GestureGuardZonesPx(
+                topGuardPx = EMBEDDED_TOP_DP * d,
+                bottomGuardPx = EMBEDDED_BOTTOM_DP * d,
+                sideGuardPx = maxOf(EMBEDDED_MIN_SIDE_DP * d, sysSide)
+            )
+        }
+    }
+
+    fun isTouchInSafeGestureZone(
+        downX: Float,
+        downY: Float,
+        viewportWidth: Float,
+        viewportHeight: Float,
+        topGuardPx: Float,
+        bottomGuardPx: Float,
+        sideGuardPx: Float
+    ): Boolean {
+        if (viewportWidth <= 0f || viewportHeight <= 0f) return false
+        val top = topGuardPx.coerceAtLeast(0f)
+        val bottom = bottomGuardPx.coerceAtLeast(0f)
+        val side = sideGuardPx.coerceAtLeast(0f)
+        if (top + bottom >= viewportHeight || side * 2f >= viewportWidth) return false
+        if (downY < top || downY > viewportHeight - bottom) return false
+        if (downX < side || downX > viewportWidth - side) return false
+        return true
+    }
+
+    fun computeActivationSlopPx(touchSlopPx: Float, densityScale: Float): Float {
+        return maxOf(
+            touchSlopPx.coerceAtLeast(0f) * ACTIVATION_SLOP_MULTIPLIER,
+            MIN_ACTIVATION_SLOP_DP * densityScale.coerceAtLeast(0.1f)
+        )
+    }
+
+    fun evaluateDragActivation(
+        totalDx: Float,
+        totalDy: Float,
+        activationSlopPx: Float
+    ): DragActivationDecision {
+        val absDx = abs(totalDx)
+        val absDy = abs(totalDy)
+        val slop = activationSlopPx.coerceAtLeast(1f)
+        if (absDx > slop && absDy <= absDx * VERTICAL_DOMINANCE_RATIO) {
+            return DragActivationDecision.ABORT
+        }
+        if (absDy >= slop) {
+            return if (absDy > absDx * VERTICAL_DOMINANCE_RATIO) {
+                DragActivationDecision.ACTIVATE
+            } else {
+                DragActivationDecision.ABORT
+            }
+        }
+        return DragActivationDecision.WAIT
+    }
+
+    /**
+     * In Compose `SuspendingPointerInputModifierNodeImpl.onCancelPointerInput()`, Android's
+     * `MotionEvent.ACTION_CANCEL` synthesizes `pressed = false` with `isConsumed = true`,
+     * whereas a genuine finger lift (`ACTION_UP`) arrives with `pressed = false` and `isConsumed = false`.
+     */
+    fun shouldAbortAndRollbackActiveGesture(
+        isPointerConsumedExternally: Boolean,
+        activePressedPointerCount: Int
+    ): Boolean {
+        return isPointerConsumedExternally || activePressedPointerCount > 1
+    }
+}
+
+/**
+ * Pure, unit-testable state helper for portrait / 2-pane live chat auto-scrolling and
+ * floating "回到底部" button visibility.
+ */
+internal object ChatAutoScrollLogic {
+    const val NEAR_BOTTOM_THRESHOLD_ITEMS = 3
+    const val FAST_PREJUMP_DISTANCE_THRESHOLD = 24
+    const val FAST_PREJUMP_TAIL_OFFSET = 10
+
+    fun isNearBottom(
+        lastVisibleIndex: Int,
+        totalItemsCount: Int,
+        thresholdItems: Int = NEAR_BOTTOM_THRESHOLD_ITEMS
+    ): Boolean {
+        if (totalItemsCount <= 1) return true
+        return lastVisibleIndex >= totalItemsCount - thresholdItems.coerceAtLeast(1)
+    }
+
+    /**
+     * Determines updated `isPinnedToBottom` without ever unpinning during programmatic
+     * scroll-to-bottom animations or burst message arrivals.
+     */
+    fun computeNextPinState(
+        currentlyPinned: Boolean,
+        isNearBottom: Boolean,
+        isUserDragging: Boolean,
+        hasActiveUserScrollGesture: Boolean,
+        isProgrammaticScrollToBottom: Boolean
+    ): Boolean {
+        if (isProgrammaticScrollToBottom) return true
+        if (isNearBottom && !isUserDragging) return true
+        if (!isNearBottom && (isUserDragging || hasActiveUserScrollGesture)) return false
+        return currentlyPinned
+    }
+
+    fun shouldShowScrollToBottomPill(
+        messageCount: Int,
+        isPinnedToBottom: Boolean,
+        unreadCount: Int
+    ): Boolean {
+        return messageCount > 0 && (!isPinnedToBottom || unreadCount > 0)
+    }
+
+    fun formatScrollToBottomPillLabel(unreadCount: Int): String {
+        return if (unreadCount > 0) {
+            "$unreadCount 条新弹幕 · 回到底部"
+        } else {
+            "回到底部 · 自动滚动"
+        }
+    }
+
+    fun computePreJumpIndex(targetLastIndex: Int, currentLastVisibleIndex: Int): Int? {
+        if (targetLastIndex <= 0) return null
+        val distance = targetLastIndex - currentLastVisibleIndex.coerceAtLeast(0)
+        return if (distance > FAST_PREJUMP_DISTANCE_THRESHOLD) {
+            (targetLastIndex - FAST_PREJUMP_TAIL_OFFSET).coerceAtLeast(0)
+        } else {
+            null
+        }
+    }
+}
 
 private enum class ActivePlayerSheet {
     NONE,
@@ -373,6 +568,7 @@ fun LiveRoomScreen(
             PlayerViewportWithGesturesAndChrome(
                 room = displayRoom,
                 liveState = liveState,
+                bridge = bridge,
                 danmakuEnabled = preferences.danmakuConfig.enabled,
                 isFullscreen = true,
                 isExiting = hidePlayerForExit,
@@ -417,6 +613,7 @@ fun LiveRoomScreen(
                     PlayerViewportWithGesturesAndChrome(
                         room = displayRoom,
                         liveState = liveState,
+                        bridge = bridge,
                         danmakuEnabled = preferences.danmakuConfig.enabled,
                         isFullscreen = false,
                         isExiting = hidePlayerForExit,
@@ -486,6 +683,7 @@ fun LiveRoomScreen(
                     PlayerViewportWithGesturesAndChrome(
                         room = displayRoom,
                         liveState = liveState,
+                        bridge = bridge,
                         danmakuEnabled = preferences.danmakuConfig.enabled,
                         isFullscreen = false,
                         isExiting = hidePlayerForExit,
@@ -583,10 +781,12 @@ fun LiveRoomScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PlayerViewportWithGesturesAndChrome(
     room: LiveRoom,
     liveState: LiveRoomUiState,
+    bridge: StreamUiBridge,
     danmakuEnabled: Boolean,
     isFullscreen: Boolean,
     isExiting: Boolean = false,
@@ -606,9 +806,42 @@ private fun PlayerViewportWithGesturesAndChrome(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val density = LocalDensity.current
+    val layoutDirection = LocalLayoutDirection.current
     val audioManager = remember(context) {
         context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     }
+
+    val systemBars = WindowInsets.systemBars
+    val systemBarsIgnoringVis = WindowInsets.systemBarsIgnoringVisibility
+    val systemGestures = WindowInsets.systemGestures
+    val systemTopInsetPx = maxOf(
+        systemBars.getTop(density),
+        systemBarsIgnoringVis.getTop(density),
+        systemGestures.getTop(density)
+    ).toFloat()
+    val systemBottomInsetPx = maxOf(
+        systemBars.getBottom(density),
+        systemBarsIgnoringVis.getBottom(density),
+        systemGestures.getBottom(density)
+    ).toFloat()
+    val maxSideGestureInsetPx = maxOf(
+        systemGestures.getLeft(density, layoutDirection),
+        systemGestures.getRight(density, layoutDirection),
+        systemBarsIgnoringVis.getLeft(density, layoutDirection),
+        systemBarsIgnoringVis.getRight(density, layoutDirection)
+    ).toFloat()
+
+    val guardZones = PlayerGestureGuard.computeGuardZonesPx(
+        isFullscreen = isFullscreen,
+        densityScale = density.density,
+        systemTopInsetPx = systemTopInsetPx,
+        systemBottomInsetPx = systemBottomInsetPx,
+        maxSideGestureInsetPx = maxSideGestureInsetPx
+    )
+    val topGuardPx = guardZones.topGuardPx
+    val bottomGuardPx = guardZones.bottomGuardPx
+    val sideGuardPx = guardZones.sideGuardPx
 
     var controlsVisible by remember { mutableStateOf(true) }
     var isTouchLocked by remember { mutableStateOf(false) }
@@ -622,14 +855,16 @@ private fun PlayerViewportWithGesturesAndChrome(
         onChromeIdleChanged(isChromeIdle)
     }
 
-    // Live HH:mm Clock for Fullscreen Top Overlay
+    // Live HH:mm Clock refreshed ONLY while top overlay chrome is visible (0 wakeups in cinema fullscreen!)
     var currentClockText by remember {
         mutableStateOf(SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date()))
     }
-    LaunchedEffect(isFullscreen) {
-        while (isFullscreen) {
-            currentClockText = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
-            delay(15_000L)
+    LaunchedEffect(controlsVisible, isTouchLocked) {
+        if (controlsVisible && !isTouchLocked) {
+            while (true) {
+                currentClockText = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+                delay(15_000L)
+            }
         }
     }
 
@@ -673,56 +908,149 @@ private fun PlayerViewportWithGesturesAndChrome(
                     }
                 )
             }
-            .pointerInput(isTouchLocked) {
+            .pointerInput(isTouchLocked, isFullscreen, topGuardPx, bottomGuardPx, sideGuardPx) {
                 if (isTouchLocked) return@pointerInput
-                var isLeftSide = true
-                detectVerticalDragGestures(
-                    onDragStart = { startOffset ->
-                        isLeftSide = startOffset.x < size.width * 0.5f
-                        if (isLeftSide) {
-                            val winBrightness = context.findActivity()?.window?.attributes?.screenBrightness ?: -1f
-                            dragBrightness = if (winBrightness in 0.01f..1.0f) {
-                                winBrightness
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val viewportW = size.width.toFloat()
+                    val viewportH = size.height.toFloat()
+                    if (!PlayerGestureGuard.isTouchInSafeGestureZone(
+                            downX = down.position.x,
+                            downY = down.position.y,
+                            viewportWidth = viewportW,
+                            viewportHeight = viewportH,
+                            topGuardPx = topGuardPx,
+                            bottomGuardPx = bottomGuardPx,
+                            sideGuardPx = sideGuardPx
+                        )
+                    ) {
+                        return@awaitEachGesture
+                    }
+
+                    val pointerId = down.id
+                    val startX = down.position.x
+                    val startY = down.position.y
+                    val isLeftSide = startX < viewportW * 0.5f
+                    val activationSlopPx = PlayerGestureGuard.computeActivationSlopPx(
+                        touchSlopPx = viewConfiguration.touchSlop,
+                        densityScale = this.density
+                    )
+
+                    // Phase 1: Wait for purposeful vertical drag past activationSlopPx without consuming events
+                    var activationPointY = startY
+                    var activated = false
+                    while (!activated) {
+                        val event = awaitPointerEvent(PointerEventPass.Main)
+                        val activePressedCount = event.changes.count { it.pressed }
+                        val change = event.changes.firstOrNull { it.id == pointerId } ?: return@awaitEachGesture
+                        if (activePressedCount > 1 || change.isConsumed || !change.pressed) {
+                            return@awaitEachGesture
+                        }
+
+                        val totalDx = change.position.x - startX
+                        val totalDy = change.position.y - startY
+                        when (PlayerGestureGuard.evaluateDragActivation(totalDx, totalDy, activationSlopPx)) {
+                            DragActivationDecision.WAIT -> Unit
+                            DragActivationDecision.ABORT -> return@awaitEachGesture
+                            DragActivationDecision.ACTIVATE -> {
+                                change.consume()
+                                activationPointY = change.position.y
+                                activated = true
+                            }
+                        }
+                    }
+
+                    // Phase 2: Snapshot initial values (preserving -1f auto brightness!) for OS ACTION_CANCEL rollback
+                    val initialWindowBrightness =
+                        context.findActivity()?.window?.attributes?.screenBrightness ?: -1f
+                    val maxVol = (audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: 15)
+                        .coerceAtLeast(1)
+                    val initialStreamVolume =
+                        audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: (maxVol / 2)
+
+                    if (isLeftSide) {
+                        dragBrightness = if (initialWindowBrightness in 0.01f..1.0f) {
+                            initialWindowBrightness
+                        } else {
+                            val sys = runCatching {
+                                Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS)
+                            }.getOrDefault(140)
+                            (sys / 255f).coerceIn(0.05f, 1.0f)
+                        }
+                        gestureHud = GestureHudState(GestureHudType.BRIGHTNESS, dragBrightness)
+                    } else {
+                        dragVolumeFraction = (initialStreamVolume.toFloat() / maxVol.toFloat()).coerceIn(0f, 1f)
+                        gestureHud = GestureHudState(GestureHudType.VOLUME, dragVolumeFraction)
+                    }
+
+                    var lastY = activationPointY
+                    var completedCleanlyWithFingerUp = false
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Main)
+                            val activePressedCount = event.changes.count { it.pressed }
+                            val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                            if (PlayerGestureGuard.shouldAbortAndRollbackActiveGesture(
+                                    isPointerConsumedExternally = change.isConsumed,
+                                    activePressedPointerCount = activePressedCount
+                                )
+                            ) {
+                                // Android MotionEvent.ACTION_CANCEL synthesizes pressed=false + isConsumed=true!
+                                break
+                            }
+                            if (!change.pressed) {
+                                // Genuine finger lift (ACTION_UP: pressed=false && !isConsumed)
+                                change.consume()
+                                completedCleanlyWithFingerUp = true
+                                break
+                            }
+
+                            val dy = change.position.y - lastY
+                            lastY = change.position.y
+                            change.consume()
+
+                            val heightPx = size.height.coerceAtLeast(1).toFloat()
+                            val delta = (-dy / (heightPx * 0.8f))
+                            if (isLeftSide) {
+                                dragBrightness = (dragBrightness + delta).coerceIn(0.01f, 1.0f)
+                                context.findActivity()?.window?.let { win ->
+                                    val lp = win.attributes
+                                    lp.screenBrightness = dragBrightness
+                                    win.attributes = lp
+                                }
+                                gestureHud = GestureHudState(GestureHudType.BRIGHTNESS, dragBrightness)
                             } else {
-                                val sys = runCatching {
-                                    Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS)
-                                }.getOrDefault(140)
-                                (sys / 255f).coerceIn(0.05f, 1.0f)
+                                dragVolumeFraction = (dragVolumeFraction + delta).coerceIn(0f, 1f)
+                                audioManager?.let { am ->
+                                    val curMax = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                                    val targetVol = (dragVolumeFraction * curMax).roundToInt().coerceIn(0, curMax)
+                                    am.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0)
+                                }
+                                gestureHud = GestureHudState(GestureHudType.VOLUME, dragVolumeFraction)
                             }
-                            gestureHud = GestureHudState(GestureHudType.BRIGHTNESS, dragBrightness)
-                        } else {
-                            val maxVol = (audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: 15)
-                                .coerceAtLeast(1)
-                            val curVol = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: (maxVol / 2)
-                            dragVolumeFraction = (curVol.toFloat() / maxVol.toFloat()).coerceIn(0f, 1f)
-                            gestureHud = GestureHudState(GestureHudType.VOLUME, dragVolumeFraction)
                         }
-                    },
-                    onVerticalDrag = { change, dragAmount ->
-                        change.consume()
-                        val heightPx = size.height.coerceAtLeast(1).toFloat()
-                        val delta = (-dragAmount / (heightPx * 0.8f))
-                        if (isLeftSide) {
-                            dragBrightness = (dragBrightness + delta).coerceIn(0.01f, 1.0f)
-                            context.findActivity()?.window?.let { win ->
-                                val lp = win.attributes
-                                lp.screenBrightness = dragBrightness
-                                win.attributes = lp
+                    } finally {
+                        gestureHud = null
+                        if (!completedCleanlyWithFingerUp) {
+                            if (isLeftSide) {
+                                context.findActivity()?.window?.let { win ->
+                                    val lp = win.attributes
+                                    lp.screenBrightness = initialWindowBrightness
+                                    win.attributes = lp
+                                }
+                            } else {
+                                audioManager?.let { am ->
+                                    val curMax = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                                    am.setStreamVolume(
+                                        AudioManager.STREAM_MUSIC,
+                                        initialStreamVolume.coerceIn(0, curMax),
+                                        0
+                                    )
+                                }
                             }
-                            gestureHud = GestureHudState(GestureHudType.BRIGHTNESS, dragBrightness)
-                        } else {
-                            dragVolumeFraction = (dragVolumeFraction + delta).coerceIn(0f, 1f)
-                            audioManager?.let { am ->
-                                val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-                                val targetVol = (dragVolumeFraction * maxVol).roundToInt().coerceIn(0, maxVol)
-                                am.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0)
-                            }
-                            gestureHud = GestureHudState(GestureHudType.VOLUME, dragVolumeFraction)
                         }
-                    },
-                    onDragEnd = { gestureHud = null },
-                    onDragCancel = { gestureHud = null }
-                )
+                    }
+                }
             }
     ) {
         // 1. Underlying Zero-Copy GPU SurfaceTexture Video + 120Hz Danmaku Stage (immediately unmounted on room exit)
@@ -890,7 +1218,11 @@ private fun PlayerViewportWithGesturesAndChrome(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .padding(
-                    top = if (controlsVisible && !isTouchLocked) 56.dp else 12.dp,
+                    top = if (controlsVisible && !isTouchLocked) {
+                        if (isFullscreen) 56.dp else 76.dp
+                    } else {
+                        12.dp
+                    },
                     start = 16.dp,
                     end = 16.dp
                 )
@@ -970,107 +1302,155 @@ private fun PlayerViewportWithGesturesAndChrome(
             }
         }
 
-        // 7. Top Overlay Bar (hidden when touch-locked)
+        // 7. Top Overlay Bar (hidden when touch-locked; unmounts BoundStreamTelemetryPill for 0.0 recomps/sec)
         AnimatedVisibility(
             visible = controlsVisible && !isTouchLocked,
             enter = slideInVertically { -it / 2 } + fadeIn(),
             exit = slideOutVertically { -it / 2 } + fadeOut(),
             modifier = Modifier.align(Alignment.TopCenter)
         ) {
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(
                         Brush.verticalGradient(
-                            colors = listOf(Color.Black.copy(alpha = 0.78f), Color.Transparent)
+                            colors = listOf(Color.Black.copy(alpha = 0.80f), Color.Transparent)
                         )
                     )
-                    .padding(horizontal = 8.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                IconButton(onClick = onBack) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                        contentDescription = "返回",
-                        tint = Color.White
-                    )
-                }
-
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = room.title.ifBlank { "${room.streamerName} 的直播间" },
-                        style = MaterialTheme.typography.titleSmall,
-                        color = Color.White,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = "${room.platform.shortName} · ${room.streamerName} · 🔥 ${liveState.effectiveViewerText}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = Color.White.copy(alpha = 0.78f),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                // Active Decoder Pill (硬解 vs 软解 + codec name)
-                val isSoftware = liveState.isSoftwareDecodingActive || liveState.decodeMode == DecodeMode.SOFTWARE_ONLY
-                val decoderAccent = if (isSoftware) Color(0xFFFFB74D) else Color(0xFF2EE59D)
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = Color.Black.copy(alpha = 0.55f),
-                    border = BorderStroke(1.dp, decoderAccent.copy(alpha = 0.75f)),
+                Row(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .clickable {
-                            interactionTick++
-                            onToggleDecodeMode()
-                        }
+                        .fillMaxWidth()
+                        .padding(
+                            start = 8.dp,
+                            end = 8.dp,
+                            top = if (isFullscreen) 8.dp else 6.dp,
+                            bottom = if (isFullscreen) 8.dp else 2.dp
+                        ),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Text(
-                        text = liveState.decoderBadgeLabel,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = decoderAccent,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
-                    )
-                }
-
-                // Live Recording Button (● 录像 -> pulsing ● 01:24 · 18.4 MB)
-                RecordingStatusPill(
-                    recordingState = liveState.recordingState,
-                    onClick = {
-                        interactionTick++
-                        onToggleRecording()
+                    IconButton(onClick = onBack) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "返回",
+                            tint = Color.White
+                        )
                     }
-                )
 
-                // PiP Button
-                IconButton(
-                    onClick = {
-                        interactionTick++
-                        onEnterPiP()
-                    },
-                    modifier = Modifier.size(34.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.PictureInPictureAlt,
-                        contentDescription = "开启画中画",
-                        tint = Color.White,
-                        modifier = Modifier.size(19.dp)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = room.title.ifBlank { "${room.streamerName} 的直播间" },
+                            style = MaterialTheme.typography.titleSmall,
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "${room.platform.shortName} · ${room.streamerName} · 🔥 ${liveState.effectiveViewerText}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White.copy(alpha = 0.78f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    // Fullscreen: 5s-average real bitrate & network speed pill on the same row
+                    if (isFullscreen) {
+                        BoundStreamTelemetryPill(
+                            bridge = bridge,
+                            hasStreamError = liveState.errorMessage != null,
+                            compact = false
+                        )
+                    }
+
+                    // Active Decoder Pill (硬解 vs 软解 + codec name)
+                    val isSoftware = liveState.isSoftwareDecodingActive || liveState.decodeMode == DecodeMode.SOFTWARE_ONLY
+                    val decoderAccent = if (isSoftware) Color(0xFFFFB74D) else Color(0xFF2EE59D)
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = Color.Black.copy(alpha = 0.55f),
+                        border = BorderStroke(1.dp, decoderAccent.copy(alpha = 0.75f)),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable {
+                                interactionTick++
+                                onToggleDecodeMode()
+                            }
+                    ) {
+                        Text(
+                            text = liveState.decoderBadgeLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = decoderAccent,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                        )
+                    }
+
+                    // Live Recording Button (● 录像 -> pulsing ● 01:24 · 18.4 MB)
+                    RecordingStatusPill(
+                        recordingState = liveState.recordingState,
+                        onClick = {
+                            interactionTick++
+                            onToggleRecording()
+                        }
                     )
+
+                    // PiP Button
+                    IconButton(
+                        onClick = {
+                            interactionTick++
+                            onEnterPiP()
+                        },
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.PictureInPictureAlt,
+                            contentDescription = "开启画中画",
+                            tint = Color.White,
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
+
+                    // Fullscreen Live Clock (HH:mm)
+                    if (isFullscreen) {
+                        Text(
+                            text = currentClockText,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color.White.copy(alpha = 0.9f),
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(end = 6.dp)
+                        )
+                    }
                 }
 
-                // Fullscreen Live Clock (HH:mm)
-                if (isFullscreen) {
-                    Text(
-                        text = currentClockText,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = Color.White.copy(alpha = 0.9f),
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(end = 6.dp)
-                    )
+                // Portrait / 2-Pane: compact telemetry row right under 硬解 / 录像 so room title stays spacious on 360dp phones
+                if (!isFullscreen) {
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.End)
+                            .padding(start = 12.dp, end = 12.dp, bottom = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        BoundStreamTelemetryPill(
+                            bridge = bridge,
+                            hasStreamError = liveState.errorMessage != null,
+                            compact = true
+                        )
+                        Text(
+                            text = currentClockText,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White.copy(alpha = 0.88f),
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
                 }
             }
         }
@@ -1213,6 +1593,67 @@ private fun PlayerViewportWithGesturesAndChrome(
                     )
                 }
             }
+        }
+    }
+}
+
+/**
+ * Leaf composable subscribing to 5-second rolling-average stream telemetry ONLY while top player
+ * chrome is visible. Unmounted when controls auto-hide or in PiP -> 0.0 recompositions/sec!
+ */
+@Composable
+private fun BoundStreamTelemetryPill(
+    bridge: StreamUiBridge,
+    hasStreamError: Boolean,
+    compact: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val telemetry by bridge.streamTelemetry.collectAsState()
+    val hasActiveSample = telemetry.hasSample ||
+        telemetry.mediaBitrateBps > 0L ||
+        telemetry.networkBytesPerSec > 0L
+
+    val label = when {
+        hasActiveSample -> UiFormatters.formatStreamTelemetryLabel(
+            mediaBitrateBps = telemetry.mediaBitrateBps,
+            networkBytesPerSec = telemetry.networkBytesPerSec
+        )
+        hasStreamError -> "码率 -- · 网速 --"
+        else -> "测速中..."
+    }
+
+    val cyanAccent = Color(0xFF4DD0E1)
+    Surface(
+        shape = RoundedCornerShape(999.dp),
+        color = Color.Black.copy(alpha = 0.55f),
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (hasActiveSample) cyanAccent.copy(alpha = 0.62f) else Color.White.copy(alpha = 0.28f)
+        ),
+        modifier = modifier
+    ) {
+        Row(
+            modifier = Modifier.padding(
+                horizontal = if (compact) 8.dp else 9.dp,
+                vertical = if (compact) 2.5.dp else 4.dp
+            ),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(5.dp)
+                    .clip(CircleShape)
+                    .background(if (hasActiveSample) cyanAccent else Color.White.copy(alpha = 0.48f))
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = Color.White.copy(alpha = 0.94f),
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                softWrap = false
+            )
         }
     }
 }
@@ -1444,33 +1885,69 @@ private fun BoundLiveChatPanel(
     } else {
         fallbackMessages.takeLast(CHAT_RING_BUFFER_CAPACITY)
     }
+    val currentMessages = rememberUpdatedState(messages)
 
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
+    val isUserDragging by listState.interactionSource.collectIsDraggedAsState()
+
     var unreadWhileScrolledUp by remember(platform, roomId) { mutableIntStateOf(0) }
     var isPinnedToBottom by remember(platform, roomId) { mutableStateOf(true) }
+    var hasActiveUserScrollGesture by remember(platform, roomId) { mutableStateOf(false) }
+    var isProgrammaticScrollToBottom by remember(platform, roomId) { mutableStateOf(false) }
+    var programmaticScrollJob by remember(platform, roomId) { mutableStateOf<Job?>(null) }
     var lastObservedTailId by remember(platform, roomId) { mutableStateOf<Long?>(null) }
 
     val isNearChatBottom by remember {
         derivedStateOf {
             val layout = listState.layoutInfo
             val total = layout.totalItemsCount
-            if (total <= 1) {
-                true
-            } else {
-                val lastVisible = layout.visibleItemsInfo.lastOrNull()?.index ?: 0
-                lastVisible >= total - 3
+            val lastVisible = layout.visibleItemsInfo.lastOrNull()?.index ?: 0
+            ChatAutoScrollLogic.isNearBottom(
+                lastVisibleIndex = lastVisible,
+                totalItemsCount = total
+            )
+        }
+    }
+
+    // Distinguish genuine human finger drag + coasting fling from programmatic scrollToItem/animateScrollToItem
+    LaunchedEffect(isUserDragging) {
+        if (isUserDragging) {
+            programmaticScrollJob?.cancel()
+            programmaticScrollJob = null
+            isProgrammaticScrollToBottom = false
+            hasActiveUserScrollGesture = true
+        } else {
+            if (!listState.isScrollInProgress) {
+                hasActiveUserScrollGesture = false
+            }
+            if (isPinnedToBottom && !isProgrammaticScrollToBottom && currentMessages.value.isNotEmpty()) {
+                val targetIdx = currentMessages.value.lastIndex
+                val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+                if (lastVisible < targetIdx) {
+                    listState.animateScrollToItem(targetIdx)
+                }
             }
         }
     }
 
-    // Track user-initiated upward/downward scrolling cleanly without false unpinning on burst arrivals
-    LaunchedEffect(listState.isScrollInProgress, isNearChatBottom) {
-        if (isNearChatBottom) {
-            isPinnedToBottom = true
+    LaunchedEffect(listState.isScrollInProgress, isUserDragging) {
+        if (!listState.isScrollInProgress && !isUserDragging) {
+            hasActiveUserScrollGesture = false
+        }
+    }
+
+    LaunchedEffect(isNearChatBottom, isUserDragging, hasActiveUserScrollGesture, isProgrammaticScrollToBottom) {
+        val nextPinned = ChatAutoScrollLogic.computeNextPinState(
+            currentlyPinned = isPinnedToBottom,
+            isNearBottom = isNearChatBottom,
+            isUserDragging = isUserDragging,
+            hasActiveUserScrollGesture = hasActiveUserScrollGesture,
+            isProgrammaticScrollToBottom = isProgrammaticScrollToBottom
+        )
+        isPinnedToBottom = nextPinned
+        if (nextPinned) {
             unreadWhileScrolledUp = 0
-        } else if (listState.isScrollInProgress) {
-            isPinnedToBottom = false
         }
     }
 
@@ -1495,10 +1972,12 @@ private fun BoundLiveChatPanel(
 
         if (isPinnedToBottom) {
             unreadWhileScrolledUp = 0
-            if (newlyArrivedCount in 1..2) {
-                listState.animateScrollToItem(messages.lastIndex)
-            } else {
-                listState.scrollToItem(messages.lastIndex)
+            if (!isProgrammaticScrollToBottom && !isUserDragging) {
+                if (newlyArrivedCount == 1 && isNearChatBottom) {
+                    listState.animateScrollToItem(messages.lastIndex)
+                } else {
+                    listState.scrollToItem(messages.lastIndex)
+                }
             }
         } else if (newlyArrivedCount > 0) {
             unreadWhileScrolledUp += newlyArrivedCount
@@ -1508,13 +1987,48 @@ private fun BoundLiveChatPanel(
     LiveChatPanel(
         messages = messages,
         listState = listState,
+        isPinnedToBottom = isPinnedToBottom,
         unreadCount = unreadWhileScrolledUp,
         danmakuConnected = danmakuConnected,
         onScrollToBottom = {
+            programmaticScrollJob?.cancel()
+            hasActiveUserScrollGesture = false
             isPinnedToBottom = true
             unreadWhileScrolledUp = 0
-            if (messages.isNotEmpty()) {
-                scope.launch { listState.animateScrollToItem(messages.lastIndex) }
+            if (currentMessages.value.isNotEmpty()) {
+                isProgrammaticScrollToBottom = true
+                programmaticScrollJob = scope.launch {
+                    try {
+                        val initialTarget = currentMessages.value.lastIndex
+                        if (initialTarget >= 0) {
+                            val currentLastVisible =
+                                listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+                            ChatAutoScrollLogic.computePreJumpIndex(
+                                targetLastIndex = initialTarget,
+                                currentLastVisibleIndex = currentLastVisible
+                            )?.let { preJumpIdx ->
+                                listState.scrollToItem(preJumpIdx)
+                            }
+                            val animTarget = currentMessages.value.lastIndex
+                            if (animTarget >= 0) {
+                                listState.animateScrollToItem(animTarget)
+                            }
+                            // Catch any new danmaku that arrived while animateScrollToItem was in flight
+                            val finalTarget = currentMessages.value.lastIndex
+                            if (finalTarget >= 0) {
+                                val settledLastVisible =
+                                    listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+                                if (settledLastVisible < finalTarget) {
+                                    listState.scrollToItem(finalTarget)
+                                }
+                            }
+                        }
+                        isPinnedToBottom = true
+                        unreadWhileScrolledUp = 0
+                    } finally {
+                        isProgrammaticScrollToBottom = false
+                    }
+                }
             }
         },
         modifier = modifier
@@ -1523,12 +2037,13 @@ private fun BoundLiveChatPanel(
 
 /**
  * Ring-buffered smooth Live Chat Panel supporting regular danmaku, SuperChat cards,
- * auto-scrolling at bottom, and a floating "↓ 新弹幕 · 回到底部" pill when scrolled up.
+ * auto-scrolling at bottom, and a floating "↓ 回到底部" pill whenever scrolled up.
  */
 @Composable
 private fun LiveChatPanel(
     messages: List<DanmakuMessage>,
     listState: androidx.compose.foundation.lazy.LazyListState,
+    isPinnedToBottom: Boolean,
     unreadCount: Int,
     danmakuConnected: Boolean,
     onScrollToBottom: () -> Unit,
@@ -1615,9 +2130,13 @@ private fun LiveChatPanel(
             }
         }
 
-        // Floating "↓ 新弹幕 · 回到底部" Pill when paused while user scrolls up
+        // Floating "↓ 回到底部" Pill whenever user scrolls up / unpins auto-scroll
         AnimatedVisibility(
-            visible = unreadCount > 0,
+            visible = ChatAutoScrollLogic.shouldShowScrollToBottomPill(
+                messageCount = messages.size,
+                isPinnedToBottom = isPinnedToBottom,
+                unreadCount = unreadCount
+            ),
             enter = slideInVertically { it } + fadeIn(),
             exit = slideOutVertically { it } + fadeOut(),
             modifier = Modifier
@@ -1644,7 +2163,7 @@ private fun LiveChatPanel(
                         modifier = Modifier.size(15.dp)
                     )
                     Text(
-                        text = "$unreadCount 条新弹幕 · 回到底部",
+                        text = ChatAutoScrollLogic.formatScrollToBottomPillLabel(unreadCount),
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onPrimary,
                         fontWeight = FontWeight.Bold

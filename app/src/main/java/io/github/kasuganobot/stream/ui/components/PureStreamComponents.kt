@@ -119,6 +119,32 @@ object UiFormatters {
         }
     }
 
+    fun formatMediaBitrate(bps: Long): String {
+        val safe = bps.coerceAtLeast(0L)
+        return when {
+            safe >= 1_000_000L -> String.format(Locale.US, "%.1f Mbps", safe / 1_000_000.0)
+            safe >= 1_000L -> String.format(Locale.US, "%d kbps", (safe + 500L) / 1_000L)
+            else -> "0 kbps"
+        }
+    }
+
+    fun formatNetworkSpeed(bytesPerSec: Long): String {
+        val safe = bytesPerSec.coerceAtLeast(0L)
+        return when {
+            safe >= 10L * 1_048_576L -> String.format(Locale.US, "%.1f MB/s", safe / 1_048_576.0)
+            safe >= 1_048_576L -> String.format(Locale.US, "%.2f MB/s", safe / 1_048_576.0)
+            safe >= 1_024L -> String.format(Locale.US, "%d KB/s", (safe + 512L) / 1_024L)
+            else -> "$safe B/s"
+        }
+    }
+
+    fun formatStreamTelemetryLabel(
+        mediaBitrateBps: Long,
+        networkBytesPerSec: Long
+    ): String {
+        return "码率 ${formatMediaBitrate(mediaBitrateBps)} · 网速 ${formatNetworkSpeed(networkBytesPerSec)}"
+    }
+
     fun platformRoomShareUrl(platform: Platform, roomId: String): String = when (platform) {
         Platform.BILIBILI -> "https://live.bilibili.com/$roomId"
         Platform.HUYA -> "https://www.huya.com/$roomId"
