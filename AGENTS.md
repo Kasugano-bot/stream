@@ -26,7 +26,7 @@ description: "PureStream (流光直播) 项目工程索引、分支生命周期�
 
 | 模块包路径 (`app/src/main/java/io/github/kasuganobot/stream/`) | 职责边界与关键类 | 对应单测目录 (`app/src/test/.../`) |
 | :--- | :--- | :--- |
-| `core/model/`、`core/platform/`、`core/proto/`、`core/network/`、`core/log/` | 跨平台领域模型与五平台链接口令解析（`LiveModels`）、统一提取器与并发注册表（`LivePlatformExtractor`）、零依赖零拷贝 Protobuf 线格式编解码（`ProtoWireCodec`）、HTTP/1.1 独立流客户端与双栈 TLS（`NetworkClientFactory`）、3MB 双段零分配懒快照日志与五平台凭证脱敏（`RollingFileLogger`、`LogSanitizer`、`DiagnosticHttpInterceptor`）。 | `core/log/`、`core/proto/` |
+| `core/model/`、`core/platform/`、`core/proto/`、`core/network/`、`core/log/` | 跨平台领域模型与七平台链接口令解析（`LiveModels`）、统一提取器与并发注册表（`LivePlatformExtractor`）、零重复拉流共享分流契约（`LiveStreamTap`）、零依赖零拷贝 Protobuf 线格式编解码（`ProtoWireCodec`）、HTTP/1.1 独立流客户端与双栈 TLS（`NetworkClientFactory`）、3MB 双段零分配懒快照日志与全平台凭证脱敏（`RollingFileLogger`、`LogSanitizer`、`DiagnosticHttpInterceptor`）。 | `core/log/`、`core/proto/` |
 | `platform/bilibili/` | WBI / `w_webid` 签名、按 `deliveredQn` 过滤真 4K/原画PRO、P2P 节点（`.szbdyd.com`/裸 IP/`mcdn`）降权、游客回退与 16B Brotli/Zlib WebSocket 弹幕。 | `platform/bilibili/` |
 | `platform/huya/` | 纯 Kotlin JCE/Tars 编解码、HTTPS WUP 并发令牌与 `$0..$3` 动态模板、匿名 WUP 防 125s 断流、`-imgplus` 剥离原画、官方 UDB 扫码、回放 HLS 与 Tars 双指令弹幕。 | `platform/huya/` |
 | `platform/douyu/` | 零 JS 白盒密钥 MD5 链、Cookie 卫生与 3 段 JWT 过期校验、`scdn*` P2P 自动驱逐、游客高码率回退与原生 TCP 小端 STT 弹幕。 | `platform/douyu/` |
@@ -34,9 +34,9 @@ description: "PureStream (流光直播) 项目工程索引、分支生命周期�
 | `platform/kuaishou/` | 平衡括号 `__INITIAL_STATE__` 解析、防频控单次访问 30 分钟访客 `did` 会话与 1.2s SSR 节流、最高 8M H.264 多 CDN + 网宿 HLS `sidc` 修复、WebSocket Protobuf（含 AES-128-CBC）+ 移动增量 Feed 双引擎弹幕与 `id.kuaishou.com` 4s 长轮询官方扫码登录。 | `platform/kuaishou/` |
 | `platform/twitch/` | 100% 免登录双公开 `Client-Id` Raw GraphQL、`popout` 零前贴片播放令牌、`usher/v2` `av1,h265,h264` 不封顶多编码（4K/2K/1080p60）HLS 原画解析与匿名 `justinfan` IRCv3 WebSocket 弹幕。 | `platform/twitch/` |
 | `platform/kick/` | 100% 免登录双通道发现、`search.kick.com` 聚合搜索、AWS IVS `chunked` 无损 Source 原画不封顶 HLS 解析与 2026 `realtime/connection` 动态密钥协商 Pusher WebSocket 弹幕。 | `platform/kick/` |
-| `player/` | Media3 `StreamPlayerController`（2s 双模卡顿自愈、通话 `AudioFocus` 暂挂与挂断追直播边沿、HLS/FLV `1.04x` 锁音高无感追帧）、`LiveVideoSurface`（`SurfaceView` HWC 零拷贝叠加层 + `COVER` `TextureView` 回退）、`LivePlaybackService`（Android 16/17 `mediaPlayback` 前台服务）、`SeamlessFlvRenewalDataSource` + `FlvTagSplicer`（首段 Tag 对齐与带内 `SPS/PPS` 拼接）。 | `player/` |
+| `player/` | Media3 `StreamPlayerController`（实现 `LiveStreamTapProvider` 零阻塞流复用、2s 双模卡顿自愈、通话 `AudioFocus` 暂挂与挂断追直播边沿、HLS/FLV `1.04x` 锁音高无感追帧）、`HlsStreamTapHub` + `TeeingHlsDataSource`（`#EXT-X-MAP` 内存缓存与完整 EOF 分片零阻塞分流）、`LiveVideoSurface`（`SurfaceView` HWC 零拷贝叠加层 + `COVER` `TextureView` 回退）、`LivePlaybackService`（Android 16/17 `mediaPlayback` 前台服务）、`SeamlessFlvRenewalDataSource` + `FlvTagSplicer`（首段 Tag 对齐、引导头无锁快照与带内 `SPS/PPS` 拼接）。 | `player/` |
 | `danmaku/` | `DanmakuSpriteCache`（12MB 字节上限预烘焙 `ImageBitmap` 精灵缓存）、`DanmakuLaneAllocator`（纯 Kotlin 对象池、满轨 O(1) 短路与刷屏合并）、`DanmakuStage`（单次 Quad Blit、固定弹幕零 VSYNC 空转与空闲 0% CPU 挂起）。 | `danmaku/` |
-| `recorder/` | `LiveStreamRecorder` 与 `HlsPlaylistParser`（HTTP-FLV 跨续期帧对齐单文件录制、HLS TS/fMP4 分片去重录制）。 | `recorder/` |
+| `recorder/` | `LiveStreamRecorder`、`FlvRecordingMuxer`、`SharedStreamTapQueues` 与 `HlsPlaylistParser`（零额外连接复用播放器单流落盘、中途 `0 ms` 关键帧重基、有界背压队列、暂停/来电无缝独立桥接续录及 HLS TS/fMP4/LL-HLS `#EXT-X-PART` 单调去重录制）。 | `recorder/` |
 | `data/`、`updater/` | DataStore 偏好、登录健康度 CAS 持久化与用户库（`AppPreferencesRepository`、`UserLibraryRepository`）、SAF JSON 备份（`BackupManager`）、公私仓通用应用内更新器（`GithubReleaseUpdater`）。 | `data/`、`updater/` |
 | `ui/`、`di/`、`MainActivity.kt`、`PureStreamApp.kt` | Material 3 Expressive 自适应界面、五平台零轮询会话巡检与原地热升级协调器（`PlatformSessionCoordinator`、`RealStreamUiBridge`）、`movableContentOf` 无损全屏/PiP 迁移、`BoundLiveChatPanel` 批处理零重组隔离、3 态无闪烁 LTPO 动态帧率、Coil 3 降采样与 `onTrimMemory` 显存回收。 | `ui/` |
 
