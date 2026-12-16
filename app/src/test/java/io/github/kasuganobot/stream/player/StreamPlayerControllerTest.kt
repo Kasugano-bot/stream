@@ -113,7 +113,8 @@ class StreamPlayerControllerTest {
             bytesLoaded: Long,
             mediaStartTimeMs: Long,
             mediaEndTimeMs: Long,
-            trackType: Int = C.TRACK_TYPE_DEFAULT
+            trackType: Int = C.TRACK_TYPE_DEFAULT,
+            dataType: Int = C.DATA_TYPE_MEDIA
         ) {
             val eventTime = AnalyticsListener.EventTime(
                 /* realtimeMs = */ 0L,
@@ -133,7 +134,7 @@ class StreamPlayerControllerTest {
             val bytesLoadedField = LoadEventInfo::class.java.getDeclaredField("bytesLoaded")
             unsafe.putLong(loadEventInfo, unsafe.objectFieldOffset(bytesLoadedField), bytesLoaded)
             val mediaLoadData = MediaLoadData(
-                /* dataType = */ C.DATA_TYPE_MEDIA,
+                /* dataType = */ dataType,
                 /* trackType = */ trackType,
                 /* trackFormat = */ null,
                 /* trackSelectionReason = */ C.SELECTION_REASON_INITIAL,
@@ -2402,6 +2403,54 @@ class StreamPlayerControllerTest {
         var available: Boolean = true
     ) : TextureView(ContextWrapper(null)) {
         override fun isAvailable(): Boolean = available
+    }
+
+    @Test
+    fun `recent playlist grants just one short grace and stall count belongs to the room`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val player = FakeExoPlayerHandle(DecodeMode.HARDWARE_DEFAULT)
+        val controller = StreamPlayerController(
+            context = ContextWrapper(null),
+            callFactory = dummyCallFactory,
+            mainDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            exoPlayerFactory = { player.proxy },
+            mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+            clockMs = { testScheduler.currentTime }
+        )
+        val stream = sampleStream(url = "https://video.example/x.m3u8", format = StreamFormat.HLS)
+        fun rebuffer() {
+            player.emitPlaybackState(Player.STATE_READY)
+            player.emitIsPlaying(true)
+            player.emitPlaybackState(Player.STATE_BUFFERING)
+        }
+        fun playlist() = player.emitHlsMediaLoadCompleted(
+            2_000, C.TIME_UNSET, C.TIME_UNSET, dataType = C.DATA_TYPE_MANIFEST
+        )
+        try {
+            controller.playStream(stream, onRenewStream = { stream })
+            rebuffer()
+            advanceTimeBy(1_973L)
+            playlist()
+            advanceTimeBy(500L)
+            assertEquals(0, controller.stallRecoveryCount.value)
+            playlist()
+            advanceTimeBy(527L)
+            runCurrent()
+            assertEquals(1, controller.stallRecoveryCount.value)
+            controller.playStream(stream, onRenewStream = { stream })
+            assertEquals(1, controller.stallRecoveryCount.value)
+            controller.playStream(stream.copy(roomId = "2", realRoomId = "2"), onRenewStream = { null })
+            assertEquals(0, controller.stallRecoveryCount.value)
+            rebuffer()
+            advanceTimeBy(2_000L)
+            runCurrent()
+            assertEquals(1, controller.stallRecoveryCount.value)
+            controller.stop()
+            assertEquals(0, controller.stallRecoveryCount.value)
+        } finally {
+            controller.release()
+        }
     }
 
     @Test

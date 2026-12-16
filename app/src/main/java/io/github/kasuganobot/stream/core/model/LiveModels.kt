@@ -96,7 +96,9 @@ data class StreamQuality(
 data class StreamLine(
     val id: String,
     val name: String,
-    val cdnTag: String = id
+    val cdnTag: String = id,
+    /** Codec advertised by the platform, when available. Never infer it from the URL. */
+    val videoCodec: String? = null
 )
 
 @Serializable

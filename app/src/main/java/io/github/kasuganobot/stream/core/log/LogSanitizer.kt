@@ -27,14 +27,28 @@ object LogSanitizer {
         pattern = """(?i)\b(X-Paste-Token|X-Api-Token|Api-Key|x-tt-passport-csrf-token|x-tt-passport-aid-sign|x-tt-session-dtrait)\s*:\s*([^\s,;'"\]}\r\n]+)"""
     )
 
-    // Key=Value format in Cookies, query strings, form bodies, and diagnostic key=value logs
-    private val secretKeyEqualsRegex = Regex(
-        pattern = """(?i)(?<![A-Za-z0-9_.-])(SESSDATA|bili_jct|DedeUserID__ckMd5|bili_ticket|ac_time_value|csrf|refresh_csrf|correspondPath|qrcode_key|acf_auth|acf_jwt_token|acf_stk|wan_auth37wan|LTP0|dy_auth|PHPSESSID|udb_biztoken|udb_cred|udb_l|udb_c|udb_oar|udb_passdata|udb_passport|sessionid|sessionid_ss|sessionid_sso|sid_tt|sid_guard|sid_ucp_v1|ssid_ucp_v1|sid_ucp_sso_v1|ssid_ucp_sso_v1|passport_csrf_token|passport_csrf_token_default|passport_auth_mix_state|d_ticket|odin_tt|__ac_signature|passToken|serviceToken|ssecurity|kuaishou\.[A-Za-z0-9_.]*_(?:st|ph)|kuaishou\.[A-Za-z0-9_.]*\.at|authToken|qrToken|qrLoginToken|qrLoginSignature|X-Paste-Token|githubToken|github_token|access_token|refresh_token|access_key|apiToken|api_token)\s*=\s*([^&\s;,'"\]}\r\n]*)"""
-    )
+    // Keep the same policy for URLs, cookies, error snippets and old reports. An alias
+    // (e.g. volcSecret alongside sign) can otherwise disclose the entire signed URL.
+    private const val PRIVATE_KEYS =
+        """SESSDATA|bili_jct|DedeUserID__ckMd5|bili_ticket|ac_time_value|csrf|refresh_csrf|correspondPath|qrcode_key|acf_auth|acf_jwt_token|acf_stk|wan_auth37wan|LTP0|dy_auth|PHPSESSID|udb_biztoken|udb_cred|udb_l|udb_c|udb_oar|udb_passdata|udb_passport|sessionid|sessionid_ss|sessionid_sso|sid_tt|sid_guard|sid_ucp_v1|ssid_ucp_v1|sid_ucp_sso_v1|ssid_ucp_sso_v1|passport_csrf_token|passport_csrf_token_default|passport_auth_mix_state|d_ticket|odin_tt|__ac_signature|passToken|serviceToken|ssecurity|kuaishou\.[A-Za-z0-9_.]*_(?:st|ph)|kuaishou\.[A-Za-z0-9_.]*\.at|authToken|qrToken|qrLoginToken|qrLoginSignature|X-Paste-Token|githubToken|github_token|access_token|refresh_token|access_key|apiToken|api_token|""" +
+        """buvid[34]|buvid_fp|DedeUserID|acf_uid|ttwid|device_id|did|uid|mid|sid|sid_l|u|sdk_sid|seqid|""" +
+        """sk|flvsk|hls_sk|volcSecret|k|oi|client_ip|tencent_test_client_ip|dispatch_from|trid|site|""" +
+        """user_unique_id|unique_id|internal_ext|wss_push_did|t_id|cursor|kw|keyword|query|q"""
 
-    // JSON string property format: "SESSDATA": "secret", "githubToken": "secret"
+    // URL values can contain commas, semicolons and encoded fields. Mask before
+    // handling free text, where those characters delimit cookies and log fields.
+    private val privateQueryRegex = Regex("""(?i)([?&](?:$PRIVATE_KEYS)=)[^&#\s"]*""")
+    private val secretKeyEqualsRegex = Regex(
+        """(?i)(?<![A-Za-z0-9_.?&-])($PRIVATE_KEYS)\s*=\s*[^&\s;,'"\]}]*"""
+    )
     private val secretJsonFieldRegex = Regex(
-        pattern = """(?i)"(SESSDATA|bili_jct|DedeUserID__ckMd5|bili_ticket|ac_time_value|csrf|refresh_csrf|correspondPath|qrcode_key|acf_auth|acf_jwt_token|acf_stk|wan_auth37wan|LTP0|dy_auth|PHPSESSID|udb_biztoken|udb_cred|udb_l|udb_c|udb_oar|udb_passdata|udb_passport|sessionid|sessionid_ss|sessionid_sso|sid_tt|sid_guard|sid_ucp_v1|ssid_ucp_v1|sid_ucp_sso_v1|ssid_ucp_sso_v1|passport_csrf_token|passport_csrf_token_default|passport_auth_mix_state|d_ticket|odin_tt|__ac_signature|passToken|serviceToken|ssecurity|kuaishou\.[A-Za-z0-9_.]*_(?:st|ph)|kuaishou\.[A-Za-z0-9_.]*\.at|authToken|qrToken|qrLoginToken|qrLoginSignature|X-Paste-Token|githubToken|github_token|access_token|refresh_token|access_key|apiToken|api_token)"\s*:\s*"([^"]*)""""
+        """(?i)"($PRIVATE_KEYS|token|signature|sign|msToken)"\s*:\s*(?:"(?:[^"\\\r\n]++|\\.)*+"?|[-+\d.eE]+)"""
+    )
+    // Addresses in OkHttp exceptions can include both the client and the remote
+    // socket. Preserve hosts, ports, the exception type and elapsed time.
+    private val ipAddressRegex = Regex(
+        """(?i)(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])|""" +
+            """\[[0-9a-f:.]*:[0-9a-f:.]+(?:%[\w.-]+)?]|(?<=/)(?=[0-9a-f:]*:[0-9a-f:]*:)[0-9a-f:]+(?:%[\w.-]+)?"""
     )
 
     // Stream anti-hotlink / ephemeral signature query params (partially redacted in URLs so
@@ -65,6 +79,10 @@ object LogSanitizer {
      */
     fun sanitize(input: String?): String {
         if (input.isNullOrEmpty()) return ""
+        if (!input.contains('=') && !input.contains(':') && !input.contains('/') &&
+            !input.contains('.') && !input.contains('_') && !input.contains("r8-map-id-") &&
+            !input.contains("Bearer", ignoreCase = true)
+        ) return input
         var out = input
         out = r8MapIdRegex.replace(out) { m ->
             "r8-map-id-${m.groupValues[1]}"
@@ -79,6 +97,7 @@ object LogSanitizer {
         out = secretHeaderColonRegex.replace(out) { m ->
             "${m.groupValues[1]}: ***"
         }
+        out = privateQueryRegex.replace(out) { m -> "${m.groupValues[1]}***" }
         out = secretJsonFieldRegex.replace(out) { m ->
             "\"${m.groupValues[1]}\":\"***\""
         }
@@ -87,7 +106,7 @@ object LogSanitizer {
         }
         out = compactUrlCapabilityPaths(out)
         out = redactStreamQuerySignatures(out)
-        return out
+        return ipAddressRegex.replace(out, "<ip>")
     }
 
     /**
@@ -116,7 +135,7 @@ object LogSanitizer {
             val key = m.groupValues[2]
             val rawVal = m.groupValues[3]
             val masked = when {
-                rawVal == "***" || rawVal.endsWith("...***") -> rawVal
+                rawVal == "***" || (rawVal.length == 10 && rawVal.endsWith("...***")) -> rawVal
                 rawVal.length > 8 -> "${rawVal.take(4)}...***"
                 else -> "***"
             }

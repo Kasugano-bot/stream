@@ -1,7 +1,7 @@
 package io.github.kasuganobot.stream.platform.bilibili
 
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
-import io.github.kasuganobot.stream.core.network.awaitCancellable
+import io.github.kasuganobot.stream.core.network.useCancellable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -195,8 +195,8 @@ class BilibiliSigner(
                     reqBuilder.header("Cookie", outboundCookie)
                 }
 
-                httpClient.newCall(reqBuilder.build()).awaitCancellable().use { resp ->
-                    if (!resp.isSuccessful) return@use
+                httpClient.newCall(reqBuilder.build()).useCancellable { resp ->
+                    if (!resp.isSuccessful) return@useCancellable
                     val html = resp.body.string()
                     val accessId = extractAccessIdFromHtml(html)
                     if (!accessId.isNullOrBlank()) {
@@ -330,7 +330,7 @@ class BilibiliSigner(
                             reqBuilder.header("Cookie", outboundCookie)
                         }
 
-                        httpClient.newCall(reqBuilder.build()).awaitCancellable().use { resp ->
+                        httpClient.newCall(reqBuilder.build()).useCancellable { resp ->
                             val body = resp.body.string()
                             if (!resp.isSuccessful || body.isBlank()) {
                                 throw IOException("HTTP ${resp.code} from $URL_WBI_NAV")

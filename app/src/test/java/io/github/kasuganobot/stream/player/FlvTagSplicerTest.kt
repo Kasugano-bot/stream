@@ -5,6 +5,7 @@ import androidx.media3.common.C
 import androidx.media3.common.DataReader
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.ParserException
 import androidx.media3.common.util.ParsableByteArray
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.extractor.DefaultExtractorInput
@@ -21,6 +22,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
@@ -878,6 +880,8 @@ class FlvTagSplicerTest {
         var format: Format? = null
         var sampleCount: Int = 0
         var totalSampleBytes: Int = 0
+        val timestamps = mutableListOf<Long>()
+        val samples = ByteArrayOutputStream()
 
         override fun format(format: Format) {
             this.format = format
@@ -899,6 +903,7 @@ class FlvTagSplicerTest {
         }
 
         override fun sampleData(data: ParsableByteArray, length: Int, sampleDataPart: Int) {
+            samples.write(data.data, data.position, length)
             data.skipBytes(length)
         }
 
@@ -910,6 +915,7 @@ class FlvTagSplicerTest {
             cryptoData: TrackOutput.CryptoData?
         ) {
             sampleCount += 1
+            timestamps.add(timeUs)
             totalSampleBytes += size
         }
     }
@@ -945,7 +951,10 @@ class FlvTagSplicerTest {
     }
 
     @OptIn(UnstableApi::class)
-    private fun extractWithRealMedia3FlvExtractor(flvBytes: ByteArray): CapturingExtractorOutput {
+    private fun extractWithRealMedia3FlvExtractor(
+        flvBytes: ByteArray,
+        extractor: Extractor = FlvExtractor()
+    ): CapturingExtractorOutput {
         ensureJvmAndroidBuildFieldsInitialized()
         var pos = 0
         val reader = DataReader { buffer, offset, length ->
@@ -960,8 +969,7 @@ class FlvTagSplicerTest {
         }
         val input = DefaultExtractorInput(reader, 0L, flvBytes.size.toLong())
         val output = CapturingExtractorOutput()
-        val extractor = FlvExtractor()
-        assertTrue("Real Media3 FlvExtractor must sniff FLV stream", extractor.sniff(input))
+        assertTrue("Extractor must recognize FLV", extractor.sniff(input))
         input.resetPeekPosition()
         extractor.init(output)
         val positionHolder = PositionHolder()
@@ -972,6 +980,60 @@ class FlvTagSplicerTest {
         }
         extractor.release()
         return output
+    }
+
+    // hvcC generated locally from a 128x72 test pattern with x265, no live media.
+    private val hvcc = ("0101600000009000000000001ef000fcfdf8f800000f03a00001001840010c01ffff016000000300900000" +
+        "03000003001e928090a10001002942010101600000030090000003000003001ea01020496592a4932bc05a020000" +
+        "030002000003000a10a2000100074401c172b42240").hexToByteArray()
+
+    @Test
+    @OptIn(UnstableApi::class)
+    fun hevcFlvLegacyAndEnhancedYieldAnnexBWithAacAndSignedCompositionTimes() {
+        for (enhanced in listOf(false, true)) {
+            val prefix = if (enhanced) "9068766331" else "1c00000000"
+            val keyFrame = if (enhanced) "916876633100000a" else "1c0100000a"
+            val delta = if (enhanced) "a168766331fffffb" else "2c01fffffb"
+            val nals = "000000032601a0000000020201"
+            val bytes = ByteArrayOutputStream().apply {
+                write(flvHeader())
+                write(makeFlvTag(9, 0, prefix.hexToByteArray() + hvcc))
+                write(makeFlvTag(8, 0, "af001210".hexToByteArray()))
+                write(makeFlvTag(9, 10, (delta + nals).hexToByteArray())) // skipped before keyframe
+                write(makeFlvTag(8, 100, "af01214060".hexToByteArray()))
+                write(makeFlvTag(9, 100, (keyFrame + nals).hexToByteArray()))
+                write(makeFlvTag(9, 140, (delta + nals).hexToByteArray()))
+                if (enhanced) write(makeFlvTag(9, 180, ("a368766331" + nals).hexToByteArray()))
+            }.toByteArray()
+            assertThrows(ParserException::class.java) { extractWithRealMedia3FlvExtractor(bytes) }
+            val result = extractWithRealMedia3FlvExtractor(bytes, HevcFlvExtractor())
+            val video = result.tracks.getValue(9)
+            val audio = result.tracks.getValue(8)
+            assertTrue(result.tracksEnded)
+            assertEquals(MimeTypes.VIDEO_H265, video.format?.sampleMimeType)
+            assertEquals(128, video.format?.width)
+            assertEquals(72, video.format?.height)
+            assertEquals(if (enhanced) listOf(10_000L, 35_000L, 80_000L) else listOf(10_000L, 35_000L), video.timestamps)
+            assertArrayEquals("000000012601a0000000010201".repeat(video.sampleCount).hexToByteArray(), video.samples.toByteArray())
+            assertEquals(MimeTypes.AUDIO_AAC, audio.format?.sampleMimeType)
+            assertEquals(44_100, audio.format?.sampleRate)
+            assertEquals(listOf(0L), audio.timestamps)
+            assertEquals(3, audio.totalSampleBytes)
+            val spliced = FlvTagSplicer().processChunkToBytes(bytes)
+            val output = extractWithRealMedia3FlvExtractor(spliced, HevcFlvExtractor())
+            assertEquals(video.sampleCount, output.tracks.getValue(9).sampleCount)
+        }
+    }
+
+    @Test
+    @OptIn(UnstableApi::class)
+    fun hevcFlvRejectsMalformedConfigAndTruncatedNalBeforeReadingBeyondTag() {
+        val config = "1c00000000".hexToByteArray()
+        val malformed = flvHeader() + makeFlvTag(9, 0, config + byteArrayOf(0))
+        assertThrows(ParserException::class.java) { extractWithRealMedia3FlvExtractor(malformed, HevcFlvExtractor()) }
+        val data = flvHeader() + makeFlvTag(9, 0, config + hvcc) +
+            makeFlvTag(9, 0, "1c010000007fffffff26".hexToByteArray())
+        assertThrows(ParserException::class.java) { extractWithRealMedia3FlvExtractor(data, HevcFlvExtractor()) }
     }
 
     @Test

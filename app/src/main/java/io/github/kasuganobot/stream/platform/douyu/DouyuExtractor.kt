@@ -11,6 +11,7 @@ import io.github.kasuganobot.stream.core.model.StreamFormat
 import io.github.kasuganobot.stream.core.model.StreamLine
 import io.github.kasuganobot.stream.core.model.StreamQuality
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.network.useCancellable
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
 import io.github.kasuganobot.stream.core.platform.LivePlatformExtractor
 import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
@@ -424,7 +425,7 @@ class DouyuExtractor internal constructor(
                 .build()
 
             val (bodyText, pollSetCookieHeaders) = withContext(Dispatchers.IO) {
-                httpClient.newCall(request).execute().use { resp ->
+                httpClient.newCall(request).useCancellable { resp ->
                     if (!resp.isSuccessful) {
                         throw IOException("Douyu QR poll HTTP ${resp.code}")
                     }
@@ -489,7 +490,7 @@ class DouyuExtractor internal constructor(
             .build()
 
         val (bodyText, callbackSetCookieHeaders) = withContext(Dispatchers.IO) {
-            httpClient.newCall(request).execute().use { resp ->
+            httpClient.newCall(request).useCancellable { resp ->
                 if (!resp.isSuccessful) {
                     throw IOException("Douyu login callback HTTP ${resp.code}")
                 }
@@ -864,7 +865,7 @@ class DouyuExtractor internal constructor(
             .build()
 
         val (bodyText, setCookies) = try {
-            httpClient.newCall(request).execute().use { resp ->
+            httpClient.newCall(request).useCancellable { resp ->
                 if (!resp.isSuccessful) {
                     return@withContext SingleSafeAuthEndpointResult.TransientFailure(
                         "斗鱼 safeAuth 续期服务暂时不可用 (HTTP ${resp.code})"
@@ -925,7 +926,7 @@ class DouyuExtractor internal constructor(
             .build()
 
         val bodyText = try {
-            httpClient.newCall(request).execute().use { resp ->
+            httpClient.newCall(request).useCancellable { resp ->
                 if (resp.code == 401) {
                     return@withContext SpecialHeadListOutcome.AuthExpired
                 }
@@ -1440,15 +1441,15 @@ class DouyuExtractor internal constructor(
                 .header("Referer", "https://www.douyu.com/")
                 .build()
             val resolvedDesktop = withContext(Dispatchers.IO) {
-                httpClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return@use null
+                httpClient.newCall(req).useCancellable { resp ->
+                    if (!resp.isSuccessful) return@useCancellable null
                     val finalUrl = resp.request.url
                     finalUrl.queryParameter("rid")?.trim()
                         ?.takeIf { it.isNotEmpty() && it.all(Char::isDigit) }
-                        ?.let { return@use it }
+                        ?.let { return@useCancellable it }
                     finalUrl.pathSegments.lastOrNull()?.trim()
                         ?.takeIf { it.isNotEmpty() && !it.equals(cleanInput, ignoreCase = true) && it.all(Char::isDigit) }
-                        ?.let { return@use it }
+                        ?.let { return@useCancellable it }
                     val html = resp.body.string()
                     DESKTOP_RID_REGEX.find(html)?.groupValues?.getOrNull(1)
                         ?.takeIf { it.isNotBlank() }
@@ -1501,7 +1502,7 @@ class DouyuExtractor internal constructor(
     }
 
     private suspend fun executeRawText(request: Request): String = withContext(Dispatchers.IO) {
-        httpClient.newCall(request).execute().use { response ->
+        httpClient.newCall(request).useCancellable { response ->
             if (!response.isSuccessful) {
                 throw IOException("HTTP ${response.code} for ${request.url}")
             }

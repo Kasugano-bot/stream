@@ -1,6 +1,7 @@
 package io.github.kasuganobot.stream.platform.douyu
 
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.network.useCancellable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -163,7 +164,7 @@ class DouyuEncryptionSigner(
             .header("Cookie", auth.cookieHeader)
             .build()
 
-        httpClient.newCall(request).execute().use { response ->
+        httpClient.newCall(request).useCancellable { response ->
             if (!response.isSuccessful) {
                 throw IOException("Douyu getEncryption failed with HTTP ${response.code}")
             }

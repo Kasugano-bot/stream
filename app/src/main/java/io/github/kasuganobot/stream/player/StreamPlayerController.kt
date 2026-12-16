@@ -40,6 +40,7 @@ import androidx.media3.exoplayer.source.MediaLoadData
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.video.VideoFrameMetadataListener
+import androidx.media3.extractor.ExtractorsFactory
 import io.github.kasuganobot.stream.core.log.AppLog
 import io.github.kasuganobot.stream.core.model.DecodeMode
 import io.github.kasuganobot.stream.core.model.LiveRoom
@@ -220,6 +221,9 @@ class StreamPlayerController internal constructor(
     private var attachedSurfaceView: SurfaceView? = null
     private var attachedTextureView: TextureView? = null
     private var activeCandidates: List<StreamCandidateUrl> = emptyList()
+    private var activeFlvFactory: SeamlessFlvRenewalDataSource.Factory? = null
+    private var candidatePreparedAtMs = -1L
+    private var lastPlaylistLoadedAtMs = -1L
     private var activeCandidateIndex: Int = 0
     @Volatile
     private var activeCandidateIsHls: Boolean = false
@@ -530,6 +534,12 @@ class StreamPlayerController internal constructor(
         }
 
         override fun onRenderedFirstFrame() {
+            val preparedAt = candidatePreparedAtMs
+            if (preparedAt >= 0L) {
+                candidatePreparedAtMs = -1L
+                val format = if (activeCandidateIsHls) "HLS" else "FLV"
+                AppLog.i("Player", "First frame: $format candidate=${activeCandidateIndex + 1}/${activeCandidates.size} elapsedMs=${clockMs() - preparedAt}")
+            }
             onVideoFrameRendered(
                 presentationTimeUs = C.TIME_UNSET,
                 countForTelemetry = renderedVideoFrames.get() == 0L
@@ -577,6 +587,9 @@ class StreamPlayerController internal constructor(
             loadEventInfo: LoadEventInfo,
             mediaLoadData: MediaLoadData
         ) {
+            if (activeCandidateIsHls && mediaLoadData.dataType == C.DATA_TYPE_MANIFEST && loadEventInfo.bytesLoaded > 0L) {
+                lastPlaylistLoadedAtMs = clockMs()
+            }
             if (mediaLoadData.dataType == C.DATA_TYPE_MEDIA && loadEventInfo.bytesLoaded > 0L) {
                 hlsLoadedMediaBytes.addAndGet(loadEventInfo.bytesLoaded)
                 val isDemuxedAudioOnVideoStream =
@@ -928,6 +941,7 @@ class StreamPlayerController internal constructor(
             detachActiveTap(REASON_TAP_DETACHED_FORMAT_CHANGED, clearHlsCache = true)
         }
         if (!isSameRoom) {
+            _stallRecoveryCount.value = 0
             _isFirstFrameRendered.value = false
             _videoFrameRate.value = 0f
         }
@@ -1189,6 +1203,9 @@ class StreamPlayerController internal constructor(
 
     fun stop() {
         playbackGeneration.incrementAndGet()
+        cancelActiveFlvRequests()
+        candidatePreparedAtMs = -1L
+        _stallRecoveryCount.value = 0
         lastKnownExoPlayWhenReady = false
         detachActiveTap(REASON_TAP_DETACHED_STOPPED, clearHlsCache = true)
         pendingAsyncPlayJob?.cancel()
@@ -1415,6 +1432,9 @@ class StreamPlayerController internal constructor(
     fun release() {
         if (released) return
         released = true
+        cancelActiveFlvRequests()
+        candidatePreparedAtMs = -1L
+        _stallRecoveryCount.value = 0
         lastKnownExoPlayWhenReady = false
         detachActiveTap(REASON_TAP_DETACHED_RELEASED, clearHlsCache = true)
         unregisterNetworkCallbackIfNeeded()
@@ -1571,7 +1591,13 @@ class StreamPlayerController internal constructor(
             }
     }
 
+    private fun cancelActiveFlvRequests() {
+        activeFlvFactory?.cancel()
+        activeFlvFactory = null
+    }
+
     private fun rebuildPlayerPreservingSurface(mode: DecodeMode): ExoPlayer {
+        cancelActiveFlvRequests()
         val surfaceView = attachedSurfaceView
         val textureView = attachedTextureView
         val old = _exoPlayer.value
@@ -1605,6 +1631,8 @@ class StreamPlayerController internal constructor(
         flvInPlaceRecoveryActive.set(false)
         smoothRenderStartedAtMs = -1L
         val now = clockMs()
+        candidatePreparedAtMs = now
+        lastPlaylistLoadedAtMs = -1L
         lastVideoFrameAtMs = now
         lastBufferingStateAtMs = now
         currentPlaybackState = Player.STATE_BUFFERING
@@ -1739,6 +1767,16 @@ class StreamPlayerController internal constructor(
                         finalReason = "buffering_stall_${targetTimeoutMs}ms"
                     }
                     val bytesDelta = (networkBytesReceived.get() - bytesAtStart).coerceAtLeast(0L)
+                    // Small HLS playlists rarely reach the active-media byte threshold.
+                    // If a playlist just arrived, let the next segment start once.
+                    // Bound the deadline relative to the original stall, even on repeated reloads.
+                    if (activeCandidateIsHls && lastPlaylistLoadedAtMs >= startedAtMs &&
+                        clockMs() - lastPlaylistLoadedAtMs in 0L..HLS_PLAYLIST_GRACE_MS &&
+                        targetTimeoutMs == STALL_AUTO_REFRESH_TIMEOUT_MS
+                    ) {
+                        targetTimeoutMs += HLS_PLAYLIST_GRACE_MS
+                        finalReason = "buffering_stall_${targetTimeoutMs}ms"
+                    }
                     if (!activeNetGraceApplied && bytesDelta >= ACTIVE_REBUFFER_MIN_BYTES_THRESHOLD) {
                         activeNetGraceApplied = true
                         val extendedTimeoutMs = STALL_AUTO_REFRESH_TIMEOUT_MS + ACTIVE_REBUFFER_GRACE_EXTENSION_MS
@@ -2530,6 +2568,7 @@ class StreamPlayerController internal constructor(
                     !it.url.substringBefore('?').endsWith(".m3u8", ignoreCase = true)
             }
         val effectiveStream = baseStream.copy(
+            currentLine = candidate.line,
             url = candidate.url,
             headers = candidate.headers,
             format = StreamFormat.FLV,
@@ -2607,6 +2646,7 @@ class StreamPlayerController internal constructor(
         }
         activeCandidateIsHls = isHls
         val sourceGen = mediaSourceGeneration.incrementAndGet()
+        cancelActiveFlvRequests()
 
         if (isHls) {
             synchronized(tapLock) {
@@ -2660,12 +2700,17 @@ class StreamPlayerController internal constructor(
                 playbackGen = playbackGeneration.get(),
                 sourceGen = sourceGen
             )
+            activeFlvFactory = flvDataSourceFactory
             val mediaItem = MediaItem.Builder()
                 .setUri(Uri.parse(candidate.url))
                 .setMediaMetadata(mediaMetadata)
                 .build()
-            ProgressiveMediaSource.Factory(flvDataSourceFactory)
-                .createMediaSource(mediaItem)
+            val progressive = if (candidate.line.videoCodec == "hevc") {
+                ProgressiveMediaSource.Factory(flvDataSourceFactory, ExtractorsFactory { arrayOf(HevcFlvExtractor()) })
+            } else {
+                ProgressiveMediaSource.Factory(flvDataSourceFactory)
+            }
+            progressive.createMediaSource(mediaItem)
         }
     }
 
@@ -2733,6 +2778,8 @@ class StreamPlayerController internal constructor(
         }
 
         // 1. Automatic Hardware -> Software decoder fallback!
+        val format = if (activeCandidateIsHls) "HLS" else "FLV"
+        AppLog.w("Player", "Playback error: ${error.errorCodeName} $format candidate=${activeCandidateIndex + 1}/${activeCandidates.size} mode=${_decodeMode.value}")
         if (isDecoderPlaybackError(error) && _decodeMode.value == DecodeMode.HARDWARE_DEFAULT) {
             _decodeMode.value = DecodeMode.SOFTWARE_ONLY
             codecSelector.mode = DecodeMode.SOFTWARE_ONLY
@@ -2882,6 +2929,7 @@ class StreamPlayerController internal constructor(
         private val CATCH_UP_PLAYBACK_PARAMETERS = PlaybackParameters(LIVE_CATCH_UP_SPEED, 1.0f)
         internal const val STALL_AUTO_REFRESH_TIMEOUT_MS = 2_000L
         internal const val ACTIVE_REBUFFER_MIN_BYTES_THRESHOLD = 32 * 1024L
+        internal const val HLS_PLAYLIST_GRACE_MS = 1_000L
         internal const val ACTIVE_REBUFFER_GRACE_EXTENSION_MS = 2_500L
         internal const val ACTIVE_NET_FROZEN_FRAME_TIMEOUT_MS = 3_500L
         internal const val IN_PLACE_RECOVERY_STALL_TIMEOUT_MS = 5_500L

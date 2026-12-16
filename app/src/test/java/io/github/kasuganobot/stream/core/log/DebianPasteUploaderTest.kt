@@ -93,8 +93,8 @@ class DebianPasteUploaderTest {
     }
 
     @Test
-    fun `uploadLog automatically retries with newest 512 KB tail preserving header on HTTP 413 or 400`() = runBlocking {
-        for (triggerStatus in listOf(413, 400)) {
+    fun `uploadLog preflights UTF8 bytes and retries with a smaller tail on size limits`() = runBlocking {
+        for (triggerStatus in listOf(413, 400, 500)) {
             val callCount = AtomicInteger(0)
             val attemptCodeBytes = mutableListOf<Int>()
             val lastCodeContent = AtomicReference<String>()
@@ -116,7 +116,7 @@ class DebianPasteUploaderTest {
                             .protocol(Protocol.HTTP_1_1)
                             .code(triggerStatus)
                             .message("Payload Too Large / Rejected")
-                            .body("""{"error":"Request payload exceeds size limit"}""".toResponseBody("application/json".toMediaType()))
+                            .body("""{"error":"Length of code is not allowed to exceed 150kB"}""".toResponseBody("application/json".toMediaType()))
                             .build()
                     } else {
                         Response.Builder()
@@ -148,9 +148,11 @@ class DebianPasteUploaderTest {
             val res = uploader.uploadLog(logText = bigLog, expireSeconds = 86_400).getOrThrow()
 
             assertEquals(2, callCount.get())
-            assertTrue("First attempt should send > 1 MB, sent ${attemptCodeBytes[0]}", attemptCodeBytes[0] > 1_000_000)
+            assertTrue(attemptCodeBytes.first() in 140_000..147_456)
+            assertEquals(attemptCodeBytes.last(), res.uploadedBytes)
+            assertTrue(attemptCodeBytes.last() < attemptCodeBytes.first())
             assertTrue(
-                "Second attempt must be <= 512 KB (${DebianPasteUploader.TAIL_FALLBACK_BYTES}), sent ${attemptCodeBytes[1]}",
+                "Second attempt must be <= 96 KiB (${DebianPasteUploader.TAIL_FALLBACK_BYTES}), sent ${attemptCodeBytes[1]}",
                 attemptCodeBytes[1] <= DebianPasteUploader.TAIL_FALLBACK_BYTES
             )
             assertTrue(res.wasTruncated)
@@ -159,7 +161,7 @@ class DebianPasteUploaderTest {
             val retriedCode = lastCodeContent.get()
             assertFalse("Truncated UTF-8 must not contain broken chars", retriedCode.contains('\uFFFD'))
             assertTrue("Must preserve diagnostic header", retriedCode.startsWith("=== PureStream Diagnostic Log Report ==="))
-            assertTrue("Must include 512 KB truncation notice", retriedCode.contains(DebianPasteUploader.TRUNCATION_NOTICE))
+            assertTrue("Must include truncation notice", retriedCode.contains(DebianPasteUploader.TRUNCATION_NOTICE))
             assertFalse("Oldest entry #1 must be truncated away", retriedCode.contains("条目 #1 "))
             assertTrue("Newest entry #10000 must be preserved", retriedCode.contains("条目 #10000 "))
         }
@@ -282,10 +284,10 @@ class DebianPasteUploaderTest {
         assertTrue(defanged.contains("hxxps://mp[.]huya[.]com/cache.php?m=Live&do=profileRoom&roomid=60066&showSecret=1"))
         assertTrue(defanged.contains("wxss://cdnws[.]api[.]huya[.]com/"))
         assertTrue(defanged.contains("wxs://broadcastlv[.]chat[.]bilibili[.]com:2244/sub"))
-        assertTrue(defanged.contains("hxxp://112[.]80[.]248[.]75:4483/live.flv"))
+        assertTrue(defanged.contains("http://<ip>:4483/live.flv"))
         assertTrue(
             defanged.contains(
-                "hxxps://tx[.]flv[.]huya[.]com/src/1867489698-1867489698-8020807178526916608-10057.flv?ctype=huya_pc_exe&codec=264&ratio=8000&site=abb54741.."
+                "hxxps://tx[.]flv[.]huya[.]com/src/1867489698-1867489698-8020807178526916608-10057.flv?ctype=huya_pc_exe&codec=264&ratio=8000&site=***"
             )
         )
         assertTrue(defanged.contains("hxxps://www[.]douyu[.]com/betard/2561707"))
@@ -318,7 +320,7 @@ class DebianPasteUploaderTest {
     }
 
     @Test
-    fun `live paste_debian_net health and URL-dense diagnostic paste upload succeed end-to-end`() = runBlocking {
+    fun `live paste_debian_net health with opt-in synthetic paste creation`() = runBlocking {
         assumeFalse(
             "Skip live paste.debian.net verification on GitHub Actions unless RUN_LIVE_TESTS=true",
             System.getenv("GITHUB_ACTIONS") == "true" && System.getenv("RUN_LIVE_TESTS") != "true"
@@ -329,6 +331,10 @@ class DebianPasteUploaderTest {
         // 1. Verify /api/v1/health
         val healthy = uploader.checkHealth().getOrThrow()
         assertTrue("Expected paste.debian.net /api/v1/health to be healthy", healthy)
+
+        // Creating a third-party paste has a lasting external side effect. Only run
+        // this optional part when explicitly requested. Health and mock requests always run.
+        if (System.getenv("RUN_LIVE_PASTE_UPLOAD") != "true") return@runBlocking
 
         // 2. Verify live unauthenticated /api/v1/paste creation with short 1-hour expiry (3600s)
         //    using a 64-line URL-dense diagnostic log (>90% I/Http URL lines mirroring real failing device logs)

@@ -12,7 +12,7 @@ import io.github.kasuganobot.stream.core.model.StreamFormat
 import io.github.kasuganobot.stream.core.model.StreamLine
 import io.github.kasuganobot.stream.core.model.StreamQuality
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
-import io.github.kasuganobot.stream.core.network.awaitCancellable
+import io.github.kasuganobot.stream.core.network.useCancellable
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
 import io.github.kasuganobot.stream.core.platform.LivePlatformExtractor
 import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
@@ -885,7 +885,7 @@ class HuyaExtractor internal constructor(
                 .build()
 
             val bodyText = try {
-                httpClient.newCall(request).awaitCancellable().use { resp ->
+                httpClient.newCall(request).useCancellable { resp ->
                     if (!resp.isSuccessful) {
                         return@withContext HuyaCheckLoginOutcome.TransientFailure(
                             "虎牙登录校验服务暂时不可用 (HTTP ${resp.code})"
@@ -969,7 +969,7 @@ class HuyaExtractor internal constructor(
                     .header("Cookie", HuyaCookieHelper.formatCookieMap(cookieMap))
                     .build()
 
-                httpClient.newCall(request).awaitCancellable().use { resp ->
+                httpClient.newCall(request).useCancellable { resp ->
                     if (!resp.isSuccessful) return@withContext null
                     val text = resp.body.string().trim()
                     if (!text.startsWith("{")) return@withContext null
@@ -1024,7 +1024,7 @@ class HuyaExtractor internal constructor(
             .build()
 
         val (bodyText, setCookies) = try {
-            httpClient.newCall(request).awaitCancellable().use { resp ->
+            httpClient.newCall(request).useCancellable { resp ->
                 if (!resp.isSuccessful) {
                     return@withContext HuyaCredResurrectionOutcome.TransientFailure(
                         "虎牙凭证续期服务暂时不可用 (HTTP ${resp.code})"
@@ -1082,7 +1082,7 @@ class HuyaExtractor internal constructor(
                         .header("Referer", HuyaAntiCodeSigner.HUYA_WEB_REFERER)
                         .header("Cookie", HuyaCookieHelper.formatCookieMap(tempCopy))
                         .build()
-                    httpClient.newCall(seedReq).awaitCancellable().use { seedResp ->
+                    httpClient.newCall(seedReq).useCancellable { seedResp ->
                         val seedSetCookies = PlatformCookieUtils.collectRedirectChainSetCookies(seedResp)
                         if (seedSetCookies.any { hdr ->
                                 val parsed = PlatformCookieUtils.parseSetCookieHeader(hdr)
@@ -1259,7 +1259,7 @@ class HuyaExtractor internal constructor(
             builder.header("Cookie", cookie)
         }
 
-        httpClient.newCall(builder.build()).awaitCancellable().use { resp ->
+        httpClient.newCall(builder.build()).useCancellable { resp ->
             if (!resp.isSuccessful) {
                 throw IllegalStateException("Huya HTTP ${resp.code} for $url")
             }

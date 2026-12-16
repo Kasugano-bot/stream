@@ -12,6 +12,8 @@ import io.github.kasuganobot.stream.core.model.StreamFormat
 import io.github.kasuganobot.stream.core.model.StreamLine
 import io.github.kasuganobot.stream.core.model.StreamQuality
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.network.readUtf8Limited
+import io.github.kasuganobot.stream.core.network.useCancellable
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
 import io.github.kasuganobot.stream.core.platform.LivePlatformExtractor
 import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
@@ -569,11 +571,11 @@ class DouyinExtractor internal constructor(
                 .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
                 .build()
 
-            val nextLoc: String? = noRedirectClient.newCall(req).execute().use { resp ->
+            val nextLoc: String? = noRedirectClient.newCall(req).useCancellable { resp ->
                 if (resp.code in 300..399) {
                     resp.header("Location")
                 } else {
-                    lastBody = readBoundedText(resp, maxBytes = 1_536 * 1024)
+                    lastBody = resp.body.readUtf8Limited(1_536 * 1024, "抖音分享页")
                     null
                 }
             }
@@ -867,9 +869,9 @@ class DouyinExtractor internal constructor(
         val ck1 = DouyinCookieHelper.formatCookieMap(jar)
         if (ck1.isNotEmpty()) req1Builder.header("Cookie", ck1)
 
-        val firstHtml = httpClient.newCall(req1Builder.build()).execute().use { resp ->
+        val firstHtml = httpClient.newCall(req1Builder.build()).useCancellable { resp ->
             DouyinCookieHelper.absorbResponseChainIntoMap(resp, jar)
-            readBoundedText(resp, maxBytes = MAX_HTML_RESPONSE_BYTES)
+            resp.body.readUtf8Limited(MAX_HTML_RESPONSE_BYTES, "抖音页面")
         }
 
         // Solve __ac_nonce challenge if live.douyin.com returned the compact challenge shell
@@ -890,8 +892,8 @@ class DouyinExtractor internal constructor(
                 .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
                 .header("Cookie", DouyinCookieHelper.formatCookieMap(jar))
                 .build()
-            return@withContext httpClient.newCall(req2).execute().use { resp ->
-                readBoundedText(resp, maxBytes = MAX_HTML_RESPONSE_BYTES)
+            return@withContext httpClient.newCall(req2).useCancellable { resp ->
+                resp.body.readUtf8Limited(MAX_HTML_RESPONSE_BYTES, "抖音页面")
             }
         }
         firstHtml
@@ -914,11 +916,11 @@ class DouyinExtractor internal constructor(
             builder.header("Cookie", cookieHeader)
         }
 
-        httpClient.newCall(builder.build()).execute().use { resp ->
+        httpClient.newCall(builder.build()).useCancellable { resp ->
             if (!resp.isSuccessful) {
                 throw IOException("抖音接口请求失败 (HTTP ${resp.code})")
             }
-            readBoundedText(resp, maxBytes = MAX_API_RESPONSE_BYTES)
+            resp.body.readUtf8Limited(MAX_API_RESPONSE_BYTES, "抖音响应")
         }
     }
 
@@ -1844,14 +1846,6 @@ class DouyinExtractor internal constructor(
             if (raw.isEmpty()) return ""
             val stripped = HTML_TAG_STRIP_REGEX.replace(raw, "")
             return NetworkClientFactory.htmlUnescape(stripped).trim()
-        }
-
-        private fun readBoundedText(resp: okhttp3.Response, maxBytes: Int): String {
-            val bytes = resp.body.bytes()
-            if (bytes.size > maxBytes) {
-                throw IOException("抖音响应体积超限 (${bytes.size} bytes)")
-            }
-            return String(bytes, Charsets.UTF_8)
         }
 
         private fun parseJsonString(elem: JsonElement?): String =

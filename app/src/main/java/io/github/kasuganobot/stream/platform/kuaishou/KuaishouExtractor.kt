@@ -13,6 +13,8 @@ import io.github.kasuganobot.stream.core.model.StreamFormat
 import io.github.kasuganobot.stream.core.model.StreamLine
 import io.github.kasuganobot.stream.core.model.StreamQuality
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.network.readUtf8Limited
+import io.github.kasuganobot.stream.core.network.useCancellable
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
 import io.github.kasuganobot.stream.core.platform.LivePlatformExtractor
 import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
@@ -593,7 +595,7 @@ class KuaishouExtractor internal constructor(
 
         val (passTokenCode, passTokenBody, passTokenSetCookies) = try {
             withContext(Dispatchers.IO) {
-                noRedirectClient.newCall(passTokenReq).execute().use { resp ->
+                noRedirectClient.newCall(passTokenReq).useCancellable { resp ->
                     val setCookies = resp.headers("Set-Cookie")
                     val bytes = resp.body.bytes()
                     if (bytes.size > MAX_API_JSON_BYTES) {
@@ -803,7 +805,7 @@ class KuaishouExtractor internal constructor(
 
         val (statusCode, bodyText, setCookies) = try {
             withContext(Dispatchers.IO) {
-                noRedirectClient.newCall(reqBuilder.build()).execute().use { resp ->
+                noRedirectClient.newCall(reqBuilder.build()).useCancellable { resp ->
                     val respSetCookies = resp.headers("Set-Cookie")
                     val bytes = resp.body.bytes()
                     if (bytes.size > MAX_API_JSON_BYTES) {
@@ -928,7 +930,7 @@ class KuaishouExtractor internal constructor(
                     reqBuilder.header("Cookie", cookieHeader)
                 }
 
-                val nextUrl: HttpUrl? = noRedirectClient.newCall(reqBuilder.build()).execute().use { resp ->
+                val nextUrl: HttpUrl? = noRedirectClient.newCall(reqBuilder.build()).useCancellable { resp ->
                     PlatformCookieUtils.applySetCookieHeaders(
                         target = targetCookieMap,
                         setCookieHeaders = resp.headers("Set-Cookie"),
@@ -1089,7 +1091,7 @@ class KuaishouExtractor internal constructor(
                 var nextHttpUrl: HttpUrl? = null
                 var extractedId: String? = null
 
-                noRedirectClient.newCall(req).execute().use { resp ->
+                noRedirectClient.newCall(req).useCancellable { resp ->
                     if (resp.code in 300..399) {
                         val location = resp.header("Location")?.trim().orEmpty()
                         if (location.isNotEmpty()) {
@@ -1304,19 +1306,15 @@ class KuaishouExtractor internal constructor(
 
         return try {
             withContext(Dispatchers.IO) {
-                httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                httpClient.newCall(reqBuilder.build()).useCancellable { resp ->
                     val harvested = LinkedHashMap<String, String>()
                     KuaishouCookieHelper.absorbResponseChainCookies(resp, harvested)
                     if (!resp.isSuccessful) {
                         throw IOException("快手直播间页面加载失败 (HTTP ${resp.code})")
                     }
-                    val bytes = resp.body.bytes()
-                    if (bytes.size > MAX_HTML_BYTES) {
-                        throw IOException("快手直播间页面体积超限 (${bytes.size} bytes)")
-                    }
                     SsrHttpResponse(
                         finalUrl = resp.request.url.toString(),
-                        html = String(bytes, Charsets.UTF_8),
+                        html = resp.body.readUtf8Limited(MAX_HTML_BYTES, "快手直播间页面"),
                         setCookies = harvested
                     )
                 }
@@ -1460,7 +1458,7 @@ class KuaishouExtractor internal constructor(
                     .header("Referer", KuaishouCookieHelper.KUAISHOU_LIVE_REFERER)
                     .build()
 
-                httpClient.newCall(req).execute().close()
+                httpClient.newCall(req).useCancellable { }
             }
         }
     }
@@ -2096,15 +2094,11 @@ class KuaishouExtractor internal constructor(
             reqBuilder.header("Cookie", cookieHeader)
         }
 
-        httpClient.newCall(reqBuilder.build()).execute().use { resp: Response ->
+        httpClient.newCall(reqBuilder.build()).useCancellable { resp: Response ->
             if (!resp.isSuccessful) {
                 throw IOException("快手接口请求失败 (HTTP ${resp.code}): ${LogSanitizer.sanitizeUrl(url)}")
             }
-            val bytes = resp.body.bytes()
-            if (bytes.size > MAX_API_JSON_BYTES) {
-                throw IOException("快手接口响应超限 (${bytes.size} bytes)")
-            }
-            String(bytes, Charsets.UTF_8)
+            resp.body.readUtf8Limited(MAX_API_JSON_BYTES, "快手接口响应")
         }
     }
 

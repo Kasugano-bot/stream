@@ -1,5 +1,6 @@
 package io.github.kasuganobot.stream.platform.douyin
 
+import io.github.kasuganobot.stream.core.network.useCancellable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -464,7 +465,7 @@ object DouyinCookieHelper {
                         reqBuilder.header("Cookie", cookieHeader)
                     }
                     val jar = LinkedHashMap<String, String>()
-                    httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    httpClient.newCall(reqBuilder.build()).useCancellable { resp ->
                         absorbResponseChainIntoMap(resp, jar)
                     }
                     jar["__ac_nonce"].orEmpty()
@@ -507,7 +508,7 @@ object DouyinCookieHelper {
                 .header("Accept", "application/json, text/plain, */*")
                 .build()
             val jar = LinkedHashMap<String, String>()
-            httpClient.newCall(req).execute().use { resp ->
+            httpClient.newCall(req).useCancellable { resp ->
                 absorbResponseChainIntoMap(resp, jar)
                 // Consume small response body cleanly to return connection to pool
                 val _ = runCatching { resp.body.bytes() }
@@ -530,7 +531,7 @@ object DouyinCookieHelper {
                 .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
                 .build()
             val jar = LinkedHashMap<String, String>()
-            httpClient.newCall(req).execute().use { resp ->
+            httpClient.newCall(req).useCancellable { resp ->
                 absorbResponseChainIntoMap(resp, jar)
             }
             jar["ttwid"].orEmpty()

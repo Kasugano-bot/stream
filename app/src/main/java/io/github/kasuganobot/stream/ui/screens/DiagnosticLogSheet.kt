@@ -546,7 +546,7 @@ fun DiagnosticLogSheet(
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = "支持零权限导出 .log 文件或一键上传至 paste.debian.net",
+                                text = "文件保存完整日志。在线分享仅上传最近 144 KiB 至 paste.debian.net，含房间号和设备型号。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -875,7 +875,7 @@ private fun PasteUploadSuccessCard(
                     val metaNote = buildString {
                         append("大小 ${UiFormatters.formatByteSize(result.uploadedBytes.toLong())}")
                         if (result.wasTruncated) {
-                            append(" · 已自动截取最新 512 KB 尾部")
+                            append(" · 已保留最近的日志")
                         }
                     }
                     Text(

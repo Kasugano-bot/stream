@@ -2,6 +2,7 @@ package io.github.kasuganobot.stream.platform.douyin
 
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.network.useCancellable
 import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
 import io.github.kasuganobot.stream.core.platform.PlatformCookieUtils
 import io.github.kasuganobot.stream.core.platform.PlatformSessionCheckResult
@@ -192,7 +193,7 @@ class DouyinQrLoginClient(
         )
 
         val bodyText = withContext(Dispatchers.IO) {
-            noRedirectClient.newCall(request).execute().use { resp ->
+            noRedirectClient.newCall(request).useCancellable { resp ->
                 tempState.absorbResponseCookies(resp)
                 if (!resp.isSuccessful) {
                     throw IOException("抖音获取登录二维码失败 (HTTP ${resp.code})")
@@ -300,7 +301,7 @@ class DouyinQrLoginClient(
         )
 
         val bodyText = withContext(Dispatchers.IO) {
-            noRedirectClient.newCall(request).execute().use { resp ->
+            noRedirectClient.newCall(request).useCancellable { resp ->
                 state.absorbResponseCookies(resp)
                 if (!resp.isSuccessful && resp.code !in 300..399) {
                     throw IOException("抖音轮询扫码状态失败 (HTTP ${resp.code})")
@@ -486,7 +487,7 @@ class DouyinQrLoginClient(
                     .header("Accept", "application/json, text/plain, */*")
                     .header("Cookie", probeCookieHeader)
                     .build()
-                httpClient.newCall(req).execute().use { resp ->
+                httpClient.newCall(req).useCancellable { resp ->
                     if (!resp.isSuccessful) {
                         return@withContext ProbeHttpOutcome.TransientFailure(
                             "抖音会话探活接口异常 (HTTP ${resp.code})"
@@ -652,7 +653,7 @@ class DouyinQrLoginClient(
             cookiesForCsrf = outboundCookies
         )
         try {
-            httpClient.newCall(req).execute().use { resp ->
+            httpClient.newCall(req).useCancellable { resp ->
                 val rawSetCookies = if (resp.isSuccessful) {
                     PlatformCookieUtils.collectRedirectChainSetCookies(resp)
                 } else {
@@ -696,7 +697,7 @@ class DouyinQrLoginClient(
             cookiesForCsrf = cookiesForCsrf
         )
         try {
-            httpClient.newCall(beatReq).execute().use { resp ->
+            httpClient.newCall(beatReq).useCancellable { resp ->
                 if (!resp.isSuccessful) {
                     return@withContext PlatformSessionCheckResult.TransientError(
                         "抖音 Passport 心跳确认服务异常 (HTTP ${resp.code})"
@@ -748,7 +749,7 @@ class DouyinQrLoginClient(
                     .header("Accept", "application/json, text/plain, */*")
                     .header("Cookie", probeCookieHeader)
                     .build()
-                httpClient.newCall(infoReq).execute().use { resp ->
+                httpClient.newCall(infoReq).useCancellable { resp ->
                     if (!resp.isSuccessful) {
                         return@withContext PlatformSessionCheckResult.TransientError(
                             "抖音账号信息回退校验异常 (HTTP ${resp.code})"
@@ -891,7 +892,7 @@ class DouyinQrLoginClient(
                 }
 
                 val nextLocation: String? = try {
-                    noRedirectClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    noRedirectClient.newCall(reqBuilder.build()).useCancellable { resp ->
                         state.absorbResponseCookies(resp)
                         val _ = runCatching { resp.body.bytes() }
                         if (resp.code in 300..399) resp.header("Location") else null
@@ -919,7 +920,7 @@ class DouyinQrLoginClient(
                 .header("Accept", "application/json, text/plain, */*")
                 .header("Cookie", cookieHeader)
                 .build()
-            val text = httpClient.newCall(req).execute().use { resp ->
+            val text = httpClient.newCall(req).useCancellable { resp ->
                 if (!resp.isSuccessful) "" else readBoundedUtf8(resp, "webcast/user/me")
             }
             if (text.isBlank()) {
@@ -954,7 +955,7 @@ class DouyinQrLoginClient(
                 .header("Accept", "application/json, text/plain, */*")
                 .header("Cookie", cookieHeader)
                 .build()
-            val text = httpClient.newCall(req).execute().use { resp ->
+            val text = httpClient.newCall(req).useCancellable { resp ->
                 if (!resp.isSuccessful) return@withContext ""
                 readBoundedUtf8(resp, "passport/account/info/v2")
             }

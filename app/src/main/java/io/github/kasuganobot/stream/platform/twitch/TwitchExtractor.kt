@@ -11,7 +11,7 @@ import io.github.kasuganobot.stream.core.model.StreamCandidateUrl
 import io.github.kasuganobot.stream.core.model.StreamFormat
 import io.github.kasuganobot.stream.core.model.StreamLine
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
-import io.github.kasuganobot.stream.core.network.awaitCancellable
+import io.github.kasuganobot.stream.core.network.useCancellable
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
 import io.github.kasuganobot.stream.core.platform.LivePlatformExtractor
 import kotlinx.coroutines.CancellationException
@@ -712,7 +712,7 @@ class TwitchExtractor(
             .header("Accept", "application/vnd.apple.mpegurl, application/x-mpegURL, */*")
             .build()
 
-        gqlClient.newCall(request).awaitCancellable().use { resp ->
+        gqlClient.newCall(request).useCancellable { resp ->
             val bodyText = resp.body.string()
             when {
                 resp.isSuccessful -> {
@@ -799,7 +799,7 @@ class TwitchExtractor(
             .header("User-Agent", NetworkClientFactory.DESKTOP_CHROME_UA)
             .build()
 
-        gqlClient.newCall(request).awaitCancellable().use { resp ->
+        gqlClient.newCall(request).useCancellable { resp ->
             val code = resp.code
             val rawBody = resp.body.string()
 

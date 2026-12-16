@@ -11,7 +11,7 @@ import io.github.kasuganobot.stream.core.model.StreamFormat
 import io.github.kasuganobot.stream.core.model.StreamLine
 import io.github.kasuganobot.stream.core.model.StreamQuality
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
-import io.github.kasuganobot.stream.core.network.awaitCancellable
+import io.github.kasuganobot.stream.core.network.useCancellable
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
 import io.github.kasuganobot.stream.core.platform.LivePlatformExtractor
 import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
@@ -213,10 +213,10 @@ class BilibiliExtractor(
                     if (outboundAuth.isNotBlank()) {
                         reqBuilder.header("Cookie", outboundAuth)
                     }
-                    httpClient.newCall(reqBuilder.build()).awaitCancellable().use { resp ->
+                    httpClient.newCall(reqBuilder.build()).useCancellable { resp ->
                         val body = resp.body.string()
-                        if (!resp.isSuccessful || body.isBlank()) return@use null
-                        val data = BilibiliJson.parseObject(body).obj("data") ?: return@use null
+                        if (!resp.isSuccessful || body.isBlank()) return@useCancellable null
+                        val data = BilibiliJson.parseObject(body).obj("data") ?: return@useCancellable null
                         val b3 = data.str("b_3").trim()
                         val b4 = data.str("b_4").trim()
                         if (b3.isNotEmpty()) {
@@ -844,7 +844,7 @@ class BilibiliExtractor(
                 .header("Referer", WWW_BILIBILI_REFERER)
                 .header("Origin", WWW_BILIBILI_ORIGIN)
                 .build()
-            httpClient.newCall(req).awaitCancellable().use { resp ->
+            httpClient.newCall(req).useCancellable { resp ->
                 if (!resp.isSuccessful) {
                     throw IOException("查询扫码状态失败 HTTP ${resp.code}")
                 }
@@ -1078,9 +1078,9 @@ class BilibiliExtractor(
                 if (outboundCookie.isNotBlank()) {
                     reqBuilder.header("Cookie", outboundCookie)
                 }
-                httpClient.newCall(reqBuilder.build()).awaitCancellable().use { resp ->
+                httpClient.newCall(reqBuilder.build()).useCancellable { resp ->
                     val body = resp.body.string()
-                    if (!resp.isSuccessful || body.isBlank()) return@use null
+                    if (!resp.isSuccessful || body.isBlank()) return@useCancellable null
                     BilibiliJson.parseObject(body)
                 }
             } ?: return false
@@ -1159,9 +1159,9 @@ class BilibiliExtractor(
                 if (oldOutboundCookie.isNotBlank()) {
                     reqBuilder.header("Cookie", oldOutboundCookie)
                 }
-                httpClient.newCall(reqBuilder.build()).awaitCancellable().use { resp ->
+                httpClient.newCall(reqBuilder.build()).useCancellable { resp ->
                     val html = resp.body.string()
-                    if (!resp.isSuccessful || html.isBlank()) return@use null
+                    if (!resp.isSuccessful || html.isBlank()) return@useCancellable null
                     html
                 }
             } ?: return false
@@ -1185,9 +1185,9 @@ class BilibiliExtractor(
                 if (oldOutboundCookie.isNotBlank()) {
                     reqBuilder.header("Cookie", oldOutboundCookie)
                 }
-                httpClient.newCall(reqBuilder.build()).awaitCancellable().use { resp ->
+                httpClient.newCall(reqBuilder.build()).useCancellable { resp ->
                     val body = resp.body.string()
-                    if (!resp.isSuccessful || body.isBlank()) return@use null
+                    if (!resp.isSuccessful || body.isBlank()) return@useCancellable null
                     body to PlatformCookieUtils.collectRedirectChainSetCookies(resp)
                 }
             } ?: return false
@@ -1240,7 +1240,7 @@ class BilibiliExtractor(
                         if (newOutboundCookie.isNotBlank()) {
                             reqBuilder.header("Cookie", newOutboundCookie)
                         }
-                        httpClient.newCall(reqBuilder.build()).awaitCancellable().use { resp ->
+                        httpClient.newCall(reqBuilder.build()).useCancellable { resp ->
                             resp.body.string()
                         }
                     }
@@ -1592,7 +1592,7 @@ class BilibiliExtractor(
                     reqBuilder.header("Cookie", outboundCookie)
                 }
 
-                httpClient.newCall(reqBuilder.build()).awaitCancellable().use { resp ->
+                httpClient.newCall(reqBuilder.build()).useCancellable { resp ->
                     val body = resp.body.string()
                     if (!resp.isSuccessful) {
                         throw IOException("HTTP ${resp.code} from ${url.substringBefore('?')}")
@@ -1993,7 +1993,9 @@ class BilibiliExtractor(
             val normCodec = codecName.trim().lowercase()
             val (codecScore, codecLabel, codecKey) = when (normCodec) {
                 "avc", "" -> Triple(30, "", "avc")
-                "hevc" -> Triple(10, " HEVC", "hevc")
+                // Keep a raw-push bonus from outranking native AVC FLV on the same CDN
+                // and delivered quality. HEVC-only 4K/PRO tiers stay selectable.
+                "hevc" -> Triple(if (streamFormat == StreamFormat.FLV) 0 else 10, " HEVC", "hevc")
                 else -> Triple(0, " ${normCodec.uppercase()}", normCodec)
             }
 
@@ -2062,7 +2064,8 @@ class BilibiliExtractor(
                 val line = StreamLine(
                     id = lineId,
                     name = lineName,
-                    cdnTag = scored.hostDomain
+                    cdnTag = scored.hostDomain,
+                    videoCodec = scored.codecKey
                 )
                 StreamCandidateUrl(
                     line = line,
