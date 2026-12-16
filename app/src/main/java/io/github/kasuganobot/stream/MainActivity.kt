@@ -57,6 +57,7 @@ class MainActivity : ComponentActivity() {
             )
         }
 
+        bridge.readWindowBrightness = { window.attributes.screenBrightness }
         bridge.onApplyDisplayRefreshPolicy = { policy ->
             applyDisplayRefreshPolicy(policy)
         }
@@ -204,6 +205,7 @@ class MainActivity : ComponentActivity() {
         if (!isChangingConfigurations) {
             pipTracker.reset()
             bridge.closeLiveRoom()
+            bridge.readWindowBrightness = null
             bridge.onApplyDisplayRefreshPolicy = null
             bridge.onApplyHighRefreshRate = null
             bridge.onEnterPiP = null

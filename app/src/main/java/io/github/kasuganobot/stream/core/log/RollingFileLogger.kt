@@ -74,7 +74,8 @@ class RollingFileLogger(
     val logDir: File,
     private val ringBufferCapacity: Int = DEFAULT_RING_BUFFER_CAPACITY,
     private val asyncDiskWrites: Boolean = true,
-    private val hydrateInBackground: Boolean = false
+    private val hydrateInBackground: Boolean = false,
+    private val onStartupEntries: ((List<LogEntry>) -> Unit)? = null
 ) : java.io.Closeable {
     val currentFile: File = File(logDir, CURRENT_FILE_NAME)
     val prevFile: File = File(logDir, PREV_FILE_NAME)
@@ -292,6 +293,22 @@ class RollingFileLogger(
         return readCombinedLogBytes(header = header, maxBytes = maxBytes).toString(Charsets.UTF_8)
     }
 
+    private fun snapshotSegments(): Pair<ByteArray, ByteArray> = synchronized(fileLock) {
+        drainQueueLocked()
+        flushStreamLocked(syncFd = false)
+        val previous = if (prevFile.exists()) prevFile.readBytes() else ByteArray(0)
+        val current = if (currentFile.exists()) currentFile.readBytes() else ByteArray(0)
+        previous to current
+    }
+
+    internal fun playbackDigest(): String {
+        val (previous, current) = snapshotSegments()
+        val digest = PlaybackDigest()
+        digest.collect(previous.toString(Charsets.UTF_8))
+        digest.collect(current.toString(Charsets.UTF_8))
+        return LogSanitizer.sanitize(digest.render())
+    }
+
     /**
      * Streams `[header] + rolling logs` into [outputStream] while guaranteeing total bytes written
      * is strictly `<= maxBytes` (default `3,145,728` bytes = 3 MB) and oldest trimmed entries are cut
@@ -306,20 +323,15 @@ class RollingFileLogger(
     ): Long {
         require(maxBytes > 0) { "maxBytes must be positive" }
 
-        val prevRaw: ByteArray
-        val currentRaw: ByteArray
-        synchronized(fileLock) {
-            drainQueueLocked()
-            flushStreamLocked(syncFd = false)
-            prevRaw = if (prevFile.exists()) prevFile.readBytes() else ByteArray(0)
-            currentRaw = if (currentFile.exists()) currentFile.readBytes() else ByteArray(0)
-        }
+        val (prevRaw, currentRaw) = snapshotSegments()
         // Upgrades keep both segments. Reapply today's rules outside fileLock, before
         // byte budgeting so even a single very long signed URL cannot leak a raw suffix.
+        val digest = if (header.contains(AppLog.HEADER_END_MARKER)) PlaybackDigest() else null
         fun scrub(bytes: ByteArray): ByteArray {
             if (bytes.isEmpty()) return bytes
             val text = bytes.toString(Charsets.UTF_8)
             val safe = LogSanitizer.sanitize(text)
+            digest?.collect(safe)
             return if (text == safe) bytes else safe.toByteArray(Charsets.UTF_8)
         }
         val prevBytes = scrub(prevRaw)
@@ -330,7 +342,11 @@ class RollingFileLogger(
             header.endsWith("\n") -> LogSanitizer.sanitize(header)
             else -> "${LogSanitizer.sanitize(header)}\n"
         }
-        val headerBytes = normalizedHeader.toByteArray(Charsets.UTF_8)
+        val summary = digest?.render().orEmpty()
+        val enriched = if (summary.isNotEmpty() && summary.length * 3 + normalizedHeader.length * 3 < maxBytes) {
+            normalizedHeader.replaceFirst(AppLog.HEADER_END_MARKER, summary + AppLog.HEADER_END_MARKER)
+        } else normalizedHeader
+        val headerBytes = enriched.toByteArray(Charsets.UTF_8)
         if (headerBytes.size >= maxBytes) {
             val clippedHeader = trimPrefixUtf8Safe(headerBytes, headerBytes.size - maxBytes)
             outputStream.write(clippedHeader)
@@ -545,6 +561,7 @@ class RollingFileLogger(
             snapshotDirty = true
             if (_liveEntries.subscriptionCount.value > 0) _liveEntries.value = currentSnapshotLocked()
         }
+        onStartupEntries?.invoke(parsed)
     }
 
     private fun enforceSegmentCapOnDiskLocked(file: File) {

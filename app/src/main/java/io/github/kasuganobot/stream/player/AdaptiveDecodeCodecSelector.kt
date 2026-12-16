@@ -18,6 +18,20 @@ class AdaptiveDecodeCodecSelector(
     private val backingSelector: MediaCodecSelector = MediaCodecSelector.DEFAULT
 ) : MediaCodecSelector {
 
+    // The selected preference may have fallen back. Match the actual initialization event
+    // against the last video query (Media3 owns the cached entries).
+    @Volatile private var lastVideoInfos: List<MediaCodecInfo> = emptyList()
+
+    internal fun actualVideoHardware(name: String): Boolean? {
+        val info = lastVideoInfos.firstOrNull { it.name == name }
+        return when {
+            info?.softwareOnly == true -> false
+            info?.hardwareAccelerated == true -> true
+            isSoftwareDecoderName(name) -> false
+            else -> null
+        }
+    }
+
     @Throws(MediaCodecUtil.DecoderQueryException::class)
     override fun getDecoderInfos(
         mimeType: String,
@@ -29,6 +43,7 @@ class AdaptiveDecodeCodecSelector(
             requiresSecureDecoder,
             requiresTunnelingDecoder
         )
+        if (mimeType.startsWith("video/")) lastVideoInfos = decoders
         if (decoders.size <= 1) return decoders
 
         return when (mode) {

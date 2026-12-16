@@ -2375,6 +2375,18 @@ class StreamPlayerControllerTest {
             val fallbackSample = controller.streamTelemetry.value
             assertEquals(8_000_000L, fallbackSample.mediaBitrateBps)
 
+            // Playlist bytes reflect an HTTP burst but cannot replace the last media bitrate.
+            controller.recordSimulatedNetworkBytesForTest(15_000L)
+            repeat(300) {
+                controller.onVideoFrameRendered(presentationTimeUs = ptsUs)
+                ptsUs += 16_667L
+            }
+            advanceTimeBy(5_000L)
+            runCurrent()
+            val playlistSample = controller.streamTelemetry.value
+            assertEquals(8_000_000L, playlistSample.mediaBitrateBps)
+            assertEquals(3_000L, playlistSample.networkBytesPerSec)
+
             // 2. Pure audio HLS stream (videoSize == 0x0): C.TRACK_TYPE_AUDIO must still accumulate duration & bitrate
             controller.stop()
             controller.playStream(

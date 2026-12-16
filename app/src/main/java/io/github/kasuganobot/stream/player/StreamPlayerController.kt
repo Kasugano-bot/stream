@@ -57,6 +57,8 @@ import io.github.kasuganobot.stream.core.platform.HlsStreamTapListener
 import io.github.kasuganobot.stream.core.platform.HlsTapAttachment
 import io.github.kasuganobot.stream.core.platform.LiveStreamTapProvider
 import io.github.kasuganobot.stream.core.platform.LiveStreamTapSubscription
+import io.github.kasuganobot.stream.player.diagnostics.PlaybackMonitor
+import io.github.kasuganobot.stream.player.diagnostics.StreamTotals
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -133,6 +135,12 @@ class StreamPlayerController internal constructor(
     private val controllerScope = CoroutineScope(SupervisorJob() + mainDispatcher)
 
     val codecSelector = AdaptiveDecodeCodecSelector(DecodeMode.HARDWARE_DEFAULT)
+    internal var monitor: PlaybackMonitor? = null
+
+    internal fun endMonitoring(reason: String) {
+        monitor?.close(reason)
+        monitor = null
+    }
 
     private val _isPlaying = MutableStateFlow(false)
     val isPlaying: StateFlow<Boolean> = _isPlaying.asStateFlow()
@@ -575,6 +583,7 @@ class StreamPlayerController internal constructor(
         }
 
         override fun onPlayerError(error: PlaybackException) {
+            monitor?.playerError(error.errorCode)
             handlePlaybackError(error)
         }
     }
@@ -810,6 +819,7 @@ class StreamPlayerController internal constructor(
                 ?: return
             val callback = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
+                    controllerScope.launch { monitor?.networkChanged("netAvailable") }
                     if (pendingResyncAfterNetworkRestore || stallWatchdogExhausted) {
                         onNetworkRestored()
                     }
@@ -822,16 +832,19 @@ class StreamPlayerController internal constructor(
                     val validated = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
                         networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
                     if (validated && lastValidatedNetwork != network) {
+                        controllerScope.launch { monitor?.networkChanged("netValidated") }
                         lastValidatedNetwork = network
                         if (pendingResyncAfterNetworkRestore || stallWatchdogExhausted) {
                             onNetworkRestored()
                         }
                     } else if (!validated && lastValidatedNetwork == network) {
+                        controllerScope.launch { monitor?.networkChanged("netUnvalidated") }
                         lastValidatedNetwork = null
                     }
                 }
 
                 override fun onLost(network: Network) {
+                    controllerScope.launch { monitor?.networkChanged("netLost") }
                     if (lastValidatedNetwork == network) {
                         lastValidatedNetwork = null
                     }
@@ -1220,6 +1233,7 @@ class StreamPlayerController internal constructor(
     }
 
     fun stop() {
+        endMonitoring("stop")
         _videoTrackDisabled.value = false
         playbackGeneration.incrementAndGet()
         cancelActiveFlvRequests()
@@ -1474,6 +1488,7 @@ class StreamPlayerController internal constructor(
 
     fun release() {
         if (released) return
+        endMonitoring("release")
         _videoTrackDisabled.value = false
         released = true
         cancelActiveFlvRequests()
@@ -1645,6 +1660,7 @@ class StreamPlayerController internal constructor(
     }
 
     private fun rebuildPlayerPreservingSurface(mode: DecodeMode): ExoPlayer {
+        monitor?.detach()
         cancelActiveFlvRequests()
         val surfaceView = attachedSurfaceView
         val textureView = attachedTextureView
@@ -1691,6 +1707,7 @@ class StreamPlayerController internal constructor(
         stallWatchdogJob = null
 
         val mediaSource = createMediaSourceForCandidate(baseStream, candidate)
+        monitor?.preparing(exo, activeCandidateIsHls)
         lastKnownExoPlayWhenReady = userWantsPlay
         exo.playWhenReady = userWantsPlay
         exo.setMediaSource(mediaSource)
@@ -2045,7 +2062,19 @@ class StreamPlayerController internal constructor(
             !_isBuffering.value
     }
 
+    private var telemetryGeneration = 0L
+
+    internal fun streamTotals(now: Long) = StreamTotals(
+        atMs = now,
+        generation = telemetryGeneration,
+        networkBytes = networkBytesReceived.get(),
+        mediaBytes = if (activeCandidateIsHls) hlsLoadedMediaBytes.get() else flvTelemetryCounters.demuxedMediaBytes.get(),
+        mediaDurationMs = if (activeCandidateIsHls) hlsLoadedMediaDurationMs.get() else flvTelemetryCounters.demuxedMediaDurationMs.get(),
+        videoFrames = renderedVideoFrames.get()
+    )
+
     private fun resetStreamTelemetryState() {
+        telemetryGeneration++
         streamTelemetryJob?.cancel()
         streamTelemetryJob = null
         networkBytesReceived.set(0L)
@@ -2192,10 +2221,7 @@ class StreamPlayerController internal constructor(
                                 }
                             }
 
-                            deltaNetBytes > 0L && renderedMediaMs >= 250L -> {
-                                ((deltaNetBytes * 8_000L) / renderedMediaMs).coerceAtLeast(0L)
-                            }
-
+                            // A playlist-only refresh is network traffic, never the stream's bitrate.
                             deltaRenderedFrames > 0L && lastHlsSegmentBitrateBps.get() > 0L -> {
                                 lastHlsSegmentBitrateBps.get().coerceAtLeast(0L)
                             }
@@ -2283,6 +2309,7 @@ class StreamPlayerController internal constructor(
             return
         }
 
+        monitor?.stall()
         if (activeCandidateIsHls && isRebuffer) adjustHlsOffsetAfterRebuffer()
         consecutiveStallRecoveries += 1
         val count = _stallRecoveryCount.value + 1

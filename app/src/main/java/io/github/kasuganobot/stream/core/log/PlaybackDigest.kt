@@ -1,0 +1,197 @@
+package io.github.kasuganobot.stream.core.log
+
+import android.app.ActivityManager
+import android.app.ApplicationExitInfo
+import android.content.Context
+import android.os.Build
+import androidx.annotation.RequiresApi
+import io.github.kasuganobot.stream.core.model.Platform
+
+/**
+ * Derive a short index from the two already-scrubbed segments **only** during export. There is
+ * no second history, so rotation and Clear apply to both the timeline and its summary.
+ */
+internal class PlaybackDigest {
+    private class Session(val platform: String) {
+        var summary = ""
+        var net = ""
+        var sample = ""
+        var power = ""
+        var offSample = ""
+        var videoSample = ""
+        var trend: PlaybackTrend? = null
+        var exit = ""
+        fun played() = maxOf(field(summary, "playMs") ?: 0L, field(sample, "playMs") ?: 0L)
+    }
+
+    private val sessions = LinkedHashMap<String, Session>()
+
+    fun collect(safe: String) {
+        for (line in safe.lineSequence()) {
+            if (line.length !in 50..3072 || !line.startsWith("I/Watch", 24)) continue
+            val header = LINE.find(line) ?: continue
+            val type = header.groupValues[1]
+            val body = line.substring(header.value.length).trimEnd()
+            val prefix = PREFIX.find(body) ?: continue
+            val id = prefix.groupValues[1]
+            val platform = prefix.groupValues[2]
+            val payload = body.substring(prefix.value.length)
+            if (Platform.entries.none { it.id == platform } || !safeMetrics(payload)) continue
+            val session = sessions.getOrPut(id) { Session(platform) }
+            if (session.platform != platform) continue
+            when (type) {
+                "Session" -> session.summary = line.take(19) + " " + body
+                "Net" -> session.net = payload
+                "Sample" -> {
+                    session.sample = payload
+                    if (payload.startsWith("why=minute ")) {
+                        val trend = session.trend ?: PlaybackTrend().also { session.trend = it }
+                        trend.observe(payload)
+                    }
+                    if (" screen=0 " in payload) session.offSample = payload
+                    if (" state=PLAYING " in payload && (" mode=HW " in payload || " mode=SW " in payload)) {
+                        session.videoSample = payload
+                    }
+                }
+                "Power" -> session.power = payload
+                "Exit" -> session.exit = payload
+            }
+        }
+    }
+
+    fun render(): String {
+        val recent = sessions.values.filter { it.summary.isNotEmpty() }.asReversed()
+        if (recent.isEmpty()) return ""
+        // Keep the most relevant sessions even after browsing many short-lived rooms.
+        val selected = linkedSetOf<Session>()
+        recent.firstOrNull { it.exit.isNotEmpty() }?.let { selected.add(it) }
+        recent.maxByOrNull { it.played() }?.let { selected.add(it) }
+        recent.firstOrNull { (field(it.summary, "errors") ?: 0L) > 0L }?.let { selected.add(it) }
+        recent.maxByOrNull { field(it.summary, "offMs") ?: 0L }
+            ?.takeIf { it.offSample.isNotEmpty() }?.let { selected.add(it) }
+        recent.firstOrNull { field(it.summary, "hwVsSwDeviceSavingPct") != null }?.let { selected.add(it) }
+        recent.firstOrNull { field(it.summary, "hwLessRiseDc") != null }?.let { selected.add(it) }
+        recent.firstOrNull { it.power.isNotEmpty() }?.let { selected.add(it) }
+        for (platform in listOf("twitch", "kick")) {
+            recent.firstOrNull { it.platform == platform && it.played() > 0 }?.let { selected.add(it) }
+            recent.firstOrNull { it.platform == platform && it.net.isNotEmpty() }?.let { selected.add(it) }
+        }
+        selected.addAll(recent.take(4))
+        return buildString {
+            appendLine("--- PureStream 播放实测摘要（日志共 ${recent.size} 次，优先收录长播、息屏、功耗和海外线路）---")
+            appendLine("电池温度以 0.1°C 计，功耗为整机估算。软硬解比较限同场景，缺测记为 -，观测空档不计入播放。")
+            appendLine("耗时为 次数/均值/P95 上界/最大值（ms），分片按完整下载计。")
+            for (item in selected.take(10)) {
+                val block = buildString {
+                    appendLine("WatchSession ${item.summary}")
+                    if (item.exit.isNotEmpty()) appendLine("  WatchExit ${item.exit}")
+                    if (item.net.isNotEmpty()) appendLine("  WatchNet ${item.net}")
+                    if (item.power.isNotEmpty()) appendLine("  WatchPower ${item.power}")
+                    item.trend?.let { append(it.render(item.played())) }
+                    val samples = linkedSetOf(item.videoSample, item.offSample, item.sample)
+                    for (sample in samples) if (sample.isNotEmpty()) appendLine("  WatchSample $sample")
+                }
+                if (length + block.length > MAX_CHARS) break
+                append(block)
+            }
+        }
+    }
+
+    companion object {
+        private const val MAX_CHARS = 28_000
+        private val LINE = Regex(
+            """^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3} I/Watch(Session|Net|Sample|Power|Exit) \[[^\]\r\n]{1,80}]: """
+        )
+        // Do not carry arbitrary strings, URLs or user fields from old/multiline logs to the clipboard.
+        private val numericKeys = """
+            pid wallMs playMs longestPlayMs playHours uninterruptedHours firstPlayMs firstFrameMs
+            hwMs swMs unknownVideoMs audioOnlyMs videoDisabledMs pauseMs suppressedMs rebuffer rebufferMs
+            maxRebufferMs interruptions refresh resumedAfterRefresh errors unexpectedEnd underruns audioSinkErrors
+            lastErrorCode lastErrorAtMs resumedAfterError lastErrorResumeMs
+            videoCodecErrors bgPlayMs lockedPlayMs offMs offPlayMs offListenMs offNoFgsPlayMs offInterrupt
+            offSaverMs offIdleMs offRestrictedMs offPauseMs offBufferMs offSuppressedMs offAudioAdvanced
+            offStandbyEnabledMs offBgDisabledMs lowPowerStandby standbyExempt standbyBucket
+            offAudioFlat offAudioUnknown gaps unobservedMs longestGapMs videoOut dropped audioOut screen lock
+            bgAllowed fgs audio video mute samples sampleAgeMs heapPeakMiB nativePeakMiB netChanges save idle
+            bgRestricted exempt fgsFailures fgsTimeouts taskRemoved pctStart pctLast plugSeen battStartDc battLastDc
+            peakDc thermalMax windows hwTempMs hwRiseDcPer5Min hwMeasuredMs hwDeviceMw
+            hwWindowMs swWindowMs hwRiseDc swRiseDc hwFps swFps hwKbps swKbps
+            swMeasuredMs swDeviceMw hwVsSwDeviceSavingPct hwLessRiseDc hwMw swMw atMs chat rec pct battDc
+            thermal plug discharging uAh nWh mV hz cpuPermille heapMiB nativeMiB rateMs renderFps mediaKbps netBytesPerSec
+            bufferMs windowMs windowRebufferMs displayVaries fpsAvg kbpsAvg battEndDc riseDc deviceMw deviceMa reasonCode
+            atEpochMs importance listMs segMs segKiB loadKbps slowSeg listErr segErr loadCancel ok httpErr
+            lastHttpErr cancel timeout dnsErr connectErr tlsErr ioErr dialFail noDial dnsMs dialMs tlsMs headersMs
+        """.trim().split(Regex("""\s+""")).toSet()
+        private val numeric = Regex("""(?:-|-?\d{1,19}(?:/\d{1,19}){0,3})(?:->(?:-|\d{1,3}))?""")
+        private val label = Regex("""[a-zA-Z_]{1,40}""")
+        private val net = Regex("""(?:vpn\+)?(?:wifi|cell|ethernet|other|offline|unknown)(?:\+unvalidated)?(?:\+metered)?""")
+        private val format = Regex("""pending|(?:FLV|HLS)(?:-[a-zA-Z0-9?]{1,16}-[\d?]{1,6}x[\d?]{1,6}@(?:(?:fmt|label)\d{1,3}|\?))?""")
+        private val codec = Regex("""[a-zA-Z0-9._-]{1,72}""")
+        private val brightness = Regex("""-|(?:auto|sys|win)\d{1,6}""")
+
+        private fun safeMetrics(payload: String): Boolean = payload.split(' ').all { token ->
+            val pair = token.removePrefix("api{").removePrefix("cdn{").removeSuffix("}")
+            val key = pair.substringBefore('=')
+            val value = pair.substringAfter('=', "")
+            when (key) {
+                "why", "mode", "view", "state", "endReason", "source", "osExit", "previousSession" -> label.matches(value)
+                "net" -> net.matches(value)
+                "fmt", "pairFmt" -> format.matches(value)
+                "decoder", "lastVideoBeforeError" -> codec.matches(value)
+                "brightness" -> brightness.matches(value)
+                else -> key in numericKeys && numeric.matches(value)
+            }
+        }
+
+        private val PREFIX = Regex("""^run=(\d{13}) platform=([a-z]{1,12}) v=[0-9.]{1,20} """)
+        private fun field(text: String, key: String) =
+            text.substringAfter(" $key=", "").substringBefore(' ').toLongOrNull()
+
+        /** Only the last app process and last room can have been interrupted by process death. */
+        fun unfinished(tail: List<LogEntry>): Pair<String, Int>? {
+            val latest = tail.lastOrNull { it.tag == "WatchSession" || it.tag == "AppInit" } ?: return null
+            if (latest.tag != "WatchSession" || " why=end " in latest.message) return null
+            val prefix = PREFIX.find(latest.message)?.value ?: return null
+            val pid = field(latest.message, "pid")?.takeIf { it in 1..Int.MAX_VALUE } ?: return null
+            return prefix to pid.toInt()
+        }
+
+        /** Never ask for another app, include OS descriptions, traces, or infer an OEM kill. */
+        fun exitSummary(context: Context, pending: Pair<String, Int>): String {
+            val (prefix, pid) = pending
+            val started = prefix.substringAfter('=').substringBefore(' ').toLong()
+            val result = if (Build.VERSION.SDK_INT >= 30) {
+                runCatching { findExit(context, pid, started) }.getOrNull()
+            } else null
+            return "${prefix}previousSession=unfinished osExit=${result ?: "unknown"}"
+        }
+
+        @RequiresApi(30)
+        private fun findExit(context: Context, pid: Int, started: Long): String? {
+            val am = context.getSystemService(ActivityManager::class.java) ?: return null
+            val exit = am.getHistoricalProcessExitReasons(context.packageName, pid, 4)
+                .firstOrNull {
+                    it.pid == pid && it.processName == context.packageName &&
+                        it.timestamp in started..System.currentTimeMillis()
+                } ?: return null
+            val kind = when (exit.reason) {
+                ApplicationExitInfo.REASON_CRASH -> "crash"
+                ApplicationExitInfo.REASON_CRASH_NATIVE -> "nativeCrash"
+                ApplicationExitInfo.REASON_ANR -> "anr"
+                ApplicationExitInfo.REASON_LOW_MEMORY -> "lowMemory"
+                ApplicationExitInfo.REASON_USER_REQUESTED -> "userRequested"
+                ApplicationExitInfo.REASON_USER_STOPPED -> "userStopped"
+                ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> "excessiveResources"
+                ApplicationExitInfo.REASON_SIGNALED -> "signal"
+                ApplicationExitInfo.REASON_PERMISSION_CHANGE -> "permissionChange"
+                ApplicationExitInfo.REASON_DEPENDENCY_DIED -> "dependencyDied"
+                ApplicationExitInfo.REASON_FREEZER -> "freezer"
+                ApplicationExitInfo.REASON_PACKAGE_STATE_CHANGE -> "packageStateChange"
+                ApplicationExitInfo.REASON_PACKAGE_UPDATED -> "packageUpdated"
+                ApplicationExitInfo.REASON_EXIT_SELF -> "self"
+                else -> "other"
+            }
+            return "$kind reasonCode=${exit.reason} atEpochMs=${exit.timestamp} importance=${exit.importance}"
+        }
+    }
+}
