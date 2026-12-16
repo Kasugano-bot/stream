@@ -32,6 +32,21 @@ class AdaptiveDecodeCodecSelectorTest {
     )
 
     @Test
+    fun diagnosticsMatchTheInitializedCodecRatherThanTheRequestedPreference() {
+        val hw = codecInfo("vendor.decoder", hardwareAccelerated = true, softwareOnly = false)
+        val sw = codecInfo("vendor.other", hardwareAccelerated = false, softwareOnly = true)
+        val selector = AdaptiveDecodeCodecSelector(DecodeMode.SOFTWARE_ONLY, MediaCodecSelector { mime, _, _ ->
+            if (mime == "video/avc") listOf(hw, sw) else emptyList()
+        })
+        selector.getDecoderInfos("video/avc", false, false)
+        selector.getDecoderInfos("audio/aac", false, false)
+        assertEquals(true, selector.actualVideoHardware(hw.name))
+        assertEquals(false, selector.actualVideoHardware(sw.name))
+        assertEquals(false, selector.actualVideoHardware("c2.android.avc.decoder"))
+        assertEquals(null, selector.actualVideoHardware("unreported.vendor.codec"))
+    }
+
+    @Test
     fun hardwareDefaultOrdersHardwareFirstAndKeepsSoftwareAsFallback() {
         val omxSw = codecInfo("OMX.google.h264.decoder", hardwareAccelerated = false, softwareOnly = true)
         val qtiHwPrimary = codecInfo("c2.qti.avc.decoder", hardwareAccelerated = true, softwareOnly = false)

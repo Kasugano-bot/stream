@@ -46,6 +46,7 @@ object AppLog {
     internal const val HEADER_END_MARKER: String = "========================================"
 
     private val stateLock = Any()
+    private val historyGeneration = AtomicLong()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     @Volatile
@@ -123,7 +124,17 @@ object AppLog {
         val appContext = context.applicationContext ?: context
         val logDir = File(appContext.filesDir, LOG_SUBDIR_NAME)
         val envLines = collectRuntimeEnvironmentLines(appContext)
-        val installedNew = attachLogger(logDir = logDir, envLines = envLines)
+        val generation = historyGeneration.get()
+        val installedNew = attachLogger(logDir = logDir, envLines = envLines, onStartupEntries = { tail ->
+            PlaybackDigest.unfinished(tail)?.let { pending ->
+                scope.launch(Dispatchers.IO) {
+                    val message = PlaybackDigest.exitSummary(appContext, pending)
+                    synchronized(stateLock) {
+                        if (generation == historyGeneration.get()) i("WatchExit", message)
+                    }
+                }
+            }
+        })
         installUncaughtExceptionHandler()
         if (installedNew) {
             i(
@@ -143,7 +154,8 @@ object AppLog {
     private fun attachLogger(
         logDir: File,
         envLines: List<String>,
-        replaceExisting: Boolean = false
+        replaceExisting: Boolean = false,
+        onStartupEntries: ((List<LogEntry>) -> Unit)? = null
     ): Boolean {
         val earlySnapshot: List<LogEntry>
         val activeLogger: RollingFileLogger
@@ -156,7 +168,11 @@ object AppLog {
             mirrorSizeJob?.cancel()
             current?.close()
 
-            activeLogger = RollingFileLogger(logDir = logDir, hydrateInBackground = !replaceExisting)
+            activeLogger = RollingFileLogger(
+                logDir = logDir,
+                hydrateInBackground = !replaceExisting,
+                onStartupEntries = onStartupEntries
+            )
             fileLogger = activeLogger
 
             earlySnapshot = preInitBuffer.toList()
@@ -361,9 +377,15 @@ object AppLog {
         }
     }
 
-    /**
-     * Suggested default SAF export filename: `PureStream_log_YYYYMMDD_HHmmss.log`.
-     */
+    /** Local-only, on-demand sharing. Never copy the raw request / room timeline by accident. */
+    internal suspend fun playbackDigest(): String = withContext(Dispatchers.IO) {
+        val generation = historyGeneration.get()
+        val text = fileLogger?.playbackDigest().orEmpty()
+        if (text.isEmpty() || generation != historyGeneration.get()) return@withContext ""
+        LogSanitizer.sanitize(environmentBannerLines.take(3).joinToString("\n")) + "\n" + text
+    }
+
+    /** Suggested default SAF export filename. */
     fun suggestedExportFileName(nowMs: Long = System.currentTimeMillis()): String {
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(nowMs))
         return "PureStream_log_$stamp.log"
@@ -376,6 +398,7 @@ object AppLog {
     }
 
     fun clear() {
+        synchronized(stateLock) { historyGeneration.incrementAndGet() }
         val logger = fileLogger
         if (logger != null) {
             logger.clear()

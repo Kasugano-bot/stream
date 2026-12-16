@@ -1,0 +1,402 @@
+package io.github.kasuganobot.stream.player.diagnostics
+
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.Build
+import android.os.PowerManager
+import android.os.Process
+import android.os.SystemClock
+import androidx.annotation.OptIn
+import androidx.core.content.ContextCompat
+import androidx.media3.common.C
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.ExoPlayer
+import io.github.kasuganobot.stream.BuildConfig
+import io.github.kasuganobot.stream.core.log.AppLog
+import io.github.kasuganobot.stream.core.log.PlaybackNetwork
+import io.github.kasuganobot.stream.core.model.AppPreferences
+import io.github.kasuganobot.stream.core.model.Platform
+import io.github.kasuganobot.stream.player.LivePlaybackService
+import io.github.kasuganobot.stream.player.StreamPlayerController
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/**
+ * One monitor per room, including resolution and every subsequent player rebuild. All mutable
+ * state except OkHttp timings is confined to the player application thread. Binder / settings
+ * reads run on IO, coalesced across lifecycle events. Only active playback needs a heartbeat.
+ */
+@OptIn(UnstableApi::class)
+internal class PlaybackMonitor(
+    private val context: Context,
+    private val controller: StreamPlayerController,
+    platform: Platform,
+    private val preferences: () -> AppPreferences,
+    private val recording: () -> Boolean,
+    private val windowBrightness: () -> Float?
+) : Player.Listener {
+    private val scope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
+    private val requests = Channel<String>(Channel.CONFLATED)
+    private val sampler = DeviceSampler(context)
+    private val opened = SystemClock.elapsedRealtime()
+    private val prefix = "run=${System.currentTimeMillis()} platform=${platform.id} v=${BuildConfig.VERSION_NAME}"
+    private val connections = PlaybackNetwork.open(platform)
+    private val health = SessionHealth(opened)
+    private val power = PowerWindows()
+    private val media = WatchMedia(health, ::codec)
+    private var player: ExoPlayer? = null
+    private var visible = Visibility.APP
+    private var currentCodec: String? = null
+    private var lastVideoDecoder: String? = null
+    private var decoderBeforeError: String? = null
+    private var lastErrorReport: Long? = null
+    private var decoder = WatchMode.VIDEO_UNKNOWN
+    private var lastReading: DeviceReading? = null
+    private var previousTotals: StreamTotals? = null
+    private var preparing = false
+    private var started = false
+    private var generation = 0L
+    private var lastReport = opened
+    private var playHours = 0L
+    private var continuousHours = 0L
+    private var samples = 0
+    private var peakHeap = 0L
+    private var peakNative = 0L
+    private var firstTemp: Int? = null
+    private var firstPct: Int? = null
+    private var pluggedSeen = false
+    private var serviceFailures = 0
+    private var serviceTimeouts = 0
+    private var taskRemoved = false
+    private var peakTemp: Int? = null
+    private var peakThermal: Int? = null
+    private var networkChanges = 0
+    private var closed = false
+
+    private val events = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (closed) return
+            val action = intent.action ?: return
+            val screen = when (action) {
+                Intent.ACTION_SCREEN_OFF -> false
+                Intent.ACTION_SCREEN_ON -> true
+                else -> health.state.interactive
+            }
+            val why = action.substringAfterLast('.')
+            breakWindow()
+            transition(health.state.copy(interactive = screen), why)
+            requests.trySend(why)
+        }
+    }
+
+    init {
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
+            addAction(Intent.ACTION_POWER_CONNECTED)
+            addAction(Intent.ACTION_POWER_DISCONNECTED)
+            addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
+            addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
+            if (Build.VERSION.SDK_INT >= 33) addAction(PowerManager.ACTION_LOW_POWER_STANDBY_ENABLED_CHANGED)
+        }
+        runCatching { ContextCompat.registerReceiver(context, events, filter, ContextCompat.RECEIVER_NOT_EXPORTED) }
+            .onFailure { AppLog.w("WatchEvent", "$prefix systemEvents=unavailable") }
+        AppLog.i("WatchSession", "$prefix why=open pid=${Process.myPid()}")
+        scope.launch {
+            for (why in requests) {
+                val atGeneration = generation
+                val brightness = windowBrightness()
+                val reading = withContext(Dispatchers.IO) { sampler.sample(brightness) }
+                if (closed) break
+                // Don't attribute an in-flight reading to a different decoder, screen or power state.
+                if (atGeneration != generation) {
+                    requests.trySend("changed")
+                    continue
+                }
+                recordSample(why, reading)
+            }
+        }
+        requests.trySend("open")
+        scope.launch {
+            while (isActive) {
+                delay(60_000L)
+                if (player != null && health.state.phase != Phase.PAUSED) requests.trySend("minute")
+            }
+        }
+    }
+
+    fun preparing(exo: ExoPlayer, hls: Boolean) {
+        if (player !== exo) {
+            detach()
+            player = exo
+            exo.addListener(this)
+            exo.addAnalyticsListener(media)
+        }
+        media.isHls = hls
+        preparing = true
+        breakWindow()
+        transition(state(Phase.PREPARING), "prepare")
+    }
+
+    fun detach() {
+        val old = player ?: return
+        old.removeListener(this)
+        old.removeAnalyticsListener(media)
+        media.detach()
+        player = null
+        currentCodec = null
+        decoder = WatchMode.VIDEO_UNKNOWN
+    }
+
+    fun close(why: String) {
+        if (closed) return
+        closed = true
+        val now = SystemClock.elapsedRealtime()
+        advance(now, health.state)
+        health.audioPulse(now, media.audioOutput())
+        report("end", now, " endReason=$why")
+        PlaybackNetwork.close(connections)
+        detach()
+        scope.cancel()
+        requests.close()
+        val _ = runCatching { context.unregisterReceiver(events) }
+    }
+
+    fun visibility(value: Visibility) {
+        if (visible == value) return
+        visible = value
+        transition(state(health.state.phase), value.name)
+        requests.trySend(value.name)
+    }
+
+    fun service(why: String) {
+        when (why) {
+            "serviceRejected", "serviceFailed" -> serviceFailures++
+            "serviceTimeout" -> serviceTimeouts++
+            "taskRemoved" -> taskRemoved = true
+        }
+        val before = health.state
+        transition(state(before.phase), why)
+        if (before == health.state) {
+            AppLog.i("WatchEvent", "$prefix event=$why fgs=${LivePlaybackService.isForegroundActive.flag()}")
+        }
+    }
+
+    fun networkChanged(why: String) {
+        if (closed) return
+        breakWindow()
+        AppLog.i("WatchEvent", "$prefix event=$why atMs=${SystemClock.elapsedRealtime() - opened}")
+        requests.trySend(why)
+    }
+
+    fun stall() {
+        health.refresh()
+        if (health.state.phase != Phase.BUFFERING) transition(state(Phase.RECOVERING), "watchdog")
+    }
+
+    fun playerError(code: Int) {
+        val now = SystemClock.elapsedRealtime()
+        health.playerError(now, code)
+        // Media3 can release a decoder before dispatching its playback error.
+        decoderBeforeError = lastVideoDecoder
+        transition(state(Phase.RECOVERING), "error_$code")
+        if (lastErrorReport?.let { now - it < 30_000L } != true) {
+            lastErrorReport = now
+            report("playerError", now)
+        }
+    }
+
+    override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+        AppLog.i("WatchEvent", "$prefix readyIntent=${playWhenReady.flag()} reason=$reason view=$visible")
+    }
+
+    override fun onRenderedFirstFrame() { health.frame(SystemClock.elapsedRealtime()) }
+
+    override fun onPlaybackStateChanged(playbackState: Int) {
+        if (playbackState == Player.STATE_ENDED) health.unexpectedEnds++
+    }
+
+    override fun onEvents(player: Player, events: Player.Events) {
+        if (closed || player !== this.player) return
+        if (events.containsAny(
+                Player.EVENT_PLAYBACK_STATE_CHANGED, Player.EVENT_PLAY_WHEN_READY_CHANGED,
+                Player.EVENT_PLAYBACK_SUPPRESSION_REASON_CHANGED, Player.EVENT_IS_PLAYING_CHANGED,
+                Player.EVENT_TRACKS_CHANGED, Player.EVENT_PLAYER_ERROR, Player.EVENT_VOLUME_CHANGED
+            )
+        ) syncState("player")
+    }
+
+    private fun codec(name: String?) {
+        currentCodec = name?.take(72)?.filter { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it in "._-" }
+            ?.takeIf { it.isNotEmpty() }
+        if (currentCodec != null) lastVideoDecoder = currentCodec
+        decoder = when (name?.let(controller.codecSelector::actualVideoHardware)) {
+            true -> WatchMode.HW
+            false -> WatchMode.SW
+            null -> WatchMode.VIDEO_UNKNOWN
+        }
+        breakWindow()
+        syncState("codec")
+    }
+
+    private fun syncState(why: String) {
+        val exo = player ?: return
+        val phase = when {
+            exo.playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE ||
+                controller.isAudioFocusInterrupted.value -> Phase.SUPPRESSED
+            !exo.playWhenReady -> Phase.PAUSED
+            exo.isPlaying -> Phase.PLAYING
+            preparing -> Phase.PREPARING
+            exo.playbackState == Player.STATE_BUFFERING -> Phase.BUFFERING
+            else -> Phase.STOPPED
+        }
+        if (phase == Phase.PLAYING) preparing = false
+        transition(state(phase), why)
+    }
+
+    private fun state(phase: Phase): WatchState {
+        val exo = player
+        val tracks = exo?.currentTracks
+        val mode = when {
+            controller.currentStream.value?.currentQuality?.isAudioOnly == true -> WatchMode.AUDIO_ONLY
+            controller.videoTrackDisabled.value -> WatchMode.VIDEO_DISABLED
+            else -> decoder
+        }
+        return health.state.copy(
+            phase = phase, mode = mode, visibility = visible,
+            audio = tracks?.isTypeSelected(C.TRACK_TYPE_AUDIO) == true,
+            video = tracks?.isTypeSelected(C.TRACK_TYPE_VIDEO) == true,
+            muted = exo?.volume == 0f,
+            backgroundAllowed = preferences().backgroundPlay,
+            service = LivePlaybackService.isForegroundActive
+        )
+    }
+
+    private fun breakWindow() {
+        generation++
+        power.interrupt()
+    }
+
+    private fun advance(now: Long, next: WatchState) {
+        val gap = health.update(now, next)
+        if (gap > 0) {
+            breakWindow()
+            AppLog.w("WatchEvent", "$prefix gapMs=$gap ${next.describe()}")
+        }
+    }
+
+    private fun transition(next: WatchState, why: String) {
+        val before = health.state
+        if (before == next) return
+        val now = SystemClock.elapsedRealtime()
+        if (before.interactive == false && (!next.playing || next.interactive != false)) {
+            health.audioPulse(now, media.audioOutput())
+        }
+        advance(now, next)
+        if (!before.keepsPowerWindow(next)) breakWindow()
+        AppLog.i("WatchEvent", "$prefix event=$why ${next.describe()} atMs=${now - opened}")
+        if (next.playing && (!started || before.mode != next.mode || before.phase == Phase.PAUSED ||
+                before.phase == Phase.PREPARING || before.phase == Phase.SUPPRESSED)) {
+            started = true
+            requests.trySend("playing")
+        }
+    }
+
+    private fun workload(): Workload {
+        val f = player?.videoFormat
+        val protocol = if (media.isHls) "HLS" else "FLV"
+        val format = if (player == null) "pending" else if (health.state.listening) protocol else {
+            val mime = f?.sampleMimeType?.substringAfter('/')?.filter { it.isLetterOrDigit() }?.take(16) ?: "?"
+            val width = f?.width?.takeIf { it > 0 }?.toString() ?: "?"
+            val height = f?.height?.takeIf { it > 0 }?.toString() ?: "?"
+            val fps = cadenceLabel(f?.frameRate, controller.currentStream.value?.currentQuality?.name)
+            "$protocol-$mime-${width}x$height@$fps"
+        }
+        return Workload(health.state.mode, format, visible, preferences().danmakuConfig.enabled, recording(), health.state.muted)
+    }
+
+    private fun recordSample(why: String, r: DeviceReading) {
+        val now = SystemClock.elapsedRealtime()
+        syncState("recheck")
+        val next = state(health.state.phase).copy(
+            interactive = r.interactive, keyguard = r.keyguard, saver = r.saver, idle = r.idle,
+            restricted = r.restricted, lowPowerStandby = r.lowPowerStandby
+        )
+        advance(now, next)
+        health.audioPulse(now, media.audioOutput())
+        val prior = lastReading
+        val dt = if (prior == null) 0L else r.atMs - prior.atMs
+        val cpu = if (prior != null && dt >= 1_000L) (r.cpuMs - prior.cpuMs) * 1000L / dt else null
+        if (prior != null && r.network != prior.network) networkChanges++
+        lastReading = r
+        samples++
+        peakHeap = maxOf(peakHeap, r.heapMiB)
+        peakNative = maxOf(peakNative, r.nativeMiB)
+        if (firstTemp == null) firstTemp = r.batteryDeciC
+        if (firstPct == null) firstPct = r.batteryPct
+        if (r.plugged == true) pluggedSeen = true
+        r.batteryDeciC?.let { peakTemp = maxOf(peakTemp ?: it, it) }
+        r.thermal?.let { peakThermal = maxOf(peakThermal ?: it, it) }
+        val work = workload()
+        val eligible = next.playing && (if (next.listening) next.audio && !next.video else next.video)
+        val totals = controller.streamTotals(now)
+        val rates = totals.since(previousTotals)
+        previousTotals = totals
+        val fps = rates?.renderedFps?.takeIf { next.video }
+        val kbps = rates?.mediaKbps
+        val window = power.sample(work.takeIf { eligible }, r, fps, kbps, health.bufferingMs)
+        val bufferMs = player?.totalBufferedDuration?.coerceAtLeast(0L)
+        AppLog.i("WatchSample", "$prefix why=$why atMs=${now - opened} ${work.label()} state=${next.phase}" +
+            " decoder=${currentCodec ?: "-"} ${r.status()} fgs=${next.service.flag()} bgAllowed=${next.backgroundAllowed.flag()}" +
+            " ${r.power()} cpuPermille=${cpu.value()} heapMiB=${r.heapMiB} nativeMiB=${r.nativeMiB}" +
+            " rateMs=${rates?.elapsedMs.value()} renderFps=${fps.value()} mediaKbps=${kbps.value()}" +
+            " netBytesPerSec=${rates?.networkBytesPerSec.value()}" +
+            " bufferMs=${bufferMs.value()} ${media.summary()} ${health.checkpoint()}")
+        if (window != null) AppLog.i("WatchPower", "$prefix atMs=${now - opened} $window")
+
+        val hours = health.playedMs / SessionHealth.HOUR_MS
+        val streak = health.longestMs / SessionHealth.HOUR_MS
+        val reason = when {
+            hours > playHours || streak > continuousHours -> "hour"
+            now - lastReport >= PowerWindows.WINDOW_MS -> "interval"
+            prior != null && (r.interactive != prior.interactive || r.keyguard != prior.keyguard) -> "screen"
+            next.playing && lastReport == opened -> "started"
+            else -> null
+        }
+        if (reason != null) {
+            playHours = hours
+            continuousHours = streak
+            report(reason, now)
+        }
+    }
+
+    private fun report(why: String, now: Long, extra: String = "") {
+        lastReport = now
+        val r = lastReading
+        val lastAge = r?.let { now - it.atMs }
+        AppLog.i("WatchSession", "$prefix why=$why pid=${Process.myPid()}$extra ${health.summary()} ${media.summary()}" +
+            " ${health.state.describe()} decoder=${currentCodec ?: "-"} samples=$samples sampleAgeMs=${lastAge.value()}" +
+            " lastVideoBeforeError=${decoderBeforeError ?: "-"}" +
+            " heapPeakMiB=$peakHeap nativePeakMiB=$peakNative netChanges=$networkChanges" +
+            " save=${r?.saver.flag()} idle=${r?.idle.flag()} bgRestricted=${r?.restricted.flag()} exempt=${r?.exempt.flag()}" +
+            " fgsFailures=$serviceFailures fgsTimeouts=$serviceTimeouts taskRemoved=${taskRemoved.flag()}" +
+            " pctStart=${firstPct.value()} pctLast=${r?.batteryPct.value()} plugSeen=${pluggedSeen.flag()}" +
+            " battStartDc=${firstTemp.value()} battLastDc=${r?.batteryDeciC.value()} peakDc=${peakTemp.value()}" +
+            " thermalMax=${peakThermal.value()} ${power.summary()}")
+        if (connections != null || media.sawHls || media.isHls) {
+            val http = connections?.summary() ?: ""
+            AppLog.i("WatchNet", "$prefix why=$why net=${r?.network ?: "unknown"} ${media.loads.summary()} $http")
+        }
+    }
+}

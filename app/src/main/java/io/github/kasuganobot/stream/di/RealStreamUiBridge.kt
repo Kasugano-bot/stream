@@ -61,6 +61,8 @@ import io.github.kasuganobot.stream.platform.twitch.TwitchExtractor
 import io.github.kasuganobot.stream.player.LivePlaybackServiceController
 import io.github.kasuganobot.stream.player.LiveVideoSurface
 import io.github.kasuganobot.stream.player.StreamPlayerController
+import io.github.kasuganobot.stream.player.diagnostics.PlaybackMonitor
+import io.github.kasuganobot.stream.player.diagnostics.Visibility
 import io.github.kasuganobot.stream.recorder.LiveStreamRecorder
 import io.github.kasuganobot.stream.ui.DisplayRefreshPolicy
 import io.github.kasuganobot.stream.ui.LiveRoomUiState
@@ -241,6 +243,8 @@ class RealStreamUiBridge(
     // Callbacks bound by MainActivity for Activity-scoped actions (PiP, adaptive LTPO refresh rate, install Intent)
     @Volatile
     var onApplyHighRefreshRate: ((Boolean) -> Unit)? = null
+
+    internal var readWindowBrightness: (() -> Float)? = null
 
     @Volatile
     var onApplyDisplayRefreshPolicy: ((DisplayRefreshPolicy) -> Unit)? = null
@@ -686,6 +690,7 @@ class RealStreamUiBridge(
     }
 
     fun onPictureInPictureEntered() {
+        playerController.monitor?.visibility(Visibility.PIP)
         _liveRoomState.update { it.copy(isInPictureInPicture = true) }
         playerController.setHostForegroundState(inForegroundOrPiP = true)
         danmakuFlightExpiryJob?.cancel()
@@ -704,6 +709,7 @@ class RealStreamUiBridge(
     }
 
     fun onPictureInPictureExpanded() {
+        playerController.monitor?.visibility(Visibility.APP)
         _liveRoomState.update { it.copy(isInPictureInPicture = false) }
         _isAppInForeground.value = true
         playerController.onHostForegrounded()
@@ -740,6 +746,7 @@ class RealStreamUiBridge(
             playerController.currentStream.value != null
         ) {
             AppLog.i("LiveRoom", "System dismissed live room ($reason): stopping playback and closing session")
+            playerController.endMonitoring("system")
             closeLiveRoom()
             _roomDismissedEvents.tryEmit(Unit)
         } else {
@@ -748,6 +755,7 @@ class RealStreamUiBridge(
     }
 
     override fun onAppForegrounded() {
+        playerController.monitor?.visibility(if (_liveRoomState.value.isInPictureInPicture) Visibility.PIP else Visibility.APP)
         _isAppInForeground.value = true
         playerController.onHostForegrounded()
         val state = _liveRoomState.value
@@ -782,6 +790,7 @@ class RealStreamUiBridge(
     }
 
     override fun onAppBackgrounded(inPiP: Boolean) {
+        playerController.monitor?.visibility(if (inPiP) Visibility.PIP else Visibility.BACKGROUND)
         playerController.setHostForegroundState(inForegroundOrPiP = inPiP)
         if (!inPiP) {
             _isAppInForeground.value = false
@@ -1000,7 +1009,14 @@ class RealStreamUiBridge(
         } else {
             streamRecorder.resetState()
         }
+        playerController.endMonitoring("switch")
         playerController.stop()
+        playerController.monitor = PlaybackMonitor(
+            appContext, playerController, platform,
+            preferences = { preferences.value },
+            recording = { streamRecorder.isRecording },
+            windowBrightness = { readWindowBrightness?.invoke() }
+        )
         lastVideoQualityId = null
 
         val placeholder = initialRoom ?: LiveRoom(
@@ -1125,6 +1141,7 @@ class RealStreamUiBridge(
                 streamResolveJob?.cancel()
                 streamResolveJob = null
                 stopDanmakuSession()
+                playerController.endMonitoring("offline")
                 playerController.stop()
                 _liveRoomState.update {
                     it.copy(
@@ -1420,6 +1437,7 @@ class RealStreamUiBridge(
     }
 
     override fun closeLiveRoom() {
+        playerController.endMonitoring("close")
         val prevRoom = _liveRoomState.value.room
         if (prevRoom != null) {
             AppLog.i("LiveRoom", "Closing live room: ${prevRoom.platform.id}#${prevRoom.roomId}")

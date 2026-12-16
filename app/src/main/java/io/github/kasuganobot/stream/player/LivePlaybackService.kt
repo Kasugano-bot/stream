@@ -312,6 +312,7 @@ class LivePlaybackServiceController(
                 Intent(appContext, LivePlaybackService::class.java)
             )
         } catch (e: IllegalStateException) {
+            playerController.monitor?.service("serviceRejected")
             serviceStartInFlight = false
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
                 e is ForegroundServiceStartNotAllowedException
@@ -321,6 +322,7 @@ class LivePlaybackServiceController(
                 AppLog.w("LiveFGS", "IllegalStateException starting LivePlaybackService: ${e.message}")
             }
         } catch (t: Throwable) {
+            playerController.monitor?.service("serviceFailed")
             serviceStartInFlight = false
             AppLog.w("LiveFGS", "Failed to start LivePlaybackService: ${t.message}")
         }
@@ -420,6 +422,7 @@ class LivePlaybackService : Service() {
         LivePlaybackServiceController.onServiceEnteredForeground()
 
         val controller = LivePlaybackServiceController.activeController
+        controller?.playerController?.monitor?.service("serviceStarted")
         when (intent?.action) {
             ACTION_PLAY -> controller?.playerController?.play()
             ACTION_PAUSE -> controller?.playerController?.pause()
@@ -436,17 +439,20 @@ class LivePlaybackService : Service() {
     }
 
     override fun onTimeout(startId: Int) {
+        LivePlaybackServiceController.activeController?.playerController?.monitor?.service("serviceTimeout")
         AppLog.w("LiveFGS", "LivePlaybackService onTimeout(startId=$startId)")
         stopForegroundAndSelf()
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
+        LivePlaybackServiceController.activeController?.playerController?.monitor?.service("serviceTimeout")
         AppLog.w("LiveFGS", "LivePlaybackService onTimeout(startId=$startId, fgsType=$fgsType)")
         stopForegroundAndSelf()
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         AppLog.i("LiveFGS", "App task swiped from Recents; stopping background live stream")
+        LivePlaybackServiceController.activeController?.playerController?.monitor?.service("taskRemoved")
         LivePlaybackServiceController.activeController?.onTaskRemovedFromRecents()
         stopForegroundAndSelf()
         super.onTaskRemoved(rootIntent)
@@ -454,6 +460,7 @@ class LivePlaybackService : Service() {
 
     override fun onDestroy() {
         isForegroundActive = false
+        LivePlaybackServiceController.activeController?.playerController?.monitor?.service("serviceDestroyed")
         observerJob?.cancel()
         observerJob = null
         observedController = null

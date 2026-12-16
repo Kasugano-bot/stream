@@ -1,6 +1,7 @@
 package io.github.kasuganobot.stream.core.network
 
 import io.github.kasuganobot.stream.core.log.DiagnosticHttpInterceptor
+import io.github.kasuganobot.stream.core.log.PlaybackNetwork
 import okhttp3.Call
 import okhttp3.CipherSuite
 import okhttp3.ConnectionSpec
@@ -26,6 +27,7 @@ object NetworkClientFactory {
             .pingInterval(25, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
+            .eventListenerFactory(PlaybackNetwork)
             .addInterceptor(DiagnosticHttpInterceptor())
             .build()
     }

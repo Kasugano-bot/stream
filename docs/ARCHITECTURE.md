@@ -390,3 +390,11 @@ sequenceDiagram
   - **Public 仓库（无 Token）**：直接流式下载 `browser_download_url`（优先匹配 `arm64-v8a` 或 `universal` APK 资产）。
   - **Private 仓库（配置 Token）**：请求 GitHub API 资产端点 `apiAssetUrl`，携带 `Authorization: Bearer <token>` 与 `Accept: application/octet-stream`。OkHttp 自动跟随 GitHub 返回的 `302 Found` 重定向至 `objects.githubusercontent.com` S3 预签名地址，并在跨主机跳转时**自动剥离 `Authorization` 请求头**（避免 S3 因多重鉴权头返回 `400 Bad Request`）。
   - **完整性与安装安全**：先写入 `.part` 临时文件，下载完毕后校验 ZIP/APK 4 字节文件头魔数（`0x50 0x4B 0x03 0x04`）防止错误 HTML/JSON 网页被当作安装包；校验通过后原子重命名，检查 `canRequestPackageInstalls()` 权限并通过 `${applicationId}.fileprovider` 调起系统包安装器。
+
+## 8. 播放实测与日志摘要
+
+- `RealStreamUiBridge` 按直播间创建 `PlaybackMonitor`，切换画质或重建播放器沿用同一会话，退房时解除监听和系统广播。采集独立于 UI 状态，详细口径见[实测说明](PLAYBACK_DIAGNOSTICS.md)。
+- `SessionHealth` 以单调时钟对播放器状态分段计时。`WatchMedia` 从 Media3 获取加载完成、解码器、输出帧、欠载和错误事件。`StreamTotals` 在读数之间复用已有计数器，播放器重置后丢弃跨代差分。没有增加逐帧回调或定时唤醒。
+- `DeviceSampler` 在 IO 线程读取设备和系统状态。合并相近的事件采样请求，正常播放约每分钟采样。`PowerWindows` 在切换解码器、暂停或采样断档时重新计时。日常读数允许最多 2 秒已恢复的短缓冲，软硬解对比要求全程无再缓冲。独立音频、禁用视频轨和无法识别的解码器都单独计时。
+- `PlaybackNetwork` 在打开 Twitch 或 Kick 时按 API 与 CDN 分组，OkHttp 在创建请求时绑定所属会话。连接耗时用固定分桶，HLS 完整下载由 Media3 单独统计。不新增探测请求，不保存网址或地址。
+- `RollingFileLogger` 启动时从已有日志尾部检查未结束的会话，Android 11 及以上可按本应用进程与时间查询系统退出记录。`PlaybackDigest` 在复制或导出时从两段滚动日志按字段白名单生成限长摘要。仅在生成摘要时，`PlaybackTrend` 才按分钟数据计算前段和末段增量。摘要随原日志轮转和清空，没有独立数据库或上传任务。

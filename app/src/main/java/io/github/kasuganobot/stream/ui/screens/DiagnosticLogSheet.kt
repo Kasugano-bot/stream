@@ -155,6 +155,7 @@ fun DiagnosticLogSheet(
     var pasteTokenVisible by remember { mutableStateOf(false) }
     var uploadState by remember { mutableStateOf<PasteUploadUiState>(PasteUploadUiState.Idle) }
     var isExportingFile by remember { mutableStateOf(false) }
+    var copyingPlayback by remember { mutableStateOf(false) }
 
     val exportFileLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("text/plain")
@@ -306,20 +307,38 @@ fun DiagnosticLogSheet(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            text = "已记录 ${formatQuotaUsed(totalSizeBytes)} / 3.00 MB 上限",
+                            text = "已记录 ${formatQuotaUsed(totalSizeBytes)} / 3.00 MB",
+                            modifier = Modifier.weight(1f),
                             style = MaterialTheme.typography.labelLarge,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onSurface
                         )
-                        Text(
-                            text = if (rawQuotaFraction >= 0.49f) {
-                                "双段滚动活跃 · 内存近期 ${entries.size} 条"
-                            } else {
-                                "内存近期 ${entries.size} 条"
-                            },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary
-                        )
+                        TextButton(
+                            enabled = !copyingPlayback,
+                            onClick = {
+                                copyingPlayback = true
+                                scope.launch {
+                                    try {
+                                        val text = AppLog.playbackDigest()
+                                        if (text.isBlank()) {
+                                            Toast.makeText(context, "暂无播放摘要，请先观看直播", Toast.LENGTH_SHORT).show()
+                                        } else {
+                                            copyTextToClipboard(context, "播放摘要", text, "已复制播放摘要，不含房间号和请求地址")
+                                        }
+                                    } catch (e: kotlinx.coroutines.CancellationException) {
+                                        throw e
+                                    } catch (_: Exception) {
+                                        Toast.makeText(context, "复制失败，请尝试导出为文件", Toast.LENGTH_SHORT).show()
+                                    } finally {
+                                        copyingPlayback = false
+                                    }
+                                }
+                            }
+                        ) {
+                            Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text(if (copyingPlayback) "整理中…" else "复制播放摘要")
+                        }
                     }
                     LinearProgressIndicator(
                         progress = { animatedQuota },
