@@ -14,6 +14,7 @@ import io.github.kasuganobot.stream.core.model.StreamFormat
 import io.github.kasuganobot.stream.core.model.StreamLine
 import io.github.kasuganobot.stream.core.model.StreamQuality
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.platform.FlvTapBootstrap
 import io.github.kasuganobot.stream.recorder.LiveStreamRecorder
 import okhttp3.Call
 import okhttp3.MediaType
@@ -47,6 +48,9 @@ import java.net.ServerSocket
 import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.util.Collections
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.job
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
@@ -60,6 +64,44 @@ class SeamlessFlvRenewalDataSourceTest {
 
     @get:Rule
     val tempFolder = TemporaryFolder()
+
+    @Test
+    fun `restoring a video track reopens the same data source with a fresh FLV header and timeline`() {
+        val spec = testDataSpec()
+        val stream = buildStream(Platform.BILIBILI, "https://example.org/main.flv", "https://example.org/backup.flv")
+        val first = flvHeader() + makeAvcTag(90_000, keyframe = true)
+        val second = flvHeader() + makeAvcTag(5, keyframe = true)
+        val requests = AtomicInteger()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val bytes = if (requests.getAndIncrement() == 0) first else second
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                .code(200).message("OK").body(bytes.toResponseBody("video/x-flv".toMediaType())).build()
+        }.build()
+        val taps = mutableListOf<FlvTapBootstrap>()
+        val headers = mutableListOf<ByteArray>()
+        val source = SeamlessFlvRenewalDataSource(
+            callFactory = client,
+            initialStream = stream,
+            onSplicerReady = { generation, splicer -> taps += splicer.snapshotBootstrap(generation) },
+            onFlvHeaderEmitted = { _, header -> headers += header }
+        )
+        for (expected in listOf(first, second)) {
+            try {
+                source.open(spec)
+                val buf = ByteArray(256)
+                val read = source.read(buf, 0, buf.size)
+                assertEquals(expected.size, read)
+                assertTrue(expected.contentEquals(buf.copyOf(read)))
+            } finally {
+                source.close()
+            }
+        }
+        assertEquals(2, requests.get())
+        assertEquals(2, headers.size)
+        assertTrue(headers.all { it.contentEquals(flvHeader()) })
+        assertEquals(2, taps.size)
+        assertTrue(taps.all { it.flvHeaderBytes == null })
+    }
 
     @Test
     fun `FLV failover and renewal never feed an incompatible codec into the current extractor`() {
@@ -176,7 +218,8 @@ class SeamlessFlvRenewalDataSourceTest {
         val source = object : Source {
             override fun read(sink: Buffer, byteCount: Long): Long {
                 val next = try {
-                    chunks.take()
+                    chunks.poll(5, TimeUnit.SECONDS)
+                        ?: throw AssertionError("Timed out waiting for a simulated FLV chunk")
                 } catch (e: InterruptedException) {
                     // Intentionally mirrors JDK/Okio interrupt behavior for blocking socket streams
                     throw InterruptedIOException("thread interrupted").apply { initCause(e) }
@@ -396,6 +439,8 @@ class SeamlessFlvRenewalDataSourceTest {
                 expiresAtEpochSec = baseEpochSec + 300L
             )
             val anonDouyu1 = anonDouyu0.copy(url = "https://tc-tct.douyucdn2.cn/dyliveflv1/seg1.flv")
+            val allowPrefetch = CompletableDeferred<Unit>()
+            val prefetchComplete = CountDownLatch(1)
 
             val client = OkHttpClient.Builder()
                 .addInterceptor { chain ->
@@ -411,7 +456,9 @@ class SeamlessFlvRenewalDataSourceTest {
                 callFactory = client,
                 initialStream = anonDouyu0,
                 onRenewStream = {
+                    currentCoroutineContext().job.invokeOnCompletion { prefetchComplete.countDown() }
                     renewCount.incrementAndGet()
+                    allowPrefetch.await()
                     anonDouyu1
                 },
                 inPlaceRecoveryActive = recoveryFlag,
@@ -447,13 +494,11 @@ class SeamlessFlvRenewalDataSourceTest {
                 assertTrue(n1 > 0)
                 combined.write(buf, 0, n1)
 
-                // Wait briefly for async prefetch coroutine to complete, then next read switches & splices seg1!
-                val deadline = System.currentTimeMillis() + 2_000L
-                while (renewCount.get() == 0 && System.currentTimeMillis() < deadline) {
-                    Thread.sleep(10L)
-                }
+                // Force the last old-stream tag to arrive before prefetch completes, then
+                // wait for the actual Deferred to finish opening seg1, even on a busy machine.
+                allowPrefetch.complete(Unit)
+                assertTrue("Expected proactive prefetch", prefetchComplete.await(5, TimeUnit.SECONDS))
                 assertEquals(1, renewCount.get())
-                Thread.sleep(30L) // allow openStreamWithCandidateFailover on Dispatchers.IO to complete
 
                 val n2 = ds.read(buf, 0, buf.size)
                 assertTrue(n2 > 0)

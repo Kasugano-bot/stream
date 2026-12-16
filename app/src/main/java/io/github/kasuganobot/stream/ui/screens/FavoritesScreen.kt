@@ -25,6 +25,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
@@ -34,6 +36,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Explore
 import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
@@ -65,6 +68,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import io.github.kasuganobot.stream.core.model.FollowGroups
 import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.LiveStatus
 import io.github.kasuganobot.stream.ui.StreamUiBridge
@@ -90,6 +94,13 @@ fun FavoritesScreen(
 ) {
     val preferences by bridge.preferences.collectAsState()
     val followedRooms by bridge.followedRooms.collectAsState()
+    val groups by bridge.followGroups.collectAsState()
+    var groupId by rememberSaveable { mutableStateOf<String?>(null) }
+    var showGroups by rememberSaveable { mutableStateOf(false) }
+    var groupTarget by remember { mutableStateOf<LiveRoom?>(null) }
+    val activeGroupId = groupId?.takeIf { id ->
+        groups.isNotEmpty() && (id == FollowGroups.UNGROUPED || groups.any { it.id == id })
+    }
     val scope = rememberCoroutineScope()
 
     var selectedFilter by rememberSaveable { mutableStateOf(FavoriteStatusFilter.ALL) }
@@ -105,16 +116,19 @@ fun FavoritesScreen(
         )
     }
 
-    val liveCount = remember(sortedRooms) { sortedRooms.count { it.status == LiveStatus.LIVE } }
-    val replayCount = remember(sortedRooms) { sortedRooms.count { it.status == LiveStatus.REPLAY } }
-    val offlineCount = remember(sortedRooms) { sortedRooms.count { it.status == LiveStatus.OFFLINE } }
+    val groupedRooms = remember(sortedRooms, groups, activeGroupId) {
+        FollowGroups.select(sortedRooms, groups, activeGroupId)
+    }
+    val liveCount = remember(groupedRooms) { groupedRooms.count { it.status == LiveStatus.LIVE } }
+    val replayCount = remember(groupedRooms) { groupedRooms.count { it.status == LiveStatus.REPLAY } }
+    val offlineCount = remember(groupedRooms) { groupedRooms.count { it.status == LiveStatus.OFFLINE } }
 
-    val filteredRooms = remember(sortedRooms, selectedFilter) {
+    val filteredRooms = remember(groupedRooms, selectedFilter) {
         when (selectedFilter) {
-            FavoriteStatusFilter.ALL -> sortedRooms
-            FavoriteStatusFilter.LIVE -> sortedRooms.filter { it.status == LiveStatus.LIVE }
-            FavoriteStatusFilter.REPLAY -> sortedRooms.filter { it.status == LiveStatus.REPLAY }
-            FavoriteStatusFilter.OFFLINE -> sortedRooms.filter { it.status == LiveStatus.OFFLINE }
+            FavoriteStatusFilter.ALL -> groupedRooms
+            FavoriteStatusFilter.LIVE -> groupedRooms.filter { it.status == LiveStatus.LIVE }
+            FavoriteStatusFilter.REPLAY -> groupedRooms.filter { it.status == LiveStatus.REPLAY }
+            FavoriteStatusFilter.OFFLINE -> groupedRooms.filter { it.status == LiveStatus.OFFLINE }
         }
     }
 
@@ -127,16 +141,19 @@ fun FavoritesScreen(
         }
     }
 
-    val spinTransition = rememberInfiniteTransition(label = "refreshSpin")
-    val spinAngle by spinTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 850, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "refreshAngle"
-    )
+    // Keep the animation clock idle when there is no manual refresh.
+    val refreshIcon = if (isRefreshing) {
+        val spinAngle by rememberInfiniteTransition(label = "refreshSpin").animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 850, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "refreshAngle"
+        )
+        Modifier.rotate(spinAngle)
+    } else Modifier
 
     Column(
         modifier = Modifier
@@ -186,7 +203,7 @@ fun FavoritesScreen(
                             text = if (sortedRooms.isEmpty()) {
                                 "尚未关注任何主播"
                             } else {
-                                "已关注 ${sortedRooms.size} 位 · $liveCount 位正在直播"
+                                "${if (activeGroupId == null) "已关注" else "组内"} ${groupedRooms.size} 位 · $liveCount 位直播中"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -198,6 +215,13 @@ fun FavoritesScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
+                    IconButton(onClick = { showGroups = true }) {
+                        Icon(
+                            Icons.Filled.FolderOpen,
+                            contentDescription = "管理关注分组",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                     IconButton(
                         onClick = {
                             bridge.updatePreferences {
@@ -223,7 +247,7 @@ fun FavoritesScreen(
                         Icon(
                             imageVector = Icons.Filled.Refresh,
                             contentDescription = "并发刷新开播状态",
-                            modifier = if (isRefreshing) Modifier.rotate(spinAngle) else Modifier
+                            modifier = refreshIcon
                         )
                     }
                 }
@@ -231,6 +255,36 @@ fun FavoritesScreen(
         }
 
         // Status Filter Chips: 全部 / 直播中 / 轮播 / 未开播
+        if (groups.isNotEmpty()) {
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                item {
+                    ExpressiveMorphChip(
+                        selected = activeGroupId == null,
+                        label = "全部关注",
+                        onClick = { groupId = null }
+                    )
+                }
+                items(groups, key = { it.id }) { group ->
+                    ExpressiveMorphChip(
+                        selected = group.id == activeGroupId,
+                        label = group.name,
+                        trailingBadge = group.roomKeys.size.toString(),
+                        onClick = { groupId = group.id }
+                    )
+                }
+                item {
+                    ExpressiveMorphChip(
+                        selected = activeGroupId == FollowGroups.UNGROUPED,
+                        label = "未分组",
+                        onClick = { groupId = FollowGroups.UNGROUPED }
+                    )
+                }
+            }
+        }
+
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -241,7 +295,7 @@ fun FavoritesScreen(
             ExpressiveMorphChip(
                 selected = selectedFilter == FavoriteStatusFilter.ALL,
                 label = FavoriteStatusFilter.ALL.label,
-                trailingBadge = sortedRooms.size.toString(),
+                trailingBadge = groupedRooms.size.toString(),
                 onClick = { selectedFilter = FavoriteStatusFilter.ALL }
             )
             ExpressiveMorphChip(
@@ -303,11 +357,18 @@ fun FavoritesScreen(
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Text(
-                            text = "当前没有「${selectedFilter.label}」状态的主播",
+                            text = if (groupedRooms.isEmpty()) "这个分组里还没有主播"
+                                else "当前没有「${selectedFilter.label}」状态的主播",
                             style = MaterialTheme.typography.titleMedium,
                             color = MaterialTheme.colorScheme.onSurface
                         )
-                        FilledTonalButton(onClick = { selectedFilter = FavoriteStatusFilter.ALL }) {
+                        if (groupedRooms.isEmpty()) {
+                            FilledTonalButton(onClick = { showGroups = true }) { Text("管理分组") }
+                        }
+                        FilledTonalButton(onClick = {
+                            selectedFilter = FavoriteStatusFilter.ALL
+                            groupId = null
+                        }) {
                             Text("查看全部已关注 (${sortedRooms.size})")
                         }
                     }
@@ -365,7 +426,21 @@ fun FavoritesScreen(
                 bridge.toggleFollow(current ?: target)
                 if (isFollowed) quickActionRoom = null
             },
-            onTogglePin = { bridge.togglePinRoom(target.platform, target.roomId) }
+            onTogglePin = { bridge.togglePinRoom(target.platform, target.roomId) },
+            onSetGroups = { groupTarget = current ?: target }
+        )
+    }
+
+    if (showGroups || groupTarget != null) {
+        FollowGroupSheet(
+            groups = groups,
+            rooms = sortedRooms,
+            target = groupTarget,
+            onEdit = bridge::editFollowGroups,
+            onDismiss = {
+                showGroups = false
+                groupTarget = null
+            }
         )
     }
 }

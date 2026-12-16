@@ -9,7 +9,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
  * AWS IVS / RFC 8216 Multivariant (Master) `.m3u8` parser for Kick live streams.
  *
  * Key guarantees:
- * - Strictly excludes `VIDEO="audio_only"`, pure audio tracks lacking video resolution & video codecs
+ * - Video quality ranking excludes `VIDEO="audio_only"`, pure audio tracks lacking video resolution & video codecs
  *   (`avc`/`hev`/`hvc`/`av01`/`vp09`), and `#EXT-X-MEDIA:TYPE=SUBTITLES` renditions.
  * - Uncapped dynamic sorting: `(pixelArea desc, frameRate desc, isSource [VIDEO=="chunked"] desc, codecPriority desc, bandwidth desc)`
  *   with zero hardcoded 1080p ceiling (natively supports `9.03 Mbps+ High@L5.1` 1080p60, 900p60, 1440p60 2K, 2160p60 4K, 120fps, etc.).
@@ -55,18 +55,26 @@ internal object KickHlsParser {
     private val videoCodecPrefixes = listOf("avc", "hev", "hvc", "av01", "vp09", "vp9", "dvh1", "dvhe")
     private val audioOnlyCodecPrefixes = listOf("mp4a", "opus", "ac-3", "ec-3", "flac", "alac")
 
-    fun parseMasterPlaylist(playlistText: String, masterUrl: String): List<KickHlsVariant> {
+    data class Renditions(val video: List<KickHlsVariant>, val audioUrl: String?)
+
+    fun parseMasterPlaylist(playlistText: String, masterUrl: String): List<KickHlsVariant> =
+        parseRenditions(playlistText, masterUrl).video
+
+    fun parseRenditions(playlistText: String, masterUrl: String): Renditions {
         val lines = playlistText
             .lineSequence()
             .map { it.trim() }
             .filter { it.isNotEmpty() }
             .toList()
 
-        if (lines.isEmpty()) return emptyList()
+        if (lines.isEmpty()) return Renditions(emptyList(), null)
 
         // Pass 1: Collect #EXT-X-MEDIA:TYPE=VIDEO group names and explicit audio-only / subtitle groups
         val videoMediaNames = LinkedHashMap<String, String>()
         val nonVideoGroupIds = HashSet<String>()
+        val audioGroupIds = hashSetOf("audio_only")
+        var explicitAudioUrl: String? = null
+        var codecAudioUrl: String? = null
 
         for (line in lines) {
             if (!line.startsWith("#EXT-X-MEDIA:", ignoreCase = true)) continue
@@ -87,7 +95,12 @@ internal object KickHlsParser {
                         name.equals("audio_only", ignoreCase = true) ||
                         name.equals("audio only", ignoreCase = true)
                     ) {
-                        nonVideoGroupIds.add(groupId.lowercase(Locale.ROOT))
+                        val normalized = groupId.lowercase(Locale.ROOT)
+                        nonVideoGroupIds.add(normalized)
+                        if (normalized.isNotBlank()) audioGroupIds.add(normalized)
+                        attrs["URI"]?.let { uri ->
+                            explicitAudioUrl = resolveUrl(masterUrl, uri).takeIf { it.isNotBlank() } ?: explicitAudioUrl
+                        }
                     }
                 }
                 "VIDEO" -> {
@@ -95,7 +108,9 @@ internal object KickHlsParser {
                         name.equals("audio_only", ignoreCase = true) ||
                         name.equals("audio only", ignoreCase = true)
                     ) {
-                        nonVideoGroupIds.add(groupId.lowercase(Locale.ROOT))
+                        val normalized = groupId.lowercase(Locale.ROOT)
+                        nonVideoGroupIds.add(normalized)
+                        if (normalized.isNotBlank()) audioGroupIds.add(normalized)
                     } else if (groupId.isNotEmpty() && name.isNotEmpty()) {
                         videoMediaNames[groupId] = name
                     }
@@ -123,6 +138,21 @@ internal object KickHlsParser {
                     val videoGroup = attrs["VIDEO"].orEmpty().trim()
                     val videoGroupLower = videoGroup.lowercase(Locale.ROOT)
 
+                    // Keep optional audio separate so it can never win a video rank or failover.
+                    // Exclude captions and conflicting declarations, even when labelled audio_only.
+                    val codecs = attrs["CODECS"].orEmpty().trim()
+                    val isPureAudioCodec = codecs.isNotEmpty() && containsOnlyAudioCodec(codecs)
+                    if (attrs["RESOLUTION"].isNullOrBlank() && (isPureAudioCodec || codecs.isBlank())) {
+                        val explicit = videoGroupLower in audioGroupIds
+                        if (explicit || (videoGroupLower.isBlank() && isPureAudioCodec)) {
+                            val audio = resolveUrl(masterUrl, line)
+                            if (audio.isNotBlank()) {
+                                if (explicit) explicitAudioUrl = audio
+                                else if (codecAudioUrl == null) codecAudioUrl = audio
+                            }
+                        }
+                    }
+
                     // 1. Strictly filter VIDEO="audio_only" or any group marked non-video
                     if (videoGroupLower == "audio_only" ||
                         (videoGroupLower.isNotEmpty() && videoGroupLower in nonVideoGroupIds && !videoMediaNames.containsKey(videoGroup))
@@ -142,9 +172,7 @@ internal object KickHlsParser {
                         continue
                     }
 
-                    val codecs = attrs["CODECS"].orEmpty().trim()
                     val hasVideoCodec = containsVideoCodec(codecs)
-                    val isPureAudioCodec = codecs.isNotEmpty() && !hasVideoCodec && containsOnlyAudioCodec(codecs)
                     if (isPureAudioCodec) {
                         continue
                     }
@@ -198,7 +226,7 @@ internal object KickHlsParser {
             }
         }
 
-        if (rawCandidates.isEmpty()) return emptyList()
+        val audioUrl = explicitAudioUrl ?: codecAudioUrl
 
         // Uncapped dynamic high-quality sort:
         // (pixelArea desc, frameRate desc, isSource [VIDEO=="chunked"] desc, codecPriority desc, bandwidth desc)
@@ -212,7 +240,7 @@ internal object KickHlsParser {
 
         val usedIds = HashSet<String>()
         val total = sorted.size
-        return sorted.mapIndexed { index, candidate ->
+        val videos = sorted.mapIndexed { index, candidate ->
             val baseSpecLabel = buildBaseQualitySpecLabel(
                 mediaName = candidate.mediaName,
                 height = candidate.height,
@@ -258,6 +286,7 @@ internal object KickHlsParser {
                 bandwidth = candidate.bandwidth
             )
         }
+        return Renditions(videos, audioUrl)
     }
 
     private fun buildBaseQualitySpecLabel(

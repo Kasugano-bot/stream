@@ -10,6 +10,7 @@ import io.github.kasuganobot.stream.core.model.PlayableStream
 import io.github.kasuganobot.stream.core.model.StreamCandidateUrl
 import io.github.kasuganobot.stream.core.model.StreamFormat
 import io.github.kasuganobot.stream.core.model.StreamLine
+import io.github.kasuganobot.stream.core.model.StreamQuality
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import io.github.kasuganobot.stream.core.network.useCancellable
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
@@ -668,7 +669,8 @@ class KickExtractor(
                 url = playbackUrl,
                 acceptHeader = "application/vnd.apple.mpegurl, application/x-mpegURL, */*"
             )
-            val variants = KickHlsParser.parseMasterPlaylist(masterPlaylist, playbackUrl)
+            val renditions = KickHlsParser.parseRenditions(masterPlaylist, playbackUrl)
+            val variants = renditions.video
             if (variants.isEmpty()) {
                 throw IllegalStateException("未能从 Kick HLS Master 播放列表解析出可用视频流")
             }
@@ -684,6 +686,9 @@ class KickExtractor(
                 variants.first()
             }
 
+            val audioQuality = renditions.audioUrl?.let { StreamQuality("audio_only", "仅音频") }
+            val selectedAudio = audioQuality?.takeIf { it.id.equals(preferredQualityId, ignoreCase = true) }
+            val selectedUrl = if (selectedAudio != null) requireNotNull(renditions.audioUrl) else selectedVariant.url
             val awsIvsLine = StreamLine(
                 id = LINE_ID_AWS_IVS,
                 name = "AWS IVS 官方原画线",
@@ -697,20 +702,21 @@ class KickExtractor(
                 realRoomId = channelId.ifBlank { resolvedSlug },
                 qualities = variants.map { it.quality },
                 lines = listOf(awsIvsLine),
-                currentQuality = selectedVariant.quality,
+                currentQuality = selectedAudio ?: selectedVariant.quality,
                 currentLine = awsIvsLine,
-                url = selectedVariant.url,
+                url = selectedUrl,
                 candidateUrls = listOf(
                     StreamCandidateUrl(
                         line = awsIvsLine,
-                        url = selectedVariant.url,
+                        url = selectedUrl,
                         format = StreamFormat.HLS,
                         headers = streamHeaders
                     )
                 ),
                 headers = streamHeaders,
                 format = StreamFormat.HLS,
-                expiresAtEpochSec = null
+                expiresAtEpochSec = null,
+                audioOnlyQuality = audioQuality
             )
         }
     }.onFailure { if (it is CancellationException) throw it }

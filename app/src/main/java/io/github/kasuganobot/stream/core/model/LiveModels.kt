@@ -90,7 +90,9 @@ data class StreamQuality(
     val name: String,
     val bitrate: Int = 0,
     val sortOrder: Int = 0
-)
+) {
+    val isAudioOnly: Boolean get() = id.equals("audio_only", ignoreCase = true)
+}
 
 @Serializable
 data class StreamLine(
@@ -126,7 +128,9 @@ data class PlayableStream(
     val candidateUrls: List<StreamCandidateUrl> = emptyList(),
     val headers: Map<String, String> = emptyMap(),
     val format: StreamFormat = if (url.contains(".m3u8", ignoreCase = true)) StreamFormat.HLS else StreamFormat.FLV,
-    val expiresAtEpochSec: Long? = null
+    val expiresAtEpochSec: Long? = null,
+    /** Separate from video quality ranking on platforms which expose an optional audio playlist. */
+    val audioOnlyQuality: StreamQuality? = null
 )
 
 @Serializable
@@ -211,7 +215,8 @@ data class AppPreferences(
     val githubOwner: String = "Kasugano-bot",
     val githubRepo: String = "stream",
     val githubToken: String = "",
-    val danmakuConfig: DanmakuConfig = DanmakuConfig()
+    val danmakuConfig: DanmakuConfig = DanmakuConfig(),
+    val danmakuFilters: DanmakuFilters = DanmakuFilters()
 )
 
 @Serializable

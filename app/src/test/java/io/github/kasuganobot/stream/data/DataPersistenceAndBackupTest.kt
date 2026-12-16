@@ -5,7 +5,12 @@ import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.edit
 import io.github.kasuganobot.stream.core.model.AppPreferences
 import io.github.kasuganobot.stream.core.model.DanmakuConfig
+import io.github.kasuganobot.stream.core.model.DanmakuFilters
 import io.github.kasuganobot.stream.core.model.DecodeMode
+import io.github.kasuganobot.stream.core.model.MutedNickname
+import io.github.kasuganobot.stream.core.model.FollowGroupEdit
+import io.github.kasuganobot.stream.core.model.FollowGroups
+import io.github.kasuganobot.stream.core.model.followKey
 import io.github.kasuganobot.stream.core.model.LiveCategory
 import io.github.kasuganobot.stream.core.model.LiveCategoryGroup
 import io.github.kasuganobot.stream.core.model.LiveRoom
@@ -346,7 +351,8 @@ class DataPersistenceAndBackupTest {
 
         val sourceBackupManager = BackupManager(sourcePrefs, sourceLib)
         val exportedJson = sourceBackupManager.exportBackupJson()
-        assertTrue(exportedJson.contains("\"schemaVersion\": 1"))
+        assertTrue(exportedJson.contains("\"schemaVersion\": 2"))
+        assertFalse(exportedJson.contains("ghp_backup_token"))
         assertTrue(exportedJson.contains("\"AMOLED\""))
 
         // Import into completely fresh repositories
@@ -361,13 +367,193 @@ class DataPersistenceAndBackupTest {
         // 2 followed rooms + 1 favorite category + 2 watch history entries = 5
         assertEquals(5, importResult.getOrThrow())
 
-        assertEquals(customPrefs, targetPrefs.preferencesFlow.value)
+        assertEquals(customPrefs.copy(githubToken = ""), targetPrefs.preferencesFlow.value)
         assertEquals(2, targetLib.followedRooms.value.size)
         assertEquals("21452505", targetLib.followedRooms.value.first().roomId)
         assertTrue(targetLib.followedRooms.value.first().isPinned)
         assertEquals(listOf(cat1), targetLib.favoriteCategories.value)
         assertEquals(listOf("21452505", "lpl"), targetLib.watchHistory.value.map { it.roomId })
         assertEquals(listOf("英雄联盟"), targetLib.searchHistory.value)
+    }
+
+    @Test
+    fun `groups isolate platforms and survive status pin and alias changes but not unfollow`() = runBlocking {
+        val library = createLibraryRepo("group_update.preferences_pb")
+        library.awaitLoaded()
+        val twitch = LiveRoom(Platform.TWITCH, "AbC", "100", "Music", streamerName = "T")
+        val kick = twitch.copy(platform = Platform.KICK, streamerName = "K")
+        val rooms = listOf(twitch, kick)
+        rooms.forEach { library.toggleFollow(it) }
+        library.editFollowGroups(FollowGroupEdit.Save(null, "  Music  ", setOf(twitch.followKey, "unknown")))
+        val group = library.followGroups.value.single()
+        assertEquals("Music", group.name)
+        assertEquals(setOf("twitch:abc"), group.roomKeys)
+        assertEquals(listOf(kick), FollowGroups.select(rooms, listOf(group), FollowGroups.UNGROUPED))
+        assertEquals(listOf(twitch), FollowGroups.select(rooms, listOf(group), group.id))
+        assertEquals(rooms, FollowGroups.select(rooms, listOf(group), "deleted"))
+        assertTrue(runCatching {
+            library.editFollowGroups(FollowGroupEdit.Save(null, "muSiC", emptySet()))
+        }.isFailure)
+        library.editFollowGroups(FollowGroupEdit.Save(null, "常听", setOf(twitch.followKey, kick.followKey)))
+        library.togglePin(Platform.TWITCH, "abc")
+        library.updateRefreshedRooms(listOf(twitch.copy(roomId = "100", title = "New")))
+        assertTrue(library.followedRooms.value.first().isPinned)
+        assertEquals("New", library.followedRooms.value.first().title)
+        assertEquals(2, library.followGroups.value.count { twitch.followKey in it.roomKeys })
+        library.editFollowGroups(FollowGroupEdit.Assign(twitch.followKey, setOf(group.id)))
+        assertEquals(setOf(kick.followKey), library.followGroups.value.last().roomKeys)
+        library.editFollowGroups(FollowGroupEdit.Save(group.id, "新名字", group.roomKeys))
+        assertEquals(group.id, library.followGroups.value.first().id)
+        library.editFollowGroups(FollowGroupEdit.Delete(group.id))
+        assertEquals(2, library.followedRooms.value.size)
+        library.toggleFollow(twitch.copy(roomId = "100"))
+        library.toggleFollow(kick)
+        library.updateRefreshedRooms(rooms)
+        assertTrue(library.followedRooms.value.isEmpty())
+        assertTrue(library.followGroups.value.single().roomKeys.isEmpty())
+    }
+
+    @Test
+    fun `backup transfers groups by room key and keeps local credentials out of imports and exports`() = runBlocking {
+        val source = createLibraryRepo("group_export.preferences_pb")
+        val prefs = createPrefsRepo("group_source.preferences_pb")
+        val target = createLibraryRepo("group_import.preferences_pb")
+        val local = createPrefsRepo("group_local.preferences_pb")
+        source.awaitLoaded()
+        prefs.awaitLoaded()
+        target.awaitLoaded()
+        local.awaitLoaded()
+        val rules = DanmakuFilters(
+            keywords = listOf("BlockMe"), nicknames = listOf(MutedNickname("One", Platform.TWITCH)), hideSystem = true
+        )
+        prefs.updatePreferences { it.copy(githubToken = "source-only-token", danmakuFilters = rules) }
+        val room = LiveRoom(Platform.HUYA, "music", "123", "Concert", streamerName = "Artist",
+            extraData = mapOf("wsToken" to "chat-secret", "wsUrls" to "chat-endpoint", "id" to "123"))
+        source.toggleFollow(room)
+        source.editFollowGroups(FollowGroupEdit.Save(null, "音乐", setOf(room.followKey)))
+        source.recordWatch(room)
+        val exported = BackupManager(prefs, source).exportBackupJson()
+        assertFalse("source-only-token" in exported || "chat-secret" in exported || "chat-endpoint" in exported)
+        local.updatePreferences { it.copy(githubToken = "on-device", githubRepo = "private") }
+        val manager = BackupManager(local, target)
+        assertEquals(2, manager.importBackupJson(exported).getOrThrow())
+        assertEquals(source.followGroups.value, target.followGroups.value)
+        assertEquals(rules, local.preferencesFlow.value.danmakuFilters)
+        assertEquals(mapOf("id" to "123"), target.followedRooms.value.single().extraData)
+        assertEquals(mapOf("id" to "123"), target.watchHistory.value.single().extraData)
+        val legacy = """{"schemaVersion":1,"preferences":{"githubToken":"from-file"},
+          "followedRooms":[{"platform":"HUYA","roomId":"123","streamerName":"Artist","title":"live"}]}"""
+        assertEquals(1, manager.importBackupJson(legacy).getOrThrow())
+        assertEquals(1, target.watchHistory.value.size)
+        assertEquals(rules, local.preferencesFlow.value.danmakuFilters)
+        assertEquals("on-device", local.preferencesFlow.value.githubToken)
+        assertEquals("private", local.preferencesFlow.value.githubRepo)
+        assertEquals(setOf("huya:123"), target.followGroups.value.single().roomKeys)
+        assertTrue(manager.importBackupJson(exported.replace("BlockMe", "x".repeat(65))).isFailure)
+        assertEquals("123", target.followedRooms.value.single().roomId)
+        target.togglePin(Platform.HUYA, "123")
+        assertTrue(manager.importBackupJson(exported, merge = true).getOrThrow() > 0)
+        assertEquals(1, target.followedRooms.value.size)
+        assertTrue(target.followedRooms.value.single().isPinned)
+        assertEquals(setOf("huya:music"), target.followGroups.value.single().roomKeys)
+        assertTrue(manager.importBackupJson(exported.replace("音乐", "未分组")).isFailure)
+        assertEquals("音乐", target.followGroups.value.single().name)
+        assertTrue(manager.importBackupJson("""{"schemaVersion":2}""").isFailure)
+        assertEquals(1, target.followedRooms.value.size)
+    }
+
+    @Test
+    fun previewIsReadOnlyAndRepeatedMergesKeepLocalSettingsMembershipAndFilters() = runBlocking {
+        val prefs = createPrefsRepo("merge_prefs.preferences_pb")
+        val lib = createLibraryRepo("merge_lib.preferences_pb")
+        prefs.awaitLoaded()
+        lib.awaitLoaded()
+        val room = LiveRoom(Platform.BILIBILI, "100", title = "A", streamerName = "Local")
+        lib.toggleFollow(room)
+        lib.editFollowGroups(FollowGroupEdit.Save(null, "游戏", setOf(room.followKey)))
+        val original = DanmakuFilters(enabled = false, keywords = listOf("Local", "SAME"), hideSystem = true)
+        prefs.updatePreferences { it.copy(dynamicColor = false, danmakuFilters = original) }
+        val manager = BackupManager(prefs, lib)
+        val json = """{
+            "schemaVersion":2,
+            "preferences":{"dynamicColor":true,"danmakuFilters":{"keywords":["same","Other"],"hideSuperChat":true}},
+            "followedRooms":[{"platform":"HUYA","roomId":"10","streamerName":"B","title":"live"}],
+            "followGroups":[{"id":"g","name":"游戏","roomKeys":["huya:10"]}]
+        }"""
+        val preview = manager.prepareBackupJson(json)
+        assertEquals(1, preview.followedCount)
+        assertEquals(1, preview.groupCount)
+        assertEquals(2, preview.keywordCount)
+        assertEquals(null, preview.searchCount)
+        assertEquals(original, prefs.preferencesFlow.value.danmakuFilters)
+        assertEquals(setOf(room.followKey), lib.followGroups.value.single().roomKeys)
+        repeat(2) { assertEquals(2, manager.restore(preview, merge = true).getOrThrow()) }
+        assertEquals(setOf(room.followKey, "huya:10"), lib.followGroups.value.single().roomKeys)
+        assertFalse(prefs.preferencesFlow.value.dynamicColor)
+        assertEquals(
+            original.copy(keywords = listOf("Local", "SAME", "Other"), hideSuperChat = true),
+            prefs.preferencesFlow.value.danmakuFilters
+        )
+        // Old files don't carry filters. Missing history and follows must not become empty lists.
+        assertEquals(0, manager.importBackupJson("""{"preferences":{"dynamicColor":true}}""").getOrThrow())
+        assertTrue(prefs.preferencesFlow.value.dynamicColor)
+        assertEquals(3, prefs.preferencesFlow.value.danmakuFilters.keywords.size)
+        assertEquals(2, lib.followedRooms.value.size)
+        assertEquals(1, manager.restore(preview, merge = false).getOrThrow())
+        assertEquals(listOf("same", "Other"), prefs.preferencesFlow.value.danmakuFilters.keywords)
+        assertEquals(setOf("huya:10"), lib.followGroups.value.single().roomKeys)
+    }
+
+    @Test
+    fun mergePrioritizesLocalRecentItemsAndReplaceHonorsEmptyLists() = runBlocking {
+        val prefs = createPrefsRepo("recent_prefs.preferences_pb")
+        val lib = createLibraryRepo("recent_lib.preferences_pb")
+        prefs.awaitLoaded()
+        lib.awaitLoaded()
+        val room = LiveRoom(Platform.TWITCH, "local", title = "Live", streamerName = "Local")
+        lib.recordWatch(room)
+        lib.addSearchQuery("recent")
+        val manager = BackupManager(prefs, lib)
+        val histories = (1..101).joinToString(",") {
+            """{"platform":"TWITCH","roomId":"m$it","streamerName":"A","title":"Test"}"""
+        }
+        val searches = (1..22).joinToString(",") { "\"q$it\"" }
+        val json = """{"watchHistory":[$histories],"searchHistory":[$searches]}"""
+        repeat(2) { assertEquals(100, manager.importBackupJson(json, merge = true).getOrThrow()) }
+        assertEquals("recent", lib.searchHistory.value.first())
+        assertEquals(20, lib.searchHistory.value.size)
+        assertEquals("local", lib.watchHistory.value.first().roomId)
+        assertEquals(100, lib.watchHistory.value.size)
+        assertEquals(0, manager.importBackupJson("""{"searchHistory":[]}""", merge = false).getOrThrow())
+        assertTrue(lib.searchHistory.value.isEmpty())
+        assertEquals(100, lib.watchHistory.value.size)
+    }
+
+    @Test
+    fun backupLimitsAndInvalidFieldsAreRejectedBeforeChangingTheLibrary() = runBlocking {
+        val prefs = createPrefsRepo("limit_prefs.preferences_pb")
+        val lib = createLibraryRepo("limit_lib.preferences_pb")
+        prefs.awaitLoaded()
+        lib.awaitLoaded()
+        val rules = DanmakuFilters(keywords = (1..DanmakuFilters.MAX_RULES).map { "Rule$it" })
+        prefs.updatePreferences { it.copy(danmakuFilters = rules) }
+        lib.toggleFollow(LiveRoom(Platform.HUYA, "123", title = "A", streamerName = "A"))
+        val manager = BackupManager(prefs, lib)
+        val extra = """{"preferences":{"danmakuFilters":{"keywords":["new"]}},
+            "followedRooms":[{"platform":"HUYA","roomId":"456","streamerName":"B","title":"live"}]}"""
+        assertTrue(manager.importBackupJson(extra, merge = true).isFailure)
+        assertEquals(rules, rules.mergedWith(rules))
+        assertEquals(rules, prefs.preferencesFlow.value.danmakuFilters)
+        for (bad in listOf(
+            """{"appName":"Other","followedRooms":[]}""",
+            """{"followedRooms":null}""",
+            """{"schemaVersion":0,"followedRooms":[]}""",
+            """{"followGroups":[]}""",
+            """{"preferences":{"danmakuFilters":null}}"""
+        )) assertTrue(manager.importBackupJson(bad).isFailure)
+        assertEquals("123", lib.followedRooms.value.single().roomId)
+        assertEquals(extra, BackupManager.readBounded(extra.reader()))
+        assertTrue(runCatching { BackupManager.readBounded("x".repeat(8 * 1024 * 1024 + 1).reader()) }.isFailure)
     }
 
     @Test

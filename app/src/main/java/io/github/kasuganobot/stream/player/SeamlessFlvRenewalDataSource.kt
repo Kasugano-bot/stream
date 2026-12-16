@@ -58,13 +58,13 @@ class SeamlessFlvRenewalDataSource(
     private val callFactory: Call.Factory,
     initialStream: PlayableStream,
     private val onRenewStream: (suspend () -> PlayableStream?)? = null,
-    enableAvSync: Boolean = false,
+    private val enableAvSync: Boolean = false,
     private val inPlaceRecoveryActive: AtomicBoolean? = null,
     private val clockMs: () -> Long = DEFAULT_WALL_CLOCK_MS,
     private val isCancelled: (() -> Boolean)? = null,
     private val shouldSuppressRecovery: (() -> Boolean)? = null,
     private val onNetworkBytesRead: ((Int) -> Unit)? = null,
-    flvTelemetryCounters: FlvTelemetryCounters? = null,
+    private val flvTelemetryCounters: FlvTelemetryCounters? = null,
     private val sourceGeneration: Long = 0L,
     private val onSplicerReady: FlvSplicerReadyCallback? = null,
     private val onFlvHeaderEmitted: FlvHeaderTapCallback? = null,
@@ -191,7 +191,9 @@ class SeamlessFlvRenewalDataSource(
     private val elapsedClockMs: () -> Long =
         if (clockMs === DEFAULT_WALL_CLOCK_MS) DEFAULT_MONOTONIC_CLOCK_MS else clockMs
 
-    private val splicer = FlvTagSplicer(
+    private var splicer = createSplicer()
+
+    private fun createSplicer() = FlvTagSplicer(
         enableAvSync = enableAvSync,
         telemetryCounters = flvTelemetryCounters,
         onHeaderEmitted = onFlvHeaderEmitted?.let { cb ->
@@ -256,6 +258,10 @@ class SeamlessFlvRenewalDataSource(
         if (sourceJob?.isCancelled == true || Thread.currentThread().isInterrupted || isCancelled?.invoke() == true) {
             throw InterruptedIOException("Loader thread interrupted before open")
         }
+        // A track reselection can close and reopen the same DataSource at byte zero.
+        // Its extractor expects a fresh FLV header. Only in-place upstream renewals
+        // within one open() may share the timeline and discard duplicate headers.
+        if (closed) splicer = createSplicer()
         closed = false
         inPlaceRecoveryActive?.set(false)
         consecutiveRenewFailures = 0

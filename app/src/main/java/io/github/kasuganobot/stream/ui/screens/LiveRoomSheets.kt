@@ -58,6 +58,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.kasuganobot.stream.core.model.DanmakuConfig
+import io.github.kasuganobot.stream.core.model.DanmakuFilters
 import io.github.kasuganobot.stream.core.model.DecodeMode
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.PlayableStream
@@ -121,14 +122,15 @@ fun QualitySelectorSheet(
     onDismiss: () -> Unit,
     bridge: StreamUiBridge? = null,
     platform: Platform? = stream?.platform,
-    onRequestRelogin: (() -> Unit)? = null
+    onRequestRelogin: (() -> Unit)? = null,
+    allowAudioOnly: Boolean = true
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val configuration = LocalConfiguration.current
     val maxListHeightDp = SelectorSheetScrollLogic.computeMaxListHeightDp(configuration.screenHeightDp)
     val isCompactWidth = configuration.screenWidthDp < 380
     val isCompactHeight = configuration.screenHeightDp < 480
-    val qualities = stream?.qualities.orEmpty()
+    val qualities = stream?.qualities.orEmpty().filter { allowAudioOnly || !it.isAudioOnly }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -569,6 +571,8 @@ private val AreaPresets = listOf(
 @Composable
 fun DanmakuConfigSheet(
     config: DanmakuConfig,
+    filters: DanmakuFilters,
+    onOpenFilters: () -> Unit,
     onUpdateConfig: ((DanmakuConfig) -> DanmakuConfig) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -613,6 +617,8 @@ fun DanmakuConfigSheet(
             }
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+
+            DanmakuFilterButton(filters, onOpenFilters)
 
             // 1. 显示区域 (Area Fraction): Presets 1/4, 1/2, 3/4, 全屏 + 10%–100% Slider
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -797,6 +803,9 @@ private fun DanmakuSliderRow(
 @Composable
 fun PlayerMoreSheet(
     liveState: LiveRoomUiState,
+    backgroundPlay: Boolean,
+    onSetBackgroundPlay: (Boolean) -> Unit,
+    onSetListenOnly: (Boolean) -> Unit,
     onSelectAspectMode: (VideoAspectMode) -> Unit,
     onSelectDecodeMode: (DecodeMode) -> Unit,
     onSetSleepTimer: (Int?) -> Unit,
@@ -823,90 +832,116 @@ fun PlayerMoreSheet(
                 fontWeight = FontWeight.Bold
             )
 
-            // 1. 画面比例 (5 modes)
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.AspectRatio,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Text(
-                        text = "画面比例",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold
+            Column {
+                if (liveState.canToggleListening) {
+                    val listenHint = when {
+                        liveState.stream?.currentQuality?.isAudioOnly == true -> "正在使用独立音频流，关闭可恢复视频画质"
+                        liveState.videoTrackDisabled -> "已停用视频解码，仍接收原直播流"
+                        liveState.dedicatedAudio != null -> "优先使用独立音频流，减少流量消耗"
+                        else -> "停用视频解码，仍接收原直播流，不影响正在进行的录像"
+                    }
+                    SettingsSwitchRow(
+                        title = "只听声音",
+                        subtitle = listenHint,
+                        checked = liveState.isListening,
+                        onCheckedChange = onSetListenOnly
                     )
                 }
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    VideoAspectMode.entries.forEach { mode ->
-                        ExpressiveMorphChip(
-                            selected = liveState.aspectMode == mode,
-                            label = mode.displayName,
-                            onClick = { onSelectAspectMode(mode) }
+                SettingsSwitchRow(
+                    title = "后台播放",
+                    subtitle = "离开应用或锁屏后继续播放，适用于所有直播间",
+                    checked = backgroundPlay,
+                    onCheckedChange = onSetBackgroundPlay
+                )
+            }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+
+            if (!liveState.isListening) {
+                // 1. 画面比例 (5 modes)
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.AspectRatio,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "画面比例",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        VideoAspectMode.entries.forEach { mode ->
+                            ExpressiveMorphChip(
+                                selected = liveState.aspectMode == mode,
+                                label = mode.displayName,
+                                onClick = { onSelectAspectMode(mode) }
+                            )
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+
+                // 2. 解码模式 & 当前激活解码器信息
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Memory,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "视频解码引擎",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        DecodeMode.entries.forEach { mode ->
+                            ExpressiveMorphChip(
+                                selected = liveState.decodeMode == mode,
+                                label = mode.displayName,
+                                onClick = { onSelectDecodeMode(mode) }
+                            )
+                        }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        val (vw, vh) = liveState.videoSize
+                        val resText = if (vw > 0 && vh > 0) "${vw}×${vh}" else "自适应"
+                        val decText = liveState.activeVideoDecoderName.ifBlank { liveState.decoderBadgeLabel }
+                        Text(
+                            text = "当前解码器: $decText  ·  分辨率: $resText  ·  封装: ${liveState.stream?.format?.name ?: "AUTO"}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
                         )
                     }
                 }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
             }
-
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
-
-            // 2. 解码模式 & 当前激活解码器信息
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.Memory,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Text(
-                        text = "视频解码引擎",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    DecodeMode.entries.forEach { mode ->
-                        ExpressiveMorphChip(
-                            selected = liveState.decodeMode == mode,
-                            label = mode.displayName,
-                            onClick = { onSelectDecodeMode(mode) }
-                        )
-                    }
-                }
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainer,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    val (vw, vh) = liveState.videoSize
-                    val resText = if (vw > 0 && vh > 0) "${vw}×${vh}" else "自适应"
-                    val decText = liveState.activeVideoDecoderName.ifBlank { liveState.decoderBadgeLabel }
-                    Text(
-                        text = "当前解码器: $decText  ·  分辨率: $resText  ·  封装: ${liveState.stream?.format?.name ?: "AUTO"}",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
-                    )
-                }
-            }
-
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
 
             // 3. 定时关闭 (Sleep Timer)
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {

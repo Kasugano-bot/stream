@@ -14,6 +14,8 @@ import io.github.kasuganobot.stream.core.model.PlatformAuthHealth
 import io.github.kasuganobot.stream.core.model.PlatformAuthStatus
 import io.github.kasuganobot.stream.core.model.PlayableStream
 import io.github.kasuganobot.stream.core.model.RecordingState
+import io.github.kasuganobot.stream.core.model.StreamLine
+import io.github.kasuganobot.stream.core.model.StreamQuality
 import io.github.kasuganobot.stream.core.model.RoomInputParser
 import io.github.kasuganobot.stream.core.model.ThemeModePreference
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
@@ -319,6 +321,41 @@ class PureStreamUiTest {
         assertFalse(PlatformWebLoginHelper.hasAuthenticatedToken(Platform.KICK, "session_token=abc123"))
         assertTrue(PlatformWebLoginHelper.cookieProbeUrlsFor(Platform.TWITCH).isEmpty())
         assertTrue(PlatformWebLoginHelper.cookieProbeUrlsFor(Platform.KICK).isEmpty())
+    }
+
+    @Test
+    fun listeningKeepsPiPOffAndPreservesOriginalQualityAndRecordingSource() {
+        val source = StreamQuality("source", "原画")
+        val low = StreamQuality("low", "流畅")
+        val audio = StreamQuality("audio_only", "仅音频")
+        val line = StreamLine("main", "主线路")
+        val stream = PlayableStream(
+            Platform.TWITCH, "live", "live", listOf(source, low, audio), listOf(line), low, line,
+            "https://example.test/live.m3u8"
+        )
+        val state = LiveRoomUiState(
+            room = LiveRoom(Platform.TWITCH, "live", title = "Music", streamerName = "Test"),
+            stream = stream, isPlaying = true, hasSelectedAudio = true
+        )
+        assertTrue(state.canEnterPiP)
+        assertTrue(state.canToggleListening)
+        assertEquals(audio, state.dedicatedAudio)
+        val separate = stream.copy(platform = Platform.KICK, qualities = listOf(source, low), audioOnlyQuality = audio)
+        assertEquals(audio, state.copy(stream = separate).dedicatedAudio)
+        val local = state.copy(videoTrackDisabled = true)
+        assertTrue(local.isListening)
+        assertFalse(local.canEnterPiP)
+        assertFalse(state.copy(isInPictureInPicture = true).canToggleListening)
+        assertNull(state.copy(recordingState = RecordingState.Recording("test", 0, 0, 0)).dedicatedAudio)
+        assertNull(state.copy(isPlaying = false).dedicatedAudio)
+        assertFalse(state.copy(isPlaying = false, hasSelectedAudio = false).canToggleListening)
+        val native = state.copy(stream = stream.copy(currentQuality = audio), isBuffering = true)
+        assertTrue(native.isListening)
+        assertFalse(native.canEnterPiP)
+        assertEquals(low, native.videoQualityForReturn("low"))
+        assertEquals(source, native.videoQualityForReturn("missing"))
+        assertNull(native.copy(stream = stream.copy(qualities = listOf(audio))).videoQualityForReturn(null))
+        assertFalse(state.copy(isResolvingStream = true).canToggleListening)
     }
 
     @Test

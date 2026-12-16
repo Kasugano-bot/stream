@@ -35,6 +35,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -42,6 +43,7 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.LocalFireDepartment
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PushPin
@@ -760,7 +762,8 @@ fun RoomQuickActionsSheet(
     onDismiss: () -> Unit,
     onEnterRoom: () -> Unit,
     onToggleFollow: () -> Unit,
-    onTogglePin: () -> Unit
+    onTogglePin: () -> Unit,
+    onSetGroups: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     @Suppress("DEPRECATION")
@@ -774,6 +777,7 @@ fun RoomQuickActionsSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 24.dp),
@@ -904,6 +908,18 @@ fun RoomQuickActionsSheet(
                         Spacer(Modifier.width(6.dp))
                         Text(if (isPinned) "取消置顶" else "置顶主播")
                     }
+                }
+            }
+
+            if (isFollowed && onSetGroups != null) {
+                FilledTonalButton(
+                    onClick = { onDismiss(); onSetGroups() },
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Filled.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("设置关注分组")
                 }
             }
 

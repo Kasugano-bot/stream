@@ -2,11 +2,13 @@ package io.github.kasuganobot.stream.di
 
 import android.content.ComponentCallbacks2
 import android.content.Context
+import android.net.Uri
 import android.graphics.Rect
 import android.os.SystemClock
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.key
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.media3.common.C
@@ -16,6 +18,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import io.github.kasuganobot.stream.BuildConfig
 import io.github.kasuganobot.stream.core.log.AppLog
 import io.github.kasuganobot.stream.core.model.AppPreferences
+import io.github.kasuganobot.stream.core.model.BackupPreview
 import io.github.kasuganobot.stream.core.model.DanmakuConfig
 import io.github.kasuganobot.stream.core.model.DanmakuEvent
 import io.github.kasuganobot.stream.core.model.DanmakuMessage
@@ -23,6 +26,8 @@ import io.github.kasuganobot.stream.core.model.DecodeMode
 import io.github.kasuganobot.stream.core.model.DirectRoomTarget
 import io.github.kasuganobot.stream.core.model.LiveCategory
 import io.github.kasuganobot.stream.core.model.LiveCategoryGroup
+import io.github.kasuganobot.stream.core.model.FollowGroup
+import io.github.kasuganobot.stream.core.model.FollowGroupEdit
 import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.LiveStatus
 import io.github.kasuganobot.stream.core.model.Platform
@@ -41,6 +46,7 @@ import io.github.kasuganobot.stream.core.platform.LivePlatformRegistry
 import io.github.kasuganobot.stream.core.platform.QrLoginCapable
 import io.github.kasuganobot.stream.core.platform.QrLoginSession
 import io.github.kasuganobot.stream.core.platform.QrPollStatus
+import io.github.kasuganobot.stream.danmaku.DanmakuFilter
 import io.github.kasuganobot.stream.danmaku.DanmakuStage
 import io.github.kasuganobot.stream.data.AppPreferencesRepository
 import io.github.kasuganobot.stream.data.BackupManager
@@ -145,6 +151,7 @@ class RealStreamUiBridge(
     override val platformCookies: StateFlow<Map<Platform, String>> = prefsRepo.cookiesFlow
     override val platformAuthHealth: StateFlow<Map<Platform, PlatformAuthHealth>> = prefsRepo.authHealthFlow
     override val followedRooms: StateFlow<List<LiveRoom>> = libraryRepo.followedRooms
+    override val followGroups: StateFlow<List<FollowGroup>> = libraryRepo.followGroups
     override val favoriteCategories: StateFlow<List<LiveCategory>> = libraryRepo.favoriteCategories
     override val watchHistory: StateFlow<List<LiveRoom>> = libraryRepo.watchHistory
     override val searchHistory: StateFlow<List<String>> = libraryRepo.searchHistory
@@ -164,6 +171,7 @@ class RealStreamUiBridge(
     private val _isCinemaVideoOnly = MutableStateFlow(false)
     private val _isDanmakuActivelyAnimating = MutableStateFlow(false)
     private val _activeVideoFps = MutableStateFlow(0f)
+    private var lastVideoQualityId: String? = null
 
     private val _videoBoundsInWindow = MutableStateFlow<Rect?>(null)
     override val videoBoundsInWindow: StateFlow<Rect?> = _videoBoundsInWindow.asStateFlow()
@@ -179,6 +187,8 @@ class RealStreamUiBridge(
 
     private val danmakuConfigFlow: Flow<DanmakuConfig> =
         prefsRepo.preferencesFlow.map { it.danmakuConfig }.distinctUntilChanged()
+
+    private val danmakuFiltersFlow = prefsRepo.preferencesFlow.map { it.danmakuFilters }.distinctUntilChanged()
 
     private val isInPiPFlow: Flow<Boolean> =
         _liveRoomState.map { it.isInPictureInPicture }.distinctUntilChanged()
@@ -321,7 +331,9 @@ class RealStreamUiBridge(
                 controller = playerController,
                 modifier = Modifier.fillMaxSize()
             )
-            if (!isInPiP) {
+            // Drop already flying sprites on a rule change without touching the video surface.
+            val filters by danmakuFiltersFlow.collectAsState(initial = preferences.value.danmakuFilters)
+            if (!isInPiP) key(filters) {
                 DanmakuStage(
                     messages = incomingDanmakuFlow,
                     config = danmakuConfig,
@@ -412,8 +424,14 @@ class RealStreamUiBridge(
             }
         }
         appScope.launch {
+            playerController.videoTrackDisabled.collect { disabled ->
+                _liveRoomState.update { it.copy(videoTrackDisabled = disabled) }
+            }
+        }
+        appScope.launch {
             playerController.currentStream.collect { activeStream ->
                 if (activeStream != null) {
+                    if (!activeStream.currentQuality.isAudioOnly) lastVideoQualityId = activeStream.currentQuality.id
                     _liveRoomState.update { state ->
                         if (state.room != null) state.copy(stream = activeStream) else state
                     }
@@ -432,10 +450,10 @@ class RealStreamUiBridge(
         appScope.launch {
             playerController.exoPlayer.collectLatest { exo ->
                 if (exo == null) return@collectLatest
-                updateVideoFpsFromTracks(exo.currentTracks)
+                updateSelectedTracks(exo.currentTracks)
                 val listener = object : Player.Listener {
                     override fun onTracksChanged(tracks: Tracks) {
-                        updateVideoFpsFromTracks(tracks)
+                        updateSelectedTracks(tracks)
                     }
                 }
                 exo.addListener(listener)
@@ -896,6 +914,10 @@ class RealStreamUiBridge(
         }
     }
 
+    override suspend fun editFollowGroups(edit: FollowGroupEdit) {
+        libraryRepo.editFollowGroups(edit)
+    }
+
     override fun togglePinRoom(platform: Platform, roomId: String) {
         appScope.launch {
             val nowPinned = libraryRepo.togglePin(platform, roomId)
@@ -979,6 +1001,7 @@ class RealStreamUiBridge(
             streamRecorder.resetState()
         }
         playerController.stop()
+        lastVideoQualityId = null
 
         val placeholder = initialRoom ?: LiveRoom(
             platform = platform,
@@ -1147,7 +1170,8 @@ class RealStreamUiBridge(
         preferredQualityId: String?,
         preferredLineId: String?,
         applyRankPreference: Boolean = false,
-        token: Long = activeRoomSessionToken
+        token: Long = activeRoomSessionToken,
+        requestingAudio: Boolean = false
     ) {
         if (token != activeRoomSessionToken) return
         streamResolveJob?.cancel()
@@ -1191,7 +1215,7 @@ class RealStreamUiBridge(
                 val initial = streamResult.getOrNull()
                 if (initial != null && initial.qualities.size > 1) {
                     val videoQualities = initial.qualities
-                        .filterNot { it.id.equals("audio_only", ignoreCase = true) }
+                        .filterNot { it.isAudioOnly }
                         .ifEmpty { initial.qualities }
                     val chosenQuality = videoQualities[rank.coerceAtMost(videoQualities.lastIndex)]
                     if (chosenQuality.id != initial.currentQuality.id) {
@@ -1211,6 +1235,18 @@ class RealStreamUiBridge(
             }
 
             if (token != activeRoomSessionToken || _liveRoomState.value.room == null) return@launch
+
+            if (requestingAudio) {
+                val state = _liveRoomState.value
+                val nativeAvailable = streamResult.getOrNull()?.currentQuality?.isAudioOnly == true
+                if (streamRecorder.isRecording || !state.isPlaying || !nativeAvailable && state.hasSelectedAudio) {
+                    // The old source stays alive throughout resolution. Keep it if the
+                    // variant disappeared, the viewer paused or a recording just started.
+                    if (state.hasSelectedAudio) playerController.setVideoTrackDisabled(true)
+                    _liveRoomState.update { it.copy(isResolvingStream = false) }
+                    return@launch
+                }
+            }
 
             streamResult.fold(
                 onSuccess = { playable ->
@@ -1265,9 +1301,22 @@ class RealStreamUiBridge(
 
         danmakuSessionJob = appScope.launch {
             val chatLock = Any()
+            var filter = DanmakuFilter(preferences.value.danmakuFilters, room.platform)
             val chatDeque = ArrayDeque<DanmakuMessage>(CHAT_HISTORY_CAPACITY + 1)
             for (existing in _liveChatMessages.value.takeLast(CHAT_HISTORY_CAPACITY)) {
-                chatDeque.addLast(existing)
+                if (!filter.blocks(existing)) chatDeque.addLast(existing)
+            }
+            // Both collectors run on the same main dispatcher. Re-filter retained chat
+            // even when the room is quiet, without reconnecting or polling.
+            launch {
+                danmakuFiltersFlow.collect { rules ->
+                    if (token != activeRoomSessionToken) return@collect
+                    filter = DanmakuFilter(rules, room.platform)
+                    synchronized(chatLock) {
+                        chatDeque.removeAll(filter::blocks)
+                        _liveChatMessages.value = chatDeque.toList()
+                    }
+                }
             }
             val chatFlushSignal = Channel<Unit>(Channel.CONFLATED)
             var lastPopularityUpdateAtMs = 0L
@@ -1319,9 +1368,12 @@ class RealStreamUiBridge(
                             }
                         }
                         is DanmakuEvent.Message -> {
+                            if (filter.blocks(event.message)) return@collect
                             // 0ms immediate delivery to 120Hz DanmakuStage Canvas
-                            _danmakuBus.tryEmit(event.message)
-                            notifyAutoInferredDanmakuFlight()
+                            if (!_liveRoomState.value.isListening) {
+                                _danmakuBus.tryEmit(event.message)
+                                notifyAutoInferredDanmakuFlight()
+                            }
 
                             // Decoupled 200-capacity ring buffer + conflated wakeup for chat UI panel
                             synchronized(chatLock) {
@@ -1395,6 +1447,7 @@ class RealStreamUiBridge(
             streamRecorder.resetState()
         }
         playerController.stop()
+        lastVideoQualityId = null
         danmakuFlightExpiryJob?.cancel()
         danmakuFlightExpiryJob = null
         explicitDanmakuWorkReported = false
@@ -1408,7 +1461,18 @@ class RealStreamUiBridge(
     }
 
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-    private fun updateVideoFpsFromTracks(tracks: Tracks) {
+    private fun updateSelectedTracks(tracks: Tracks) {
+        val audio = tracks.isTypeSelected(C.TRACK_TYPE_AUDIO)
+        val video = tracks.isTypeSelected(C.TRACK_TYPE_VIDEO)
+        if (!tracks.isEmpty) {
+            AppLog.i("Player", "Selected tracks: audio=$audio video=$video")
+            if (playerController.videoTrackDisabled.value && !audio && tracks.containsType(C.TRACK_TYPE_VIDEO)) {
+                // A renewed line lost its audio track. Don't leave the viewer with a silent blank player.
+                playerController.setVideoTrackDisabled(false)
+            }
+        }
+        _liveRoomState.update { if (it.hasSelectedAudio == audio) it else it.copy(hasSelectedAudio = audio) }
+        if (!video) _activeVideoFps.value = 0f
         var detectedFps = 0f
         for (group in tracks.groups) {
             if (group.type == C.TRACK_TYPE_VIDEO && group.isSelected) {
@@ -1550,7 +1614,26 @@ class RealStreamUiBridge(
         }
     }
 
+    override fun setListenOnly(enabled: Boolean) {
+        val state = _liveRoomState.value
+        val current = state.stream ?: return
+        if (!state.canToggleListening || enabled == state.isListening) return
+        when {
+            enabled -> {
+                val dedicated = state.dedicatedAudio
+                if (dedicated != null && !streamRecorder.isRecording) selectQuality(dedicated)
+                else if (state.hasSelectedAudio) playerController.setVideoTrackDisabled(true)
+            }
+            current.currentQuality.isAudioOnly -> {
+                val video = state.videoQualityForReturn(lastVideoQualityId)
+                if (video != null) selectQuality(video) else reloadStreamInternal(upgradeToPreferredQuality = true)
+            }
+            else -> playerController.setVideoTrackDisabled(false)
+        }
+    }
+
     override fun selectQuality(quality: StreamQuality) {
+        if (quality.isAudioOnly && streamRecorder.isRecording) return
         val token = activeRoomSessionToken
         val currentRoom = _liveRoomState.value.room ?: return
         val currentStream = _liveRoomState.value.stream
@@ -1558,7 +1641,8 @@ class RealStreamUiBridge(
             room = currentRoom,
             preferredQualityId = quality.id,
             preferredLineId = currentStream?.currentLine?.id,
-            token = token
+            token = token,
+            requestingAudio = quality.isAudioOnly && currentStream?.currentQuality?.isAudioOnly == false
         )
     }
 
@@ -1647,6 +1731,7 @@ class RealStreamUiBridge(
                 }
             }
         } else {
+            if (stream.currentQuality.isAudioOnly) return
             val extractor = registry.get(room.platform)
             val targetId = streamTargetRoomId(room)
             streamRecorder.startRecording(
@@ -1665,7 +1750,7 @@ class RealStreamUiBridge(
     }
 
     override fun enterPictureInPicture() {
-        onEnterPiP?.invoke()
+        if (!_liveRoomState.value.isListening) onEnterPiP?.invoke()
     }
 
     override fun updatePreferences(transform: (AppPreferences) -> AppPreferences) {
@@ -1844,10 +1929,12 @@ class RealStreamUiBridge(
         runCatchingSuspend { backupManager.exportBackupJson() }
     }
 
-    override suspend fun importBackupJson(jsonString: String): Result<Int> =
-        withContext(Dispatchers.IO) {
-            backupManager.importBackupJson(jsonString)
-        }
+    override suspend fun previewBackup(uri: Uri): Result<BackupPreview> =
+        backupManager.previewFromUri(appContext, uri)
+
+    override suspend fun restoreBackup(preview: BackupPreview, merge: Boolean): Result<Int> =
+        // Once confirmed, finish the two DataStore writes even if the settings screen closes.
+        appScope.async(Dispatchers.IO) { backupManager.restore(preview, merge) }.await()
 
     override fun checkForUpdate(githubToken: String) {
         silentStartupUpdateCheckActive = false
