@@ -667,6 +667,12 @@ class KickUnitTest {
                 qualityNames
             )
             assertFalse(playable.qualities.any { it.id.contains("audio", ignoreCase = true) })
+            assertTrue(playable.audioOnlyQuality?.isAudioOnly == true)
+            val listening = extractor.resolvePlayableStream("shroud", preferredQualityId = "audio_only").getOrThrow()
+            assertTrue(listening.currentQuality.isAudioOnly)
+            assertTrue(listening.url.endsWith("/audio_only.m3u8"))
+            assertEquals(listening.url, listening.candidateUrls.single().url)
+            assertEquals(playable.qualities, listening.qualities)
             assertFalse(playable.url.contains("subtitle", ignoreCase = true))
             assertEquals(
                 "https://fa723fc1b171.us-west-2.playback.live-video.net/v1/playlist/2160p60_source.m3u8",
@@ -693,6 +699,36 @@ class KickUnitTest {
     // =========================================================================
     // 6. Dynamic Pusher Negotiation, 4001 Key Rotation Self-Healing & Danmaku
     // =========================================================================
+
+    @Test
+    fun audioRenditionsRequireRealAudioAndDoNotPolluteVideoChoices() {
+        val masterUrl = "https://example.org/master.m3u8"
+        val video = """
+            #EXTM3U
+            #EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720,CODECS="avc1.640020,mp4a.40.2"
+            video.m3u8
+            #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subtitles",NAME="English",URI="english.m3u8"
+            #EXT-X-STREAM-INF:BANDWIDTH=10000,VIDEO="subtitles",CODECS="mp4a.40.2"
+            subtitle.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=100000,VIDEO="audio_only",CODECS="avc1.640020,mp4a.40.2"
+            bad.m3u8
+        """.trimIndent()
+        val controls = KickHlsParser.parseRenditions(video, masterUrl)
+        assertNull(controls.audioUrl)
+        assertEquals("https://example.org/video.m3u8", controls.video.single().url)
+        val plain = KickHlsParser.parseRenditions(video + """
+            |
+            |#EXT-X-STREAM-INF:BANDWIDTH=120000,CODECS="mp4a.40.2"
+            |only.m3u8
+        """.trimMargin(), masterUrl)
+        assertEquals("https://example.org/only.m3u8", plain.audioUrl)
+        val named = KickHlsParser.parseRenditions(
+            video + "\n" + """#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio_only",NAME="Audio Only",URI="/audio/index.m3u8"""",
+            masterUrl
+        )
+        assertEquals("https://example.org/audio/index.m3u8", named.audioUrl)
+        assertEquals(controls.video, named.video)
+    }
 
     @Test
     fun `KickDanmakuClient negotiates Pusher key heals on 4001 rotation sends ping polls popularity and cleans emotes`() =

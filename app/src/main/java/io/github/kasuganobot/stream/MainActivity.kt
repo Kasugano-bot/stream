@@ -86,10 +86,7 @@ class MainActivity : ComponentActivity() {
                 .map { it.autoPiP }
                 .distinctUntilChanged()
             val activeVideoFlow = bridge.liveRoomState
-                .map { state ->
-                    val isActivePlayback = state.room != null && (state.isPlaying || state.isBuffering)
-                    isActivePlayback to state.videoSize
-                }
+                .map { state -> state.canEnterPiP to state.videoSize }
                 .distinctUntilChanged()
 
             combine(
@@ -152,8 +149,7 @@ class MainActivity : ComponentActivity() {
         val state = bridge.liveRoomState.value
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S &&
             bridge.preferences.value.autoPiP &&
-            state.room != null &&
-            (state.isPlaying || state.isBuffering)
+            state.canEnterPiP
         ) {
             enterLivePictureInPicture()
         }
@@ -272,6 +268,7 @@ class MainActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             try {
                 val state = bridge.liveRoomState.value
+                if (state.isListening) return
                 val videoRect = bridge.videoBoundsInWindow.value
                 val params = PictureInPictureParams.Builder()
                     .setAspectRatio(buildPiPRational(state.videoSize))

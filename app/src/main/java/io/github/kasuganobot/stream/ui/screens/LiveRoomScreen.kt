@@ -72,6 +72,7 @@ import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.FiberManualRecord
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
+import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.MoreVert
@@ -118,6 +119,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.onLongClick
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
@@ -354,6 +357,7 @@ private enum class ActivePlayerSheet {
     QUALITY,
     LINE,
     DANMAKU,
+    FILTERS,
     MORE
 }
 
@@ -776,7 +780,8 @@ fun LiveRoomScreen(
                 onDismiss = { activeSheet = ActivePlayerSheet.NONE },
                 bridge = bridge,
                 platform = displayRoom.platform,
-                onRequestRelogin = { reloginSheetPlatform = displayRoom.platform }
+                onRequestRelogin = { reloginSheetPlatform = displayRoom.platform },
+                allowAudioOnly = liveState.recordingState !is RecordingState.Recording
             )
         }
         ActivePlayerSheet.LINE -> {
@@ -789,13 +794,24 @@ fun LiveRoomScreen(
         ActivePlayerSheet.DANMAKU -> {
             DanmakuConfigSheet(
                 config = preferences.danmakuConfig,
+                filters = preferences.danmakuFilters,
+                onOpenFilters = { activeSheet = ActivePlayerSheet.FILTERS },
                 onUpdateConfig = { transform -> bridge.updateDanmakuConfig(transform) },
                 onDismiss = { activeSheet = ActivePlayerSheet.NONE }
             )
         }
+        ActivePlayerSheet.FILTERS -> {
+            DanmakuFilterSheet(bridge, displayRoom.platform) { activeSheet = ActivePlayerSheet.NONE }
+        }
         ActivePlayerSheet.MORE -> {
             PlayerMoreSheet(
                 liveState = liveState,
+                backgroundPlay = preferences.backgroundPlay,
+                onSetBackgroundPlay = { value -> bridge.updatePreferences { it.copy(backgroundPlay = value) } },
+                onSetListenOnly = { enabled ->
+                    bridge.setListenOnly(enabled)
+                    activeSheet = ActivePlayerSheet.NONE
+                },
                 onSelectAspectMode = { bridge.setAspectMode(it) },
                 onSelectDecodeMode = { mode ->
                     bridge.setDecodeMode(mode)
@@ -989,8 +1005,8 @@ private fun PlayerViewportWithGesturesAndChrome(
     var currentClockText by remember {
         mutableStateOf(SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date()))
     }
-    LaunchedEffect(controlsVisible, isTouchLocked) {
-        if (controlsVisible && !isTouchLocked) {
+    LaunchedEffect(controlsVisible, isTouchLocked, isFullscreen) {
+        if (isFullscreen && controlsVisible && !isTouchLocked) {
             while (true) {
                 currentClockText = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
                 delay(15_000L)
@@ -1184,7 +1200,16 @@ private fun PlayerViewportWithGesturesAndChrome(
             }
     ) {
         // 1. Underlying Zero-Copy GPU SurfaceTexture Video + 120Hz Danmaku Stage (immediately unmounted on room exit)
-        if (!isExiting) {
+        if (!isExiting && liveState.isListening) {
+            // Unmount both the Surface and the animated overlay. The chat panel remains independent.
+            ListenOnlyPanel(
+                nativeAudio = liveState.stream?.currentQuality?.isAudioOnly == true,
+                showAction = !isTouchLocked && liveState.canToggleListening,
+                showStatus = !liveState.isLoadingRoom && !liveState.isResolvingStream &&
+                    !liveState.isBuffering && liveState.errorMessage == null,
+                onRestore = { bridge.setListenOnly(false) }
+            )
+        } else if (!isExiting) {
             videoAndDanmakuContent(Modifier.fillMaxSize())
         }
 
@@ -1251,7 +1276,9 @@ private fun PlayerViewportWithGesturesAndChrome(
                             Spacer(Modifier.width(4.dp))
                             Text("重试连接")
                         }
-                        if (liveState.decodeMode == DecodeMode.HARDWARE_DEFAULT) {
+                        if (liveState.isListening) {
+                            FilledTonalButton(onClick = { bridge.setListenOnly(false) }) { Text("恢复画面") }
+                        } else if (liveState.decodeMode == DecodeMode.HARDWARE_DEFAULT) {
                             FilledTonalButton(
                                 onClick = onToggleDecodeMode,
                                 shape = RoundedCornerShape(12.dp),
@@ -1494,54 +1521,60 @@ private fun PlayerViewportWithGesturesAndChrome(
                         )
                     }
 
-                    // Active Decoder Pill (硬解 vs 软解 + codec name)
-                    val isSoftware = liveState.isSoftwareDecodingActive || liveState.decodeMode == DecodeMode.SOFTWARE_ONLY
-                    val decoderAccent = if (isSoftware) Color(0xFFFFB74D) else Color(0xFF2EE59D)
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = Color.Black.copy(alpha = 0.55f),
-                        border = BorderStroke(1.dp, decoderAccent.copy(alpha = 0.75f)),
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(999.dp))
-                            .clickable {
+                    if (!liveState.isListening) {
+                        // Active Decoder Pill (硬解 vs 软解 + codec name)
+                        val isSoftware = liveState.isSoftwareDecodingActive || liveState.decodeMode == DecodeMode.SOFTWARE_ONLY
+                        val decoderAccent = if (isSoftware) Color(0xFFFFB74D) else Color(0xFF2EE59D)
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = Color.Black.copy(alpha = 0.55f),
+                            border = BorderStroke(1.dp, decoderAccent.copy(alpha = 0.75f)),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable {
+                                    interactionTick++
+                                    onToggleDecodeMode()
+                                }
+                        ) {
+                            Text(
+                                text = liveState.decoderBadgeLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = decoderAccent,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+
+                    if (liveState.stream?.currentQuality?.isAudioOnly != true) {
+                        // Live Recording Button (● 录像 -> pulsing ● 01:24 · 18.4 MB)
+                        RecordingStatusPill(
+                            recordingState = liveState.recordingState,
+                            onClick = {
                                 interactionTick++
-                                onToggleDecodeMode()
+                                onToggleRecording()
                             }
-                    ) {
-                        Text(
-                            text = liveState.decoderBadgeLabel,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = decoderAccent,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            softWrap = false,
-                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
                         )
                     }
 
-                    // Live Recording Button (● 录像 -> pulsing ● 01:24 · 18.4 MB)
-                    RecordingStatusPill(
-                        recordingState = liveState.recordingState,
-                        onClick = {
-                            interactionTick++
-                            onToggleRecording()
+                    if (!liveState.isListening) {
+                        // PiP Button
+                        IconButton(
+                            onClick = {
+                                interactionTick++
+                                onEnterPiP()
+                            },
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.PictureInPictureAlt,
+                                contentDescription = "开启画中画",
+                                tint = Color.White,
+                                modifier = Modifier.size(19.dp)
+                            )
                         }
-                    )
-
-                    // PiP Button
-                    IconButton(
-                        onClick = {
-                            interactionTick++
-                            onEnterPiP()
-                        },
-                        modifier = Modifier.size(34.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.PictureInPictureAlt,
-                            contentDescription = "开启画中画",
-                            tint = Color.White,
-                            modifier = Modifier.size(19.dp)
-                        )
                     }
 
                     // Fullscreen Live Clock (HH:mm)
@@ -1639,15 +1672,17 @@ private fun PlayerViewportWithGesturesAndChrome(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    // Danmaku Quick Toggle ("弹")
-                    OverlayControlChip(
-                        label = if (danmakuEnabled) "弹 · 开" else "弹 · 关",
-                        highlighted = danmakuEnabled,
-                        onClick = {
-                            interactionTick++
-                            onToggleDanmaku()
-                        }
-                    )
+                    if (!liveState.isListening) {
+                        // Danmaku Quick Toggle ("弹")
+                        OverlayControlChip(
+                            label = if (danmakuEnabled) "弹 · 开" else "弹 · 关",
+                            highlighted = danmakuEnabled,
+                            onClick = {
+                                interactionTick++
+                                onToggleDanmaku()
+                            }
+                        )
+                    }
 
                     // Quality / Bitrate Chip
                     OverlayControlChip(
@@ -1668,15 +1703,17 @@ private fun PlayerViewportWithGesturesAndChrome(
                         }
                     )
 
-                    // Decoder Quick Toggle ("硬解/软解")
-                    val isSoft = liveState.decodeMode == DecodeMode.SOFTWARE_ONLY || liveState.isSoftwareDecodingActive
-                    OverlayControlChip(
-                        label = if (isSoft) "软解" else "硬解",
-                        onClick = {
-                            interactionTick++
-                            onToggleDecodeMode()
-                        }
-                    )
+                    if (!liveState.isListening) {
+                        // Decoder Quick Toggle ("硬解/软解")
+                        val isSoft = liveState.decodeMode == DecodeMode.SOFTWARE_ONLY || liveState.isSoftwareDecodingActive
+                        OverlayControlChip(
+                            label = if (isSoft) "软解" else "硬解",
+                            onClick = {
+                                interactionTick++
+                                onToggleDecodeMode()
+                            }
+                        )
+                    }
                 }
 
                 // Danmaku Settings Sheet Trigger
@@ -1705,7 +1742,7 @@ private fun PlayerViewportWithGesturesAndChrome(
                 ) {
                     Icon(
                         imageVector = Icons.Filled.MoreVert,
-                        contentDescription = "画面比例与定时关闭",
+                        contentDescription = "更多播放设置、只听声音与定时关闭",
                         tint = Color.White,
                         modifier = Modifier.size(20.dp)
                     )
@@ -1828,22 +1865,55 @@ private fun OverlayControlChip(
 }
 
 @Composable
+private fun ListenOnlyPanel(
+    nativeAudio: Boolean,
+    showAction: Boolean,
+    showStatus: Boolean,
+    onRestore: () -> Unit
+) {
+    val tint = MaterialTheme.colorScheme.primary
+    Box(
+        Modifier.fillMaxSize().background(
+            Brush.verticalGradient(listOf(tint.copy(alpha = 0.22f), Color.Transparent))
+        ),
+        contentAlignment = Alignment.Center
+    ) {
+        if (showStatus) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icon(Icons.Filled.Headphones, null, Modifier.size(22.dp), tint = Color.White)
+                    Text(
+                        if (nativeAudio) "只听声音 · 独立音频" else "只听声音 · 原线路",
+                        color = Color.White,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                if (showAction) {
+                    FilledTonalButton(onClick = onRestore, shape = RoundedCornerShape(16.dp)) {
+                        Text("恢复画面")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun RecordingStatusPill(
     recordingState: RecordingState,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val isRecording = recordingState is RecordingState.Recording
-    val pulseTransition = rememberInfiniteTransition(label = "recPulse")
-    val dotAlpha by pulseTransition.animateFloat(
-        initialValue = 1f,
-        targetValue = 0.22f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(650),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "recDotAlpha"
-    )
+    val dotAlpha = if (isRecording) {
+        rememberInfiniteTransition(label = "recPulse").animateFloat(
+            initialValue = 1f,
+            targetValue = 0.22f,
+            animationSpec = infiniteRepeatable(animation = tween(650), repeatMode = RepeatMode.Reverse),
+            label = "recDotAlpha"
+        )
+    } else null
 
     val redColor = Color(0xFFFF4D4F)
     Surface(
@@ -1865,7 +1935,7 @@ private fun RecordingStatusPill(
             Icon(
                 imageVector = if (isRecording) Icons.Filled.StopCircle else Icons.Filled.FiberManualRecord,
                 contentDescription = null,
-                tint = if (isRecording) redColor.copy(alpha = dotAlpha) else redColor,
+                tint = redColor.copy(alpha = dotAlpha?.value ?: 1f),
                 modifier = Modifier.size(13.dp)
             )
             val text = if (recordingState is RecordingState.Recording) {
@@ -2014,6 +2084,10 @@ private fun BoundLiveChatPanel(
     danmakuConnected: Boolean,
     modifier: Modifier = Modifier
 ) {
+    var selectedMessage by remember(platform, roomId) { mutableStateOf<DanmakuMessage?>(null) }
+    selectedMessage?.let { message ->
+        DanmakuFilterSheet(bridge, platform, message) { selectedMessage = null }
+    }
     val liveChat by bridge.liveChatMessages.collectAsState()
     val messages = if (liveChat.isNotEmpty()) {
         liveChat
@@ -2119,6 +2193,7 @@ private fun BoundLiveChatPanel(
 
     LiveChatPanel(
         messages = messages,
+        onMessageAction = { selectedMessage = it },
         listState = listState,
         isPinnedToBottom = isPinnedToBottom,
         unreadCount = unreadWhileScrolledUp,
@@ -2175,6 +2250,7 @@ private fun BoundLiveChatPanel(
 @Composable
 private fun LiveChatPanel(
     messages: List<DanmakuMessage>,
+    onMessageAction: (DanmakuMessage) -> Unit,
     listState: androidx.compose.foundation.lazy.LazyListState,
     isPinnedToBottom: Boolean,
     unreadCount: Int,
@@ -2213,50 +2289,61 @@ private fun LiveChatPanel(
                     items = messages,
                     key = { "${it.id}_${it.timestampMs}" }
                 ) { msg ->
-                    when (msg.type) {
-                        DanmakuType.SUPER_CHAT -> SuperChatMessageCard(msg = msg)
-                        DanmakuType.SYSTEM -> {
-                            Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = MaterialTheme.colorScheme.surfaceContainer
-                            ) {
-                                Text(
-                                    text = msg.content,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.secondary,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                                )
+                    Box(
+                        Modifier.fillMaxWidth()
+                            .pointerInput(msg) { detectTapGestures(onLongPress = { onMessageAction(msg) }) }
+                            .semantics(mergeDescendants = true) {
+                                onLongClick("设置弹幕屏蔽") {
+                                    onMessageAction(msg)
+                                    true
+                                }
                             }
-                        }
-                        else -> {
-                            val textColor = UiFormatters.readableDanmakuColor(
-                                colorRgb = msg.colorRgb,
-                                isDarkSurface = isDark
-                            )
-                            Text(
-                                text = buildAnnotatedString {
-                                    if (msg.userName.isNotBlank()) {
+                    ) {
+                        when (msg.type) {
+                            DanmakuType.SUPER_CHAT -> SuperChatMessageCard(msg = msg)
+                            DanmakuType.SYSTEM -> {
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = MaterialTheme.colorScheme.surfaceContainer
+                                ) {
+                                    Text(
+                                        text = msg.content,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.secondary,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                    )
+                                }
+                            }
+                            else -> {
+                                val textColor = UiFormatters.readableDanmakuColor(
+                                    colorRgb = msg.colorRgb,
+                                    isDarkSurface = isDark
+                                )
+                                Text(
+                                    text = buildAnnotatedString {
+                                        if (msg.userName.isNotBlank()) {
+                                            withStyle(
+                                                SpanStyle(
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    fontWeight = FontWeight.SemiBold
+                                                )
+                                            ) {
+                                                append(msg.userName)
+                                                append(": ")
+                                            }
+                                        }
                                         withStyle(
                                             SpanStyle(
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                fontWeight = FontWeight.SemiBold
+                                                color = textColor,
+                                                fontWeight = FontWeight.Normal
                                             )
                                         ) {
-                                            append(msg.userName)
-                                            append(": ")
+                                            append(msg.content)
                                         }
-                                    }
-                                    withStyle(
-                                        SpanStyle(
-                                            color = textColor,
-                                            fontWeight = FontWeight.Normal
-                                        )
-                                    ) {
-                                        append(msg.content)
-                                    }
-                                },
-                                style = MaterialTheme.typography.bodyMedium
-                            )
+                                    },
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                            }
                         }
                     }
                 }

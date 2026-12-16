@@ -308,6 +308,14 @@ sequenceDiagram
 - B 站将平台返回的编码写入 `StreamLine.videoCodec`。选路先遵守实际下发画质，同 CDN 同档优先 AVC FLV。Media3 1.11.1 的默认 FLV 读取器处理 AVC，只有标记为 HEVC 的 FLV 才进入 `HevcFlvExtractor`。它读取传统 Codec ID 12 或增强型 hvc1/hev1 标签，将长度前缀转换为 Annex B 起始码，解析 AAC 音轨和有符号 CTS。录像仍复用解封装前的原始标签。同一数据源只在相同编码间续接，跨编码切换交给播放器重新准备。
 - `Call.useCancellable` 覆盖等待响应头和消费响应体两个阶段。同步 FLV 加载器用每个媒体源独立的 Job 管理建连、读流和预取，退房或替换时只取消该源拥有的请求。
 - 播放中途发生缓冲时，默认 2 秒触发恢复。如果 HLS 列表在截止前 1 秒内刚加载完成，截止时间最多推迟到第 3 秒，重复返回列表不会继续延长。已有媒体字节流入时沿用原有的 4.5 秒上限。切换房间会重置恢复次数。
+- 普通 HLS 初次播放保持 4.5 秒目标直播偏移。中途缓冲超过阈值并准备重试时，按 `EXT-X-TARGETDURATION`、列表加载完成时距最新节目的时间和 1 秒分片请求余量上调本房间目标，最多 10 秒。只在普通直播列表发生实际缓冲重试时生效，跳过带 `PART-TARGET` 或阻塞刷新的低延迟 HLS、点播和纯画面冻结。换房恢复默认值，不额外请求列表。
+
+### 4.4 听播、后台播放与画中画
+
+- `LiveRoomUiState.isListening` 由独立音频档位或本地停用视频轨决定。Twitch 与 Kick 正在播放且没有录像时优先使用平台提供的独立音频。Kick 的音频地址保存在 `PlayableStream.audioOnlyQuality`，不参与视频清晰度排序。解析时缺少该档位可在已有音轨上停用视频。返回画面时优先选回同一房间上次使用的视频档位，并保留暂停状态。退房后清除本次听播状态。
+- 混合流通过 Media3 的 `setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true)` 停用视频轨，同时卸载画面和滚动弹幕，保留前台聊天。原始音视频仍在传输，可以复用原流录像。独立音频状态下禁用视频录像。
+- 听播期间暂停画面冻结检测，保留缓冲检测。自动小窗和手动入口共用 `canEnterPiP`。离开应用是否保持播放由原有后台播放设置决定。
+- 同一 Media3 数据源重新打开 FLV 时重新创建 `FlvTagSplicer`，让新一轮读取获得完整文件头。录制端在同源重开时比对最近关键帧的时间戳、CRC32 与视频配置，按音频和视频各自的最后时间戳跳过已录部分。只保存校验值，不缓存整组视频帧。时间线重置时按新关键帧重新计算时间偏移。
 
 ## 5. 120Hz LTPO 高刷无碰撞弹幕引擎与零 CPU 休眠 (`danmaku/`)
 
@@ -342,6 +350,10 @@ sequenceDiagram
 
 ---
 
+### 5.4 直播间弹幕屏蔽
+
+`DanmakuFilters` 随偏好设置持久化，关键词和昵称各最多 100 条，每条最多 64 个字符。规则变化时按房间所属平台重建 `DanmakuFilter`，在批量聊天队列和画面弹幕分发之前匹配。昵称按全名和平台匹配，关键词按字面量匹配，支持单独隐藏系统消息与醒目留言。修改规则同时清理已保留的聊天和屏幕弹幕，无需重连。关掉屏蔽会保留配置，先前丢弃的消息不会补回。
+
 ## 6. 零重复拉流共享复用与崩溃安全直播录像引擎 (`core/platform/LiveStreamTap.kt` & `recorder/`)
 
 `LiveStreamRecorder` 与 `StreamPlayerController`（实现 `LiveStreamTapProvider`）深度协同，在观看直播的同时直接复用当前活跃播放连接将原始音视频流无损落盘（**`0` 条额外 HTTP 拉流连接、边看边录网络下行带宽减半、零二次重编码、净增堆内存仅 `~0.12 MiB`**）：
@@ -367,7 +379,9 @@ sequenceDiagram
 ### 7.1 首帧预热持久化、五平台会话自动续期协调与 SAF 免权限 JSON 备份
 - `AppPreferencesRepository`（实现 `PlatformAuthStore`）与 `UserLibraryRepository` 基于 Jetpack `DataStore<Preferences>` 构建，在初始化阶段通过 `Dispatchers.IO` 预热内存 `StateFlow`，确保应用冷启动首帧即准确呈现用户选定的主题（含 `#000000` AMOLED 纯黑模式）、五平台 Cookie 与 `PlatformAuthHealth` 六态健康档案（`NOT_LOGGED_IN` / `UNVERIFIED` / `VERIFYING` / `VALID` / `EXPIRED` / `INVALID_FORMAT`，瞬态 `VERIFYING` 仅驻留内存不落盘，所有自动续期回写与状态更新均采用绑定 `expectedCookie` 的事务级 CAS 校验）。
 - `PlatformSessionCoordinator` 采用**零后台定时器**的离散事件驱动架构（冷启动延迟 2.5s 巡检、回前台 30 分钟冷却/15 分钟临期复核、业务请求游客降级 60s 防抖被动上报、「我的」页手动一键检测），统一编排五大平台官方静默续期与权威验活（B 站 RSA-OAEP `MGF1-SHA256` `CorrespondPath` 5 步 `cookie/refresh` + `GenWebTicket`；虎牙 `checkLogin` + UDB `cookieExchange`/`credLogin`；斗鱼全量保留 `LTP0` `safeAuth` 换新 H5 JWT + `specialHeadList`；抖音 `sid_guard` 硬过期预检 + `webcast/user/me` + `passport/token/beat/v2` 滑动续期 + 双接口失效确认；快手零 SSR `baseuser/userinfo` + `passToken` 双跳 STS 换发 `web_st`/`web_ph`），严格执行断网/5xx/风控 `TransientError` 零误杀保护，并与全屏/PiP 播放器状态彻底解耦以保持 `0.0 次/秒` 额外重组。
-- `BackupManager` 将全局偏好、弹幕参数、关注列表（含置顶状态）、收藏分区、观看历史与搜索历史序列化为带 `schemaVersion` 校验的标准 UTF-8 JSON，通过 Android **Storage Access Framework (SAF)** 系统文件选择器完成零存储权限跨设备导入/导出。
+- `UserLibraryRepository` 在 DataStore 事务里维护关注及分组。分组只保存标识、名称和平台房间键集合，不复制房间对象。每位主播可加入多个组，取消关注同时移除成员关系。刷新和导入按短号及真实房号匹配已关注房间。组内筛选仅处理本地列表。
+- `BackupManager` 使用 SAF 导入导出 UTF-8 JSON。版本 2 新增 `followGroups` 和 `preferences.danmakuFilters`，兼容版本 1，并保留旧备份中仍存在的房间的本机分组关系。登录 Cookie 不在备份中，GitHub 令牌及临时弹幕连接信息在导入和导出时均会移除。若本机已有私有更新凭证，保留它所绑定的本地仓库配置。
+- 恢复时先限长读取并解析成 `BackupPreview`，预览、确认使用同一个快照。默认合并关注、同名分组、收藏、历史和屏蔽规则，保留本机主题与播放偏好。合并时保留两端置顶。观看和搜索历史分别最多保留 100 和 20 项，先保留本机最近记录。手动选择覆盖时区分缺失字段和显式空列表，未提供的列表保持不变。
 
 ### 7.2 Public / Private 双模 GitHub Releases 自更新 (`GithubReleaseUpdater`)
 - **语义化版本判定 (`VersionComparator`)**：自动剥离 `v`/`V` 前缀，按数值段逐级比对，且严格遵循 SemVer 预发布优先级（如 `1.0.0 > 1.0.0-rc.1 > 0.9.0`）。

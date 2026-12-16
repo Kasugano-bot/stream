@@ -1,6 +1,7 @@
 package io.github.kasuganobot.stream.ui
 
 import android.graphics.Rect
+import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.material3.MaterialTheme
@@ -13,12 +14,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import io.github.kasuganobot.stream.BuildConfig
 import io.github.kasuganobot.stream.core.model.AppPreferences
+import io.github.kasuganobot.stream.core.model.BackupPreview
 import io.github.kasuganobot.stream.core.model.DanmakuConfig
 import io.github.kasuganobot.stream.core.model.DanmakuMessage
 import io.github.kasuganobot.stream.core.model.DecodeMode
 import io.github.kasuganobot.stream.core.model.DirectRoomTarget
 import io.github.kasuganobot.stream.core.model.LiveCategory
 import io.github.kasuganobot.stream.core.model.LiveCategoryGroup
+import io.github.kasuganobot.stream.core.model.FollowGroup
+import io.github.kasuganobot.stream.core.model.FollowGroupEdit
+import io.github.kasuganobot.stream.core.model.FollowGroups
+import io.github.kasuganobot.stream.core.model.followKey
 import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.PlatformAuthHealth
@@ -129,8 +135,29 @@ data class LiveRoomUiState(
     val danmakuConnected: Boolean = false,
     val livePopularity: Long = 0L,
     val chatMessages: List<DanmakuMessage> = emptyList(),
-    val isInPictureInPicture: Boolean = false
+    val isInPictureInPicture: Boolean = false,
+    val videoTrackDisabled: Boolean = false,
+    val hasSelectedAudio: Boolean = false
 ) {
+    val isListening: Boolean get() = videoTrackDisabled || stream?.currentQuality?.isAudioOnly == true
+    val canEnterPiP: Boolean get() = room != null && !isListening && (isPlaying || isBuffering)
+
+    // Never swap away the video source underneath an active recording. A paused
+    // player can change tracks in place without an implicit play() on re-resolve.
+    val dedicatedAudio: StreamQuality?
+        get() = if (isPlaying && recordingState !is RecordingState.Recording) {
+            stream?.audioOnlyQuality ?: stream?.qualities?.firstOrNull { it.isAudioOnly }
+        } else null
+    val canToggleListening: Boolean
+        get() = stream != null && !isInPictureInPicture && !isResolvingStream &&
+            (isListening || hasSelectedAudio || dedicatedAudio != null)
+
+    fun videoQualityForReturn(previousId: String?): StreamQuality? {
+        val choices = stream?.qualities ?: return null
+        return choices.firstOrNull { !it.isAudioOnly && it.id == previousId }
+            ?: choices.firstOrNull { !it.isAudioOnly }
+    }
+
     val effectiveViewerText: String
         get() = when {
             livePopularity > 0L -> LiveRoom.formatViewerCount(livePopularity)
@@ -176,6 +203,7 @@ interface StreamUiBridge {
     val platformAuthHealth: StateFlow<Map<Platform, PlatformAuthHealth>>
         get() = DefaultPlatformAuthHealthStateFlow
     val followedRooms: StateFlow<List<LiveRoom>>
+    val followGroups: StateFlow<List<FollowGroup>>
     val favoriteCategories: StateFlow<List<LiveCategory>>
     val watchHistory: StateFlow<List<LiveRoom>>
     val searchHistory: StateFlow<List<String>>
@@ -261,6 +289,7 @@ interface StreamUiBridge {
     // --- Library & Persistence Actions ---
     suspend fun refreshFollowedRooms(force: Boolean = true): Result<List<LiveRoom>>
     fun toggleFollow(room: LiveRoom)
+    suspend fun editFollowGroups(edit: FollowGroupEdit)
     fun togglePinRoom(platform: Platform, roomId: String)
     fun toggleFavoriteCategory(category: LiveCategory)
     fun clearWatchHistory()
@@ -276,6 +305,7 @@ interface StreamUiBridge {
     fun reloadStream()
     fun selectQuality(quality: StreamQuality)
     fun selectLine(line: StreamLine)
+    fun setListenOnly(enabled: Boolean)
     fun setDecodeMode(mode: DecodeMode)
     fun setAspectMode(mode: VideoAspectMode)
     fun setSleepTimer(minutes: Int?)
@@ -314,7 +344,8 @@ interface StreamUiBridge {
     suspend fun pollQrLoginSession(platform: Platform, session: QrLoginSession): Result<QrPollStatus>
 
     suspend fun exportBackupJson(): Result<String>
-    suspend fun importBackupJson(jsonString: String): Result<Int>
+    suspend fun previewBackup(uri: Uri): Result<BackupPreview>
+    suspend fun restoreBackup(preview: BackupPreview, merge: Boolean): Result<Int>
 
     fun checkForUpdate(githubToken: String = "")
     fun downloadUpdate(info: ReleaseUpdateInfo, githubToken: String = "")
@@ -337,6 +368,7 @@ class PreviewStreamUiBridge(
         }
     )
     override val followedRooms = MutableStateFlow(initialFollowed)
+    override val followGroups = MutableStateFlow<List<FollowGroup>>(emptyList())
     override val favoriteCategories = MutableStateFlow<List<LiveCategory>>(emptyList())
     override val watchHistory = MutableStateFlow<List<LiveRoom>>(emptyList())
     override val searchHistory = MutableStateFlow<List<String>>(emptyList())
@@ -418,10 +450,15 @@ class PreviewStreamUiBridge(
         val idx = current.indexOfFirst { it.uniqueKey.equals(room.uniqueKey, ignoreCase = true) }
         if (idx >= 0) {
             current.removeAt(idx)
+            followGroups.value = followGroups.value.map { it.copy(roomKeys = it.roomKeys - room.followKey) }
         } else {
             current.add(0, room.copy(isFollowed = true))
         }
         followedRooms.value = current
+    }
+
+    override suspend fun editFollowGroups(edit: FollowGroupEdit) {
+        followGroups.value = FollowGroups.applyEdit(followGroups.value, followedRooms.value, edit)
     }
 
     override fun togglePinRoom(platform: Platform, roomId: String) {
@@ -498,6 +535,10 @@ class PreviewStreamUiBridge(
     override fun selectLine(line: StreamLine) {
         val s = liveRoomState.value.stream ?: return
         liveRoomState.value = liveRoomState.value.copy(stream = s.copy(currentLine = line))
+    }
+
+    override fun setListenOnly(enabled: Boolean) {
+        liveRoomState.value = liveRoomState.value.copy(videoTrackDisabled = enabled)
     }
 
     override fun setDecodeMode(mode: DecodeMode) {
@@ -625,7 +666,9 @@ class PreviewStreamUiBridge(
 
     override suspend fun exportBackupJson(): Result<String> = Result.success("{}")
 
-    override suspend fun importBackupJson(jsonString: String): Result<Int> = Result.success(0)
+    override suspend fun previewBackup(uri: Uri): Result<BackupPreview> =
+        Result.failure(UnsupportedOperationException("预览环境无法读取本机文件"))
+    override suspend fun restoreBackup(preview: BackupPreview, merge: Boolean): Result<Int> = Result.success(0)
 
     override fun checkForUpdate(githubToken: String) {
         updateState.value = UiUpdateState.UpToDate()

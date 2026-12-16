@@ -11,6 +11,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.Timeline
+import androidx.media3.common.TrackSelectionParameters
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
@@ -58,6 +59,7 @@ class StreamPlayerControllerTest {
         var playbackState: Int = Player.STATE_IDLE
         var playbackSuppressionReason: Int = Player.PLAYBACK_SUPPRESSION_REASON_NONE
         var isPlayingFlag: Boolean = false
+        var parameters: TrackSelectionParameters? = null
         var volume: Float = 1.0f
         var totalBufferedDurationMs: Long = 0L
         var playbackParameters: PlaybackParameters = PlaybackParameters.DEFAULT
@@ -202,6 +204,11 @@ class StreamPlayerControllerTest {
                 }
                 "removeAnalyticsListener" -> {
                     (args?.getOrNull(0) as? AnalyticsListener)?.let { analyticsListeners.remove(it) }
+                    null
+                }
+                "getTrackSelectionParameters" -> parameters ?: TrackSelectionParameters.DEFAULT
+                "setTrackSelectionParameters" -> {
+                    parameters = args!![0] as TrackSelectionParameters
                     null
                 }
                 "getPlayWhenReady" -> playWhenReady
@@ -2403,6 +2410,119 @@ class StreamPlayerControllerTest {
         var available: Boolean = true
     ) : TextureView(ContextWrapper(null)) {
         override fun isAvailable(): Boolean = available
+    }
+
+    @Test
+    fun `switching a native audio variant preserves pause until explicit play or room change`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val player = FakeExoPlayerHandle(DecodeMode.HARDWARE_DEFAULT)
+        val controller = StreamPlayerController(
+            context = ContextWrapper(null),
+            callFactory = dummyCallFactory,
+            mainDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            exoPlayerFactory = { player.proxy },
+            mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+            clockMs = { testScheduler.currentTime }
+        )
+        val video = sampleStream(url = "https://example.org/video.m3u8", format = StreamFormat.HLS)
+        val audio = video.copy(
+            currentQuality = StreamQuality("audio_only", "仅音频"),
+            url = "https://example.org/audio.m3u8"
+        )
+        try {
+            controller.playStream(video)
+            controller.playStream(audio)
+            assertTrue(player.playWhenReady)
+            controller.pause()
+            controller.playStream(video)
+            player.emitPlaybackState(Player.STATE_READY)
+            assertFalse(player.playWhenReady)
+            assertFalse(controller.wantsActivePlayback.value)
+            controller.togglePlayPause()
+            assertTrue(player.playWhenReady)
+
+            controller.pause()
+            controller.playStream(audio)
+            assertFalse(player.playWhenReady)
+            controller.playStream(sampleStream("another"))
+            assertTrue(player.playWhenReady)
+        } finally {
+            controller.release()
+        }
+    }
+
+    @Test
+    fun `listen mode stops only video and keeps buffering recovery across refresh and decoder rebuild`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val players = mutableListOf<FakeExoPlayerHandle>()
+        val controller = StreamPlayerController(
+            context = ContextWrapper(null),
+            callFactory = dummyCallFactory,
+            mainDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            exoPlayerFactory = { mode -> FakeExoPlayerHandle(mode).also { players.add(it) }.proxy },
+            mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+            clockMs = { testScheduler.currentTime }
+        )
+        val stream = sampleStream()
+        try {
+            controller.playStream(stream, onRenewStream = { stream })
+            val player = players.single()
+            player.emitPlaybackState(Player.STATE_READY)
+            player.emitVideoSize(1920, 1080)
+            player.emitIsPlaying(true)
+            controller.onVideoFrameRendered()
+            runCurrent()
+            controller.setVideoTrackDisabled(true)
+            assertTrue(controller.videoTrackDisabled.value)
+            assertEquals(setOf(C.TRACK_TYPE_VIDEO), player.parameters!!.disabledTrackTypes)
+            assertEquals(1, player.setMediaSourceCount)
+            assertTrue(player.playWhenReady)
+            controller.onVideoFrameRendered()
+            advanceTimeBy(12_000L)
+            assertFalse(controller.isFirstFrameRendered.value)
+            assertEquals(0, controller.stallRecoveryCount.value)
+            player.emitPlaybackState(Player.STATE_BUFFERING)
+            advanceTimeBy(2_000L)
+            runCurrent()
+            assertEquals(1, controller.stallRecoveryCount.value)
+            player.emitPlaybackState(Player.STATE_READY)
+            player.emitIsPlaying(true)
+            assertNull(controller.stallRecoveryNotice.value)
+            controller.setDecodeMode(DecodeMode.SOFTWARE_ONLY)
+            val rebuilt = players.last()
+            assertEquals(setOf(C.TRACK_TYPE_VIDEO), rebuilt.parameters!!.disabledTrackTypes)
+            controller.setVideoTrackDisabled(false)
+            assertTrue(rebuilt.parameters!!.disabledTrackTypes.isEmpty())
+            controller.onVideoFrameRendered()
+            assertTrue(controller.isFirstFrameRendered.value)
+            controller.setVideoTrackDisabled(true)
+            controller.playStream(sampleStream("2"))
+            assertFalse(controller.videoTrackDisabled.value)
+            assertTrue(rebuilt.parameters!!.disabledTrackTypes.isEmpty())
+            controller.setVideoTrackDisabled(true)
+            controller.stop()
+            assertFalse(controller.videoTrackDisabled.value)
+        } finally {
+            controller.release()
+        }
+    }
+
+    @Test
+    fun hlsRecoveryRespectsReloadIntervalWithoutRaisingLatencyOnShortPlaylists() {
+        val baseline = StreamPlayerController.HLS_LIVE_TARGET_OFFSET_MS
+        fun target(refresh: Long, age: Long, current: Long = baseline) =
+            StreamPlayerController.hlsRecoveryOffsetMs(current, refresh, age)
+        assertEquals(baseline, target(2_000, 500))
+        assertEquals(baseline, target(C.TIME_UNSET, 3_000))
+        // 2 s Kick chunks, 6 s playlist refresh, 2.5 s of program timestamp lag.
+        assertEquals(9_500L, target(6_000, 2_500))
+        assertEquals(9_500L, target(6_000, 200, current = 9_500))
+        assertEquals(7_000L, target(6_000, -1_000))
+        assertEquals(7_000L, target(6_000, 60_000))
+        assertEquals(10_000L, target(6_000, 3_500))
+        assertEquals(10_000L, target(Long.MAX_VALUE, 0))
     }
 
     @Test

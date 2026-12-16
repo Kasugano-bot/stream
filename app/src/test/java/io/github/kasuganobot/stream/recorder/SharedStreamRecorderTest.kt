@@ -183,6 +183,51 @@ class SharedStreamRecorderTest {
     }
 
     @Test
+    fun reopeningSameFlvDuringRecordingSkipsOnlyReplayedMediaAndKeepsFreshInterFrames() {
+        val muxer = FlvRecordingMuxer()
+        val out = ByteArrayOutputStream()
+        val header = makeFlvHeader(0x05)
+        val boot = FlvTapBootstrap(1L, header, null, null, null, true, true)
+        fun send(raw: ByteArray) {
+            val demux = FlvDemuxer()
+            demux.push(header)
+            demux.push(raw)
+            assertTrue(demux.skipHeader())
+            val tag = demux.nextTag()!!
+            muxer.onFlvTag(1L, raw, tag.type, tag.timestampMs, tag.ptsMs, tag.isKeyframe, tag.isSequenceHeader, out)
+        }
+        fun segment() {
+            muxer.onBootstrap(boot)
+            muxer.onFlvHeader(1L, header)
+            send(makeAvcNaluTag(50_000L, true, byteArrayOf(0x65, 0x10)))
+            send(makeAacRawTag(50_010L, 0x11))
+            send(makeAacRawTag(50_031L, 0x12))
+            send(makeAvcNaluTag(50_033L, false, byteArrayOf(0x41, 0x13)))
+        }
+        segment()
+        // Re-enabling video can reopen the very same Media3 source at the previous GOP.
+        segment()
+        send(makeAacRawTag(50_052L, 0x14))
+        send(makeAvcNaluTag(50_067L, false, byteArrayOf(0x41, 0x15)))
+        send(makeAvcNaluTag(52_000L, true, byteArrayOf(0x65, 0x16)))
+        val demux = FlvDemuxer()
+        demux.push(out.toByteArray())
+        assertTrue(demux.skipHeader())
+        assertEquals(listOf(0L, 10L, 31L, 33L, 52L, 67L, 2_000L), drainAllTags(demux).map { it.timestampMs })
+
+        // Same Media3 generation, new upstream clock. Rebase instead of clamping each tag to +1ms.
+        muxer.onBootstrap(boot)
+        muxer.onFlvHeader(1L, header)
+        send(makeAvcNaluTag(0L, true, byteArrayOf(0x65, 0x20)))
+        send(makeAacRawTag(21L, 0x21))
+        send(makeAvcNaluTag(33L, false, byteArrayOf(0x41, 0x22)))
+        val rebased = FlvDemuxer()
+        rebased.push(out.toByteArray())
+        assertTrue(rebased.skipHeader())
+        assertEquals(listOf(2033L, 2054L, 2066L), drainAllTags(rebased).takeLast(3).map { it.timestampMs })
+    }
+
+    @Test
     fun flvSharedTapHandlesSourceResetTimestampResetAndInjectsChangedInBandAvcSpsPps() {
         val recorderHttpCalls = AtomicInteger(0)
         val listenerRef = AtomicReference<FlvStreamTapListener?>(null)

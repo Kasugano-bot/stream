@@ -2,7 +2,7 @@
 
 <p align="center">
   <strong>面向 Android 17 (API 37.2) 原生打造的超轻量、高刷、零广告七合一聚合直播客户端</strong><br/>
-  <sub>哔哩哔哩 (Bilibili) · 虎牙直播 (Huya) · 斗鱼直播 (Douyu) · 抖音直播 (Douyin) · 快手直播 (Kuaishou) · Twitch · Kick ｜ Material 3 Expressive 1.5.0 ｜ ~6.3 MB 纯 Kotlin R8 架构</sub>
+  <sub>哔哩哔哩 (Bilibili) · 虎牙直播 (Huya) · 斗鱼直播 (Douyu) · 抖音直播 (Douyin) · 快手直播 (Kuaishou) · Twitch · Kick ｜ Material 3 Expressive 1.5.0 ｜ 约 6.5 MiB 纯 Kotlin R8 架构</sub>
 </p>
 
 <p align="center">
@@ -11,7 +11,7 @@
   <img alt="Kotlin 2.5" src="https://img.shields.io/badge/Kotlin-2.5.0-7F52FF?logo=kotlin&logoColor=white" />
   <img alt="Compose M3 Expressive" src="https://img.shields.io/badge/Material_3_Expressive-1.5.0-0061A4?logo=jetpackcompose&logoColor=white" />
   <img alt="Media3 1.11.1" src="https://img.shields.io/badge/Media3-1.11.1-FF6F00" />
-  <img alt="APK Size ~6.3MB" src="https://img.shields.io/badge/Release_APK-~6.3_MB-00BFA5" />
+  <img alt="APK Size 约 6.5 MiB" src="https://img.shields.io/badge/Release_APK-~6.5_MiB-00BFA5" />
   <img alt="16KB Page Size" src="https://img.shields.io/badge/Page_Size-16_KB_Compliant-6200EA" />
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/License-MIT-blue.svg" /></a>
 </p>
@@ -22,7 +22,7 @@
 
 **PureStream (`流光直播`)** 是一款专为现代 Android 设备设计的开源多平台直播聚合播放器。项目直接面向最新的 **Android 17 (API 37.2)** 与 **Jetpack Compose Material 3 Expressive (`1.5.0`)** 规范构建，在 **零广告、零后台追踪、零臃肿原生依赖** 的前提下，将 **哔哩哔哩、虎牙直播、斗鱼直播、抖音直播、快手直播、Twitch、Kick** 海内外七大主流直播平台的实时看播、120Hz 满帧精灵弹幕、多线路无感切换、长时不断流续期与无损直播录像融于一体。
 
-得益于纯 Kotlin 零依赖实现的 Protobuf 线格式编解码器、抖音国密 SM3 `ABogusV2` 与 40 行 WebSocket 签名、快手双引擎弹幕与平衡括号 SSR 解析、Twitch 免 `Client-Integrity` GQL + `usher/v2` 多编码原画与 IRCv3 弹幕、Kick AWS IVS 无损原画与 2026 动态协商 Pusher 弹幕、腾讯 JCE/Tars 编解码器、斗鱼 2026 白盒密钥 MD5 签名链、B 站动态 WBI/`w_webid` 令牌绑定以及进程内 FLV 标签关键帧拼接器，开启 R8 混淆与资源压缩后的七平台全功能 Release 安装包体积仅 **~6.3 MB**。
+得益于纯 Kotlin 零依赖实现的 Protobuf 线格式编解码器、抖音国密 SM3 `ABogusV2` 与 40 行 WebSocket 签名、快手双引擎弹幕与平衡括号 SSR 解析、Twitch 免 `Client-Integrity` GQL + `usher/v2` 多编码原画与 IRCv3 弹幕、Kick AWS IVS 无损原画与 2026 动态协商 Pusher 弹幕、腾讯 JCE/Tars 编解码器、斗鱼 2026 白盒密钥 MD5 签名链、B 站动态 WBI/`w_webid` 令牌绑定以及进程内 FLV 标签关键帧拼接器，开启 R8 混淆与资源压缩后的七平台全功能 Release 安装包体积仅 **约 6.5 MiB**。
 
 > 深入阅读底层协议与多媒体管线设计请参阅：[**架构设计与 2026 协议工程白皮书 (`docs/ARCHITECTURE.md`)**](docs/ARCHITECTURE.md) ｜ 版本演进记录请参阅：[**更新日志 (`CHANGELOG.md`)**](CHANGELOG.md)。
 
@@ -30,9 +30,22 @@
 
 ## 核心特性亮点
 
+[下载最新正式版 APK](https://github.com/Kasugano-bot/stream/releases/latest) · [同类项目调研与功能取舍](docs/FEATURE_RESEARCH.md)
+
+### v1.3.0 使用指南
+
+| 想做什么 | 操作 |
+| --- | --- |
+| 把不同平台的主播放在一起 | 进入「关注」，点右上角文件夹新建分组，搜索并勾选主播。长按主播卡片也可调整归组。每位主播可加入多个分组。分组可与直播状态筛选一起用，删除分组会保留关注。 |
+| 过滤弹幕和聊天 | 长按聊天消息即可按昵称或关键词屏蔽。也可从直播间弹幕设置或「我的」进入「弹幕屏蔽」。关键词按普通文本匹配，昵称按完整显示名匹配，可限定平台。同平台同昵称的用户会同时受影响。关闭屏蔽会保留规则。 |
+| 锁屏听直播 | 在直播间「更多」打开「只听声音」和「后台播放」。听播时不弹出小窗，点「恢复画面」可切回视频。Twitch 和 Kick 提供「独立音频」时只拉音频流，「原线路」会停止视频解码，网络仍传输原始音视频。录制中使用原线路，可继续录下画面。 |
+| 从旧设备导入 | 在「我的」点「恢复备份」并选择 JSON 文件，先预览数据数量。默认「合并」会保留本机的主题和播放设置，并合并置顶、同名分组及屏蔽规则。历史记录超出上限时优先保留本机最近的记录。选择「覆盖」后，文件中包含的列表会替换本机对应数据，空列表也会生效。 |
+
+### 播放与界面
+
 - **Android 17 (API 37.2) & Material 3 Expressive 1.5.0 视觉体系**
   采用 `MotionScheme.expressive()` 物理弹性过渡曲线、Android 12–17 动态壁纸取色（Dynamic Color）与 `#000000` **纯黑省电 (AMOLED)** 模式。基于 `NavigationSuiteScaffold` 自适应手机底栏（`< 680.dp`）与平板/折叠屏侧边导航双栏布局（`>= 680.dp`），支持卡片共享元素过渡（`SharedTransitionLayout`）、预测性返回手势（Predictive Back）以及无缝缩放 **自动画中画 (Auto-PiP)**。
-- **~6.1 MB 极致轻量级 R8 安装包**
+- **约 6.5 MiB 极致轻量级 R8 安装包**
   彻底摒弃嵌入式 JavaScript 引擎（QuickJS / V8）、重型 Protobuf 运行库与数十 MB 的第三方播放器 SDK，全套签名与二进制协议栈均由纯 Kotlin 编写，启动迅速、内存占用极低。
 - **16 KB 内存页大小 & 120Hz LTPO 高刷原生支持**
   配置 `useLegacyPackaging = false` 完全符合 Android 17 **16 KB Page Size** 硬件规范；支持 **120Hz / 144Hz / 165Hz LTPO 高刷新率显示投票**，全屏无弹幕沉浸观看时自动无闪烁回落 60Hz 降温省电。
@@ -46,8 +59,8 @@
   支持原画（含登录态高码率 2K/4K 与虎牙剥离 `-imgplus` 的 20M–30M 真原画）、蓝光、超清、流畅多档画质与十余条 CDN 节点顺滑上下滚动点选；自动按实时健康权重（如虎牙 `iWebPriorityRate`）与一级骨干 CDN 置顶优选，拉黑/降权高抖动 P2P 与自建限速节点（B 站 `mcdn`、虎牙 `HY`/`HYZJ`、斗鱼 `scdn*`），并在单节点故障时跨候选线路无缝热切换。
 - **全平台防风控不断流协议栈 & FLV 时间戳重基无缝续流**
   为 HTTP-FLV 配备独立 `HTTP/1.1` 长连接传输通道（规避 CDN HTTP/2 `GOAWAY` 回收断连）：虎牙采用 HTTPS WUP 权威签发 + `(ctype, t)` 强一致校验 + **24 小时 `wsTime` 延展**彻底告别 30 秒/5 分钟风控断流；斗鱼支持 `enc_time <= 10,000` 扫码登录高迭代签名、已登录 `Cookie` 直连免断流及匿名 285 秒 `SeamlessFlvRenewalDataSource` + `FlvTagSplicer` 提前静默续期；`FlvTagSplicer` 原生支持重连后 **FLV 时间戳归零 (`ts = 0`) 与跨 CDN 时钟偏移首关键帧即时重基拼接**，连续观看数小时零黑屏、零死锁。
-- **直播卡顿 2 秒双模检测与自动刷新恢复**
-  内置轻量级 `StallWatchdog`（暂停或退房时 0% CPU 开销）：无论是播放中途持续缓冲满 **2 秒**，还是 `VideoFrameMetadataListener` 检测到上游静默断流导致画面卡住无新视频帧满 **2 秒**，均会自动与底层 FLV 原地拼接器协同并在 **2 秒** 后自动重签直播流、轮换候选 CDN 线路快速恢复画面（可在设置中自由开关）。
+- **直播缓冲和画面卡住时自动恢复**
+  默认在播放中途持续卡顿 2 秒时尝试恢复。HLS 播放列表刚到时最多再等 1 秒，已有媒体数据到达时最多等到 4.5 秒，减少弱网下的重复重连。普通 HLS 因中途缓冲重新连接时，会参考播放列表的刷新间隔为当前直播间多留余量。听播时只检测缓冲，暂停或退房时停止检测。
 - **零重复拉流连接复用的崩溃安全 FLV / HLS 无损直播录像**
   支持边看边录原始音视频流（无重编码画质损耗）：通过 `LiveStreamTapProvider` **直接零阻塞复用正在观看的播放器单条拉流连接（`0` 额外 HTTP 连接，边看边录网络带宽减半、基带发热大幅降低，实测高码率原画录制净增内存仅 `~0.12 MiB`）**；支持中途随时开录 `0 ms` 关键帧对齐、跨斗鱼 285s 续期与切线/切画质单文件无缝拼接，以及 HLS MPEG-TS (`.ts`)、CMAF fMP4 (`#EXT-X-MAP` `.mp4`) 与低延迟 LL-HLS (`#EXT-X-PART`) 零重复请求分片落盘；录制期间若暂停播放或接听电话，自动无感桥接独立连接续录至同一文件并在恢复播放瞬间切回单流复用。周期性高频 `flush()` 直写系统相册 `Movies/PureStream`，意外强退亦不丢失已录画面。
 - **五大平台统一三种账号登录方式 + 凭证自动静默续期与失效提醒**
@@ -55,7 +68,7 @@
 - **本地诊断与可选分享**
   滚动日志记录请求状态、耗时、解码器、首帧、卡顿恢复和崩溃堆栈。查看或导出旧记录时会重新遮盖已知登录凭证、播放签名、设备标识、IP 和搜索参数。本地可导出最多 3 MiB 的 `.log` 文件。手动上传到 `paste.debian.net` 时保留诊断头和最近记录，最多 144 KiB。日志仍可能包含房间号、设备型号等信息，请在分享前检查。
 - **免权限 SAF JSON 备份与恢复**
-  基于 Android Storage Access Framework (`CreateDocument` / `OpenDocument`) 一键将偏好设置、弹幕参数、关注与置顶主播、收藏分区及历史记录导出为标准 UTF-8 JSON 文件或跨机恢复，全程无需任何存储读写权限。
+  从「我的」通过系统文件选择器导出或恢复偏好、弹幕屏蔽规则、关注与分组、置顶、收藏分区、观看与搜索历史。兼容旧版 JSON 备份。备份不含登录 Cookie、GitHub 令牌和临时弹幕连接令牌，仍包含个人观看记录，请妥善保管。
 - **内置 GitHub Releases 自更新（同时支持 Public 与 Private 仓库）**
   遵循 SemVer 语义化版本比对（自动识别正式版与 `-rc`/`-beta` 预发布版）；公开仓库免配置直连下载，私有仓库仅需填入只读 GitHub Token 即可通过 API 资产流跨域名安全重定向下载，内置 ZIP/APK `0x504B0304` 魔数校验与 `FileProvider` 一键安装。
 
@@ -125,27 +138,20 @@ sdkmanager --install "platform-tools" "platforms;android-37.2" "build-tools;37.0
 
 ### 2. 运行单元测试与协议验证
 
-项目包含覆盖三大平台签名算法、二进制弹幕粘包拆包、Media3 软硬解选择器、FLV 关键帧拼接器、120Hz 弹幕防碰撞运动学、HLS/FLV 录像器、DataStore/SAF 备份与 GitHub 更新器的完整 JUnit 测试集：
-
 ```bash
-# 方式一：使用仓库内置本机 CI 脚本运行全量单元测试（自动探测 JDK 21 与 Android SDK，含三大平台实网探测）
 ./scripts/local-ci.sh test
-
-# 方式二：直接调用 Gradle Wrapper
-JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64 \
-ANDROID_HOME=$HOME/Android/Sdk \
-GRADLE_OPTS="-Xmx2048m" \
-./gradlew testDebugUnitTest --no-daemon
 ```
 
-### 3. 编译 Debug 与 Release APK
+实网测试需要能够连接哔哩哔哩、虎牙、斗鱼、抖音及快手。默认使用本地模拟请求验证日志提交，不向外部服务发送诊断日志。
+
+### 3. 编译与校验 Release APK
 
 ```bash
-# 编译调试版 APK -> app/build/outputs/apk/debug/app-debug.apk
-./gradlew assembleDebug --no-daemon
+# 只构建和校验安装包
+./scripts/local-ci.sh build
 
-# 编译开启 R8 混淆与资源压缩的正式版 APK -> app/build/outputs/apk/release/app-release.apk
-./gradlew assembleRelease --no-daemon
+# 运行测试、构建和校验安装包
+./scripts/local-ci.sh ci
 ```
 
 若需使用自有正式密钥签名 Release 包，可在项目根目录创建 `keystore.properties`（已被 `.gitignore` 忽略，切勿提交密钥）或通过环境变量注入：
@@ -165,7 +171,7 @@ keyPassword=your_key_password
 # 安装 APK 至连接设备或 Android 17 模拟器
 adb install -r app/build/outputs/apk/release/app-release.apk
 
-# 通过 Intent 参数直接拉起指定平台直播间（支持 bilibili / huya / douyu / douyin / kuaishou）
+# 通过 Intent 参数直达直播间，支持 bilibili / huya / douyu / douyin / kuaishou / twitch / kick
 adb shell am start -n io.github.kasuganobot.stream/.MainActivity \
   --es platform bilibili --es room_id 6
 
@@ -182,7 +188,7 @@ adb shell am start -n io.github.kasuganobot.stream/.MainActivity \
 
 ### 1. 本机 CI 验证与本机编译发版 (`scripts/local-ci.sh`)
 
-本项目已全面关闭云端 GitHub Actions CI，**所有单元测试（含国内三大平台真实 CDN 与弹幕握手回归测试）、R8 混淆编译、V1/V2/V3 密钥签名及 GitHub Release 资产上传均在本机完成**：
+项目使用本机 CI 完成单元测试、国内五平台实网探测、R8 编译、V3 签名和 GitHub Release 上传。正式发布前还会校验签名及 16 KB 页对齐。
 
 - **日常本机完整 CI 验证（单元测试 + Release 编译签名 + SHA-256 与签名校验）**：
   ```bash
@@ -191,15 +197,15 @@ adb shell am start -n io.github.kasuganobot.stream/.MainActivity \
   编译与校验通过后，本机产物将自动归档至 `dist/PureStream-v<版本号>-universal-release.apk` 及其 `.sha256` 校验文件。
 - **仅本机快速编译 Release 安装包**：
   ```bash
-  ./scripts/local-ci.sh build v1.0.4
+  ./scripts/local-ci.sh build v1.3.0
   ```
 - **本机一键编译并发布至 GitHub Releases (`v*`)**：
   1. 确保项目根目录已配置正式签名文件 `keystore.properties`（已被 `.gitignore` 忽略，确保跨版本覆盖安装签名一致），且本机 `gh` (GitHub CLI) 已登录。
   2. 执行本机发版命令：
      ```bash
-     ./scripts/local-ci.sh release v1.0.4
+     ./scripts/local-ci.sh release v1.3.0
      ```
-  3. 脚本将在本机执行全量单元测试与正式签名编译，校验 APK 魔数与签名方案，自动提取 `CHANGELOG.md` 对应版本说明，推送 Git 标签并直接将本机编译的 `PureStream-v1.0.4-universal-release.apk` 与 `.sha256` 摘要文件上传至 GitHub Release（若标签名含 `-` 如 `v1.1.0-rc.1`，自动标记为 `Pre-release`），并在发版收尾自动清理所有已合并入 `main` 的历史分支。
+  3. 脚本将在本机执行全量单元测试与正式签名编译，校验 APK 魔数与签名方案，自动提取 `CHANGELOG.md` 对应版本说明，推送 Git 标签并直接将本机编译的 `PureStream-v1.3.0-universal-release.apk` 与 `.sha256` 摘要文件上传至 GitHub Release（若标签名含 `-` 如 `v1.1.0-rc.1`，自动标记为 `Pre-release`），并在发版收尾自动清理所有已合并入 `main` 的历史分支。
 - **一键清理已合并入 `main` 的本地/远端遗留分支**（分支生命周期规范详见 [`docs/BRANCH_MANAGEMENT.md`](docs/BRANCH_MANAGEMENT.md)）：
   ```bash
   ./scripts/local-ci.sh prune-branches

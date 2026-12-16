@@ -110,6 +110,7 @@ import io.github.kasuganobot.stream.core.model.PlatformAuthStatus
 import io.github.kasuganobot.stream.core.model.RecordedVideoItem
 import io.github.kasuganobot.stream.core.model.ReleaseUpdateInfo
 import io.github.kasuganobot.stream.core.model.ThemeModePreference
+import io.github.kasuganobot.stream.core.model.BackupPreview
 import io.github.kasuganobot.stream.ui.StreamUiBridge
 import io.github.kasuganobot.stream.ui.UiUpdateState
 import io.github.kasuganobot.stream.ui.components.ExpressiveMorphChip
@@ -127,11 +128,86 @@ import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToInt
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun BackupRestoreDialog(
+    bridge: StreamUiBridge,
+    backup: BackupPreview,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var merge by remember(backup) { mutableStateOf(true) }
+    var saving by remember(backup) { mutableStateOf(false) }
+    var error by remember(backup) { mutableStateOf<String?>(null) }
+    val contents = remember(backup) {
+        listOfNotNull(
+            backup.followedCount?.let { "关注 $it" },
+            backup.groupCount?.let { "分组 $it" },
+            backup.categoryCount?.let { "收藏分区 $it" },
+            backup.historyCount?.let { "观看历史 $it" },
+            backup.searchCount?.let { "搜索记录 $it" },
+            backup.keywordCount?.let { "关键词 $it" },
+            backup.nicknameCount?.let { "昵称 $it" },
+            "偏好设置".takeIf { backup.hasSettings }
+        ).joinToString(" · ")
+    }
+    AlertDialog(
+        onDismissRequest = { if (!saving) onDismiss() },
+        title = { Text("恢复备份") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(contents, style = MaterialTheme.typography.bodyMedium)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ExpressiveMorphChip(merge, "合并", { if (!saving) { merge = true; error = null } })
+                    ExpressiveMorphChip(!merge, "覆盖", { if (!saving) { merge = false; error = null } })
+                }
+                Text(
+                    if (merge) "合并关注、同名分组、收藏、历史和屏蔽规则。保留本机的主题与播放设置。"
+                    else "备份中包含的项目将替换本机对应数据，包括空列表。登录状态和本地录像不受影响。",
+                    color = if (merge) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error
+                )
+                error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = !saving,
+                onClick = {
+                    if (saving) return@TextButton
+                    saving = true
+                    scope.launch {
+                        bridge.restoreBackup(backup, merge).fold(
+                            onSuccess = {
+                                Toast.makeText(context, if (merge) "备份已合并" else "备份已恢复", Toast.LENGTH_SHORT).show()
+                                onDismiss()
+                            },
+                            onFailure = { err ->
+                                error = (err as? IllegalArgumentException)?.message ?: "无法恢复备份，请检查可用空间"
+                                saving = false
+                            }
+                        )
+                    }
+                }
+            ) {
+                Text(if (saving) "恢复中…" else if (merge) "合并到本机" else "覆盖恢复")
+            }
+        },
+        dismissButton = {
+            TextButton(enabled = !saving, onClick = onDismiss) { Text("取消") }
+        }
+    )
+}
+
 private enum class ProfileModalSheet {
     NONE,
     RECORDINGS,
     HISTORY,
     UPDATE,
+    FILTERS,
     LOGS
 }
 
@@ -187,39 +263,29 @@ fun ProfileSettingsScreen(
         }
     }
 
-    // SAF Backup Restore Launcher (OpenDocument)
+    var preview by remember { mutableStateOf<BackupPreview?>(null) }
+    var readingBackup by remember { mutableStateOf(false) }
     val importBackupLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
-        if (uri == null) return@rememberLauncherForActivityResult
+        if (uri == null || readingBackup) return@rememberLauncherForActivityResult
         scope.launch {
-            val jsonResult = withContext(Dispatchers.IO) {
-                runCatching {
-                    context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use {
-                        it.readText()
-                    } ?: error("无法读取所选备份文件")
-                }
+            readingBackup = true
+            try {
+                bridge.previewBackup(uri).fold(
+                    onSuccess = { preview = it },
+                    onFailure = { err ->
+                        val message = if (err.javaClass == IllegalArgumentException::class.java) err.message else null
+                        Toast.makeText(context, message ?: "无法读取备份，请选择有效的流光直播 JSON 文件", Toast.LENGTH_LONG).show()
+                    }
+                )
+            } finally {
+                readingBackup = false
             }
-            jsonResult.fold(
-                onSuccess = { rawJson ->
-                    bridge.importBackupJson(rawJson).fold(
-                        onSuccess = { restoredCount ->
-                            Toast.makeText(
-                                context,
-                                "备份恢复成功！已同步 $restoredCount 项收藏与历史数据",
-                                Toast.LENGTH_LONG
-                            ).show()
-                        },
-                        onFailure = { err ->
-                            Toast.makeText(context, "备份文件格式无效: ${err.message}", Toast.LENGTH_LONG).show()
-                        }
-                    )
-                },
-                onFailure = { err ->
-                    Toast.makeText(context, "读取备份失败: ${err.message}", Toast.LENGTH_SHORT).show()
-                }
-            )
         }
+    }
+    preview?.let { backup ->
+        BackupRestoreDialog(bridge, backup, onDismiss = { preview = null })
     }
 
     Column(
@@ -773,12 +839,15 @@ fun ProfileSettingsScreen(
                     bridge.updatePreferences { it.copy(autoPiP = enabled) }
                 }
             )
+            DanmakuFilterButton(preferences.danmakuFilters) {
+                activeModal = ProfileModalSheet.FILTERS
+            }
         }
 
         // 5. 数据备份导出与恢复 + GitHub Release 升级入口
         SettingsGroupCard(
             title = "数据备份与版本升级",
-            subtitle = "零存储权限 SAF 本地 JSON 备份（已关注 ${followedRooms.size} 位主播）",
+            subtitle = "本地备份含 ${followedRooms.size} 个关注、分组、历史和屏蔽规则，不含登录 Cookie 和 GitHub 令牌",
             icon = Icons.Filled.Speed
         ) {
             Row(
@@ -801,6 +870,7 @@ fun ProfileSettingsScreen(
                 }
 
                 OutlinedButton(
+                    enabled = !readingBackup,
                     onClick = {
                         importBackupLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
                     },
@@ -809,7 +879,7 @@ fun ProfileSettingsScreen(
                 ) {
                     Icon(Icons.Filled.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("恢复备份")
+                    Text(if (readingBackup) "读取中…" else "恢复备份")
                 }
             }
 
@@ -859,6 +929,9 @@ fun ProfileSettingsScreen(
     // Recordings, History, and GitHub Release Update Sheets
     when (activeModal) {
         ProfileModalSheet.NONE -> Unit
+        ProfileModalSheet.FILTERS -> {
+            DanmakuFilterSheet(bridge) { activeModal = ProfileModalSheet.NONE }
+        }
         ProfileModalSheet.RECORDINGS -> {
             RecordingsSheet(
                 recordings = recordings,
@@ -1082,7 +1155,7 @@ private fun SettingsGroupCard(
 }
 
 @Composable
-private fun SettingsSwitchRow(
+internal fun SettingsSwitchRow(
     title: String,
     subtitle: String,
     checked: Boolean,

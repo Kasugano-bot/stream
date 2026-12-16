@@ -33,6 +33,7 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.hls.HlsManifest
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.mediacodec.MediaCodecRenderer
 import androidx.media3.exoplayer.source.LoadEventInfo
@@ -157,6 +158,12 @@ class StreamPlayerController internal constructor(
     private val _videoSize = MutableStateFlow(0 to 0)
     val videoSize: StateFlow<Pair<Int, Int>> = _videoSize.asStateFlow()
 
+    // Session-local. A dedicated audio rendition has no video track to disable.
+    private val _videoTrackDisabled = MutableStateFlow(false)
+    val videoTrackDisabled: StateFlow<Boolean> = _videoTrackDisabled.asStateFlow()
+    private val listening: Boolean
+        get() = _videoTrackDisabled.value || _currentStream.value?.currentQuality?.isAudioOnly == true
+
     private val _isFirstFrameRendered = MutableStateFlow(false)
     val isFirstFrameRendered: StateFlow<Boolean> = _isFirstFrameRendered.asStateFlow()
 
@@ -224,6 +231,7 @@ class StreamPlayerController internal constructor(
     private var activeFlvFactory: SeamlessFlvRenewalDataSource.Factory? = null
     private var candidatePreparedAtMs = -1L
     private var lastPlaylistLoadedAtMs = -1L
+    private var hlsTargetOffsetMs = HLS_LIVE_TARGET_OFFSET_MS
     private var activeCandidateIndex: Int = 0
     @Volatile
     private var activeCandidateIsHls: Boolean = false
@@ -534,6 +542,7 @@ class StreamPlayerController internal constructor(
         }
 
         override fun onRenderedFirstFrame() {
+            if (listening) return
             val preparedAt = candidatePreparedAtMs
             if (preparedAt >= 0L) {
                 candidatePreparedAtMs = -1L
@@ -646,7 +655,7 @@ class StreamPlayerController internal constructor(
         presentationTimeUs: Long = C.TIME_UNSET,
         countForTelemetry: Boolean = true
     ) {
-        if (released) return
+        if (released || _videoTrackDisabled.value) return
         val now = clockMs()
         val prevFrameWallMs = lastRenderedFrameWallMs.getAndSet(now)
         lastVideoFrameAtMs = now
@@ -933,6 +942,15 @@ class StreamPlayerController internal constructor(
 
         val previousStream = _currentStream.value
         val isSameRoom = isSameLiveRoom(previousStream, stream)
+        // Resolving a native audio variant (or restoring video from it) is asynchronous.
+        // Respect a pause made before or during that lookup, including a background pause.
+        val keepPaused = isSameRoom && !userWantsPlay && (listening || stream.currentQuality.isAudioOnly)
+        if (!isSameRoom) hlsTargetOffsetMs = HLS_LIVE_TARGET_OFFSET_MS
+        if (!isSameRoom || stream.currentQuality.isAudioOnly) setVideoTrackDisabled(false)
+        if (stream.currentQuality.isAudioOnly || previousStream?.currentQuality?.isAudioOnly == true) {
+            _isFirstFrameRendered.value = false
+            _videoFrameRate.value = 0f
+        }
         val orderedCandidates = buildOrderedCandidates(stream)
         val nextPrimaryIsHls = orderedCandidates.firstOrNull()?.let(::isHlsCandidate) ?: isHlsStream(stream)
         if (previousStream != null && !isSameRoom) {
@@ -946,10 +964,10 @@ class StreamPlayerController internal constructor(
             _videoFrameRate.value = 0f
         }
 
-        userWantsPlay = true
+        userWantsPlay = !keepPaused
         currentSuppressionReason = Player.PLAYBACK_SUPPRESSION_REASON_NONE
         _isAudioFocusInterrupted.value = false
-        pausedOrInterruptedSinceMs = -1L
+        pausedOrInterruptedSinceMs = if (keepPaused) clockMs() else -1L
         pendingResyncAfterAudioFocusGain = false
         pendingResyncAfterNetworkRestore = false
         lastErrorWasNetworkRelated = false
@@ -1202,6 +1220,7 @@ class StreamPlayerController internal constructor(
     }
 
     fun stop() {
+        _videoTrackDisabled.value = false
         playbackGeneration.incrementAndGet()
         cancelActiveFlvRequests()
         candidatePreparedAtMs = -1L
@@ -1315,9 +1334,33 @@ class StreamPlayerController internal constructor(
         setDecodeMode(next)
     }
 
-    /**
-     * Applies [VideoAspectMode] instantaneously without rebuffering or restarting the stream.
-     */
+    /** Stop or restore decoding while keeping the live source, audio focus and recording tap intact. */
+    internal fun setVideoTrackDisabled(disabled: Boolean) {
+        if (released || disabled == _videoTrackDisabled.value) return
+        val exo = _exoPlayer.value ?: return
+        if (disabled && (_currentStream.value == null || _currentStream.value?.currentQuality?.isAudioOnly == true)) return
+        _videoTrackDisabled.value = disabled
+        stallWatchdogJob?.cancel()
+        stallWatchdogJob = null
+        hasRenderedFirstFrameForAttempt.set(false)
+        _isFirstFrameRendered.value = false
+        _activeVideoDecoderName.value = ""
+        _videoFrameRate.value = 0f
+        smoothRenderStartedAtMs = -1L
+        lastVideoFrameAtMs = clockMs()
+        candidatePreparedAtMs = if (disabled) -1L else lastVideoFrameAtMs
+        applyVideoTrackSelection(exo, disabled)
+        AppLog.i("Player", "Listen mode: videoTrackDisabled=$disabled")
+        syncStallWatchdogState()
+    }
+
+    private fun applyVideoTrackSelection(exo: ExoPlayer, disabled: Boolean) {
+        exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, disabled)
+            .build()
+    }
+
+    /** Applies [VideoAspectMode] instantaneously without rebuffering or restarting the stream. */
     fun setAspectMode(mode: VideoAspectMode) {
         _aspectMode.value = mode
     }
@@ -1431,6 +1474,7 @@ class StreamPlayerController internal constructor(
 
     fun release() {
         if (released) return
+        _videoTrackDisabled.value = false
         released = true
         cancelActiveFlvRequests()
         candidatePreparedAtMs = -1L
@@ -1517,6 +1561,10 @@ class StreamPlayerController internal constructor(
     }
 
     private fun attachActiveVideoView(exo: ExoPlayer) {
+        if (_videoTrackDisabled.value) {
+            applyVideoTrackSelection(exo, true)
+            return
+        }
         val sv = attachedSurfaceView
         val tv = attachedTextureView
         when {
@@ -1683,6 +1731,7 @@ class StreamPlayerController internal constructor(
 
     private fun shouldRunFrameWatchdogLoop(): Boolean {
         return shouldRunStallWatchdog() &&
+            !listening &&
             _isHostInForeground.value &&
             hasValidRenderSurfaceForWatchdog() &&
             currentPlaybackState == Player.STATE_READY &&
@@ -1790,12 +1839,27 @@ class StreamPlayerController internal constructor(
             }
             val stillBuffering = _isBuffering.value || currentPlaybackState == Player.STATE_BUFFERING
             if (stillBuffering && clockMs() - startedAtMs >= targetTimeoutMs) {
-                triggerStallAutoRefresh(finalReason)
+                triggerStallAutoRefresh(finalReason, isRebuffer = isMidPlayback)
             }
         }
     }
 
     private fun syncStallWatchdogState() {
+        // No frames are expected while listening. Keep the regular buffering timer,
+        // clear a successful recovery on audio playback, and reset its retry budget once.
+        if (listening && _isPlaying.value && currentPlaybackState == Player.STATE_READY) {
+            _stallRecoveryNotice.value = null
+            if (consecutiveStallRecoveries > 0 && stallWatchdogJob?.isActive != true) {
+                val gen = playbackGeneration.get()
+                stallWatchdogJob = controllerScope.launch {
+                    delay(SMOOTH_PLAYBACK_RESET_MS)
+                    if (!released && gen == playbackGeneration.get() && listening && _isPlaying.value) {
+                        consecutiveStallRecoveries = 0
+                    }
+                }
+            }
+            return
+        }
         if (!shouldRunFrameWatchdogLoop()) {
             stallWatchdogJob?.cancel()
             stallWatchdogJob = null
@@ -2168,7 +2232,28 @@ class StreamPlayerController internal constructor(
         if (mediaDurationMs > 0L) flvTelemetryCounters.demuxedMediaDurationMs.addAndGet(mediaDurationMs)
     }
 
-    private fun triggerStallAutoRefresh(reason: String) {
+    /**
+     * A regular HLS playlist may declare a six-second reload interval even when each
+     * segment lasts only two seconds. Reopening at the same live edge after starvation
+     * can exhaust the buffer before the next playlist. Respect the server's cadence.
+     */
+    private fun adjustHlsOffsetAfterRebuffer() {
+        val playlist = (_exoPlayer.value?.currentManifest as? HlsManifest)?.mediaPlaylist ?: return
+        if (playlist.hasEndTag || playlist.serverControl.canBlockReload ||
+            playlist.partTargetDurationUs != C.TIME_UNSET
+        ) return
+        val refreshMs = playlist.targetDurationUs / 1_000L
+        val ageAtLoadMs = if (playlist.hasProgramDateTime && lastPlaylistLoadedAtMs >= 0L) {
+            val sinceLoadMs = (clockMs() - lastPlaylistLoadedAtMs).coerceAtLeast(0L)
+            System.currentTimeMillis() - sinceLoadMs - playlist.endTimeUs / 1_000L
+        } else 0L
+        val target = hlsRecoveryOffsetMs(hlsTargetOffsetMs, refreshMs, ageAtLoadMs)
+        if (target <= hlsTargetOffsetMs) return
+        AppLog.i("Player", "HLS rebuffer: reloadMs=$refreshMs targetMs=$hlsTargetOffsetMs->$target")
+        hlsTargetOffsetMs = target
+    }
+
+    private fun triggerStallAutoRefresh(reason: String, isRebuffer: Boolean = false) {
         if (!shouldRunStallWatchdog()) return
         val stream = _currentStream.value ?: return
 
@@ -2198,6 +2283,7 @@ class StreamPlayerController internal constructor(
             return
         }
 
+        if (activeCandidateIsHls && isRebuffer) adjustHlsOffsetAfterRebuffer()
         consecutiveStallRecoveries += 1
         val count = _stallRecoveryCount.value + 1
         _stallRecoveryCount.value = count
@@ -2678,7 +2764,7 @@ class StreamPlayerController internal constructor(
                 sourceGen = sourceGen
             )
             val liveConfiguration = MediaItem.LiveConfiguration.Builder()
-                .setTargetOffsetMs(HLS_LIVE_TARGET_OFFSET_MS)
+                .setTargetOffsetMs(hlsTargetOffsetMs)
                 .setMinOffsetMs(HLS_LIVE_MIN_OFFSET_MS)
                 .setMaxOffsetMs(HLS_LIVE_MAX_OFFSET_MS)
                 .setMinPlaybackSpeed(1.0f)
@@ -2917,6 +3003,15 @@ class StreamPlayerController internal constructor(
         internal const val HLS_LIVE_TARGET_OFFSET_MS = 4_500L
         internal const val HLS_LIVE_MIN_OFFSET_MS = 2_500L
         internal const val HLS_LIVE_MAX_OFFSET_MS = 10_000L
+
+        internal fun hlsRecoveryOffsetMs(currentMs: Long, refreshMs: Long, ageAtLoadMs: Long): Long {
+            if (refreshMs <= 0L) return currentMs
+            // Ignore bogus date tags / device clock skew. Allow time to fetch the next segment.
+            val ageMs = ageAtLoadMs.takeIf { it in 0L..HLS_LIVE_MAX_OFFSET_MS } ?: 0L
+            return (refreshMs.coerceAtMost(HLS_LIVE_MAX_OFFSET_MS) + ageMs + HLS_PLAYLIST_GRACE_MS)
+                .coerceIn(currentMs, HLS_LIVE_MAX_OFFSET_MS)
+        }
+
         internal const val LIVE_CATCH_UP_SPEED = 1.04f
         internal const val FLV_CATCH_UP_POLL_INTERVAL_MS = 1_000L
         internal const val FLV_CATCH_UP_ENTER_BUFFER_MS = 6_500L

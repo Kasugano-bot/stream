@@ -5,6 +5,7 @@ import io.github.kasuganobot.stream.player.FlvConstants
 import io.github.kasuganobot.stream.player.FlvTag
 import io.github.kasuganobot.stream.player.FlvTagSplicer
 import java.io.OutputStream
+import java.util.zip.CRC32
 
 /**
  * Single-writer, keyframe-aligned FLV recording muxer capable of:
@@ -50,6 +51,14 @@ internal class FlvRecordingMuxer {
     private var lastOutVideoTs: Long = -1L
     private var lastOutAudioTs: Long = -1L
 
+    // Re-enabling a video track can reopen the same Media3 source at the last GOP. Keep a
+    // fingerprint, never a full keyframe, and compare only at a confirmed same-source reset.
+    private val keyCrc = CRC32()
+    private var lastKeyTs = -1L
+    private var lastKeyCrc = -1L
+    private var skipVideoThrough = -1L
+    private var skipAudioThrough = -1L
+
     private var emittedVideoSeqPayload: ByteArray? = null
     private var emittedAudioSeqPayload: ByteArray? = null
 
@@ -60,7 +69,7 @@ internal class FlvRecordingMuxer {
         private set
 
     fun onBootstrap(bootstrap: FlvTapBootstrap) {
-        checkSourceGeneration(bootstrap.sourceGeneration)
+        checkSourceGeneration(bootstrap.sourceGeneration, bootstrapReceived = true)
         bootstrap.flvHeaderBytes?.takeIf { it.size >= 9 }?.let { flvHeaderBytes = it }
         bootstrap.scriptTagRaw?.takeIf { it.size >= MIN_FLV_TAG_BYTES }?.let { scriptTagRaw = it }
         bootstrap.videoSeqHeaderTagRaw?.takeIf { it.size >= MIN_FLV_TAG_BYTES }?.let {
@@ -144,9 +153,32 @@ internal class FlvRecordingMuxer {
             }
             emitInitialHeaderAndBootstrapTags(firstRawTs = timestampMs, firstTagType = type, out = out)
         } else if (waitingKeyframe) {
-            if (!tryUngateContinuation(type, timestampMs, isKeyframe)) {
+            if (!generationEpochCalibrated && type == FlvConstants.TAG_VIDEO && isKeyframe &&
+                timestampMs == lastKeyTs && timestampMs >= prevGenerationLastRawVideoTs - OVERLAP_WINDOW_MS &&
+                keyFingerprint(raw) == lastKeyCrc &&
+                videoSeqHeaderTagRaw?.let { extractTagPayload(it).contentEquals(emittedVideoSeqPayload) } != false
+            ) {
+                // The decoder reference frame is already in the file. Retain the original epoch
+                // and the unseen tail of that GOP, even when audio and video stop at different DTS.
+                skipVideoThrough = prevGenerationLastRawVideoTs
+                skipAudioThrough = prevGenerationLastRawAudioTs
+                generationEpochCalibrated = true
+                waitingKeyframe = false
                 return
             }
+            if (!tryUngateContinuation(type, timestampMs, isKeyframe)) return
+        }
+
+        if (type == FlvConstants.TAG_VIDEO) {
+            if (timestampMs <= skipVideoThrough) return
+            skipVideoThrough = -1L
+            if (isKeyframe) {
+                lastKeyTs = timestampMs
+                lastKeyCrc = keyFingerprint(raw)
+            }
+        } else {
+            if (timestampMs <= skipAudioThrough) return
+            skipAudioThrough = -1L
         }
 
         emitMediaTag(
@@ -159,13 +191,25 @@ internal class FlvRecordingMuxer {
         )
     }
 
-    private fun checkSourceGeneration(sourceGeneration: Long) {
+    private fun keyFingerprint(raw: ByteArray): Long {
+        keyCrc.reset()
+        keyCrc.update(raw)
+        return keyCrc.value
+    }
+
+    private fun checkSourceGeneration(sourceGeneration: Long, bootstrapReceived: Boolean = false) {
         if (!hasSourceGeneration) {
             hasSourceGeneration = true
             activeSourceGeneration = sourceGeneration
             return
         }
-        if (sourceGeneration == activeSourceGeneration) return
+        if (sourceGeneration == activeSourceGeneration) {
+            if (!bootstrapReceived || !headerEmitted) return
+        } else {
+            lastKeyTs = -1L
+        }
+        skipVideoThrough = -1L
+        skipAudioThrough = -1L
 
         if (currentRawVideoTs >= 0L) {
             prevGenerationLastRawVideoTs = currentRawVideoTs
