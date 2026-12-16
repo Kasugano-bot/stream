@@ -41,10 +41,14 @@ import org.junit.rules.TemporaryFolder
 import sun.misc.Unsafe
 import java.io.ByteArrayOutputStream
 import java.io.InterruptedIOException
+import java.net.InetAddress
+import java.net.Proxy
+import java.net.ServerSocket
 import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -56,6 +60,68 @@ class SeamlessFlvRenewalDataSourceTest {
 
     @get:Rule
     val tempFolder = TemporaryFolder()
+
+    @Test
+    fun `FLV failover and renewal never feed an incompatible codec into the current extractor`() {
+        val stream = buildStream(Platform.BILIBILI, "https://example.org/source.flv", "https://example.org/backup.flv")
+        val primary = stream.currentLine.copy(videoCodec = "hevc")
+        val avc = stream.candidateUrls.last()
+        val mixed = stream.copy(
+            currentLine = primary,
+            candidateUrls = listOf(stream.candidateUrls.first().copy(line = primary), avc.copy(line = avc.line.copy(videoCodec = "avc")))
+        )
+        assertEquals(listOf(stream.url), SeamlessFlvRenewalDataSource.buildFlvCandidates(mixed).map { it.url })
+        assertEquals(listOf(avc.url), SeamlessFlvRenewalDataSource.buildFlvCandidates(mixed, videoCodec = "avc").map { it.url })
+    }
+
+    @Test
+    fun `replacing a media source aborts pending FLV headers and blocked body reads without renewing`() {
+        for (afterHeaders in listOf(false, true)) {
+            val pool = Executors.newSingleThreadExecutor()
+            try {
+                ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+                    server.soTimeout = 5_000
+                    val url = "http://127.0.0.1:${server.localPort}/live.flv"
+                    val renewals = AtomicInteger()
+                    val client = OkHttpClient.Builder().proxy(Proxy.NO_PROXY).build()
+                    val factory = SeamlessFlvRenewalDataSource.Factory(
+                        callFactory = client,
+                        initialStream = buildStream(Platform.BILIBILI, url, "$url?backup"),
+                        onRenewStream = { renewals.incrementAndGet(); null }
+                    )
+                    val reading = CountDownLatch(1)
+                    val worker = pool.submit<Boolean> {
+                        val source = factory.createDataSource()
+                        try {
+                            source.open(testDataSpec())
+                            reading.countDown()
+                            source.read(ByteArray(512), 0, 512) == C.RESULT_END_OF_INPUT
+                        } catch (_: InterruptedIOException) {
+                            true
+                        } finally {
+                            source.close()
+                        }
+                    }
+                    server.accept().use { socket ->
+                        socket.soTimeout = 3_000
+                        val input = socket.getInputStream().bufferedReader()
+                        while (!input.readLine().isNullOrEmpty()) { /* consume headers */ }
+                        if (afterHeaders) {
+                            socket.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 4096\r\n\r\n".toByteArray())
+                            assertTrue(reading.await(3, TimeUnit.SECONDS))
+                        }
+                        assertFalse(worker.isDone)
+                        factory.cancel()
+                        assertTrue(worker.get(2, TimeUnit.SECONDS))
+                        assertEquals(-1, input.read())
+                        assertEquals(0, renewals.get())
+                    }
+                }
+            } finally {
+                pool.shutdownNow()
+            }
+        }
+    }
 
     @Suppress("DEPRECATION")
     private fun testDataSpec(headers: Map<String, String> = emptyMap()): DataSpec {

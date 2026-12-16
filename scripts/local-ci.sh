@@ -105,16 +105,23 @@ verify_and_stage_apk() {
     exit 1
   fi
 
-  # 若本机存在 apksigner 则校验 V1/V2/V3 签名
-  local apksigner_bin=""
-  if [[ -n "${ANDROID_HOME:-}" && -d "${ANDROID_HOME}/build-tools" ]]; then
-    apksigner_bin="$(find "${ANDROID_HOME}/build-tools" -name apksigner -type f | sort -V | tail -n 1 || true)"
+  # 与 app 模块指定的 Build Tools 保持一致。签名或页对齐不合格时禁止打标签和上传。
+  local tools_version tools_dir signature_report
+  tools_version="$(sed -n 's/.*buildToolsVersion = "\([^"]*\)".*/\1/p' "$PROJECT_ROOT/app/build.gradle.kts" | head -n 1)"
+  tools_dir="${ANDROID_SDK_ROOT}/build-tools/${tools_version}"
+  if [[ ! -x "$tools_dir/apksigner" || ! -x "$tools_dir/zipalign" ]]; then
+    echo "错误：缺少 Android Build Tools ${tools_version} 的 apksigner 或 zipalign" >&2
+    exit 1
   fi
-  if [[ -n "$apksigner_bin" && -x "$apksigner_bin" ]]; then
-    "$apksigner_bin" verify --verbose "$out_apk" | grep -E "Verified using v[123] scheme" || true
-  fi
+  "$tools_dir/zipalign" -c -P 16 -v 4 "$out_apk" | tail -n 1
+  signature_report="$("$tools_dir/apksigner" verify --verbose "$out_apk")"
+  grep -E "Verified using v[123] scheme" <<<"$signature_report"
 
   if has_formal_release_keystore; then
+    if ! grep -Eq '^Verified using v3 scheme .*: true$' <<<"$signature_report"; then
+      echo "错误：Release APK 未通过 V3 签名校验" >&2
+      exit 1
+    fi
     echo "签名状态：已使用正式 Release Keystore 签名"
   else
     echo "警告：未检测到正式 keystore.properties / KEYSTORE_PATH，当前产物使用了本机 Debug 签名回退！" >&2

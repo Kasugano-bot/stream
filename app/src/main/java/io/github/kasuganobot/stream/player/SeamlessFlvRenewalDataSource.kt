@@ -11,9 +11,11 @@ import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.PlayableStream
 import io.github.kasuganobot.stream.core.model.StreamFormat
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import kotlinx.coroutines.CompletableJob
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
@@ -66,7 +68,8 @@ class SeamlessFlvRenewalDataSource(
     private val sourceGeneration: Long = 0L,
     private val onSplicerReady: FlvSplicerReadyCallback? = null,
     private val onFlvHeaderEmitted: FlvHeaderTapCallback? = null,
-    private val onFlvTagEmitted: FlvTagTapCallback? = null
+    private val onFlvTagEmitted: FlvTagTapCallback? = null,
+    private val sourceJob: Job? = null
 ) : BaseDataSource(/* isNetwork = */ true) {
 
     class Factory(
@@ -85,6 +88,12 @@ class SeamlessFlvRenewalDataSource(
         private val onFlvHeaderEmitted: FlvHeaderTapCallback? = null,
         private val onFlvTagEmitted: FlvTagTapCallback? = null
     ) : DataSource.Factory {
+        // ExoPlayer may only call DataSource.close() after its blocked loader returns.
+        // Interrupt just this media source's open, read and prefetch from the owner.
+        private val sourceJob = SupervisorJob()
+
+        internal fun cancel() = sourceJob.cancel()
+
         override fun createDataSource(): DataSource =
             SeamlessFlvRenewalDataSource(
                 callFactory = callFactory,
@@ -100,7 +109,8 @@ class SeamlessFlvRenewalDataSource(
                 sourceGeneration = sourceGeneration,
                 onSplicerReady = onSplicerReady,
                 onFlvHeaderEmitted = onFlvHeaderEmitted,
-                onFlvTagEmitted = onFlvTagEmitted
+                onFlvTagEmitted = onFlvTagEmitted,
+                sourceJob = sourceJob
             )
     }
 
@@ -158,7 +168,7 @@ class SeamlessFlvRenewalDataSource(
         val stream: PlayableStream,
         val candidateIndex: Int,
         val candidates: List<EndpointCandidate>,
-        val call: Call,
+        val callJob: CompletableJob,
         val response: Response,
         val bodyStream: InputStream,
         val uri: Uri?,
@@ -166,16 +176,13 @@ class SeamlessFlvRenewalDataSource(
         val openedWallMs: Long
     ) {
         fun closeQuietly() {
+            callJob.cancel()
             try {
                 bodyStream.close()
             } catch (_: Throwable) {
             }
             try {
                 response.close()
-            } catch (_: Throwable) {
-            }
-            try {
-                call.cancel()
             } catch (_: Throwable) {
             }
         }
@@ -207,18 +214,22 @@ class SeamlessFlvRenewalDataSource(
     private var splicedReadPos: Int = 0
 
     private var currentStream: PlayableStream = initialStream
+    private val videoCodec = initialStream.currentLine.videoCodec
     private var baseDataSpecHeaders: Map<String, String> = emptyMap()
     private var upstream: OpenedUpstream? = null
     private var opened: Boolean = false
     @Volatile
     private var closed: Boolean = false
 
+    @Volatile
     private var scope: CoroutineScope? = null
     private var prefetchJob: Deferred<OpenedUpstream?>? = null
     private var consecutiveRenewFailures: Int = 0
 
     private fun isCancelledOrInterrupted(): Boolean =
-        closed || Thread.currentThread().isInterrupted || (isCancelled?.invoke() == true)
+        closed || sourceJob?.isCancelled == true || Thread.currentThread().isInterrupted || isCancelled?.invoke() == true
+
+    private fun openJob() = scope?.coroutineContext?.get(Job) ?: throw InterruptedIOException("Closed")
 
     private fun hasInterruptedCause(error: Throwable): Boolean {
         val visited = Collections.newSetFromMap(IdentityHashMap<Throwable, Boolean>())
@@ -242,7 +253,7 @@ class SeamlessFlvRenewalDataSource(
     }
 
     override fun open(dataSpec: DataSpec): Long {
-        if (Thread.currentThread().isInterrupted || isCancelled?.invoke() == true) {
+        if (sourceJob?.isCancelled == true || Thread.currentThread().isInterrupted || isCancelled?.invoke() == true) {
             throw InterruptedIOException("Loader thread interrupted before open")
         }
         closed = false
@@ -256,7 +267,7 @@ class SeamlessFlvRenewalDataSource(
         }
 
         transferInitializing(dataSpec)
-        val dsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val dsScope = CoroutineScope(SupervisorJob(sourceJob) + Dispatchers.IO)
         scope = dsScope
 
         try {
@@ -453,11 +464,11 @@ class SeamlessFlvRenewalDataSource(
         val dsScope = scope ?: return
         prefetchJob = dsScope.async {
             try {
-                if (closed || isCancelled?.invoke() == true) return@async null
+                if (isCancelledOrInterrupted()) return@async null
                 val renewed = onRenewStream.invoke() ?: return@async null
-                if (closed || isCancelled?.invoke() == true) return@async null
+                if (isCancelledOrInterrupted()) return@async null
                 val openedConn = openStreamWithCandidateFailover(renewed, startCandidateIndex = 0)
-                if (closed || isCancelled?.invoke() == true) {
+                if (isCancelledOrInterrupted()) {
                     openedConn.closeQuietly()
                     return@async null
                 }
@@ -585,7 +596,7 @@ class SeamlessFlvRenewalDataSource(
                 }
             }
             val renewedUpstream = try {
-                val freshStream = runBlocking { renewer.invoke() }
+                val freshStream = runBlocking(openJob()) { renewer.invoke() }
                     ?: throw IOException("Stream renewal returned null")
                 if (isCancelledOrInterrupted()) throw InterruptedIOException("Cancelled")
                 openStreamWithCandidateFailover(freshStream, startCandidateIndex = 0)
@@ -621,7 +632,7 @@ class SeamlessFlvRenewalDataSource(
         stream: PlayableStream,
         startCandidateIndex: Int
     ): OpenedUpstream {
-        val candidates = buildFlvCandidates(stream, baseDataSpecHeaders)
+        val candidates = buildFlvCandidates(stream, baseDataSpecHeaders, videoCodec)
         return openCandidates(stream, candidates, startCandidateIndex)
     }
 
@@ -645,7 +656,11 @@ class SeamlessFlvRenewalDataSource(
                 }
             }
             val call = callFactory.newCall(reqBuilder.build())
+            val callJob = Job(openJob())
+            callJob.invokeOnCompletion { if (it != null) call.cancel() }
+            var handedOff = false
             try {
+                if (!callJob.isActive) throw InterruptedIOException("Cancelled")
                 val response = call.execute()
                 if (isCancelledOrInterrupted()) {
                     response.close()
@@ -663,19 +678,17 @@ class SeamlessFlvRenewalDataSource(
                     stream = stream,
                     candidateIndex = idx,
                     candidates = candidates,
-                    call = call,
+                    callJob = callJob,
                     response = response,
                     bodyStream = body.byteStream(),
                     uri = runCatching { Uri.parse(candidate.url) }.getOrNull(),
                     startedAtMs = elapsedClockMs(),
                     openedWallMs = clockMs()
-                )
+                ).also { handedOff = true }
             } catch (e: InterruptedException) {
-                call.cancel()
                 Thread.currentThread().interrupt()
                 throw InterruptedIOException("Cancelled").apply { initCause(e) }
             } catch (e: IOException) {
-                call.cancel()
                 if (hasInterruptedCause(e)) {
                     Thread.currentThread().interrupt()
                 }
@@ -683,6 +696,8 @@ class SeamlessFlvRenewalDataSource(
                     throw (e as? InterruptedIOException) ?: InterruptedIOException("Cancelled").apply { initCause(e) }
                 }
                 lastError = e
+            } finally {
+                if (!handedOff) callJob.cancel()
             }
         }
         throw lastError ?: IOException("Unable to open live FLV stream from any candidate URL")
@@ -731,7 +746,8 @@ class SeamlessFlvRenewalDataSource(
 
         internal fun buildFlvCandidates(
             stream: PlayableStream,
-            extraHeaders: Map<String, String> = emptyMap()
+            extraHeaders: Map<String, String> = emptyMap(),
+            videoCodec: String? = stream.currentLine.videoCodec
         ): List<EndpointCandidate> {
             val seenUrls = LinkedHashSet<String>()
             val out = ArrayList<EndpointCandidate>()
@@ -747,11 +763,15 @@ class SeamlessFlvRenewalDataSource(
                 out.add(EndpointCandidate(url = trimmed, headers = merged))
             }
 
-            if (!stream.url.substringBefore('?').endsWith(".m3u8", ignoreCase = true)) {
+            // A different codec needs a fresh extractor and decoder. Leave that fallback
+            // to the controller rather than splicing AVC and HEVC into the same stream.
+            if (stream.format == StreamFormat.FLV && stream.currentLine.videoCodec == videoCodec &&
+                !stream.url.substringBefore('?').endsWith(".m3u8", ignoreCase = true)
+            ) {
                 addCandidate(stream.url, emptyMap())
             }
             for (cand in stream.candidateUrls) {
-                if (cand.format == StreamFormat.FLV &&
+                if (cand.format == StreamFormat.FLV && cand.line.videoCodec == videoCodec &&
                     !cand.url.substringBefore('?').endsWith(".m3u8", ignoreCase = true)
                 ) {
                     addCandidate(cand.url, cand.headers)

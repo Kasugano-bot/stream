@@ -40,6 +40,15 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.DeflaterOutputStream
 
 class BilibiliSignerAndProtocolUnitTest {
+    @Test
+    fun rawHevcDoesNotDisplaceSameTierAvcOnSameHost() {
+        val host = "https://d1--cn-gotcha01.bilivideo.com"
+        val hevc = BilibiliExtractor.RawPlayUrlEntry("$host/live.flv", host, "http_stream", "flv", "hevc", 10000)
+        val avc = hevc.copy(url = "$host/live_bluray.flv", codecName = "avc")
+        val sorted = BilibiliExtractor.buildRankedCandidates(listOf(hevc, avc), emptyMap(), 10000)
+        assertEquals(listOf("avc", "hevc"), sorted.map { it.line.videoCodec })
+        assertEquals(avc.url, sorted.first().url)
+    }
 
     @Test
     fun `wbi mixin key and official signature vector match specification`() {

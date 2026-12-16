@@ -4,6 +4,7 @@ import io.github.kasuganobot.stream.core.model.DanmakuEvent
 import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.network.useCancellable
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
 import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
 import kotlinx.coroutines.CancellationException
@@ -307,7 +308,7 @@ class DouyinDanmakuClient internal constructor(
                 reqBuilder.header("Cookie", cookieHeader)
             }
 
-            val rawBytes = imPrefetchClient.newCall(reqBuilder.build()).execute().use { resp ->
+            val rawBytes = imPrefetchClient.newCall(reqBuilder.build()).useCancellable { resp ->
                 if (!resp.isSuccessful) return@withContext null
                 val bytes = resp.body.bytes()
                 if (bytes.isEmpty() || bytes.size > MAX_IM_PREFETCH_BYTES) return@withContext null

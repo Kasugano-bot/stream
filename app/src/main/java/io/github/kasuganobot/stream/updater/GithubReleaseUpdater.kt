@@ -8,7 +8,7 @@ import androidx.core.content.FileProvider
 import io.github.kasuganobot.stream.BuildConfig
 import io.github.kasuganobot.stream.core.model.ReleaseUpdateInfo
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
-import io.github.kasuganobot.stream.core.network.awaitCancellable
+import io.github.kasuganobot.stream.core.network.useCancellable
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -312,7 +312,7 @@ class GithubReleaseUpdater internal constructor(
                     .followSslRedirects(true)
                     .build()
 
-                downloadClient.newCall(requestBuilder.build()).execute().use { response ->
+                downloadClient.newCall(requestBuilder.build()).useCancellable { response ->
                     if (!response.isSuccessful) {
                         val isAuthOrNotFound = response.code == 401 || response.code == 403 || response.code == 404
                         val msg = if (isAuthOrNotFound && cleanToken.isEmpty()) {
@@ -458,7 +458,7 @@ class GithubReleaseUpdater internal constructor(
             reqBuilder.header("Authorization", "Bearer $token")
         }
 
-        httpClient.newCall(reqBuilder.build()).awaitCancellable().use { resp ->
+        httpClient.newCall(reqBuilder.build()).useCancellable { resp ->
             return ApiResponseSnapshot(
                 code = resp.code,
                 body = resp.body.string(),

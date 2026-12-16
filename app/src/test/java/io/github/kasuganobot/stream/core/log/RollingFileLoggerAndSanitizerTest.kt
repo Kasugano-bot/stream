@@ -6,9 +6,12 @@ import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -33,6 +36,70 @@ class RollingFileLoggerAndSanitizerTest {
 
     @get:Rule
     val tempFolder = TemporaryFolder()
+
+    @Test
+    fun `device identifiers IPs search terms and CDN signing aliases never enter a shared report`() {
+        val fields = listOf(
+            "volcSecret", "K", "sk", "flvsk", "oi", "client_ip", "tencent_test_client_ip",
+            "dispatch_from", "mid", "trid", "site", "sid_l", "user_unique_id", "internal_ext",
+            "unique_id", "t_id", "cursor", "did", "sid", "u", "sdk_sid", "seqid", "q", "kw", "keyword", "query"
+        )
+        val source = "https://cdn.example/live.flv?" +
+            fields.joinToString("&") { "$it=private%2Fvalue,second;third" } +
+            "&qn=10000&codec=1 (416ms)\n" +
+            "Failed to connect to cdn.example/192.0.2.31:443 from /[2001:db8::2] (port 31000)\n" +
+            """{"did":456789,"query":"private\"value","safe":true}"""
+        val safe = LogSanitizer.sanitize(source)
+        fields.forEach { assertTrue("$it missing", safe.contains("$it=***")) }
+        for (secret in listOf("private", "second", "third", "192.0.2.31", "2001:db8", "456789")) {
+            assertFalse("Leaked $secret", safe.contains(secret))
+        }
+        assertTrue(safe.contains("qn=10000&codec=1 (416ms)"))
+        assertTrue(safe.contains("cdn.example/<ip>:443"))
+        assertTrue(safe.contains(""""safe":true"""))
+        assertEquals(safe, LogSanitizer.sanitize(safe))
+    }
+
+    @Test
+    fun `background hydration prepends only the bounded sanitized tail without overwriting startup events`() = runBlocking {
+        val dir = tempFolder.newFolder()
+        val prefix = "2026-12-15 12:00:01.001 I/Http [main]: "
+        File(dir, RollingFileLogger.PREV_FILE_NAME).writeText(
+            "x".repeat(300_000) + "\n" + prefix + "prior\n"
+        )
+        File(dir, RollingFileLogger.CURRENT_FILE_NAME).writeText(prefix + "GET https://example.com/?did=secret\n")
+        RollingFileLogger(dir, ringBufferCapacity = 3, hydrateInBackground = true).use { logger ->
+            logger.log(LogLevel.INFO, "AppInit", "fresh")
+            val entries = withTimeout(3_000) { logger.entries.first { it.size == 3 } }
+            assertEquals(listOf("prior", "GET https://example.com/?did=***", "fresh"), entries.map { it.message })
+            assertEquals(3, entries.map { it.id }.distinct().size)
+            logger.clear()
+            assertTrue(logger.entries.value.isEmpty())
+        }
+    }
+
+    @Test
+    fun `previous version files are scrubbed before display export and byte trimming`() {
+        val dir = tempFolder.newFolder()
+        val prefix = "2026-12-15 12:00:01.001 I/Http [main]: "
+        val capability = "Sensitive".repeat(120)
+        File(dir, RollingFileLogger.PREV_FILE_NAME).writeText(
+            "${prefix}GET https://cdn.example/s1/v1/segment/$capability.ts?dna=oldSensitiveCode\n"
+        )
+        File(dir, RollingFileLogger.CURRENT_FILE_NAME).writeText(
+            "${prefix}GET https://cdn.example/live?volcSecret=SensitiveValue&did=SensitiveId&qn=400\n"
+        )
+        RollingFileLogger(dir).use { logger ->
+            assertEquals(2, logger.entries.value.size)
+            val export = logger.readCombinedLogText("测试", maxBytes = 320)
+            for (text in listOf(logger.entries.value.joinToString(), export)) {
+                assertFalse(text.contains("Sensitive"))
+                assertTrue(text.contains("volcSecret=***&did=***&qn=400"))
+                assertTrue(text.contains("...***.ts"))
+            }
+            assertTrue(export.toByteArray().size <= 320)
+        }
+    }
 
     @Test
     fun `LogSanitizer scrubs cookies, Bearer tokens, PATs, JSON fields, and partially redacts stream signatures`() {
@@ -93,7 +160,7 @@ class RollingFileLoggerAndSanitizerTest {
 
         // Ensure expected replacement markers & safe diagnostic context remain intact
         assertTrue(scrubbed.contains("Authorization: Bearer ***"))
-        assertTrue(scrubbed.contains("buvid3=PUBLIC_OK"))
+        assertTrue(scrubbed.contains("buvid3=***"))
         assertTrue(scrubbed.contains("SESSDATA=***"))
         assertTrue(scrubbed.contains("bili_jct=***"))
         assertTrue(scrubbed.contains("acf_auth=***"))
@@ -160,11 +227,11 @@ class RollingFileLoggerAndSanitizerTest {
 
         // Safe diagnostic identifiers & redaction markers remain intact
         assertTrue(scrubbed.contains("x-tt-passport-aid-sign: ***"))
-        assertTrue(scrubbed.contains("ttwid=1%7Cpublic_ttwid_ok"))
+        assertTrue(scrubbed.contains("ttwid=***"))
         assertTrue(scrubbed.contains("sessionid=***"))
         assertTrue(scrubbed.contains("sid_tt=***"))
         assertTrue(scrubbed.contains("passport_csrf_token=***"))
-        assertTrue(scrubbed.contains("did=web_public_did_ok"))
+        assertTrue(scrubbed.contains("did=***"))
         assertTrue(scrubbed.contains("passToken=***"))
         assertTrue(scrubbed.contains("kuaishou.live.web_st=***"))
         assertTrue(scrubbed.contains("kuaishou.live.web_ph=***"))

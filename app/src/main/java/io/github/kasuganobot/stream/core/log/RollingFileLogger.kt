@@ -6,6 +6,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.OutputStream
 import java.io.PrintWriter
+import java.io.RandomAccessFile
 import java.io.StringWriter
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -72,8 +73,9 @@ data class LogEntry(
 class RollingFileLogger(
     val logDir: File,
     private val ringBufferCapacity: Int = DEFAULT_RING_BUFFER_CAPACITY,
-    private val asyncDiskWrites: Boolean = true
-) {
+    private val asyncDiskWrites: Boolean = true,
+    private val hydrateInBackground: Boolean = false
+) : java.io.Closeable {
     val currentFile: File = File(logDir, CURRENT_FILE_NAME)
     val prevFile: File = File(logDir, PREV_FILE_NAME)
 
@@ -82,6 +84,7 @@ class RollingFileLogger(
     private val ringBuffer = ArrayDeque<LogEntry>(ringBufferCapacity + 1)
     private var cachedSnapshot: List<LogEntry> = emptyList()
     private var snapshotDirty: Boolean = false
+    private var historyCleared = false
     internal val snapshotAllocationCount = AtomicLong(0L)
 
     private val fileLock = Any()
@@ -197,7 +200,7 @@ class RollingFileLogger(
         }
         val sanitizedMessage = LogSanitizer.sanitize(combinedRaw)
         val formattedTime = formatTimestamp(timestampMs)
-        val threadName = Thread.currentThread().name.ifBlank { "thread" }.take(36)
+        val threadName = LogSanitizer.sanitize(Thread.currentThread().name.ifBlank { "thread" }).take(36)
 
         val entry: LogEntry
         synchronized(ringLock) {
@@ -303,14 +306,24 @@ class RollingFileLogger(
     ): Long {
         require(maxBytes > 0) { "maxBytes must be positive" }
 
-        val prevBytes: ByteArray
-        val currentBytes: ByteArray
+        val prevRaw: ByteArray
+        val currentRaw: ByteArray
         synchronized(fileLock) {
             drainQueueLocked()
             flushStreamLocked(syncFd = false)
-            prevBytes = if (prevFile.exists()) prevFile.readBytes() else ByteArray(0)
-            currentBytes = if (currentFile.exists()) currentFile.readBytes() else ByteArray(0)
+            prevRaw = if (prevFile.exists()) prevFile.readBytes() else ByteArray(0)
+            currentRaw = if (currentFile.exists()) currentFile.readBytes() else ByteArray(0)
         }
+        // Upgrades keep both segments. Reapply today's rules outside fileLock, before
+        // byte budgeting so even a single very long signed URL cannot leak a raw suffix.
+        fun scrub(bytes: ByteArray): ByteArray {
+            if (bytes.isEmpty()) return bytes
+            val text = bytes.toString(Charsets.UTF_8)
+            val safe = LogSanitizer.sanitize(text)
+            return if (text == safe) bytes else safe.toByteArray(Charsets.UTF_8)
+        }
+        val prevBytes = scrub(prevRaw)
+        val currentBytes = scrub(currentRaw)
 
         val normalizedHeader = when {
             header.isEmpty() -> ""
@@ -379,6 +392,7 @@ class RollingFileLogger(
             _totalSizeBytes.value = 0L
         }
         synchronized(ringLock) {
+            historyCleared = true
             ringBuffer.clear()
             cachedSnapshot = emptyList()
             snapshotDirty = false
@@ -386,7 +400,7 @@ class RollingFileLogger(
         }
     }
 
-    fun close() {
+    override fun close() {
         if (!closed.compareAndSet(false, true)) return
         flush(syncFd = false)
         synchronized(fileLock) {
@@ -512,22 +526,24 @@ class RollingFileLogger(
             _totalSizeBytes.value = prevBytesCount + currentBytesCount
 
             val tailText = readStartupTailTextLocked(HYDRATE_TAIL_BYTES)
-            if (tailText.isNotEmpty()) {
-                val parsed = parseHydratedEntries(tailText, ringBufferCapacity)
-                if (parsed.isNotEmpty()) {
-                    synchronized(ringLock) {
-                        ringBuffer.clear()
-                        for (item in parsed) {
-                            ringBuffer.addLast(item)
-                        }
-                        cachedSnapshot = emptyList()
-                        snapshotDirty = ringBuffer.isNotEmpty()
-                        if (_liveEntries.subscriptionCount.value > 0) {
-                            _liveEntries.value = currentSnapshotLocked()
-                        }
-                    }
-                }
+            if (tailText.isEmpty()) return
+            // Capture a bounded tail before the first write. Rechecking historical
+            // credentials and parsing stack traces should not block Application.onCreate.
+            if (hydrateInBackground) writerExecutor.execute { hydrate(tailText) } else hydrate(tailText)
+        }
+    }
+
+    private fun hydrate(tailText: String) {
+        val parsed = parseHydratedEntries(LogSanitizer.sanitize(tailText), ringBufferCapacity)
+        if (parsed.isEmpty()) return
+        synchronized(ringLock) {
+            if (historyCleared || closed.get()) return
+            for (item in parsed.asReversed()) {
+                if (ringBuffer.size >= ringBufferCapacity) break
+                ringBuffer.addFirst(item)
             }
+            snapshotDirty = true
+            if (_liveEntries.subscriptionCount.value > 0) _liveEntries.value = currentSnapshotLocked()
         }
     }
 
@@ -548,21 +564,23 @@ class RollingFileLogger(
     }
 
     private fun readStartupTailTextLocked(maxTailBytes: Int): String {
-        val prevRaw = if (prevFile.exists()) runCatching { prevFile.readBytes() }.getOrDefault(ByteArray(0)) else ByteArray(0)
-        val currRaw = if (currentFile.exists()) runCatching { currentFile.readBytes() }.getOrDefault(ByteArray(0)) else ByteArray(0)
-        if (prevRaw.isEmpty() && currRaw.isEmpty()) return ""
-        val start = computeCleanLineStartOffset(prevRaw, currRaw, maxTailBytes)
-        val out = ByteArrayOutputStream(minOf(maxTailBytes, prevRaw.size + currRaw.size))
-        if (start < prevRaw.size) {
-            out.write(prevRaw, start, prevRaw.size - start)
-            out.write(currRaw)
-        } else {
-            val cs = start - prevRaw.size
-            if (cs < currRaw.size) {
-                out.write(currRaw, cs, currRaw.size - cs)
+        // One extra byte tells us whether we landed at a line boundary.
+        val currentSize = minOf(currentBytesCount, maxTailBytes + 1L).toInt()
+        val prevSize = minOf(prevBytesCount, maxTailBytes + 1L - currentSize).toInt()
+        val bytes = ByteArray(prevSize + currentSize)
+        fun readTail(file: File, size: Int, offset: Int) {
+            if (size == 0) return
+            RandomAccessFile(file, "r").use {
+                it.seek(it.length() - size)
+                it.readFully(bytes, offset, size)
             }
         }
-        return out.toByteArray().toString(Charsets.UTF_8)
+        return runCatching {
+            readTail(prevFile, prevSize, 0)
+            readTail(currentFile, currentSize, prevSize)
+            val start = computeCleanLineStartOffset(ByteArray(0), bytes, maxTailBytes)
+            String(bytes, start, bytes.size - start, Charsets.UTF_8)
+        }.getOrDefault("")
     }
 
     private fun parseHydratedEntries(tailText: String, limit: Int): List<LogEntry> {

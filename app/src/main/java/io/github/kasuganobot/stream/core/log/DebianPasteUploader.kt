@@ -1,6 +1,7 @@
 package io.github.kasuganobot.stream.core.log
 
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.network.useCancellable
 import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -25,8 +26,7 @@ data class PasteUploadResult(
  * Diagnostic log uploader targeting the official `paste.debian.net` OpenAPI v1 REST service
  * (`POST https://paste.debian.net/api/v1/paste`), with:
  * - Automatic credential sanitization via [LogSanitizer.sanitize].
- * - Automatic 512 KB tail retry on HTTP `413` / `400` / `500` when multi-megabyte logs exceed
- *   upstream body limits (preserving the diagnostic header + `[truncated to latest 512 KB for paste.debian.net limit]`).
+ * - Budget UTF-8 bytes before sending, including the header, newest lines and notice.
  * - Multipart form fallback (`POST https://paste.debian.net/`) if `/api/v1/paste` ever returns `501` / `502` / `503`.
  */
 class DebianPasteUploader(
@@ -81,7 +81,7 @@ class DebianPasteUploader(
                 .header("User-Agent", USER_AGENT)
                 .get()
                 .build()
-            httpClient.newCall(request).execute().use { response ->
+            httpClient.newCall(request).useCancellable { response ->
                 val bodyText = response.body.string()
                 if (!response.isSuccessful) {
                     error("paste.debian.net health check failed (HTTP ${response.code}): ${extractErrorDetail(bodyText)}")
@@ -115,139 +115,43 @@ class DebianPasteUploader(
                 .take(MAX_POSTER_LENGTH)
             val cleanToken = apiToken.trim()
 
-            val fullBytes = sanitized.toByteArray(Charsets.UTF_8)
-
-            // 1. Primary attempt: full payload via JSON REST API /api/v1/paste
-            val firstAttempt = postJsonApi(
-                codeText = sanitized,
-                uploadedBytes = fullBytes.size,
-                wasTruncated = false,
-                expireSeconds = safeExpire,
-                poster = safePoster,
-                apiToken = cleanToken
-            )
-
-            when (firstAttempt) {
-                is ApiAttemptOutcome.Success -> return@runCatching firstAttempt.result
-
-                is ApiAttemptOutcome.HttpError -> {
-                    // 2. If /api/v1/paste returns 501 / 502 / 503, fallback to multipart/form-data web endpoint
-                    if (firstAttempt.code in GATEWAY_OR_UNIMPLEMENTED_CODES) {
-                        return@runCatching postMultipartFallbackWithTailRetry(
-                            fullText = sanitized,
-                            fullByteSize = fullBytes.size,
-                            wasAlreadyTruncated = false,
-                            expireSeconds = safeExpire,
-                            poster = safePoster
-                        )
+            // The service rejects code over 150 kB. Avoid posting a full multi-MB
+            // report first, and recheck the byte count after any link formatting.
+            var limit = MAX_PASTE_BYTES
+            var body = truncateToLatestTail(sanitized, limit)
+            var truncated = body != sanitized
+            var formatted = false
+            var multipart = false
+            while (true) {
+                val size = body.toByteArray(Charsets.UTF_8).size
+                val failure = if (multipart) {
+                    try {
+                        return@runCatching postMultipartForm(body, size, truncated, safeExpire, safePoster)
+                    } catch (error: MultipartHttpException) {
+                        ApiAttemptOutcome.HttpError(error.code, error.detail)
                     }
-
-                    // 2.5 If unauthenticated spam filter flagged link/hash density in HTTP diagnostic logs,
-                    //     defang URL schemes + host dots & compact long hex digests and retry automatically!
-                    if (isSpamFilterRejection(firstAttempt.detail)) {
-                        val wasTruncatedForSpamRetry = fullBytes.size > TAIL_FALLBACK_BYTES
-                        val defanged = defangLinksAndHashesForSpamFilter(
-                            if (wasTruncatedForSpamRetry) {
-                                truncateToLatestTail(sanitized, maxBytes = TAIL_FALLBACK_BYTES)
-                            } else {
-                                sanitized
-                            }
-                        )
-                        val defangedBytes = defanged.toByteArray(Charsets.UTF_8).size
-                        val spamRetry = postJsonApi(
-                            codeText = defanged,
-                            uploadedBytes = defangedBytes,
-                            wasTruncated = wasTruncatedForSpamRetry,
-                            expireSeconds = safeExpire,
-                            poster = safePoster,
-                            apiToken = cleanToken
-                        )
-                        when (spamRetry) {
-                            is ApiAttemptOutcome.Success -> return@runCatching spamRetry.result
-                            is ApiAttemptOutcome.HttpError -> {
-                                if (spamRetry.code in GATEWAY_OR_UNIMPLEMENTED_CODES) {
-                                    return@runCatching postMultipartFallbackWithTailRetry(
-                                        fullText = defanged,
-                                        fullByteSize = defangedBytes,
-                                        wasAlreadyTruncated = wasTruncatedForSpamRetry,
-                                        expireSeconds = safeExpire,
-                                        poster = safePoster
-                                    )
-                                }
-                                throw IllegalStateException(
-                                    "上传至 paste.debian.net 失败 (HTTP ${spamRetry.code}): ${spamRetry.detail}"
-                                )
-                            }
-                        }
+                } else {
+                    when (val attempt = postJsonApi(body, size, truncated, safeExpire, safePoster, cleanToken)) {
+                        is ApiAttemptOutcome.Success -> return@runCatching attempt.result
+                        is ApiAttemptOutcome.HttpError -> attempt
                     }
-
-                    // 3. If payload > 512 KB and server returned 413 / 400 / 500 due to body cap,
-                    //    automatically retry once with newest 512 KB tail (preserving diagnostic header!).
-                    if (firstAttempt.code in PAYLOAD_RETRY_CODES && fullBytes.size > TAIL_FALLBACK_BYTES) {
-                        val truncatedText = truncateToLatestTail(sanitized, maxBytes = TAIL_FALLBACK_BYTES)
-                        val truncatedByteSize = truncatedText.toByteArray(Charsets.UTF_8).size
-
-                        val retryAttempt = postJsonApi(
-                            codeText = truncatedText,
-                            uploadedBytes = truncatedByteSize,
-                            wasTruncated = true,
-                            expireSeconds = safeExpire,
-                            poster = safePoster,
-                            apiToken = cleanToken
-                        )
-                        when (retryAttempt) {
-                            is ApiAttemptOutcome.Success -> return@runCatching retryAttempt.result
-                            is ApiAttemptOutcome.HttpError -> {
-                                if (retryAttempt.code in GATEWAY_OR_UNIMPLEMENTED_CODES) {
-                                    return@runCatching postMultipartFallbackWithTailRetry(
-                                        fullText = truncatedText,
-                                        fullByteSize = truncatedByteSize,
-                                        wasAlreadyTruncated = true,
-                                        expireSeconds = safeExpire,
-                                        poster = safePoster
-                                    )
-                                }
-                                if (isSpamFilterRejection(retryAttempt.detail)) {
-                                    val defangedTail = defangLinksAndHashesForSpamFilter(truncatedText)
-                                    val defangedTailBytes = defangedTail.toByteArray(Charsets.UTF_8).size
-                                    val tailSpamRetry = postJsonApi(
-                                        codeText = defangedTail,
-                                        uploadedBytes = defangedTailBytes,
-                                        wasTruncated = true,
-                                        expireSeconds = safeExpire,
-                                        poster = safePoster,
-                                        apiToken = cleanToken
-                                    )
-                                    when (tailSpamRetry) {
-                                        is ApiAttemptOutcome.Success -> return@runCatching tailSpamRetry.result
-                                        is ApiAttemptOutcome.HttpError -> {
-                                            if (tailSpamRetry.code in GATEWAY_OR_UNIMPLEMENTED_CODES) {
-                                                return@runCatching postMultipartFallbackWithTailRetry(
-                                                    fullText = defangedTail,
-                                                    fullByteSize = defangedTailBytes,
-                                                    wasAlreadyTruncated = true,
-                                                    expireSeconds = safeExpire,
-                                                    poster = safePoster
-                                                )
-                                            }
-                                            throw IllegalStateException(
-                                                "上传至 paste.debian.net 失败 (HTTP ${tailSpamRetry.code}): ${tailSpamRetry.detail}"
-                                            )
-                                        }
-                                    }
-                                }
-                                throw IllegalStateException(
-                                    "上传至 paste.debian.net 失败 (HTTP ${retryAttempt.code}): ${retryAttempt.detail}"
-                                )
-                            }
-                        }
-                    }
-
-                    throw IllegalStateException(
-                        "上传至 paste.debian.net 失败 (HTTP ${firstAttempt.code}): ${firstAttempt.detail}"
-                    )
                 }
+                when {
+                    !multipart && failure.code in GATEWAY_OR_UNIMPLEMENTED_CODES -> multipart = true
+                    !multipart && !formatted && isSpamFilterRejection(failure.detail) -> {
+                        body = defangLinksAndHashesForSpamFilter(body)
+                        formatted = true
+                    }
+                    limit > TAIL_FALLBACK_BYTES && size > TAIL_FALLBACK_BYTES &&
+                        failure.code in PAYLOAD_RETRY_CODES -> limit = TAIL_FALLBACK_BYTES
+                    else -> error("上传至 paste.debian.net 失败 (HTTP ${failure.code}): ${failure.detail}")
+                }
+                val fitted = truncateToLatestTail(body, limit)
+                truncated = truncated || fitted != body
+                body = fitted
             }
+            @Suppress("UNREACHABLE_CODE")
+            error("Unexpected end of paste upload")
         }
     }
 
@@ -261,7 +165,7 @@ class DebianPasteUploader(
             detail.contains("Spam detected", ignoreCase = true)
     }
 
-    private fun postJsonApi(
+    private suspend fun postJsonApi(
         codeText: String,
         uploadedBytes: Int,
         wasTruncated: Boolean,
@@ -287,7 +191,7 @@ class DebianPasteUploader(
             requestBuilder.header("X-Paste-Token", apiToken)
         }
 
-        httpClient.newCall(requestBuilder.build()).execute().use { response ->
+        httpClient.newCall(requestBuilder.build()).useCancellable { response ->
             val rawResp = response.body.string()
             if (!response.isSuccessful) {
                 return ApiAttemptOutcome.HttpError(
@@ -314,42 +218,10 @@ class DebianPasteUploader(
         }
     }
 
-    private fun postMultipartFallbackWithTailRetry(
-        fullText: String,
-        fullByteSize: Int,
-        wasAlreadyTruncated: Boolean,
-        expireSeconds: Int,
-        poster: String
-    ): PasteUploadResult {
-        return try {
-            postMultipartForm(
-                codeText = fullText,
-                uploadedBytes = fullByteSize,
-                wasTruncated = wasAlreadyTruncated,
-                expireSeconds = expireSeconds,
-                poster = poster
-            )
-        } catch (e: MultipartHttpException) {
-            if (e.code in PAYLOAD_RETRY_CODES && !wasAlreadyTruncated && fullByteSize > TAIL_FALLBACK_BYTES) {
-                val truncated = truncateToLatestTail(fullText, maxBytes = TAIL_FALLBACK_BYTES)
-                val truncatedSize = truncated.toByteArray(Charsets.UTF_8).size
-                postMultipartForm(
-                    codeText = truncated,
-                    uploadedBytes = truncatedSize,
-                    wasTruncated = true,
-                    expireSeconds = expireSeconds,
-                    poster = poster
-                )
-            } else {
-                throw IllegalStateException("上传至 paste.debian.net 表单回退失败 (HTTP ${e.code}): ${e.detail}", e)
-            }
-        }
-    }
-
     private class MultipartHttpException(val code: Int, val detail: String) :
         RuntimeException("HTTP $code: $detail")
 
-    private fun postMultipartForm(
+    private suspend fun postMultipartForm(
         codeText: String,
         uploadedBytes: Int,
         wasTruncated: Boolean,
@@ -371,7 +243,7 @@ class DebianPasteUploader(
             .post(formBody)
             .build()
 
-        httpClient.newCall(request).execute().use { response ->
+        httpClient.newCall(request).useCancellable { response ->
             val bodyHtml = response.body.string()
             if (response.code >= 400) {
                 throw MultipartHttpException(response.code, extractErrorDetail(bodyHtml))
@@ -475,8 +347,9 @@ class DebianPasteUploader(
         const val DEFAULT_EXPIRE_SECONDS = 86_400 // 24 hours
         const val MIN_EXPIRE_SECONDS = 300
         const val MAX_EXPIRE_SECONDS = 90 * 86_400 // 90 days (OpenAPI max)
-        const val TAIL_FALLBACK_BYTES = 512 * 1024 // 524,288 bytes (512 KB)
-        const val TRUNCATION_NOTICE = "[truncated to latest 512 KB for paste.debian.net limit]"
+        const val MAX_PASTE_BYTES = 144 * 1024
+        const val TAIL_FALLBACK_BYTES = 96 * 1024
+        const val TRUNCATION_NOTICE = "[older entries omitted for paste.debian.net size limit]"
 
         private const val USER_AGENT = "PureStream-DiagnosticLogger/1.0"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
@@ -528,13 +401,13 @@ class DebianPasteUploader(
         }
 
         /**
-         * Truncates a multi-megabyte diagnostic log down to at most [maxBytes] (default 512 KB),
+         * Truncates a multi-megabyte diagnostic log down to at most [maxBytes] (default 144 KiB),
          * preserving any leading diagnostic header block + [TRUNCATION_NOTICE] and selecting
          * the newest tail entries aligned on a clean UTF-8 newline (`0x0A`) boundary.
          */
         internal fun truncateToLatestTail(
             fullLogText: String,
-            maxBytes: Int = TAIL_FALLBACK_BYTES
+            maxBytes: Int = MAX_PASTE_BYTES
         ): String {
             val rawBytes = fullLogText.toByteArray(Charsets.UTF_8)
             if (rawBytes.size <= maxBytes) return fullLogText
@@ -565,7 +438,7 @@ class DebianPasteUploader(
                 return out.toByteArray().toString(Charsets.UTF_8)
             }
 
-            val bodyBytes = bodyText.toByteArray(Charsets.UTF_8)
+            val bodyBytes = bodyText.removePrefix("$TRUNCATION_NOTICE\n").toByteArray(Charsets.UTF_8)
             val tailBudget = maxBytes - prefixBytes.size
             val startOffset = RollingFileLogger.computeCleanLineStartOffset(
                 prevBytes = ByteArray(0),

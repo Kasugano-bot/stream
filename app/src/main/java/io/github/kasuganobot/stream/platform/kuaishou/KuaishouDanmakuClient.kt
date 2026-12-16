@@ -6,6 +6,7 @@ import io.github.kasuganobot.stream.core.model.DanmakuType
 import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.network.useCancellable
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
 import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
 import io.github.kasuganobot.stream.platform.kuaishou.KuaishouInitialStateParser.arrayOrNull
@@ -258,13 +259,13 @@ class KuaishouDanmakuClient internal constructor(
 
         return try {
             val (code, bodyText) = withContext(Dispatchers.IO) {
-                httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                httpClient.newCall(reqBuilder.build()).useCancellable { resp ->
                     val statusCode = resp.code
                     if (statusCode !in 200..299) {
-                        return@use statusCode to ""
+                        return@useCancellable statusCode to ""
                     }
                     val bytes = resp.body.bytes()
-                    if (bytes.size > MAX_DANMAKU_HTTP_BYTES) return@use statusCode to ""
+                    if (bytes.size > MAX_DANMAKU_HTTP_BYTES) return@useCancellable statusCode to ""
                     statusCode to String(bytes, Charsets.UTF_8)
                 }
             }
@@ -565,7 +566,7 @@ class KuaishouDanmakuClient internal constructor(
 
             try {
                 val rawBody = withContext(Dispatchers.IO) {
-                    httpClient.newCall(request).execute().use { resp ->
+                    httpClient.newCall(request).useCancellable { resp ->
                         if (!resp.isSuccessful) {
                             throw IOException("HTTP ${resp.code} from $endpoint")
                         }

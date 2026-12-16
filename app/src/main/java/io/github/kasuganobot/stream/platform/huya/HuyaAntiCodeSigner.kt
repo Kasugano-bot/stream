@@ -2,7 +2,7 @@ package io.github.kasuganobot.stream.platform.huya
 
 import io.github.kasuganobot.stream.core.model.StreamQuality
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
-import io.github.kasuganobot.stream.core.network.awaitCancellable
+import io.github.kasuganobot.stream.core.network.useCancellable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -364,7 +364,7 @@ object HuyaAntiCodeSigner {
             requestBuilder.header("Cookie", sanitizedCookie)
         }
 
-        return wupClient.newCall(requestBuilder.build()).awaitCancellable().use { resp ->
+        return wupClient.newCall(requestBuilder.build()).useCancellable { resp ->
             if (!resp.isSuccessful) {
                 throw IllegalStateException("Huya WUP HTTP ${resp.code} ($endpointUrl)")
             }

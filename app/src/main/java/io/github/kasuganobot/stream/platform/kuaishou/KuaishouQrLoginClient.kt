@@ -2,6 +2,7 @@ package io.github.kasuganobot.stream.platform.kuaishou
 
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.network.useCancellable
 import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
 import io.github.kasuganobot.stream.core.platform.QrLoginSession
 import io.github.kasuganobot.stream.core.platform.QrPollStatus
@@ -126,7 +127,7 @@ class KuaishouQrLoginClient(
         )
 
         val startBodyText = withContext(Dispatchers.IO) {
-            httpClient.newCall(startReq).execute().use { resp ->
+            httpClient.newCall(startReq).useCancellable { resp ->
                 KuaishouCookieHelper.absorbResponseChainCookies(resp, initialCookies)
                 if (!resp.isSuccessful) {
                     throw IOException("快手获取登录二维码失败 (HTTP ${resp.code})")
@@ -218,7 +219,7 @@ class KuaishouQrLoginClient(
 
         val bodyText = try {
             withContext(Dispatchers.IO) {
-                longPollClient.newCall(req).execute().use { resp ->
+                longPollClient.newCall(req).useCancellable { resp ->
                     state.absorbResponseChainCookies(resp)
                     if (!resp.isSuccessful) {
                         throw IOException("快手扫码状态查询失败 (HTTP ${resp.code})")
@@ -272,7 +273,7 @@ class KuaishouQrLoginClient(
 
         val bodyText = try {
             withContext(Dispatchers.IO) {
-                longPollClient.newCall(req).execute().use { resp ->
+                longPollClient.newCall(req).useCancellable { resp ->
                     state.absorbResponseChainCookies(resp)
                     if (!resp.isSuccessful) {
                         throw IOException("快手确认状态查询失败 (HTTP ${resp.code})")
@@ -333,7 +334,7 @@ class KuaishouQrLoginClient(
         )
 
         val callbackText = withContext(Dispatchers.IO) {
-            httpClient.newCall(callbackReq).execute().use { resp ->
+            httpClient.newCall(callbackReq).useCancellable { resp ->
                 state.absorbResponseChainCookies(resp)
                 if (!resp.isSuccessful) {
                     throw IOException("快手登录回调失败 (HTTP ${resp.code})")
@@ -434,7 +435,7 @@ class KuaishouQrLoginClient(
                 }
 
                 val nextUrl: HttpUrl? = runCatching {
-                    noRedirectClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    noRedirectClient.newCall(reqBuilder.build()).useCancellable { resp ->
                         state.absorbResponseChainCookies(resp)
                         if (resp.code in 300..399) {
                             val loc = resp.header("Location")?.trim().orEmpty()

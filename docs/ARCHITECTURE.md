@@ -303,6 +303,12 @@ sequenceDiagram
 
 ---
 
+### 4.3 HEVC 解封装、退房取消和 HLS 弱网恢复
+
+- B 站将平台返回的编码写入 `StreamLine.videoCodec`。选路先遵守实际下发画质，同 CDN 同档优先 AVC FLV。Media3 1.11.1 的默认 FLV 读取器处理 AVC，只有标记为 HEVC 的 FLV 才进入 `HevcFlvExtractor`。它读取传统 Codec ID 12 或增强型 hvc1/hev1 标签，将长度前缀转换为 Annex B 起始码，解析 AAC 音轨和有符号 CTS。录像仍复用解封装前的原始标签。同一数据源只在相同编码间续接，跨编码切换交给播放器重新准备。
+- `Call.useCancellable` 覆盖等待响应头和消费响应体两个阶段。同步 FLV 加载器用每个媒体源独立的 Job 管理建连、读流和预取，退房或替换时只取消该源拥有的请求。
+- 播放中途发生缓冲时，默认 2 秒触发恢复。如果 HLS 列表在截止前 1 秒内刚加载完成，截止时间最多推迟到第 3 秒，重复返回列表不会继续延长。已有媒体字节流入时沿用原有的 4.5 秒上限。切换房间会重置恢复次数。
+
 ## 5. 120Hz LTPO 高刷无碰撞弹幕引擎与零 CPU 休眠 (`danmaku/`)
 
 ### 5.1 LTPO 高刷显示投票 (`MainActivity.applyPreferredHighRefreshRate`)

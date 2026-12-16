@@ -2,6 +2,7 @@ package io.github.kasuganobot.stream.platform.huya
 
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.network.useCancellable
 import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
 import io.github.kasuganobot.stream.core.platform.QrLoginSession
 import io.github.kasuganobot.stream.core.platform.QrPollStatus
@@ -263,7 +264,7 @@ class HuyaQrLoginClient(
         )
 
         val getQrIdBodyText = withContext(Dispatchers.IO) {
-            httpClient.newCall(getQrIdReq).execute().use { resp ->
+            httpClient.newCall(getQrIdReq).useCancellable { resp ->
                 absorbResponseChainIntoMap(resp, tempCookies)
                 if (!resp.isSuccessful) {
                     throw IOException("虎牙获取二维码 ID 失败 (HTTP ${resp.code})")
@@ -305,7 +306,7 @@ class HuyaQrLoginClient(
         }
 
         val pngBytes = withContext(Dispatchers.IO) {
-            httpClient.newCall(getQrImgReqBuilder.build()).execute().use { resp ->
+            httpClient.newCall(getQrImgReqBuilder.build()).useCancellable { resp ->
                 absorbResponseChainIntoMap(resp, tempCookies)
                 if (!resp.isSuccessful) {
                     throw IOException("虎牙下载二维码图片失败 (HTTP ${resp.code})")
@@ -371,7 +372,7 @@ class HuyaQrLoginClient(
         )
 
         val tryBodyText = withContext(Dispatchers.IO) {
-            httpClient.newCall(tryReq).execute().use { resp ->
+            httpClient.newCall(tryReq).useCancellable { resp ->
                 state.absorbResponseChainCookies(resp)
                 if (!resp.isSuccessful) {
                     throw IOException("虎牙轮询扫码状态失败 (HTTP ${resp.code})")
@@ -440,7 +441,7 @@ class HuyaQrLoginClient(
                         reqBuilder.header("Cookie", currentCookie)
                     }
 
-                    httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    httpClient.newCall(reqBuilder.build()).useCancellable { resp ->
                         state.absorbResponseChainCookies(resp)
                     }
                 }
@@ -467,7 +468,7 @@ class HuyaQrLoginClient(
                             .header("Origin", HUYA_WEB_ORIGIN)
                         val ck = state.buildCookieHeader()
                         if (ck.isNotEmpty()) reqBuilder.header("Cookie", ck)
-                        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                        httpClient.newCall(reqBuilder.build()).useCancellable { resp ->
                             state.absorbResponseChainCookies(resp)
                         }
                     }

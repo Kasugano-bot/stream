@@ -156,7 +156,7 @@ object AppLog {
             mirrorSizeJob?.cancel()
             current?.close()
 
-            activeLogger = RollingFileLogger(logDir = logDir)
+            activeLogger = RollingFileLogger(logDir = logDir, hydrateInBackground = !replaceExisting)
             fileLogger = activeLogger
 
             earlySnapshot = preInitBuffer.toList()
@@ -244,7 +244,7 @@ object AppLog {
             formattedTime = RollingFileLogger.formatTimestamp(now),
             level = level,
             tag = safeTag,
-            threadName = Thread.currentThread().name.ifBlank { "main" }.take(36),
+            threadName = LogSanitizer.sanitize(Thread.currentThread().name.ifBlank { "main" }).take(36),
             message = sanitized
         )
         synchronized(stateLock) {

@@ -11,7 +11,7 @@ import io.github.kasuganobot.stream.core.model.StreamCandidateUrl
 import io.github.kasuganobot.stream.core.model.StreamFormat
 import io.github.kasuganobot.stream.core.model.StreamLine
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
-import io.github.kasuganobot.stream.core.network.awaitCancellable
+import io.github.kasuganobot.stream.core.network.useCancellable
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
 import io.github.kasuganobot.stream.core.platform.LivePlatformExtractor
 import java.io.IOException
@@ -763,7 +763,7 @@ class KickExtractor(
                         .post(requestJson.toRequestBody(JSON_MEDIA_TYPE))
                         .build()
 
-                    fastHttpClient.newCall(request).awaitCancellable().use { resp ->
+                    fastHttpClient.newCall(request).useCancellable { resp ->
                         if (!resp.isSuccessful) {
                             throw IOException("Kick realtime/connection failed: HTTP ${resp.code}")
                         }
@@ -929,7 +929,7 @@ class KickExtractor(
         for ((k, v) in extraHeaders) {
             reqBuilder.header(k, v)
         }
-        fastHttpClient.newCall(reqBuilder.build()).awaitCancellable().use { resp ->
+        fastHttpClient.newCall(reqBuilder.build()).useCancellable { resp ->
             return HttpResponsePayload(code = resp.code, body = resp.body.string())
         }
     }
