@@ -805,6 +805,78 @@ class StreamPlayerControllerTest {
     }
 
     @Test
+    fun twitchReconnectsAllowLongerPlaylistLoadsWithoutRemovingTheRetryCap() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        for (platform in listOf(Platform.TWITCH, Platform.KICK)) {
+            val player = FakeExoPlayerHandle(DecodeMode.HARDWARE_DEFAULT)
+            val controller = StreamPlayerController(
+                ContextWrapper(null), dummyCallFactory, dispatcher, dispatcher,
+                exoPlayerFactory = { player.proxy }, mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+                clockMs = { testScheduler.currentTime }
+            )
+            try {
+                val stream = sampleStream(url = "https://cdn.example/live.m3u8", format = StreamFormat.HLS)
+                    .copy(platform = platform)
+                controller.playStream(stream, onRenewStream = null)
+                val timeouts = if (platform == Platform.TWITCH) {
+                    listOf(6_000L, 9_000L, 12_000L, 15_000L, 15_000L, 15_000L)
+                } else List(6) { 6_000L }
+                for ((attempt, wait) in timeouts.withIndex()) {
+                    advanceTimeBy(wait - 1)
+                    runCurrent()
+                    assertEquals(attempt, controller.stallRecoveryCount.value)
+                    assertNull(controller.playerError.value)
+                    advanceTimeBy(1)
+                    runCurrent()
+                }
+                assertEquals(5, controller.stallRecoveryCount.value)
+                assertNotNull(controller.playerError.value)
+                assertFalse(controller.isBuffering.value)
+            } finally {
+                controller.release()
+            }
+        }
+    }
+
+    @Test
+    fun startupThatFinishesDuringRenewalKeepsItsSourceAndStillDetectsLaterStalls() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val player = FakeExoPlayerHandle(DecodeMode.HARDWARE_DEFAULT)
+        val controller = StreamPlayerController(
+            ContextWrapper(null), dummyCallFactory, dispatcher, dispatcher,
+            exoPlayerFactory = { player.proxy }, mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+            clockMs = { testScheduler.currentTime }
+        )
+        val stream = sampleStream(url = "https://cdn.example/live.m3u8", format = StreamFormat.HLS)
+            .copy(platform = Platform.TWITCH)
+        var lookups = 0
+        try {
+            controller.playStream(stream, onRenewStream = {
+                lookups++
+                if (lookups == 1) kotlinx.coroutines.delay(4_000)
+                stream.copy(url = stream.url + "?fresh")
+            })
+            advanceTimeBy(6_500)
+            assertEquals(1, lookups)
+            player.emitPlaybackState(Player.STATE_READY)
+            player.emitIsPlaying(true)
+            advanceTimeBy(4_000)
+            runCurrent()
+            assertEquals(1, player.prepareCount)
+            assertEquals(stream, controller.currentStream.value)
+            assertNull(controller.stallRecoveryNotice.value)
+            player.emitIsPlaying(false)
+            player.emitPlaybackState(Player.STATE_BUFFERING)
+            advanceTimeBy(2_000)
+            runCurrent()
+            assertEquals(2, lookups)
+            assertEquals(2, player.prepareCount)
+        } finally {
+            controller.release()
+        }
+    }
+
+    @Test
     fun twitchSkipsExpiringSegmentsOnlyOnASevereRebufferAndFallsBackIfStillStuck() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val player = FakeExoPlayerHandle(DecodeMode.HARDWARE_DEFAULT)

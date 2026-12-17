@@ -305,7 +305,8 @@ class StreamPlayerController internal constructor(
     private var consecutiveStallRecoveries: Int = 0
     @Volatile
     private var stallWatchdogExhausted: Boolean = false
-    private data class StallRefresh(val job: Job, val rebuffer: Boolean)
+    private enum class StallType { STARTUP, REBUFFER, FROZEN }
+    private data class StallRefresh(val job: Job, val type: StallType)
     private var stallRefresh: StallRefresh? = null
     private val stallRefreshInFlight get() = stallRefresh != null
     private var currentVolume: Float = 1.0f
@@ -329,7 +330,7 @@ class StreamPlayerController internal constructor(
             _isPlaying.value = effectivePlaying
             if (effectivePlaying) {
                 _playerError.value = null
-                cancelRecoveredRebuffer()
+                cancelRecoveredBufferingRefresh()
                 if (!wasPlaying) {
                     lastVideoFrameAtMs = clockMs()
                 }
@@ -369,7 +370,7 @@ class StreamPlayerController internal constructor(
                         readyEnteredAtMs = clockMs()
                     }
                     hasEnteredReadyForAttempt = true
-                    cancelRecoveredRebuffer()
+                    cancelRecoveredBufferingRefresh()
                     pendingResyncAfterNetworkRestore = false
                     lastErrorWasNetworkRelated = false
                     bufferingStallJob?.cancel()
@@ -1767,13 +1768,17 @@ class StreamPlayerController internal constructor(
         val isMidPlayback = hasEnteredReadyForAttempt || hasRenderedFirstFrameForAttempt.get()
         val initialTimeoutMs = if (isMidPlayback) {
             currentMidPlaybackStallTimeoutMs()
+        } else if (activeCandidateIsHls && _currentStream.value?.platform == Platform.TWITCH) {
+            // Keep the first connection fast. Repeatedly discarding an in-flight Twitch
+            // playlist after six seconds can exhaust every retry during one network dip.
+            INITIAL_CONNECT_STALL_TIMEOUT_MS + consecutiveStallRecoveries.coerceIn(0, 3) * 3_000L
         } else {
             INITIAL_CONNECT_STALL_TIMEOUT_MS
         }
         val initialReason = if (isMidPlayback) {
             "buffering_stall_${initialTimeoutMs}ms"
         } else {
-            REASON_INITIAL_CONNECT_STALL
+            "initial_connect_stall_${initialTimeoutMs}ms"
         }
         if (!forceRestart &&
             bufferingStallJob?.isActive == true &&
@@ -1842,7 +1847,7 @@ class StreamPlayerController internal constructor(
             }
             val stillBuffering = _isBuffering.value || currentPlaybackState == Player.STATE_BUFFERING
             if (stillBuffering && clockMs() - startedAtMs >= targetTimeoutMs) {
-                triggerStallAutoRefresh(finalReason, isRebuffer = isMidPlayback)
+                triggerStallAutoRefresh(finalReason, if (isMidPlayback) StallType.REBUFFER else StallType.STARTUP)
             }
         }
     }
@@ -1916,7 +1921,7 @@ class StreamPlayerController internal constructor(
                 }
                 val effectiveStallTimeoutMs = maxOf(currentMidPlaybackStallTimeoutMs(), networkAwareTimeoutMs)
                 if (_videoSize.value.first > 0 && sinceLastFrameMs >= effectiveStallTimeoutMs) {
-                    triggerStallAutoRefresh("frozen_frame_${effectiveStallTimeoutMs}ms")
+                    triggerStallAutoRefresh("frozen_frame_${effectiveStallTimeoutMs}ms", StallType.FROZEN)
                     break
                 }
 
@@ -2323,10 +2328,10 @@ class StreamPlayerController internal constructor(
         return true
     }
 
-    /** A buffering source may resume while a replacement URL is still being resolved. A frozen
-     * video, in contrast, can report isPlaying throughout, so its refresh never enters this path. */
-    private fun cancelRecoveredRebuffer(): Boolean {
-        val job = stallRefresh?.takeIf { it.rebuffer }?.job ?: return false
+    /** An initial load or rebuffer may finish during renewal. A frozen video can report
+     * isPlaying throughout, so its refresh must still run. */
+    private fun cancelRecoveredBufferingRefresh(): Boolean {
+        val job = stallRefresh?.takeUnless { it.type == StallType.FROZEN }?.job ?: return false
         val exo = player ?: return false
         if (pendingAsyncPlayJob !== job || !userWantsPlay ||
             isAudioFocusSuppressed() || exo.playbackState != Player.STATE_READY || !exo.isPlaying
@@ -2343,7 +2348,7 @@ class StreamPlayerController internal constructor(
         return true
     }
 
-    private fun triggerStallAutoRefresh(reason: String, isRebuffer: Boolean = false) {
+    private fun triggerStallAutoRefresh(reason: String, type: StallType) {
         if (!shouldRunStallWatchdog()) return
         val stream = _currentStream.value ?: return
 
@@ -2373,8 +2378,10 @@ class StreamPlayerController internal constructor(
             return
         }
 
-        if (activeCandidateIsHls && isRebuffer) adjustHlsOffsetAfterRebuffer()
-        if (isRebuffer && recoverHlsWindow(afterError = false)) return
+        if (type == StallType.REBUFFER && activeCandidateIsHls) {
+            adjustHlsOffsetAfterRebuffer()
+            if (recoverHlsWindow(afterError = false)) return
+        }
         monitor?.stall()
         consecutiveStallRecoveries += 1
         val count = _stallRecoveryCount.value + 1
@@ -2411,7 +2418,7 @@ class StreamPlayerController internal constructor(
                     ) {
                         return@launch
                     }
-                    if (cancelRecoveredRebuffer()) return@launch
+                    if (cancelRecoveredBufferingRefresh()) return@launch
                     if (isAudioFocusSuppressed()) {
                         pendingResyncAfterAudioFocusGain = true
                         _isBuffering.value = false
@@ -2436,7 +2443,7 @@ class StreamPlayerController internal constructor(
                 }
             }
             pendingAsyncPlayJob = job
-            stallRefresh = StallRefresh(job, isRebuffer)
+            stallRefresh = StallRefresh(job, type)
             job.start()
         } else {
             playbackGeneration.incrementAndGet()
@@ -3178,7 +3185,6 @@ class StreamPlayerController internal constructor(
         internal const val SMOOTH_PLAYBACK_RESET_MS = 8_000L
         internal const val MAX_CONSECUTIVE_STALL_RECOVERIES = 5
         internal const val STALL_RECOVERY_NOTICE_TEXT = "检测到直播卡顿，正在自动刷新恢复..."
-        private const val REASON_INITIAL_CONNECT_STALL = "initial_connect_stall_6000ms"
         internal const val REASON_OS_CGROUP_UNFREEZE = "os_cgroup_unfreeze"
         internal const val REASON_NETWORK_RESTORED = "network_restored"
         internal const val REASON_TAP_DETACHED_STOPPED = "player_stopped"

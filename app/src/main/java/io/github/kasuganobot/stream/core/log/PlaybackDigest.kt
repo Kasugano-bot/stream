@@ -116,6 +116,7 @@ internal class PlaybackDigest {
             pid wallMs playMs longestPlayMs playHours uninterruptedHours firstPlayMs firstFrameMs
             hwMs swMs unknownVideoMs audioOnlyMs videoDisabledMs pauseMs suppressedMs rebuffer rebufferMs
             maxRebufferMs interruptions refresh keptSource resumedAfterRefresh errors unexpectedEnd underruns audioSinkErrors
+            recoveryWaitMs maxRecoveryWaitMs offRecoveryWaitMs
             lastErrorCode lastErrorAtMs resumedAfterError lastErrorResumeMs
             videoCodecErrors bgPlayMs lockedPlayMs offMs offPlayMs offListenMs offNoFgsPlayMs offInterrupt
             offSaverMs offIdleMs offRestrictedMs offPauseMs offBufferMs offSuppressedMs offAudioAdvanced

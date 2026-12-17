@@ -59,6 +59,12 @@ internal class SessionHealth(private val startMs: Long) {
     private var maxBufferingMs = 0L
     private var rebuffers = 0
     private var interruptions = 0
+    // An interrupted source may enter STOPPED and PREPARING several times before it plays
+    // again. Count that whole wait separately from time spent in Media3's BUFFERING state.
+    private var currentRecoveryWaitMs = -1L
+    private var recoveryWaitMs = 0L
+    private var maxRecoveryWaitMs = 0L
+    private var offRecoveryWaitMs = 0L
     private var backgroundPlayedMs = 0L
     private var offMs = 0L
     private var offPlayedMs = 0L
@@ -142,8 +148,15 @@ internal class SessionHealth(private val startMs: Long) {
             longestGap = maxOf(longestGap, dt)
             streak = 0
             buffering = 0
+            if (currentRecoveryWaitMs >= 0L) currentRecoveryWaitMs = 0L
             pulseOff = false
         } else {
+            if (currentRecoveryWaitMs >= 0L) {
+                currentRecoveryWaitMs += dt
+                recoveryWaitMs += dt
+                maxRecoveryWaitMs = maxOf(maxRecoveryWaitMs, currentRecoveryWaitMs)
+                if (before.interactive == false) offRecoveryWaitMs += dt
+            }
             if (before.interactive == false) {
                 offMs += dt
                 if (before.saver == true) offSaverMs += dt
@@ -189,6 +202,14 @@ internal class SessionHealth(private val startMs: Long) {
         if (before.interactive != next.interactive || !next.playing || !before.playing) pulseOff = false
         if (next.phase == Phase.BUFFERING && before.phase != Phase.BUFFERING) rebuffers++
         if (next.phase != Phase.BUFFERING) buffering = 0
+        when (next.phase) {
+            Phase.BUFFERING, Phase.RECOVERING -> {
+                if (firstPlay != null && currentRecoveryWaitMs < 0L) currentRecoveryWaitMs = 0L
+            }
+            // A standalone quality change or initial preparation doesn't start a wait.
+            Phase.PREPARING, Phase.STOPPED -> Unit
+            else -> currentRecoveryWaitMs = -1L
+        }
         if (next.playing) {
             if (firstPlay == null) firstPlay = last - startMs
             val errorAt = lastErrorAt
@@ -205,8 +226,12 @@ internal class SessionHealth(private val startMs: Long) {
         return if (gap) dt else 0L
     }
 
+    private fun recoverySummary() = "recoveryWaitMs=$recoveryWaitMs maxRecoveryWaitMs=$maxRecoveryWaitMs" +
+        " offRecoveryWaitMs=$offRecoveryWaitMs"
+
     /** Keep the last minute useful if the process disappears before its five-minute report. */
     fun checkpoint() = "playMs=$playedMs longestPlayMs=$longestMs rebuffer=$rebuffers rebufferMs=$bufferingMs" +
+        " ${recoverySummary()}" +
         " offPlayMs=$offPlayedMs offListenMs=$offListenMs offInterrupt=$offInterruptions" +
         " offAudioAdvanced=$offAudioAdvanced offAudioFlat=$offAudioFlat gaps=$gaps"
 
@@ -217,6 +242,7 @@ internal class SessionHealth(private val startMs: Long) {
         " unknownVideoMs=${modes[WatchMode.VIDEO_UNKNOWN.ordinal]} audioOnlyMs=${modes[WatchMode.AUDIO_ONLY.ordinal]}" +
         " videoDisabledMs=${modes[WatchMode.VIDEO_DISABLED.ordinal]} pauseMs=$pausedMs suppressedMs=$suppressedMs" +
         " rebuffer=$rebuffers rebufferMs=$bufferingMs maxRebufferMs=$maxBufferingMs interruptions=$interruptions" +
+        " ${recoverySummary()}" +
         " refresh=$refreshes resumedAfterRefresh=$recovered errors=$errors unexpectedEnd=$unexpectedEnds" +
         " lastErrorCode=${lastErrorCode.value()} lastErrorAtMs=${lastErrorAt?.minus(startMs).value()}" +
         " resumedAfterError=$resumedAfterError lastErrorResumeMs=${lastErrorResumeMs.value()}" +
