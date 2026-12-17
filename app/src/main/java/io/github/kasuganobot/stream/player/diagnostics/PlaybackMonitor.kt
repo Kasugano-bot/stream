@@ -84,6 +84,8 @@ internal class PlaybackMonitor(
     private var serviceTimeouts = 0
     private var taskRemoved = false
     private var keptOriginalStream = 0
+    private var hlsEdgeSeeks = 0
+    private var hlsEdgeRetries = 0
     private var lastHost = "active"
     private var lastService = "none"
     private var lastTrim: Int? = null
@@ -244,6 +246,12 @@ internal class PlaybackMonitor(
     fun originalStreamRecovered() {
         keptOriginalStream++
         AppLog.i("WatchEvent", "$prefix event=keptSource atMs=${SystemClock.elapsedRealtime() - opened}")
+    }
+
+    fun hlsWindowRecovery(afterError: Boolean) {
+        if (afterError) hlsEdgeRetries++ else hlsEdgeSeeks++
+        val event = if (afterError) "hlsEdgeRetry" else "hlsEdgeSeek"
+        AppLog.i("WatchEvent", "$prefix event=$event atMs=${SystemClock.elapsedRealtime() - opened}")
     }
 
     fun playerError(code: Int) {
@@ -449,6 +457,7 @@ internal class PlaybackMonitor(
             " heapPeakMiB=$peakHeap nativePeakMiB=$peakNative netChanges=$networkChanges" +
             " save=${r?.saver.flag()} idle=${r?.idle.flag()} bgRestricted=${r?.restricted.flag()} exempt=${r?.exempt.flag()}" +
             " fgsFailures=$serviceFailures fgsTimeouts=$serviceTimeouts taskRemoved=${taskRemoved.flag()} keptSource=$keptOriginalStream" +
+            " hlsEdgeSeeks=$hlsEdgeSeeks hlsEdgeRetries=$hlsEdgeRetries" +
             " host=$lastHost serviceEvent=$lastService trim=${lastTrim.value()}" +
             " pctStart=${firstPct.value()} pctLast=${r?.batteryPct.value()} plugSeen=${pluggedSeen.flag()}" +
             " battStartDc=${firstTemp.value()} battLastDc=${r?.batteryDeciC.value()} peakDc=${peakTemp.value()}" +

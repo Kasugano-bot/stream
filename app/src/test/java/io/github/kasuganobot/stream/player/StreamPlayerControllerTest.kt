@@ -7,6 +7,7 @@ import android.view.View
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.Format
+import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
@@ -19,6 +20,7 @@ import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.source.LoadEventInfo
 import androidx.media3.exoplayer.source.MediaLoadData
 import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.source.SinglePeriodTimeline
 import androidx.media3.exoplayer.video.VideoFrameMetadataListener
 import io.github.kasuganobot.stream.core.model.DecodeMode
 import io.github.kasuganobot.stream.core.model.Platform
@@ -76,6 +78,9 @@ class StreamPlayerControllerTest {
         var clearMediaItemsCount: Int = 0
         var releaseCount: Int = 0
         var stalePlaybackResumedCount: Int = 0
+        var timeline: Timeline = Timeline.EMPTY
+        var positionMs = 0L
+        var defaultSeeks = 0
 
         fun emitPlaybackState(state: Int) {
             playbackState = state
@@ -179,6 +184,13 @@ class StreamPlayerControllerTest {
                     null
                 }
                 "getPlaybackState" -> playbackState
+                "getCurrentTimeline" -> timeline
+                "isCurrentMediaItemLive" -> !timeline.isEmpty
+                "getCurrentPosition" -> positionMs
+                "seekToDefaultPosition" -> {
+                    defaultSeeks++
+                    null
+                }
                 "getPlaybackSuppressionReason" -> playbackSuppressionReason
                 "isPlaying" -> isPlayingFlag
                 "play" -> {
@@ -789,6 +801,97 @@ class StreamPlayerControllerTest {
             } finally {
                 controller.release()
             }
+        }
+    }
+
+    @Test
+    fun twitchSkipsExpiringSegmentsOnlyOnASevereRebufferAndFallsBackIfStillStuck() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val player = FakeExoPlayerHandle(DecodeMode.HARDWARE_DEFAULT)
+        val controller = StreamPlayerController(
+            ContextWrapper(null), dummyCallFactory, dispatcher, dispatcher,
+            exoPlayerFactory = { player.proxy }, mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+            clockMs = { testScheduler.currentTime }
+        )
+        val stream = sampleStream(url = "https://cdn.example/live.m3u8", format = StreamFormat.HLS)
+            .copy(platform = Platform.TWITCH)
+        var renewals = 0
+        try {
+            controller.playStream(stream, onRenewStream = { renewals++; stream })
+            val original = controller.currentMediaSourceGeneration
+            player.timeline = SinglePeriodTimeline(
+                30_000_000L, 30_000_000L, 0L, 24_000_000L, true, true, true, null, MediaItem.EMPTY
+            )
+            player.positionMs = 6_000
+            player.emitPlaybackState(Player.STATE_READY)
+            player.emitIsPlaying(true)
+            advanceTimeBy(5_000)
+            assertEquals(0, player.defaultSeeks)
+            player.emitIsPlaying(false)
+            player.emitPlaybackState(Player.STATE_BUFFERING)
+            advanceTimeBy(2_001)
+            assertEquals(1, player.defaultSeeks)
+            assertEquals(0, renewals)
+            assertEquals(1, player.prepareCount)
+            assertEquals(original, controller.currentMediaSourceGeneration)
+            advanceTimeBy(2_001)
+            assertEquals(1, player.defaultSeeks)
+            assertEquals(1, renewals)
+            assertEquals(2, player.prepareCount)
+        } finally {
+            controller.release()
+        }
+    }
+
+    @Test
+    fun windowExpiryRequiresBothLowHeadroomAndASubstantialForwardJump() {
+        assertFalse(StreamPlayerController.nearExpiredHlsSegment(13_000, 38_000))
+        assertFalse(StreamPlayerController.nearExpiredHlsSegment(7_000, 18_999))
+        assertFalse(StreamPlayerController.nearExpiredHlsSegment(4_000, C.TIME_UNSET))
+        assertFalse(StreamPlayerController.nearExpiredHlsSegment(C.TIME_UNSET, 24_000))
+        assertTrue(StreamPlayerController.nearExpiredHlsSegment(12_000, 24_000))
+        assertTrue(StreamPlayerController.nearExpiredHlsSegment(0, 24_000))
+    }
+
+    @Test
+    fun behindLiveWindowRetriesLocallyOnceThenRenewsAndRespectsPauseAndRoomChange() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val player = FakeExoPlayerHandle(DecodeMode.HARDWARE_DEFAULT)
+        val controller = StreamPlayerController(
+            ContextWrapper(null), dummyCallFactory, dispatcher, dispatcher,
+            exoPlayerFactory = { player.proxy }, mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+            clockMs = { testScheduler.currentTime }
+        )
+        val stream = sampleStream(url = "https://cdn.example/live.m3u8", format = StreamFormat.HLS)
+        val error = PlaybackException("expired", null, PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW)
+        var renewals = 0
+        try {
+            controller.playStream(stream, onRenewStream = { renewals++; stream })
+            val original = controller.currentMediaSourceGeneration
+            val listener = player.listeners.single()
+            player.emitPlaybackState(Player.STATE_READY)
+            player.playbackState = Player.STATE_IDLE
+            listener.onPlayerError(error)
+            assertEquals(1, player.defaultSeeks)
+            assertEquals(2, player.prepareCount)
+            assertEquals(1, player.setMediaSourceCount)
+            assertEquals(original, controller.currentMediaSourceGeneration)
+            assertEquals(0, renewals)
+            listener.onPlayerError(error)
+            advanceTimeBy(450)
+            assertEquals(1, player.defaultSeeks)
+            assertEquals(1, renewals)
+            assertEquals(2, player.setMediaSourceCount)
+            controller.playStream(stream.copy(roomId = "another", realRoomId = "another"))
+            listener.onPlayerError(error)
+            assertEquals(2, player.defaultSeeks)
+            controller.pause()
+            advanceTimeBy(31_000)
+            listener.onPlayerError(error)
+            assertEquals(2, player.defaultSeeks)
+            assertFalse(player.playWhenReady)
+        } finally {
+            controller.release()
         }
     }
 

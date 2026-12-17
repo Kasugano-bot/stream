@@ -214,12 +214,13 @@ class PlaybackDigestTest {
         assertEquals("unclassified", PlaybackDigest.classifyDescription("https://private.example/auth?token=secret"))
         assertEquals("powerPolicy", PlaybackDigest.classifyDescription("POWER_SAVE user@private"))
         val digest = PlaybackDigest()
-        digest.collect(record("Session", intro + "why=background pid=3456 wallMs=5000 fgs=1 keptSource=1 host=BACKGROUND serviceEvent=serviceStarted trim=20"))
+        digest.collect(record("Session", intro + "why=background pid=3456 wallMs=5000 fgs=1 keptSource=1 host=BACKGROUND serviceEvent=serviceStarted trim=20 hlsEdgeSeeks=2 hlsEdgeRetries=1"))
         digest.collect(record("Exit", intro + "previousSession=unfinished osExit=other reasonCode=13 status=0 " +
             "pssKb=4321 rssKb=- exitHint=powerPolicy lastEvent=BACKGROUND lastFgs=0 observedMs=5020 afterObservedMs=579"))
         digest.collect(record("Exit", intro + "previousSession=unfinished osExit=other exitHint=secret"))
         val text = digest.render()
         assertTrue("host=BACKGROUND" in text && "afterObservedMs=579" in text && "exitHint=powerPolicy" in text)
+        assertTrue("hlsEdgeSeeks=2 hlsEdgeRetries=1" in text)
         assertFalse("secret" in text)
     }
 

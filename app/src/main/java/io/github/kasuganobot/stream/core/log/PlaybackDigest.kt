@@ -129,7 +129,7 @@ internal class PlaybackDigest {
             thermal plug discharging uAh nWh mV hz movingChat viewIdle cpuPermille heapMiB nativeMiB rateMs renderFps mediaKbps netBytesPerSec
             bufferMs windowMs windowRebufferMs displayVaries fpsAvg kbpsAvg battEndDc riseDc deviceMw deviceMa usedUah runs reasonCode
             atEpochMs importance status pssKb rssKb observedMs afterObservedMs lastFgs trim
-            hlsSegmentTargetMs hlsTargetMs hlsOffsetMs
+            hlsSegmentTargetMs hlsTargetMs hlsOffsetMs hlsEdgeSeeks hlsEdgeRetries
             listMs segMs segKiB loadKbps slowSeg listErr segErr loadCancel ok httpErr
             lastHttpErr cancel timeout dnsErr connectErr tlsErr ioErr dialFail noDial dnsMs dialMs tlsMs headersMs
         """.trim().split(Regex("""\s+""")).toSet()

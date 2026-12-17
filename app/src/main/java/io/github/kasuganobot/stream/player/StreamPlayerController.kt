@@ -22,6 +22,7 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
@@ -243,6 +244,8 @@ class StreamPlayerController internal constructor(
     private var lastPlaylistLoadedAtMs = -1L
     private var hlsTargetOffsetMs = HLS_LIVE_TARGET_OFFSET_MS
     private var kickStartupOffsetMs = 0L
+    private var lastHlsEdgeSeekMs = -1L
+    private var lastHlsEdgeRetryMs = -1L
     private var activeCandidateIndex: Int = 0
     @Volatile
     private var activeCandidateIsHls: Boolean = false
@@ -937,7 +940,11 @@ class StreamPlayerController internal constructor(
         // Resolving a native audio variant (or restoring video from it) is asynchronous.
         // Respect a pause made before or during that lookup, including a background pause.
         val keepPaused = isSameRoom && !userWantsPlay && (listening || stream.currentQuality.isAudioOnly)
-        if (!isSameRoom) hlsTargetOffsetMs = HLS_LIVE_TARGET_OFFSET_MS
+        if (!isSameRoom) {
+            hlsTargetOffsetMs = HLS_LIVE_TARGET_OFFSET_MS
+            lastHlsEdgeSeekMs = -1L
+            lastHlsEdgeRetryMs = -1L
+        }
         if (!isSameRoom || stream.currentQuality.isAudioOnly) setVideoTrackDisabled(false)
         if (stream.currentQuality.isAudioOnly || previousStream?.currentQuality?.isAudioOnly == true) {
             _isFirstFrameRendered.value = false
@@ -2265,6 +2272,57 @@ class StreamPlayerController internal constructor(
         refresh.job.cancel()
     }
 
+    /**
+     * At very low throughput the old segment may soon leave Twitch's sliding window. Only
+     * jump while actually stalled, using positions in the same window (no wall-clock math).
+     * A confirmed error 1002 needs prepare() as well, even if a preventive seek just failed.
+     * Limit both paths so a stuck source can still fall through to CDN or URL renewal.
+     */
+    private fun recoverHlsWindow(afterError: Boolean): Boolean {
+        if (!activeCandidateIsHls || liveEdgeResyncInFlight || pendingAsyncPlayJob?.isActive == true) return false
+        val exo = player ?: return false
+        val now = clockMs()
+        val last = if (afterError) lastHlsEdgeRetryMs else lastHlsEdgeSeekMs
+        if (last >= 0L && now - last < HLS_EDGE_RETRY_INTERVAL_MS) return false
+        if (!exo.playWhenReady || exo.isPlayingAd || !exo.isCommandAvailable(Player.COMMAND_SEEK_TO_DEFAULT_POSITION)) {
+            return false
+        }
+        if (!afterError) {
+            if (_currentStream.value?.platform != Platform.TWITCH || exo.isPlaying ||
+                exo.playbackState != Player.STATE_BUFFERING || !exo.isCurrentMediaItemLive ||
+                synchronized(tapLock) { activeHlsTapSubscription != null }
+            ) return false
+            val timeline = exo.currentTimeline
+            val index = exo.currentMediaItemIndex
+            if (index !in 0 until timeline.windowCount) return false
+            val window = timeline.getWindow(index, Timeline.Window())
+            if (!window.isDynamic || !window.isSeekable ||
+                !nearExpiredHlsSegment(exo.currentPosition, window.defaultPositionMs)
+            ) return false
+        } else if (!exo.isCommandAvailable(Player.COMMAND_PREPARE)) return false
+
+        lastHlsEdgeSeekMs = now
+        if (afterError) lastHlsEdgeRetryMs = now
+        try {
+            exo.seekToDefaultPosition()
+            if (afterError) {
+                monitor?.preparing(exo, hls = true)
+                exo.prepare()
+            }
+        } catch (_: IllegalStateException) {
+            return false
+        }
+        monitor?.hlsWindowRecovery(afterError)
+        _stallRecoveryNotice.value = null
+        _playerError.value = null
+        lastVideoFrameAtMs = now
+        if (exo.playbackState == Player.STATE_BUFFERING) {
+            _isBuffering.value = true
+            startBufferingStallTimer(forceRestart = true)
+        }
+        return true
+    }
+
     /** A buffering source may resume while a replacement URL is still being resolved. A frozen
      * video, in contrast, can report isPlaying throughout, so its refresh never enters this path. */
     private fun cancelRecoveredRebuffer(): Boolean {
@@ -2315,8 +2373,9 @@ class StreamPlayerController internal constructor(
             return
         }
 
-        monitor?.stall()
         if (activeCandidateIsHls && isRebuffer) adjustHlsOffsetAfterRebuffer()
+        if (isRebuffer && recoverHlsWindow(afterError = false)) return
+        monitor?.stall()
         consecutiveStallRecoveries += 1
         val count = _stallRecoveryCount.value + 1
         _stallRecoveryCount.value = count
@@ -2941,6 +3000,9 @@ class StreamPlayerController internal constructor(
         // 1. Automatic Hardware -> Software decoder fallback!
         val format = if (activeCandidateIsHls) "HLS" else "FLV"
         AppLog.w("Player", "Playback error: ${error.errorCodeName} $format candidate=${activeCandidateIndex + 1}/${activeCandidates.size} mode=${_decodeMode.value}")
+        if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW && recoverHlsWindow(afterError = true)) {
+            return
+        }
         if (isDecoderPlaybackError(error) && _decodeMode.value == DecodeMode.HARDWARE_DEFAULT) {
             _decodeMode.value = DecodeMode.SOFTWARE_ONLY
             codecSelector.mode = DecodeMode.SOFTWARE_ONLY
@@ -3078,6 +3140,11 @@ class StreamPlayerController internal constructor(
         internal const val HLS_LIVE_TARGET_OFFSET_MS = 4_500L
         internal const val HLS_LIVE_MIN_OFFSET_MS = 2_500L
         internal const val HLS_LIVE_MAX_OFFSET_MS = 10_000L
+        private const val HLS_EDGE_RETRY_INTERVAL_MS = 30_000L
+
+        // Two typical 6 s playlist reloads of margin at each end. Ignore unset positions.
+        internal fun nearExpiredHlsSegment(positionMs: Long, defaultMs: Long): Boolean =
+            positionMs in 0L..12_000L && defaultMs >= positionMs + 12_000L
 
         internal fun hlsRecoveryOffsetMs(currentMs: Long, refreshMs: Long, ageAtLoadMs: Long): Long {
             if (refreshMs <= 0L) return currentMs
