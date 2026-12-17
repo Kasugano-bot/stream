@@ -11,6 +11,7 @@
 | 关心的问题 | 建议操作 | 先看哪些字段 |
 | --- | --- | --- |
 | 日常硬解发热、耗电 | 拔掉充电线，保持同一画质，亮屏正常播放 10 分钟以上。无需切换解码方式。 | `hwMs`、`hwTempMs`、`hwRiseDcPer5Min`、`hwMeasuredMs`、`hwDeviceMw`、`thermalMax` |
+| 经常换房时的整体耗电 | 未插电时照常使用，至少两场，总计超过 5 分钟。 | `WatchMixed`、`windowMs`、`runs`、`usedUah`、`deviceMw` |
 | 看一小时后还稳不稳 | 在同一个直播间连续观看 65 分钟以上。尽量减少手动暂停和切画质。 | `playMs`、`longestPlayMs`、`rebuffer`、`rebufferMs`、`refresh`、`dropped`、`gaps` |
 | Twitch 和 Kick 线路 | 在常用网络下各找一个正在直播的频道，看几分钟。如遇故障，可一并说明是开播慢、卡住还是完全连不上。 | `firstFrameMs`、`listMs`、`segMs`、`slowSeg`、`api{…}`、`cdn{…}` |
 | 锁屏后听播中断 | 在直播间「更多」打开「只听声音」和「后台播放」。保留日常省电设置，锁屏听 10 分钟以上，解锁后再退房。若听到中断，记下大致时间。 | `offListenMs`、`offAudioAdvanced`、`offAudioFlat`、`offPauseMs`、`offBufferMs`、`offSuppressedMs`、`WatchExit` |
@@ -23,6 +24,7 @@
 
 - `-` 代表缺少可靠读数，`0` 代表计数或测量值为零。时长单位为毫秒，`Dc` 的单位为 0.1°C，`Mw` 的单位为 mW。例子中 `riseDc=5` 表示电池温度上升了 0.5°C。
 - `WatchSample` 记录播放状态、实际编解码器、显示与电池信息。播放过程中约每分钟采一次，切到后台、亮灭屏或省电状态改变时也会采样。帧率 `renderFps` 和媒体码率 `mediaKbps` 按相邻有效读数之间的时段计算。格式中的 `fmt60` 表示媒体声明帧率，`label60` 来自画质名称，`?` 表示未知。
+- v1.3.2 起，`refreshPolicy` 代表应用选择的显示策略。高刷偏好为 `HIGH_120HZ`，静看时自动降频为 `ADAPTIVE_VIDEO_60HZ`，主动关闭高刷为 `SAVER_60HZ`。`viewIdle=1` 表示界面符合静看条件，`movingChat=1` 表示有弹幕动画。判断是否生效时看亮屏前台样本中的 `hz`，它是系统报告的刷新率。息屏时没有可见窗口，保留的策略值无法说明屏幕实际功耗。
 - `WatchEvent` 在完整日志中标记准备、播放、暂停、焦点受抑制、缓冲、网络变化和服务事件。配合事件发生时间判断操作先后。
 - `WatchSession` 给出同一房间的累计情况。首播、约每 5 分钟、跨整小时、屏幕状态变化、播放器报错和退房时会更新。重复报错的即时快照间隔至少 30 秒。异常中断时最近的分钟样本也保留部分累计值。
 - `WatchTrend` 在累计播放至少 12 分钟、有足够连续样本时，比较前段和最近各约 5 分钟。时间相对进房时刻，播放、再缓冲、视频输出、丢帧和音频输出均为**该时段增量**。堆内存和电池温度按起点到终点展示。采样条件出现变化时标 `mixed`。日志轮转后可能只剩最近一段。短期内存升降不能单独证明存在泄漏。
@@ -38,11 +40,17 @@
 - 需要软硬解对比时，可在**同一次进房**内，保持手动亮度、网络、分辨率、帧率、弹幕和声音设置一致，关闭录制，分别稳定播放约 7–10 分钟。应用不会主动切换。两段均需实际启用对应解码器，起始电池温度差不超过 1°C，电量差不超过 10 个百分点。两段都须无再缓冲、屏幕刷新率一致、实测帧率与码率接近。媒体缺少帧率声明时，两段还需要各有至少 4 次稳定的实测帧率。
 - 满足条件、两次功率读数都有效且计量方式一致时，`hwVsSwDeviceSavingPct` 记录最近一组匹配样本的 `(软解整机功耗 − 硬解整机功耗) ÷ 软解整机功耗 × 100%`。正值说明这组样本中硬解时整机用电较少，负值表示较多。`hwLessRiseDc` 为软解段温升减硬解段温升。若功耗缺测而温度有可靠读数，仍可以比较温升。没有匹配样本时不报改善百分比。屏幕、后台负载、环境和直播画面变化都会影响结果，不能据此单独归因于解码芯片或版本升级。旧版日志不能补算这些指标。
 
+从 v1.3.2 起，摘要单独列出最近一条有效的 `WatchMixed`。它利用已有电池读数，估算连续放电期间的**整机平均功耗**。需要至少 2 个播放会话、6 个样本和 5 分钟跨度。充电、计量中断、读数回升、相邻样本相隔超过 90 秒、清空日志或进程结束会切断累计。若电量计没有可用变化，会略过该段。起止样本之间的换房、浏览、亮灭屏和其他应用耗电都计入，不能用于计算硬解改善百分比。
+
 ### 长播与网络
 
 `wallMs` 包含开房和等待，`playMs` 只累计播放器处于播放状态的可观察时间。最长连续时长为 `longestPlayMs`，累计和连续满小时数分别用 `playHours` 和 `uninterruptedHours` 表示。主动暂停或切换画质可能中断连续计时。播放期间超过 90 秒没有状态更新的空档记入 `unobservedMs`，避免误当成连续播放。播放器处于播放状态也可能丢帧，应结合视频输出、丢帧、音频欠载、自动刷新及恢复次数一起看。内存峰值为采样时的 Java 和 Native 堆峰值。
 
 播放报错时，`lastErrorCode` 和 `lastErrorAtMs` 给出最近一次播放器错误码及相对进房时间。`lastVideoBeforeError` 是报错前最后一次初始化的视频解码器，有些设备会先释放解码器再回调错误。它仅提供上下文，不能单独证明报错由该解码器引起。`resumedAfterError` 统计错误后重新进入播放状态的次数，`lastErrorResumeMs` 记录从最近一次错误到重新播放的时长。恢复可能包含用户操作。
+
+从 v1.3.2 起，`refresh` 统计触发的卡顿恢复，`keptSource` 统计取新地址期间原流已恢复、因此保留原流的次数。两者都不能直接视为换源次数。Kick 普通直播会根据已加载的媒体列表调整起播目标，完整日志中的 `Kick HLS startup` 记录目标分片时长 `reloadMs` 和目标直播偏移 `targetMs`。目标偏移与开房等待时间、实测端到端延迟的含义不同。
+
+对正在播出的 HLS，`WatchSample` 的 `hlsSegmentTargetMs` 来自播放列表声明的目标分片时长，`hlsTargetMs` 是播放器当前时间线的目标直播偏移。列表含节目时间且读数有效时，`hlsOffsetMs` 给出相对直播时间的估算偏移，受设备时钟和直播平台时间戳准确度影响。没有节目时间时保留 `-`。
 
 `WatchNet` 中的耗时按 **次数 / 均值 / P95 上界 / 最大值** 排列，单位为毫秒。P95 由固定区间计数近似。比如 `segMs=100/250/500/1300` 表示完成 100 个分片，平均 250 ms，至少 95 个在 500 ms 内完成，最慢 1300 ms。
 
@@ -56,4 +64,8 @@
 
 结合 `bgAllowed`（应用后台播放开关）、`fgs`（前台服务）、`save`（系统省电）、`idle`（[Doze](https://developer.android.com/training/monitoring-device-state/doze-standby)）、`bgRestricted`（系统后台限制）及 `exempt`（忽略电池优化）判断当时条件。`offBgDisabledMs` 标出息屏期间应用设置关闭后台播放的时长。Android 13 起可记录低功耗待机开关 `lowPowerStandby`，Android 14 起还可在开启时记录豁免 `standbyExempt`。`offStandbyEnabledMs` 仅统计开关开启的时间，不代表系统实际执行限制的时间。`standbyBucket` 记录[本应用的系统待机分组](https://developer.android.com/reference/android/app/usage/UsageStatsManager)。各状态时长可以重叠。应用无法直接读取全部厂商私有省电规则。
 
+v1.3.2 在转入后台时立即写入一次汇总。结合 `host`（最近页面状态）、`serviceEvent`（最近服务事件）、`trim`（最近内存回收通知级别）和 `fgs` 查看。`host=retained` 表示页面销毁后由服务保留会话，是否持续输出音频还要看随后的样本。`mediaStop`、`taskRemoved` 等事件可帮助识别主动停止。
+
 上次播放没有结束记录时，新进程会尝试在 Android 11 及以上通过 [ActivityManager](https://developer.android.com/reference/android/app/ActivityManager) 查询本应用上一次进程的退出记录，按进程和时间匹配，结果记为 `WatchExit`。系统没有提供原因就标为 `unknown`。缺少结束记录也可能来自强行停止、升级或日志截断，不能单凭这一点判定厂商杀后台。
+
+v1.3.2 起，`WatchExit` 补充最后一次可识别的页面或服务等事件 `lastEvent`、最近前台服务标记 `lastFgs`、最后观察到的相对时间 `observedMs` 与距系统退出的估算间隔 `afterObservedMs`。后者受系统时钟变化影响。系统可提供退出状态 `status` 和近期内存样本 `pssKb`、`rssKb`。它们可能缺失或早于退出时刻。`exitHint` 仅保留从 [Android ApplicationExitInfo](https://developer.android.com/reference/android/app/ApplicationExitInfo) 描述中匹配的固定分类，忽略原文。系统报告 `other` 或无法识别描述时，请保留为原因未明。

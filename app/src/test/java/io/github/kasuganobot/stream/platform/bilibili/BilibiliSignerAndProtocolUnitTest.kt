@@ -41,6 +41,20 @@ import java.util.zip.DeflaterOutputStream
 
 class BilibiliSignerAndProtocolUnitTest {
     @Test
+    fun protocolHeartbeatDoesNotCompeteWithTransportPing() {
+        val api = OkHttpClient.Builder().pingInterval(25, java.util.concurrent.TimeUnit.SECONDS).build()
+        val ws = BilibiliDanmakuClient.heartbeatClient(api)
+        assertEquals(25_000, api.pingIntervalMillis)
+        assertEquals(0, ws.pingIntervalMillis)
+        assertTrue(api.dispatcher === ws.dispatcher)
+        assertTrue(ws === BilibiliDanmakuClient.heartbeatClient(ws))
+        assertFalse(BilibiliDanmakuClient.isHeartbeatStale(30_300))
+        assertFalse(BilibiliDanmakuClient.isHeartbeatStale(59_999))
+        assertTrue(BilibiliDanmakuClient.isHeartbeatStale(60_000))
+        assertTrue(BilibiliDanmakuClient.isHeartbeatStale(95_000))
+    }
+
+    @Test
     fun rawHevcDoesNotDisplaceSameTierAvcOnSameHost() {
         val host = "https://d1--cn-gotcha01.bilivideo.com"
         val hevc = BilibiliExtractor.RawPlayUrlEntry("$host/live.flv", host, "http_stream", "flv", "hevc", 10000)

@@ -161,6 +161,10 @@ interface DanmakuClient {
 
 `BilibiliDanmakuCodec.walkPackets` 摒弃极易在 JSON 嵌套括号上崩溃的正则表达式切分，严格依据每个解压后子包的 `[0..3] packetLength` 与 `[4..5] headerLength` 进行 **O(N) 精确字节步进递归解包**（同时支持 `java.util.zip.Inflater` 与 `org.brotli.dec.BrotliInputStream`，带 8 MB 解压上限保护），精准解析 `DANMU_MSG*`（滚动/顶部/底部模式与 24 位 RGB 颜色）及 `SUPER_CHAT_MESSAGE` 醒目留言。
 
+B 站弹幕连接使用平台每 30 秒一次的业务心跳，单独关闭此 WebSocket 客户端的定时 Ping，避免服务端有业务回包但未回复 Pong 时误重连。心跳时检查最后一条入站消息的单调时间，连续 60 秒未收到消息则重新连接。其他平台的传输层 Ping 配置不变。
+
+直播详情明确为未开播，或播放接口明确返回 `live_status=0` 且没有可播放地址时，停止本次解析与弹幕连接。轮播（`live_status=2`）保留有地址时的播放能力，兜底解析后仍无地址则单独提示。两种状态都允许用户在 5 秒后手动刷新，切回前台不会自动重连。接口异常和缺失字段单独处理。
+
 ---
 
 ### 3.2 虎牙直播 (`platform.huya`)：零依赖 Tars/TUP3 编解码与 WUP 防断流重签
@@ -308,19 +312,25 @@ sequenceDiagram
 - B 站将平台返回的编码写入 `StreamLine.videoCodec`。选路先遵守实际下发画质，同 CDN 同档优先 AVC FLV。Media3 1.11.1 的默认 FLV 读取器处理 AVC，只有标记为 HEVC 的 FLV 才进入 `HevcFlvExtractor`。它读取传统 Codec ID 12 或增强型 hvc1/hev1 标签，将长度前缀转换为 Annex B 起始码，解析 AAC 音轨和有符号 CTS。录像仍复用解封装前的原始标签。同一数据源只在相同编码间续接，跨编码切换交给播放器重新准备。
 - `Call.useCancellable` 覆盖等待响应头和消费响应体两个阶段。同步 FLV 加载器用每个媒体源独立的 Job 管理建连、读流和预取，退房或替换时只取消该源拥有的请求。
 - 播放中途发生缓冲时，默认 2 秒触发恢复。如果 HLS 列表在截止前 1 秒内刚加载完成，截止时间最多推迟到第 3 秒，重复返回列表不会继续延长。已有媒体字节流入时沿用原有的 4.5 秒上限。切换房间会重置恢复次数。
-- 普通 HLS 初次播放保持 4.5 秒目标直播偏移。中途缓冲超过阈值并准备重试时，按 `EXT-X-TARGETDURATION`、列表加载完成时距最新节目的时间和 1 秒分片请求余量上调本房间目标，最多 10 秒。只在普通直播列表发生实际缓冲重试时生效，跳过带 `PART-TARGET` 或阻塞刷新的低延迟 HLS、点播和纯画面冻结。换房恢复默认值，不额外请求列表。
+- 刷新请求绑定当前播放器、媒体源和本次恢复任务。在缓冲恢复过程中，若原流已正常播放，取消尚未完成的地址刷新，保留原流及其续期计划。画面冻结时播放器仍可能报告正在播放，此时继续执行恢复。
+- 普通 HLS 默认目标直播偏移为 4.5 秒。持续缓冲需要换源时，依据列表的 `EXT-X-TARGETDURATION`、有效的节目时间差和 1 秒加载余量增加目标，最高 10 秒。换房恢复默认值。
+- Kick 使用 `KickLiveOffsetSource` 从已加载的首个常规媒体列表读取上述数据。若目标分片时长与加载余量之和已超过默认偏移，首次起播即调整目标和默认位置，对齐可用分片边界。点播、低延迟 HLS 和已声明起始偏移的列表跳过此策略。此过程不额外下载列表，不在起播后跳转。
 
 ### 4.4 听播、后台播放与画中画
 
 - `LiveRoomUiState.isListening` 由独立音频档位或本地停用视频轨决定。Twitch 与 Kick 正在播放且没有录像时优先使用平台提供的独立音频。Kick 的音频地址保存在 `PlayableStream.audioOnlyQuality`，不参与视频清晰度排序。解析时缺少该档位可在已有音轨上停用视频。返回画面时优先选回同一房间上次使用的视频档位，并保留暂停状态。退房后清除本次听播状态。
 - 混合流通过 Media3 的 `setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true)` 停用视频轨，同时卸载画面和滚动弹幕，保留前台聊天。原始音视频仍在传输，可以复用原流录像。独立音频状态下禁用视频录像。
 - 听播期间暂停画面冻结检测，保留缓冲检测。自动小窗和手动入口共用 `canEnterPiP`。离开应用是否保持播放由原有后台播放设置决定。
+- 系统回收后台 Activity 时，若后台播放已开启且播放服务仍负责播放，房间由进程内的 `RealStreamUiBridge` 保留。新页面接回原会话。用户退房、划掉任务、关闭小窗和系统媒体停止仍会关闭会话。进程退出后不会自动重启服务。
 - 同一 Media3 数据源重新打开 FLV 时重新创建 `FlvTagSplicer`，让新一轮读取获得完整文件头。录制端在同源重开时比对最近关键帧的时间戳、CRC32 与视频配置，按音频和视频各自的最后时间戳跳过已录部分。只保存校验值，不缓存整组视频帧。时间线重置时按新关键帧重新计算时间偏移。
 
 ## 5. 120Hz LTPO 高刷无碰撞弹幕引擎与零 CPU 休眠 (`danmaku/`)
 
-### 5.1 LTPO 高刷显示投票 (`MainActivity.applyPreferredHighRefreshRate`)
-开启高刷偏好时，`MainActivity` 检索当前物理分辨率下的最高刷新率 `Display.Mode`（120Hz / 144Hz / 165Hz）并同时设置 `window.attributes.preferredDisplayModeId` 与 `preferredRefreshRate`；关闭时即使面对 Android 17 单一物理模式多渲染挡位 LTPO 面板（如支持 `[120, 60, 40, 30, 24]` Hz 的屏幕），也能通过 `preferredDisplayModeId = 0` + `preferredRefreshRate = 60f` 准确引导 SurfaceFlinger 降频省电。
+### 5.1 LTPO 高刷策略 (`MainActivity.applyDisplayRefreshPolicy`)
+
+`RealStreamUiBridge` 根据高刷偏好、触摸起止、控件、实际弹幕运动和视频帧率选择策略。竖屏或全屏静看时，控件收起、没有触摸和滚动弹幕、视频帧率不超过 65 fps，连续 3.5 秒后请求 60 Hz。小窗不渲染滚动弹幕。触摸、高帧率视频等条件恢复时立即取消降频。关闭高刷偏好会选择固定的 60 Hz 策略。
+
+`MainActivity` 统一收集策略。高刷时请求同分辨率下的最高刷新率。自动回落时，仅在当前模式已满足要求或系统明确支持无缝切换时指定物理显示模式，否则仅设置 60 Hz 偏好。实际显示刷新率还取决于系统调度。
 
 ### 5.2 零子组合单通道绘制与零 CPU 空闲挂起 (`DanmakuStage`)
 - **LRU `TextLayoutResult` 字形预测量缓存**：每条弹幕文本在入场时通过容量 256 的 LRU 缓存完成单次 `TextMeasurer.measure`，120fps 逐帧渲染阶段仅在单一 `Canvas` 内执行纯 GPU 坐标平移 `drawText`（先绘制亮度感知对比度圆角描边 `luma < 0.22` 选白边否则黑边，再绘制填充字形，并将 `config.opacity` 同步应用于描边与填充），**零帧内排版计算、零 Compose 组件树重组**。
@@ -397,4 +407,5 @@ sequenceDiagram
 - `SessionHealth` 以单调时钟对播放器状态分段计时。`WatchMedia` 从 Media3 获取加载完成、解码器、输出帧、欠载和错误事件。`StreamTotals` 在读数之间复用已有计数器，播放器重置后丢弃跨代差分。没有增加逐帧回调或定时唤醒。
 - `DeviceSampler` 在 IO 线程读取设备和系统状态。合并相近的事件采样请求，正常播放约每分钟采样。`PowerWindows` 在切换解码器、暂停或采样断档时重新计时。日常读数允许最多 2 秒已恢复的短缓冲，软硬解对比要求全程无再缓冲。独立音频、禁用视频轨和无法识别的解码器都单独计时。
 - `PlaybackNetwork` 在打开 Twitch 或 Kick 时按 API 与 CDN 分组，OkHttp 在创建请求时绑定所属会话。连接耗时用固定分桶，HLS 完整下载由 Media3 单独统计。不新增探测请求，不保存网址或地址。
+- HLS 加载监听器挂在各自的 HLS 媒体源上，回调保留所属会话的统计对象。旧 FLV 完成时不会被当成新 HLS 的分片。跨会话功耗估算由进程内 `MixedPower` 复用已有读数，供电状态变化或清空日志后重新计算。
 - `RollingFileLogger` 启动时从已有日志尾部检查未结束的会话，Android 11 及以上可按本应用进程与时间查询系统退出记录。`PlaybackDigest` 在复制或导出时从两段滚动日志按字段白名单生成限长摘要。仅在生成摘要时，`PlaybackTrend` 才按分钟数据计算前段和末段增量。摘要随原日志轮转和清空，没有独立数据库或上传任务。

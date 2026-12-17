@@ -69,6 +69,42 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PureStreamUiTest {
+    @Test
+    fun offlineRecheckWaitsForCooldownAndNeverStartsTwice() {
+        val waiting = LiveRoomUiState(roomRetryAtMs = 6_000L)
+        assertFalse(waiting.canRecheckRoom(5_999L))
+        assertTrue(waiting.canRecheckRoom(6_000L))
+        assertFalse(waiting.copy(isLoadingRoom = true).canRecheckRoom(7_000L))
+        assertFalse(waiting.copy(isResolvingStream = true).canRecheckRoom(7_000L))
+        assertFalse(LiveRoomUiState().canRecheckRoom(9_000L))
+    }
+
+    @Test
+    fun unavailableRoomsNeverResumeChatAndPlayableReplaysStillDo() {
+        val room = LiveRoom(Platform.BILIBILI, "3", title = "Test", streamerName = "Test")
+        val active = LiveRoomUiState(room = room, danmakuConnected = true)
+        val replay = active.copy(room = room.copy(status = LiveStatus.REPLAY))
+        for (state in listOf(
+            LiveRoomUiState(),
+            active.copy(roomDetailFailed = true),
+            active.copy(room = room.copy(status = LiveStatus.OFFLINE)),
+            replay.copy(roomRetryAtMs = 5_000L)
+        )) {
+            assertFalse(state.canResumeRoom)
+            assertEquals(null, state.chatConnection)
+        }
+        assertTrue(replay.canResumeRoom)
+        assertEquals(true, replay.chatConnection)
+        assertEquals(false, active.copy(danmakuConnected = false).chatConnection)
+    }
+
+    @Test
+    fun roomDetailNetworkFailureAllowsANewLookupButNeverBypassesCooldown() {
+        val failed = LiveRoomUiState(roomDetailFailed = true)
+        assertTrue(failed.canRecheckRoom(0L))
+        assertFalse(failed.copy(isLoadingRoom = true).canRecheckRoom(60_000L))
+        assertFalse(failed.copy(roomRetryAtMs = 5_000L).canRecheckRoom(4_999L))
+    }
 
     @Test
     fun amoledThemeProducesPureBlackBackgroundAndSurface() {

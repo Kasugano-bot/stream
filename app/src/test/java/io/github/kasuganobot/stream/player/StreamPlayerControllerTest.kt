@@ -27,6 +27,7 @@ import io.github.kasuganobot.stream.core.model.StreamCandidateUrl
 import io.github.kasuganobot.stream.core.model.StreamFormat
 import io.github.kasuganobot.stream.core.model.StreamLine
 import io.github.kasuganobot.stream.core.model.StreamQuality
+import io.github.kasuganobot.stream.player.diagnostics.HlsLoadListener
 import java.lang.reflect.Proxy
 import sun.misc.Unsafe
 import kotlinx.coroutines.CompletableDeferred
@@ -107,45 +108,6 @@ class StreamPlayerControllerTest {
             val format = Format.Builder().setFrameRate(frameRate).build()
             ArrayList(analyticsListeners).forEach {
                 it.onVideoInputFormatChanged(eventTime, format, null)
-            }
-        }
-
-        @Suppress("DEPRECATION")
-        fun emitHlsMediaLoadCompleted(
-            bytesLoaded: Long,
-            mediaStartTimeMs: Long,
-            mediaEndTimeMs: Long,
-            trackType: Int = C.TRACK_TYPE_DEFAULT,
-            dataType: Int = C.DATA_TYPE_MEDIA
-        ) {
-            val eventTime = AnalyticsListener.EventTime(
-                /* realtimeMs = */ 0L,
-                /* currentTimeline = */ Timeline.EMPTY,
-                /* windowIndex = */ 0,
-                /* mediaPeriodId = */ null,
-                /* eventPlaybackPositionMs = */ 0L,
-                /* currentTimeline = */ Timeline.EMPTY,
-                /* currentWindowIndex = */ 0,
-                /* currentMediaPeriodId = */ null,
-                /* currentPlaybackPositionMs = */ 0L,
-                /* totalBufferedDurationMs = */ totalBufferedDurationMs
-            )
-            val unsafeField = Unsafe::class.java.getDeclaredField("theUnsafe").apply { isAccessible = true }
-            val unsafe = unsafeField.get(null) as Unsafe
-            val loadEventInfo = unsafe.allocateInstance(LoadEventInfo::class.java) as LoadEventInfo
-            val bytesLoadedField = LoadEventInfo::class.java.getDeclaredField("bytesLoaded")
-            unsafe.putLong(loadEventInfo, unsafe.objectFieldOffset(bytesLoadedField), bytesLoaded)
-            val mediaLoadData = MediaLoadData(
-                /* dataType = */ dataType,
-                /* trackType = */ trackType,
-                /* trackFormat = */ null,
-                /* trackSelectionReason = */ C.SELECTION_REASON_INITIAL,
-                /* trackSelectionData = */ null,
-                /* mediaStartTimeMs = */ mediaStartTimeMs,
-                /* mediaEndTimeMs = */ mediaEndTimeMs
-            )
-            ArrayList(analyticsListeners).forEach {
-                it.onLoadCompleted(eventTime, loadEventInfo, mediaLoadData)
             }
         }
 
@@ -343,6 +305,32 @@ class StreamPlayerControllerTest {
 
     private val dummyCallFactory = Call.Factory { _: Request ->
         throw UnsupportedOperationException("Network must not be hit directly in controller unit test")
+    }
+
+    @Suppress("DEPRECATION")
+    private fun emitHlsMediaLoadCompleted(
+        listener: HlsLoadListener,
+        bytesLoaded: Long,
+        mediaStartTimeMs: Long,
+        mediaEndTimeMs: Long,
+        trackType: Int = C.TRACK_TYPE_DEFAULT,
+        dataType: Int = C.DATA_TYPE_MEDIA
+    ) {
+        val unsafeField = Unsafe::class.java.getDeclaredField("theUnsafe").apply { isAccessible = true }
+        val unsafe = unsafeField.get(null) as Unsafe
+        val loadEventInfo = unsafe.allocateInstance(LoadEventInfo::class.java) as LoadEventInfo
+        val bytesLoadedField = LoadEventInfo::class.java.getDeclaredField("bytesLoaded")
+        unsafe.putLong(loadEventInfo, unsafe.objectFieldOffset(bytesLoadedField), bytesLoaded)
+        val mediaLoadData = MediaLoadData(
+            /* dataType = */ dataType,
+            /* trackType = */ trackType,
+            /* trackFormat = */ null,
+            /* trackSelectionReason = */ C.SELECTION_REASON_INITIAL,
+            /* trackSelectionData = */ null,
+            /* mediaStartTimeMs = */ mediaStartTimeMs,
+            /* mediaEndTimeMs = */ mediaEndTimeMs
+        )
+        listener.onLoadCompleted(0, null, loadEventInfo, mediaLoadData)
     }
 
     private fun fakeMediaSource(): MediaSource = Proxy.newProxyInstance(
@@ -690,6 +678,118 @@ class StreamPlayerControllerTest {
 
         controller.release()
         assertNull(player.videoFrameMetadataListener)
+    }
+
+    @Test
+    fun rebufferRecoveryCancelsLateRenewalWithoutReopeningOrDisablingWatchdog() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        for (format in listOf(StreamFormat.HLS, StreamFormat.FLV)) {
+            val player = FakeExoPlayerHandle(DecodeMode.HARDWARE_DEFAULT)
+            val controller = StreamPlayerController(
+                ContextWrapper(null), dummyCallFactory, dispatcher, dispatcher,
+                exoPlayerFactory = { player.proxy },
+                mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+                clockMs = { testScheduler.currentTime }
+            )
+            val initial = sampleStream(url = "https://cdn.example/live." +
+                if (format == StreamFormat.HLS) "m3u8" else "flv", format = format)
+            var attempts = 0
+            var canceled = false
+            try {
+                controller.playStream(initial, onRenewStream = {
+                    attempts++
+                    if (attempts == 1) {
+                        try {
+                            kotlinx.coroutines.delay(10_000L)
+                        } finally {
+                            canceled = true
+                        }
+                    }
+                    initial.copy(url = initial.url + "?renewed")
+                })
+                val generation = controller.currentPlaybackGeneration
+                val source = controller.currentMediaSourceGeneration
+                player.emitPlaybackState(Player.STATE_READY)
+                player.emitIsPlaying(true)
+                player.emitIsPlaying(false)
+                player.emitPlaybackState(Player.STATE_BUFFERING)
+                advanceTimeBy(6_500)
+                assertEquals(1, attempts)
+                player.emitPlaybackState(Player.STATE_READY)
+                runCurrent()
+                assertFalse(canceled)
+                player.emitIsPlaying(true)
+                runCurrent()
+                assertTrue(canceled)
+                advanceTimeBy(6_000)
+                assertEquals(1, player.prepareCount)
+                assertEquals(initial, controller.currentStream.value)
+                assertEquals(generation, controller.currentPlaybackGeneration)
+                assertEquals(source, controller.currentMediaSourceGeneration)
+                assertFalse(controller.isBuffering.value)
+                assertNull(controller.stallRecoveryNotice.value)
+                // A later genuine stall still rotates after 2s, not the 6s initial timeout.
+                player.emitIsPlaying(false)
+                player.emitPlaybackState(Player.STATE_BUFFERING)
+                advanceTimeBy(2_001)
+                assertEquals(2, attempts)
+                assertEquals(2, player.prepareCount)
+            } finally {
+                controller.release()
+            }
+        }
+    }
+
+    @Test
+    fun pendingRebufferRefreshRechecksPlayerAndPreferenceBeforeReplacingTheSource() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        for (disableWatchdog in listOf(false, true)) {
+            val player = FakeExoPlayerHandle(DecodeMode.HARDWARE_DEFAULT)
+            val controller = StreamPlayerController(
+                ContextWrapper(null), dummyCallFactory, dispatcher, dispatcher,
+                exoPlayerFactory = { player.proxy },
+                mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+                clockMs = { testScheduler.currentTime }
+            )
+            val initial = sampleStream(url = "https://cdn.example/live.m3u8", format = StreamFormat.HLS)
+            val renewal = CompletableDeferred<PlayableStream>()
+            var requested = false
+            var received = false
+            try {
+                controller.playStream(initial, onRenewStream = {
+                    requested = true
+                    renewal.await().also { received = true }
+                })
+                player.emitPlaybackState(Player.STATE_READY)
+                player.emitIsPlaying(true)
+                player.emitIsPlaying(false)
+                player.emitPlaybackState(Player.STATE_BUFFERING)
+                advanceTimeBy(6_500)
+                assertTrue(requested)
+                val generation = controller.currentMediaSourceGeneration
+                if (disableWatchdog) {
+                    controller.setAutoRefreshOnStall(false)
+                } else {
+                    // The player has resumed but its listener events are still queued.
+                    player.playbackState = Player.STATE_READY
+                    player.isPlayingFlag = true
+                }
+                renewal.complete(initial.copy(url = initial.url + "?renewed"))
+                runCurrent()
+                assertEquals(!disableWatchdog, received)
+                assertEquals(1, player.prepareCount)
+                assertEquals(generation, controller.currentMediaSourceGeneration)
+                assertEquals(initial, controller.currentStream.value)
+                assertEquals(disableWatchdog, controller.isBuffering.value)
+                assertNull(controller.stallRecoveryNotice.value)
+                player.emitPlaybackState(Player.STATE_READY)
+                player.emitIsPlaying(true)
+                assertTrue(controller.isPlaying.value)
+                assertFalse(controller.isBuffering.value)
+            } finally {
+                controller.release()
+            }
+        }
     }
 
     @Test
@@ -2277,7 +2377,7 @@ class StreamPlayerControllerTest {
 
             // Complete a 2,000ms HLS media segment of 2,500,000 bytes (= 10,000,000 bps = 10 Mbps) during 1.5s warmup
             controller.recordSimulatedNetworkBytesForTest(2_550_000L)
-            player.emitHlsMediaLoadCompleted(bytesLoaded = 2_500_000L, mediaStartTimeMs = 0L, mediaEndTimeMs = 2_000L)
+            emitHlsMediaLoadCompleted(controller.hlsLoadListener()!!, bytesLoaded = 2_500_000L, mediaStartTimeMs = 0L, mediaEndTimeMs = 2_000L)
             var hlsPtsUs = 0L
             repeat(91) { // 90 intervals * 16,667us = 1,500ms -> ~60fps
                 controller.onVideoFrameRendered(presentationTimeUs = hlsPtsUs)
@@ -2336,13 +2436,13 @@ class StreamPlayerControllerTest {
             runCurrent()
 
             controller.recordSimulatedNetworkBytesForTest(2_032_000L)
-            player.emitHlsMediaLoadCompleted(
+            emitHlsMediaLoadCompleted(controller.hlsLoadListener()!!,
                 bytesLoaded = 2_000_000L,
                 mediaStartTimeMs = 0L,
                 mediaEndTimeMs = 2_000L,
                 trackType = C.TRACK_TYPE_VIDEO
             )
-            player.emitHlsMediaLoadCompleted(
+            emitHlsMediaLoadCompleted(controller.hlsLoadListener()!!,
                 bytesLoaded = 32_000L,
                 mediaStartTimeMs = 0L,
                 mediaEndTimeMs = 2_000L,
@@ -2401,7 +2501,7 @@ class StreamPlayerControllerTest {
             runCurrent()
 
             controller.recordSimulatedNetworkBytesForTest(32_000L)
-            audioPlayer.emitHlsMediaLoadCompleted(
+            emitHlsMediaLoadCompleted(controller.hlsLoadListener()!!,
                 bytesLoaded = 32_000L,
                 mediaStartTimeMs = 0L,
                 mediaEndTimeMs = 2_000L,
@@ -2522,6 +2622,59 @@ class StreamPlayerControllerTest {
     }
 
     @Test
+    fun kickStartupKeepsShortReloadsLowAndHandlesAgeAndClockSkew() {
+        assertEquals(4_500L, KickLiveOffsetSource.startupTargetMs(4_500, 2_000, 3_500))
+        assertEquals(4_500L, KickLiveOffsetSource.startupTargetMs(4_500, C.TIME_UNSET, 5_000))
+        assertEquals(9_052L, KickLiveOffsetSource.startupTargetMs(4_500, 6_000, 2_052))
+        assertEquals(7_000L, KickLiveOffsetSource.startupTargetMs(4_500, 6_000, -8_800))
+        assertEquals(7_000L, KickLiveOffsetSource.startupTargetMs(4_500, 6_000, 180_000))
+        assertEquals(9_052L, KickLiveOffsetSource.startupTargetMs(9_052, 6_000, 200))
+        assertEquals(10_000L, KickLiveOffsetSource.startupTargetMs(4_500, 8_000, 2_500))
+    }
+
+    @Test
+    fun kickStartupCannotAskForMediaOutsideThePlaylistWindow() {
+        assertEquals(3_000L, KickLiveOffsetSource.initialOffset(4_500, 6_000, 0, 3_000_000))
+        assertEquals(6_000L, KickLiveOffsetSource.initialOffset(4_500, 6_000, 1_000, 5_000_000))
+        assertEquals(5_000L, KickLiveOffsetSource.initialOffset(4_500, 6_000, 100_000, 5_000_000))
+        assertEquals(9_052L, KickLiveOffsetSource.initialOffset(4_500, 6_000, 2_052, 60_000_000))
+    }
+
+    @Test
+    fun delayedLoadsCannotPolluteTheNextSourceOrItsWatchdog() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val player = FakeExoPlayerHandle(DecodeMode.HARDWARE_DEFAULT)
+        val controller = StreamPlayerController(
+            ContextWrapper(null), dummyCallFactory, dispatcher, dispatcher,
+            exoPlayerFactory = { player.proxy },
+            mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+            clockMs = { testScheduler.currentTime }
+        )
+        try {
+            val hls = sampleStream(url = "https://cdn.example/a.m3u8", format = StreamFormat.HLS)
+            controller.playStream(hls)
+            val old = controller.hlsLoadListener()!!
+            controller.playStream(sampleStream())
+            assertNull(controller.hlsLoadListener())
+            controller.playStream(hls)
+            player.emitPlaybackState(Player.STATE_READY)
+            player.emitIsPlaying(true)
+            player.emitIsPlaying(false)
+            player.emitPlaybackState(Player.STATE_BUFFERING)
+            advanceTimeBy(1_990L)
+            emitHlsMediaLoadCompleted(old, 500_000_000, 0L, 274_516L)
+            emitHlsMediaLoadCompleted(old, 4_000L, 0, 0, dataType = C.DATA_TYPE_MANIFEST)
+            assertEquals(0L, controller.streamTotals(testScheduler.currentTime).mediaBytes)
+            advanceTimeBy(11)
+            assertEquals(1, controller.stallRecoveryCount.value)
+            emitHlsMediaLoadCompleted(controller.hlsLoadListener()!!, 100_000, 0, 2_000)
+            assertEquals(100_000L, controller.streamTotals(testScheduler.currentTime).mediaBytes)
+        } finally {
+            controller.release()
+        }
+    }
+
+    @Test
     fun hlsRecoveryRespectsReloadIntervalWithoutRaisingLatencyOnShortPlaylists() {
         val baseline = StreamPlayerController.HLS_LIVE_TARGET_OFFSET_MS
         fun target(refresh: Long, age: Long, current: Long = baseline) =
@@ -2556,7 +2709,7 @@ class StreamPlayerControllerTest {
             player.emitIsPlaying(true)
             player.emitPlaybackState(Player.STATE_BUFFERING)
         }
-        fun playlist() = player.emitHlsMediaLoadCompleted(
+        fun playlist() = emitHlsMediaLoadCompleted(controller.hlsLoadListener()!!,
             2_000, C.TIME_UNSET, C.TIME_UNSET, dataType = C.DATA_TYPE_MANIFEST
         )
         try {

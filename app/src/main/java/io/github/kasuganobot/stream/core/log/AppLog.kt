@@ -47,6 +47,7 @@ object AppLog {
 
     private val stateLock = Any()
     private val historyGeneration = AtomicLong()
+    internal val logGeneration get() = historyGeneration.get()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     @Volatile

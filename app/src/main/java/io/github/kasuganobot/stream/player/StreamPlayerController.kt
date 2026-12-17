@@ -6,6 +6,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.Uri
+import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.SurfaceView
@@ -36,8 +37,6 @@ import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.hls.HlsManifest
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.mediacodec.MediaCodecRenderer
-import androidx.media3.exoplayer.source.LoadEventInfo
-import androidx.media3.exoplayer.source.MediaLoadData
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.video.VideoFrameMetadataListener
@@ -45,6 +44,7 @@ import androidx.media3.extractor.ExtractorsFactory
 import io.github.kasuganobot.stream.core.log.AppLog
 import io.github.kasuganobot.stream.core.model.DecodeMode
 import io.github.kasuganobot.stream.core.model.LiveRoom
+import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.PlayableStream
 import io.github.kasuganobot.stream.core.model.StreamCandidateUrl
 import io.github.kasuganobot.stream.core.model.StreamFormat
@@ -57,6 +57,7 @@ import io.github.kasuganobot.stream.core.platform.HlsStreamTapListener
 import io.github.kasuganobot.stream.core.platform.HlsTapAttachment
 import io.github.kasuganobot.stream.core.platform.LiveStreamTapProvider
 import io.github.kasuganobot.stream.core.platform.LiveStreamTapSubscription
+import io.github.kasuganobot.stream.player.diagnostics.HlsLoadListener
 import io.github.kasuganobot.stream.player.diagnostics.PlaybackMonitor
 import io.github.kasuganobot.stream.player.diagnostics.StreamTotals
 import java.io.IOException
@@ -64,6 +65,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -240,6 +242,7 @@ class StreamPlayerController internal constructor(
     private var candidatePreparedAtMs = -1L
     private var lastPlaylistLoadedAtMs = -1L
     private var hlsTargetOffsetMs = HLS_LIVE_TARGET_OFFSET_MS
+    private var kickStartupOffsetMs = 0L
     private var activeCandidateIndex: Int = 0
     @Volatile
     private var activeCandidateIsHls: Boolean = false
@@ -299,7 +302,9 @@ class StreamPlayerController internal constructor(
     private var consecutiveStallRecoveries: Int = 0
     @Volatile
     private var stallWatchdogExhausted: Boolean = false
-    private var stallRefreshInFlight: Boolean = false
+    private data class StallRefresh(val job: Job, val rebuffer: Boolean)
+    private var stallRefresh: StallRefresh? = null
+    private val stallRefreshInFlight get() = stallRefresh != null
     private var currentVolume: Float = 1.0f
     private var isMuted: Boolean = false
     @Volatile
@@ -321,6 +326,7 @@ class StreamPlayerController internal constructor(
             _isPlaying.value = effectivePlaying
             if (effectivePlaying) {
                 _playerError.value = null
+                cancelRecoveredRebuffer()
                 if (!wasPlaying) {
                     lastVideoFrameAtMs = clockMs()
                 }
@@ -360,6 +366,7 @@ class StreamPlayerController internal constructor(
                         readyEnteredAtMs = clockMs()
                     }
                     hasEnteredReadyForAttempt = true
+                    cancelRecoveredRebuffer()
                     pendingResyncAfterNetworkRestore = false
                     lastErrorWasNetworkRelated = false
                     bufferingStallJob?.cancel()
@@ -416,7 +423,7 @@ class StreamPlayerController internal constructor(
                     playbackGeneration.incrementAndGet()
                     pendingAsyncPlayJob?.cancel()
                     pendingAsyncPlayJob = null
-                    stallRefreshInFlight = false
+                    stallRefresh = null
                     liveEdgeResyncInFlight = false
                     if (userWantsPlay && _currentStream.value != null) {
                         pendingResyncAfterAudioFocusGain = true
@@ -495,7 +502,7 @@ class StreamPlayerController internal constructor(
                         playbackGeneration.incrementAndGet()
                         pendingAsyncPlayJob?.cancel()
                         pendingAsyncPlayJob = null
-                        stallRefreshInFlight = false
+                        stallRefresh = null
                     }
                     cancelStallWatchdogJobs()
                     _stallRecoveryNotice.value = null
@@ -598,32 +605,6 @@ class StreamPlayerController internal constructor(
                 presentationTimeUs = C.TIME_UNSET,
                 countForTelemetry = renderedVideoFrames.get() == 0L
             )
-        }
-
-        override fun onLoadCompleted(
-            eventTime: AnalyticsListener.EventTime,
-            loadEventInfo: LoadEventInfo,
-            mediaLoadData: MediaLoadData
-        ) {
-            if (activeCandidateIsHls && mediaLoadData.dataType == C.DATA_TYPE_MANIFEST && loadEventInfo.bytesLoaded > 0L) {
-                lastPlaylistLoadedAtMs = clockMs()
-            }
-            if (mediaLoadData.dataType == C.DATA_TYPE_MEDIA && loadEventInfo.bytesLoaded > 0L) {
-                hlsLoadedMediaBytes.addAndGet(loadEventInfo.bytesLoaded)
-                val isDemuxedAudioOnVideoStream =
-                    mediaLoadData.trackType == C.TRACK_TYPE_AUDIO && _videoSize.value.first > 0
-                if (!isDemuxedAudioOnVideoStream) {
-                    val startMs = mediaLoadData.mediaStartTimeMs
-                    val endMs = mediaLoadData.mediaEndTimeMs
-                    if (startMs != C.TIME_UNSET && endMs != C.TIME_UNSET) {
-                        val segDurMs = endMs - startMs
-                        if (segDurMs in 100L..30_000L) {
-                            hlsLoadedMediaDurationMs.addAndGet(segDurMs)
-                            lastHlsSegmentBitrateBps.set((loadEventInfo.bytesLoaded * 8_000L) / segDurMs)
-                        }
-                    }
-                }
-            }
         }
 
         override fun onVideoInputFormatChanged(
@@ -907,10 +888,8 @@ class StreamPlayerController internal constructor(
         if (released) return
         if (!enabled) {
             if (stallRefreshInFlight) {
-                playbackGeneration.incrementAndGet()
-                pendingAsyncPlayJob?.cancel()
-                pendingAsyncPlayJob = null
-                stallRefreshInFlight = false
+                cancelStallRefresh()
+                _isBuffering.value = currentPlaybackState == Player.STATE_BUFFERING
             }
             cancelStallWatchdogJobs()
             _stallRecoveryNotice.value = null
@@ -985,7 +964,7 @@ class StreamPlayerController internal constructor(
         pendingResyncAfterNetworkRestore = false
         lastErrorWasNetworkRelated = false
         liveEdgeResyncInFlight = false
-        stallRefreshInFlight = false
+        stallRefresh = null
         stallWatchdogExhausted = false
         consecutiveStallRecoveries = 0
         readyEnteredAtMs = -1L
@@ -1067,7 +1046,7 @@ class StreamPlayerController internal constructor(
             playbackGeneration.incrementAndGet()
             pendingAsyncPlayJob?.cancel()
             pendingAsyncPlayJob = null
-            stallRefreshInFlight = false
+            stallRefresh = null
             liveEdgeResyncInFlight = false
             _isBuffering.value = false
         }
@@ -1101,7 +1080,7 @@ class StreamPlayerController internal constructor(
         pendingResyncAfterNetworkRestore = false
         lastErrorWasNetworkRelated = false
         liveEdgeResyncInFlight = false
-        stallRefreshInFlight = false
+        stallRefresh = null
         stallWatchdogExhausted = false
         consecutiveStallRecoveries = 0
         _stallRecoveryNotice.value = null
@@ -1152,7 +1131,7 @@ class StreamPlayerController internal constructor(
         resetStreamTelemetryState()
         cancelStallWatchdogJobs()
 
-        stallRefreshInFlight = false
+        stallRefresh = null
         stallWatchdogExhausted = false
         pendingResyncAfterAudioFocusGain = false
         pendingResyncAfterNetworkRestore = false
@@ -1256,7 +1235,7 @@ class StreamPlayerController internal constructor(
         pendingResyncAfterNetworkRestore = false
         lastErrorWasNetworkRelated = false
         liveEdgeResyncInFlight = false
-        stallRefreshInFlight = false
+        stallRefresh = null
         stallWatchdogExhausted = false
         consecutiveStallRecoveries = 0
         currentPlaybackState = Player.STATE_IDLE
@@ -1505,7 +1484,7 @@ class StreamPlayerController internal constructor(
         pendingResyncAfterNetworkRestore = false
         lastErrorWasNetworkRelated = false
         liveEdgeResyncInFlight = false
-        stallRefreshInFlight = false
+        stallRefresh = null
         stallWatchdogExhausted = false
         consecutiveStallRecoveries = 0
         currentPlaybackState = Player.STATE_IDLE
@@ -1687,7 +1666,7 @@ class StreamPlayerController internal constructor(
             exo.setPlaybackParameters(PlaybackParameters.DEFAULT)
             _activePlaybackSpeed.value = 1.0f
         }
-        stallRefreshInFlight = false
+        cancelStallRefresh()
         liveEdgeResyncInFlight = false
         hasEnteredReadyForAttempt = false
         readyEnteredAtMs = -1L
@@ -2273,10 +2252,37 @@ class StreamPlayerController internal constructor(
             val sinceLoadMs = (clockMs() - lastPlaylistLoadedAtMs).coerceAtLeast(0L)
             System.currentTimeMillis() - sinceLoadMs - playlist.endTimeUs / 1_000L
         } else 0L
-        val target = hlsRecoveryOffsetMs(hlsTargetOffsetMs, refreshMs, ageAtLoadMs)
+        val target = hlsRecoveryOffsetMs(maxOf(hlsTargetOffsetMs, kickStartupOffsetMs), refreshMs, ageAtLoadMs)
         if (target <= hlsTargetOffsetMs) return
         AppLog.i("Player", "HLS rebuffer: reloadMs=$refreshMs targetMs=$hlsTargetOffsetMs->$target")
         hlsTargetOffsetMs = target
+    }
+
+    private fun cancelStallRefresh() {
+        val refresh = stallRefresh ?: return
+        stallRefresh = null
+        if (pendingAsyncPlayJob === refresh.job) pendingAsyncPlayJob = null
+        refresh.job.cancel()
+    }
+
+    /** A buffering source may resume while a replacement URL is still being resolved. A frozen
+     * video, in contrast, can report isPlaying throughout, so its refresh never enters this path. */
+    private fun cancelRecoveredRebuffer(): Boolean {
+        val job = stallRefresh?.takeIf { it.rebuffer }?.job ?: return false
+        val exo = player ?: return false
+        if (pendingAsyncPlayJob !== job || !userWantsPlay ||
+            isAudioFocusSuppressed() || exo.playbackState != Player.STATE_READY || !exo.isPlaying
+        ) return false
+        cancelStallRefresh()
+        _isBuffering.value = false
+        _stallRecoveryNotice.value = null
+        consecutiveStallRecoveries = (consecutiveStallRecoveries - 1).coerceAtLeast(0)
+        monitor?.originalStreamRecovered()
+        AppLog.i("StallWatchdog", "Original stream resumed during renewal, keeping current source")
+        syncStallWatchdogState()
+        syncLiveCatchUpState()
+        syncStreamTelemetryState()
+        return true
     }
 
     private fun triggerStallAutoRefresh(reason: String, isRebuffer: Boolean = false) {
@@ -2323,39 +2329,37 @@ class StreamPlayerController internal constructor(
         val previousCandidate = activeCandidates.getOrNull(activeCandidateIndex)
         val previousCandidateIndex = activeCandidateIndex
 
-        hasEnteredReadyForAttempt = false
-        readyEnteredAtMs = -1L
-        hasRenderedFirstFrameForAttempt.set(false)
-        flvInPlaceRecoveryActive.set(false)
-        smoothRenderStartedAtMs = -1L
-        lastVideoFrameAtMs = clockMs()
-
-        val gen = playbackGeneration.incrementAndGet()
+        // Keep the active source, frame watchdog history, FLV renewal guard and HLS expiry
+        // timer valid until there really is a replacement. prepareCurrentCandidate resets them.
+        val gen = playbackGeneration.get()
+        val sourceGen = mediaSourceGeneration.get()
         pendingAsyncPlayJob?.cancel()
         pendingAsyncPlayJob = null
-        hlsRenewalJob?.cancel()
-        hlsRenewalJob = null
         cancelStallWatchdogJobs()
 
         val renewer = onRenewCallback
         if (renewer != null) {
-            stallRefreshInFlight = true
             _isBuffering.value = true
             _playerError.value = null
-            pendingAsyncPlayJob = controllerScope.launch {
+            val job = controllerScope.launch(start = CoroutineStart.LAZY) {
                 try {
                     val fresh = withContext(ioDispatcher) {
                         runCatching { renewer.invoke() }.getOrNull()
                     }
-                    if (released || playbackGeneration.get() != gen || !userWantsPlay || !_autoRefreshOnStall.value) {
+                    if (!isActive || released || playbackGeneration.get() != gen || !userWantsPlay ||
+                        !_autoRefreshOnStall.value || mediaSourceGeneration.get() != sourceGen ||
+                        pendingAsyncPlayJob !== coroutineContext[Job]
+                    ) {
                         return@launch
                     }
+                    if (cancelRecoveredRebuffer()) return@launch
                     if (isAudioFocusSuppressed()) {
                         pendingResyncAfterAudioFocusGain = true
                         _isBuffering.value = false
                         return@launch
                     }
                     pendingAsyncPlayJob = null
+                    playbackGeneration.incrementAndGet()
                     val targetStream = fresh ?: stream
                     _currentStream.value = targetStream
                     val ordered = buildOrderedCandidates(targetStream)
@@ -2365,15 +2369,18 @@ class StreamPlayerController internal constructor(
                         previousCandidate = previousCandidate,
                         previousIndex = previousCandidateIndex
                     )
-                    stallRefreshInFlight = false
+                    stallRefresh = null
                     prepareCurrentCandidate(targetStream)
                 } finally {
-                    if (playbackGeneration.get() == gen) {
-                        stallRefreshInFlight = false
-                    }
+                    if (stallRefresh?.job === coroutineContext[Job]) stallRefresh = null
+                    if (pendingAsyncPlayJob === coroutineContext[Job]) pendingAsyncPlayJob = null
                 }
             }
+            pendingAsyncPlayJob = job
+            stallRefresh = StallRefresh(job, isRebuffer)
+            job.start()
         } else {
+            playbackGeneration.incrementAndGet()
             if (activeCandidates.isEmpty()) {
                 activeCandidates = buildOrderedCandidates(stream)
             }
@@ -2746,6 +2753,33 @@ class StreamPlayerController internal constructor(
         )
     }
 
+    internal fun hlsLoadListener(): HlsLoadListener? {
+        if (!activeCandidateIsHls) return null
+        val sourceGen = mediaSourceGeneration.get()
+        return HlsLoadListener(monitor?.hlsLoads) { loadEventInfo, mediaLoadData ->
+            if (released || mediaSourceGeneration.get() != sourceGen) return@HlsLoadListener
+            if (mediaLoadData.dataType == C.DATA_TYPE_MANIFEST && loadEventInfo.bytesLoaded > 0L) {
+                lastPlaylistLoadedAtMs = clockMs()
+            }
+            if (mediaLoadData.dataType == C.DATA_TYPE_MEDIA && loadEventInfo.bytesLoaded > 0L) {
+                hlsLoadedMediaBytes.addAndGet(loadEventInfo.bytesLoaded)
+                val isDemuxedAudioOnVideoStream =
+                    mediaLoadData.trackType == C.TRACK_TYPE_AUDIO && _videoSize.value.first > 0
+                if (!isDemuxedAudioOnVideoStream) {
+                    val startMs = mediaLoadData.mediaStartTimeMs
+                    val endMs = mediaLoadData.mediaEndTimeMs
+                    if (startMs != C.TIME_UNSET && endMs != C.TIME_UNSET) {
+                        val segDurMs = endMs - startMs
+                        if (segDurMs in 100L..30_000L) {
+                            hlsLoadedMediaDurationMs.addAndGet(segDurMs)
+                            lastHlsSegmentBitrateBps.set((loadEventInfo.bytesLoaded * 8_000L) / segDurMs)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private fun createMediaSourceForCandidate(
         baseStream: PlayableStream,
         candidate: StreamCandidateUrl
@@ -2758,6 +2792,7 @@ class StreamPlayerController internal constructor(
             detachActiveTap(REASON_TAP_DETACHED_FORMAT_CHANGED, clearHlsCache = true)
         }
         activeCandidateIsHls = isHls
+        kickStartupOffsetMs = 0L
         val sourceGen = mediaSourceGeneration.incrementAndGet()
         cancelActiveFlvRequests()
 
@@ -2803,9 +2838,21 @@ class StreamPlayerController internal constructor(
                 .setLiveConfiguration(liveConfiguration)
                 .setMediaMetadata(mediaMetadata)
                 .build()
-            HlsMediaSource.Factory(hlsDataSourceFactory)
+            val source = HlsMediaSource.Factory(hlsDataSourceFactory)
                 .setAllowChunklessPreparation(true)
                 .createMediaSource(mediaItem)
+            source.addEventListener(Handler(Looper.getMainLooper()), checkNotNull(hlsLoadListener()))
+            if (baseStream.platform == Platform.KICK) {
+                KickLiveOffsetSource(source, hlsTargetOffsetMs) { reloadMs, targetMs ->
+                    controllerScope.launch {
+                        if (released || mediaSourceGeneration.get() != sourceGen) return@launch
+                        // Keep startup tuning local to this playlist. An audio-only or low-latency
+                        // variant selected later in the room can have a very different cadence.
+                        kickStartupOffsetMs = targetMs
+                        AppLog.i("Player", "Kick HLS startup reloadMs=$reloadMs targetMs=$targetMs")
+                    }
+                }
+            } else source
         } else {
             val flvDataSourceFactory = buildFlvDataSourceFactory(
                 baseStream = baseStream,
@@ -2864,6 +2911,7 @@ class StreamPlayerController internal constructor(
 
     private fun handlePlaybackError(error: PlaybackException) {
         if (released) return
+        cancelStallRefresh()
         resetCatchUpPlaybackSpeed(cancelPollJob = true)
         val stream = _currentStream.value ?: return
 

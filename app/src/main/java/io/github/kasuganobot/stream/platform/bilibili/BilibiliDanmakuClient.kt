@@ -1,5 +1,6 @@
 package io.github.kasuganobot.stream.platform.bilibili
 
+import io.github.kasuganobot.stream.core.log.AppLog
 import io.github.kasuganobot.stream.core.model.DanmakuEvent
 import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
@@ -26,14 +27,19 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
 import okio.ByteString.Companion.toByteString
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 class BilibiliDanmakuClient(
     private val room: LiveRoom,
     private val extractor: BilibiliExtractor,
-    private val httpClient: OkHttpClient = NetworkClientFactory.apiClient
+    httpClient: OkHttpClient = NetworkClientFactory.apiClient
 ) : DanmakuClient {
 
+    // Some broadcast hosts deliver protocol OP=3 yet never send a WebSocket Pong.
+    // A second 25 s transport ping would close that healthy session. Keep the API client unchanged.
+    private val socketClient = heartbeatClient(httpClient)
     private var scope: CoroutineScope? = null
     private val _events = MutableSharedFlow<DanmakuEvent>(
         replay = 0,
@@ -93,7 +99,7 @@ class BilibiliDanmakuClient(
         var backoffMs = INITIAL_BACKOFF_MS
         var forceGuestAfterWsReject = false
         while (running.get() && clientScope.isActive) {
-            val attemptStartedAt = System.currentTimeMillis()
+            val attemptStartedAt = monotonicMs()
             try {
                 val realRoomId = resolveRealRoomId()
                 val danmuServer = extractor.fetchDanmuServerInfo(realRoomId.toString())
@@ -114,7 +120,7 @@ class BilibiliDanmakuClient(
                 var connectedAnyHost = false
                 for (host in danmuServer.hosts) {
                     if (!running.get()) return
-                    val sessionStart = System.currentTimeMillis()
+                    val sessionStart = monotonicMs()
                     val cleanExit = connectSingleHost(
                         host = host,
                         realRoomId = realRoomId,
@@ -131,14 +137,14 @@ class BilibiliDanmakuClient(
                     )
                     if (!running.get() || cleanExit) return
 
-                    if (System.currentTimeMillis() - sessionStart >= STABLE_SESSION_THRESHOLD_MS) {
+                    if (monotonicMs() - sessionStart >= STABLE_SESSION_THRESHOLD_MS) {
                         connectedAnyHost = true
                         backoffMs = INITIAL_BACKOFF_MS
                         break
                     }
                 }
 
-                if (!connectedAnyHost && System.currentTimeMillis() - attemptStartedAt >= STABLE_SESSION_THRESHOLD_MS) {
+                if (!connectedAnyHost && monotonicMs() - attemptStartedAt >= STABLE_SESSION_THRESHOLD_MS) {
                     backoffMs = INITIAL_BACKOFF_MS
                 }
             } catch (ce: CancellationException) {
@@ -181,7 +187,9 @@ class BilibiliDanmakuClient(
         cookieHeader: String,
         onAuthenticatedWsRejected: () -> Unit = {}
     ): Boolean = coroutineScope {
-        val closedDeferred = CompletableDeferred<Throwable?>()
+        val startedAt = monotonicMs()
+        val lastInbound = AtomicLong(startedAt)
+        val closedDeferred = CompletableDeferred<String>()
         val openedDeferred = CompletableDeferred<WebSocket>()
         val outboundCookie = BilibiliCookieHelper.sanitizeOutboundCookieHeader(cookieHeader)
 
@@ -210,9 +218,10 @@ class BilibiliDanmakuClient(
                 }
                 if (!accepted) {
                     webSocket.close(1000, "Stopped")
-                    closedDeferred.complete(null)
+                    closedDeferred.complete("stopped")
                     return
                 }
+                lastInbound.set(monotonicMs())
                 sendAuthPacket(
                     webSocket = webSocket,
                     uid = uid,
@@ -228,6 +237,7 @@ class BilibiliDanmakuClient(
                     running.get() && (webSocket === activeWebSocket || (activeWebSocket == null && activeListener === this))
                 }
                 if (!isCurrent) return
+                lastInbound.set(monotonicMs())
                 try {
                     val packets = BilibiliDanmakuCodec.unpackPackets(bytes.toByteArray())
                     for (pkt in packets) {
@@ -248,6 +258,7 @@ class BilibiliDanmakuClient(
                     running.get() && (webSocket === activeWebSocket || (activeWebSocket == null && activeListener === this))
                 }
                 if (!isCurrent) return
+                lastInbound.set(monotonicMs())
                 BilibiliDanmakuCodec.parseCommandJson(text)?.let { msg ->
                     _events.tryEmit(DanmakuEvent.Message(msg))
                 }
@@ -267,10 +278,7 @@ class BilibiliDanmakuClient(
                     match
                 }
                 if (!isCurrent) return
-                closedDeferred.complete(
-                    if (!running.get() || code == 1000) null
-                    else IllegalStateException("WebSocket closed ($code: $reason)")
-                )
+                closedDeferred.complete("close_$code")
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
@@ -283,7 +291,7 @@ class BilibiliDanmakuClient(
                     match
                 }
                 if (!isCurrent) return
-                closedDeferred.complete(t)
+                closedDeferred.complete("failure_" + t.javaClass.simpleName)
             }
         }
 
@@ -296,8 +304,15 @@ class BilibiliDanmakuClient(
                     running.get() && ws === activeWebSocket
                 }
                 if (!stillCurrent) break
+                // OP=3, chat and other incoming packets all demonstrate a live connection.
+                // Check on the existing heartbeat tick, including rooms without chat.
+                if (isHeartbeatStale(monotonicMs() - lastInbound.get())) {
+                    closedDeferred.complete("inbound_timeout")
+                    break
+                }
                 val hb = BilibiliDanmakuCodec.encodeHeartbeatPacket().toByteString()
                 if (!ws.send(hb)) {
+                    closedDeferred.complete("send_failed")
                     break
                 }
                 delay(HEARTBEAT_INTERVAL_MS)
@@ -312,7 +327,7 @@ class BilibiliDanmakuClient(
                 activeWebSocket = null
                 activeListener = listener
                 prev?.cancel()
-                val created = httpClient.newWebSocket(requestBuilder.build(), listener)
+                val created = socketClient.newWebSocket(requestBuilder.build(), listener)
                 if (running.get() && activeListener === listener) {
                     activeWebSocket = created
                 } else if (!running.get()) {
@@ -328,8 +343,12 @@ class BilibiliDanmakuClient(
         }
 
         try {
-            val failure = closedDeferred.await()
-            !running.get() && failure == null
+            val end = closedDeferred.await()
+            if (running.get() && end != "stopped") {
+                val now = monotonicMs()
+                AppLog.w("Danmaku", "bilibili reconnect reason=$end ageMs=${now - startedAt} idleMs=${now - lastInbound.get()}")
+            }
+            !running.get() || end == "stopped"
         } finally {
             heartbeatJob.cancel()
             synchronized(lock) {
@@ -362,6 +381,14 @@ class BilibiliDanmakuClient(
     }
 
     companion object {
+        private fun monotonicMs() = System.nanoTime() / 1_000_000L
+
+        internal fun heartbeatClient(client: OkHttpClient): OkHttpClient =
+            if (client.pingIntervalMillis == 0) client
+            else client.newBuilder().pingInterval(0, TimeUnit.MILLISECONDS).build()
+
+        internal fun isHeartbeatStale(idleMs: Long): Boolean = idleMs >= 2 * HEARTBEAT_INTERVAL_MS
+
         const val HEARTBEAT_INTERVAL_MS: Long = 30_000L
         private const val INITIAL_BACKOFF_MS: Long = 1_000L
         private const val MAX_BACKOFF_MS: Long = 30_000L

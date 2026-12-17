@@ -49,7 +49,7 @@
 - **约 6.6 MiB 极致轻量级 R8 安装包**
   彻底摒弃嵌入式 JavaScript 引擎（QuickJS / V8）、重型 Protobuf 运行库与数十 MB 的第三方播放器 SDK，全套签名与二进制协议栈均由纯 Kotlin 编写，启动迅速、内存占用极低。
 - **16 KB 内存页大小 & 120Hz LTPO 高刷原生支持**
-  配置 `useLegacyPackaging = false` 完全符合 Android 17 **16 KB Page Size** 硬件规范；支持 **120Hz / 144Hz / 165Hz LTPO 高刷新率显示投票**，全屏无弹幕沉浸观看时自动无闪烁回落 60Hz 降温省电。
+  支持 **16 KB 内存页**和 **120 / 144 / 165 Hz 高刷**。开启高刷后，竖屏、全屏或小窗静看普通帧率视频时会尝试回落至 60 Hz。触摸、滚动弹幕和高帧率视频优先高刷，实际刷新率由设备决定。
 - **B 站 / 虎牙 / 斗鱼 / 抖音 / 快手 / Twitch / Kick 海内外七大平台深度聚合**
   提供七平台交错「精选聚合」流（内置 6 秒单平台网络超时隔离）、全品类分区浏览、全网跨平台并发搜索、`Semaphore(6)` 有界并发关注状态刷新（置顶优先 -> 直播中 -> 轮播 -> 未开播），以及粘贴 App 分享口令短链或快捷指令一键直达直播间（如 `https://www.twitch.tv/shroud`、`https://kick.com/xqc`、`https://v.douyin.com/...`、`https://v.kuaishou.com/...`、`https://live.bilibili.com/6`、`twitch shroud`、`kick xqc`、`抖音 954422906607`、`快手 jiutianhu`、`虎牙 lpl`、`douyu:9999`）。Twitch 与 Kick 全程 **100% 免登录**直享不封顶物理最高原画（含 `usher/v2` `av1,h265,h264` 多编码原画与 AWS IVS `chunked` 无损原画）、全网搜索与实时彩色弹幕，应用内自动隐藏冗余登录入口保持界面纯净。
 - **硬件解码默认优先 + 软件解码兼容回退 + 零残影同帧合成**
@@ -198,15 +198,15 @@ adb shell am start -n io.github.kasuganobot.stream/.MainActivity \
   编译与校验通过后，本机产物将自动归档至 `dist/PureStream-v<版本号>-universal-release.apk` 及其 `.sha256` 校验文件。
 - **仅本机快速编译 Release 安装包**：
   ```bash
-  ./scripts/local-ci.sh build v1.3.1
+  ./scripts/local-ci.sh build v1.3.2
   ```
 - **本机一键编译并发布至 GitHub Releases (`v*`)**：
   1. 确保项目根目录已配置正式签名文件 `keystore.properties`（已被 `.gitignore` 忽略，确保跨版本覆盖安装签名一致），且本机 `gh` (GitHub CLI) 已登录。
   2. 执行本机发版命令：
      ```bash
-     ./scripts/local-ci.sh release v1.3.1
+     ./scripts/local-ci.sh release v1.3.2
      ```
-  3. 脚本将在本机执行全量单元测试与正式签名编译，校验 APK 魔数与签名方案，自动提取 `CHANGELOG.md` 对应版本说明，推送 Git 标签并直接将本机编译的 `PureStream-v1.3.1-universal-release.apk` 与 `.sha256` 摘要文件上传至 GitHub Release（若标签名含 `-` 如 `v1.1.0-rc.1`，自动标记为 `Pre-release`），并在发版收尾自动清理所有已合并入 `main` 的历史分支。
+  3. 脚本将在本机执行全量单元测试与正式签名编译，校验 APK 魔数与签名方案，自动提取 `CHANGELOG.md` 对应版本说明，推送 Git 标签并直接将本机编译的 `PureStream-v1.3.2-universal-release.apk` 与 `.sha256` 摘要文件上传至 GitHub Release（若标签名含 `-` 如 `v1.1.0-rc.1`，自动标记为 `Pre-release`），并在发版收尾自动清理所有已合并入 `main` 的历史分支。
 - **一键清理已合并入 `main` 的本地/远端遗留分支**（分支生命周期规范详见 [`docs/BRANCH_MANAGEMENT.md`](docs/BRANCH_MANAGEMENT.md)）：
   ```bash
   ./scripts/local-ci.sh prune-branches

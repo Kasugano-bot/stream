@@ -178,4 +178,64 @@ class PowerWindowsTest {
             assertFalse("variant $variant", "hwVsSwDeviceSavingPct" in requireNotNull(line))
         }
     }
+
+    @Test
+    fun mixedBrowsingAcrossSessionsRemainsSeparateFromDecoderSavings() {
+        val meter = MixedPower()
+        // One room per minute with three samples per room. No single session qualifies on its own.
+        var latest: String? = null
+        for (i in 0..71) {
+            val sample = start.copy(
+                atMs = 1_440_000L * i / 71, voltageMv = 3900 - 100 * i / 71,
+                chargeUah = 4_200_000L - 240_000L * i / 71
+            )
+            latest = meter.sample(i / 3L, 0, sample) ?: latest
+        }
+        val report = requireNotNull(meter.report(0) ?: latest)
+        assertTrue(report, report.contains("windowMs=1440000 runs=24 samples=72 source=charge_voltage"))
+        assertTrue(report, report.contains("usedUah=240000 deviceMa=600 deviceMw=2310"))
+        assertFalse(report.contains("hwVsSw"))
+        assertNull(meter.report(0))
+    }
+
+    @Test
+    fun mixedStopsAtChargingHistoryClearMissingCounterClockAndSamplingGaps() {
+        fun checkBoundary(change: (MixedPower, DeviceReading) -> Unit) {
+            val meter = MixedPower()
+            for (i in 0..5) {
+                val reading = start.copy(atMs = i * 60_000L, chargeUah = 4_500_000L - i * 20_000L)
+                if (i == 3) change(meter, reading)
+                assertNull(meter.sample(i.toLong(), 0L, reading))
+            }
+            assertNull(meter.report(0L))
+        }
+        checkBoundary { m, _ -> m.reset() }
+        checkBoundary { m, r -> m.sample(10, 0, r.copy(plugged = true)) }
+        checkBoundary { m, r -> m.sample(10, 0, r.copy(discharging = false)) }
+        checkBoundary { m, r -> m.sample(10, 0, r.copy(plugged = null)) }
+        checkBoundary { m, r -> m.sample(10, 0, r.copy(chargeUah = null)) }
+        checkBoundary { m, r -> m.sample(10, 0, r.copy(chargeUah = 4_900_000)) }
+        checkBoundary { m, r -> m.sample(10, 0, r.copy(atMs = 0L)) }
+        checkBoundary { m, r -> m.sample(10, 0, r.copy(atMs = 220_000L)) }
+        checkBoundary { m, r -> m.sample(10, 1, r) }
+    }
+
+    @Test
+    fun mixedRequiresTwoSessionsAndRealEnergyOrVoltage() {
+        val meter = MixedPower()
+        for (i in 0..6) {
+            assertNull(meter.sample(7, 0, start.copy(
+                atMs = i * 60_000L, chargeUah = null, voltageMv = null, energyNwh = 4_000_000_000L - i * 40_000_000L
+            )))
+        }
+        val result = requireNotNull(meter.sample(8, 0, start.copy(
+            atMs = 420_000L, chargeUah = null, voltageMv = null, energyNwh = 3_720_000_000L
+        )))
+        assertTrue(result.contains("source=energy"))
+        assertTrue(result.contains("deviceMw=2400"))
+        meter.reset()
+        for (i in 0..6) assertNull(meter.sample(i.toLong(), 0, start.copy(
+            atMs = i * 60_000L, voltageMv = null, chargeUah = 4_500_000L - i * 20_000L
+        )))
+    }
 }

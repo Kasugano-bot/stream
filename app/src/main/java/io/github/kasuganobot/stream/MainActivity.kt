@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.util.Rational
+import android.view.MotionEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -42,6 +43,7 @@ class MainActivity : ComponentActivity() {
 
     private var lastAppliedPiPSnapshot: PiPParamsSnapshot? = null
     private val pipTracker = PiPLifecycleTracker()
+    private val brightnessReader: () -> Float = { window.attributes.screenBrightness }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
@@ -57,21 +59,13 @@ class MainActivity : ComponentActivity() {
             )
         }
 
-        bridge.readWindowBrightness = { window.attributes.screenBrightness }
-        bridge.onApplyDisplayRefreshPolicy = { policy ->
-            applyDisplayRefreshPolicy(policy)
-        }
-        bridge.onApplyHighRefreshRate = { enabled ->
-            applyPreferredHighRefreshRate(enabled)
-        }
+        bridge.readWindowBrightness = brightnessReader
         bridge.onEnterPiP = {
             enterLivePictureInPicture()
         }
         bridge.onLaunchIntent = { installIntent ->
             startActivity(installIntent)
         }
-
-        applyDisplayRefreshPolicy(bridge.displayRefreshPolicy.value)
 
         // Reactively apply 3-state adaptive LTPO refresh rate policy
         lifecycleScope.launch {
@@ -116,7 +110,9 @@ class MainActivity : ComponentActivity() {
                 }
         }
 
-        handleDeepLinkIntent(intent)
+        // Navigation restores the saved route. Consuming the original Intent again would
+        // restart playback (or reopen a room the user has since left).
+        if (savedInstanceState == null) handleDeepLinkIntent(intent)
 
         setContent {
             PureStreamRootApp(bridge = bridge)
@@ -145,6 +141,15 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    // Only gesture boundaries matter. Touching the portrait chat also cancels a pending step-down.
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> bridge.onWindowTouch(true)
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> bridge.onWindowTouch(false)
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
         val state = bridge.liveRoomState.value
@@ -161,6 +166,7 @@ class MainActivity : ComponentActivity() {
         newConfig: Configuration
     ) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        if (bridge.readWindowBrightness !== brightnessReader) return
         dispatchPiPAction(
             pipTracker.onPictureInPictureModeChanged(
                 isInPiP = isInPictureInPictureMode,
@@ -182,6 +188,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
+        if (bridge.readWindowBrightness !== brightnessReader) return
+        bridge.onWindowTouch(false)
         val action = pipTracker.onStop(isInPictureInPictureMode, isChangingConfigurations)
         if (action == PiPLifecycleAction.PIP_DISMISSED) {
             dispatchPiPAction(action)
@@ -189,6 +197,7 @@ class MainActivity : ComponentActivity() {
             bridge.onAppBackgrounded(inPiP = isInPictureInPictureMode && isDeviceInteractive())
             if (pipTracker.inPiPSession || pipTracker.pendingExitResolution) {
                 window.decorView.post {
+                    if (bridge.readWindowBrightness !== brightnessReader) return@post
                     dispatchPiPAction(
                         pipTracker.onPostStopSettleCheck(
                             isInPictureInPictureMode,
@@ -202,15 +211,18 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        if (!isChangingConfigurations) {
-            pipTracker.reset()
-            bridge.closeLiveRoom()
+        // An outgoing window must not detach a replacement Activity's callbacks.
+        if (bridge.readWindowBrightness === brightnessReader) {
+            bridge.onHostDestroyed(
+                changingConfiguration = isChangingConfigurations,
+                finishing = isFinishing,
+                inPiP = isInPictureInPictureMode || pipTracker.inPiPSession || pipTracker.pendingExitResolution
+            )
             bridge.readWindowBrightness = null
-            bridge.onApplyDisplayRefreshPolicy = null
-            bridge.onApplyHighRefreshRate = null
             bridge.onEnterPiP = null
             bridge.onLaunchIntent = null
         }
+        pipTracker.reset()
         super.onDestroy()
     }
 
@@ -287,12 +299,6 @@ class MainActivity : ComponentActivity() {
             } catch (_: Throwable) {
             }
         }
-    }
-
-    fun applyPreferredHighRefreshRate(enabled: Boolean) {
-        applyDisplayRefreshPolicy(
-            if (enabled) DisplayRefreshPolicy.HIGH_120HZ else DisplayRefreshPolicy.SAVER_60HZ
-        )
     }
 
     /**

@@ -805,7 +805,7 @@ fun ProfileSettingsScreen(
 
             SettingsSwitchRow(
                 title = "120Hz 高刷屏幕适配",
-                subtitle = "开启最高屏幕刷新率以获得丝滑 120fps 弹幕与动画体验（纯享全屏无弹幕时自动 LTPO 无感降频省电）",
+                subtitle = "操作和滚动弹幕优先高刷。竖屏、全屏或小窗静看时，普通帧率视频会尝试降至 60Hz 省电",
                 checked = preferences.highRefreshRate,
                 onCheckedChange = { enabled ->
                     bridge.updatePreferences { it.copy(highRefreshRate = enabled) }

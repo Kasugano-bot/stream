@@ -186,9 +186,61 @@ class PlaybackDigestTest {
         val start = entry("WatchSession", intro + "why=open pid=3456")
         val end = entry("WatchSession", intro + "why=end pid=3456")
         val next = entry("AppInit", "new process")
-        assertEquals(intro to 3456, PlaybackDigest.unfinished(listOf(next, start, entry("Http", "irrelevant"))))
+        val pending = PlaybackDigest.unfinished(listOf(next, start, entry("Http", "irrelevant")))!!
+        assertEquals(intro, pending.prefix)
+        assertEquals(3456, pending.pid)
+        assertNull(pending.observedMs)
         assertNull(PlaybackDigest.unfinished(listOf(start, end)))
         assertNull(PlaybackDigest.unfinished(listOf(start, next)))
         assertNull(PlaybackDigest.unfinished(listOf(start.copy(message = intro + "why=open pid=-1"))))
+    }
+
+    @Test
+    fun exitEvidenceUsesOnlyMatchingSessionAndSafeCategories() {
+        fun entry(tag: String, message: String) = LogEntry(0, 0, "", LogLevel.INFO, tag, "main", message)
+        val start = entry("WatchSession", intro + "why=background pid=3456 wallMs=5000 fgs=1")
+        val pending = PlaybackDigest.unfinished(listOf(
+            start,
+            entry("WatchEvent", intro + "event=BACKGROUND atMs=5010 fgs=1"),
+            entry("WatchEvent", intro + "event=private atMs=5011"),
+            entry("WatchSample", intro + "why=minute atMs=5020 fgs=0"),
+            entry("WatchEvent", intro.replace(id.toString(), (id + 1).toString()) + "event=mediaStop atMs=8000 fgs=1")
+        ))!!
+        assertEquals("BACKGROUND", pending.lastEvent)
+        assertEquals(5020L, pending.observedMs)
+        assertEquals(0L, pending.lastFgs)
+        assertEquals("none", PlaybackDigest.classifyDescription(null))
+        assertEquals("taskRemoval", PlaybackDigest.classifyDescription("remove task 37: user@private"))
+        assertEquals("unclassified", PlaybackDigest.classifyDescription("https://private.example/auth?token=secret"))
+        assertEquals("powerPolicy", PlaybackDigest.classifyDescription("POWER_SAVE user@private"))
+        val digest = PlaybackDigest()
+        digest.collect(record("Session", intro + "why=background pid=3456 wallMs=5000 fgs=1 keptSource=1 host=BACKGROUND serviceEvent=serviceStarted trim=20"))
+        digest.collect(record("Exit", intro + "previousSession=unfinished osExit=other reasonCode=13 status=0 " +
+            "pssKb=4321 rssKb=- exitHint=powerPolicy lastEvent=BACKGROUND lastFgs=0 observedMs=5020 afterObservedMs=579"))
+        digest.collect(record("Exit", intro + "previousSession=unfinished osExit=other exitHint=secret"))
+        val text = digest.render()
+        assertTrue("host=BACKGROUND" in text && "afterObservedMs=579" in text && "exitHint=powerPolicy" in text)
+        assertFalse("secret" in text)
+    }
+
+    @Test
+    fun mixedPowerIsGlobalAndRefreshRequestsRemainDistinctFromDeviceReadings() {
+        val digest = PlaybackDigest()
+        digest.collect(
+            record("Session", intro + "why=open pid=10") +
+                record("Mixed", intro + "windowMs=300000 runs=3 samples=7 source=energy deviceMw=3000") +
+                record("Mixed", intro + "windowMs=420000 runs=5 samples=10 source=charge_voltage usedUah=50000 deviceMw=1600") +
+                record("Sample", intro + "why=minute hz=120 refreshPolicy=ADAPTIVE_VIDEO_60HZ movingChat=0 viewIdle=1" +
+                    " hlsSegmentTargetMs=6000 hlsTargetMs=9077 hlsOffsetMs=-") +
+                record("Sample", intro + "why=minute hz=120 refreshPolicy=untrusted") +
+                record("Mixed", intro + "runs=6 url=secret")
+        )
+        val text = digest.render()
+        assertTrue(text, text.contains("WatchMixed 2026-12-16 11:18:09 windowMs=420000 runs=5"))
+        assertTrue(text.contains("hz=120 refreshPolicy=ADAPTIVE_VIDEO_60HZ"))
+        assertTrue(text.contains("hlsSegmentTargetMs=6000 hlsTargetMs=9077 hlsOffsetMs=-"))
+        assertFalse(text.contains("deviceMw=3000"))
+        assertFalse(text.contains("untrusted"))
+        assertFalse(text.contains("secret"))
     }
 }
