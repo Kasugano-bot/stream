@@ -23,6 +23,13 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
 
+/** A valid response has no playable item and explicitly reports an offline or replay room. */
+internal class RoomUnavailableException(val status: LiveStatus) : IllegalStateException(
+    if (status == LiveStatus.REPLAY) "当前轮播暂无可播放地址" else "主播当前未开播"
+) {
+    init { require(status != LiveStatus.LIVE) }
+}
+
 interface DanmakuClient {
     val events: Flow<DanmakuEvent>
     fun connect()

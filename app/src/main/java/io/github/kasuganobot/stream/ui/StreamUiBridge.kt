@@ -26,6 +26,7 @@ import io.github.kasuganobot.stream.core.model.FollowGroupEdit
 import io.github.kasuganobot.stream.core.model.FollowGroups
 import io.github.kasuganobot.stream.core.model.followKey
 import io.github.kasuganobot.stream.core.model.LiveRoom
+import io.github.kasuganobot.stream.core.model.LiveStatus
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.PlatformAuthHealth
 import io.github.kasuganobot.stream.core.model.PlatformAuthStatus
@@ -71,7 +72,7 @@ sealed interface UiUpdateState {
 /**
  * 3-state adaptive LTPO / high-refresh display policy:
  * - [HIGH_120HZ]: Full 120Hz+ smoothness while browsing UI, player chrome/sheets open, >65fps video, or danmaku flying.
- * - [ADAPTIVE_VIDEO_60HZ]: Seamless-only 60Hz step-down during steady fullscreen/PiP <=65fps video-only playback (after 3.5s quiet debounce).
+ * - [ADAPTIVE_VIDEO_60HZ]: Seamless-only 60Hz step-down during steady portrait/fullscreen/PiP <=65fps video-only playback (after 3.5s quiet debounce).
  * - [SAVER_60HZ]: Explicit 60Hz power-saving lock when user turns off 120Hz in Settings.
  */
 enum class DisplayRefreshPolicy {
@@ -137,8 +138,19 @@ data class LiveRoomUiState(
     val chatMessages: List<DanmakuMessage> = emptyList(),
     val isInPictureInPicture: Boolean = false,
     val videoTrackDisabled: Boolean = false,
-    val hasSelectedAudio: Boolean = false
+    val hasSelectedAudio: Boolean = false,
+    val roomRetryAtMs: Long? = null,
+    val roomDetailFailed: Boolean = false
 ) {
+    fun canRecheckRoom(nowMs: Long): Boolean =
+        !isLoadingRoom && !isResolvingStream && (roomRetryAtMs?.let { nowMs >= it } ?: roomDetailFailed)
+
+    val canResumeRoom: Boolean
+        get() = room != null && room.status != LiveStatus.OFFLINE && !roomDetailFailed && roomRetryAtMs == null
+
+    /** null hides connection-specific UI while both playback and chat are unavailable. */
+    val chatConnection: Boolean? get() = danmakuConnected.takeIf { canResumeRoom }
+
     val isListening: Boolean get() = videoTrackDisabled || stream?.currentQuality?.isAudioOnly == true
     val canEnterPiP: Boolean get() = room != null && !isListening && (isPlaying || isBuffering)
 
@@ -255,6 +267,9 @@ interface StreamUiBridge {
      */
     val roomDismissedEvents: Flow<Unit>
         get() = emptyFlow()
+
+    /** A media control can dismiss playback while no Activity is observing navigation. */
+    val roomClosedExternally: Boolean get() = false
 
     /**
      * Composable slot mounting `LiveVideoSurface` + 120Hz `DanmakuStage` directly inside [LiveRoomScreen].

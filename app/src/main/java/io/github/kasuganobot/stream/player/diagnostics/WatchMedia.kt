@@ -7,6 +7,8 @@ import androidx.media3.exoplayer.DecoderCounters
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.source.LoadEventInfo
 import androidx.media3.exoplayer.source.MediaLoadData
+import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.source.MediaSourceEventListener
 import io.github.kasuganobot.stream.core.log.HlsLoads
 import java.io.IOException
 
@@ -18,6 +20,10 @@ internal class WatchMedia(
 ) : AnalyticsListener {
     val loads = HlsLoads()
     var isHls = false
+        set(value) {
+            field = value
+            if (value) sawHls = true
+        }
     var sawHls = false
         private set
     private var video: DecoderCounters? = null
@@ -91,37 +97,49 @@ internal class WatchMedia(
     override fun onVideoCodecError(eventTime: AnalyticsListener.EventTime, videoCodecError: Exception) {
         health.videoErrors++
     }
+}
 
+/**
+ * Registered only on the HLS source that initiated these loads. A progressive FLV request may
+ * finish after a switch to HLS, making the player's current protocol unreliable here. Keep the
+ * corresponding room counters bound to this source even if the next room has already opened.
+ */
+@OptIn(UnstableApi::class)
+internal class HlsLoadListener(
+    private val loads: HlsLoads?,
+    private val onCompleted: (LoadEventInfo, MediaLoadData) -> Unit
+) : MediaSourceEventListener {
     private fun accepts(data: MediaLoadData) =
-        isHls && (data.dataType == C.DATA_TYPE_MANIFEST || data.dataType == C.DATA_TYPE_MEDIA)
+        data.dataType == C.DATA_TYPE_MANIFEST || data.dataType == C.DATA_TYPE_MEDIA
 
     override fun onLoadCompleted(
-        eventTime: AnalyticsListener.EventTime, loadEventInfo: LoadEventInfo, mediaLoadData: MediaLoadData
+        windowIndex: Int, mediaPeriodId: MediaSource.MediaPeriodId?,
+        loadEventInfo: LoadEventInfo, mediaLoadData: MediaLoadData
     ) {
         if (!accepts(mediaLoadData)) return
-        sawHls = true
         val duration = if (mediaLoadData.mediaStartTimeMs != C.TIME_UNSET && mediaLoadData.mediaEndTimeMs != C.TIME_UNSET) {
             mediaLoadData.mediaEndTimeMs - mediaLoadData.mediaStartTimeMs
         } else 0L
-        loads.completed(
+        loads?.completed(
             mediaLoadData.dataType == C.DATA_TYPE_MANIFEST, loadEventInfo.loadDurationMs,
             loadEventInfo.bytesLoaded, duration
         )
+        onCompleted(loadEventInfo, mediaLoadData)
     }
 
     override fun onLoadCanceled(
-        eventTime: AnalyticsListener.EventTime, loadEventInfo: LoadEventInfo, mediaLoadData: MediaLoadData
+        windowIndex: Int, mediaPeriodId: MediaSource.MediaPeriodId?,
+        loadEventInfo: LoadEventInfo, mediaLoadData: MediaLoadData
     ) {
-        if (accepts(mediaLoadData)) loads.canceled()
+        if (accepts(mediaLoadData)) loads?.canceled()
     }
 
     override fun onLoadError(
-        eventTime: AnalyticsListener.EventTime, loadEventInfo: LoadEventInfo, mediaLoadData: MediaLoadData,
+        windowIndex: Int, mediaPeriodId: MediaSource.MediaPeriodId?,
+        loadEventInfo: LoadEventInfo, mediaLoadData: MediaLoadData,
         error: IOException, wasCanceled: Boolean
     ) {
         // Media3's wasCanceled also means "not retried". The callback itself is a load error.
-        if (!accepts(mediaLoadData)) return
-        sawHls = true
-        loads.failed(mediaLoadData.dataType == C.DATA_TYPE_MANIFEST)
+        if (accepts(mediaLoadData)) loads?.failed(mediaLoadData.dataType == C.DATA_TYPE_MANIFEST)
     }
 }

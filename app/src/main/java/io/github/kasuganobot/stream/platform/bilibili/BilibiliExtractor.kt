@@ -20,6 +20,7 @@ import io.github.kasuganobot.stream.core.platform.PlatformSessionCheckResult
 import io.github.kasuganobot.stream.core.platform.QrLoginCapable
 import io.github.kasuganobot.stream.core.platform.QrLoginSession
 import io.github.kasuganobot.stream.core.platform.QrPollStatus
+import io.github.kasuganobot.stream.core.platform.RoomUnavailableException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -602,7 +603,8 @@ class BilibiliExtractor(
             }
         }
 
-        val liveStatusInt = roomInfoObj.int("live_status", basicData.int("live_status", 0))
+        val liveStatusInt = roomInfoObj.int("live_status", basicData.int("live_status", -1))
+        check(liveStatusInt in 0..2) { "B 站未返回可识别的开播状态" }
         val title = BilibiliJson.cleanText(
             BilibiliJson.firstNonBlank(roomInfoObj.str("title"), basicData.str("title"))
         )
@@ -669,8 +671,10 @@ class BilibiliExtractor(
         realRoomIdCache[realRoomId] = realRoomId
 
         if (firstPlayInfo.entries.isEmpty()) {
-            val statusMsg = if (firstPlayInfo.liveStatus == 1) "未获取到可用流地址" else "直播间暂未开播"
-            throw IllegalStateException("$statusMsg (roomId=$normalizedId, realRoomId=$realRoomId)")
+            if (firstPlayInfo.liveStatus == 0 || firstPlayInfo.liveStatus == 2) {
+                throw RoomUnavailableException(mapLiveStatus(firstPlayInfo.liveStatus))
+            }
+            throw IllegalStateException("未获取到可用流地址 (roomId=$normalizedId, realRoomId=$realRoomId)")
         }
 
         val qualities = buildQualities(firstPlayInfo.qnDescriptions, firstPlayInfo.acceptQns)
@@ -1396,7 +1400,7 @@ class BilibiliExtractor(
                 root = primaryRoot,
                 usedGuestFallback = effectiveForceGuest
             )
-            if (primaryParsed.entries.isNotEmpty() || !canFallbackToGuest) {
+            if (primaryParsed.liveStatus == 0 || primaryParsed.entries.isNotEmpty() || !canFallbackToGuest) {
                 return primaryParsed
             }
             val guestCookie = getGuestCookieHeader()
@@ -1748,7 +1752,7 @@ class BilibiliExtractor(
         ): ParsedPlayInfo {
             val data = root.obj("data") ?: throw IllegalStateException("getRoomPlayInfo data 为空")
             val realRoomId = data.str("room_id").trim().ifEmpty { roomId }
-            val liveStatus = data.int("live_status", 0)
+            val liveStatus = data.int("live_status", -1)
             val playurl = data.obj("playurl_info")?.obj("playurl")
                 ?: return ParsedPlayInfo(
                     realRoomId = realRoomId,

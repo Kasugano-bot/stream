@@ -25,6 +25,7 @@ internal class PlaybackDigest {
     }
 
     private val sessions = LinkedHashMap<String, Session>()
+    private var mixed = ""
 
     fun collect(safe: String) {
         for (line in safe.lineSequence()) {
@@ -37,6 +38,10 @@ internal class PlaybackDigest {
             val platform = prefix.groupValues[2]
             val payload = body.substring(prefix.value.length)
             if (Platform.entries.none { it.id == platform } || !safeMetrics(payload)) continue
+            if (type == "Mixed") {
+                mixed = line.take(19) + " " + payload
+                continue
+            }
             val session = sessions.getOrPut(id) { Session(platform) }
             if (session.platform != platform) continue
             when (type) {
@@ -81,6 +86,10 @@ internal class PlaybackDigest {
             appendLine("--- PureStream 播放实测摘要（日志共 ${recent.size} 次，优先收录长播、息屏、功耗和海外线路）---")
             appendLine("电池温度以 0.1°C 计，功耗为整机估算。软硬解比较限同场景，缺测记为 -，观测空档不计入播放。")
             appendLine("耗时为 次数/均值/P95 上界/最大值（ms），分片按完整下载计。")
+            if (mixed.isNotEmpty()) {
+                appendLine("最近一次跨场次整机估算含切台与短时浏览，不参与解码节电对比。")
+                appendLine("WatchMixed $mixed")
+            }
             for (item in selected.take(10)) {
                 val block = buildString {
                     appendLine("WatchSession ${item.summary}")
@@ -100,13 +109,14 @@ internal class PlaybackDigest {
     companion object {
         private const val MAX_CHARS = 28_000
         private val LINE = Regex(
-            """^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3} I/Watch(Session|Net|Sample|Power|Exit) \[[^\]\r\n]{1,80}]: """
+            """^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3} I/Watch(Session|Net|Sample|Power|Mixed|Exit) \[[^\]\r\n]{1,80}]: """
         )
         // Do not carry arbitrary strings, URLs or user fields from old/multiline logs to the clipboard.
         private val numericKeys = """
             pid wallMs playMs longestPlayMs playHours uninterruptedHours firstPlayMs firstFrameMs
             hwMs swMs unknownVideoMs audioOnlyMs videoDisabledMs pauseMs suppressedMs rebuffer rebufferMs
-            maxRebufferMs interruptions refresh resumedAfterRefresh errors unexpectedEnd underruns audioSinkErrors
+            maxRebufferMs interruptions refresh keptSource resumedAfterRefresh errors unexpectedEnd underruns audioSinkErrors
+            recoveryWaitMs maxRecoveryWaitMs offRecoveryWaitMs
             lastErrorCode lastErrorAtMs resumedAfterError lastErrorResumeMs
             videoCodecErrors bgPlayMs lockedPlayMs offMs offPlayMs offListenMs offNoFgsPlayMs offInterrupt
             offSaverMs offIdleMs offRestrictedMs offPauseMs offBufferMs offSuppressedMs offAudioAdvanced
@@ -117,9 +127,11 @@ internal class PlaybackDigest {
             peakDc thermalMax windows hwTempMs hwRiseDcPer5Min hwMeasuredMs hwDeviceMw
             hwWindowMs swWindowMs hwRiseDc swRiseDc hwFps swFps hwKbps swKbps
             swMeasuredMs swDeviceMw hwVsSwDeviceSavingPct hwLessRiseDc hwMw swMw atMs chat rec pct battDc
-            thermal plug discharging uAh nWh mV hz cpuPermille heapMiB nativeMiB rateMs renderFps mediaKbps netBytesPerSec
-            bufferMs windowMs windowRebufferMs displayVaries fpsAvg kbpsAvg battEndDc riseDc deviceMw deviceMa reasonCode
-            atEpochMs importance listMs segMs segKiB loadKbps slowSeg listErr segErr loadCancel ok httpErr
+            thermal plug discharging uAh nWh mV hz movingChat viewIdle cpuPermille heapMiB nativeMiB rateMs renderFps mediaKbps netBytesPerSec
+            bufferMs windowMs windowRebufferMs displayVaries fpsAvg kbpsAvg battEndDc riseDc deviceMw deviceMa usedUah runs reasonCode
+            atEpochMs importance status pssKb rssKb observedMs afterObservedMs lastFgs trim
+            hlsSegmentTargetMs hlsTargetMs hlsOffsetMs hlsEdgeSeeks hlsEdgeRetries
+            listMs segMs segKiB loadKbps slowSeg listErr segErr loadCancel ok httpErr
             lastHttpErr cancel timeout dnsErr connectErr tlsErr ioErr dialFail noDial dnsMs dialMs tlsMs headersMs
         """.trim().split(Regex("""\s+""")).toSet()
         private val numeric = Regex("""(?:-|-?\d{1,19}(?:/\d{1,19}){0,3})(?:->(?:-|\d{1,3}))?""")
@@ -135,6 +147,9 @@ internal class PlaybackDigest {
             val value = pair.substringAfter('=', "")
             when (key) {
                 "why", "mode", "view", "state", "endReason", "source", "osExit", "previousSession" -> label.matches(value)
+                "refreshPolicy" -> value == "HIGH_120HZ" || value == "ADAPTIVE_VIDEO_60HZ" || value == "SAVER_60HZ"
+                "exitHint" -> value in exitHints
+                "lastEvent", "serviceEvent", "host" -> value in lifecycleLabels
                 "net" -> net.matches(value)
                 "fmt", "pairFmt" -> format.matches(value)
                 "decoder", "lastVideoBeforeError" -> codec.matches(value)
@@ -147,27 +162,70 @@ internal class PlaybackDigest {
         private fun field(text: String, key: String) =
             text.substringAfter(" $key=", "").substringBefore(' ').toLongOrNull()
 
+        private val lifecycleLabels = setOf(
+            "active", "APP", "BACKGROUND", "PIP", "recreating", "retained", "destroyed",
+            "finishing", "pipDestroyed", "hostDestroyed", "serviceStarted", "serviceStopRequested",
+            "serviceDestroyed", "taskRemoved", "serviceTimeout", "serviceRejected", "serviceFailed",
+            "mediaStop", "SCREEN_ON", "SCREEN_OFF", "USER_PRESENT", "trimMemory", "none"
+        )
+        private val exitHints = setOf(
+            "none", "unclassified", "taskRemoval", "forceStop", "powerPolicy", "freeze",
+            "memory", "cached", "backgroundLimit", "update"
+        )
+
+        /** Android only promises human-readable text. Never store the original string. */
+        internal fun classifyDescription(description: String?): String {
+            val text = description?.take(512)?.lowercase()?.replace('_', ' ')?.replace('-', ' ')
+            if (text.isNullOrBlank()) return "none"
+            return when {
+                "remove task" in text || "task removed" in text || "remove from recents" in text -> "taskRemoval"
+                "force stop" in text || "stop app" in text -> "forceStop"
+                "battery saver" in text || "power save" in text || "powerkeeper" in text ||
+                    "power policy" in text || "省电" in text -> "powerPolicy"
+                "freez" in text || "frozen" in text || "冻结" in text -> "freeze"
+                "low memory" in text || "memory pressure" in text || "lmkd" in text -> "memory"
+                "cached" in text || "empty process" in text -> "cached"
+                "background restrict" in text || "background limit" in text -> "backgroundLimit"
+                "package update" in text || "system update" in text -> "update"
+                else -> "unclassified"
+            }
+        }
+
+        data class Pending(
+            val prefix: String, val pid: Int, val observedMs: Long?, val lastEvent: String, val lastFgs: Long?
+        )
+
         /** Only the last app process and last room can have been interrupted by process death. */
-        fun unfinished(tail: List<LogEntry>): Pair<String, Int>? {
+        fun unfinished(tail: List<LogEntry>): Pending? {
             val latest = tail.lastOrNull { it.tag == "WatchSession" || it.tag == "AppInit" } ?: return null
             if (latest.tag != "WatchSession" || " why=end " in latest.message) return null
             val prefix = PREFIX.find(latest.message)?.value ?: return null
             val pid = field(latest.message, "pid")?.takeIf { it in 1..Int.MAX_VALUE } ?: return null
-            return prefix to pid.toInt()
+            val lines = tail.asReversed().takeWhile { it.tag != "AppInit" }
+                .filter { it.tag in setOf("WatchSession", "WatchEvent", "WatchSample") && it.message.startsWith(prefix) }
+            val observed = lines.firstNotNullOfOrNull {
+                (field(it.message, "atMs") ?: field(it.message, "wallMs"))?.takeIf { ms -> ms >= 0L }
+            }
+            val event = lines.firstNotNullOfOrNull {
+                it.message.substringAfter(" event=", "").substringBefore(' ').takeIf(lifecycleLabels::contains)
+            } ?: "none"
+            val fgs = lines.firstNotNullOfOrNull { field(it.message, "fgs")?.takeIf { flag -> flag in 0L..1L } }
+            return Pending(prefix, pid.toInt(), observed, event, fgs)
         }
 
-        /** Never ask for another app, include OS descriptions, traces, or infer an OEM kill. */
-        fun exitSummary(context: Context, pending: Pair<String, Int>): String {
+        /** Only query our own process. A text hint is evidence, not an attribution to an OEM. */
+        fun exitSummary(context: Context, pending: Pending): String {
             val (prefix, pid) = pending
             val started = prefix.substringAfter('=').substringBefore(' ').toLong()
             val result = if (Build.VERSION.SDK_INT >= 30) {
-                runCatching { findExit(context, pid, started) }.getOrNull()
+                runCatching { findExit(context, pid, started, pending.observedMs) }.getOrNull()
             } else null
-            return "${prefix}previousSession=unfinished osExit=${result ?: "unknown"}"
+            return "${prefix}previousSession=unfinished osExit=${result ?: "unknown"}" +
+                " lastEvent=${pending.lastEvent} lastFgs=${pending.lastFgs ?: "-"} observedMs=${pending.observedMs ?: "-"}"
         }
 
         @RequiresApi(30)
-        private fun findExit(context: Context, pid: Int, started: Long): String? {
+        private fun findExit(context: Context, pid: Int, started: Long, observedMs: Long?): String? {
             val am = context.getSystemService(ActivityManager::class.java) ?: return null
             val exit = am.getHistoricalProcessExitReasons(context.packageName, pid, 4)
                 .firstOrNull {
@@ -191,7 +249,10 @@ internal class PlaybackDigest {
                 ApplicationExitInfo.REASON_EXIT_SELF -> "self"
                 else -> "other"
             }
-            return "$kind reasonCode=${exit.reason} atEpochMs=${exit.timestamp} importance=${exit.importance}"
+            val since = observedMs?.let { exit.timestamp - started - it }?.takeIf { it >= 0L }
+            return "$kind reasonCode=${exit.reason} atEpochMs=${exit.timestamp} importance=${exit.importance}" +
+                " status=${exit.status} pssKb=${exit.pss.takeIf { it > 0L } ?: "-"} rssKb=${exit.rss.takeIf { it > 0L } ?: "-"}" +
+                " exitHint=${classifyDescription(exit.description)} afterObservedMs=${since ?: "-"}"
         }
     }
 }

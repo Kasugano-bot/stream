@@ -270,7 +270,13 @@ class LivePlaybackServiceController(
             !playerController.isHostInForeground.value
     }
 
+    /** Destruction of a stopped window is distinct from a user closing the task or PiP. */
+    internal fun ownsBackgroundPlayback(): Boolean =
+        activeController === this && (LivePlaybackService.isForegroundActive || serviceStartInFlight) &&
+            !playerController.isHostInForeground.value && shouldKeepServiceRunning()
+
     internal fun closeRoomFromMediaControl() {
+        playerController.monitor?.service("mediaStop")
         onCloseRoom()
     }
 
@@ -335,6 +341,7 @@ class LivePlaybackServiceController(
             return
         }
         if (serviceRunning || LivePlaybackService.activeInstance != null) {
+            playerController.monitor?.service("serviceStopRequested")
             serviceRunning = false
             serviceStartInFlight = false
             LivePlaybackService.activeInstance?.let { svc ->

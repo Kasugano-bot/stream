@@ -47,11 +47,13 @@ internal fun Boolean?.flag() = when (this) { true -> "1"; false -> "0"; null -> 
 
 private val cadence = Regex("""(?i)\d{3,4}p\s*(\d{2,3})(?!\d)""")
 
+internal fun advertisedFrameRate(quality: String?): Int? =
+    quality?.let { cadence.find(it.take(80)) }?.groupValues?.get(1)?.toIntOrNull()?.takeIf { it in 10..480 }
+
 /** Some HLS variants omit frameRate. Keep advertised cadence distinct from renderer samples. */
 internal fun cadenceLabel(formatFps: Float?, quality: String?): String {
     formatFps?.takeIf { it in 1f..480f }?.let { return "fmt${it.roundToInt()}" }
-    val advertised = quality?.let { cadence.find(it.take(80)) }?.groupValues?.get(1)?.toIntOrNull()
-    return if (advertised != null && advertised in 10..480) "label$advertised" else "?"
+    return advertisedFrameRate(quality)?.let { "label$it" } ?: "?"
 }
 
 internal data class Workload(
@@ -186,26 +188,12 @@ internal class PowerWindows {
 
         val elapsed = reading.atMs - start.atMs
         if (elapsed < WINDOW_MS) return null
-        val usedUah = difference(start.chargeUah, reading.chargeUah)?.takeIf { validCharge }
-        val usedNwh = difference(start.energyNwh, reading.energyNwh)?.takeIf { validEnergy }
-        val meanMv = if (start.voltageMv != null && reading.voltageMv != null) {
-            (start.voltageMv + reading.voltageMv) / 2.0
-        } else null
-        val ma = usedUah?.let { it * 3600.0 / elapsed }?.takeIf { it in 1.0..20_000.0 }
-        val byEnergy = usedNwh?.let { it * 3.6 / elapsed }?.takeIf { it in 1.0..80_000.0 }
-        val mw = byEnergy ?: if (ma != null && meanMv != null) {
-            (ma * meanMv / 1000).takeIf { it in 1.0..80_000.0 }
-        } else null
-        val source = when {
-            mw == null -> "unavailable"
-            byEnergy != null -> "energy"
-            else -> "charge_voltage"
-        }
+        val estimate = deviceDischarge(start, reading, validCharge, validEnergy)
         val rise = if (start.batteryDeciC != null && reading.batteryDeciC != null) {
             reading.batteryDeciC - start.batteryDeciC
         } else null
         val result = Window(
-            next, start, reading, source, mw?.roundToInt(), ma?.roundToInt(), rise, displayVaries, rebufferMs,
+            next, start, reading, estimate.source, estimate.mw, estimate.ma, rise, displayVaries, rebufferMs,
             if (videoSamples >= 3) totalFps / videoSamples else null,
             if (videoSamples >= 3) totalKbps / videoSamples else null,
             videoSamples >= 4 && minFps >= 10 && maxFps - minFps <= 2
@@ -282,9 +270,6 @@ internal class PowerWindows {
             (lastComparison ?: "hwVsSwDeviceSavingPct=-")
     }
 
-    private fun difference(start: Long?, end: Long?): Long? =
-        if (start != null && end != null && start > end && end > 0L) start - end else null
-
     companion object {
         // A few short buffers otherwise make daily power estimates disappear entirely.
         // Even a single millisecond of rebuffering excludes the window from A/B comparisons.
@@ -292,4 +277,98 @@ internal class PowerWindows {
         const val WINDOW_MS = 300_000L
         const val MAX_SAMPLE_GAP_MS = 90_000L
     }
+}
+
+private data class Discharge(val source: String, val mw: Int?, val ma: Int?, val usedUah: Long?)
+
+private fun deviceDischarge(
+    start: DeviceReading, reading: DeviceReading, validCharge: Boolean, validEnergy: Boolean
+): Discharge {
+    fun difference(start: Long?, end: Long?): Long? =
+        if (start != null && end != null && start > end && end > 0L) start - end else null
+
+    val elapsed = reading.atMs - start.atMs
+    val usedUah = difference(start.chargeUah, reading.chargeUah)?.takeIf { validCharge }
+    val usedNwh = difference(start.energyNwh, reading.energyNwh)?.takeIf { validEnergy }
+    val meanMv = if (start.voltageMv != null && reading.voltageMv != null) {
+        (start.voltageMv + reading.voltageMv) / 2.0
+    } else null
+    val ma = usedUah?.let { it * 3600.0 / elapsed }?.takeIf { it in 1.0..20_000.0 }
+    val byEnergy = usedNwh?.let { it * 3.6 / elapsed }?.takeIf { it in 1.0..80_000.0 }
+    val mw = byEnergy ?: if (ma != null && meanMv != null) {
+        (ma * meanMv / 1000).takeIf { it in 1.0..80_000.0 }
+    } else null
+    val source = when {
+        mw == null -> "unavailable"
+        byEnergy != null -> "energy"
+        else -> "charge_voltage"
+    }
+    return Discharge(source, mw?.roundToInt(), ma?.roundToInt(), usedUah.takeIf { ma != null })
+}
+
+/**
+ * Session changes and short browsing periods are part of ordinary use. Keep a single pair of
+ * readings in memory, never assign this estimate to a specific platform or decoder. Only the
+ * main thread feeds this accumulator. No extra polling, identifiers or persistence.
+ */
+internal class MixedPower {
+    private var first: DeviceReading? = null
+    private var last: DeviceReading? = null
+    private var generation = 0L
+    private var lastSession = 0L
+    private var sessions = 0
+    private var samples = 0
+    private var lastReportAt: Long? = null
+
+    fun reset() {
+        first = null
+        last = null
+        lastReportAt = null
+        sessions = 0
+        samples = 0
+    }
+
+    fun sample(session: Long, history: Long, reading: DeviceReading): String? {
+        if (generation != history) {
+            reset()
+            generation = history
+        }
+        if (reading.plugged != false || !reading.discharging ||
+            (reading.chargeUah == null && reading.energyNwh == null)
+        ) {
+            reset()
+            return null
+        }
+        val prev = last
+        if (prev != null && (reading.atMs - prev.atMs !in 0..PowerWindows.MAX_SAMPLE_GAP_MS ||
+                !continues(prev.chargeUah, reading.chargeUah) || !continues(prev.energyNwh, reading.energyNwh))
+        ) reset()
+        if (first == null) first = reading
+        if (sessions == 0 || session != lastSession) sessions++
+        lastSession = session
+        last = reading
+        samples++
+        val priorReport = lastReportAt
+        if (priorReport != null && reading.atMs - priorReport < 60_000L) return null
+        return report(history)
+    }
+
+    // Also include a last partial minute when the room closes without re-reading the battery.
+    fun report(history: Long): String? {
+        val start = first ?: return null
+        val end = last ?: return null
+        val elapsed = end.atMs - start.atMs
+        if (generation != history || sessions < 2 || samples < 6 || elapsed < PowerWindows.WINDOW_MS ||
+            end.atMs == lastReportAt) return null
+        val estimate = deviceDischarge(start, end, validCharge = true, validEnergy = true)
+        val mw = estimate.mw ?: return null
+        lastReportAt = end.atMs
+        return "windowMs=$elapsed runs=$sessions samples=$samples source=${estimate.source}" +
+            " usedUah=${estimate.usedUah.value()} deviceMa=${estimate.ma.value()} deviceMw=$mw" +
+            " pct=${start.batteryPct.value()}->${end.batteryPct.value()}" +
+            " battStartDc=${start.batteryDeciC.value()} battEndDc=${end.batteryDeciC.value()}"
+    }
+
+    private fun continues(before: Long?, after: Long?) =
+        if (before == null) after == null else after != null && after in 1L..before
 }

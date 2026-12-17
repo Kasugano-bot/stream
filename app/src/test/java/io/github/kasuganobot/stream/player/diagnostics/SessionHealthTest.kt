@@ -39,6 +39,56 @@ class SessionHealthTest {
     }
 
     @Test
+    fun recoveryWaitCoversTheWholeSourceReplacementAndKeepsPureBufferTime() {
+        val h = SessionHealth(0)
+        h.update(10, active.copy(phase = Phase.PREPARING))
+        h.update(170, active.copy(phase = Phase.RECOVERING))
+        h.update(3100, active)
+        h.update(16_800, active.copy(phase = Phase.BUFFERING))
+        h.update(17_382, active)
+        h.update(25_435, active.copy(phase = Phase.BUFFERING))
+        h.update(35_818, active.copy(phase = Phase.PREPARING))
+        h.update(40_000, active.copy(phase = Phase.RECOVERING))
+        h.update(41_000, active.copy(phase = Phase.STOPPED))
+        h.update(55_000, active.copy(phase = Phase.PREPARING, interactive = false))
+        h.update(78_500, active.copy(phase = Phase.PREPARING))
+        h.update(87_964, active)
+        val line = h.summary()
+        assertTrue("rebuffer=2 rebufferMs=10965 maxRebufferMs=10383" in line)
+        val expected = "recoveryWaitMs=63111 maxRecoveryWaitMs=62529 offRecoveryWaitMs=23500"
+        assertTrue(line, expected in line)
+        assertTrue(expected in h.checkpoint())
+    }
+
+    @Test
+    fun pauseFocusAndManualQualityChangeDoNotExtendRecovery() {
+        val h = SessionHealth(0)
+        h.update(100, active)
+        h.update(500, active.copy(phase = Phase.PREPARING))
+        h.update(4000, active)
+        h.update(5000, active.copy(phase = Phase.RECOVERING))
+        h.update(5600, active.copy(phase = Phase.PAUSED))
+        h.update(9000, active.copy(phase = Phase.PREPARING))
+        h.update(15000, active)
+        h.update(16000, active.copy(phase = Phase.BUFFERING))
+        h.update(17200, active.copy(phase = Phase.SUPPRESSED))
+        h.update(32000, active)
+        assertTrue("recoveryWaitMs=1800 maxRecoveryWaitMs=1200 offRecoveryWaitMs=0" in h.summary())
+    }
+
+    @Test
+    fun unobservedPeriodSplitsRecoveryAndUnfinishedWaitIsReported() {
+        val h = SessionHealth(0)
+        h.update(100, active)
+        h.update(500, active.copy(phase = Phase.BUFFERING))
+        h.update(1900, active.copy(phase = Phase.PREPARING))
+        assertEquals(120000L, h.update(121900, active.copy(phase = Phase.PREPARING)))
+        h.update(123900, active.copy(phase = Phase.PREPARING))
+        assertTrue("recoveryWaitMs=3400 maxRecoveryWaitMs=2000" in h.summary())
+        assertTrue("gaps=1 unobservedMs=120000" in h.summary())
+    }
+
+    @Test
     fun focusPauseRetryAndManualPreparationAreNotRebuffers() {
         val h = SessionHealth(0)
         h.update(1000, active)

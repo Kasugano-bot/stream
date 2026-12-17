@@ -2,6 +2,7 @@ package io.github.kasuganobot.stream.platform.bilibili
 
 import io.github.kasuganobot.stream.core.model.DanmakuEvent
 import io.github.kasuganobot.stream.core.model.LiveRoom
+import io.github.kasuganobot.stream.core.model.LiveStatus
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.PlatformAuthHealth
 import io.github.kasuganobot.stream.core.model.PlatformAuthStatus
@@ -10,6 +11,7 @@ import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
 import io.github.kasuganobot.stream.core.platform.PlatformSessionCheckResult
 import io.github.kasuganobot.stream.core.platform.QrLoginSession
 import io.github.kasuganobot.stream.core.platform.QrPollStatus
+import io.github.kasuganobot.stream.core.platform.RoomUnavailableException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -970,6 +972,58 @@ class BilibiliAuthAndRenewalUnitTest {
             )
             BilibiliSigner.invalidateSharedNavCache()
         }
+
+    @Test
+    fun roomDetailWithoutRecognizedStatusIsNotTreatedAsOffline() = runBlocking {
+        for (status in listOf("null", "9", "0")) {
+            val client = OkHttpClient.Builder().addInterceptor { chain ->
+                val req = chain.request()
+                val json = when {
+                    req.url.encodedPath.endsWith("/get_info") ->
+                        """{"code":0,"data":{"room_id":123,"uname":"Test","live_status":$status}}"""
+                    else -> """{"code":-1}"""
+                }
+                jsonResponse(req, json)
+            }.build()
+            val result = BilibiliExtractor(RecordingAuthStore("buvid3=B3; buvid4=B4"), client).getRoomDetail("123")
+            if (status == "0") {
+                assertEquals("OFFLINE", result.getOrThrow().status.name)
+            } else {
+                assertTrue(result.exceptionOrNull()?.message.orEmpty().contains("开播状态"))
+            }
+        }
+    }
+
+    @Test
+    fun confirmedOfflineSkipsGuestRetryButUnknownReplayAndLiveAreNotOffline() = runBlocking {
+        for (status in listOf("0", "1", "2", "null")) {
+            val calls = AtomicInteger()
+            val store = RecordingAuthStore("SESSDATA=fixture; buvid3=B3; buvid4=B4; DedeUserID=42")
+            val client = OkHttpClient.Builder().addInterceptor { chain ->
+                val request = chain.request()
+                val reply = when {
+                    request.url.encodedPath.endsWith("/nav") ->
+                        """{"code":0,"data":{"wbi_img":{"img_url":"https://i0.hdslb.com/7cd084941338484aae1ad9425b84077c.png","sub_url":"https://i0.hdslb.com/4932caff0ff746eab6f01bf08b70ac45.png"}}}"""
+                    request.url.encodedPath.endsWith("/getRoomPlayInfo") -> {
+                        calls.incrementAndGet()
+                        """{"code":0,"data":{"room_id":123,"live_status":$status}}"""
+                    }
+                    else -> """{"code":0,"data":{"b_3":"B3","b_4":"B4"}}"""
+                }
+                jsonResponse(request, reply)
+            }.build()
+            val result = BilibiliExtractor(store, client).resolvePlayableStream("123", null, null)
+            assertTrue(result.isFailure)
+            val expected = when (status) {
+                "0" -> LiveStatus.OFFLINE
+                "2" -> LiveStatus.REPLAY
+                else -> null
+            }
+            assertEquals("status $status", expected, (result.exceptionOrNull() as? RoomUnavailableException)?.status)
+            assertEquals("status $status", if (status == "0") 1 else 2, calls.get())
+            assertTrue(store.anomalies.isEmpty())
+        }
+    }
 
     private fun jsonResponse(req: Request, json: String): Response =
         Response.Builder()

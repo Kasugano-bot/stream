@@ -1,7 +1,11 @@
 package io.github.kasuganobot.stream.di
 
 import android.content.ComponentCallbacks2
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import androidx.core.content.ContextCompat
 import android.net.Uri
 import android.graphics.Rect
 import android.os.SystemClock
@@ -43,6 +47,7 @@ import io.github.kasuganobot.stream.core.model.VideoAspectMode
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
 import io.github.kasuganobot.stream.core.platform.LivePlatformRegistry
+import io.github.kasuganobot.stream.core.platform.RoomUnavailableException
 import io.github.kasuganobot.stream.core.platform.QrLoginCapable
 import io.github.kasuganobot.stream.core.platform.QrLoginSession
 import io.github.kasuganobot.stream.core.platform.QrPollStatus
@@ -61,8 +66,10 @@ import io.github.kasuganobot.stream.platform.twitch.TwitchExtractor
 import io.github.kasuganobot.stream.player.LivePlaybackServiceController
 import io.github.kasuganobot.stream.player.LiveVideoSurface
 import io.github.kasuganobot.stream.player.StreamPlayerController
+import io.github.kasuganobot.stream.player.diagnostics.MixedPower
 import io.github.kasuganobot.stream.player.diagnostics.PlaybackMonitor
 import io.github.kasuganobot.stream.player.diagnostics.Visibility
+import io.github.kasuganobot.stream.player.diagnostics.advertisedFrameRate
 import io.github.kasuganobot.stream.recorder.LiveStreamRecorder
 import io.github.kasuganobot.stream.ui.DisplayRefreshPolicy
 import io.github.kasuganobot.stream.ui.LiveRoomUiState
@@ -97,16 +104,47 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+internal fun retainPlaybackOnDestroy(
+    changingConfiguration: Boolean, finishing: Boolean, inPiP: Boolean, serviceOwnsPlayback: Boolean
+): Boolean = changingConfiguration || (!finishing && !inPiP && serviceOwnsPlayback)
+
+internal fun playbackRefreshPolicy(
+    highRefresh: Boolean, idle: Boolean, movingChat: Boolean, inPiP: Boolean, fps: Float, quality: String? = null
+): DisplayRefreshPolicy {
+    if (!highRefresh) return DisplayRefreshPolicy.SAVER_60HZ
+    if (!idle || movingChat && !inPiP) return DisplayRefreshPolicy.HIGH_120HZ
+    val cadence = fps.takeIf { it > 0f } ?: advertisedFrameRate(quality)?.toFloat() ?: 0f
+    return if (cadence > 65f) DisplayRefreshPolicy.HIGH_120HZ else DisplayRefreshPolicy.ADAPTIVE_VIDEO_60HZ
+}
 
 class RealStreamUiBridge(
     context: Context
 ) : StreamUiBridge {
 
     private val appContext: Context = context.applicationContext
+
+    // One application-lifetime receiver catches plug changes even in between rooms. If the
+    // receiver is unavailable, skip the mixed estimate instead of bridging an unobserved charge.
+    private val mixedPower: MixedPower? by lazy {
+        val meter = MixedPower()
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) = meter.reset()
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_POWER_CONNECTED)
+            addAction(Intent.ACTION_POWER_DISCONNECTED)
+        }
+        runCatching {
+            ContextCompat.registerReceiver(appContext, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+            meter
+        }.getOrNull()
+    }
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     val prefsRepo = AppPreferencesRepository(appContext)
@@ -171,6 +209,7 @@ class RealStreamUiBridge(
     override val streamTelemetry: StateFlow<LiveStreamTelemetryUi> = _streamTelemetry.asStateFlow()
 
     private val _isCinemaVideoOnly = MutableStateFlow(false)
+    private val touchingWindow = MutableStateFlow(false)
     private val _isDanmakuActivelyAnimating = MutableStateFlow(false)
     private val _activeVideoFps = MutableStateFlow(0f)
     private var lastVideoQualityId: String? = null
@@ -216,12 +255,12 @@ class RealStreamUiBridge(
     )
     override val incomingDanmakuFlow: Flow<DanmakuMessage> = _danmakuBus.asSharedFlow()
 
-    private val _externalRoomNavEvents = MutableSharedFlow<DirectRoomTarget>(
-        replay = 1,
-        extraBufferCapacity = 8,
-        onBufferOverflow = BufferOverflow.DROP_OLDEST
-    )
-    override val externalRoomNavigationEvents: Flow<DirectRoomTarget> = _externalRoomNavEvents.asSharedFlow()
+    // A delivered link is a one-shot action, including when the Activity is recreated.
+    private val _externalRoomNavEvents = Channel<DirectRoomTarget>(Channel.CONFLATED)
+    override val externalRoomNavigationEvents: Flow<DirectRoomTarget> = _externalRoomNavEvents.receiveAsFlow()
+
+    override var roomClosedExternally = false
+        private set
 
     private val _roomDismissedEvents = MutableSharedFlow<Unit>(
         replay = 0,
@@ -233,31 +272,20 @@ class RealStreamUiBridge(
     fun requestExternalRoomNavigation(platform: Platform, roomId: String) {
         val cleaned = roomId.trim()
         if (cleaned.isNotEmpty()) {
-            _externalRoomNavEvents.tryEmit(DirectRoomTarget(platform, cleaned))
+            _externalRoomNavEvents.trySend(DirectRoomTarget(platform, cleaned))
         }
     }
 
     private val _updateState = MutableStateFlow<UiUpdateState>(UiUpdateState.Idle)
     override val updateState: StateFlow<UiUpdateState> = _updateState.asStateFlow()
 
-    // Callbacks bound by MainActivity for Activity-scoped actions (PiP, adaptive LTPO refresh rate, install Intent)
-    @Volatile
-    var onApplyHighRefreshRate: ((Boolean) -> Unit)? = null
-
     internal var readWindowBrightness: (() -> Float)? = null
-
-    @Volatile
-    var onApplyDisplayRefreshPolicy: ((DisplayRefreshPolicy) -> Unit)? = null
 
     @Volatile
     var onEnterPiP: (() -> Unit)? = null
 
     @Volatile
     var onLaunchIntent: ((android.content.Intent) -> Unit)? = null
-
-    @Volatile
-    private var explicitDanmakuWorkReported: Boolean = false
-    private var danmakuFlightExpiryJob: Job? = null
 
     private val roomSessionTokenSeq = AtomicLong(0L)
     @Volatile
@@ -483,17 +511,17 @@ class RealStreamUiBridge(
 
             combine(
                 prefRefreshAndDanmakuFlow,
-                _isCinemaVideoOnly,
+                combine(_isCinemaVideoOnly, touchingWindow) { idle, touched -> idle && !touched }
+                    .distinctUntilChanged(),
                 _isDanmakuActivelyAnimating,
                 inPiPFlow,
-                _activeVideoFps
-            ) { (highRefreshEnabled, danmakuEnabled), isCinemaOnly, isDanmakuFlying, isInPiP, videoFps ->
-                when {
-                    !highRefreshEnabled -> DisplayRefreshPolicy.SAVER_60HZ
-                    isCinemaOnly && (!danmakuEnabled || !isDanmakuFlying || isInPiP) && videoFps <= 65f ->
-                        DisplayRefreshPolicy.ADAPTIVE_VIDEO_60HZ
-                    else -> DisplayRefreshPolicy.HIGH_120HZ
-                }
+                combine(_activeVideoFps, playerController.currentStream) { fps, stream ->
+                    fps to stream?.currentQuality?.name
+                }.distinctUntilChanged()
+            ) { (highRefreshEnabled, danmakuEnabled), isCinemaOnly, isDanmakuFlying, isInPiP, (videoFps, quality) ->
+                playbackRefreshPolicy(
+                    highRefreshEnabled, isCinemaOnly, danmakuEnabled && isDanmakuFlying, isInPiP, videoFps, quality
+                )
             }
                 .distinctUntilChanged()
                 .collectLatest { targetPolicy ->
@@ -504,7 +532,6 @@ class RealStreamUiBridge(
                     }
                     if (_displayRefreshPolicy.value != targetPolicy) {
                         _displayRefreshPolicy.value = targetPolicy
-                        onApplyDisplayRefreshPolicy?.invoke(targetPolicy)
                     }
                 }
         }
@@ -693,8 +720,6 @@ class RealStreamUiBridge(
         playerController.monitor?.visibility(Visibility.PIP)
         _liveRoomState.update { it.copy(isInPictureInPicture = true) }
         playerController.setHostForegroundState(inForegroundOrPiP = true)
-        danmakuFlightExpiryJob?.cancel()
-        danmakuFlightExpiryJob = null
         _isDanmakuActivelyAnimating.value = false
         if (_liveRoomState.value.room != null && (activeDanmakuClient != null || danmakuSessionJob != null)) {
             danmakuSuspendedForPiP = true
@@ -717,12 +742,12 @@ class RealStreamUiBridge(
         val room = state.room
         if (autoPausedForBackground) {
             autoPausedForBackground = false
-            if (room != null && (!state.isLoadingRoom || state.stream != null) && room.status != LiveStatus.OFFLINE) {
+            if (room != null && (!state.isLoadingRoom || state.stream != null) && state.canResumeRoom) {
                 playerController.play()
             }
         }
         if (room != null &&
-            room.status != LiveStatus.OFFLINE &&
+            state.canResumeRoom &&
             (!state.isLoadingRoom || danmakuSessionJob != null || danmakuSuspendedForPiP || danmakuSuspendedForBackground) &&
             (danmakuSuspendedForPiP || danmakuSuspendedForBackground || (!state.isLoadingRoom && activeDanmakuClient == null))
         ) {
@@ -746,6 +771,7 @@ class RealStreamUiBridge(
             playerController.currentStream.value != null
         ) {
             AppLog.i("LiveRoom", "System dismissed live room ($reason): stopping playback and closing session")
+            roomClosedExternally = true
             playerController.endMonitoring("system")
             closeLiveRoom()
             _roomDismissedEvents.tryEmit(Unit)
@@ -762,17 +788,17 @@ class RealStreamUiBridge(
         val room = state.room
         if (autoPausedForBackground) {
             autoPausedForBackground = false
-            if (room != null && (!state.isLoadingRoom || state.stream != null) && room.status != LiveStatus.OFFLINE) {
+            if (room != null && (!state.isLoadingRoom || state.stream != null) && state.canResumeRoom) {
                 playerController.play()
             }
         }
         if (state.isInPictureInPicture) {
-            if (room != null && !state.isLoadingRoom && room.status != LiveStatus.OFFLINE && activeDanmakuClient == null) {
+            if (room != null && !state.isLoadingRoom && state.canResumeRoom && activeDanmakuClient == null) {
                 danmakuSuspendedForPiP = true
             }
         } else if (room != null &&
             (!state.isLoadingRoom || danmakuSessionJob != null || danmakuSuspendedForBackground || danmakuSuspendedForPiP) &&
-            room.status != LiveStatus.OFFLINE &&
+            state.canResumeRoom &&
             (danmakuSuspendedForBackground || danmakuSuspendedForPiP || (!state.isLoadingRoom && activeDanmakuClient == null))
         ) {
             danmakuSuspendedForBackground = false
@@ -787,6 +813,15 @@ class RealStreamUiBridge(
                 sessionCoordinator.verifyAllPlatformSessions(force = false)
             }
         }
+    }
+
+    internal fun onHostDestroyed(changingConfiguration: Boolean, finishing: Boolean, inPiP: Boolean) {
+        val keep = retainPlaybackOnDestroy(
+            changingConfiguration, finishing, inPiP,
+            preferences.value.backgroundPlay && playbackServiceController.ownsBackgroundPlayback()
+        )
+        playerController.monitor?.hostDestroyed(changingConfiguration, finishing, inPiP, keep)
+        if (!keep) closeLiveRoom()
     }
 
     override fun onAppBackgrounded(inPiP: Boolean) {
@@ -983,6 +1018,7 @@ class RealStreamUiBridge(
     override fun openLiveRoom(platform: Platform, roomId: String, initialRoom: LiveRoom?) {
         val cleanId = roomId.trim()
         if (cleanId.isEmpty()) return
+        roomClosedExternally = false
 
         val token = nextRoomSessionToken()
         danmakuSuspendedForPiP = false
@@ -1015,7 +1051,12 @@ class RealStreamUiBridge(
             appContext, playerController, platform,
             preferences = { preferences.value },
             recording = { streamRecorder.isRecording },
-            windowBrightness = { readWindowBrightness?.invoke() }
+            mixedPower = mixedPower,
+            windowBrightness = { readWindowBrightness?.invoke() },
+            displayStatus = {
+                "refreshPolicy=${displayRefreshPolicy.value} movingChat=${if (_isDanmakuActivelyAnimating.value) 1 else 0}" +
+                    " viewIdle=${if (_isCinemaVideoOnly.value && !touchingWindow.value) 1 else 0}"
+            }
         )
         lastVideoQualityId = null
 
@@ -1035,11 +1076,7 @@ class RealStreamUiBridge(
         val prefDecode = preferences.value.decodeMode
         playerController.setDecodeMode(prefDecode)
 
-        danmakuFlightExpiryJob?.cancel()
-        danmakuFlightExpiryJob = null
-        if (!explicitDanmakuWorkReported) {
-            _isDanmakuActivelyAnimating.value = false
-        }
+        _isDanmakuActivelyAnimating.value = false
         _activeVideoFps.value = 0f
         _streamTelemetry.value = LiveStreamTelemetryUi()
         _liveChatMessages.value = emptyList()
@@ -1085,11 +1122,13 @@ class RealStreamUiBridge(
             if (token != activeRoomSessionToken) return@launch
 
             val resolvedRoom = detailResult.getOrElse { err ->
-                if (initialRoom == null) {
+                // An old offline entry is not confirmation of the current status.
+                if (initialRoom == null || initialRoom.status == LiveStatus.OFFLINE) {
                     _liveRoomState.update {
                         it.copy(
                             isLoadingRoom = false,
                             isResolvingStream = false,
+                            roomDetailFailed = true,
                             errorMessage = "获取直播间信息失败：${err.message ?: "网络异常"}"
                         )
                     }
@@ -1139,18 +1178,7 @@ class RealStreamUiBridge(
 
             if (resolvedRoom.status == LiveStatus.OFFLINE) {
                 streamResolveJob?.cancel()
-                streamResolveJob = null
-                stopDanmakuSession()
-                playerController.endMonitoring("offline")
-                playerController.stop()
-                _liveRoomState.update {
-                    it.copy(
-                        stream = null,
-                        isResolvingStream = false,
-                        danmakuConnected = false,
-                        errorMessage = "主播当前未开播"
-                    )
-                }
+                markUnavailable(resolvedRoom, LiveStatus.OFFLINE)
                 return@launch
             }
 
@@ -1177,6 +1205,25 @@ class RealStreamUiBridge(
         }
     }
 
+    private fun markUnavailable(room: LiveRoom, status: LiveStatus) {
+        streamResolveJob = null
+        stopDanmakuSession()
+        _liveChatMessages.value = emptyList()
+        playerController.endMonitoring(if (status == LiveStatus.REPLAY) "replayUnavailable" else "offline")
+        playerController.stop()
+        val retryAt = monotonicNowMs() + ROOM_RECHECK_MS
+        _liveRoomState.update {
+            it.copy(
+                room = room.copy(status = status),
+                stream = null, isLoadingRoom = false, isResolvingStream = false,
+                isPlaying = false, isBuffering = false, danmakuConnected = false,
+                videoTrackDisabled = false, hasSelectedAudio = false, stallRecoveryNotice = null,
+                livePopularity = 0L, errorMessage = null, roomRetryAtMs = retryAt
+            )
+        }
+        AppLog.i("LiveRoom", "Room unavailable on ${room.platform.id} ($status)")
+    }
+
     private fun streamTargetRoomId(room: LiveRoom): String = when (room.platform) {
         Platform.DOUYIN, Platform.TWITCH, Platform.KICK -> room.roomId.ifBlank { room.realRoomId }
         else -> room.realRoomId.ifBlank { room.roomId }
@@ -1190,7 +1237,7 @@ class RealStreamUiBridge(
         token: Long = activeRoomSessionToken,
         requestingAudio: Boolean = false
     ) {
-        if (token != activeRoomSessionToken) return
+        if (token != activeRoomSessionToken || !_liveRoomState.value.canResumeRoom) return
         streamResolveJob?.cancel()
         _liveRoomState.update { it.copy(isResolvingStream = true, errorMessage = null) }
 
@@ -1265,6 +1312,18 @@ class RealStreamUiBridge(
                 }
             }
 
+            val unavailable = streamResult.exceptionOrNull() as? RoomUnavailableException
+            if (unavailable != null && _liveRoomState.value.stream == null) {
+                // Fast resolution can finish before room metadata. A different real room ID or
+                // an offline detail cancels this job. Do not let late metadata revive stale chat.
+                stopDanmakuSession()
+                roomSessionJob?.join()
+                val current = _liveRoomState.value.room ?: return@launch
+                if (token == activeRoomSessionToken && targetId == streamTargetRoomId(current)) {
+                    markUnavailable(current, unavailable.status)
+                }
+                return@launch
+            }
             streamResult.fold(
                 onSuccess = { playable ->
                     if (token != activeRoomSessionToken || _liveRoomState.value.room == null) return@fold
@@ -1311,7 +1370,7 @@ class RealStreamUiBridge(
     }
 
     private fun startDanmakuSession(room: LiveRoom, token: Long = activeRoomSessionToken) {
-        if (token != activeRoomSessionToken) return
+        if (token != activeRoomSessionToken || !_liveRoomState.value.canResumeRoom) return
         stopDanmakuSession()
         val client = registry.get(room.platform).createDanmakuClient(room)
         activeDanmakuClient = client
@@ -1389,7 +1448,6 @@ class RealStreamUiBridge(
                             // 0ms immediate delivery to 120Hz DanmakuStage Canvas
                             if (!_liveRoomState.value.isListening) {
                                 _danmakuBus.tryEmit(event.message)
-                                notifyAutoInferredDanmakuFlight()
                             }
 
                             // Decoupled 200-capacity ring buffer + conflated wakeup for chat UI panel
@@ -1466,9 +1524,7 @@ class RealStreamUiBridge(
         }
         playerController.stop()
         lastVideoQualityId = null
-        danmakuFlightExpiryJob?.cancel()
-        danmakuFlightExpiryJob = null
-        explicitDanmakuWorkReported = false
+        touchingWindow.value = false
         _isCinemaVideoOnly.value = false
         _isDanmakuActivelyAnimating.value = false
         _activeVideoFps.value = 0f
@@ -1490,7 +1546,6 @@ class RealStreamUiBridge(
             }
         }
         _liveRoomState.update { if (it.hasSelectedAudio == audio) it else it.copy(hasSelectedAudio = audio) }
-        if (!video) _activeVideoFps.value = 0f
         var detectedFps = 0f
         for (group in tracks.groups) {
             if (group.type == C.TRACK_TYPE_VIDEO && group.isSelected) {
@@ -1504,28 +1559,12 @@ class RealStreamUiBridge(
                 }
             }
         }
-        if (detectedFps > 0f) {
-            setActiveVideoFrameRate(detectedFps)
-        }
+        // Zero clears any stale cadence after switching to a variant without FPS metadata.
+        setActiveVideoFrameRate(detectedFps)
     }
 
-    private fun notifyAutoInferredDanmakuFlight() {
-        if (explicitDanmakuWorkReported) return
-        val cfg = preferences.value.danmakuConfig
-        if (!cfg.enabled) return
-        val st = _liveRoomState.value
-        if (!st.isPlaying || st.isInPictureInPicture) return
-
-        _isDanmakuActivelyAnimating.value = true
-        danmakuFlightExpiryJob?.cancel()
-        val speed = cfg.speedFactor.coerceIn(0.25f, 3.0f)
-        val estFlightMs = ((6.8f / speed) * 1.65f * 1000f).toLong().coerceIn(3_500L, 13_000L)
-        danmakuFlightExpiryJob = appScope.launch {
-            delay(estFlightMs)
-            if (!explicitDanmakuWorkReported) {
-                _isDanmakuActivelyAnimating.value = false
-            }
-        }
+    fun onWindowTouch(active: Boolean) {
+        touchingWindow.value = active
     }
 
     override fun setCinemaVideoOnlyState(active: Boolean) {
@@ -1533,9 +1572,6 @@ class RealStreamUiBridge(
     }
 
     override fun setDanmakuActiveWork(active: Boolean) {
-        explicitDanmakuWorkReported = true
-        danmakuFlightExpiryJob?.cancel()
-        danmakuFlightExpiryJob = null
         _isDanmakuActivelyAnimating.value = active
     }
 
@@ -1565,6 +1601,7 @@ class RealStreamUiBridge(
     }
 
     override fun onTrimMemory(level: Int) {
+        playerController.monitor?.trimMemory(level)
         feedCacheCoordinator.clearAll()
         val _ = runCatching {
             NetworkClientFactory.apiClient.connectionPool.evictAll()
@@ -1595,8 +1632,17 @@ class RealStreamUiBridge(
 
     private fun reloadStreamInternal(upgradeToPreferredQuality: Boolean) {
         val token = activeRoomSessionToken
-        val currentRoom = _liveRoomState.value.room ?: return
-        val currentStream = _liveRoomState.value.stream
+        val state = _liveRoomState.value
+        val currentRoom = state.room ?: return
+        if (state.roomDetailFailed || state.roomRetryAtMs != null || currentRoom.status == LiveStatus.OFFLINE) {
+            if (!upgradeToPreferredQuality && state.canRecheckRoom(monotonicNowMs())) {
+                // An unconfirmed placeholder must not fast-start streams or chat.
+                val id = currentRoom.extraData["requestedRoomId"] ?: currentRoom.roomId
+                openLiveRoom(currentRoom.platform, id, currentRoom.takeIf { it.status == LiveStatus.OFFLINE })
+            }
+            return
+        }
+        val currentStream = state.stream
         resolveAndPlayStream(
             room = currentRoom,
             preferredQualityId = if (upgradeToPreferredQuality) null else currentStream?.currentQuality?.id,
@@ -1612,7 +1658,7 @@ class RealStreamUiBridge(
             val currentRoom = _liveRoomState.value.room ?: return@launch
             if (currentRoom.platform != platform ||
                 _liveRoomState.value.isLoadingRoom ||
-                currentRoom.status == LiveStatus.OFFLINE
+                !_liveRoomState.value.canResumeRoom
             ) {
                 return@launch
             }
@@ -1774,7 +1820,6 @@ class RealStreamUiBridge(
     override fun updatePreferences(transform: (AppPreferences) -> AppPreferences) {
         appScope.launch {
             val previousDecode = prefsRepo.preferencesFlow.value.decodeMode
-            val previousHighRefresh = prefsRepo.preferencesFlow.value.highRefreshRate
             val previousAutoRefreshOnStall = prefsRepo.preferencesFlow.value.autoRefreshOnStall
             prefsRepo.updatePreferences(transform)
             val updated = prefsRepo.preferencesFlow.value
@@ -1784,27 +1829,12 @@ class RealStreamUiBridge(
             if (updated.autoRefreshOnStall != previousAutoRefreshOnStall) {
                 playerController.setAutoRefreshOnStall(updated.autoRefreshOnStall)
             }
-            if (updated.highRefreshRate != previousHighRefresh) {
-                val immediatePolicy = if (updated.highRefreshRate) {
-                    DisplayRefreshPolicy.HIGH_120HZ
-                } else {
-                    DisplayRefreshPolicy.SAVER_60HZ
-                }
-                _displayRefreshPolicy.value = immediatePolicy
-                onApplyDisplayRefreshPolicy?.invoke(immediatePolicy)
-                onApplyHighRefreshRate?.invoke(updated.highRefreshRate)
-            }
         }
     }
 
     override fun updateDanmakuConfig(transform: (DanmakuConfig) -> DanmakuConfig) {
         appScope.launch {
             prefsRepo.updateDanmakuConfig(transform)
-            if (!prefsRepo.preferencesFlow.value.danmakuConfig.enabled && !explicitDanmakuWorkReported) {
-                danmakuFlightExpiryJob?.cancel()
-                danmakuFlightExpiryJob = null
-                _isDanmakuActivelyAnimating.value = false
-            }
         }
     }
 
@@ -1815,8 +1845,6 @@ class RealStreamUiBridge(
             DisplayRefreshPolicy.SAVER_60HZ
         }
         _displayRefreshPolicy.value = policy
-        onApplyDisplayRefreshPolicy?.invoke(policy)
-        onApplyHighRefreshRate?.invoke(enabled)
     }
 
     override suspend fun savePlatformCookie(platform: Platform, cookie: String) {
@@ -1992,6 +2020,7 @@ class RealStreamUiBridge(
         private const val CHAT_HISTORY_CAPACITY = 200
         private const val CHAT_BATCH_WINDOW_MS = 110L
         private const val POPULARITY_THROTTLE_MS = 2_000L
+        private const val ROOM_RECHECK_MS = 5_000L
         private const val LTPO_STEP_DOWN_DEBOUNCE_MS = 3_500L
         internal const val EXPLORE_CACHE_TTL_MS = 90_000L
         internal const val CATEGORIES_CACHE_TTL_MS = 600_000L

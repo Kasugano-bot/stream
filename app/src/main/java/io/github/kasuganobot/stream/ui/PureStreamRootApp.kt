@@ -180,6 +180,14 @@ fun PureStreamRootApp(
     }
 
     LaunchedEffect(bridge) {
+        // A notification can recreate a window with no saved navigation stack while
+        // the media service still has the room. Attach the UI without re-resolving it.
+        val retained = bridge.liveRoomState.value.room
+        if (retained != null && !isActiveRoomDestination(navController.currentDestination?.route)) {
+            navController.navigate(PureStreamRoutes.roomRoute(retained.platform, retained.roomId)) {
+                launchSingleTop = true
+            }
+        }
         bridge.externalRoomNavigationEvents.collect { target ->
             directJumpToRoom(target.platform, target.roomId)
         }

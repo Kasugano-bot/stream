@@ -12,8 +12,10 @@ import androidx.annotation.OptIn
 import androidx.core.content.ContextCompat
 import androidx.media3.common.C
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.hls.HlsManifest
 import io.github.kasuganobot.stream.BuildConfig
 import io.github.kasuganobot.stream.core.log.AppLog
 import io.github.kasuganobot.stream.core.log.PlaybackNetwork
@@ -43,7 +45,9 @@ internal class PlaybackMonitor(
     platform: Platform,
     private val preferences: () -> AppPreferences,
     private val recording: () -> Boolean,
-    private val windowBrightness: () -> Float?
+    private val mixedPower: MixedPower?,
+    private val windowBrightness: () -> Float?,
+    private val displayStatus: () -> String
 ) : Player.Listener {
     private val scope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
     private val requests = Channel<String>(Channel.CONFLATED)
@@ -54,6 +58,7 @@ internal class PlaybackMonitor(
     private val health = SessionHealth(opened)
     private val power = PowerWindows()
     private val media = WatchMedia(health, ::codec)
+    val hlsLoads get() = media.loads
     private var player: ExoPlayer? = null
     private var visible = Visibility.APP
     private var currentCodec: String? = null
@@ -78,6 +83,12 @@ internal class PlaybackMonitor(
     private var serviceFailures = 0
     private var serviceTimeouts = 0
     private var taskRemoved = false
+    private var keptOriginalStream = 0
+    private var hlsEdgeSeeks = 0
+    private var hlsEdgeRetries = 0
+    private var lastHost = "active"
+    private var lastService = "none"
+    private var lastTrim: Int? = null
     private var peakTemp: Int? = null
     private var peakThermal: Int? = null
     private var networkChanges = 0
@@ -116,6 +127,7 @@ internal class PlaybackMonitor(
         scope.launch {
             for (why in requests) {
                 val atGeneration = generation
+                val history = AppLog.logGeneration
                 val brightness = windowBrightness()
                 val reading = withContext(Dispatchers.IO) { sampler.sample(brightness) }
                 if (closed) break
@@ -124,7 +136,9 @@ internal class PlaybackMonitor(
                     requests.trySend("changed")
                     continue
                 }
+                if (history != AppLog.logGeneration) continue
                 recordSample(why, reading)
+                mixedPower?.sample(opened, history, reading)?.let { AppLog.i("WatchMixed", "$prefix $it") }
             }
         }
         requests.trySend("open")
@@ -165,6 +179,7 @@ internal class PlaybackMonitor(
         val now = SystemClock.elapsedRealtime()
         advance(now, health.state)
         health.audioPulse(now, media.audioOutput())
+        mixedPower?.report(AppLog.logGeneration)?.let { AppLog.i("WatchMixed", "$prefix $it") }
         report("end", now, " endReason=$why")
         PlaybackNetwork.close(connections)
         detach()
@@ -176,11 +191,34 @@ internal class PlaybackMonitor(
     fun visibility(value: Visibility) {
         if (visible == value) return
         visible = value
+        lastHost = value.name
         transition(state(health.state.phase), value.name)
+        // Save a cumulative checkpoint before the OS can reclaim a stopped process.
+        if (value == Visibility.BACKGROUND) report("background", SystemClock.elapsedRealtime())
         requests.trySend(value.name)
     }
 
+    fun hostDestroyed(changing: Boolean, finishing: Boolean, inPiP: Boolean, keep: Boolean) {
+        lastHost = when {
+            changing -> "recreating"
+            finishing -> "finishing"
+            inPiP -> "pipDestroyed"
+            keep -> "retained"
+            else -> "destroyed"
+        }
+        val now = SystemClock.elapsedRealtime()
+        advance(now, health.state)
+        AppLog.i("WatchEvent", "$prefix event=hostDestroyed host=$lastHost keep=${keep.flag()} atMs=${now - opened}")
+        if (keep) report("hostDestroyed", now)
+    }
+
+    fun trimMemory(level: Int) {
+        lastTrim = level
+        AppLog.i("WatchEvent", "$prefix event=trimMemory trim=$level atMs=${SystemClock.elapsedRealtime() - opened}")
+    }
+
     fun service(why: String) {
+        lastService = why
         when (why) {
             "serviceRejected", "serviceFailed" -> serviceFailures++
             "serviceTimeout" -> serviceTimeouts++
@@ -189,7 +227,7 @@ internal class PlaybackMonitor(
         val before = health.state
         transition(state(before.phase), why)
         if (before == health.state) {
-            AppLog.i("WatchEvent", "$prefix event=$why fgs=${LivePlaybackService.isForegroundActive.flag()}")
+            AppLog.i("WatchEvent", "$prefix event=$why fgs=${LivePlaybackService.isForegroundActive.flag()} atMs=${SystemClock.elapsedRealtime() - opened}")
         }
     }
 
@@ -203,6 +241,17 @@ internal class PlaybackMonitor(
     fun stall() {
         health.refresh()
         if (health.state.phase != Phase.BUFFERING) transition(state(Phase.RECOVERING), "watchdog")
+    }
+
+    fun originalStreamRecovered() {
+        keptOriginalStream++
+        AppLog.i("WatchEvent", "$prefix event=keptSource atMs=${SystemClock.elapsedRealtime() - opened}")
+    }
+
+    fun hlsWindowRecovery(afterError: Boolean) {
+        if (afterError) hlsEdgeRetries++ else hlsEdgeSeeks++
+        val event = if (afterError) "hlsEdgeRetry" else "hlsEdgeSeek"
+        AppLog.i("WatchEvent", "$prefix event=$event atMs=${SystemClock.elapsedRealtime() - opened}")
     }
 
     fun playerError(code: Int) {
@@ -326,6 +375,23 @@ internal class PlaybackMonitor(
         return Workload(health.state.mode, format, visible, preferences().danmakuConfig.enabled, recording(), health.state.muted)
     }
 
+    /** Read the published live configuration. The media item can still carry the pre-playlist default. */
+    private fun hlsSample(): String {
+        if (!media.isHls) return ""
+        val exo = player ?: return ""
+        val timeline = exo.currentTimeline
+        val index = exo.currentMediaItemIndex
+        if (index !in 0 until timeline.windowCount) return ""
+        val window = timeline.getWindow(index, Timeline.Window())
+        val playlist = (window.manifest as? HlsManifest)?.mediaPlaylist ?: return ""
+        val live = window.liveConfiguration ?: return ""
+        if (!window.isDynamic || playlist.hasEndTag) return ""
+        val segmentMs = playlist.targetDurationUs.takeIf { it > 0L }?.div(1_000L)
+        val targetMs = live.targetOffsetMs.takeIf { it >= 0L }
+        val offsetMs = exo.currentLiveOffset.takeIf { playlist.hasProgramDateTime && it >= 0L }
+        return " hlsSegmentTargetMs=${segmentMs.value()} hlsTargetMs=${targetMs.value()} hlsOffsetMs=${offsetMs.value()}"
+    }
+
     private fun recordSample(why: String, r: DeviceReading) {
         val now = SystemClock.elapsedRealtime()
         syncState("recheck")
@@ -359,10 +425,10 @@ internal class PlaybackMonitor(
         val bufferMs = player?.totalBufferedDuration?.coerceAtLeast(0L)
         AppLog.i("WatchSample", "$prefix why=$why atMs=${now - opened} ${work.label()} state=${next.phase}" +
             " decoder=${currentCodec ?: "-"} ${r.status()} fgs=${next.service.flag()} bgAllowed=${next.backgroundAllowed.flag()}" +
-            " ${r.power()} cpuPermille=${cpu.value()} heapMiB=${r.heapMiB} nativeMiB=${r.nativeMiB}" +
+            " ${r.power()} ${displayStatus()} cpuPermille=${cpu.value()} heapMiB=${r.heapMiB} nativeMiB=${r.nativeMiB}" +
             " rateMs=${rates?.elapsedMs.value()} renderFps=${fps.value()} mediaKbps=${kbps.value()}" +
             " netBytesPerSec=${rates?.networkBytesPerSec.value()}" +
-            " bufferMs=${bufferMs.value()} ${media.summary()} ${health.checkpoint()}")
+            " bufferMs=${bufferMs.value()}${hlsSample()} ${media.summary()} ${health.checkpoint()}")
         if (window != null) AppLog.i("WatchPower", "$prefix atMs=${now - opened} $window")
 
         val hours = health.playedMs / SessionHealth.HOUR_MS
@@ -390,7 +456,9 @@ internal class PlaybackMonitor(
             " lastVideoBeforeError=${decoderBeforeError ?: "-"}" +
             " heapPeakMiB=$peakHeap nativePeakMiB=$peakNative netChanges=$networkChanges" +
             " save=${r?.saver.flag()} idle=${r?.idle.flag()} bgRestricted=${r?.restricted.flag()} exempt=${r?.exempt.flag()}" +
-            " fgsFailures=$serviceFailures fgsTimeouts=$serviceTimeouts taskRemoved=${taskRemoved.flag()}" +
+            " fgsFailures=$serviceFailures fgsTimeouts=$serviceTimeouts taskRemoved=${taskRemoved.flag()} keptSource=$keptOriginalStream" +
+            " hlsEdgeSeeks=$hlsEdgeSeeks hlsEdgeRetries=$hlsEdgeRetries" +
+            " host=$lastHost serviceEvent=$lastService trim=${lastTrim.value()}" +
             " pctStart=${firstPct.value()} pctLast=${r?.batteryPct.value()} plugSeen=${pluggedSeen.flag()}" +
             " battStartDc=${firstTemp.value()} battLastDc=${r?.batteryDeciC.value()} peakDc=${peakTemp.value()}" +
             " thermalMax=${peakThermal.value()} ${power.summary()}")

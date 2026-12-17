@@ -67,6 +67,7 @@ import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.BrightnessHigh
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.FiberManualRecord
@@ -136,13 +137,11 @@ import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import io.github.kasuganobot.stream.core.model.DanmakuMessage
 import io.github.kasuganobot.stream.core.model.DanmakuType
 import io.github.kasuganobot.stream.core.model.DecodeMode
 import io.github.kasuganobot.stream.core.model.LiveRoom
+import io.github.kasuganobot.stream.core.model.LiveStatus
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.RecordingState
 import io.github.kasuganobot.stream.ui.LiveRoomUiState
@@ -398,7 +397,6 @@ fun LiveRoomScreen(
 ) {
     val context = LocalContext.current
     val view = LocalView.current
-    val lifecycleOwner = LocalLifecycleOwner.current
     val preferences by bridge.preferences.collectAsState()
     val liveState by bridge.liveRoomState.collectAsState()
     val followedRooms by bridge.followedRooms.collectAsState()
@@ -423,30 +421,14 @@ fun LiveRoomScreen(
     val isFollowed = followedEntry != null
     val isPinned = followedEntry?.isPinned == true
 
-    // Final lifecycle safety net: when NavBackStackEntry is popped & destroyed (not a config change), ensure room session closes
-    DisposableEffect(lifecycleOwner, platform, roomId) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_DESTROY) {
-                val activity = context.findActivity()
-                if (activity?.isChangingConfigurations != true) {
-                    val active = bridge.liveRoomState.value.room
-                    if (active != null && active.matchesRouteRoomId(platform, roomId)) {
-                        bridge.closeLiveRoom()
-                    }
-                }
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose {
-            lifecycleOwner.lifecycle.removeObserver(observer)
-        }
-    }
-
-    // Ensure bridge opens the target room if not already opened (and not currently exiting)
+    // The root handles actual route exits. Nav entries are also destroyed on host eviction,
+    // when an active playback service may still own this session.
     LaunchedEffect(platform, roomId) {
         if (!isExitingRoom && !isTransitionExiting) {
-            val opened = liveState.room
-            if (opened == null || !opened.matchesRouteRoomId(platform, roomId)) {
+            val opened = bridge.liveRoomState.value.room
+            if (opened == null && bridge.roomClosedExternally) {
+                onNavigateBack()
+            } else if (opened == null || !opened.matchesRouteRoomId(platform, roomId)) {
                 bridge.openLiveRoom(platform = platform, roomId = roomId)
             }
         }
@@ -492,7 +474,7 @@ fun LiveRoomScreen(
         !liveState.isBuffering &&
         liveState.errorMessage == null &&
         (liveState.isInPictureInPicture ||
-            (isFullscreen && isPlayerChromeIdle && activeSheet == ActivePlayerSheet.NONE))
+            (isPlayerChromeIdle && activeSheet == ActivePlayerSheet.NONE && reloginSheetPlatform == null))
 
     LaunchedEffect(bridge, isCinemaVideoOnly) {
         bridge.setCinemaVideoOnlyState(isCinemaVideoOnly)
@@ -659,7 +641,7 @@ fun LiveRoomScreen(
                     StreamerInfoHeaderBar(
                         room = displayRoom,
                         viewerText = liveState.effectiveViewerText,
-                        danmakuConnected = liveState.danmakuConnected,
+                        danmakuConnected = liveState.chatConnection,
                         isFollowed = isFollowed,
                         isPinned = isPinned,
                         onToggleFollow = { bridge.toggleFollow(displayRoom) },
@@ -683,7 +665,7 @@ fun LiveRoomScreen(
                     roomId = roomId,
                     bridge = bridge,
                     fallbackMessages = liveState.chatMessages,
-                    danmakuConnected = liveState.danmakuConnected,
+                    danmakuConnected = liveState.chatConnection,
                     modifier = Modifier
                         .weight(0.35f)
                         .fillMaxHeight()
@@ -738,7 +720,7 @@ fun LiveRoomScreen(
                 StreamerInfoHeaderBar(
                     room = displayRoom,
                     viewerText = liveState.effectiveViewerText,
-                    danmakuConnected = liveState.danmakuConnected,
+                    danmakuConnected = liveState.chatConnection,
                     isFollowed = isFollowed,
                     isPinned = isPinned,
                     onToggleFollow = { bridge.toggleFollow(displayRoom) },
@@ -761,7 +743,7 @@ fun LiveRoomScreen(
                     roomId = roomId,
                     bridge = bridge,
                     fallbackMessages = liveState.chatMessages,
-                    danmakuConnected = liveState.danmakuConnected,
+                    danmakuConnected = liveState.chatConnection,
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f)
@@ -1239,11 +1221,27 @@ private fun PlayerViewportWithGesturesAndChrome(
         }
 
         // 3. Stream Error Recovery Overlay
-        liveState.errorMessage?.let { errMsg ->
+        val retryAt = liveState.roomRetryAtMs
+        val unavailable = retryAt != null
+        val isReplay = liveState.room?.status == LiveStatus.REPLAY
+        val statusText = when {
+            !unavailable -> liveState.errorMessage
+            isReplay -> "当前轮播暂无可播放地址"
+            else -> "主播当前未开播"
+        }
+        statusText?.let { errMsg ->
+            var allowRetry by remember(retryAt) { mutableStateOf(!unavailable) }
+            LaunchedEffect(retryAt) {
+                if (retryAt != null) {
+                    delay((retryAt - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0L))
+                    allowRetry = true
+                }
+            }
+            val tint = if (unavailable) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
             Surface(
                 shape = RoundedCornerShape(20.dp),
                 color = Color.Black.copy(alpha = 0.80f),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.6f)),
+                border = BorderStroke(1.dp, tint.copy(alpha = 0.6f)),
                 modifier = Modifier
                     .align(Alignment.Center)
                     .padding(20.dp)
@@ -1254,9 +1252,9 @@ private fun PlayerViewportWithGesturesAndChrome(
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Icon(
-                        imageVector = Icons.Filled.ErrorOutline,
+                        imageVector = if (unavailable) Icons.Filled.Info else Icons.Filled.ErrorOutline,
                         contentDescription = null,
-                        tint = MaterialTheme.colorScheme.error,
+                        tint = tint,
                         modifier = Modifier.size(28.dp)
                     )
                     Text(
@@ -1269,16 +1267,24 @@ private fun PlayerViewportWithGesturesAndChrome(
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Button(
                             onClick = onReload,
+                            enabled = allowRetry,
                             shape = RoundedCornerShape(12.dp),
                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
                         ) {
                             Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text("重试连接")
+                            Text(
+                                when {
+                                    !unavailable -> "重试连接"
+                                    !allowRetry -> "稍后可刷新"
+                                    isReplay -> "刷新播放状态"
+                                    else -> "刷新开播状态"
+                                }
+                            )
                         }
                         if (liveState.isListening) {
                             FilledTonalButton(onClick = { bridge.setListenOnly(false) }) { Text("恢复画面") }
-                        } else if (liveState.decodeMode == DecodeMode.HARDWARE_DEFAULT) {
+                        } else if (!unavailable && !liveState.roomDetailFailed && liveState.decodeMode == DecodeMode.HARDWARE_DEFAULT) {
                             FilledTonalButton(
                                 onClick = onToggleDecodeMode,
                                 shape = RoundedCornerShape(12.dp),
@@ -1957,7 +1963,7 @@ private fun RecordingStatusPill(
 private fun StreamerInfoHeaderBar(
     room: LiveRoom,
     viewerText: String,
-    danmakuConnected: Boolean,
+    danmakuConnected: Boolean?,
     isFollowed: Boolean,
     isPinned: Boolean,
     onToggleFollow: () -> Unit,
@@ -2003,7 +2009,9 @@ private fun StreamerInfoHeaderBar(
                         modifier = Modifier.weight(1f, fill = false)
                     )
                     PlatformBrandPill(platform = room.platform)
-                    LiveStatusBadge(status = room.status, isPinned = isPinned)
+                    if (danmakuConnected != null || room.status != LiveStatus.LIVE) {
+                        LiveStatusBadge(status = room.status, isPinned = isPinned)
+                    }
                 }
                 Spacer(Modifier.height(2.dp))
                 Text(
@@ -2014,9 +2022,11 @@ private fun StreamerInfoHeaderBar(
                             append(" · ")
                             append(room.areaName)
                         }
-                        append(" · 人气 ")
-                        append(viewerText)
-                        append(if (danmakuConnected) " · 弹幕已连接" else " · 弹幕连接中")
+                        if (danmakuConnected != null) {
+                            append(" · 人气 ")
+                            append(viewerText)
+                            append(if (danmakuConnected) " · 弹幕已连接" else " · 弹幕连接中")
+                        }
                     },
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -2081,9 +2091,22 @@ private fun BoundLiveChatPanel(
     roomId: String,
     bridge: StreamUiBridge,
     fallbackMessages: List<DanmakuMessage>,
-    danmakuConnected: Boolean,
+    danmakuConnected: Boolean?,
     modifier: Modifier = Modifier
 ) {
+    if (danmakuConnected == null) {
+        Box(
+            modifier = modifier.navigationBarsPadding().padding(24.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                "暂无实时弹幕",
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall
+            )
+        }
+        return
+    }
     var selectedMessage by remember(platform, roomId) { mutableStateOf<DanmakuMessage?>(null) }
     selectedMessage?.let { message ->
         DanmakuFilterSheet(bridge, platform, message) { selectedMessage = null }
