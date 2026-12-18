@@ -81,6 +81,7 @@ import io.github.kasuganobot.stream.ui.LiveRoomUiState
 import io.github.kasuganobot.stream.ui.LiveStreamTelemetryUi
 import io.github.kasuganobot.stream.ui.StreamUiBridge
 import io.github.kasuganobot.stream.ui.UiUpdateState
+import io.github.kasuganobot.stream.ui.webview.DouyinSilentChatClient
 import io.github.kasuganobot.stream.updater.GithubReleaseUpdater
 import io.github.kasuganobot.stream.updater.UpdateDownloadState
 import java.io.File
@@ -193,6 +194,10 @@ class RealStreamUiBridge(
         context = appContext,
         callFactory = NetworkClientFactory.streamCallFactory,
         tapProvider = playerController
+    )
+    private val douyinSilentChatClient = DouyinSilentChatClient(
+        appContext = appContext,
+        scope = appScope
     )
 
     override val preferences: StateFlow<AppPreferences> = prefsRepo.preferencesFlow
@@ -1532,6 +1537,7 @@ class RealStreamUiBridge(
         danmakuSessionJob = null
         activeLocalDanmakuSink = null
         douyuExtractor.danmakuSender.close()
+        douyinSilentChatClient.close()
         synchronized(selfDanmakuLock) {
             recentSelfDanmakuEchoes.clear()
         }
@@ -1549,6 +1555,19 @@ class RealStreamUiBridge(
 
     override fun danmakuSendCapability(platform: Platform): DanmakuSendCapability =
         registry.danmakuSendCapability(platform)
+
+    override fun prewarmDanmakuSender() {
+        val room = _liveRoomState.value.room ?: return
+        if (room.platform != Platform.DOUYIN) return
+        val health = platformAuthHealth.value[Platform.DOUYIN]
+        if (health?.hasExpiredAlert == true) return
+        val currentCookie = prefsRepo.getCookie(Platform.DOUYIN)
+        if (!DouyinCookieHelper.hasAuthenticatedToken(currentCookie)) return
+        val targetWebRid = room.roomId.ifBlank { room.realRoomId }
+        if (targetWebRid.isNotBlank()) {
+            douyinSilentChatClient.prewarmRoom(webRid = targetWebRid, cookie = currentCookie)
+        }
+    }
 
     override suspend fun sendLiveDanmaku(content: String): DanmakuSendResult {
         val room = _liveRoomState.value.room
@@ -1571,17 +1590,37 @@ class RealStreamUiBridge(
         }
 
         val activeSender = activeDanmakuClient as? DanmakuSendCapableClient
-        val result = if (activeSender != null && room.platform == Platform.HUYA) {
-            val wsRes = activeSender.sendDanmakuMessage(trimmed)
-            if (wsRes is DanmakuSendResult.NetworkError &&
-                (wsRes.message.contains("尚未连接") || wsRes.message.contains("已断开"))
-            ) {
-                registry.sendDanmaku(room, trimmed)
-            } else {
-                wsRes
+        val result = when {
+            room.platform == Platform.DOUYIN -> {
+                if (!DouyinCookieHelper.hasAuthenticatedToken(currentCookie)) {
+                    DanmakuSendResult.AuthRequired("请先登录抖音账号后再发送弹幕")
+                } else {
+                    val targetWebRid = room.roomId.ifBlank { room.realRoomId }
+                    val reply = douyinSilentChatClient.sendDanmaku(
+                        webRid = targetWebRid,
+                        cookie = currentCookie,
+                        content = trimmed
+                    )
+                    val mapped = reply.toDanmakuSendResult()
+                    if (mapped is DanmakuSendResult.Success && reply.updatedCookie.isNotBlank()) {
+                        mergeUpdatedDouyinCookieAsync(reply.updatedCookie)
+                    } else if (mapped is DanmakuSendResult.AuthExpired) {
+                        prefsRepo.notifyAuthAnomaly(Platform.DOUYIN, currentCookie, mapped.message)
+                    }
+                    mapped
+                }
             }
-        } else {
-            registry.sendDanmaku(room, trimmed)
+            activeSender != null && room.platform == Platform.HUYA -> {
+                val wsRes = activeSender.sendDanmakuMessage(trimmed)
+                if (wsRes is DanmakuSendResult.NetworkError &&
+                    (wsRes.message.contains("尚未连接") || wsRes.message.contains("已断开"))
+                ) {
+                    registry.sendDanmaku(room, trimmed)
+                } else {
+                    wsRes
+                }
+            }
+            else -> registry.sendDanmaku(room, trimmed)
         }
 
         if (result is DanmakuSendResult.Success) {
@@ -1593,6 +1632,20 @@ class RealStreamUiBridge(
         return result
     }
 
+    private fun mergeUpdatedDouyinCookieAsync(updatedCookie: String) {
+        if (updatedCookie.isBlank()) return
+        appScope.launch(Dispatchers.IO) {
+            val existing = prefsRepo.getCookie(Platform.DOUYIN)
+            if (existing.isNotBlank() && DouyinCookieHelper.hasAuthenticatedToken(updatedCookie)) {
+                val sanitized = DouyinCookieHelper.stripTransientAcCookies(updatedCookie)
+                val merged = DouyinCookieHelper.mergeCookieStrings(existing, sanitized, overwriteExisting = true)
+                if (merged != existing) {
+                    prefsRepo.updateCookieIfMatch(Platform.DOUYIN, existing, merged)
+                }
+            }
+        }
+    }
+
     override fun notifyExternalDanmakuSent(content: String, updatedCookie: String?) {
         val room = _liveRoomState.value.room ?: return
         val trimmed = content.trim()
@@ -1601,16 +1654,7 @@ class RealStreamUiBridge(
             AppLog.i("Danmaku", "Sent isolated-webview danmaku on ${room.platform.id}#${room.realRoomId} (len=${trimmed.length})")
         }
         if (room.platform == Platform.DOUYIN && !updatedCookie.isNullOrBlank()) {
-            appScope.launch(Dispatchers.IO) {
-                val existing = prefsRepo.getCookie(Platform.DOUYIN)
-                if (existing.isNotBlank() && DouyinCookieHelper.hasAuthenticatedToken(updatedCookie)) {
-                    val sanitized = DouyinCookieHelper.stripTransientAcCookies(updatedCookie)
-                    val merged = DouyinCookieHelper.mergeCookieStrings(existing, sanitized, overwriteExisting = true)
-                    if (merged != existing) {
-                        prefsRepo.updateCookieIfMatch(Platform.DOUYIN, existing, merged)
-                    }
-                }
-            }
+            mergeUpdatedDouyinCookieAsync(updatedCookie)
         }
     }
 
@@ -1793,6 +1837,7 @@ class RealStreamUiBridge(
             level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
             (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN && _liveRoomState.value.room == null)
         ) {
+            douyinSilentChatClient.close()
             bilibiliExtractor.clearMemoryCaches()
             huyaExtractor.clearMemoryCaches()
             douyuExtractor.clearMemoryCaches()
@@ -2052,6 +2097,9 @@ class RealStreamUiBridge(
                 }
             }
             prefsRepo.setCookie(platform, enrichedCookie)
+            if (platform == Platform.DOUYIN) {
+                douyinSilentChatClient.close()
+            }
             feedCacheCoordinator.invalidatePlatform(platform)
             val health = sessionCoordinator.verifyPlatformSession(platform = platform, force = true)
             if (!health.hasExpiredAlert && health.status != PlatformAuthStatus.NOT_LOGGED_IN) {
@@ -2065,6 +2113,8 @@ class RealStreamUiBridge(
         feedCacheCoordinator.invalidatePlatform(platform)
         if (platform == Platform.BILIBILI) {
             (registry.get(Platform.BILIBILI) as? BilibiliExtractor)?.clearMemoryCaches()
+        } else if (platform == Platform.DOUYIN) {
+            douyinSilentChatClient.close()
         }
         prefsRepo.clearCookie(platform)
     }

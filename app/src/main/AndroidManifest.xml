@@ -100,6 +100,11 @@
             android:windowSoftInputMode="adjustResize" />
 
         <service
+            android:name=".ui.webview.DouyinSilentChatService"
+            android:exported="false"
+            android:process=":login" />
+
+        <service
             android:name=".player.LivePlaybackService"
             android:exported="false"
             android:foregroundServiceType="mediaPlayback" />

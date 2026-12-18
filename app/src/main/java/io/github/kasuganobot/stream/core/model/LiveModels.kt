@@ -174,7 +174,10 @@ sealed interface DanmakuSendResult {
         val message: String = "发言过于频繁，请稍后再试",
         val retryAfterMs: Long = 3_000L
     ) : DanmakuSendResult
-    data class Rejected(val message: String) : DanmakuSendResult
+    data class Rejected(
+        val message: String,
+        val requiresManualVerification: Boolean = false
+    ) : DanmakuSendResult
     data class Unsupported(val message: String) : DanmakuSendResult
     data class NetworkError(val message: String) : DanmakuSendResult
 }

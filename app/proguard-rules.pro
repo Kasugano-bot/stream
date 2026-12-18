@@ -27,3 +27,9 @@
 -keepnames class androidx.media3.session.MediaSession
 -keep class androidx.media3.session.MediaStyleNotificationHelper$** { *; }
 -dontwarn androidx.media3.**
+
+# Keep WebView @JavascriptInterface callbacks in isolated :login components
+-keepattributes JavascriptInterface
+-keepclassmembers class io.github.kasuganobot.stream.ui.webview.** {
+    @android.webkit.JavascriptInterface <methods>;
+}

@@ -138,8 +138,9 @@ class DouyinExtractor internal constructor(
     /**
      * Douyin live write endpoints (`/webcast/room/chat/`) enforce strict session-bound
      * `bd-ticket-guard` + `x-tt-session-dtrait` signatures and revoke the user's login session
-     * on unsigned HTTP calls. Route A sends via the isolated `:login` WebView official page
-     * channel (`requiresIsolatedWebView = true`) and kills the isolated process right after.
+     * on unsigned HTTP calls. Sends silently via the headless `:login` service
+     * (`DouyinSilentChatService`, zero UI popup, zero main-process WebView) and terminates `:login`
+     * on room exit / background / 90s idle.
      */
     override val danmakuSendCapability: DanmakuSendCapability =
         DanmakuSendCapability.Supported(
@@ -153,7 +154,7 @@ class DouyinExtractor internal constructor(
         if (!DouyinCookieHelper.hasAuthenticatedToken(rawCookie)) {
             return DanmakuSendResult.AuthRequired("请先登录抖音账号后再发送弹幕")
         }
-        return DanmakuSendResult.Unsupported("抖音弹幕需通过官方隔离网页安全通道发送")
+        return DanmakuSendResult.Unsupported("抖音弹幕由静默隔离服务通道发送")
     }
 
     internal suspend fun resolveRealRoomId(roomId: String): String =
