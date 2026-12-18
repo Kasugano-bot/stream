@@ -35,7 +35,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -65,14 +65,16 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -195,12 +197,12 @@ fun copyTextToClipboard(context: Context, label: String, text: String, toastMsg:
 fun PlatformAsyncImage(
     url: String,
     contentDescription: String?,
+    modifier: Modifier = Modifier,
     platform: Platform? = null,
     widthPx: Int = 420,
     heightPx: Int = (widthPx * 9) / 16,
     contentScale: ContentScale = ContentScale.Crop,
-    fallbackText: String = "",
-    modifier: Modifier = Modifier
+    fallbackText: String = ""
 ) {
     val context = LocalContext.current
     val targetWidthPx = widthPx.coerceAtLeast(64)
@@ -329,11 +331,16 @@ fun ExpressiveMorphChip(
         color = containerColor,
         border = BorderStroke(if (selected) 1.4.dp else 1.dp, borderColor),
         modifier = modifier
-            .scale(scale)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
             .clip(shape)
-            .clickable(
+            .selectable(
+                selected = selected,
                 interactionSource = interactionSource,
                 indication = null,
+                role = Role.Tab,
                 onClick = onClick
             )
     ) {
@@ -395,11 +402,11 @@ fun ExpressiveMorphChip(
 fun PlatformFilterRow(
     selectedPlatform: Platform?,
     onSelectPlatform: (Platform?) -> Unit,
+    modifier: Modifier = Modifier,
     includeAggregated: Boolean = true,
     aggregatedLabel: String = "精选聚合",
     countsByPlatform: Map<Platform?, Int>? = null,
-    contentPadding: PaddingValues = PaddingValues(horizontal = 16.dp),
-    modifier: Modifier = Modifier
+    contentPadding: PaddingValues = PaddingValues(horizontal = 16.dp)
 ) {
     Row(
         modifier = modifier
@@ -436,8 +443,8 @@ fun PlatformFilterRow(
 @Composable
 fun PlatformBrandPill(
     platform: Platform,
-    useFullName: Boolean = false,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    useFullName: Boolean = false
 ) {
     val brand = platform.brandColor()
     Surface(
@@ -472,19 +479,25 @@ fun PlatformBrandPill(
 @Composable
 fun LiveStatusBadge(
     status: LiveStatus,
-    isPinned: Boolean = false,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    isPinned: Boolean = false
 ) {
-    val pulseTransition = rememberInfiniteTransition(label = "liveDotPulse")
-    val dotAlpha by pulseTransition.animateFloat(
-        initialValue = 1f,
-        targetValue = 0.35f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(900),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "liveDotAlpha"
-    )
+    // Allocate infinite animation ONLY for active LIVE badges, and read its animated alpha
+    // strictly inside GraphicsLayer (Draw phase) so feed grids and live rooms incur 0 idle recompositions.
+    val pulseAlphaState = if (status == LiveStatus.LIVE) {
+        val pulseTransition = rememberInfiniteTransition(label = "liveDotPulse")
+        pulseTransition.animateFloat(
+            initialValue = 1f,
+            targetValue = 0.35f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(900),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "liveDotAlpha"
+        )
+    } else {
+        null
+    }
 
     Row(
         modifier = modifier,
@@ -538,10 +551,11 @@ fun LiveStatusBadge(
                 Box(
                     modifier = Modifier
                         .size(6.dp)
+                        .graphicsLayer {
+                            alpha = pulseAlphaState?.value ?: 1f
+                        }
                         .clip(CircleShape)
-                        .background(
-                            if (status == LiveStatus.LIVE) dotColor.copy(alpha = dotAlpha) else dotColor
-                        )
+                        .background(dotColor)
                 )
                 Text(
                     text = label,
@@ -568,11 +582,11 @@ fun LiveStatusBadge(
 @Composable
 fun LiveRoomCard(
     room: LiveRoom,
-    isFollowed: Boolean = room.isFollowed,
-    compact: Boolean = false,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    isFollowed: Boolean = room.isFollowed,
+    compact: Boolean = false
 ) {
     val isAmoled = LocalIsAmoledTheme.current
     val cardShape = RoundedCornerShape(if (compact) 14.dp else 18.dp)
@@ -598,6 +612,7 @@ fun LiveRoomCard(
             .clip(cardShape)
             .combinedClickable(
                 onClick = onClick,
+                onLongClickLabel = "打开房间快捷菜单",
                 onLongClick = onLongClick
             )
     ) {

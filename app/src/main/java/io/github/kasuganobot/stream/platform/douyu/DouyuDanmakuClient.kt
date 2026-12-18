@@ -11,7 +11,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.BufferOverflow
@@ -73,14 +72,13 @@ class DouyuDanmakuClient(
     private var activeWebSocket: WebSocket? = null
 
     private val eventsFlow = MutableSharedFlow<DanmakuEvent>(
-        replay = 1,
+        replay = 0,
         extraBufferCapacity = 256,
         onBufferOverflow = BufferOverflow.DROP_OLDEST
     )
 
     override val events: Flow<DanmakuEvent> = eventsFlow.asSharedFlow()
 
-    @OptIn(ExperimentalCoroutinesApi::class)
     override fun connect() {
         val targetRoomId = realRoomId.trim()
         if (targetRoomId.isEmpty()) {
@@ -91,7 +89,6 @@ class DouyuDanmakuClient(
         synchronized(stateLock) {
             if (running.get()) return
             running.set(true)
-            eventsFlow.resetReplayCache()
 
             val clientScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
             scope = clientScope
@@ -186,26 +183,57 @@ class DouyuDanmakuClient(
 
     private fun tryDialTcpEndpoints(onError: (Throwable) -> Unit): Socket? {
         for ((host, port) in tcpEndpoints) {
-            if (!running.get()) return null
             val candidate = Socket()
+            val published = synchronized(stateLock) {
+                if (!running.get()) {
+                    false
+                } else {
+                    val prev = activeSocket
+                    activeSocket = candidate
+                    if (prev != null && prev !== candidate) {
+                        try {
+                            prev.close()
+                        } catch (_: Throwable) {
+                        }
+                    }
+                    true
+                }
+            }
+            if (!published) {
+                try {
+                    candidate.close()
+                } catch (_: Throwable) {
+                }
+                return null
+            }
+
             try {
                 candidate.tcpNoDelay = true
                 candidate.keepAlive = true
                 candidate.soTimeout = READ_TIMEOUT_MS
                 candidate.connect(InetSocketAddress(host, port), DIAL_TIMEOUT_MS)
-                synchronized(stateLock) {
-                    if (!running.get()) {
+                val stillActive = synchronized(stateLock) {
+                    running.get() && activeSocket === candidate
+                }
+                if (!stillActive) {
+                    try {
                         candidate.close()
-                        return null
+                    } catch (_: Throwable) {
                     }
-                    activeSocket = candidate
+                    return null
                 }
                 return candidate
             } catch (t: Throwable) {
+                synchronized(stateLock) {
+                    if (activeSocket === candidate) {
+                        activeSocket = null
+                    }
+                }
                 try {
                     candidate.close()
                 } catch (_: Throwable) {
                 }
+                if (!running.get()) return null
                 onError(IOException("$host:$port -> ${t.message}", t))
             }
         }

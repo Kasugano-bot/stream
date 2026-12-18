@@ -56,6 +56,7 @@ import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.PlatformAuthHealth
 import io.github.kasuganobot.stream.core.model.PlatformAuthStatus
 import io.github.kasuganobot.stream.ui.StreamUiBridge
+import io.github.kasuganobot.stream.ui.snapshotMapped
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -72,9 +73,9 @@ internal fun BoundDanmakuInputBar(
     room: LiveRoom,
     bridge: StreamUiBridge,
     onRequestRelogin: () -> Unit,
+    modifier: Modifier = Modifier,
     autoFocus: Boolean = false,
-    onSentSuccess: () -> Unit = {},
-    modifier: Modifier = Modifier
+    onSentSuccess: () -> Unit = {}
 ) {
     val platform = room.platform
     if (!platform.supportsAccountLogin) return
@@ -92,8 +93,12 @@ internal fun BoundDanmakuInputBar(
             .map { it[platform].orEmpty() }
             .distinctUntilChanged()
     }
-    val authHealth by authHealthFlow.collectAsState(initial = bridge.platformAuthHealth.value[platform])
-    val savedCookie by cookieFlow.collectAsState(initial = bridge.platformCookies.value[platform].orEmpty())
+    val authHealth by authHealthFlow.collectAsState(
+        initial = remember(bridge, platform) { bridge.platformAuthHealth.snapshotMapped { it[platform] } }
+    )
+    val savedCookie by cookieFlow.collectAsState(
+        initial = remember(bridge, platform) { bridge.platformCookies.snapshotMapped { it[platform].orEmpty() } }
+    )
 
     Column(modifier = modifier.fillMaxWidth()) {
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))

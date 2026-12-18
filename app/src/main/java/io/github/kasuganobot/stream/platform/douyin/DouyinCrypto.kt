@@ -1,5 +1,6 @@
 package io.github.kasuganobot.stream.platform.douyin
 
+import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Locale
@@ -84,7 +85,7 @@ object DouyinCrypto {
         );
 
         companion object {
-            fun forHost(host: String): AbogusHostProfile = when (host.trim().lowercase(Locale.US)) {
+            fun forHost(host: String): AbogusHostProfile = when (host.trim().lowercase(Locale.ROOT)) {
                 "www.douyin.com" -> WWW_SEARCH
                 else -> LIVE_DEFAULT
             }
@@ -419,7 +420,7 @@ object DouyinCrypto {
         }
         System.arraycopy(expandedTmp, 0, versionAndExpanded, 8, ePos)
 
-        val uaLower = userAgent.lowercase(Locale.US)
+        val uaLower = userAgent.lowercase(Locale.ROOT)
         val uaBand = when {
             "edg" in uaLower -> 125
             "huawei" in uaLower -> 170
@@ -615,7 +616,7 @@ object DouyinCrypto {
         val m = enc5(a)
 
         val n = "_02B4Z6wo00f01$d$f$h$i$k$l$m"
-        val o = String.format(Locale.US, "%02x", h3(n, 0L) and 0xFFL)
+        val o = String.format(Locale.ROOT, "%02x", h3(n, 0L) and 0xFFL)
         return n + o
     }
 
@@ -671,16 +672,8 @@ object DouyinCrypto {
         return bytesToLowerHex(bytes).substring(0, length)
     }
 
-    fun bytesToLowerHex(bytes: ByteArray): String {
-        val out = CharArray(bytes.size * 2)
-        val hex = BASE36_ALPHABET // first 16 chars are 0..9a..f
-        for (i in bytes.indices) {
-            val v = bytes[i].toInt() and 0xFF
-            out[i * 2] = hex[v ushr 4]
-            out[i * 2 + 1] = hex[v and 0x0F]
-        }
-        return String(out)
-    }
+    fun bytesToLowerHex(bytes: ByteArray): String =
+        NetworkClientFactory.bytesToHexLower(bytes)
 
     /**
      * Strict RFC 3986 percent-encoder matching Python `urllib.parse.quote(value, safe="")`:

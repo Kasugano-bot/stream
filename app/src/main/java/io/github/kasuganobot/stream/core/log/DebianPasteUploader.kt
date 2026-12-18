@@ -1,8 +1,11 @@
 package io.github.kasuganobot.stream.core.log
 
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.network.readUtf8Limited
+import io.github.kasuganobot.stream.core.network.runCatchingCancellable
 import io.github.kasuganobot.stream.core.network.useCancellable
 import java.io.ByteArrayOutputStream
+import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -74,7 +77,7 @@ class DebianPasteUploader(
      * Checks `GET /api/v1/health` on `paste.debian.net`.
      */
     suspend fun checkHealth(): Result<Boolean> = withContext(Dispatchers.IO) {
-        runCatching {
+        runCatchingCancellable {
             val request = Request.Builder()
                 .url("$normalizedBaseUrl/api/v1/health")
                 .header("Accept", "application/json")
@@ -82,7 +85,7 @@ class DebianPasteUploader(
                 .get()
                 .build()
             httpClient.newCall(request).useCancellable { response ->
-                val bodyText = response.body.string()
+                val bodyText = response.body.readUtf8Limited(64 * 1024, "paste.debian.net health")
                 if (!response.isSuccessful) {
                     error("paste.debian.net health check failed (HTTP ${response.code}): ${extractErrorDetail(bodyText)}")
                 }
@@ -103,7 +106,7 @@ class DebianPasteUploader(
         poster: String = DEFAULT_POSTER,
         apiToken: String = ""
     ): Result<PasteUploadResult> = withContext(Dispatchers.IO) {
-        runCatching {
+        runCatchingCancellable {
             val sanitized = LogSanitizer.sanitize(logText).trimEnd(' ')
             require(sanitized.isNotBlank()) { "诊断日志内容为空，暂无可上传内容" }
 
@@ -126,13 +129,13 @@ class DebianPasteUploader(
                 val size = body.toByteArray(Charsets.UTF_8).size
                 val failure = if (multipart) {
                     try {
-                        return@runCatching postMultipartForm(body, size, truncated, safeExpire, safePoster)
+                        return@runCatchingCancellable postMultipartForm(body, size, truncated, safeExpire, safePoster)
                     } catch (error: MultipartHttpException) {
                         ApiAttemptOutcome.HttpError(error.code, error.detail)
                     }
                 } else {
                     when (val attempt = postJsonApi(body, size, truncated, safeExpire, safePoster, cleanToken)) {
-                        is ApiAttemptOutcome.Success -> return@runCatching attempt.result
+                        is ApiAttemptOutcome.Success -> return@runCatchingCancellable attempt.result
                         is ApiAttemptOutcome.HttpError -> attempt
                     }
                 }
@@ -382,7 +385,7 @@ class DebianPasteUploader(
             val urlDefanged = URL_SCHEME_AND_AUTHORITY_REGEX.replace(text) { match ->
                 val rawScheme = match.groupValues[1]
                 val rawAuthority = match.groupValues[2]
-                val defangedScheme = when (rawScheme.lowercase()) {
+                val defangedScheme = when (rawScheme.lowercase(Locale.ROOT)) {
                     "https" -> "hxxps"
                     "http" -> "hxxp"
                     "wss" -> "wxss"

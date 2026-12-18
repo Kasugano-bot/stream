@@ -1,5 +1,6 @@
 package io.github.kasuganobot.stream.platform.douyin
 
+import io.github.kasuganobot.stream.core.json.FlexJson
 import io.github.kasuganobot.stream.core.model.DanmakuSendCapability
 import io.github.kasuganobot.stream.core.model.DanmakuSendResult
 import io.github.kasuganobot.stream.core.model.LiveCategory
@@ -15,6 +16,7 @@ import io.github.kasuganobot.stream.core.model.StreamLine
 import io.github.kasuganobot.stream.core.model.StreamQuality
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import io.github.kasuganobot.stream.core.network.readUtf8Limited
+import io.github.kasuganobot.stream.core.network.runCatchingCancellable
 import io.github.kasuganobot.stream.core.network.useCancellable
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
 import io.github.kasuganobot.stream.core.platform.LivePlatformExtractor
@@ -23,12 +25,12 @@ import io.github.kasuganobot.stream.core.platform.PlatformSessionCheckResult
 import io.github.kasuganobot.stream.core.platform.QrLoginCapable
 import io.github.kasuganobot.stream.core.platform.QrLoginSession
 import io.github.kasuganobot.stream.core.platform.QrPollStatus
+import io.github.kasuganobot.stream.core.text.LiveTextUtils
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -94,7 +96,7 @@ class DouyinExtractor internal constructor(
     private val snapshotMutex = Mutex()
     private val snapshotCache = LinkedHashMap<String, CachedRoomSnapshot>()
 
-    fun clearMemoryCaches() {
+    override fun clearMemoryCaches() {
         cachedCategories = null
         cachedCategoriesAtMs = 0L
         synchronized(snapshotCache) {
@@ -148,10 +150,10 @@ class DouyinExtractor internal constructor(
     // 1. Categories (SSR categoryData + Resilient Default Fallback)
     // =========================================================================
 
-    override suspend fun getCategories(): Result<List<LiveCategoryGroup>> = runCatchingSuspend {
+    override suspend fun getCategories(): Result<List<LiveCategoryGroup>> = runCatchingCancellable {
         val now = clockMs()
         cachedCategories?.takeIf { it.isNotEmpty() && (now - cachedCategoriesAtMs) in 0L..CATEGORIES_TTL_MS }
-            ?.let { return@runCatchingSuspend it }
+            ?.let { return@runCatchingCancellable it }
 
         categoryMutex.withLock {
             val nowLocked = clockMs()
@@ -179,7 +181,7 @@ class DouyinExtractor internal constructor(
     // 2. Popular Feed & Category Rooms
     // =========================================================================
 
-    override suspend fun getPopularRooms(page: Int): Result<List<LiveRoom>> = runCatchingSuspend {
+    override suspend fun getPopularRooms(page: Int): Result<List<LiveRoom>> = runCatchingCancellable {
         val safePage = page.coerceAtLeast(1)
         val primaryRooms = try {
             fetchPartitionRooms(partitionId = "720", partitionType = "1", page = safePage)
@@ -191,7 +193,7 @@ class DouyinExtractor internal constructor(
         }
 
         if (primaryRooms.isNotEmpty() || safePage > 1) {
-            return@runCatchingSuspend primaryRooms
+            return@runCatchingCancellable primaryRooms
         }
 
         // Fast popular fallback on page 1: /webcast/feed/
@@ -201,7 +203,7 @@ class DouyinExtractor internal constructor(
     override suspend fun getCategoryRooms(
         category: LiveCategory,
         page: Int
-    ): Result<List<LiveRoom>> = runCatchingSuspend {
+    ): Result<List<LiveRoom>> = runCatchingCancellable {
         val safePage = page.coerceAtLeast(1)
         val rawId = category.id.trim()
         require(rawId.isNotEmpty()) { "抖音分区 ID 为空" }
@@ -298,16 +300,16 @@ class DouyinExtractor internal constructor(
     override suspend fun searchRooms(
         keyword: String,
         page: Int
-    ): Result<List<LiveRoom>> = runCatchingSuspend {
+    ): Result<List<LiveRoom>> = runCatchingCancellable {
         val trimmed = keyword.trim()
-        if (trimmed.isEmpty()) return@runCatchingSuspend emptyList()
+        if (trimmed.isEmpty()) return@runCatchingCancellable emptyList()
         val safePage = page.coerceAtLeast(1)
 
         // Direct ID, v.douyin.com:*, reflow:*, or pasted Douyin URL shortcut (works without login!)
         if (isDirectRoomQuery(trimmed)) {
-            if (safePage > 1) return@runCatchingSuspend emptyList()
+            if (safePage > 1) return@runCatchingCancellable emptyList()
             val room = fetchRoomSnapshot(trimmed).room
-            return@runCatchingSuspend listOf(room)
+            return@runCatchingCancellable listOf(room)
         }
 
         val now = clockMs()
@@ -377,7 +379,7 @@ class DouyinExtractor internal constructor(
     // 4. Room Detail & Playable Stream Resolution
     // =========================================================================
 
-    override suspend fun getRoomDetail(roomId: String): Result<LiveRoom> = runCatchingSuspend {
+    override suspend fun getRoomDetail(roomId: String): Result<LiveRoom> = runCatchingCancellable {
         fetchRoomSnapshot(roomId).room
     }
 
@@ -385,7 +387,7 @@ class DouyinExtractor internal constructor(
         roomId: String,
         preferredQualityId: String?,
         preferredLineId: String?
-    ): Result<PlayableStream> = runCatchingSuspend {
+    ): Result<PlayableStream> = runCatchingCancellable {
         val snapshot = fetchRoomSnapshot(roomId)
         if (snapshot.room.status != LiveStatus.LIVE || snapshot.tiers.isEmpty()) {
             throw IllegalStateException("主播当前未开播 (${snapshot.room.streamerName.ifBlank { snapshot.room.roomId }})")
@@ -691,7 +693,7 @@ class DouyinExtractor internal constructor(
 
         // Login wall (enter_mode == 1 or empty data.data with valid user.sec_uid) -> zero-cookie H5 Reflow bypass!
         if ((enterMode == 1 || firstRoomObj == null) && secUid.isNotEmpty()) {
-            val reflowSnap = runCatching {
+            val reflowSnap = runCatchingCancellable {
                 fetchReflowSnapshot(roomId = "2", secUid = secUid, fallbackWebRid = webRid)
             }.getOrNull()
             if (reflowSnap != null) {
@@ -708,7 +710,7 @@ class DouyinExtractor internal constructor(
             // If room is marked LIVE on web/enter yet stream tiers were withheld, try H5 Reflow fallback
             if (parsed.room.status == LiveStatus.LIVE && parsed.tiers.isEmpty() && secUid.isNotEmpty()) {
                 val reflowRoomId = parsed.room.realRoomId.takeIf { it.length > 16 } ?: "2"
-                val reflowSnap = runCatching {
+                val reflowSnap = runCatchingCancellable {
                     fetchReflowSnapshot(roomId = reflowRoomId, secUid = secUid, fallbackWebRid = webRid)
                 }.getOrNull()
                 if (reflowSnap != null && reflowSnap.tiers.isNotEmpty()) {
@@ -763,7 +765,7 @@ class DouyinExtractor internal constructor(
             permanentWebRid != roomId &&
             permanentWebRid.length <= 16
         ) {
-            val refreshed = runCatching {
+            val refreshed = runCatchingCancellable {
                 fetchSnapshotByWebRid(permanentWebRid, rawUserCookie)
             }.getOrNull()
             if (refreshed != null) {
@@ -932,16 +934,6 @@ class DouyinExtractor internal constructor(
         }
     }
 
-    private suspend inline fun <T> runCatchingSuspend(crossinline block: suspend () -> T): Result<T> {
-        return try {
-            Result.success(block())
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (t: Throwable) {
-            Result.failure(t)
-        }
-    }
-
     companion object {
         const val URL_LIVE_HOME = "https://live.douyin.com/"
         const val URL_PARTITION_ROOMS_V2 = "https://live.douyin.com/webcast/web/partition/detail/room/v2/"
@@ -977,7 +969,6 @@ class DouyinExtractor internal constructor(
 
         private val PURE_NUMERIC_ROOM_REGEX = Regex("""^\+?\d{6,22}$""")
         private val HTTP_URL_EXTRACT_REGEX = Regex("""https?://[^\s"'<>]+""", RegexOption.IGNORE_CASE)
-        private val HTML_TAG_STRIP_REGEX = Regex("""<[^>]+>""")
         private val WEB_RID_IN_HTML_REGEX = Regex("""webRid\\?":\\?"(\d{5,20})\\?"""")
         private val ROOM_ID_IN_HTML_REGEX = Regex("""roomId\\?":\\?"(\d{15,22})\\?"""")
 
@@ -1006,10 +997,7 @@ class DouyinExtractor internal constructor(
             Triple("SD2", "ld", QualityMetaDefault("标清", 1))
         )
 
-        private val jsonParser = Json {
-            ignoreUnknownKeys = true
-            isLenient = true
-        }
+        private val jsonParser get() = FlexJson.parser
 
         internal fun isDirectRoomQuery(keyword: String): Boolean {
             val trimmed = keyword.trim()
@@ -1018,7 +1006,7 @@ class DouyinExtractor internal constructor(
             if (trimmed.startsWith("v.douyin.com:", ignoreCase = true)) return true
             if (trimmed.startsWith("reflow:", ignoreCase = true)) return true
             if (RoomInputParser.parseUrlOrPrefixed(trimmed)?.platform == Platform.DOUYIN) return true
-            val lower = trimmed.lowercase(Locale.US)
+            val lower = trimmed.lowercase(Locale.ROOT)
             return ("douyin.com" in lower || "iesdouyin.com" in lower || "amemv.com" in lower) &&
                 HTTP_URL_EXTRACT_REGEX.containsMatchIn(trimmed)
         }
@@ -1079,16 +1067,8 @@ class DouyinExtractor internal constructor(
             }
         }
 
-        internal fun normalizeHttpsImageUrl(rawUrl: String?): String {
-            val trimmed = rawUrl?.trim().orEmpty()
-            if (trimmed.isEmpty()) return ""
-            return when {
-                trimmed.startsWith("https://", ignoreCase = true) -> trimmed
-                trimmed.startsWith("http://", ignoreCase = true) -> "https://" + trimmed.substring(7)
-                trimmed.startsWith("//") -> "https:$trimmed"
-                else -> trimmed
-            }
-        }
+        internal fun normalizeHttpsImageUrl(rawUrl: String?): String =
+            LiveTextUtils.enforceHttps(rawUrl.orEmpty())
 
         /**
          * Extracts the underlying CDN tier suffix (`or4`, `uhd`, `hd`, `sd`, `ld`, `md`) from
@@ -1100,7 +1080,7 @@ class DouyinExtractor internal constructor(
             val httpUrl = probe.toHttpUrlOrNull() ?: return probe
             val uniqueId = httpUrl.queryParameter("unique_id")?.trim().orEmpty()
             if (uniqueId.isNotEmpty()) {
-                val tail = uniqueId.substringAfterLast('_', uniqueId).lowercase(Locale.US)
+                val tail = uniqueId.substringAfterLast('_', uniqueId).lowercase(Locale.ROOT)
                 return tail
             }
             val cleanPath = httpUrl.encodedPath
@@ -1110,14 +1090,14 @@ class DouyinExtractor internal constructor(
                 .removeSuffix(".m3u8")
             val lastSeg = cleanPath.substringAfterLast('/')
             if ('_' in lastSeg) {
-                val suffix = lastSeg.substringAfterLast('_').lowercase(Locale.US)
+                val suffix = lastSeg.substringAfterLast('_').lowercase(Locale.ROOT)
                 if (suffix in KNOWN_TIER_SUFFIXES) return suffix
             }
-            return lastSeg.lowercase(Locale.US)
+            return lastSeg.lowercase(Locale.ROOT)
         }
 
         internal fun isHevcCodecToken(rawCodec: String): Boolean {
-            val c = rawCodec.trim().lowercase(Locale.US)
+            val c = rawCodec.trim().lowercase(Locale.ROOT)
             if (c.isEmpty()) return false
             return "265" in c || "hevc" in c || "hvc1" in c || "hev1" in c
         }
@@ -1175,7 +1155,7 @@ class DouyinExtractor internal constructor(
                     val qObj = elem as? JsonObject ?: continue
                     val sdkKey = parseJsonString(qObj["sdk_key"]).trim()
                     if (sdkKey.isEmpty() || sdkKey.equals("ao", ignoreCase = true)) continue
-                    val def = DEFAULT_SDK_KEY_META[sdkKey.lowercase(Locale.US)]
+                    val def = DEFAULT_SDK_KEY_META[sdkKey.lowercase(Locale.ROOT)]
                     val name = parseJsonString(qObj["name"]).ifBlank { def?.displayName ?: sdkKey }
                     val level = parseJsonInt(qObj["level"], def?.level ?: 0)
                     val vCodec = parseJsonString(qObj["v_codec"])
@@ -1186,7 +1166,7 @@ class DouyinExtractor internal constructor(
             // Include any standard video tiers in stream_data.data even if options.qualities omitted them
             for ((sdkKey, _) in streamDataObj) {
                 if (sdkKey.equals("ao", ignoreCase = true) || metaByKey.containsKey(sdkKey)) continue
-                val def = DEFAULT_SDK_KEY_META[sdkKey.lowercase(Locale.US)] ?: continue
+                val def = DEFAULT_SDK_KEY_META[sdkKey.lowercase(Locale.ROOT)] ?: continue
                 metaByKey[sdkKey] = OptionQualityMeta(sdkKey, def.displayName, def.level, "")
             }
 
@@ -1483,6 +1463,62 @@ class DouyinExtractor internal constructor(
             )
         }
 
+        internal fun unescapeJsStringFragment(raw: String): String {
+            runCatching {
+                return (FlexJson.parser.parseToJsonElement("\"$raw\"") as JsonPrimitive).content
+            }
+            val sb = StringBuilder(raw.length)
+            var i = 0
+            while (i < raw.length) {
+                val c = raw[i]
+                if (c == '\\' && i + 1 < raw.length) {
+                    when (val next = raw[i + 1]) {
+                        '"', '\\', '/' -> {
+                            sb.append(next)
+                            i += 2
+                            continue
+                        }
+                        'n' -> {
+                            sb.append('\n')
+                            i += 2
+                            continue
+                        }
+                        'r' -> {
+                            sb.append('\r')
+                            i += 2
+                            continue
+                        }
+                        't' -> {
+                            sb.append('\t')
+                            i += 2
+                            continue
+                        }
+                        'b' -> {
+                            sb.append('\b')
+                            i += 2
+                            continue
+                        }
+                        'f' -> {
+                            sb.append('\u000C')
+                            i += 2
+                            continue
+                        }
+                        'u' -> if (i + 5 < raw.length) {
+                            val code = raw.substring(i + 2, i + 6).toIntOrNull(16)
+                            if (code != null) {
+                                sb.append(code.toChar())
+                                i += 6
+                                continue
+                            }
+                        }
+                    }
+                }
+                sb.append(c)
+                i++
+            }
+            return sb.toString()
+        }
+
         internal fun parseCategoriesFromSsrHtml(html: String): List<LiveCategoryGroup> {
             if (html.isBlank()) return emptyList()
 
@@ -1495,11 +1531,7 @@ class DouyinExtractor internal constructor(
                     val arrStart = html.indexOf('[', escapedIdx + escapedMarker.length)
                     if (arrStart < 0) return emptyList()
                     val rawBalanced = extractBalancedBracketArray(html, arrStart) ?: return emptyList()
-                    rawBalanced
-                        .replace("""\" """, "\" ")
-                        .replace("""\"""", "\"")
-                        .replace("""\/""", "/")
-                        .replace("""\\""", "\\")
+                    unescapeJsStringFragment(rawBalanced)
                 }
                 else -> {
                     val plainIdx = html.indexOf(plainMarker)
@@ -1850,11 +1882,8 @@ class DouyinExtractor internal constructor(
             return ""
         }
 
-        private fun cleanPlainText(raw: String): String {
-            if (raw.isEmpty()) return ""
-            val stripped = HTML_TAG_STRIP_REGEX.replace(raw, "")
-            return NetworkClientFactory.htmlUnescape(stripped).trim()
-        }
+        private fun cleanPlainText(raw: String): String =
+            LiveTextUtils.stripHtmlAndUnescape(raw)
 
         private fun parseJsonString(elem: JsonElement?): String =
             (elem as? JsonPrimitive)?.content?.trim().orEmpty()
@@ -1866,6 +1895,6 @@ class DouyinExtractor internal constructor(
             (elem as? JsonPrimitive)?.content?.trim()?.toLongOrNull() ?: defaultValue
 
         private fun firstNonBlank(vararg values: String): String =
-            values.firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+            LiveTextUtils.firstNonBlank(*values)
     }
 }

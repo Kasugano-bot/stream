@@ -1,5 +1,6 @@
 package io.github.kasuganobot.stream.platform.kick
 
+import io.github.kasuganobot.stream.core.media.HlsPlaylistParser
 import io.github.kasuganobot.stream.core.model.StreamQuality
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -335,7 +336,8 @@ internal object KickHlsParser {
     }
 
     /**
-     * Codec priority: AV1 (`av01`) > HEVC (`hev1`/`hvc1`/`dvh1`/`dvhe`) > VP9 (`vp09`/`vp9`) > AVC (`avc1`/`avc3`) > unknown.
+     * Hardware-friendly codec priority at equal resolution/fps/source tier:
+     * HEVC (`hev1`/`hvc1`/`dvh1`/`dvhe`) > AVC (`avc1`/`avc3`) > AV1 (`av01`) > VP9 (`vp09`/`vp9`) > unknown.
      */
     internal fun computeCodecPriority(codecs: String): Int {
         if (codecs.isBlank()) return 0
@@ -343,9 +345,7 @@ internal object KickHlsParser {
         for (rawToken in codecs.split(',')) {
             val tok = rawToken.trim().lowercase(Locale.ROOT)
             val score = when {
-                tok.startsWith("av01") -> 400
-                tok.startsWith("hev") || tok.startsWith("hvc") || tok.startsWith("dvh") -> 300
-                tok.startsWith("vp09") || tok.startsWith("vp9") -> 200
+                tok.startsWith("hev") || tok.startsWith("hvc") || tok.startsWith("dvh") -> 400
                 tok.startsWith("avc") -> {
                     // Differentiate High@L5.1 (`640033`) > High@L4.2 (`64002a`) > Main (`4d401f`) when resolution/fps tie
                     val profileHex = tok.substringAfter('.', "").take(6)
@@ -354,8 +354,10 @@ internal object KickHlsParser {
                         profileHex.startsWith("4d", ignoreCase = true) -> 10
                         else -> 0
                     }
-                    100 + profileBonus
+                    300 + profileBonus
                 }
+                tok.startsWith("av01") -> 200
+                tok.startsWith("vp09") || tok.startsWith("vp9") -> 100
                 else -> 0
             }
             if (score > best) best = score
@@ -417,52 +419,6 @@ internal object KickHlsParser {
      * Quote-aware RFC 8216 attribute list parser supporting commas inside quoted strings
      * (e.g. `CODECS="avc1.64002A,mp4a.40.2"`).
      */
-    internal fun parseAttributeList(raw: String): Map<String, String> {
-        val result = LinkedHashMap<String, String>()
-        var i = 0
-        val n = raw.length
-        while (i < n) {
-            while (i < n && (raw[i] == ',' || raw[i].isWhitespace())) i++
-            if (i >= n) break
-
-            val eqIdx = raw.indexOf('=', i)
-            if (eqIdx <= i) break
-            val key = raw.substring(i, eqIdx).trim().uppercase(Locale.ROOT)
-            i = eqIdx + 1
-
-            val value: String
-            if (i < n && raw[i] == '"') {
-                i++ // skip opening quote
-                val sb = StringBuilder()
-                while (i < n) {
-                    val ch = raw[i]
-                    if (ch == '\\' && i + 1 < n) {
-                        sb.append(raw[i + 1])
-                        i += 2
-                    } else if (ch == '"') {
-                        i++ // skip closing quote
-                        break
-                    } else {
-                        sb.append(ch)
-                        i++
-                    }
-                }
-                value = sb.toString()
-                while (i < n && raw[i] != ',') i++
-            } else {
-                val commaIdx = raw.indexOf(',', i)
-                if (commaIdx < 0) {
-                    value = raw.substring(i).trim()
-                    i = n
-                } else {
-                    value = raw.substring(i, commaIdx).trim()
-                    i = commaIdx + 1
-                }
-            }
-            if (key.isNotEmpty()) {
-                result[key] = value
-            }
-        }
-        return result
-    }
+    internal fun parseAttributeList(raw: String): Map<String, String> =
+        HlsPlaylistParser.parseAttributeList(raw)
 }

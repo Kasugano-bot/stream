@@ -408,6 +408,14 @@ class DouyinUnitTest {
         assertEquals("王者荣耀", groups[0].children[1].name)
         assertEquals("1010045,1", groups[0].children[1].id)
 
+        // Nested escaped quotes (\\\") and trailing escaped backslashes (\\\\\") inside RSC payload must never corrupt JSON
+        val trickyEscapedHtml = """
+            <script>self.__next_f.push([1,"{\"categoryData\":[{\"partition\":{\"id_str\":\"103\",\"type\":4,\"title\":\"游戏\\\"S38\\\" C:\\\\\"},\"sub_partition\":[]}]}"])</script>
+        """.trimIndent()
+        val trickyGroups = DouyinExtractor.parseCategoriesFromSsrHtml(trickyEscapedHtml)
+        assertEquals(1, trickyGroups.size)
+        assertEquals("""游戏"S38" C:\""", trickyGroups[0].name)
+
         // Fallback category tree never crashes on empty/changed HTML
         val fallback = DouyinExtractor.buildFallbackCategoryGroups()
         assertTrue(fallback.isNotEmpty())

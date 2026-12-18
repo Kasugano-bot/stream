@@ -2,11 +2,14 @@ package io.github.kasuganobot.stream.player
 
 import android.net.Uri
 import androidx.annotation.OptIn
+import androidx.core.net.toUri
 import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
+import io.github.kasuganobot.stream.core.log.AppLog
+import io.github.kasuganobot.stream.core.log.LogSanitizer
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.PlayableStream
 import io.github.kasuganobot.stream.core.model.StreamFormat
@@ -21,6 +24,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import okhttp3.Call
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
 import okhttp3.Response
 import java.io.IOException
@@ -351,6 +355,11 @@ class SeamlessFlvRenewalDataSource(
             val completedPrefetch = takeCompletedPrefetchIfReady()
             if (completedPrefetch != null) {
                 switchToContinuation(active, completedPrefetch)
+                AppLog.i(
+                    "FlvRenewal",
+                    "Proactive FLV renewal spliced on ${completedPrefetch.stream.platform.id}/${completedPrefetch.stream.roomId} " +
+                        "(host=${hostOnly(completedPrefetch.candidates[completedPrefetch.candidateIndex].url)}, seg=${splicer.segmentIndex})"
+                )
                 continue
             }
 
@@ -582,6 +591,11 @@ class SeamlessFlvRenewalDataSource(
             }
             if (prefetched != null) {
                 switchToContinuation(failedUpstream, prefetched, notifyRecoveryStart = false)
+                AppLog.i(
+                    "FlvRenewal",
+                    "Completed in-flight FLV renewal after upstream EOF on ${prefetched.stream.platform.id}/${prefetched.stream.roomId} " +
+                        "(host=${hostOnly(prefetched.candidates[prefetched.candidateIndex].url)}, seg=${splicer.segmentIndex})"
+                )
                 return true
             }
         }
@@ -616,6 +630,12 @@ class SeamlessFlvRenewalDataSource(
             }
             if (failoverOpened != null) {
                 switchToContinuation(failedUpstream, failoverOpened, notifyRecoveryStart = false)
+                AppLog.i(
+                    "FlvRenewal",
+                    "Mid-stream FLV failover succeeded on ${failoverOpened.stream.platform.id}/${failoverOpened.stream.roomId} -> " +
+                        "candidate ${failoverOpened.candidateIndex + 1}/${failoverOpened.candidates.size} " +
+                        "(host=${hostOnly(failoverOpened.candidates[failoverOpened.candidateIndex].url)})"
+                )
                 return true
             }
         }
@@ -623,6 +643,13 @@ class SeamlessFlvRenewalDataSource(
         // 3. Call onRenewStream with bounded retries (up to MAX_RENEW_FAILURES)
         val renewer = onRenewStream
         if (renewer == null) {
+            if (!isCancelledOrInterrupted()) {
+                AppLog.w(
+                    "FlvRenewal",
+                    "FLV stream ended with no renewal callback on ${failedUpstream.stream.platform.id}/${failedUpstream.stream.roomId} " +
+                        "(host=${hostOnly(failedUpstream.candidates[failedUpstream.candidateIndex].url)})"
+                )
+            }
             inPlaceRecoveryActive?.set(false)
             return false
         }
@@ -663,11 +690,23 @@ class SeamlessFlvRenewalDataSource(
             }
             if (renewedUpstream != null) {
                 switchToContinuation(failedUpstream, renewedUpstream, notifyRecoveryStart = false)
+                AppLog.i(
+                    "FlvRenewal",
+                    "FLV stream renewed after upstream disconnect on ${renewedUpstream.stream.platform.id}/${renewedUpstream.stream.roomId} " +
+                        "(host=${hostOnly(renewedUpstream.candidates[renewedUpstream.candidateIndex].url)}, seg=${splicer.segmentIndex})"
+                )
                 return true
             }
             consecutiveRenewFailures += 1
         }
 
+        if (!isCancelledOrInterrupted()) {
+            AppLog.w(
+                "FlvRenewal",
+                "FLV stream recovery exhausted on ${failedUpstream.stream.platform.id}/${failedUpstream.stream.roomId} " +
+                    "(host=${hostOnly(failedUpstream.candidates[failedUpstream.candidateIndex].url)}, renewFailures=$consecutiveRenewFailures)"
+            )
+        }
         inPlaceRecoveryActive?.set(false)
         return false
     }
@@ -716,6 +755,13 @@ class SeamlessFlvRenewalDataSource(
                     val code = response.code
                     response.close()
                     lastError = IOException("HTTP $code from CDN candidate ${idx + 1}/${candidates.size}")
+                    if (idx + 1 < candidates.size && !isCancelledOrInterrupted()) {
+                        AppLog.w(
+                            "FlvRenewal",
+                            "FLV candidate ${idx + 1}/${candidates.size} returned HTTP $code on ${stream.platform.id}/${stream.roomId} " +
+                                "(host=${hostOnly(candidate.url)}); failing over"
+                        )
+                    }
                     continue
                 }
                 val body = response.body
@@ -726,7 +772,7 @@ class SeamlessFlvRenewalDataSource(
                     callJob = callJob,
                     response = response,
                     bodyStream = body.byteStream(),
-                    uri = runCatching { Uri.parse(candidate.url) }.getOrNull(),
+                    uri = runCatching { candidate.url.toUri() }.getOrNull(),
                     startedAtMs = elapsedClockMs(),
                     openedWallMs = clockMs()
                 ).also { handedOff = true }
@@ -741,9 +787,24 @@ class SeamlessFlvRenewalDataSource(
                     throw (e as? InterruptedIOException) ?: InterruptedIOException("Cancelled").apply { initCause(e) }
                 }
                 lastError = e
+                if (idx + 1 < candidates.size) {
+                    AppLog.w(
+                        "FlvRenewal",
+                        "FLV candidate ${idx + 1}/${candidates.size} failed on ${stream.platform.id}/${stream.roomId} " +
+                            "(host=${hostOnly(candidate.url)}, err=${e.javaClass.simpleName}); failing over"
+                    )
+                }
             } finally {
                 if (!handedOff) callJob.cancel()
             }
+        }
+        if (!isCancelledOrInterrupted()) {
+            val lastHost = candidates.lastOrNull()?.let { hostOnly(it.url) } ?: "-"
+            AppLog.w(
+                "FlvRenewal",
+                "All ${candidates.size - startIndex} FLV candidates exhausted on ${stream.platform.id}/${stream.roomId} " +
+                    "(lastHost=$lastHost, err=${LogSanitizer.sanitize(lastError?.message)})"
+            )
         }
         throw lastError ?: IOException("Unable to open live FLV stream from any candidate URL")
     }
@@ -763,6 +824,9 @@ class SeamlessFlvRenewalDataSource(
         internal val DEFAULT_MONOTONIC_CLOCK_MS: () -> Long = {
             (System.nanoTime() - MONOTONIC_ORIGIN_NANO) / 1_000_000L
         }
+
+        private fun hostOnly(url: String): String =
+            url.toHttpUrlOrNull()?.host ?: LogSanitizer.sanitizeUrl(url.substringBefore('?').substringBefore('#'))
 
         internal fun isAnonymousDouyuStream(stream: PlayableStream): Boolean {
             if (stream.platform != Platform.DOUYU) return false

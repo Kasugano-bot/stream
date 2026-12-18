@@ -100,13 +100,35 @@ internal fun isActiveRoomDestination(currentRoute: String?): Boolean =
 fun PureStreamRootApp(
     bridge: StreamUiBridge
 ) {
-    val preferences by bridge.preferences.collectAsState()
-    val followedRooms by bridge.followedRooms.collectAsState()
+    val themeConfigFlow = remember(bridge) {
+        bridge.preferences
+            .map { it.themeMode to it.dynamicColor }
+            .distinctUntilChanged()
+    }
+    val (themeMode, dynamicColor) = themeConfigFlow.collectAsState(
+        initial = remember(bridge) {
+            bridge.preferences.snapshotMapped { it.themeMode to it.dynamicColor }
+        }
+    ).value
+
+    val liveFollowedCountFlow = remember(bridge) {
+        bridge.followedRooms
+            .map { list -> list.count { it.status == LiveStatus.LIVE } }
+            .distinctUntilChanged()
+    }
+    val liveFollowedCount by liveFollowedCountFlow.collectAsState(
+        initial = remember(bridge) {
+            bridge.followedRooms.snapshotMapped { list -> list.count { it.status == LiveStatus.LIVE } }
+        }
+    )
+
     val isInPiPFlow = remember(bridge) {
         bridge.liveRoomState.map { it.isInPictureInPicture }.distinctUntilChanged()
     }
     val isInPictureInPicture by isInPiPFlow.collectAsState(
-        initial = bridge.liveRoomState.value.isInPictureInPicture
+        initial = remember(bridge) {
+            bridge.liveRoomState.snapshotMapped { it.isInPictureInPicture }
+        }
     )
     val updateState by bridge.updateState.collectAsState()
     val hasAuthAlertFlow = remember(bridge) {
@@ -117,8 +139,10 @@ fun PureStreamRootApp(
             .distinctUntilChanged()
     }
     val hasAuthAlert by hasAuthAlertFlow.collectAsState(
-        initial = Platform.loginSupportedEntries.any {
-            bridge.platformAuthHealth.value[it]?.hasExpiredAlert == true
+        initial = remember(bridge) {
+            bridge.platformAuthHealth.snapshotMapped { healthMap ->
+                Platform.loginSupportedEntries.any { healthMap[it]?.hasExpiredAlert == true }
+            }
         }
     )
 
@@ -130,7 +154,6 @@ fun PureStreamRootApp(
 
     val isInRoomRoute = isActiveRoomDestination(currentRoute)
     val isInSearchRoute = isActiveSearchDestination(currentRoute)
-    val liveFollowedCount = followedRooms.count { it.status == LiveStatus.LIVE }
     val hasUpdateBadge = updateState is UiUpdateState.Available || updateState is UiUpdateState.ReadyToInstall
 
     var wasInRoomRoute by remember { mutableStateOf(false) }
@@ -203,11 +226,11 @@ fun PureStreamRootApp(
     }
 
     PureStreamExpressiveTheme(
-        themeMode = preferences.themeMode,
-        dynamicColor = preferences.dynamicColor,
+        themeMode = themeMode,
+        dynamicColor = dynamicColor,
         forceDarkStatusBarIcons = if (isInRoomRoute) false else null
     ) {
-        val isAmoled = preferences.themeMode == ThemeModePreference.AMOLED
+        val isAmoled = themeMode == ThemeModePreference.AMOLED
         val navBarContainer = if (isAmoled) {
             Color.Black
         } else {

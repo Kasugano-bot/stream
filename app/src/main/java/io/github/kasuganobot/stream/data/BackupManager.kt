@@ -8,6 +8,7 @@ import io.github.kasuganobot.stream.core.model.FollowGroup
 import io.github.kasuganobot.stream.core.model.FollowGroups
 import io.github.kasuganobot.stream.core.model.LiveCategory
 import io.github.kasuganobot.stream.core.model.LiveRoom
+import io.github.kasuganobot.stream.core.network.runCatchingCancellable
 import java.io.Reader
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -59,10 +60,10 @@ class BackupManager(
     }
 
     suspend fun importBackupJson(jsonString: String, merge: Boolean = false): Result<Int> =
-        runCatching { prepareBackupJson(jsonString) }.fold(
-            onSuccess = { restore(it, merge) },
-            onFailure = { Result.failure(it) }
-        )
+        runCatchingCancellable {
+            val preview = prepareBackupJson(jsonString)
+            restore(preview, merge).getOrThrow()
+        }
 
     /** Validate before displaying the confirmation, and never reopen a potentially changed URI. */
     internal fun prepareBackupJson(jsonString: String): BackupPreview {
@@ -108,7 +109,7 @@ class BackupManager(
         )
     }
 
-    suspend fun restore(preview: BackupPreview, merge: Boolean): Result<Int> = runCatching {
+    suspend fun restore(preview: BackupPreview, merge: Boolean): Result<Int> = runCatchingCancellable {
         prefsRepo.awaitLoaded()
         libraryRepo.awaitLoaded()
         // Check the combined limits before the first write. A rejected import leaves the library intact.
@@ -152,7 +153,7 @@ class BackupManager(
     }
 
     suspend fun exportToUri(context: Context, uri: Uri): Result<Unit> = withContext(Dispatchers.IO) {
-        runCatching {
+        runCatchingCancellable {
             val jsonBytes = exportBackupJson().toByteArray(Charsets.UTF_8)
             val output = context.contentResolver.openOutputStream(uri, "wt")
                 ?: context.contentResolver.openOutputStream(uri)
@@ -165,7 +166,7 @@ class BackupManager(
     }
 
     suspend fun previewFromUri(context: Context, uri: Uri): Result<BackupPreview> = withContext(Dispatchers.IO) {
-        runCatching {
+        runCatchingCancellable {
             val input = context.contentResolver.openInputStream(uri) ?: error("无法读取所选备份文件")
             val text = input.bufferedReader(Charsets.UTF_8).use { readBounded(it) }
             prepareBackupJson(text)

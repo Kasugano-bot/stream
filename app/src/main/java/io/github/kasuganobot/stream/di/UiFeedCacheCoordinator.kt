@@ -1,0 +1,430 @@
+package io.github.kasuganobot.stream.di
+
+import io.github.kasuganobot.stream.core.model.LiveCategory
+import io.github.kasuganobot.stream.core.model.LiveCategoryGroup
+import io.github.kasuganobot.stream.core.model.LiveRoom
+import io.github.kasuganobot.stream.core.model.Platform
+import java.io.IOException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+
+/**
+ * Bounded, thread-safe in-memory feed & category TTL caches with single-flight [Deferred] coalescing,
+ * `onTrimMemory` / cookie-change invalidation, and automatic followed-rooms refresh throttling.
+ */
+internal class UiFeedCacheCoordinator(
+    private val scope: CoroutineScope,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val clockMs: () -> Long
+) {
+    private data class TimedEntry<T>(
+        val value: T,
+        val cachedAtMs: Long
+    )
+
+    private val cacheLock = Any()
+    private var globalEpoch: Long = 0L
+    private var anyPlatformEpoch: Long = 0L
+    private val platformEpochs = HashMap<Platform, Long>()
+
+    private val explorePage1Cache = HashMap<Platform?, TimedEntry<List<LiveRoom>>>()
+    private val inFlightExplorePage1 = HashMap<Platform?, Deferred<Result<List<LiveRoom>>>>()
+
+    private val categoriesCache = HashMap<Platform, TimedEntry<List<LiveCategoryGroup>>>()
+    private val inFlightCategories = HashMap<Platform, Deferred<Result<List<LiveCategoryGroup>>>>()
+
+    private val categoryRoomsPage1Cache = object : LinkedHashMap<Pair<Platform, String>, TimedEntry<List<LiveRoom>>>(
+        16,
+        0.75f,
+        true
+    ) {
+        override fun removeEldestEntry(
+            eldest: MutableMap.MutableEntry<Pair<Platform, String>, TimedEntry<List<LiveRoom>>>?
+        ): Boolean = size > RealStreamUiBridge.MAX_CATEGORY_ROOMS_CACHE_ENTRIES
+    }
+    private val inFlightCategoryRoomsPage1 =
+        HashMap<Pair<Platform, String>, Deferred<Result<List<LiveRoom>>>>()
+
+    private val followedRefreshLock = Any()
+    private var inFlightFollowedRefresh: Deferred<Result<List<LiveRoom>>>? = null
+
+    @Volatile
+    var lastFollowedRefreshCompletedAtMs: Long = 0L
+        private set
+
+    private val silentUpdateLock = Any()
+    private var lastSilentUpdateKey: String = ""
+    private var lastSilentUpdateAtMs: Long = 0L
+
+    private fun currentEpochFor(platform: Platform?): Pair<Long, Long> {
+        val g = globalEpoch
+        val p = if (platform != null) (platformEpochs[platform] ?: 0L) else anyPlatformEpoch
+        return g to p
+    }
+
+    private fun isSameEpoch(platform: Platform?, snapshot: Pair<Long, Long>): Boolean {
+        if (globalEpoch != snapshot.first) return false
+        val currentPlatformEpoch =
+            if (platform != null) (platformEpochs[platform] ?: 0L) else anyPlatformEpoch
+        return currentPlatformEpoch == snapshot.second
+    }
+
+    fun cancelNonCriticalInFlightRefreshes() {
+        val toCancel = ArrayList<Deferred<*>>()
+        synchronized(cacheLock) {
+            toCancel.addAll(inFlightExplorePage1.values)
+            inFlightExplorePage1.clear()
+            toCancel.addAll(inFlightCategories.values)
+            inFlightCategories.clear()
+            toCancel.addAll(inFlightCategoryRoomsPage1.values)
+            inFlightCategoryRoomsPage1.clear()
+        }
+        synchronized(followedRefreshLock) {
+            inFlightFollowedRefresh?.let { toCancel.add(it) }
+            inFlightFollowedRefresh = null
+        }
+        for (job in toCancel) {
+            job.cancel()
+        }
+    }
+
+    fun clearAll() {
+        synchronized(cacheLock) {
+            globalEpoch += 1L
+            anyPlatformEpoch += 1L
+            explorePage1Cache.clear()
+            inFlightExplorePage1.clear()
+            categoriesCache.clear()
+            inFlightCategories.clear()
+            categoryRoomsPage1Cache.clear()
+            inFlightCategoryRoomsPage1.clear()
+        }
+    }
+
+    fun invalidatePlatform(platform: Platform) {
+        synchronized(cacheLock) {
+            platformEpochs[platform] = (platformEpochs[platform] ?: 0L) + 1L
+            anyPlatformEpoch += 1L
+            explorePage1Cache.remove(platform)
+            explorePage1Cache.remove(null)
+            inFlightExplorePage1.remove(platform)
+            inFlightExplorePage1.remove(null)
+            categoriesCache.remove(platform)
+            inFlightCategories.remove(platform)
+            val iter = categoryRoomsPage1Cache.entries.iterator()
+            while (iter.hasNext()) {
+                if (iter.next().key.first == platform) {
+                    iter.remove()
+                }
+            }
+            val inFlightIter = inFlightCategoryRoomsPage1.entries.iterator()
+            while (inFlightIter.hasNext()) {
+                if (inFlightIter.next().key.first == platform) {
+                    inFlightIter.remove()
+                }
+            }
+        }
+    }
+
+    suspend fun loadExploreRooms(
+        platform: Platform?,
+        page: Int,
+        forceRefresh: Boolean,
+        annotator: (List<LiveRoom>) -> List<LiveRoom>,
+        fetcher: suspend () -> Result<List<LiveRoom>>
+    ): Result<List<LiveRoom>> {
+        if (page != 1) {
+            return withContext(ioDispatcher) {
+                fetcher().map(annotator)
+            }
+        }
+
+        val deferred: Deferred<Result<List<LiveRoom>>> = synchronized(cacheLock) {
+            val now = clockMs()
+            if (!forceRefresh) {
+                val cached = explorePage1Cache[platform]
+                if (cached != null && (now - cached.cachedAtMs) in 0 until RealStreamUiBridge.EXPLORE_CACHE_TTL_MS) {
+                    return Result.success(annotator(cached.value))
+                }
+                val existing = inFlightExplorePage1[platform]
+                if (existing != null && existing.isActive) {
+                    existing
+                } else {
+                    startExplorePage1FetchLocked(platform, fetcher)
+                }
+            } else {
+                startExplorePage1FetchLocked(platform, fetcher)
+            }
+        }
+
+        return try {
+            deferred.await().map(annotator)
+        } catch (ce: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            Result.failure(IOException("已切至后台，已中断列表加载", ce))
+        }
+    }
+
+    private fun startExplorePage1FetchLocked(
+        platform: Platform?,
+        fetcher: suspend () -> Result<List<LiveRoom>>
+    ): Deferred<Result<List<LiveRoom>>> {
+        val epochSnapshot = currentEpochFor(platform)
+        lateinit var created: Deferred<Result<List<LiveRoom>>>
+        created = scope.async(ioDispatcher) {
+            try {
+                val res = try {
+                    fetcher()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    Result.failure(e)
+                }
+                val rooms = res.getOrNull()
+                if (!rooms.isNullOrEmpty()) {
+                    synchronized(cacheLock) {
+                        if (isSameEpoch(platform, epochSnapshot)) {
+                            explorePage1Cache[platform] = TimedEntry(rooms, clockMs())
+                        }
+                    }
+                }
+                res
+            } finally {
+                synchronized(cacheLock) {
+                    if (inFlightExplorePage1[platform] === created) {
+                        inFlightExplorePage1.remove(platform)
+                    }
+                }
+            }
+        }
+        inFlightExplorePage1[platform] = created
+        return created
+    }
+
+    suspend fun loadCategories(
+        platform: Platform,
+        forceRefresh: Boolean,
+        fetcher: suspend () -> Result<List<LiveCategoryGroup>>
+    ): Result<List<LiveCategoryGroup>> {
+        val deferred: Deferred<Result<List<LiveCategoryGroup>>> = synchronized(cacheLock) {
+            val now = clockMs()
+            if (!forceRefresh) {
+                val cached = categoriesCache[platform]
+                if (cached != null && (now - cached.cachedAtMs) in 0 until RealStreamUiBridge.CATEGORIES_CACHE_TTL_MS) {
+                    return Result.success(cached.value)
+                }
+                val existing = inFlightCategories[platform]
+                if (existing != null && existing.isActive) {
+                    existing
+                } else {
+                    startCategoriesFetchLocked(platform, fetcher)
+                }
+            } else {
+                startCategoriesFetchLocked(platform, fetcher)
+            }
+        }
+        return try {
+            deferred.await()
+        } catch (ce: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            Result.failure(IOException("已切至后台，已中断分区加载", ce))
+        }
+    }
+
+    private fun startCategoriesFetchLocked(
+        platform: Platform,
+        fetcher: suspend () -> Result<List<LiveCategoryGroup>>
+    ): Deferred<Result<List<LiveCategoryGroup>>> {
+        val epochSnapshot = currentEpochFor(platform)
+        lateinit var created: Deferred<Result<List<LiveCategoryGroup>>>
+        created = scope.async(ioDispatcher) {
+            try {
+                val res = try {
+                    fetcher()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    Result.failure(e)
+                }
+                val groups = res.getOrNull()
+                if (!groups.isNullOrEmpty()) {
+                    synchronized(cacheLock) {
+                        if (isSameEpoch(platform, epochSnapshot)) {
+                            categoriesCache[platform] = TimedEntry(groups, clockMs())
+                        }
+                    }
+                }
+                res
+            } finally {
+                synchronized(cacheLock) {
+                    if (inFlightCategories[platform] === created) {
+                        inFlightCategories.remove(platform)
+                    }
+                }
+            }
+        }
+        inFlightCategories[platform] = created
+        return created
+    }
+
+    suspend fun loadCategoryRooms(
+        category: LiveCategory,
+        page: Int,
+        forceRefresh: Boolean,
+        annotator: (List<LiveRoom>) -> List<LiveRoom>,
+        fetcher: suspend () -> Result<List<LiveRoom>>
+    ): Result<List<LiveRoom>> {
+        if (page != 1) {
+            return withContext(ioDispatcher) {
+                fetcher().map(annotator)
+            }
+        }
+
+        val key = category.platform to category.uniqueKey
+        val deferred: Deferred<Result<List<LiveRoom>>> = synchronized(cacheLock) {
+            val now = clockMs()
+            if (!forceRefresh) {
+                val cached = categoryRoomsPage1Cache[key]
+                if (cached != null && (now - cached.cachedAtMs) in 0 until RealStreamUiBridge.EXPLORE_CACHE_TTL_MS) {
+                    return Result.success(annotator(cached.value))
+                }
+                val existing = inFlightCategoryRoomsPage1[key]
+                if (existing != null && existing.isActive) {
+                    existing
+                } else {
+                    startCategoryRoomsPage1FetchLocked(key, fetcher)
+                }
+            } else {
+                startCategoryRoomsPage1FetchLocked(key, fetcher)
+            }
+        }
+        return try {
+            deferred.await().map(annotator)
+        } catch (ce: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            Result.failure(IOException("已切至后台，已中断分区房间加载", ce))
+        }
+    }
+
+    private fun startCategoryRoomsPage1FetchLocked(
+        key: Pair<Platform, String>,
+        fetcher: suspend () -> Result<List<LiveRoom>>
+    ): Deferred<Result<List<LiveRoom>>> {
+        val epochSnapshot = currentEpochFor(key.first)
+        lateinit var created: Deferred<Result<List<LiveRoom>>>
+        created = scope.async(ioDispatcher) {
+            try {
+                val res = try {
+                    fetcher()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    Result.failure(e)
+                }
+                val rooms = res.getOrNull()
+                if (!rooms.isNullOrEmpty()) {
+                    synchronized(cacheLock) {
+                        if (isSameEpoch(key.first, epochSnapshot)) {
+                            categoryRoomsPage1Cache[key] = TimedEntry(rooms, clockMs())
+                        }
+                    }
+                }
+                res
+            } finally {
+                synchronized(cacheLock) {
+                    if (inFlightCategoryRoomsPage1[key] === created) {
+                        inFlightCategoryRoomsPage1.remove(key)
+                    }
+                }
+            }
+        }
+        inFlightCategoryRoomsPage1[key] = created
+        return created
+    }
+
+    fun markFollowedRefreshCompletedNow() {
+        synchronized(followedRefreshLock) {
+            lastFollowedRefreshCompletedAtMs = clockMs()
+        }
+    }
+
+    suspend fun refreshFollowedRooms(
+        force: Boolean,
+        currentFollowedProvider: () -> List<LiveRoom>,
+        fetcher: suspend () -> Result<List<LiveRoom>>
+    ): Result<List<LiveRoom>> {
+        val deferred: Deferred<Result<List<LiveRoom>>> = synchronized(followedRefreshLock) {
+            val active = inFlightFollowedRefresh
+            if (active != null && active.isActive) {
+                active
+            } else {
+                val now = clockMs()
+                val lastDone = lastFollowedRefreshCompletedAtMs
+                if (!force &&
+                    lastDone > 0L &&
+                    (now - lastDone) in 0 until RealStreamUiBridge.MIN_AUTO_FOLLOWED_REFRESH_GAP_MS
+                ) {
+                    CompletableDeferred(Result.success(currentFollowedProvider()))
+                } else {
+                    lateinit var created: Deferred<Result<LiveRoomList>>
+                    created = scope.async(ioDispatcher) {
+                        var completedNormally = false
+                        try {
+                            val res = try {
+                                fetcher()
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (e: Exception) {
+                                Result.failure(e)
+                            }
+                            completedNormally = true
+                            res
+                        } finally {
+                            synchronized(followedRefreshLock) {
+                                if (completedNormally) {
+                                    lastFollowedRefreshCompletedAtMs = clockMs()
+                                }
+                                if (inFlightFollowedRefresh === created) {
+                                    inFlightFollowedRefresh = null
+                                }
+                            }
+                        }
+                    }
+                    inFlightFollowedRefresh = created
+                    created
+                }
+            }
+        }
+        return try {
+            deferred.await()
+        } catch (ce: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            Result.success(currentFollowedProvider())
+        }
+    }
+
+    fun tryAcquireSilentUpdateCheckSlot(repoAndTokenKey: String): Boolean =
+        synchronized(silentUpdateLock) {
+            val now = clockMs()
+            if (repoAndTokenKey == lastSilentUpdateKey &&
+                lastSilentUpdateAtMs > 0L &&
+                (now - lastSilentUpdateAtMs) in 0 until RealStreamUiBridge.SILENT_UPDATE_CHECK_COOLDOWN_MS
+            ) {
+                false
+            } else {
+                lastSilentUpdateKey = repoAndTokenKey
+                lastSilentUpdateAtMs = now
+                true
+            }
+        }
+}
+
+private typealias LiveRoomList = List<LiveRoom>

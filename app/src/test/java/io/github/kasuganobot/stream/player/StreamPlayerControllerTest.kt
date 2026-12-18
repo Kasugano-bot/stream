@@ -30,8 +30,10 @@ import io.github.kasuganobot.stream.core.model.StreamFormat
 import io.github.kasuganobot.stream.core.model.StreamLine
 import io.github.kasuganobot.stream.core.model.StreamQuality
 import io.github.kasuganobot.stream.player.diagnostics.HlsLoadListener
+import java.io.IOException
 import java.lang.reflect.Proxy
 import sun.misc.Unsafe
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -3377,6 +3379,143 @@ class StreamPlayerControllerTest {
             runCurrent()
             assertEquals(1.0f, controller.activePlaybackSpeed.value, 0.001f)
             assertEquals(PlaybackParameters.DEFAULT, player.playbackParameters)
+        } finally {
+            controller.release()
+        }
+    }
+
+    @Test
+    fun `isNetworkOrIoPlaybackError returns false for non-IO audio container and decoder errors and true for 2xxx or IOException causes`() = runTest {
+        // 1. Non-IO / non-2xxx errors without an IOException cause MUST return false
+        val audioInitError = PlaybackException(
+            "AudioTrack init failed",
+            IllegalStateException("AudioTrack state=0"),
+            PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED
+        )
+        val audioWriteError = PlaybackException(
+            "AudioTrack write failed",
+            null,
+            PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED
+        )
+        val malformedContainerNoIo = PlaybackException(
+            "Malformed container",
+            IllegalArgumentException("bad box size"),
+            PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED
+        )
+        val unspecifiedError = PlaybackException(
+            "Unexpected runtime error",
+            RuntimeException("boom"),
+            PlaybackException.ERROR_CODE_UNSPECIFIED
+        )
+        assertFalse(StreamPlayerController.isNetworkOrIoPlaybackError(audioInitError))
+        assertFalse(StreamPlayerController.isNetworkOrIoPlaybackError(audioWriteError))
+        assertFalse(StreamPlayerController.isNetworkOrIoPlaybackError(malformedContainerNoIo))
+        assertFalse(StreamPlayerController.isNetworkOrIoPlaybackError(unspecifiedError))
+
+        // 2. 2000..2999 IO error codes and nested IOException causes MUST return true
+        val badHttpStatus = PlaybackException(
+            "HTTP 403",
+            null,
+            PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS
+        )
+        val netTimeout = PlaybackException(
+            "Network timeout",
+            null,
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT
+        )
+        val ioCausedParseError = PlaybackException(
+            "Truncated container",
+            IllegalStateException("parse aborted", IOException("unexpected EOF")),
+            PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED
+        )
+        assertTrue(StreamPlayerController.isNetworkOrIoPlaybackError(badHttpStatus))
+        assertTrue(StreamPlayerController.isNetworkOrIoPlaybackError(netTimeout))
+        assertTrue(StreamPlayerController.isNetworkOrIoPlaybackError(ioCausedParseError))
+
+        // 3. Decoder errors MUST return false (handled by hardware->software fallback path)
+        val decoderInitError = PlaybackException(
+            "Decoder init failed",
+            IOException("codec resource error"),
+            PlaybackException.ERROR_CODE_DECODER_INIT_FAILED
+        )
+        val decodingFailedError = PlaybackException(
+            "Decoding failed",
+            null,
+            PlaybackException.ERROR_CODE_DECODING_FAILED
+        )
+        assertFalse(StreamPlayerController.isNetworkOrIoPlaybackError(decoderInitError))
+        assertFalse(StreamPlayerController.isNetworkOrIoPlaybackError(decodingFailedError))
+
+        // 4. End-to-end controller check: AudioTrack init failure surfaces playerError immediately
+        //    instead of entering the 5-attempt network/IO renewal loop
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val createdPlayers = ArrayList<FakeExoPlayerHandle>()
+        var renewCalls = 0
+        val controller = StreamPlayerController(
+            context = ContextWrapper(null),
+            callFactory = dummyCallFactory,
+            mainDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            exoPlayerFactory = { mode ->
+                FakeExoPlayerHandle(mode).also { createdPlayers.add(it) }.proxy
+            },
+            mediaSourceBuilder = { _, _ -> fakeMediaSource() }
+        )
+        try {
+            val stream = sampleStream(url = "https://example.com/live/audio_err.flv")
+            controller.playStream(stream, onRenewStream = {
+                renewCalls += 1
+                stream.copy(url = "https://example.com/live/should_not_renew.flv")
+            })
+            createdPlayers.single().listeners.single().onPlayerError(audioInitError)
+            advanceUntilIdle()
+
+            assertEquals("Non-IO audio error must not trigger stream renewal loop", 0, renewCalls)
+            assertNotNull(controller.playerError.value)
+        } finally {
+            controller.release()
+        }
+    }
+
+    @Test
+    fun `reload propagates CancellationException from onRenewStream without falling back to stale URL`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val createdPlayers = ArrayList<FakeExoPlayerHandle>()
+        val preparedUrls = ArrayList<String>()
+
+        val controller = StreamPlayerController(
+            context = ContextWrapper(null),
+            callFactory = dummyCallFactory,
+            mainDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            exoPlayerFactory = { mode ->
+                FakeExoPlayerHandle(mode).also { createdPlayers.add(it) }.proxy
+            },
+            mediaSourceBuilder = { candidate, _ ->
+                preparedUrls.add(candidate.url)
+                fakeMediaSource()
+            }
+        )
+
+        try {
+            val initial = sampleStream(url = "https://example.com/live/stale_initial.flv")
+            controller.playStream(
+                stream = initial,
+                onRenewStream = {
+                    throw CancellationException("Renewal cancelled")
+                }
+            )
+            assertEquals(listOf("https://example.com/live/stale_initial.flv"), preparedUrls)
+
+            controller.reload()
+            advanceUntilIdle()
+
+            assertEquals(
+                "Cancelled renewal must NOT fall back to re-preparing stale initial URL",
+                listOf("https://example.com/live/stale_initial.flv"),
+                preparedUrls
+            )
+            assertEquals(1, createdPlayers.single().prepareCount)
         } finally {
             controller.release()
         }

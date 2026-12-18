@@ -1,7 +1,6 @@
 package io.github.kasuganobot.stream.ui.webview
 
 import android.annotation.SuppressLint
-import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
@@ -25,6 +24,10 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
+import androidx.core.graphics.toColorInt
+import io.github.kasuganobot.stream.R
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.ui.screens.PlatformWebLoginHelper
 
@@ -33,8 +36,10 @@ import io.github.kasuganobot.stream.ui.screens.PlatformWebLoginHelper
  *
  * Hosts Chromium WebView completely outside the main player process so 40–90 MiB of Blink/V8/Skia
  * native memory never contaminates the main process and is reclaimed immediately upon completion.
+ * Uses AndroidX [OnBackPressedCallback] so Android 16/17 predictive back gestures properly navigate
+ * back within multi-step login pages instead of prematurely dismissing the Activity.
  */
-class WebViewLoginActivity : Activity() {
+class WebViewLoginActivity : ComponentActivity() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var platform: Platform = Platform.BILIBILI
     private var loginUrl: String = ""
@@ -70,17 +75,32 @@ class WebViewLoginActivity : Activity() {
             return
         }
 
+        onBackPressedDispatcher.addCallback(
+            this,
+            object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    val wv = webView
+                    if (wv != null && wv.canGoBack()) {
+                        wv.goBack()
+                        return
+                    }
+                    setResult(RESULT_CANCELED)
+                    finish()
+                }
+            }
+        )
+
         loginUrl = PlatformWebLoginHelper.loginUrlFor(platform)
         probeUrls = PlatformWebLoginHelper.cookieProbeUrlsFor(platform)
         currentUrl = loginUrl
 
         val isDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
             Configuration.UI_MODE_NIGHT_YES
-        val bgColor = if (isDark) Color.parseColor("#121316") else Color.parseColor("#FAFBFD")
-        val barColor = if (isDark) Color.parseColor("#1C1E24") else Color.parseColor("#FFFFFF")
-        val textColor = if (isDark) Color.parseColor("#ECEEF2") else Color.parseColor("#181A1F")
-        val subTextColor = if (isDark) Color.parseColor("#A8B0BC") else Color.parseColor("#5C6470")
-        val accentColor = Color.parseColor("#2563EB")
+        val bgColor = if (isDark) "#121316".toColorInt() else "#FAFBFD".toColorInt()
+        val barColor = if (isDark) "#1C1E24".toColorInt() else "#FFFFFF".toColorInt()
+        val textColor = if (isDark) "#ECEEF2".toColorInt() else "#181A1F".toColorInt()
+        val subTextColor = if (isDark) "#A8B0BC".toColorInt() else "#5C6470".toColorInt()
+        val accentColor = "#2563EB".toColorInt()
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -100,7 +120,7 @@ class WebViewLoginActivity : Activity() {
         }
 
         val closeBtn = Button(this).apply {
-            text = "关闭"
+            setText(R.string.webview_login_close)
             setTextColor(textColor)
             setBackgroundColor(Color.TRANSPARENT)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
@@ -111,7 +131,7 @@ class WebViewLoginActivity : Activity() {
         }
 
         val titleView = TextView(this).apply {
-            text = "${platform.displayName} · 安全网页登录"
+            text = getString(R.string.webview_login_title, platform.displayName)
             setTextColor(textColor)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             setTypeface(typeface, Typeface.BOLD)
@@ -122,7 +142,7 @@ class WebViewLoginActivity : Activity() {
         }
 
         val actionBtn = Button(this).apply {
-            text = "提取 Cookie"
+            setText(R.string.webview_login_extract_cookie)
             setTextColor(Color.WHITE)
             setBackgroundColor(accentColor)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
@@ -181,7 +201,7 @@ class WebViewLoginActivity : Activity() {
                 setSupportZoom(true)
                 builtInZoomControls = true
                 displayZoomControls = false
-                mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                 userAgentString = PlatformWebLoginHelper.userAgentFor(platform)
             }
 
@@ -231,7 +251,9 @@ class WebViewLoginActivity : Activity() {
         }
         val merged = PlatformWebLoginHelper.mergeCookieStrings(rawList)
         val detected = PlatformWebLoginHelper.hasAuthenticatedToken(platform, merged)
-        extractButton?.text = if (detected) "保存已检测登录态" else "提取 Cookie"
+        extractButton?.setText(
+            if (detected) R.string.webview_login_save_detected else R.string.webview_login_extract_cookie
+        )
         return merged
     }
 
@@ -261,17 +283,6 @@ class WebViewLoginActivity : Activity() {
         finish()
     }
 
-    @Deprecated("Deprecated in Java")
-    override fun onBackPressed() {
-        val wv = webView
-        if (wv != null && wv.canGoBack()) {
-            wv.goBack()
-            return
-        }
-        setResult(RESULT_CANCELED)
-        finish()
-    }
-
     override fun onDestroy() {
         mainHandler.removeCallbacksAndMessages(null)
         val wv = webView
@@ -293,9 +304,9 @@ class WebViewLoginActivity : Activity() {
         ).toInt()
 
     companion object {
+        private const val COOKIE_POLL_INTERVAL_MS = 1_200L
         const val EXTRA_PLATFORM_ID = "extra_platform_id"
         const val EXTRA_CAPTURED_COOKIE = "extra_captured_cookie"
-        private const val COOKIE_POLL_INTERVAL_MS = 1_200L
 
         fun createIntent(context: Context, platform: Platform): Intent =
             Intent(context, WebViewLoginActivity::class.java).apply {

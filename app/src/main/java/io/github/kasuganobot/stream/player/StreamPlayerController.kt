@@ -5,7 +5,6 @@ import android.media.MediaCodec
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
-import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -13,6 +12,7 @@ import android.view.SurfaceView
 import android.view.TextureView
 import android.view.View
 import androidx.annotation.OptIn
+import androidx.core.net.toUri
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.Format
@@ -34,15 +34,18 @@ import androidx.media3.exoplayer.DefaultLivePlaybackSpeedControl
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.hls.HlsManifest
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.mediacodec.MediaCodecRenderer
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.exoplayer.text.TextOutput
 import androidx.media3.exoplayer.upstream.DefaultAllocator
 import androidx.media3.exoplayer.video.VideoFrameMetadataListener
 import androidx.media3.extractor.ExtractorsFactory
+import androidx.media3.extractor.flv.FlvExtractor
 import io.github.kasuganobot.stream.core.log.AppLog
 import io.github.kasuganobot.stream.core.model.DecodeMode
 import io.github.kasuganobot.stream.core.model.LiveRoom
@@ -52,6 +55,7 @@ import io.github.kasuganobot.stream.core.model.StreamCandidateUrl
 import io.github.kasuganobot.stream.core.model.StreamFormat
 import io.github.kasuganobot.stream.core.model.VideoAspectMode
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.network.runCatchingCancellable
 import io.github.kasuganobot.stream.core.platform.FlvStreamTapListener
 import io.github.kasuganobot.stream.core.platform.FlvTapAttachment
 import io.github.kasuganobot.stream.core.platform.FlvTapBootstrap
@@ -319,8 +323,6 @@ class StreamPlayerController internal constructor(
     private data class StallRefresh(val job: Job, val type: StallType)
     private var stallRefresh: StallRefresh? = null
     private val stallRefreshInFlight get() = stallRefresh != null
-    private var currentVolume: Float = 1.0f
-    private var isMuted: Boolean = false
     @Volatile
     private var released: Boolean = false
 
@@ -812,7 +814,7 @@ class StreamPlayerController internal constructor(
      * Registers a default [ConnectivityManager.NetworkCallback] when a system [ConnectivityManager]
      * is available (no-op in pure JVM unit tests where `Context` has no system services).
      */
-    fun registerNetworkCallbackIfAvailable() {
+    private fun registerNetworkCallbackIfAvailable() {
         if (released || registeredNetworkCallback != null) return
         try {
             val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
@@ -1139,7 +1141,7 @@ class StreamPlayerController internal constructor(
             _playerError.value = null
             pendingAsyncPlayJob = controllerScope.launch {
                 val fresh = withContext(ioDispatcher) {
-                    runCatching { renewer.invoke() }.getOrNull()
+                    runCatchingCancellable { renewer.invoke() }.getOrNull()
                 }
                 if (released || playbackGeneration.get() != gen || !userWantsPlay) return@launch
                 pendingAsyncPlayJob = null
@@ -1215,7 +1217,7 @@ class StreamPlayerController internal constructor(
             pendingAsyncPlayJob = controllerScope.launch {
                 try {
                     val fresh = withContext(ioDispatcher) {
-                        runCatching { renewer.invoke() }.getOrNull()
+                        runCatchingCancellable { renewer.invoke() }.getOrNull()
                     }
                     if (released || playbackGeneration.get() != gen || !userWantsPlay) {
                         return@launch
@@ -1470,14 +1472,6 @@ class StreamPlayerController internal constructor(
         prepareCurrentCandidate(stream)
     }
 
-    fun toggleDecodeMode() {
-        val next = when (_decodeMode.value) {
-            DecodeMode.HARDWARE_DEFAULT -> DecodeMode.SOFTWARE_ONLY
-            DecodeMode.SOFTWARE_ONLY -> DecodeMode.HARDWARE_DEFAULT
-        }
-        setDecodeMode(next)
-    }
-
     /** Stop or restore decoding while keeping the live source, audio focus and recording tap intact. */
     internal fun setVideoTrackDisabled(disabled: Boolean) {
         if (released || disabled == _videoTrackDisabled.value) return
@@ -1507,18 +1501,6 @@ class StreamPlayerController internal constructor(
     /** Applies [VideoAspectMode] instantaneously without rebuffering or restarting the stream. */
     fun setAspectMode(mode: VideoAspectMode) {
         _aspectMode.value = mode
-    }
-
-    fun setVolume(volume: Float) {
-        currentVolume = volume.coerceIn(0f, 1f)
-        if (!isMuted) {
-            _exoPlayer.value?.volume = currentVolume
-        }
-    }
-
-    fun setMuted(muted: Boolean) {
-        isMuted = muted
-        _exoPlayer.value?.volume = if (muted) 0f else currentVolume
     }
 
     /**
@@ -1734,16 +1716,46 @@ class StreamPlayerController internal constructor(
         codecSelector.mode = mode
         exoPlayerFactory?.let { factory ->
             return factory(mode).also { exo ->
-                exo.volume = if (isMuted) 0f else currentVolume
                 exo.addListener(playerListener)
                 exo.addAnalyticsListener(analyticsListener)
                 exo.setVideoFrameMetadataListener(videoFrameMetadataListener)
                 attachActiveVideoView(exo)
             }
         }
-        val renderersFactory = DefaultRenderersFactory(appContext)
+        // PureStream renders its own 120Hz Compose danmaku and never displays ExoPlayer subtitle,
+        // image, or camera-motion tracks: omit those renderers so R8 strips them from classes.dex.
+        val renderersFactory = object : DefaultRenderersFactory(appContext) {
+            override fun buildTextRenderers(
+                context: Context,
+                output: TextOutput,
+                outputLooper: Looper,
+                extensionRendererMode: Int,
+                out: ArrayList<Renderer>
+            ) = Unit
+
+            override fun buildImageRenderers(
+                context: Context,
+                out: ArrayList<Renderer>
+            ) = Unit
+
+            @Suppress("OVERRIDE_DEPRECATION")
+            override fun buildImageRenderers(out: ArrayList<Renderer>) = Unit
+
+            override fun buildCameraMotionRenderers(
+                context: Context,
+                extensionRendererMode: Int,
+                out: ArrayList<Renderer>
+            ) = Unit
+        }
             .setMediaCodecSelector(codecSelector)
             .setEnableDecoderFallback(true)
+
+        // Pass an explicit FLV-only MediaSource.Factory so ExoPlayer.Builder never instantiates
+        // DefaultMediaSourceFactory -> DefaultExtractorsFactory (which drags MKV/AVI/OGG/WAV/AMR/FLAC/TTML/DVB/SSA).
+        val minimalMediaSourceFactory: MediaSource.Factory = ProgressiveMediaSource.Factory(
+            OkHttpDataSource.Factory(callFactory),
+            ExtractorsFactory { arrayOf(FlvExtractor(), HevcFlvExtractor()) }
+        )
 
         val allocator = DefaultAllocator(
             /* trimOnReset = */ true,
@@ -1776,7 +1788,7 @@ class StreamPlayerController internal constructor(
             .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
             .build()
 
-        return ExoPlayer.Builder(appContext, renderersFactory)
+        return ExoPlayer.Builder(appContext, renderersFactory, minimalMediaSourceFactory)
             .setLoadControl(loadControl)
             .setLivePlaybackSpeedControl(livePlaybackSpeedControl)
             .setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS)
@@ -1785,7 +1797,6 @@ class StreamPlayerController internal constructor(
             .setWakeMode(C.WAKE_MODE_NETWORK)
             .build()
             .also { exo ->
-                exo.volume = if (isMuted) 0f else currentVolume
                 exo.addListener(playerListener)
                 exo.addAnalyticsListener(analyticsListener)
                 exo.setVideoFrameMetadataListener(videoFrameMetadataListener)
@@ -2564,7 +2575,7 @@ class StreamPlayerController internal constructor(
             val job = controllerScope.launch(start = CoroutineStart.LAZY) {
                 try {
                     val fresh = withContext(ioDispatcher) {
-                        runCatching { renewer.invoke() }.getOrNull()
+                        runCatchingCancellable { renewer.invoke() }.getOrNull()
                     }
                     if (!isActive || released || playbackGeneration.get() != gen || !userWantsPlay ||
                         !_autoRefreshOnStall.value || mediaSourceGeneration.get() != sourceGen ||
@@ -3065,7 +3076,7 @@ class StreamPlayerController internal constructor(
                 .setMaxPlaybackSpeed(LIVE_CATCH_UP_SPEED)
                 .build()
             val mediaItem = MediaItem.Builder()
-                .setUri(Uri.parse(candidate.url))
+                .setUri(candidate.url.toUri())
                 .setMimeType(MimeTypes.APPLICATION_M3U8)
                 .setLiveConfiguration(liveConfiguration)
                 .setMediaMetadata(mediaMetadata)
@@ -3094,13 +3105,13 @@ class StreamPlayerController internal constructor(
             )
             activeFlvFactory = flvDataSourceFactory
             val mediaItem = MediaItem.Builder()
-                .setUri(Uri.parse(candidate.url))
+                .setUri(candidate.url.toUri())
                 .setMediaMetadata(mediaMetadata)
                 .build()
             val progressive = if (candidate.line.videoCodec == "hevc") {
                 ProgressiveMediaSource.Factory(flvDataSourceFactory, ExtractorsFactory { arrayOf(HevcFlvExtractor()) })
             } else {
-                ProgressiveMediaSource.Factory(flvDataSourceFactory)
+                ProgressiveMediaSource.Factory(flvDataSourceFactory, ExtractorsFactory { arrayOf(FlvExtractor()) })
             }
             progressive.createMediaSource(mediaItem)
         }
@@ -3125,7 +3136,7 @@ class StreamPlayerController internal constructor(
                 return@launch
             }
             val fresh = withContext(ioDispatcher) {
-                runCatching { renewer.invoke() }.getOrNull()
+                runCatchingCancellable { renewer.invoke() }.getOrNull()
             } ?: return@launch
             if (released || playbackGeneration.get() != gen || !userWantsPlay) return@launch
             if (isAudioFocusSuppressed()) {
@@ -3188,13 +3199,14 @@ class StreamPlayerController internal constructor(
         }
 
         val isNetworkError = isNetworkOrIoPlaybackError(error)
+        val isLocalRendererFailure = error.errorCode in 5000..5999 || isDecoderPlaybackError(error)
         val playedHealthilyLongEnough = hasEnteredReadyForAttempt &&
             readyEnteredAtMs >= 0L &&
             (clockMs() - readyEnteredAtMs) > STALE_CANDIDATE_SKIP_THRESHOLD_MS
         val skipStaleCandidates = playedHealthilyLongEnough && onRenewCallback != null
 
-        // 2. Automatic CDN candidate failover (skip stale cached candidates if active stream already played > 20s)
-        if (!skipStaleCandidates && activeCandidateIndex + 1 < activeCandidates.size) {
+        // 2. Automatic CDN candidate failover (skip for local AudioTrack/decoder hardware failures)
+        if (!isLocalRendererFailure && !skipStaleCandidates && activeCandidateIndex + 1 < activeCandidates.size) {
             activeCandidateIndex += 1
             prepareCurrentCandidate(stream)
             return
@@ -3202,7 +3214,7 @@ class StreamPlayerController internal constructor(
 
         // 3. Automatic stream URL renewal via extractor callback
         val renewer = onRenewCallback
-        if (renewer != null && networkRenewAttempts < MAX_CONTROLLER_RENEW_ATTEMPTS) {
+        if (!isLocalRendererFailure && renewer != null && networkRenewAttempts < MAX_CONTROLLER_RENEW_ATTEMPTS) {
             networkRenewAttempts += 1
             _isBuffering.value = true
             cancelStallWatchdogJobs()
@@ -3218,7 +3230,7 @@ class StreamPlayerController internal constructor(
                     return@launch
                 }
                 val fresh = withContext(ioDispatcher) {
-                    runCatching { renewer.invoke() }.getOrNull()
+                    runCatchingCancellable { renewer.invoke() }.getOrNull()
                 }
                 if (released || playbackGeneration.get() != gen || !userWantsPlay) return@launch
                 if (isAudioFocusSuppressed()) {
@@ -3285,7 +3297,7 @@ class StreamPlayerController internal constructor(
         val gen = playbackGeneration.get()
         pendingAsyncPlayJob = controllerScope.launch {
             val fresh = withContext(ioDispatcher) {
-                runCatching { renewer.invoke() }.getOrNull()
+                runCatchingCancellable { renewer.invoke() }.getOrNull()
             }
             if (released || playbackGeneration.get() != gen || !userWantsPlay) return@launch
             if (isAudioFocusSuppressed()) {
@@ -3423,7 +3435,7 @@ class StreamPlayerController internal constructor(
                 builder.setSubtitle(effectiveSubtitle)
             }
             meta.artworkUri?.takeIf { it.isNotBlank() }?.let { raw ->
-                runCatching { Uri.parse(raw) }.getOrNull()?.let { uri ->
+                runCatching { raw.toUri() }.getOrNull()?.let { uri ->
                     builder.setArtworkUri(uri)
                 }
             }
@@ -3485,7 +3497,7 @@ class StreamPlayerController internal constructor(
                 cause = cause.cause
                 depth += 1
             }
-            return true
+            return false
         }
 
         internal fun isDecoderPlaybackError(error: PlaybackException): Boolean {

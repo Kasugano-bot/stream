@@ -1,15 +1,18 @@
 package io.github.kasuganobot.stream.platform.huya
 
+import io.github.kasuganobot.stream.core.json.FlexJson
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.network.readBytesLimited
+import io.github.kasuganobot.stream.core.network.readUtf8Limited
+import io.github.kasuganobot.stream.core.network.runCatchingCancellable
 import io.github.kasuganobot.stream.core.network.useCancellable
 import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
 import io.github.kasuganobot.stream.core.platform.QrLoginSession
 import io.github.kasuganobot.stream.core.platform.QrPollStatus
-import kotlinx.coroutines.CancellationException
+import io.github.kasuganobot.stream.core.text.LiveTextUtils
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -27,10 +30,10 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import java.io.IOException
-import java.net.URLDecoder
 import java.net.URLEncoder
 import java.security.SecureRandom
 import java.util.Base64
+import java.util.Locale
 
 /**
  * Huya cookie parsing, sanitization, and authentication validation utilities shared across
@@ -82,7 +85,7 @@ object HuyaCookieHelper {
             val eqIdx = trimmed.indexOf('=')
             if (eqIdx <= 0) continue
             val key = trimmed.substring(0, eqIdx).trim()
-            if (key.lowercase() in COOKIE_ATTR_NAMES) continue
+            if (key.lowercase(Locale.ROOT) in COOKIE_ATTR_NAMES) continue
             val value = trimmed.substring(eqIdx + 1).trim()
             if (key.isNotEmpty() && value.isNotEmpty() && isValidHeaderToken(key) && isValidCookieValue(value)) {
                 map[key] = value
@@ -153,9 +156,7 @@ object HuyaCookieHelper {
         val rawNick = getCookieValue(rawCookie, "udb_n")
             ?: getCookieValue(rawCookie, "username")
             ?: return ""
-        return runCatching {
-            URLDecoder.decode(rawNick.replace("+", "%2B"), Charsets.UTF_8.name()).trim()
-        }.getOrDefault(rawNick.trim())
+        return LiveTextUtils.urlDecodePreservingPlus(rawNick).trim()
     }
 
     /**
@@ -236,7 +237,7 @@ class HuyaQrLoginClient(
         fun snapshotCookies(): Map<String, String> = LinkedHashMap(cookieMap)
     }
 
-    suspend fun createQrLoginSession(): Result<QrLoginSession> = runCatchingSuspend {
+    suspend fun createQrLoginSession(): Result<QrLoginSession> = runCatchingCancellable {
         val now = clockMs()
         evictStaleSessions(now)
 
@@ -269,11 +270,11 @@ class HuyaQrLoginClient(
                 if (!resp.isSuccessful) {
                     throw IOException("虎牙获取二维码 ID 失败 (HTTP ${resp.code})")
                 }
-                readBoundedUtf8(resp, "getQrId")
+                resp.body.readUtf8Limited(MAX_RESPONSE_BYTES, "Huya getQrId")
             }
         }
 
-        val qrIdRoot = jsonParser.parseToJsonElement(getQrIdBodyText).jsonObject
+        val qrIdRoot = FlexJson.parser.parseToJsonElement(getQrIdBodyText).jsonObject
         val returnCode = parseReturnCode(qrIdRoot)
         if (returnCode != 0L) {
             val errMsg = parseErrorMessage(qrIdRoot, "虎牙二维码服务返回错误 ($returnCode)")
@@ -311,11 +312,7 @@ class HuyaQrLoginClient(
                 if (!resp.isSuccessful) {
                     throw IOException("虎牙下载二维码图片失败 (HTTP ${resp.code})")
                 }
-                val bytes = resp.body.bytes()
-                if (bytes.size > MAX_RESPONSE_BYTES) {
-                    throw IOException("虎牙二维码图片体积异常 (${bytes.size} bytes)")
-                }
-                bytes
+                resp.body.readBytesLimited(MAX_RESPONSE_BYTES, "Huya getQrImg")
             }
         }
 
@@ -342,13 +339,13 @@ class HuyaQrLoginClient(
         )
     }
 
-    suspend fun pollQrLoginSession(session: QrLoginSession): Result<QrPollStatus> = runCatchingSuspend {
+    suspend fun pollQrLoginSession(session: QrLoginSession): Result<QrPollStatus> = runCatchingCancellable {
         val now = clockMs()
         evictStaleSessions(now)
 
         val pollKey = session.pollKey.trim()
         val state = getSession(pollKey)
-            ?: return@runCatchingSuspend QrPollStatus.Expired(EXPIRED_MESSAGE)
+            ?: return@runCatchingCancellable QrPollStatus.Expired(EXPIRED_MESSAGE)
 
         val sdid = state.getCookie("sdid").orEmpty()
         val tryPayload = buildUdbEnvelopeJson(
@@ -377,19 +374,19 @@ class HuyaQrLoginClient(
                 if (!resp.isSuccessful) {
                     throw IOException("虎牙轮询扫码状态失败 (HTTP ${resp.code})")
                 }
-                readBoundedUtf8(resp, "tryQrLogin")
+                resp.body.readUtf8Limited(MAX_RESPONSE_BYTES, "Huya tryQrLogin")
             }
         }
 
-        val root = jsonParser.parseToJsonElement(tryBodyText).jsonObject
+        val root = FlexJson.parser.parseToJsonElement(tryBodyText).jsonObject
         val returnCode = parseReturnCode(root)
         if (returnCode != 0L) {
             removeSession(pollKey)
-            return@runCatchingSuspend QrPollStatus.Expired(EXPIRED_MESSAGE)
+            return@runCatchingCancellable QrPollStatus.Expired(EXPIRED_MESSAGE)
         }
 
         val dataObj = root["data"] as? JsonObject
-            ?: return@runCatchingSuspend QrPollStatus.Error("虎牙扫码状态响应缺少 data 字段")
+            ?: return@runCatchingCancellable QrPollStatus.Error("虎牙扫码状态响应缺少 data 字段")
         val stage = parseStage(dataObj["stage"])
 
         when (stage) {
@@ -427,7 +424,7 @@ class HuyaQrLoginClient(
         // Visit each trusted *.huya.com / *.yy.com seed URL to harvest Set-Cookie headers
         withContext(Dispatchers.IO) {
             for (seedUrl in domainUrls) {
-                val _ = runCatching {
+                val _ = runCatchingCancellable {
                     val reqBuilder = Request.Builder()
                         .url(seedUrl)
                         .get()
@@ -459,7 +456,7 @@ class HuyaQrLoginClient(
                     .addQueryParameter("callback", "cb")
                     .build()
                 withContext(Dispatchers.IO) {
-                    val _ = runCatching {
+                    val _ = runCatchingCancellable {
                         val reqBuilder = Request.Builder()
                             .url(callbackUrl)
                             .get()
@@ -497,7 +494,7 @@ class HuyaQrLoginClient(
             return QrPollStatus.Error("虎牙登录已确认，但未获取到有效 Cookie，请刷新二维码重试")
         }
 
-        val userSummary = firstNonBlank(
+        val userSummary = LiveTextUtils.firstNonBlank(
             HuyaTarsCodec.parseFlexString(dataObj["userNick"]),
             HuyaTarsCodec.parseFlexString(dataObj["nick"]),
             HuyaTarsCodec.parseFlexString(dataObj["userName"]),
@@ -570,16 +567,6 @@ class HuyaQrLoginClient(
         return builder.build()
     }
 
-    private suspend inline fun <T> runCatchingSuspend(crossinline block: suspend () -> T): Result<T> {
-        return try {
-            Result.success(block())
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (t: Throwable) {
-            Result.failure(t)
-        }
-    }
-
     companion object {
         const val DEFAULT_UDB_BASE_URL = "https://udblgn.huya.com"
         const val HUYA_WEB_ORIGIN = "https://www.huya.com"
@@ -605,11 +592,6 @@ class HuyaQrLoginClient(
         private val JSON_UTF8_MEDIA_TYPE = "application/json;charset=UTF-8".toMediaType()
         private val TRUSTED_DOMAIN_SUFFIXES = listOf("huya.com", "yy.com")
         private val secureRandom = SecureRandom()
-
-        private val jsonParser = Json {
-            ignoreUnknownKeys = true
-            isLenient = true
-        }
 
         internal fun buildUdbEnvelopeJson(
             uri: String,
@@ -732,7 +714,7 @@ class HuyaQrLoginClient(
 
         internal fun isTrustedHuyaOrYyHttpsUrl(url: HttpUrl): Boolean {
             if (!url.scheme.equals("https", ignoreCase = true)) return false
-            val host = url.host.lowercase()
+            val host = url.host.lowercase(Locale.ROOT)
             return TRUSTED_DOMAIN_SUFFIXES.any { suffix ->
                 host == suffix || host.endsWith(".$suffix")
             }
@@ -765,33 +747,18 @@ class HuyaQrLoginClient(
         }
 
         private fun parseErrorMessage(root: JsonObject, fallback: String): String {
-            return firstNonBlank(
+            return LiveTextUtils.firstNonBlank(
                 HuyaTarsCodec.parseFlexString(root["description"]),
                 HuyaTarsCodec.parseFlexString(root["message"]),
                 fallback
             )
         }
 
-        private fun readBoundedUtf8(resp: Response, tag: String): String {
-            val bytes = resp.body.bytes()
-            if (bytes.size > MAX_RESPONSE_BYTES) {
-                throw IOException("虎牙 $tag 响应体积超限 (${bytes.size} bytes)")
-            }
-            return String(bytes, Charsets.UTF_8)
-        }
-
         private fun generateRandomHex(length: Int): String {
             val byteCount = (length + 1) / 2
             val bytes = ByteArray(byteCount)
             secureRandom.nextBytes(bytes)
-            val sb = StringBuilder(byteCount * 2)
-            for (b in bytes) {
-                sb.append(String.format("%02x", b))
-            }
-            return sb.substring(0, length)
+            return NetworkClientFactory.bytesToHexLower(bytes).substring(0, length)
         }
-
-        private fun firstNonBlank(vararg values: String): String =
-            values.firstOrNull { it.isNotBlank() }?.trim().orEmpty()
     }
 }

@@ -1,8 +1,10 @@
 package io.github.kasuganobot.stream.platform.douyu
 
+import io.github.kasuganobot.stream.core.json.FlexJson
 import io.github.kasuganobot.stream.core.model.DanmakuSendResult
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.network.readUtf8Limited
 import io.github.kasuganobot.stream.core.network.useCancellable
 import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
 import kotlinx.coroutines.CancellationException
@@ -42,7 +44,7 @@ import okio.ByteString.Companion.toByteString
 internal class DouyuDanmakuSender(
     private val httpClient: OkHttpClient = NetworkClientFactory.apiClient,
     private val authStore: PlatformAuthStore? = null,
-    private val json: Json = Json { ignoreUnknownKeys = true; isLenient = true },
+    private val json: Json = FlexJson.parser,
     private val gatewayBaseUrl: String = DEFAULT_GATEWAY_BASE_URL,
     private val fallbackWsUrl: String = DEFAULT_WSPROXY_URL,
     private val idleTimeoutMs: Long = DEFAULT_IDLE_TIMEOUT_MS,
@@ -92,30 +94,34 @@ internal class DouyuDanmakuSender(
                     val active = outcome.session
                     val chatResDeferred = CompletableDeferred<Map<String, String>>()
                     active.pendingChatRes = chatResDeferred
-                    val nowMs = clockMs()
-                    val packet = DouyuSttCodec.encodePacket(
-                        buildChatMessageStt(
-                            content = trimmed,
-                            did = creds.did,
-                            uid = creds.uid,
-                            nowMs = nowMs
+                    try {
+                        val nowMs = clockMs()
+                        val packet = DouyuSttCodec.encodePacket(
+                            buildChatMessageStt(
+                                content = trimmed,
+                                did = creds.did,
+                                uid = creds.uid,
+                                nowMs = nowMs
+                            )
                         )
-                    )
-                    val enqueued = active.webSocket.send(packet.toByteString())
-                    if (!enqueued) {
-                        active.pendingChatRes = null
-                        closeActiveSession()
-                        return@withLock DanmakuSendResult.NetworkError("斗鱼发言通道已断开，请重试")
-                    }
-                    scheduleIdleClose()
-                    val responseMap = withTimeoutOrNull(RESPONSE_TIMEOUT_MS) {
-                        chatResDeferred.await()
-                    }
-                    active.pendingChatRes = null
-                    if (responseMap == null) {
-                        DanmakuSendResult.NetworkError("斗鱼弹幕发送超时，请稍后确认")
-                    } else {
-                        parseChatRes(responseMap, rawCookie)
+                        val enqueued = active.webSocket.send(packet.toByteString())
+                        if (!enqueued) {
+                            closeActiveSession()
+                            return@withLock DanmakuSendResult.NetworkError("斗鱼发言通道已断开，请重试")
+                        }
+                        scheduleIdleClose()
+                        val responseMap = withTimeoutOrNull(SEND_ACK_TIMEOUT_MS) {
+                            chatResDeferred.await()
+                        }
+                        if (responseMap == null) {
+                            DanmakuSendResult.NetworkError("斗鱼弹幕发送超时，请稍后确认")
+                        } else {
+                            parseChatRes(responseMap, rawCookie)
+                        }
+                    } finally {
+                        if (active.pendingChatRes === chatResDeferred) {
+                            active.pendingChatRes = null
+                        }
                     }
                 }
             }
@@ -131,6 +137,7 @@ internal class DouyuDanmakuSender(
         data class Error(val result: DanmakuSendResult) : SessionResult
     }
 
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     private suspend fun ensureSession(
         roomId: String,
         creds: WriteCredentials,
@@ -274,6 +281,11 @@ internal class DouyuDanmakuSender(
     private fun scheduleIdleClose() {
         synchronized(sessionLock) {
             idleCloseJob?.cancel()
+            val current = activeSession
+            if (current == null || current.isClosed) {
+                idleCloseJob = null
+                return
+            }
             idleCloseJob = idleScope.launch {
                 delay(idleTimeoutMs)
                 closeActiveSession()
@@ -312,7 +324,7 @@ internal class DouyuDanmakuSender(
                 }
                 httpClient.newCall(reqBuilder.build()).useCancellable { resp ->
                     if (!resp.isSuccessful) return@useCancellable fallbackWsUrl
-                    val body = resp.body.string()
+                    val body = resp.body.readUtf8Limited(MAX_GATEWAY_JSON_BYTES, "Douyu gateway")
                     parseGatewayWsUrl(body) ?: fallbackWsUrl
                 }
             }
@@ -402,7 +414,8 @@ internal class DouyuDanmakuSender(
         private const val VK_SECRET = "r5*^5;}2#\${XF[h+;'./.Q'1;,-]f'p["
         private const val DEFAULT_IDLE_TIMEOUT_MS = 90_000L
         private const val HANDSHAKE_TIMEOUT_MS = 6_000L
-        private const val RESPONSE_TIMEOUT_MS = 6_000L
+        private const val SEND_ACK_TIMEOUT_MS = 6_000L
+        private const val MAX_GATEWAY_JSON_BYTES = 512 * 1024
 
         internal fun generateVk(nowSec: Long, did: String): String =
             NetworkClientFactory.md5Hex("${nowSec}${VK_SECRET}${did}")

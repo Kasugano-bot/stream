@@ -2,17 +2,19 @@ package io.github.kasuganobot.stream.updater
 
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
 import android.provider.Settings
 import androidx.core.content.FileProvider
+import androidx.core.net.toUri
 import io.github.kasuganobot.stream.BuildConfig
 import io.github.kasuganobot.stream.core.model.ReleaseUpdateInfo
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.network.readUtf8Limited
 import io.github.kasuganobot.stream.core.network.useCancellable
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.CancellationException
@@ -32,8 +34,8 @@ import okhttp3.Request
 class GithubReleaseUpdater internal constructor(
     private val context: Context,
     private val httpClient: OkHttpClient,
-    private val currentVersionName: String,
-    private val apiBaseUrl: String,
+    private val currentVersionName: String = BuildConfig.VERSION_NAME,
+    private val apiBaseUrl: String = DEFAULT_GITHUB_API_BASE_URL,
     private val monotonicClockMs: () -> Long = { System.nanoTime() / 1_000_000L }
 ) {
 
@@ -282,9 +284,7 @@ class GithubReleaseUpdater internal constructor(
                 if (!updatesDir.exists() && !updatesDir.mkdirs() && !updatesDir.exists()) {
                     throw IOException("无法创建更新缓存目录: ${updatesDir.absolutePath}")
                 }
-                if (tempFile.exists()) {
-                    tempFile.delete()
-                }
+                purgeStaleUpdateFiles(updatesDir)
 
                 val initialTotal = info.apkSizeBytes.coerceAtLeast(0L)
                 _state.value = UpdateDownloadState.Downloading(
@@ -337,7 +337,7 @@ class GithubReleaseUpdater internal constructor(
 
                     var bytesRead = 0L
                     var lastEmittedBytes = 0L
-                    var lastEmitTimeMs = 0L
+                    var lastEmitTimeMs = monotonicClockMs() - PROGRESS_INTERVAL_MS
 
                     body.byteStream().use { input ->
                         FileOutputStream(tempFile).use { output ->
@@ -351,7 +351,7 @@ class GithubReleaseUpdater internal constructor(
                                 output.write(buffer, 0, read)
                                 bytesRead += read
 
-                                val now = System.currentTimeMillis()
+                                val now = monotonicClockMs()
                                 if (bytesRead - lastEmittedBytes >= PROGRESS_STEP_BYTES ||
                                     now - lastEmitTimeMs >= PROGRESS_INTERVAL_MS
                                 ) {
@@ -372,6 +372,14 @@ class GithubReleaseUpdater internal constructor(
                             }
                             output.flush()
                         }
+                    }
+
+                    coroutineContext.ensureActive()
+                    if (contentLength > 0L && bytesRead < contentLength) {
+                        tempFile.delete()
+                        val msg = "APK 下载不完整：仅接收 $bytesRead / $contentLength 字节"
+                        _state.value = UpdateDownloadState.Error(msg, isPrivateOrNotFound = false)
+                        return@withContext Result.failure(IOException(msg))
                     }
 
                     if (!isValidApkFile(tempFile)) {
@@ -404,6 +412,7 @@ class GithubReleaseUpdater internal constructor(
                 }
             } catch (ce: CancellationException) {
                 tempFile.delete()
+                _state.value = UpdateDownloadState.Idle
                 throw ce
             } catch (e: Exception) {
                 tempFile.delete()
@@ -423,7 +432,7 @@ class GithubReleaseUpdater internal constructor(
         if (!context.packageManager.canRequestPackageInstalls()) {
             return Intent(
                 Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                Uri.parse("package:$packageName")
+                "package:$packageName".toUri()
             ).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
@@ -461,7 +470,7 @@ class GithubReleaseUpdater internal constructor(
         httpClient.newCall(reqBuilder.build()).useCancellable { resp ->
             return ApiResponseSnapshot(
                 code = resp.code,
-                body = resp.body.string(),
+                body = resp.body.readUtf8Limited(MAX_RELEASE_JSON_BYTES, "GitHub Release JSON"),
                 rateLimitRemaining = resp.header("X-RateLimit-Remaining")
             )
         }
@@ -506,6 +515,7 @@ class GithubReleaseUpdater internal constructor(
         private const val DOWNLOAD_BUFFER_BYTES = 32 * 1024
         private const val PROGRESS_STEP_BYTES = 64 * 1024L
         private const val PROGRESS_INTERVAL_MS = 50L
+        private const val MAX_RELEASE_JSON_BYTES = 2 * 1024 * 1024
 
         private val APK_ZIP_MAGIC = byteArrayOf(0x50, 0x4B, 0x03, 0x04)
 
@@ -541,7 +551,7 @@ class GithubReleaseUpdater internal constructor(
         }
 
         internal fun scoreApkAsset(fileName: String): Int {
-            val lower = fileName.lowercase()
+            val lower = fileName.lowercase(Locale.ROOT)
             val abiScore = when {
                 "arm64-v8a" in lower -> 100
                 "arm64" in lower || "aarch64" in lower -> 95
@@ -614,6 +624,19 @@ class GithubReleaseUpdater internal constructor(
                 }
                 hasValidApkMagicBytes(header)
             }.getOrDefault(false)
+        }
+
+        internal fun purgeStaleUpdateFiles(updatesDir: File) {
+            val children = updatesDir.listFiles() ?: return
+            for (child in children) {
+                if (!child.isFile) continue
+                val lowerName = child.name.lowercase(Locale.ROOT)
+                if (lowerName.endsWith(".part") ||
+                    (lowerName.startsWith("purestream-") && lowerName.endsWith(".apk"))
+                ) {
+                    runCatching { child.delete() }
+                }
+            }
         }
 
         private fun sanitizeApkFileName(rawName: String?): String {

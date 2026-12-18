@@ -1,5 +1,7 @@
 package io.github.kasuganobot.stream.platform.huya
 
+import io.github.kasuganobot.stream.core.json.FlexJson
+import io.github.kasuganobot.stream.core.json.flexInt
 import io.github.kasuganobot.stream.core.model.DanmakuSendCapability
 import io.github.kasuganobot.stream.core.model.DanmakuSendResult
 import io.github.kasuganobot.stream.core.model.LiveCategory
@@ -14,15 +16,18 @@ import io.github.kasuganobot.stream.core.model.StreamFormat
 import io.github.kasuganobot.stream.core.model.StreamLine
 import io.github.kasuganobot.stream.core.model.StreamQuality
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.network.readUtf8Limited
+import io.github.kasuganobot.stream.core.network.runCatchingCancellable
 import io.github.kasuganobot.stream.core.network.useCancellable
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
 import io.github.kasuganobot.stream.core.platform.LivePlatformExtractor
 import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
-import io.github.kasuganobot.stream.core.platform.PlatformCookieUtils
 import io.github.kasuganobot.stream.core.platform.PlatformSessionCheckResult
 import io.github.kasuganobot.stream.core.platform.QrLoginCapable
 import io.github.kasuganobot.stream.core.platform.QrLoginSession
 import io.github.kasuganobot.stream.core.platform.QrPollStatus
+import io.github.kasuganobot.stream.core.text.LiveTextUtils
+import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -32,22 +37,14 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.put
 import okhttp3.HttpUrl.Companion.toHttpUrl
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
-import java.io.IOException
-import java.util.UUID
 
 class HuyaExtractor internal constructor(
     private val authStore: PlatformAuthStore? = null,
@@ -73,6 +70,10 @@ class HuyaExtractor internal constructor(
         authStore = authStore,
         clockMs = clockMs
     )
+    private val sessionMaintainer = HuyaSessionMaintainer(
+        httpClient = httpClient,
+        qrLoginClient = qrLoginClient
+    )
 
     @Volatile
     private var cachedCategories: List<LiveCategoryGroup>? = null
@@ -80,7 +81,7 @@ class HuyaExtractor internal constructor(
     private val snapshotMutex = Mutex()
     private val snapshotCache = LinkedHashMap<String, CachedRoomSnapshot>()
 
-    fun clearMemoryCaches() {
+    override fun clearMemoryCaches() {
         cachedCategories = null
         synchronized(snapshotCache) {
             snapshotCache.clear()
@@ -129,7 +130,7 @@ class HuyaExtractor internal constructor(
         val url: String
     )
 
-    override suspend fun getPopularRooms(page: Int): Result<List<LiveRoom>> = runCatchingSuspend {
+    override suspend fun getPopularRooms(page: Int): Result<List<LiveRoom>> = runCatchingCancellable {
         val safePage = page.coerceAtLeast(1)
         val url = URL_CACHE_PHP.toHttpUrl().newBuilder()
             .addQueryParameter("m", "LiveList")
@@ -143,8 +144,8 @@ class HuyaExtractor internal constructor(
         parseLiveListByPageJson(body)
     }
 
-    override suspend fun getCategories(): Result<List<LiveCategoryGroup>> = runCatchingSuspend {
-        cachedCategories?.takeIf { it.isNotEmpty() }?.let { return@runCatchingSuspend it }
+    override suspend fun getCategories(): Result<List<LiveCategoryGroup>> = runCatchingCancellable {
+        cachedCategories?.takeIf { it.isNotEmpty() }?.let { return@runCatchingCancellable it }
 
         val bussGroups = listOf(
             "1" to "网游竞技",
@@ -186,7 +187,7 @@ class HuyaExtractor internal constructor(
     override suspend fun getCategoryRooms(
         category: LiveCategory,
         page: Int
-    ): Result<List<LiveRoom>> = runCatchingSuspend {
+    ): Result<List<LiveRoom>> = runCatchingCancellable {
         val safePage = page.coerceAtLeast(1)
         val gid = normalizeGid(category.id)
         require(gid.isNotEmpty()) { "虎牙分区 ID 为空" }
@@ -210,7 +211,7 @@ class HuyaExtractor internal constructor(
         }
 
         if (primaryRooms.isNotEmpty()) {
-            return@runCatchingSuspend primaryRooms
+            return@runCatchingCancellable primaryRooms
         }
 
         // Fallback to live.huya.com/liveHttpUI/getLiveList
@@ -227,9 +228,9 @@ class HuyaExtractor internal constructor(
     override suspend fun searchRooms(
         keyword: String,
         page: Int
-    ): Result<List<LiveRoom>> = runCatchingSuspend {
+    ): Result<List<LiveRoom>> = runCatchingCancellable {
         val trimmed = keyword.trim()
-        if (trimmed.isEmpty()) return@runCatchingSuspend emptyList()
+        if (trimmed.isEmpty()) return@runCatchingCancellable emptyList()
         val safePage = page.coerceAtLeast(1)
         val startOffset = (safePage - 1) * SEARCH_ROWS_PER_PAGE
 
@@ -254,7 +255,7 @@ class HuyaExtractor internal constructor(
         parseSearchResponseJson(body, start = startOffset, rows = SEARCH_ROWS_PER_PAGE)
     }
 
-    override suspend fun getRoomDetail(roomId: String): Result<LiveRoom> = runCatchingSuspend {
+    override suspend fun getRoomDetail(roomId: String): Result<LiveRoom> = runCatchingCancellable {
         fetchRoomSnapshot(roomId).room
     }
 
@@ -274,11 +275,11 @@ class HuyaExtractor internal constructor(
         roomId: String,
         preferredQualityId: String?,
         preferredLineId: String?
-    ): Result<PlayableStream> = runCatchingSuspend {
+    ): Result<PlayableStream> = runCatchingCancellable {
         val snapshot = fetchRoomSnapshot(roomId)
         val candidates = snapshot.candidates
         if (snapshot.room.status == LiveStatus.REPLAY && candidates.isEmpty()) {
-            return@runCatchingSuspend resolveReplayPlayableStream(
+            return@runCatchingCancellable resolveReplayPlayableStream(
                 rawRoomId = roomId,
                 snapshot = snapshot,
                 preferredQualityId = preferredQualityId
@@ -294,7 +295,7 @@ class HuyaExtractor internal constructor(
         val selectedQuality = selectQuality(qualities, preferredQualityId)
 
         val lines = candidates.mapIndexed { idx, cand ->
-            val tag = cand.cdnType.uppercase()
+            val tag = cand.cdnType.uppercase(Locale.ROOT)
             StreamLine(
                 id = tag,
                 name = HuyaAntiCodeSigner.formatCdnLineDisplayName(idx + 1, tag),
@@ -348,7 +349,7 @@ class HuyaExtractor internal constructor(
             if (pos == 0 && effectiveStreamName != cand.streamName) {
                 primaryStripImgPlus = true
             }
-            val cacheKey = "${cand.cdnType.uppercase()}|$effectiveStreamName"
+            val cacheKey = "${cand.cdnType.uppercase(Locale.ROOT)}|$effectiveStreamName"
             uniqueFetchSpecs.putIfAbsent(
                 cacheKey,
                 WupTokenFetchSpec(
@@ -362,7 +363,7 @@ class HuyaExtractor internal constructor(
 
         if (primaryStripImgPlus) {
             val primaryCand = candidates[orderedIndices.first()]
-            val unstrippedKey = "${primaryCand.cdnType.uppercase()}|${primaryCand.streamName}"
+            val unstrippedKey = "${primaryCand.cdnType.uppercase(Locale.ROOT)}|${primaryCand.streamName}"
             uniqueFetchSpecs.putIfAbsent(
                 unstrippedKey,
                 WupTokenFetchSpec(
@@ -419,7 +420,7 @@ class HuyaExtractor internal constructor(
                 defaultBitrate = snapshot.defaultBitrate,
                 qualities = qualities
             )
-            val cacheKey = "${cand.cdnType.uppercase()}|$effectiveStreamName"
+            val cacheKey = "${cand.cdnType.uppercase(Locale.ROOT)}|$effectiveStreamName"
             val wupResult = tokenCache[cacheKey]
 
             preparedContexts.add(
@@ -482,7 +483,7 @@ class HuyaExtractor internal constructor(
         val primaryCtx = preparedContexts.firstOrNull()
         if (primaryCtx != null && primaryCtx.effectiveStreamName != primaryCtx.cand.streamName) {
             val fallbackNowMs = baseNowMs + candidateUrls.size * 17L
-            val unstrippedKey = "${primaryCtx.cand.cdnType.uppercase()}|${primaryCtx.cand.streamName}"
+            val unstrippedKey = "${primaryCtx.cand.cdnType.uppercase(Locale.ROOT)}|${primaryCtx.cand.streamName}"
             val unstrippedWupResult = tokenCache[unstrippedKey]
             val (fallbackAnti, fallbackHeaders) = if (unstrippedWupResult != null) {
                 val signingUid = if (unstrippedWupResult.resolvedUid > 0L) {
@@ -613,7 +614,7 @@ class HuyaExtractor internal constructor(
                 .addQueryParameter("videoId", vid)
                 .build()
                 .toString()
-            val momentDefs = runCatchingSuspend {
+            val momentDefs = runCatchingCancellable {
                 val body = httpGetText(
                     url = momentUrl,
                     userAgent = NetworkClientFactory.DESKTOP_CHROME_UA,
@@ -739,21 +740,9 @@ class HuyaExtractor internal constructor(
         )
 
     override suspend fun sendDanmaku(room: LiveRoom, content: String): DanmakuSendResult {
-        val trimmed = content.trim()
-        if (trimmed.isEmpty()) {
-            return DanmakuSendResult.Rejected("弹幕内容不能为空")
-        }
-        val rawCookie = authStore?.getCookie(Platform.HUYA).orEmpty()
-        val sanitizedCookie = HuyaCookieHelper.sanitizeCookieHeader(rawCookie)
-        if (!HuyaCookieHelper.hasAuthenticatedToken(sanitizedCookie)) {
-            return DanmakuSendResult.AuthRequired("请先登录虎牙账号后再发送弹幕")
-        }
-        val loginUid = HuyaCookieHelper.extractLoginUid(sanitizedCookie)
-        if (loginUid <= 0L) {
-            return DanmakuSendResult.AuthRequired("当前虎牙凭证缺少用户 UID (yyuid/udb_uid)，请重新登录")
-        }
-        val guid = HuyaCookieHelper.extractGuid(sanitizedCookie).ifBlank {
-            NetworkClientFactory.md5Hex("purestream-huya-$loginUid")
+        val auth = when (val prep = HuyaDanmakuClient.prepareSendMessageAuth(content, authStore)) {
+            is HuyaDanmakuClient.PreparedSendMessageAuth.Blocked -> return prep.result
+            is HuyaDanmakuClient.PreparedSendMessageAuth.Ready -> prep
         }
 
         val (lChannelId, lSubChannelId) = resolveChannelIdsForSend(room)
@@ -761,46 +750,14 @@ class HuyaExtractor internal constructor(
             return DanmakuSendResult.Rejected("无法获取虎牙频道 ID，请刷新直播间后重试")
         }
 
-        val wupBytes = HuyaDanmakuClient.encodeSendMessageWupBytes(
-            loginUid = loginUid,
-            guid = guid,
-            cookie = sanitizedCookie,
+        return HuyaDanmakuClient.executeHttpSendMessage(
+            httpClient = httpClient,
+            auth = auth,
             lChannelId = lChannelId,
             lSubChannelId = lSubChannelId,
-            presenterUid = lChannelId,
-            content = trimmed,
-            requestId = ((clockMs() % 100_000L).toInt() + 1)
+            requestId = ((clockMs() % 100_000L).toInt() + 1),
+            authStore = authStore
         )
-
-        return try {
-            val responseBytes = withContext(Dispatchers.IO) {
-                val body = wupBytes.toRequestBody(OCTET_STREAM_MEDIA_TYPE)
-                val request = Request.Builder()
-                    .url(HuyaAntiCodeSigner.WUP_URL)
-                    .post(body)
-                    .header("User-Agent", NetworkClientFactory.DESKTOP_CHROME_UA)
-                    .header("Origin", HuyaAntiCodeSigner.HUYA_WEB_ORIGIN)
-                    .header("Referer", HuyaAntiCodeSigner.HUYA_WEB_REFERER)
-                    .header("Cookie", sanitizedCookie)
-                    .build()
-                httpClient.newCall(request).useCancellable { resp ->
-                    if (!resp.isSuccessful) {
-                        throw IOException("HTTP ${resp.code}")
-                    }
-                    resp.body.bytes()
-                }
-            }
-            val decoded = HuyaTarsCodec.decodeTupPacket(responseBytes)
-            HuyaDanmakuClient.parseSendMessageWupResponse(
-                decoded = decoded,
-                rawCookie = rawCookie,
-                authStore = authStore
-            )
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (t: Throwable) {
-            DanmakuSendResult.NetworkError("发送失败: ${t.message ?: "网络异常"}")
-        }
     }
 
     private suspend fun resolveChannelIdsForSend(room: LiveRoom): Pair<Long, Long> {
@@ -810,7 +767,7 @@ class HuyaExtractor internal constructor(
             return extraCh to (if (extraSubCh != 0L) extraSubCh else extraCh)
         }
         val targetId = room.realRoomId.ifBlank { room.roomId }
-        val snapshot = runCatchingSuspend { fetchRoomSnapshot(targetId) }.getOrNull()
+        val snapshot = runCatchingCancellable { fetchRoomSnapshot(targetId) }.getOrNull()
         if (snapshot != null && snapshot.lChannelId != 0L) {
             val sub = if (snapshot.lSubChannelId != 0L) snapshot.lSubChannelId else snapshot.lChannelId
             return snapshot.lChannelId to sub
@@ -820,387 +777,19 @@ class HuyaExtractor internal constructor(
     }
 
     override suspend fun createQrLoginSession(): Result<QrLoginSession> =
-        qrLoginClient.createQrLoginSession()
+        sessionMaintainer.createQrLoginSession()
 
     override suspend fun pollQrLoginSession(session: QrLoginSession): Result<QrPollStatus> =
-        qrLoginClient.pollQrLoginSession(session)
+        sessionMaintainer.pollQrLoginSession(session)
 
-    override suspend fun enrichSavedCookie(rawCookie: String): String {
-        return HuyaCookieHelper.sanitizeCookieHeader(rawCookie)
-    }
+    override suspend fun enrichSavedCookie(rawCookie: String): String =
+        sessionMaintainer.enrichSavedCookie(rawCookie)
 
     override suspend fun inspectAndRenewSession(
         rawCookie: String,
         allowRenewal: Boolean
-    ): PlatformSessionCheckResult {
-        if (rawCookie.isBlank()) {
-            return PlatformSessionCheckResult.NotLoggedIn
-        }
-        if (!HuyaCookieHelper.hasAuthenticatedToken(rawCookie)) {
-            return PlatformSessionCheckResult.InvalidFormat("缺少虎牙核心 UDB 登录凭证")
-        }
-
-        val cookieMap = HuyaCookieHelper.parseCookieMap(rawCookie)
-        val sanitizedCookie = HuyaCookieHelper.formatCookieMap(cookieMap)
-        val prevNick = HuyaCookieHelper.extractDecodedNickname(sanitizedCookie)
-        val prevUid = HuyaCookieHelper.extractLoginUid(sanitizedCookie)
-            .takeIf { it > 0L }
-            ?.toString()
-            .orEmpty()
-
-        val initialCheck = executeHuyaCheckLogin(sanitizedCookie)
-        return when (initialCheck) {
-            is HuyaCheckLoginOutcome.TransientFailure ->
-                PlatformSessionCheckResult.TransientError(initialCheck.reason)
-
-            is HuyaCheckLoginOutcome.Parsed -> {
-                val resolvedPrevName = initialCheck.userNick
-                    .ifBlank { initialCheck.userName }
-                    .ifBlank { prevNick }
-                val resolvedPrevId = if (initialCheck.uid > 0L) {
-                    initialCheck.uid.toString()
-                } else {
-                    prevUid
-                }
-
-                if (initialCheck.isChanged) {
-                    return PlatformSessionCheckResult.Expired(
-                        reason = "虎牙账号密码已变更或已在其他设备下线",
-                        previousAccountName = resolvedPrevName,
-                        previousAccountId = resolvedPrevId
-                    )
-                }
-
-                if (initialCheck.isLogined && initialCheck.uid > 0L) {
-                    val accountName = initialCheck.userNick
-                        .ifBlank { initialCheck.userName }
-                        .ifBlank { prevNick }
-                    val accountId = initialCheck.uid.toString()
-
-                    var updatedCookie: String? = null
-                    var autoRenewed = false
-                    if (allowRenewal) {
-                        val exchangeCookie = tryHuyaCookieExchange(cookieMap)
-                        if (exchangeCookie != null) {
-                            autoRenewed = true
-                            updatedCookie = exchangeCookie.takeIf { it != rawCookie.trim() }
-                        }
-                    }
-                    return PlatformSessionCheckResult.Valid(
-                        updatedCookie = updatedCookie,
-                        autoRenewed = autoRenewed,
-                        accountName = accountName,
-                        accountId = accountId
-                    )
-                }
-
-                // isLogined == false (and !isChanged): attempt silent credLogin resurrection if udb_cred exists
-                val udbCred = lookupCookieIgnoreCase(cookieMap, "udb_cred")
-                if (allowRenewal && udbCred.isNotBlank()) {
-                    when (val resurrection = tryHuyaCredLoginResurrection(cookieMap)) {
-                        is HuyaCredResurrectionOutcome.TransientFailure ->
-                            return PlatformSessionCheckResult.TransientError(resurrection.reason)
-
-                        is HuyaCredResurrectionOutcome.Resurrected -> {
-                            val recheck = executeHuyaCheckLogin(resurrection.updatedCookie)
-                            when (recheck) {
-                                is HuyaCheckLoginOutcome.TransientFailure ->
-                                    return PlatformSessionCheckResult.TransientError(recheck.reason)
-
-                                is HuyaCheckLoginOutcome.Parsed -> {
-                                    if (recheck.isChanged) {
-                                        return PlatformSessionCheckResult.Expired(
-                                            reason = "虎牙账号密码已变更或已在其他设备下线",
-                                            previousAccountName = resolvedPrevName,
-                                            previousAccountId = resolvedPrevId
-                                        )
-                                    }
-                                    if (recheck.isLogined && recheck.uid > 0L) {
-                                        val finalName = recheck.userNick
-                                            .ifBlank { recheck.userName }
-                                            .ifBlank { HuyaCookieHelper.extractDecodedNickname(resurrection.updatedCookie) }
-                                            .ifBlank { resolvedPrevName }
-                                        return PlatformSessionCheckResult.Valid(
-                                            updatedCookie = resurrection.updatedCookie,
-                                            autoRenewed = true,
-                                            accountName = finalName,
-                                            accountId = recheck.uid.toString()
-                                        )
-                                    }
-                                }
-                            }
-                        }
-
-                        is HuyaCredResurrectionOutcome.Rejected -> Unit
-                    }
-                }
-
-                PlatformSessionCheckResult.Expired(
-                    reason = "虎牙登录凭证已过期，请重新登录",
-                    previousAccountName = resolvedPrevName,
-                    previousAccountId = resolvedPrevId
-                )
-            }
-        }
-    }
-
-    private sealed interface HuyaCheckLoginOutcome {
-        data class Parsed(
-            val isLogined: Boolean,
-            val isChanged: Boolean,
-            val uid: Long,
-            val userNick: String,
-            val userName: String
-        ) : HuyaCheckLoginOutcome
-
-        data class TransientFailure(val reason: String) : HuyaCheckLoginOutcome
-    }
-
-    private sealed interface HuyaCredResurrectionOutcome {
-        data class Resurrected(val updatedCookie: String) : HuyaCredResurrectionOutcome
-        data object Rejected : HuyaCredResurrectionOutcome
-        data class TransientFailure(val reason: String) : HuyaCredResurrectionOutcome
-    }
-
-    private suspend fun executeHuyaCheckLogin(cookieHeader: String): HuyaCheckLoginOutcome =
-        withContext(Dispatchers.IO) {
-            val request = Request.Builder()
-                .url(URL_UDB_CHECK_LOGIN)
-                .get()
-                .header("User-Agent", NetworkClientFactory.DESKTOP_CHROME_UA)
-                .header("Referer", HuyaAntiCodeSigner.HUYA_WEB_REFERER)
-                .header("Origin", HuyaAntiCodeSigner.HUYA_WEB_ORIGIN)
-                .header("Accept", "application/json, text/plain, */*")
-                .header("Cookie", cookieHeader)
-                .build()
-
-            val bodyText = try {
-                httpClient.newCall(request).useCancellable { resp ->
-                    if (!resp.isSuccessful) {
-                        return@withContext HuyaCheckLoginOutcome.TransientFailure(
-                            "虎牙登录校验服务暂时不可用 (HTTP ${resp.code})"
-                        )
-                    }
-                    resp.body.string().trim()
-                }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (e: IOException) {
-                return@withContext HuyaCheckLoginOutcome.TransientFailure(
-                    "虎牙登录校验网络异常: ${e.message ?: e::class.simpleName}"
-                )
-            } catch (e: Exception) {
-                return@withContext HuyaCheckLoginOutcome.TransientFailure(
-                    "虎牙登录校验异常: ${e.message ?: e::class.simpleName}"
-                )
-            }
-
-            if (!bodyText.startsWith("{") || !bodyText.endsWith("}")) {
-                return@withContext HuyaCheckLoginOutcome.TransientFailure("虎牙登录校验返回非 JSON 响应")
-            }
-
-            val root = try {
-                jsonParser.parseToJsonElement(bodyText).jsonObject
-            } catch (_: Throwable) {
-                return@withContext HuyaCheckLoginOutcome.TransientFailure("虎牙登录校验 JSON 解析失败")
-            }
-
-            val payload = if ("isLogined" in root || "isChanged" in root) {
-                root
-            } else {
-                (root["data"] as? JsonObject) ?: root
-            }
-
-            if ("isLogined" !in payload && "isChanged" !in payload) {
-                return@withContext HuyaCheckLoginOutcome.TransientFailure("虎牙登录校验响应缺少状态字段")
-            }
-
-            val isLogined = HuyaTarsCodec.parseFlexBoolean(payload["isLogined"])
-            val isChanged = HuyaTarsCodec.parseFlexBoolean(payload["isChanged"])
-            val uid = firstNonZero(
-                HuyaTarsCodec.parseFlexLong(payload["uid"]),
-                HuyaTarsCodec.parseFlexLong(payload["yyuid"])
-            )
-            val userNick = firstNonBlank(
-                HuyaTarsCodec.parseFlexString(payload["userNick"]),
-                HuyaTarsCodec.parseFlexString(payload["nick"])
-            )
-            val userName = firstNonBlank(
-                HuyaTarsCodec.parseFlexString(payload["userName"]),
-                HuyaTarsCodec.parseFlexString(payload["username"])
-            )
-            HuyaCheckLoginOutcome.Parsed(
-                isLogined = isLogined,
-                isChanged = isChanged,
-                uid = uid,
-                userNick = userNick,
-                userName = userName
-            )
-        }
-
-    /**
-     * Official Huya UDB active-window rolling cookie exchange (`uri = "70015"`).
-     * Absorbs non-deletion `Set-Cookie` headers onto a temporary copy ONLY when `data.writeCookieFlag == true`.
-     * Returns the updated cookie string when renewed, or `null` if no renewal occurred.
-     */
-    private suspend fun tryHuyaCookieExchange(cookieMap: Map<String, String>): String? =
-        withContext(Dispatchers.IO) {
-            try {
-                val sdid = lookupCookieIgnoreCase(cookieMap, "sdid")
-                val bodyJson = buildUdbRenewalBodyJson(uri = UDB_URI_COOKIE_EXCHANGE, sdid = sdid)
-                val request = Request.Builder()
-                    .url(URL_UDB_COOKIE_EXCHANGE)
-                    .post(bodyJson.toRequestBody(JSON_UTF8_MEDIA_TYPE))
-                    .header("User-Agent", NetworkClientFactory.DESKTOP_CHROME_UA)
-                    .header("Origin", UDB_LGN_ORIGIN)
-                    .header("Referer", UDB_LGN_PROXY_REFERER)
-                    .header("Accept", "application/json, text/plain, */*")
-                    .header("Content-Type", "application/json;charset=UTF-8")
-                    .header("Cookie", HuyaCookieHelper.formatCookieMap(cookieMap))
-                    .build()
-
-                httpClient.newCall(request).useCancellable { resp ->
-                    if (!resp.isSuccessful) return@withContext null
-                    val text = resp.body.string().trim()
-                    if (!text.startsWith("{")) return@withContext null
-                    val root = jsonParser.parseToJsonElement(text).jsonObject
-                    if (root["returnCode"] != null && parseUdbReturnCode(root) != 0L) {
-                        return@withContext null
-                    }
-                    val dataObj = root["data"] as? JsonObject ?: return@withContext null
-                    val writeCookieFlag = HuyaTarsCodec.parseFlexBoolean(dataObj["writeCookieFlag"])
-                    if (!writeCookieFlag) return@withContext null
-
-                    val setCookies = PlatformCookieUtils.collectRedirectChainSetCookies(resp)
-                    val hasNonDeletion = setCookies.any {
-                        PlatformCookieUtils.parseSetCookieHeader(it)?.isDeletion == false
-                    }
-                    if (!hasNonDeletion) return@withContext null
-
-                    val tempCopy = LinkedHashMap(cookieMap)
-                    PlatformCookieUtils.applySetCookieHeaders(
-                        target = tempCopy,
-                        setCookieHeaders = setCookies,
-                        honorDeletions = false
-                    )
-                    HuyaCookieHelper.formatCookieMap(tempCopy)
-                }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (_: Exception) {
-                null
-            }
-        }
-
-    /**
-     * Official Huya UDB silent long-term `udb_cred` resurrection (`uri = "70017"`).
-     * Operates strictly on a temporary cookie map copy so failed attempts never corrupt existing state.
-     */
-    private suspend fun tryHuyaCredLoginResurrection(
-        cookieMap: Map<String, String>
-    ): HuyaCredResurrectionOutcome = withContext(Dispatchers.IO) {
-        val tempCopy = LinkedHashMap(cookieMap)
-        val sdid = lookupCookieIgnoreCase(tempCopy, "sdid")
-        val bodyJson = buildUdbRenewalBodyJson(uri = UDB_URI_CRED_LOGIN, sdid = sdid)
-        val request = Request.Builder()
-            .url(URL_UDB_CRED_LOGIN)
-            .post(bodyJson.toRequestBody(JSON_UTF8_MEDIA_TYPE))
-            .header("User-Agent", NetworkClientFactory.DESKTOP_CHROME_UA)
-            .header("Origin", UDB_LGN_ORIGIN)
-            .header("Referer", UDB_LGN_PROXY_REFERER)
-            .header("Accept", "application/json, text/plain, */*")
-            .header("Content-Type", "application/json;charset=UTF-8")
-            .header("Cookie", HuyaCookieHelper.formatCookieMap(tempCopy))
-            .build()
-
-        val (bodyText, setCookies) = try {
-            httpClient.newCall(request).useCancellable { resp ->
-                if (!resp.isSuccessful) {
-                    return@withContext HuyaCredResurrectionOutcome.TransientFailure(
-                        "虎牙凭证续期服务暂时不可用 (HTTP ${resp.code})"
-                    )
-                }
-                val text = resp.body.string().trim()
-                text to PlatformCookieUtils.collectRedirectChainSetCookies(resp)
-            }
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (e: IOException) {
-            return@withContext HuyaCredResurrectionOutcome.TransientFailure(
-                "虎牙凭证续期网络异常: ${e.message ?: e::class.simpleName}"
-            )
-        } catch (e: Exception) {
-            return@withContext HuyaCredResurrectionOutcome.TransientFailure(
-                "虎牙凭证续期异常: ${e.message ?: e::class.simpleName}"
-            )
-        }
-
-        if (!bodyText.startsWith("{") || !bodyText.endsWith("}")) {
-            return@withContext HuyaCredResurrectionOutcome.TransientFailure("虎牙凭证续期返回非 JSON 响应")
-        }
-
-        val root = try {
-            jsonParser.parseToJsonElement(bodyText).jsonObject
-        } catch (_: Throwable) {
-            return@withContext HuyaCredResurrectionOutcome.TransientFailure("虎牙凭证续期 JSON 解析失败")
-        }
-
-        if (parseUdbReturnCode(root) != 0L) {
-            return@withContext HuyaCredResurrectionOutcome.Rejected
-        }
-
-        val freshAuthKeys = setOf("udb_biztoken", "udb_l", "yyuid", "udb_uid", "udb_oar", "udb_c")
-        var issuedFreshAuth = setCookies.any { hdr ->
-            val parsed = PlatformCookieUtils.parseSetCookieHeader(hdr)
-            parsed != null && !parsed.isDeletion && parsed.name.lowercase() in freshAuthKeys
-        }
-        PlatformCookieUtils.applySetCookieHeaders(
-            target = tempCopy,
-            setCookieHeaders = setCookies,
-            honorDeletions = false
-        )
-
-        if (!issuedFreshAuth) {
-            val dataObj = root["data"] as? JsonObject
-            val domainUrls = HuyaQrLoginClient.extractTrustedDomainUrls(dataObj?.get("domainUrlList"))
-            for (seedUrl in domainUrls) {
-                val _ = runCatchingSuspend {
-                    val seedReq = Request.Builder()
-                        .url(seedUrl)
-                        .get()
-                        .header("User-Agent", NetworkClientFactory.DESKTOP_CHROME_UA)
-                        .header("Referer", HuyaAntiCodeSigner.HUYA_WEB_REFERER)
-                        .header("Cookie", HuyaCookieHelper.formatCookieMap(tempCopy))
-                        .build()
-                    httpClient.newCall(seedReq).useCancellable { seedResp ->
-                        val seedSetCookies = PlatformCookieUtils.collectRedirectChainSetCookies(seedResp)
-                        if (seedSetCookies.any { hdr ->
-                                val parsed = PlatformCookieUtils.parseSetCookieHeader(hdr)
-                                parsed != null && !parsed.isDeletion && parsed.name.lowercase() in freshAuthKeys
-                            }
-                        ) {
-                            issuedFreshAuth = true
-                        }
-                        PlatformCookieUtils.applySetCookieHeaders(
-                            target = tempCopy,
-                            setCookieHeaders = seedSetCookies,
-                            honorDeletions = false
-                        )
-                    }
-                }
-            }
-        }
-
-        if (!issuedFreshAuth) {
-            return@withContext HuyaCredResurrectionOutcome.Rejected
-        }
-
-        val resurrectedCookie = HuyaCookieHelper.formatCookieMap(tempCopy)
-        if (!HuyaCookieHelper.hasAuthenticatedToken(resurrectedCookie)) {
-            return@withContext HuyaCredResurrectionOutcome.Rejected
-        }
-        HuyaCredResurrectionOutcome.Resurrected(resurrectedCookie)
-    }
+    ): PlatformSessionCheckResult =
+        sessionMaintainer.inspectAndRenewSession(rawCookie, allowRenewal)
 
     /**
      * Resolves full Huya room metadata, 64-bit `lChannelId` / `presenterUid`, CDN lines, and bitrates.
@@ -1213,7 +802,7 @@ class HuyaExtractor internal constructor(
         require(cleanId.isNotEmpty()) { "虎牙房间号不能为空" }
 
         val cookieFingerprint = activeSanitizedCookie().hashCode()
-        val cacheKey = "${cleanId.lowercase()}|$cookieFingerprint"
+        val cacheKey = "${cleanId.lowercase(Locale.ROOT)}|$cookieFingerprint"
 
         return snapshotMutex.withLock {
             val nowBefore = clockMs()
@@ -1235,7 +824,7 @@ class HuyaExtractor internal constructor(
 
                 val realId = fresh.room.realRoomId.trim()
                 if (realId.isNotEmpty() && !realId.equals(cleanId, ignoreCase = true)) {
-                    val realCacheKey = "${realId.lowercase()}|$cookieFingerprint"
+                    val realCacheKey = "${realId.lowercase(Locale.ROOT)}|$cookieFingerprint"
                     val canonicalSnap = fresh.copy(room = fresh.room.copy(roomId = realId))
                     storeSnapshotLocked(realCacheKey, CachedRoomSnapshot(canonicalSnap, fetchedAt))
                 }
@@ -1266,14 +855,14 @@ class HuyaExtractor internal constructor(
     private suspend fun fetchRoomSnapshotUncached(cleanId: String): HuyaRoomSnapshot {
         val isNumeric = cleanId.all { it.isDigit() }
         if (isNumeric) {
-            val profileAttempt = runCatchingSuspend { fetchFromProfileRoom(cleanId, cleanId) }
+            val profileAttempt = runCatchingCancellable { fetchFromProfileRoom(cleanId, cleanId) }
             if (profileAttempt.isSuccess) {
                 return profileAttempt.getOrThrow()
             }
             return fetchFromMobileHtml(cleanId)
         } else {
             // Vanity slugs (e.g. "lpl") return HTTP 200 status=422 on profileRoom; resolve via m.huya.com HNF_GLOBAL_INIT
-            val mobileAttempt = runCatchingSuspend { fetchFromMobileHtml(cleanId) }
+            val mobileAttempt = runCatchingCancellable { fetchFromMobileHtml(cleanId) }
             if (mobileAttempt.isSuccess) {
                 val mobileSnap = mobileAttempt.getOrThrow()
                 // If room is live/replay on mobile HTML but stream candidates were omitted, enrich via resolved numeric realRoomId
@@ -1281,7 +870,7 @@ class HuyaExtractor internal constructor(
                     mobileSnap.room.status != LiveStatus.OFFLINE &&
                     mobileSnap.room.realRoomId.all { it.isDigit() }
                 ) {
-                    runCatchingSuspend {
+                    runCatchingCancellable {
                         fetchFromProfileRoom(
                             numericRoomId = mobileSnap.room.realRoomId,
                             requestedRoomId = cleanId
@@ -1353,7 +942,7 @@ class HuyaExtractor internal constructor(
             if (!resp.isSuccessful) {
                 throw IllegalStateException("Huya HTTP ${resp.code} for $url")
             }
-            resp.body.string()
+            resp.body.readUtf8Limited(MAX_HTTP_TEXT_BYTES, "Huya HTTP GET")
         }
     }
 
@@ -1368,20 +957,11 @@ class HuyaExtractor internal constructor(
         return HuyaCookieHelper.sanitizeCookieHeader(raw)
     }
 
-    private suspend inline fun <T> runCatchingSuspend(crossinline block: suspend () -> T): Result<T> {
-        return try {
-            Result.success(block())
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (t: Throwable) {
-            Result.failure(t)
-        }
-    }
-
     companion object {
         internal const val SNAPSHOT_CACHE_TTL_MS = 3_000L
         internal const val WUP_PER_CDN_TIMEOUT_MS = 4_500L
         private const val MAX_CACHED_SNAPSHOTS = 16
+        private const val MAX_HTTP_TEXT_BYTES = 8 * 1024 * 1024
         internal val BLACKLISTED_P2P_CDNS = setOf("HY", "HUYA", "HYZJ")
 
         private const val URL_CACHE_PHP = "https://www.huya.com/cache.php"
@@ -1390,58 +970,10 @@ class HuyaExtractor internal constructor(
         private const val URL_LIVE_HTTP_UI_LIST = "https://live.huya.com/liveHttpUI/getLiveList"
         private const val URL_SEARCH_CDN = "https://search.cdn.huya.com/"
         private const val URL_MOMENT_CONTENT = "https://liveapi.huya.com/moment/getMomentContent"
-        private const val URL_UDB_CHECK_LOGIN =
-            "https://l.huya.com/udb_web/udbport2.php?m=HuyaLogin&do=checkLogin"
-        private const val URL_UDB_COOKIE_EXCHANGE = "https://udblgn.huya.com/web/cookieExchange"
-        private const val URL_UDB_CRED_LOGIN = "https://udblgn.huya.com/web/credLogin"
-        private const val UDB_LGN_ORIGIN = "https://udblgn.huya.com"
-        private const val UDB_LGN_PROXY_REFERER = "https://udblgn.huya.com/proxy.html"
-        private const val UDB_URI_COOKIE_EXCHANGE = "70015"
-        private const val UDB_URI_CRED_LOGIN = "70017"
-        private const val UDB_WEB_APP_ID = "5002"
-        private const val UDB_WEB_APP_SIGN = "1ce3bf682483d03f146f58232ec10635"
-        private const val UDB_WEB_VERSION = "2.6"
-        private const val UDB_WEB_LCID = "2052"
-        private const val UDB_ENCODED_HOME_PAGE = "https%3A%2F%2Fwww.huya.com%2F"
         private const val SEARCH_ROWS_PER_PAGE = 20
 
-        private val JSON_UTF8_MEDIA_TYPE = "application/json;charset=UTF-8".toMediaType()
-        private val OCTET_STREAM_MEDIA_TYPE = "application/octet-stream".toMediaType()
+        private val jsonParser get() = FlexJson.parser
 
-        private fun buildUdbRenewalBodyJson(uri: String, sdid: String): String =
-            buildJsonObject {
-                put("uri", uri)
-                put("version", UDB_WEB_VERSION)
-                put("context", "1")
-                put("appId", UDB_WEB_APP_ID)
-                put("appSign", UDB_WEB_APP_SIGN)
-                put("lcid", UDB_WEB_LCID)
-                put("traceid", UUID.randomUUID().toString())
-                put("sdid", sdid)
-                put("data", buildJsonObject {
-                    put("page", UDB_ENCODED_HOME_PAGE)
-                })
-            }.toString()
-
-        private fun parseUdbReturnCode(root: JsonObject): Long {
-            val raw = root["returnCode"] ?: root["return_code"] ?: return -1L
-            return when (raw) {
-                is JsonPrimitive -> raw.content.trim().toLongOrNull() ?: -1L
-                else -> -1L
-            }
-        }
-
-        private fun lookupCookieIgnoreCase(cookies: Map<String, String>, name: String): String =
-            cookies[name]
-                ?: cookies.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value
-                ?: ""
-
-        private val jsonParser = Json {
-            ignoreUnknownKeys = true
-            isLenient = true
-        }
-
-        private val htmlTagRegex = Regex("<[^>]+>")
         private val channelIdRegex = Regex(""""lChannelId"\s*:\s*([0-9.eE+-]+)""")
         private val subChannelIdRegex = Regex(""""lSubChannelId"\s*:\s*([0-9.eE+-]+)""")
         private val presenterUidRegex = Regex(""""lPresenterUid"\s*:\s*([0-9.eE+-]+)""")
@@ -1661,8 +1193,8 @@ class HuyaExtractor internal constructor(
                 liveUid
             )
 
-            val liveStatusStr = HuyaTarsCodec.parseFlexString(data["liveStatus"]).uppercase()
-            val realLiveStatusStr = HuyaTarsCodec.parseFlexString(data["realLiveStatus"]).uppercase()
+            val liveStatusStr = HuyaTarsCodec.parseFlexString(data["liveStatus"]).uppercase(Locale.ROOT)
+            val realLiveStatusStr = HuyaTarsCodec.parseFlexString(data["realLiveStatus"]).uppercase(Locale.ROOT)
             val liveStatus = when {
                 liveStatusStr == "REPLAY" || realLiveStatusStr == "REPLAY" -> LiveStatus.REPLAY
                 liveStatusStr == "ON" && realLiveStatusStr == "OFF" -> LiveStatus.REPLAY
@@ -1929,43 +1461,7 @@ class HuyaExtractor internal constructor(
             if (markerIdx < 0) return null
             val eqIdx = html.indexOf('=', markerIdx)
             if (eqIdx < 0) return null
-            val startBrace = html.indexOf('{', eqIdx)
-            if (startBrace < 0) return null
-
-            var depth = 0
-            var inString = false
-            var escaped = false
-            var endBrace = -1
-
-            for (i in startBrace until html.length) {
-                val ch = html[i]
-                if (escaped) {
-                    escaped = false
-                    continue
-                }
-                if (ch == '\\' && inString) {
-                    escaped = true
-                    continue
-                }
-                if (ch == '"') {
-                    inString = !inString
-                    continue
-                }
-                if (!inString) {
-                    if (ch == '{') {
-                        depth++
-                    } else if (ch == '}') {
-                        depth--
-                        if (depth == 0) {
-                            endBrace = i
-                            break
-                        }
-                    }
-                }
-            }
-
-            if (endBrace <= startBrace) return null
-            val rawJsObj = html.substring(startBrace, endBrace + 1)
+            val rawJsObj = FlexJson.extractBalancedBlock(html, eqIdx, '{', '}') ?: return null
             return jsFunctionRegex.replace(rawJsObj, "\"\"")
         }
 
@@ -2027,7 +1523,7 @@ class HuyaExtractor internal constructor(
 
             // Filter out self-built P2P/throttled CDNs (HY, HUYA, HYZJ) whenever >=1 non-blacklisted CDN exists
             val nonBlacklisted = list.filterNot {
-                it.cdnType.trim().uppercase() in BLACKLISTED_P2P_CDNS
+                it.cdnType.trim().uppercase(Locale.ROOT) in BLACKLISTED_P2P_CDNS
             }
             val pool = if (nonBlacklisted.isNotEmpty()) nonBlacklisted else list
 
@@ -2040,10 +1536,10 @@ class HuyaExtractor internal constructor(
             val seenCdn = HashSet<String>()
             val seenEndpoint = HashSet<Pair<String, String>>()
             return sorted.filter { cand ->
-                val normCdn = cand.cdnType.trim().uppercase()
+                val normCdn = cand.cdnType.trim().uppercase(Locale.ROOT)
                 val normFlvBase = HuyaAntiCodeSigner.upgradeToHttps(cand.flvUrl)
                     .trim()
-                    .lowercase()
+                    .lowercase(Locale.ROOT)
                     .removeSuffix("/")
                 val endpointKey = normFlvBase to cand.streamName.trim()
                 if (normCdn in seenCdn || endpointKey in seenEndpoint) {
@@ -2260,6 +1756,21 @@ class HuyaExtractor internal constructor(
             return out
         }
 
+        private fun sliceSearchSectionDocs(
+            sectionObj: JsonObject?,
+            start: Int,
+            rows: Int
+        ): List<JsonElement> {
+            val rawDocs = (sectionObj?.get("docs") as? JsonArray).orEmpty()
+            if (rawDocs.isEmpty() || start <= 0) return rawDocs
+            val serverStart = sectionObj?.flexInt("start", 0) ?: 0
+            return if (serverStart == 0) {
+                if (rawDocs.size > start) rawDocs.drop(start).take(rows) else emptyList()
+            } else {
+                rawDocs
+            }
+        }
+
         internal fun parseSearchResponseJson(
             jsonText: String,
             start: Int = 0,
@@ -2268,18 +1779,11 @@ class HuyaExtractor internal constructor(
             val root = jsonParser.parseToJsonElement(jsonText).jsonObject
             val responseObj = root["response"] as? JsonObject ?: return emptyList()
 
-            val rawAnchorDocs = ((responseObj["1"] as? JsonObject)?.get("docs") as? JsonArray).orEmpty()
-            val rawLiveDocs = ((responseObj["3"] as? JsonObject)?.get("docs") as? JsonArray).orEmpty()
-            val liveDocs: List<JsonElement> = if (start > 0 && rawLiveDocs.size > start) {
-                rawLiveDocs.drop(start).take(rows)
-            } else {
-                rawLiveDocs
-            }
-            val anchorDocs: List<JsonElement> = if (start > 0 && rawAnchorDocs.size > start) {
-                rawAnchorDocs.drop(start).take(rows)
-            } else {
-                rawAnchorDocs
-            }
+            val anchorSection = responseObj["1"] as? JsonObject
+            val liveSection = responseObj["3"] as? JsonObject
+            val rawAnchorDocs = (anchorSection?.get("docs") as? JsonArray).orEmpty()
+            val liveDocs = sliceSearchSectionDocs(liveSection, start = start, rows = rows)
+            val anchorDocs = sliceSearchSectionDocs(anchorSection, start = start, rows = rows)
 
             // Index anchor avatars and metadata by room_id from response["1"]
             val anchorAvatarByRoom = HashMap<String, String>(rawAnchorDocs.size)
@@ -2445,7 +1949,7 @@ class HuyaExtractor internal constructor(
         }
 
         private fun stripSearchHtml(raw: String): String =
-            NetworkClientFactory.htmlUnescape(htmlTagRegex.replace(raw, "")).trim()
+            LiveTextUtils.stripHtmlAndUnescape(raw)
 
         private fun buildExtraData(
             lChannelId: Long,
@@ -2460,7 +1964,7 @@ class HuyaExtractor internal constructor(
         }
 
         private fun firstNonBlank(vararg values: String): String =
-            values.firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+            LiveTextUtils.firstNonBlank(*values)
 
         private fun firstNonZero(vararg values: Long): Long =
             values.firstOrNull { it != 0L } ?: 0L

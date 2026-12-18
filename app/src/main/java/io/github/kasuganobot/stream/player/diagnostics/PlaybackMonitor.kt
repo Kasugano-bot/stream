@@ -139,6 +139,8 @@ internal class PlaybackMonitor(
                 if (closed) break
                 // Don't attribute an in-flight reading to a different decoder, screen or power state.
                 if (atGeneration != generation) {
+                    delay(GENERATION_RETRY_COOLDOWN_MS)
+                    if (closed) break
                     requests.trySend("changed")
                     continue
                 }
@@ -484,6 +486,8 @@ internal class PlaybackMonitor(
     }
 
     companion object {
+        private const val GENERATION_RETRY_COOLDOWN_MS = 250L
+
         internal fun resolvePlaybackPhase(
             playWhenReady: Boolean,
             isPlaying: Boolean,

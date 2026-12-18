@@ -1,6 +1,7 @@
 package io.github.kasuganobot.stream.platform.bilibili
 
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.network.readUtf8Limited
 import io.github.kasuganobot.stream.core.network.useCancellable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -197,7 +198,7 @@ class BilibiliSigner(
 
                 httpClient.newCall(reqBuilder.build()).useCancellable { resp ->
                     if (!resp.isSuccessful) return@useCancellable
-                    val html = resp.body.string()
+                    val html = resp.body.readUtf8Limited(MAX_SSR_HTML_BYTES, "Bilibili SSR access_id")
                     val accessId = extractAccessIdFromHtml(html)
                     if (!accessId.isNullOrBlank()) {
                         val jwtBuvid = extractBuvidFromAccessIdJwt(accessId)
@@ -330,7 +331,7 @@ class BilibiliSigner(
                         }
 
                         httpClient.newCall(reqBuilder.build()).useCancellable { resp ->
-                            val body = resp.body.string()
+                            val body = resp.body.readUtf8Limited(MAX_NAV_JSON_BYTES, "Bilibili nav")
                             if (!resp.isSuccessful || body.isBlank()) {
                                 throw IOException("HTTP ${resp.code} from $URL_WBI_NAV")
                             }
@@ -366,7 +367,8 @@ class BilibiliSigner(
 
         const val FALLBACK_IMG_KEY = "7cd084941338484aae1ad9425b84077c"
         const val FALLBACK_SUB_KEY = "4932caff0ff746eab6f01bf08b70ac45"
-        const val FALLBACK_LIST_SIGN_SECRET = "ea1db124af3c7062474693fa704f4ff8"
+        private const val MAX_NAV_JSON_BYTES = 1024 * 1024
+        private const val MAX_SSR_HTML_BYTES = 2 * 1024 * 1024
 
         private val ACCESS_ID_PAGES = listOf(
             "https://live.bilibili.com/lol",
@@ -383,7 +385,6 @@ class BilibiliSigner(
 
         private const val BANNED_WBI_CHARS = "!'()*"
         private const val HEX_UPPER = "0123456789ABCDEF"
-        private const val HEX_LOWER = "0123456789abcdef"
 
         const val BILI_TICKET_HMAC_KEY = "XgwSnGZ1p"
         const val BILIBILI_CORRESPOND_PUBLIC_KEY_B64 =
@@ -443,15 +444,8 @@ class BilibiliSigner(
                 ?.takeIf { it.isNotEmpty() }
         }
 
-        internal fun bytesToLowerHex(bytes: ByteArray): String {
-            val chars = CharArray(bytes.size * 2)
-            for (i in bytes.indices) {
-                val u = bytes[i].toInt() and 0xFF
-                chars[i * 2] = HEX_LOWER[u ushr 4]
-                chars[i * 2 + 1] = HEX_LOWER[u and 0x0F]
-            }
-            return String(chars)
-        }
+        internal fun bytesToLowerHex(bytes: ByteArray): String =
+            NetworkClientFactory.bytesToHexLower(bytes)
 
         fun extractWbiKeyFromUrl(url: String): String {
             val trimmed = url.trim().substringBefore('?')
@@ -503,37 +497,6 @@ class BilibiliSigner(
             return sb.toString()
         }
 
-        fun signWbiParams(
-            params: Map<String, String>,
-            imgKey: String,
-            subKey: String,
-            wtsEpochSec: Long
-        ): LinkedHashMap<String, String> {
-            val mixinKey = computeMixinKey(imgKey, subKey)
-            val withWts = LinkedHashMap<String, String>(params.size + 2)
-            for ((k, v) in params) {
-                if (k != "w_rid" && k != "wts") {
-                    withWts[k] = v
-                }
-            }
-            withWts["wts"] = wtsEpochSec.toString()
-
-            val sortedKeys = withWts.keys.sorted()
-            val queryToSign = sortedKeys.joinToString("&") { key ->
-                val rawVal = withWts[key].orEmpty()
-                "${wbiEncode(key)}=${wbiEncode(rawVal)}"
-            }
-            val wRid = NetworkClientFactory.md5Hex(queryToSign + mixinKey)
-
-            val out = LinkedHashMap<String, String>(sortedKeys.size + 1)
-            for (key in sortedKeys) {
-                val cleanedValue = withWts[key].orEmpty().filterNot { BANNED_WBI_CHARS.indexOf(it) >= 0 }
-                out[key] = cleanedValue
-            }
-            out["w_rid"] = wRid
-            return out
-        }
-
         fun buildWbiSignedQuery(
             params: Map<String, String>,
             imgKey: String,
@@ -555,22 +518,6 @@ class BilibiliSigner(
             }
             val wRid = NetworkClientFactory.md5Hex(query + mixinKey)
             return "$query&w_rid=$wRid"
-        }
-
-        /**
-         * Static list signing (`second/getList`) preserving ordered parameters + `wts` + fixed list secret.
-         */
-        fun buildStaticListSignedQuery(
-            orderedParams: List<Pair<String, String>>,
-            wtsEpochSec: Long,
-            secret: String = FALLBACK_LIST_SIGN_SECRET
-        ): String {
-            val allPairs = ArrayList<Pair<String, String>>(orderedParams.size + 1)
-            allPairs.addAll(orderedParams)
-            allPairs.add("wts" to wtsEpochSec.toString())
-            val rawQuery = allPairs.joinToString("&") { (k, v) -> "$k=$v" }
-            val wRid = NetworkClientFactory.md5Hex(rawQuery + secret)
-            return "$rawQuery&w_rid=$wRid"
         }
 
         fun extractAccessIdFromHtml(html: String): String? {

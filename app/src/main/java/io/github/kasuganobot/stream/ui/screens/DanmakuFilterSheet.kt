@@ -30,6 +30,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -50,6 +51,9 @@ import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.ui.StreamUiBridge
 import io.github.kasuganobot.stream.ui.components.ExpressiveMorphChip
 import io.github.kasuganobot.stream.ui.components.copyTextToClipboard
+import io.github.kasuganobot.stream.ui.snapshotMapped
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 
 @Composable
 internal fun DanmakuFilterButton(filters: DanmakuFilters, onClick: () -> Unit) {
@@ -80,15 +84,21 @@ internal fun DanmakuFilterSheet(
 ) {
     val context = LocalContext.current
     val keyboard = LocalSoftwareKeyboardController.current
-    var filters by remember { mutableStateOf(bridge.preferences.value.danmakuFilters) }
+    val persistedFiltersFlow = remember(bridge) {
+        bridge.preferences.map { it.danmakuFilters }.distinctUntilChanged()
+    }
+    val filters by persistedFiltersFlow.collectAsState(
+        initial = remember(bridge) {
+            bridge.preferences.snapshotMapped { it.danmakuFilters }
+        }
+    )
     var names by rememberSaveable { mutableStateOf(false) }
-    var keyword by rememberSaveable { mutableStateOf(message?.content.orEmpty()) }
-    var nickname by rememberSaveable { mutableStateOf(message?.userName.orEmpty()) }
-    var scope by rememberSaveable { mutableStateOf(platform) }
+    var keyword by rememberSaveable(message?.id) { mutableStateOf(message?.content.orEmpty()) }
+    var nickname by rememberSaveable(message?.id) { mutableStateOf(message?.userName.orEmpty()) }
+    var scope by rememberSaveable(platform) { mutableStateOf(platform) }
     var error by rememberSaveable { mutableStateOf<String?>(null) }
 
     fun save(next: DanmakuFilters) {
-        filters = next
         error = null
         bridge.updatePreferences { it.copy(danmakuFilters = next) }
     }
@@ -189,13 +199,19 @@ internal fun DanmakuFilterSheet(
                         style = MaterialTheme.typography.bodySmall)
                 }
                 if (names) {
-                    items(filters.nicknames.asReversed()) { muted ->
+                    items(
+                        items = filters.nicknames.asReversed(),
+                        key = { "${it.platform?.id.orEmpty()}:${it.name}" }
+                    ) { muted ->
                         FilterRuleRow(muted.name, muted.platform?.shortName ?: "所有平台") {
                             save(filters.copy(nicknames = filters.nicknames - muted))
                         }
                     }
                 } else {
-                    items(filters.keywords.asReversed()) { word ->
+                    items(
+                        items = filters.keywords.asReversed(),
+                        key = { it }
+                    ) { word ->
                         FilterRuleRow(word) { save(filters.copy(keywords = filters.keywords - word)) }
                     }
                 }

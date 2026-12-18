@@ -64,11 +64,13 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.graphics.createBitmap
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -161,7 +163,7 @@ object QrCodeGenerator {
 
     fun generateQrImageBitmap(content: String, sizePx: Int = 256): ImageBitmap {
         val pixels = encodeQrArgbPixels(content, sizePx)
-        val bitmap = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.RGB_565)
+        val bitmap = createBitmap(sizePx, sizePx, Bitmap.Config.RGB_565)
         bitmap.setPixels(pixels, 0, sizePx, 0, 0, sizePx, sizePx)
         return bitmap.asImageBitmap()
     }
@@ -522,13 +524,14 @@ fun PlatformLoginSheet(
     }
 
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val screenHeightDp = configuration.screenHeightDp
+    val density = LocalDensity.current
+    val windowContainerSize = LocalWindowInfo.current.containerSize
+    val screenHeightDp = with(density) { windowContainerSize.height.toDp().value.toInt() }
     val isCompactHeight = screenHeightDp < 480
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        sheetGesturesEnabled = selectedTab != LoginTabMode.WEBVIEW,
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow
     ) {
         Column(
@@ -781,7 +784,9 @@ private fun QrCodeLoginSection(
         }
     }
 
-    val screenHeightDp = LocalConfiguration.current.screenHeightDp
+    val density = LocalDensity.current
+    val windowContainerSize = LocalWindowInfo.current.containerSize
+    val screenHeightDp = with(density) { windowContainerSize.height.toDp().value.toInt() }
     val isCompactHeight = screenHeightDp < 480
     val qrBoxSize = when {
         isCompactHeight -> 184.dp

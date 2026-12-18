@@ -70,7 +70,7 @@ data class LogEntry(
  * 3. `readCombinedLogBytes` / `exportToStream` trims oldest lines on a clean UTF-8 newline (`0x0A`)
  *    boundary whenever `headerBytes + prevBytes + currentBytes > 3,145,728` bytes, so exported output
  *    never exceeds 3 MB and never splits multi-byte UTF-8 characters.
- * 4. Maintains an in-memory reactive ring buffer (`entries: StateFlow<List<LogEntry>>`, last ~400 entries)
+ * 4. Maintains an in-memory reactive ring buffer (`entries: StateFlow<List<LogEntry>>`, last 160 entries)
  *    plus `totalSizeBytes: StateFlow<Long>` for zero-polling UI rendering.
  */
 class RollingFileLogger(

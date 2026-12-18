@@ -267,7 +267,7 @@ case "$CMD" in
     ;;
 
   ci)
-    ./gradlew testDebugUnitTest assembleRelease "${GRADLE_VER_ARGS[@]}" --no-daemon --stacktrace
+    ./gradlew lintRelease testDebugUnitTest assembleRelease "${GRADLE_VER_ARGS[@]}" --no-daemon --stacktrace
     verify_and_stage_apk "$TAG_NAME"
     ;;
 

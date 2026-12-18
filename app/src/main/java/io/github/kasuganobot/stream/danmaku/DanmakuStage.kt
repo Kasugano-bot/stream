@@ -40,7 +40,7 @@ import kotlinx.coroutines.withTimeoutOrNull
  *
  * Performance & Battery Architecture:
  * - Pre-bakes each unique `(text, fillColorRgb)` sprite once at opaque `alpha = 255` inside a
- *   12 MB byte-bounded LRU [DanmakuSpriteCache], reducing the 120fps draw phase to a single
+ *   4 MB byte-bounded LRU [DanmakuSpriteCache], reducing the 120fps draw phase to a single
  *   GPU texture quad blit (`drawImage`) per active bullet with zero per-frame text shaping.
  * - Suppresses 120Hz VSYNC wakeups whenever only stationary `TOP`/`BOTTOM` bullets are visible
  *   (sleeping on `withTimeoutOrNull(50L)`) and parks at 0% CPU when idle, paused, or disabled.
@@ -51,9 +51,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 fun DanmakuStage(
     messages: Flow<DanmakuMessage>,
     config: DanmakuConfig,
+    modifier: Modifier = Modifier,
     isPaused: Boolean = false,
     isVisible: Boolean = true,
-    modifier: Modifier = Modifier,
     onActiveStateChanged: ((Boolean) -> Unit)? = null
 ) {
     val context = LocalContext.current
@@ -91,7 +91,7 @@ fun DanmakuStage(
         val trimCallback = object : ComponentCallbacks2 {
             override fun onConfigurationChanged(newConfig: Configuration) = Unit
 
-            @Suppress("DEPRECATION")
+            @Deprecated("Deprecated in ComponentCallbacks")
             override fun onLowMemory() {
                 spriteCache.clear()
             }
@@ -103,16 +103,15 @@ fun DanmakuStage(
                         level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> {
                         spriteCache.clear()
                     }
-                    level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
-                        level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> {
+                    level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> {
                         spriteCache.trimToSize(1024 * 1024)
                     }
                 }
             }
         }
-        runCatching { appContext.registerComponentCallbacks(trimCallback) }
+        val _ = runCatching { appContext.registerComponentCallbacks(trimCallback) }
         onDispose {
-            runCatching { appContext.unregisterComponentCallbacks(trimCallback) }
+            val _ = runCatching { appContext.unregisterComponentCallbacks(trimCallback) }
             purgeInactiveDanmakuStage(
                 spriteCache = spriteCache,
                 allocator = allocator,

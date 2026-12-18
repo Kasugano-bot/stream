@@ -7,6 +7,7 @@ import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.proto.ProtoWireCodec
 import io.github.kasuganobot.stream.core.proto.ProtoWireReader
 import io.github.kasuganobot.stream.core.proto.ProtoWireWriter
+import io.github.kasuganobot.stream.core.text.LiveTextUtils
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicLong
@@ -614,16 +615,8 @@ object KuaishouDanmakuCodec {
      * defaulting to `0xFFFFFF` when blank, invalid, or all-zero (`0x000000`).
      */
     fun parseHexColorRgb(rawColor: String?): Int {
-        if (rawColor.isNullOrBlank()) return DEFAULT_DANMAKU_COLOR_RGB
-        val cleaned = rawColor.trim()
-            .removePrefix("#")
-            .removePrefix("0x")
-            .removePrefix("0X")
-            .trim()
-        if (cleaned.length != 6 && cleaned.length != 8) return DEFAULT_DANMAKU_COLOR_RGB
-        val parsed = cleaned.toLongOrNull(16) ?: return DEFAULT_DANMAKU_COLOR_RGB
-        val rgb = (parsed.toInt()) and 0xFFFFFF
-        return if (rgb == 0) DEFAULT_DANMAKU_COLOR_RGB else rgb
+        val parsed = LiveTextUtils.parseHexColorRgb(rawColor, DEFAULT_DANMAKU_COLOR_RGB)
+        return if (parsed == 0) DEFAULT_DANMAKU_COLOR_RGB else parsed
     }
 
     private const val MIN_REASONABLE_EPOCH_MS = 946_684_800_000L // 2000-01-01

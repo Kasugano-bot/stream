@@ -1848,6 +1848,63 @@ class KuaishouUnitTest {
         }
     }
 
+    @Test
+    fun danmakuClient_retriesTransientBlankLiveStreamIdWithBackoff() = runBlocking {
+        val resolveAttempts = AtomicInteger(0)
+        val feedHttpClient = OkHttpClient.Builder()
+            .addInterceptor(Interceptor { chain ->
+                val req = chain.request()
+                assertEquals("ls_recovered_2", req.url.queryParameter("liveStreamId"))
+                jsonResponse(
+                    req,
+                    """{"result":1,"cursor":"c_rec","pullCycleSeconds":2,"liveStreamFeeds":[{"id":"f_rec_1","content":"重连恢复弹幕","author":{"userName":"恢复测试"},"type":"comment","time":1797307009000}]}"""
+                )
+            })
+            .build()
+
+        val roomWithoutStreamId = LiveRoom(
+            platform = Platform.KUAISHOU,
+            roomId = "RetryStreamIdRoom",
+            title = "重试测试",
+            streamerName = "主播"
+        )
+        val client = KuaishouDanmakuClient(
+            room = roomWithoutStreamId,
+            extractor = null,
+            httpClient = feedHttpClient,
+            authStore = null,
+            liveStreamIdResolver = {
+                if (resolveAttempts.incrementAndGet() == 1) "" else "ls_recovered_2"
+            },
+            baseResolveRetryDelayMs = 20L
+        )
+
+        val firstError = CompletableDeferred<String>()
+        val recoveredMessage = CompletableDeferred<String>()
+        val collectJob = launch(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
+            client.events.collect { ev ->
+                when (ev) {
+                    is DanmakuEvent.Error -> firstError.complete(ev.reason)
+                    is DanmakuEvent.Message -> recoveredMessage.complete(ev.message.content)
+                    else -> Unit
+                }
+            }
+        }
+        try {
+            client.connect()
+            val errText = withTimeoutOrNull(5_000L) { firstError.await() }
+            assertNotNull("Expected transient liveStreamId failure to emit DanmakuEvent.Error", errText)
+            assertEquals(
+                "重连恢复弹幕",
+                withTimeoutOrNull(5_000L) { recoveredMessage.await() }
+            )
+            assertEquals(2, resolveAttempts.get())
+        } finally {
+            client.disconnect()
+            collectJob.cancel()
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Test Helpers
     // -------------------------------------------------------------------------

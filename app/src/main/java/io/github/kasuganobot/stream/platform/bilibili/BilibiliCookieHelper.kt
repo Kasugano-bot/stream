@@ -5,6 +5,7 @@ import kotlinx.serialization.json.JsonObject
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.net.URLDecoder
 import java.util.Base64
+import java.util.Locale
 
 object BilibiliCookieHelper {
     const val KEY_AC_TIME_VALUE = "ac_time_value"
@@ -55,8 +56,8 @@ object BilibiliCookieHelper {
      * parameter `refresh_token` to `cookie/refresh` and `confirm/refresh`.
      */
     private val internalPersistenceOnlyKeysLower = setOf(
-        KEY_AC_TIME_VALUE.lowercase(),
-        KEY_BILI_TICKET_EXPIRES.lowercase(),
+        KEY_AC_TIME_VALUE.lowercase(Locale.ROOT),
+        KEY_BILI_TICKET_EXPIRES.lowercase(Locale.ROOT),
         "refresh_token"
     )
 
@@ -78,7 +79,7 @@ object BilibiliCookieHelper {
         Regex(""""(?:refresh_token|ac_time_value)"\s*:\s*"([^"\r\n;]+)"""")
 
     fun isInternalPersistenceKey(key: String): Boolean =
-        key.trim().lowercase() in internalPersistenceOnlyKeysLower
+        key.trim().lowercase(Locale.ROOT) in internalPersistenceOnlyKeysLower
 
     fun parseCookieMap(rawCookie: String): LinkedHashMap<String, String> {
         val map = LinkedHashMap<String, String>()
@@ -110,7 +111,7 @@ object BilibiliCookieHelper {
             if (eqIdx <= 0) continue
             val rawKey = trimmed.substring(0, eqIdx).trim()
             if (rawKey.isEmpty() || !validCookieNameRegex.matches(rawKey)) continue
-            if (rawKey.lowercase() in setCookieAttributeNames) continue
+            if (rawKey.lowercase(Locale.ROOT) in setCookieAttributeNames) continue
 
             val rawValue = trimmed.substring(eqIdx + 1).trim()
             if (rawValue.isEmpty()) continue
@@ -191,7 +192,7 @@ object BilibiliCookieHelper {
                 name.equals(KEY_AC_TIME_VALUE, ignoreCase = true)
             ) {
                 target[KEY_AC_TIME_VALUE] = value.removeSurrounding("\"").trim()
-            } else if (name.lowercase() !in setCookieAttributeNames) {
+            } else if (name.lowercase(Locale.ROOT) !in setCookieAttributeNames) {
                 target[name] = value
             }
         }

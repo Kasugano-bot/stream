@@ -18,7 +18,6 @@ import io.github.kasuganobot.stream.core.model.DecodeMode
 import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.PlayableStream
-import io.github.kasuganobot.stream.core.model.StreamCandidateUrl
 import io.github.kasuganobot.stream.core.model.StreamFormat
 import io.github.kasuganobot.stream.core.model.StreamLine
 import io.github.kasuganobot.stream.core.model.StreamQuality
@@ -1571,6 +1570,86 @@ class PlayerStreamTapTest {
         for (i in demuxedOut.indices) {
             assertArrayEquals("Copied tap tag #$i must remain identical after compact()", demuxedOut[i].raw, copiedPayloads[i])
         }
+    }
+
+    @Test
+    fun `FlvTagSplicer publishes atomic bootstrap snapshots and HlsStreamTapHub maintains O1 cross-host lookup across LRU eviction`() {
+        val splicer = FlvTagSplicer(enableAvSync = false)
+        // Before any header arrives, bootstrap snapshot is empty
+        val emptyBoot = splicer.snapshotBootstrap(sourceGeneration = 3L)
+        assertNull(emptyBoot.flvHeaderBytes)
+        assertNull(emptyBoot.videoSeqHeaderTagRaw)
+        assertNull(emptyBoot.audioSeqHeaderTagRaw)
+
+        // Feed only the 13-byte 0x01 header (still probing for missing 0x04 audio flag)
+        splicer.processChunk(flvHeader(flags = 0x01), out = ByteArrayOutputStream())
+        assertNull(
+            "While 0x01 header is buffered probing for audio track, snapshotBootstrap must not leak unpatched header",
+            splicer.snapshotBootstrap(3L).flvHeaderBytes
+        )
+
+        // Now feed script + videoSeq + audioSeq + keyframe -> header flushes as 0x05 together with all sequence headers
+        val scriptA = makeScriptTag(timestampMs = 0L, marker = 0x31)
+        val videoSeqA = makeAvcSeqHeaderTag(timestampMs = 0L, spsByte = 0x41, ppsByte = 0x51)
+        val audioSeqA = makeAacTag(timestampMs = 0L, seqHeader = true, payloadByte = 0x61)
+        val keyA = makeAvcFrameTag(timestampMs = 33L, keyframe = true)
+        splicer.processChunk(scriptA + videoSeqA + audioSeqA + keyA, out = ByteArrayOutputStream())
+
+        val bootA = splicer.snapshotBootstrap(3L)
+        assertNotNull(bootA.flvHeaderBytes)
+        assertEquals(0x05, bootA.flvHeaderBytes!![4].toInt() and 0xFF)
+        assertArrayEquals(scriptA, bootA.scriptTagRaw)
+        assertArrayEquals(videoSeqA, bootA.videoSeqHeaderTagRaw)
+        assertArrayEquals(audioSeqA, bootA.audioSeqHeaderTagRaw)
+
+        // HlsStreamTapHub O(1) cross-host path+query lookup & LRU eviction past MAX_REGISTERED_MEDIA_SEGMENTS (192)
+        val hub = HlsStreamTapHub()
+        hub.ensureInitialSourceGeneration(1L)
+        val playlistBody = buildString {
+            appendLine("#EXTM3U")
+            appendLine("#EXT-X-VERSION:3")
+            appendLine("#EXT-X-TARGETDURATION:2")
+            appendLine("#EXT-X-MEDIA-SEQUENCE:0")
+            for (seq in 0 until 210) {
+                appendLine("#EXTINF:2.0,")
+                appendLine("seg_$seq.ts?seq=$seq")
+            }
+        }
+        hub.onPlaylistLoaded(
+            sourceGeneration = 1L,
+            requestUrl = "https://primary.cdn.example.com/live/index.m3u8",
+            resolvedUrl = "https://primary.cdn.example.com/live/index.m3u8",
+            rawText = playlistBody
+        )
+
+        // Oldest 18 segments (0..17) were evicted past 192 capacity -> must be absent from both exact and cross-host indices!
+        assertFalse(
+            hub.isKnownMediaSegment(
+                requestUrl = "https://primary.cdn.example.com/live/seg_0.ts?seq=0",
+                resolvedUrl = "https://primary.cdn.example.com/live/seg_0.ts?seq=0"
+            )
+        )
+        assertFalse(
+            hub.isKnownMediaSegment(
+                requestUrl = "https://redirect.cdn.example.com/live/seg_17.ts?seq=17",
+                resolvedUrl = "https://redirect.cdn.example.com/live/seg_17.ts?seq=17"
+            )
+        )
+
+        // Retained segments (18..209) resolve in O(1) across cross-host CDN redirects via registeredMediaPathQueries!
+        assertTrue(
+            hub.isKnownMediaSegment(
+                requestUrl = "https://redirect.cdn.example.com/live/seg_18.ts?seq=18",
+                resolvedUrl = "https://redirect.cdn.example.com/live/seg_18.ts?seq=18"
+            )
+        )
+        val seg209 = hub.findMediaSegment(
+            requestUrl = "https://edge-alt.cdn.example.com/live/seg_209.ts?seq=209",
+            resolvedUrl = "https://edge-alt.cdn.example.com/live/seg_209.ts?seq=209",
+            byteRange = null
+        )
+        assertNotNull(seg209)
+        assertEquals(209L, seg209?.sequenceNumber)
     }
 
     private object NoopFlvTapListener : FlvStreamTapListener {

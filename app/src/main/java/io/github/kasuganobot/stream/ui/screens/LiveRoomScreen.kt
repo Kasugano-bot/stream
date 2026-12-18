@@ -118,6 +118,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
@@ -152,6 +153,7 @@ import io.github.kasuganobot.stream.ui.components.LiveStatusBadge
 import io.github.kasuganobot.stream.ui.components.PlatformAsyncImage
 import io.github.kasuganobot.stream.ui.components.PlatformBrandPill
 import io.github.kasuganobot.stream.ui.components.UiFormatters
+import io.github.kasuganobot.stream.ui.snapshotMapped
 import io.github.kasuganobot.stream.ui.theme.LocalIsDarkTheme
 import io.github.kasuganobot.stream.ui.theme.adaptiveBrandColor
 import io.github.kasuganobot.stream.ui.theme.brandColor
@@ -502,8 +504,7 @@ fun LiveRoomScreen(
         bridge.setCinemaVideoOnlyState(isCinemaVideoOnly)
     }
 
-    fun updateFullscreenMode(targetFullscreen: Boolean) {
-        isFullscreen = targetFullscreen
+    fun applyWindowFullscreenChrome(targetFullscreen: Boolean) {
         onFullscreenChanged(targetFullscreen)
         val activity = context.findActivity() ?: return
         val insetsController = WindowCompat.getInsetsController(activity.window, view)
@@ -516,6 +517,15 @@ fun LiveRoomScreen(
             activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             insetsController.show(WindowInsetsCompat.Type.systemBars())
         }
+    }
+
+    fun updateFullscreenMode(targetFullscreen: Boolean) {
+        isFullscreen = targetFullscreen
+        applyWindowFullscreenChrome(targetFullscreen)
+    }
+
+    LaunchedEffect(isFullscreen) {
+        applyWindowFullscreenChrome(isFullscreen)
     }
 
     DisposableEffect(bridge) {
@@ -689,7 +699,6 @@ fun LiveRoomScreen(
                     platform = platform,
                     roomId = roomId,
                     bridge = bridge,
-                    fallbackMessages = liveState.chatMessages,
                     danmakuConnected = liveState.chatConnection,
                     onRequestRelogin = { reloginSheetPlatform = displayRoom.platform },
                     modifier = Modifier
@@ -770,7 +779,6 @@ fun LiveRoomScreen(
                     platform = platform,
                     roomId = roomId,
                     bridge = bridge,
-                    fallbackMessages = liveState.chatMessages,
                     danmakuConnected = liveState.chatConnection,
                     onRequestRelogin = { reloginSheetPlatform = displayRoom.platform },
                     modifier = Modifier
@@ -837,7 +845,6 @@ fun LiveRoomScreen(
                 onSelectAspectMode = { bridge.setAspectMode(it) },
                 onSelectDecodeMode = { mode ->
                     bridge.setDecodeMode(mode)
-                    bridge.updatePreferences { it.copy(decodeMode = mode) }
                 },
                 onSetSleepTimer = { mins -> bridge.setSleepTimer(mins) },
                 onDismiss = { activeSheet = ActivePlayerSheet.NONE }
@@ -864,8 +871,8 @@ internal fun BoundRoomAuthExpiredBanner(
     bridge: StreamUiBridge,
     platform: Platform,
     onClickRelogin: () -> Unit,
-    onDismissBanner: () -> Unit = {},
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onDismissBanner: () -> Unit = {}
 ) {
     if (!platform.supportsAccountLogin) return
     val hasExpiredFlow = remember(bridge, platform) {
@@ -874,7 +881,11 @@ internal fun BoundRoomAuthExpiredBanner(
             .distinctUntilChanged()
     }
     val hasExpired by hasExpiredFlow.collectAsState(
-        initial = bridge.platformAuthHealth.value[platform]?.hasExpiredAlert == true
+        initial = remember(bridge, platform) {
+            bridge.platformAuthHealth.snapshotMapped {
+                it[platform]?.hasExpiredAlert == true
+            }
+        }
     )
     if (!hasExpired) return
 
@@ -957,12 +968,8 @@ private fun PlayerViewportWithGesturesAndChrome(
     bridge: StreamUiBridge,
     danmakuEnabled: Boolean,
     isFullscreen: Boolean,
-    allowDoubleTapFullscreen: Boolean = !isFullscreen,
-    isExiting: Boolean = false,
     activeSheet: ActivePlayerSheet,
     videoAndDanmakuContent: @Composable (Modifier) -> Unit,
-    onChromeIdleChanged: (Boolean) -> Unit = {},
-    onVideoBoundsChanged: (Rect) -> Unit = {},
     onBack: () -> Unit,
     onTogglePlayStop: () -> Unit,
     onReload: () -> Unit,
@@ -972,7 +979,11 @@ private fun PlayerViewportWithGesturesAndChrome(
     onEnterPiP: () -> Unit,
     onOpenSheet: (ActivePlayerSheet) -> Unit,
     onToggleFullscreen: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    allowDoubleTapFullscreen: Boolean = !isFullscreen,
+    isExiting: Boolean = false,
+    onChromeIdleChanged: (Boolean) -> Unit = {},
+    onVideoBoundsChanged: (Rect) -> Unit = {}
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
@@ -1024,12 +1035,12 @@ private fun PlayerViewportWithGesturesAndChrome(
         onChromeIdleChanged(isChromeIdle)
     }
 
-    // Live HH:mm Clock refreshed ONLY while top overlay chrome is visible (0 wakeups in cinema fullscreen!)
+    // Live HH:mm Clock refreshed ONLY while portrait/2-pane top overlay chrome is visible (0 wakeups in cinema fullscreen!)
     var currentClockText by remember {
         mutableStateOf(SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date()))
     }
     LaunchedEffect(controlsVisible, isTouchLocked, isFullscreen) {
-        if (isFullscreen && controlsVisible && !isTouchLocked) {
+        if (!isFullscreen && controlsVisible && !isTouchLocked) {
             while (true) {
                 currentClockText = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
                 delay(15_000L)
@@ -2042,8 +2053,10 @@ private fun RecordingStatusPill(
             Icon(
                 imageVector = if (isRecording) Icons.Filled.StopCircle else Icons.Filled.FiberManualRecord,
                 contentDescription = null,
-                tint = redColor.copy(alpha = dotAlpha?.value ?: 1f),
-                modifier = Modifier.size(13.dp)
+                tint = redColor,
+                modifier = Modifier
+                    .size(13.dp)
+                    .graphicsLayer { alpha = dotAlpha?.value ?: 1f }
             )
             val text = if (recordingState is RecordingState.Recording) {
                 "${UiFormatters.formatDurationClock(recordingState.durationSec)} · ${UiFormatters.formatByteSize(recordingState.bytesWritten)}"
@@ -2192,7 +2205,6 @@ private fun BoundLiveChatPanel(
     platform: Platform,
     roomId: String,
     bridge: StreamUiBridge,
-    fallbackMessages: List<DanmakuMessage>,
     danmakuConnected: Boolean?,
     onRequestRelogin: () -> Unit,
     modifier: Modifier = Modifier
@@ -2214,12 +2226,7 @@ private fun BoundLiveChatPanel(
     selectedMessage?.let { message ->
         DanmakuFilterSheet(bridge, platform, message) { selectedMessage = null }
     }
-    val liveChat by bridge.liveChatMessages.collectAsState()
-    val messages = if (liveChat.isNotEmpty()) {
-        liveChat
-    } else {
-        fallbackMessages.takeLast(CHAT_RING_BUFFER_CAPACITY)
-    }
+    val messages by bridge.liveChatMessages.collectAsState()
     val currentMessages = rememberUpdatedState(messages)
 
     val listState = rememberLazyListState()

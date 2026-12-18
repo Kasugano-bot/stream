@@ -7,8 +7,12 @@ import io.github.kasuganobot.stream.core.model.DanmakuType
 import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.network.readBytesLimited
+import io.github.kasuganobot.stream.core.network.useCancellable
 import io.github.kasuganobot.stream.core.platform.DanmakuSendCapableClient
 import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
+import java.io.IOException
+import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -17,15 +21,20 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
@@ -232,7 +241,7 @@ class HuyaDanmakuClient internal constructor(
             private fun shouldEmitChatMessage(ev: DanmakuEvent.Message): Boolean {
                 val msg = ev.message
                 val key = "${msg.userName}\u0000${msg.content}\u0000${msg.colorRgb}"
-                val now = System.currentTimeMillis()
+                val now = System.nanoTime() / 1_000_000L
                 synchronized(recentChatWindow) {
                     val lastSeen = recentChatWindow[key]
                     if (lastSeen != null && (now - lastSeen) in 0L..1_800L) {
@@ -395,21 +404,9 @@ class HuyaDanmakuClient internal constructor(
     }
 
     override suspend fun sendDanmakuMessage(content: String): DanmakuSendResult {
-        val trimmed = content.trim()
-        if (trimmed.isEmpty()) {
-            return DanmakuSendResult.Rejected("弹幕内容不能为空")
-        }
-        val rawCookie = authStore?.getCookie(Platform.HUYA).orEmpty()
-        val sanitizedCookie = HuyaCookieHelper.sanitizeCookieHeader(rawCookie)
-        if (!HuyaCookieHelper.hasAuthenticatedToken(sanitizedCookie)) {
-            return DanmakuSendResult.AuthRequired("请先登录虎牙账号后再发送弹幕")
-        }
-        val loginUid = HuyaCookieHelper.extractLoginUid(sanitizedCookie)
-        if (loginUid <= 0L) {
-            return DanmakuSendResult.AuthRequired("当前虎牙凭证缺少用户 UID (yyuid/udb_uid)，请重新登录")
-        }
-        val guid = HuyaCookieHelper.extractGuid(sanitizedCookie).ifBlank {
-            NetworkClientFactory.md5Hex("purestream-huya-$loginUid")
+        val auth = when (val prep = prepareSendMessageAuth(content, authStore)) {
+            is PreparedSendMessageAuth.Blocked -> return prep.result
+            is PreparedSendMessageAuth.Ready -> prep
         }
 
         val (ws, ids) = synchronized(lock) { activeWebSocket to activeSubIds }
@@ -419,13 +416,13 @@ class HuyaDanmakuClient internal constructor(
 
         val reqId = wupRequestIdGenerator.incrementAndGet()
         val frameBytes = encodeSendMessageWsCommand(
-            loginUid = loginUid,
-            guid = guid,
-            cookie = sanitizedCookie,
+            loginUid = auth.loginUid,
+            guid = auth.guid,
+            cookie = auth.sanitizedCookie,
             lChannelId = ids.lChannelId,
             lSubChannelId = ids.lSubChannelId,
             presenterUid = ids.lChannelId,
-            content = trimmed,
+            content = auth.content,
             requestId = reqId
         )
 
@@ -445,7 +442,7 @@ class HuyaDanmakuClient internal constructor(
             } else {
                 parseSendMessageWupResponse(
                     decoded = response,
-                    rawCookie = rawCookie,
+                    rawCookie = auth.rawCookie,
                     authStore = authStore
                 )
             }
@@ -467,6 +464,17 @@ class HuyaDanmakuClient internal constructor(
         val initialPopularity: Long
     )
 
+    internal sealed interface PreparedSendMessageAuth {
+        data class Blocked(val result: DanmakuSendResult) : PreparedSendMessageAuth
+        data class Ready(
+            val content: String,
+            val rawCookie: String,
+            val sanitizedCookie: String,
+            val loginUid: Long,
+            val guid: String
+        ) : PreparedSendMessageAuth
+    }
+
     companion object {
         const val WS_DANMAKU_URL = "wss://cdnws.api.huya.com"
         const val DEFAULT_HEARTBEAT_INTERVAL_MS = 60_000L
@@ -483,9 +491,101 @@ class HuyaDanmakuClient internal constructor(
 
         private const val HUYA_WS_UA = "webh5&2405291544&websocket"
         private const val WUP_SEND_RESPONSE_TIMEOUT_MS = 6_000L
+        private val OCTET_STREAM_MEDIA_TYPE = "application/octet-stream".toMediaType()
 
         const val URI_MESSAGE_NOTICE = 1400L
         const val URI_ONLINE_POPULARITY = 8006L
+
+        internal fun prepareSendMessageAuth(
+            content: String,
+            authStore: PlatformAuthStore?
+        ): PreparedSendMessageAuth {
+            val trimmed = content.trim()
+            if (trimmed.isEmpty()) {
+                return PreparedSendMessageAuth.Blocked(DanmakuSendResult.Rejected("弹幕内容不能为空"))
+            }
+            val rawCookie = authStore?.getCookie(Platform.HUYA).orEmpty()
+            val sanitizedCookie = HuyaCookieHelper.sanitizeCookieHeader(rawCookie)
+            if (!HuyaCookieHelper.hasAuthenticatedToken(sanitizedCookie)) {
+                return PreparedSendMessageAuth.Blocked(
+                    DanmakuSendResult.AuthRequired("请先登录虎牙账号后再发送弹幕")
+                )
+            }
+            val loginUid = HuyaCookieHelper.extractLoginUid(sanitizedCookie)
+            if (loginUid <= 0L) {
+                return PreparedSendMessageAuth.Blocked(
+                    DanmakuSendResult.AuthRequired("当前虎牙凭证缺少用户 UID (yyuid/udb_uid)，请重新登录")
+                )
+            }
+            val guid = HuyaCookieHelper.extractGuid(sanitizedCookie).ifBlank {
+                NetworkClientFactory.md5Hex("purestream-huya-$loginUid")
+            }
+            return PreparedSendMessageAuth.Ready(
+                content = trimmed,
+                rawCookie = rawCookie,
+                sanitizedCookie = sanitizedCookie,
+                loginUid = loginUid,
+                guid = guid
+            )
+        }
+
+        internal suspend fun executeHttpSendMessage(
+            httpClient: OkHttpClient,
+            auth: PreparedSendMessageAuth.Ready,
+            lChannelId: Long,
+            lSubChannelId: Long,
+            requestId: Int,
+            authStore: PlatformAuthStore?
+        ): DanmakuSendResult = withContext(Dispatchers.IO) {
+            val wupBytes = encodeSendMessageWupBytes(
+                loginUid = auth.loginUid,
+                guid = auth.guid,
+                cookie = auth.sanitizedCookie,
+                lChannelId = lChannelId,
+                lSubChannelId = lSubChannelId,
+                presenterUid = lChannelId,
+                content = auth.content,
+                requestId = requestId
+            )
+            val wupClient = HuyaAntiCodeSigner.wupClientFor(httpClient)
+            val requestBody = wupBytes.toRequestBody(OCTET_STREAM_MEDIA_TYPE)
+            var lastError: Throwable? = null
+            for (endpointUrl in listOf(HuyaAntiCodeSigner.WUP_URL, HuyaAntiCodeSigner.WUP_BACKUP_URL)) {
+                currentCoroutineContext().ensureActive()
+                try {
+                    val request = Request.Builder()
+                        .url(endpointUrl)
+                        .post(requestBody)
+                        .header("User-Agent", HuyaAntiCodeSigner.HYSDK_UA)
+                        .header("Origin", HuyaAntiCodeSigner.HUYA_WEB_ORIGIN)
+                        .header("Referer", HuyaAntiCodeSigner.HUYA_WEB_REFERER)
+                        .header("Accept", "*/*")
+                        .header("Cookie", auth.sanitizedCookie)
+                        .build()
+                    val responseBytes = wupClient.newCall(request).useCancellable { resp ->
+                        if (!resp.isSuccessful) {
+                            throw IOException("HTTP ${resp.code}")
+                        }
+                        resp.body.readBytesLimited(
+                            HuyaAntiCodeSigner.MAX_WUP_RESPONSE_BYTES,
+                            "Huya WUP sendMessage"
+                        )
+                    }
+                    val decoded = HuyaTarsCodec.decodeTupPacket(responseBytes)
+                    return@withContext parseSendMessageWupResponse(
+                        decoded = decoded,
+                        rawCookie = auth.rawCookie,
+                        authStore = authStore
+                    )
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    currentCoroutineContext().ensureActive()
+                    lastError = t
+                }
+            }
+            DanmakuSendResult.NetworkError("发送失败: ${lastError?.message ?: "网络异常"}")
+        }
 
         private val messageIdGenerator = AtomicLong(1L)
 
@@ -725,7 +825,7 @@ class HuyaDanmakuClient internal constructor(
             if (status == 0) {
                 return DanmakuSendResult.Success()
             }
-            val lowerToast = toast.lowercase()
+            val lowerToast = toast.lowercase(Locale.ROOT)
             if (status == -1 || status == 1001 || status == 401 ||
                 toast.contains("登录") || lowerToast.contains("login") || lowerToast.contains("cookie")
             ) {

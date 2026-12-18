@@ -1,8 +1,9 @@
 package io.github.kasuganobot.stream.platform.kick
 
+import io.github.kasuganobot.stream.core.json.FlexJson
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.RoomInputParser
-import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.text.LiveTextUtils
 import java.util.Base64
 import java.util.Locale
 import kotlinx.serialization.json.Json
@@ -20,21 +21,10 @@ internal object KickJson {
     const val DEFAULT_MAIN_BASE_URL = "https://kick.com"
     const val DEFAULT_SEARCH_BASE_URL = "https://search.kick.com"
 
-    val parser: Json = Json {
-        ignoreUnknownKeys = true
-        isLenient = true
-        coerceInputValues = true
-    }
+    val parser: Json get() = FlexJson.parser
 
-    private val htmlTagRegex = Regex("""<[^>]+>""")
     private val plainSlugRegex = Regex("""^[A-Za-z0-9_-]{1,64}$""")
     private val avatarKeys = arrayOf("profile_pic", "profile_picture", "profilePic", "profilepic")
-    private val kickReservedSlugs = setOf(
-        "categories", "category", "browse", "search", "video", "videos", "clip", "clips",
-        "following", "leaderboards", "transactions", "dashboard", "settings", "auth", "login",
-        "register", "signup", "terms-of-service", "privacy-policy", "dmca-policy",
-        "community-guidelines", "help", "about", "api", "sanctum", "cdn-cgi", "popout", "embed"
-    )
 
     fun parseElement(raw: String): JsonElement {
         val trimmed = raw.trim()
@@ -42,27 +32,13 @@ internal object KickJson {
         return parser.parseToJsonElement(trimmed)
     }
 
-    fun parseObject(raw: String): JsonObject {
-        val element = parseElement(raw)
-        return element as? JsonObject
-            ?: throw IllegalStateException("Expected JSON object from Kick, got ${element::class.simpleName}")
-    }
+    fun parseObject(raw: String): JsonObject = FlexJson.parseObject(raw, "Kick")
 
-    fun parseObjectOrNull(raw: String): JsonObject? =
-        runCatching { parseElement(raw) as? JsonObject }.getOrNull()
+    fun parseObjectOrNull(raw: String): JsonObject? = FlexJson.parseObjectOrNull(raw)
 
-    fun cleanText(raw: String): String {
-        if (raw.isEmpty()) return ""
-        val noTags = if (raw.contains('<')) htmlTagRegex.replace(raw, "") else raw
-        return NetworkClientFactory.htmlUnescape(noTags).trim()
-    }
+    fun cleanText(raw: String): String = LiveTextUtils.stripHtmlAndUnescape(raw)
 
-    fun firstNonBlank(vararg values: String?): String {
-        for (v in values) {
-            if (!v.isNullOrBlank()) return v.trim()
-        }
-        return ""
-    }
+    fun firstNonBlank(vararg values: String?): String = LiveTextUtils.firstNonBlank(*values)
 
     /**
      * Computes the unpadded Base64Url cursor `{"o": (page - 1) * limit}` used by
@@ -107,14 +83,17 @@ internal object KickJson {
                 .removePrefix("popout/")
                 .trim('/')
             val firstSegment = path.substringBefore('/').trim().lowercase(Locale.ROOT)
-            if (firstSegment.isNotEmpty() && firstSegment !in kickReservedSlugs && plainSlugRegex.matches(firstSegment)) {
+            if (firstSegment.isNotEmpty() &&
+                firstSegment !in RoomInputParser.KICK_RESERVED_PATHS &&
+                plainSlugRegex.matches(firstSegment)
+            ) {
                 return firstSegment
             }
             return ""
         }
 
         val lower = trimmed.lowercase(Locale.ROOT)
-        if (lower in kickReservedSlugs) return ""
+        if (lower in RoomInputParser.KICK_RESERVED_PATHS) return ""
         return if (plainSlugRegex.matches(lower)) lower else ""
     }
 

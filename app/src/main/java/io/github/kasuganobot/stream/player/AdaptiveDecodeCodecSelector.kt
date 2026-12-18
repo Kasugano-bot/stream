@@ -6,6 +6,7 @@ import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import io.github.kasuganobot.stream.core.model.DecodeMode
+import java.util.Locale
 
 /**
  * Custom [MediaCodecSelector] for Media3 [androidx.media3.exoplayer.DefaultRenderersFactory]
@@ -94,7 +95,7 @@ class AdaptiveDecodeCodecSelector(
         }
 
         fun isSoftwareDecoderName(name: String): Boolean {
-            val lower = name.trim().lowercase()
+            val lower = name.trim().lowercase(Locale.ROOT)
             if (lower.isEmpty()) return false
             return lower.startsWith("c2.android.") ||
                 lower.startsWith("omx.google.") ||
@@ -111,7 +112,7 @@ class AdaptiveDecodeCodecSelector(
          * c2.android.hevc.decoder, c2.android.aac.decoder) ahead of legacy OMX wrappers.
          */
         private fun softwareRank(name: String): Int {
-            val lower = name.lowercase()
+            val lower = name.lowercase(Locale.ROOT)
             return when {
                 lower.startsWith("c2.android.") -> 0
                 lower.startsWith("omx.google.") -> 1

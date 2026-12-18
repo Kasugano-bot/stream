@@ -49,11 +49,14 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -69,6 +72,7 @@ import io.github.kasuganobot.stream.ui.LiveRoomUiState
 import io.github.kasuganobot.stream.ui.StreamUiBridge
 import io.github.kasuganobot.stream.ui.components.ExpressiveMorphChip
 import io.github.kasuganobot.stream.ui.components.UiFormatters
+import io.github.kasuganobot.stream.ui.snapshotMapped
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -126,10 +130,13 @@ fun QualitySelectorSheet(
     allowAudioOnly: Boolean = true
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val configuration = LocalConfiguration.current
-    val maxListHeightDp = SelectorSheetScrollLogic.computeMaxListHeightDp(configuration.screenHeightDp)
-    val isCompactWidth = configuration.screenWidthDp < 380
-    val isCompactHeight = configuration.screenHeightDp < 480
+    val density = LocalDensity.current
+    val containerSize = LocalWindowInfo.current.containerSize
+    val screenWidthDp = with(density) { containerSize.width.toDp().value.toInt() }
+    val screenHeightDp = with(density) { containerSize.height.toDp().value.toInt() }
+    val maxListHeightDp = SelectorSheetScrollLogic.computeMaxListHeightDp(screenHeightDp)
+    val isCompactWidth = screenWidthDp < 380
+    val isCompactHeight = screenHeightDp < 480
     val qualities = stream?.qualities.orEmpty().filter { allowAudioOnly || !it.isAudioOnly }
 
     ModalBottomSheet(
@@ -316,7 +323,9 @@ private fun BoundQualityAuthExpiredPromptCard(
             .distinctUntilChanged()
     }
     val hasExpired by hasExpiredFlow.collectAsState(
-        initial = bridge.platformAuthHealth.value[platform]?.hasExpiredAlert == true
+        initial = remember(bridge, platform) {
+            bridge.platformAuthHealth.snapshotMapped { it[platform]?.hasExpiredAlert == true }
+        }
     )
     if (!hasExpired) return
 
@@ -378,10 +387,13 @@ fun LineSelectorSheet(
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val configuration = LocalConfiguration.current
-    val maxListHeightDp = SelectorSheetScrollLogic.computeMaxListHeightDp(configuration.screenHeightDp)
-    val isCompactWidth = configuration.screenWidthDp < 380
-    val isCompactHeight = configuration.screenHeightDp < 480
+    val density = LocalDensity.current
+    val containerSize = LocalWindowInfo.current.containerSize
+    val screenWidthDp = with(density) { containerSize.width.toDp().value.toInt() }
+    val screenHeightDp = with(density) { containerSize.height.toDp().value.toInt() }
+    val maxListHeightDp = SelectorSheetScrollLogic.computeMaxListHeightDp(screenHeightDp)
+    val isCompactWidth = screenWidthDp < 380
+    val isCompactHeight = screenHeightDp < 480
     val lines = stream?.lines.orEmpty()
 
     ModalBottomSheet(
@@ -656,10 +668,14 @@ fun DanmakuConfigSheet(
                     }
                 }
 
+                var areaDraft by remember(config.areaFraction) {
+                    mutableFloatStateOf(config.areaFraction.coerceIn(0.10f, 1.00f))
+                }
                 Slider(
-                    value = config.areaFraction.coerceIn(0.10f, 1.00f),
-                    onValueChange = { v ->
-                        onUpdateConfig { it.copy(areaFraction = (v * 100).roundToInt() / 100f) }
+                    value = areaDraft,
+                    onValueChange = { v -> areaDraft = (v * 100).roundToInt() / 100f },
+                    onValueChangeFinished = {
+                        onUpdateConfig { it.copy(areaFraction = areaDraft) }
                     },
                     valueRange = 0.10f..1.00f
                 )
@@ -668,10 +684,10 @@ fun DanmakuConfigSheet(
             // 2. 不透明度 (Opacity): 10%–100% Slider
             DanmakuSliderRow(
                 title = "弹幕不透明度",
-                valueText = "${(config.opacity * 100).roundToInt()}%",
+                formatValue = { "${(it * 100).roundToInt()}%" },
                 value = config.opacity.coerceIn(0.10f, 1.00f),
                 valueRange = 0.10f..1.00f,
-                onValueChange = { v ->
+                onCommitValue = { v ->
                     onUpdateConfig { it.copy(opacity = (v * 100).roundToInt() / 100f) }
                 }
             )
@@ -679,10 +695,10 @@ fun DanmakuConfigSheet(
             // 3. 字号 (Font Size): 12sp–30sp
             DanmakuSliderRow(
                 title = "弹幕字号",
-                valueText = "${config.fontSizeSp.roundToInt()} sp",
+                formatValue = { "${it.roundToInt()} sp" },
                 value = config.fontSizeSp.coerceIn(12f, 30f),
                 valueRange = 12f..30f,
-                onValueChange = { v ->
+                onCommitValue = { v ->
                     onUpdateConfig { it.copy(fontSizeSp = v.roundToInt().toFloat()) }
                 }
             )
@@ -690,10 +706,10 @@ fun DanmakuConfigSheet(
             // 4. 弹幕速度 (Speed Factor): 0.5x–2.0x
             DanmakuSliderRow(
                 title = "滚动速度",
-                valueText = String.format(Locale.US, "%.1fx", config.speedFactor),
+                formatValue = { String.format(Locale.US, "%.1fx", it) },
                 value = config.speedFactor.coerceIn(0.5f, 2.0f),
                 valueRange = 0.5f..2.0f,
-                onValueChange = { v ->
+                onCommitValue = { v ->
                     onUpdateConfig { it.copy(speedFactor = (v * 10).roundToInt() / 10f) }
                 }
             )
@@ -701,10 +717,10 @@ fun DanmakuConfigSheet(
             // 5. 描边粗细 (Stroke Width): 0.0dp–3.2dp
             DanmakuSliderRow(
                 title = "描边粗细",
-                valueText = String.format(Locale.US, "%.1f dp", config.strokeWidthDp),
+                formatValue = { String.format(Locale.US, "%.1f dp", it) },
                 value = config.strokeWidthDp.coerceIn(0.0f, 3.2f),
                 valueRange = 0.0f..3.2f,
-                onValueChange = { v ->
+                onCommitValue = { v ->
                     onUpdateConfig { it.copy(strokeWidthDp = (v * 10).roundToInt() / 10f) }
                 }
             )
@@ -712,10 +728,10 @@ fun DanmakuConfigSheet(
             // 6. 同屏弹幕上限 (Max On Screen)
             DanmakuSliderRow(
                 title = "同屏数量上限",
-                valueText = "${config.maxOnScreen} 条",
+                formatValue = { "${it.roundToInt()} 条" },
                 value = config.maxOnScreen.toFloat().coerceIn(20f, 180f),
                 valueRange = 20f..180f,
-                onValueChange = { v ->
+                onCommitValue = { v ->
                     onUpdateConfig { it.copy(maxOnScreen = v.roundToInt()) }
                 }
             )
@@ -762,11 +778,12 @@ fun DanmakuConfigSheet(
 @Composable
 private fun DanmakuSliderRow(
     title: String,
-    valueText: String,
+    formatValue: (Float) -> String,
     value: Float,
     valueRange: ClosedFloatingPointRange<Float>,
-    onValueChange: (Float) -> Unit
+    onCommitValue: (Float) -> Unit
 ) {
+    var draft by remember(value) { mutableFloatStateOf(value) }
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -779,15 +796,16 @@ private fun DanmakuSliderRow(
                 fontWeight = FontWeight.SemiBold
             )
             Text(
-                text = valueText,
+                text = formatValue(draft),
                 style = MaterialTheme.typography.labelLarge,
                 color = MaterialTheme.colorScheme.primary,
                 fontWeight = FontWeight.Bold
             )
         }
         Slider(
-            value = value,
-            onValueChange = onValueChange,
+            value = draft,
+            onValueChange = { draft = it },
+            onValueChangeFinished = { onCommitValue(draft) },
             valueRange = valueRange
         )
     }

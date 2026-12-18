@@ -2,6 +2,8 @@ package io.github.kasuganobot.stream.platform.kuaishou
 
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.network.readUtf8Limited
+import io.github.kasuganobot.stream.core.network.runCatchingCancellable
 import io.github.kasuganobot.stream.core.network.useCancellable
 import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
 import io.github.kasuganobot.stream.core.platform.QrLoginSession
@@ -30,6 +32,7 @@ import java.io.InterruptedIOException
 import java.net.SocketTimeoutException
 import java.net.URLEncoder
 import java.util.Base64
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 /**
@@ -108,7 +111,7 @@ class KuaishouQrLoginClient(
         fun snapshotCookies(): Map<String, String> = LinkedHashMap(cookieMap)
     }
 
-    suspend fun createQrLoginSession(): Result<QrLoginSession> = runCatchingSuspend {
+    suspend fun createQrLoginSession(): Result<QrLoginSession> = runCatchingCancellable {
         val now = clockMs()
         evictStaleSessions(now)
 
@@ -132,7 +135,7 @@ class KuaishouQrLoginClient(
                 if (!resp.isSuccessful) {
                     throw IOException("快手获取登录二维码失败 (HTTP ${resp.code})")
                 }
-                readBoundedUtf8(resp, "qr/start")
+                resp.body.readUtf8Limited(MAX_RESPONSE_BYTES, "Kuaishou qr/start")
             }
         }
 
@@ -179,17 +182,17 @@ class KuaishouQrLoginClient(
         )
     }
 
-    suspend fun pollQrLoginSession(session: QrLoginSession): Result<QrPollStatus> = runCatchingSuspend {
+    suspend fun pollQrLoginSession(session: QrLoginSession): Result<QrPollStatus> = runCatchingCancellable {
         val now = clockMs()
         evictStaleSessions(now)
 
         val pollKey = session.pollKey.trim()
         val state = getSession(pollKey)
-            ?: return@runCatchingSuspend QrPollStatus.Expired(EXPIRED_MESSAGE)
+            ?: return@runCatchingCancellable QrPollStatus.Expired(EXPIRED_MESSAGE)
 
         if (now >= state.expireTimeMs) {
             removeSession(pollKey)
-            return@runCatchingSuspend QrPollStatus.Expired(EXPIRED_MESSAGE)
+            return@runCatchingCancellable QrPollStatus.Expired(EXPIRED_MESSAGE)
         }
 
         if (!state.isScanned) {
@@ -224,7 +227,7 @@ class KuaishouQrLoginClient(
                     if (!resp.isSuccessful) {
                         throw IOException("快手扫码状态查询失败 (HTTP ${resp.code})")
                     }
-                    readBoundedUtf8(resp, "qr/scanResult")
+                    resp.body.readUtf8Limited(MAX_RESPONSE_BYTES, "Kuaishou qr/scanResult")
                 }
             }
         } catch (ce: CancellationException) {
@@ -278,7 +281,7 @@ class KuaishouQrLoginClient(
                     if (!resp.isSuccessful) {
                         throw IOException("快手确认状态查询失败 (HTTP ${resp.code})")
                     }
-                    readBoundedUtf8(resp, "qr/acceptResult")
+                    resp.body.readUtf8Limited(MAX_RESPONSE_BYTES, "Kuaishou qr/acceptResult")
                 }
             }
         } catch (ce: CancellationException) {
@@ -339,7 +342,7 @@ class KuaishouQrLoginClient(
                 if (!resp.isSuccessful) {
                     throw IOException("快手登录回调失败 (HTTP ${resp.code})")
                 }
-                readBoundedUtf8(resp, "qr/callback")
+                resp.body.readUtf8Limited(MAX_RESPONSE_BYTES, "Kuaishou qr/callback")
             }
         }
 
@@ -434,7 +437,7 @@ class KuaishouQrLoginClient(
                     reqBuilder.header("Cookie", cookieHeader)
                 }
 
-                val nextUrl: HttpUrl? = runCatching {
+                val nextUrl: HttpUrl? = runCatchingCancellable {
                     noRedirectClient.newCall(reqBuilder.build()).useCancellable { resp ->
                         state.absorbResponseChainCookies(resp)
                         if (resp.code in 300..399) {
@@ -459,9 +462,9 @@ class KuaishouQrLoginClient(
     }
 
     private fun isTrustedHttpUrl(url: HttpUrl): Boolean {
-        val host = url.host.lowercase()
-        val customIdHost = idBaseUrl.toHttpUrlOrNull()?.host?.lowercase()
-        val customLiveHost = liveBaseUrl.toHttpUrlOrNull()?.host?.lowercase()
+        val host = url.host.lowercase(Locale.ROOT)
+        val customIdHost = idBaseUrl.toHttpUrlOrNull()?.host?.lowercase(Locale.ROOT)
+        val customLiveHost = liveBaseUrl.toHttpUrlOrNull()?.host?.lowercase(Locale.ROOT)
         if (host == customIdHost || host == customLiveHost) {
             return url.scheme.equals("https", ignoreCase = true) ||
                 url.scheme.equals("http", ignoreCase = true)
@@ -534,16 +537,6 @@ class KuaishouQrLoginClient(
             if (nowMs - st.createdAtMs > SESSION_TTL_MS || nowMs >= st.expireTimeMs + SESSION_TTL_MS) {
                 iterator.remove()
             }
-        }
-    }
-
-    private suspend inline fun <T> runCatchingSuspend(crossinline block: suspend () -> T): Result<T> {
-        return try {
-            Result.success(block())
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (t: Throwable) {
-            Result.failure(t)
         }
     }
 
@@ -627,14 +620,6 @@ class KuaishouQrLoginClient(
                 depth++
             }
             return false
-        }
-
-        private fun readBoundedUtf8(resp: Response, tag: String): String {
-            val bytes = resp.body.bytes()
-            if (bytes.size > MAX_RESPONSE_BYTES) {
-                throw IOException("快手 $tag 响应体积超限 (${bytes.size} bytes)")
-            }
-            return String(bytes, Charsets.UTF_8)
         }
 
         private fun urlEncode(value: String): String =

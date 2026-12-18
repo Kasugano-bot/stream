@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <!-- Never upload raw platform login cookies or GitHub API tokens stored in DataStore to cloud backup.
+         User favorites, groups, history, and preferences support explicit SAF JSON backup via BackupManager. -->
+    <exclude domain="file" path="datastore/" />
+    <exclude domain="file" path="logs/" />
+</full-backup-content>

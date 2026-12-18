@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -32,6 +33,7 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -86,6 +88,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -93,6 +96,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.Role
+import androidx.core.net.toUri
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -227,7 +232,6 @@ fun ProfileSettingsScreen(
     val recordings by bridge.recordings.collectAsState()
     val watchHistory by bridge.watchHistory.collectAsState()
     val updateState by bridge.updateState.collectAsState()
-    val logTotalBytes by AppLog.totalSizeBytes.collectAsState()
 
     var activeLoginPlatform by remember { mutableStateOf<Platform?>(null) }
     var activeModal by remember { mutableStateOf(ProfileModalSheet.NONE) }
@@ -376,10 +380,7 @@ fun ProfileSettingsScreen(
                         onClick = { activeModal = ProfileModalSheet.UPDATE },
                         modifier = Modifier.weight(1f)
                     )
-                    QuickFeatureStatCard(
-                        icon = Icons.Filled.BugReport,
-                        title = "运行日志",
-                        subtitle = "${UiFormatters.formatByteSize(logTotalBytes)} / 3M",
+                    DiagnosticLogStatCard(
                         onClick = { activeModal = ProfileModalSheet.LOGS },
                         modifier = Modifier.weight(1f)
                     )
@@ -739,7 +740,6 @@ fun ProfileSettingsScreen(
                         selected = preferences.decodeMode == mode,
                         label = mode.displayName,
                         onClick = {
-                            bridge.updatePreferences { it.copy(decodeMode = mode) }
                             bridge.setDecodeMode(mode)
                         }
                     )
@@ -894,7 +894,7 @@ fun ProfileSettingsScreen(
             ) {
                 Icon(Icons.Filled.BugReport, contentDescription = null, modifier = Modifier.size(19.dp))
                 Spacer(Modifier.width(8.dp))
-                Text("运行日志与诊断导出 (${UiFormatters.formatByteSize(logTotalBytes)} / 3MB · 文件 & paste.debian)")
+                DiagnosticLogButtonLabel()
             }
 
             Spacer(Modifier.height(6.dp))
@@ -1042,13 +1042,34 @@ internal fun summarizeManualAuthCheckResults(
 }
 
 @Composable
+private fun DiagnosticLogStatCard(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val logTotalBytes by AppLog.totalSizeBytes.collectAsState()
+    QuickFeatureStatCard(
+        icon = Icons.Filled.BugReport,
+        title = "运行日志",
+        subtitle = "${UiFormatters.formatByteSize(logTotalBytes)} / 3M",
+        onClick = onClick,
+        modifier = modifier
+    )
+}
+
+@Composable
+private fun DiagnosticLogButtonLabel() {
+    val logTotalBytes by AppLog.totalSizeBytes.collectAsState()
+    Text("运行日志与诊断导出 (${UiFormatters.formatByteSize(logTotalBytes)} / 3MB · 文件 & paste.debian)")
+}
+
+@Composable
 private fun QuickFeatureStatCard(
     icon: ImageVector,
     title: String,
     subtitle: String,
-    highlight: Boolean = false,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    highlight: Boolean = false
 ) {
     Surface(
         shape = RoundedCornerShape(16.dp),
@@ -1164,7 +1185,11 @@ internal fun SettingsSwitchRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable { onCheckedChange(!checked) }
+            .toggleable(
+                value = checked,
+                role = Role.Switch,
+                onValueChange = onCheckedChange
+            )
             .padding(vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
@@ -1188,7 +1213,7 @@ internal fun SettingsSwitchRow(
         }
         Switch(
             checked = checked,
-            onCheckedChange = onCheckedChange
+            onCheckedChange = null
         )
     }
 }
@@ -1209,7 +1234,7 @@ fun RecordingsSheet(
 
     fun resolveVideoUri(item: RecordedVideoItem): Uri? {
         if (item.uriString.startsWith("content://")) {
-            return Uri.parse(item.uriString)
+            return item.uriString.toUri()
         }
         if (item.filePath.isNotBlank()) {
             val file = File(item.filePath)
@@ -1219,7 +1244,7 @@ fun RecordingsSheet(
                 }.getOrNull()
             }
         }
-        return item.uriString.takeIf { it.isNotBlank() }?.let { Uri.parse(it) }
+        return item.uriString.takeIf { it.isNotBlank() }?.toUri()
     }
 
     ModalBottomSheet(
@@ -1260,7 +1285,7 @@ fun RecordingsSheet(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(420.dp)
+                        .heightIn(max = 420.dp)
                 ) {
                     items(items = recordings, key = { it.id }) { rec ->
                         Surface(
@@ -1444,7 +1469,7 @@ fun HistorySheet(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(420.dp)
+                        .heightIn(max = 420.dp)
                 ) {
                     items(
                         items = history.distinctBy { it.uniqueKey.lowercase(Locale.ROOT) },
@@ -1486,7 +1511,6 @@ fun HistorySheet(
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         PlatformBrandPill(platform = room.platform)
-                                        LiveStatusBadge(status = room.status)
                                     }
                                     Text(
                                         text = room.title.ifBlank { "${room.streamerName} 的直播间" },
@@ -1527,7 +1551,7 @@ fun UpdateSheet(
     @Suppress("DEPRECATION")
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
-    var tokenInput by remember(preferences.githubToken) { mutableStateOf(preferences.githubToken) }
+    var tokenInput by rememberSaveable { mutableStateOf(preferences.githubToken) }
     var showTokenSection by remember { mutableStateOf(preferences.githubToken.isNotBlank()) }
     var tokenVisible by remember { mutableStateOf(false) }
 
@@ -1616,8 +1640,11 @@ fun UpdateSheet(
                         OutlinedTextField(
                             value = tokenInput,
                             onValueChange = { newVal ->
-                                tokenInput = newVal.trim()
-                                bridge.updatePreferences { it.copy(githubToken = newVal.trim()) }
+                                tokenInput = newVal
+                                val trimmed = newVal.trim()
+                                if (trimmed != preferences.githubToken) {
+                                    bridge.updatePreferences { it.copy(githubToken = trimmed) }
+                                }
                             },
                             placeholder = { Text("github_pat_... 或 ghp_...") },
                             singleLine = true,

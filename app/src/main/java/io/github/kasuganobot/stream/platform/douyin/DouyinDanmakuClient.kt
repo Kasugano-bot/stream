@@ -4,6 +4,7 @@ import io.github.kasuganobot.stream.core.model.DanmakuEvent
 import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.network.readBytesLimited
 import io.github.kasuganobot.stream.core.network.useCancellable
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
 import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
@@ -310,8 +311,8 @@ class DouyinDanmakuClient internal constructor(
 
             val rawBytes = imPrefetchClient.newCall(reqBuilder.build()).useCancellable { resp ->
                 if (!resp.isSuccessful) return@withContext null
-                val bytes = resp.body.bytes()
-                if (bytes.isEmpty() || bytes.size > MAX_IM_PREFETCH_BYTES) return@withContext null
+                val bytes = resp.body.readBytesLimited(MAX_IM_PREFETCH_BYTES, "Douyin im/fetch")
+                if (bytes.isEmpty()) return@withContext null
                 bytes
             }
             // Reject JSON error responses (first byte '{' = 0x7B)
@@ -355,7 +356,7 @@ class DouyinDanmakuClient internal constructor(
             private fun shouldEmitChatMessage(ev: DanmakuEvent.Message): Boolean {
                 val msg = ev.message
                 val key = "${msg.userName}\u0000${msg.content}\u0000${msg.colorRgb}"
-                val now = System.currentTimeMillis()
+                val now = System.nanoTime() / 1_000_000L
                 synchronized(recentChatWindow) {
                     val lastSeen = recentChatWindow[key]
                     if (lastSeen != null && (now - lastSeen) in 0L..1_500L) {

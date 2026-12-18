@@ -1,7 +1,29 @@
 <?xml version="1.0" encoding="utf-8"?>
-<network-security-config>
-    <!-- Live stream CDNs (Huya WUP/FLV, Douyu edge CDNs) occasionally use cleartext HTTP redirects -->
-    <base-config cleartextTrafficPermitted="true">
+<network-security-config xmlns:tools="http://schemas.android.com/tools">
+    <!-- Enforce strict HTTPS-only transport on all authentication, passport, GitHub API, and log upload endpoints -->
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">github.com</domain>
+        <domain includeSubdomains="true">githubusercontent.com</domain>
+        <domain includeSubdomains="true">paste.debian.net</domain>
+        <domain includeSubdomains="true">passport.bilibili.com</domain>
+        <domain includeSubdomains="true">api.bilibili.com</domain>
+        <domain includeSubdomains="true">login.douyin.com</domain>
+        <domain includeSubdomains="true">id.kuaishou.com</domain>
+        <domain includeSubdomains="true">udb.huya.com</domain>
+        <domain includeSubdomains="true">wup.huya.com</domain>
+        <domain includeSubdomains="true">passport.douyu.com</domain>
+        <domain includeSubdomains="true">twitch.tv</domain>
+        <domain includeSubdomains="true">kick.com</domain>
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </domain-config>
+
+    <!-- Dynamic third-party HTTP-FLV / HLS edge CDN nodes (Douyu edge nodes, IP-dispatched CDN redirects)
+         occasionally issue cleartext HTTP stream redirects -->
+    <base-config
+        cleartextTrafficPermitted="true"
+        tools:ignore="InsecureBaseConfiguration">
         <trust-anchors>
             <certificates src="system" />
         </trust-anchors>

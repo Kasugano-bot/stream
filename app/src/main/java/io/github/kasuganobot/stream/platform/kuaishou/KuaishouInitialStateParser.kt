@@ -1,5 +1,7 @@
 package io.github.kasuganobot.stream.platform.kuaishou
 
+import io.github.kasuganobot.stream.core.json.FlexJson
+import io.github.kasuganobot.stream.core.text.LiveTextUtils
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -14,11 +16,7 @@ import kotlin.math.roundToLong
  */
 object KuaishouInitialStateParser {
 
-    val lenientJson: Json = Json {
-        ignoreUnknownKeys = true
-        isLenient = true
-        coerceInputValues = true
-    }
+    val lenientJson: Json = FlexJson.parser
 
     private val IMAGE_EXTENSIONS = listOf(
         ".jpg",
@@ -151,14 +149,8 @@ object KuaishouInitialStateParser {
      *   (`.jpg`, `.jpeg`, `.png`, `.webp`, `.gif`, `.avif`) AND the URL has no query (`?`) or fragment (`#`).
      */
     fun normalizeKuaishouImageUrl(raw: String): String {
-        val trimmed = raw.trim()
-        if (trimmed.isEmpty()) return ""
-
-        val httpsUrl = when {
-            trimmed.startsWith("//") -> "https:$trimmed"
-            trimmed.startsWith("http://", ignoreCase = true) -> "https://" + trimmed.substring(7)
-            else -> trimmed
-        }
+        val httpsUrl = LiveTextUtils.enforceHttps(raw)
+        if (httpsUrl.isEmpty()) return ""
 
         if (!httpsUrl.startsWith("https://", ignoreCase = true)) {
             return httpsUrl

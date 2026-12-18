@@ -11,7 +11,7 @@ import io.github.kasuganobot.stream.core.platform.HlsStreamTapListener
 import io.github.kasuganobot.stream.core.platform.HlsTapBootstrap
 import io.github.kasuganobot.stream.core.platform.HlsTapByteRange
 import io.github.kasuganobot.stream.core.platform.HlsTappedSegment
-import io.github.kasuganobot.stream.recorder.HlsPlaylistParser
+import io.github.kasuganobot.stream.core.media.HlsPlaylistParser
 import java.io.IOException
 import java.util.Locale
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -33,7 +33,7 @@ internal interface ResolvedUrlProvider {
  * - [activeListener], [hasIncompatibleExternalAudio], and [currentSourceGeneration] are `@Volatile`
  *   so [TeeingHlsDataSource.read] incurs **0 allocations, 0 copies, and 0 lock acquisitions** on
  *   media segment reads while unattached.
- * - `#EXT-X-MAP` initialization segments (bounded `<= 2` entries, each `<= 2 MiB`) are cached
+ * - `#EXT-X-MAP` initialization segments (bounded `<= 2` entries, each `<= 512 KiB`) are cached
  *   automatically even while unattached so clicking Record mid-stream on an fMP4 HLS broadcast
  *   delivers [HlsTapBootstrap.initMapBytes] immediately with **0 extra HTTP requests**.
  */
@@ -106,11 +106,21 @@ internal class HlsStreamTapHub {
             ): Boolean = size > MAX_CACHED_INIT_SEGMENTS
         }
 
+    private val registeredMediaPathQueries = HashSet<String>(256)
+    private val mediaSegmentsByPathQuery = HashMap<TapResourceKey, RegisteredMediaSegment>(256)
+    private val mediaSegmentsByPathOnly = HashMap<TapResourceKey, RegisteredMediaSegment>(256)
+
     private val registeredMediaSegments =
         object : LinkedHashMap<TapResourceKey, RegisteredMediaSegment>(256, 0.75f, true) {
             override fun removeEldestEntry(
                 eldest: MutableMap.MutableEntry<TapResourceKey, RegisteredMediaSegment>?
-            ): Boolean = size > MAX_REGISTERED_MEDIA_SEGMENTS
+            ): Boolean {
+                val shouldEvict = size > MAX_REGISTERED_MEDIA_SEGMENTS
+                if (shouldEvict && eldest != null) {
+                    unindexMediaSegmentLocked(eldest.key, eldest.value)
+                }
+                return shouldEvict
+            }
         }
 
     fun ensureInitialSourceGeneration(sourceGeneration: Long) {
@@ -137,7 +147,7 @@ internal class HlsStreamTapHub {
             externalAudioUrls.clear()
             externalAudioSegmentUrls.clear()
             registeredInitSegments.clear()
-            registeredMediaSegments.clear()
+            clearMediaSegmentsLocked()
         }
     }
 
@@ -182,7 +192,7 @@ internal class HlsStreamTapHub {
             externalAudioSegmentUrls.clear()
             registeredInitSegments.clear()
             initSegmentBytesCache.clear()
-            registeredMediaSegments.clear()
+            clearMediaSegmentsLocked()
         }
     }
 
@@ -219,8 +229,7 @@ internal class HlsStreamTapHub {
             // never allow fuzzy path-only init matching to misclassify query-distinguished media
             // fragments (e.g. `fragment.mp4?part=101` vs `fragment.mp4?part=init`) as init maps!
             if (registeredMediaSegments.isNotEmpty() &&
-                lookupInBoundedMapLocked(
-                    map = registeredMediaSegments,
+                findMediaSegmentLocked(
                     requestUrl = requestUrl,
                     resolvedUrl = resolvedUrl,
                     byteRange = byteRange,
@@ -246,17 +255,73 @@ internal class HlsStreamTapHub {
     private fun findMediaSegmentLocked(
         requestUrl: String,
         resolvedUrl: String,
-        byteRange: HlsTapByteRange?
+        byteRange: HlsTapByteRange?,
+        enableCrossHostPathFallback: Boolean = true
     ): RegisteredMediaSegment? {
         if (registeredMediaSegments.isEmpty()) return null
-        return lookupInBoundedMapLocked(registeredMediaSegments, requestUrl, resolvedUrl, byteRange)
+        if (requestUrl.isNotEmpty()) {
+            registeredMediaSegments[TapResourceKey(requestUrl, byteRange)]?.let { return it }
+            val normReq = normalizeUrl(requestUrl)
+            if (normReq != requestUrl) {
+                registeredMediaSegments[TapResourceKey(normReq, byteRange)]?.let { return it }
+            }
+        }
+        if (resolvedUrl.isNotEmpty() && resolvedUrl != requestUrl) {
+            registeredMediaSegments[TapResourceKey(resolvedUrl, byteRange)]?.let { return it }
+            val normRes = normalizeUrl(resolvedUrl)
+            if (normRes != resolvedUrl) {
+                registeredMediaSegments[TapResourceKey(normRes, byteRange)]?.let { return it }
+            }
+        }
+
+        val probeUrl = requestUrl.ifEmpty { resolvedUrl }
+        if (probeUrl.isEmpty()) return null
+        val reqPathAndQuery = extractPathAndQuery(probeUrl)
+        if (reqPathAndQuery.isNotEmpty() &&
+            (byteRange != null || registeredMediaPathQueries.contains(reqPathAndQuery))
+        ) {
+            mediaSegmentsByPathQuery[TapResourceKey(reqPathAndQuery, byteRange)]?.let { return it }
+        }
+        if (resolvedUrl.isNotEmpty() && resolvedUrl != probeUrl) {
+            val resPathAndQuery = extractPathAndQuery(resolvedUrl)
+            if (resPathAndQuery.isNotEmpty() &&
+                resPathAndQuery != reqPathAndQuery &&
+                (byteRange != null || registeredMediaPathQueries.contains(resPathAndQuery))
+            ) {
+                mediaSegmentsByPathQuery[TapResourceKey(resPathAndQuery, byteRange)]?.let { return it }
+            }
+        }
+
+        if (enableCrossHostPathFallback &&
+            requestUrl.isNotEmpty() &&
+            resolvedUrl.isNotEmpty() &&
+            resolvedUrl != requestUrl &&
+            '?' !in probeUrl.substringBefore('#') &&
+            extractAuthority(requestUrl) != extractAuthority(resolvedUrl)
+        ) {
+            val targetPathOnly = extractPathOnly(probeUrl)
+            if (hasNonTrivialFileName(targetPathOnly)) {
+                mediaSegmentsByPathOnly[TapResourceKey(targetPathOnly, byteRange)]?.let { return it }
+            }
+        }
+        return null
     }
 
     fun isRegisteredMediaSegment(
         requestUrl: String,
         resolvedUrl: String,
         byteRange: HlsTapByteRange?
-    ): Boolean = findMediaSegment(requestUrl, resolvedUrl, byteRange) != null
+    ): Boolean = isKnownMediaSegment(requestUrl, resolvedUrl, byteRange)
+
+    fun isKnownMediaSegment(
+        requestUrl: String,
+        resolvedUrl: String,
+        byteRange: HlsTapByteRange? = null
+    ): Boolean {
+        synchronized(lock) {
+            return findMediaSegmentLocked(requestUrl, resolvedUrl, byteRange) != null
+        }
+    }
 
     fun isExternalAudioResource(requestUrl: String, resolvedUrl: String): Boolean {
         synchronized(lock) {
@@ -329,7 +394,7 @@ internal class HlsStreamTapHub {
                             partIndex = null,
                             initMap = regInit
                         )
-                        registeredMediaSegments[TapResourceKey(seg.url, tapRange)] = entry
+                        putMediaSegmentLocked(seg.url, tapRange, entry)
                     }
                     for (part in parsed.partSegments) {
                         val regInit = part.initMap?.let { registerInitSegmentLocked(it) }
@@ -341,7 +406,7 @@ internal class HlsStreamTapHub {
                             partIndex = part.partIndex,
                             initMap = regInit
                         )
-                        registeredMediaSegments[TapResourceKey(part.url, tapRange)] = entry
+                        putMediaSegmentLocked(part.url, tapRange, entry)
                     }
 
                     playlistKnown = true
@@ -442,6 +507,60 @@ internal class HlsStreamTapHub {
         ) {
             snapshotListener.onMediaSegment(tappedSegment)
         }
+    }
+
+    private fun putMediaSegmentLocked(
+        url: String,
+        byteRange: HlsTapByteRange?,
+        entry: RegisteredMediaSegment
+    ) {
+        val key = TapResourceKey(url, byteRange)
+        val pq = extractPathAndQuery(url)
+        if (pq.isNotEmpty()) {
+            mediaSegmentsByPathQuery[TapResourceKey(pq, byteRange)] = entry
+            if (byteRange == null) {
+                registeredMediaPathQueries.add(pq)
+            }
+        }
+        if ('?' !in url.substringBefore('#')) {
+            val po = extractPathOnly(url)
+            if (po.isNotEmpty()) {
+                mediaSegmentsByPathOnly[TapResourceKey(po, byteRange)] = entry
+            }
+        }
+        registeredMediaSegments[key] = entry
+    }
+
+    private fun unindexMediaSegmentLocked(
+        key: TapResourceKey,
+        value: RegisteredMediaSegment
+    ) {
+        val pq = extractPathAndQuery(key.url)
+        if (pq.isNotEmpty()) {
+            val pqKey = TapResourceKey(pq, key.byteRange)
+            if (mediaSegmentsByPathQuery[pqKey] === value) {
+                mediaSegmentsByPathQuery.remove(pqKey)
+                if (key.byteRange == null) {
+                    registeredMediaPathQueries.remove(pq)
+                }
+            }
+        }
+        if ('?' !in key.url.substringBefore('#')) {
+            val po = extractPathOnly(key.url)
+            if (po.isNotEmpty()) {
+                val poKey = TapResourceKey(po, key.byteRange)
+                if (mediaSegmentsByPathOnly[poKey] === value) {
+                    mediaSegmentsByPathOnly.remove(poKey)
+                }
+            }
+        }
+    }
+
+    private fun clearMediaSegmentsLocked() {
+        registeredMediaSegments.clear()
+        registeredMediaPathQueries.clear()
+        mediaSegmentsByPathQuery.clear()
+        mediaSegmentsByPathOnly.clear()
     }
 
     private fun registerInitSegmentLocked(initSegment: HlsPlaylistParser.HlsInitSegment): RegisteredInitSegment {
@@ -597,7 +716,7 @@ internal class HlsStreamTapHub {
             val authStart = schemeIdx + 3
             val pathIdx = noFragment.indexOf('/', startIndex = authStart)
             return (if (pathIdx >= 0) noFragment.substring(authStart, pathIdx) else noFragment.substring(authStart))
-                .lowercase()
+                .lowercase(Locale.US)
         }
 
         private fun hasNonTrivialFileName(path: String): Boolean {

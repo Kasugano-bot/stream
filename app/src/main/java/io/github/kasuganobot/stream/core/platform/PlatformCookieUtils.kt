@@ -4,7 +4,7 @@ import okhttp3.Response
 
 /**
  * Shared zero-dependency HTTP `Cookie` / `Set-Cookie` parsing, redirect-chain harvesting,
- * and safe credential rotation utilities across all 5 live platforms.
+ * and safe credential rotation utilities across all login-capable live platforms.
  */
 object PlatformCookieUtils {
 
@@ -43,7 +43,7 @@ object PlatformCookieUtils {
             val eqIdx = part.indexOf('=')
             if (eqIdx <= 0) continue
             val key = part.substring(0, eqIdx).trim()
-            if (key.isEmpty() || key.lowercase() in cookieAttrNames) continue
+            if (key.isEmpty() || key.lowercase( java.util.Locale.ROOT ) in cookieAttrNames) continue
             val value = part.substring(eqIdx + 1).trim()
             if (value.isNotEmpty()) {
                 map[key] = value
@@ -101,7 +101,7 @@ object PlatformCookieUtils {
         if (eqIdx <= 0) return null
 
         val name = firstPair.substring(0, eqIdx).trim()
-        if (name.isEmpty() || name.lowercase() in cookieAttrNames) return null
+        if (name.isEmpty() || name.lowercase(java.util.Locale.ROOT) in cookieAttrNames) return null
         val value = firstPair.substring(eqIdx + 1).trim()
 
         var maxAgeZeroOrNegative = false
@@ -162,4 +162,20 @@ object PlatformCookieUtils {
         }
         return changed
     }
+
+    /**
+     * Harvests all `Set-Cookie` headers across [response]'s full redirect chain in chronological order
+     * and merges them into [target].
+     */
+    fun absorbResponseChainSetCookies(
+        response: Response,
+        target: MutableMap<String, String>,
+        honorDeletions: Boolean = true,
+        protectedKeys: Set<String> = emptySet()
+    ): Boolean = applySetCookieHeaders(
+        target = target,
+        setCookieHeaders = collectRedirectChainSetCookies(response),
+        honorDeletions = honorDeletions,
+        protectedKeys = protectedKeys
+    )
 }
