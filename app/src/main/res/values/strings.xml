@@ -1,4 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">流光直播</string>
+    <string name="webview_login_close">关闭</string>
+    <string name="webview_login_title">%1$s · 安全网页登录</string>
+    <string name="webview_login_extract_cookie">提取 Cookie</string>
+    <string name="webview_login_save_detected">保存已检测登录态</string>
 </resources>

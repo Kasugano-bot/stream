@@ -7,6 +7,7 @@ import android.system.Os
 import android.system.OsConstants
 import android.util.Log
 import io.github.kasuganobot.stream.BuildConfig
+import io.github.kasuganobot.stream.core.network.runCatchingCancellable
 import java.io.File
 import java.io.OutputStream
 import java.text.SimpleDateFormat
@@ -368,7 +369,7 @@ object AppLog {
      * @return `Result.success(bytesWritten)` on completion.
      */
     suspend fun exportToUri(context: Context, uri: Uri): Result<Long> = withContext(Dispatchers.IO) {
-        runCatching {
+        runCatchingCancellable {
             val stream = context.contentResolver.openOutputStream(uri, "wt")
                 ?: context.contentResolver.openOutputStream(uri)
                 ?: error("无法打开所选日志导出路径")
@@ -458,10 +459,13 @@ object AppLog {
         }
     }
 
-    private fun Thread.threadIdSafe(): Long = runCatching { threadId() }.getOrElse {
-        @Suppress("DEPRECATION")
-        id
-    }
+    private fun Thread.threadIdSafe(): Long =
+        if (Build.VERSION.SDK_INT >= 36) {
+            threadId()
+        } else {
+            @Suppress("DEPRECATION")
+            id
+        }
 
     private fun collectRuntimeEnvironmentLines(context: Context): List<String> {
         val pkgName = runCatching { context.packageName }.getOrDefault(BuildConfig.APPLICATION_ID)

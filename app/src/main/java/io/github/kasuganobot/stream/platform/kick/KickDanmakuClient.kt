@@ -7,6 +7,7 @@ import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
+import io.github.kasuganobot.stream.core.text.LiveTextUtils
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -65,6 +66,7 @@ class KickDanmakuClient(
 
     private var supervisorJob: Job? = null
     private var activeWebSocket: WebSocket? = null
+    private var activeListener: WebSocketListener? = null
 
     @Volatile
     private var resolvedChatroomId: String? = null
@@ -108,6 +110,7 @@ class KickDanmakuClient(
             supervisorJob = null
             scope = null
             activeWebSocket = null
+            activeListener = null
         }
         try {
             wsToClose?.close(1000, "Client disconnect")
@@ -249,7 +252,18 @@ class KickDanmakuClient(
 
         val listener = object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                if (!running.get()) {
+                val accepted = synchronized(lock) {
+                    when {
+                        !running.get() -> false
+                        webSocket === activeWebSocket -> true
+                        activeWebSocket == null && activeListener === this -> {
+                            activeWebSocket = webSocket
+                            true
+                        }
+                        else -> false
+                    }
+                }
+                if (!accepted) {
                     webSocket.close(1000, "Disconnected")
                     sessionExit.complete(SessionExitReason.CLEAN_DISCONNECT)
                     return
@@ -258,12 +272,18 @@ class KickDanmakuClient(
                 // arm a 200ms fallback so simplified `onOpen`-only servers/mocks also receive `pusher:subscribe`.
                 fallbackSubscribeJob = launch {
                     delay(200L)
-                    sendSubscribeOnce(webSocket)
+                    if (synchronized(lock) { running.get() && webSocket === activeWebSocket }) {
+                        sendSubscribeOnce(webSocket)
+                    }
                 }
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                if (!running.get()) return
+                val isCurrent = synchronized(lock) {
+                    running.get() &&
+                        (webSocket === activeWebSocket || (activeWebSocket == null && activeListener === this))
+                }
+                if (!isCurrent) return
                 handleIncomingTextFrame(
                     webSocket = webSocket,
                     rawFrame = text,
@@ -286,7 +306,10 @@ class KickDanmakuClient(
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                if (code == PUSHER_ERROR_APP_DOES_NOT_EXIST) {
+                val isCurrent = synchronized(lock) {
+                    webSocket === activeWebSocket || (activeWebSocket == null && activeListener === this)
+                }
+                if (isCurrent && code == PUSHER_ERROR_APP_DOES_NOT_EXIST) {
                     KickExtractor.invalidateCachedPusherCredentials()
                     sessionExit.complete(SessionExitReason.KEY_ROTATED_4001)
                 }
@@ -297,6 +320,16 @@ class KickDanmakuClient(
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                val isCurrent = synchronized(lock) {
+                    val match = webSocket === activeWebSocket ||
+                        (activeWebSocket == null && activeListener === this)
+                    if (match) {
+                        activeWebSocket = null
+                        activeListener = null
+                    }
+                    match
+                }
+                if (!isCurrent) return
                 val exit = when {
                     !running.get() -> SessionExitReason.CLEAN_DISCONNECT
                     code == PUSHER_ERROR_APP_DOES_NOT_EXIST -> {
@@ -309,6 +342,16 @@ class KickDanmakuClient(
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                val isCurrent = synchronized(lock) {
+                    val match = webSocket === activeWebSocket ||
+                        (activeWebSocket == null && activeListener === this)
+                    if (match) {
+                        activeWebSocket = null
+                        activeListener = null
+                    }
+                    match
+                }
+                if (!isCurrent) return
                 if (running.get()) {
                     _events.tryEmit(DanmakuEvent.Error(t.message ?: "Kick Pusher WebSocket 连接断开"))
                 }
@@ -318,13 +361,31 @@ class KickDanmakuClient(
             }
         }
 
-        val ws = httpClient.newWebSocket(request, listener)
-        synchronized(lock) {
-            if (!running.get()) {
-                ws.close(1000, "Client disconnected")
-                return@coroutineScope SessionExitReason.CLEAN_DISCONNECT
+        val ws: WebSocket? = synchronized(lock) {
+            if (!running.get() || scope == null) {
+                null
+            } else {
+                val prev = activeWebSocket
+                activeWebSocket = null
+                activeListener = listener
+                try {
+                    prev?.close(1000, "Replacing Pusher session")
+                } catch (_: Throwable) {
+                }
+                val created = httpClient.newWebSocket(request, listener)
+                if (running.get() && activeListener === listener) {
+                    activeWebSocket = created
+                } else if (!running.get()) {
+                    try {
+                        created.close(1000, "Client disconnected")
+                    } catch (_: Throwable) {
+                    }
+                }
+                created
             }
-            activeWebSocket = ws
+        }
+        if (ws == null) {
+            return@coroutineScope SessionExitReason.CLEAN_DISCONNECT
         }
 
         try {
@@ -336,6 +397,9 @@ class KickDanmakuClient(
             synchronized(lock) {
                 if (activeWebSocket === ws) {
                     activeWebSocket = null
+                }
+                if (activeListener === listener) {
+                    activeListener = null
                 }
             }
             try {
@@ -539,20 +603,7 @@ class KickDanmakuClient(
             return NetworkClientFactory.htmlUnescape(sb.toString()).trim()
         }
 
-        internal fun parseHexColorRgb(rawColor: String, defaultRgb: Int = 0xFFFFFF): Int {
-            val cleaned = rawColor.trim().removePrefix("#").removePrefix("0x").removePrefix("0X")
-            if (cleaned.isEmpty()) return defaultRgb
-            return when (cleaned.length) {
-                3 -> {
-                    val r = cleaned[0].digitToIntOrNull(16) ?: return defaultRgb
-                    val g = cleaned[1].digitToIntOrNull(16) ?: return defaultRgb
-                    val b = cleaned[2].digitToIntOrNull(16) ?: return defaultRgb
-                    ((r * 17) shl 16) or ((g * 17) shl 8) or (b * 17)
-                }
-                6 -> cleaned.toIntOrNull(16) ?: defaultRgb
-                8 -> (cleaned.toLongOrNull(16)?.toInt() ?: return defaultRgb) and 0xFFFFFF
-                else -> defaultRgb
-            }
-        }
+        internal fun parseHexColorRgb(rawColor: String, defaultRgb: Int = 0xFFFFFF): Int =
+            LiveTextUtils.parseHexColorRgb(rawColor, defaultColor = defaultRgb)
     }
 }

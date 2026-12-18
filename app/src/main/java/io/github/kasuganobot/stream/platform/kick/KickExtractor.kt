@@ -12,6 +12,8 @@ import io.github.kasuganobot.stream.core.model.StreamFormat
 import io.github.kasuganobot.stream.core.model.StreamLine
 import io.github.kasuganobot.stream.core.model.StreamQuality
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.network.readUtf8Limited
+import io.github.kasuganobot.stream.core.network.runCatchingCancellable
 import io.github.kasuganobot.stream.core.network.useCancellable
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
 import io.github.kasuganobot.stream.core.platform.LivePlatformExtractor
@@ -20,7 +22,6 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -89,11 +90,10 @@ class KickExtractor(
         val fetchedAtMs: Long
     )
 
-    internal data class CachedChannelMeta(
-        val slug: String,
-        val channelId: String,
-        val chatroomId: String,
-        val livestreamId: String
+    private data class CachedChannelJson(
+        val effectiveSlug: String,
+        val json: JsonObject,
+        val fetchedAtMs: Long
     )
 
     private data class ParentCategoryMeta(
@@ -112,31 +112,49 @@ class KickExtractor(
     @Volatile
     private var cachedCategories: CachedCategories? = null
 
-    private val channelMetaCache = ConcurrentHashMap<String, CachedChannelMeta>()
+    private val channelJsonCache = ConcurrentHashMap<String, CachedChannelJson>()
 
-    private fun putBoundedChannelMeta(key: String, meta: CachedChannelMeta) {
+    private fun getFreshCachedChannelJson(slug: String): Pair<String, JsonObject>? {
+        if (slug.isEmpty()) return null
+        val cached = channelJsonCache[slug] ?: return null
+        val ageMs = clockMs() - cached.fetchedAtMs
+        return if (ageMs in 0L until CHANNEL_JSON_CACHE_TTL_MS) {
+            cached.effectiveSlug to cached.json
+        } else {
+            channelJsonCache.remove(slug, cached)
+            null
+        }
+    }
+
+    private fun putBoundedChannelJson(key: String, entry: CachedChannelJson) {
         if (key.isEmpty()) return
-        if (channelMetaCache.size >= MAX_CHANNEL_META_CACHE_ENTRIES && !channelMetaCache.containsKey(key)) {
-            val iterator = channelMetaCache.keys.iterator()
+        if (channelJsonCache.size >= MAX_CHANNEL_JSON_CACHE_ENTRIES && !channelJsonCache.containsKey(key)) {
+            val now = entry.fetchedAtMs
+            val iterator = channelJsonCache.entries.iterator()
             var removed = 0
-            while (iterator.hasNext() && removed < MAX_CHANNEL_META_CACHE_ENTRIES / 4) {
-                iterator.next()
-                iterator.remove()
-                removed++
+            while (iterator.hasNext()) {
+                val item = iterator.next()
+                if (now - item.value.fetchedAtMs !in 0L until CHANNEL_JSON_CACHE_TTL_MS) {
+                    iterator.remove()
+                    removed++
+                }
+            }
+            if (removed == 0) {
+                val fallbackIter = channelJsonCache.keys.iterator()
+                while (fallbackIter.hasNext() && removed < MAX_CHANNEL_JSON_CACHE_ENTRIES / 4) {
+                    fallbackIter.next()
+                    fallbackIter.remove()
+                    removed++
+                }
             }
         }
-        channelMetaCache[key] = meta
+        channelJsonCache[key] = entry
     }
 
-    fun clearMemoryCaches() {
+    override fun clearMemoryCaches() {
         cachedCategories = null
-        channelMetaCache.clear()
+        channelJsonCache.clear()
         invalidateCachedPusherCredentials()
-    }
-
-    internal fun getCachedChannelMeta(slug: String): CachedChannelMeta? {
-        val normalized = KickJson.normalizeSlug(slug)
-        return if (normalized.isEmpty()) null else channelMetaCache[normalized]
     }
 
     // =========================================================================
@@ -190,7 +208,7 @@ class KickExtractor(
     // 2. Categories (6 parent categories + Top 64 subcategories, 10-min cache)
     // =========================================================================
 
-    override suspend fun getCategories(): Result<List<LiveCategoryGroup>> = runCatching {
+    override suspend fun getCategories(): Result<List<LiveCategoryGroup>> = runCatchingCancellable {
         withContext(Dispatchers.IO) {
             val now = clockMs()
             cachedCategories?.takeIf { now - it.fetchedAtMs < CATEGORY_CACHE_TTL_MS }?.let {
@@ -226,7 +244,7 @@ class KickExtractor(
                 groups
             }
         }
-    }.onFailure { if (it is CancellationException) throw it }
+    }
 
     internal fun assembleCategoryGroups(
         parentsRaw: String,
@@ -328,7 +346,7 @@ class KickExtractor(
         }
     }
 
-    override suspend fun getCategoryRooms(category: LiveCategory, page: Int): Result<List<LiveRoom>> = runCatching {
+    override suspend fun getCategoryRooms(category: LiveCategory, page: Int): Result<List<LiveRoom>> = runCatchingCancellable {
         withContext(Dispatchers.IO) {
             val safePage = page.coerceAtLeast(1)
             val rawId = category.id.trim()
@@ -351,7 +369,7 @@ class KickExtractor(
             val raw = executeGetString(urlBuilder.build().toString())
             parseLivestreamRoomsFromElement(KickJson.parseElement(raw))
         }
-    }.onFailure { if (it is CancellationException) throw it }
+    }
 
     // =========================================================================
     // 3. Search Rooms (search/enriched + /api/search fallback, page > 1 -> empty)
@@ -526,7 +544,7 @@ class KickExtractor(
     // 4. Room Detail (/api/v2/channels/{slug} with _ -> - 404 retry & chatroomId)
     // =========================================================================
 
-    override suspend fun getRoomDetail(roomId: String): Result<LiveRoom> = runCatching {
+    override suspend fun getRoomDetail(roomId: String): Result<LiveRoom> = runCatchingCancellable {
         withContext(Dispatchers.IO) {
             val normalizedSlug = KickJson.normalizeSlug(roomId)
             require(normalizedSlug.isNotEmpty()) { "无效的 Kick 频道标识: $roomId" }
@@ -534,26 +552,48 @@ class KickExtractor(
             val (effectiveSlug, channelObj) = fetchChannelV2Json(normalizedSlug)
             parseChannelDetail(channelObj, fallbackSlug = effectiveSlug)
         }
-    }.onFailure { if (it is CancellationException) throw it }
+    }
 
-    internal suspend fun fetchChannelV2Json(normalizedSlug: String): Pair<String, JsonObject> {
+    internal suspend fun fetchChannelV2Json(
+        normalizedSlug: String,
+        bypassCache: Boolean = false
+    ): Pair<String, JsonObject> {
+        if (!bypassCache) {
+            getFreshCachedChannelJson(normalizedSlug)?.let { return it }
+        }
+
         val primaryUrl = "${mainBaseUrl.trimEnd('/')}/api/v2/channels/$normalizedSlug"
         val primaryResp = executeGetPayload(primaryUrl)
 
-        if (primaryResp.code == 404 && normalizedSlug.contains('_')) {
+        val (effectiveSlug, parsedObj) = if (primaryResp.code == 404 && normalizedSlug.contains('_')) {
             val hyphenSlug = normalizedSlug.replace('_', '-')
             val retryUrl = "${mainBaseUrl.trimEnd('/')}/api/v2/channels/$hyphenSlug"
             val retryResp = executeGetPayload(retryUrl)
             if (retryResp.code in 200..299) {
-                return hyphenSlug to KickJson.parseObject(retryResp.body)
+                hyphenSlug to KickJson.parseObject(retryResp.body)
+            } else {
+                throw IOException("Kick 频道不存在 ($normalizedSlug / $hyphenSlug): HTTP ${retryResp.code}")
             }
-            throw IOException("Kick 频道不存在 ($normalizedSlug / $hyphenSlug): HTTP ${retryResp.code}")
+        } else {
+            if (primaryResp.code !in 200..299) {
+                throw IOException("获取 Kick 频道详情失败 ($normalizedSlug): HTTP ${primaryResp.code}")
+            }
+            normalizedSlug to KickJson.parseObject(primaryResp.body)
         }
 
-        if (primaryResp.code !in 200..299) {
-            throw IOException("获取 Kick 频道详情失败 ($normalizedSlug): HTTP ${primaryResp.code}")
+        val resolvedSlug = parsedObj.str("slug").trim().lowercase(Locale.ROOT).ifEmpty { effectiveSlug }
+        val cacheEntry = CachedChannelJson(
+            effectiveSlug = resolvedSlug,
+            json = parsedObj,
+            fetchedAtMs = clockMs()
+        )
+        putBoundedChannelJson(normalizedSlug, cacheEntry)
+        if (effectiveSlug != normalizedSlug) putBoundedChannelJson(effectiveSlug, cacheEntry)
+        if (resolvedSlug != normalizedSlug && resolvedSlug != effectiveSlug) {
+            putBoundedChannelJson(resolvedSlug, cacheEntry)
         }
-        return normalizedSlug to KickJson.parseObject(primaryResp.body)
+
+        return effectiveSlug to parsedObj
     }
 
     private fun parseChannelDetail(root: JsonObject, fallbackSlug: String): LiveRoom {
@@ -625,19 +665,6 @@ class KickExtractor(
         if (channelId.isNotEmpty()) extra["channelId"] = channelId
         if (livestreamId.isNotEmpty()) extra["livestreamId"] = livestreamId
 
-        if (chatroomId.isNotEmpty() || channelId.isNotEmpty()) {
-            val meta = CachedChannelMeta(
-                slug = resolvedSlug,
-                channelId = channelId,
-                chatroomId = chatroomId,
-                livestreamId = livestreamId
-            )
-            putBoundedChannelMeta(resolvedSlug, meta)
-            if (fallbackSlug != resolvedSlug) {
-                putBoundedChannelMeta(fallbackSlug, meta)
-            }
-        }
-
         return LiveRoom(
             platform = Platform.KICK,
             roomId = resolvedSlug,
@@ -662,7 +689,7 @@ class KickExtractor(
         roomId: String,
         preferredQualityId: String?,
         preferredLineId: String?
-    ): Result<PlayableStream> = runCatching {
+    ): Result<PlayableStream> = runCatchingCancellable {
         withContext(Dispatchers.IO) {
             val normalizedSlug = KickJson.normalizeSlug(roomId)
             require(normalizedSlug.isNotEmpty()) { "无效的 Kick 频道标识: $roomId" }
@@ -733,7 +760,7 @@ class KickExtractor(
                 audioOnlyQuality = audioQuality
             )
         }
-    }.onFailure { if (it is CancellationException) throw it }
+    }
 
     override fun createDanmakuClient(room: LiveRoom): DanmakuClient =
         if (pusherWsUrlBuilder != null) {
@@ -787,7 +814,7 @@ class KickExtractor(
                         if (!resp.isSuccessful) {
                             throw IOException("Kick realtime/connection failed: HTTP ${resp.code}")
                         }
-                        val rawBody = resp.body.string()
+                        val rawBody = resp.body.readUtf8Limited(MAX_API_RESPONSE_BYTES, "Kick realtime/connection")
                         parsePusherCredentialsPayload(rawBody)
                             ?: throw IOException("Kick realtime/connection response missing Pusher credentials")
                     }
@@ -822,7 +849,8 @@ class KickExtractor(
             }
 
             runCatchingCancellable {
-                val (_, channelObj) = fetchChannelV2Json(KickJson.normalizeSlug(slug).ifEmpty { return@runCatchingCancellable null })
+                val targetSlug = KickJson.normalizeSlug(slug).ifEmpty { return@runCatchingCancellable null }
+                val (_, channelObj) = fetchChannelV2Json(targetSlug, bypassCache = true)
                 val ls = channelObj.obj("livestream") ?: return@runCatchingCancellable 0L
                 ls.long("viewer_count", ls.long("viewers", 0L)).coerceAtLeast(0L)
             }.getOrNull()
@@ -950,17 +978,10 @@ class KickExtractor(
             reqBuilder.header(k, v)
         }
         fastHttpClient.newCall(reqBuilder.build()).useCancellable { resp ->
-            return HttpResponsePayload(code = resp.code, body = resp.body.string())
-        }
-    }
-
-    private suspend inline fun <T> runCatchingCancellable(crossinline block: suspend () -> T): Result<T> {
-        return try {
-            Result.success(block())
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (t: Throwable) {
-            Result.failure(t)
+            return HttpResponsePayload(
+                code = resp.code,
+                body = resp.body.readUtf8Limited(MAX_API_RESPONSE_BYTES, "Kick API")
+            )
         }
     }
 
@@ -970,7 +991,9 @@ class KickExtractor(
         const val LINE_ID_AWS_IVS = "aws_ivs"
 
         const val DEFAULT_PUSHER_APP_KEY_2026 = "34bf7a0ff419a2a775b9"
-        private const val MAX_CHANNEL_META_CACHE_ENTRIES = 256
+        private const val MAX_CHANNEL_JSON_CACHE_ENTRIES = 64
+        internal const val CHANNEL_JSON_CACHE_TTL_MS = 3_000L
+        private const val MAX_API_RESPONSE_BYTES = 2 * 1024 * 1024
         const val DEFAULT_PUSHER_CLUSTER_2026 = "us2"
 
         val FALLBACK_PUSHER_CREDENTIALS_2026 = KickPusherCredentials(

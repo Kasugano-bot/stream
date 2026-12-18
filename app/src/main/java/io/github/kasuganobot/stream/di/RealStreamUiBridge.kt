@@ -12,8 +12,9 @@ import android.os.SystemClock
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.key
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.media3.common.C
 import androidx.media3.common.Player
@@ -48,13 +49,15 @@ import io.github.kasuganobot.stream.core.model.StreamLine
 import io.github.kasuganobot.stream.core.model.StreamQuality
 import io.github.kasuganobot.stream.core.model.VideoAspectMode
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.network.runCatchingCancellable
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
 import io.github.kasuganobot.stream.core.platform.DanmakuSendCapableClient
 import io.github.kasuganobot.stream.core.platform.LivePlatformRegistry
-import io.github.kasuganobot.stream.core.platform.RoomUnavailableException
 import io.github.kasuganobot.stream.core.platform.QrLoginCapable
 import io.github.kasuganobot.stream.core.platform.QrLoginSession
 import io.github.kasuganobot.stream.core.platform.QrPollStatus
+import io.github.kasuganobot.stream.core.platform.RoomUnavailableException
+import io.github.kasuganobot.stream.core.text.LiveTextUtils
 import io.github.kasuganobot.stream.danmaku.DanmakuFilter
 import io.github.kasuganobot.stream.danmaku.DanmakuStage
 import io.github.kasuganobot.stream.data.AppPreferencesRepository
@@ -80,21 +83,16 @@ import io.github.kasuganobot.stream.ui.LiveRoomUiState
 import io.github.kasuganobot.stream.ui.LiveStreamTelemetryUi
 import io.github.kasuganobot.stream.ui.StreamUiBridge
 import io.github.kasuganobot.stream.ui.UiUpdateState
+import io.github.kasuganobot.stream.ui.snapshotMapped
 import io.github.kasuganobot.stream.updater.GithubReleaseUpdater
 import io.github.kasuganobot.stream.updater.UpdateDownloadState
 import java.io.File
-import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
@@ -330,7 +328,24 @@ class RealStreamUiBridge(
     private val selfDanmakuLock = Any()
     private val recentSelfDanmakuEchoes = ArrayDeque<Pair<String, Long>>(8)
     private val selfDanmakuIdGen = AtomicLong(-1L)
-    private var persistedRecordingIds = HashSet<String>()
+    private val persistedRecordingLock = Any()
+    private val persistedRecordingIds = LinkedHashSet<String>()
+
+    private fun markRecordingPersistedOnce(recordingId: String): Boolean =
+        synchronized(persistedRecordingLock) {
+            if (!persistedRecordingIds.add(recordingId)) {
+                false
+            } else {
+                while (persistedRecordingIds.size > 128) {
+                    val iterator = persistedRecordingIds.iterator()
+                    if (iterator.hasNext()) {
+                        val _ = iterator.next()
+                        iterator.remove()
+                    }
+                }
+                true
+            }
+        }
 
     private fun monotonicNowMs(): Long {
         val elapsed = try {
@@ -345,16 +360,6 @@ class RealStreamUiBridge(
         }
     }
 
-    private suspend inline fun <T> runCatchingSuspend(crossinline block: suspend () -> T): Result<T> {
-        return try {
-            Result.success(block())
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (t: Throwable) {
-            Result.failure(t)
-        }
-    }
-
     private fun nextRoomSessionToken(): Long {
         val next = roomSessionTokenSeq.incrementAndGet()
         activeRoomSessionToken = next
@@ -363,13 +368,13 @@ class RealStreamUiBridge(
 
     override val videoAndDanmakuContent: @androidx.compose.runtime.Composable (Modifier) -> Unit = { modifier ->
         val danmakuConfig by danmakuConfigFlow.collectAsState(
-            initial = preferences.value.danmakuConfig
+            initial = remember { preferences.snapshotMapped { it.danmakuConfig } }
         )
         val isDanmakuPaused by isDanmakuPausedFlow.collectAsState(
-            initial = !_liveRoomState.value.isPlaying
+            initial = remember { _liveRoomState.snapshotMapped { !it.isPlaying } }
         )
         val isInPiP by isInPiPFlow.collectAsState(
-            initial = _liveRoomState.value.isInPictureInPicture
+            initial = remember { _liveRoomState.snapshotMapped { it.isInPictureInPicture } }
         )
         Box(modifier = modifier) {
             LiveVideoSurface(
@@ -377,15 +382,17 @@ class RealStreamUiBridge(
                 modifier = Modifier.fillMaxSize()
             )
             // Drop already flying sprites on a rule change without touching the video surface.
-            val filters by danmakuFiltersFlow.collectAsState(initial = preferences.value.danmakuFilters)
+            val filters by danmakuFiltersFlow.collectAsState(
+                initial = remember { preferences.snapshotMapped { it.danmakuFilters } }
+            )
             if (!isInPiP) key(filters) {
                 DanmakuStage(
                     messages = incomingDanmakuFlow,
                     config = danmakuConfig,
                     isPaused = isDanmakuPaused,
+                    modifier = Modifier.fillMaxSize(),
                     isVisible = !isInPiP,
-                    onActiveStateChanged = { active -> setDanmakuActiveWork(active) },
-                    modifier = Modifier.fillMaxSize()
+                    onActiveStateChanged = { active -> setDanmakuActiveWork(active) }
                 )
             }
         }
@@ -552,8 +559,20 @@ class RealStreamUiBridge(
         // Mirror recorder state and auto-persist completed recordings into UserLibraryRepository
         appScope.launch {
             streamRecorder.state.collect { recState ->
-                _liveRoomState.update { it.copy(recordingState = recState) }
-                if (recState is RecordingState.Saved && persistedRecordingIds.add(recState.item.id)) {
+                _liveRoomState.update { state ->
+                    // Never leak a finishing background recording's Saved state into a newly switched room
+                    if (recState is RecordingState.Saved &&
+                        state.room != null &&
+                        (state.room.platform != recState.item.platform ||
+                            (!state.room.roomId.equals(recState.item.roomId, ignoreCase = true) &&
+                                !state.room.realRoomId.equals(recState.item.roomId, ignoreCase = true)))
+                    ) {
+                        state
+                    } else {
+                        state.copy(recordingState = recState)
+                    }
+                }
+                if (recState is RecordingState.Saved && markRecordingPersistedOnce(recState.item.id)) {
                     libraryRepo.addRecording(recState.item)
                 }
             }
@@ -718,14 +737,6 @@ class RealStreamUiBridge(
             updater.state.value !is UpdateDownloadState.ReadyToInstall
         ) {
             updater.resetState()
-        }
-    }
-
-    fun setPictureInPictureState(inPiP: Boolean) {
-        if (inPiP) {
-            onPictureInPictureEntered()
-        } else {
-            onPictureInPictureExpanded()
         }
     }
 
@@ -899,7 +910,7 @@ class RealStreamUiBridge(
         annotator = ::annotateFollowState
     ) {
         if (platform == null) {
-            runCatchingSuspend { registry.getAggregatedPopularRooms(page) }
+            runCatchingCancellable { registry.getAggregatedPopularRooms(page) }
         } else {
             registry.get(platform).getPopularRooms(page)
         }
@@ -932,7 +943,7 @@ class RealStreamUiBridge(
         keyword: String,
         page: Int
     ): Result<Map<Platform, List<LiveRoom>>> = withContext(Dispatchers.IO) {
-        runCatchingSuspend {
+        runCatchingCancellable {
             registry.searchAllPlatforms(keyword, page).mapValues { (_, list) ->
                 annotateFollowState(list)
             }
@@ -1067,11 +1078,13 @@ class RealStreamUiBridge(
             streamRecorder.prepareStop()
             appScope.launch(Dispatchers.IO) {
                 streamRecorder.stopRecording()?.let { item ->
-                    if (persistedRecordingIds.add(item.id)) {
+                    if (markRecordingPersistedOnce(item.id)) {
                         libraryRepo.addRecording(item)
                     }
                 }
-                streamRecorder.resetState()
+                if (!streamRecorder.isRecording && activeRoomSessionToken == token) {
+                    streamRecorder.resetState()
+                }
             }
         } else {
             streamRecorder.resetState()
@@ -1530,7 +1543,9 @@ class RealStreamUiBridge(
         danmakuSessionJob?.cancel()
         danmakuSessionJob = null
         activeLocalDanmakuSink = null
-        douyuExtractor.danmakuSender.close()
+        if (_liveRoomState.value.room?.platform == Platform.DOUYU) {
+            douyuExtractor.danmakuSender.close()
+        }
         synchronized(selfDanmakuLock) {
             recentSelfDanmakuEchoes.clear()
         }
@@ -1540,7 +1555,7 @@ class RealStreamUiBridge(
             appScope.launch(Dispatchers.IO) {
                 try {
                     oldClient.disconnect()
-                } catch (_: Throwable) {
+                } catch (_: Exception) {
                 }
             }
         }
@@ -1644,12 +1659,20 @@ class RealStreamUiBridge(
     }
 
     override fun closeLiveRoom() {
-        playerController.endMonitoring("close")
         val prevRoom = _liveRoomState.value.room
+        val hasActiveResources = prevRoom != null ||
+            roomSessionJob != null ||
+            streamResolveJob != null ||
+            activeDanmakuClient != null ||
+            playerController.currentStream.value != null ||
+            streamRecorder.isRecording
+        if (!hasActiveResources) return
+
+        playerController.endMonitoring("close")
         if (prevRoom != null) {
             AppLog.i("LiveRoom", "Closing live room: ${prevRoom.platform.id}#${prevRoom.roomId}")
         }
-        nextRoomSessionToken()
+        val closeToken = nextRoomSessionToken()
         danmakuSuspendedForPiP = false
         danmakuSuspendedForBackground = false
         autoPausedForBackground = false
@@ -1662,11 +1685,13 @@ class RealStreamUiBridge(
             streamRecorder.prepareStop()
             appScope.launch(Dispatchers.IO) {
                 streamRecorder.stopRecording()?.let { item ->
-                    if (persistedRecordingIds.add(item.id)) {
+                    if (markRecordingPersistedOnce(item.id)) {
                         libraryRepo.addRecording(item)
                     }
                 }
-                streamRecorder.resetState()
+                if (!streamRecorder.isRecording && activeRoomSessionToken == closeToken) {
+                    streamRecorder.resetState()
+                }
             }
         } else {
             streamRecorder.resetState()
@@ -1759,25 +1784,17 @@ class RealStreamUiBridge(
         val _ = runCatching {
             NetworkClientFactory.apiClient.connectionPool.evictAll()
         }
+        @Suppress("DEPRECATION")
         if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
             level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
             (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN && _liveRoomState.value.room == null)
         ) {
-            bilibiliExtractor.clearMemoryCaches()
-            huyaExtractor.clearMemoryCaches()
-            douyuExtractor.clearMemoryCaches()
-            douyinExtractor.clearMemoryCaches()
-            kuaishouExtractor.clearMemoryCaches()
-            twitchExtractor.clearMemoryCaches()
-            kickExtractor.clearMemoryCaches()
+            registry.clearAllMemoryCaches()
         }
+        @Suppress("DEPRECATION")
         if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN && _liveRoomState.value.room == null) {
             _liveChatMessages.value = emptyList()
         }
-    }
-
-    override fun togglePlayPause() {
-        playerController.togglePlayPause()
     }
 
     override fun togglePlayStop() {
@@ -1904,8 +1921,7 @@ class RealStreamUiBridge(
         ) {
             val reorderedCandidates = listOf(candidate) + currentStream.candidateUrls.filterNot { it.line.id == line.id }
             val updatedExpiresAt = when (currentRoom.platform) {
-                Platform.DOUYIN -> DouyinExtractor.resolveFutureStreamExpireEpochSec(candidate.url)
-                Platform.KUAISHOU -> KuaishouExtractor.resolveFutureStreamExpiryEpochSec(candidate.url)
+                Platform.DOUYIN, Platform.KUAISHOU -> LiveTextUtils.parseCdnExpiryEpochSec(candidate.url)
                 else -> currentStream.expiresAtEpochSec
             }
             val updatedStream = currentStream.copy(
@@ -1970,7 +1986,7 @@ class RealStreamUiBridge(
             streamRecorder.prepareStop()
             appScope.launch(Dispatchers.IO) {
                 val saved = streamRecorder.stopRecording()
-                if (saved != null && persistedRecordingIds.add(saved.id)) {
+                if (saved != null && markRecordingPersistedOnce(saved.id)) {
                     libraryRepo.addRecording(saved)
                 }
             }
@@ -2000,14 +2016,10 @@ class RealStreamUiBridge(
     override fun updatePreferences(transform: (AppPreferences) -> AppPreferences) {
         appScope.launch {
             val previousDecode = prefsRepo.preferencesFlow.value.decodeMode
-            val previousAutoRefreshOnStall = prefsRepo.preferencesFlow.value.autoRefreshOnStall
             prefsRepo.updatePreferences(transform)
             val updated = prefsRepo.preferencesFlow.value
             if (updated.decodeMode != previousDecode) {
                 playerController.setDecodeMode(updated.decodeMode)
-            }
-            if (updated.autoRefreshOnStall != previousAutoRefreshOnStall) {
-                playerController.setAutoRefreshOnStall(updated.autoRefreshOnStall)
             }
         }
     }
@@ -2019,12 +2031,7 @@ class RealStreamUiBridge(
     }
 
     override fun applyHighRefreshRate(enabled: Boolean) {
-        val policy = if (enabled) {
-            DisplayRefreshPolicy.HIGH_120HZ
-        } else {
-            DisplayRefreshPolicy.SAVER_60HZ
-        }
-        _displayRefreshPolicy.value = policy
+        updatePreferences { it.copy(highRefreshRate = enabled) }
     }
 
     override suspend fun savePlatformCookie(platform: Platform, cookie: String) {
@@ -2059,10 +2066,11 @@ class RealStreamUiBridge(
     override suspend fun clearPlatformCookie(platform: Platform) {
         sessionCoordinator.resetPlatformCooldowns(platform)
         feedCacheCoordinator.invalidatePlatform(platform)
-        if (platform == Platform.BILIBILI) {
-            (registry.get(Platform.BILIBILI) as? BilibiliExtractor)?.clearMemoryCaches()
-        }
+        registry.clearMemoryCaches(platform)
         prefsRepo.clearCookie(platform)
+        if (_liveRoomState.value.room?.platform == platform) {
+            hotUpgradeActiveRoomForPlatform(platform)
+        }
     }
 
     override suspend fun verifyPlatformSession(
@@ -2152,7 +2160,7 @@ class RealStreamUiBridge(
     }
 
     override suspend fun exportBackupJson(): Result<String> = withContext(Dispatchers.IO) {
-        runCatchingSuspend { backupManager.exportBackupJson() }
+        runCatchingCancellable { backupManager.exportBackupJson() }
     }
 
     override suspend fun previewBackup(uri: Uri): Result<BackupPreview> =
@@ -2209,416 +2217,4 @@ class RealStreamUiBridge(
         internal const val MIN_AUTO_FOLLOWED_REFRESH_GAP_MS = 25_000L
         internal const val SILENT_UPDATE_CHECK_COOLDOWN_MS = 60_000L
     }
-}
-
-/**
- * Bounded, thread-safe in-memory feed & category TTL caches with in-flight [Deferred] coalescing,
- * `onTrimMemory` / cookie-change invalidation, and automatic followed-rooms refresh throttling.
- */
-internal class UiFeedCacheCoordinator(
-    private val scope: CoroutineScope,
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val clockMs: () -> Long
-) {
-    private data class TimedEntry<T>(
-        val value: T,
-        val cachedAtMs: Long
-    )
-
-    private val cacheLock = Any()
-    private var globalEpoch: Long = 0L
-    private var anyPlatformEpoch: Long = 0L
-    private val platformEpochs = HashMap<Platform, Long>()
-
-    private val explorePage1Cache = HashMap<Platform?, TimedEntry<List<LiveRoom>>>()
-    private val inFlightExplorePage1 = HashMap<Platform?, Deferred<Result<List<LiveRoom>>>>()
-
-    private val categoriesCache = HashMap<Platform, TimedEntry<List<LiveCategoryGroup>>>()
-    private val inFlightCategories = HashMap<Platform, Deferred<Result<List<LiveCategoryGroup>>>>()
-
-    private val categoryRoomsPage1Cache = object : LinkedHashMap<Pair<Platform, String>, TimedEntry<List<LiveRoom>>>(
-        16,
-        0.75f,
-        true
-    ) {
-        override fun removeEldestEntry(
-            eldest: MutableMap.MutableEntry<Pair<Platform, String>, TimedEntry<List<LiveRoom>>>?
-        ): Boolean = size > RealStreamUiBridge.MAX_CATEGORY_ROOMS_CACHE_ENTRIES
-    }
-    private val inFlightCategoryRoomsPage1 =
-        HashMap<Pair<Platform, String>, Deferred<Result<List<LiveRoom>>>>()
-
-    private val followedRefreshLock = Any()
-    private var inFlightFollowedRefresh: Deferred<Result<List<LiveRoom>>>? = null
-
-    @Volatile
-    var lastFollowedRefreshCompletedAtMs: Long = 0L
-        private set
-
-    private val silentUpdateLock = Any()
-    private var lastSilentUpdateKey: String = ""
-    private var lastSilentUpdateAtMs: Long = 0L
-
-    private fun currentEpochFor(platform: Platform?): Pair<Long, Long> {
-        val g = globalEpoch
-        val p = if (platform != null) (platformEpochs[platform] ?: 0L) else anyPlatformEpoch
-        return g to p
-    }
-
-    private fun isSameEpoch(platform: Platform?, snapshot: Pair<Long, Long>): Boolean {
-        if (globalEpoch != snapshot.first) return false
-        val currentPlatformEpoch =
-            if (platform != null) (platformEpochs[platform] ?: 0L) else anyPlatformEpoch
-        if (currentPlatformEpoch != snapshot.second) return false
-        return true
-    }
-
-    fun cancelNonCriticalInFlightRefreshes() {
-        val toCancel = ArrayList<Deferred<*>>()
-        synchronized(cacheLock) {
-            toCancel.addAll(inFlightExplorePage1.values)
-            inFlightExplorePage1.clear()
-            toCancel.addAll(inFlightCategories.values)
-            inFlightCategories.clear()
-            toCancel.addAll(inFlightCategoryRoomsPage1.values)
-            inFlightCategoryRoomsPage1.clear()
-        }
-        synchronized(followedRefreshLock) {
-            inFlightFollowedRefresh?.let { toCancel.add(it) }
-            inFlightFollowedRefresh = null
-        }
-        for (job in toCancel) {
-            job.cancel()
-        }
-    }
-
-    fun clearAll() {
-        synchronized(cacheLock) {
-            globalEpoch += 1L
-            anyPlatformEpoch += 1L
-            explorePage1Cache.clear()
-            inFlightExplorePage1.clear()
-            categoriesCache.clear()
-            inFlightCategories.clear()
-            categoryRoomsPage1Cache.clear()
-            inFlightCategoryRoomsPage1.clear()
-        }
-    }
-
-    fun invalidatePlatform(platform: Platform) {
-        synchronized(cacheLock) {
-            platformEpochs[platform] = (platformEpochs[platform] ?: 0L) + 1L
-            anyPlatformEpoch += 1L
-            explorePage1Cache.remove(platform)
-            explorePage1Cache.remove(null)
-            inFlightExplorePage1.remove(platform)
-            inFlightExplorePage1.remove(null)
-            categoriesCache.remove(platform)
-            inFlightCategories.remove(platform)
-            val iter = categoryRoomsPage1Cache.entries.iterator()
-            while (iter.hasNext()) {
-                if (iter.next().key.first == platform) {
-                    iter.remove()
-                }
-            }
-            val inFlightIter = inFlightCategoryRoomsPage1.entries.iterator()
-            while (inFlightIter.hasNext()) {
-                if (inFlightIter.next().key.first == platform) {
-                    inFlightIter.remove()
-                }
-            }
-        }
-    }
-
-    suspend fun loadExploreRooms(
-        platform: Platform?,
-        page: Int,
-        forceRefresh: Boolean,
-        annotator: (List<LiveRoom>) -> List<LiveRoom>,
-        fetcher: suspend () -> Result<List<LiveRoom>>
-    ): Result<List<LiveRoom>> {
-        if (page != 1) {
-            return withContext(ioDispatcher) {
-                fetcher().map(annotator)
-            }
-        }
-
-        val deferred: Deferred<Result<List<LiveRoom>>> = synchronized(cacheLock) {
-            val now = clockMs()
-            if (!forceRefresh) {
-                val cached = explorePage1Cache[platform]
-                if (cached != null && (now - cached.cachedAtMs) in 0 until RealStreamUiBridge.EXPLORE_CACHE_TTL_MS) {
-                    return Result.success(annotator(cached.value))
-                }
-                val existing = inFlightExplorePage1[platform]
-                if (existing != null && existing.isActive) {
-                    existing
-                } else {
-                    startExplorePage1FetchLocked(platform, fetcher)
-                }
-            } else {
-                startExplorePage1FetchLocked(platform, fetcher)
-            }
-        }
-
-        return try {
-            deferred.await().map(annotator)
-        } catch (ce: CancellationException) {
-            currentCoroutineContext().ensureActive()
-            Result.failure(IOException("已切至后台，已中断列表加载", ce))
-        }
-    }
-
-    private fun startExplorePage1FetchLocked(
-        platform: Platform?,
-        fetcher: suspend () -> Result<List<LiveRoom>>
-    ): Deferred<Result<List<LiveRoom>>> {
-        val epochSnapshot = currentEpochFor(platform)
-        lateinit var created: Deferred<Result<List<LiveRoom>>>
-        created = scope.async(ioDispatcher) {
-            try {
-                val res = try {
-                    fetcher()
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (t: Throwable) {
-                    Result.failure(t)
-                }
-                val rooms = res.getOrNull()
-                if (!rooms.isNullOrEmpty()) {
-                    synchronized(cacheLock) {
-                        if (isSameEpoch(platform, epochSnapshot)) {
-                            explorePage1Cache[platform] = TimedEntry(rooms, clockMs())
-                        }
-                    }
-                }
-                res
-            } finally {
-                synchronized(cacheLock) {
-                    if (inFlightExplorePage1[platform] === created) {
-                        inFlightExplorePage1.remove(platform)
-                    }
-                }
-            }
-        }
-        inFlightExplorePage1[platform] = created
-        return created
-    }
-
-    suspend fun loadCategories(
-        platform: Platform,
-        forceRefresh: Boolean,
-        fetcher: suspend () -> Result<List<LiveCategoryGroup>>
-    ): Result<List<LiveCategoryGroup>> {
-        val deferred: Deferred<Result<List<LiveCategoryGroup>>> = synchronized(cacheLock) {
-            val now = clockMs()
-            if (!forceRefresh) {
-                val cached = categoriesCache[platform]
-                if (cached != null && (now - cached.cachedAtMs) in 0 until RealStreamUiBridge.CATEGORIES_CACHE_TTL_MS) {
-                    return Result.success(cached.value)
-                }
-                val existing = inFlightCategories[platform]
-                if (existing != null && existing.isActive) {
-                    existing
-                } else {
-                    startCategoriesFetchLocked(platform, fetcher)
-                }
-            } else {
-                startCategoriesFetchLocked(platform, fetcher)
-            }
-        }
-        return try {
-            deferred.await()
-        } catch (ce: CancellationException) {
-            currentCoroutineContext().ensureActive()
-            Result.failure(IOException("已切至后台，已中断分区加载", ce))
-        }
-    }
-
-    private fun startCategoriesFetchLocked(
-        platform: Platform,
-        fetcher: suspend () -> Result<List<LiveCategoryGroup>>
-    ): Deferred<Result<List<LiveCategoryGroup>>> {
-        val epochSnapshot = currentEpochFor(platform)
-        lateinit var created: Deferred<Result<List<LiveCategoryGroup>>>
-        created = scope.async(ioDispatcher) {
-            try {
-                val res = try {
-                    fetcher()
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (t: Throwable) {
-                    Result.failure(t)
-                }
-                val groups = res.getOrNull()
-                if (!groups.isNullOrEmpty()) {
-                    synchronized(cacheLock) {
-                        if (isSameEpoch(platform, epochSnapshot)) {
-                            categoriesCache[platform] = TimedEntry(groups, clockMs())
-                        }
-                    }
-                }
-                res
-            } finally {
-                synchronized(cacheLock) {
-                    if (inFlightCategories[platform] === created) {
-                        inFlightCategories.remove(platform)
-                    }
-                }
-            }
-        }
-        inFlightCategories[platform] = created
-        return created
-    }
-
-    suspend fun loadCategoryRooms(
-        category: LiveCategory,
-        page: Int,
-        forceRefresh: Boolean,
-        annotator: (List<LiveRoom>) -> List<LiveRoom>,
-        fetcher: suspend () -> Result<List<LiveRoom>>
-    ): Result<List<LiveRoom>> {
-        if (page != 1) {
-            return withContext(ioDispatcher) {
-                fetcher().map(annotator)
-            }
-        }
-
-        val key = category.platform to category.uniqueKey
-        val deferred: Deferred<Result<List<LiveRoom>>> = synchronized(cacheLock) {
-            val now = clockMs()
-            if (!forceRefresh) {
-                val cached = categoryRoomsPage1Cache[key]
-                if (cached != null && (now - cached.cachedAtMs) in 0 until RealStreamUiBridge.EXPLORE_CACHE_TTL_MS) {
-                    return Result.success(annotator(cached.value))
-                }
-                val existing = inFlightCategoryRoomsPage1[key]
-                if (existing != null && existing.isActive) {
-                    existing
-                } else {
-                    startCategoryRoomsPage1FetchLocked(key, fetcher)
-                }
-            } else {
-                startCategoryRoomsPage1FetchLocked(key, fetcher)
-            }
-        }
-        return try {
-            deferred.await().map(annotator)
-        } catch (ce: CancellationException) {
-            currentCoroutineContext().ensureActive()
-            Result.failure(IOException("已切至后台，已中断分区房间加载", ce))
-        }
-    }
-
-    private fun startCategoryRoomsPage1FetchLocked(
-        key: Pair<Platform, String>,
-        fetcher: suspend () -> Result<List<LiveRoom>>
-    ): Deferred<Result<List<LiveRoom>>> {
-        val epochSnapshot = currentEpochFor(key.first)
-        lateinit var created: Deferred<Result<List<LiveRoom>>>
-        created = scope.async(ioDispatcher) {
-            try {
-                val res = try {
-                    fetcher()
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (t: Throwable) {
-                    Result.failure(t)
-                }
-                val rooms = res.getOrNull()
-                if (!rooms.isNullOrEmpty()) {
-                    synchronized(cacheLock) {
-                        if (isSameEpoch(key.first, epochSnapshot)) {
-                            categoryRoomsPage1Cache[key] = TimedEntry(rooms, clockMs())
-                        }
-                    }
-                }
-                res
-            } finally {
-                synchronized(cacheLock) {
-                    if (inFlightCategoryRoomsPage1[key] === created) {
-                        inFlightCategoryRoomsPage1.remove(key)
-                    }
-                }
-            }
-        }
-        inFlightCategoryRoomsPage1[key] = created
-        return created
-    }
-
-    fun markFollowedRefreshCompletedNow() {
-        synchronized(followedRefreshLock) {
-            lastFollowedRefreshCompletedAtMs = clockMs()
-        }
-    }
-
-    suspend fun refreshFollowedRooms(
-        force: Boolean,
-        currentFollowedProvider: () -> List<LiveRoom>,
-        fetcher: suspend () -> Result<List<LiveRoom>>
-    ): Result<List<LiveRoom>> {
-        val deferred: Deferred<Result<List<LiveRoom>>> = synchronized(followedRefreshLock) {
-            val active = inFlightFollowedRefresh
-            if (active != null && active.isActive) {
-                active
-            } else {
-                val now = clockMs()
-                val lastDone = lastFollowedRefreshCompletedAtMs
-                if (!force &&
-                    lastDone > 0L &&
-                    (now - lastDone) in 0 until RealStreamUiBridge.MIN_AUTO_FOLLOWED_REFRESH_GAP_MS
-                ) {
-                    CompletableDeferred(Result.success(currentFollowedProvider()))
-                } else {
-                    lateinit var created: Deferred<Result<List<LiveRoom>>>
-                    created = scope.async(ioDispatcher) {
-                        var completedNormally = false
-                        try {
-                            val res = try {
-                                fetcher()
-                            } catch (ce: CancellationException) {
-                                throw ce
-                            } catch (t: Throwable) {
-                                Result.failure(t)
-                            }
-                            completedNormally = true
-                            res
-                        } finally {
-                            synchronized(followedRefreshLock) {
-                                if (completedNormally) {
-                                    lastFollowedRefreshCompletedAtMs = clockMs()
-                                }
-                                if (inFlightFollowedRefresh === created) {
-                                    inFlightFollowedRefresh = null
-                                }
-                            }
-                        }
-                    }
-                    inFlightFollowedRefresh = created
-                    created
-                }
-            }
-        }
-        return try {
-            deferred.await()
-        } catch (ce: CancellationException) {
-            currentCoroutineContext().ensureActive()
-            Result.success(currentFollowedProvider())
-        }
-    }
-
-    fun tryAcquireSilentUpdateCheckSlot(repoAndTokenKey: String): Boolean =
-        synchronized(silentUpdateLock) {
-            val now = clockMs()
-            if (repoAndTokenKey == lastSilentUpdateKey &&
-                lastSilentUpdateAtMs > 0L &&
-                (now - lastSilentUpdateAtMs) in 0 until RealStreamUiBridge.SILENT_UPDATE_CHECK_COOLDOWN_MS
-            ) {
-                false
-            } else {
-                lastSilentUpdateKey = repoAndTokenKey
-                lastSilentUpdateAtMs = now
-                true
-            }
-        }
 }

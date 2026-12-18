@@ -141,13 +141,24 @@ object NetworkClientFactory {
         selectStreamClient(request).newCall(request)
     }
 
+    private val HEX_DIGITS = charArrayOf(
+        '0', '1', '2', '3', '4', '5', '6', '7',
+        '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'
+    )
+
+    fun bytesToHexLower(bytes: ByteArray): String {
+        val out = CharArray(bytes.size * 2)
+        for (i in bytes.indices) {
+            val v = bytes[i].toInt() and 0xFF
+            out[i * 2] = HEX_DIGITS[v ushr 4]
+            out[i * 2 + 1] = HEX_DIGITS[v and 0x0F]
+        }
+        return String(out)
+    }
+
     fun md5Hex(input: String): String {
         val digest = MessageDigest.getInstance("MD5").digest(input.toByteArray(Charsets.UTF_8))
-        val sb = StringBuilder(digest.size * 2)
-        for (b in digest) {
-            sb.append(String.format("%02x", b))
-        }
-        return sb.toString()
+        return bytesToHexLower(digest)
     }
 
     fun htmlUnescape(text: String): String = text

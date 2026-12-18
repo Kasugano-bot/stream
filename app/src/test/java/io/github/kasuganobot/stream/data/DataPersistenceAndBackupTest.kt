@@ -32,6 +32,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.emptyFlow
@@ -1017,5 +1018,50 @@ class DataPersistenceAndBackupTest {
         assertEquals(listOf("xqc"), searched.getValue(Platform.KICK).map { it.roomId })
         assertTrue(searched.getValue(Platform.TWITCH).isEmpty())
         assertTrue(searched.getValue(Platform.HUYA).isEmpty())
+    }
+
+    @Test
+    fun `AppPreferencesRepository and UserLibraryRepository serialize concurrent mutations via Mutex without losing updates`() = runBlocking {
+        val prefs = createPrefsRepo("concurrent_mutex_prefs.preferences_pb")
+        val library = createLibraryRepo("concurrent_mutex_lib.preferences_pb")
+        prefs.awaitLoaded()
+        library.awaitLoaded()
+
+        // 1. Concurrent preference + cookie mutations across multiple IO threads
+        val prefJobs = (1..20).map { idx ->
+            async(Dispatchers.IO) {
+                prefs.updatePreferences { current ->
+                    val nextKeywords = (current.danmakuFilters.keywords + "kw_$idx").distinct()
+                    current.copy(
+                        favoritesRefreshIntervalSec = 60 + idx,
+                        danmakuFilters = current.danmakuFilters.copy(keywords = nextKeywords)
+                    )
+                }
+            }
+        }
+        prefJobs.awaitAll()
+        assertEquals(
+            20,
+            prefs.preferencesFlow.value.danmakuFilters.keywords.size
+        )
+
+        // 2. Concurrent follow + search history mutations on UserLibraryRepository
+        val libJobs = (1..20).map { idx ->
+            async(Dispatchers.IO) {
+                library.toggleFollow(
+                    LiveRoom(
+                        platform = Platform.BILIBILI,
+                        roomId = "room_$idx",
+                        title = "Concurrent Room $idx",
+                        streamerName = "Anchor $idx"
+                    )
+                )
+                library.addSearchQuery("concurrent_q_$idx")
+            }
+        }
+        libJobs.awaitAll()
+
+        assertEquals(20, library.followedRooms.value.size)
+        assertEquals(20, library.searchHistory.value.size)
     }
 }

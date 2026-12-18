@@ -230,6 +230,12 @@ interface LivePlatformExtractor {
     ): PlatformSessionCheckResult =
         if (rawCookie.isBlank()) PlatformSessionCheckResult.NotLoggedIn
         else PlatformSessionCheckResult.TransientError("Not implemented")
+
+    /**
+     * Releases any bounded in-memory caches held by this extractor (e.g. room snapshots, categories,
+     * dynamic signing keys, or pagination cursors) on memory pressure or account logout.
+     */
+    fun clearMemoryCaches() {}
 }
 
 class LivePlatformRegistry(
@@ -251,6 +257,14 @@ class LivePlatformRegistry(
     suspend fun sendDanmaku(room: LiveRoom, content: String): DanmakuSendResult =
         get(room.platform).sendDanmaku(room, content)
 
+    fun clearMemoryCaches(platform: Platform) {
+        extractorMap[platform]?.clearMemoryCaches()
+    }
+
+    fun clearAllMemoryCaches() {
+        extractorMap.values.forEach { it.clearMemoryCaches() }
+    }
+
     /**
      * Interleaved cross-platform trending feed ("全平台精选") combining all registered platforms in parallel,
      * bounded per-platform by a 6-second timeout so unreachable domestic/overseas platforms never stall the feed.
@@ -264,7 +278,7 @@ class LivePlatformRegistry(
                     } ?: emptyList()
                 } catch (ce: CancellationException) {
                     throw ce
-                } catch (_: Throwable) {
+                } catch (_: Exception) {
                     emptyList()
                 }
             }
@@ -299,7 +313,7 @@ class LivePlatformRegistry(
                         } ?: emptyList()
                     } catch (ce: CancellationException) {
                         throw ce
-                    } catch (_: Throwable) {
+                    } catch (_: Exception) {
                         emptyList()
                     }
                     extractor.platform to rooms
@@ -339,7 +353,7 @@ class LivePlatformRegistry(
                     emptyMap()
                 } catch (ce: CancellationException) {
                     throw ce
-                } catch (_: Throwable) {
+                } catch (_: Exception) {
                     coroutineContext.ensureActive()
                     emptyMap()
                 }
@@ -368,7 +382,7 @@ class LivePlatformRegistry(
                                     }
                                 } catch (ce: CancellationException) {
                                     throw ce
-                                } catch (_: Throwable) {
+                                } catch (_: Exception) {
                                     coroutineContext.ensureActive()
                                     saved
                                 }

@@ -1,4 +1,4 @@
-package io.github.kasuganobot.stream.recorder
+package io.github.kasuganobot.stream.core.media
 
 import java.util.Locale
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -403,7 +403,7 @@ object HlsPlaylistParser {
     /**
      * Parses RFC 8216 KEY=VALUE,"QUOTED,VALUE" attribute lists without splitting commas inside quotes.
      */
-    internal fun parseAttributeList(raw: String): Map<String, String> {
+    fun parseAttributeList(raw: String): Map<String, String> {
         val result = LinkedHashMap<String, String>()
         var i = 0
         val n = raw.length
@@ -413,7 +413,7 @@ object HlsPlaylistParser {
 
             val eqIdx = raw.indexOf('=', startIndex = i)
             if (eqIdx < 0) break
-            val key = raw.substring(i, eqIdx).trim().uppercase()
+            val key = raw.substring(i, eqIdx).trim().uppercase(Locale.ROOT)
             i = eqIdx + 1
 
             if (i < n && raw[i] == '"') {

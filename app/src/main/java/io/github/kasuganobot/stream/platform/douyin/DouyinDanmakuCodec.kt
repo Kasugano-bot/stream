@@ -7,7 +7,7 @@ import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.proto.ProtoWireCodec
 import io.github.kasuganobot.stream.core.proto.ProtoWireReader
 import io.github.kasuganobot.stream.core.proto.ProtoWireWriter
-import java.util.Locale
+import io.github.kasuganobot.stream.core.text.LiveTextUtils
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -590,31 +590,7 @@ object DouyinDanmakuCodec {
      * into a 24-bit RGB integer, defaulting to `0xFFFFFF` when blank, zero, or malformed.
      */
     internal fun parseHexColorRgb(raw: String?): Int {
-        if (raw.isNullOrBlank()) return DEFAULT_COLOR_RGB
-        val cleaned = raw.trim()
-            .removePrefix("#")
-            .removePrefix("0x")
-            .removePrefix("0X")
-            .lowercase(Locale.US)
-        return when (cleaned.length) {
-            6 -> {
-                val rgb = cleaned.toIntOrNull(16) ?: return DEFAULT_COLOR_RGB
-                if (rgb == 0) DEFAULT_COLOR_RGB else (rgb and 0xFFFFFF)
-            }
-            8 -> {
-                val parsed = cleaned.toLongOrNull(16) ?: return DEFAULT_COLOR_RGB
-                // Standard Android/Douyin 8-digit hex is #AARRGGBB; extract low 24-bit RGB
-                val rgb = (parsed and 0xFF_FFFFL).toInt()
-                if (rgb == 0) DEFAULT_COLOR_RGB else rgb
-            }
-            3 -> {
-                val r = cleaned[0].digitToIntOrNull(16) ?: return DEFAULT_COLOR_RGB
-                val g = cleaned[1].digitToIntOrNull(16) ?: return DEFAULT_COLOR_RGB
-                val b = cleaned[2].digitToIntOrNull(16) ?: return DEFAULT_COLOR_RGB
-                val rgb = ((r * 17) shl 16) or ((g * 17) shl 8) or (b * 17)
-                if (rgb == 0) DEFAULT_COLOR_RGB else rgb
-            }
-            else -> DEFAULT_COLOR_RGB
-        }
+        val parsed = LiveTextUtils.parseHexColorRgb(raw, DEFAULT_COLOR_RGB)
+        return if (parsed == 0) DEFAULT_COLOR_RGB else parsed
     }
 }

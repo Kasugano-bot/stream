@@ -2,7 +2,6 @@ package io.github.kasuganobot.stream
 
 import android.app.ActivityManager
 import android.app.Application
-import android.os.Build
 import android.webkit.WebView
 import coil3.ImageLoader
 import coil3.PlatformContext
@@ -27,14 +26,11 @@ class PureStreamApp : Application(), SingletonImageLoader.Factory {
 
     override fun onCreate() {
         super.onCreate()
-        instance = this
         if (isIsolatedWebViewProcess()) {
             // Dedicated `:login` process hosts Chromium WebView completely outside the main
             // player process. Skip DataStore / AppLog / RealStreamUiBridge / Coil initialization
             // to guarantee zero multi-process lock conflicts and immediate teardown after exit.
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                runCatching { WebView.setDataDirectorySuffix("login_isolated") }
-            }
+            runCatching { WebView.setDataDirectorySuffix("login_isolated") }
             return
         }
         AppLog.init(this)
@@ -98,14 +94,10 @@ class PureStreamApp : Application(), SingletonImageLoader.Factory {
             val cache = SingletonImageLoader.get(this).memoryCache
             if (cache != null) {
                 @Suppress("DEPRECATION")
-                when {
-                    level >= TRIM_MEMORY_UI_HIDDEN ||
-                        level >= TRIM_MEMORY_RUNNING_LOW -> {
-                        cache.clear()
-                    }
-                    else -> {
-                        cache.trimToSize(cache.size / 2)
-                    }
+                if (level >= TRIM_MEMORY_RUNNING_LOW) {
+                    cache.clear()
+                } else {
+                    cache.trimToSize(cache.size / 2)
                 }
             }
         }
@@ -131,14 +123,9 @@ class PureStreamApp : Application(), SingletonImageLoader.Factory {
         private const val IMAGE_MEM_CACHE_MAX_BYTES = 8L * 1024L * 1024L
         private const val IMAGE_DISK_CACHE_MAX_BYTES = 192L * 1024L * 1024L
 
-        lateinit var instance: PureStreamApp
-            private set
-
-        internal fun isIsolatedWebViewProcess(): Boolean {
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return false
-            return runCatching { Application.getProcessName() }
+        internal fun isIsolatedWebViewProcess(): Boolean =
+            runCatching { Application.getProcessName() }
                 .getOrDefault("")
                 .endsWith(":login")
-        }
     }
 }

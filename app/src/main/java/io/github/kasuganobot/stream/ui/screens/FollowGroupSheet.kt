@@ -224,7 +224,7 @@ private fun androidx.compose.foundation.layout.ColumnScope.GroupEditor(
     var name by rememberSaveable(group?.id) { mutableStateOf(group?.name.orEmpty()) }
     var search by rememberSaveable { mutableStateOf("") }
     var selected by rememberSaveable(group?.id) {
-        mutableStateOf(ArrayList(group?.roomKeys ?: listOfNotNull(initialRoom?.followKey)))
+        mutableStateOf((group?.roomKeys ?: listOfNotNull(initialRoom?.followKey)).toList())
     }
     val error = FollowGroups.nameError(name, groups, group?.id)
     val filtered = remember(search, rooms) {
@@ -281,8 +281,10 @@ private fun androidx.compose.foundation.layout.ColumnScope.GroupEditor(
             Row(
                 modifier = Modifier.fillMaxWidth()
                     .toggleable(checked, role = Role.Checkbox) { add ->
-                        selected = ArrayList(selected).apply {
-                            if (add) add(room.followKey) else remove(room.followKey)
+                        selected = if (add) {
+                            if (room.followKey in selected) selected else selected + room.followKey
+                        } else {
+                            selected.filterNot { it == room.followKey }
                         }
                     }
                     .padding(vertical = 8.dp, horizontal = 4.dp)

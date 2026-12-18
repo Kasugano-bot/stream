@@ -1,34 +1,48 @@
 # PureStream Baseline Profile (AOT compilation hints)
-# Trades slightly larger on-disk .oat storage for lower runtime private-dirty JIT RAM
-# and fewer JIT compiler thread wakeups during cold start and high-bitrate live playback.
+# Includes `**` inner-class / coroutine-continuation / Compose-lambda wildcards so ProfileInstaller
+# pre-compiles hot playback, FLV/HLS demuxing, 120Hz danmaku rendering, and Compose UI paths on sideloaded installs.
 
-HSPLio/github/kasuganobot/stream/PureStreamApp;->**(**)**
-HSPLio/github/kasuganobot/stream/MainActivity;->**(**)**
-HSPLio/github/kasuganobot/stream/di/RealStreamUiBridge;->**(**)**
-HSPLio/github/kasuganobot/stream/di/UiFeedCacheCoordinator;->**(**)**
-HSPLio/github/kasuganobot/stream/di/PlatformSessionCoordinator;->**(**)**
-HSPLio/github/kasuganobot/stream/player/StreamPlayerController;->**(**)**
-HSPLio/github/kasuganobot/stream/player/SeamlessFlvRenewalDataSource;->**(**)**
-HSPLio/github/kasuganobot/stream/player/FlvDemuxer;->**(**)**
-HSPLio/github/kasuganobot/stream/player/FlvTagSplicer;->**(**)**
-HSPLio/github/kasuganobot/stream/player/HevcFlvExtractor;->**(**)**
-HSPLio/github/kasuganobot/stream/player/HlsStreamTapHub;->**(**)**
-HSPLio/github/kasuganobot/stream/player/LiveVideoSurfaceKt;->**(**)**
-HSPLio/github/kasuganobot/stream/danmaku/DanmakuStageKt;->**(**)**
-HSPLio/github/kasuganobot/stream/danmaku/DanmakuLaneAllocator;->**(**)**
-HSPLio/github/kasuganobot/stream/danmaku/DanmakuSpriteCache;->**(**)**
-HSPLio/github/kasuganobot/stream/danmaku/DanmakuByteLruCache;->**(**)**
-HSPLio/github/kasuganobot/stream/core/network/NetworkClientFactory;->**(**)**
-HSPLio/github/kasuganobot/stream/core/proto/ProtoWireCodec;->**(**)**
-HSPLio/github/kasuganobot/stream/core/log/RollingFileLogger;->**(**)**
-HSPLio/github/kasuganobot/stream/core/log/LogSanitizer;->**(**)**
-HSPLio/github/kasuganobot/stream/ui/PureStreamRootAppKt;->**(**)**
-HSPLio/github/kasuganobot/stream/ui/screens/LiveRoomScreenKt;->**(**)**
-HSPLio/github/kasuganobot/stream/ui/screens/LiveDanmakuInputBarKt;->**(**)**
-HSPLio/github/kasuganobot/stream/ui/screens/ExploreScreenKt;->**(**)**
-HSPLio/github/kasuganobot/stream/ui/components/PureStreamComponentsKt;->**(**)**
-Lio/github/kasuganobot/stream/core/model/**;
-Lio/github/kasuganobot/stream/core/platform/**;
+HSPLio/github/kasuganobot/stream/PureStreamApp**;->**(**)**
+HSPLio/github/kasuganobot/stream/MainActivity**;->**(**)**
+HSPLio/github/kasuganobot/stream/di/RealStreamUiBridge**;->**(**)**
+HSPLio/github/kasuganobot/stream/di/UiFeedCacheCoordinator**;->**(**)**
+HSPLio/github/kasuganobot/stream/di/PlatformSessionCoordinator**;->**(**)**
+HSPLio/github/kasuganobot/stream/player/StreamPlayerController**;->**(**)**
+HSPLio/github/kasuganobot/stream/player/SeamlessFlvRenewalDataSource**;->**(**)**
+HSPLio/github/kasuganobot/stream/player/FlvDemuxer**;->**(**)**
+HSPLio/github/kasuganobot/stream/player/FlvTagSplicer**;->**(**)**
+HSPLio/github/kasuganobot/stream/player/HevcFlvExtractor**;->**(**)**
+HSPLio/github/kasuganobot/stream/player/HlsStreamTapHub**;->**(**)**
+HSPLio/github/kasuganobot/stream/player/AdaptiveDecodeCodecSelector**;->**(**)**
+HSPLio/github/kasuganobot/stream/player/LivePlaybackService**;->**(**)**
+HSPLio/github/kasuganobot/stream/player/LiveVideoSurfaceKt**;->**(**)**
+HSPLio/github/kasuganobot/stream/danmaku/DanmakuStageKt**;->**(**)**
+HSPLio/github/kasuganobot/stream/danmaku/DanmakuLaneAllocator**;->**(**)**
+HSPLio/github/kasuganobot/stream/danmaku/DanmakuSpriteCache**;->**(**)**
+HSPLio/github/kasuganobot/stream/danmaku/DanmakuByteLruCache**;->**(**)**
+HSPLio/github/kasuganobot/stream/recorder/LiveStreamRecorder**;->**(**)**
+HSPLio/github/kasuganobot/stream/recorder/FlvRecordingMuxer**;->**(**)**
+HSPLio/github/kasuganobot/stream/recorder/SharedStreamTapQueues**;->**(**)**
+HSPLio/github/kasuganobot/stream/core/media/HlsPlaylistParser**;->**(**)**
+HSPLio/github/kasuganobot/stream/core/network/NetworkClientFactory**;->**(**)**
+HSPLio/github/kasuganobot/stream/core/network/OkHttpCoroutinesKt**;->**(**)**
+HSPLio/github/kasuganobot/stream/core/json/FlexJson**;->**(**)**
+HSPLio/github/kasuganobot/stream/core/proto/ProtoWireCodec**;->**(**)**
+HSPLio/github/kasuganobot/stream/core/log/RollingFileLogger**;->**(**)**
+HSPLio/github/kasuganobot/stream/core/log/LogSanitizer**;->**(**)**
+HSPLio/github/kasuganobot/stream/ui/PureStreamRootAppKt**;->**(**)**
+HSPLio/github/kasuganobot/stream/ui/PiPLifecycleTracker**;->**(**)**
+HSPLio/github/kasuganobot/stream/ui/screens/LiveRoomScreenKt**;->**(**)**
+HSPLio/github/kasuganobot/stream/ui/screens/LiveRoomSheetsKt**;->**(**)**
+HSPLio/github/kasuganobot/stream/ui/screens/LiveDanmakuInputBarKt**;->**(**)**
+HSPLio/github/kasuganobot/stream/ui/screens/ExploreScreenKt**;->**(**)**
+HSPLio/github/kasuganobot/stream/ui/screens/FavoritesScreenKt**;->**(**)**
+HSPLio/github/kasuganobot/stream/ui/screens/CategoriesScreenKt**;->**(**)**
+HSPLio/github/kasuganobot/stream/ui/screens/SearchAndDirectJumpScreenKt**;->**(**)**
+HSPLio/github/kasuganobot/stream/ui/screens/ProfileSettingsScreenKt**;->**(**)**
+HSPLio/github/kasuganobot/stream/ui/components/PureStreamComponentsKt**;->**(**)**
+Lio/github/kasuganobot/stream/core/**;
+Lio/github/kasuganobot/stream/recorder/**;
 Lio/github/kasuganobot/stream/platform/bilibili/**;
 Lio/github/kasuganobot/stream/platform/huya/**;
 Lio/github/kasuganobot/stream/platform/douyu/**;

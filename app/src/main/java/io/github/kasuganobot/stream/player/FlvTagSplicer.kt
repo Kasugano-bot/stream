@@ -577,19 +577,25 @@ class FlvTagSplicer(
     private val onTagEmitted: ((FlvTag) -> Unit)? = null,
     private val onTagSliceEmitted: FlvTagSliceCallback? = null
 ) {
+    private class FlvBootstrapState(
+        val flvHeaderBytes: ByteArray? = null,
+        val scriptTagRaw: ByteArray? = null,
+        val videoSeqHeaderTagRaw: ByteArray? = null,
+        val audioSeqHeaderTagRaw: ByteArray? = null,
+        val hasVideoTrack: Boolean = false,
+        val hasAudioTrack: Boolean = false
+    )
+
     val timeline = FlvTimeline()
 
     @Volatile
+    private var bootstrapSnapshot: FlvBootstrapState = FlvBootstrapState()
+
     private var lastEmittedHeaderBytes: ByteArray? = null
-
-    @Volatile
     private var latestScriptTagRaw: ByteArray? = null
-
-    @Volatile
     private var latestVideoSeqHeaderTagRaw: ByteArray? = null
-
-    @Volatile
     private var latestAudioSeqHeaderTagRaw: ByteArray? = null
+    private var bootstrapDirty: Boolean = false
 
     private val demuxer = FlvDemuxer()
     private val normalizer: FlvAvSyncNormalizer? = if (enableAvSync) FlvAvSyncNormalizer() else null
@@ -636,13 +642,27 @@ class FlvTagSplicer(
     }
 
     fun snapshotBootstrap(sourceGeneration: Long): FlvTapBootstrap {
+        val snap = bootstrapSnapshot
+        return FlvTapBootstrap(
+            sourceGeneration = sourceGeneration,
+            flvHeaderBytes = snap.flvHeaderBytes,
+            scriptTagRaw = snap.scriptTagRaw,
+            videoSeqHeaderTagRaw = snap.videoSeqHeaderTagRaw,
+            audioSeqHeaderTagRaw = snap.audioSeqHeaderTagRaw,
+            hasVideoTrack = snap.hasVideoTrack,
+            hasAudioTrack = snap.hasAudioTrack
+        )
+    }
+
+    private fun publishBootstrapSnapshotIfDirty() {
+        if (!bootstrapDirty) return
+        bootstrapDirty = false
         val header = lastEmittedHeaderBytes
         val script = latestScriptTagRaw
         val videoSeq = latestVideoSeqHeaderTagRaw
         val audioSeq = latestAudioSeqHeaderTagRaw
         val headerFlags = header?.getOrNull(4)?.toInt() ?: 0
-        return FlvTapBootstrap(
-            sourceGeneration = sourceGeneration,
+        bootstrapSnapshot = FlvBootstrapState(
             flvHeaderBytes = header,
             scriptTagRaw = script,
             videoSeqHeaderTagRaw = videoSeq,
@@ -650,6 +670,19 @@ class FlvTagSplicer(
             hasVideoTrack = timeline.hasVideo || videoSeq != null || (headerFlags and FLV_HEADER_FLAG_VIDEO) != 0,
             hasAudioTrack = timeline.hasAudio || audioSeq != null || (headerFlags and FLV_HEADER_FLAG_AUDIO) != 0
         )
+    }
+
+    private fun observeTimelineTag(tag: FlvTag) {
+        observeTimelineTag(tag.type, tag.timestampMs, tag.isSequenceHeader)
+    }
+
+    private fun observeTimelineTag(type: Int, timestampMs: Long, isSequenceHeader: Boolean) {
+        val prevHasVideo = timeline.hasVideo
+        val prevHasAudio = timeline.hasAudio
+        timeline.observe(type, timestampMs, isSequenceHeader)
+        if (timeline.hasVideo != prevHasVideo || timeline.hasAudio != prevHasAudio) {
+            bootstrapDirty = true
+        }
     }
 
     fun beginContinuationSegment() {
@@ -693,14 +726,18 @@ class FlvTagSplicer(
      * A/V sync normalizer queue) into [out]. Safe and idempotent to call on upstream EOF or close.
      */
     fun flushPendingHeader(out: OutputStream) {
-        drainDeferredFlushBuffer(out)
-        if (!headerWritten && pendingHeaderBytes != null) {
-            commitProbedHeaderAndTags(out)
-        }
-        val norm = normalizer
-        if (norm != null && !norm.decided && norm.pendingTags.isNotEmpty()) {
-            norm.forceDecide()
-            flushNormalizedPending(norm, out)
+        try {
+            drainDeferredFlushBuffer(out)
+            if (!headerWritten && pendingHeaderBytes != null) {
+                commitProbedHeaderAndTags(out)
+            }
+            val norm = normalizer
+            if (norm != null && !norm.decided && norm.pendingTags.isNotEmpty()) {
+                norm.forceDecide()
+                flushNormalizedPending(norm, out)
+            }
+        } finally {
+            publishBootstrapSnapshotIfDirty()
         }
     }
 
@@ -713,35 +750,33 @@ class FlvTagSplicer(
         length: Int = chunk.size - offset,
         out: OutputStream
     ) {
-        drainDeferredFlushBuffer(out)
-        if (length <= 0) return
+        try {
+            drainDeferredFlushBuffer(out)
+            if (length <= 0) return
 
-        if (!continuation) {
-            if (normalizer == null) {
-                processFirstSegmentTagAligned(chunk, offset, length, out)
-            } else {
-                processFirstSegmentNormalized(chunk, offset, length, out, normalizer)
+            if (!continuation) {
+                processFirstSegmentInternal(chunk, offset, length, out, normalizer)
+                return
             }
-            return
-        }
 
-        // Continuation segment: strip header, wait for keyframe (with timestamp-reset / cross-CDN rebasing),
-        // handle per-track sequence header initialization/changes, drop replayed GOP tags, and maintain monotonic timestamps.
-        demuxer.push(chunk, offset, length)
-        if (!demuxer.headerDone && !demuxer.skipHeader()) {
-            if (demuxer.pendingBytes > FlvConstants.MAX_PENDING_BYTES) {
-                demuxer.reset()
+            // Continuation segment: strip header, wait for keyframe (with timestamp-reset / cross-CDN rebasing),
+            // handle per-track sequence header initialization/changes, drop replayed GOP tags, and maintain monotonic timestamps.
+            demuxer.push(chunk, offset, length)
+            if (!demuxer.headerDone && !demuxer.skipHeader()) {
+                if (demuxer.pendingBytes > FlvConstants.MAX_PENDING_BYTES) {
+                    demuxer.reset()
+                }
+                return
             }
-            return
-        }
 
-        demuxer.forEachNextTagSlice { slice ->
-            normalizer?.apply(slice)
+            demuxer.forEachNextTagSlice { slice ->
+                normalizer?.apply(slice)
 
-            if (slice.type == FlvConstants.TAG_SCRIPT) {
-                latestScriptTagRaw = slice.copyRaw()
-                return@forEachNextTagSlice
-            }
+                if (slice.type == FlvConstants.TAG_SCRIPT) {
+                    latestScriptTagRaw = slice.copyRaw()
+                    bootstrapDirty = true
+                    return@forEachNextTagSlice
+                }
 
             if (slice.isSequenceHeader) {
                 handleContinuationSequenceHeader(slice)
@@ -850,18 +885,21 @@ class FlvTagSplicer(
                 pendingInBandAvcSpsPps = null
                 if (isStandardAvcNaluPacket(slice.buffer, slice.offset, slice.length)) {
                     val rewritten = prependAvcInBandNalUnits(slice.toOwnedTag(), inBandPrefix)
-                    timeline.observe(rewritten)
+                    observeTimelineTag(rewritten)
                     writeEmittedTag(rewritten, out)
                     return@forEachNextTagSlice
                 }
             }
 
-            timeline.observe(slice.type, slice.timestampMs, slice.isSequenceHeader)
+            observeTimelineTag(slice.type, slice.timestampMs, slice.isSequenceHeader)
             writeEmittedTagSlice(slice, out)
         }
 
         if (demuxer.pendingBytes > FlvConstants.MAX_PENDING_BYTES) {
             demuxer.reset()
+        }
+        } finally {
+            publishBootstrapSnapshotIfDirty()
         }
     }
 
@@ -869,25 +907,6 @@ class FlvTagSplicer(
         val baos = ByteArrayOutputStream(length.coerceAtLeast(64))
         processChunk(chunk, offset, length, baos)
         return baos.toByteArray()
-    }
-
-    private fun processFirstSegmentTagAligned(
-        chunk: ByteArray,
-        offset: Int,
-        length: Int,
-        out: OutputStream
-    ) {
-        processFirstSegmentInternal(chunk, offset, length, out, norm = null)
-    }
-
-    private fun processFirstSegmentNormalized(
-        chunk: ByteArray,
-        offset: Int,
-        length: Int,
-        out: OutputStream,
-        norm: FlvAvSyncNormalizer
-    ) {
-        processFirstSegmentInternal(chunk, offset, length, out, norm = norm)
     }
 
     private fun processFirstSegmentInternal(
@@ -918,6 +937,7 @@ class FlvTagSplicer(
                     hasEmittedOutput = true
                     val headerCopy = hdr.copyOf()
                     lastEmittedHeaderBytes = headerCopy
+                    bootstrapDirty = true
                     onHeaderEmitted?.invoke(headerCopy)
                 } else {
                     // Track-discovery probe path (e.g. Huya TX/HS flags = 0x01, 0x04, or 0x00)
@@ -929,6 +949,7 @@ class FlvTagSplicer(
                 hasEmittedOutput = true
                 val headerCopy = hdr.copyOf()
                 lastEmittedHeaderBytes = headerCopy
+                bootstrapDirty = true
                 onHeaderEmitted?.invoke(headerCopy)
             }
         }
@@ -1010,6 +1031,7 @@ class FlvTagSplicer(
         hasEmittedOutput = true
         val headerCopy = patchedHeader.copyOf()
         lastEmittedHeaderBytes = headerCopy
+        bootstrapDirty = true
         onHeaderEmitted?.invoke(headerCopy)
 
         val buffered = ArrayList(headerProbeTags)
@@ -1046,7 +1068,7 @@ class FlvTagSplicer(
     ) {
         if (norm == null) {
             recordEmittedSequenceHeaderIfPresent(slice)
-            timeline.observe(slice.type, slice.timestampMs, slice.isSequenceHeader)
+            observeTimelineTag(slice.type, slice.timestampMs, slice.isSequenceHeader)
             writeEmittedTagSlice(slice, out)
             return
         }
@@ -1066,7 +1088,7 @@ class FlvTagSplicer(
         }
         norm.apply(slice)
         recordEmittedSequenceHeaderIfPresent(slice)
-        timeline.observe(slice.type, slice.timestampMs, slice.isSequenceHeader)
+        observeTimelineTag(slice.type, slice.timestampMs, slice.isSequenceHeader)
         writeEmittedTagSlice(slice, out)
     }
 
@@ -1077,7 +1099,7 @@ class FlvTagSplicer(
     ) {
         if (norm == null) {
             recordEmittedSequenceHeaderIfPresent(tag)
-            timeline.observe(tag)
+            observeTimelineTag(tag)
             writeEmittedTag(tag, out)
             return
         }
@@ -1096,7 +1118,7 @@ class FlvTagSplicer(
         }
         norm.apply(tag)
         recordEmittedSequenceHeaderIfPresent(tag)
-        timeline.observe(tag)
+        observeTimelineTag(tag)
         writeEmittedTag(tag, out)
     }
 
@@ -1104,7 +1126,7 @@ class FlvTagSplicer(
         for (pending in norm.pendingTags) {
             norm.apply(pending)
             recordEmittedSequenceHeaderIfPresent(pending)
-            timeline.observe(pending)
+            observeTimelineTag(pending)
             writeEmittedTag(pending, out)
         }
         norm.pendingTags.clear()
@@ -1155,6 +1177,7 @@ class FlvTagSplicer(
     ) {
         if (type == FlvConstants.TAG_SCRIPT) {
             latestScriptTagRaw = buffer.copyOfRange(offset, offset + length)
+            bootstrapDirty = true
         }
         telemetryCounters?.onMediaTagEmitted(type, length, timestampMs, isSequenceHeader)
         out.write(buffer, offset, length)
@@ -1191,11 +1214,13 @@ class FlvTagSplicer(
             FlvConstants.TAG_VIDEO -> {
                 lastVideoSeqHeaderConfig = config
                 latestVideoSeqHeaderTagRaw = rawCopy
+                bootstrapDirty = true
             }
 
             FlvConstants.TAG_AUDIO -> {
                 lastAudioSeqHeaderConfig = config
                 latestAudioSeqHeaderTagRaw = rawCopy
+                bootstrapDirty = true
             }
         }
     }
@@ -1208,11 +1233,13 @@ class FlvTagSplicer(
             FlvConstants.TAG_VIDEO -> {
                 lastVideoSeqHeaderConfig = config
                 latestVideoSeqHeaderTagRaw = rawCopy
+                bootstrapDirty = true
             }
 
             FlvConstants.TAG_AUDIO -> {
                 lastAudioSeqHeaderConfig = config
                 latestAudioSeqHeaderTagRaw = rawCopy
+                bootstrapDirty = true
             }
         }
     }
@@ -1224,6 +1251,7 @@ class FlvTagSplicer(
                 val prev = lastVideoSeqHeaderConfig
                 if (prev == null) {
                     latestVideoSeqHeaderTagRaw = slice.copyRaw()
+                    bootstrapDirty = true
                     pendingVideoSeqHeaderTag = slice.toOwnedTag()
                     pendingInBandAvcSpsPps = null
                 } else if (!config.contentEquals(prev)) {
@@ -1239,6 +1267,7 @@ class FlvTagSplicer(
                 val prev = lastAudioSeqHeaderConfig
                 if (prev == null) {
                     latestAudioSeqHeaderTagRaw = slice.copyRaw()
+                    bootstrapDirty = true
                     pendingAudioSeqHeaderTag = slice.toOwnedTag()
                 } else if (!config.contentEquals(prev)) {
                     pendingAudioSeqHeaderTag = slice.toOwnedTag()
@@ -1263,6 +1292,7 @@ class FlvTagSplicer(
                 }
                 lastVideoSeqHeaderConfig = extractTagPayload(seqTag)
                 latestVideoSeqHeaderTagRaw = seqTag.raw.copyOf()
+                bootstrapDirty = true
                 writeEmittedTag(seqTag, out)
             }
 
@@ -1274,6 +1304,7 @@ class FlvTagSplicer(
                 }
                 lastAudioSeqHeaderConfig = extractTagPayload(seqTag)
                 latestAudioSeqHeaderTagRaw = seqTag.raw.copyOf()
+                bootstrapDirty = true
                 writeEmittedTag(seqTag, out)
             }
         }

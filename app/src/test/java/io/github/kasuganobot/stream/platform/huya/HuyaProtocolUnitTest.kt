@@ -1197,6 +1197,16 @@ class HuyaProtocolUnitTest {
             assertEquals("80021", page2Results.first().roomId)
             assertEquals("80030", page2Results.last().roomId)
 
+            // Unpaged search response with <= start items returns emptyList() instead of repeating page 1
+            val page3Exhausted = HuyaExtractor.parseSearchResponseJson(searchCumulativeJson, start = 40, rows = 20)
+            assertTrue("Unpaged search response past total items must return emptyList", page3Exhausted.isEmpty())
+
+            // Server-paged search response (start=20) returns all page-2 items without double-slicing
+            val serverPagedJson = """{"response": {"1": {"start": 20, "docs": []}, "3": {"start": 20, "docs": [{"room_id": 90021, "game_nick": "分页主播", "game_introduction": "第二页"}]}}}"""
+            val serverPagedResults = HuyaExtractor.parseSearchResponseJson(serverPagedJson, start = 20, rows = 20)
+            assertEquals(1, serverPagedResults.size)
+            assertEquals("90021", serverPagedResults.single().roomId)
+
             extractor.clearMemoryCaches()
         }
 

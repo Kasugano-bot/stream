@@ -185,7 +185,6 @@ class DanmakuLaneAllocator<TPayload> {
         text: String,
         mode: DanmakuType,
         fillColorRgb: Int,
-        outlineColorRgb: Int,
         lane: Int,
         x: Float,
         y: Float,
@@ -202,8 +201,6 @@ class DanmakuLaneAllocator<TPayload> {
         var mode: DanmakuType = mode
             internal set
         var fillColorRgb: Int = fillColorRgb
-            internal set
-        var outlineColorRgb: Int = outlineColorRgb
             internal set
         var lane: Int = lane
         var x: Float = x
@@ -227,7 +224,6 @@ class DanmakuLaneAllocator<TPayload> {
             text: String,
             mode: DanmakuType,
             fillColorRgb: Int,
-            outlineColorRgb: Int,
             lane: Int,
             x: Float,
             y: Float,
@@ -241,7 +237,6 @@ class DanmakuLaneAllocator<TPayload> {
             this.text = text
             this.mode = mode
             this.fillColorRgb = fillColorRgb
-            this.outlineColorRgb = outlineColorRgb
             this.lane = lane
             this.x = x
             this.y = y
@@ -257,7 +252,6 @@ class DanmakuLaneAllocator<TPayload> {
             text = ""
             mode = DanmakuType.SCROLL
             fillColorRgb = 0
-            outlineColorRgb = 0
             lane = -1
             x = 0f
             y = 0f
@@ -362,7 +356,7 @@ class DanmakuLaneAllocator<TPayload> {
         recentEnqueueCount = 0
     }
 
-    fun enqueue(message: DanmakuMessage, nowMs: Long = System.currentTimeMillis()) {
+    fun enqueue(message: DanmakuMessage, nowMs: Long = System.nanoTime() / 1_000_000L) {
         if (!currentConfig.enabled) return
         val mode = DanmakuKinematics.normalizeBulletMode(message.type) ?: return
         if (!DanmakuKinematics.isModeVisible(mode, currentConfig)) return
@@ -811,7 +805,6 @@ class DanmakuLaneAllocator<TPayload> {
                 continue
             }
 
-            val outlineRgb = DanmakuKinematics.selectContrastOutlineRgb(fillRgb)
             val startX = if (mode == DanmakuType.SCROLL) {
                 viewportWidthPx
             } else {
@@ -825,7 +818,6 @@ class DanmakuLaneAllocator<TPayload> {
                 text = displayText,
                 mode = mode,
                 fillColorRgb = fillRgb,
-                outlineColorRgb = outlineRgb,
                 lane = lane,
                 x = startX,
                 y = y,
@@ -938,7 +930,6 @@ class DanmakuLaneAllocator<TPayload> {
         text: String,
         mode: DanmakuType,
         fillColorRgb: Int,
-        outlineColorRgb: Int,
         lane: Int,
         x: Float,
         y: Float,
@@ -956,7 +947,6 @@ class DanmakuLaneAllocator<TPayload> {
                 text = text,
                 mode = mode,
                 fillColorRgb = fillColorRgb,
-                outlineColorRgb = outlineColorRgb,
                 lane = lane,
                 x = x,
                 y = y,
@@ -973,7 +963,6 @@ class DanmakuLaneAllocator<TPayload> {
             text = text,
             mode = mode,
             fillColorRgb = fillColorRgb,
-            outlineColorRgb = outlineColorRgb,
             lane = lane,
             x = x,
             y = y,

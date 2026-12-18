@@ -7,6 +7,7 @@ import android.graphics.Typeface
 import android.text.TextPaint
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.core.graphics.createBitmap
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.max
@@ -294,7 +295,7 @@ class DanmakuSpriteCache internal constructor(
         val bitmapWidth = clampTextureWidthPx(rawAdvancePx = rawAdvance, padPx = padPx)
         val bitmapHeight = clampTextureHeightPx(rawTextHeightPx = rawTextHeightPx, padPx = padPx)
 
-        val bitmap = Bitmap.createBitmap(bitmapWidth, bitmapHeight, Bitmap.Config.ARGB_8888)
+        val bitmap = createBitmap(bitmapWidth, bitmapHeight, Bitmap.Config.ARGB_8888)
         scratchCanvas.setBitmap(bitmap)
         try {
             if (drawEnd > 0) {

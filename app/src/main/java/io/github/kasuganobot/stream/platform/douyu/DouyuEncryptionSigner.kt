@@ -1,6 +1,8 @@
 package io.github.kasuganobot.stream.platform.douyu
 
+import io.github.kasuganobot.stream.core.json.FlexJson
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.network.readUtf8Limited
 import io.github.kasuganobot.stream.core.network.useCancellable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -90,10 +92,14 @@ data class DouyuSignedPlayForm(
  */
 class DouyuEncryptionSigner(
     private val httpClient: OkHttpClient = NetworkClientFactory.apiClient,
-    private val json: Json = Json { ignoreUnknownKeys = true; isLenient = true }
+    private val json: Json = FlexJson.parser
 ) {
     private val cacheMutex = Mutex()
-    private val descriptorCache = HashMap<String, DouyuEncryptionDescriptor>()
+    private val descriptorCache = object : LinkedHashMap<String, DouyuEncryptionDescriptor>(16, 0.75f, true) {
+        override fun removeEldestEntry(
+            eldest: MutableMap.MutableEntry<String, DouyuEncryptionDescriptor>?
+        ): Boolean = size > MAX_DESCRIPTOR_CACHE_ENTRIES
+    }
 
     suspend fun signPlayRequest(
         realRoomId: String,
@@ -131,6 +137,12 @@ class DouyuEncryptionSigner(
         }
 
         val fresh = fetchEncryptionDescriptor(auth, nowMs)
+        val iter = descriptorCache.entries.iterator()
+        while (iter.hasNext()) {
+            if (!iter.next().value.isValidAt(nowMs)) {
+                iter.remove()
+            }
+        }
         descriptorCache[cacheKey] = fresh
         fresh
     }
@@ -168,7 +180,7 @@ class DouyuEncryptionSigner(
             if (!response.isSuccessful) {
                 throw IOException("Douyu getEncryption failed with HTTP ${response.code}")
             }
-            val bodyText = response.body.string()
+            val bodyText = response.body.readUtf8Limited(MAX_ENCRYPTION_JSON_BYTES, "Douyu getEncryption")
             if (bodyText.isBlank()) {
                 throw IOException("Douyu getEncryption returned empty response")
             }
@@ -225,6 +237,8 @@ class DouyuEncryptionSigner(
         const val CACHE_TTL_MS = 5 * 60 * 1000L
         const val EXPIRY_GUARD_SEC = 30L
         const val MAX_ENC_ITERATIONS = DouyuEncryptionDescriptor.MAX_ENC_ITERATIONS
+        internal const val MAX_DESCRIPTOR_CACHE_ENTRIES = 64
+        private const val MAX_ENCRYPTION_JSON_BYTES = 512 * 1024
 
         /**
          * Pure white-key MD5 chain computation:

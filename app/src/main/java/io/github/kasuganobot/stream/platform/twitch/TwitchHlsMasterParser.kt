@@ -1,5 +1,6 @@
 package io.github.kasuganobot.stream.platform.twitch
 
+import io.github.kasuganobot.stream.core.media.HlsPlaylistParser
 import io.github.kasuganobot.stream.core.model.StreamQuality
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.util.Locale
@@ -679,68 +680,6 @@ object TwitchHlsMasterParser {
      * Zero-regex RFC 8216 HLS attribute-list parser handling quoted strings with embedded commas
      * (e.g. `CODECS="avc1.4D402A,mp4a.40.2"` and `IVS-GROUPS="landscape,portrait"`).
      */
-    internal fun parseAttributeList(rawAttributes: String): Map<String, String> {
-        val result = LinkedHashMap<String, String>()
-        var i = 0
-        val len = rawAttributes.length
-
-        while (i < len) {
-            while (i < len && (rawAttributes[i].isWhitespace() || rawAttributes[i] == ',')) {
-                i++
-            }
-            if (i >= len) break
-
-            val keyStart = i
-            while (i < len && rawAttributes[i] != '=' && rawAttributes[i] != ',') {
-                i++
-            }
-            val key = rawAttributes.substring(keyStart, i).trim().uppercase(Locale.ROOT)
-            if (i >= len || rawAttributes[i] != '=') {
-                i++
-                continue
-            }
-            i++ // skip '='
-            while (i < len && rawAttributes[i].isWhitespace()) {
-                i++
-            }
-            if (i >= len) {
-                if (key.isNotEmpty()) result[key] = ""
-                break
-            }
-
-            val value: String
-            if (rawAttributes[i] == '"') {
-                i++ // skip opening quote
-                val sb = StringBuilder()
-                while (i < len) {
-                    val ch = rawAttributes[i]
-                    if (ch == '\\' && i + 1 < len) {
-                        sb.append(rawAttributes[i + 1])
-                        i += 2
-                    } else if (ch == '"') {
-                        i++ // skip closing quote
-                        break
-                    } else {
-                        sb.append(ch)
-                        i++
-                    }
-                }
-                value = sb.toString()
-                while (i < len && rawAttributes[i] != ',') {
-                    i++
-                }
-            } else {
-                val valStart = i
-                while (i < len && rawAttributes[i] != ',') {
-                    i++
-                }
-                value = rawAttributes.substring(valStart, i).trim()
-            }
-
-            if (key.isNotEmpty()) {
-                result[key] = value
-            }
-        }
-        return result
-    }
+    internal fun parseAttributeList(rawAttributes: String): Map<String, String> =
+        HlsPlaylistParser.parseAttributeList(rawAttributes)
 }

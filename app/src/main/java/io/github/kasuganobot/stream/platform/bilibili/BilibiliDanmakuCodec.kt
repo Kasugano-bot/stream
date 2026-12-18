@@ -4,6 +4,7 @@ import io.github.kasuganobot.stream.core.model.DanmakuEvent
 import io.github.kasuganobot.stream.core.model.DanmakuMessage
 import io.github.kasuganobot.stream.core.model.DanmakuType
 import io.github.kasuganobot.stream.core.model.Platform
+import io.github.kasuganobot.stream.core.text.LiveTextUtils
 import kotlinx.serialization.json.JsonObject
 import org.brotli.dec.BrotliInputStream
 import java.io.ByteArrayInputStream
@@ -273,7 +274,7 @@ object BilibiliDanmakuCodec {
         val rawColor = meta?.getOrNull(3).asInt(0xFFFFFF)
         val colorRgb = if (rawColor <= 0) 0xFFFFFF else (rawColor and 0xFFFFFF)
 
-        val rawTs = meta?.getOrNull(4).asLong(0L) ?: 0L
+        val rawTs = meta?.getOrNull(4).asLong(0L)
         val timestampMs = when {
             rawTs > 1_000_000_000_000L -> rawTs
             rawTs > 1_000_000_000L -> rawTs * 1000L
@@ -332,11 +333,8 @@ object BilibiliDanmakuCodec {
         )
     }
 
-    internal fun parseHexColorRgb(raw: String, defaultRgb: Int = 0xFFFFFF): Int {
-        val cleaned = raw.trim().removePrefix("#")
-        if (cleaned.length != 6) return defaultRgb
-        return cleaned.toIntOrNull(16)?.and(0xFFFFFF) ?: defaultRgb
-    }
+    internal fun parseHexColorRgb(raw: String, defaultRgb: Int = 0xFFFFFF): Int =
+        LiveTextUtils.parseHexColorRgb(raw, defaultColor = defaultRgb)
 
     internal fun readUint32BE(bytes: ByteArray, offset: Int): Long {
         val b0 = (bytes[offset].toLong() and 0xFFL) shl 24

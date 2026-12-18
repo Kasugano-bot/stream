@@ -1,5 +1,7 @@
 package io.github.kasuganobot.stream.updater
 
+import java.util.Locale
+
 /**
  * Pure Kotlin semantic version comparator for GitHub Release tags and Android `versionName`s.
  *
@@ -151,17 +153,22 @@ object VersionComparator : Comparator<String> {
         if (aNum != null && bNum != null) {
             return aNum.compareTo(bNum)
         }
+        if (aNum != null) return -1
+        if (bNum != null) return 1
+
         val aStage = stageRank(a)
         val bStage = stageRank(b)
         if (aStage != null && bStage != null) {
             return aStage.compareTo(bStage)
         }
-        if (aNum != null) return -1
-        if (bNum != null) return 1
-        return a.lowercase().compareTo(b.lowercase())
+        // Known pre-release stages (dev/nightly/alpha/pre/beta/milestone/rc) rank deterministically
+        // above unknown/ad-hoc non-numeric labels (e.g. `1.0.0-rc.1 > 1.0.0-zeta.1`).
+        if (aStage != null) return 1
+        if (bStage != null) return -1
+        return a.lowercase(Locale.ROOT).compareTo(b.lowercase(Locale.ROOT))
     }
 
-    private fun stageRank(token: String): Int? = when (token.lowercase()) {
+    private fun stageRank(token: String): Int? = when (token.lowercase(Locale.ROOT)) {
         "dev", "devel" -> 10
         "nightly", "snapshot" -> 15
         "alpha", "a" -> 20

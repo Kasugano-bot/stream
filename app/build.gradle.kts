@@ -49,7 +49,8 @@ android {
                     ?: keystoreProps.getProperty("keyAlias")
                 keyPassword = System.getenv("KEY_PASSWORD")
                     ?: keystoreProps.getProperty("keyPassword")
-                enableV1Signing = true
+                // minSdk = 28 (Android 9+): v1 JAR signature (META-INF/*.SF/*.RSA) is never verified by OS
+                enableV1Signing = false
                 enableV2Signing = true
                 enableV3Signing = true
             }
@@ -98,6 +99,18 @@ android {
         buildConfig = true
     }
 
+    dependenciesInfo {
+        // PureStream distributes open-source reproducible APKs via GitHub Releases; omit proprietary Play blob.
+        includeInApk = false
+        includeInBundle = false
+    }
+
+    lint {
+        abortOnError = true
+        checkReleaseBuilds = true
+        disable += setOf("GradleDependency", "NewerVersionAvailable")
+    }
+
     packaging {
         jniLibs {
             // Android 17 16 KB page size compliance
@@ -110,12 +123,20 @@ android {
                 "/META-INF/NOTICE*",
                 "META-INF/LICENSE*",
                 "META-INF/NOTICE*",
+                "/META-INF/**/LICENSE*",
+                "META-INF/**/LICENSE*",
+                "/META-INF/**/NOTICE*",
+                "META-INF/**/NOTICE*",
                 "/META-INF/*.version",
                 "META-INF/*.version",
+                "/META-INF/version-control-info.textproto",
+                "META-INF/version-control-info.textproto",
                 "/DebugProbesKt.bin",
                 "DebugProbesKt.bin",
                 "/kotlin-tooling-metadata.json",
                 "kotlin-tooling-metadata.json",
+                "/kotlin/**",
+                "kotlin/**",
                 "META-INF/com.android.tools/**"
             )
         }

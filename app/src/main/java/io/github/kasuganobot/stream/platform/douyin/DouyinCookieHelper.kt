@@ -1,6 +1,9 @@
 package io.github.kasuganobot.stream.platform.douyin
 
+import io.github.kasuganobot.stream.core.network.readBytesLimited
 import io.github.kasuganobot.stream.core.network.useCancellable
+import io.github.kasuganobot.stream.core.text.LiveTextUtils
+import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -12,7 +15,6 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
-import java.net.URLDecoder
 
 /**
  * Douyin cookie parsing, sanitization, auth-state detection, and `ttwid` / `__ac_signature`
@@ -145,7 +147,7 @@ object DouyinCookieHelper {
                 ?.trim()
                 ?.trim('"')
                 ?.trim()
-            return !value.isNullOrEmpty() && value.lowercase() !in INVALID_TOKEN_VALUES
+            return !value.isNullOrEmpty() && value.lowercase(Locale.ROOT) !in INVALID_TOKEN_VALUES
         }
         return AUTH_SESSION_KEYS.any(::hasValidKey) ||
             (hasValidKey("uid_tt") && hasValidKey("sid_guard"))
@@ -168,7 +170,7 @@ object DouyinCookieHelper {
         var removed = false
         val iter = cookies.keys.iterator()
         while (iter.hasNext()) {
-            if (iter.next().lowercase() in TRANSIENT_AC_COOKIE_KEYS) {
+            if (iter.next().lowercase(Locale.ROOT) in TRANSIENT_AC_COOKIE_KEYS) {
                 iter.remove()
                 removed = true
             }
@@ -259,7 +261,7 @@ object DouyinCookieHelper {
         val uid = getCookieFromMapIgnoreCase(map, "uid_tt")
             ?.trim()
             ?.trim('"')
-            ?.takeIf { it.isNotBlank() && it.lowercase() !in INVALID_TOKEN_VALUES }
+            ?.takeIf { it.isNotBlank() && it.lowercase(Locale.ROOT) !in INVALID_TOKEN_VALUES }
         if (!uid.isNullOrBlank()) {
             val shortUid = if (uid.length > 12) "${uid.take(6)}...${uid.takeLast(4)}" else uid
             return "UID: $shortUid"
@@ -278,9 +280,7 @@ object DouyinCookieHelper {
     }
 
     internal fun decodeUrlComponentPreservingPlus(raw: String): String =
-        runCatching {
-            URLDecoder.decode(raw.replace("+", "%2B"), Charsets.UTF_8.name())
-        }.getOrDefault(raw)
+        LiveTextUtils.urlDecodePreservingPlus(raw)
 
     /**
      * Absorbs `Set-Cookie` headers across an entire OkHttp redirect chain into [targetMap],
@@ -511,7 +511,7 @@ object DouyinCookieHelper {
             httpClient.newCall(req).useCancellable { resp ->
                 absorbResponseChainIntoMap(resp, jar)
                 // Consume small response body cleanly to return connection to pool
-                val _ = runCatching { resp.body.bytes() }
+                val _ = runCatching { resp.body.readBytesLimited(64 * 1024, "Douyin ttwid register") }
             }
             jar["ttwid"].orEmpty()
         } catch (ce: CancellationException) {

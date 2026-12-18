@@ -6,6 +6,7 @@ import io.github.kasuganobot.stream.core.model.DanmakuType
 import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.network.readUtf8Limited
 import io.github.kasuganobot.stream.core.network.useCancellable
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
 import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
@@ -62,7 +63,8 @@ class KuaishouDanmakuClient internal constructor(
     private val authStore: PlatformAuthStore? = null,
     private val liveBaseUrl: String = KuaishouExtractor.DEFAULT_LIVE_BASE_URL,
     private val mobileFeedEndpoints: List<String> = DEFAULT_MOBILE_FEED_ENDPOINTS,
-    private val liveStreamIdResolver: (suspend (String) -> String)? = null
+    private val liveStreamIdResolver: (suspend (String) -> String)? = null,
+    private val baseResolveRetryDelayMs: Long = DEFAULT_RESOLVE_RETRY_BASE_DELAY_MS
 ) : DanmakuClient {
 
     constructor(
@@ -94,6 +96,7 @@ class KuaishouDanmakuClient internal constructor(
     private var mainJob: Job? = null
     private var heartbeatJob: Job? = null
     private var activeWebSocket: WebSocket? = null
+    private var activeListener: WebSocketListener? = null
     private val dedupRing = BoundedFeedKeyRing(DEDUP_RING_CAPACITY)
 
     override fun connect() {
@@ -120,6 +123,7 @@ class KuaishouDanmakuClient internal constructor(
             heartbeatJob = null
             socketToClose = activeWebSocket
             activeWebSocket = null
+            activeListener = null
             oldScope = scope
             scope = null
         }
@@ -135,12 +139,8 @@ class KuaishouDanmakuClient internal constructor(
     }
 
     private suspend fun runDualEngineSession() {
-        val liveStreamId = resolveTargetLiveStreamId()
-        if (!running.get() || !currentCoroutineContext().isActive) return
-        if (liveStreamId.isBlank()) {
-            _events.tryEmit(DanmakuEvent.Error("快手直播间未开播或无法获取 liveStreamId"))
-            return
-        }
+        val liveStreamId = awaitTargetLiveStreamIdWithRetry()
+        if (!running.get() || !currentCoroutineContext().isActive || liveStreamId.isBlank()) return
 
         if (authStore?.getAuthHealth(Platform.KUAISHOU)?.hasExpiredAlert == true) {
             // Fast bypass: skip expired user cookie & WebSocket bootstrap, poll mobile HTTP feed directly
@@ -211,6 +211,32 @@ class KuaishouDanmakuClient internal constructor(
         )
     }
 
+    private suspend fun awaitTargetLiveStreamIdWithRetry(): String {
+        val fromExtra = room.extraData["liveStreamId"]?.trim().orEmpty()
+        if (fromExtra.isNotEmpty()) return fromExtra
+
+        val lookupRoomId = room.realRoomId.trim().ifEmpty { room.roomId.trim() }
+        if (lookupRoomId.isEmpty() || (liveStreamIdResolver == null && extractor == null)) {
+            _events.tryEmit(DanmakuEvent.Error("快手直播间未开播或无法获取 liveStreamId"))
+            return ""
+        }
+
+        var failureAttempt = 0
+        while (running.get() && currentCoroutineContext().isActive) {
+            val resolved = resolveTargetLiveStreamId()
+            if (!running.get() || !currentCoroutineContext().isActive) return ""
+            if (resolved.isNotBlank()) return resolved
+
+            failureAttempt++
+            _events.tryEmit(DanmakuEvent.Error("快手直播间未开播或无法获取 liveStreamId，正在重试"))
+            val shift = (failureAttempt - 1).coerceIn(0, 4)
+            val backoffMs = (baseResolveRetryDelayMs.coerceAtLeast(10L) shl shift)
+                .coerceAtMost(MAX_RESOLVE_RETRY_DELAY_MS)
+            delay(backoffMs)
+        }
+        return ""
+    }
+
     private suspend fun resolveTargetLiveStreamId(): String {
         val fromExtra = room.extraData["liveStreamId"]?.trim().orEmpty()
         if (fromExtra.isNotEmpty()) return fromExtra
@@ -264,9 +290,10 @@ class KuaishouDanmakuClient internal constructor(
                     if (statusCode !in 200..299) {
                         return@useCancellable statusCode to ""
                     }
-                    val bytes = resp.body.bytes()
-                    if (bytes.size > MAX_DANMAKU_HTTP_BYTES) return@useCancellable statusCode to ""
-                    statusCode to String(bytes, Charsets.UTF_8)
+                    val text = runCatching {
+                        resp.body.readUtf8Limited(MAX_DANMAKU_HTTP_BYTES, "快手弹幕鉴权响应")
+                    }.getOrDefault("")
+                    statusCode to text
                 }
             }
             if (code == 401 || code == 403) {
@@ -330,12 +357,29 @@ class KuaishouDanmakuClient internal constructor(
 
             val listener = object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
-                    val isCurrent = synchronized(lock) {
-                        running.get() && webSocket === activeWebSocket
+                    val isCurrent: Boolean
+                    val isStoppedClient: Boolean
+                    synchronized(lock) {
+                        if (!running.get()) {
+                            isCurrent = false
+                            isStoppedClient = true
+                        } else if (webSocket === activeWebSocket) {
+                            isCurrent = true
+                            isStoppedClient = false
+                        } else if (activeWebSocket == null && activeListener === this) {
+                            activeWebSocket = webSocket
+                            isCurrent = true
+                            isStoppedClient = false
+                        } else {
+                            isCurrent = false
+                            isStoppedClient = false
+                        }
                     }
                     if (!isCurrent) {
                         webSocket.close(1000, "Stale socket")
-                        termination.complete(WsSessionOutcome.STOPPED_BY_CLIENT)
+                        if (isStoppedClient) {
+                            termination.complete(WsSessionOutcome.STOPPED_BY_CLIENT)
+                        }
                         return
                     }
 
@@ -351,7 +395,10 @@ class KuaishouDanmakuClient internal constructor(
 
                 override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
                     val isCurrent = synchronized(lock) {
-                        running.get() && webSocket === activeWebSocket
+                        running.get() && (
+                            webSocket === activeWebSocket ||
+                                (activeWebSocket == null && activeListener === this)
+                            )
                     }
                     if (!isCurrent) return
 
@@ -391,11 +438,16 @@ class KuaishouDanmakuClient internal constructor(
                 }
 
                 override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    val isCurrent = synchronized(lock) {
+                        webSocket === activeWebSocket ||
+                            (activeWebSocket == null && activeListener === this)
+                    }
+                    if (!isCurrent) return
                     webSocket.close(code, reason)
                 }
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                    clearActiveSocketIfMatches(webSocket)
+                    if (!clearActiveSocketIfMatches(webSocket, this)) return
                     val outcome = if (running.get()) {
                         WsSessionOutcome.FALLBACK_TO_HTTP_FEED
                     } else {
@@ -405,7 +457,7 @@ class KuaishouDanmakuClient internal constructor(
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    clearActiveSocketIfMatches(webSocket)
+                    if (!clearActiveSocketIfMatches(webSocket, this)) return
                     val outcome = if (running.get()) {
                         WsSessionOutcome.FALLBACK_TO_HTTP_FEED
                     } else {
@@ -415,16 +467,37 @@ class KuaishouDanmakuClient internal constructor(
                 }
             }
 
-            val opened = synchronized(lock) {
+            var oldSocketToCancel: WebSocket? = null
+            val prepared = synchronized(lock) {
                 if (!running.get() || scope == null) {
                     false
                 } else {
-                    activeWebSocket?.cancel()
-                    activeWebSocket = httpClient.newWebSocket(request, listener)
+                    oldSocketToCancel = activeWebSocket
+                    activeWebSocket = null
+                    activeListener = listener
                     true
                 }
             }
-            if (!opened) return WsSessionOutcome.STOPPED_BY_CLIENT
+            if (!prepared) return WsSessionOutcome.STOPPED_BY_CLIENT
+            oldSocketToCancel?.cancel()
+
+            val ws = httpClient.newWebSocket(request, listener)
+            val shouldCancel = synchronized(lock) {
+                if (!running.get()) {
+                    if (activeWebSocket === ws) activeWebSocket = null
+                    if (activeListener === listener) activeListener = null
+                    true
+                } else {
+                    if (activeWebSocket == null && activeListener === listener) {
+                        activeWebSocket = ws
+                    }
+                    false
+                }
+            }
+            if (shouldCancel) {
+                ws.cancel()
+                return WsSessionOutcome.STOPPED_BY_CLIENT
+            }
 
             val outcome = termination.await()
             if (outcome == WsSessionOutcome.STOPPED_BY_CLIENT ||
@@ -461,14 +534,18 @@ class KuaishouDanmakuClient internal constructor(
         }
     }
 
-    private fun clearActiveSocketIfMatches(webSocket: WebSocket) {
-        synchronized(lock) {
-            if (activeWebSocket === webSocket) {
-                activeWebSocket = null
-                heartbeatJob?.cancel()
-                heartbeatJob = null
-            }
-        }
+    private fun clearActiveSocketIfMatches(
+        webSocket: WebSocket,
+        listener: WebSocketListener
+    ): Boolean = synchronized(lock) {
+        val isCurrent = (activeWebSocket === webSocket) ||
+            (activeWebSocket == null && activeListener === listener)
+        if (!isCurrent) return@synchronized false
+        activeWebSocket = null
+        activeListener = null
+        heartbeatJob?.cancel()
+        heartbeatJob = null
+        true
     }
 
     // -------------------------------------------------------------------------
@@ -570,11 +647,7 @@ class KuaishouDanmakuClient internal constructor(
                         if (!resp.isSuccessful) {
                             throw IOException("HTTP ${resp.code} from $endpoint")
                         }
-                        val bytes = resp.body.bytes()
-                        if (bytes.size > MAX_DANMAKU_HTTP_BYTES) {
-                            throw IOException("Feed response too large (${bytes.size} bytes)")
-                        }
-                        String(bytes, Charsets.UTF_8)
+                        resp.body.readUtf8Limited(MAX_DANMAKU_HTTP_BYTES, "快手移动端弹幕响应")
                     }
                 }
                 return parseMobileFeedBatch(rawBody)
@@ -614,6 +687,8 @@ class KuaishouDanmakuClient internal constructor(
         private const val DEFAULT_PULL_CYCLE_SEC = 3
         private const val MAX_DANMAKU_HTTP_BYTES = 2 * 1024 * 1024
         private const val WS_ERROR_CODE_TOKEN_INVALID = 601
+        private const val DEFAULT_RESOLVE_RETRY_BASE_DELAY_MS = 2_000L
+        private const val MAX_RESOLVE_RETRY_DELAY_MS = 30_000L
 
         private const val MIN_VALID_EPOCH_MS = 946_684_800_000L // 2000-01-01
         private const val MAX_VALID_EPOCH_MS = 4_102_444_800_000L // 2100-01-01

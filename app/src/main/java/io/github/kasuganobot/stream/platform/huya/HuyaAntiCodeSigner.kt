@@ -2,7 +2,9 @@ package io.github.kasuganobot.stream.platform.huya
 
 import io.github.kasuganobot.stream.core.model.StreamQuality
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.network.readBytesLimited
 import io.github.kasuganobot.stream.core.network.useCancellable
+import io.github.kasuganobot.stream.core.text.LiveTextUtils
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -12,9 +14,9 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.Base64
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.random.Random
@@ -51,6 +53,7 @@ object HuyaAntiCodeSigner {
     internal const val WUP_READ_TIMEOUT_MS = 3_500L
     internal const val WUP_WRITE_TIMEOUT_MS = 3_000L
     internal const val WUP_CALL_TIMEOUT_MS = 4_000L
+    internal const val MAX_WUP_RESPONSE_BYTES = 512 * 1024
     private const val HIGH_BITRATE_ORIGIN_THRESHOLD = 4000
 
     private val OCTET_STREAM_MEDIA_TYPE = "application/octet-stream".toMediaType()
@@ -153,7 +156,7 @@ object HuyaAntiCodeSigner {
         if (forcePcExe) {
             return "huya_pc_exe" to 0L
         }
-        val normalizedCtype = rawCtype?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        val normalizedCtype = rawCtype?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
         val parsedT = rawT?.trim()?.toLongOrNull()
 
         return when (normalizedCtype) {
@@ -368,7 +371,7 @@ object HuyaAntiCodeSigner {
             if (!resp.isSuccessful) {
                 throw IllegalStateException("Huya WUP HTTP ${resp.code} ($endpointUrl)")
             }
-            val bodyBytes = resp.body.bytes()
+            val bodyBytes = resp.body.readBytesLimited(MAX_WUP_RESPONSE_BYTES, "Huya WUP token")
             if (bodyBytes.isEmpty()) {
                 throw IllegalStateException("Empty Huya WUP response body ($endpointUrl)")
             }
@@ -594,22 +597,14 @@ object HuyaAntiCodeSigner {
         }
     }
 
-    fun upgradeToHttps(url: String): String {
-        val trimmed = url.trim()
-        return when {
-            trimmed.startsWith("https://", ignoreCase = true) -> trimmed
-            trimmed.startsWith("http://", ignoreCase = true) -> "https://" + trimmed.substring(7)
-            trimmed.startsWith("//") -> "https:$trimmed"
-            else -> trimmed
-        }
-    }
+    fun upgradeToHttps(url: String): String = LiveTextUtils.enforceHttps(url)
 
     /**
      * Tie-breaker CDN priority ranking: `TX > AL > HS > HW > BD > WS > others`,
      * preferring primary CDN tags over numbered sub-nodes.
      */
     fun cdnPriority(cdnType: String): Int {
-        val lower = cdnType.trim().lowercase()
+        val lower = cdnType.trim().lowercase(Locale.ROOT)
         return when {
             lower == "tx" -> 0
             lower.startsWith("tx") -> 1
@@ -626,7 +621,7 @@ object HuyaAntiCodeSigner {
     }
 
     fun formatCdnLineDisplayName(indexOneBased: Int, cdnType: String): String {
-        val upper = cdnType.trim().uppercase()
+        val upper = cdnType.trim().uppercase(Locale.ROOT)
         val vendor = when {
             upper.startsWith("TX") -> "腾讯云"
             upper.startsWith("AL") -> "阿里云"
@@ -659,23 +654,14 @@ object HuyaAntiCodeSigner {
             if (pair.isBlank()) continue
             val eqIdx = pair.indexOf('=')
             if (eqIdx < 0) {
-                val key = decodePercentPreservingPlus(pair)
+                val key = LiveTextUtils.urlDecodePreservingPlus(pair)
                 map.putIfAbsent(key, "")
             } else {
-                val key = decodePercentPreservingPlus(pair.substring(0, eqIdx))
-                val value = decodePercentPreservingPlus(pair.substring(eqIdx + 1))
+                val key = LiveTextUtils.urlDecodePreservingPlus(pair.substring(0, eqIdx))
+                val value = LiveTextUtils.urlDecodePreservingPlus(pair.substring(eqIdx + 1))
                 map.putIfAbsent(key, value)
             }
         }
         return map
-    }
-
-    private fun decodePercentPreservingPlus(raw: String): String {
-        val safe = raw.replace("+", "%2B")
-        return try {
-            URLDecoder.decode(safe, Charsets.UTF_8.name())
-        } catch (_: Exception) {
-            raw
-        }
     }
 }

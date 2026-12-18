@@ -320,9 +320,10 @@ fun PureStreamExpressiveTheme(
         SideEffect {
             val window = context.findActivity()?.window ?: return@SideEffect
             val controller = WindowCompat.getInsetsController(window, view)
-            val lightIcons = forceDarkStatusBarIcons ?: !isDark
-            controller.isAppearanceLightStatusBars = lightIcons
-            controller.isAppearanceLightNavigationBars = lightIcons
+            // In AndroidX WindowInsets, `isAppearanceLightStatusBars = true` renders dark system icons.
+            val useDarkSystemBarIcons = forceDarkStatusBarIcons ?: !isDark
+            controller.isAppearanceLightStatusBars = useDarkSystemBarIcons
+            controller.isAppearanceLightNavigationBars = useDarkSystemBarIcons
         }
     }
 

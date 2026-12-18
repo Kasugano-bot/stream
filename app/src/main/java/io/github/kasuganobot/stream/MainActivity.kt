@@ -20,7 +20,9 @@ import androidx.activity.enableEdgeToEdge
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.RoomInputParser
 import io.github.kasuganobot.stream.di.RealStreamUiBridge
@@ -82,15 +84,17 @@ class MainActivity : ComponentActivity() {
             startActivity(installIntent)
         }
 
-        // Reactively apply 3-state adaptive LTPO refresh rate policy
+        // Reactively apply 3-state adaptive LTPO refresh rate policy only while visible
         lifecycleScope.launch {
-            bridge.displayRefreshPolicy.collectLatest { policy ->
-                applyDisplayRefreshPolicy(policy)
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                bridge.displayRefreshPolicy.collectLatest { policy ->
+                    applyDisplayRefreshPolicy(policy)
+                }
             }
         }
 
         // Keep Android 12-17 Auto-PiP PictureInPictureParams synced strictly on distinct playback/geometry changes
-        // (eliminating the 50/sec Binder IPC storm from chat & popularity ticks)
+        // (eliminating Binder IPC when stopped or from chat & popularity ticks)
         lifecycleScope.launch {
             val autoPiPFlow = bridge.preferences
                 .map { it.autoPiP }
@@ -99,30 +103,32 @@ class MainActivity : ComponentActivity() {
                 .map { state -> state.canEnterPiP to state.videoSize }
                 .distinctUntilChanged()
 
-            combine(
-                autoPiPFlow,
-                activeVideoFlow,
-                bridge.videoBoundsInWindow
-            ) { autoPiP, (isActivePlayback, videoSize), videoBounds ->
-                PiPParamsSnapshot(
-                    shouldAutoEnter = autoPiP && isActivePlayback,
-                    videoSize = videoSize,
-                    sourceRectHint = videoBounds
-                        ?.takeIf { isActivePlayback && !it.isEmpty && it.width() > 0 && it.height() > 0 }
-                        ?.let { Rect(it) }
-                )
-            }
-                .distinctUntilChanged()
-                .collectLatest { snapshot ->
-                    if (snapshot != lastAppliedPiPSnapshot) {
-                        lastAppliedPiPSnapshot = snapshot
-                        updateAutoPiPParams(
-                            shouldAutoEnter = snapshot.shouldAutoEnter,
-                            videoSize = snapshot.videoSize,
-                            sourceRectHint = snapshot.sourceRectHint
-                        )
-                    }
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                combine(
+                    autoPiPFlow,
+                    activeVideoFlow,
+                    bridge.videoBoundsInWindow
+                ) { autoPiP, (isActivePlayback, videoSize), videoBounds ->
+                    PiPParamsSnapshot(
+                        shouldAutoEnter = autoPiP && isActivePlayback,
+                        videoSize = videoSize,
+                        sourceRectHint = videoBounds
+                            ?.takeIf { isActivePlayback && !it.isEmpty && it.width() > 0 && it.height() > 0 }
+                            ?.let { Rect(it) }
+                    )
                 }
+                    .distinctUntilChanged()
+                    .collectLatest { snapshot ->
+                        if (snapshot != lastAppliedPiPSnapshot) {
+                            lastAppliedPiPSnapshot = snapshot
+                            updateAutoPiPParams(
+                                shouldAutoEnter = snapshot.shouldAutoEnter,
+                                videoSize = snapshot.videoSize,
+                                sourceRectHint = snapshot.sourceRectHint
+                            )
+                        }
+                    }
+            }
         }
 
         // Navigation restores the saved route. Consuming the original Intent again would
@@ -334,43 +340,39 @@ class MainActivity : ComponentActivity() {
         videoSize: Pair<Int, Int>,
         sourceRectHint: Rect? = null
     ) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            try {
-                val builder = PictureInPictureParams.Builder()
-                    .setAspectRatio(buildPiPRational(videoSize))
-                if (sourceRectHint != null && !sourceRectHint.isEmpty) {
-                    builder.setSourceRectHint(sourceRectHint)
-                }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    builder.setAutoEnterEnabled(shouldAutoEnter)
-                    builder.setSeamlessResizeEnabled(true)
-                }
-                setPictureInPictureParams(builder.build())
-            } catch (_: Throwable) {
+        try {
+            val builder = PictureInPictureParams.Builder()
+                .setAspectRatio(buildPiPRational(videoSize))
+            if (sourceRectHint != null && !sourceRectHint.isEmpty) {
+                builder.setSourceRectHint(sourceRectHint)
             }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                builder.setAutoEnterEnabled(shouldAutoEnter)
+                builder.setSeamlessResizeEnabled(true)
+            }
+            setPictureInPictureParams(builder.build())
+        } catch (_: Exception) {
         }
     }
 
     private fun enterLivePictureInPicture() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            try {
-                val state = bridge.liveRoomState.value
-                if (state.isListening) return
-                val videoRect = bridge.videoBoundsInWindow.value
-                val params = PictureInPictureParams.Builder()
-                    .setAspectRatio(buildPiPRational(state.videoSize))
-                    .apply {
-                        if (videoRect != null && !videoRect.isEmpty) {
-                            setSourceRectHint(videoRect)
-                        }
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                            setSeamlessResizeEnabled(true)
-                        }
+        try {
+            val state = bridge.liveRoomState.value
+            if (state.isListening) return
+            val videoRect = bridge.videoBoundsInWindow.value
+            val params = PictureInPictureParams.Builder()
+                .setAspectRatio(buildPiPRational(state.videoSize))
+                .apply {
+                    if (videoRect != null && !videoRect.isEmpty) {
+                        setSourceRectHint(videoRect)
                     }
-                    .build()
-                enterPictureInPictureMode(params)
-            } catch (_: Throwable) {
-            }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        setSeamlessResizeEnabled(true)
+                    }
+                }
+                .build()
+            enterPictureInPictureMode(params)
+        } catch (_: Exception) {
         }
     }
 

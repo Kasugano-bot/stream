@@ -1,10 +1,11 @@
 package io.github.kasuganobot.stream.platform.douyu
 
-import kotlinx.serialization.json.Json
+import io.github.kasuganobot.stream.core.json.FlexJson
+import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.text.LiveTextUtils
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
-import java.net.URLDecoder
 import java.security.SecureRandom
 import java.util.Base64
 
@@ -27,20 +28,12 @@ object DouyuCookieSanitizer {
     const val DEFAULT_GUEST_DID = "10000000000000000000000000001501"
     private const val JWT_CLOCK_SKEW_GRACE_SEC = 60L
     private val secureRandom = SecureRandom()
-    private val jwtJson = Json {
-        ignoreUnknownKeys = true
-        isLenient = true
-    }
 
     fun generateRandomDid(): String {
         return try {
             val bytes = ByteArray(16)
             secureRandom.nextBytes(bytes)
-            val sb = StringBuilder(32)
-            for (b in bytes) {
-                sb.append(String.format("%02x", b))
-            }
-            sb.toString()
+            NetworkClientFactory.bytesToHexLower(bytes)
         } catch (_: Throwable) {
             DEFAULT_GUEST_DID
         }
@@ -143,7 +136,7 @@ object DouyuCookieSanitizer {
                 payloadB64 += "=".repeat(4 - rem)
             }
             val payloadText = String(Base64.getDecoder().decode(payloadB64), Charsets.UTF_8)
-            jwtJson.parseToJsonElement(payloadText).jsonObject
+            FlexJson.parser.parseToJsonElement(payloadText).jsonObject
         } catch (_: Throwable) {
             null
         }
@@ -177,10 +170,6 @@ object DouyuCookieSanitizer {
         val rawName = fields["acf_nickname"]?.takeIf { it.isNotBlank() }
             ?: fields["acf_username"]?.takeIf { it.isNotBlank() }
             ?: return ""
-        return try {
-            URLDecoder.decode(rawName.replace("+", "%2B"), Charsets.UTF_8.name()).trim()
-        } catch (_: Throwable) {
-            rawName.trim()
-        }
+        return LiveTextUtils.urlDecodePreservingPlus(rawName).trim()
     }
 }

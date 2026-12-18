@@ -57,8 +57,8 @@ data class LiveRoom(
     companion object {
         fun formatViewerCount(count: Long): String = when {
             count <= 0L -> "0"
-            count >= 100_000_000L -> String.format("%.1f亿", count / 100_000_000.0)
-            count >= 10_000L -> String.format("%.1f万", count / 10_000.0)
+            count >= 100_000_000L -> String.format(Locale.US, "%.1f亿", count / 100_000_000.0)
+            count >= 10_000L -> String.format(Locale.US, "%.1f万", count / 10_000.0)
             else -> count.toString()
         }
     }
@@ -394,19 +394,20 @@ object RoomInputParser {
 
     private val huyaReservedPaths = setOf("g", "l", "cache.php")
     private val kuaishouReservedPaths = setOf("cate", "search", "live_api", "rest", "404", "undefined", "null")
-    private val twitchReservedPaths = setOf(
+    internal val TWITCH_RESERVED_PATHS = setOf(
         "directory", "videos", "video", "clip", "clips", "downloads", "jobs", "p", "products",
         "search", "settings", "subscriptions", "subs", "turbo", "user", "u", "wallet", "inventory",
         "drops", "friends", "messages", "prime", "store", "team", "teams", "login", "signup",
         "logout", "activate", "broadcast", "dashboard", "popout", "moderator", "embed", "bits",
-        "privacy", "terms", "security", "about", "annual-recap"
+        "privacy", "terms", "security", "about", "annual-recap", "moderator-dashboard"
     )
     private val twitchNonLiveSubpaths = setOf("clip", "clips", "video", "videos")
-    private val kickReservedPaths = setOf(
+    internal val KICK_RESERVED_PATHS = setOf(
         "categories", "category", "browse", "search", "video", "videos", "clip", "clips",
         "following", "leaderboards", "transactions", "dashboard", "settings", "auth", "login",
         "register", "signup", "terms-of-service", "privacy-policy", "dmca-policy",
-        "community-guidelines", "help", "about", "api", "sanctum", "cdn-cgi", "popout", "embed"
+        "community-guidelines", "help", "about", "api", "sanctum", "cdn-cgi", "popout", "embed",
+        "logout"
     )
     private val kickNonLiveSubpaths = setOf("clip", "clips", "video", "videos")
 
@@ -421,7 +422,7 @@ object RoomInputParser {
             return DirectRoomTarget(Platform.DOUYU, it)
         }
         huyaUrlRegex.find(text)?.groupValues?.getOrNull(1)?.takeIf {
-            it.lowercase() !in huyaReservedPaths
+            it.lowercase(Locale.ROOT) !in huyaReservedPaths
         }?.let {
             return DirectRoomTarget(Platform.HUYA, it)
         }
@@ -444,12 +445,12 @@ object RoomInputParser {
 
         // Kuaishou URLs & share links
         kuaishouPrincipalParamRegex.find(text)?.groupValues?.getOrNull(1)?.takeIf {
-            it.lowercase() !in kuaishouReservedPaths
+            it.lowercase(Locale.ROOT) !in kuaishouReservedPaths
         }?.let {
             return DirectRoomTarget(Platform.KUAISHOU, it)
         }
         kuaishouLivePathRegex.find(text)?.groupValues?.getOrNull(1)?.takeIf {
-            it.lowercase() !in kuaishouReservedPaths
+            it.lowercase(Locale.ROOT) !in kuaishouReservedPaths
         }?.let {
             return DirectRoomTarget(Platform.KUAISHOU, it)
         }
@@ -463,14 +464,14 @@ object RoomInputParser {
         // Twitch URLs
         twitchPlayerParamRegex.find(text)?.groupValues?.getOrNull(1)?.let { ch ->
             val lower = ch.lowercase(Locale.ROOT)
-            if (lower !in twitchReservedPaths) {
+            if (lower !in TWITCH_RESERVED_PATHS) {
                 return DirectRoomTarget(Platform.TWITCH, lower)
             }
         }
         twitchChannelUrlRegex.find(text)?.let { match ->
             val ch = match.groupValues[1].lowercase(Locale.ROOT)
             val subpath = match.groupValues.getOrNull(2).orEmpty().lowercase(Locale.ROOT)
-            if (ch !in twitchReservedPaths && subpath !in twitchNonLiveSubpaths) {
+            if (ch !in TWITCH_RESERVED_PATHS && subpath !in twitchNonLiveSubpaths) {
                 return DirectRoomTarget(Platform.TWITCH, ch)
             }
         }
@@ -479,7 +480,7 @@ object RoomInputParser {
         kickChannelUrlRegex.find(text)?.let { match ->
             val slug = match.groupValues[1].lowercase(Locale.ROOT)
             val subpath = match.groupValues.getOrNull(2).orEmpty().lowercase(Locale.ROOT)
-            if (slug !in kickReservedPaths && subpath !in kickNonLiveSubpaths) {
+            if (slug !in KICK_RESERVED_PATHS && subpath !in kickNonLiveSubpaths) {
                 return DirectRoomTarget(Platform.KICK, slug)
             }
         }

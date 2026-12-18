@@ -1,5 +1,6 @@
 package io.github.kasuganobot.stream.recorder
 
+import io.github.kasuganobot.stream.core.media.HlsPlaylistParser
 import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.LiveStatus
 import io.github.kasuganobot.stream.core.model.Platform
@@ -17,7 +18,10 @@ import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
+import okhttp3.ResponseBody.Companion.asResponseBody
 import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.buffer
+import okio.source
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -30,9 +34,12 @@ import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
-import java.io.IOException
 import java.io.OutputStream
+import java.io.PipedInputStream
+import java.io.PipedOutputStream
 import java.nio.ByteBuffer
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 class HlsPlaylistParserAndRecorderTest {
@@ -572,6 +579,100 @@ class HlsPlaylistParserAndRecorderTest {
         val saved = recorder.stopRecording()
         assertNotNull(saved)
         assertEquals("C300|C301|R1|R2", writtenFile!!.readText())
+    }
+
+    @Test
+    fun stoppingMidStandaloneHlsSegmentDiscardsPartialTailAndSupportsSessionScopedResetState() {
+        val playlist = """
+            #EXTM3U
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:1
+            #EXTINF:2.0,
+            seg_1.ts
+            #EXTINF:2.0,
+            seg_2.ts
+        """.trimIndent()
+
+        val seg2PipeOut = PipedOutputStream()
+        val seg2PipeIn = PipedInputStream(seg2PipeOut, 64 * 1024)
+        val seg2Started = CountDownLatch(1)
+
+        val callFactory = fakeCallFactory { request ->
+            when (request.url.encodedPath) {
+                "/live/index.m3u8" -> textResponse(request, playlist)
+                "/live/seg_1.ts" -> binaryResponse(request, "COMPLETE_SEG_1|".toByteArray())
+                "/live/seg_2.ts" -> {
+                    seg2Started.countDown()
+                    val body = seg2PipeIn.source().buffer()
+                        .asResponseBody("video/mp2t".toMediaType(), 64 * 1024L)
+                    Response.Builder()
+                        .request(request)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(body)
+                        .build()
+                }
+                else -> errorResponse(request, 404)
+            }
+        }
+
+        var writtenFile: File? = null
+        val recorder = LiveStreamRecorder(
+            callFactory = callFactory,
+            sinkFactory = createTempSinkFactory { writtenFile = it }
+        )
+
+        val room = LiveRoom(
+            platform = Platform.TWITCH,
+            roomId = "atomic_stop_test",
+            title = "Atomic Segment Stop Test",
+            streamerName = "Tester",
+            status = LiveStatus.LIVE
+        )
+        val q = StreamQuality("1080p", "1080p")
+        val line = StreamLine("primary", "Primary")
+        val stream = PlayableStream(
+            platform = Platform.TWITCH,
+            roomId = "atomic_stop_test",
+            realRoomId = "atomic_stop_test",
+            qualities = listOf(q),
+            lines = listOf(line),
+            currentQuality = q,
+            currentLine = line,
+            url = "https://cdn.example.com/live/index.m3u8",
+            format = StreamFormat.HLS
+        )
+
+        recorder.startRecording(room = room, stream = stream)
+        val startedSessionId = recorder.activeSessionId
+        assertNotNull(startedSessionId)
+
+        // Wait until seg_1.ts is committed and seg_2.ts has begun streaming partial bytes
+        assertTrue(seg2Started.await(3, TimeUnit.SECONDS))
+        seg2PipeOut.write("HALF_CORRUPT_TAIL_BYTES".toByteArray())
+        seg2PipeOut.flush()
+        Thread.sleep(60L)
+
+        // User taps Stop mid-segment -> partial seg_2.ts bytes MUST be discarded, leaving file aligned on seg_1.ts!
+        recorder.prepareStop()
+        val _ = runCatching { seg2PipeOut.close() }
+        val saved = recorder.stopRecording()
+
+        assertNotNull(saved)
+        assertEquals(startedSessionId, saved!!.id)
+        assertEquals(startedSessionId, recorder.currentOrLastSessionId)
+        assertEquals("COMPLETE_SEG_1|", writtenFile!!.readText())
+        assertEquals("COMPLETE_SEG_1|".length.toLong(), saved.sizeBytes)
+
+        // Session-scoped resetState ignores mismatched session IDs and resets only when session ID matches
+        recorder.resetState(expectedSessionId = "stale-other-session-id")
+        assertTrue(
+            "Mismatched expectedSessionId must not clobber current Saved state",
+            recorder.state.value is RecordingState.Saved
+        )
+        recorder.resetState(expectedSessionId = saved.id)
+        assertEquals(RecordingState.Idle, recorder.state.value)
     }
 
     private fun createTempSinkFactory(onCreated: (File) -> Unit): RecordingOutputSinkFactory {

@@ -170,8 +170,10 @@ class LiveSessionForwardingPlayer(
  * Coordinates Android 16/17 (`targetSdk = 37`) zero-crash lifecycle of [LivePlaybackService]:
  * - Starts FGS ONLY when `backgroundPlay && roomActive && exoPlayer != null && wantsActivePlayback && !isAudioFocusInterrupted`
  *   AND `playerController.isHostInForeground.value == true` (never calls `startForegroundService()` from background!).
- * - Immediately stops [LivePlaybackService] via `appContext.stopService(...)` on pause, phone call suppression,
- *   room close, `backgroundPlay = false`, or `onTaskRemoved()`.
+ * - Keeps an already-started FGS & [MediaSession] alive across transient audio-focus interruptions
+ *   (`isAudioFocusInterrupted`) and background pauses (`!isHostInForeground`) per [shouldKeepServiceRunning],
+ *   while immediately stopping [LivePlaybackService] on foreground user pause, room close,
+ *   `backgroundPlay = false`, or `onTaskRemoved()`.
  */
 class LivePlaybackServiceController(
     context: Context,
@@ -419,11 +421,16 @@ class LivePlaybackService : Service() {
 
         // Android 12-17 strict FGS contract: unconditionally promote to foreground synchronously
         // on the very first execution path BEFORE checking stop conditions or handling actions!
+        val foregroundServiceType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+        } else {
+            0
+        }
         ServiceCompat.startForeground(
             this,
             NOTIFICATION_ID,
             buildPlaybackNotification(),
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+            foregroundServiceType
         )
         isForegroundActive = true
         LivePlaybackServiceController.onServiceEnteredForeground()

@@ -1,10 +1,12 @@
 package io.github.kasuganobot.stream.platform.kuaishou
 
+import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.text.LiveTextUtils
 import okhttp3.Headers
 import okhttp3.Response
-import java.net.URLDecoder
 import java.net.URLEncoder
 import java.security.SecureRandom
+import java.util.Locale
 
 /**
  * Unified browser identity constants, cookie sanitization/merging, authentication checks,
@@ -100,7 +102,7 @@ object KuaishouCookieHelper {
             val eqIdx = trimmed.indexOf('=')
             if (eqIdx <= 0) continue
             val key = trimmed.substring(0, eqIdx).trim()
-            if (key.isEmpty() || key.lowercase() in COOKIE_ATTR_NAMES) continue
+            if (key.isEmpty() || key.lowercase(Locale.ROOT) in COOKIE_ATTR_NAMES) continue
             val value = trimmed.substring(eqIdx + 1).trim()
             if (value.isEmpty() || value.equals("deleted", ignoreCase = true)) {
                 continue
@@ -191,9 +193,7 @@ object KuaishouCookieHelper {
         URLEncoder.encode(raw.trim(), Charsets.UTF_8.name()).replace("+", "%20")
 
     fun decodeCookieComponent(raw: String): String =
-        runCatching {
-            URLDecoder.decode(raw.replace("+", "%2B"), Charsets.UTF_8.name()).trim()
-        }.getOrDefault(raw.trim())
+        LiveTextUtils.urlDecodePreservingPlus(raw).trim()
 
     /**
      * Extracts the logged-in Kuaishou numeric/string `userId` from [rawCookie], or `""` when absent.
@@ -305,11 +305,7 @@ object KuaishouCookieHelper {
         val byteCount = (length + 1) / 2
         val bytes = ByteArray(byteCount)
         secureRandom.nextBytes(bytes)
-        val sb = StringBuilder(byteCount * 2)
-        for (b in bytes) {
-            sb.append(String.format("%02x", b))
-        }
-        return sb.substring(0, length)
+        return NetworkClientFactory.bytesToHexLower(bytes).substring(0, length)
     }
 
     fun generateRandomAlphanumeric(length: Int): String {

@@ -11,6 +11,11 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
+private val RECORDER_MONOTONIC_ORIGIN_NS: Long = System.nanoTime()
+
+internal fun recorderMonotonicMs(): Long =
+    ((System.nanoTime() - RECORDER_MONOTONIC_ORIGIN_NS) / 1_000_000L) + 1_000L
+
 internal sealed interface FlvTapEvent {
     class SourceReset(val bootstrap: FlvTapBootstrap) : FlvTapEvent
     class FlvHeader(val sourceGeneration: Long, val headerBytes: ByteArray) : FlvTapEvent
@@ -34,8 +39,8 @@ internal sealed interface FlvTapEvent {
  *
  * Control events ([FlvTapEvent.SourceReset], [FlvTapEvent.FlvHeader], `TAG_SCRIPT`, sequence headers,
  * and [FlvTapEvent.TapDetached]) bypass the media byte cap so codec configuration is NEVER lost, while
- * regular media tags are bounded by [MAX_FLV_TAP_QUEUE_BYTES] (`16 MiB`) and [MAX_FLV_TAP_QUEUE_TAGS]
- * (`1024` tags) so a stalled disk can never stall playback or OOM the process.
+ * regular media tags are bounded by [MAX_FLV_TAP_QUEUE_BYTES] (`6 MiB`) and [MAX_FLV_TAP_QUEUE_TAGS]
+ * (`512` tags) so a stalled disk can never stall playback or OOM the process.
  */
 internal class FlvTapEventQueue(
     private val maxMediaBytes: Long = MAX_FLV_TAP_QUEUE_BYTES,
@@ -84,7 +89,7 @@ internal class FlvTapEventQueue(
             return
         }
 
-        lastMediaArrivalAtMs.set(System.currentTimeMillis())
+        lastMediaArrivalAtMs.set(recorderMonotonicMs())
         val byteLen = raw.size.coerceAtLeast(0)
         val afterBytes = queuedMediaBytes.addAndGet(byteLen.toLong())
         val afterTags = queuedMediaTags.incrementAndGet()
@@ -155,7 +160,7 @@ internal sealed interface HlsTapEvent {
 }
 
 /**
- * Non-blocking bounded HLS tap event queue (`32 MiB` media byte budget) receiving complete
+ * Non-blocking bounded HLS tap event queue (`8 MiB` media byte budget) receiving complete
  * playlists, `#EXT-X-MAP` initialization segments, and media/LL-HLS part segments from ExoPlayer.
  */
 internal class HlsTapEventQueue(
@@ -165,6 +170,7 @@ internal class HlsTapEventQueue(
     val channel = Channel<HlsTapEvent>(Channel.UNLIMITED)
 
     private val queuedMediaBytes = AtomicLong(0L)
+    private val overflowDropped = AtomicBoolean(false)
     val detached = AtomicBoolean(false)
     val incompatibleExternalAudio = AtomicBoolean(false)
     val lastMediaArrivalAtMs = AtomicLong(0L)
@@ -205,11 +211,12 @@ internal class HlsTapEventQueue(
     }
 
     override fun onMediaSegment(segment: HlsTappedSegment) {
-        lastMediaArrivalAtMs.set(System.currentTimeMillis())
+        lastMediaArrivalAtMs.set(recorderMonotonicMs())
         val byteLen = segment.totalBytes.coerceAtLeast(0)
         val afterBytes = queuedMediaBytes.addAndGet(byteLen.toLong())
         if (afterBytes > maxMediaBytes) {
             queuedMediaBytes.addAndGet(-byteLen.toLong())
+            overflowDropped.set(true)
             return
         }
         val event = HlsTapEvent.MediaSegment(segment = segment, accountedBytes = byteLen)
@@ -228,6 +235,8 @@ internal class HlsTapEventQueue(
             queuedMediaBytes.addAndGet(-event.accountedBytes.toLong())
         }
     }
+
+    fun consumeOverflowDropped(): Boolean = overflowDropped.getAndSet(false)
 
     companion object {
         const val MAX_HLS_TAP_QUEUE_BYTES: Long = 8L * 1024L * 1024L
@@ -286,10 +295,14 @@ internal class HlsSegmentTracker {
 
     fun handleMediaSequenceResetIfNeeded(playlistLastSequence: Long) {
         if (lastFullSequence != Long.MIN_VALUE && playlistLastSequence < lastFullSequence) {
-            lastFullSequence = Long.MIN_VALUE
-            completedFullSequences.clear()
-            writtenPartsBySequence.clear()
+            resetSequenceTrackingKeepDedupKeys()
         }
+    }
+
+    fun resetSequenceTrackingKeepDedupKeys() {
+        lastFullSequence = Long.MIN_VALUE
+        completedFullSequences.clear()
+        writtenPartsBySequence.clear()
     }
 
     fun hasAnyWrittenPartForSequence(sequenceNumber: Long): Boolean =

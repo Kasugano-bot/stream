@@ -5,6 +5,7 @@ import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.net.toUri
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -731,7 +732,7 @@ fun DiagnosticLogSheet(
                                     )
                                 },
                                 onOpenBrowser = {
-                                    val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(st.result.url))
+                                    val viewIntent = Intent(Intent.ACTION_VIEW, st.result.url.toUri())
                                     runCatching {
                                         context.startActivity(viewIntent)
                                     }.onFailure {

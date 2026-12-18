@@ -1,5 +1,11 @@
 package io.github.kasuganobot.stream.platform.twitch
 
+import io.github.kasuganobot.stream.core.json.FlexJson
+import io.github.kasuganobot.stream.core.json.flexArr
+import io.github.kasuganobot.stream.core.json.flexBool
+import io.github.kasuganobot.stream.core.json.flexLong
+import io.github.kasuganobot.stream.core.json.flexObj
+import io.github.kasuganobot.stream.core.json.flexStr
 import io.github.kasuganobot.stream.core.model.LiveCategory
 import io.github.kasuganobot.stream.core.model.LiveCategoryGroup
 import io.github.kasuganobot.stream.core.model.LiveRoom
@@ -11,18 +17,19 @@ import io.github.kasuganobot.stream.core.model.StreamCandidateUrl
 import io.github.kasuganobot.stream.core.model.StreamFormat
 import io.github.kasuganobot.stream.core.model.StreamLine
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.network.readUtf8Limited
+import io.github.kasuganobot.stream.core.network.runCatchingCancellable
 import io.github.kasuganobot.stream.core.network.useCancellable
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
 import io.github.kasuganobot.stream.core.platform.LivePlatformExtractor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
@@ -84,6 +91,7 @@ class TwitchExtractor(
             size > MAX_CACHED_CATEGORY_SLUGS
     }
 
+    private val categoriesMutex = Mutex()
     private var cachedCategories: List<LiveCategoryGroup>? = null
     private var categoriesCachedAtMs: Long = 0L
 
@@ -93,7 +101,7 @@ class TwitchExtractor(
     @Volatile
     private var hasTransportFailure: Boolean = false
 
-    fun clearMemoryCaches() {
+    override fun clearMemoryCaches() {
         resetTransportFailure()
         synchronized(cacheLock) {
             popularCursors.clear()
@@ -121,299 +129,341 @@ class TwitchExtractor(
         }
     }
 
-    override suspend fun getPopularRooms(page: Int): Result<List<LiveRoom>> = runIoResult {
-        checkTransportCircuitBreaker()
-        val safePage = page.coerceAtLeast(1)
-        fetchPaginatedStreams(
-            targetPage = safePage,
-            cursorCacheKeySlug = null
-        ) { afterCursor ->
-            val payload = buildJsonObject {
-                put("query", GQL_POPULAR_STREAMS)
-                putJsonObject("variables") {
-                    put("first", STREAMS_PAGE_SIZE)
-                    if (afterCursor != null) put("after", afterCursor) else put("after", JsonNull)
-                }
-            }.toString()
-            val root = executeGql(payload)
-            root.objectField("data")?.objectField("streams")
+    override suspend fun getPopularRooms(page: Int): Result<List<LiveRoom>> = runCatchingCancellable {
+        withContext(Dispatchers.IO) {
+            checkTransportCircuitBreaker()
+            val safePage = page.coerceAtLeast(1)
+            fetchPaginatedStreams(
+                targetPage = safePage,
+                cursorCacheKeySlug = null
+            ) { afterCursor ->
+                val payload = buildJsonObject {
+                    put("query", GQL_POPULAR_STREAMS)
+                    putJsonObject("variables") {
+                        put("first", STREAMS_PAGE_SIZE)
+                        if (afterCursor != null) put("after", afterCursor) else put("after", JsonNull)
+                    }
+                }.toString()
+                val root = executeGql(payload)
+                root.objectField("data")?.objectField("streams")
+            }
         }
     }
 
-    override suspend fun getCategories(): Result<List<LiveCategoryGroup>> = runIoResult {
-        checkTransportCircuitBreaker()
-        val nowMs = System.currentTimeMillis()
-        synchronized(cacheLock) {
-            val existing = cachedCategories
-            if (!existing.isNullOrEmpty() && nowMs - categoriesCachedAtMs < CATEGORIES_CACHE_TTL_MS) {
-                return@runIoResult existing
-            }
-        }
-
-        val page1Conn = fetchGamesConnection(afterCursor = null)
-        val seenSlugs = HashSet<String>(64)
-        val categories = ArrayList<LiveCategory>(60)
-
-        var lastPage1Cursor = ""
-        val page1Edges = page1Conn?.arrayField("edges").orEmpty()
-        for (edgeElem in page1Edges) {
-            val edge = edgeElem as? JsonObject ?: continue
-            val cursor = edge.stringField("cursor")
-            if (cursor.isNotEmpty()) lastPage1Cursor = cursor
-            val node = edge.objectField("node") ?: continue
-            parseGameCategoryNode(node)?.let { cat ->
-                if (seenSlugs.add(cat.id.lowercase(Locale.ROOT))) {
-                    categories.add(cat)
+    override suspend fun getCategories(): Result<List<LiveCategoryGroup>> = runCatchingCancellable {
+        withContext(Dispatchers.IO) {
+            checkTransportCircuitBreaker()
+            val nowMs = monotonicClockMs()
+            synchronized(cacheLock) {
+                val existing = cachedCategories
+                if (!existing.isNullOrEmpty() && nowMs - categoriesCachedAtMs in 0L until CATEGORIES_CACHE_TTL_MS) {
+                    return@withContext existing
                 }
             }
-        }
 
-        val hasNextPage = page1Conn?.objectField("pageInfo")?.booleanField("hasNextPage")
-            ?: (page1Edges.size >= CATEGORIES_PAGE_SIZE)
-
-        if (hasNextPage && categories.size < TOP_CATEGORIES_TARGET_COUNT) {
-            val page2Cursor = lastPage1Cursor.ifBlank { DETERMINISTIC_GAMES_CURSOR_30 }
-            val page2Conn = try {
-                fetchGamesConnection(afterCursor = page2Cursor)
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (_: Throwable) {
-                null
-            }
-            val page2Edges = page2Conn?.arrayField("edges").orEmpty()
-            for (edgeElem in page2Edges) {
-                if (categories.size >= TOP_CATEGORIES_TARGET_COUNT) break
-                val edge = edgeElem as? JsonObject ?: continue
-                val node = edge.objectField("node") ?: continue
-                parseGameCategoryNode(node)?.let { cat ->
-                    if (seenSlugs.add(cat.id.lowercase(Locale.ROOT))) {
-                        categories.add(cat)
+            categoriesMutex.withLock {
+                val recheckNowMs = monotonicClockMs()
+                synchronized(cacheLock) {
+                    val existing = cachedCategories
+                    if (!existing.isNullOrEmpty() && recheckNowMs - categoriesCachedAtMs in 0L until CATEGORIES_CACHE_TTL_MS) {
+                        return@withLock existing
                     }
                 }
+
+                checkTransportCircuitBreaker()
+                val page1Conn = fetchGamesConnection(afterCursor = null)
+                val seenSlugs = HashSet<String>(64)
+                val categories = ArrayList<LiveCategory>(60)
+
+                var lastPage1Cursor = ""
+                val page1Edges = page1Conn?.arrayField("edges").orEmpty()
+                for (edgeElem in page1Edges) {
+                    val edge = edgeElem as? JsonObject ?: continue
+                    val cursor = edge.stringField("cursor")
+                    if (cursor.isNotEmpty()) lastPage1Cursor = cursor
+                    val node = edge.objectField("node") ?: continue
+                    parseGameCategoryNode(node)?.let { cat ->
+                        if (seenSlugs.add(cat.id.lowercase(Locale.ROOT))) {
+                            categories.add(cat)
+                        }
+                    }
+                }
+
+                val hasNextPage = page1Conn?.objectField("pageInfo")?.booleanField("hasNextPage")
+                    ?: (page1Edges.size >= CATEGORIES_PAGE_SIZE)
+
+                if (hasNextPage && categories.size < TOP_CATEGORIES_TARGET_COUNT) {
+                    val page2Cursor = lastPage1Cursor.ifBlank { DETERMINISTIC_GAMES_CURSOR_30 }
+                    val page2Conn = try {
+                        fetchGamesConnection(afterCursor = page2Cursor)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Exception) {
+                        null
+                    }
+                    val page2Edges = page2Conn?.arrayField("edges").orEmpty()
+                    for (edgeElem in page2Edges) {
+                        if (categories.size >= TOP_CATEGORIES_TARGET_COUNT) break
+                        val edge = edgeElem as? JsonObject ?: continue
+                        val node = edge.objectField("node") ?: continue
+                        parseGameCategoryNode(node)?.let { cat ->
+                            if (seenSlugs.add(cat.id.lowercase(Locale.ROOT))) {
+                                categories.add(cat)
+                            }
+                        }
+                    }
+                }
+
+                val groups = listOf(
+                    LiveCategoryGroup(
+                        platform = Platform.TWITCH,
+                        id = CATEGORY_GROUP_ID,
+                        name = CATEGORY_GROUP_NAME,
+                        children = categories
+                    )
+                )
+
+                if (categories.isNotEmpty()) {
+                    synchronized(cacheLock) {
+                        cachedCategories = groups
+                        categoriesCachedAtMs = monotonicClockMs()
+                    }
+                }
+                groups
             }
         }
-
-        val groups = listOf(
-            LiveCategoryGroup(
-                platform = Platform.TWITCH,
-                id = CATEGORY_GROUP_ID,
-                name = CATEGORY_GROUP_NAME,
-                children = categories
-            )
-        )
-
-        if (categories.isNotEmpty()) {
-            synchronized(cacheLock) {
-                cachedCategories = groups
-                categoriesCachedAtMs = System.currentTimeMillis()
-            }
-        }
-        groups
     }
 
     override suspend fun getCategoryRooms(
         category: LiveCategory,
         page: Int
-    ): Result<List<LiveRoom>> = runIoResult {
-        val slug = category.id.trim()
-        if (slug.isEmpty()) return@runIoResult emptyList()
-        checkTransportCircuitBreaker()
-        val safePage = page.coerceAtLeast(1)
+    ): Result<List<LiveRoom>> = runCatchingCancellable {
+        withContext(Dispatchers.IO) {
+            val slug = category.id.trim()
+            if (slug.isEmpty()) return@withContext emptyList()
+            checkTransportCircuitBreaker()
+            val safePage = page.coerceAtLeast(1)
 
-        fetchPaginatedStreams(
-            targetPage = safePage,
-            cursorCacheKeySlug = slug.lowercase(Locale.ROOT)
-        ) { afterCursor ->
+            fetchPaginatedStreams(
+                targetPage = safePage,
+                cursorCacheKeySlug = slug.lowercase(Locale.ROOT)
+            ) { afterCursor ->
+                val payload = buildJsonObject {
+                    put("query", GQL_CATEGORY_STREAMS)
+                    putJsonObject("variables") {
+                        put("slug", slug)
+                        put("first", STREAMS_PAGE_SIZE)
+                        if (afterCursor != null) put("after", afterCursor) else put("after", JsonNull)
+                    }
+                }.toString()
+                val root = executeGql(payload)
+                val gameObj = root.objectField("data")?.objectField("game") ?: return@fetchPaginatedStreams null
+                gameObj.objectField("streams")
+            }
+        }
+    }
+
+    override suspend fun searchRooms(keyword: String, page: Int): Result<List<LiveRoom>> = runCatchingCancellable {
+        withContext(Dispatchers.IO) {
+            val rawTrimmed = keyword.trim()
+            if (rawTrimmed.isEmpty()) return@withContext emptyList()
+            checkTransportCircuitBreaker()
+
+            val effectiveQuery = extractTwitchLoginFromUrlOrPrefixed(rawTrimmed) ?: rawTrimmed
+
+            val safePage = page.coerceAtLeast(1)
+            val statelessCursor: String? = if (safePage == 1) {
+                null
+            } else {
+                val offset = (safePage - 1) * SEARCH_PAGE_SIZE
+                Base64.getEncoder().encodeToString(offset.toString().toByteArray(StandardCharsets.UTF_8))
+            }
+
             val payload = buildJsonObject {
-                put("query", GQL_CATEGORY_STREAMS)
+                put("query", GQL_SEARCH_CHANNELS)
                 putJsonObject("variables") {
-                    put("slug", slug)
-                    put("first", STREAMS_PAGE_SIZE)
-                    if (afterCursor != null) put("after", afterCursor) else put("after", JsonNull)
+                    put("query", effectiveQuery)
+                    if (statelessCursor != null) put("cursor", statelessCursor) else put("cursor", JsonNull)
+                    put("limit", SEARCH_PAGE_SIZE)
                 }
             }.toString()
+
             val root = executeGql(payload)
-            val gameObj = root.objectField("data")?.objectField("game") ?: return@fetchPaginatedStreams null
-            gameObj.objectField("streams")
+            val edges = root.objectField("data")
+                ?.objectField("searchFor")
+                ?.objectField("channels")
+                ?.arrayField("edges")
+                .orEmpty()
+
+            val seenLogins = HashSet<String>(edges.size)
+            val parsedRooms = ArrayList<LiveRoom>(edges.size)
+            for (edgeElem in edges) {
+                val item = (edgeElem as? JsonObject)?.objectField("item") ?: continue
+                val room = mapUserNodeToRoom(item, requireExists = false) ?: continue
+                if (seenLogins.add(room.roomId)) {
+                    parsedRooms.add(room)
+                }
+            }
+
+            val normalizedQueryLower = effectiveQuery.trim().lowercase(Locale.ROOT)
+            // Stable sort: Exact login match pinned to top -> LIVE ahead of REPLAY ahead of OFFLINE
+            parsedRooms.sortedWith(
+                compareByDescending<LiveRoom> { it.roomId == normalizedQueryLower }
+                    .thenByDescending { statusSortRank(it.status) }
+            )
         }
     }
 
-    override suspend fun searchRooms(keyword: String, page: Int): Result<List<LiveRoom>> = runIoResult {
-        val rawTrimmed = keyword.trim()
-        if (rawTrimmed.isEmpty()) return@runIoResult emptyList()
-        checkTransportCircuitBreaker()
+    override suspend fun getRoomDetail(roomId: String): Result<LiveRoom> = runCatchingCancellable {
+        withContext(Dispatchers.IO) {
+            val login = normalizeChannelLogin(roomId)
+            checkTransportCircuitBreaker()
+            val payload = buildJsonObject {
+                put("query", GQL_ROOM_DETAIL)
+                putJsonObject("variables") {
+                    put("login", login)
+                }
+            }.toString()
 
-        val effectiveQuery = extractTwitchLoginFromUrlOrPrefixed(rawTrimmed) ?: rawTrimmed
+            val root = executeGql(payload)
+            val userObj = root.objectField("data")?.objectField("user")
+                ?: throw IllegalArgumentException("Twitch 频道不存在: $login")
 
-        val safePage = page.coerceAtLeast(1)
-        val statelessCursor: String? = if (safePage == 1) {
-            null
-        } else {
-            val offset = (safePage - 1) * SEARCH_PAGE_SIZE
-            Base64.getEncoder().encodeToString(offset.toString().toByteArray(StandardCharsets.UTF_8))
+            mapUserNodeToRoom(userObj, requireExists = true)
+                ?: throw IllegalArgumentException("Twitch 频道信息无效: $login")
         }
-
-        val payload = buildJsonObject {
-            put("query", GQL_SEARCH_CHANNELS)
-            putJsonObject("variables") {
-                put("query", effectiveQuery)
-                if (statelessCursor != null) put("cursor", statelessCursor) else put("cursor", JsonNull)
-                put("limit", SEARCH_PAGE_SIZE)
-            }
-        }.toString()
-
-        val root = executeGql(payload)
-        val edges = root.objectField("data")
-            ?.objectField("searchFor")
-            ?.objectField("channels")
-            ?.arrayField("edges")
-            .orEmpty()
-
-        val seenLogins = HashSet<String>(edges.size)
-        val parsedRooms = ArrayList<LiveRoom>(edges.size)
-        for (edgeElem in edges) {
-            val item = (edgeElem as? JsonObject)?.objectField("item") ?: continue
-            val room = mapUserNodeToRoom(item, requireExists = false) ?: continue
-            if (seenLogins.add(room.roomId)) {
-                parsedRooms.add(room)
-            }
-        }
-
-        val normalizedQueryLower = effectiveQuery.trim().lowercase(Locale.ROOT)
-        // Stable sort: Exact login match pinned to top -> LIVE ahead of REPLAY ahead of OFFLINE
-        parsedRooms.sortedWith(
-            compareByDescending<LiveRoom> { it.roomId == normalizedQueryLower }
-                .thenByDescending { statusSortRank(it.status) }
-        )
-    }
-
-    override suspend fun getRoomDetail(roomId: String): Result<LiveRoom> = runIoResult {
-        val login = normalizeChannelLogin(roomId)
-        checkTransportCircuitBreaker()
-        val payload = buildJsonObject {
-            put("query", GQL_ROOM_DETAIL)
-            putJsonObject("variables") {
-                put("login", login)
-            }
-        }.toString()
-
-        val root = executeGql(payload)
-        val userObj = root.objectField("data")?.objectField("user")
-            ?: throw IllegalArgumentException("Twitch 频道不存在: $login")
-
-        mapUserNodeToRoom(userObj, requireExists = true)
-            ?: throw IllegalArgumentException("Twitch 频道信息无效: $login")
     }
 
     /**
      * Batch-refreshes multiple Twitch channels in one aliased GraphQL POST per chunk
      * (reducing N sequential/parallel `gql.twitch.tv/gql` POSTs to 1 request).
-     * Returns `null` for 0–1 rooms or when batch execution fails so [LivePlatformRegistry]
-     * falls back cleanly to per-room [getRoomDetail].
+     * Returns `null` for 0–1 rooms or when all chunks fail so [LivePlatformRegistry]
+     * falls back cleanly to per-room [getRoomDetail], or partial results if at least one chunk succeeded.
      */
     override suspend fun refreshRoomsStatusBatch(rooms: List<LiveRoom>): Map<String, LiveRoom>? {
         if (rooms.size <= 1) return null
-        checkTransportCircuitBreaker()
+        return try {
+            checkTransportCircuitBreaker()
 
-        val roomsByLogin = LinkedHashMap<String, MutableList<LiveRoom>>(rooms.size)
-        for (saved in rooms) {
-            val login = runCatching { normalizeChannelLogin(saved.roomId) }.getOrNull() ?: continue
-            roomsByLogin.getOrPut(login) { ArrayList(1) }.add(saved)
-        }
-        if (roomsByLogin.size <= 1) return null
+            val roomsByLogin = LinkedHashMap<String, MutableList<LiveRoom>>(rooms.size)
+            for (saved in rooms) {
+                val login = runCatching { normalizeChannelLogin(saved.roomId) }.getOrNull() ?: continue
+                roomsByLogin.getOrPut(login) { ArrayList(1) }.add(saved)
+            }
+            if (roomsByLogin.size <= 1) return null
 
-        val resolved = LinkedHashMap<String, LiveRoom>(rooms.size)
-        val loginChunks = roomsByLogin.keys.chunked(BATCH_ROOM_STATUS_CHUNK_SIZE)
-        for (chunk in loginChunks) {
-            val payload = buildBatchRoomDetailPayload(chunk)
-            val root = withContext(Dispatchers.IO) { executeGql(payload) }
-            val dataObj = root.objectField("data") ?: continue
-            for ((idx, login) in chunk.withIndex()) {
-                val userObj = dataObj.objectField("u$idx") ?: continue
-                val fresh = mapUserNodeToRoom(userObj, requireExists = true) ?: continue
-                for (saved in roomsByLogin.getValue(login)) {
-                    resolved[saved.roomId] = fresh
+            val resolved = LinkedHashMap<String, LiveRoom>(rooms.size)
+            var anyChunkSucceeded = false
+            val loginChunks = roomsByLogin.keys.chunked(BATCH_ROOM_STATUS_CHUNK_SIZE)
+            for (chunk in loginChunks) {
+                val payload = buildBatchRoomDetailPayload(chunk)
+                val root = try {
+                    withContext(Dispatchers.IO) { executeGql(payload) }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Exception) {
+                    continue
+                }
+                val dataObj = root.objectField("data") ?: continue
+                anyChunkSucceeded = true
+                for ((idx, login) in chunk.withIndex()) {
+                    val userObj = dataObj.objectField("u$idx") ?: continue
+                    val fresh = mapUserNodeToRoom(userObj, requireExists = true) ?: continue
+                    for (saved in roomsByLogin.getValue(login)) {
+                        resolved[saved.roomId] = fresh
+                    }
                 }
             }
+            if (anyChunkSucceeded && resolved.isNotEmpty()) resolved else null
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            null
         }
-        return resolved.takeIf { it.isNotEmpty() }
     }
 
     override suspend fun resolvePlayableStream(
         roomId: String,
         preferredQualityId: String?,
         preferredLineId: String?
-    ): Result<PlayableStream> = runIoResult {
-        val login = normalizeChannelLogin(roomId)
+    ): Result<PlayableStream> = runCatchingCancellable {
+        withContext(Dispatchers.IO) {
+            val login = normalizeChannelLogin(roomId)
 
-        // Step 1: Resolve streamPlaybackAccessToken with 3-tier anti-preroll cascade:
-        //   1) Raw GQL (playerType = "popout", platform = "web") -> full bitrate, skips 30s preroll ads
-        //   2) Raw GQL (playerType = "embed", platform = "site")
-        //   3) PersistedQuery PlaybackAccessToken (ed230aa1e33e07eebb8928504583da78a5173989fadfb1ac94be06a04f3cdbe9)
-        val playbackToken = fetchPlaybackAccessTokenWithFallback(login)
+            // Step 1: Resolve streamPlaybackAccessToken with 3-tier anti-preroll cascade:
+            //   1) Raw GQL (playerType = "popout", platform = "web") -> full bitrate, skips 30s preroll ads
+            //   2) Raw GQL (playerType = "embed", platform = "site")
+            //   3) PersistedQuery PlaybackAccessToken (ed230aa1e33e07eebb8928504583da78a5173989fadfb1ac94be06a04f3cdbe9)
+            val playbackToken = fetchPlaybackAccessTokenWithFallback(login)
 
-        // Inspect signed token JSON for geoblock / forbidden / subscriber-only gates before hitting Usher
-        verifyTokenPlaybackAllowed(playbackToken.value)
+            // Inspect signed token JSON for geoblock / forbidden / subscriber-only gates before hitting Usher
+            verifyTokenPlaybackAllowed(playbackToken.value)
 
-        // Step 2: Request Usher /api/v2/channel/hls/{login}.m3u8 with supported_codecs=av1,h265,h264
-        val randP = ThreadLocalRandom.current().nextInt(100_000, 1_000_000)
-        val encodedSig = urlEncodeComponent(playbackToken.signature)
-        val encodedToken = urlEncodeComponent(playbackToken.value)
-        val base = usherBaseUrl.trimEnd('/')
-        val masterUrl = "$base/api/v2/channel/hls/$login.m3u8" +
-            "?platform=web" +
-            "&p=$randP" +
-            "&allow_source=true" +
-            "&allow_audio_only=true" +
-            "&playlist_include_framerate=true" +
-            "&multigroup_video=true" +
-            "&supported_codecs=av1,h265,h264" +
-            "&fast_bread=true" +
-            "&sig=$encodedSig" +
-            "&token=$encodedToken"
+            // Step 2: Request Usher /api/v2/channel/hls/{login}.m3u8 with supported_codecs=av1,h265,h264
+            val randP = ThreadLocalRandom.current().nextInt(100_000, 1_000_000)
+            val encodedSig = urlEncodeComponent(playbackToken.signature)
+            val encodedToken = urlEncodeComponent(playbackToken.value)
+            val base = usherBaseUrl.trimEnd('/')
+            val masterUrl = "$base/api/v2/channel/hls/$login.m3u8" +
+                "?platform=web" +
+                "&p=$randP" +
+                "&allow_source=true" +
+                "&allow_audio_only=true" +
+                "&playlist_include_framerate=true" +
+                "&multigroup_video=true" +
+                "&supported_codecs=av1,h265,h264" +
+                "&fast_bread=true" +
+                "&sig=$encodedSig" +
+                "&token=$encodedToken"
 
-        val masterM3u8 = fetchUsherMasterPlaylist(masterUrl, login)
+            val masterM3u8 = fetchUsherMasterPlaylist(masterUrl, login)
 
-        // Step 3: Parse & sort uncapped multi-codec HLS variants
-        val parsedMaster = TwitchHlsMasterParser.parse(masterM3u8, baseUrl = masterUrl)
-        val selectedVariant = parsedMaster.selectVariant(preferredQualityId)
-            ?: throw IllegalStateException("Twitch 直播间暂未返回可用视频流 ($login)")
+            // Step 3: Parse & sort uncapped multi-codec HLS variants
+            val parsedMaster = TwitchHlsMasterParser.parse(masterM3u8, baseUrl = masterUrl)
+            val selectedVariant = parsedMaster.selectVariant(preferredQualityId)
+                ?: throw IllegalStateException("Twitch 直播间暂未返回可用视频流 ($login)")
 
-        val defaultLine = StreamLine(
-            id = DEFAULT_LINE_ID,
-            name = "Twitch 官方线路",
-            cdnTag = "ttvnw"
-        )
-        val lines = listOf(defaultLine)
-        val activeLine = lines.firstOrNull { it.id == preferredLineId } ?: defaultLine
+            val audioOnlyQuality = parsedMaster.qualities.firstOrNull { it.isAudioOnly }
+            val videoQualities = parsedMaster.qualities.filterNot { it.isAudioOnly }
+                .ifEmpty { parsedMaster.qualities }
 
-        val playbackHeaders = mapOf(
-            "User-Agent" to NetworkClientFactory.DESKTOP_CHROME_UA,
-            "Referer" to PLAYER_REFERER_HEADER,
-            "Origin" to PLAYER_ORIGIN_HEADER
-        )
+            val defaultLine = StreamLine(
+                id = DEFAULT_LINE_ID,
+                name = "Twitch 官方线路",
+                cdnTag = "ttvnw"
+            )
+            val lines = listOf(defaultLine)
+            val activeLine = lines.firstOrNull { it.id == preferredLineId } ?: defaultLine
 
-        PlayableStream(
-            platform = Platform.TWITCH,
-            roomId = login,
-            realRoomId = login,
-            qualities = parsedMaster.qualities,
-            lines = lines,
-            currentQuality = selectedVariant.quality,
-            currentLine = activeLine,
-            url = selectedVariant.url,
-            candidateUrls = listOf(
-                StreamCandidateUrl(
-                    line = activeLine,
-                    url = selectedVariant.url,
-                    format = StreamFormat.HLS,
-                    headers = playbackHeaders
-                )
-            ),
-            headers = playbackHeaders,
-            format = StreamFormat.HLS,
-            expiresAtEpochSec = null
-        )
+            val playbackHeaders = mapOf(
+                "User-Agent" to NetworkClientFactory.DESKTOP_CHROME_UA,
+                "Referer" to PLAYER_REFERER_HEADER,
+                "Origin" to PLAYER_ORIGIN_HEADER
+            )
+
+            PlayableStream(
+                platform = Platform.TWITCH,
+                roomId = login,
+                realRoomId = login,
+                qualities = videoQualities,
+                lines = lines,
+                currentQuality = selectedVariant.quality,
+                currentLine = activeLine,
+                url = selectedVariant.url,
+                candidateUrls = listOf(
+                    StreamCandidateUrl(
+                        line = activeLine,
+                        url = selectedVariant.url,
+                        format = StreamFormat.HLS,
+                        headers = playbackHeaders
+                    )
+                ),
+                headers = playbackHeaders,
+                format = StreamFormat.HLS,
+                expiresAtEpochSec = null,
+                audioOnlyQuality = audioOnlyQuality
+            )
+        }
     }
 
     override fun createDanmakuClient(room: LiveRoom): DanmakuClient =
@@ -704,9 +754,7 @@ class TwitchExtractor(
      * when the stream is geo-restricted, subscriber-only, or forbidden.
      */
     internal fun verifyTokenPlaybackAllowed(rawTokenValueJson: String) {
-        val tokenObj = runCatching {
-            jsonParser.parseToJsonElement(rawTokenValueJson) as? JsonObject
-        }.getOrNull() ?: return
+        val tokenObj = FlexJson.parseObjectOrNull(rawTokenValueJson) ?: return
 
         val geoblockReason = tokenObj.stringField("geoblock_reason").trim()
         if (geoblockReason.isNotEmpty()) {
@@ -747,7 +795,7 @@ class TwitchExtractor(
             .build()
 
         gqlClient.newCall(request).useCancellable { resp ->
-            val bodyText = resp.body.string()
+            val bodyText = resp.body.readUtf8Limited(MAX_HLS_PLAYLIST_BYTES, "Twitch Usher Master M3U8")
             when {
                 resp.isSuccessful -> {
                     if (!bodyText.trimStart().startsWith("#EXTM3U")) {
@@ -835,7 +883,7 @@ class TwitchExtractor(
 
         gqlClient.newCall(request).useCancellable { resp ->
             val code = resp.code
-            val rawBody = resp.body.string()
+            val rawBody = resp.body.readUtf8Limited(MAX_GQL_RESPONSE_BYTES, "Twitch GQL")
 
             if (code == 400 || code == 401 || code == 403) {
                 return GqlAttemptOutcome(
@@ -857,9 +905,7 @@ class TwitchExtractor(
                 )
             }
 
-            val obj = runCatching {
-                jsonParser.parseToJsonElement(rawBody) as? JsonObject
-            }.getOrNull() ?: return GqlAttemptOutcome(
+            val obj = FlexJson.parseObjectOrNull(rawBody) ?: return GqlAttemptOutcome(
                 httpCode = code,
                 parsedJson = null,
                 hasBlockingGqlErrors = true,
@@ -1139,16 +1185,6 @@ class TwitchExtractor(
         }
     }
 
-    private suspend inline fun <T> runIoResult(crossinline block: suspend () -> T): Result<T> {
-        return try {
-            Result.success(withContext(Dispatchers.IO) { block() })
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (t: Throwable) {
-            Result.failure(t)
-        }
-    }
-
     companion object {
         const val DEFAULT_GQL_URL = "https://gql.twitch.tv/gql"
         const val DEFAULT_USHER_BASE_URL = "https://usher.ttvnw.net"
@@ -1207,6 +1243,8 @@ class TwitchExtractor(
         private const val MAX_CACHED_PAGES = 16
         private const val MAX_CACHED_CATEGORY_SLUGS = 8
         private const val MAX_COLD_PAGE_WALK = 5
+        private const val MAX_GQL_RESPONSE_BYTES = 2 * 1024 * 1024
+        private const val MAX_HLS_PLAYLIST_BYTES = 512 * 1024
 
         private const val DEVICE_ID_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz"
         private const val DEVICE_ID_LENGTH = 32
@@ -1220,18 +1258,7 @@ class TwitchExtractor(
             """(?:^|https?://)(?:(?:www\.|m\.|go\.)?twitch\.tv)/(?:(?:popout|moderator)/)?([A-Za-z0-9_]{2,25})(?:[/?#\s]|$)""",
             RegexOption.IGNORE_CASE
         )
-        private val TWITCH_RESERVED_PATHS = setOf(
-            "directory", "videos", "video", "clip", "clips", "downloads", "jobs", "p", "products",
-            "search", "settings", "subscriptions", "subs", "turbo", "user", "u", "wallet", "inventory",
-            "drops", "friends", "messages", "prime", "store", "team", "teams", "login", "signup",
-            "logout", "activate", "broadcast", "dashboard", "popout", "moderator", "embed", "bits",
-            "privacy", "terms", "security", "about", "annual-recap"
-        )
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
-        private val jsonParser = Json {
-            ignoreUnknownKeys = true
-            isLenient = true
-        }
 
         private const val GQL_POPULAR_STREAMS =
             "query PopularStreams(\$first: Int!, \$after: Cursor) { " +
@@ -1313,11 +1340,11 @@ class TwitchExtractor(
             }
             TWITCH_PLAYER_URL_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.let { ch ->
                 val lower = ch.lowercase(Locale.ROOT)
-                if (lower !in TWITCH_RESERVED_PATHS) return lower
+                if (lower !in RoomInputParser.TWITCH_RESERVED_PATHS) return lower
             }
             TWITCH_CHANNEL_URL_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.let { ch ->
                 val lower = ch.lowercase(Locale.ROOT)
-                if (lower !in TWITCH_RESERVED_PATHS) return lower
+                if (lower !in RoomInputParser.TWITCH_RESERVED_PATHS) return lower
             }
             return null
         }
@@ -1372,28 +1399,14 @@ class TwitchExtractor(
             return NetworkClientFactory.normalizeImageUrl(resolved)
         }
 
-        private fun JsonObject.objectField(key: String): JsonObject? =
-            this[key] as? JsonObject
+        private fun JsonObject.objectField(key: String): JsonObject? = flexObj(key)
 
-        private fun JsonObject.arrayField(key: String): JsonArray? =
-            this[key] as? JsonArray
+        private fun JsonObject.arrayField(key: String): JsonArray? = flexArr(key)
 
-        private fun JsonObject.stringField(key: String): String {
-            val elem: JsonElement = this[key] ?: return ""
-            if (elem is JsonNull) return ""
-            return (elem as? JsonPrimitive)?.content.orEmpty()
-        }
+        private fun JsonObject.stringField(key: String): String = flexStr(key)
 
-        private fun JsonObject.longField(key: String): Long {
-            val prim = this[key] as? JsonPrimitive ?: return 0L
-            if (prim is JsonNull) return 0L
-            return prim.content.toLongOrNull() ?: 0L
-        }
+        private fun JsonObject.longField(key: String): Long = flexLong(key)
 
-        private fun JsonObject.booleanField(key: String): Boolean {
-            val prim = this[key] as? JsonPrimitive ?: return false
-            if (prim is JsonNull) return false
-            return prim.content.equals("true", ignoreCase = true)
-        }
+        private fun JsonObject.booleanField(key: String): Boolean = flexBool(key)
     }
 }

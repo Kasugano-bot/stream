@@ -4,6 +4,8 @@ import android.content.ContextWrapper
 import com.sun.net.httpserver.HttpServer
 import java.io.File
 import java.io.IOException
+import java.io.PipedInputStream
+import java.io.PipedOutputStream
 import java.net.InetSocketAddress
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -17,7 +19,10 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Response
+import okhttp3.ResponseBody.Companion.asResponseBody
 import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.buffer
+import okio.source
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -497,5 +502,106 @@ class GithubReleaseUpdaterTest {
         }
         assertTrue("Cancelling checkForUpdate must immediately cancel the OkHttp Call", callCanceledObserved.get())
         assertEquals(UpdateDownloadState.Idle, updater.state.value)
+    }
+
+    @Test
+    fun `downloadUpdate purges stale APK and part files resets state to Idle on cancellation and caps release JSON`() = runBlocking {
+        val cacheDir = tempFolder.newFolder("cancel_dl_and_purge_cache")
+        val updatesDir = File(cacheDir, "updates").apply { mkdirs() }
+        val staleApk = File(updatesDir, "PureStream-v0.9.0-arm64-v8a.apk").apply { writeBytes(ByteArray(32)) }
+        val stalePart = File(updatesDir, "PureStream-v1.0.0-arm64-v8a.apk.part").apply { writeBytes(ByteArray(16)) }
+
+        val pipedOut = PipedOutputStream()
+        val pipedIn = PipedInputStream(pipedOut, 64 * 1024)
+        val streamingStarted = CountDownLatch(1)
+
+        val streamingClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val body = pipedIn.source().buffer()
+                    .asResponseBody("application/vnd.android.package-archive".toMediaType(), 128 * 1024L)
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(body)
+                    .build()
+            }
+            .build()
+
+        val updater = GithubReleaseUpdater(
+            context = TestCacheContext(cacheDir),
+            httpClient = streamingClient,
+            currentVersionName = "1.0.0"
+        )
+        val info = io.github.kasuganobot.stream.core.model.ReleaseUpdateInfo(
+            currentVersionName = "1.0.0",
+            latestTagName = "v1.2.0",
+            latestVersionName = "1.2.0",
+            hasUpdate = true,
+            releaseTitle = "v1.2.0",
+            releaseNotes = "",
+            publishedAt = "",
+            apkAssetName = "PureStream-v1.2.0-arm64-v8a.apk",
+            apkSizeBytes = 128 * 1024L,
+            browserDownloadUrl = "https://github.com/Kasugano-bot/stream/releases/download/v1.2.0/app.apk",
+            apiAssetUrl = "",
+            htmlReleaseUrl = ""
+        )
+
+        val dlJob = launch(Dispatchers.IO) {
+            updater.downloadUpdate(info = info, githubToken = "")
+        }
+
+        // Feed initial ZIP magic chunk so downloadUpdate enters Downloading state and writes .part
+        pipedOut.write(byteArrayOf(0x50, 0x4B, 0x03, 0x04) + ByteArray(4096))
+        pipedOut.flush()
+        var spins = 0
+        while (spins < 100) {
+            val st = updater.state.value
+            if (st is UpdateDownloadState.Downloading && st.bytesRead > 0L) {
+                streamingStarted.countDown()
+                break
+            }
+            Thread.sleep(15L)
+            spins++
+        }
+        assertTrue("Expected updater to enter Downloading state", streamingStarted.await(1, TimeUnit.SECONDS))
+        assertFalse("Stale prior APK must be purged before new download", staleApk.exists())
+        assertFalse("Stale prior .part file must be purged before new download", stalePart.exists())
+
+        // Cancel coroutine mid-download -> must reset state to Idle and delete partial .part file
+        dlJob.cancel()
+        runCatching { pipedOut.close() }
+        dlJob.join()
+
+        assertEquals(
+            "Cancelling downloadUpdate must reset state back to Idle instead of remaining stuck in Downloading",
+            UpdateDownloadState.Idle,
+            updater.state.value
+        )
+        assertFalse(File(updatesDir, "PureStream-v1.2.0-arm64-v8a.apk.part").exists())
+
+        // Oversized (> 2 MiB) GitHub Release JSON response must be rejected cleanly by readUtf8Limited
+        val oversizedJson = """{"tag_name":"v9.9.9","body":"""" + "A".repeat(2 * 1024 * 1024 + 64) + """"}"""
+        val oversizedClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(oversizedJson.toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+        val cappedUpdater = GithubReleaseUpdater(
+            context = TestCacheContext(tempFolder.newFolder("oversized_json_cache")),
+            httpClient = oversizedClient,
+            currentVersionName = "1.0.0"
+        )
+        val oversizedRes = cappedUpdater.checkForUpdate(owner = "Kasugano-bot", repo = "stream", force = true)
+        assertTrue(oversizedRes.isFailure)
+        assertTrue(cappedUpdater.state.value is UpdateDownloadState.Error)
     }
 }

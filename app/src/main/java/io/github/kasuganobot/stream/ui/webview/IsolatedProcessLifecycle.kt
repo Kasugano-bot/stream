@@ -27,7 +27,7 @@ internal object IsolatedProcessLifecycle {
     }
 
     fun onActivityDestroyed() {
-        val remaining = activeActivities.decrementAndGet().coerceAtLeast(0)
+        val remaining = activeActivities.updateAndGet { (it - 1).coerceAtLeast(0) }
         if (remaining == 0) {
             mainHandler.removeCallbacks(killRunnable)
             mainHandler.postDelayed(killRunnable, PROCESS_EXIT_DELAY_MS)
