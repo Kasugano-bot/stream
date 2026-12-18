@@ -91,19 +91,6 @@
             android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
             android:windowSoftInputMode="adjustResize" />
 
-        <activity
-            android:name=".ui.webview.DouyinIsolatedChatActivity"
-            android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation|keyboard|keyboardHidden|uiMode|density"
-            android:exported="false"
-            android:process=":login"
-            android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
-            android:windowSoftInputMode="adjustResize" />
-
-        <service
-            android:name=".ui.webview.DouyinSilentChatService"
-            android:exported="false"
-            android:process=":login" />
-
         <service
             android:name=".player.LivePlaybackService"
             android:exported="false"

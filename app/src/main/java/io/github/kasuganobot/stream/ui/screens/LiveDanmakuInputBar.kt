@@ -1,9 +1,5 @@
 package io.github.kasuganobot.stream.ui.screens
 
-import android.app.Activity
-import android.widget.Toast
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -25,7 +21,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -49,9 +44,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -63,7 +56,6 @@ import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.PlatformAuthHealth
 import io.github.kasuganobot.stream.core.model.PlatformAuthStatus
 import io.github.kasuganobot.stream.ui.StreamUiBridge
-import io.github.kasuganobot.stream.ui.webview.DouyinIsolatedChatActivity
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -72,6 +64,8 @@ import kotlinx.coroutines.launch
 /**
  * Isolated leaf composable owning all danmaku draft text, cooldown timer, sending state,
  * and per-platform auth subscription so typing never recomposes [LiveRoomScreen] or video.
+ *
+ * Renders nothing on platforms where sending danmaku is unsupported (e.g. Douyin, Twitch, Kick).
  */
 @Composable
 internal fun BoundDanmakuInputBar(
@@ -86,6 +80,8 @@ internal fun BoundDanmakuInputBar(
     if (!platform.supportsAccountLogin) return
 
     val capability = remember(bridge, platform) { bridge.danmakuSendCapability(platform) }
+    if (capability !is DanmakuSendCapability.Supported) return
+
     val authHealthFlow = remember(bridge, platform) {
         bridge.platformAuthHealth
             .map { it[platform] }
@@ -101,53 +97,24 @@ internal fun BoundDanmakuInputBar(
 
     Column(modifier = modifier.fillMaxWidth()) {
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
-        when (capability) {
-            is DanmakuSendCapability.Unsupported -> {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.Lock,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(15.dp)
-                    )
-                    Text(
-                        text = capability.reason,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
+        val isLoggedIn = isPlatformReadyForDanmakuSend(savedCookie, authHealth)
+        val isExpired = authHealth?.hasExpiredAlert == true
 
-            is DanmakuSendCapability.Supported -> {
-                val isLoggedIn = isPlatformReadyForDanmakuSend(savedCookie, authHealth)
-                val isExpired = authHealth?.hasExpiredAlert == true
-
-                if (!isLoggedIn || isExpired) {
-                    LoginToSendDanmakuPrompt(
-                        platformName = platform.displayName,
-                        isExpired = isExpired,
-                        onClick = onRequestRelogin
-                    )
-                } else {
-                    AuthenticatedDanmakuComposer(
-                        room = room,
-                        bridge = bridge,
-                        capability = capability,
-                        savedCookie = savedCookie,
-                        autoFocus = autoFocus,
-                        onRequestRelogin = onRequestRelogin,
-                        onSentSuccess = onSentSuccess
-                    )
-                }
-            }
+        if (!isLoggedIn || isExpired) {
+            LoginToSendDanmakuPrompt(
+                platformName = platform.displayName,
+                isExpired = isExpired,
+                onClick = onRequestRelogin
+            )
+        } else {
+            AuthenticatedDanmakuComposer(
+                room = room,
+                bridge = bridge,
+                capability = capability,
+                autoFocus = autoFocus,
+                onRequestRelogin = onRequestRelogin,
+                onSentSuccess = onSentSuccess
+            )
         }
     }
 }
@@ -241,12 +208,10 @@ private fun AuthenticatedDanmakuComposer(
     room: LiveRoom,
     bridge: StreamUiBridge,
     capability: DanmakuSendCapability.Supported,
-    savedCookie: String,
     autoFocus: Boolean,
     onRequestRelogin: () -> Unit,
     onSentSuccess: () -> Unit
 ) {
-    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val keyboardController = LocalSoftwareKeyboardController.current
     val focusRequester = remember { FocusRequester() }
@@ -255,7 +220,6 @@ private fun AuthenticatedDanmakuComposer(
     var isSending by remember(room.platform.id, room.roomId) { mutableStateOf(false) }
     var cooldownSec by remember(room.platform.id, room.roomId) { mutableIntStateOf(0) }
     var errorNotice by remember(room.platform.id, room.roomId) { mutableStateOf<String?>(null) }
-    var needsManualVerification by remember(room.platform.id, room.roomId) { mutableStateOf(false) }
 
     LaunchedEffect(cooldownSec) {
         if (cooldownSec > 0) {
@@ -267,65 +231,9 @@ private fun AuthenticatedDanmakuComposer(
     LaunchedEffect(autoFocus) {
         if (autoFocus) {
             delay(120L)
-            runCatching { focusRequester.requestFocus() }
+            val _ = runCatching { focusRequester.requestFocus() }
             keyboardController?.show()
         }
-    }
-
-    val douyinIsolatedLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartActivityForResult()
-    ) { activityResult ->
-        isSending = false
-        val data = activityResult.data
-        val status = data?.getStringExtra(DouyinIsolatedChatActivity.EXTRA_RESULT_STATUS).orEmpty()
-        val msg = data?.getStringExtra(DouyinIsolatedChatActivity.EXTRA_RESULT_MESSAGE).orEmpty()
-        val sentText = data?.getStringExtra(DouyinIsolatedChatActivity.EXTRA_DANMAKU_TEXT).orEmpty()
-            .ifBlank { draft.trim() }
-        val updatedCookie = data?.getStringExtra(DouyinIsolatedChatActivity.EXTRA_UPDATED_COOKIE)
-
-        when (status) {
-            DouyinIsolatedChatActivity.STATUS_SENT -> {
-                draft = ""
-                errorNotice = null
-                needsManualVerification = false
-                cooldownSec = ((capability.cooldownMs + 999L) / 1_000L).toInt().coerceAtLeast(1)
-                bridge.notifyExternalDanmakuSent(sentText, updatedCookie)
-                Toast.makeText(context, "验证通过，弹幕已发出", Toast.LENGTH_SHORT).show()
-                onSentSuccess()
-            }
-            DouyinIsolatedChatActivity.STATUS_AUTH_EXPIRED -> {
-                val reason = msg.ifBlank { "抖音登录态已失效，请重新登录" }
-                errorNotice = reason
-                needsManualVerification = false
-                bridge.notifyExternalDanmakuAuthExpired(reason)
-                onRequestRelogin()
-            }
-            DouyinIsolatedChatActivity.STATUS_REJECTED -> {
-                errorNotice = msg.ifBlank { "抖音弹幕发送未通过，请稍后重试" }
-                needsManualVerification = false
-            }
-            else -> {
-                // Cancelled by user: keep draft intact
-            }
-        }
-    }
-
-    fun launchManualDouyinVerification() {
-        val text = draft.trim()
-        if (text.isEmpty() || isSending) return
-        isSending = true
-        needsManualVerification = false
-        keyboardController?.hide()
-        val targetWebRid = room.roomId.ifBlank { room.realRoomId }
-        douyinIsolatedLauncher.launch(
-            DouyinIsolatedChatActivity.createIntent(
-                context = context,
-                webRid = targetWebRid,
-                roomTitle = room.streamerName.ifBlank { room.title },
-                cookie = savedCookie,
-                danmakuText = text
-            )
-        )
     }
 
     fun submitDanmaku() {
@@ -336,7 +244,6 @@ private fun AuthenticatedDanmakuComposer(
             return
         }
         errorNotice = null
-        needsManualVerification = false
         isSending = true
         scope.launch {
             try {
@@ -344,7 +251,6 @@ private fun AuthenticatedDanmakuComposer(
                     is DanmakuSendResult.Success -> {
                         draft = ""
                         errorNotice = null
-                        needsManualVerification = false
                         cooldownSec = ((capability.cooldownMs + 999L) / 1_000L).toInt().coerceAtLeast(1)
                         onSentSuccess()
                     }
@@ -362,7 +268,6 @@ private fun AuthenticatedDanmakuComposer(
                     }
                     is DanmakuSendResult.Rejected -> {
                         errorNotice = result.message
-                        needsManualVerification = result.requiresManualVerification && capability.requiresIsolatedWebView
                     }
                     is DanmakuSendResult.Unsupported -> {
                         errorNotice = result.message
@@ -384,34 +289,14 @@ private fun AuthenticatedDanmakuComposer(
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         if (!errorNotice.isNullOrBlank()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Text(
-                    text = errorNotice!!,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.error,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-                if (needsManualVerification && draft.trim().isNotEmpty()) {
-                    Text(
-                        text = "去验证",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable(enabled = !isSending, onClick = ::launchManualDouyinVerification)
-                            .padding(horizontal = 6.dp, vertical = 2.dp)
-                    )
-                }
-            }
+            Text(
+                text = errorNotice!!,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.error,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = 6.dp)
+            )
         }
 
         val canSubmit = draft.trim().isNotEmpty() && !isSending && cooldownSec == 0
@@ -458,10 +343,7 @@ private fun AuthenticatedDanmakuComposer(
                                 } else {
                                     cleaned
                                 }
-                                if (errorNotice != null) {
-                                    errorNotice = null
-                                    needsManualVerification = false
-                                }
+                                if (errorNotice != null) errorNotice = null
                             },
                             singleLine = true,
                             enabled = !isSending,
@@ -474,11 +356,6 @@ private fun AuthenticatedDanmakuComposer(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .focusRequester(focusRequester)
-                                .onFocusChanged { focusState ->
-                                    if (focusState.isFocused && capability.requiresIsolatedWebView) {
-                                        bridge.prewarmDanmakuSender()
-                                    }
-                                }
                         )
                     }
 
