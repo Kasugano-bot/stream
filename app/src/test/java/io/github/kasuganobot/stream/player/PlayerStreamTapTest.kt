@@ -1531,6 +1531,48 @@ class PlayerStreamTapTest {
         assertTrue(snap.hasAudioTrack)
     }
 
+    @Test
+    fun flvTagSplicer_onTagSliceEmitted_deliversExactBytesAcrossCompactWithoutCorruptingCopiedTapPayloads() {
+        val copiedPayloads = ArrayList<ByteArray>()
+        val splicer = FlvTagSplicer(
+            enableAvSync = false,
+            onTagSliceEmitted = { buffer, offset, length, _, _, _, _, _ ->
+                // Simulates StreamPlayerController copying only when activeFlvTapListener != null
+                copiedPayloads.add(buffer.copyOfRange(offset, offset + length))
+            }
+        )
+
+        val out = ByteArrayOutputStream()
+        val seg = ByteArrayOutputStream().apply {
+            write(flvHeader(0x05))
+            write(makeAvcSeqHeaderTag(0L, 0x11, 0x22))
+            write(makeAacTag(0L, seqHeader = true, payloadByte = 0x33))
+            for (i in 0 until 6) {
+                val frameBytes = ByteArray(40 * 1024) { idx -> ((i * 17 + idx) and 0xFF).toByte() }
+                write(makeAvcFrameTag(timestampMs = (i + 1) * 33L, keyframe = i == 0, naluPayload = frameBytes))
+            }
+        }.toByteArray()
+
+        var pos = 0
+        while (pos < seg.size) {
+            val chunkLen = minOf(19 * 1024, seg.size - pos)
+            splicer.processChunk(seg, pos, chunkLen, out)
+            pos += chunkLen
+        }
+
+        val demuxedOut = ArrayList<FlvTag>()
+        val verifyDemux = FlvDemuxer()
+        verifyDemux.push(out.toByteArray())
+        while (true) {
+            demuxedOut.add(verifyDemux.nextTag() ?: break)
+        }
+
+        assertEquals(demuxedOut.size, copiedPayloads.size)
+        for (i in demuxedOut.indices) {
+            assertArrayEquals("Copied tap tag #$i must remain identical after compact()", demuxedOut[i].raw, copiedPayloads[i])
+        }
+    }
+
     private object NoopFlvTapListener : FlvStreamTapListener {
         override fun onSourceReset(bootstrap: FlvTapBootstrap) = Unit
         override fun onFlvHeader(sourceGeneration: Long, headerBytes: ByteArray) = Unit

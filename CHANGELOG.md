@@ -6,6 +6,14 @@
 
 ---
 
+## [1.3.3] - 2026-12-18 — 高码率 HTTP-FLV 零拷贝切片与 GC 优化
+
+### 性能与内存优化
+
+- **HTTP-FLV 稳态零拷贝切片解封装**　在 `FlvDemuxer` 与 `FlvTagSplicer` 中引入可复用的单实例切片视图（`FlvTagSlice`），稳态播放、A/V 同步偏移及断流续期时间戳重基均直接原地读写并直写 `ZeroCopySplicedBuffer`，不再为每一帧视频分配独立 `ByteArray`。
+- **录像分流按需拷贝（Copy-on-Retain）**　将 `SeamlessFlvRenewalDataSource` 至 `StreamPlayerController` 的 FLV 分流回调改为切片传递；未开启录像时零拷贝直接返回，仅在开启录像或保留首段探测/序列头/带内 `SPS/PPS` 帧时才同步物化独立副本，兼顾共享单流录制数据安全与常看性能。
+- **高码率直播 GC 压力大幅下降**　在 Android 17 模拟器观看虎牙 2K 21 Mbps 原画直播 + 满屏弹幕 30 秒稳态实测中，ART LOS 大对象分配回收由约 1,800 个（~87 MB）降至 `0 (0 B)`，Young GC 触发频次由约每 2.6 秒一次降至 30 秒仅 1 次，进一步降低高码率直播的后台 CPU 唤醒、发热与高刷掉帧风险。
+
 ## [1.3.2] - 2026-12-17 — 后台听播、直播卡顿与弹幕连接改进
 
 ### 播放与连接

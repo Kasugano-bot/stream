@@ -22,6 +22,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -1197,5 +1198,158 @@ class FlvTagSplicerTest {
             val tags = assertStrictFlvBinaryFraming(out.toByteArray())
             assertEquals(listOf(0L, 100L, 500L), tags.map { it.timestampMs })
         }
+    }
+
+    private fun makeLargeVideoTag(timestampMs: Long, keyframe: Boolean, ctsMs: Int = 0, payload: ByteArray): ByteArray {
+        val data = ByteArray(5 + payload.size)
+        data[0] = if (keyframe) 0x17.toByte() else 0x27.toByte()
+        data[1] = 0x01
+        data[2] = ((ctsMs ushr 16) and 0xFF).toByte()
+        data[3] = ((ctsMs ushr 8) and 0xFF).toByte()
+        data[4] = (ctsMs and 0xFF).toByte()
+        System.arraycopy(payload, 0, data, 5, payload.size)
+        return makeFlvTag(FlvConstants.TAG_VIDEO, timestampMs, data)
+    }
+
+    private fun makeSimpleAudioTag(timestampMs: Long): ByteArray =
+        makeFlvTag(FlvConstants.TAG_AUDIO, timestampMs, byteArrayOf(0xAF.toByte(), 0x01, 0x21, 0x10))
+
+    @Test
+    fun `FlvDemuxer forEachNextTagSlice reuses single slice across compact cycles and matches nextTag byte-for-byte`() {
+        val stream = ByteArrayOutputStream()
+        stream.write(flvHeader())
+        // Produce > 256 KB of large video frames (each ~48 KB) interleaved with audio so demuxer triggers multiple compact() calls
+        for (i in 0 until 8) {
+            val payload = ByteArray(48 * 1024) { idx -> ((i * 31 + idx) and 0xFF).toByte() }
+            stream.write(makeLargeVideoTag(timestampMs = i * 33L, keyframe = i == 0, payload = payload))
+            stream.write(makeSimpleAudioTag(timestampMs = i * 33L + 5L))
+        }
+        val fullBytes = stream.toByteArray()
+
+        // Reference parse via legacy nextTag()
+        val refDemux = FlvDemuxer()
+        refDemux.push(fullBytes)
+        val refTags = ArrayList<FlvTag>()
+        while (true) {
+            refTags.add(refDemux.nextTag() ?: break)
+        }
+
+        // Zero-copy slice parse fed in uneven 13 KB chunks to exercise buffer growth & compact()
+        val sliceDemux = FlvDemuxer()
+        val captured = ArrayList<Pair<FlvTagSlice, ByteArray>>()
+        var firstSliceInstance: FlvTagSlice? = null
+        var pos = 0
+        while (pos < fullBytes.size) {
+            val len = minOf(13 * 1024, fullBytes.size - pos)
+            sliceDemux.push(fullBytes, pos, len)
+            pos += len
+            sliceDemux.forEachNextTagSlice { slice ->
+                if (firstSliceInstance == null) {
+                    firstSliceInstance = slice
+                } else {
+                    assertSame("FlvDemuxer must reuse a single FlvTagSlice instance", firstSliceInstance, slice)
+                }
+                captured.add(slice to slice.copyRaw())
+            }
+        }
+
+        assertEquals(refTags.size, captured.size)
+        for (i in refTags.indices) {
+            assertArrayEquals("Tag #$i bytes must match nextTag() exactly", refTags[i].raw, captured[i].second)
+        }
+        // After loop exits, reusableSlice must not retain reference to large backing buffer
+        assertEquals(0, firstSliceInstance!!.buffer.size)
+        assertEquals(0, sliceDemux.pendingBytes)
+
+        // Single large push (> 128 KB) directly exercises mid-loop consumeParsedTag() -> compact()
+        val bulkDemux = FlvDemuxer()
+        val bulkCaptured = ArrayList<ByteArray>()
+        bulkDemux.push(fullBytes)
+        bulkDemux.forEachNextTagSlice { slice ->
+            bulkCaptured.add(slice.copyRaw())
+        }
+        assertEquals(refTags.size, bulkCaptured.size)
+        for (i in refTags.indices) {
+            assertArrayEquals("Bulk tag #$i must survive mid-loop compact()", refTags[i].raw, bulkCaptured[i])
+        }
+        assertEquals(0, bulkDemux.pendingBytes)
+    }
+
+    @Test
+    fun `FlvDemuxer forEachNextTagSlice advances readPos and clears buffer ref even if consumer throws`() {
+        val demux = FlvDemuxer()
+        val tag0 = makeLargeVideoTag(timestampMs = 10L, keyframe = true, payload = ByteArray(64) { 0x11 })
+        val tag1 = makeLargeVideoTag(timestampMs = 43L, keyframe = false, payload = ByteArray(64) { 0x22 })
+        demux.push(flvHeader() + tag0 + tag1)
+
+        var seenSlice: FlvTagSlice? = null
+        val thrown = assertThrows(IllegalStateException::class.java) {
+            demux.forEachNextTagSlice { slice ->
+                seenSlice = slice
+                throw IllegalStateException("boom")
+            }
+        }
+        assertEquals("boom", thrown.message)
+
+        assertEquals("Buffer reference must be cleared on exception", 0, seenSlice!!.buffer.size)
+        // Tag 0 was consumed in finally; Tag 1 remains readable cleanly
+        val remaining = demux.nextTag()
+        assertNotNull(remaining)
+        assertArrayEquals(tag1, remaining!!.raw)
+        assertNull(demux.nextTag())
+    }
+
+    @Test
+    fun `FlvTagSplicer onTagSliceEmitted handles large compacting streams, avSync shifts, and continuation rebase cleanly`() {
+        val telemetry = FlvTelemetryCounters()
+        val tappedSnapshots = ArrayList<Pair<Long, ByteArray>>()
+        val splicer = FlvTagSplicer(
+            enableAvSync = true,
+            telemetryCounters = telemetry,
+            onTagSliceEmitted = { buf, off, len, _, tsMs, _, _, _ ->
+                tappedSnapshots.add(tsMs to buf.copyOfRange(off, off + len))
+            }
+        )
+
+        val out = ByteArrayOutputStream()
+        // Segment 0: audio=0ms, video PTS=150ms -> normalizer shifts audio by +150ms, then large 48KB frames trigger compact()
+        val seg0 = ByteArrayOutputStream().apply {
+            write(flvHeader())
+            write(makeSimpleAudioTag(timestampMs = 0L))
+            write(makeLargeVideoTag(timestampMs = 50L, keyframe = true, ctsMs = 100, payload = ByteArray(48 * 1024) { 0x3A }))
+            for (i in 1..6) {
+                write(makeLargeVideoTag(timestampMs = 50L + i * 33L, keyframe = false, payload = ByteArray(48 * 1024) { (0x40 + i).toByte() }))
+                write(makeSimpleAudioTag(timestampMs = i * 33L))
+            }
+        }.toByteArray()
+
+        // Feed in 17 KB slices
+        var pos = 0
+        while (pos < seg0.size) {
+            val len = minOf(17 * 1024, seg0.size - pos)
+            splicer.processChunk(seg0, pos, len, out)
+            pos += len
+        }
+
+        // Continuation segment with timestamp reset to 0 and large keyframe
+        splicer.beginContinuationSegment()
+        val seg1 = flvHeader() +
+            makeLargeVideoTag(timestampMs = 0L, keyframe = true, payload = ByteArray(48 * 1024) { 0x7B }) +
+            makeSimpleAudioTag(timestampMs = 10L)
+        splicer.processChunk(seg1, out = out)
+
+        val parsedOut = assertStrictFlvBinaryFraming(out.toByteArray())
+        assertEquals(parsedOut.size, tappedSnapshots.size)
+        for (i in parsedOut.indices) {
+            assertEquals("Tag #$i timestamp mismatch", parsedOut[i].timestampMs, tappedSnapshots[i].first)
+            assertArrayEquals("Tag #$i bytes must be immutable after subsequent compact/rewrite", parsedOut[i].raw, tappedSnapshots[i].second)
+        }
+        // Verify first audio tag was shifted by +150ms (0 -> 150)
+        assertEquals(150L, tappedSnapshots[0].first)
+        // Verify continuation keyframe was rebased ahead of Segment-0 timeline
+        assertTrue(tappedSnapshots[tappedSnapshots.size - 2].first > 248L)
+        // Verify zero-allocation telemetry counters recorded all 8 video frames
+        assertEquals(8L, telemetry.demuxedVideoFrames.get())
+        assertTrue(telemetry.demuxedMediaBytes.get() >= 8L * 48L * 1024L)
     }
 }

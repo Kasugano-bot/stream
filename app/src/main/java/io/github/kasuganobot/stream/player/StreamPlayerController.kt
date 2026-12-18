@@ -2689,17 +2689,27 @@ class StreamPlayerController internal constructor(
         listener.onFlvHeader(sourceGen, headerBytes)
     }
 
-    private fun onFlvTagFromSplicer(sourceGen: Long, tag: FlvTag) {
+    private fun onFlvTagFromSplicer(
+        sourceGen: Long,
+        buffer: ByteArray,
+        offset: Int,
+        length: Int,
+        type: Int,
+        timestampMs: Long,
+        ptsMs: Long,
+        isKeyframe: Boolean,
+        isSequenceHeader: Boolean
+    ) {
         val listener = activeFlvTapListener ?: return
         if (released || activeCandidateIsHls || mediaSourceGeneration.get() != sourceGen) return
         listener.onFlvTag(
             sourceGeneration = sourceGen,
-            raw = tag.raw,
-            type = tag.type,
-            timestampMs = tag.timestampMs,
-            ptsMs = tag.ptsMs,
-            isKeyframe = tag.isKeyframe,
-            isSequenceHeader = tag.isSequenceHeader
+            raw = buffer.copyOfRange(offset, offset + length),
+            type = type,
+            timestampMs = timestampMs,
+            ptsMs = ptsMs,
+            isKeyframe = isKeyframe,
+            isSequenceHeader = isSequenceHeader
         )
     }
 
