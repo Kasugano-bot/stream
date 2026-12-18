@@ -218,6 +218,7 @@ class DouyinIsolatedChatActivity : Activity() {
 
                 override fun onPageFinished(view: WebView?, url: String?) {
                     if (hasFinishedResult || isFinishing) return
+                    view?.evaluateJavascript(DouyinSilentChatProtocol.NO_MEDIA_JS, null)
                     injectHookAndAttemptSubmit(allowAutoSubmit = true)
                     mainHandler.removeCallbacks(autoSubmitPoller)
                     mainHandler.postDelayed(autoSubmitPoller, AUTO_SUBMIT_POLL_MS)

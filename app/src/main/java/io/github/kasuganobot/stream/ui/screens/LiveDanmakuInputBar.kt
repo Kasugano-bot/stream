@@ -49,6 +49,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -254,6 +255,7 @@ private fun AuthenticatedDanmakuComposer(
     var isSending by remember(room.platform.id, room.roomId) { mutableStateOf(false) }
     var cooldownSec by remember(room.platform.id, room.roomId) { mutableIntStateOf(0) }
     var errorNotice by remember(room.platform.id, room.roomId) { mutableStateOf<String?>(null) }
+    var needsManualVerification by remember(room.platform.id, room.roomId) { mutableStateOf(false) }
 
     LaunchedEffect(cooldownSec) {
         if (cooldownSec > 0) {
@@ -285,24 +287,45 @@ private fun AuthenticatedDanmakuComposer(
             DouyinIsolatedChatActivity.STATUS_SENT -> {
                 draft = ""
                 errorNotice = null
+                needsManualVerification = false
                 cooldownSec = ((capability.cooldownMs + 999L) / 1_000L).toInt().coerceAtLeast(1)
                 bridge.notifyExternalDanmakuSent(sentText, updatedCookie)
-                Toast.makeText(context, "弹幕已通过抖音官方安全通道发出", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "验证通过，弹幕已发出", Toast.LENGTH_SHORT).show()
                 onSentSuccess()
             }
             DouyinIsolatedChatActivity.STATUS_AUTH_EXPIRED -> {
                 val reason = msg.ifBlank { "抖音登录态已失效，请重新登录" }
                 errorNotice = reason
+                needsManualVerification = false
                 bridge.notifyExternalDanmakuAuthExpired(reason)
                 onRequestRelogin()
             }
             DouyinIsolatedChatActivity.STATUS_REJECTED -> {
                 errorNotice = msg.ifBlank { "抖音弹幕发送未通过，请稍后重试" }
+                needsManualVerification = false
             }
             else -> {
                 // Cancelled by user: keep draft intact
             }
         }
+    }
+
+    fun launchManualDouyinVerification() {
+        val text = draft.trim()
+        if (text.isEmpty() || isSending) return
+        isSending = true
+        needsManualVerification = false
+        keyboardController?.hide()
+        val targetWebRid = room.roomId.ifBlank { room.realRoomId }
+        douyinIsolatedLauncher.launch(
+            DouyinIsolatedChatActivity.createIntent(
+                context = context,
+                webRid = targetWebRid,
+                roomTitle = room.streamerName.ifBlank { room.title },
+                cookie = savedCookie,
+                danmakuText = text
+            )
+        )
     }
 
     fun submitDanmaku() {
@@ -313,23 +336,7 @@ private fun AuthenticatedDanmakuComposer(
             return
         }
         errorNotice = null
-
-        if (capability.requiresIsolatedWebView) {
-            isSending = true
-            keyboardController?.hide()
-            val targetWebRid = room.roomId.ifBlank { room.realRoomId }
-            douyinIsolatedLauncher.launch(
-                DouyinIsolatedChatActivity.createIntent(
-                    context = context,
-                    webRid = targetWebRid,
-                    roomTitle = room.streamerName.ifBlank { room.title },
-                    cookie = savedCookie,
-                    danmakuText = text
-                )
-            )
-            return
-        }
-
+        needsManualVerification = false
         isSending = true
         scope.launch {
             try {
@@ -337,6 +344,7 @@ private fun AuthenticatedDanmakuComposer(
                     is DanmakuSendResult.Success -> {
                         draft = ""
                         errorNotice = null
+                        needsManualVerification = false
                         cooldownSec = ((capability.cooldownMs + 999L) / 1_000L).toInt().coerceAtLeast(1)
                         onSentSuccess()
                     }
@@ -354,6 +362,7 @@ private fun AuthenticatedDanmakuComposer(
                     }
                     is DanmakuSendResult.Rejected -> {
                         errorNotice = result.message
+                        needsManualVerification = result.requiresManualVerification && capability.requiresIsolatedWebView
                     }
                     is DanmakuSendResult.Unsupported -> {
                         errorNotice = result.message
@@ -375,14 +384,34 @@ private fun AuthenticatedDanmakuComposer(
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         if (!errorNotice.isNullOrBlank()) {
-            Text(
-                text = errorNotice!!,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.error,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(horizontal = 6.dp)
-            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = errorNotice!!,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                if (needsManualVerification && draft.trim().isNotEmpty()) {
+                    Text(
+                        text = "去验证",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(enabled = !isSending, onClick = ::launchManualDouyinVerification)
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
+            }
         }
 
         val canSubmit = draft.trim().isNotEmpty() && !isSending && cooldownSec == 0
@@ -413,11 +442,7 @@ private fun AuthenticatedDanmakuComposer(
                     Box(modifier = Modifier.weight(1f)) {
                         if (draft.isEmpty()) {
                             Text(
-                                text = if (capability.requiresIsolatedWebView) {
-                                    "发条弹幕（抖音安全通道）..."
-                                } else {
-                                    "发条弹幕互动吧..."
-                                },
+                                text = "发条弹幕互动吧...",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f),
                                 maxLines = 1,
@@ -433,7 +458,10 @@ private fun AuthenticatedDanmakuComposer(
                                 } else {
                                     cleaned
                                 }
-                                if (errorNotice != null) errorNotice = null
+                                if (errorNotice != null) {
+                                    errorNotice = null
+                                    needsManualVerification = false
+                                }
                             },
                             singleLine = true,
                             enabled = !isSending,
@@ -446,6 +474,11 @@ private fun AuthenticatedDanmakuComposer(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .focusRequester(focusRequester)
+                                .onFocusChanged { focusState ->
+                                    if (focusState.isFocused && capability.requiresIsolatedWebView) {
+                                        bridge.prewarmDanmakuSender()
+                                    }
+                                }
                         )
                     }
 
