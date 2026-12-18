@@ -150,8 +150,34 @@ data class DanmakuMessage(
     val colorRgb: Int = 0xFFFFFF,
     val type: DanmakuType = DanmakuType.SCROLL,
     val priceText: String? = null,
-    val timestampMs: Long = System.currentTimeMillis()
+    val timestampMs: Long = System.currentTimeMillis(),
+    val isSelf: Boolean = false
 )
+
+sealed interface DanmakuSendCapability {
+    data class Supported(
+        val maxLength: Int = 40,
+        val cooldownMs: Long = 2_000L,
+        val requiresIsolatedWebView: Boolean = false
+    ) : DanmakuSendCapability
+
+    data class Unsupported(
+        val reason: String
+    ) : DanmakuSendCapability
+}
+
+sealed interface DanmakuSendResult {
+    data class Success(val serverMessageId: String = "") : DanmakuSendResult
+    data class AuthRequired(val message: String = "请先登录该平台账号后再发送弹幕") : DanmakuSendResult
+    data class AuthExpired(val message: String = "登录凭证已过期，请重新登录后再发送弹幕") : DanmakuSendResult
+    data class RateLimited(
+        val message: String = "发言过于频繁，请稍后再试",
+        val retryAfterMs: Long = 3_000L
+    ) : DanmakuSendResult
+    data class Rejected(val message: String) : DanmakuSendResult
+    data class Unsupported(val message: String) : DanmakuSendResult
+    data class NetworkError(val message: String) : DanmakuSendResult
+}
 
 sealed interface DanmakuEvent {
     data object Connected : DanmakuEvent

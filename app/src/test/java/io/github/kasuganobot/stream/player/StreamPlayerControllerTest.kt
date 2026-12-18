@@ -2936,7 +2936,7 @@ class StreamPlayerControllerTest {
 
         try {
             assertEquals(500, StreamPlayerController.LOAD_CONTROL_BUFFER_FOR_PLAYBACK_MS)
-            assertEquals(32 * 1024 * 1024, StreamPlayerController.LOAD_CONTROL_TARGET_BUFFER_BYTES)
+            assertEquals(10 * 1024 * 1024, StreamPlayerController.LOAD_CONTROL_TARGET_BUFFER_BYTES)
 
             controller.playStream(
                 stream = initial,

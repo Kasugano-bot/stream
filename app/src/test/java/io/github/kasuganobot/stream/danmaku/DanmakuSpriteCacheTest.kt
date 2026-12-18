@@ -41,8 +41,8 @@ class DanmakuSpriteCacheTest {
     }
 
     @Test
-    fun byteLruCacheEnforces12MbFootprintAndPromotesHotSpritesOnHit() {
-        assertEquals(12 * 1024 * 1024, DanmakuByteLruCache.MAX_CACHE_BYTES)
+    fun byteLruCacheEnforces4MbFootprintAndPromotesHotSpritesOnHit() {
+        assertEquals(4 * 1024 * 1024, DanmakuByteLruCache.MAX_CACHE_BYTES)
 
         val lru = DanmakuByteLruCache<DanmakuSpriteKey, FakeImageBitmap>(
             maxBytes = DanmakuByteLruCache.MAX_CACHE_BYTES,
@@ -52,7 +52,7 @@ class DanmakuSpriteCacheTest {
         )
 
         // Each 512 x 128 ARGB_8888 sprite occupies 512 * 128 * 4 = 262,144 bytes (256 KB).
-        // 12 MB (12,582,912 bytes) holds at most 48 such sprites simultaneously.
+        // 4 MB (4,194,304 bytes) holds at most 16 such sprites simultaneously.
         val hotKey = DanmakuSpriteKey.of("666666", 0xFFFFFF)
         val hotSprite = FakeImageBitmap(width = 512, height = 128, tag = "hot-666666")
         lru.put(hotKey, hotSprite)
@@ -66,15 +66,15 @@ class DanmakuSpriteCacheTest {
             val key = DanmakuSpriteKey.of("弹幕-$i", 0xFFFFFF)
             lru.put(key, FakeImageBitmap(width = 512, height = 128, tag = "item-$i"))
             assertTrue(
-                "Cache footprint (${lru.currentBytes}) must never exceed 12 MB",
+                "Cache footprint (${lru.currentBytes}) must never exceed 4 MB",
                 lru.currentBytes <= DanmakuByteLruCache.MAX_CACHE_BYTES
             )
         }
 
-        // 61 unique 256 KB sprites inserted into 12 MB (48-slot capacity) -> 13 eldest evicted
-        assertEquals(48, lru.size)
-        assertEquals(12 * 1024 * 1024, lru.currentBytes)
-        assertEquals(13, lru.evictionCount)
+        // 61 unique 256 KB sprites inserted into 4 MB (16-slot capacity) -> 45 eldest evicted
+        assertEquals(16, lru.size)
+        assertEquals(4 * 1024 * 1024, lru.currentBytes)
+        assertEquals(45, lru.evictionCount)
 
         // Frequently hit "666666" sprite must remain resident, while untouched early items evicted
         assertSame(hotSprite, lru[hotKey])

@@ -1,0 +1,43 @@
+# PureStream Baseline Profile (AOT compilation hints)
+# Trades slightly larger on-disk .oat storage for lower runtime private-dirty JIT RAM
+# and fewer JIT compiler thread wakeups during cold start and high-bitrate live playback.
+
+HSPLio/github/kasuganobot/stream/PureStreamApp;->**(**)**
+HSPLio/github/kasuganobot/stream/MainActivity;->**(**)**
+HSPLio/github/kasuganobot/stream/di/RealStreamUiBridge;->**(**)**
+HSPLio/github/kasuganobot/stream/di/UiFeedCacheCoordinator;->**(**)**
+HSPLio/github/kasuganobot/stream/di/PlatformSessionCoordinator;->**(**)**
+HSPLio/github/kasuganobot/stream/player/StreamPlayerController;->**(**)**
+HSPLio/github/kasuganobot/stream/player/SeamlessFlvRenewalDataSource;->**(**)**
+HSPLio/github/kasuganobot/stream/player/FlvDemuxer;->**(**)**
+HSPLio/github/kasuganobot/stream/player/FlvTagSplicer;->**(**)**
+HSPLio/github/kasuganobot/stream/player/HevcFlvExtractor;->**(**)**
+HSPLio/github/kasuganobot/stream/player/HlsStreamTapHub;->**(**)**
+HSPLio/github/kasuganobot/stream/player/LiveVideoSurfaceKt;->**(**)**
+HSPLio/github/kasuganobot/stream/danmaku/DanmakuStageKt;->**(**)**
+HSPLio/github/kasuganobot/stream/danmaku/DanmakuLaneAllocator;->**(**)**
+HSPLio/github/kasuganobot/stream/danmaku/DanmakuSpriteCache;->**(**)**
+HSPLio/github/kasuganobot/stream/danmaku/DanmakuByteLruCache;->**(**)**
+HSPLio/github/kasuganobot/stream/core/network/NetworkClientFactory;->**(**)**
+HSPLio/github/kasuganobot/stream/core/proto/ProtoWireCodec;->**(**)**
+HSPLio/github/kasuganobot/stream/core/log/RollingFileLogger;->**(**)**
+HSPLio/github/kasuganobot/stream/core/log/LogSanitizer;->**(**)**
+HSPLio/github/kasuganobot/stream/ui/PureStreamRootAppKt;->**(**)**
+HSPLio/github/kasuganobot/stream/ui/screens/LiveRoomScreenKt;->**(**)**
+HSPLio/github/kasuganobot/stream/ui/screens/LiveDanmakuInputBarKt;->**(**)**
+HSPLio/github/kasuganobot/stream/ui/screens/ExploreScreenKt;->**(**)**
+HSPLio/github/kasuganobot/stream/ui/components/PureStreamComponentsKt;->**(**)**
+Lio/github/kasuganobot/stream/core/model/**;
+Lio/github/kasuganobot/stream/core/platform/**;
+Lio/github/kasuganobot/stream/platform/bilibili/**;
+Lio/github/kasuganobot/stream/platform/huya/**;
+Lio/github/kasuganobot/stream/platform/douyu/**;
+Lio/github/kasuganobot/stream/platform/douyin/**;
+Lio/github/kasuganobot/stream/platform/kuaishou/**;
+Lio/github/kasuganobot/stream/platform/twitch/**;
+Lio/github/kasuganobot/stream/platform/kick/**;
+Landroidx/media3/exoplayer/**;
+Landroidx/compose/runtime/**;
+Landroidx/compose/ui/**;
+Lokhttp3/**;
+Lcoil3/**;

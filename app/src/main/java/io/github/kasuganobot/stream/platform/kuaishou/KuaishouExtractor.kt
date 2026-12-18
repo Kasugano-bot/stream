@@ -1,6 +1,8 @@
 package io.github.kasuganobot.stream.platform.kuaishou
 
 import io.github.kasuganobot.stream.core.log.LogSanitizer
+import io.github.kasuganobot.stream.core.model.DanmakuSendCapability
+import io.github.kasuganobot.stream.core.model.DanmakuSendResult
 import io.github.kasuganobot.stream.core.model.LiveCategory
 import io.github.kasuganobot.stream.core.model.LiveCategoryGroup
 import io.github.kasuganobot.stream.core.model.LiveRoom
@@ -473,6 +475,124 @@ class KuaishouExtractor internal constructor(
             httpClient = httpClient,
             authStore = authStore
         )
+
+    override val danmakuSendCapability: DanmakuSendCapability =
+        DanmakuSendCapability.Supported(
+            maxLength = 50,
+            cooldownMs = 2_000L
+        )
+
+    override suspend fun sendDanmaku(room: LiveRoom, content: String): DanmakuSendResult {
+        val trimmed = content.trim()
+        if (trimmed.isEmpty()) {
+            return DanmakuSendResult.Rejected("弹幕内容不能为空")
+        }
+        var rawCookie = authStore?.getCookie(Platform.KUAISHOU).orEmpty()
+        var sanitizedCookie = KuaishouCookieHelper.sanitizeCookieHeader(rawCookie)
+        if (!KuaishouCookieHelper.hasAuthenticatedToken(sanitizedCookie)) {
+            return DanmakuSendResult.AuthRequired("请先登录快手账号后再发送弹幕")
+        }
+        // If only passToken is stored without live web_st, run existing 2-hop STS renewal once.
+        if (!KuaishouCookieHelper.hasLiveWebSt(sanitizedCookie)) {
+            val check = runCatchingSuspend {
+                inspectAndRenewSession(sanitizedCookie, allowRenewal = true)
+            }.getOrNull()
+            if (check is PlatformSessionCheckResult.Valid && !check.updatedCookie.isNullOrBlank()) {
+                authStore?.updateCookieIfMatch(Platform.KUAISHOU, rawCookie, check.updatedCookie)
+                rawCookie = check.updatedCookie
+                sanitizedCookie = KuaishouCookieHelper.sanitizeCookieHeader(rawCookie)
+            } else if (check is PlatformSessionCheckResult.Expired) {
+                authStore?.notifyAuthAnomaly(Platform.KUAISHOU, rawCookie, "ks_send_danmaku_expired")
+                return DanmakuSendResult.AuthExpired(check.reason)
+            }
+        }
+
+        val roomIdForReferer = room.realRoomId.ifBlank { room.roomId }.trim()
+        val liveStreamId = room.extraData["liveStreamId"]?.trim().orEmpty().ifEmpty {
+            runCatchingSuspend { resolveLiveStreamId(roomIdForReferer) }.getOrDefault("").trim()
+        }
+        if (liveStreamId.isEmpty()) {
+            return DanmakuSendResult.Rejected("当前快手直播间未开播或未能获取 liveStreamId")
+        }
+
+        val payload = buildJsonObject {
+            put("liveStreamId", liveStreamId)
+            put("content", trimmed)
+            put("color", "")
+        }.toString()
+        val kww = KuaishouCookieHelper.getCookieValue(sanitizedCookie, "kwfv1")
+            ?: KuaishouCookieHelper.getCookieValue(sanitizedCookie, "kww")
+            ?: ""
+        val endpoint = "${liveBaseUrl.trimEnd('/')}/live_api/liveroom/sendComment"
+
+        return try {
+            val (httpCode, responseBody) = withContext(Dispatchers.IO) {
+                val reqBuilder = Request.Builder()
+                    .url(endpoint)
+                    .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                    .header("User-Agent", KuaishouCookieHelper.KUAISHOU_DESKTOP_UA)
+                    .header("Accept", "application/json, text/plain, */*")
+                    .header("Accept-Language", KuaishouCookieHelper.ACCEPT_LANGUAGE_ZH)
+                    .header("Origin", liveBaseUrl.trimEnd('/'))
+                    .header("Referer", "${liveBaseUrl.trimEnd('/')}/u/$roomIdForReferer")
+                    .header("Cookie", sanitizedCookie)
+                if (kww.isNotBlank()) {
+                    reqBuilder.header("Kww", kww)
+                }
+                httpClient.newCall(reqBuilder.build()).useCancellable { resp ->
+                    resp.code to resp.body.readUtf8Limited(MAX_API_JSON_BYTES, "快手发弹幕响应")
+                }
+            }
+            if (httpCode == 401 || httpCode == 403) {
+                authStore?.notifyAuthAnomaly(Platform.KUAISHOU, rawCookie, "ks_send_danmaku_http_$httpCode")
+                return DanmakuSendResult.AuthExpired("快手登录状态已失效，请重新登录")
+            }
+            if (httpCode !in 200..299) {
+                return DanmakuSendResult.NetworkError("发送失败 (HTTP $httpCode)")
+            }
+            parseSendCommentResponse(responseBody, rawCookie)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            DanmakuSendResult.NetworkError("发送失败: ${t.message ?: "网络异常"}")
+        }
+    }
+
+    internal fun parseSendCommentResponse(bodyText: String, rawCookie: String): DanmakuSendResult {
+        val root = runCatching {
+            KuaishouInitialStateParser.lenientJson.parseToJsonElement(bodyText) as? JsonObject
+        }.getOrNull()
+            ?: return DanmakuSendResult.NetworkError("快手发送响应格式异常")
+        val data = root.objectOrNull("data")
+        val result = data?.intOrNull("result") ?: root.intOrNull("result") ?: -1
+        val errorMsg = data?.stringOrEmpty("error_msg")
+            ?.ifBlank { data.stringOrEmpty("message") }
+            ?.ifBlank { root.stringOrEmpty("error_msg") }
+            ?.ifBlank { root.stringOrEmpty("message") }
+            .orEmpty()
+            .trim()
+
+        return when (result) {
+            1 -> DanmakuSendResult.Success(
+                serverMessageId = data?.stringOrEmpty("commentId").orEmpty()
+            )
+            2 -> DanmakuSendResult.RateLimited(
+                message = errorMsg.ifBlank { "发言过快，请稍后再试" },
+                retryAfterMs = 3_000L
+            )
+            601, 109, 10000 -> {
+                authStore?.notifyAuthAnomaly(Platform.KUAISHOU, rawCookie, "ks_send_danmaku_$result")
+                DanmakuSendResult.AuthExpired(
+                    errorMsg.ifBlank { "快手登录状态已失效，请重新登录" }
+                )
+            }
+            671, 677 -> DanmakuSendResult.Rejected(errorMsg.ifBlank { "主播当前未开播" })
+            400002 -> DanmakuSendResult.Rejected(errorMsg.ifBlank { "触发快手安全验证，请稍后重试" })
+            else -> DanmakuSendResult.Rejected(
+                errorMsg.ifBlank { "快手弹幕发送失败 (result=$result)" }
+            )
+        }
+    }
 
     override suspend fun createQrLoginSession(): Result<QrLoginSession> =
         qrLoginClient.createQrLoginSession()
@@ -2261,11 +2381,11 @@ class KuaishouExtractor internal constructor(
         private const val CARD_CACHE_TTL_MS = 5 * 60 * 1000L
         private const val SSR_SNAPSHOT_TTL_MS = 5_000L
 
-        private const val MAX_CARD_CACHE_ENTRIES = 256
-        private const val MAX_SSR_SNAPSHOT_CACHE_ENTRIES = 32
-        private const val MAX_CATEGORY_PAGINATION_STATES = 32
-        private const val MAX_SEARCH_CURSOR_ENTRIES = 64
-        private const val MAX_SHORT_LINK_CACHE_ENTRIES = 128
+        private const val MAX_CARD_CACHE_ENTRIES = 128
+        private const val MAX_SSR_SNAPSHOT_CACHE_ENTRIES = 16
+        private const val MAX_CATEGORY_PAGINATION_STATES = 16
+        private const val MAX_SEARCH_CURSOR_ENTRIES = 32
+        private const val MAX_SHORT_LINK_CACHE_ENTRIES = 64
         private const val MAX_SHORT_LINK_REDIRECT_HOPS = 4
 
         private const val MAX_API_JSON_BYTES = 4 * 1024 * 1024

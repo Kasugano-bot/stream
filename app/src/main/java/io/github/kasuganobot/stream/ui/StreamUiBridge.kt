@@ -17,6 +17,8 @@ import io.github.kasuganobot.stream.core.model.AppPreferences
 import io.github.kasuganobot.stream.core.model.BackupPreview
 import io.github.kasuganobot.stream.core.model.DanmakuConfig
 import io.github.kasuganobot.stream.core.model.DanmakuMessage
+import io.github.kasuganobot.stream.core.model.DanmakuSendCapability
+import io.github.kasuganobot.stream.core.model.DanmakuSendResult
 import io.github.kasuganobot.stream.core.model.DecodeMode
 import io.github.kasuganobot.stream.core.model.DirectRoomTarget
 import io.github.kasuganobot.stream.core.model.LiveCategory
@@ -326,6 +328,20 @@ interface StreamUiBridge {
     fun setSleepTimer(minutes: Int?)
     fun toggleRecording()
     fun enterPictureInPicture()
+
+    // --- Authenticated Live Danmaku Sending ---
+    fun danmakuSendCapability(platform: Platform): DanmakuSendCapability =
+        if (platform.supportsAccountLogin) {
+            DanmakuSendCapability.Supported(requiresIsolatedWebView = platform == Platform.DOUYIN)
+        } else {
+            DanmakuSendCapability.Unsupported("${platform.displayName} 暂不支持发送弹幕")
+        }
+
+    suspend fun sendLiveDanmaku(content: String): DanmakuSendResult =
+        DanmakuSendResult.Unsupported("当前模式暂不支持发送弹幕")
+
+    fun notifyExternalDanmakuSent(content: String, updatedCookie: String? = null) {}
+    fun notifyExternalDanmakuAuthExpired(reason: String) {}
 
     // --- App Lifecycle & Adaptive LTPO / Memory Trim Callbacks ---
     fun onAppForegrounded() {}

@@ -122,6 +122,7 @@ class FlvDemuxer {
         headerDone = false
         headerBytes = FlvTagSlice.EMPTY_BYTES
         clearSliceBufferRef()
+        shrinkIfOversized()
     }
 
     fun releaseStorage() {
@@ -264,6 +265,7 @@ class FlvDemuxer {
             if (readPos == writePos) {
                 readPos = 0
                 writePos = 0
+                shrinkIfOversized()
             } else if (readPos >= 64 * 1024 && readPos >= writePos / 2) {
                 compact()
             }
@@ -339,9 +341,20 @@ class FlvDemuxer {
         }
         readPos = 0
         writePos = unread
+        if (unread == 0) {
+            shrinkIfOversized()
+        }
+    }
+
+    private fun shrinkIfOversized() {
+        if (readPos == 0 && writePos == 0 && buffer.size > HIGH_WATERMARK_SHRINK_THRESHOLD_BYTES) {
+            buffer = ByteArray(INITIAL_BUFFER_BYTES)
+        }
     }
 
     companion object {
+        private const val INITIAL_BUFFER_BYTES = 64 * 1024
+        private const val HIGH_WATERMARK_SHRINK_THRESHOLD_BYTES = 256 * 1024
         private fun readUint32Be(b: ByteArray, off: Int): Long {
             return (((b[off].toLong() and 0xFF) shl 24) or
                 ((b[off + 1].toLong() and 0xFF) shl 16) or

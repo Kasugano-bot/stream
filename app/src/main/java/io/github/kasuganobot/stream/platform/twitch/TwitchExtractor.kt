@@ -1204,8 +1204,8 @@ class TwitchExtractor(
         private const val SEARCH_PAGE_SIZE = 20
 
         private const val CATEGORIES_CACHE_TTL_MS = 10 * 60 * 1_000L
-        private const val MAX_CACHED_PAGES = 64
-        private const val MAX_CACHED_CATEGORY_SLUGS = 32
+        private const val MAX_CACHED_PAGES = 16
+        private const val MAX_CACHED_CATEGORY_SLUGS = 8
         private const val MAX_COLD_PAGE_WALK = 5
 
         private const val DEVICE_ID_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz"

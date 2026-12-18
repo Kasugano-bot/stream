@@ -2,12 +2,15 @@ package io.github.kasuganobot.stream.platform.huya
 
 import io.github.kasuganobot.stream.core.model.DanmakuEvent
 import io.github.kasuganobot.stream.core.model.DanmakuMessage
+import io.github.kasuganobot.stream.core.model.DanmakuSendResult
 import io.github.kasuganobot.stream.core.model.DanmakuType
 import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
-import io.github.kasuganobot.stream.core.platform.DanmakuClient
+import io.github.kasuganobot.stream.core.platform.DanmakuSendCapableClient
+import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -20,6 +23,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -27,7 +31,9 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
 import okio.ByteString.Companion.toByteString
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -43,19 +49,22 @@ class HuyaDanmakuClient internal constructor(
     private val wsUrl: String = WS_DANMAKU_URL,
     private val heartbeatIntervalMs: Long = DEFAULT_HEARTBEAT_INTERVAL_MS,
     private val baseReconnectDelayMs: Long = DEFAULT_RECONNECT_BASE_DELAY_MS,
-    private val roomResolver: (suspend (String) -> HuyaExtractor.HuyaRoomSnapshot)? = null
-) : DanmakuClient {
+    private val roomResolver: (suspend (String) -> HuyaExtractor.HuyaRoomSnapshot)? = null,
+    private val authStore: PlatformAuthStore? = null
+) : DanmakuSendCapableClient {
 
     constructor(
         room: LiveRoom,
-        httpClient: OkHttpClient = NetworkClientFactory.apiClient
+        httpClient: OkHttpClient = NetworkClientFactory.apiClient,
+        authStore: PlatformAuthStore? = null
     ) : this(
         room = room,
         httpClient = httpClient,
         wsUrl = WS_DANMAKU_URL,
         heartbeatIntervalMs = DEFAULT_HEARTBEAT_INTERVAL_MS,
         baseReconnectDelayMs = DEFAULT_RECONNECT_BASE_DELAY_MS,
-        roomResolver = { roomId -> HuyaExtractor(httpClient = httpClient).fetchRoomSnapshot(roomId) }
+        roomResolver = { roomId -> HuyaExtractor(authStore = authStore, httpClient = httpClient).fetchRoomSnapshot(roomId) },
+        authStore = authStore
     )
 
     private var scope: CoroutineScope? = null
@@ -71,10 +80,22 @@ class HuyaDanmakuClient internal constructor(
 
     private var activeWebSocket: WebSocket? = null
     private var activeListener: WebSocketListener? = null
+    private var activeSubIds: SubscriptionIds? = null
     private var connectJob: Job? = null
     private var heartbeatJob: Job? = null
     private var reconnectJob: Job? = null
     private var reconnectAttempt: Int = 0
+    private val pendingWupRequests = ConcurrentHashMap<Int, CompletableDeferred<HuyaTarsCodec.TupDecodedPacket>>()
+    private val wupRequestIdGenerator = AtomicInteger(100)
+
+    private fun failPendingWupRequests() {
+        val iterator = pendingWupRequests.entries.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            iterator.remove()
+            entry.value.cancel()
+        }
+    }
 
     internal val isScopeActiveForTest: Boolean
         get() = synchronized(lock) { scope?.isActive == true }
@@ -102,11 +123,13 @@ class HuyaDanmakuClient internal constructor(
             reconnectJob?.cancel()
             reconnectJob = null
             activeListener = null
+            activeSubIds = null
             socketToClose = activeWebSocket
             activeWebSocket = null
             oldScope = scope
             scope = null
         }
+        failPendingWupRequests()
         try {
             socketToClose?.close(1000, "Client disconnect")
         } catch (_: Throwable) {
@@ -195,6 +218,13 @@ class HuyaDanmakuClient internal constructor(
         val groupTopicReg = encodeTopicGroupRegisterCommand(
             lChannelId = ids.lChannelId
         ).toByteString()
+        val rawCookie = authStore?.getCookie(Platform.HUYA).orEmpty()
+        val sanitizedCookie = HuyaCookieHelper.sanitizeCookieHeader(rawCookie)
+        val liveLaunchCmd = if (HuyaCookieHelper.hasAuthenticatedToken(sanitizedCookie)) {
+            encodeLiveLaunchCommand(cookie = sanitizedCookie).toByteString()
+        } else {
+            null
+        }
 
         val listener = object : WebSocketListener() {
             private val recentChatWindow = LinkedHashMap<String, Long>(128, 0.75f, true)
@@ -236,6 +266,10 @@ class HuyaDanmakuClient internal constructor(
                     webSocket.close(1000, "Stale socket")
                     return
                 }
+                synchronized(lock) {
+                    activeSubIds = ids
+                }
+                liveLaunchCmd?.let { webSocket.send(it) }
                 webSocket.send(userInfoReg)
                 webSocket.send(groupTopicReg)
                 _events.tryEmit(DanmakuEvent.Connected)
@@ -250,7 +284,12 @@ class HuyaDanmakuClient internal constructor(
                     running.get() && (webSocket === activeWebSocket || (activeWebSocket == null && activeListener === this))
                 }
                 if (!isCurrent) return
-                val parsedEvents = decodeIncomingFrame(bytes.toByteArray())
+                val rawBytes = bytes.toByteArray()
+                decodeWupResponseFrame(rawBytes)?.let { decoded ->
+                    pendingWupRequests.remove(decoded.requestId)?.complete(decoded)
+                    return
+                }
+                val parsedEvents = decodeIncomingFrame(rawBytes)
                 for (ev in parsedEvents) {
                     if (ev is DanmakuEvent.Message && !shouldEmitChatMessage(ev)) {
                         continue
@@ -273,6 +312,7 @@ class HuyaDanmakuClient internal constructor(
                     heartbeatJob = null
                     running.get()
                 }
+                failPendingWupRequests()
                 if (shouldReconnect) {
                     _events.tryEmit(DanmakuEvent.Disconnected)
                     scheduleReconnect()
@@ -289,6 +329,7 @@ class HuyaDanmakuClient internal constructor(
                     heartbeatJob = null
                     running.get()
                 }
+                failPendingWupRequests()
                 if (shouldReconnect) {
                     _events.tryEmit(
                         DanmakuEvent.Error("虎牙弹幕连接异常: ${t.message ?: t::class.simpleName}")
@@ -353,6 +394,72 @@ class HuyaDanmakuClient internal constructor(
         }
     }
 
+    override suspend fun sendDanmakuMessage(content: String): DanmakuSendResult {
+        val trimmed = content.trim()
+        if (trimmed.isEmpty()) {
+            return DanmakuSendResult.Rejected("弹幕内容不能为空")
+        }
+        val rawCookie = authStore?.getCookie(Platform.HUYA).orEmpty()
+        val sanitizedCookie = HuyaCookieHelper.sanitizeCookieHeader(rawCookie)
+        if (!HuyaCookieHelper.hasAuthenticatedToken(sanitizedCookie)) {
+            return DanmakuSendResult.AuthRequired("请先登录虎牙账号后再发送弹幕")
+        }
+        val loginUid = HuyaCookieHelper.extractLoginUid(sanitizedCookie)
+        if (loginUid <= 0L) {
+            return DanmakuSendResult.AuthRequired("当前虎牙凭证缺少用户 UID (yyuid/udb_uid)，请重新登录")
+        }
+        val guid = HuyaCookieHelper.extractGuid(sanitizedCookie).ifBlank {
+            NetworkClientFactory.md5Hex("purestream-huya-$loginUid")
+        }
+
+        val (ws, ids) = synchronized(lock) { activeWebSocket to activeSubIds }
+        if (ws == null || ids == null) {
+            return DanmakuSendResult.NetworkError("虎牙弹幕通道尚未连接，请稍后重试")
+        }
+
+        val reqId = wupRequestIdGenerator.incrementAndGet()
+        val frameBytes = encodeSendMessageWsCommand(
+            loginUid = loginUid,
+            guid = guid,
+            cookie = sanitizedCookie,
+            lChannelId = ids.lChannelId,
+            lSubChannelId = ids.lSubChannelId,
+            presenterUid = ids.lChannelId,
+            content = trimmed,
+            requestId = reqId
+        )
+
+        val deferred = CompletableDeferred<HuyaTarsCodec.TupDecodedPacket>()
+        pendingWupRequests[reqId] = deferred
+        return try {
+            val enqueued = ws.send(frameBytes.toByteString())
+            if (!enqueued) {
+                pendingWupRequests.remove(reqId)
+                return DanmakuSendResult.NetworkError("虎牙弹幕连接已断开，请稍后重试")
+            }
+            val response = withTimeoutOrNull(WUP_SEND_RESPONSE_TIMEOUT_MS) {
+                deferred.await()
+            }
+            if (response == null) {
+                DanmakuSendResult.NetworkError("虎牙弹幕发送超时，请稍后确认")
+            } else {
+                parseSendMessageWupResponse(
+                    decoded = response,
+                    rawCookie = rawCookie,
+                    authStore = authStore
+                )
+            }
+        } catch (ce: CancellationException) {
+            if (!running.get()) {
+                DanmakuSendResult.NetworkError("虎牙弹幕连接已关闭")
+            } else {
+                throw ce
+            }
+        } finally {
+            pendingWupRequests.remove(reqId)
+        }
+    }
+
     private data class SubscriptionIds(
         val lChannelId: Long,
         val lSubChannelId: Long,
@@ -367,10 +474,15 @@ class HuyaDanmakuClient internal constructor(
         private const val MAX_RECONNECT_BACKOFF_MS = 30_000L
 
         const val CMD_REGISTER_USER_INFO = 1
+        const val CMD_WUP_REQ = 3
         const val CMD_WUP_HEARTBEAT = 3
+        const val CMD_WUP_RSP = 4
         const val CMD_S2C_MSG_PUSH = 7
         const val CMD_REGISTER_GROUP = 16
         const val CMD_S2C_MSG_PUSH_V2 = 22
+
+        private const val HUYA_WS_UA = "webh5&2405291544&websocket"
+        private const val WUP_SEND_RESPONSE_TIMEOUT_MS = 6_000L
 
         const val URI_MESSAGE_NOTICE = 1400L
         const val URI_ONLINE_POPULARITY = 8006L
@@ -432,6 +544,204 @@ class HuyaDanmakuClient internal constructor(
                 cmd.writeInt(0, CMD_REGISTER_GROUP)
                 cmd.writeBytes(1, regGroupReq)
             }
+        }
+
+        internal fun encodeLiveLaunchCommand(
+            cookie: String,
+            requestId: Int = 1
+        ): ByteArray {
+            val tReqBytes = HuyaTarsCodec.buildStructPayload(tag = 0) { req ->
+                req.writeStruct(0) { userId ->
+                    userId.writeLong(0, HuyaCookieHelper.extractLoginUid(cookie))
+                    userId.writeString(1, HuyaCookieHelper.extractGuid(cookie))
+                    userId.writeString(2, "")
+                    userId.writeString(3, HUYA_WS_UA)
+                    userId.writeString(4, cookie)
+                    userId.writeInt(5, 0)
+                    userId.writeString(6, "chrome")
+                    userId.writeString(7, "")
+                }
+                req.writeStruct(1) { liveUb ->
+                    liveUb.writeInt(0, 1) // eSource = WEB_HUYA
+                }
+                req.writeBoolean(2, true) // bSupportDomain
+            }
+            val wupBytes = HuyaTarsCodec.encodeTup3Request(
+                servantName = "liveui",
+                funcName = "doLaunch",
+                attributes = mapOf("tReq" to tReqBytes),
+                requestId = requestId
+            )
+            return HuyaTarsCodec.buildBytes { cmd ->
+                cmd.writeInt(0, CMD_WUP_REQ)
+                cmd.writeBytes(1, wupBytes)
+            }
+        }
+
+        /**
+         * Encodes a TUP3 `liveui.sendMessage` (`SendMessageReq`) binary WUP payload.
+         */
+        internal fun encodeSendMessageWupBytes(
+            loginUid: Long,
+            guid: String,
+            cookie: String,
+            lChannelId: Long,
+            lSubChannelId: Long,
+            presenterUid: Long,
+            content: String,
+            requestId: Int = 1
+        ): ByteArray {
+            val tReqBytes = HuyaTarsCodec.buildStructPayload(tag = 0) { req ->
+                req.writeStruct(0) { userId ->
+                    userId.writeLong(0, loginUid) // lUid
+                    userId.writeString(1, guid) // sGuid
+                    userId.writeString(2, "") // sToken
+                    userId.writeString(3, HUYA_WS_UA) // sHuYaUA
+                    userId.writeString(4, cookie) // sCookie
+                    userId.writeInt(5, 0) // iTokenType
+                    userId.writeString(6, "chrome") // sDeviceInfo
+                    userId.writeString(7, "") // sQIMEI
+                }
+                req.writeLong(1, lChannelId) // lTid
+                req.writeLong(2, lSubChannelId) // lSid
+                req.writeString(3, content) // sContent
+                req.writeInt(4, 0) // iShowMode
+                req.writeStruct(5) { format ->
+                    format.writeInt(0, -1) // iFontColor
+                    format.writeInt(1, 4) // iFontSize
+                    format.writeInt(2, 0) // iPopupStyle
+                    format.writeInt(3, -1) // iNickNameFontColor
+                    format.writeInt(4, -1) // iDarkFontColor
+                    format.writeInt(5, -1) // iDarkNickNameFontColor
+                }
+                req.writeStruct(6) { bullet ->
+                    bullet.writeInt(0, -1) // iFontColor
+                    bullet.writeInt(1, 4) // iFontSize
+                    bullet.writeInt(2, 0) // iTextSpeed
+                    bullet.writeInt(3, 1) // iTransitionType
+                    bullet.writeInt(4, 0) // iPopupStyle
+                    bullet.writeStruct(5) { border ->
+                        border.writeInt(0, 0)
+                        border.writeInt(1, 0)
+                        border.writeInt(2, -1)
+                        border.writeInt(3, 100)
+                        border.writeInt(4, -1)
+                        border.writeInt(5, 100)
+                        border.writeString(6, "")
+                        border.writeInt(7, -1)
+                        border.writeInt(8, -1)
+                    }
+                    bullet.writeList(6, listOf(0)) { w, tag, v -> w.writeInt(tag, v) }
+                    bullet.writeInt(7, 0) // iAvatarFlag
+                    bullet.writeInt(8, -1) // iAvatarTerminalFlag
+                }
+                req.writeList(7, emptyList<Unit>()) { _, _, _ -> } // vAtSomeone
+                req.writeLong(8, presenterUid) // lPid
+                req.writeList(9, emptyList<Unit>()) { _, _, _ -> } // vTagInfo
+                req.writeStruct(10) { sence ->
+                    sence.writeInt(0, 0)
+                    sence.writeLong(1, 0L)
+                    sence.writeLong(2, 0L)
+                }
+                req.writeInt(11, 0) // iMessageMode
+            }
+            return HuyaTarsCodec.encodeTup3Request(
+                servantName = "liveui",
+                funcName = "sendMessage",
+                attributes = mapOf("tReq" to tReqBytes),
+                requestId = requestId
+            )
+        }
+
+        internal fun encodeSendMessageWsCommand(
+            loginUid: Long,
+            guid: String,
+            cookie: String,
+            lChannelId: Long,
+            lSubChannelId: Long,
+            presenterUid: Long,
+            content: String,
+            requestId: Int = 1
+        ): ByteArray {
+            val wupBytes = encodeSendMessageWupBytes(
+                loginUid = loginUid,
+                guid = guid,
+                cookie = cookie,
+                lChannelId = lChannelId,
+                lSubChannelId = lSubChannelId,
+                presenterUid = presenterUid,
+                content = content,
+                requestId = requestId
+            )
+            return HuyaTarsCodec.buildBytes { cmd ->
+                cmd.writeInt(0, CMD_WUP_REQ)
+                cmd.writeBytes(1, wupBytes)
+            }
+        }
+
+        internal fun decodeWupResponseFrame(data: ByteArray): HuyaTarsCodec.TupDecodedPacket? {
+            if (data.isEmpty()) return null
+            return runCatching {
+                val outer = HuyaTarsCodec.Reader(data)
+                if (outer.readInt(0, -1) != CMD_WUP_RSP) return null
+                val vData = outer.readBytes(1) ?: return null
+                if (vData.size < 4) return null
+                HuyaTarsCodec.decodeTupPacket(vData)
+            }.getOrNull()
+        }
+
+        internal fun parseSendMessageWupResponse(
+            decoded: HuyaTarsCodec.TupDecodedPacket,
+            rawCookie: String,
+            authStore: PlatformAuthStore?
+        ): DanmakuSendResult {
+            if (decoded.retCode != 0) {
+                val desc = decoded.resultDesc.trim()
+                return DanmakuSendResult.Rejected(
+                    desc.ifBlank { "虎牙弹幕发送失败 (ret=${decoded.retCode})" }
+                )
+            }
+            val tRspBytes = decoded.attributes["tRsp"]
+                ?: decoded.attributes["SendMessageRsp"]
+                ?: return DanmakuSendResult.Success()
+
+            var status = 0
+            var toast = ""
+            runCatching {
+                val parsed = HuyaTarsCodec.Reader(tRspBytes).readStruct(0) { r ->
+                    val st = r.readInt(0, 0)
+                    val msg = r.readString(1, "").ifBlank { r.readString(2, "") }.trim()
+                    st to msg
+                } ?: run {
+                    val r = HuyaTarsCodec.Reader(tRspBytes)
+                    val st = r.readInt(0, 0)
+                    val msg = r.readString(1, "").ifBlank { r.readString(2, "") }.trim()
+                    st to msg
+                }
+                status = parsed.first
+                toast = parsed.second
+            }
+
+            if (status == 0) {
+                return DanmakuSendResult.Success()
+            }
+            val lowerToast = toast.lowercase()
+            if (status == -1 || status == 1001 || status == 401 ||
+                toast.contains("登录") || lowerToast.contains("login") || lowerToast.contains("cookie")
+            ) {
+                if (rawCookie.isNotBlank()) {
+                    authStore?.notifyAuthAnomaly(Platform.HUYA, rawCookie, "huya_send_danmaku_$status")
+                }
+                return DanmakuSendResult.AuthExpired(
+                    toast.ifBlank { "虎牙登录状态已失效，请重新登录" }
+                )
+            }
+            if (toast.contains("频繁") || toast.contains("过快") || toast.contains("稍后")) {
+                return DanmakuSendResult.RateLimited(toast)
+            }
+            return DanmakuSendResult.Rejected(
+                toast.ifBlank { "虎牙弹幕发送失败 (status=$status)" }
+            )
         }
 
         /**

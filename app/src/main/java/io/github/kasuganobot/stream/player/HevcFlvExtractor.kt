@@ -82,6 +82,9 @@ internal class HevcFlvExtractor : Extractor {
             payload.reset(size)
             input.readFully(payload.data, 0, size)
             if (type == FlvConstants.TAG_VIDEO) readVideo(dtsMs) else readAudio(dtsMs)
+            if (payload.capacity() > PAYLOAD_SHRINK_THRESHOLD_BYTES) {
+                payload.reset(ByteArray(PAYLOAD_SHRUNK_CAPACITY_BYTES), 0)
+            }
         } else {
             input.skipFully(size)
         }
@@ -203,4 +206,9 @@ internal class HevcFlvExtractor : Extractor {
 
     private fun malformed(reason: String): Nothing =
         throw ParserException.createForMalformedContainer("HEVC FLV: $reason", null)
+
+    companion object {
+        private const val PAYLOAD_SHRINK_THRESHOLD_BYTES = 256 * 1024
+        private const val PAYLOAD_SHRUNK_CAPACITY_BYTES = 64 * 1024
+    }
 }

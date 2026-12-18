@@ -1,17 +1,11 @@
 package io.github.kasuganobot.stream.ui.screens
 
-import android.annotation.SuppressLint
+import android.app.Activity
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.view.MotionEvent
-import android.view.ViewGroup
-import android.webkit.CookieManager
-import android.webkit.WebChromeClient
-import android.webkit.WebResourceRequest
-import android.webkit.WebSettings
-import android.webkit.WebView
-import android.webkit.WebViewClient
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -90,6 +84,7 @@ import io.github.kasuganobot.stream.core.platform.QrPollStatus
 import io.github.kasuganobot.stream.platform.douyin.DouyinCookieHelper
 import io.github.kasuganobot.stream.platform.kuaishou.KuaishouCookieHelper
 import io.github.kasuganobot.stream.ui.StreamUiBridge
+import io.github.kasuganobot.stream.ui.webview.WebViewLoginActivity
 import io.github.kasuganobot.stream.ui.components.ExpressiveMorphChip
 import io.github.kasuganobot.stream.ui.components.PlatformBrandPill
 import java.util.Base64
@@ -164,9 +159,10 @@ object QrCodeGenerator {
         return pixels
     }
 
-    fun generateQrImageBitmap(content: String, sizePx: Int = 512): ImageBitmap {
+    fun generateQrImageBitmap(content: String, sizePx: Int = 256): ImageBitmap {
         val pixels = encodeQrArgbPixels(content, sizePx)
-        val bitmap = Bitmap.createBitmap(pixels, sizePx, sizePx, Bitmap.Config.ARGB_8888)
+        val bitmap = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.RGB_565)
+        bitmap.setPixels(pixels, 0, sizePx, 0, 0, sizePx, sizePx)
         return bitmap.asImageBitmap()
     }
 
@@ -174,10 +170,13 @@ object QrCodeGenerator {
      * Renders either an official server-issued `"data:image/png;base64,..."` PNG QR image (Huya / Douyin / Kuaishou)
      * or a ZXing-encoded QR matrix for URL strings (Bilibili / Douyu / Kuaishou).
      */
-    fun resolveQrImageBitmap(qrContentUrl: String, sizePx: Int = 512): ImageBitmap {
+    fun resolveQrImageBitmap(qrContentUrl: String, sizePx: Int = 256): ImageBitmap {
         if (isBase64PngDataUri(qrContentUrl)) {
             val pngBytes = decodeBase64PngDataUri(qrContentUrl)
-            val decoded = BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size)
+            val opts = BitmapFactory.Options().apply {
+                inPreferredConfig = Bitmap.Config.RGB_565
+            }
+            val decoded = BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size, opts)
                 ?: throw IllegalArgumentException("Unable to decode base64 PNG QR bitmap")
             return decoded.asImageBitmap()
         }
@@ -914,216 +913,92 @@ private fun QrCodeLoginSection(
     }
 }
 
-@SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
 @Composable
 private fun WebViewCookieLoginSection(
     platform: Platform,
     onCookieExtracted: (String) -> Unit
 ) {
     val context = LocalContext.current
-    val loginUrl = remember(platform) { PlatformWebLoginHelper.loginUrlFor(platform) }
-    val probeUrls = remember(platform) { PlatformWebLoginHelper.cookieProbeUrlsFor(platform) }
+    var launchStatusText by remember(platform) { mutableStateOf<String?>(null) }
 
-    var pageProgress by remember(platform) { mutableIntStateOf(0) }
-    var currentUrl by remember(platform) { mutableStateOf(loginUrl) }
-    var hasDetectedAuthToken by remember(platform) { mutableStateOf(false) }
-    var webViewRef by remember { mutableStateOf<WebView?>(null) }
-    var initialManagerCookie by remember(platform) { mutableStateOf<String?>(null) }
-    var hasAutoCompleted by remember(platform) { mutableStateOf(false) }
-
-    fun readCookiesFromManager(flushToDisk: Boolean): String {
-        val cm = CookieManager.getInstance()
-        if (flushToDisk) {
-            cm.flush()
-        }
-        val rawList = buildList {
-            add(cm.getCookie(currentUrl))
-            add(cm.getCookie(loginUrl))
-            probeUrls.forEach { add(cm.getCookie(it)) }
-        }
-        val merged = PlatformWebLoginHelper.mergeCookieStrings(rawList)
-        hasDetectedAuthToken = PlatformWebLoginHelper.hasAuthenticatedToken(platform, merged)
-        return merged
-    }
-
-    fun tryAutoCompleteIfNewSession(merged: String) {
-        if (hasAutoCompleted) return
-        val baseline = initialManagerCookie ?: return
-        if (PlatformWebLoginHelper.shouldAutoCompleteWebLogin(
-                platform = platform,
-                initialCookie = baseline,
-                currentCookie = merged
-            )
-        ) {
-            hasAutoCompleted = true
-            val finalCookie = readCookiesFromManager(flushToDisk = true)
-            onCookieExtracted(finalCookie.ifBlank { merged })
+    val loginLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val cookie = result.data?.getStringExtra(WebViewLoginActivity.EXTRA_CAPTURED_COOKIE).orEmpty()
+            if (cookie.isNotBlank()) {
+                onCookieExtracted(cookie)
+            } else {
+                launchStatusText = "未提取到有效登录 Cookie，请重新打开网页完成登录"
+            }
         }
     }
 
-    LaunchedEffect(platform) {
-        while (isActive && !hasAutoCompleted) {
-            delay(1_200L)
-            if (hasAutoCompleted || initialManagerCookie == null) continue
-            val merged = readCookiesFromManager(flushToDisk = false)
-            tryAutoCompleteIfNewSession(merged)
-        }
-    }
-
-    DisposableEffect(Unit) {
-        onDispose {
-            val view = webViewRef
-            view?.stopLoading()
-            (view?.parent as? ViewGroup)?.removeView(view)
-            view?.destroy()
-            webViewRef = null
-        }
-    }
-
-    val screenHeightDp = LocalConfiguration.current.screenHeightDp
-    val webViewHeightDp = (screenHeightDp - 210).coerceIn(220, 460)
     val guideText = if (platform == Platform.DOUYIN) {
-        "支持本机手机号验证码或密码直接登录，登录成功后将自动提取并保存状态："
+        "将在独立安全进程中打开抖音官方登录页，支持本机手机号验证码或密码直登；登录成功后自动提取保存，退出即完全销毁 WebView 进程，不占用播放器内存。"
     } else {
-        "在下方官方网页完成登录后将自动识别并保存，也可点击底部按钮手动提取 Cookie："
+        "将在独立安全进程中打开 ${platform.displayName} 官方登录页，登录成功后自动保存 Cookie；关闭窗口后立即销毁 WebView 进程，主进程零 Chromium 内存驻留。"
     }
 
     Column(
         modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text(
-            text = guideText,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-
-        if (pageProgress in 1..99) {
-            LinearProgressIndicator(
-                progress = { pageProgress / 100f },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(3.dp)
-                    .clip(RoundedCornerShape(99.dp))
-            )
-        }
-
         Surface(
             shape = RoundedCornerShape(16.dp),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(webViewHeightDp.dp)
-                .clip(RoundedCornerShape(16.dp))
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+            modifier = Modifier.fillMaxWidth()
         ) {
-            AndroidView(
-                factory = { ctx ->
-                    WebView(ctx).apply {
-                        layoutParams = ViewGroup.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.MATCH_PARENT
-                        )
-                        val cm = CookieManager.getInstance()
-                        cm.setAcceptCookie(true)
-                        cm.setAcceptThirdPartyCookies(this, true)
-                        if (initialManagerCookie == null) {
-                            initialManagerCookie = readCookiesFromManager(flushToDisk = false)
-                        }
-
-                        setOnTouchListener { v, event ->
-                            when (event.actionMasked) {
-                                MotionEvent.ACTION_DOWN,
-                                MotionEvent.ACTION_MOVE -> v.parent?.requestDisallowInterceptTouchEvent(true)
-                            }
-                            false
-                        }
-
-                        settings.apply {
-                            javaScriptEnabled = true
-                            domStorageEnabled = true
-                            javaScriptCanOpenWindowsAutomatically = true
-                            useWideViewPort = true
-                            loadWithOverviewMode = true
-                            setSupportZoom(true)
-                            builtInZoomControls = true
-                            displayZoomControls = false
-                            mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-                            userAgentString = PlatformWebLoginHelper.userAgentFor(platform)
-                        }
-
-                        webChromeClient = object : WebChromeClient() {
-                            override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                                pageProgress = newProgress
-                            }
-                        }
-
-                        webViewClient = object : WebViewClient() {
-                            override fun shouldOverrideUrlLoading(
-                                view: WebView?,
-                                request: WebResourceRequest?
-                            ): Boolean {
-                                // Keep http/https inside WebView; block custom app-jump schemes
-                                return PlatformWebLoginHelper.shouldBlockNavigationScheme(request?.url?.scheme)
-                            }
-
-                            override fun onPageFinished(view: WebView?, url: String?) {
-                                if (!url.isNullOrBlank()) currentUrl = url
-                                val merged = readCookiesFromManager(flushToDisk = false)
-                                tryAutoCompleteIfNewSession(merged)
-                            }
-                        }
-
-                        webViewRef = this
-                        loadUrl(loginUrl)
-                    }
-                },
-                modifier = Modifier.fillMaxSize()
-            )
-        }
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            OutlinedButton(
-                onClick = { webViewRef?.reload() },
-                shape = RoundedCornerShape(14.dp)
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("刷新网页")
-            }
-
-            Button(
-                onClick = {
-                    if (hasAutoCompleted) return@Button
-                    val extracted = readCookiesFromManager(flushToDisk = true)
-                    if (extracted.isBlank()) {
-                        Toast.makeText(context, "尚未检测到网页 Cookie，请先在页面中登录", Toast.LENGTH_SHORT).show()
-                    } else {
-                        hasAutoCompleted = true
-                        onCookieExtracted(extracted)
-                    }
-                },
-                enabled = !hasAutoCompleted,
-                colors = if (hasDetectedAuthToken) {
-                    ButtonDefaults.buttonColors(
-                        containerColor = Color(0xFF2EE59D),
-                        contentColor = Color(0xFF002114)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Language,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary
                     )
-                } else {
-                    ButtonDefaults.buttonColors()
-                },
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier.weight(1f)
-            ) {
-                if (hasDetectedAuthToken) {
-                    Icon(Icons.Filled.CheckCircle, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("已检测到登录态 · 立即保存", fontWeight = FontWeight.Bold)
-                } else {
-                    Text("提取并保存当前网页 Cookie")
+                    Text(
+                        text = "${platform.displayName} · 独立进程安全网页登录",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
+                Text(
+                    text = guideText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                if (!launchStatusText.isNullOrBlank()) {
+                    Text(
+                        text = launchStatusText!!,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+
+                Button(
+                    onClick = {
+                        launchStatusText = null
+                        loginLauncher.launch(WebViewLoginActivity.createIntent(context, platform))
+                    },
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Language,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text("打开官方安全登录页", fontWeight = FontWeight.Bold)
                 }
             }
         }

@@ -196,7 +196,7 @@ fun PlatformAsyncImage(
     url: String,
     contentDescription: String?,
     platform: Platform? = null,
-    widthPx: Int = 540,
+    widthPx: Int = 420,
     heightPx: Int = (widthPx * 9) / 16,
     contentScale: ContentScale = ContentScale.Crop,
     fallbackText: String = "",
