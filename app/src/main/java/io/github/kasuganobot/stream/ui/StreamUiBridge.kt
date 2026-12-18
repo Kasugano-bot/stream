@@ -319,6 +319,7 @@ interface StreamUiBridge {
     fun openLiveRoom(platform: Platform, roomId: String, initialRoom: LiveRoom? = null)
     fun closeLiveRoom()
     fun togglePlayPause()
+    fun togglePlayStop() = togglePlayPause()
     fun reloadStream()
     fun selectQuality(quality: StreamQuality)
     fun selectLine(line: StreamLine)

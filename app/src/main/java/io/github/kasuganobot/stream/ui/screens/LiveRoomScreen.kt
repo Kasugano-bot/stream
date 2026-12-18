@@ -78,11 +78,11 @@ import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.StopCircle
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.outlined.PushPin
@@ -180,6 +180,11 @@ internal enum class DragActivationDecision {
     WAIT,
     ACTIVATE,
     ABORT
+}
+
+internal enum class ViewportDoubleTapAction {
+    ENTER_FULLSCREEN,
+    NONE
 }
 
 /**
@@ -288,6 +293,20 @@ internal object PlayerGestureGuard {
         activePressedPointerCount: Int
     ): Boolean {
         return isPointerConsumedExternally || activePressedPointerCount > 1
+    }
+
+    /**
+     * Resolves double-tap behavior on the player viewport:
+     * - Portrait layout (not fullscreen, not wide landscape, and not touch-locked): enters landscape fullscreen.
+     * - Landscape fullscreen, wide landscape layout, or touch-locked: no-op (never stops playback).
+     */
+    fun resolveDoubleTapAction(
+        isFullscreen: Boolean,
+        isWideWindow: Boolean,
+        isTouchLocked: Boolean
+    ): ViewportDoubleTapAction = when {
+        isTouchLocked || isFullscreen || isWideWindow -> ViewportDoubleTapAction.NONE
+        else -> ViewportDoubleTapAction.ENTER_FULLSCREEN
     }
 }
 
@@ -570,13 +589,14 @@ fun LiveRoomScreen(
                 bridge = bridge,
                 danmakuEnabled = preferences.danmakuConfig.enabled,
                 isFullscreen = true,
+                allowDoubleTapFullscreen = false,
                 isExiting = hidePlayerForExit,
                 activeSheet = activeSheet,
                 videoAndDanmakuContent = movableVideoAndDanmaku,
                 onChromeIdleChanged = { isPlayerChromeIdle = it },
                 onVideoBoundsChanged = { bridge.updateVideoBoundsInWindow(it) },
                 onBack = { updateFullscreenMode(false) },
-                onTogglePlayPause = { bridge.togglePlayPause() },
+                onTogglePlayStop = { bridge.togglePlayStop() },
                 onReload = { bridge.reloadStream() },
                 onToggleDanmaku = {
                     bridge.updateDanmakuConfig { it.copy(enabled = !it.enabled) }
@@ -613,13 +633,14 @@ fun LiveRoomScreen(
                         bridge = bridge,
                         danmakuEnabled = preferences.danmakuConfig.enabled,
                         isFullscreen = false,
+                        allowDoubleTapFullscreen = false,
                         isExiting = hidePlayerForExit,
                         activeSheet = activeSheet,
                         videoAndDanmakuContent = movableVideoAndDanmaku,
                         onChromeIdleChanged = { isPlayerChromeIdle = it },
                         onVideoBoundsChanged = { bridge.updateVideoBoundsInWindow(it) },
                         onBack = { exitLiveRoom() },
-                        onTogglePlayPause = { bridge.togglePlayPause() },
+                        onTogglePlayStop = { bridge.togglePlayStop() },
                         onReload = { bridge.reloadStream() },
                         onToggleDanmaku = {
                             bridge.updateDanmakuConfig { it.copy(enabled = !it.enabled) }
@@ -693,13 +714,14 @@ fun LiveRoomScreen(
                         bridge = bridge,
                         danmakuEnabled = preferences.danmakuConfig.enabled,
                         isFullscreen = false,
+                        allowDoubleTapFullscreen = true,
                         isExiting = hidePlayerForExit,
                         activeSheet = activeSheet,
                         videoAndDanmakuContent = movableVideoAndDanmaku,
                         onChromeIdleChanged = { isPlayerChromeIdle = it },
                         onVideoBoundsChanged = { bridge.updateVideoBoundsInWindow(it) },
                         onBack = { exitLiveRoom() },
-                        onTogglePlayPause = { bridge.togglePlayPause() },
+                        onTogglePlayStop = { bridge.togglePlayStop() },
                         onReload = { bridge.reloadStream() },
                         onToggleDanmaku = {
                             bridge.updateDanmakuConfig { it.copy(enabled = !it.enabled) }
@@ -935,13 +957,14 @@ private fun PlayerViewportWithGesturesAndChrome(
     bridge: StreamUiBridge,
     danmakuEnabled: Boolean,
     isFullscreen: Boolean,
+    allowDoubleTapFullscreen: Boolean = !isFullscreen,
     isExiting: Boolean = false,
     activeSheet: ActivePlayerSheet,
     videoAndDanmakuContent: @Composable (Modifier) -> Unit,
     onChromeIdleChanged: (Boolean) -> Unit = {},
     onVideoBoundsChanged: (Rect) -> Unit = {},
     onBack: () -> Unit,
-    onTogglePlayPause: () -> Unit,
+    onTogglePlayStop: () -> Unit,
     onReload: () -> Unit,
     onToggleDanmaku: () -> Unit,
     onToggleDecodeMode: () -> Unit,
@@ -1039,18 +1062,25 @@ private fun PlayerViewportWithGesturesAndChrome(
                     }
                 }
             }
-            .pointerInput(isTouchLocked) {
+            .pointerInput(isTouchLocked, isFullscreen, allowDoubleTapFullscreen) {
                 detectTapGestures(
                     onTap = {
                         controlsVisible = !controlsVisible
                         interactionTick++
                     },
-                    onDoubleTap = {
-                        if (!isTouchLocked) {
-                            onTogglePlayPause()
-                            controlsVisible = true
-                            interactionTick++
+                    onDoubleTap = if (allowDoubleTapFullscreen) {
+                        {
+                            if (PlayerGestureGuard.resolveDoubleTapAction(
+                                    isFullscreen = isFullscreen,
+                                    isWideWindow = !allowDoubleTapFullscreen,
+                                    isTouchLocked = isTouchLocked
+                                ) == ViewportDoubleTapAction.ENTER_FULLSCREEN
+                            ) {
+                                onToggleFullscreen()
+                            }
                         }
+                    } else {
+                        null
                     }
                 )
             }
@@ -1231,6 +1261,46 @@ private fun PlayerViewportWithGesturesAndChrome(
                     LoadingIndicator(modifier = Modifier.size(26.dp))
                     Text(
                         text = if (liveState.isResolvingStream) "正在解析多线路直播流..." else "缓冲中...",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = Color.White
+                    )
+                }
+            }
+        }
+
+        // 2b. Explicit Stopped State Center Pill (one-tap resume)
+        val isPlaybackActive = liveState.isPlaying || liveState.isBuffering || liveState.isResolvingStream
+        if (!isExiting &&
+            !liveState.isListening &&
+            liveState.stream != null &&
+            !liveState.isLoadingRoom &&
+            !isPlaybackActive &&
+            liveState.errorMessage == null &&
+            liveState.roomRetryAtMs == null
+        ) {
+            Surface(
+                onClick = {
+                    interactionTick++
+                    onTogglePlayStop()
+                },
+                shape = RoundedCornerShape(22.dp),
+                color = Color.Black.copy(alpha = 0.68f),
+                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.22f)),
+                modifier = Modifier.align(Alignment.Center)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.PlayArrow,
+                        contentDescription = "播放",
+                        tint = Color.White,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Text(
+                        text = "已停止播放，点击恢复",
                         style = MaterialTheme.typography.labelLarge,
                         color = Color.White
                     )
@@ -1663,13 +1733,13 @@ private fun PlayerViewportWithGesturesAndChrome(
                 IconButton(
                     onClick = {
                         interactionTick++
-                        onTogglePlayPause()
+                        onTogglePlayStop()
                     },
                     modifier = Modifier.size(38.dp)
                 ) {
                     Icon(
-                        imageVector = if (liveState.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                        contentDescription = if (liveState.isPlaying) "暂停" else "播放",
+                        imageVector = if (isPlaybackActive) Icons.Filled.Stop else Icons.Filled.PlayArrow,
+                        contentDescription = if (isPlaybackActive) "停止" else "播放",
                         tint = Color.White
                     )
                 }
