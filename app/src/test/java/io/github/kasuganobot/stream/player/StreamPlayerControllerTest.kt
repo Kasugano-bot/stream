@@ -3218,6 +3218,101 @@ class StreamPlayerControllerTest {
     }
 
     @Test
+    fun `togglePlayStop releases ExoPlayer immediately on stop and resumes fresh live edge on play`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val createdPlayers = ArrayList<FakeExoPlayerHandle>()
+        val preparedUrls = ArrayList<String>()
+        var renewCalls = 0
+
+        val controller = StreamPlayerController(
+            context = ContextWrapper(null),
+            callFactory = dummyCallFactory,
+            mainDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            exoPlayerFactory = { mode ->
+                FakeExoPlayerHandle(mode).also { createdPlayers.add(it) }.proxy
+            },
+            mediaSourceBuilder = { _, candidate ->
+                preparedUrls.add(candidate.url)
+                fakeMediaSource()
+            },
+            clockMs = { testScheduler.currentTime }
+        )
+
+        val txLine = StreamLine(id = "tx", name = "腾讯 TX")
+        val quality = StreamQuality(id = "20000", name = "蓝光20M")
+        val initialStream = PlayableStream(
+            platform = Platform.HUYA,
+            roomId = "60066",
+            realRoomId = "60066",
+            qualities = listOf(quality),
+            lines = listOf(txLine),
+            currentQuality = quality,
+            currentLine = txLine,
+            url = "https://tx.flv.huya.com/src/60066.flv?sig=first",
+            candidateUrls = listOf(
+                StreamCandidateUrl(txLine, "https://tx.flv.huya.com/src/60066.flv?sig=first", StreamFormat.FLV)
+            ),
+            format = StreamFormat.FLV
+        )
+        val renewedStream = initialStream.copy(
+            url = "https://tx.flv.huya.com/src/60066.flv?sig=restarted",
+            candidateUrls = listOf(
+                StreamCandidateUrl(txLine, "https://tx.flv.huya.com/src/60066.flv?sig=restarted", StreamFormat.FLV)
+            )
+        )
+
+        try {
+            controller.playStream(
+                stream = initialStream,
+                onRenewStream = {
+                    renewCalls += 1
+                    renewedStream
+                },
+                roomTitle = "停止按钮测试房"
+            )
+            val firstPlayer = createdPlayers.single()
+            firstPlayer.emitPlaybackState(Player.STATE_READY)
+            firstPlayer.emitIsPlaying(true)
+            controller.onVideoFrameRendered()
+            runCurrent()
+
+            // Explicit Stop button releases ExoPlayer & clears first frame while keeping room context
+            controller.togglePlayStop()
+            runCurrent()
+            assertNull(controller.player)
+            assertEquals(1, firstPlayer.releaseCount)
+            assertFalse(controller.wantsActivePlayback.value)
+            assertFalse(controller.isPlaying.value)
+            assertFalse(controller.isBuffering.value)
+            assertFalse(controller.isFirstFrameRendered.value)
+            assertEquals(initialStream, controller.currentStream.value)
+            assertEquals("停止按钮测试房", controller.roomMetadata.value.title)
+
+            // Pressing Play resumes immediately at the renewed live edge
+            controller.togglePlayStop()
+            runCurrent()
+            assertEquals(1, renewCalls)
+            assertEquals(2, createdPlayers.size)
+            assertNotNull(controller.player)
+            assertTrue(controller.wantsActivePlayback.value)
+            assertEquals("https://tx.flv.huya.com/src/60066.flv?sig=restarted", preparedUrls.last())
+
+            // Pressing Stop while still buffering also cleanly halts & releases ExoPlayer
+            createdPlayers.last().emitPlaybackState(Player.STATE_BUFFERING)
+            runCurrent()
+            controller.togglePlayStop()
+            runCurrent()
+            assertNull(controller.player)
+            assertEquals(1, createdPlayers.last().releaseCount)
+            assertFalse(controller.wantsActivePlayback.value)
+            assertFalse(controller.isBuffering.value)
+        } finally {
+            controller.release()
+        }
+    }
+
+    @Test
     fun `FLV 1_04x catch-up stays engaged during steady-state FLV reads and resets only on real recovery`() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val createdPlayers = ArrayList<FakeExoPlayerHandle>()

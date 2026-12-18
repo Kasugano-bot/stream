@@ -1780,6 +1780,32 @@ class RealStreamUiBridge(
         playerController.togglePlayPause()
     }
 
+    override fun togglePlayStop() {
+        val state = _liveRoomState.value
+        val active = state.isPlaying ||
+            state.isBuffering ||
+            state.isResolvingStream ||
+            playerController.wantsActivePlayback.value
+        if (active) {
+            autoPausedForBackground = false
+            streamResolveJob?.cancel()
+            streamResolveJob = null
+            playerController.stopPlayback("user_stop_button")
+            _liveRoomState.update {
+                it.copy(
+                    isResolvingStream = false,
+                    isPlaying = false,
+                    isBuffering = false,
+                    stallRecoveryNotice = null
+                )
+            }
+        } else if (playerController.currentStream.value != null) {
+            playerController.play()
+        } else if (state.canResumeRoom) {
+            reloadStream()
+        }
+    }
+
     override fun reloadStream() {
         reloadStreamInternal(upgradeToPreferredQuality = false)
     }

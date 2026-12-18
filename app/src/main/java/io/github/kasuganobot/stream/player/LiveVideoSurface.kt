@@ -61,7 +61,7 @@ fun LiveVideoSurface(
     var textureViewRef by remember { mutableStateOf<TextureView?>(null) }
 
     LaunchedEffect(exoPlayer, surfaceViewRef, textureViewRef, activeStream, useCoverTextureView) {
-        if (activeStream == null) {
+        if (activeStream == null || exoPlayer == null) {
             surfaceViewRef?.let { sv ->
                 sv.keepScreenOn = false
                 sv.visibility = View.GONE
@@ -79,7 +79,7 @@ fun LiveVideoSurface(
                 controller.unbindSurfaceView(sv)
             }
             val tv = textureViewRef
-            if (tv != null && exoPlayer != null) {
+            if (tv != null) {
                 tv.visibility = View.VISIBLE
                 controller.bindTextureView(tv)
             }
@@ -90,7 +90,7 @@ fun LiveVideoSurface(
                 controller.unbindTextureView(tv)
             }
             val sv = surfaceViewRef
-            if (sv != null && exoPlayer != null) {
+            if (sv != null) {
                 sv.visibility = View.VISIBLE
                 controller.bindSurfaceView(sv)
             }
@@ -121,7 +121,7 @@ fun LiveVideoSurface(
         contentAlignment = Alignment.Center
     ) {
         if (hasActiveStream) {
-            val targetVisibility = if (activeStream != null) View.VISIBLE else View.GONE
+            val targetVisibility = if (activeStream != null && exoPlayer != null) View.VISIBLE else View.GONE
             if (!useCoverTextureView) {
                 AndroidView(
                     factory = { ctx ->
@@ -133,7 +133,7 @@ fun LiveVideoSurface(
                         }
                     },
                     update = { sv ->
-                        val desiredVisibility = if (activeStream != null) View.VISIBLE else View.GONE
+                        val desiredVisibility = if (activeStream != null && exoPlayer != null) View.VISIBLE else View.GONE
                         if (sv.visibility != desiredVisibility) {
                             sv.visibility = desiredVisibility
                         }
@@ -170,7 +170,7 @@ fun LiveVideoSurface(
                         if (!tv.isOpaque) {
                             tv.isOpaque = true
                         }
-                        val desiredVisibility = if (activeStream != null) View.VISIBLE else View.GONE
+                        val desiredVisibility = if (activeStream != null && exoPlayer != null) View.VISIBLE else View.GONE
                         if (tv.visibility != desiredVisibility) {
                             tv.visibility = desiredVisibility
                         }

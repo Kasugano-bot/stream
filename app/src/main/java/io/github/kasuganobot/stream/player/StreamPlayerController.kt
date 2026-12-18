@@ -1094,6 +1094,28 @@ class StreamPlayerController internal constructor(
         }
     }
 
+    /**
+     * Explicit user Stop action: halts live playback, cancels active FLV/HLS network streams,
+     * detaches any active recording tap (allowing the recorder's standalone bridge to continue),
+     * clears & hides the video surface, and releases [ExoPlayer] + hardware decoders while
+     * preserving the current room session, quality, and CDN line so [play] resumes cleanly at
+     * the real-time live edge.
+     */
+    fun stopPlayback(reason: String = "user_stop") {
+        if (released) return
+        pause()
+        releaseExoPlayerPreservingSession(reason = reason, detachTap = true)
+    }
+
+    fun togglePlayStop() {
+        if (released || _currentStream.value == null) return
+        if (userWantsPlay) {
+            stopPlayback("user_toggle_stop")
+        } else {
+            play()
+        }
+    }
+
     fun reload() {
         if (released) return
         val stream = _currentStream.value ?: return
@@ -1247,9 +1269,19 @@ class StreamPlayerController internal constructor(
             activeFlvTapSubscription != null || activeHlsTapSubscription != null
         }
         if (hasActiveTap) return false
+        return releaseExoPlayerPreservingSession(reason = reason, detachTap = false)
+    }
+
+    private fun releaseExoPlayerPreservingSession(
+        reason: String,
+        detachTap: Boolean
+    ): Boolean {
+        if (detachTap) {
+            detachActiveTap(REASON_TAP_DETACHED_STOPPED, clearHlsCache = true)
+        }
         activeAllocator?.trim()
         activeAllocator = null
-        val old = _exoPlayer.value ?: return false
+        val old = _exoPlayer.value
 
         playbackGeneration.incrementAndGet()
         cancelActiveFlvRequests()
@@ -1272,7 +1304,7 @@ class StreamPlayerController internal constructor(
         flvInPlaceRecoveryActive.set(false)
         smoothRenderStartedAtMs = -1L
         candidatePreparedAtMs = -1L
-        if (pausedOrInterruptedSinceMs < 0L) {
+        if (_currentStream.value != null && pausedOrInterruptedSinceMs < 0L) {
             pausedOrInterruptedSinceMs = clockMs()
         }
         _isPlaying.value = false
@@ -1282,19 +1314,33 @@ class StreamPlayerController internal constructor(
         _videoFrameRate.value = 0f
         _activePlaybackSpeed.value = 1.0f
 
+        if (old == null) {
+            attachedSurfaceView?.let { sv ->
+                sv.keepScreenOn = false
+                sv.visibility = View.GONE
+            }
+            attachedTextureView?.let { tv ->
+                tv.keepScreenOn = false
+                tv.visibility = View.GONE
+            }
+            return false
+        }
+
         monitor?.detach()
         _exoPlayer.value = null
         attachedSurfaceView?.let { sv ->
             sv.keepScreenOn = false
+            sv.visibility = View.GONE
             old.clearVideoSurfaceView(sv)
         }
         attachedTextureView?.let { tv ->
             tv.keepScreenOn = false
+            tv.visibility = View.GONE
             old.clearVideoTextureView(tv)
         }
         AppLog.i(
             "Player",
-            "Suspended paused ExoPlayer ($reason); released decoder and stale buffer while preserving live room session"
+            "Released ExoPlayer ($reason); stopped decoder and stream buffer while preserving live room session"
         )
         old.removeListener(playerListener)
         old.removeAnalyticsListener(analyticsListener)

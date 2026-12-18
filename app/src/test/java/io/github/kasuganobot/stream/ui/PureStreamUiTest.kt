@@ -36,6 +36,7 @@ import io.github.kasuganobot.stream.ui.screens.LoginHeaderBadgeTone
 import io.github.kasuganobot.stream.ui.screens.PlatformWebLoginHelper
 import io.github.kasuganobot.stream.ui.screens.PlayerGestureGuard
 import io.github.kasuganobot.stream.ui.screens.QrCodeGenerator
+import io.github.kasuganobot.stream.ui.screens.ViewportDoubleTapAction
 import io.github.kasuganobot.stream.ui.screens.formatAccountLoginSubtitle
 import io.github.kasuganobot.stream.ui.screens.formatDirectJumpTargetTitle
 import io.github.kasuganobot.stream.ui.screens.formatPlatformAuthPrimaryLine
@@ -661,6 +662,50 @@ class PureStreamUiTest {
             PlayerGestureGuard.shouldAbortAndRollbackActiveGesture(
                 isPointerConsumedExternally = false,
                 activePressedPointerCount = 1
+            )
+        )
+    }
+
+    @Test
+    fun viewportDoubleTapEntersFullscreenOnlyInPortraitAndNeverTriggersInLandscapeOrLocked() {
+        assertEquals(
+            ViewportDoubleTapAction.ENTER_FULLSCREEN,
+            PlayerGestureGuard.resolveDoubleTapAction(
+                isFullscreen = false,
+                isWideWindow = false,
+                isTouchLocked = false
+            )
+        )
+        assertEquals(
+            ViewportDoubleTapAction.NONE,
+            PlayerGestureGuard.resolveDoubleTapAction(
+                isFullscreen = true,
+                isWideWindow = false,
+                isTouchLocked = false
+            )
+        )
+        assertEquals(
+            ViewportDoubleTapAction.NONE,
+            PlayerGestureGuard.resolveDoubleTapAction(
+                isFullscreen = true,
+                isWideWindow = true,
+                isTouchLocked = false
+            )
+        )
+        assertEquals(
+            ViewportDoubleTapAction.NONE,
+            PlayerGestureGuard.resolveDoubleTapAction(
+                isFullscreen = false,
+                isWideWindow = true,
+                isTouchLocked = false
+            )
+        )
+        assertEquals(
+            ViewportDoubleTapAction.NONE,
+            PlayerGestureGuard.resolveDoubleTapAction(
+                isFullscreen = false,
+                isWideWindow = false,
+                isTouchLocked = true
             )
         )
     }
