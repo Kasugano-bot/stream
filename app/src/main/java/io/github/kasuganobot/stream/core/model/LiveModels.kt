@@ -157,8 +157,7 @@ data class DanmakuMessage(
 sealed interface DanmakuSendCapability {
     data class Supported(
         val maxLength: Int = 40,
-        val cooldownMs: Long = 2_000L,
-        val requiresIsolatedWebView: Boolean = false
+        val cooldownMs: Long = 2_000L
     ) : DanmakuSendCapability
 
     data class Unsupported(
@@ -174,10 +173,7 @@ sealed interface DanmakuSendResult {
         val message: String = "发言过于频繁，请稍后再试",
         val retryAfterMs: Long = 3_000L
     ) : DanmakuSendResult
-    data class Rejected(
-        val message: String,
-        val requiresManualVerification: Boolean = false
-    ) : DanmakuSendResult
+    data class Rejected(val message: String) : DanmakuSendResult
     data class Unsupported(val message: String) : DanmakuSendResult
     data class NetworkError(val message: String) : DanmakuSendResult
 }

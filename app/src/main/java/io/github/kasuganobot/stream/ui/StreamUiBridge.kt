@@ -331,19 +331,14 @@ interface StreamUiBridge {
 
     // --- Authenticated Live Danmaku Sending ---
     fun danmakuSendCapability(platform: Platform): DanmakuSendCapability =
-        if (platform.supportsAccountLogin) {
-            DanmakuSendCapability.Supported(requiresIsolatedWebView = platform == Platform.DOUYIN)
+        if (platform.supportsAccountLogin && platform != Platform.DOUYIN) {
+            DanmakuSendCapability.Supported()
         } else {
             DanmakuSendCapability.Unsupported("${platform.displayName} 暂不支持发送弹幕")
         }
 
     suspend fun sendLiveDanmaku(content: String): DanmakuSendResult =
         DanmakuSendResult.Unsupported("当前模式暂不支持发送弹幕")
-
-    fun prewarmDanmakuSender() {}
-
-    fun notifyExternalDanmakuSent(content: String, updatedCookie: String? = null) {}
-    fun notifyExternalDanmakuAuthExpired(reason: String) {}
 
     // --- App Lifecycle & Adaptive LTPO / Memory Trim Callbacks ---
     fun onAppForegrounded() {}

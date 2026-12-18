@@ -139,6 +139,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import io.github.kasuganobot.stream.core.model.DanmakuMessage
+import io.github.kasuganobot.stream.core.model.DanmakuSendCapability
 import io.github.kasuganobot.stream.core.model.DanmakuType
 import io.github.kasuganobot.stream.core.model.DecodeMode
 import io.github.kasuganobot.stream.core.model.LiveRoom
@@ -1707,7 +1708,10 @@ private fun PlayerViewportWithGesturesAndChrome(
                         )
                     }
 
-                    if (isFullscreen && room.platform.supportsAccountLogin && liveState.canResumeRoom) {
+                    val supportsDanmakuSend = remember(bridge, room.platform) {
+                        bridge.danmakuSendCapability(room.platform) is DanmakuSendCapability.Supported
+                    }
+                    if (isFullscreen && supportsDanmakuSend && liveState.canResumeRoom) {
                         OverlayControlChip(
                             label = "发弹幕",
                             onClick = {

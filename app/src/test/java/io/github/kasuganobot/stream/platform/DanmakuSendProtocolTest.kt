@@ -21,8 +21,6 @@ import io.github.kasuganobot.stream.platform.twitch.TwitchExtractor
 import io.github.kasuganobot.stream.player.FlvDemuxer
 import io.github.kasuganobot.stream.player.SeamlessFlvRenewalDataSource
 import io.github.kasuganobot.stream.ui.screens.isPlatformReadyForDanmakuSend
-import io.github.kasuganobot.stream.ui.webview.DouyinIsolatedChatActivity
-import io.github.kasuganobot.stream.ui.webview.DouyinSilentChatProtocol
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.test.runTest
@@ -132,7 +130,7 @@ class DanmakuSendProtocolTest {
         )
 
         val cap = extractor.danmakuSendCapability
-        assertTrue(cap is DanmakuSendCapability.Supported && !cap.requiresIsolatedWebView)
+        assertTrue(cap is DanmakuSendCapability.Supported)
 
         val ok = extractor.sendDanmaku(room, "666666")
         assertTrue(ok is DanmakuSendResult.Success)
@@ -403,108 +401,20 @@ class DanmakuSendProtocolTest {
     }
 
     // =========================================================================
-    // 5. Douyin Route A Safety Guard, Media Blocker, & Guest-Only Platforms
+    // 5. Unsupported Platforms (Douyin, Twitch, Kick)
     // =========================================================================
 
     @Test
-    fun douyinUsesIsolatedWebViewCapabilityAndBlocksDuplicateStreamsOnly() = runTest {
+    fun douyinTwitchAndKickDoNotExposeDanmakuSending() = runTest {
         val store = FakeAuthStore(mapOf(Platform.DOUYIN to "sessionid=dy_sess; ttwid=dy_ttwid"))
-        val extractor = DouyinExtractor(authStore = store)
-        val cap = extractor.danmakuSendCapability
-        assertTrue(cap is DanmakuSendCapability.Supported && cap.requiresIsolatedWebView)
-
-        // Direct HTTP send must refuse to send unsigned request (protecting account session)
+        val douyinExtractor = DouyinExtractor(authStore = store)
+        assertTrue(douyinExtractor.danmakuSendCapability is DanmakuSendCapability.Unsupported)
         val room = LiveRoom(Platform.DOUYIN, "954422906607", "7500000000000000001", "t", "", "u")
-        assertTrue(extractor.sendDanmaku(room, "test") is DanmakuSendResult.Unsupported)
-
-        // Duplicate media stream blocker blocks FLV/HLS/TS CDNs while allowing webcast chat & JS
-        assertTrue(DouyinIsolatedChatActivity.shouldBlockDuplicateMediaUrl("pull-flv-l11.douyincdn.com", "/stage/stream-123.flv"))
-        assertTrue(DouyinIsolatedChatActivity.shouldBlockDuplicateMediaUrl("pull-hls-l26.douyincdn.com", "/stage/stream-123.m3u8"))
-        assertTrue(DouyinIsolatedChatActivity.shouldBlockDuplicateMediaUrl("cdn.example.com", "/live/seg_001.ts"))
-        assertFalse(DouyinIsolatedChatActivity.shouldBlockDuplicateMediaUrl("live.douyin.com", "/webcast/room/chat/"))
-        assertFalse(DouyinIsolatedChatActivity.shouldBlockDuplicateMediaUrl("live.douyin.com", "/954422906607"))
-        assertFalse(DouyinIsolatedChatActivity.shouldBlockDuplicateMediaUrl("lf-cdn-tos.bytescm.com", "/obj/static/app.js"))
+        assertTrue(douyinExtractor.sendDanmaku(room, "test") is DanmakuSendResult.Unsupported)
 
         // Guest-only platforms remain unsupported
         assertTrue(TwitchExtractor().danmakuSendCapability is DanmakuSendCapability.Unsupported)
         assertTrue(KickExtractor().danmakuSendCapability is DanmakuSendCapability.Unsupported)
-    }
-
-    @Test
-    fun douyinSilentChatProtocolBlocksLeanMediaImagesFontsAndClassifiesJsOutcomes() {
-        // Silent headless resource filter blocks media streams, images, gift animations, and fonts
-        assertTrue(DouyinSilentChatProtocol.shouldBlockSilentResource("pull-flv-l11.douyincdn.com", "/stage/stream.flv"))
-        assertTrue(DouyinSilentChatProtocol.shouldBlockSilentResource("pull-l3.douyincdn.com", "/live/abc"))
-        assertTrue(DouyinSilentChatProtocol.shouldBlockSilentResource("p3-webcast.douyinpic.com", "/img/avatar.webp"))
-        assertTrue(DouyinSilentChatProtocol.shouldBlockSilentResource("lf-cdn.bytescm.com", "/gift/rocket.svga"))
-        assertTrue(DouyinSilentChatProtocol.shouldBlockSilentResource("lf-cdn.bytescm.com", "/fonts/dy.woff2"))
-        assertTrue(
-            DouyinSilentChatProtocol.shouldBlockSilentResource(
-                host = "p9-webcast.douyinpic.com",
-                path = "/tos-cn-i/dynamic-image",
-                acceptHeader = "image/avif,image/webp,image/apng,*/*"
-            )
-        )
-
-        // Must NEVER block HTML, JS, CSS, anti-bot SDKs, or /webcast/ APIs
-        assertFalse(DouyinSilentChatProtocol.shouldBlockSilentResource("live.douyin.com", "/954422906607", "text/html"))
-        assertFalse(DouyinSilentChatProtocol.shouldBlockSilentResource("live.douyin.com", "/webcast/room/chat/", "application/json"))
-        assertFalse(DouyinSilentChatProtocol.shouldBlockSilentResource("lf-cdn-tos.bytescm.com", "/obj/static/bdms.js", "*/*"))
-        assertFalse(DouyinSilentChatProtocol.shouldBlockSilentResource("lf-cdn-tos.bytescm.com", "/obj/static/live.css", "text/css"))
-        assertFalse(DouyinSilentChatProtocol.shouldBlockSilentResource("mcs.snssdk.com", "/secsdk/verify.png", "image/png"))
-
-        // JS outcome classification & result mapping
-        val sent = DouyinSilentChatProtocol.classifyJsSendPayload(
-            """{"state":"sent","code":0,"messageID":"751234567890"}"""
-        )
-        assertEquals(DouyinSilentChatProtocol.STATUS_SENT, sent.status)
-        assertEquals("751234567890", sent.msgId)
-        val sentResult = DouyinSilentChatProtocol.SilentChatReply(sent.status, sent.message, sent.msgId).toDanmakuSendResult()
-        assertTrue(sentResult is DanmakuSendResult.Success && sentResult.serverMessageId == "751234567890")
-
-        val expired = DouyinSilentChatProtocol.classifyJsSendPayload(
-            """{"state":"rejected","code":20003,"message":"未登录"}"""
-        )
-        assertEquals(DouyinSilentChatProtocol.STATUS_AUTH_EXPIRED, expired.status)
-        assertTrue(
-            DouyinSilentChatProtocol.SilentChatReply(expired.status, expired.message).toDanmakuSendResult()
-                is DanmakuSendResult.AuthExpired
-        )
-
-        val rateLimited = DouyinSilentChatProtocol.classifyJsSendPayload(
-            """{"state":"rejected","code":4000010,"message":"发言太快了，请稍后再试"}"""
-        )
-        assertEquals(DouyinSilentChatProtocol.STATUS_RATE_LIMITED, rateLimited.status)
-        assertTrue(
-            DouyinSilentChatProtocol.SilentChatReply(rateLimited.status, rateLimited.message).toDanmakuSendResult()
-                is DanmakuSendResult.RateLimited
-        )
-
-        val captcha = DouyinSilentChatProtocol.classifyJsSendPayload(
-            """{"state":"unconfirmed","message":"超时","hint":"请完成安全验证后发言"}"""
-        )
-        assertEquals(DouyinSilentChatProtocol.STATUS_CAPTCHA_REQUIRED, captcha.status)
-        val captchaResult = DouyinSilentChatProtocol.SilentChatReply(captcha.status, captcha.message).toDanmakuSendResult()
-        assertTrue(captchaResult is DanmakuSendResult.Rejected && captchaResult.requiresManualVerification)
-
-        val unconfirmed = DouyinSilentChatProtocol.classifyJsSendPayload(
-            """{"state":"unconfirmed","message":"未收到确认"}"""
-        )
-        assertEquals(DouyinSilentChatProtocol.STATUS_UNCONFIRMED, unconfirmed.status)
-        assertTrue(
-            DouyinSilentChatProtocol.SilentChatReply(unconfirmed.status, unconfirmed.message).toDanmakuSendResult()
-                is DanmakuSendResult.NetworkError
-        )
-
-        // buildSendScript escapes arbitrary quotes and targets the expected bridge & requestId
-        val script = DouyinSilentChatProtocol.buildSendScript(
-            requestId = 42L,
-            danmakuText = "主播 \"666\" [赞]"
-        )
-        assertTrue(script.contains("var reqId = 42;"))
-        assertTrue(script.contains("window.${DouyinSilentChatProtocol.JS_BRIDGE_NAME}"))
-        assertTrue(script.contains("\\\"666\\\""))
-        assertTrue(script.contains("/webcast/room/chat"))
     }
 
     // =========================================================================
