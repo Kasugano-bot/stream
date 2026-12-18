@@ -532,6 +532,9 @@ class KuaishouUnitTest {
 
     @Test
     fun extractor_excludesHevcCodec12Flv_prefersH264MultiCdn_includesHlsBackup_andParsesExpiries() = runBlocking {
+        val futureTxEpoch = System.currentTimeMillis() / 1000L + 7_200L
+        val futureTxHex = futureTxEpoch.toString(16).uppercase()
+        val futureAliEpoch = futureTxEpoch + 1_119L
         val ssrHitCount = AtomicInteger(0)
         val ssrHtml = """
             <html><body><script>
@@ -554,7 +557,7 @@ class KuaishouUnitTest {
                     "id": "Ey64lCOyXD8",
                     "caption": undefined,
                     "poster": "https://live4.static.yximgs.com/live/game/screenshot/Ey64lCOyXD8~1797306663413~1",
-                    "hlsPlayUrl": "https://tx-hls.pull.yximgs.com/gifshow/Ey64lCOyXD8.m3u8?txTime=6B24E080&txSecret=abc",
+                    "hlsPlayUrl": "https://tx-hls.pull.yximgs.com/gifshow/Ey64lCOyXD8.m3u8?txTime=$futureTxHex&txSecret=abc",
                     "playUrls": {
                       "hevc": {
                         "adaptationSet": {
@@ -564,7 +567,7 @@ class KuaishouUnitTest {
                               "qualityType": "4K",
                               "level": 490,
                               "name": "4K HEVC",
-                              "url": "https://tx-origin.pull.yximgs.com/gifshow/Ey64lCOyXD8_GameHevc4K.flv?txTime=6B24E080"
+                              "url": "https://tx-origin.pull.yximgs.com/gifshow/Ey64lCOyXD8_GameHevc4K.flv?txTime=$futureTxHex"
                             }
                           ]
                         }
@@ -577,21 +580,21 @@ class KuaishouUnitTest {
                               "qualityType": "HIGH",
                               "level": 50,
                               "name": "超清",
-                              "url": "https://ws-origin.pull.yximgs.com/gifshow/Ey64lCOyXD8_avc2000.flv?wsTime=1797578880"
+                              "url": "https://ws-origin.pull.yximgs.com/gifshow/Ey64lCOyXD8_avc2000.flv?wsTime=$futureTxEpoch"
                             },
                             {
                               "bitrate": 8000,
                               "qualityType": "BLUE_RAY",
                               "level": 130,
                               "name": "蓝光 8M",
-                              "url": "https://tx-origin.pull.yximgs.com/gifshow/Ey64lCOyXD8_avc8000.flv?txTime=6B24E080"
+                              "url": "https://tx-origin.pull.yximgs.com/gifshow/Ey64lCOyXD8_avc8000.flv?txTime=$futureTxHex"
                             },
                             {
                               "bitrate": 8000,
                               "qualityType": "BLUE_RAY",
                               "level": 130,
                               "name": "蓝光 8M",
-                              "url": "https://ali-origin.pull.yximgs.com/gifshow/Ey64lCOyXD8_avc8000.flv?auth_key=1797579999-0-0-deadbeef"
+                              "url": "https://ali-origin.pull.yximgs.com/gifshow/Ey64lCOyXD8_avc8000.flv?auth_key=$futureAliEpoch-0-0-deadbeef"
                             }
                           ]
                         }
@@ -683,7 +686,7 @@ class KuaishouUnitTest {
         assertEquals("tx", stream.currentLine.id)
         assertEquals("腾讯 CDN", stream.currentLine.name)
         assertEquals(StreamFormat.FLV, stream.format)
-        assertEquals(0x6B24E080L, stream.expiresAtEpochSec)
+        assertEquals(futureTxEpoch, stream.expiresAtEpochSec)
 
         // Verify CDN lines include 腾讯 CDN, 阿里 CDN, and HLS 备用线路
         assertEquals(
@@ -699,7 +702,7 @@ class KuaishouUnitTest {
         ).getOrThrow()
         assertEquals("ali", aliStream.currentLine.id)
         assertEquals("阿里 CDN", aliStream.currentLine.name)
-        assertEquals(1797579999L, aliStream.expiresAtEpochSec)
+        assertEquals(futureAliEpoch, aliStream.expiresAtEpochSec)
 
         // Switch to HIGH quality -> verifies decimal wsTime expiry & 网宿 CDN
         val wsStream = extractor.resolvePlayableStream(
@@ -708,7 +711,7 @@ class KuaishouUnitTest {
         ).getOrThrow()
         assertEquals("ws", wsStream.currentLine.id)
         assertEquals("网宿 CDN", wsStream.currentLine.name)
-        assertEquals(1797578880L, wsStream.expiresAtEpochSec)
+        assertEquals(futureTxEpoch, wsStream.expiresAtEpochSec)
 
         // Switch to HLS 备用线路 -> verifies StreamFormat.HLS
         val hlsStream = extractor.resolvePlayableStream(

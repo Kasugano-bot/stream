@@ -104,6 +104,12 @@ class BilibiliLiveNetworkVerificationTest {
         assertEquals(LiveStatus.LIVE, liveDetail.status)
         assertTrue(liveDetail.streamerName.isNotBlank())
 
+        // 4b. Verify single-POST batch status refresh (Room/get_status_info_by_uids)
+        val batchRefreshed = extractor.refreshRoomsStatusBatch(listOf(shortDetail, liveDetail))
+        assertNotNull("Expected non-null batch refresh map for rooms with UID", batchRefreshed)
+        assertTrue("Expected liveDetail in batch refresh map", batchRefreshed!!.containsKey(liveDetail.roomId))
+        assertEquals(LiveStatus.LIVE, batchRefreshed.getValue(liveDetail.roomId).status)
+
         // 5. Verify resolvePlayableStream() & HTTP 200/206 partial GET reachability with returned headers
         val streamResult = extractor.resolvePlayableStream(activeRoom.roomId)
         assertTrue(

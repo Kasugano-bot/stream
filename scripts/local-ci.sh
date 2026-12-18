@@ -23,18 +23,27 @@ cd "$PROJECT_ROOT"
 # 确保不被环境变量误判为海外 GitHub Actions Runner，默认完整执行国内实网回归测试
 unset GITHUB_ACTIONS
 
-# 1. 自动探测本机 JDK 21
+# 1. 自动探测本机 JDK 21（兼容 Linux 与 macOS）
 if [[ -z "${JAVA_HOME:-}" ]]; then
   if [[ -d "/usr/lib/jvm/java-21-openjdk-amd64" ]]; then
     export JAVA_HOME="/usr/lib/jvm/java-21-openjdk-amd64"
   elif [[ -d "/usr/lib/jvm/java-1.21.0-openjdk-amd64" ]]; then
     export JAVA_HOME="/usr/lib/jvm/java-1.21.0-openjdk-amd64"
+  elif [[ -d "/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home" ]]; then
+    export JAVA_HOME="/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home"
+  elif [[ -d "/usr/local/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home" ]]; then
+    export JAVA_HOME="/usr/local/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home"
+  elif [[ -x "/usr/libexec/java_home" ]] && /usr/libexec/java_home -v 21 >/dev/null 2>&1; then
+    export JAVA_HOME="$(/usr/libexec/java_home -v 21)"
   elif command -v java >/dev/null 2>&1; then
-    export JAVA_HOME="$(dirname "$(dirname "$(readlink -f "$(command -v java)")")")"
+    JAVA_BIN="$(command -v java)"
+    if [[ "$JAVA_BIN" != "/usr/bin/java" ]]; then
+      export JAVA_HOME="$(dirname "$(dirname "$(readlink -f "$JAVA_BIN" 2>/dev/null || echo "$JAVA_BIN")")")"
+    fi
   fi
 fi
 
-# 2. 自动探测本机 Android SDK（优先读取 local.properties）
+# 2. 自动探测本机 Android SDK（优先读取 local.properties，兼容 Linux 与 macOS）
 if [[ -z "${ANDROID_HOME:-}" ]]; then
   if [[ -f "$PROJECT_ROOT/local.properties" ]]; then
     SDK_FROM_PROPS="$(grep -E '^sdk\.dir=' "$PROJECT_ROOT/local.properties" | head -n 1 | cut -d'=' -f2- | tr -d '\r' || true)"
@@ -44,6 +53,8 @@ if [[ -z "${ANDROID_HOME:-}" ]]; then
   fi
   if [[ -z "${ANDROID_HOME:-}" && -d "$HOME/Android/Sdk" ]]; then
     export ANDROID_HOME="$HOME/Android/Sdk"
+  elif [[ -z "${ANDROID_HOME:-}" && -d "$HOME/Library/Android/sdk" ]]; then
+    export ANDROID_HOME="$HOME/Library/Android/sdk"
   fi
 fi
 export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
@@ -95,12 +106,17 @@ verify_and_stage_apk() {
   local out_name="PureStream-${version_tag}-universal-release.apk"
   local out_apk="$PROJECT_ROOT/dist/${out_name}"
   cp -f "$raw_apk" "$out_apk"
-  (cd "$PROJECT_ROOT/dist" && sha256sum "$out_name" > "${out_name}.sha256")
+  if command -v sha256sum >/dev/null 2>&1; then
+    (cd "$PROJECT_ROOT/dist" && sha256sum "$out_name" > "${out_name}.sha256")
+  else
+    (cd "$PROJECT_ROOT/dist" && shasum -a 256 "$out_name" > "${out_name}.sha256")
+  fi
 
   # 校验 ZIP/APK 魔数 0x504B0304（与 GithubReleaseUpdater 端侧校验一致）
-  local magic
+  local magic magic_lower
   magic="$(xxd -p -l 4 "$out_apk" 2>/dev/null || od -An -tx1 -N4 "$out_apk" | tr -d ' \n')"
-  if [[ "${magic,,}" != "504b0304" ]]; then
+  magic_lower="$(printf '%s' "$magic" | tr '[:upper:]' '[:lower:]')"
+  if [[ "$magic_lower" != "504b0304" ]]; then
     echo "错误：APK 魔数校验失败 (${magic})" >&2
     exit 1
   fi
@@ -317,8 +333,8 @@ case "$CMD" in
       echo "==> 正在从本机创建 GitHub Release ${TAG_NAME} 并上传 APK 与 SHA-256..."
       gh release create "$TAG_NAME" "$OUT_APK" "$OUT_SHA" \
         --title "PureStream ${TAG_NAME}" \
-        "${PRERELEASE_FLAG[@]}" \
-        "${NOTES_ARGS[@]}"
+        ${PRERELEASE_FLAG[@]+"${PRERELEASE_FLAG[@]}"} \
+        ${NOTES_ARGS[@]+"${NOTES_ARGS[@]}"}
 
       [[ -n "$TEMP_NOTES" && -f "$TEMP_NOTES" ]] && rm -f "$TEMP_NOTES"
     fi

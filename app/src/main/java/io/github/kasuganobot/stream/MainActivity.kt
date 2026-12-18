@@ -1,7 +1,11 @@
 package io.github.kasuganobot.stream
 
+import android.app.KeyguardManager
 import android.app.PictureInPictureParams
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.graphics.Rect
@@ -13,6 +17,7 @@ import android.view.MotionEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.lifecycleScope
@@ -20,6 +25,7 @@ import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.RoomInputParser
 import io.github.kasuganobot.stream.di.RealStreamUiBridge
 import io.github.kasuganobot.stream.ui.DisplayRefreshPolicy
+import io.github.kasuganobot.stream.ui.ForegroundActivationGate
 import io.github.kasuganobot.stream.ui.PiPLifecycleAction
 import io.github.kasuganobot.stream.ui.PiPLifecycleTracker
 import io.github.kasuganobot.stream.ui.PureStreamRootApp
@@ -43,7 +49,16 @@ class MainActivity : ComponentActivity() {
 
     private var lastAppliedPiPSnapshot: PiPParamsSnapshot? = null
     private val pipTracker = PiPLifecycleTracker()
+    private val foregroundGate = ForegroundActivationGate()
     private val brightnessReader: () -> Float = { window.attributes.screenBrightness }
+    private var userPresentReceiverRegistered: Boolean = false
+    private val userPresentReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == Intent.ACTION_USER_PRESENT) {
+                maybeActivateDeferredForeground()
+            }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
@@ -178,22 +193,42 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        bridge.onAppForegrounded()
+        val activateNow = foregroundGate.onStart(
+            isInPiP = isInPictureInPictureMode,
+            isInteractive = isDeviceInteractive(),
+            isKeyguardLocked = isKeyguardLocked()
+        )
+        if (activateNow) {
+            unregisterUserPresentReceiver()
+            bridge.onAppForegrounded()
+        } else if (foregroundGate.isActivationDeferred) {
+            registerUserPresentReceiver()
+        }
     }
 
     override fun onResume() {
         super.onResume()
+        maybeActivateDeferredForeground()
         dispatchPiPAction(pipTracker.onResume(isInPictureInPictureMode))
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            maybeActivateDeferredForeground()
+        }
     }
 
     override fun onStop() {
         super.onStop()
+        unregisterUserPresentReceiver()
         if (bridge.readWindowBrightness !== brightnessReader) return
         bridge.onWindowTouch(false)
+        val shouldNotifyBackground = foregroundGate.onStop(isChangingConfigurations)
         val action = pipTracker.onStop(isInPictureInPictureMode, isChangingConfigurations)
         if (action == PiPLifecycleAction.PIP_DISMISSED) {
             dispatchPiPAction(action)
-        } else if (!isChangingConfigurations) {
+        } else if (!isChangingConfigurations && (shouldNotifyBackground || isInPictureInPictureMode)) {
             bridge.onAppBackgrounded(inPiP = isInPictureInPictureMode && isDeviceInteractive())
             if (pipTracker.inPiPSession || pipTracker.pendingExitResolution) {
                 window.decorView.post {
@@ -211,6 +246,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        unregisterUserPresentReceiver()
         // An outgoing window must not detach a replacement Activity's callbacks.
         if (bridge.readWindowBrightness === brightnessReader) {
             bridge.onHostDestroyed(
@@ -223,6 +259,7 @@ class MainActivity : ComponentActivity() {
             bridge.onLaunchIntent = null
         }
         pipTracker.reset()
+        foregroundGate.reset()
         super.onDestroy()
     }
 
@@ -241,8 +278,44 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun maybeActivateDeferredForeground() {
+        if (foregroundGate.onInteractiveSignal(
+                isInPiP = isInPictureInPictureMode,
+                isInteractive = isDeviceInteractive(),
+                isKeyguardLocked = isKeyguardLocked()
+            )
+        ) {
+            unregisterUserPresentReceiver()
+            bridge.onAppForegrounded()
+        }
+    }
+
+    private fun registerUserPresentReceiver() {
+        if (userPresentReceiverRegistered) return
+        val registered = runCatching {
+            ContextCompat.registerReceiver(
+                this,
+                userPresentReceiver,
+                IntentFilter(Intent.ACTION_USER_PRESENT),
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            true
+        }.getOrDefault(false)
+        userPresentReceiverRegistered = registered
+    }
+
+    private fun unregisterUserPresentReceiver() {
+        if (!userPresentReceiverRegistered) return
+        userPresentReceiverRegistered = false
+        val _ = runCatching { unregisterReceiver(userPresentReceiver) }
+    }
+
     private fun isDeviceInteractive(): Boolean {
         return getSystemService(PowerManager::class.java)?.isInteractive ?: true
+    }
+
+    private fun isKeyguardLocked(): Boolean {
+        return getSystemService(KeyguardManager::class.java)?.isKeyguardLocked ?: false
     }
 
     private fun buildPiPRational(videoSize: Pair<Int, Int>): Rational {

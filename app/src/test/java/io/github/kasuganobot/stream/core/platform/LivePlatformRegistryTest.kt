@@ -25,6 +25,7 @@ class LivePlatformRegistryTest {
 
     private class FakePlatformExtractor(
         override val platform: Platform,
+        private val onRefreshBatch: (suspend (List<LiveRoom>) -> Map<String, LiveRoom>?)? = null,
         private val onGetRoomDetail: suspend (String) -> Result<LiveRoom>
     ) : LivePlatformExtractor {
         override suspend fun getPopularRooms(page: Int): Result<List<LiveRoom>> = Result.success(emptyList())
@@ -34,6 +35,8 @@ class LivePlatformRegistryTest {
         override suspend fun searchRooms(keyword: String, page: Int): Result<List<LiveRoom>> =
             Result.success(emptyList())
         override suspend fun getRoomDetail(roomId: String): Result<LiveRoom> = onGetRoomDetail(roomId)
+        override suspend fun refreshRoomsStatusBatch(rooms: List<LiveRoom>): Map<String, LiveRoom>? =
+            onRefreshBatch?.invoke(rooms)
         override suspend fun resolvePlayableStream(
             roomId: String,
             preferredQualityId: String?,
@@ -201,5 +204,87 @@ class LivePlatformRegistryTest {
 
         assertTrue(job.isCancelled)
         assertTrue(wasCancelled)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `refreshRoomsStatus uses batch hook falls back only for omitted rooms and avoids double timeout`() = runTest {
+        var biliBatchCalls = 0
+        val biliSingleIds = ArrayList<String>()
+        var twitchBatchCalls = 0
+        var twitchSingleCalls = 0
+
+        val b1 = sampleRoom(Platform.BILIBILI, "6", status = LiveStatus.OFFLINE, isPinned = true)
+            .copy(extraData = mapOf("uid" to "1001"))
+        val b2 = sampleRoom(Platform.BILIBILI, "777", status = LiveStatus.OFFLINE) // omitted from batch -> fallback!
+        val t1 = sampleRoom(Platform.TWITCH, "shroud", status = LiveStatus.LIVE)
+        val t2 = sampleRoom(Platform.TWITCH, "caedrel", status = LiveStatus.LIVE)
+
+        val registry = LivePlatformRegistry(
+            listOf(
+                FakePlatformExtractor(
+                    platform = Platform.BILIBILI,
+                    onRefreshBatch = { batchRooms ->
+                        biliBatchCalls += 1
+                        mapOf(
+                            "6" to sampleRoom(
+                                platform = Platform.BILIBILI,
+                                roomId = "6",
+                                title = "LPL Live",
+                                status = LiveStatus.LIVE,
+                                isFollowed = false,
+                                isPinned = false
+                            ).copy(realRoomId = "7734200", extraData = mapOf("uid" to "1001"))
+                        )
+                    },
+                    onGetRoomDetail = { id ->
+                        biliSingleIds.add(id)
+                        Result.success(
+                            sampleRoom(
+                                platform = Platform.BILIBILI,
+                                roomId = id,
+                                title = "Fallback Live",
+                                status = LiveStatus.LIVE
+                            )
+                        )
+                    }
+                ),
+                FakePlatformExtractor(
+                    platform = Platform.TWITCH,
+                    onRefreshBatch = {
+                        twitchBatchCalls += 1
+                        delay(20_000L) // Times out at 6s -> must NOT retry each room for another 6s!
+                        null
+                    },
+                    onGetRoomDetail = {
+                        twitchSingleCalls += 1
+                        delay(20_000L)
+                        Result.failure(IOException("Should not run after batch timeout"))
+                    }
+                )
+            )
+        )
+
+        val startTime = currentTime
+        val refreshed = registry.refreshRoomsStatus(listOf(b1, b2, t1, t2))
+        val elapsedMs = currentTime - startTime
+
+        assertEquals(LivePlatformRegistry.CROSS_PLATFORM_QUERY_TIMEOUT_MS, elapsedMs)
+        assertEquals(1, biliBatchCalls)
+        assertEquals(listOf("777"), biliSingleIds)
+        assertEquals(1, twitchBatchCalls)
+        assertEquals(0, twitchSingleCalls)
+
+        assertEquals(LiveStatus.LIVE, refreshed[0].status)
+        assertEquals("7734200", refreshed[0].realRoomId)
+        assertTrue(refreshed[0].isPinned)
+        assertEquals("1001", refreshed[0].extraData["uid"])
+
+        assertEquals(LiveStatus.LIVE, refreshed[1].status)
+        assertEquals("Fallback Live", refreshed[1].title)
+
+        // Timed-out Twitch rooms preserved intact
+        assertEquals(t1, refreshed[2])
+        assertEquals(t2, refreshed[3])
     }
 }

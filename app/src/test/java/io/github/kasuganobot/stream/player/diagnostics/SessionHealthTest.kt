@@ -1,6 +1,8 @@
 package io.github.kasuganobot.stream.player.diagnostics
 
+import androidx.media3.common.Player
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -194,5 +196,76 @@ class SessionHealthTest {
         assertTrue(line, line.contains("offMs=182000 offPlayMs=180000 offListenMs=180000"))
         assertTrue(line.contains("offNoFgsPlayMs=60000 offInterrupt=1"))
         assertTrue(line.contains("offAudioAdvanced=1 offAudioFlat=1 offAudioUnknown=1"))
+    }
+
+    @Test
+    fun pausedPlayerNeverMapsToSuppressedAndIdleBackgroundTelemetryStaysQuiet() {
+        // Paused by user (playWhenReady = false, not interrupted) MUST remain PAUSED even if OS reports suppression
+        assertEquals(
+            Phase.PAUSED,
+            PlaybackMonitor.resolvePlaybackPhase(
+                playWhenReady = false,
+                isPlaying = false,
+                playbackState = Player.STATE_READY,
+                playbackSuppressionReason = Player.PLAYBACK_SUPPRESSION_REASON_TRANSIENT_AUDIO_FOCUS_LOSS,
+                isAudioFocusInterrupted = false,
+                preparing = false
+            )
+        )
+        // Active playback suppressed by transient phone call / alarm maps to SUPPRESSED
+        assertEquals(
+            Phase.SUPPRESSED,
+            PlaybackMonitor.resolvePlaybackPhase(
+                playWhenReady = true,
+                isPlaying = false,
+                playbackState = Player.STATE_READY,
+                playbackSuppressionReason = Player.PLAYBACK_SUPPRESSION_REASON_TRANSIENT_AUDIO_FOCUS_LOSS,
+                isAudioFocusInterrupted = true,
+                preparing = false
+            )
+        )
+
+        // Overnight paused + background + no FGS + not recording silences screen/trim telemetry wakeups
+        assertTrue(
+            PlaybackMonitor.shouldSuppressIdleBackgroundTelemetry(
+                phase = Phase.PAUSED,
+                visibility = Visibility.BACKGROUND,
+                foregroundServiceActive = false,
+                isRecording = false
+            )
+        )
+        // Active playback, foreground, PiP, active FGS, or active recording must keep full telemetry
+        assertFalse(
+            PlaybackMonitor.shouldSuppressIdleBackgroundTelemetry(
+                phase = Phase.PLAYING,
+                visibility = Visibility.BACKGROUND,
+                foregroundServiceActive = false,
+                isRecording = false
+            )
+        )
+        assertFalse(
+            PlaybackMonitor.shouldSuppressIdleBackgroundTelemetry(
+                phase = Phase.PAUSED,
+                visibility = Visibility.APP,
+                foregroundServiceActive = false,
+                isRecording = false
+            )
+        )
+        assertFalse(
+            PlaybackMonitor.shouldSuppressIdleBackgroundTelemetry(
+                phase = Phase.PAUSED,
+                visibility = Visibility.BACKGROUND,
+                foregroundServiceActive = true,
+                isRecording = false
+            )
+        )
+        assertFalse(
+            PlaybackMonitor.shouldSuppressIdleBackgroundTelemetry(
+                phase = Phase.PAUSED,
+                visibility = Visibility.BACKGROUND,
+                foregroundServiceActive = false,
+                isRecording = true
+            )
+        )
     }
 }

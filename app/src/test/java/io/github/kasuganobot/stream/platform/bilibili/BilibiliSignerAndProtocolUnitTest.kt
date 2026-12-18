@@ -3,6 +3,7 @@ package io.github.kasuganobot.stream.platform.bilibili
 import io.github.kasuganobot.stream.core.model.DanmakuEvent
 import io.github.kasuganobot.stream.core.model.DanmakuType
 import io.github.kasuganobot.stream.core.model.LiveRoom
+import io.github.kasuganobot.stream.core.model.LiveStatus
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.StreamFormat
 import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
@@ -1296,6 +1297,114 @@ class BilibiliSignerAndProtocolUnitTest {
 
             extractor.clearMemoryCaches()
             assertEquals(null, extractor.getCachedRealRoomId("6"))
+        }
+
+    @Test
+    fun `refreshRoomsStatusBatch queries get_status_info_by_uids in one POST and leaves UID-less rooms for fallback`() =
+        runBlocking {
+            val batchPostCount = AtomicInteger(0)
+            var capturedBody = ""
+            val mockClient = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val req = chain.request()
+                    assertTrue(req.url.encodedPath.endsWith("/room/v1/Room/get_status_info_by_uids"))
+                    assertEquals("POST", req.method)
+                    batchPostCount.incrementAndGet()
+                    val buf = okio.Buffer()
+                    req.body?.writeTo(buf)
+                    capturedBody = buf.readUtf8()
+                    val respJson = """
+                        {
+                          "code": 0,
+                          "data": {
+                            "10001": {
+                              "title": "LPL 季后赛",
+                              "room_id": 7734200,
+                              "short_id": 6,
+                              "uid": 10001,
+                              "online": 88420,
+                              "live_status": 1,
+                              "uname": "哔哩哔哩英雄联盟赛事",
+                              "face": "http://i0.hdslb.com/bfs/face/lpl.jpg",
+                              "cover_from_user": "http://i0.hdslb.com/bfs/live/lpl_cover.jpg",
+                              "area_v2_name": "英雄联盟"
+                            },
+                            "10002": {
+                              "title": "下播休息",
+                              "room_id": 22637261,
+                              "short_id": 0,
+                              "uid": 10002,
+                              "online": 0,
+                              "live_status": 0,
+                              "uname": "测试主播B",
+                              "face": "https://i0.hdslb.com/bfs/face/b.jpg",
+                              "keyframe": "https://i0.hdslb.com/bfs/live/b_kf.jpg",
+                              "area_v2_name": "虚拟日常"
+                            }
+                          }
+                        }
+                    """.trimIndent()
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(respJson.toResponseBody("application/json".toMediaType()))
+                        .build()
+                }
+                .build()
+
+            val emptyAuthStore = object : PlatformAuthStore {
+                override val cookiesFlow: StateFlow<Map<Platform, String>> = MutableStateFlow(emptyMap())
+                override fun getCookie(platform: Platform): String = ""
+                override suspend fun setCookie(platform: Platform, cookie: String) {}
+                override suspend fun clearCookie(platform: Platform) {}
+            }
+            val extractor = BilibiliExtractor(authStore = emptyAuthStore, httpClient = mockClient)
+
+            val savedWithUid1 = LiveRoom(
+                platform = Platform.BILIBILI,
+                roomId = "6",
+                realRoomId = "7734200",
+                title = "Old",
+                streamerName = "Old",
+                status = LiveStatus.OFFLINE,
+                extraData = mapOf("uid" to "10001")
+            )
+            val savedWithUid2 = LiveRoom(
+                platform = Platform.BILIBILI,
+                roomId = "22637261",
+                realRoomId = "22637261",
+                title = "Old2",
+                streamerName = "Old2",
+                status = LiveStatus.LIVE,
+                extraData = mapOf("uid" to "10002")
+            )
+            val savedWithoutUid = LiveRoom(
+                platform = Platform.BILIBILI,
+                roomId = "999888",
+                title = "NoUid",
+                streamerName = "NoUid"
+            )
+
+            val result = extractor.refreshRoomsStatusBatch(listOf(savedWithUid1, savedWithUid2, savedWithoutUid))
+            assertEquals(1, batchPostCount.get())
+            assertTrue(capturedBody.contains("10001") && capturedBody.contains("10002"))
+            assertEquals(2, result?.size)
+
+            val r1 = result!!.getValue("6")
+            assertEquals(LiveStatus.LIVE, r1.status)
+            assertEquals("7734200", r1.realRoomId)
+            assertEquals("LPL 季后赛", r1.title)
+            assertEquals(88420L, r1.viewerCount)
+            assertEquals("10001", r1.extraData["uid"])
+
+            val r2 = result.getValue("22637261")
+            assertEquals(LiveStatus.OFFLINE, r2.status)
+            assertEquals(0L, r2.viewerCount)
+            assertEquals("测试主播B", r2.streamerName)
+
+            assertFalse("Room lacking UID must be omitted for per-room fallback", result.containsKey("999888"))
         }
 
     /**

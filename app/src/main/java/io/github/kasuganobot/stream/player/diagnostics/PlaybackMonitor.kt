@@ -103,6 +103,12 @@ internal class PlaybackMonitor(
                 Intent.ACTION_SCREEN_ON -> true
                 else -> health.state.interactive
             }
+            if (isIdlePausedInBackground()) {
+                // Keep offMs / offPauseMs accounting accurate silently without waking DeviceSampler
+                // or flooding logs on every lockscreen notification/alarm bounce overnight.
+                advance(SystemClock.elapsedRealtime(), health.state.copy(interactive = screen))
+                return
+            }
             val why = action.substringAfterLast('.')
             breakWindow()
             transition(health.state.copy(interactive = screen), why)
@@ -214,6 +220,7 @@ internal class PlaybackMonitor(
 
     fun trimMemory(level: Int) {
         lastTrim = level
+        if (isIdlePausedInBackground()) return
         AppLog.i("WatchEvent", "$prefix event=trimMemory trim=$level atMs=${SystemClock.elapsedRealtime() - opened}")
     }
 
@@ -234,6 +241,7 @@ internal class PlaybackMonitor(
     fun networkChanged(why: String) {
         if (closed) return
         breakWindow()
+        if (isIdlePausedInBackground()) return
         AppLog.i("WatchEvent", "$prefix event=$why atMs=${SystemClock.elapsedRealtime() - opened}")
         requests.trySend(why)
     }
@@ -299,17 +307,23 @@ internal class PlaybackMonitor(
         syncState("codec")
     }
 
+    private fun isIdlePausedInBackground(): Boolean = shouldSuppressIdleBackgroundTelemetry(
+        phase = health.state.phase,
+        visibility = visible,
+        foregroundServiceActive = health.state.service,
+        isRecording = recording()
+    )
+
     private fun syncState(why: String) {
         val exo = player ?: return
-        val phase = when {
-            exo.playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE ||
-                controller.isAudioFocusInterrupted.value -> Phase.SUPPRESSED
-            !exo.playWhenReady -> Phase.PAUSED
-            exo.isPlaying -> Phase.PLAYING
-            preparing -> Phase.PREPARING
-            exo.playbackState == Player.STATE_BUFFERING -> Phase.BUFFERING
-            else -> Phase.STOPPED
-        }
+        val phase = resolvePlaybackPhase(
+            playWhenReady = exo.playWhenReady,
+            isPlaying = exo.isPlaying,
+            playbackState = exo.playbackState,
+            playbackSuppressionReason = exo.playbackSuppressionReason,
+            isAudioFocusInterrupted = controller.isAudioFocusInterrupted.value,
+            preparing = preparing
+        )
         if (phase == Phase.PLAYING) preparing = false
         transition(state(phase), why)
     }
@@ -436,7 +450,8 @@ internal class PlaybackMonitor(
         val reason = when {
             hours > playHours || streak > continuousHours -> "hour"
             now - lastReport >= PowerWindows.WINDOW_MS -> "interval"
-            prior != null && (r.interactive != prior.interactive || r.keyguard != prior.keyguard) -> "screen"
+            prior != null && !isIdlePausedInBackground() &&
+                (r.interactive != prior.interactive || r.keyguard != prior.keyguard) -> "screen"
             next.playing && lastReport == opened -> "started"
             else -> null
         }
@@ -466,5 +481,35 @@ internal class PlaybackMonitor(
             val http = connections?.summary() ?: ""
             AppLog.i("WatchNet", "$prefix why=$why net=${r?.network ?: "unknown"} ${media.loads.summary()} $http")
         }
+    }
+
+    companion object {
+        internal fun resolvePlaybackPhase(
+            playWhenReady: Boolean,
+            isPlaying: Boolean,
+            playbackState: Int,
+            playbackSuppressionReason: Int,
+            isAudioFocusInterrupted: Boolean,
+            preparing: Boolean
+        ): Phase = when {
+            !playWhenReady && !isAudioFocusInterrupted -> Phase.PAUSED
+            playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE ||
+                isAudioFocusInterrupted -> Phase.SUPPRESSED
+            !playWhenReady -> Phase.PAUSED
+            isPlaying -> Phase.PLAYING
+            preparing -> Phase.PREPARING
+            playbackState == Player.STATE_BUFFERING -> Phase.BUFFERING
+            else -> Phase.STOPPED
+        }
+
+        internal fun shouldSuppressIdleBackgroundTelemetry(
+            phase: Phase,
+            visibility: Visibility,
+            foregroundServiceActive: Boolean,
+            isRecording: Boolean
+        ): Boolean = phase == Phase.PAUSED &&
+            visibility == Visibility.BACKGROUND &&
+            !foregroundServiceActive &&
+            !isRecording
     }
 }

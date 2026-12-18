@@ -79,6 +79,7 @@ import io.github.kasuganobot.stream.ui.UiUpdateState
 import io.github.kasuganobot.stream.updater.GithubReleaseUpdater
 import io.github.kasuganobot.stream.updater.UpdateDownloadState
 import java.io.File
+import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
@@ -88,6 +89,8 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
@@ -313,6 +316,7 @@ class RealStreamUiBridge(
     private val didCompleteColdStartAuthInspect = AtomicBoolean(false)
 
     private var roomSessionJob: Job? = null
+    private var foregroundAuthRecheckJob: Job? = null
     private var streamResolveJob: Job? = null
     private var danmakuSessionJob: Job? = null
     @Volatile
@@ -809,7 +813,8 @@ class RealStreamUiBridge(
 
         // ② Foreground re-check when >= 30m elapsed, any configured platform is UNVERIFIED, or expires in <= 15m
         if (didCompleteColdStartAuthInspect.get() && sessionCoordinator.shouldRunForegroundRecheck()) {
-            appScope.launch(Dispatchers.IO) {
+            foregroundAuthRecheckJob?.cancel()
+            foregroundAuthRecheckJob = appScope.launch(Dispatchers.IO) {
                 sessionCoordinator.verifyAllPlatformSessions(force = false)
             }
         }
@@ -825,10 +830,12 @@ class RealStreamUiBridge(
     }
 
     override fun onAppBackgrounded(inPiP: Boolean) {
-        playerController.monitor?.visibility(if (inPiP) Visibility.PIP else Visibility.BACKGROUND)
         playerController.setHostForegroundState(inForegroundOrPiP = inPiP)
         if (!inPiP) {
             _isAppInForeground.value = false
+            foregroundAuthRecheckJob?.cancel()
+            foregroundAuthRecheckJob = null
+            feedCacheCoordinator.cancelNonCriticalInFlightRefreshes()
             if (!preferences.value.backgroundPlay) {
                 if (playerController.wantsActivePlayback.value) {
                     autoPausedForBackground = true
@@ -837,6 +844,13 @@ class RealStreamUiBridge(
             } else {
                 autoPausedForBackground = false
             }
+            if (!playerController.wantsActivePlayback.value &&
+                !playerController.isAudioFocusInterrupted.value &&
+                !streamRecorder.isRecording &&
+                !playbackServiceController.ownsBackgroundPlayback()
+            ) {
+                playerController.suspendPausedPlayer("app_backgrounded_paused")
+            }
             if (_liveRoomState.value.room != null && (activeDanmakuClient != null || danmakuSessionJob != null)) {
                 danmakuSuspendedForBackground = true
                 AppLog.i("Danmaku", "App backgrounded (non-PiP): suspending danmaku session")
@@ -844,6 +858,7 @@ class RealStreamUiBridge(
                 _liveRoomState.update { it.copy(danmakuConnected = false) }
             }
         }
+        playerController.monitor?.visibility(if (inPiP) Visibility.PIP else Visibility.BACKGROUND)
     }
 
     private fun annotateFollowState(rooms: List<LiveRoom>): List<LiveRoom> {
@@ -2092,6 +2107,25 @@ internal class UiFeedCacheCoordinator(
         return true
     }
 
+    fun cancelNonCriticalInFlightRefreshes() {
+        val toCancel = ArrayList<Deferred<*>>()
+        synchronized(cacheLock) {
+            toCancel.addAll(inFlightExplorePage1.values)
+            inFlightExplorePage1.clear()
+            toCancel.addAll(inFlightCategories.values)
+            inFlightCategories.clear()
+            toCancel.addAll(inFlightCategoryRoomsPage1.values)
+            inFlightCategoryRoomsPage1.clear()
+        }
+        synchronized(followedRefreshLock) {
+            inFlightFollowedRefresh?.let { toCancel.add(it) }
+            inFlightFollowedRefresh = null
+        }
+        for (job in toCancel) {
+            job.cancel()
+        }
+    }
+
     fun clearAll() {
         synchronized(cacheLock) {
             globalEpoch += 1L
@@ -2161,7 +2195,12 @@ internal class UiFeedCacheCoordinator(
             }
         }
 
-        return deferred.await().map(annotator)
+        return try {
+            deferred.await().map(annotator)
+        } catch (ce: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            Result.failure(IOException("已切至后台，已中断列表加载", ce))
+        }
     }
 
     private fun startExplorePage1FetchLocked(
@@ -2222,7 +2261,12 @@ internal class UiFeedCacheCoordinator(
                 startCategoriesFetchLocked(platform, fetcher)
             }
         }
-        return deferred.await()
+        return try {
+            deferred.await()
+        } catch (ce: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            Result.failure(IOException("已切至后台，已中断分区加载", ce))
+        }
     }
 
     private fun startCategoriesFetchLocked(
@@ -2292,7 +2336,12 @@ internal class UiFeedCacheCoordinator(
                 startCategoryRoomsPage1FetchLocked(key, fetcher)
             }
         }
-        return deferred.await().map(annotator)
+        return try {
+            deferred.await().map(annotator)
+        } catch (ce: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            Result.failure(IOException("已切至后台，已中断分区房间加载", ce))
+        }
     }
 
     private fun startCategoryRoomsPage1FetchLocked(
@@ -2357,17 +2406,22 @@ internal class UiFeedCacheCoordinator(
                 } else {
                     lateinit var created: Deferred<Result<List<LiveRoom>>>
                     created = scope.async(ioDispatcher) {
+                        var completedNormally = false
                         try {
-                            try {
+                            val res = try {
                                 fetcher()
                             } catch (ce: CancellationException) {
                                 throw ce
                             } catch (t: Throwable) {
                                 Result.failure(t)
                             }
+                            completedNormally = true
+                            res
                         } finally {
                             synchronized(followedRefreshLock) {
-                                lastFollowedRefreshCompletedAtMs = clockMs()
+                                if (completedNormally) {
+                                    lastFollowedRefreshCompletedAtMs = clockMs()
+                                }
                                 if (inFlightFollowedRefresh === created) {
                                     inFlightFollowedRefresh = null
                                 }
@@ -2379,7 +2433,12 @@ internal class UiFeedCacheCoordinator(
                 }
             }
         }
-        return deferred.await()
+        return try {
+            deferred.await()
+        } catch (ce: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            Result.success(currentFollowedProvider())
+        }
     }
 
     fun tryAcquireSilentUpdateCheckSlot(repoAndTokenKey: String): Boolean =

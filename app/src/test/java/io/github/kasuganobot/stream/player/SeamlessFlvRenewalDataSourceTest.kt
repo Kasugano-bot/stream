@@ -1234,4 +1234,86 @@ class SeamlessFlvRenewalDataSourceTest {
             recorder.release()
         }
     }
+
+    @Test
+    fun `steady-state FLV reads never invoke shouldSuppressRecovery or onInPlaceRecoveryStarted until real recovery`() {
+        val stream = buildStream(
+            Platform.HUYA,
+            "https://tx.flv.huya.com/src/60066.flv",
+            "https://al.flv.huya.com/src/60066.flv"
+        )
+        val firstPayload = flvHeader() +
+            makeAvcTag(0L, keyframe = true, seqHeader = true) +
+            makeAvcTag(0L, keyframe = true) +
+            makeAvcTag(33L, keyframe = false)
+        val recoveryPayload = flvHeader() +
+            makeAvcTag(0L, keyframe = true, seqHeader = true) +
+            makeAvcTag(66L, keyframe = true)
+
+        val requestCount = AtomicInteger(0)
+        val suppressChecks = AtomicInteger(0)
+        val recoveryStarts = AtomicInteger(0)
+        val nowMs = AtomicLong(1_000L)
+
+        val client = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val idx = requestCount.getAndIncrement()
+                val bodyBytes = if (idx == 0) firstPayload else recoveryPayload
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(bodyBytes.toResponseBody("video/x-flv".toMediaType()))
+                    .build()
+            }
+            .build()
+
+        val ds = SeamlessFlvRenewalDataSource(
+            callFactory = client,
+            initialStream = stream,
+            onRenewStream = { stream },
+            clockMs = { nowMs.get() },
+            shouldSuppressRecovery = {
+                suppressChecks.incrementAndGet()
+                false
+            },
+            onInPlaceRecoveryStarted = {
+                recoveryStarts.incrementAndGet()
+            }
+        )
+
+        try {
+            ds.open(testDataSpec())
+            val buf = ByteArray(256)
+            // First read drains steady-state segment 0 without reaching EOF or renewal threshold
+            val n1 = ds.read(buf, 0, firstPayload.size)
+            assertTrue(n1 > 0)
+            assertEquals(
+                "Steady-state read must NOT invoke shouldSuppressRecovery",
+                0,
+                suppressChecks.get()
+            )
+            assertEquals(
+                "Steady-state read must NOT invoke onInPlaceRecoveryStarted",
+                0,
+                recoveryStarts.get()
+            )
+
+            // Next read hits segment-0 EOF -> triggers real upstream failover/recovery!
+            val n2 = ds.read(buf, 0, buf.size)
+            assertTrue(n2 > 0)
+            assertTrue(
+                "Upstream recovery must check shouldSuppressRecovery",
+                suppressChecks.get() >= 1
+            )
+            assertEquals(
+                "Upstream recovery must notify onInPlaceRecoveryStarted once",
+                1,
+                recoveryStarts.get()
+            )
+        } finally {
+            ds.close()
+        }
+    }
 }

@@ -414,6 +414,11 @@ class StreamPlayerController internal constructor(
         override fun onPlaybackSuppressionReasonChanged(playbackSuppressionReason: Int) {
             if (released) return
             if (playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE) {
+                if (!userWantsPlay && !isAudioFocusSuppressed()) {
+                    // Already paused by user (e.g. idle in background while an alarm fires):
+                    // never transition into ghost SUPPRESSED state or overwrite pause timestamp.
+                    return
+                }
                 val wasSuppressed = isAudioFocusSuppressed()
                 currentSuppressionReason = playbackSuppressionReason
                 _isAudioFocusInterrupted.value = true
@@ -1219,6 +1224,76 @@ class StreamPlayerController internal constructor(
         }
     }
 
+    /**
+     * Releases the underlying [ExoPlayer] instance, hardware MediaCodec pipeline, and stale buffered
+     * media while the stream is already paused (e.g. backgrounded without an active background FGS or
+     * recording tap), preserving the live room session, selected quality/CDN candidates, metadata,
+     * video aspect dimensions, and pause timestamp so calling [play] seamlessly resyncs at the live edge.
+     */
+    fun suspendPausedPlayer(reason: String = "background_paused"): Boolean {
+        if (released || userWantsPlay || isAudioFocusSuppressed()) return false
+        if (_currentStream.value == null) return false
+        val hasActiveTap = synchronized(tapLock) {
+            activeFlvTapSubscription != null || activeHlsTapSubscription != null
+        }
+        if (hasActiveTap) return false
+        val old = _exoPlayer.value ?: return false
+
+        playbackGeneration.incrementAndGet()
+        cancelActiveFlvRequests()
+        pendingAsyncPlayJob?.cancel()
+        pendingAsyncPlayJob = null
+        hlsRenewalJob?.cancel()
+        hlsRenewalJob = null
+        resetCatchUpPlaybackSpeed(cancelPollJob = true)
+        cancelStallWatchdogJobs()
+        streamTelemetryJob?.cancel()
+        streamTelemetryJob = null
+        stallRefresh = null
+        liveEdgeResyncInFlight = false
+        currentPlaybackState = Player.STATE_IDLE
+        lastKnownExoPlayWhenReady = false
+        hasEnteredReadyForAttempt = false
+        readyEnteredAtMs = -1L
+        hasRenderedFirstFrameForAttempt.set(false)
+        _isFirstFrameRendered.value = false
+        flvInPlaceRecoveryActive.set(false)
+        smoothRenderStartedAtMs = -1L
+        candidatePreparedAtMs = -1L
+        if (pausedOrInterruptedSinceMs < 0L) {
+            pausedOrInterruptedSinceMs = clockMs()
+        }
+        _isPlaying.value = false
+        _isBuffering.value = false
+        _stallRecoveryNotice.value = null
+        _activeVideoDecoderName.value = ""
+        _videoFrameRate.value = 0f
+        _activePlaybackSpeed.value = 1.0f
+
+        monitor?.detach()
+        _exoPlayer.value = null
+        attachedSurfaceView?.let { sv ->
+            sv.keepScreenOn = false
+            old.clearVideoSurfaceView(sv)
+        }
+        attachedTextureView?.let { tv ->
+            tv.keepScreenOn = false
+            old.clearVideoTextureView(tv)
+        }
+        AppLog.i(
+            "Player",
+            "Suspended paused ExoPlayer ($reason); released decoder and stale buffer while preserving live room session"
+        )
+        old.removeListener(playerListener)
+        old.removeAnalyticsListener(analyticsListener)
+        old.clearVideoFrameMetadataListener(videoFrameMetadataListener)
+        old.playWhenReady = false
+        old.stop()
+        old.clearMediaItems()
+        old.release()
+        return true
+    }
+
     fun stop() {
         endMonitoring("stop")
         _videoTrackDisabled.value = false
@@ -1312,6 +1387,14 @@ class StreamPlayerController internal constructor(
             return
         }
         if (_decodeMode.value == mode && _exoPlayer.value != null) return
+        if (!userWantsPlay && _exoPlayer.value == null) {
+            _decodeMode.value = mode
+            codecSelector.mode = mode
+            _activeVideoDecoderName.value = ""
+            _isSoftwareDecodingActive.value = mode == DecodeMode.SOFTWARE_ONLY
+            _playerError.value = null
+            return
+        }
 
         playbackGeneration.incrementAndGet()
         pendingAsyncPlayJob?.cancel()
@@ -2806,14 +2889,16 @@ class StreamPlayerController internal constructor(
                     pendingResyncAfterAudioFocusGain = true
                     true
                 } else {
-                    if (appliedCatchUpSpeed != 1.0f) {
-                        controllerScope.launch {
-                            if (!released) {
-                                resetCatchUpPlaybackSpeed(cancelPollJob = false)
-                            }
+                    false
+                }
+            },
+            onInPlaceRecoveryStarted = {
+                if (appliedCatchUpSpeed != 1.0f) {
+                    controllerScope.launch {
+                        if (!released) {
+                            resetCatchUpPlaybackSpeed(cancelPollJob = false)
                         }
                     }
-                    false
                 }
             },
             onNetworkBytesRead = { bytes ->

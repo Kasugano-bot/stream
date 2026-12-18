@@ -305,6 +305,40 @@ class TwitchExtractor(
             ?: throw IllegalArgumentException("Twitch 频道信息无效: $login")
     }
 
+    /**
+     * Batch-refreshes multiple Twitch channels in one aliased GraphQL POST per chunk
+     * (reducing N sequential/parallel `gql.twitch.tv/gql` POSTs to 1 request).
+     * Returns `null` for 0–1 rooms or when batch execution fails so [LivePlatformRegistry]
+     * falls back cleanly to per-room [getRoomDetail].
+     */
+    override suspend fun refreshRoomsStatusBatch(rooms: List<LiveRoom>): Map<String, LiveRoom>? {
+        if (rooms.size <= 1) return null
+        checkTransportCircuitBreaker()
+
+        val roomsByLogin = LinkedHashMap<String, MutableList<LiveRoom>>(rooms.size)
+        for (saved in rooms) {
+            val login = runCatching { normalizeChannelLogin(saved.roomId) }.getOrNull() ?: continue
+            roomsByLogin.getOrPut(login) { ArrayList(1) }.add(saved)
+        }
+        if (roomsByLogin.size <= 1) return null
+
+        val resolved = LinkedHashMap<String, LiveRoom>(rooms.size)
+        val loginChunks = roomsByLogin.keys.chunked(BATCH_ROOM_STATUS_CHUNK_SIZE)
+        for (chunk in loginChunks) {
+            val payload = buildBatchRoomDetailPayload(chunk)
+            val root = withContext(Dispatchers.IO) { executeGql(payload) }
+            val dataObj = root.objectField("data") ?: continue
+            for ((idx, login) in chunk.withIndex()) {
+                val userObj = dataObj.objectField("u$idx") ?: continue
+                val fresh = mapUserNodeToRoom(userObj, requireExists = true) ?: continue
+                for (saved in roomsByLogin.getValue(login)) {
+                    resolved[saved.roomId] = fresh
+                }
+            }
+        }
+        return resolved.takeIf { it.isNotEmpty() }
+    }
+
     override suspend fun resolvePlayableStream(
         roomId: String,
         preferredQualityId: String?,
@@ -1231,14 +1265,34 @@ class TwitchExtractor(
                 "stream { id title type viewersCount previewImageURL(width: 640, height: 360) " +
                 "game { id slug name displayName } } } } } } } }"
 
-        private const val GQL_ROOM_DETAIL =
-            "query RoomDetail(\$login: String!) { " +
-                "user(login: \$login) { " +
-                "id login displayName description profileImageURL(width: 300) offlineImageURL " +
+        private const val GQL_USER_DETAIL_SELECTION =
+            "id login displayName description profileImageURL(width: 300) offlineImageURL " +
                 "broadcastSettings { title game { id slug name displayName } } " +
                 "lastBroadcast { id title startedAt game { id slug name displayName } } " +
                 "stream { id title type viewersCount createdAt previewImageURL(width: 640, height: 360) " +
-                "game { id slug name displayName } } } }"
+                "game { id slug name displayName } }"
+
+        private const val GQL_ROOM_DETAIL =
+            "query RoomDetail(\$login: String!) { user(login: \$login) { $GQL_USER_DETAIL_SELECTION } }"
+
+        private const val BATCH_ROOM_STATUS_CHUNK_SIZE = 15
+
+        internal fun buildBatchRoomDetailPayload(logins: List<String>): String {
+            require(logins.isNotEmpty())
+            val varDefs = logins.indices.joinToString(", ") { i -> "\$l$i: String!" }
+            val fields = logins.indices.joinToString(" ") { i ->
+                "u$i: user(login: \$l$i) { $GQL_USER_DETAIL_SELECTION }"
+            }
+            val query = "query BatchRoomDetail($varDefs) { $fields }"
+            return buildJsonObject {
+                put("query", query)
+                putJsonObject("variables") {
+                    for ((idx, login) in logins.withIndex()) {
+                        put("l$idx", login)
+                    }
+                }
+            }.toString()
+        }
 
         private const val GQL_PLAYBACK_ACCESS_TOKEN =
             "query PlaybackToken(\$login: String!, \$playerType: String!, \$platform: String!) { " +
