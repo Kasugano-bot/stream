@@ -1,6 +1,8 @@
 package io.github.kasuganobot.stream.core.platform
 
 import io.github.kasuganobot.stream.core.model.DanmakuEvent
+import io.github.kasuganobot.stream.core.model.DanmakuSendCapability
+import io.github.kasuganobot.stream.core.model.DanmakuSendResult
 import io.github.kasuganobot.stream.core.model.LiveCategory
 import io.github.kasuganobot.stream.core.model.LiveCategoryGroup
 import io.github.kasuganobot.stream.core.model.LiveRoom
@@ -36,6 +38,10 @@ interface DanmakuClient {
     val events: Flow<DanmakuEvent>
     fun connect()
     fun disconnect()
+}
+
+interface DanmakuSendCapableClient : DanmakuClient {
+    suspend fun sendDanmakuMessage(content: String): DanmakuSendResult
 }
 
 data class PlatformAuthAnomaly(
@@ -194,6 +200,20 @@ interface LivePlatformExtractor {
 
     fun createDanmakuClient(room: LiveRoom): DanmakuClient
 
+    /** Declares whether this platform supports authenticated client-side danmaku sending. */
+    val danmakuSendCapability: DanmakuSendCapability
+        get() = DanmakuSendCapability.Unsupported("${platform.displayName} 暂不支持发送弹幕")
+
+    /**
+     * Sends a live danmaku/chat message to [room] using the user's logged-in platform session.
+     * Implementations must never attempt unsigned writes that could invalidate the user's login.
+     */
+    suspend fun sendDanmaku(room: LiveRoom, content: String): DanmakuSendResult {
+        val reason = (danmakuSendCapability as? DanmakuSendCapability.Unsupported)?.reason
+            ?: "${platform.displayName} 暂不支持发送弹幕"
+        return DanmakuSendResult.Unsupported(reason)
+    }
+
     /**
      * Normalizes and enriches a newly saved cookie string (e.g., bootstrapping device tokens,
      * exchanging passToken for service tokens, or fetching display nickname) before persisting.
@@ -223,6 +243,13 @@ class LivePlatformRegistry(
             ?: error("No extractor registered for ${platform.name}")
 
     fun all(): List<LivePlatformExtractor> = Platform.entries.mapNotNull { extractorMap[it] }
+
+    fun danmakuSendCapability(platform: Platform): DanmakuSendCapability =
+        extractorMap[platform]?.danmakuSendCapability
+            ?: DanmakuSendCapability.Unsupported("${platform.displayName} 暂不支持发送弹幕")
+
+    suspend fun sendDanmaku(room: LiveRoom, content: String): DanmakuSendResult =
+        get(room.platform).sendDanmaku(room, content)
 
     /**
      * Interleaved cross-platform trending feed ("全平台精选") combining all registered platforms in parallel,

@@ -1,5 +1,7 @@
 package io.github.kasuganobot.stream.platform.douyin
 
+import io.github.kasuganobot.stream.core.model.DanmakuSendCapability
+import io.github.kasuganobot.stream.core.model.DanmakuSendResult
 import io.github.kasuganobot.stream.core.model.LiveCategory
 import io.github.kasuganobot.stream.core.model.LiveCategoryGroup
 import io.github.kasuganobot.stream.core.model.LiveRoom
@@ -132,6 +134,27 @@ class DouyinExtractor internal constructor(
             httpClient = httpClient,
             realRoomIdResolver = { targetId -> resolveRealRoomId(targetId) }
         )
+
+    /**
+     * Douyin live write endpoints (`/webcast/room/chat/`) enforce strict session-bound
+     * `bd-ticket-guard` + `x-tt-session-dtrait` signatures and revoke the user's login session
+     * on unsigned HTTP calls. Route A sends via the isolated `:login` WebView official page
+     * channel (`requiresIsolatedWebView = true`) and kills the isolated process right after.
+     */
+    override val danmakuSendCapability: DanmakuSendCapability =
+        DanmakuSendCapability.Supported(
+            maxLength = 50,
+            cooldownMs = 3_000L,
+            requiresIsolatedWebView = true
+        )
+
+    override suspend fun sendDanmaku(room: LiveRoom, content: String): DanmakuSendResult {
+        val rawCookie = authStore?.getCookie(Platform.DOUYIN).orEmpty()
+        if (!DouyinCookieHelper.hasAuthenticatedToken(rawCookie)) {
+            return DanmakuSendResult.AuthRequired("请先登录抖音账号后再发送弹幕")
+        }
+        return DanmakuSendResult.Unsupported("抖音弹幕需通过官方隔离网页安全通道发送")
+    }
 
     internal suspend fun resolveRealRoomId(roomId: String): String =
         fetchRoomSnapshot(roomId).room.realRoomId

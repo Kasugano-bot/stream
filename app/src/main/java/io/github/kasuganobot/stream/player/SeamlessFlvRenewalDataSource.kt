@@ -142,6 +142,9 @@ class SeamlessFlvRenewalDataSource(
 
         fun reset() {
             count = 0
+            if (buf.size > HIGH_WATERMARK_SHRINK_THRESHOLD_BYTES) {
+                buf = ByteArray(initialCapacity)
+            }
         }
 
         fun releaseStorage() {
@@ -747,6 +750,7 @@ class SeamlessFlvRenewalDataSource(
 
     companion object {
         private const val READ_CHUNK_SIZE = 32 * 1024
+        private const val HIGH_WATERMARK_SHRINK_THRESHOLD_BYTES = 256 * 1024
         internal const val PROACTIVE_RENEW_LEAD_MS = 15_000L
         internal const val DOUYU_PROACTIVE_SWITCH_MS = 285_000L
         internal const val MIN_SEGMENT_DURATION_BEFORE_PREFETCH_MS = 30_000L

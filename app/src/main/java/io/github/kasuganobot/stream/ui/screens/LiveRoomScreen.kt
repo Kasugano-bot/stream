@@ -43,6 +43,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -356,6 +357,7 @@ private enum class ActivePlayerSheet {
     QUALITY,
     LINE,
     DANMAKU,
+    DANMAKU_INPUT,
     FILTERS,
     MORE
 }
@@ -661,11 +663,13 @@ fun LiveRoomScreen(
                 VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
 
                 BoundLiveChatPanel(
+                    room = displayRoom,
                     platform = platform,
                     roomId = roomId,
                     bridge = bridge,
                     fallbackMessages = liveState.chatMessages,
                     danmakuConnected = liveState.chatConnection,
+                    onRequestRelogin = { reloginSheetPlatform = displayRoom.platform },
                     modifier = Modifier
                         .weight(0.35f)
                         .fillMaxHeight()
@@ -739,11 +743,13 @@ fun LiveRoomScreen(
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
 
                 BoundLiveChatPanel(
+                    room = displayRoom,
                     platform = platform,
                     roomId = roomId,
                     bridge = bridge,
                     fallbackMessages = liveState.chatMessages,
                     danmakuConnected = liveState.chatConnection,
+                    onRequestRelogin = { reloginSheetPlatform = displayRoom.platform },
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f)
@@ -779,6 +785,17 @@ fun LiveRoomScreen(
                 filters = preferences.danmakuFilters,
                 onOpenFilters = { activeSheet = ActivePlayerSheet.FILTERS },
                 onUpdateConfig = { transform -> bridge.updateDanmakuConfig(transform) },
+                onDismiss = { activeSheet = ActivePlayerSheet.NONE }
+            )
+        }
+        ActivePlayerSheet.DANMAKU_INPUT -> {
+            FullscreenDanmakuInputSheet(
+                room = displayRoom,
+                bridge = bridge,
+                onRequestRelogin = {
+                    activeSheet = ActivePlayerSheet.NONE
+                    reloginSheetPlatform = displayRoom.platform
+                },
                 onDismiss = { activeSheet = ActivePlayerSheet.NONE }
             )
         }
@@ -1690,6 +1707,16 @@ private fun PlayerViewportWithGesturesAndChrome(
                         )
                     }
 
+                    if (isFullscreen && room.platform.supportsAccountLogin && liveState.canResumeRoom) {
+                        OverlayControlChip(
+                            label = "发弹幕",
+                            onClick = {
+                                interactionTick++
+                                onOpenSheet(ActivePlayerSheet.DANMAKU_INPUT)
+                            }
+                        )
+                    }
+
                     // Quality / Bitrate Chip
                     OverlayControlChip(
                         label = liveState.stream?.currentQuality?.name ?: "原画",
@@ -2087,11 +2114,13 @@ private fun StreamerInfoHeaderBar(
  */
 @Composable
 private fun BoundLiveChatPanel(
+    room: LiveRoom,
     platform: Platform,
     roomId: String,
     bridge: StreamUiBridge,
     fallbackMessages: List<DanmakuMessage>,
     danmakuConnected: Boolean?,
+    onRequestRelogin: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     if (danmakuConnected == null) {
@@ -2214,56 +2243,71 @@ private fun BoundLiveChatPanel(
         }
     }
 
-    LiveChatPanel(
-        messages = messages,
-        onMessageAction = { selectedMessage = it },
-        listState = listState,
-        isPinnedToBottom = isPinnedToBottom,
-        unreadCount = unreadWhileScrolledUp,
-        danmakuConnected = danmakuConnected,
-        onScrollToBottom = {
-            programmaticScrollJob?.cancel()
-            hasActiveUserScrollGesture = false
-            isPinnedToBottom = true
-            unreadWhileScrolledUp = 0
-            if (currentMessages.value.isNotEmpty()) {
-                isProgrammaticScrollToBottom = true
-                programmaticScrollJob = scope.launch {
-                    try {
-                        val initialTarget = currentMessages.value.lastIndex
-                        if (initialTarget >= 0) {
-                            val currentLastVisible =
-                                listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-                            ChatAutoScrollLogic.computePreJumpIndex(
-                                targetLastIndex = initialTarget,
-                                currentLastVisibleIndex = currentLastVisible
-                            )?.let { preJumpIdx ->
-                                listState.scrollToItem(preJumpIdx)
-                            }
-                            val animTarget = currentMessages.value.lastIndex
-                            if (animTarget >= 0) {
-                                listState.animateScrollToItem(animTarget)
-                            }
-                            // Catch any new danmaku that arrived while animateScrollToItem was in flight
-                            val finalTarget = currentMessages.value.lastIndex
-                            if (finalTarget >= 0) {
-                                val settledLastVisible =
-                                    listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
-                                if (settledLastVisible < finalTarget) {
-                                    listState.scrollToItem(finalTarget)
+    Column(
+        modifier = modifier
+            .background(MaterialTheme.colorScheme.background)
+            .navigationBarsPadding()
+            .imePadding()
+    ) {
+        LiveChatPanel(
+            messages = messages,
+            onMessageAction = { selectedMessage = it },
+            listState = listState,
+            isPinnedToBottom = isPinnedToBottom,
+            unreadCount = unreadWhileScrolledUp,
+            danmakuConnected = danmakuConnected,
+            onScrollToBottom = {
+                programmaticScrollJob?.cancel()
+                hasActiveUserScrollGesture = false
+                isPinnedToBottom = true
+                unreadWhileScrolledUp = 0
+                if (currentMessages.value.isNotEmpty()) {
+                    isProgrammaticScrollToBottom = true
+                    programmaticScrollJob = scope.launch {
+                        try {
+                            val initialTarget = currentMessages.value.lastIndex
+                            if (initialTarget >= 0) {
+                                val currentLastVisible =
+                                    listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+                                ChatAutoScrollLogic.computePreJumpIndex(
+                                    targetLastIndex = initialTarget,
+                                    currentLastVisibleIndex = currentLastVisible
+                                )?.let { preJumpIdx ->
+                                    listState.scrollToItem(preJumpIdx)
+                                }
+                                val animTarget = currentMessages.value.lastIndex
+                                if (animTarget >= 0) {
+                                    listState.animateScrollToItem(animTarget)
+                                }
+                                // Catch any new danmaku that arrived while animateScrollToItem was in flight
+                                val finalTarget = currentMessages.value.lastIndex
+                                if (finalTarget >= 0) {
+                                    val settledLastVisible =
+                                        listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+                                    if (settledLastVisible < finalTarget) {
+                                        listState.scrollToItem(finalTarget)
+                                    }
                                 }
                             }
+                            isPinnedToBottom = true
+                            unreadWhileScrolledUp = 0
+                        } finally {
+                            isProgrammaticScrollToBottom = false
                         }
-                        isPinnedToBottom = true
-                        unreadWhileScrolledUp = 0
-                    } finally {
-                        isProgrammaticScrollToBottom = false
                     }
                 }
-            }
-        },
-        modifier = modifier
-    )
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+        )
+
+        BoundDanmakuInputBar(
+            room = room,
+            bridge = bridge,
+            onRequestRelogin = onRequestRelogin
+        )
+    }
 }
 
 /**
@@ -2286,7 +2330,6 @@ private fun LiveChatPanel(
     Box(
         modifier = modifier
             .background(MaterialTheme.colorScheme.background)
-            .navigationBarsPadding()
     ) {
         if (messages.isEmpty()) {
             Box(
@@ -2344,10 +2387,24 @@ private fun LiveChatPanel(
                                 )
                                 Text(
                                     text = buildAnnotatedString {
+                                        if (msg.isSelf) {
+                                            withStyle(
+                                                SpanStyle(
+                                                    color = MaterialTheme.colorScheme.primary,
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                            ) {
+                                                append("[我] ")
+                                            }
+                                        }
                                         if (msg.userName.isNotBlank()) {
                                             withStyle(
                                                 SpanStyle(
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    color = if (msg.isSelf) {
+                                                        MaterialTheme.colorScheme.primary
+                                                    } else {
+                                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                                    },
                                                     fontWeight = FontWeight.SemiBold
                                                 )
                                             ) {

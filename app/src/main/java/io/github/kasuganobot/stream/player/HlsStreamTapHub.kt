@@ -547,8 +547,8 @@ internal class HlsStreamTapHub {
 
     companion object {
         internal const val MAX_PLAYLIST_BYTES: Int = 512 * 1024
-        internal const val MAX_INIT_SEGMENT_BYTES: Int = 2 * 1024 * 1024
-        internal const val MAX_SINGLE_HLS_SEGMENT_BYTES: Int = 32 * 1024 * 1024
+        internal const val MAX_INIT_SEGMENT_BYTES: Int = 512 * 1024
+        internal const val MAX_SINGLE_HLS_SEGMENT_BYTES: Int = 16 * 1024 * 1024
         internal const val SEGMENT_SLAB_BYTES: Int = 64 * 1024
 
         internal const val MAX_REGISTERED_INIT_SEGMENTS: Int = 16

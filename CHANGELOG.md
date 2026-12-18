@@ -6,6 +6,26 @@
 
 ---
 
+## [1.4.0] - 2026-12-18 — 五平台登录发弹幕与极限低内存压缩
+
+### 新增功能
+
+- **登录后实时发送直播弹幕（五大登录平台全覆盖）**　在直播间竖屏/平板双栏聊天底栏新增零重组独立叶组件 `BoundDanmakuInputBar`，并在全屏底栏新增「发弹幕」快捷入口（轻量 `ModalBottomSheet` 独立窗口输入，输入全程视频层零重组、零缩放闪烁），发送成功后支持本地即时回显并自动短时去重、带冷却倒计时与未登录/过期一键唤起登录热升级：
+  - **哔哩哔哩**：接入 `PiliPlus` 同款 2026 WBI 签名 `POST api.live.bilibili.com/msg/send` + `bili_jct` CSRF 校验，精准识别敏感词/屏蔽词静默拦截（`f` / `k`）与频控/掉登状态。
+  - **虎牙直播**：基于纯 Kotlin Tars/TUP3 编解码复用直播间现有弹幕 WebSocket 发送 `liveui.sendMessage`（`EWSCmd_WupReq` / `EWSCmd_WupRsp` 请求匹配），未连上弹幕时自动回退至 `https://wup.huya.com` WUP RPC。
+  - **斗鱼直播**：新增按需自动休眠（90 秒空闲断连）的 `DouyuDanmakuSender`，仅在发言时连接 `wsproxy` 网关完成 `loginreq`（`acf_ltkid` / `acf_stk` / `vk`）与 `chatmessage` / `chatres` 闭环，支持缺失票据时自动尝试 `LTP0` 静默换票，闲置看播零额外内存。
+  - **快手直播**：接入 `POST live.kuaishou.com/live_api/liveroom/sendComment` + `Kww` 请求头与 `liveStreamId` 解析，并在仅持有 `passToken` 时自动补换直播服务票据。
+  - **抖音直播（路线 A · 隔离进程安全发送）**：因抖音 `/webcast/room/chat/` 强校验浏览器会话级 `bd-ticket-guard` 与 `x-tt-session-dtrait`（裸发未签名 HTTP 会触发 403 并作废整号登录态），采用独立 `:login` 进程中的官方直播页面环境（`DouyinIsolatedChatActivity`）自动注入登录 Cookie、拦截重复音视频流（零双路拉流、零抢焦点）、由官方 JS SDK 完成真签名提交并监听回执，发完即销毁独立进程彻底回收内存。
+  - **Twitch / Kick**：保持 100% 免登录看播体验，不显示多余登录与发言入口。
+
+### 极限内存（RAM）压缩
+
+- **WebView 彻底移出主进程（`android:process=":login"`）**　将全平台网页登录（`WebViewLoginActivity`）与抖音安全发言（`DouyinIsolatedChatActivity`）统一隔离至独立 `:login` 进程并配置独立数据目录后缀，窗口退出即终止进程，彻底杜绝 Chromium/Blink/V8 40–90 MiB 常驻内存污染播放器主进程。
+- **Coil 3 封面内存压低 + 磁盘换内存 + 进房主动释放**　将图片内存缓存上限压低至 `min(5% maxHeap, 8 MiB)`、后台上限降至 `0%`、磁盘缓存扩大至 `192 MiB`、开启全局不透明图 `RGB_565`（单张封面内存减半）并将并行解码缩减至 2；进入直播间时主动裁剪至 `1 MiB`，进入全屏/小窗/退后台立即清零，同时将登录二维码位图从 `512×512 ARGB_8888`（1 MiB）压缩为 `256×256 RGB_565`（128 KiB）。
+- **播放器缓冲、弹幕精灵与高水位数组全链路瘦身**　Media3 `DefaultLoadControl` 收紧为 `32 KiB` 分片 `DefaultAllocator`、`maxBufferMs = 6s`、`targetBufferBytes = 10 MiB` 并接入 `onTrimMemory` 主动 `trim()`；`DanmakuSpriteCache` 上限由 `12 MiB` 压至 `4 MiB` 并接入系统内存压力回调与暂停裁剪；`FlvDemuxer`、`ZeroCopySplicedBuffer`、`HevcFlvExtractor` 新增 `> 256 KiB` 排空自动回缩机制，杜绝大关键帧后长期驻留数兆数组。
+- **录像队列、日志流式导出、网络线程池与无界缓存治理**　FLV/HLS 录像共享分流队列压低至 `6 MiB / 8 MiB`（`#EXT-X-MAP` 上限 `512 KiB`）；`RollingFileLogger.exportToStream()` 改为磁盘中转逐行流式脱敏导出（导出峰值内存由 ~18 MiB 降至 ~48 KiB）；OkHttp 共享 `Dispatcher` 收紧为 `maxRequests = 16`、`ConnectionPool(4, 90s)`；默认封面采样宽度收紧至 `420px`；为 B 站/斗鱼/Kick 房间映射缓存加上 256 条上限，收紧 Twitch/快手分页缓存并移除 `BilibiliSigner` 冗余原始响应字符串。
+- **内置 AOT Baseline Profile（以磁盘体积换低脏内存）**　新增 `app/src/main/baseline-prof.txt` 覆盖冷启、播放、FLV/弹幕与 UI 热路径，安装期由 ART 预编译为可回收的 `.oat` 清洁页，减少运行期 `.AppJIT` 私有脏内存与 JIT 线程唤醒。
+
 ## [1.3.4] - 2026-12-18 — HTTP-FLV 追帧修复、息屏暂停资源休眠与关注批量刷新
 
 ### 播放与延迟修复

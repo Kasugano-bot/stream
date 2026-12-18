@@ -1,5 +1,7 @@
 package io.github.kasuganobot.stream.platform.huya
 
+import io.github.kasuganobot.stream.core.model.DanmakuSendCapability
+import io.github.kasuganobot.stream.core.model.DanmakuSendResult
 import io.github.kasuganobot.stream.core.model.LiveCategory
 import io.github.kasuganobot.stream.core.model.LiveCategoryGroup
 import io.github.kasuganobot.stream.core.model.LiveRoom
@@ -725,8 +727,96 @@ class HuyaExtractor internal constructor(
         return HuyaDanmakuClient(
             room = room,
             httpClient = httpClient,
-            roomResolver = { targetRoomId -> fetchRoomSnapshot(targetRoomId) }
+            roomResolver = { targetRoomId -> fetchRoomSnapshot(targetRoomId) },
+            authStore = authStore
         )
+    }
+
+    override val danmakuSendCapability: DanmakuSendCapability =
+        DanmakuSendCapability.Supported(
+            maxLength = 60,
+            cooldownMs = 2_000L
+        )
+
+    override suspend fun sendDanmaku(room: LiveRoom, content: String): DanmakuSendResult {
+        val trimmed = content.trim()
+        if (trimmed.isEmpty()) {
+            return DanmakuSendResult.Rejected("弹幕内容不能为空")
+        }
+        val rawCookie = authStore?.getCookie(Platform.HUYA).orEmpty()
+        val sanitizedCookie = HuyaCookieHelper.sanitizeCookieHeader(rawCookie)
+        if (!HuyaCookieHelper.hasAuthenticatedToken(sanitizedCookie)) {
+            return DanmakuSendResult.AuthRequired("请先登录虎牙账号后再发送弹幕")
+        }
+        val loginUid = HuyaCookieHelper.extractLoginUid(sanitizedCookie)
+        if (loginUid <= 0L) {
+            return DanmakuSendResult.AuthRequired("当前虎牙凭证缺少用户 UID (yyuid/udb_uid)，请重新登录")
+        }
+        val guid = HuyaCookieHelper.extractGuid(sanitizedCookie).ifBlank {
+            NetworkClientFactory.md5Hex("purestream-huya-$loginUid")
+        }
+
+        val (lChannelId, lSubChannelId) = resolveChannelIdsForSend(room)
+        if (lChannelId == 0L) {
+            return DanmakuSendResult.Rejected("无法获取虎牙频道 ID，请刷新直播间后重试")
+        }
+
+        val wupBytes = HuyaDanmakuClient.encodeSendMessageWupBytes(
+            loginUid = loginUid,
+            guid = guid,
+            cookie = sanitizedCookie,
+            lChannelId = lChannelId,
+            lSubChannelId = lSubChannelId,
+            presenterUid = lChannelId,
+            content = trimmed,
+            requestId = ((clockMs() % 100_000L).toInt() + 1)
+        )
+
+        return try {
+            val responseBytes = withContext(Dispatchers.IO) {
+                val body = wupBytes.toRequestBody(OCTET_STREAM_MEDIA_TYPE)
+                val request = Request.Builder()
+                    .url(HuyaAntiCodeSigner.WUP_URL)
+                    .post(body)
+                    .header("User-Agent", NetworkClientFactory.DESKTOP_CHROME_UA)
+                    .header("Origin", HuyaAntiCodeSigner.HUYA_WEB_ORIGIN)
+                    .header("Referer", HuyaAntiCodeSigner.HUYA_WEB_REFERER)
+                    .header("Cookie", sanitizedCookie)
+                    .build()
+                httpClient.newCall(request).useCancellable { resp ->
+                    if (!resp.isSuccessful) {
+                        throw IOException("HTTP ${resp.code}")
+                    }
+                    resp.body.bytes()
+                }
+            }
+            val decoded = HuyaTarsCodec.decodeTupPacket(responseBytes)
+            HuyaDanmakuClient.parseSendMessageWupResponse(
+                decoded = decoded,
+                rawCookie = rawCookie,
+                authStore = authStore
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            DanmakuSendResult.NetworkError("发送失败: ${t.message ?: "网络异常"}")
+        }
+    }
+
+    private suspend fun resolveChannelIdsForSend(room: LiveRoom): Pair<Long, Long> {
+        val extraCh = room.extraData["lChannelId"]?.let { HuyaTarsCodec.parseFlexLong(it) } ?: 0L
+        val extraSubCh = room.extraData["lSubChannelId"]?.let { HuyaTarsCodec.parseFlexLong(it) } ?: 0L
+        if (extraCh != 0L) {
+            return extraCh to (if (extraSubCh != 0L) extraSubCh else extraCh)
+        }
+        val targetId = room.realRoomId.ifBlank { room.roomId }
+        val snapshot = runCatchingSuspend { fetchRoomSnapshot(targetId) }.getOrNull()
+        if (snapshot != null && snapshot.lChannelId != 0L) {
+            val sub = if (snapshot.lSubChannelId != 0L) snapshot.lSubChannelId else snapshot.lChannelId
+            return snapshot.lChannelId to sub
+        }
+        val numeric = targetId.toLongOrNull() ?: 0L
+        return numeric to numeric
     }
 
     override suspend fun createQrLoginSession(): Result<QrLoginSession> =
@@ -1316,6 +1406,7 @@ class HuyaExtractor internal constructor(
         private const val SEARCH_ROWS_PER_PAGE = 20
 
         private val JSON_UTF8_MEDIA_TYPE = "application/json;charset=UTF-8".toMediaType()
+        private val OCTET_STREAM_MEDIA_TYPE = "application/octet-stream".toMediaType()
 
         private fun buildUdbRenewalBodyJson(uri: String, sdid: String): String =
             buildJsonObject {

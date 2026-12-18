@@ -238,7 +238,6 @@ class BilibiliSigner(
         )
 
         internal data class CachedNavResponse(
-            val rawBody: String,
             val parsedRoot: JsonObject,
             val fetchedAtMs: Long
         )
@@ -279,7 +278,7 @@ class BilibiliSigner(
             cookie = cookie,
             forceRefresh = forceRefresh,
             clockMs = clockMs
-        ).rawBody
+        ).parsedRoot.toString()
 
         internal suspend fun fetchNavResponseEntry(
             httpClient: OkHttpClient,
@@ -338,7 +337,6 @@ class BilibiliSigner(
                             val parsedRoot = BilibiliJson.parseObject(body)
                             val fetchedAt = clockMs()
                             val entry = CachedNavResponse(
-                                rawBody = body,
                                 parsedRoot = parsedRoot,
                                 fetchedAtMs = fetchedAt
                             )

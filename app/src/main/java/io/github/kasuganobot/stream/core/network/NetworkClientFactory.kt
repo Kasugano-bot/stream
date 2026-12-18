@@ -4,7 +4,9 @@ import io.github.kasuganobot.stream.core.log.DiagnosticHttpInterceptor
 import io.github.kasuganobot.stream.core.log.PlaybackNetwork
 import okhttp3.Call
 import okhttp3.CipherSuite
+import okhttp3.ConnectionPool
 import okhttp3.ConnectionSpec
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
@@ -20,7 +22,14 @@ object NetworkClientFactory {
         "Mozilla/5.0 (Linux; Android 17; Pixel 9 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
     val apiClient: OkHttpClient by lazy {
+        val compactDispatcher = Dispatcher().apply {
+            maxRequests = 16
+            maxRequestsPerHost = 5
+        }
+        val compactPool = ConnectionPool(4, 90, TimeUnit.SECONDS)
         OkHttpClient.Builder()
+            .dispatcher(compactDispatcher)
+            .connectionPool(compactPool)
             .connectTimeout(12, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
             .writeTimeout(15, TimeUnit.SECONDS)

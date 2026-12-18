@@ -101,7 +101,7 @@ class DanmakuByteLruCache<K, V>(
     }
 
     companion object {
-        const val MAX_CACHE_BYTES: Int = 12 * 1024 * 1024
+        const val MAX_CACHE_BYTES: Int = 4 * 1024 * 1024
     }
 }
 
@@ -254,6 +254,10 @@ class DanmakuSpriteCache internal constructor(
 
     fun clear() {
         cache.clear()
+    }
+
+    fun trimToSize(targetBytes: Int) {
+        cache.trimToSize(targetBytes)
     }
 
     private fun bakeAndroidSprite(

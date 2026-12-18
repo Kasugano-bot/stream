@@ -114,6 +114,20 @@ class KickExtractor(
 
     private val channelMetaCache = ConcurrentHashMap<String, CachedChannelMeta>()
 
+    private fun putBoundedChannelMeta(key: String, meta: CachedChannelMeta) {
+        if (key.isEmpty()) return
+        if (channelMetaCache.size >= MAX_CHANNEL_META_CACHE_ENTRIES && !channelMetaCache.containsKey(key)) {
+            val iterator = channelMetaCache.keys.iterator()
+            var removed = 0
+            while (iterator.hasNext() && removed < MAX_CHANNEL_META_CACHE_ENTRIES / 4) {
+                iterator.next()
+                iterator.remove()
+                removed++
+            }
+        }
+        channelMetaCache[key] = meta
+    }
+
     fun clearMemoryCaches() {
         cachedCategories = null
         channelMetaCache.clear()
@@ -618,9 +632,9 @@ class KickExtractor(
                 chatroomId = chatroomId,
                 livestreamId = livestreamId
             )
-            channelMetaCache[resolvedSlug] = meta
+            putBoundedChannelMeta(resolvedSlug, meta)
             if (fallbackSlug != resolvedSlug) {
-                channelMetaCache[fallbackSlug] = meta
+                putBoundedChannelMeta(fallbackSlug, meta)
             }
         }
 
@@ -956,6 +970,7 @@ class KickExtractor(
         const val LINE_ID_AWS_IVS = "aws_ivs"
 
         const val DEFAULT_PUSHER_APP_KEY_2026 = "34bf7a0ff419a2a775b9"
+        private const val MAX_CHANNEL_META_CACHE_ENTRIES = 256
         const val DEFAULT_PUSHER_CLUSTER_2026 = "us2"
 
         val FALLBACK_PUSHER_CREDENTIALS_2026 = KickPusherCredentials(

@@ -126,8 +126,8 @@ internal class FlvTapEventQueue(
     fun consumeOverflowDropped(): Boolean = overflowDropped.getAndSet(false)
 
     companion object {
-        const val MAX_FLV_TAP_QUEUE_BYTES: Long = 16L * 1024L * 1024L
-        const val MAX_FLV_TAP_QUEUE_TAGS: Int = 1024
+        const val MAX_FLV_TAP_QUEUE_BYTES: Long = 6L * 1024L * 1024L
+        const val MAX_FLV_TAP_QUEUE_TAGS: Int = 512
     }
 }
 
@@ -230,7 +230,7 @@ internal class HlsTapEventQueue(
     }
 
     companion object {
-        const val MAX_HLS_TAP_QUEUE_BYTES: Long = 32L * 1024L * 1024L
+        const val MAX_HLS_TAP_QUEUE_BYTES: Long = 8L * 1024L * 1024L
     }
 }
 

@@ -1,5 +1,7 @@
 package io.github.kasuganobot.stream.danmaku
 
+import android.content.ComponentCallbacks2
+import android.content.res.Configuration
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -20,6 +22,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -53,6 +56,7 @@ fun DanmakuStage(
     modifier: Modifier = Modifier,
     onActiveStateChanged: ((Boolean) -> Unit)? = null
 ) {
+    val context = LocalContext.current
     val density = LocalDensity.current
     val effectiveEnabled = isDanmakuStageEffectiveEnabled(config, isVisible)
     val latestEffectiveEnabled by rememberUpdatedState(effectiveEnabled)
@@ -81,15 +85,46 @@ fun DanmakuStage(
             }
         }
 
-    // Release 100% of sprite RAM and notify inactive state when DanmakuStage leaves composition
-    DisposableEffect(Unit) {
+    // Release 100% of sprite RAM on dispose, and trim sprite cache immediately on OS memory pressure
+    DisposableEffect(context, spriteCache) {
+        val appContext = context.applicationContext
+        val trimCallback = object : ComponentCallbacks2 {
+            override fun onConfigurationChanged(newConfig: Configuration) = Unit
+
+            @Suppress("DEPRECATION")
+            override fun onLowMemory() {
+                spriteCache.clear()
+            }
+
+            @Suppress("DEPRECATION")
+            override fun onTrimMemory(level: Int) {
+                when {
+                    level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
+                        level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> {
+                        spriteCache.clear()
+                    }
+                    level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
+                        level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> {
+                        spriteCache.trimToSize(1024 * 1024)
+                    }
+                }
+            }
+        }
+        runCatching { appContext.registerComponentCallbacks(trimCallback) }
         onDispose {
+            runCatching { appContext.unregisterComponentCallbacks(trimCallback) }
             purgeInactiveDanmakuStage(
                 spriteCache = spriteCache,
                 allocator = allocator,
                 activeStateEmitter = activeStateEmitter,
                 onActiveStateChanged = latestOnActiveStateChanged
             )
+        }
+    }
+
+    LaunchedEffect(isPaused) {
+        if (isPaused) {
+            spriteCache.trimToSize(1024 * 1024)
         }
     }
 

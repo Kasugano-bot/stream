@@ -1,5 +1,7 @@
 package io.github.kasuganobot.stream.platform.douyu
 
+import io.github.kasuganobot.stream.core.model.DanmakuSendCapability
+import io.github.kasuganobot.stream.core.model.DanmakuSendResult
 import io.github.kasuganobot.stream.core.model.LiveCategory
 import io.github.kasuganobot.stream.core.model.LiveCategoryGroup
 import io.github.kasuganobot.stream.core.model.LiveRoom
@@ -61,10 +63,31 @@ class DouyuExtractor internal constructor(
 
     private val deviceDid: String = DouyuCookieSanitizer.generateRandomDid()
     internal val signer: DouyuEncryptionSigner = DouyuEncryptionSigner(httpClient, json)
+    internal val danmakuSender: DouyuDanmakuSender = DouyuDanmakuSender(
+        httpClient = httpClient,
+        authStore = authStore,
+        json = json,
+        clockMs = clockMs
+    )
     private val realRoomIdCache = ConcurrentHashMap<String, String>()
+
+    private fun putBoundedRealRoomId(key: String, value: String) {
+        if (key.isEmpty() || value.isEmpty()) return
+        if (realRoomIdCache.size >= MAX_REAL_ROOM_ID_CACHE_ENTRIES && !realRoomIdCache.containsKey(key)) {
+            val iterator = realRoomIdCache.keys.iterator()
+            var removed = 0
+            while (iterator.hasNext() && removed < MAX_REAL_ROOM_ID_CACHE_ENTRIES / 4) {
+                iterator.next()
+                iterator.remove()
+                removed++
+            }
+        }
+        realRoomIdCache[key] = value
+    }
 
     fun clearMemoryCaches() {
         realRoomIdCache.clear()
+        danmakuSender.close()
     }
 
     internal class DouyuH5PlayException(
@@ -271,8 +294,8 @@ class DouyuExtractor internal constructor(
             ?: throw IOException("Douyu room '$cleanId' not found or invalid betard response")
 
         val realRoomId = room.stringField("room_id").trim().ifEmpty { targetId }
-        realRoomIdCache[cleanId] = realRoomId
-        realRoomIdCache[realRoomId] = realRoomId
+        putBoundedRealRoomId(cleanId, realRoomId)
+        putBoundedRealRoomId(realRoomId, realRoomId)
 
         parseBetardRoomDetail(cleanId, realRoomId, room)
     }
@@ -318,8 +341,8 @@ class DouyuExtractor internal constructor(
                 val vanityRealId = resolveVanityRealRoomId(cleanInputId)
                 if (!vanityRealId.isNullOrBlank() && vanityRealId != resolvedRealRoomId) {
                     resolvedRealRoomId = vanityRealId
-                    realRoomIdCache[cleanInputId] = vanityRealId
-                    realRoomIdCache[vanityRealId] = vanityRealId
+                    putBoundedRealRoomId(cleanInputId, vanityRealId)
+                    putBoundedRealRoomId(vanityRealId, vanityRealId)
                     try {
                         return@runCatchingSuspend fetchSignedH5Play(
                             inputRoomId = cleanInputId,
@@ -351,6 +374,53 @@ class DouyuExtractor internal constructor(
         return DouyuDanmakuClient(
             realRoomId = targetRealRoomId,
             httpClient = httpClient
+        )
+    }
+
+    override val danmakuSendCapability: DanmakuSendCapability =
+        DanmakuSendCapability.Supported(
+            maxLength = 50,
+            cooldownMs = 2_000L
+        )
+
+    override suspend fun sendDanmaku(room: LiveRoom, content: String): DanmakuSendResult {
+        val trimmed = content.trim()
+        if (trimmed.isEmpty()) {
+            return DanmakuSendResult.Rejected("弹幕内容不能为空")
+        }
+        var rawCookie = authStore?.getCookie(Platform.DOUYU).orEmpty()
+        if (rawCookie.isBlank()) {
+            return DanmakuSendResult.AuthRequired("请先登录斗鱼账号后再发送弹幕")
+        }
+        // If LTP0 exists but acf_ltkid/acf_stk are missing (e.g. partial H5 cookie), try silent safeAuth once.
+        if (DouyuDanmakuSender.extractWriteCredentials(rawCookie, deviceDid) == null) {
+            val cookieMap = DouyuCookieSanitizer.parseCookieMap(rawCookie)
+            if (!cookieMap["LTP0"].isNullOrBlank()) {
+                val resolvedDid = cookieMap["dy_did"]?.takeIf { it.isNotBlank() }
+                    ?: cookieMap["acf_did"]?.takeIf { it.isNotBlank() }
+                    ?: deviceDid
+                val renewed = runCatchingSuspend {
+                    trySafeAuthRenewal(cookieMap, resolvedDid, clockMs())
+                }.getOrNull()
+                if (renewed is SafeAuthOutcome.Renewed) {
+                    val updatedCookie = PlatformCookieUtils.encodeCookieHeader(renewed.updatedCookies)
+                    authStore?.updateCookieIfMatch(Platform.DOUYU, rawCookie, updatedCookie)
+                    rawCookie = updatedCookie
+                }
+            }
+        }
+
+        val inputId = room.realRoomId.trim().ifEmpty { room.roomId.trim() }
+        val targetRoomId = realRoomIdCache[inputId]
+            ?: inputId.takeIf { it.all(Char::isDigit) && it.isNotEmpty() }
+            ?: runCatchingSuspend { getRoomDetail(inputId).getOrNull()?.realRoomId }.getOrNull()
+            ?: inputId
+
+        return danmakuSender.send(
+            roomId = targetRoomId,
+            content = trimmed,
+            rawCookie = rawCookie,
+            fallbackDid = deviceDid
         )
     }
 
@@ -1543,6 +1613,7 @@ class DouyuExtractor internal constructor(
         private const val SAFE_AUTH_ERR_NOT_LOGGED_IN = 16
 
         private val SAFE_AUTH_PROTECTED_KEYS = setOf("LTP0", "dy_did", "acf_did")
+        private const val MAX_REAL_ROOM_ID_CACHE_ENTRIES = 256
         private val SPECIAL_HEAD_LIST_EXPIRED_CODES = setOf(-1, 901, -99, 16)
 
         private val NON_RETRYABLE_H5_CODES = setOf(-5, 126)

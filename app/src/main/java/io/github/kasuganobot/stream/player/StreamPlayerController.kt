@@ -40,6 +40,7 @@ import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.mediacodec.MediaCodecRenderer
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.exoplayer.upstream.DefaultAllocator
 import androidx.media3.exoplayer.video.VideoFrameMetadataListener
 import androidx.media3.extractor.ExtractorsFactory
 import io.github.kasuganobot.stream.core.log.AppLog
@@ -217,6 +218,15 @@ class StreamPlayerController internal constructor(
 
     private val _exoPlayer = MutableStateFlow<ExoPlayer?>(null)
     val exoPlayer: StateFlow<ExoPlayer?> = _exoPlayer.asStateFlow()
+
+    @Volatile
+    private var activeAllocator: DefaultAllocator? = null
+
+    fun trimMemory() {
+        controllerScope.launch {
+            runCatching { activeAllocator?.trim() }
+        }
+    }
 
     val player: ExoPlayer?
         get() = _exoPlayer.value
@@ -1237,6 +1247,8 @@ class StreamPlayerController internal constructor(
             activeFlvTapSubscription != null || activeHlsTapSubscription != null
         }
         if (hasActiveTap) return false
+        activeAllocator?.trim()
+        activeAllocator = null
         val old = _exoPlayer.value ?: return false
 
         playbackGeneration.incrementAndGet()
@@ -1346,6 +1358,8 @@ class StreamPlayerController internal constructor(
         _activePlaybackSpeed.value = 1.0f
         resetStreamTelemetryState()
 
+        activeAllocator?.trim()
+        activeAllocator = null
         val old = _exoPlayer.value
         _exoPlayer.value = null
         attachedSurfaceView?.let { sv ->
@@ -1605,6 +1619,8 @@ class StreamPlayerController internal constructor(
         onRenewCallback = null
         networkRenewAttempts = 0
         _playerError.value = null
+        activeAllocator?.trim()
+        activeAllocator = null
         val old = _exoPlayer.value
         _exoPlayer.value = null
         attachedSurfaceView?.let { sv ->
@@ -1683,7 +1699,14 @@ class StreamPlayerController internal constructor(
             .setMediaCodecSelector(codecSelector)
             .setEnableDecoderFallback(true)
 
+        val allocator = DefaultAllocator(
+            /* trimOnReset = */ true,
+            /* individualAllocationSize = */ LOAD_CONTROL_ALLOCATION_SEGMENT_BYTES
+        )
+        activeAllocator = allocator
+
         val loadControl = DefaultLoadControl.Builder()
+            .setAllocator(allocator)
             .setBufferDurationsMs(
                 /* minBufferMs = */ LOAD_CONTROL_MIN_BUFFER_MS,
                 /* maxBufferMs = */ LOAD_CONTROL_MAX_BUFFER_MS,
@@ -1692,7 +1715,7 @@ class StreamPlayerController internal constructor(
             )
             .setTargetBufferBytes(LOAD_CONTROL_TARGET_BUFFER_BYTES)
             .setBackBuffer(/* backBufferDurationMs = */ 0, /* retainBackBufferFromKeyframe = */ false)
-            .setPrioritizeTimeOverSizeThresholds(true)
+            .setPrioritizeTimeOverSizeThresholds(false)
             .build()
 
         val livePlaybackSpeedControl = DefaultLivePlaybackSpeedControl.Builder()
@@ -1734,6 +1757,8 @@ class StreamPlayerController internal constructor(
         cancelActiveFlvRequests()
         val surfaceView = attachedSurfaceView
         val textureView = attachedTextureView
+        activeAllocator?.trim()
+        activeAllocator = null
         val old = _exoPlayer.value
         if (old != null) {
             old.removeListener(playerListener)
@@ -3234,11 +3259,12 @@ class StreamPlayerController internal constructor(
 
     companion object {
         private const val MAX_CONTROLLER_RENEW_ATTEMPTS = 2
+        internal const val LOAD_CONTROL_ALLOCATION_SEGMENT_BYTES = 32 * 1024
         internal const val LOAD_CONTROL_MIN_BUFFER_MS = 3_000
-        internal const val LOAD_CONTROL_MAX_BUFFER_MS = 10_000
+        internal const val LOAD_CONTROL_MAX_BUFFER_MS = 6_000
         internal const val LOAD_CONTROL_BUFFER_FOR_PLAYBACK_MS = 500
         internal const val LOAD_CONTROL_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS = 1_200
-        internal const val LOAD_CONTROL_TARGET_BUFFER_BYTES = 32 * 1024 * 1024
+        internal const val LOAD_CONTROL_TARGET_BUFFER_BYTES = 10 * 1024 * 1024
         internal const val HLS_LIVE_TARGET_OFFSET_MS = 4_500L
         internal const val HLS_LIVE_MIN_OFFSET_MS = 2_500L
         internal const val HLS_LIVE_MAX_OFFSET_MS = 10_000L

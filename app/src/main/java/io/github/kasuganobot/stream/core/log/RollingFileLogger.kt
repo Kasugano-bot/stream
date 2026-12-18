@@ -1,9 +1,12 @@
 package io.github.kasuganobot.stream.core.log
 
 import java.io.BufferedOutputStream
+import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.InputStreamReader
 import java.io.OutputStream
 import java.io.PrintWriter
 import java.io.RandomAccessFile
@@ -293,26 +296,50 @@ class RollingFileLogger(
         return readCombinedLogBytes(header = header, maxBytes = maxBytes).toString(Charsets.UTF_8)
     }
 
-    private fun snapshotSegments(): Pair<ByteArray, ByteArray> = synchronized(fileLock) {
-        drainQueueLocked()
-        flushStreamLocked(syncFd = false)
-        val previous = if (prevFile.exists()) prevFile.readBytes() else ByteArray(0)
-        val current = if (currentFile.exists()) currentFile.readBytes() else ByteArray(0)
-        previous to current
+    private fun snapshotSegmentsToTempFile(): File {
+        if (!logDir.exists()) logDir.mkdirs()
+        val rawSnapshot = File.createTempFile("ps_log_raw_", ".tmp", logDir)
+        synchronized(fileLock) {
+            drainQueueLocked()
+            flushStreamLocked(syncFd = false)
+            val copyBuf = ByteArray(IO_BUFFER_BYTES)
+            FileOutputStream(rawSnapshot).use { out ->
+                for (segment in arrayOf(prevFile, currentFile)) {
+                    if (!segment.exists() || segment.length() <= 0L) continue
+                    FileInputStream(segment).use { inp ->
+                        while (true) {
+                            val read = inp.read(copyBuf)
+                            if (read <= 0) break
+                            out.write(copyBuf, 0, read)
+                        }
+                    }
+                }
+            }
+        }
+        return rawSnapshot
     }
 
     internal fun playbackDigest(): String {
-        val (previous, current) = snapshotSegments()
-        val digest = PlaybackDigest()
-        digest.collect(previous.toString(Charsets.UTF_8))
-        digest.collect(current.toString(Charsets.UTF_8))
-        return LogSanitizer.sanitize(digest.render())
+        val rawSnapshot = snapshotSegmentsToTempFile()
+        return try {
+            val digest = PlaybackDigest()
+            BufferedReader(InputStreamReader(FileInputStream(rawSnapshot), Charsets.UTF_8), IO_BUFFER_BYTES).use { reader ->
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    digest.collect(line)
+                }
+            }
+            LogSanitizer.sanitize(digest.render())
+        } finally {
+            rawSnapshot.delete()
+        }
     }
 
     /**
-     * Streams `[header] + rolling logs` into [outputStream] while guaranteeing total bytes written
-     * is strictly `<= maxBytes` (default `3,145,728` bytes = 3 MB) and oldest trimmed entries are cut
-     * cleanly on a UTF-8 newline (`0x0A`) boundary.
+     * Streams `[header] + rolling logs` into [outputStream] using disk-backed line streaming
+     * (peak heap ~48 KiB instead of ~18 MiB) while guaranteeing total bytes written is strictly
+     * `<= maxBytes` (default `3,145,728` bytes = 3 MB) and oldest trimmed entries are cut cleanly
+     * on a UTF-8 newline (`0x0A`) boundary.
      *
      * @return exact number of bytes written to [outputStream].
      */
@@ -323,75 +350,124 @@ class RollingFileLogger(
     ): Long {
         require(maxBytes > 0) { "maxBytes must be positive" }
 
-        val (prevRaw, currentRaw) = snapshotSegments()
-        // Upgrades keep both segments. Reapply today's rules outside fileLock, before
-        // byte budgeting so even a single very long signed URL cannot leak a raw suffix.
-        val digest = if (header.contains(AppLog.HEADER_END_MARKER)) PlaybackDigest() else null
-        fun scrub(bytes: ByteArray): ByteArray {
-            if (bytes.isEmpty()) return bytes
-            val text = bytes.toString(Charsets.UTF_8)
-            val safe = LogSanitizer.sanitize(text)
-            digest?.collect(safe)
-            return if (text == safe) bytes else safe.toByteArray(Charsets.UTF_8)
-        }
-        val prevBytes = scrub(prevRaw)
-        val currentBytes = scrub(currentRaw)
+        val rawSnapshot = snapshotSegmentsToTempFile()
+        val sanitizedTemp = File.createTempFile("ps_log_san_", ".tmp", logDir)
+        try {
+            val digest = if (header.contains(AppLog.HEADER_END_MARKER)) PlaybackDigest() else null
+            var sanitizedTotalBytes = 0L
 
-        val normalizedHeader = when {
-            header.isEmpty() -> ""
-            header.endsWith("\n") -> LogSanitizer.sanitize(header)
-            else -> "${LogSanitizer.sanitize(header)}\n"
-        }
-        val summary = digest?.render().orEmpty()
-        val enriched = if (summary.isNotEmpty() && summary.length * 3 + normalizedHeader.length * 3 < maxBytes) {
-            normalizedHeader.replaceFirst(AppLog.HEADER_END_MARKER, summary + AppLog.HEADER_END_MARKER)
-        } else normalizedHeader
-        val headerBytes = enriched.toByteArray(Charsets.UTF_8)
-        if (headerBytes.size >= maxBytes) {
-            val clippedHeader = trimPrefixUtf8Safe(headerBytes, headerBytes.size - maxBytes)
-            outputStream.write(clippedHeader)
-            outputStream.flush()
-            return clippedHeader.size.toLong()
-        }
+            BufferedReader(InputStreamReader(FileInputStream(rawSnapshot), Charsets.UTF_8), IO_BUFFER_BYTES).use { reader ->
+                BufferedOutputStream(FileOutputStream(sanitizedTemp), IO_BUFFER_BYTES).use { tempOut ->
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        val safeLine = LogSanitizer.sanitize(line)
+                        digest?.collect(safeLine)
+                        val lineBytes = safeLine.toByteArray(Charsets.UTF_8)
+                        tempOut.write(lineBytes)
+                        tempOut.write('\n'.code)
+                        sanitizedTotalBytes += lineBytes.size + 1L
+                    }
+                    tempOut.flush()
+                }
+            }
+            rawSnapshot.delete()
 
-        var written = 0L
-        if (headerBytes.isNotEmpty()) {
-            outputStream.write(headerBytes)
-            written += headerBytes.size
-        }
+            val normalizedHeader = when {
+                header.isEmpty() -> ""
+                header.endsWith("\n") -> LogSanitizer.sanitize(header)
+                else -> "${LogSanitizer.sanitize(header)}\n"
+            }
+            val summary = digest?.render().orEmpty()
+            val enriched = if (summary.isNotEmpty() && summary.length * 3 + normalizedHeader.length * 3 < maxBytes) {
+                normalizedHeader.replaceFirst(AppLog.HEADER_END_MARKER, summary + AppLog.HEADER_END_MARKER)
+            } else normalizedHeader
+            val headerBytes = enriched.toByteArray(Charsets.UTF_8)
+            if (headerBytes.size >= maxBytes) {
+                val clippedHeader = trimPrefixUtf8Safe(headerBytes, headerBytes.size - maxBytes)
+                outputStream.write(clippedHeader)
+                outputStream.flush()
+                return clippedHeader.size.toLong()
+            }
 
-        val budgetForLogs = maxBytes - headerBytes.size
-        val rawLogTotal = prevBytes.size + currentBytes.size
-        if (rawLogTotal == 0 || budgetForLogs <= 0) {
+            var written = 0L
+            if (headerBytes.isNotEmpty()) {
+                outputStream.write(headerBytes)
+                written += headerBytes.size
+            }
+
+            val budgetForLogs = (maxBytes - headerBytes.size).toLong()
+            if (sanitizedTotalBytes == 0L || budgetForLogs <= 0L) {
+                outputStream.flush()
+                return written
+            }
+
+            val startOffset = computeCleanFileLineStartOffset(
+                file = sanitizedTemp,
+                totalBytes = sanitizedTotalBytes,
+                budgetBytes = budgetForLogs
+            )
+
+            RandomAccessFile(sanitizedTemp, "r").use { raf ->
+                if (startOffset > 0L) {
+                    raf.seek(startOffset)
+                }
+                val copyBuf = ByteArray(IO_BUFFER_BYTES)
+                while (true) {
+                    val read = raf.read(copyBuf)
+                    if (read <= 0) break
+                    outputStream.write(copyBuf, 0, read)
+                    written += read
+                }
+            }
+
             outputStream.flush()
             return written
+        } finally {
+            rawSnapshot.delete()
+            sanitizedTemp.delete()
         }
+    }
 
-        val startOffset = computeCleanLineStartOffset(
-            prevBytes = prevBytes,
-            currentBytes = currentBytes,
-            budgetBytes = budgetForLogs
-        )
+    private fun computeCleanFileLineStartOffset(
+        file: File,
+        totalBytes: Long,
+        budgetBytes: Long
+    ): Long {
+        if (budgetBytes <= 0L) return totalBytes
+        if (totalBytes <= budgetBytes) return 0L
 
-        if (startOffset < prevBytes.size) {
-            val prevKeepLen = prevBytes.size - startOffset
-            outputStream.write(prevBytes, startOffset, prevKeepLen)
-            written += prevKeepLen
-            if (currentBytes.isNotEmpty()) {
-                outputStream.write(currentBytes)
-                written += currentBytes.size
+        val minOffset = totalBytes - budgetBytes
+        RandomAccessFile(file, "r").use { raf ->
+            if (minOffset > 0L) {
+                raf.seek(minOffset - 1L)
+                if (raf.read() == '\n'.code) {
+                    return minOffset
+                }
             }
-        } else {
-            val currStart = startOffset - prevBytes.size
-            if (currStart < currentBytes.size) {
-                val currKeepLen = currentBytes.size - currStart
-                outputStream.write(currentBytes, currStart, currKeepLen)
-                written += currKeepLen
+            raf.seek(minOffset)
+            var pos = minOffset
+            val scanBuf = ByteArray(IO_BUFFER_BYTES)
+            while (pos < totalBytes - 1L) {
+                val toRead = minOf(scanBuf.size.toLong(), (totalBytes - 1L) - pos).toInt()
+                val read = raf.read(scanBuf, 0, toRead)
+                if (read <= 0) break
+                for (i in 0 until read) {
+                    if (scanBuf[i] == '\n'.code.toByte()) {
+                        return pos + i + 1L
+                    }
+                }
+                pos += read
             }
+            // Fallback for a single giant line without intermediate newlines: advance past UTF-8 continuation bytes.
+            raf.seek(minOffset)
+            var utf8Safe = minOffset
+            while (utf8Safe < totalBytes) {
+                val b = raf.read()
+                if (b < 0 || (b and 0xC0) != 0x80) break
+                utf8Safe++
+            }
+            return utf8Safe
         }
-
-        outputStream.flush()
-        return written
     }
 
     /**
@@ -650,9 +726,9 @@ class RollingFileLogger(
         const val SEGMENT_MAX_BYTES: Int = MAX_LOG_BYTES / 2 // 1_572_864 bytes (1.50 MB)
         const val CURRENT_FILE_NAME: String = "purestream_current.log"
         const val PREV_FILE_NAME: String = "purestream_prev.log"
-        const val DEFAULT_RING_BUFFER_CAPACITY: Int = 400
+        const val DEFAULT_RING_BUFFER_CAPACITY: Int = 160
 
-        private const val WRITE_QUEUE_CAPACITY: Int = 8192
+        private const val WRITE_QUEUE_CAPACITY: Int = 512
         private const val IO_BUFFER_BYTES: Int = 16 * 1024
         private const val HYDRATE_TAIL_BYTES: Int = 256 * 1024
 

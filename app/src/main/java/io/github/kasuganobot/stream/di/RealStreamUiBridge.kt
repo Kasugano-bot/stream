@@ -20,12 +20,15 @@ import androidx.media3.common.Player
 import androidx.media3.common.Tracks
 import androidx.media3.exoplayer.ExoPlayer
 import io.github.kasuganobot.stream.BuildConfig
+import io.github.kasuganobot.stream.PureStreamApp
 import io.github.kasuganobot.stream.core.log.AppLog
 import io.github.kasuganobot.stream.core.model.AppPreferences
 import io.github.kasuganobot.stream.core.model.BackupPreview
 import io.github.kasuganobot.stream.core.model.DanmakuConfig
 import io.github.kasuganobot.stream.core.model.DanmakuEvent
 import io.github.kasuganobot.stream.core.model.DanmakuMessage
+import io.github.kasuganobot.stream.core.model.DanmakuSendCapability
+import io.github.kasuganobot.stream.core.model.DanmakuSendResult
 import io.github.kasuganobot.stream.core.model.DecodeMode
 import io.github.kasuganobot.stream.core.model.DirectRoomTarget
 import io.github.kasuganobot.stream.core.model.LiveCategory
@@ -46,6 +49,7 @@ import io.github.kasuganobot.stream.core.model.StreamQuality
 import io.github.kasuganobot.stream.core.model.VideoAspectMode
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
+import io.github.kasuganobot.stream.core.platform.DanmakuSendCapableClient
 import io.github.kasuganobot.stream.core.platform.LivePlatformRegistry
 import io.github.kasuganobot.stream.core.platform.RoomUnavailableException
 import io.github.kasuganobot.stream.core.platform.QrLoginCapable
@@ -57,6 +61,7 @@ import io.github.kasuganobot.stream.data.AppPreferencesRepository
 import io.github.kasuganobot.stream.data.BackupManager
 import io.github.kasuganobot.stream.data.UserLibraryRepository
 import io.github.kasuganobot.stream.platform.bilibili.BilibiliExtractor
+import io.github.kasuganobot.stream.platform.douyin.DouyinCookieHelper
 import io.github.kasuganobot.stream.platform.douyin.DouyinExtractor
 import io.github.kasuganobot.stream.platform.douyu.DouyuExtractor
 import io.github.kasuganobot.stream.platform.huya.HuyaExtractor
@@ -321,6 +326,11 @@ class RealStreamUiBridge(
     private var danmakuSessionJob: Job? = null
     @Volatile
     private var activeDanmakuClient: DanmakuClient? = null
+    @Volatile
+    private var activeLocalDanmakuSink: ((DanmakuMessage) -> Unit)? = null
+    private val selfDanmakuLock = Any()
+    private val recentSelfDanmakuEchoes = ArrayDeque<Pair<String, Long>>(8)
+    private val selfDanmakuIdGen = AtomicLong(-1L)
     private var persistedRecordingIds = HashSet<String>()
 
     private fun monotonicNowMs(): Long {
@@ -725,6 +735,8 @@ class RealStreamUiBridge(
         _liveRoomState.update { it.copy(isInPictureInPicture = true) }
         playerController.setHostForegroundState(inForegroundOrPiP = true)
         _isDanmakuActivelyAnimating.value = false
+        (appContext as? PureStreamApp)?.trimImageMemoryCache(0L)
+        feedCacheCoordinator.clearAll()
         if (_liveRoomState.value.room != null && (activeDanmakuClient != null || danmakuSessionJob != null)) {
             danmakuSuspendedForPiP = true
             AppLog.i("Danmaku", "Entered PiP mode: hiding & suspending danmaku session")
@@ -836,6 +848,8 @@ class RealStreamUiBridge(
             foregroundAuthRecheckJob?.cancel()
             foregroundAuthRecheckJob = null
             feedCacheCoordinator.cancelNonCriticalInFlightRefreshes()
+            (appContext as? PureStreamApp)?.trimImageMemoryCache(0L)
+            feedCacheCoordinator.clearAll()
             if (!preferences.value.backgroundPlay) {
                 if (playerController.wantsActivePlayback.value) {
                     autoPausedForBackground = true
@@ -1040,6 +1054,9 @@ class RealStreamUiBridge(
         danmakuSuspendedForBackground = false
         autoPausedForBackground = false
         AppLog.i("LiveRoom", "Opening live room: platform=${platform.id} roomId=$cleanId sessionToken=$token")
+        // Proactively reclaim explore/category cover textures and cached feed pages on entering live playback
+        (appContext as? PureStreamApp)?.trimImageMemoryCache(1L * 1024L * 1024L)
+        feedCacheCoordinator.clearAll()
 
         // Stop any previous room playback, recording, and danmaku cleanly
         roomSessionJob?.cancel()
@@ -1412,6 +1429,21 @@ class RealStreamUiBridge(
             val chatFlushSignal = Channel<Unit>(Channel.CONFLATED)
             var lastPopularityUpdateAtMs = 0L
 
+            activeLocalDanmakuSink = { localMsg ->
+                if (token == activeRoomSessionToken) {
+                    if (!_liveRoomState.value.isListening) {
+                        _danmakuBus.tryEmit(localMsg)
+                    }
+                    synchronized(chatLock) {
+                        if (chatDeque.size >= CHAT_HISTORY_CAPACITY) {
+                            chatDeque.removeFirst()
+                        }
+                        chatDeque.addLast(localMsg)
+                        chatFlushSignal.trySend(Unit)
+                    }
+                }
+            }
+
             // Coalesce chat list snapshots: 0ms flush after idle, 110ms window during bursts (<= 9 Hz UI updates, 0% CPU when quiet)
             launch {
                 var lastFlushAtMs = 0L
@@ -1459,6 +1491,7 @@ class RealStreamUiBridge(
                             }
                         }
                         is DanmakuEvent.Message -> {
+                            if (consumeMatchingSelfEcho(event.message.content)) return@collect
                             if (filter.blocks(event.message)) return@collect
                             // 0ms immediate delivery to 120Hz DanmakuStage Canvas
                             if (!_liveRoomState.value.isListening) {
@@ -1497,6 +1530,11 @@ class RealStreamUiBridge(
     private fun stopDanmakuSession() {
         danmakuSessionJob?.cancel()
         danmakuSessionJob = null
+        activeLocalDanmakuSink = null
+        douyuExtractor.danmakuSender.close()
+        synchronized(selfDanmakuLock) {
+            recentSelfDanmakuEchoes.clear()
+        }
         val oldClient = activeDanmakuClient
         activeDanmakuClient = null
         if (oldClient != null) {
@@ -1506,6 +1544,132 @@ class RealStreamUiBridge(
                 } catch (_: Throwable) {
                 }
             }
+        }
+    }
+
+    override fun danmakuSendCapability(platform: Platform): DanmakuSendCapability =
+        registry.danmakuSendCapability(platform)
+
+    override suspend fun sendLiveDanmaku(content: String): DanmakuSendResult {
+        val room = _liveRoomState.value.room
+            ?: return DanmakuSendResult.Rejected("当前未进入直播间")
+        val trimmed = content.trim()
+        if (trimmed.isEmpty()) {
+            return DanmakuSendResult.Rejected("弹幕内容不能为空")
+        }
+        val capability = danmakuSendCapability(room.platform)
+        if (capability is DanmakuSendCapability.Unsupported) {
+            return DanmakuSendResult.Unsupported(capability.reason)
+        }
+        val maxLen = (capability as DanmakuSendCapability.Supported).maxLength
+        if (trimmed.length > maxLen) {
+            return DanmakuSendResult.Rejected("弹幕最多 $maxLen 个字符")
+        }
+        val currentCookie = prefsRepo.getCookie(room.platform)
+        if (currentCookie.isBlank()) {
+            return DanmakuSendResult.AuthRequired("请先登录 ${room.platform.displayName} 账号后再发送弹幕")
+        }
+
+        val activeSender = activeDanmakuClient as? DanmakuSendCapableClient
+        val result = if (activeSender != null && room.platform == Platform.HUYA) {
+            val wsRes = activeSender.sendDanmakuMessage(trimmed)
+            if (wsRes is DanmakuSendResult.NetworkError &&
+                (wsRes.message.contains("尚未连接") || wsRes.message.contains("已断开"))
+            ) {
+                registry.sendDanmaku(room, trimmed)
+            } else {
+                wsRes
+            }
+        } else {
+            registry.sendDanmaku(room, trimmed)
+        }
+
+        if (result is DanmakuSendResult.Success) {
+            emitOptimisticSelfDanmaku(room, trimmed)
+            AppLog.i("Danmaku", "Sent danmaku on ${room.platform.id}#${room.realRoomId} (len=${trimmed.length})")
+        } else {
+            AppLog.w("Danmaku", "Send danmaku failed on ${room.platform.id}: $result")
+        }
+        return result
+    }
+
+    override fun notifyExternalDanmakuSent(content: String, updatedCookie: String?) {
+        val room = _liveRoomState.value.room ?: return
+        val trimmed = content.trim()
+        if (trimmed.isNotEmpty()) {
+            emitOptimisticSelfDanmaku(room, trimmed)
+            AppLog.i("Danmaku", "Sent isolated-webview danmaku on ${room.platform.id}#${room.realRoomId} (len=${trimmed.length})")
+        }
+        if (room.platform == Platform.DOUYIN && !updatedCookie.isNullOrBlank()) {
+            appScope.launch(Dispatchers.IO) {
+                val existing = prefsRepo.getCookie(Platform.DOUYIN)
+                if (existing.isNotBlank() && DouyinCookieHelper.hasAuthenticatedToken(updatedCookie)) {
+                    val sanitized = DouyinCookieHelper.stripTransientAcCookies(updatedCookie)
+                    val merged = DouyinCookieHelper.mergeCookieStrings(existing, sanitized, overwriteExisting = true)
+                    if (merged != existing) {
+                        prefsRepo.updateCookieIfMatch(Platform.DOUYIN, existing, merged)
+                    }
+                }
+            }
+        }
+    }
+
+    override fun notifyExternalDanmakuAuthExpired(reason: String) {
+        val room = _liveRoomState.value.room ?: return
+        val failedCookie = prefsRepo.getCookie(room.platform)
+        if (failedCookie.isNotBlank()) {
+            prefsRepo.notifyAuthAnomaly(room.platform, failedCookie, reason)
+        }
+    }
+
+    private fun emitOptimisticSelfDanmaku(room: LiveRoom, content: String) {
+        val now = monotonicNowMs()
+        synchronized(selfDanmakuLock) {
+            while (recentSelfDanmakuEchoes.size >= 8) {
+                recentSelfDanmakuEchoes.removeFirst()
+            }
+            recentSelfDanmakuEchoes.addLast(content to now)
+        }
+        val accountName = platformAuthHealth.value[room.platform]?.accountName?.trim().orEmpty()
+            .ifEmpty { "我" }
+        val localMsg = DanmakuMessage(
+            id = selfDanmakuIdGen.getAndDecrement(),
+            platform = room.platform,
+            userName = accountName,
+            content = content,
+            colorRgb = 0xFFFFFF,
+            timestampMs = System.currentTimeMillis(),
+            isSelf = true
+        )
+        val sink = activeLocalDanmakuSink
+        if (sink != null) {
+            sink(localMsg)
+        } else {
+            if (!_liveRoomState.value.isListening) {
+                _danmakuBus.tryEmit(localMsg)
+            }
+            _liveChatMessages.update { prev ->
+                (prev + localMsg).takeLast(CHAT_HISTORY_CAPACITY)
+            }
+        }
+    }
+
+    private fun consumeMatchingSelfEcho(incomingContent: String): Boolean {
+        val trimmed = incomingContent.trim()
+        if (trimmed.isEmpty()) return false
+        val now = monotonicNowMs()
+        synchronized(selfDanmakuLock) {
+            val iterator = recentSelfDanmakuEchoes.iterator()
+            while (iterator.hasNext()) {
+                val (text, sentAtMs) = iterator.next()
+                if (now - sentAtMs > SELF_ECHO_DEDUPE_WINDOW_MS) {
+                    iterator.remove()
+                } else if (text == trimmed) {
+                    iterator.remove()
+                    return true
+                }
+            }
+            return false
         }
     }
 
@@ -1584,6 +1748,9 @@ class RealStreamUiBridge(
 
     override fun setCinemaVideoOnlyState(active: Boolean) {
         _isCinemaVideoOnly.value = active
+        if (active) {
+            (appContext as? PureStreamApp)?.trimImageMemoryCache(0L)
+        }
     }
 
     override fun setDanmakuActiveWork(active: Boolean) {
@@ -1617,11 +1784,13 @@ class RealStreamUiBridge(
 
     override fun onTrimMemory(level: Int) {
         playerController.monitor?.trimMemory(level)
+        playerController.trimMemory()
         feedCacheCoordinator.clearAll()
         val _ = runCatching {
             NetworkClientFactory.apiClient.connectionPool.evictAll()
         }
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+            level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
             (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN && _liveRoomState.value.room == null)
         ) {
             bilibiliExtractor.clearMemoryCaches()
@@ -2034,6 +2203,7 @@ class RealStreamUiBridge(
     companion object {
         private const val CHAT_HISTORY_CAPACITY = 200
         private const val CHAT_BATCH_WINDOW_MS = 110L
+        private const val SELF_ECHO_DEDUPE_WINDOW_MS = 8_000L
         private const val POPULARITY_THROTTLE_MS = 2_000L
         private const val ROOM_RECHECK_MS = 5_000L
         private const val LTPO_STEP_DOWN_DEBOUNCE_MS = 3_500L
