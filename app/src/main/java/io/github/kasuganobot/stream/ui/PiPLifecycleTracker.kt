@@ -105,3 +105,79 @@ class PiPLifecycleTracker {
         pendingExitResolution = false
     }
 }
+
+/**
+ * Pure Kotlin gate preventing transient non-interactive or lockscreen Activity bounces (e.g.
+ * morning alarm `onStart()` -> `onStop()` while `keyguardLocked == true` or `interactive == false`)
+ * from triggering foreground Danmaku reconnects, 4-platform auth sweeps, or visibility flips.
+ */
+class ForegroundActivationGate {
+
+    var isForegroundActivated: Boolean = false
+        private set
+
+    var isActivationDeferred: Boolean = false
+        private set
+
+    private fun canActivate(
+        isInPiP: Boolean,
+        isInteractive: Boolean,
+        isKeyguardLocked: Boolean
+    ): Boolean = isInPiP || (isInteractive && !isKeyguardLocked)
+
+    /**
+     * Evaluates `Activity.onStart()`. Returns `true` only when the host is genuinely visible to
+     * an unlocked interactive user (or in PiP); otherwise defers activation until unlock/resume.
+     */
+    fun onStart(
+        isInPiP: Boolean,
+        isInteractive: Boolean,
+        isKeyguardLocked: Boolean
+    ): Boolean {
+        if (canActivate(isInPiP, isInteractive, isKeyguardLocked)) {
+            isActivationDeferred = false
+            val shouldNotify = !isForegroundActivated
+            isForegroundActivated = true
+            return shouldNotify
+        }
+        isActivationDeferred = true
+        return false
+    }
+
+    /**
+     * Evaluates `Activity.onResume()`, `onWindowFocusChanged(true)`, or `ACTION_USER_PRESENT`.
+     * Activates deferred foreground work once the device is interactive and unlocked.
+     */
+    fun onInteractiveSignal(
+        isInPiP: Boolean,
+        isInteractive: Boolean,
+        isKeyguardLocked: Boolean
+    ): Boolean {
+        if (!isActivationDeferred) return false
+        if (!canActivate(isInPiP, isInteractive, isKeyguardLocked)) return false
+        isActivationDeferred = false
+        val shouldNotify = !isForegroundActivated
+        isForegroundActivated = true
+        return shouldNotify
+    }
+
+    /**
+     * Evaluates `Activity.onStop()`. Returns `true` when [onAppBackgrounded] should be dispatched.
+     * Transient lockscreen bounces that were never activated return `false` so idle background
+     * state is not churned.
+     */
+    fun onStop(isChangingConfigurations: Boolean): Boolean {
+        if (isChangingConfigurations) {
+            return false
+        }
+        val wasActivated = isForegroundActivated
+        isForegroundActivated = false
+        isActivationDeferred = false
+        return wasActivated
+    }
+
+    fun reset() {
+        isForegroundActivated = false
+        isActivationDeferred = false
+    }
+}

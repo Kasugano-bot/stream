@@ -294,4 +294,46 @@ class PiPLifecycleTrackerTest {
             assertFalse(tracker.pendingExitResolution)
         }
     }
+
+    @Test
+    fun foregroundActivationGateSuppressesLockscreenBouncesAndActivatesOnUnlock() {
+        val gate = ForegroundActivationGate()
+
+        // 1. Normal unlocked foreground start -> activates once; resume/focus are idempotent
+        assertTrue(gate.onStart(isInPiP = false, isInteractive = true, isKeyguardLocked = false))
+        assertTrue(gate.isForegroundActivated)
+        assertFalse(gate.isActivationDeferred)
+        assertFalse(gate.onInteractiveSignal(isInPiP = false, isInteractive = true, isKeyguardLocked = false))
+
+        // Leaving app triggers background notification
+        assertTrue(gate.onStop(isChangingConfigurations = false))
+        assertFalse(gate.isForegroundActivated)
+
+        // 2. Overnight alarm ghost bounce behind lockscreen (screen=0 or lock=1):
+        //    never activates foreground and onStop never churns background!
+        assertFalse(gate.onStart(isInPiP = false, isInteractive = false, isKeyguardLocked = true))
+        assertFalse(gate.isForegroundActivated)
+        assertTrue(gate.isActivationDeferred)
+        assertFalse(gate.onInteractiveSignal(isInPiP = false, isInteractive = true, isKeyguardLocked = true))
+        assertFalse(gate.onStop(isChangingConfigurations = false))
+        assertFalse(gate.isForegroundActivated)
+        assertFalse(gate.isActivationDeferred)
+
+        // 3. Screen wakes behind keyguard, then user unlocks directly into the Activity -> activates once
+        assertFalse(gate.onStart(isInPiP = false, isInteractive = true, isKeyguardLocked = true))
+        assertTrue(gate.isActivationDeferred)
+        assertTrue(gate.onInteractiveSignal(isInPiP = false, isInteractive = true, isKeyguardLocked = false))
+        assertTrue(gate.isForegroundActivated)
+        assertFalse(gate.isActivationDeferred)
+        assertFalse(gate.onInteractiveSignal(isInPiP = false, isInteractive = true, isKeyguardLocked = false))
+
+        // Configuration change never marks background
+        assertFalse(gate.onStop(isChangingConfigurations = true))
+        assertTrue(gate.isForegroundActivated)
+
+        // 4. PiP start activates cleanly even if keyguard flag lags
+        gate.reset()
+        assertTrue(gate.onStart(isInPiP = true, isInteractive = true, isKeyguardLocked = true))
+        assertTrue(gate.isForegroundActivated)
+    }
 }

@@ -11,6 +11,7 @@ import io.github.kasuganobot.stream.core.model.PlatformAuthStatus
 import io.github.kasuganobot.stream.core.model.PlayableStream
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -21,6 +22,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 
 /** A valid response has no playable item and explicitly reports an offline or replay room. */
@@ -172,6 +174,15 @@ interface LivePlatformExtractor {
     suspend fun getRoomDetail(roomId: String): Result<LiveRoom>
 
     /**
+     * Optionally refreshes live status for multiple rooms on this platform in one batched request
+     * (e.g. Bilibili `get_status_info_by_uids` or Twitch aliased GraphQL query).
+     *
+     * Returns a map keyed by each input [LiveRoom.roomId] for every resolved room.
+     * Any omitted room (or a `null` return) automatically falls back to per-room [getRoomDetail].
+     */
+    suspend fun refreshRoomsStatusBatch(rooms: List<LiveRoom>): Map<String, LiveRoom>? = null
+
+    /**
      * Resolves playable stream URLs with fast first-frame latency.
      * Passing null preferredQualityId / preferredLineId picks the best available default.
      */
@@ -270,48 +281,97 @@ class LivePlatformRegistry(
         }
 
     /**
-     * Parallel bounded status refresh bounded per-room by [CROSS_PLATFORM_QUERY_TIMEOUT_MS].
-     * Preserves the last known room snapshot on transient timeouts or errors instead of falsely
+     * Parallel bounded status refresh bounded per-batch and per-room by [CROSS_PLATFORM_QUERY_TIMEOUT_MS].
+     * Uses each platform's optional [LivePlatformExtractor.refreshRoomsStatusBatch] when available,
+     * falling back per-room to [LivePlatformExtractor.getRoomDetail] for unresolved rooms while
+     * preserving the last known room snapshot on transient timeouts or errors instead of falsely
      * overwriting followed streamers as [LiveStatus.OFFLINE].
      */
     suspend fun refreshRoomsStatus(
         rooms: List<LiveRoom>,
         concurrency: Int = 6
     ): List<LiveRoom> = coroutineScope {
+        if (rooms.isEmpty()) return@coroutineScope emptyList()
+
         val semaphore = Semaphore(concurrency.coerceAtLeast(1))
-        rooms.map { saved ->
+        val indexedByPlatform = rooms.withIndex().groupBy { it.value.platform }
+
+        val platformUpdates: List<List<Pair<Int, LiveRoom>>> = indexedByPlatform.map { (platform, entries) ->
             async {
-                semaphore.withPermit {
-                    val extractor = extractorMap[saved.platform] ?: return@withPermit saved
-                    try {
-                        withTimeoutOrNull(CROSS_PLATFORM_QUERY_TIMEOUT_MS) {
-                            extractor.getRoomDetail(saved.roomId)
-                        }?.fold(
-                            onSuccess = { fresh ->
-                                fresh.copy(
-                                    roomId = saved.roomId,
-                                    isFollowed = saved.isFollowed,
-                                    isPinned = saved.isPinned
-                                )
-                            },
-                            onFailure = {
-                                coroutineContext.ensureActive()
-                                saved
-                            }
-                        ) ?: run {
-                            coroutineContext.ensureActive()
-                            saved
-                        }
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (_: Throwable) {
-                        coroutineContext.ensureActive()
-                        saved
-                    }
+                val extractor = extractorMap[platform]
+                    ?: return@async entries.map { it.index to it.value }
+
+                var batchTimedOut = false
+                val batchResolved: Map<String, LiveRoom> = try {
+                    withTimeout(CROSS_PLATFORM_QUERY_TIMEOUT_MS) {
+                        extractor.refreshRoomsStatusBatch(entries.map { it.value })
+                    }.orEmpty()
+                } catch (_: TimeoutCancellationException) {
+                    coroutineContext.ensureActive()
+                    batchTimedOut = true
+                    emptyMap()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    coroutineContext.ensureActive()
+                    emptyMap()
                 }
+
+                entries.map { (idx, saved) ->
+                    val batchFresh = batchResolved[saved.roomId]
+                    if (batchFresh != null) {
+                        async { idx to mergeRefreshedRoom(saved, batchFresh) }
+                    } else if (batchTimedOut) {
+                        async { idx to saved }
+                    } else {
+                        async {
+                            semaphore.withPermit {
+                                val resolved = try {
+                                    withTimeoutOrNull(CROSS_PLATFORM_QUERY_TIMEOUT_MS) {
+                                        extractor.getRoomDetail(saved.roomId)
+                                    }?.fold(
+                                        onSuccess = { fresh -> mergeRefreshedRoom(saved, fresh) },
+                                        onFailure = {
+                                            coroutineContext.ensureActive()
+                                            saved
+                                        }
+                                    ) ?: run {
+                                        coroutineContext.ensureActive()
+                                        saved
+                                    }
+                                } catch (ce: CancellationException) {
+                                    throw ce
+                                } catch (_: Throwable) {
+                                    coroutineContext.ensureActive()
+                                    saved
+                                }
+                                idx to resolved
+                            }
+                        }
+                    }
+                }.awaitAll()
             }
         }.awaitAll()
+
+        val ordered = arrayOfNulls<LiveRoom>(rooms.size)
+        for (group in platformUpdates) {
+            for ((idx, room) in group) {
+                ordered[idx] = room
+            }
+        }
+        List(rooms.size) { idx -> ordered[idx] ?: rooms[idx] }
     }
+
+    private fun mergeRefreshedRoom(saved: LiveRoom, fresh: LiveRoom): LiveRoom =
+        fresh.copy(
+            roomId = saved.roomId,
+            isFollowed = saved.isFollowed,
+            isPinned = saved.isPinned,
+            streamerName = fresh.streamerName.ifBlank { saved.streamerName },
+            streamerAvatar = fresh.streamerAvatar.ifBlank { saved.streamerAvatar },
+            coverUrl = fresh.coverUrl.ifBlank { saved.coverUrl },
+            extraData = if (fresh.extraData.isEmpty()) saved.extraData else saved.extraData + fresh.extraData
+        )
 
     companion object {
         internal const val CROSS_PLATFORM_QUERY_TIMEOUT_MS = 6_000L

@@ -1,9 +1,13 @@
 package io.github.kasuganobot.stream.platform.kuaishou
 
 import com.google.zxing.BinaryBitmap
+import com.google.zxing.DecodeHintType
 import com.google.zxing.RGBLuminanceSource
+import com.google.zxing.common.GlobalHistogramBinarizer
 import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.qrcode.QRCodeReader
+import java.awt.Color
+import java.awt.image.BufferedImage
 import io.github.kasuganobot.stream.core.model.DanmakuEvent
 import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.LiveStatus
@@ -253,10 +257,24 @@ class KuaishouLiveNetworkTest {
             assertTrue("Expected official Kuaishou QR PNG > 150B, got ${pngBytes.size}", pngBytes.size > 150)
             val buffered = ImageIO.read(ByteArrayInputStream(pngBytes))
             assertNotNull("Expected ImageIO to decode official Kuaishou QR PNG", buffered)
-            val w = buffered.width
-            val h = buffered.height
-            val pixels = buffered.getRGB(0, 0, w, h, null, 0, w)
-            val decoded = QRCodeReader().decode(BinaryBitmap(HybridBinarizer(RGBLuminanceSource(w, h, pixels))))
+            val pad = 16
+            val canvas = BufferedImage(buffered.width + pad * 2, buffered.height + pad * 2, BufferedImage.TYPE_INT_RGB)
+            val g = canvas.createGraphics()
+            try {
+                g.color = Color.WHITE
+                g.fillRect(0, 0, canvas.width, canvas.height)
+                g.drawImage(buffered, pad, pad, null)
+            } finally {
+                g.dispose()
+            }
+            val w = canvas.width
+            val h = canvas.height
+            val pixels = canvas.getRGB(0, 0, w, h, null, 0, w)
+            val source = RGBLuminanceSource(w, h, pixels)
+            val hints = mapOf(DecodeHintType.TRY_HARDER to true)
+            val reader = QRCodeReader()
+            val decoded = runCatching { reader.decode(BinaryBitmap(HybridBinarizer(source)), hints) }
+                .getOrElse { reader.decode(BinaryBitmap(GlobalHistogramBinarizer(source)), hints) }
             assertTrue("Expected scannable QR URL in PNG, got ${decoded.text}", decoded.text.contains("kuaishou.com"))
         } else {
             assertTrue(session.qrContentUrl.contains("kuaishou.com"))

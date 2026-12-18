@@ -53,3 +53,7 @@ description: "PureStream (流光直播) 项目工程索引、分支生命周期�
 3. **性能优先与低发热设计红线**：
    - 性能优化与 RAM 占用发生权衡时，**优先保障高帧率流畅度、低直播延迟与低手机发热**（有界缓存须在退房或 `onTrimMemory` 时主动释放）。
    - 严禁向全局高频状态流（如 `LiveRoomUiState`）直接塞入逐条弹幕等高频突变字段导致全屏播放器重组或高频跨进程 Binder IPC。
+4. **Android 模拟器强制无头与静音运行红线**：
+   - 本机启动任何 Android 虚拟机 / 模拟器（AVD）进行调试或验证时，**必须一律采用无头模式（`-no-window`）并禁用宿主机音频转发（`-no-audio`）**，例如：
+     `emulator -avd PureStream_API37 -no-window -no-audio -no-boot-anim -no-metrics`
+   - 严禁以桌面 GUI 窗口方式启动模拟器，或将模拟器音频转发至宿主机扬声器。

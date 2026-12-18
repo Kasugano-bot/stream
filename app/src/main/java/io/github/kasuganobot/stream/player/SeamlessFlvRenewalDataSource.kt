@@ -77,6 +77,7 @@ class SeamlessFlvRenewalDataSource(
     private val clockMs: () -> Long = DEFAULT_WALL_CLOCK_MS,
     private val isCancelled: (() -> Boolean)? = null,
     private val shouldSuppressRecovery: (() -> Boolean)? = null,
+    private val onInPlaceRecoveryStarted: (() -> Unit)? = null,
     private val onNetworkBytesRead: ((Int) -> Unit)? = null,
     private val flvTelemetryCounters: FlvTelemetryCounters? = null,
     private val sourceGeneration: Long = 0L,
@@ -95,6 +96,7 @@ class SeamlessFlvRenewalDataSource(
         private val clockMs: () -> Long = DEFAULT_WALL_CLOCK_MS,
         private val isCancelled: (() -> Boolean)? = null,
         private val shouldSuppressRecovery: (() -> Boolean)? = null,
+        private val onInPlaceRecoveryStarted: (() -> Unit)? = null,
         private val onNetworkBytesRead: ((Int) -> Unit)? = null,
         private val flvTelemetryCounters: FlvTelemetryCounters? = null,
         private val sourceGeneration: Long = 0L,
@@ -118,6 +120,7 @@ class SeamlessFlvRenewalDataSource(
                 clockMs = clockMs,
                 isCancelled = isCancelled,
                 shouldSuppressRecovery = shouldSuppressRecovery,
+                onInPlaceRecoveryStarted = onInPlaceRecoveryStarted,
                 onNetworkBytesRead = onNetworkBytesRead,
                 flvTelemetryCounters = flvTelemetryCounters,
                 sourceGeneration = sourceGeneration,
@@ -476,8 +479,7 @@ class SeamlessFlvRenewalDataSource(
     private fun maybeStartProactivePrefetch(active: OpenedUpstream) {
         if (onRenewStream == null ||
             prefetchJob != null ||
-            isCancelledOrInterrupted() ||
-            shouldSuppressRecovery?.invoke() == true
+            isCancelledOrInterrupted()
         ) return
         val elapsedMs = (elapsedClockMs() - active.startedAtMs).coerceAtLeast(0L)
         if (elapsedMs < MIN_SEGMENT_DURATION_BEFORE_PREFETCH_MS) return
@@ -490,6 +492,7 @@ class SeamlessFlvRenewalDataSource(
         val ttlSwitchReady = expiresAtSec != null &&
             clockMs() >= (expiresAtSec * 1000L - PROACTIVE_RENEW_LEAD_MS)
         if (!douyuSwitchReady && !ttlSwitchReady) return
+        if (shouldSuppressRecovery?.invoke() == true) return
 
         val dsScope = scope ?: return
         prefetchJob = dsScope.async {
@@ -520,13 +523,21 @@ class SeamlessFlvRenewalDataSource(
         return result
     }
 
-    private fun switchToContinuation(oldUpstream: OpenedUpstream, nextUpstream: OpenedUpstream) {
+    private fun switchToContinuation(
+        oldUpstream: OpenedUpstream,
+        nextUpstream: OpenedUpstream,
+        notifyRecoveryStart: Boolean = true
+    ) {
         oldUpstream.closeQuietly()
         upstream = nextUpstream
         currentStream = nextUpstream.stream
         consecutiveRenewFailures = 0
         splicer.beginContinuationSegment()
-        inPlaceRecoveryActive?.set(splicer.waitingKeyframe)
+        val waiting = splicer.waitingKeyframe
+        inPlaceRecoveryActive?.set(waiting)
+        if (waiting && notifyRecoveryStart) {
+            onInPlaceRecoveryStarted?.invoke()
+        }
     }
 
     private fun recoverOrRenewUpstream(failedUpstream: OpenedUpstream): Boolean {
@@ -535,6 +546,7 @@ class SeamlessFlvRenewalDataSource(
             return false
         }
         inPlaceRecoveryActive?.set(true)
+        onInPlaceRecoveryStarted?.invoke()
 
         // 1. Check in-flight prefetch first
         val pendingJob = prefetchJob
@@ -566,7 +578,7 @@ class SeamlessFlvRenewalDataSource(
                 return false
             }
             if (prefetched != null) {
-                switchToContinuation(failedUpstream, prefetched)
+                switchToContinuation(failedUpstream, prefetched, notifyRecoveryStart = false)
                 return true
             }
         }
@@ -600,7 +612,7 @@ class SeamlessFlvRenewalDataSource(
                 return false
             }
             if (failoverOpened != null) {
-                switchToContinuation(failedUpstream, failoverOpened)
+                switchToContinuation(failedUpstream, failoverOpened, notifyRecoveryStart = false)
                 return true
             }
         }
@@ -647,7 +659,7 @@ class SeamlessFlvRenewalDataSource(
                 return false
             }
             if (renewedUpstream != null) {
-                switchToContinuation(failedUpstream, renewedUpstream)
+                switchToContinuation(failedUpstream, renewedUpstream, notifyRecoveryStart = false)
                 return true
             }
             consecutiveRenewFailures += 1

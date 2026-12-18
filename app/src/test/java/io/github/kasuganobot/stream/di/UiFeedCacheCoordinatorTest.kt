@@ -332,4 +332,71 @@ class UiFeedCacheCoordinatorTest {
         assertEquals("post", cachedAfterBoth.getOrThrow().single().roomId)
         assertEquals(2, fetchCalls.get())
     }
+
+    @Test
+    fun `cancelNonCriticalInFlightRefreshes aborts in-flight sockets without advancing followed refresh cooldown`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val coordinator = UiFeedCacheCoordinator(
+            scope = backgroundScope,
+            ioDispatcher = dispatcher,
+            clockMs = { testScheduler.currentTime + 1_000L }
+        )
+
+        val saved = listOf(sampleRoom(Platform.HUYA, "60066").copy(isFollowed = true))
+        val followedCancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+        val exploreCancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+        val followedAttempts = AtomicInteger(0)
+
+        val followedJob = async {
+            coordinator.refreshFollowedRooms(force = false, currentFollowedProvider = { saved }) {
+                followedAttempts.incrementAndGet()
+                try {
+                    delay(10_000L)
+                    Result.success(saved)
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    followedCancelled.set(true)
+                    throw ce
+                }
+            }
+        }
+        val exploreJob = async {
+            coordinator.loadExploreRooms(Platform.DOUYIN, page = 1, forceRefresh = false, annotator = { it }) {
+                try {
+                    delay(10_000L)
+                    Result.success(listOf(sampleRoom(Platform.DOUYIN, "1")))
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    exploreCancelled.set(true)
+                    throw ce
+                }
+            }
+        }
+
+        advanceTimeBy(500L)
+        runCurrent()
+        assertEquals(1, followedAttempts.get())
+
+        // App enters background -> cancels both in-flight network sweeps immediately!
+        coordinator.cancelNonCriticalInFlightRefreshes()
+        runCurrent()
+
+        assertTrue("In-flight followed refresh must be cancelled on background", followedCancelled.get())
+        assertTrue("In-flight explore refresh must be cancelled on background", exploreCancelled.get())
+        // Callers settle cleanly (UI refresh spinners don't hang)
+        assertEquals(saved, followedJob.await().getOrThrow())
+        assertTrue(exploreJob.await().isFailure)
+        assertEquals(
+            "Aborted followed refresh must NOT advance cooldown timestamp",
+            0L,
+            coordinator.lastFollowedRefreshCompletedAtMs
+        )
+
+        // Returning to foreground immediately runs a fresh auto-refresh (not skipped by 25s cooldown!)
+        val afterReturn = coordinator.refreshFollowedRooms(force = false, currentFollowedProvider = { saved }) {
+            followedAttempts.incrementAndGet()
+            Result.success(saved)
+        }
+        assertTrue(afterReturn.isSuccess)
+        assertEquals(2, followedAttempts.get())
+        assertTrue(coordinator.lastFollowedRefreshCompletedAtMs > 0L)
+    }
 }

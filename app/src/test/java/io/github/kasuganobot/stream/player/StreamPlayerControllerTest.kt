@@ -3064,4 +3064,226 @@ class StreamPlayerControllerTest {
             controller.release()
         }
     }
+
+    @Test
+    fun `audio focus suppression while already paused is ignored and never flips isAudioFocusInterrupted`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val createdPlayers = ArrayList<FakeExoPlayerHandle>()
+
+        val controller = StreamPlayerController(
+            context = ContextWrapper(null),
+            callFactory = dummyCallFactory,
+            mainDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            exoPlayerFactory = { mode ->
+                FakeExoPlayerHandle(mode).also { createdPlayers.add(it) }.proxy
+            },
+            mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+            clockMs = { testScheduler.currentTime }
+        )
+
+        try {
+            controller.playStream(sampleStream(url = "https://tx.flv.huya.com/src/60066.flv"))
+            val player = createdPlayers.single()
+            player.emitPlaybackState(Player.STATE_READY)
+            player.emitIsPlaying(true)
+            runCurrent()
+
+            controller.pause()
+            runCurrent()
+            assertFalse(controller.wantsActivePlayback.value)
+            assertFalse(controller.isAudioFocusInterrupted.value)
+
+            // Overnight alarm triggers transient audio focus suppression while already paused
+            advanceTimeBy(60_000L)
+            player.emitPlaybackSuppressionReason(Player.PLAYBACK_SUPPRESSION_REASON_TRANSIENT_AUDIO_FOCUS_LOSS)
+            runCurrent()
+            assertFalse("Paused player must ignore transient suppression", controller.isAudioFocusInterrupted.value)
+            assertFalse(controller.wantsActivePlayback.value)
+
+            // Alarm ends -> clearing suppression must NOT auto-resume paused player
+            advanceTimeBy(10_000L)
+            player.emitPlaybackSuppressionReason(Player.PLAYBACK_SUPPRESSION_REASON_NONE)
+            runCurrent()
+            assertFalse(controller.isAudioFocusInterrupted.value)
+            assertFalse(controller.wantsActivePlayback.value)
+            assertEquals(1, player.prepareCount)
+        } finally {
+            controller.release()
+        }
+    }
+
+    @Test
+    fun `suspendPausedPlayer releases ExoPlayer while preserving room session and play resyncs live edge`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val createdPlayers = ArrayList<FakeExoPlayerHandle>()
+        val preparedUrls = ArrayList<String>()
+        var renewCalls = 0
+
+        val controller = StreamPlayerController(
+            context = ContextWrapper(null),
+            callFactory = dummyCallFactory,
+            mainDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            exoPlayerFactory = { mode ->
+                FakeExoPlayerHandle(mode).also { createdPlayers.add(it) }.proxy
+            },
+            mediaSourceBuilder = { _, candidate ->
+                preparedUrls.add(candidate.url)
+                fakeMediaSource()
+            },
+            clockMs = { testScheduler.currentTime }
+        )
+
+        val txLine = StreamLine(id = "tx", name = "腾讯 TX")
+        val alLine = StreamLine(id = "al", name = "阿里 AL")
+        val quality = StreamQuality(id = "20000", name = "蓝光20M")
+        val initialStream = PlayableStream(
+            platform = Platform.HUYA,
+            roomId = "60066",
+            realRoomId = "60066",
+            qualities = listOf(quality),
+            lines = listOf(txLine, alLine),
+            currentQuality = quality,
+            currentLine = txLine,
+            url = "https://tx.flv.huya.com/src/60066.flv?sig=old",
+            candidateUrls = listOf(
+                StreamCandidateUrl(txLine, "https://tx.flv.huya.com/src/60066.flv?sig=old", StreamFormat.FLV),
+                StreamCandidateUrl(alLine, "https://al.flv.huya.com/src/60066.flv?sig=old", StreamFormat.FLV)
+            ),
+            format = StreamFormat.FLV
+        )
+        val renewedStream = initialStream.copy(
+            url = "https://tx.flv.huya.com/src/60066.flv?sig=fresh",
+            candidateUrls = listOf(
+                StreamCandidateUrl(txLine, "https://tx.flv.huya.com/src/60066.flv?sig=fresh", StreamFormat.FLV),
+                StreamCandidateUrl(alLine, "https://al.flv.huya.com/src/60066.flv?sig=fresh", StreamFormat.FLV)
+            )
+        )
+
+        try {
+            controller.playStream(
+                stream = initialStream,
+                onRenewStream = {
+                    renewCalls += 1
+                    renewedStream
+                },
+                roomTitle = "虎牙测试房",
+                roomSubtitle = "虎牙 · 蓝光20M"
+            )
+            val firstPlayer = createdPlayers.single()
+            firstPlayer.emitPlaybackState(Player.STATE_READY)
+            firstPlayer.emitIsPlaying(true)
+            firstPlayer.emitVideoSize(2560, 1440)
+            controller.onVideoFrameRendered()
+            runCurrent()
+
+            // Active playback must refuse hibernation
+            assertFalse(controller.suspendPausedPlayer("while_playing"))
+            assertNotNull(controller.player)
+            assertEquals(0, firstPlayer.releaseCount)
+
+            // Pause and suspend -> releases ExoPlayer + decoder while retaining room metadata & stream context
+            controller.pause()
+            runCurrent()
+            assertTrue(controller.suspendPausedPlayer("app_backgrounded_paused"))
+            assertNull(controller.player)
+            assertEquals(1, firstPlayer.releaseCount)
+            assertEquals(initialStream, controller.currentStream.value)
+            assertEquals("虎牙测试房", controller.roomMetadata.value.title)
+            assertEquals(2560 to 1440, controller.videoSize.value)
+            assertFalse(controller.isFirstFrameRendered.value)
+
+            // Idempotent second call returns false
+            assertFalse(controller.suspendPausedPlayer("already_suspended"))
+
+            // Changing decode mode while suspended updates mode without waking ExoPlayer
+            controller.setDecodeMode(DecodeMode.SOFTWARE_ONLY)
+            assertEquals(DecodeMode.SOFTWARE_ONLY, controller.decodeMode.value)
+            assertNull(controller.player)
+            assertEquals(1, createdPlayers.size)
+
+            // Pressing play() rebuilds fresh ExoPlayer, renews live-edge URL, and preserves TX line
+            advanceTimeBy(60_000L)
+            controller.play()
+            runCurrent()
+            assertEquals(1, renewCalls)
+            assertEquals(2, createdPlayers.size)
+            assertEquals(DecodeMode.SOFTWARE_ONLY, createdPlayers.last().createdWithMode)
+            assertNotNull(controller.player)
+            assertEquals("https://tx.flv.huya.com/src/60066.flv?sig=fresh", preparedUrls.last())
+        } finally {
+            controller.release()
+        }
+    }
+
+    @Test
+    fun `FLV 1_04x catch-up stays engaged during steady-state FLV reads and resets only on real recovery`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val createdPlayers = ArrayList<FakeExoPlayerHandle>()
+
+        val controller = StreamPlayerController(
+            context = ContextWrapper(null),
+            callFactory = dummyCallFactory,
+            mainDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            exoPlayerFactory = { mode ->
+                FakeExoPlayerHandle(mode).also { createdPlayers.add(it) }.proxy
+            },
+            mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+            clockMs = { testScheduler.currentTime }
+        )
+
+        try {
+            val stream = sampleStream(url = "https://tx.flv.huya.com/src/60066.flv", format = StreamFormat.FLV)
+            controller.playStream(stream, onRenewStream = { stream })
+            val player = createdPlayers.single()
+            player.emitPlaybackState(Player.STATE_READY)
+            player.emitIsPlaying(true)
+            runCurrent()
+
+            // Advance past 5s post-buffer cooldown + 3 high-buffer samples -> engages 1.04x
+            player.totalBufferedDurationMs = 8_500L
+            advanceTimeBy(5_000L)
+            runCurrent()
+            advanceTimeBy(3_000L)
+            runCurrent()
+            assertEquals(1.04f, controller.activePlaybackSpeed.value, 0.001f)
+            assertEquals(1.04f, player.playbackParameters.speed, 0.001f)
+
+            // Build real FLV DataSource via controller factory and verify steady-state reads keep 1.04x intact!
+            val candidate = StreamCandidateUrl(stream.currentLine, stream.url, StreamFormat.FLV)
+            val flvFactory = controller.buildFlvDataSourceFactory(
+                baseStream = stream,
+                candidate = candidate,
+                playbackGen = controller.currentPlaybackGeneration,
+                sourceGen = controller.currentMediaSourceGeneration
+            )
+            // Reflectively invoke shouldSuppressRecovery (must be pure predicate without resetting 1.04x)
+            val suppressField = SeamlessFlvRenewalDataSource.Factory::class.java
+                .getDeclaredField("shouldSuppressRecovery").apply { isAccessible = true }
+            @Suppress("UNCHECKED_CAST")
+            val shouldSuppress = suppressField.get(flvFactory) as (() -> Boolean)
+            assertFalse(shouldSuppress())
+            runCurrent()
+            assertEquals(
+                "Evaluating shouldSuppressRecovery must NOT cancel active 1.04x FLV catch-up",
+                1.04f,
+                controller.activePlaybackSpeed.value,
+                0.001f
+            )
+
+            // Invoking onInPlaceRecoveryStarted (real splice/recovery) resets 1.04x back to 1.0f
+            val recoveryField = SeamlessFlvRenewalDataSource.Factory::class.java
+                .getDeclaredField("onInPlaceRecoveryStarted").apply { isAccessible = true }
+            @Suppress("UNCHECKED_CAST")
+            val onRecoveryStarted = recoveryField.get(flvFactory) as (() -> Unit)
+            onRecoveryStarted()
+            runCurrent()
+            assertEquals(1.0f, controller.activePlaybackSpeed.value, 0.001f)
+            assertEquals(PlaybackParameters.DEFAULT, player.playbackParameters)
+        } finally {
+            controller.release()
+        }
+    }
 }

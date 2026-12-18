@@ -32,6 +32,7 @@ import kotlinx.serialization.json.JsonObject
 import okhttp3.FormBody
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -53,6 +54,7 @@ class BilibiliExtractor(
     private val buvidMutex = Mutex()
     private val categoryMutex = Mutex()
     private val realRoomIdCache = ConcurrentHashMap<String, String>()
+    private val roomIdToUidCache = ConcurrentHashMap<String, String>()
 
     internal fun getCachedRealRoomId(roomId: String): String? {
         val normalized = BilibiliJson.normalizeRoomId(roomId)
@@ -62,6 +64,7 @@ class BilibiliExtractor(
     fun clearMemoryCaches() {
         cachedCategories = null
         realRoomIdCache.clear()
+        roomIdToUidCache.clear()
         signer.invalidateNavCache()
     }
 
@@ -473,6 +476,10 @@ class BilibiliExtractor(
                 val viewerCount = item.long("online", 0L).takeIf { it > 0L }
                     ?: item.obj("watched_show")?.long("num", 0L)
                     ?: 0L
+                val uid = item.str("uid").trim().takeIf { it.isNotEmpty() && it != "0" }
+                if (uid != null) {
+                    roomIdToUidCache[roomId] = uid
+                }
 
                 rooms.add(
                     LiveRoom(
@@ -489,7 +496,8 @@ class BilibiliExtractor(
                             BilibiliJson.firstNonBlank(item.str("cate_name"), item.str("tags"))
                         ),
                         viewerCount = viewerCount,
-                        status = status
+                        status = status,
+                        extraData = if (uid != null) mapOf("uid" to uid) else emptyMap()
                     )
                 )
             }
@@ -503,6 +511,10 @@ class BilibiliExtractor(
                 val isLive = item.bool("is_live", false) || item.int("live_status", 0) == 1
                 val uname = BilibiliJson.cleanText(item.str("uname"))
                 val avatar = NetworkClientFactory.normalizeImageUrl(item.str("uface"), widthPx = 200)
+                val uid = item.str("uid").trim().takeIf { it.isNotEmpty() && it != "0" }
+                if (uid != null) {
+                    roomIdToUidCache[roomId] = uid
+                }
                 rooms.add(
                     LiveRoom(
                         platform = Platform.BILIBILI,
@@ -514,7 +526,8 @@ class BilibiliExtractor(
                         streamerAvatar = avatar,
                         areaName = BilibiliJson.cleanText(item.str("cate_name")),
                         viewerCount = item.long("attentions", 0L),
-                        status = if (isLive) LiveStatus.LIVE else LiveStatus.OFFLINE
+                        status = if (isLive) LiveStatus.LIVE else LiveStatus.OFFLINE,
+                        extraData = if (uid != null) mapOf("uid" to uid) else emptyMap()
                     )
                 )
             }
@@ -557,6 +570,13 @@ class BilibiliExtractor(
             realRoomIdCache[shortId] = realRoomId
         }
         val uid = basicData.str("uid").trim()
+        if (uid.isNotEmpty() && uid != "0") {
+            roomIdToUidCache[normalizedId] = uid
+            roomIdToUidCache[realRoomId] = uid
+            if (shortId.isNotEmpty() && shortId != "0") {
+                roomIdToUidCache[shortId] = uid
+            }
+        }
 
         val detailedData = runCatchingSuspend {
             val wbiRoot = executeWbiGetJson(
@@ -650,6 +670,58 @@ class BilibiliExtractor(
                 if (shortId.isNotEmpty() && shortId != "0") put("short_id", shortId)
             }
         )
+    }
+
+    /**
+     * Batch-refreshes followed Bilibili rooms with known anchor UIDs in a single POST to
+     * `Room/get_status_info_by_uids` (slashing 2*N sequential requests to 1 call).
+     * Rooms lacking a known `uid` are omitted so [LivePlatformRegistry] falls back to
+     * [getRoomDetail] once and populates `extraData["uid"]` for all subsequent refreshes.
+     */
+    override suspend fun refreshRoomsStatusBatch(rooms: List<LiveRoom>): Map<String, LiveRoom>? {
+        if (rooms.isEmpty()) return null
+        val roomsByUid = LinkedHashMap<Long, MutableList<LiveRoom>>()
+        for (saved in rooms) {
+            val normalizedId = BilibiliJson.normalizeRoomId(saved.roomId)
+            val realId = saved.realRoomId.trim()
+            val uidStr = saved.extraData["uid"]?.trim()?.takeIf { it.isNotEmpty() && it != "0" }
+                ?: roomIdToUidCache[normalizedId]
+                ?: realId.takeIf { it.isNotEmpty() }?.let { roomIdToUidCache[it] }
+                ?: continue
+            val uidLong = uidStr.toLongOrNull()?.takeIf { it > 0L } ?: continue
+            roomsByUid.getOrPut(uidLong) { ArrayList(1) }.add(saved)
+        }
+        if (roomsByUid.isEmpty()) return null
+
+        val cookie = getEffectiveCookieHeader()
+        val resolved = LinkedHashMap<String, LiveRoom>(rooms.size)
+        val uidChunks = roomsByUid.keys.chunked(STATUS_BATCH_CHUNK_SIZE)
+        for (chunk in uidChunks) {
+            val bodyJson = "{\"uids\":[${chunk.joinToString(",")}]}"
+            val root = executePostJson(
+                url = URL_STATUS_INFO_BY_UIDS,
+                jsonBody = bodyJson,
+                cookieHeader = cookie
+            )
+            if (root.int("code", -1) != 0) continue
+            val parsed = parseStatusInfoByUidsResponse(
+                roomsByUid = chunk.associate { uid -> uid.toString() to roomsByUid.getValue(uid) },
+                root = root
+            )
+            for ((savedRoomId, fresh) in parsed) {
+                resolved[savedRoomId] = fresh
+                val normalized = BilibiliJson.normalizeRoomId(savedRoomId)
+                if (fresh.realRoomId.isNotEmpty()) {
+                    if (normalized.isNotEmpty()) realRoomIdCache[normalized] = fresh.realRoomId
+                    realRoomIdCache[fresh.realRoomId] = fresh.realRoomId
+                }
+                fresh.extraData["uid"]?.takeIf { it.isNotEmpty() && it != "0" }?.let { uid ->
+                    if (normalized.isNotEmpty()) roomIdToUidCache[normalized] = uid
+                    if (fresh.realRoomId.isNotEmpty()) roomIdToUidCache[fresh.realRoomId] = uid
+                }
+            }
+        }
+        return resolved.takeIf { it.isNotEmpty() }
     }
 
     /**
@@ -1523,6 +1595,10 @@ class BilibiliExtractor(
                 val viewerCount = item.long("online", 0L).takeIf { it > 0L }
                     ?: item.obj("watched_show")?.long("num", 0L)
                     ?: 0L
+                val uid = item.str("uid").trim().takeIf { it.isNotEmpty() && it != "0" }
+                if (uid != null) {
+                    roomIdToUidCache[roomId] = uid
+                }
 
                 add(
                     LiveRoom(
@@ -1535,7 +1611,8 @@ class BilibiliExtractor(
                         streamerAvatar = avatarUrl,
                         areaName = areaName,
                         viewerCount = viewerCount,
-                        status = LiveStatus.LIVE
+                        status = LiveStatus.LIVE,
+                        extraData = if (uid != null) mapOf("uid" to uid) else emptyMap()
                     )
                 )
             }
@@ -1617,6 +1694,47 @@ class BilibiliExtractor(
         throw (lastException ?: IOException("Bilibili 请求失败: ${url.substringBefore('?')}"))
     }
 
+    private suspend fun executePostJson(
+        url: String,
+        jsonBody: String,
+        cookieHeader: String,
+        referer: String = DEFAULT_LIVE_REFERER,
+        origin: String = DEFAULT_LIVE_ORIGIN
+    ): JsonObject = withContext(Dispatchers.IO) {
+        val outboundCookie = BilibiliCookieHelper.sanitizeOutboundCookieHeader(cookieHeader)
+        var lastException: Exception? = null
+        for (attempt in 0..1) {
+            try {
+                val reqBuilder = Request.Builder()
+                    .url(url)
+                    .post(jsonBody.toRequestBody(JSON_MEDIA_TYPE))
+                    .header("User-Agent", NetworkClientFactory.DESKTOP_CHROME_UA)
+                    .header("Referer", referer)
+                    .header("Origin", origin)
+                if (outboundCookie.isNotBlank()) {
+                    reqBuilder.header("Cookie", outboundCookie)
+                }
+                httpClient.newCall(reqBuilder.build()).useCancellable { resp ->
+                    val body = resp.body.string()
+                    if (!resp.isSuccessful) {
+                        throw IOException("HTTP ${resp.code} from ${url.substringBefore('?')}")
+                    }
+                    return@withContext BilibiliJson.parseObject(body)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: IOException) {
+                lastException = e
+                if (attempt == 0) {
+                    delay(150L)
+                }
+            } catch (e: Exception) {
+                throw e
+            }
+        }
+        throw (lastException ?: IOException("Bilibili POST 请求失败: ${url.substringBefore('?')}"))
+    }
+
     private suspend inline fun <T> runCatchingSuspend(crossinline block: suspend () -> T): Result<T> {
         return try {
             Result.success(block())
@@ -1634,6 +1752,7 @@ class BilibiliExtractor(
         const val URL_LIST_BY_AREA = "https://api.live.bilibili.com/xlive/web-interface/v1/second/getListByArea"
         const val URL_SECOND_GET_LIST = "https://api.live.bilibili.com/xlive/web-interface/v1/second/getList"
         const val URL_ROOM_GET_INFO = "https://api.live.bilibili.com/room/v1/Room/get_info"
+        const val URL_STATUS_INFO_BY_UIDS = "https://api.live.bilibili.com/room/v1/Room/get_status_info_by_uids"
         const val URL_GET_INFO_BY_ROOM = "https://api.live.bilibili.com/xlive/web-room/v1/index/getInfoByRoom"
         const val URL_MASTER_INFO = "https://api.live.bilibili.com/live_user/v1/Master/info"
         const val URL_ROOM_PLAY_INFO = "https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo"
@@ -1674,6 +1793,8 @@ class BilibiliExtractor(
 
         private const val BUVID_CACHE_TTL_MS = 30 * 60 * 1000L
         private const val CATEGORY_CACHE_TTL_MS = 30 * 60 * 1000L
+        private const val STATUS_BATCH_CHUNK_SIZE = 50
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
         const val QN_DOLBY = 30000
         const val QN_ORIGIN_PRO = 25000
@@ -1698,6 +1819,60 @@ class BilibiliExtractor(
             1 -> LiveStatus.LIVE
             2 -> LiveStatus.REPLAY
             else -> LiveStatus.OFFLINE
+        }
+
+        internal fun parseStatusInfoByUidsResponse(
+            roomsByUid: Map<String, List<LiveRoom>>,
+            root: JsonObject
+        ): Map<String, LiveRoom> {
+            if (root.int("code", -1) != 0) return emptyMap()
+            val dataObj = root.obj("data") ?: return emptyMap()
+            val out = LinkedHashMap<String, LiveRoom>(roomsByUid.size)
+            for ((uid, savedList) in roomsByUid) {
+                val info = dataObj.obj(uid) ?: continue
+                val liveStatusInt = info.int("live_status", -1)
+                if (liveStatusInt !in 0..2) continue
+                val realRoomId = info.str("room_id").trim()
+                val shortId = info.str("short_id").trim()
+                val title = BilibiliJson.cleanText(info.str("title"))
+                val streamerName = BilibiliJson.cleanText(info.str("uname"))
+                val streamerAvatar = NetworkClientFactory.normalizeImageUrl(info.str("face"), widthPx = 200)
+                val coverUrl = NetworkClientFactory.normalizeImageUrl(
+                    BilibiliJson.firstNonBlank(
+                        info.str("cover_from_user"),
+                        info.str("keyframe"),
+                        info.str("cover")
+                    )
+                )
+                val areaName = BilibiliJson.firstNonBlank(
+                    info.str("area_v2_name"),
+                    info.str("area_name"),
+                    info.str("area_v2_parent_name")
+                )
+                val online = info.long("online", 0L).coerceAtLeast(0L)
+                val extra = buildMap {
+                    put("uid", uid)
+                    if (shortId.isNotEmpty() && shortId != "0") put("short_id", shortId)
+                }
+                for (saved in savedList) {
+                    val effectiveRealId = realRoomId.ifEmpty { saved.realRoomId.ifEmpty { saved.roomId } }
+                    out[saved.roomId] = LiveRoom(
+                        platform = Platform.BILIBILI,
+                        roomId = saved.roomId,
+                        realRoomId = effectiveRealId,
+                        title = title.ifEmpty { saved.title },
+                        coverUrl = coverUrl.ifEmpty { saved.coverUrl },
+                        streamerName = streamerName.ifEmpty { saved.streamerName },
+                        streamerAvatar = streamerAvatar.ifEmpty { saved.streamerAvatar },
+                        areaName = areaName.ifEmpty { saved.areaName },
+                        viewerCount = if (liveStatusInt == 1) online else 0L,
+                        status = mapLiveStatus(liveStatusInt),
+                        introduction = saved.introduction,
+                        extraData = saved.extraData + extra
+                    )
+                }
+            }
+            return out
         }
 
         fun defaultQnName(qn: Int): String = when (qn) {

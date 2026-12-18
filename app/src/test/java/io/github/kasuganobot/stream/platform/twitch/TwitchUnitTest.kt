@@ -592,6 +592,90 @@ class TwitchUnitTest {
         assertTrue("Expected failure on invalid channel syntax", invalid.isFailure)
     }
 
+    @Test
+    fun refreshRoomsStatusBatch_queriesMultipleChannelsInSingleAliasedGqlPost() = runBlocking {
+        val postCount = AtomicInteger(0)
+        var capturedPayload = ""
+        val client = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                postCount.incrementAndGet()
+                val buf = okio.Buffer()
+                req.body?.writeTo(buf)
+                capturedPayload = buf.readUtf8()
+                jsonResponse(
+                    req,
+                    """
+                    {
+                      "data": {
+                        "u0": {
+                          "id": "101",
+                          "login": "shroud",
+                          "displayName": "shroud",
+                          "description": "FPS",
+                          "profileImageURL": "https://static-cdn.jtvnw.net/shroud.png",
+                          "offlineImageURL": "",
+                          "stream": {
+                            "id": "s1",
+                            "title": "Live Ranked",
+                            "type": "live",
+                            "viewersCount": 24500,
+                            "previewImageURL": "https://static-cdn.jtvnw.net/shroud-640x360.jpg",
+                            "game": { "name": "VALORANT", "displayName": "VALORANT" }
+                          }
+                        },
+                        "u1": {
+                          "id": "102",
+                          "login": "caedrel",
+                          "displayName": "Caedrel",
+                          "description": "LoL",
+                          "profileImageURL": "https://static-cdn.jtvnw.net/caedrel.png",
+                          "offlineImageURL": "https://static-cdn.jtvnw.net/caedrel_off.png",
+                          "broadcastSettings": { "title": "LCK Costream", "game": { "name": "League of Legends", "displayName": "League of Legends" } },
+                          "stream": null
+                        },
+                        "u2": null
+                      }
+                    }
+                    """.trimIndent()
+                )
+            }
+            .build()
+
+        val extractor = TwitchExtractor(httpClient = client)
+
+        // Single room returns null to use standard getRoomDetail directly
+        val singleRes = extractor.refreshRoomsStatusBatch(
+            listOf(LiveRoom(platform = Platform.TWITCH, roomId = "shroud", title = "Old", streamerName = "shroud"))
+        )
+        assertNull(singleRes)
+        assertEquals(0, postCount.get())
+
+        val batch = extractor.refreshRoomsStatusBatch(
+            listOf(
+                LiveRoom(platform = Platform.TWITCH, roomId = "SHROUD", title = "Old", streamerName = "shroud"),
+                LiveRoom(platform = Platform.TWITCH, roomId = "caedrel", title = "Old", streamerName = "Caedrel"),
+                LiveRoom(platform = Platform.TWITCH, roomId = "missing_chan", title = "Old", streamerName = "Missing")
+            )
+        )
+        assertEquals("3 channels must be queried in exactly 1 GQL POST", 1, postCount.get())
+        assertTrue(capturedPayload.contains("BatchRoomDetail"))
+        assertTrue(capturedPayload.contains("u0: user(login: \$l0)"))
+        assertTrue(capturedPayload.contains("u1: user(login: \$l1)"))
+        assertEquals(2, batch?.size)
+
+        val r0 = batch!!.getValue("SHROUD")
+        assertEquals(LiveStatus.LIVE, r0.status)
+        assertEquals(24500L, r0.viewerCount)
+        assertEquals("Live Ranked", r0.title)
+
+        val r1 = batch.getValue("caedrel")
+        assertEquals(LiveStatus.OFFLINE, r1.status)
+        assertEquals("LCK Costream", r1.title)
+
+        assertFalse(batch.containsKey("missing_chan"))
+    }
+
     // -------------------------------------------------------------------------
     // 2. TwitchHlsMasterParser & resolvePlayableStream 4K/2K/HEVC/AV1/Portrait/Audio
     // -------------------------------------------------------------------------
