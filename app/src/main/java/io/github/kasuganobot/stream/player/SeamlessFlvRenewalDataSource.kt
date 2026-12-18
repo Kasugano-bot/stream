@@ -48,8 +48,22 @@ fun interface FlvHeaderTapCallback {
     fun onHeader(sourceGeneration: Long, headerBytes: ByteArray)
 }
 
+/**
+ * Synchronous FLV tag tap receiving a borrowed slice `[offset, offset + length)` inside [buffer].
+ * Callers that enqueue or store the tag asynchronously MUST copy the slice before [onTag] returns.
+ */
 fun interface FlvTagTapCallback {
-    fun onTag(sourceGeneration: Long, tag: FlvTag)
+    fun onTag(
+        sourceGeneration: Long,
+        buffer: ByteArray,
+        offset: Int,
+        length: Int,
+        type: Int,
+        timestampMs: Long,
+        ptsMs: Long,
+        isKeyframe: Boolean,
+        isSequenceHeader: Boolean
+    )
 }
 
 @OptIn(UnstableApi::class)
@@ -203,10 +217,20 @@ class SeamlessFlvRenewalDataSource(
                 }
             }
         },
-        onTagEmitted = onFlvTagEmitted?.let { cb ->
-            { tag ->
+        onTagSliceEmitted = onFlvTagEmitted?.let { cb ->
+            FlvTagSliceCallback { buffer, offset, length, type, timestampMs, ptsMs, isKeyframe, isSequenceHeader ->
                 if (!isCancelledOrInterrupted()) {
-                    cb.onTag(sourceGeneration, tag)
+                    cb.onTag(
+                        sourceGeneration = sourceGeneration,
+                        buffer = buffer,
+                        offset = offset,
+                        length = length,
+                        type = type,
+                        timestampMs = timestampMs,
+                        ptsMs = ptsMs,
+                        isKeyframe = isKeyframe,
+                        isSequenceHeader = isSequenceHeader
+                    )
                 }
             }
         }
