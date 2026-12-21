@@ -6,6 +6,25 @@
 
 ---
 
+## [1.4.4] - 2026-12-21 — 全仓架构治理、协议并发修复与 Release APK 精简加固
+
+### 架构与代码规范治理
+
+- **解除跨包循环依赖与沉淀公共核心基座**　将共享 RFC 8216 HLS 解析器下沉至 `core/media/HlsPlaylistParser`，彻底消除 `player` ↔ `recorder` 双向循环依赖；新增 `core/json/FlexJson`（统一宽松 JSON 与引号感知平衡括号提取）与 `core/text/LiveTextUtils`（统一 HTML 反转义、HTTPS 强制升级、观众数/颜色/CDN 过期时间解析）；从 `RealStreamUiBridge` 拆出 `UiFeedCacheCoordinator` 列表与分类单飞缓存协调器，从五大国内平台提取器拆出独立 `*SessionMaintainer` 会话维护器，并将测试桩 `PreviewStreamUiBridge` 移出生产源码包。
+- **协程取消安全与预分配限长读流**　全仓统一接入重抛 `CancellationException` 的 `runCatchingCancellable` 与预分配上限校验的 `readUtf8Limited` / `readBytesLimited`，清零七大平台协议层中的裸 `runCatching` 吞取消异常与无上限 `.body.string()` / `.body.bytes()` 内存放大风险；补齐 `AppLog` 在低版本 Android 上的 `Thread.threadId()` API 守卫。
+- **Android Lint 零告警强门禁**　修复全部 `12` 项 Lint 错误与 `90` 项警告（达标 `0 errors, 0 warnings`），并在 `build.gradle.kts` 与 `scripts/local-ci.sh` 中启用 `lintRelease` 强门禁校验。
+
+### 平台协议、播放录像与 UI 发热修复
+
+- **七大平台协议与并发缺陷修复**　修复斗鱼 TCP 弹幕 `connect()` 阻塞退房 24 秒、`DouyuDanmakuSender` 空闲协程清理及加密描述符缓存无界增长问题；修复虎牙搜索 `page > 1` 翻页重复返回首页数据的问题并补齐发弹幕备用 WUP 节点容灾；修复快手弹幕空 `streamId` 指数退避重试与 `onOpen` 竞态；启用 Kick 3 秒频道元数据复用缓存并将 HLS 编码优先级对齐为硬解友好的 `HEVC > AVC > AV1 > VP9`；为 Twitch 补齐分类单飞锁与批量状态巡检单批容错；接入全平台 `clearMemoryCaches()` 内存回收与退登即清。
+- **播放器、无损拼接、录像与更新器加固**　修复 `StreamPlayerController` 网络/IO 错误判定死分支，本地 `AudioTrack` / 软硬解回退后渲染故障不再误触发无效的上游 CDN 换源重拉；`FlvTagSplicer` 升级为不可变 `@Volatile` 原子引导头快照防止跨线程 `SPS/PPS` 撕裂；`HlsStreamTapHub` 建立 `O(1)` `path+query` 哈希索引；独立 HLS 录像改为完整分片缓冲后原子落盘，杜绝停止录像产生半截损坏 TS/fMP4 分片；`AppPreferencesRepository` 与 `UserLibraryRepository` 引入 `writeMutex` 串行化写入；`GithubReleaseUpdater` 补齐取消状态复位与下载流提前截断校验。
+- **消除 `120Hz` 空闲重组发热与交互体验修复**　`LiveStatusBadge`、`ExpressiveMorphChip` 与 `RecordingStatusPill` 仅在活跃态创建动画并将透明度/缩放下沉至 `graphicsLayer` 绘制阶段（空闲 `0` 次重组）；弹幕设置 6 个滑块改为拖拽本地草稿、松手一次性落盘，消除逐帧 DataStore 写风暴；`WebViewLoginActivity` 迁移至 `ComponentActivity` + `OnBackPressedCallback` 修复 Android 13–17 预测式返回手势；修复竖屏直播间顶部时钟不刷新、更新弹窗 Token 输入框光标跳尾及历史记录陈旧「直播中」角标。
+
+### Release APK 瘦身、R8 混淆与系统安全加固
+
+- **包体积与 DEX 方法裁剪**　剥离未使用的 Media3 容器提取器（MKV/AVI/OGG/WAV/图片/字幕，`androidx.media3.extractor` 缩减 `-45.8%`），关闭 `minSdk = 28` 无需的 V1 JAR 签名与 `dependenciesInfo` 元数据块，剔除 `17` 个冗余 `LICENSE` / `*.kotlin_builtins` 条目，并补齐内部类/协程 `baseline-prof.txt` 通配规则，安装包体积进一步缩减约 `205 KB`。
+- **R8 混淆收紧与本地凭证防泄漏**　移除过宽的 `Companion` 与手写 `$$serializer` 保留规则，DEX 明文业务类由 `78` 个收敛至仅 `4` 个 Manifest 系统组件入口；移除未使用的 `FOREGROUND_SERVICE_DATA_SYNC` 权限，新增 `backup_rules.xml` / `data_extraction_rules.xml` 禁止云备份导出 `datastore/` 登录凭证与运行日志，并对所有鉴权、GitHub 更新与日志上传域名强制锁定 HTTPS。
+
 ## [1.4.3] - 2026-12-18 — 竖屏双击横屏与显式停止播放按钮
 
 ### 交互与播放控制改进
