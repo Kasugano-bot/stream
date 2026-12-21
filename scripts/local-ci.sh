@@ -289,7 +289,7 @@ case "$CMD" in
     if [[ "$SKIP_TESTS" == "true" ]]; then
       ./gradlew assembleRelease "${GRADLE_VER_ARGS[@]}" --no-daemon --stacktrace
     else
-      ./gradlew testDebugUnitTest assembleRelease "${GRADLE_VER_ARGS[@]}" --no-daemon --stacktrace
+      ./gradlew lintRelease testDebugUnitTest assembleRelease "${GRADLE_VER_ARGS[@]}" --no-daemon --stacktrace
     fi
 
     verify_and_stage_apk "$TAG_NAME"
