@@ -2,6 +2,7 @@ package io.github.kasuganobot.stream.platform.huya
 
 import io.github.kasuganobot.stream.core.model.DanmakuEvent
 import io.github.kasuganobot.stream.core.model.DanmakuType
+import io.github.kasuganobot.stream.core.model.LiveCategory
 import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.LiveStatus
 import io.github.kasuganobot.stream.core.model.Platform
@@ -1425,5 +1426,35 @@ class HuyaProtocolUnitTest {
         val ex = result.exceptionOrNull() as? RoomUnavailableException
         assertNotNull("Expected RoomUnavailableException on confirmed offline room", ex)
         assertEquals(LiveStatus.OFFLINE, ex!!.status)
+    }
+
+    @Test
+    fun getCategoryRooms_preservesValidEmptyPrimaryPageWhenFallbackEndpointFails() = runBlocking {
+        val mockClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                if (req.url.host == "www.huya.com") {
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body("""{"status": 200, "data": {"datas": []}}""".toResponseBody("application/json".toMediaType()))
+                        .build()
+                } else {
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(503)
+                        .message("Service Unavailable")
+                        .body("""{"status": 503}""".toResponseBody("application/json".toMediaType()))
+                        .build()
+                }
+            }
+            .build()
+
+        val extractor = HuyaExtractor(httpClient = mockClient)
+        val rooms = extractor.getCategoryRooms(LiveCategory(Platform.HUYA, "1", "1", "英雄联盟"), 1).getOrThrow()
+        assertTrue("Valid empty primary category page must not be overwritten by failing fallback", rooms.isEmpty())
     }
 }

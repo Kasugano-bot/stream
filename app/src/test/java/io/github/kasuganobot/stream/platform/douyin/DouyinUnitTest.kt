@@ -7,6 +7,7 @@ import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.StreamFormat
 import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
 import io.github.kasuganobot.stream.core.platform.QrPollStatus
+import io.github.kasuganobot.stream.core.platform.RoomUnavailableException
 import io.github.kasuganobot.stream.core.proto.ProtoWireWriter
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -1067,6 +1068,195 @@ class DouyinUnitTest {
             assertTrue(enriched.contains("ttwid=1%7Cenriched_webview_ttwid"))
             assertTrue(enriched.contains("douyin_nick=${DouyinCrypto.percentEncode("网页登录达人")}"))
             assertEquals("网页登录达人", DouyinCookieHelper.extractUserSummary(enriched))
+        }
+
+    @Test
+    fun `status 2 with empty stream_url is treated as LIVE tries reflow fallback and throws transient IOException instead of OFFLINE`() =
+        runBlocking {
+            val enterCalls = AtomicInteger(0)
+            val reflowCalls = AtomicInteger(0)
+            var reflowProvidesStream = true
+
+            val mockClient = OkHttpClient.Builder()
+                .addInterceptor(Interceptor { chain ->
+                    val req = chain.request()
+                    when {
+                        req.url.host == "ttwid.bytedance.com" -> {
+                            jsonResponse(
+                                req,
+                                """{"status_code":0}""",
+                                setCookies = listOf("ttwid=1%7Cempty_stream_ttwid; Domain=.douyin.com; Path=/")
+                            )
+                        }
+                        req.url.encodedPath == "/webcast/room/web/enter/" -> {
+                            enterCalls.incrementAndGet()
+                            val webRid = req.url.queryParameter("web_rid")
+                            if (webRid == "404040404") {
+                                // Confirmed offline (status != 2)
+                                jsonResponse(
+                                    req,
+                                    """
+                                    {
+                                      "status_code": 0,
+                                      "data": {
+                                        "data": [
+                                          {
+                                            "id_str": "7719369248673700004",
+                                            "status": 4,
+                                            "finish_time": 0,
+                                            "title": "下播测试房",
+                                            "owner": {"web_rid": "404040404", "nickname": "下播主播"},
+                                            "stream_url": {}
+                                          }
+                                        ]
+                                      }
+                                    }
+                                    """.trimIndent()
+                                )
+                            } else {
+                                // Live room (status == 2) with temporarily empty stream_url: {}
+                                jsonResponse(
+                                    req,
+                                    """
+                                    {
+                                      "status_code": 0,
+                                      "data": {
+                                        "data": [
+                                          {
+                                            "id_str": "7719369248673700002",
+                                            "status": 2,
+                                            "finish_time": 0,
+                                            "title": "正在开播流暂缺",
+                                            "owner": {
+                                              "web_rid": "202020202",
+                                              "nickname": "在线主播",
+                                              "sec_uid": "MS4wLjAB_live_empty_stream"
+                                            },
+                                            "stream_url": {}
+                                          }
+                                        ]
+                                      }
+                                    }
+                                    """.trimIndent()
+                                )
+                            }
+                        }
+                        req.url.encodedPath == "/webcast/room/reflow/info/" -> {
+                            reflowCalls.incrementAndGet()
+                            if (reflowProvidesStream) {
+                                jsonResponse(
+                                    req,
+                                    """
+                                    {
+                                      "status_code": 0,
+                                      "data": {
+                                        "room": {
+                                          "id_str": "7719369248673700002",
+                                          "status": 2,
+                                          "finish_time": 0,
+                                          "title": "回流补全流地址",
+                                          "owner": {
+                                            "web_rid": "202020202",
+                                            "nickname": "在线主播",
+                                            "sec_uid": "MS4wLjAB_live_empty_stream"
+                                          },
+                                          "stream_url": {
+                                            "flv_pull_url": {
+                                              "FULL_HD1": "http://pull-flv.douyincdn.com/stage/recovered.flv?expire=1797911659"
+                                            }
+                                          }
+                                        }
+                                      }
+                                    }
+                                    """.trimIndent()
+                                )
+                            } else {
+                                jsonResponse(
+                                    req,
+                                    """
+                                    {
+                                      "status_code": 0,
+                                      "data": {
+                                        "room": {
+                                          "id_str": "7719369248673700002",
+                                          "status": 2,
+                                          "finish_time": 0,
+                                          "title": "回流也暂时无流",
+                                          "owner": {"web_rid": "202020202", "nickname": "在线主播"},
+                                          "stream_url": {}
+                                        }
+                                      }
+                                    }
+                                    """.trimIndent()
+                                )
+                            }
+                        }
+                        else -> jsonResponse(req, "{}")
+                    }
+                })
+                .build()
+
+            DouyinCookieHelper.clearMemoryCaches()
+            val extractor = DouyinExtractor(httpClient = mockClient, clockMs = { 1_797_300_000_000L })
+
+            // 1) When status==2 and web/enter stream_url=={}, fallback reflow MUST run and recover playable stream!
+            val recovered = extractor.resolvePlayableStream("202020202").getOrThrow()
+            assertEquals(1, enterCalls.get())
+            assertEquals(1, reflowCalls.get())
+            assertTrue(recovered.url.contains("recovered.flv"))
+
+            // 2) When BOTH primary and reflow return status==2 with stream_url=={}, MUST NOT classify as OFFLINE!
+            extractor.clearMemoryCaches()
+            reflowProvidesStream = false
+            val transientFail = extractor.resolvePlayableStream("202020202")
+            assertTrue(transientFail.isFailure)
+            val ex = transientFail.exceptionOrNull()
+            assertFalse(
+                "status==2 with empty stream_url must NEVER throw RoomUnavailableException(OFFLINE), got $ex",
+                ex is RoomUnavailableException
+            )
+            assertTrue("Expected transient IOException, got $ex", ex is IOException)
+            assertEquals(LiveStatus.LIVE, extractor.getRoomDetail("202020202").getOrThrow().status)
+            // Transient live-without-tiers snapshot must NOT be cached so retries re-fetch
+            assertEquals(3, enterCalls.get())
+
+            // 3) Control: confirmed offline (status == 4) MUST still throw RoomUnavailableException(OFFLINE)
+            val offlineRes = extractor.resolvePlayableStream("404040404")
+            assertTrue(offlineRes.isFailure)
+            val offlineEx = offlineRes.exceptionOrNull() as? RoomUnavailableException
+            assertNotNull("Expected RoomUnavailableException for status=4", offlineEx)
+            assertEquals(LiveStatus.OFFLINE, offlineEx!!.status)
+        }
+
+    @Test
+    fun `getPopularRooms page 1 preserves valid empty primary page when webcast feed fallback fails`() =
+        runBlocking {
+            val mockClient = OkHttpClient.Builder()
+                .addInterceptor(Interceptor { chain ->
+                    val req = chain.request()
+                    when {
+                        req.url.host == "ttwid.bytedance.com" -> {
+                            jsonResponse(
+                                req,
+                                """{"status_code":0}""",
+                                setCookies = listOf("ttwid=1%7Cpop_empty_ttwid; Domain=.douyin.com; Path=/")
+                            )
+                        }
+                        req.url.encodedPath == "/webcast/web/partition/detail/room/v2/" -> {
+                            jsonResponse(req, """{"status_code":0,"data":{"status_code":0,"data":[]}}""")
+                        }
+                        req.url.encodedPath == "/webcast/feed/" -> {
+                            jsonResponse(req, """{"status_code":503}""", code = 503)
+                        }
+                        else -> jsonResponse(req, "{}")
+                    }
+                })
+                .build()
+
+            DouyinCookieHelper.clearMemoryCaches()
+            val extractor = DouyinExtractor(httpClient = mockClient, clockMs = { 1_797_300_000_000L })
+            val rooms = extractor.getPopularRooms(1).getOrThrow()
+            assertTrue("Valid empty primary page must not be overwritten by failing fallback", rooms.isEmpty())
         }
 
     private fun jsonResponse(

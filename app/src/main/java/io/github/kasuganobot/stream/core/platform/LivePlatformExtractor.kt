@@ -199,6 +199,14 @@ interface LivePlatformExtractor {
     fun supportsSearchPage(page: Int): Boolean = true
 
     /**
+     * Declares whether [searchRooms] actively supports fetching [page] for [keyword].
+     * Extractors that short-circuit direct room ID / share URL queries to a single page override
+     * this so [LivePlatformRegistry.searchAllPlatforms] does not treat a local `page > 1`
+     * `Result.success(emptyList())` as a successful network response masking other platforms' failures.
+     */
+    fun supportsSearchPage(keyword: String, page: Int): Boolean = supportsSearchPage(page)
+
+    /**
      * Optionally refreshes live status for multiple rooms on this platform in one batched request
      * (e.g. Bilibili `get_status_info_by_uids` or Twitch aliased GraphQL query).
      *
@@ -382,7 +390,7 @@ class LivePlatformRegistry(
             val extractors = all()
             if (extractors.isEmpty()) return@coroutineScope emptyMap()
 
-            val activeExtractors = extractors.filter { it.supportsSearchPage(page) }
+            val activeExtractors = extractors.filter { it.supportsSearchPage(keyword, page) }
             if (activeExtractors.isEmpty()) {
                 return@coroutineScope extractors.associateTo(LinkedHashMap(extractors.size)) {
                     it.platform to emptyList()

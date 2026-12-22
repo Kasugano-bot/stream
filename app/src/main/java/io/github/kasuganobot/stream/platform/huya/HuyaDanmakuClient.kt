@@ -12,7 +12,14 @@ import io.github.kasuganobot.stream.core.network.useCancellable
 import io.github.kasuganobot.stream.core.platform.DanmakuSendCapableClient
 import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
 import java.io.IOException
+import java.net.ConnectException
+import java.net.InetSocketAddress
+import java.net.NoRouteToHostException
+import java.net.Proxy
+import java.net.UnknownHostException
 import java.util.Locale
+import javax.net.ssl.SSLHandshakeException
+import javax.net.ssl.SSLPeerUnverifiedException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -31,8 +38,11 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Call
+import okhttp3.EventListener
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
@@ -582,6 +592,29 @@ class HuyaDanmakuClient internal constructor(
             )
         }
 
+        internal fun isProvablyPreSendFailure(
+            t: Throwable,
+            requestTransmitted: Boolean,
+            connectFailedBeforeSend: Boolean = false
+        ): Boolean {
+            if (requestTransmitted) return false
+            if (connectFailedBeforeSend) return true
+            var cur: Throwable? = t
+            var depth = 0
+            while (cur != null && depth < 8) {
+                when (cur) {
+                    is UnknownHostException,
+                    is ConnectException,
+                    is NoRouteToHostException,
+                    is SSLHandshakeException,
+                    is SSLPeerUnverifiedException -> return true
+                }
+                cur = cur.cause
+                depth++
+            }
+            return false
+        }
+
         internal suspend fun executeHttpSendMessage(
             httpClient: OkHttpClient,
             auth: PreparedSendMessageAuth.Ready,
@@ -605,6 +638,46 @@ class HuyaDanmakuClient internal constructor(
             var lastError: Throwable? = null
             for (endpointUrl in listOf(HuyaAntiCodeSigner.WUP_URL, HuyaAntiCodeSigner.WUP_BACKUP_URL)) {
                 currentCoroutineContext().ensureActive()
+                val requestTransmitted = AtomicBoolean(false)
+                val connectFailedBeforeSend = AtomicBoolean(false)
+                val callClient = wupClient.newBuilder()
+                    .retryOnConnectionFailure(false)
+                    .eventListener(
+                        object : EventListener() {
+                            override fun connectStart(
+                                call: Call,
+                                inetSocketAddress: InetSocketAddress,
+                                proxy: Proxy
+                            ) {
+                                if (!requestTransmitted.get()) {
+                                    connectFailedBeforeSend.set(false)
+                                }
+                            }
+
+                            override fun connectFailed(
+                                call: Call,
+                                inetSocketAddress: InetSocketAddress,
+                                proxy: Proxy,
+                                protocol: Protocol?,
+                                ioe: IOException
+                            ) {
+                                if (!requestTransmitted.get()) {
+                                    connectFailedBeforeSend.set(true)
+                                }
+                            }
+
+                            override fun requestHeadersStart(call: Call) {
+                                requestTransmitted.set(true)
+                                connectFailedBeforeSend.set(false)
+                            }
+
+                            override fun requestBodyStart(call: Call) {
+                                requestTransmitted.set(true)
+                                connectFailedBeforeSend.set(false)
+                            }
+                        }
+                    )
+                    .build()
                 try {
                     val request = Request.Builder()
                         .url(endpointUrl)
@@ -615,7 +688,7 @@ class HuyaDanmakuClient internal constructor(
                         .header("Accept", "*/*")
                         .header("Cookie", auth.sanitizedCookie)
                         .build()
-                    val responseBytes = wupClient.newCall(request).useCancellable { resp ->
+                    val responseBytes = callClient.newCall(request).useCancellable { resp ->
                         if (!resp.isSuccessful) {
                             throw IOException("HTTP ${resp.code}")
                         }
@@ -634,7 +707,18 @@ class HuyaDanmakuClient internal constructor(
                     throw ce
                 } catch (t: Throwable) {
                     currentCoroutineContext().ensureActive()
-                    lastError = t
+                    if (isProvablyPreSendFailure(
+                            t = t,
+                            requestTransmitted = requestTransmitted.get(),
+                            connectFailedBeforeSend = connectFailedBeforeSend.get()
+                        )
+                    ) {
+                        lastError = t
+                        continue
+                    }
+                    return@withContext DanmakuSendResult.DeliveryUncertain(
+                        "弹幕已提交但未收到确认，送达状态未知，请勿重复发送"
+                    )
                 }
             }
             DanmakuSendResult.NetworkError("发送失败: ${lastError?.message ?: "网络异常"}")

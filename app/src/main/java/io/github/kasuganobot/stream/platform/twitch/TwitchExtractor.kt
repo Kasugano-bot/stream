@@ -753,6 +753,9 @@ class TwitchExtractor(
         cursorCacheKeySlug: String?,
         fetchConnection: suspend (afterCursor: String?) -> StreamConnectionResponse
     ): List<LiveRoom> {
+        val fetchToken = synchronized(cacheLock) {
+            cursorCacheFor(cursorCacheKeySlug).beginPageFetch(page)
+        }
         val response = fetchConnection(afterCursor)
         val streamsConn = response.connection
         if (streamsConn == null) {
@@ -811,11 +814,9 @@ class TwitchExtractor(
 
         synchronized(cacheLock) {
             val tracker = cursorCacheFor(cursorCacheKeySlug)
-            if (page == 1) {
-                tracker.clear()
-            }
             tracker.recordPageResult(
                 page = page,
+                token = fetchToken,
                 logins = currentPageLogins,
                 nextCursor = if (hasNextPage && lastCursor.isNotEmpty()) lastCursor else null,
                 reachedExplicitEnd = reachedExplicitEnd
@@ -1335,7 +1336,18 @@ class TwitchExtractor(
         data object Missing : CursorLookup
     }
 
+    private data class PageFetchToken(
+        val generation: Long,
+        val requestSeq: Long
+    )
+
     private class BoundedPageCursorCache(private val maxPages: Int) {
+        private var refreshGeneration: Long = 0L
+        private var nextRequestSeq: Long = 0L
+        private val latestPageRequestSeq = object : LinkedHashMap<Int, Long>(16, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, Long>?): Boolean =
+                size > maxPages * 2
+        }
         private val nextCursorByTargetPage = object : LinkedHashMap<Int, String>(16, 0.75f, true) {
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, String>?): Boolean =
                 size > maxPages
@@ -1343,6 +1355,16 @@ class TwitchExtractor(
         private val loginsByPage = object : LinkedHashMap<Int, Set<String>>(16, 0.75f, true) {
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, Set<String>>?): Boolean =
                 size > maxPages
+        }
+
+        fun beginPageFetch(page: Int): PageFetchToken {
+            if (page == 1) {
+                refreshGeneration++
+                latestPageRequestSeq.clear()
+            }
+            val seq = ++nextRequestSeq
+            latestPageRequestSeq[page] = seq
+            return PageFetchToken(generation = refreshGeneration, requestSeq = seq)
         }
 
         fun lookupCursor(targetPage: Int): CursorLookup {
@@ -1369,19 +1391,29 @@ class TwitchExtractor(
 
         fun recordPageResult(
             page: Int,
+            token: PageFetchToken,
             logins: Set<String>,
             nextCursor: String?,
             reachedExplicitEnd: Boolean
-        ) {
+        ): Boolean {
+            if (token.generation != refreshGeneration) return false
+            if (latestPageRequestSeq[page] != token.requestSeq) return false
+            if (page == 1) {
+                nextCursorByTargetPage.clear()
+                loginsByPage.clear()
+            }
             loginsByPage[page] = logins
             when {
                 nextCursor != null -> nextCursorByTargetPage[page + 1] = nextCursor
                 reachedExplicitEnd -> nextCursorByTargetPage[page + 1] = END_SENTINEL
                 else -> nextCursorByTargetPage.remove(page + 1)
             }
+            return true
         }
 
         fun clear() {
+            refreshGeneration++
+            latestPageRequestSeq.clear()
             nextCursorByTargetPage.clear()
             loginsByPage.clear()
         }
@@ -1590,30 +1622,27 @@ class TwitchExtractor(
         private fun urlEncodeComponent(raw: String): String =
             URLEncoder.encode(raw, StandardCharsets.UTF_8.name()).replace("+", "%20")
 
+        // Leaf consumed containers only: errorPath.isPrefixOf(target) matches any ancestor
+        // (e.g. ["searchFor"], ["searchFor", "channels"]), while target.isPrefixOf(errorPath)
+        // matches ONLY descendants of the consumed list/item container and never rejects
+        // valid empty `edges: []` due to errors on unused sibling fields like `cursor`.
         private val POPULAR_STREAMS_ERROR_PATHS = listOf(
-            listOf("streams"),
             listOf("streams", "edges")
         )
         private val POPULAR_PAGE_INFO_ERROR_PATHS = listOf(
             listOf("streams", "pageInfo")
         )
         private val CATEGORY_STREAMS_ERROR_PATHS = listOf(
-            listOf("game"),
-            listOf("game", "streams"),
             listOf("game", "streams", "edges")
         )
         private val CATEGORY_PAGE_INFO_ERROR_PATHS = listOf(
             listOf("game", "streams", "pageInfo")
         )
         private val SEARCH_CHANNELS_ERROR_PATHS = listOf(
-            listOf("searchFor"),
-            listOf("searchFor", "channels"),
             listOf("searchFor", "channels", "edges")
         )
         private val CATEGORIES_ERROR_PATHS = listOf(
-            listOf("games"),
             listOf("games", "edges"),
-            listOf("directoriesWithTags"),
             listOf("directoriesWithTags", "edges")
         )
         private val ROOM_DETAIL_ERROR_PATHS = listOf(
