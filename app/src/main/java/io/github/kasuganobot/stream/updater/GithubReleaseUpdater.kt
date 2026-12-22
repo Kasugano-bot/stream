@@ -1104,10 +1104,8 @@ class GithubReleaseUpdater internal constructor(
                         }
                         val extOffset = offset + chunkHeaderSize
                         val elemNsIdx = readI32Le(data, extOffset)
-                        val elemNsUri = if (elemNsIdx >= 0) {
-                            pool.getString(elemNsIdx) ?: return invalidManifestErr
-                        } else {
-                            ""
+                        if (elemNsIdx >= 0 && pool.getString(elemNsIdx) == null) {
+                            return invalidManifestErr
                         }
                         val nameIdx = readI32Le(data, extOffset + 4)
                         val elemName = pool.getString(nameIdx) ?: return invalidManifestErr
@@ -1122,7 +1120,8 @@ class GithubReleaseUpdater internal constructor(
                         }
 
                         if (elementDepth == 0) {
-                            if (elemNsUri.isNotEmpty() || elemName != "manifest") return invalidManifestErr
+                            // Match AOSP ApkLiteParseUtils: root element is matched by local name.
+                            if (elemName != "manifest") return invalidManifestErr
                             sawManifest = true
                             for (i in 0 until attrCount) {
                                 val attrOffset = (attrsBaseLong + i.toLong() * attrSize.toLong()).toInt()
@@ -1189,7 +1188,9 @@ class GithubReleaseUpdater internal constructor(
                                     }
                                 }
                             }
-                        } else if (elementDepth == 1 && sawManifest && elemNsUri.isEmpty() && elemName == "application") {
+                        } else if (elementDepth == 1 && sawManifest && elemName == "application") {
+                            // Match AOSP ApkLiteParseUtils#parseBaseApkTags: accept prefix-qualified <x:application>
+                            // by local element name while keeping strict Android namespace checks on attributes.
                             sawApplication = true
                             for (i in 0 until attrCount) {
                                 val attrOffset = (attrsBaseLong + i.toLong() * attrSize.toLong()).toInt()

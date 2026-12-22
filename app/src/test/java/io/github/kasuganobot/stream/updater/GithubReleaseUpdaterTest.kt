@@ -83,7 +83,9 @@ class GithubReleaseUpdaterTest {
         utf8StringPool: Boolean = false,
         stripAttrNamesWithResId: Boolean = false,
         extraManifestAttrs: List<AxmlAttrSpec> = emptyList(),
-        extraAppAttrs: List<AxmlAttrSpec> = emptyList()
+        extraAppAttrs: List<AxmlAttrSpec> = emptyList(),
+        manifestElementNamespace: String? = null,
+        applicationElementNamespace: String? = null
     ): ByteArray {
         val androidNs = "http://schemas.android.com/apk/res/android"
         val manifestAttrs = buildList {
@@ -174,6 +176,8 @@ class GithubReleaseUpdaterTest {
         }
         val manifestTagIdx = intern("manifest")
         val applicationTagIdx = if (includeApplication) intern("application") else -1
+        val manifestElemNsIdx = manifestElementNamespace?.let { intern(it) } ?: -1
+        val appElemNsIdx = applicationElementNamespace?.let { intern(it) } ?: -1
 
         // 1. Encode RES_STRING_POOL_TYPE chunk
         val stringDataOut = ByteArrayOutputStream()
@@ -241,7 +245,7 @@ class GithubReleaseUpdaterTest {
             ByteArray(0)
         }
 
-        fun encodeStartElement(tagIdx: Int, attrs: List<AxmlAttrSpec>): ByteArray {
+        fun encodeStartElement(tagIdx: Int, attrs: List<AxmlAttrSpec>, elemNsIdx: Int = -1): ByteArray {
             val chunkSize = 16 + 20 + attrs.size * 20
             return ByteArrayOutputStream().apply {
                 writeU16Le(0x0102) // RES_XML_START_ELEMENT_TYPE
@@ -249,7 +253,7 @@ class GithubReleaseUpdaterTest {
                 writeI32Le(chunkSize)
                 writeI32Le(1) // lineNumber
                 writeI32Le(-1) // comment
-                writeI32Le(-1) // ns
+                writeI32Le(elemNsIdx) // ns
                 writeI32Le(tagIdx) // name
                 writeU16Le(20) // attributeStart
                 writeU16Le(20) // attributeSize
@@ -281,14 +285,14 @@ class GithubReleaseUpdaterTest {
             }.toByteArray()
         }
 
-        fun encodeEndElement(tagIdx: Int): ByteArray {
+        fun encodeEndElement(tagIdx: Int, elemNsIdx: Int = -1): ByteArray {
             return ByteArrayOutputStream().apply {
                 writeU16Le(0x0103) // RES_XML_END_ELEMENT_TYPE
                 writeU16Le(16)
                 writeI32Le(24)
                 writeI32Le(2) // lineNumber
                 writeI32Le(-1) // comment
-                writeI32Le(-1) // ns
+                writeI32Le(elemNsIdx) // ns
                 writeI32Le(tagIdx) // name
             }.toByteArray()
         }
@@ -296,12 +300,12 @@ class GithubReleaseUpdaterTest {
         val body = ByteArrayOutputStream().apply {
             write(spChunk)
             write(resMapChunk)
-            write(encodeStartElement(manifestTagIdx, manifestAttrs))
+            write(encodeStartElement(manifestTagIdx, manifestAttrs, manifestElemNsIdx))
             if (includeApplication) {
-                write(encodeStartElement(applicationTagIdx, appAttrs))
-                write(encodeEndElement(applicationTagIdx))
+                write(encodeStartElement(applicationTagIdx, appAttrs, appElemNsIdx))
+                write(encodeEndElement(applicationTagIdx, appElemNsIdx))
             }
-            write(encodeEndElement(manifestTagIdx))
+            write(encodeEndElement(manifestTagIdx, manifestElemNsIdx))
         }.toByteArray()
 
         return ByteArrayOutputStream().apply {
@@ -2313,6 +2317,137 @@ class GithubReleaseUpdaterTest {
             assertNull(
                 "Real aapt2 manifest with android:isSplitRequired=\"false\" + custom/un-namespaced isSplitRequired=\"true\" MUST be accepted",
                 GithubReleaseUpdater.validateApkArchive(sharedPoolApk, supportedAbis = listOf("arm64-v8a"))
+            )
+        }
+    }
+
+    @Test
+    fun `validateBinaryAndroidManifest and validateApkArchive accept prefix-qualified application element by local name while keeping strict attribute namespace checks`() {
+        // Exact Codex Round 6 Finding #18 repro:
+        // AOSP ApkLiteParseUtils.java#L505 recognizes <application> (and <manifest>) by local element name
+        // (accepting <x:application>), while strictly enforcing Android XML namespace on attributes.
+        val xNs = "http://example.com/x"
+
+        // 1. Synthetic binary AXML checks in both UTF-16LE and UTF-8
+        for (utf8 in listOf(false, true)) {
+            val label = if (utf8) "UTF-8" else "UTF-16LE"
+
+            val prefixedAppManifest = buildBinaryAndroidManifest(
+                utf8StringPool = utf8,
+                applicationElementNamespace = xNs
+            )
+            assertNull(
+                "<manifest><x:application/></manifest> ($label) MUST be accepted as valid standalone APK",
+                GithubReleaseUpdater.validateBinaryAndroidManifest(prefixedAppManifest)
+            )
+
+            val prefixedManifestAndApp = buildBinaryAndroidManifest(
+                utf8StringPool = utf8,
+                manifestElementNamespace = xNs,
+                applicationElementNamespace = xNs
+            )
+            assertNull(
+                "<x:manifest><x:application/></x:manifest> ($label) MUST be accepted by local element name",
+                GithubReleaseUpdater.validateBinaryAndroidManifest(prefixedManifestAndApp)
+            )
+
+            val prefixedAppWithAndroidSplitReq = buildBinaryAndroidManifest(
+                utf8StringPool = utf8,
+                applicationElementNamespace = xNs,
+                isSplitRequired = true
+            )
+            val splitErr = GithubReleaseUpdater.validateBinaryAndroidManifest(prefixedAppWithAndroidSplitReq)
+            assertNotNull(
+                "<x:application android:isSplitRequired=\"true\"/> ($label) MUST still be rejected",
+                splitErr
+            )
+            assertTrue("Expected isSplitRequired error, got: $splitErr", splitErr!!.contains("isSplitRequired"))
+
+            val prefixedAppWithCustomSplitReq = buildBinaryAndroidManifest(
+                utf8StringPool = utf8,
+                applicationElementNamespace = xNs,
+                extraAppAttrs = listOf(
+                    AxmlAttrSpec(namespace = xNs, name = "isSplitRequired", resId = 0, boolValue = true)
+                )
+            )
+            assertNull(
+                "<x:application x:isSplitRequired=\"true\"/> ($label) MUST be accepted (non-Android attr namespace)",
+                GithubReleaseUpdater.validateBinaryAndroidManifest(prefixedAppWithCustomSplitReq)
+            )
+        }
+
+        // 2. Real host aapt2 link verification (SDK build-tools)
+        val aapt2Tools = findHostAapt2AndAndroidJar()
+        if (aapt2Tools != null) {
+            val (aapt2, androidJar) = aapt2Tools
+            val aaptDir = tempFolder.newFolder("codex_r6_18_aapt2_prefixed_app")
+
+            val prefixedAppApk = File(aaptDir, "prefixed_x_application.apk")
+            compileRealApkWithAapt2(
+                aapt2 = aapt2,
+                androidJar = androidJar,
+                manifestXml = """
+                    <?xml version="1.0" encoding="utf-8"?>
+                    <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                        xmlns:x="http://example.com/x"
+                        package="io.github.kasuganobot.stream"
+                        android:versionCode="202"
+                        android:versionName="2.0.2">
+                        <x:application android:label="PureStream" />
+                    </manifest>
+                """.trimIndent(),
+                outputApk = prefixedAppApk
+            )
+            assertNull(
+                "Real aapt2-linked APK with <x:application android:label=\"PureStream\"/> MUST be accepted as standalone valid APK",
+                GithubReleaseUpdater.validateApkArchive(prefixedAppApk, supportedAbis = listOf("arm64-v8a"))
+            )
+
+            val prefixedAppAndroidSplitReqApk = File(aaptDir, "prefixed_x_app_android_split_req.apk")
+            compileRealApkWithAapt2(
+                aapt2 = aapt2,
+                androidJar = androidJar,
+                manifestXml = """
+                    <?xml version="1.0" encoding="utf-8"?>
+                    <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                        xmlns:x="http://example.com/x"
+                        package="io.github.kasuganobot.stream"
+                        android:versionCode="202"
+                        android:versionName="2.0.2">
+                        <x:application android:label="PureStream" android:isSplitRequired="true" />
+                    </manifest>
+                """.trimIndent(),
+                outputApk = prefixedAppAndroidSplitReqApk
+            )
+            val realSplitErr = GithubReleaseUpdater.validateApkArchive(
+                prefixedAppAndroidSplitReqApk,
+                supportedAbis = listOf("arm64-v8a")
+            )
+            assertNotNull(
+                "Real aapt2-linked APK with <x:application android:isSplitRequired=\"true\"/> MUST be rejected",
+                realSplitErr
+            )
+            assertTrue("Expected isSplitRequired error, got: $realSplitErr", realSplitErr!!.contains("isSplitRequired"))
+
+            val prefixedAppCustomSplitReqApk = File(aaptDir, "prefixed_x_app_custom_split_req.apk")
+            compileRealApkWithAapt2(
+                aapt2 = aapt2,
+                androidJar = androidJar,
+                manifestXml = """
+                    <?xml version="1.0" encoding="utf-8"?>
+                    <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                        xmlns:x="http://example.com/x"
+                        package="io.github.kasuganobot.stream"
+                        android:versionCode="202"
+                        android:versionName="2.0.2">
+                        <x:application android:label="PureStream" x:isSplitRequired="true" />
+                    </manifest>
+                """.trimIndent(),
+                outputApk = prefixedAppCustomSplitReqApk
+            )
+            assertNull(
+                "Real aapt2-linked APK with <x:application x:isSplitRequired=\"true\"/> MUST be accepted",
+                GithubReleaseUpdater.validateApkArchive(prefixedAppCustomSplitReqApk, supportedAbis = listOf("arm64-v8a"))
             )
         }
     }
