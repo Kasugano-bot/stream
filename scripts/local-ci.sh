@@ -397,6 +397,8 @@ elif mode == "releaseUploadUrl":
         print(u.split("{", 1)[0].split("?", 1)[0])
 elif mode == "releaseApiUrl":
     print(norm_str(data.get("apiUrl") or data.get("api_url")).strip())
+elif mode == "releaseUrl":
+    print(norm_str(data.get("url") or data.get("html_url")).strip())
 elif mode == "repoFromUrls":
     candidates = [
         data.get("apiUrl") or data.get("api_url"),
@@ -516,6 +518,9 @@ else:
         ;;
       releaseApiUrl)
         jq -r '.apiUrl // .api_url // ""' <<<"$json_input"
+        ;;
+      releaseUrl)
+        jq -r 'if ((.url // "") | length) > 0 then .url else (.html_url // "") end' <<<"$json_input"
         ;;
       repoFromUrls)
         jq -e -r '
@@ -1232,6 +1237,8 @@ case "$CMD" in
       PRERELEASE_FLAG+=(--prerelease)
     fi
 
+    FINAL_RELEASE_URL=""
+
     if [[ "$RELEASE_EXISTS" == "true" ]]; then
       echo "==> Release ${TAG_NAME} 已存在且已显式指定 --replace-assets，正在快照 Release 与资产数字 ID 并按 ID 备份已有资产..."
       PRE_RELEASE_IDENTITY="$(parse_release_json "releaseIdentity" "$GH_VIEW_OUTPUT")"
@@ -1466,7 +1473,7 @@ case "$CMD" in
         local phase_label="$1"
         local out_var_name="$2"
         local view_out=""
-        if ! view_out="$(run_gh release view "$TAG_NAME" --json id,databaseId,tagName,targetCommitish,assets,apiUrl,uploadUrl ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"} 2>&1)"; then
+        if ! view_out="$(run_gh release view "$TAG_NAME" --json id,databaseId,tagName,targetCommitish,assets,apiUrl,uploadUrl,url ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"} 2>&1)"; then
           echo "警告（${phase_label}）：查询 Release ${TAG_NAME} (releaseId=${PRE_RELEASE_DATABASE_ID}) 状态失败，无法确认远端资产状态：${view_out}" >&2
           return 1
         fi
@@ -1991,6 +1998,7 @@ case "$CMD" in
         verify_new_asset_slot "$OUT_APK_NAME" "$CREATED_APK_ASSET_DB_ID" "$EXPECTED_NEW_APK_SHA256" || return 1
         verify_new_asset_slot "$OUT_SHA_NAME" "$CREATED_SHA_ASSET_DB_ID" "$EXPECTED_NEW_SHA_SHA256" || return 1
 
+        local verified_final_release_json="$final_release_json"
         if [[ "$did_download" == "true" ]]; then
           local post_dl_release_json=""
           if ! query_verified_release_json "发版终态槽位复核" post_dl_release_json; then
@@ -2018,8 +2026,35 @@ case "$CMD" in
 
           verify_post_dl_new_slot "$OUT_APK_NAME" "$CREATED_APK_ASSET_DB_ID" "$EXPECTED_NEW_APK_SHA256" || return 1
           verify_post_dl_new_slot "$OUT_SHA_NAME" "$CREATED_SHA_ASSET_DB_ID" "$EXPECTED_NEW_SHA_SHA256" || return 1
+          verified_final_release_json="$post_dl_release_json"
         fi
 
+        local final_target_commitish=""
+        final_target_commitish="$(parse_release_json "targetCommitish" "$verified_final_release_json" 2>/dev/null || true)"
+        if [[ "$final_target_commitish" =~ ^[0-9a-fA-F]{40}$ ]]; then
+          local tc_lc ec_lc
+          tc_lc="$(printf '%s' "$final_target_commitish" | tr '[:upper:]' '[:lower:]')"
+          ec_lc="$(printf '%s' "$BUILD_COMMIT" | tr '[:upper:]' '[:lower:]')"
+          if [[ "$tc_lc" != "$ec_lc" ]]; then
+            echo "警告（发版终态核查）：Release ${TAG_NAME} (releaseId=${PRE_RELEASE_DATABASE_ID}) 的 targetCommitish (${final_target_commitish}) 与构建锁定提交 (${BUILD_COMMIT}) 不一致！" >&2
+            return 1
+          fi
+        fi
+
+        local verified_release_url=""
+        verified_release_url="$(parse_release_json "releaseUrl" "$verified_final_release_json" 2>/dev/null || true)"
+        verified_release_url="$(printf '%s' "$verified_release_url" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+        if [[ -z "${verified_release_url// /}" ]]; then
+          echo "警告（发版终态核查）：最终 Release ${TAG_NAME} (releaseId=${PRE_RELEASE_DATABASE_ID}) 元数据中缺少有效 Release URL，无法确认终态！" >&2
+          return 1
+        fi
+
+        # 在接受成功与删除本地备份前的最后一步，重新核查本地与远端 origin 标签仍锁定于 BUILD_COMMIT
+        if ! ( verify_release_tag_integrity "发版终态标签核查" "$TAG_NAME" "$BUILD_COMMIT" "true" ); then
+          return 1
+        fi
+
+        FINAL_RELEASE_URL="$verified_release_url"
         return 0
       }
 
@@ -2067,9 +2102,24 @@ case "$CMD" in
 
       [[ -n "$TEMP_NOTES" && -f "$TEMP_NOTES" ]] && rm -f "$TEMP_NOTES"
       TEMP_NOTES=""
+
+      if ! FINAL_RELEASE_URL="$(run_gh release view "$TAG_NAME" --json url -q .url ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"})"; then
+        echo "错误：创建 Release ${TAG_NAME} 后查询 Release URL 失败，请手动核查远端 Release 状态！" >&2
+        exit 1
+      fi
+      FINAL_RELEASE_URL="$(printf '%s' "$FINAL_RELEASE_URL" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+      if [[ -z "${FINAL_RELEASE_URL// /}" ]]; then
+        echo "错误：创建 Release ${TAG_NAME} 后未获取到有效 Release URL，请手动核查远端 Release 状态！" >&2
+        exit 1
+      fi
+      verify_release_tag_integrity "创建 Release 后终态标签核查" "$TAG_NAME" "$BUILD_COMMIT" "true"
     fi
 
-    echo "==> 本机发版完成：$(run_gh release view "$TAG_NAME" --json url -q .url ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"})"
+    if [[ -z "${FINAL_RELEASE_URL// /}" ]]; then
+      echo "错误：未能确认最终 Release URL，已拒绝宣告发版完成，请手动核查远端 Release 状态！" >&2
+      exit 1
+    fi
+    echo "==> 本机发版完成：${FINAL_RELEASE_URL}"
     prune_merged_branches "false"
     ;;
 

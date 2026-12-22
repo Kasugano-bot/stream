@@ -2677,4 +2677,212 @@ class GithubReleaseUpdaterTest {
         assertTrue(ready.apkFile.isFile)
         assertFalse(File(cacheDir, "updates/PureStream-v2.2.0-arm64-v8a.apk").exists())
     }
+
+    @Test
+    fun `isValidAndroidPackageName validateBinaryAndroidManifest and validateApkArchive enforce 223-char package name boundary`() {
+        // Exact Codex Round 9 Finding #18 boundary test:
+        // AOSP FrameworkParsingPackageUtils.MAX_FILE_NAME_SIZE = 223.
+        assertEquals(223, GithubReleaseUpdater.MAX_ANDROID_PACKAGE_NAME_LENGTH)
+
+        val pkg223 = "com." + "a".repeat(219)
+        val pkg224 = "com." + "a".repeat(220)
+        val pkg300 = "com." + "a".repeat(296)
+        assertEquals(223, pkg223.length)
+        assertEquals(224, pkg224.length)
+        assertEquals(300, pkg300.length)
+
+        // 1. Direct isValidAndroidPackageName boundary checks
+        assertTrue("223-char ASCII package name MUST pass", GithubReleaseUpdater.isValidAndroidPackageName(pkg223))
+        assertFalse("224-char ASCII package name MUST be rejected", GithubReleaseUpdater.isValidAndroidPackageName(pkg224))
+        assertFalse("300-char ASCII package name MUST be rejected", GithubReleaseUpdater.isValidAndroidPackageName(pkg300))
+
+        // 2. Binary AXML validation in both UTF-16LE and UTF-8 string pools
+        for (utf8 in listOf(false, true)) {
+            val label = if (utf8) "UTF-8" else "UTF-16LE"
+
+            assertNull(
+                "223-char package name ($label) MUST pass validateBinaryAndroidManifest",
+                GithubReleaseUpdater.validateBinaryAndroidManifest(
+                    buildBinaryAndroidManifest(packageName = pkg223, utf8StringPool = utf8)
+                )
+            )
+
+            for ((lenLabel, overlongPkg) in listOf("224-char" to pkg224, "300-char" to pkg300)) {
+                val err = GithubReleaseUpdater.validateBinaryAndroidManifest(
+                    buildBinaryAndroidManifest(packageName = overlongPkg, utf8StringPool = utf8)
+                )
+                assertNotNull("$lenLabel package name ($label) MUST be rejected by validateBinaryAndroidManifest", err)
+                assertTrue("Error should mention package, got: $err", err!!.contains("package"))
+            }
+        }
+
+        // 3. Synthetic APK archive validation
+        val apk223File = tempFolder.newFile("codex_r9_18_pkg223.apk").apply {
+            writeBytes(
+                buildMinimalApkZipBytes(
+                    includeManifest = true,
+                    nativeAbis = listOf("arm64-v8a"),
+                    manifestBytes = buildBinaryAndroidManifest(packageName = pkg223, utf8StringPool = true)
+                )
+            )
+        }
+        assertNull(
+            "Synthetic 223-char package APK MUST pass validateApkArchive",
+            GithubReleaseUpdater.validateApkArchive(apk223File, supportedAbis = listOf("arm64-v8a"))
+        )
+
+        for ((lenLabel, overlongPkg) in listOf("224" to pkg224, "300" to pkg300)) {
+            val overlongApk = tempFolder.newFile("codex_r9_18_pkg${lenLabel}.apk").apply {
+                writeBytes(
+                    buildMinimalApkZipBytes(
+                        includeManifest = true,
+                        nativeAbis = listOf("arm64-v8a"),
+                        manifestBytes = buildBinaryAndroidManifest(packageName = overlongPkg, utf8StringPool = true)
+                    )
+                )
+            }
+            val err = GithubReleaseUpdater.validateApkArchive(overlongApk, supportedAbis = listOf("arm64-v8a"))
+            assertNotNull("Synthetic $lenLabel-char package APK MUST fail validateApkArchive", err)
+            assertTrue("Error should mention package, got: $err", err!!.contains("package"))
+        }
+
+        // 4. Real host SDK aapt2 boundary verification when available
+        val aapt2Tools = findHostAapt2AndAndroidJar()
+        if (aapt2Tools != null) {
+            val (aapt2, androidJar) = aapt2Tools
+            val aaptDir = tempFolder.newFolder("codex_r9_18_aapt2_pkg_len")
+            val realApk223 = File(aaptDir, "pkg_223.apk")
+            compileRealApkWithAapt2(
+                aapt2 = aapt2,
+                androidJar = androidJar,
+                manifestXml = """
+                    <?xml version="1.0" encoding="utf-8"?>
+                    <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                        package="$pkg223"
+                        android:versionCode="203"
+                        android:versionName="2.0.3">
+                        <application android:label="PureStream" />
+                    </manifest>
+                """.trimIndent(),
+                outputApk = realApk223
+            )
+            assertNull(
+                "Real aapt2-compiled 223-char package APK MUST pass validateApkArchive",
+                GithubReleaseUpdater.validateApkArchive(realApk223, supportedAbis = listOf("arm64-v8a"))
+            )
+        }
+    }
+
+    @Test
+    fun `downloadUpdate rejects preferred ABI APK with 224-char overlong package name and falls back to universal APK`() = runBlocking {
+        // Exact Codex Round 9 Finding #18 end-to-end fallback repro:
+        // Preferred arm64-v8a APK has a 224-char ASCII package name (> MAX_ANDROID_PACKAGE_NAME_LENGTH=223),
+        // placed ahead of a valid universal APK. validateApkArchive() MUST reject it and downloadUpdate()
+        // MUST fall back cleanly to the universal APK instead of emitting ReadyToInstall on the broken APK!
+        val pkg224 = "com." + "a".repeat(220)
+        assertEquals(224, pkg224.length)
+
+        val overlongArm64Bytes = buildMinimalApkZipBytes(
+            includeManifest = true,
+            nativeAbis = listOf("arm64-v8a"),
+            manifestBytes = buildBinaryAndroidManifest(
+                packageName = pkg224,
+                includeApplication = true,
+                utf8StringPool = true
+            )
+        )
+        val validUniversalBytes = buildMinimalApkZipBytes(
+            includeManifest = true,
+            nativeAbis = listOf("arm64-v8a", "armeabi-v7a"),
+            manifestBytes = buildBinaryAndroidManifest(
+                packageName = "io.github.kasuganobot.stream",
+                includeApplication = true,
+                utf8StringPool = false
+            )
+        )
+
+        val releaseJson = """
+            {
+              "tag_name": "v2.3.0",
+              "name": "PureStream v2.3.0",
+              "draft": false,
+              "prerelease": false,
+              "assets": [
+                {
+                  "id": 401,
+                  "name": "PureStream-v2.3.0-arm64-v8a.apk",
+                  "size": ${overlongArm64Bytes.size},
+                  "browser_download_url": "https://cdn.example.com/PureStream-v2.3.0-arm64-v8a.apk"
+                },
+                {
+                  "id": 402,
+                  "name": "PureStream-v2.3.0-universal.apk",
+                  "size": ${validUniversalBytes.size},
+                  "browser_download_url": "https://cdn.example.com/PureStream-v2.3.0-universal.apk"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val requestedDownloads = ArrayList<String>()
+        val client = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val url = chain.request().url.toString()
+                when {
+                    url.endsWith("/releases/latest") -> Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(releaseJson.toResponseBody("application/json".toMediaType()))
+                        .build()
+
+                    url.endsWith("PureStream-v2.3.0-arm64-v8a.apk") -> {
+                        requestedDownloads.add("arm64-v8a")
+                        Response.Builder()
+                            .request(chain.request())
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .body(overlongArm64Bytes.toResponseBody("application/vnd.android.package-archive".toMediaType()))
+                            .build()
+                    }
+
+                    url.endsWith("PureStream-v2.3.0-universal.apk") -> {
+                        requestedDownloads.add("universal")
+                        Response.Builder()
+                            .request(chain.request())
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .body(validUniversalBytes.toResponseBody("application/vnd.android.package-archive".toMediaType()))
+                            .build()
+                    }
+
+                    else -> error("Unexpected URL: $url")
+                }
+            }
+            .build()
+
+        val cacheDir = tempFolder.newFolder("codex_r9_18_fallback_cache")
+        val updater = GithubReleaseUpdater(
+            context = TestCacheContext(cacheDir),
+            httpClient = client,
+            currentVersionName = "1.0.0",
+            apiBaseUrl = "https://api.github.com",
+            supportedAbisProvider = { listOf("arm64-v8a") }
+        )
+
+        val info = updater.checkForUpdate(owner = "o", repo = "r").getOrThrow()
+        assertEquals("PureStream-v2.3.0-arm64-v8a.apk", info.apkAssetName)
+        val dlRes = updater.downloadUpdate(info)
+        assertTrue("Expected fallback to universal APK to succeed: ${dlRes.exceptionOrNull()}", dlRes.isSuccess)
+        assertEquals(listOf("arm64-v8a", "universal"), requestedDownloads)
+
+        val ready = updater.state.value as UpdateDownloadState.ReadyToInstall
+        assertEquals("PureStream-v2.3.0-universal.apk", ready.info.apkAssetName)
+        assertEquals(File(cacheDir, "updates/PureStream-v2.3.0-universal.apk"), ready.apkFile)
+        assertTrue(ready.apkFile.isFile)
+        assertFalse(File(cacheDir, "updates/PureStream-v2.3.0-arm64-v8a.apk").exists())
+    }
 }
