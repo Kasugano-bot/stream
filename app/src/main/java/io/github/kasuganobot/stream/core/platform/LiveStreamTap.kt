@@ -54,14 +54,17 @@ data class HlsTapByteRange(
 
 /**
  * Authoritative LL-HLS published `#EXTINF` segment part-coverage specification derived from a
- * Media playlist: proves that full segment [sequenceNumber] (duration [durationSec]) was published
- * with [expectedPartCount] contiguous non-preload `#EXT-X-PART` entries (`0..expectedPartCount-1`)
- * matching [durationSec].
+ * Media playlist: proves that full segment [sequenceNumber] (duration [durationSec]) within
+ * [sourceScopeKey] was published with [expectedPartCount] contiguous non-preload `#EXT-X-PART`
+ * entries (`0..expectedPartCount-1`) whose canonical part dedup keys exactly match
+ * [expectedPartKeys] and whose summed duration matches [durationSec].
  */
 data class HlsPublishedSegmentPartSpec(
     val sequenceNumber: Long,
     val durationSec: Double,
-    val expectedPartCount: Int
+    val expectedPartCount: Int,
+    val sourceScopeKey: String = "",
+    val expectedPartKeys: List<String> = emptyList()
 )
 
 /**
@@ -77,7 +80,8 @@ class HlsTapBootstrap(
     val initMapUrl: String?,
     val initMapByteRange: HlsTapByteRange?,
     val initMapBytes: ByteArray?,
-    val publishedSegmentPartSpecs: List<HlsPublishedSegmentPartSpec> = emptyList()
+    val publishedSegmentPartSpecs: List<HlsPublishedSegmentPartSpec> = emptyList(),
+    val sourceScopeKey: String = ""
 )
 
 /**
@@ -101,7 +105,8 @@ class HlsTappedSegment(
     val chunkLengths: IntArray,
     val totalBytes: Int,
     val durationSec: Double = 0.0,
-    val targetDurationSec: Double = 0.0
+    val targetDurationSec: Double = 0.0,
+    val sourceScopeKey: String = ""
 )
 
 /**
@@ -116,6 +121,16 @@ interface HlsStreamTapListener {
         usesFmp4InitMap: Boolean,
         hasIncompatibleExternalAudio: Boolean
     )
+
+    /**
+     * Notifies the attached listener whenever the active Media playlist source scope changes
+     * (new tap generation or media playlist URL change), so previously staged LL-HLS parts from
+     * an earlier scope can be settled immediately before new-scope specs/segments arrive.
+     */
+    fun onSourceScopeChanged(
+        sourceGeneration: Long,
+        sourceScopeKey: String
+    ) {}
 
     fun onInitSegment(
         sourceGeneration: Long,

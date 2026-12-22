@@ -14,8 +14,11 @@ object HlsPlaylistParser {
         val length: Long,
         val offset: Long
     ) {
+        val isValid: Boolean
+            get() = offset >= 0L && length > 0L && offset <= Long.MAX_VALUE - (length - 1L)
+
         val httpRangeHeader: String
-            get() = "bytes=$offset-${offset + length - 1}"
+            get() = "bytes=$offset-${offset + (length - 1L)}"
     }
 
     data class HlsInitSegment(
@@ -335,13 +338,23 @@ object HlsPlaylistParser {
                     val rawUri = attrs["URI"]
                     if (hintType.equals("PART", ignoreCase = true) && !rawUri.isNullOrBlank()) {
                         val hasByteRangeStart = attrs.containsKey("BYTERANGE-START")
-                        val byteRangeStart = attrs["BYTERANGE-START"]?.trim()?.toLongOrNull() ?: 0L
-                        val byteRangeLength = attrs["BYTERANGE-LENGTH"]?.trim()?.toLongOrNull()
+                        val byteRangeStart = attrs["BYTERANGE-START"]?.trim()?.let(::parseStrictAsciiDigitsLong)
+                            ?: if (hasByteRangeStart) -1L else 0L
+                        val byteRangeLength = attrs["BYTERANGE-LENGTH"]?.trim()?.let(::parseStrictAsciiDigitsLong)
                         // Match Media3 HlsPlaylistParser: skip open-ended byte-ranged preload hints
                         // where BYTERANGE-START is specified without a positive BYTERANGE-LENGTH,
                         // preventing an un-ranged key from colliding with the parent file URI.
-                        if (!hasByteRangeStart || (byteRangeLength != null && byteRangeLength > 0L)) {
-                            val hintRange = if (byteRangeLength != null && byteRangeLength > 0L) {
+                        val validHintRange = !hasByteRangeStart ||
+                            (byteRangeStart >= 0L &&
+                                byteRangeLength != null &&
+                                byteRangeLength > 0L &&
+                                byteRangeStart <= Long.MAX_VALUE - (byteRangeLength - 1L))
+                        if (validHintRange) {
+                            val hintRange = if (byteRangeLength != null &&
+                                byteRangeLength > 0L &&
+                                byteRangeStart >= 0L &&
+                                byteRangeStart <= Long.MAX_VALUE - (byteRangeLength - 1L)
+                            ) {
                                 HlsByteRange(length = byteRangeLength, offset = byteRangeStart)
                             } else {
                                 null
@@ -441,16 +454,124 @@ object HlsPlaylistParser {
         return "$parentDir/$ref"
     }
 
+    private val SEGMENT_ID_QUERY_KEYS = listOf("seq", "segment", "part", "num", "index")
+    private val TRANSIENT_LL_HLS_QUERY_KEYS = setOf("_hls_msn", "_hls_part", "_hls_skip")
+
+    /**
+     * Strict RFC 9110 §14.4 `Content-Range` validator for single byte-range responses:
+     * `bytes <first-pos>-<last-pos>/<complete-length|*>` where every numeric field is strictly
+     * `1*DIGIT` (ASCII `'0'..'9'` only — rejects unary `+`/`-`, internal spaces, and `Long` overflow).
+     */
+    fun validateByteContentRange(
+        header: String,
+        expectedOffset: Long,
+        expectedLength: Long
+    ): Boolean {
+        if (expectedOffset < 0L || expectedLength <= 0L) return false
+        if (expectedOffset > Long.MAX_VALUE - (expectedLength - 1L)) return false
+        val expectedEnd = expectedOffset + (expectedLength - 1L)
+
+        val trimmed = header.trim()
+        if (trimmed.length < 7) return false
+        if (!trimmed.regionMatches(0, "bytes", 0, 5, ignoreCase = true)) return false
+        if (trimmed[5] != ' ') return false
+
+        val body = trimmed.substring(6)
+        val slashIdx = body.indexOf('/')
+        if (slashIdx <= 0 || slashIdx >= body.length - 1) return false
+        if (body.indexOf('/', slashIdx + 1) >= 0) return false
+
+        val rangePart = body.substring(0, slashIdx)
+        val totalPart = body.substring(slashIdx + 1)
+        val dashIdx = rangePart.indexOf('-')
+        if (dashIdx <= 0 || dashIdx >= rangePart.length - 1) return false
+        if (rangePart.indexOf('-', dashIdx + 1) >= 0) return false
+
+        val start = parseStrictAsciiDigitsLong(rangePart.substring(0, dashIdx)) ?: return false
+        val end = parseStrictAsciiDigitsLong(rangePart.substring(dashIdx + 1)) ?: return false
+        if (start != expectedOffset || end != expectedEnd) return false
+
+        if (totalPart != "*") {
+            val total = parseStrictAsciiDigitsLong(totalPart) ?: return false
+            if (total <= end) return false
+        }
+        return true
+    }
+
+    /**
+     * Normalizes an HLS Media playlist URL into a stable source-scope identifier by stripping
+     * fragments and LL-HLS blocking-reload directive query parameters (`_HLS_msn`, `_HLS_part`,
+     * `_HLS_skip`) while preserving scheme, authority, path, and rendition/variant query parameters.
+     */
+    fun normalizePlaylistScopeUrl(rawUrl: String): String {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return ""
+        val parsed = trimmed.toHttpUrlOrNull() ?: return trimmed.substringBefore('#')
+        val builder = parsed.newBuilder().fragment(null)
+        if (parsed.querySize > 0) {
+            val kept = ArrayList<Pair<String, String?>>(parsed.querySize)
+            for (i in 0 until parsed.querySize) {
+                val name = parsed.queryParameterName(i)
+                if (name.lowercase(Locale.ROOT) !in TRANSIENT_LL_HLS_QUERY_KEYS) {
+                    kept.add(name to parsed.queryParameterValue(i))
+                }
+            }
+            builder.query(null)
+            for ((k, v) in kept) {
+                builder.addQueryParameter(k, v)
+            }
+        }
+        return builder.build().toString()
+    }
+
+    /**
+     * Computes the canonical segment/part deduplication key shared between playlist manifest proof
+     * extraction and recorder staging/dedup tracking.
+     */
+    fun normalizeSegmentDedupKey(
+        rawUrl: String,
+        rangeOffset: Long? = null,
+        rangeLength: Long? = null
+    ): String {
+        val trimmed = rawUrl.trim()
+        val parsed = trimmed.toHttpUrlOrNull()
+        val basePath = if (parsed != null) {
+            val segQueryPart = SEGMENT_ID_QUERY_KEYS.mapNotNull { key ->
+                parsed.queryParameter(key)?.takeIf { it.isNotEmpty() }?.let { "$key=$it" }
+            }.joinToString("&")
+            if (segQueryPart.isNotEmpty()) "${parsed.encodedPath}?$segQueryPart" else parsed.encodedPath
+        } else {
+            val withoutQuery = trimmed.substringBefore('?').substringBefore('#')
+            val schemeEnd = withoutQuery.indexOf("://")
+            val pathStart = if (schemeEnd >= 0) withoutQuery.indexOf('/', schemeEnd + 3) else -1
+            if (pathStart >= 0) withoutQuery.substring(pathStart) else withoutQuery
+        }
+        return if (rangeOffset != null && rangeLength != null) {
+            "$basePath#$rangeOffset:$rangeLength"
+        } else {
+            basePath
+        }
+    }
+
+    internal fun parseStrictAsciiDigitsLong(raw: String): Long? {
+        if (raw.isEmpty()) return null
+        for (i in raw.indices) {
+            if (raw[i] !in '0'..'9') return null
+        }
+        return raw.toLongOrNull()
+    }
+
     internal fun parseByteRangeSpec(spec: String, defaultOffset: Long): HlsByteRange? {
         val cleaned = spec.trim().removeSurrounding("\"")
         val lenStr = cleaned.substringBefore('@').trim()
-        val length = lenStr.toLongOrNull() ?: return null
+        val length = parseStrictAsciiDigitsLong(lenStr) ?: return null
         if (length <= 0L) return null
         val offset = if ('@' in cleaned) {
-            cleaned.substringAfter('@').trim().toLongOrNull() ?: defaultOffset
+            parseStrictAsciiDigitsLong(cleaned.substringAfter('@').trim()) ?: return null
         } else {
             defaultOffset
         }
+        if (offset < 0L || offset > Long.MAX_VALUE - (length - 1L)) return null
         return HlsByteRange(length = length, offset = offset)
     }
 

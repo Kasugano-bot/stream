@@ -48,23 +48,38 @@ internal sealed interface FlvTapEvent {
  */
 internal class FlvTapEventQueue(
     private val maxMediaBytes: Long = MAX_FLV_TAP_QUEUE_BYTES,
-    private val maxMediaTags: Int = MAX_FLV_TAP_QUEUE_TAGS
+    private val maxMediaTags: Int = MAX_FLV_TAP_QUEUE_TAGS,
+    @Volatile var onLateEventAfterClose: (() -> Unit)? = null
 ) : FlvStreamTapListener {
 
     val channel = Channel<FlvTapEvent>(Channel.UNLIMITED)
 
+    private val closeLock = Any()
+    private val closed = AtomicBoolean(false)
     private val queuedMediaBytes = AtomicLong(0L)
     private val queuedMediaTags = AtomicInteger(0)
     private val overflowDropped = AtomicBoolean(false)
     val detached = AtomicBoolean(false)
     val lastMediaArrivalAtMs = AtomicLong(0L)
 
+    fun markClosed() {
+        synchronized(closeLock) {
+            closed.set(true)
+        }
+    }
+
     override fun onSourceReset(bootstrap: FlvTapBootstrap) {
-        channel.trySend(FlvTapEvent.SourceReset(bootstrap))
+        synchronized(closeLock) {
+            if (closed.get()) return
+            channel.trySend(FlvTapEvent.SourceReset(bootstrap))
+        }
     }
 
     override fun onFlvHeader(sourceGeneration: Long, headerBytes: ByteArray) {
-        channel.trySend(FlvTapEvent.FlvHeader(sourceGeneration, headerBytes))
+        synchronized(closeLock) {
+            if (closed.get()) return
+            channel.trySend(FlvTapEvent.FlvHeader(sourceGeneration, headerBytes))
+        }
     }
 
     override fun onFlvTag(
@@ -77,47 +92,53 @@ internal class FlvTapEventQueue(
         isSequenceHeader: Boolean
     ) {
         val isControlTag = isSequenceHeader || type == FlvConstants.TAG_SCRIPT
-        if (isControlTag) {
-            channel.trySend(
-                FlvTapEvent.Tag(
-                    sourceGeneration = sourceGeneration,
-                    raw = raw,
-                    type = type,
-                    timestampMs = timestampMs,
-                    ptsMs = ptsMs,
-                    isKeyframe = isKeyframe,
-                    isSequenceHeader = isSequenceHeader,
-                    accountedBytes = 0
+        var lateAfterClose = false
+        synchronized(closeLock) {
+            if (closed.get()) {
+                lateAfterClose = !isControlTag
+            } else if (isControlTag) {
+                channel.trySend(
+                    FlvTapEvent.Tag(
+                        sourceGeneration = sourceGeneration,
+                        raw = raw,
+                        type = type,
+                        timestampMs = timestampMs,
+                        ptsMs = ptsMs,
+                        isKeyframe = isKeyframe,
+                        isSequenceHeader = isSequenceHeader,
+                        accountedBytes = 0
+                    )
                 )
-            )
-            return
+            } else {
+                val byteLen = raw.size.coerceAtLeast(0)
+                val afterBytes = queuedMediaBytes.addAndGet(byteLen.toLong())
+                val afterTags = queuedMediaTags.incrementAndGet()
+                if (afterBytes > maxMediaBytes || afterTags > maxMediaTags) {
+                    queuedMediaBytes.addAndGet(-byteLen.toLong())
+                    queuedMediaTags.decrementAndGet()
+                    overflowDropped.set(true)
+                } else {
+                    val event = FlvTapEvent.Tag(
+                        sourceGeneration = sourceGeneration,
+                        raw = raw,
+                        type = type,
+                        timestampMs = timestampMs,
+                        ptsMs = ptsMs,
+                        isKeyframe = isKeyframe,
+                        isSequenceHeader = false,
+                        accountedBytes = byteLen
+                    )
+                    if (!channel.trySend(event).isSuccess) {
+                        queuedMediaBytes.addAndGet(-byteLen.toLong())
+                        queuedMediaTags.decrementAndGet()
+                    } else {
+                        lastMediaArrivalAtMs.set(recorderMonotonicMs())
+                    }
+                }
+            }
         }
-
-        val byteLen = raw.size.coerceAtLeast(0)
-        val afterBytes = queuedMediaBytes.addAndGet(byteLen.toLong())
-        val afterTags = queuedMediaTags.incrementAndGet()
-        if (afterBytes > maxMediaBytes || afterTags > maxMediaTags) {
-            queuedMediaBytes.addAndGet(-byteLen.toLong())
-            queuedMediaTags.decrementAndGet()
-            overflowDropped.set(true)
-            return
-        }
-
-        val event = FlvTapEvent.Tag(
-            sourceGeneration = sourceGeneration,
-            raw = raw,
-            type = type,
-            timestampMs = timestampMs,
-            ptsMs = ptsMs,
-            isKeyframe = isKeyframe,
-            isSequenceHeader = false,
-            accountedBytes = byteLen
-        )
-        if (!channel.trySend(event).isSuccess) {
-            queuedMediaBytes.addAndGet(-byteLen.toLong())
-            queuedMediaTags.decrementAndGet()
-        } else {
-            lastMediaArrivalAtMs.set(recorderMonotonicMs())
+        if (lateAfterClose) {
+            onLateEventAfterClose?.invoke()
         }
     }
 
@@ -146,6 +167,11 @@ internal sealed interface HlsTapEvent {
         val sourceGeneration: Long,
         val usesFmp4InitMap: Boolean,
         val hasIncompatibleExternalAudio: Boolean
+    ) : HlsTapEvent
+
+    class SourceScopeChanged(
+        val sourceGeneration: Long,
+        val sourceScopeKey: String
     ) : HlsTapEvent
 
     class InitSegment(
@@ -180,16 +206,25 @@ internal sealed interface HlsTapEvent {
  * `#EXT-X-MAP` initialization segments, and media/LL-HLS part segments from ExoPlayer.
  */
 internal class HlsTapEventQueue(
-    private val maxMediaBytes: Long = MAX_HLS_TAP_QUEUE_BYTES
+    private val maxMediaBytes: Long = MAX_HLS_TAP_QUEUE_BYTES,
+    @Volatile var onLateEventAfterClose: (() -> Unit)? = null
 ) : HlsStreamTapListener {
 
     val channel = Channel<HlsTapEvent>(Channel.UNLIMITED)
 
+    private val closeLock = Any()
+    private val closed = AtomicBoolean(false)
     private val queuedMediaBytes = AtomicLong(0L)
     private val overflowDropped = AtomicBoolean(false)
     val detached = AtomicBoolean(false)
     val incompatibleExternalAudio = AtomicBoolean(false)
     val lastMediaArrivalAtMs = AtomicLong(0L)
+
+    fun markClosed() {
+        synchronized(closeLock) {
+            closed.set(true)
+        }
+    }
 
     override fun onPlaylistFormatResolved(
         sourceGeneration: Long,
@@ -199,13 +234,29 @@ internal class HlsTapEventQueue(
         if (hasIncompatibleExternalAudio) {
             incompatibleExternalAudio.set(true)
         }
-        channel.trySend(
-            HlsTapEvent.PlaylistFormatResolved(
-                sourceGeneration = sourceGeneration,
-                usesFmp4InitMap = usesFmp4InitMap,
-                hasIncompatibleExternalAudio = hasIncompatibleExternalAudio
+        synchronized(closeLock) {
+            if (closed.get()) return
+            channel.trySend(
+                HlsTapEvent.PlaylistFormatResolved(
+                    sourceGeneration = sourceGeneration,
+                    usesFmp4InitMap = usesFmp4InitMap,
+                    hasIncompatibleExternalAudio = hasIncompatibleExternalAudio
+                )
             )
-        )
+        }
+    }
+
+    override fun onSourceScopeChanged(sourceGeneration: Long, sourceScopeKey: String) {
+        if (sourceScopeKey.isEmpty()) return
+        synchronized(closeLock) {
+            if (closed.get()) return
+            channel.trySend(
+                HlsTapEvent.SourceScopeChanged(
+                    sourceGeneration = sourceGeneration,
+                    sourceScopeKey = sourceScopeKey
+                )
+            )
+        }
     }
 
     override fun onInitSegment(
@@ -215,45 +266,58 @@ internal class HlsTapEventQueue(
         byteRange: HlsTapByteRange?,
         bytes: ByteArray
     ) {
-        channel.trySend(
-            HlsTapEvent.InitSegment(
-                sourceGeneration = sourceGeneration,
-                cacheKey = cacheKey,
-                url = url,
-                byteRange = byteRange,
-                bytes = bytes
+        synchronized(closeLock) {
+            if (closed.get()) return
+            channel.trySend(
+                HlsTapEvent.InitSegment(
+                    sourceGeneration = sourceGeneration,
+                    cacheKey = cacheKey,
+                    url = url,
+                    byteRange = byteRange,
+                    bytes = bytes
+                )
             )
-        )
+        }
     }
 
     override fun onMediaSegment(segment: HlsTappedSegment) {
-        val byteLen = segment.totalBytes
-        if (byteLen <= 0) {
-            channel.trySend(
-                HlsTapEvent.MediaSegmentDropped(
-                    sourceGeneration = segment.sourceGeneration,
-                    reason = "HLS 分片返回空响应体（0 字节）"
-                )
-            )
-            return
+        var lateAfterClose = false
+        synchronized(closeLock) {
+            if (closed.get()) {
+                lateAfterClose = true
+            } else {
+                val byteLen = segment.totalBytes
+                if (byteLen <= 0) {
+                    channel.trySend(
+                        HlsTapEvent.MediaSegmentDropped(
+                            sourceGeneration = segment.sourceGeneration,
+                            reason = "HLS 分片返回空响应体（0 字节）"
+                        )
+                    )
+                } else {
+                    val afterBytes = queuedMediaBytes.addAndGet(byteLen.toLong())
+                    if (afterBytes > maxMediaBytes) {
+                        queuedMediaBytes.addAndGet(-byteLen.toLong())
+                        overflowDropped.set(true)
+                        channel.trySend(
+                            HlsTapEvent.MediaSegmentDropped(
+                                sourceGeneration = segment.sourceGeneration,
+                                reason = "共享 HLS 录像缓冲队列溢出，已丢弃分片（${byteLen} 字节）"
+                            )
+                        )
+                    } else {
+                        val event = HlsTapEvent.MediaSegment(segment = segment, accountedBytes = byteLen)
+                        if (!channel.trySend(event).isSuccess) {
+                            queuedMediaBytes.addAndGet(-byteLen.toLong())
+                        } else {
+                            lastMediaArrivalAtMs.set(recorderMonotonicMs())
+                        }
+                    }
+                }
+            }
         }
-        val afterBytes = queuedMediaBytes.addAndGet(byteLen.toLong())
-        if (afterBytes > maxMediaBytes) {
-            queuedMediaBytes.addAndGet(-byteLen.toLong())
-            overflowDropped.set(true)
-            channel.trySend(
-                HlsTapEvent.MediaSegmentDropped(
-                    sourceGeneration = segment.sourceGeneration,
-                    reason = "共享 HLS 录像缓冲队列溢出，已丢弃分片（${byteLen} 字节）"
-                )
-            )
-            return
-        }
-        val event = HlsTapEvent.MediaSegment(segment = segment, accountedBytes = byteLen)
-        if (!channel.trySend(event).isSuccess) {
-            queuedMediaBytes.addAndGet(-byteLen.toLong())
-        } else {
-            lastMediaArrivalAtMs.set(recorderMonotonicMs())
+        if (lateAfterClose) {
+            onLateEventAfterClose?.invoke()
         }
     }
 
@@ -262,11 +326,24 @@ internal class HlsTapEventQueue(
         specs: List<HlsPublishedSegmentPartSpec>
     ) {
         if (specs.isEmpty()) return
-        channel.trySend(HlsTapEvent.PublishedSegmentPartSpecs(sourceGeneration = sourceGeneration, specs = specs))
+        synchronized(closeLock) {
+            if (closed.get()) return
+            channel.trySend(HlsTapEvent.PublishedSegmentPartSpecs(sourceGeneration = sourceGeneration, specs = specs))
+        }
     }
 
     override fun onMediaSegmentDropped(sourceGeneration: Long, reason: String) {
-        channel.trySend(HlsTapEvent.MediaSegmentDropped(sourceGeneration = sourceGeneration, reason = reason))
+        var lateAfterClose = false
+        synchronized(closeLock) {
+            if (closed.get()) {
+                lateAfterClose = true
+            } else {
+                channel.trySend(HlsTapEvent.MediaSegmentDropped(sourceGeneration = sourceGeneration, reason = reason))
+            }
+        }
+        if (lateAfterClose) {
+            onLateEventAfterClose?.invoke()
+        }
     }
 
     override fun onTapDetached(reason: String) {
@@ -291,6 +368,7 @@ internal class StagedHlsPart(
     val parentSequenceNumber: Long,
     val partIndex: Int,
     val dedupKey: String,
+    val sourceScopeKey: String,
     val durationSec: Double,
     val targetDurationSec: Double,
     val initMapCacheKey: String?,
@@ -303,6 +381,7 @@ internal class StagedHlsPart(
 
 internal class StagedSequenceFlush(
     val sequenceNumber: Long,
+    val sourceScopeKey: String,
     val partsToCommit: List<StagedHlsPart>,
     val hasInternalGap: Boolean,
     val missingStartFromZero: Boolean,
@@ -344,12 +423,17 @@ internal class HlsSegmentTracker {
             ): Boolean = size > MAX_TRACKED_SEQUENCES
         }
 
+    private data class ScopedSequenceKey(
+        val sourceScopeKey: String,
+        val sequenceNumber: Long
+    )
+
     private val stagedPartsBySequence = TreeMap<Long, TreeMap<Int, StagedHlsPart>>()
     private val stagedDedupKeys = HashSet<String>()
     private val publishedSegmentPartSpecs =
-        object : LinkedHashMap<Long, HlsPublishedSegmentPartSpec>(64, 0.75f, true) {
+        object : LinkedHashMap<ScopedSequenceKey, HlsPublishedSegmentPartSpec>(64, 0.75f, true) {
             override fun removeEldestEntry(
-                eldest: MutableMap.MutableEntry<Long, HlsPublishedSegmentPartSpec>?
+                eldest: MutableMap.MutableEntry<ScopedSequenceKey, HlsPublishedSegmentPartSpec>?
             ): Boolean = size > MAX_TRACKED_SEQUENCES
         }
 
@@ -406,14 +490,40 @@ internal class HlsSegmentTracker {
     }
 
     fun recordPublishedSegmentPartSpec(spec: HlsPublishedSegmentPartSpec) {
-        if (spec.expectedPartCount > 0 && spec.durationSec > 0.0) {
-            publishedSegmentPartSpecs[spec.sequenceNumber] = spec
+        if (spec.sourceScopeKey.isNotEmpty() &&
+            spec.expectedPartCount > 0 &&
+            spec.durationSec > 0.0 &&
+            spec.expectedPartKeys.size == spec.expectedPartCount
+        ) {
+            publishedSegmentPartSpecs[ScopedSequenceKey(spec.sourceScopeKey, spec.sequenceNumber)] = spec
         }
     }
 
     fun recordPublishedSegmentPartSpecs(specs: List<HlsPublishedSegmentPartSpec>) {
         for (spec in specs) {
             recordPublishedSegmentPartSpec(spec)
+        }
+    }
+
+    fun stagedSequencesNotMatchingScope(activeScopeKey: String): List<Long> {
+        if (stagedPartsBySequence.isEmpty()) return emptyList()
+        val result = ArrayList<Long>()
+        for ((seq, parts) in stagedPartsBySequence) {
+            if (parts.values.any { it.sourceScopeKey != activeScopeKey }) {
+                result.add(seq)
+            }
+        }
+        return result
+    }
+
+    fun evictPublishedSpecsNotMatchingScope(activeScopeKey: String) {
+        if (publishedSegmentPartSpecs.isEmpty()) return
+        val iter = publishedSegmentPartSpecs.entries.iterator()
+        while (iter.hasNext()) {
+            val entry = iter.next()
+            if (entry.key.sourceScopeKey != activeScopeKey) {
+                iter.remove()
+            }
         }
     }
 
@@ -485,22 +595,56 @@ internal class HlsSegmentTracker {
         for (part in contiguous) {
             sumDuration += part.durationSec.coerceAtLeast(0.0)
         }
-        val publishedSpec = publishedSegmentPartSpecs[sequenceNumber]
-        val isProvablyCompleteByManifest = publishedSpec != null &&
-            alreadyWrittenMax == null &&
-            !missingStartFromZero &&
-            !hasInternalGap &&
-            contiguous.size == publishedSpec.expectedPartCount &&
-            abs(sumDuration - publishedSpec.durationSec) <= COMPLETE_DURATION_EPSILON_SEC
+        val firstScopeKey = contiguous.firstOrNull()?.sourceScopeKey.orEmpty()
+        val uniformScope = firstScopeKey.isNotEmpty() && contiguous.all { it.sourceScopeKey == firstScopeKey }
+        val publishedSpec = if (uniformScope) {
+            publishedSegmentPartSpecs[ScopedSequenceKey(firstScopeKey, sequenceNumber)]
+        } else {
+            null
+        }
+        val isProvablyCompleteByManifest = isStagedSequenceProvablyComplete(
+            spec = publishedSpec,
+            stagedScopeKey = if (uniformScope) firstScopeKey else "",
+            contiguousParts = contiguous,
+            alreadyWrittenMax = alreadyWrittenMax,
+            missingStartFromZero = missingStartFromZero,
+            hasInternalGap = hasInternalGap,
+            sumDurationSec = sumDuration
+        )
 
         return StagedSequenceFlush(
             sequenceNumber = sequenceNumber,
+            sourceScopeKey = firstScopeKey,
             partsToCommit = contiguous,
             hasInternalGap = hasInternalGap,
             missingStartFromZero = missingStartFromZero,
             isProvablyCompleteByManifest = isProvablyCompleteByManifest,
             totalDurationSec = sumDuration
         )
+    }
+
+    internal fun isStagedSequenceProvablyComplete(
+        spec: HlsPublishedSegmentPartSpec?,
+        stagedScopeKey: String,
+        contiguousParts: List<StagedHlsPart>,
+        alreadyWrittenMax: Int?,
+        missingStartFromZero: Boolean,
+        hasInternalGap: Boolean,
+        sumDurationSec: Double
+    ): Boolean {
+        if (spec == null) return false
+        if (stagedScopeKey.isEmpty() || spec.sourceScopeKey != stagedScopeKey) return false
+        if (alreadyWrittenMax != null || missingStartFromZero || hasInternalGap) return false
+        if (spec.expectedPartCount <= 0 || contiguousParts.size != spec.expectedPartCount) return false
+        if (spec.expectedPartKeys.size != spec.expectedPartCount) return false
+        for (i in 0 until spec.expectedPartCount) {
+            val part = contiguousParts[i]
+            val expectedKey = spec.expectedPartKeys[i]
+            if (part.sourceScopeKey != stagedScopeKey) return false
+            if (part.partIndex != i) return false
+            if (expectedKey.isEmpty() || part.dedupKey != expectedKey) return false
+        }
+        return abs(sumDurationSec - spec.durationSec) <= COMPLETE_DURATION_EPSILON_SEC
     }
 
     fun oldestStagedSequence(): Long? =

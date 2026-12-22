@@ -27,6 +27,7 @@ import io.github.kasuganobot.stream.core.platform.LiveStreamTapSubscription
 import io.github.kasuganobot.stream.player.FlvConstants
 import io.github.kasuganobot.stream.player.FlvDemuxer
 import io.github.kasuganobot.stream.player.FlvTagSplicer
+import io.github.kasuganobot.stream.player.HlsStreamTapHub
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -45,7 +46,6 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
 import okhttp3.Response
 import java.io.BufferedOutputStream
@@ -129,6 +129,16 @@ class LiveStreamRecorder private constructor(
     private val _state = MutableStateFlow<RecordingState>(RecordingState.Idle)
     val state: StateFlow<RecordingState> = _state.asStateFlow()
 
+    private val sessionLock = Any()
+    private var startingRecording: Boolean = false
+
+    private val recentSessionsById =
+        object : LinkedHashMap<String, ActiveRecordingSession>(16, 0.75f, false) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<String, ActiveRecordingSession>?
+            ): Boolean = size > MAX_RECENT_SESSIONS
+        }
+
     @Volatile
     private var activeSession: ActiveRecordingSession? = null
 
@@ -157,57 +167,88 @@ class LiveStreamRecorder private constructor(
         stream: PlayableStream,
         streamRenewer: (suspend () -> PlayableStream?)? = null
     ) {
-        if (activeSession != null) return
-        lastStoppingSession = null
+        synchronized(sessionLock) {
+            if (activeSession != null || startingRecording) return
+            startingRecording = true
+            lastStoppingSession = null
+        }
 
         val startedAtMs = System.currentTimeMillis()
         val isHls = isHlsStream(stream)
         val baseStem = buildFileStem(room, startedAtMs)
 
-        val flvTapQueue = if (!isHls && tapProvider != null) FlvTapEventQueue() else null
-        val flvAttachment = if (flvTapQueue != null) {
-            tapProvider?.attachFlvTap(room, stream, flvTapQueue)
-        } else {
-            null
+        val session: ActiveRecordingSession
+        try {
+            val flvTapQueue = if (!isHls && tapProvider != null) FlvTapEventQueue() else null
+            val flvAttachment = if (flvTapQueue != null) {
+                tapProvider?.attachFlvTap(room, stream, flvTapQueue)
+            } else {
+                null
+            }
+
+            val hlsTapQueue = if (isHls && tapProvider != null && !stream.hasExternalDemuxedAudio) {
+                HlsTapEventQueue()
+            } else {
+                null
+            }
+            val hlsAttachment = if (hlsTapQueue != null) {
+                tapProvider?.attachHlsTap(room, stream, hlsTapQueue)
+            } else {
+                null
+            }
+
+            val knownInitialFmp4 = hlsAttachment?.initialBootstrap?.let { boot ->
+                !boot.hasIncompatibleExternalAudio && (boot.usesFmp4InitMap || boot.initMapBytes != null)
+            } == true
+            val initialExt = when {
+                !isHls -> "flv"
+                knownInitialFmp4 -> "mp4"
+                else -> "ts"
+            }
+            val initialFileName = "$baseStem.$initialExt"
+
+            session = ActiveRecordingSession(
+                room = room,
+                initialStream = stream,
+                streamRenewer = streamRenewer,
+                baseStem = baseStem,
+                initialFileName = initialFileName,
+                startedAtMs = startedAtMs,
+                initialFlvTapQueue = flvTapQueue,
+                initialFlvAttachment = flvAttachment,
+                initialHlsTapQueue = hlsTapQueue,
+                initialHlsAttachment = hlsAttachment
+            )
+            flvTapQueue?.onLateEventAfterClose = {
+                if (!session.stopRequested.get()) {
+                    session.recordUnrecoverableGap("共享 FLV 分流切换时存在迟到未落盘标签")
+                }
+            }
+            hlsTapQueue?.onLateEventAfterClose = {
+                if (!session.stopRequested.get()) {
+                    session.recordUnrecoverableGap("共享分流切换时存在迟到未落盘分片")
+                }
+            }
+            session.activeTapSubscription = flvAttachment?.subscription ?: hlsAttachment?.subscription
+
+            synchronized(sessionLock) {
+                activeSession = session
+                recentSessionsById[session.sessionId] = session
+                _state.value = RecordingState.Recording(
+                    fileName = initialFileName,
+                    startedAtMs = startedAtMs,
+                    bytesWritten = 0L,
+                    durationSec = 0L
+                )
+                startingRecording = false
+            }
+        } catch (t: Throwable) {
+            synchronized(sessionLock) {
+                startingRecording = false
+            }
+            throw t
         }
 
-        val hlsTapQueue = if (isHls && tapProvider != null) HlsTapEventQueue() else null
-        val hlsAttachment = if (hlsTapQueue != null) {
-            tapProvider?.attachHlsTap(room, stream, hlsTapQueue)
-        } else {
-            null
-        }
-
-        val knownInitialFmp4 = hlsAttachment?.initialBootstrap?.let { boot ->
-            !boot.hasIncompatibleExternalAudio && (boot.usesFmp4InitMap || boot.initMapBytes != null)
-        } == true
-        val initialExt = when {
-            !isHls -> "flv"
-            knownInitialFmp4 -> "mp4"
-            else -> "ts"
-        }
-        val initialFileName = "$baseStem.$initialExt"
-
-        val session = ActiveRecordingSession(
-            room = room,
-            initialStream = stream,
-            streamRenewer = streamRenewer,
-            baseStem = baseStem,
-            initialFileName = initialFileName,
-            startedAtMs = startedAtMs,
-            initialFlvTapQueue = flvTapQueue,
-            initialFlvAttachment = flvAttachment,
-            initialHlsTapQueue = hlsTapQueue,
-            initialHlsAttachment = hlsAttachment
-        )
-        session.activeTapSubscription = flvAttachment?.subscription ?: hlsAttachment?.subscription
-        activeSession = session
-        _state.value = RecordingState.Recording(
-            fileName = initialFileName,
-            startedAtMs = startedAtMs,
-            bytesWritten = 0L,
-            durationSec = 0L
-        )
         AppLog.i(
             LOG_TAG,
             "Recording started: session=${session.sessionId} room=${room.platform.id}/${room.roomId} format=${if (isHls) "HLS" else "FLV"} sharedTap=${session.activeTapSubscription != null}"
@@ -219,12 +260,16 @@ class LiveStreamRecorder private constructor(
                 delay(1_000L)
                 if (session.stopRequested.get()) break
                 val elapsedSec = ((recorderMonotonicMs() - session.startedMonoMs) / 1_000L).coerceAtLeast(0L)
-                _state.value = RecordingState.Recording(
-                    fileName = session.currentFileName,
-                    startedAtMs = startedAtMs,
-                    bytesWritten = session.bytesWritten.get(),
-                    durationSec = elapsedSec
-                )
+                synchronized(sessionLock) {
+                    if (activeSession === session && !session.stopRequested.get()) {
+                        _state.value = RecordingState.Recording(
+                            fileName = session.currentFileName,
+                            startedAtMs = startedAtMs,
+                            bytesWritten = session.bytesWritten.get(),
+                            durationSec = elapsedSec
+                        )
+                    }
+                }
             }
         }
 
@@ -256,51 +301,87 @@ class LiveStreamRecorder private constructor(
     }
 
     /**
-     * Signals the active recording session to stop immediately without blocking the caller thread.
+     * Signals the active recording session to stop immediately without blocking the caller thread
+     * and returns its unique session ID (or `null` when idle).
+     *
+     * Pass the returned session ID to [stopRecording] and [resetState] so a delayed stop coroutine
+     * for an earlier recording can never stop or reset a newer recording session.
      *
      * Must be invoked before `playerController.stop()` when closing a live room so the recorder
      * knows playback teardown is intentional and never triggers a standalone fallback HTTP pull.
      */
-    fun prepareStop() {
-        val session = activeSession ?: return
-        lastStoppingSession = session
+    fun prepareStop(): String? {
+        val session = synchronized(sessionLock) {
+            val current = activeSession ?: return null
+            lastStoppingSession = current
+            current
+        }
         session.requestStop()
+        return session.sessionId
     }
 
     /**
-     * Stops the active recording immediately, flushes and syncs buffered bytes to `MediaStore` / disk,
-     * transitions [state] to [RecordingState.Saved], and returns the completed [RecordedVideoItem].
+     * Stops the active (or session-scoped [expectedSessionId]) recording, flushes and syncs
+     * buffered bytes to `MediaStore` / disk, transitions [state] to [RecordingState.Saved], and
+     * returns the completed [RecordedVideoItem].
+     *
+     * When [expectedSessionId] is non-null, ONLY that exact session is stopped/awaited — if another
+     * recording session has already started, the newer session is never touched and this call
+     * returns the saved item belonging to [expectedSessionId] (or `null` if unknown/unsaved).
      */
-    fun stopRecording(): RecordedVideoItem? {
-        val session = activeSession ?: lastStoppingSession
+    @JvmOverloads
+    fun stopRecording(expectedSessionId: String? = null): RecordedVideoItem? {
+        if (expectedSessionId != null) {
+            val target = synchronized(sessionLock) {
+                activeSession?.takeIf { it.sessionId == expectedSessionId }
+                    ?: recentSessionsById[expectedSessionId]
+                    ?: lastStoppingSession?.takeIf { it.sessionId == expectedSessionId }
+            } ?: return null
+            target.requestStop()
+            target.doneLatch.await(4, TimeUnit.SECONDS)
+            synchronized(sessionLock) {
+                if (lastStoppingSession === target) {
+                    lastStoppingSession = null
+                }
+            }
+            return target.savedItem
+        }
+
+        val session = synchronized(sessionLock) {
+            activeSession ?: lastStoppingSession
+        }
         if (session == null) {
             return (_state.value as? RecordingState.Saved)?.item
         }
         session.requestStop()
         session.doneLatch.await(4, TimeUnit.SECONDS)
-        if (lastStoppingSession === session) {
-            lastStoppingSession = null
+        synchronized(sessionLock) {
+            if (lastStoppingSession === session) {
+                lastStoppingSession = null
+            }
         }
-        return session.savedItem ?: (_state.value as? RecordingState.Saved)?.item
+        return session.savedItem
+            ?: (_state.value as? RecordingState.Saved)?.item?.takeIf { it.id == session.sessionId }
     }
 
     /**
      * Resets terminal [RecordingState.Saved] / [RecordingState.Failed] back to [RecordingState.Idle]
      * when no recording is active.
      *
-     * When [expectedSessionId] is provided, the reset is ignored if another recording session has
-     * started or completed since [expectedSessionId] finished.
+     * When [expectedSessionId] is provided, the reset is ignored if another recording session is
+     * active or has completed since [expectedSessionId] finished.
      */
     @JvmOverloads
     fun resetState(expectedSessionId: String? = null) {
-        if (activeSession != null) return
-        if (expectedSessionId != null) {
-            val currentId = (_state.value as? RecordingState.Saved)?.item?.id ?: lastCompletedSessionId
-            if (currentId != expectedSessionId) return
+        synchronized(sessionLock) {
+            if (activeSession != null) return
+            if (expectedSessionId != null && lastCompletedSessionId != expectedSessionId) {
+                return
+            }
+            lastStoppingSession = null
+            lastCompletedSessionId = null
+            _state.value = RecordingState.Idle
         }
-        lastStoppingSession = null
-        lastCompletedSessionId = null
-        _state.value = RecordingState.Idle
     }
 
     fun release() {
@@ -488,8 +569,17 @@ class LiveStreamRecorder private constructor(
                 // Re-attach immediately if previously detached and playback resumed
                 if (!attached && playerActivelyStreaming && !session.stopRequested.get()) {
                     quietly { tapAttachment?.subscription?.close() }
+                    tapAttachment = null
+                    session.activeTapSubscription = null
+                    tapQueue.markClosed()
                     drainFlvTapQueue(tapQueue)
-                    val freshQueue = FlvTapEventQueue()
+                    val freshQueue = FlvTapEventQueue(
+                        onLateEventAfterClose = {
+                            if (!session.stopRequested.get()) {
+                                session.recordUnrecoverableGap("共享 FLV 分流切换时存在迟到未落盘标签")
+                            }
+                        }
+                    )
                     val reattached = provider.attachFlvTap(session.room, currentStream, freshQueue)
                     if (reattached != null) {
                         session.currentFlvTapQueue = freshQueue
@@ -598,6 +688,8 @@ class LiveStreamRecorder private constructor(
             }
 
             // Lossless final drain of any tap tags queued prior to prepareStop()/stopRecording()
+            quietly { tapAttachment?.subscription?.close() }
+            tapQueue.markClosed()
             if (standaloneBridge == null) {
                 while (true) {
                     val rem = tapQueue.channel.tryReceive().getOrNull() ?: break
@@ -614,6 +706,7 @@ class LiveStreamRecorder private constructor(
                 session.recordSinkWriteError(t)
             }
             quietly { tapAttachment?.subscription?.close() }
+            tapQueue.markClosed()
         }
     }
 
@@ -932,22 +1025,42 @@ class LiveStreamRecorder private constructor(
         var activeHeaders = mergeStreamHeaders(currentStream, emptyMap())
         var mediaPlaylistUrl = currentStream.url
 
-        var tapQueue: HlsTapEventQueue? = if (provider != null) {
-            session.currentHlsTapQueue ?: HlsTapEventQueue().also { session.currentHlsTapQueue = it }
+        var tapQueue: HlsTapEventQueue? = if (provider != null && !currentStream.hasExternalDemuxedAudio) {
+            session.currentHlsTapQueue ?: HlsTapEventQueue(
+                onLateEventAfterClose = {
+                    if (!session.stopRequested.get()) {
+                        session.recordUnrecoverableGap("共享分流切换时存在迟到未落盘分片")
+                    }
+                }
+            ).also { session.currentHlsTapQueue = it }
         } else {
             null
         }
-        var tapAttachment = if (provider != null) session.initialHlsAttachment else null
+        var tapAttachment = if (provider != null && !currentStream.hasExternalDemuxedAudio) {
+            session.initialHlsAttachment
+        } else {
+            quietly { session.initialHlsAttachment?.subscription?.close() }
+            session.activeTapSubscription = null
+            null
+        }
         val tracker = HlsSegmentTracker()
 
+        var currentSourceScopeKey: String? = null
+        var standaloneScopeEpoch = 0L
+
         var tapIncompatibleExternalAudio =
-            tapAttachment?.initialBootstrap?.hasIncompatibleExternalAudio == true
+            currentStream.hasExternalDemuxedAudio ||
+                tapAttachment?.initialBootstrap?.hasIncompatibleExternalAudio == true
         var requireMasterMuxedProof = tapIncompatibleExternalAudio
         if (tapIncompatibleExternalAudio) {
             quietly { tapAttachment?.subscription?.close() }
             tapAttachment = null
+            session.activeTapSubscription = null
         } else if (tapAttachment != null) {
             val boot = tapAttachment.initialBootstrap
+            if (boot.sourceScopeKey.isNotEmpty()) {
+                currentSourceScopeKey = boot.sourceScopeKey
+            }
             tracker.cacheInitMap(boot.initMapCacheKey, boot.initMapBytes)
             tracker.recordPublishedSegmentPartSpecs(boot.publishedSegmentPartSpecs)
         }
@@ -990,9 +1103,17 @@ class LiveStreamRecorder private constructor(
                             requireMasterMuxedProof = true
                             quietly { tapAttachment?.subscription?.close() }
                             tapAttachment = null
+                            session.activeTapSubscription = null
                             break
                         }
                         resolvedIsFmp4 = ev.usesFmp4InitMap
+                    }
+
+                    is HlsTapEvent.SourceScopeChanged -> {
+                        if (ev.sourceScopeKey.isNotEmpty() && ev.sourceScopeKey != currentSourceScopeKey) {
+                            tracker.evictPublishedSpecsNotMatchingScope(ev.sourceScopeKey)
+                            currentSourceScopeKey = ev.sourceScopeKey
+                        }
                     }
 
                     is HlsTapEvent.InitSegment -> {
@@ -1001,7 +1122,13 @@ class LiveStreamRecorder private constructor(
                     }
 
                     is HlsTapEvent.PublishedSegmentPartSpecs -> {
-                        tracker.recordPublishedSegmentPartSpecs(ev.specs)
+                        for (spec in ev.specs) {
+                            if (spec.sourceScopeKey.isNotEmpty() && spec.sourceScopeKey != currentSourceScopeKey) {
+                                tracker.evictPublishedSpecsNotMatchingScope(spec.sourceScopeKey)
+                                currentSourceScopeKey = spec.sourceScopeKey
+                            }
+                            tracker.recordPublishedSegmentPartSpec(spec)
+                        }
                     }
 
                     is HlsTapEvent.MediaSegment -> {
@@ -1047,12 +1174,16 @@ class LiveStreamRecorder private constructor(
         session.currentFileName = fileName
         if (!session.stopRequested.get()) {
             val elapsedSec = ((recorderMonotonicMs() - session.startedMonoMs) / 1_000L).coerceAtLeast(0L)
-            _state.value = RecordingState.Recording(
-                fileName = fileName,
-                startedAtMs = session.startedAtMs,
-                bytesWritten = session.bytesWritten.get(),
-                durationSec = elapsedSec
-            )
+            synchronized(sessionLock) {
+                if (activeSession === session && !session.stopRequested.get()) {
+                    _state.value = RecordingState.Recording(
+                        fileName = fileName,
+                        startedAtMs = session.startedAtMs,
+                        bytesWritten = session.bytesWritten.get(),
+                        durationSec = elapsedSec
+                    )
+                }
+            }
         }
 
         val sink = createOutputSink(fileName = fileName, mimeType = mimeType)
@@ -1138,6 +1269,14 @@ class LiveStreamRecorder private constructor(
                     session.recordUnrecoverableGap("LL-HLS 分片 #$seq 缺失起始片段，录像可能不完整")
                 }
 
+                reason == StagedCommitReason.SERVER_EOF && !flush.isProvablyCompleteByManifest -> {
+                    session.recordUnrecoverableGap("直播结束时末尾 LL-HLS 分片未确认完整")
+                }
+
+                reason == StagedCommitReason.SOURCE_SCOPE_CHANGED && !flush.isProvablyCompleteByManifest -> {
+                    session.recordUnrecoverableGap("切换媒体源时 LL-HLS 分片 #$seq 未确认完整，可能缺失尾部")
+                }
+
                 (reason == StagedCommitReason.SEQUENCE_ROLLED_OVER ||
                     reason == StagedCommitReason.MEMORY_BUDGET_EVICTION) &&
                     !flush.isProvablyCompleteByManifest -> {
@@ -1197,11 +1336,31 @@ class LiveStreamRecorder private constructor(
             }
         }
 
+        fun transitionSourceScope(newScopeKey: String) {
+            if (newScopeKey.isEmpty()) return
+            val prevScope = currentSourceScopeKey
+            if (prevScope == newScopeKey) return
+            if (prevScope != null) {
+                val staleSeqs = tracker.stagedSequencesNotMatchingScope(newScopeKey)
+                for (staleSeq in staleSeqs) {
+                    commitStagedSequence(
+                        seq = staleSeq,
+                        reason = StagedCommitReason.SOURCE_SCOPE_CHANGED,
+                        allowNetworkInitFetch = !session.stopRequested.get()
+                    )
+                }
+                tracker.evictPublishedSpecsNotMatchingScope(newScopeKey)
+            }
+            currentSourceScopeKey = newScopeKey
+        }
+
         fun writeTappedSegment(seg: HlsTappedSegment) {
             if (seg.totalBytes <= 0) {
                 session.recordUnrecoverableGap("HLS 分片返回空响应体（0 字节）")
                 return
             }
+            val effectiveScopeKey = seg.sourceScopeKey.ifEmpty { "tap:${seg.sourceGeneration}" }
+            transitionSourceScope(effectiveScopeKey)
             val initKey = seg.initMapCacheKey
             val initRange = seg.initMapByteRange?.let {
                 HlsPlaylistParser.HlsByteRange(length = it.length, offset = it.offset)
@@ -1232,6 +1391,7 @@ class LiveStreamRecorder private constructor(
                         parentSequenceNumber = seqNum,
                         partIndex = partIdx,
                         dedupKey = dedupKey,
+                        sourceScopeKey = effectiveScopeKey,
                         durationSec = seg.durationSec,
                         targetDurationSec = seg.targetDurationSec,
                         initMapCacheKey = initKey,
@@ -1287,9 +1447,15 @@ class LiveStreamRecorder private constructor(
                         mediaPlaylistUrl = currentStream.url
                         quietly { tapAttachment?.subscription?.close() }
                         tapAttachment = null
+                        session.activeTapSubscription = null
                     } else {
                         lastTapActivityMonoMs = recorderMonotonicMs()
                     }
+                }
+
+                is HlsTapEvent.SourceScopeChanged -> {
+                    transitionSourceScope(ev.sourceScopeKey)
+                    lastTapActivityMonoMs = recorderMonotonicMs()
                 }
 
                 is HlsTapEvent.InitSegment -> {
@@ -1298,7 +1464,12 @@ class LiveStreamRecorder private constructor(
                 }
 
                 is HlsTapEvent.PublishedSegmentPartSpecs -> {
-                    tracker.recordPublishedSegmentPartSpecs(ev.specs)
+                    for (spec in ev.specs) {
+                        if (spec.sourceScopeKey.isNotEmpty()) {
+                            transitionSourceScope(spec.sourceScopeKey)
+                        }
+                        tracker.recordPublishedSegmentPartSpec(spec)
+                    }
                     lastTapActivityMonoMs = recorderMonotonicMs()
                 }
 
@@ -1339,6 +1510,7 @@ class LiveStreamRecorder private constructor(
                     sawDropEvent = true
                 }
                 if (!isFinalDrain ||
+                    ev is HlsTapEvent.SourceScopeChanged ||
                     ev is HlsTapEvent.InitSegment ||
                     ev is HlsTapEvent.PublishedSegmentPartSpecs ||
                     ev is HlsTapEvent.MediaSegment ||
@@ -1353,6 +1525,7 @@ class LiveStreamRecorder private constructor(
                 mediaPlaylistUrl = currentStream.url
                 quietly { tapAttachment?.subscription?.close() }
                 tapAttachment = null
+                session.activeTapSubscription = null
             }
             if (queue.consumeOverflowDropped()) {
                 AppLog.w(LOG_TAG, "HLS tap queue overflow drop: session=${session.sessionId}")
@@ -1385,17 +1558,24 @@ class LiveStreamRecorder private constructor(
                         provider.isActivelyStreamingForTap(session.room, currentStream)
 
                     if (!attached && activelyStreaming && !tapIncompatibleExternalAudio && !session.stopRequested.get()) {
-                        // Detach old listener first so no new callbacks arrive, then drain any racing events
-                        // from activeQueue before replacing tapQueue with freshQueue.
+                        // Detach old listener first (waits for all in-flight producer callbacks),
+                        // seal old queue atomically, then drain every buffered event before replacing tapQueue.
                         quietly { tapAttachment?.subscription?.close() }
                         tapAttachment = null
                         session.activeTapSubscription = null
+                        activeQueue.markClosed()
                         drainHlsTapQueue(activeQueue)
                         if (tapIncompatibleExternalAudio || session.stopRequested.get()) {
                             continue
                         }
 
-                        val freshQueue = HlsTapEventQueue()
+                        val freshQueue = HlsTapEventQueue(
+                            onLateEventAfterClose = {
+                                if (!session.stopRequested.get()) {
+                                    session.recordUnrecoverableGap("共享分流切换时存在迟到未落盘分片")
+                                }
+                            }
+                        )
                         val reattached = provider.attachHlsTap(session.room, currentStream, freshQueue)
                         if (reattached != null) {
                             session.currentHlsTapQueue = freshQueue
@@ -1403,14 +1583,23 @@ class LiveStreamRecorder private constructor(
                             tapQueue = freshQueue
                             tapAttachment = reattached
                             val rb = reattached.initialBootstrap
+                            if (rb.sourceScopeKey.isNotEmpty()) {
+                                transitionSourceScope(rb.sourceScopeKey)
+                            }
                             tracker.cacheInitMap(rb.initMapCacheKey, rb.initMapBytes)
-                            tracker.recordPublishedSegmentPartSpecs(rb.publishedSegmentPartSpecs)
+                            for (spec in rb.publishedSegmentPartSpecs) {
+                                if (spec.sourceScopeKey.isNotEmpty()) {
+                                    transitionSourceScope(spec.sourceScopeKey)
+                                }
+                                tracker.recordPublishedSegmentPartSpec(spec)
+                            }
                             if (rb.hasIncompatibleExternalAudio) {
                                 tapIncompatibleExternalAudio = true
                                 requireMasterMuxedProof = true
                                 mediaPlaylistUrl = currentStream.url
                                 quietly { reattached.subscription.close() }
                                 tapAttachment = null
+                                session.activeTapSubscription = null
                             } else {
                                 detachedSinceMonoMs = 0L
                                 lastTapActivityMonoMs = recorderMonotonicMs()
@@ -1450,6 +1639,7 @@ class LiveStreamRecorder private constructor(
                         if (ev != null) {
                             currentQueue.onEventConsumed(ev)
                             if (!session.stopRequested.get() ||
+                                ev is HlsTapEvent.SourceScopeChanged ||
                                 ev is HlsTapEvent.MediaSegment ||
                                 ev is HlsTapEvent.InitSegment ||
                                 ev is HlsTapEvent.PublishedSegmentPartSpecs ||
@@ -1475,11 +1665,14 @@ class LiveStreamRecorder private constructor(
 
                     if (!standaloneBridgeLogged) {
                         standaloneBridgeLogged = true
+                        standaloneScopeEpoch += 1L
                         AppLog.i(
                             LOG_TAG,
                             "Switching HLS recording to standalone playlist polling: session=${session.sessionId} attached=$nowAttached idleMs=$idleMs"
                         )
                     }
+                } else if (standaloneScopeEpoch == 0L) {
+                    standaloneScopeEpoch = 1L
                 }
 
                 // Standalone .m3u8 polling (used directly when tapProvider == null, or as pause/detach bridge)
@@ -1500,8 +1693,15 @@ class LiveStreamRecorder private constructor(
                         currentStream = renewed
                         activeHeaders = mergeStreamHeaders(renewed, emptyMap())
                         mediaPlaylistUrl = renewed.url
-                        requireMasterMuxedProof = tapIncompatibleExternalAudio
-                        flushAllStagedSequences(StagedCommitReason.SEQUENCE_ROLLED_OVER, allowNetworkInitFetch = !session.stopRequested.get())
+                        if (renewed.hasExternalDemuxedAudio) {
+                            tapIncompatibleExternalAudio = true
+                            quietly { tapAttachment?.subscription?.close() }
+                            tapAttachment = null
+                            session.activeTapSubscription = null
+                        }
+                        requireMasterMuxedProof = tapIncompatibleExternalAudio || renewed.hasExternalDemuxedAudio
+                        standaloneScopeEpoch += 1L
+                        flushAllStagedSequences(StagedCommitReason.SOURCE_SCOPE_CHANGED, allowNetworkInitFetch = !session.stopRequested.get())
                         tracker.resetSequenceTrackingKeepDedupKeys()
                     }
                 }
@@ -1532,8 +1732,15 @@ class LiveStreamRecorder private constructor(
                                 currentStream = renewed
                                 activeHeaders = mergeStreamHeaders(renewed, emptyMap())
                                 mediaPlaylistUrl = renewed.url
-                                requireMasterMuxedProof = tapIncompatibleExternalAudio
-                                flushAllStagedSequences(StagedCommitReason.SEQUENCE_ROLLED_OVER, allowNetworkInitFetch = !session.stopRequested.get())
+                                if (renewed.hasExternalDemuxedAudio) {
+                                    tapIncompatibleExternalAudio = true
+                                    quietly { tapAttachment?.subscription?.close() }
+                                    tapAttachment = null
+                                    session.activeTapSubscription = null
+                                }
+                                requireMasterMuxedProof = tapIncompatibleExternalAudio || renewed.hasExternalDemuxedAudio
+                                standaloneScopeEpoch += 1L
+                                flushAllStagedSequences(StagedCommitReason.SOURCE_SCOPE_CHANGED, allowNetworkInitFetch = !session.stopRequested.get())
                                 tracker.resetSequenceTrackingKeepDedupKeys()
                                 awaitSleepOrStop(session, 500L)
                                 continue
@@ -1544,6 +1751,12 @@ class LiveStreamRecorder private constructor(
                         continue
                     }
 
+                val standaloneScopeKey = buildStandaloneSourceScopeKey(standaloneScopeEpoch, mediaPlaylist.baseUrl)
+                transitionSourceScope(standaloneScopeKey)
+                tracker.recordPublishedSegmentPartSpecs(
+                    HlsStreamTapHub.extractPublishedSegmentPartSpecs(mediaPlaylist, standaloneScopeKey)
+                )
+
                 val playlistMaxSequence = maxOf(
                     mediaPlaylist.segments.lastOrNull()?.sequenceNumber ?: Long.MIN_VALUE,
                     mediaPlaylist.partSegments.lastOrNull()?.parentSequenceNumber ?: Long.MIN_VALUE
@@ -1551,7 +1764,7 @@ class LiveStreamRecorder private constructor(
                 if (playlistMaxSequence != Long.MIN_VALUE &&
                     tracker.wouldResetForMediaSequence(playlistMaxSequence)
                 ) {
-                    flushAllStagedSequences(StagedCommitReason.SEQUENCE_ROLLED_OVER, allowNetworkInitFetch = !session.stopRequested.get())
+                    flushAllStagedSequences(StagedCommitReason.SOURCE_SCOPE_CHANGED, allowNetworkInitFetch = !session.stopRequested.get())
                     tracker.handleMediaSequenceResetIfNeeded(playlistMaxSequence)
                 }
 
@@ -1700,6 +1913,7 @@ class LiveStreamRecorder private constructor(
                                     parentSequenceNumber = part.parentSequenceNumber,
                                     partIndex = part.partIndex,
                                     dedupKey = partKey,
+                                    sourceScopeKey = standaloneScopeKey,
                                     durationSec = part.durationSec,
                                     targetDurationSec = mediaPlaylist.targetDurationSec,
                                     initMapCacheKey = initMap?.cacheKey,
@@ -1724,7 +1938,7 @@ class LiveStreamRecorder private constructor(
                             } else if (mediaPlaylist.isEndList) {
                                 commitStagedSequence(
                                     seq,
-                                    StagedCommitReason.FINAL_STOP_OR_EOF,
+                                    if (session.stopRequested.get()) StagedCommitReason.USER_STOP else StagedCommitReason.SERVER_EOF,
                                     allowNetworkInitFetch = !session.stopRequested.get()
                                 )
                             }
@@ -1751,14 +1965,20 @@ class LiveStreamRecorder private constructor(
                 }
             }
         } finally {
-            // Detach listener first so no new tap events arrive during final drain, then drain
-            // all remaining buffered events & staged parts before finalizing the output sink.
+            // Detach listener first (waits for in-flight producer callbacks), seal the queue,
+            // then drain all remaining buffered events & staged parts before finalizing the sink.
             quietly { tapAttachment?.subscription?.close() }
+            tapQueue?.markClosed()
             if (session.sinkWriteError == null) {
                 try {
                     tapQueue?.let { drainHlsTapQueue(it, isFinalDrain = true) }
+                    val finalReason = if (session.stopRequested.get()) {
+                        StagedCommitReason.USER_STOP
+                    } else {
+                        StagedCommitReason.SERVER_EOF
+                    }
                     flushAllStagedSequences(
-                        reason = StagedCommitReason.FINAL_STOP_OR_EOF,
+                        reason = finalReason,
                         allowNetworkInitFetch = false
                     )
                 } catch (t: Throwable) {
@@ -1788,8 +2008,10 @@ class LiveStreamRecorder private constructor(
 
     private enum class StagedCommitReason {
         SEQUENCE_ROLLED_OVER,
+        SOURCE_SCOPE_CHANGED,
         MEMORY_BUDGET_EVICTION,
-        FINAL_STOP_OR_EOF
+        USER_STOP,
+        SERVER_EOF
     }
 
     private data class ResolvedMediaPlaylist(
@@ -1942,8 +2164,11 @@ class LiveStreamRecorder private constructor(
     ) {
         if (session.stopRequested.get()) return
         if (byteRange != null) {
-            if (byteRange.offset < 0L || byteRange.length <= 0L) {
-                throw IOException("Invalid HLS byte-range (${byteRange.offset}, ${byteRange.length})")
+            if (byteRange.offset < 0L ||
+                byteRange.length <= 0L ||
+                byteRange.offset > Long.MAX_VALUE - (byteRange.length - 1L)
+            ) {
+                throw IOException("Invalid or overflowing HLS byte-range (${byteRange.offset}, ${byteRange.length})")
             }
             if (byteRange.length > maxBytes.toLong()) {
                 throw IOException("HLS byte-range exceeds $maxBytes byte cap (${byteRange.length})")
@@ -2024,8 +2249,13 @@ class LiveStreamRecorder private constructor(
                                     "Unsupported Content-Encoding '$contentEncoding' on HTTP 200 byte-range fallback"
                                 )
                             }
+                            if (byteRange.offset > Long.MAX_VALUE - byteRange.length) {
+                                throw IOException(
+                                    "HTTP 200 full-resource fallback byte-range overflow (${byteRange.offset}, ${byteRange.length})"
+                                )
+                            }
                             val requiredEnd = byteRange.offset + byteRange.length
-                            if (requiredEnd < byteRange.offset || requiredEnd > maxBytes.toLong()) {
+                            if (requiredEnd > maxBytes.toLong()) {
                                 throw IOException(
                                     "HTTP 200 full-resource fallback exceeds $maxBytes byte cap ($requiredEnd)"
                                 )
@@ -2264,12 +2494,16 @@ class LiveStreamRecorder private constructor(
                     warning = warningMsg
                 )
                 session.savedItem = item
-                lastCompletedSessionId = session.sessionId
-                _state.value = RecordingState.Saved(
-                    item = item,
-                    isPartial = isPartial,
-                    warning = warningMsg
-                )
+                synchronized(sessionLock) {
+                    if (activeSession === session) {
+                        lastCompletedSessionId = session.sessionId
+                        _state.value = RecordingState.Saved(
+                            item = item,
+                            isPartial = isPartial,
+                            warning = warningMsg
+                        )
+                    }
+                }
                 AppLog.i(
                     LOG_TAG,
                     "Recording saved: session=${session.sessionId} file=${sink.fileName} bytes=$totalBytes mediaBytes=$committedMedia durationSec=$durationSec partial=$isPartial"
@@ -2285,21 +2519,38 @@ class LiveStreamRecorder private constructor(
                     session.unrecoverableGapCount.get() > 0L -> "录制过程中分片丢失，未能写入有效视频数据"
                     else -> null
                 }
+                synchronized(sessionLock) {
+                    if (activeSession === session) {
+                        if (!reason.isNullOrBlank()) {
+                            lastCompletedSessionId = session.sessionId
+                            _state.value = RecordingState.Failed(reason)
+                        } else {
+                            lastCompletedSessionId = null
+                            _state.value = RecordingState.Idle
+                        }
+                    }
+                }
                 if (!reason.isNullOrBlank()) {
-                    lastCompletedSessionId = session.sessionId
-                    _state.value = RecordingState.Failed(reason)
                     AppLog.w(
                         LOG_TAG,
                         "Recording failed: session=${session.sessionId} reason=${LogSanitizer.sanitize(reason)}"
                     )
-                } else {
-                    lastCompletedSessionId = null
-                    _state.value = RecordingState.Idle
                 }
             }
         } finally {
-            if (activeSession === session) {
-                activeSession = null
+            // Release heavy I/O references while retaining lightweight sessionId / savedItem / doneLatch
+            // in recentSessionsById so delayed stopRecording(expectedSessionId) can safely resolve.
+            session.sink = null
+            session.countingStream = null
+            session.currentFlvTapQueue = null
+            session.currentHlsTapQueue = null
+            session.activeTapSubscription = null
+            session.initialFlvAttachment = null
+            session.initialHlsAttachment = null
+            synchronized(sessionLock) {
+                if (activeSession === session) {
+                    activeSession = null
+                }
             }
             session.doneLatch.countDown()
         }
@@ -2494,9 +2745,9 @@ class LiveStreamRecorder private constructor(
         val startedMonoMs: Long = recorderMonotonicMs(),
         val sessionId: String = UUID.randomUUID().toString(),
         initialFlvTapQueue: FlvTapEventQueue? = null,
-        val initialFlvAttachment: FlvTapAttachment? = null,
+        @Volatile var initialFlvAttachment: FlvTapAttachment? = null,
         initialHlsTapQueue: HlsTapEventQueue? = null,
-        val initialHlsAttachment: HlsTapAttachment? = null
+        @Volatile var initialHlsAttachment: HlsTapAttachment? = null
     ) {
         @Volatile
         var currentFileName: String = initialFileName
@@ -2649,25 +2900,11 @@ class LiveStreamRecorder private constructor(
             headerValue: String,
             expectedOffset: Long,
             expectedLength: Long
-        ): Boolean {
-            val trimmed = headerValue.trim()
-            if (!trimmed.startsWith("bytes ", ignoreCase = true)) return false
-            val body = trimmed.substring(6).trim()
-            val slashIdx = body.indexOf('/')
-            if (slashIdx <= 0 || slashIdx >= body.length - 1) return false
-            val rangePart = body.substring(0, slashIdx).trim()
-            val totalPart = body.substring(slashIdx + 1).trim()
-            val dashIdx = rangePart.indexOf('-')
-            if (dashIdx <= 0 || dashIdx >= rangePart.length - 1) return false
-            val start = rangePart.substring(0, dashIdx).trim().toLongOrNull() ?: return false
-            val end = rangePart.substring(dashIdx + 1).trim().toLongOrNull() ?: return false
-            if (start != expectedOffset || end != expectedOffset + expectedLength - 1L) return false
-            if (totalPart != "*") {
-                val total = totalPart.toLongOrNull() ?: return false
-                if (total <= end) return false
-            }
-            return true
-        }
+        ): Boolean = HlsPlaylistParser.validateByteContentRange(
+            header = headerValue,
+            expectedOffset = expectedOffset,
+            expectedLength = expectedLength
+        )
 
         private inline fun quietly(block: () -> Unit) {
             try {
@@ -2676,11 +2913,11 @@ class LiveStreamRecorder private constructor(
             }
         }
         const val RECORDING_SUBDIR = "PureStream"
+        private const val MAX_RECENT_SESSIONS = 8
         private const val FLUSH_BYTE_INTERVAL = 512 * 1024L
         private const val FLUSH_TIME_INTERVAL_MS = 1_000L
         private const val MAX_RECORDER_RENEW_FAILURES = 5
         internal const val RECENT_HLS_SEGMENT_DEDUP_CAPACITY = 16
-        private val SEGMENT_ID_QUERY_KEYS = listOf("seq", "segment", "part", "num", "index")
         internal const val RECORDER_PROACTIVE_RENEW_LEAD_MS = 15_000L
         internal const val DOUYU_RECORDER_PROACTIVE_SWITCH_MS = 282_000L
         internal const val RECORDER_MIN_SEGMENT_BEFORE_PREFETCH_MS = 30_000L
@@ -2688,6 +2925,15 @@ class LiveStreamRecorder private constructor(
         internal const val HLS_PAUSE_FALLBACK_IDLE_MS = 2_500L
         internal const val HLS_FORMAT_RESOLVE_WAIT_MS = 2_000L
         internal const val TAP_DETACH_FALLBACK_GRACE_MS = 200L
+
+        internal fun buildStandaloneSourceScopeKey(epoch: Long, mediaPlaylistUrl: String): String {
+            val normalized = HlsPlaylistParser.normalizePlaylistScopeUrl(mediaPlaylistUrl)
+            return if (normalized.isNotEmpty()) {
+                "standalone:$epoch:$normalized"
+            } else {
+                "standalone:$epoch"
+            }
+        }
 
         internal fun normalizeHlsSegmentDedupKey(segment: HlsPlaylistParser.HlsMediaSegment): String =
             normalizeHlsRawUrlAndRangeDedupKey(
@@ -2700,26 +2946,11 @@ class LiveStreamRecorder private constructor(
             rawUrl: String,
             rangeOffset: Long?,
             rangeLength: Long?
-        ): String {
-            val trimmed = rawUrl.trim()
-            val parsed = trimmed.toHttpUrlOrNull()
-            val basePath = if (parsed != null) {
-                val segQueryPart = SEGMENT_ID_QUERY_KEYS.mapNotNull { key ->
-                    parsed.queryParameter(key)?.takeIf { it.isNotEmpty() }?.let { "$key=$it" }
-                }.joinToString("&")
-                if (segQueryPart.isNotEmpty()) "${parsed.encodedPath}?$segQueryPart" else parsed.encodedPath
-            } else {
-                val withoutQuery = trimmed.substringBefore('?').substringBefore('#')
-                val schemeEnd = withoutQuery.indexOf("://")
-                val pathStart = if (schemeEnd >= 0) withoutQuery.indexOf('/', schemeEnd + 3) else -1
-                if (pathStart >= 0) withoutQuery.substring(pathStart) else withoutQuery
-            }
-            return if (rangeOffset != null && rangeLength != null) {
-                "$basePath#$rangeOffset:$rangeLength"
-            } else {
-                basePath
-            }
-        }
+        ): String = HlsPlaylistParser.normalizeSegmentDedupKey(
+            rawUrl = rawUrl,
+            rangeOffset = rangeOffset,
+            rangeLength = rangeLength
+        )
 
         internal fun computeRecorderProactiveTriggerAtMs(
             stream: PlayableStream,

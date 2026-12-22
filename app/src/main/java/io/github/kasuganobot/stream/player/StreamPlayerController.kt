@@ -69,7 +69,10 @@ import io.github.kasuganobot.stream.player.diagnostics.PlaybackMonitor
 import io.github.kasuganobot.stream.player.diagnostics.StreamTotals
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.Condition
+import java.util.concurrent.locks.ReentrantLock
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -265,6 +268,7 @@ class StreamPlayerController internal constructor(
     private val tapLock = Any()
     @Volatile
     private var activeFlvTapListener: FlvStreamTapListener? = null
+    private var activeFlvTapRegistration: FlvTapListenerRegistration? = null
     private var activeFlvTapSubscription: FlvTapSubscriptionHandle? = null
     private var activeFlvSplicer: FlvTagSplicer? = null
     private var activeFlvSourceGeneration: Long = 0L
@@ -2710,10 +2714,72 @@ class StreamPlayerController internal constructor(
         }
     }
 
-    private inner class FlvTapSubscriptionHandle(
+    private class FlvTapListenerRegistration(
         val listener: FlvStreamTapListener
+    ) {
+        val closed = AtomicBoolean(false)
+        val inFlightCount = AtomicInteger(0)
+        private val drainLock = ReentrantLock()
+        private val drainedCondition: Condition = drainLock.newCondition()
+
+        fun awaitInFlightCallbacks() {
+            if ((flvTapCallbackDepth.get() ?: 0) > 0) return
+            if (inFlightCount.get() == 0) return
+            var interrupted = false
+            drainLock.lock()
+            try {
+                while (inFlightCount.get() > 0) {
+                    try {
+                        drainedCondition.await()
+                    } catch (_: InterruptedException) {
+                        interrupted = true
+                    }
+                }
+            } finally {
+                drainLock.unlock()
+            }
+            if (interrupted) {
+                Thread.currentThread().interrupt()
+            }
+        }
+
+        fun onCallbackFinished() {
+            if (inFlightCount.decrementAndGet() == 0) {
+                drainLock.lock()
+                try {
+                    drainedCondition.signalAll()
+                } finally {
+                    drainLock.unlock()
+                }
+            }
+        }
+    }
+
+    private inline fun dispatchFlvWithBarrier(
+        reg: FlvTapListenerRegistration,
+        block: (FlvStreamTapListener) -> Unit
+    ) {
+        val prevDepth = flvTapCallbackDepth.get() ?: 0
+        flvTapCallbackDepth.set(prevDepth + 1)
+        try {
+            block(reg.listener)
+        } finally {
+            if (prevDepth == 0) {
+                flvTapCallbackDepth.remove()
+            } else {
+                flvTapCallbackDepth.set(prevDepth)
+            }
+            reg.onCallbackFinished()
+        }
+    }
+
+    private inner class FlvTapSubscriptionHandle(
+        val registration: FlvTapListenerRegistration
     ) : LiveStreamTapSubscription {
         private val attached = AtomicBoolean(true)
+
+        val listener: FlvStreamTapListener
+            get() = registration.listener
 
         override val isAttached: Boolean
             get() = attached.get()
@@ -2722,12 +2788,17 @@ class StreamPlayerController internal constructor(
 
         override fun close() {
             if (!markDetached()) return
+            var detachedReg: FlvTapListenerRegistration? = null
             synchronized(tapLock) {
                 if (activeFlvTapSubscription === this) {
                     activeFlvTapSubscription = null
+                    detachedReg = activeFlvTapRegistration
+                    activeFlvTapRegistration = null
                     activeFlvTapListener = null
+                    detachedReg?.closed?.set(true)
                 }
             }
+            detachedReg?.awaitInFlightCallbacks()
         }
     }
 
@@ -2743,12 +2814,16 @@ class StreamPlayerController internal constructor(
 
         override fun close() {
             if (!markDetached()) return
+            val detachedHlsReg: HlsStreamTapHub.ListenerRegistration?
             synchronized(tapLock) {
                 if (activeHlsTapSubscription === this) {
                     activeHlsTapSubscription = null
-                    hlsTapHub.detachListener(listener)
+                    detachedHlsReg = hlsTapHub.beginDetachListener(listener)
+                } else {
+                    detachedHlsReg = null
                 }
             }
+            detachedHlsReg?.awaitInFlightCallbacks()
         }
     }
 
@@ -2781,7 +2856,9 @@ class StreamPlayerController internal constructor(
     ): FlvTapAttachment? {
         if (released || isHlsStream(stream)) return null
         var replacedFlv: FlvStreamTapListener? = null
+        var replacedFlvReg: FlvTapListenerRegistration? = null
         var replacedHls: HlsStreamTapListener? = null
+        var replacedHlsReg: HlsStreamTapHub.ListenerRegistration? = null
         val attachment: FlvTapAttachment?
         synchronized(tapLock) {
             val current = _currentStream.value
@@ -2795,6 +2872,8 @@ class StreamPlayerController internal constructor(
             }
             activeFlvTapSubscription?.let { prev ->
                 activeFlvTapSubscription = null
+                replacedFlvReg = activeFlvTapRegistration?.also { it.closed.set(true) }
+                activeFlvTapRegistration = null
                 activeFlvTapListener = null
                 if (prev.markDetached()) {
                     replacedFlv = prev.listener
@@ -2802,7 +2881,7 @@ class StreamPlayerController internal constructor(
             }
             activeHlsTapSubscription?.let { prev ->
                 activeHlsTapSubscription = null
-                hlsTapHub.detachListener(prev.listener)
+                replacedHlsReg = hlsTapHub.beginDetachListener(prev.listener)
                 if (prev.markDetached()) {
                     replacedHls = prev.listener
                 }
@@ -2812,7 +2891,9 @@ class StreamPlayerController internal constructor(
             // Dekker store-before-load ordering: publish activeFlvTapListener BEFORE taking
             // snapshotBootstrap so concurrent Segment-0 header / codec sequence-header commits
             // on ExoPlayer's Loader thread can never slip between snapshot and listener publish!
-            val sub = FlvTapSubscriptionHandle(listener)
+            val reg = FlvTapListenerRegistration(listener)
+            val sub = FlvTapSubscriptionHandle(reg)
+            activeFlvTapRegistration = reg
             activeFlvTapSubscription = sub
             activeFlvTapListener = listener
             val splicer = activeFlvSplicer?.takeIf { activeFlvSourceGeneration == sourceGen }
@@ -2831,6 +2912,8 @@ class StreamPlayerController internal constructor(
                 initialBootstrap = bootstrap
             )
         }
+        replacedFlvReg?.awaitInFlightCallbacks()
+        replacedHlsReg?.awaitInFlightCallbacks()
         replacedFlv?.onTapDetached(REASON_TAP_DETACHED_REPLACED)
         replacedHls?.onTapDetached(REASON_TAP_DETACHED_REPLACED)
         return attachment
@@ -2843,7 +2926,10 @@ class StreamPlayerController internal constructor(
     ): HlsTapAttachment? {
         if (released || !isHlsStream(stream)) return null
         var replacedFlv: FlvStreamTapListener? = null
+        var replacedFlvReg: FlvTapListenerRegistration? = null
         var replacedHls: HlsStreamTapListener? = null
+        var replacedHlsReg: HlsStreamTapHub.ListenerRegistration? = null
+        var hubReplacedReg: HlsStreamTapHub.ListenerRegistration? = null
         val attachment: HlsTapAttachment?
         synchronized(tapLock) {
             val current = _currentStream.value
@@ -2857,6 +2943,8 @@ class StreamPlayerController internal constructor(
             }
             activeFlvTapSubscription?.let { prev ->
                 activeFlvTapSubscription = null
+                replacedFlvReg = activeFlvTapRegistration?.also { it.closed.set(true) }
+                activeFlvTapRegistration = null
                 activeFlvTapListener = null
                 if (prev.markDetached()) {
                     replacedFlv = prev.listener
@@ -2864,14 +2952,15 @@ class StreamPlayerController internal constructor(
             }
             activeHlsTapSubscription?.let { prev ->
                 activeHlsTapSubscription = null
-                hlsTapHub.detachListener(prev.listener)
+                replacedHlsReg = hlsTapHub.beginDetachListener(prev.listener)
                 if (prev.markDetached()) {
                     replacedHls = prev.listener
                 }
             }
 
             val sourceGen = mediaSourceGeneration.get()
-            val bootstrap = hlsTapHub.attachListener(listener, fallbackSourceGeneration = sourceGen)
+            val (bootstrap, prevHubReg) = hlsTapHub.attachListenerNoWait(listener, fallbackSourceGeneration = sourceGen)
+            hubReplacedReg = prevHubReg
             val sub = HlsTapSubscriptionHandle(listener)
             activeHlsTapSubscription = sub
             attachment = HlsTapAttachment(
@@ -2879,6 +2968,9 @@ class StreamPlayerController internal constructor(
                 initialBootstrap = bootstrap
             )
         }
+        replacedFlvReg?.awaitInFlightCallbacks()
+        replacedHlsReg?.awaitInFlightCallbacks()
+        hubReplacedReg?.awaitInFlightCallbacks()
         replacedFlv?.onTapDetached(REASON_TAP_DETACHED_REPLACED)
         replacedHls?.onTapDetached(REASON_TAP_DETACHED_REPLACED)
         return attachment
@@ -2886,10 +2978,14 @@ class StreamPlayerController internal constructor(
 
     private fun detachActiveTap(reason: String, clearHlsCache: Boolean) {
         var flvToNotify: FlvStreamTapListener? = null
+        var flvRegToAwait: FlvTapListenerRegistration? = null
         var hlsToNotify: HlsStreamTapListener? = null
+        var hlsRegToAwait: HlsStreamTapHub.ListenerRegistration? = null
         synchronized(tapLock) {
             val flvSub = activeFlvTapSubscription
             activeFlvTapSubscription = null
+            flvRegToAwait = activeFlvTapRegistration?.also { it.closed.set(true) }
+            activeFlvTapRegistration = null
             activeFlvTapListener = null
             if (flvSub != null && flvSub.markDetached()) {
                 flvToNotify = flvSub.listener
@@ -2901,43 +2997,56 @@ class StreamPlayerController internal constructor(
                 mediaSourceGeneration.incrementAndGet()
                 activeFlvSplicer = null
                 activeFlvSourceGeneration = 0L
-                hlsTapHub.clear(detachActiveListener = true)
+                hlsRegToAwait = hlsTapHub.clearNoWait(detachActiveListener = true)
             } else if (hlsSub != null) {
-                hlsTapHub.detachListener(hlsSub.listener)
+                hlsRegToAwait = hlsTapHub.beginDetachListener(hlsSub.listener)
             }
             if (hlsSub != null && hlsSub.markDetached()) {
                 hlsToNotify = hlsSub.listener
             }
         }
+        flvRegToAwait?.awaitInFlightCallbacks()
+        hlsRegToAwait?.awaitInFlightCallbacks()
         flvToNotify?.onTapDetached(reason)
         hlsToNotify?.onTapDetached(reason)
     }
 
     internal fun onFlvSplicerReady(sourceGen: Long, splicer: FlvTagSplicer) {
         if (released || activeCandidateIsHls || mediaSourceGeneration.get() != sourceGen) return
-        var notifyListener: FlvStreamTapListener? = null
+        var notifyReg: FlvTapListenerRegistration? = null
         var bootstrap: FlvTapBootstrap? = null
         synchronized(tapLock) {
             if (released || activeCandidateIsHls || mediaSourceGeneration.get() != sourceGen) return
             activeFlvSplicer = splicer
             activeFlvSourceGeneration = sourceGen
-            val listener = activeFlvTapSubscription?.listener
-            if (listener != null) {
-                notifyListener = listener
+            val reg = activeFlvTapRegistration
+            if (reg != null && !reg.closed.get()) {
                 bootstrap = splicer.snapshotBootstrap(sourceGen)
+                reg.inFlightCount.incrementAndGet()
+                notifyReg = reg
             }
         }
-        val listener = notifyListener
-        val boot = bootstrap
-        if (listener != null && boot != null && activeFlvTapListener === listener) {
+        val reg = notifyReg ?: return
+        val boot = bootstrap ?: return
+        dispatchFlvWithBarrier(reg) { listener ->
             listener.onSourceReset(boot)
         }
     }
 
     private fun onFlvHeaderFromSplicer(sourceGen: Long, headerBytes: ByteArray) {
-        val listener = activeFlvTapListener ?: return
+        if (activeFlvTapListener == null) return
         if (released || activeCandidateIsHls || mediaSourceGeneration.get() != sourceGen) return
-        listener.onFlvHeader(sourceGen, headerBytes)
+        val reg: FlvTapListenerRegistration
+        synchronized(tapLock) {
+            if (released || activeCandidateIsHls || mediaSourceGeneration.get() != sourceGen) return
+            val active = activeFlvTapRegistration ?: return
+            if (active.closed.get()) return
+            active.inFlightCount.incrementAndGet()
+            reg = active
+        }
+        dispatchFlvWithBarrier(reg) { listener ->
+            listener.onFlvHeader(sourceGen, headerBytes)
+        }
     }
 
     private fun onFlvTagFromSplicer(
@@ -2951,17 +3060,29 @@ class StreamPlayerController internal constructor(
         isKeyframe: Boolean,
         isSequenceHeader: Boolean
     ) {
-        val listener = activeFlvTapListener ?: return
+        if (activeFlvTapListener == null) return
         if (released || activeCandidateIsHls || mediaSourceGeneration.get() != sourceGen) return
-        listener.onFlvTag(
-            sourceGeneration = sourceGen,
-            raw = buffer.copyOfRange(offset, offset + length),
-            type = type,
-            timestampMs = timestampMs,
-            ptsMs = ptsMs,
-            isKeyframe = isKeyframe,
-            isSequenceHeader = isSequenceHeader
-        )
+        val reg: FlvTapListenerRegistration
+        val copiedRaw: ByteArray
+        synchronized(tapLock) {
+            if (released || activeCandidateIsHls || mediaSourceGeneration.get() != sourceGen) return
+            val active = activeFlvTapRegistration ?: return
+            if (active.closed.get()) return
+            copiedRaw = buffer.copyOfRange(offset, offset + length)
+            active.inFlightCount.incrementAndGet()
+            reg = active
+        }
+        dispatchFlvWithBarrier(reg) { listener ->
+            listener.onFlvTag(
+                sourceGeneration = sourceGen,
+                raw = copiedRaw,
+                type = type,
+                timestampMs = timestampMs,
+                ptsMs = ptsMs,
+                isKeyframe = isKeyframe,
+                isSequenceHeader = isSequenceHeader
+            )
+        }
     }
 
     internal fun buildHlsDataSourceFactory(
@@ -3130,7 +3251,12 @@ class StreamPlayerController internal constructor(
                 activeFlvSplicer = null
                 activeFlvSourceGeneration = 0L
             }
-            hlsTapHub.advanceSourceGeneration(sourceGen)
+            val initialDemuxedAudio = candidate.hasExternalDemuxedAudio ||
+                (candidate.url == baseStream.url.trim() && baseStream.hasExternalDemuxedAudio)
+            hlsTapHub.advanceSourceGeneration(
+                sourceGeneration = sourceGen,
+                initialIncompatibleExternalAudio = initialDemuxedAudio
+            )
             scheduleHlsProactiveRenewalIfNeeded(baseStream)
         } else {
             synchronized(tapLock) {
@@ -3526,6 +3652,7 @@ class StreamPlayerController internal constructor(
     }
 
     companion object {
+        private val flvTapCallbackDepth = ThreadLocal<Int>()
         private const val MAX_CONTROLLER_RENEW_ATTEMPTS = 2
         internal const val MAX_EOF_RENEW_RETRIES = 2
         private const val DEFAULT_EOF_ERROR_MESSAGE = "直播流已中断，请点击重试或切换线路"
@@ -3769,7 +3896,8 @@ class StreamPlayerController internal constructor(
                         line = stream.currentLine,
                         url = primaryUrl,
                         format = stream.format,
-                        headers = mergeHeaders(emptyMap())
+                        headers = mergeHeaders(emptyMap()),
+                        hasExternalDemuxedAudio = stream.hasExternalDemuxedAudio
                     )
                 )
             }

@@ -4,6 +4,7 @@ import android.net.Uri
 import androidx.media3.common.C
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.TransferListener
 import com.sun.net.httpserver.HttpServer
 import io.github.kasuganobot.stream.core.media.HlsPlaylistParser
@@ -17,6 +18,7 @@ import io.github.kasuganobot.stream.core.model.StreamLine
 import io.github.kasuganobot.stream.core.model.StreamQuality
 import io.github.kasuganobot.stream.core.platform.FlvStreamTapListener
 import io.github.kasuganobot.stream.core.platform.FlvTapAttachment
+import io.github.kasuganobot.stream.core.platform.HlsPublishedSegmentPartSpec
 import io.github.kasuganobot.stream.core.platform.HlsStreamTapListener
 import io.github.kasuganobot.stream.core.platform.HlsTapAttachment
 import io.github.kasuganobot.stream.core.platform.HlsTappedSegment
@@ -55,6 +57,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 class RecorderIssue1RegressionTest {
 
@@ -1816,6 +1819,867 @@ class RecorderIssue1RegressionTest {
         )
         assertTrue((state as RecordingState.Failed).reason.contains("分离音轨"))
         assertEquals("Must NEVER download mute video segments", 0, segmentRequests.get())
+    }
+
+    // =========================================================================
+    // Round 3 Audit Regression Tests (Codex Round 2 Findings #2, #5, #6, #7, #8)
+    // =========================================================================
+
+    @Test
+    fun round3_finding2_crossSourceGenerationAndPlaylistProofNeverValidatesEarlierStagedParts() {
+        // Case A: Source A (gen 1) stages seq 100 parts A0|A1, then switches generation to Source B (gen 2)
+        // which publishes Source B's proof for seq 100 and next segment seq 101 BNEXT -> MUST mark isPartial = true!
+        val hub = HlsStreamTapHub()
+        val sourceABase = "https://cdn-a.example.com/live"
+        val sourceBBase = "https://cdn-b.example.com/live"
+        val playlistA = """
+            #EXTM3U
+            #EXT-X-VERSION:9
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:100
+            #EXT-X-MAP:URI="init.mp4"
+            #EXT-X-PART:DURATION=1.0,URI="seg100.p0.m4s",INDEPENDENT=YES
+            #EXT-X-PART:DURATION=1.0,URI="seg100.p1.m4s"
+        """.trimIndent()
+        val playlistB = """
+            #EXTM3U
+            #EXT-X-VERSION:9
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:100
+            #EXT-X-MAP:URI="init.mp4"
+            #EXT-X-PART:DURATION=1.0,URI="seg100.p0.m4s",INDEPENDENT=YES
+            #EXT-X-PART:DURATION=1.0,URI="seg100.p1.m4s"
+            #EXTINF:2.0,
+            seg100.m4s
+            #EXTINF:2.0,
+            seg101.m4s
+        """.trimIndent()
+
+        val resources = Collections.synchronizedMap(HashMap<String, ByteArray>()).apply {
+            put("$sourceABase/index.m3u8", playlistA.toByteArray())
+            put("$sourceABase/init.mp4", "INIT_A|".toByteArray())
+            put("$sourceABase/seg100.p0.m4s", "A0|".toByteArray())
+            put("$sourceABase/seg100.p1.m4s", "A1|".toByteArray())
+            put("$sourceBBase/index.m3u8", playlistB.toByteArray())
+            put("$sourceBBase/init.mp4", "INIT_B|".toByteArray())
+            put("$sourceBBase/seg101.m4s", "BNEXT".toByteArray())
+        }
+
+        val teeFactoryGen1 = TeeingHlsDataSource.Factory(
+            delegateFactory = InMemoryHlsDataSourceFactory(resources),
+            hub = hub,
+            sourceGeneration = 1L
+        )
+        simulatePlayerReadToEof(teeFactoryGen1.createDataSource(), "$sourceABase/index.m3u8")
+        simulatePlayerReadToEof(teeFactoryGen1.createDataSource(), "$sourceABase/init.mp4")
+
+        val provider = object : LiveStreamTapProvider {
+            override fun isActivelyStreamingForTap(room: LiveRoom, stream: PlayableStream): Boolean = true
+            override fun attachFlvTap(room: LiveRoom, stream: PlayableStream, listener: FlvStreamTapListener): FlvTapAttachment? = null
+            override fun attachHlsTap(room: LiveRoom, stream: PlayableStream, listener: HlsStreamTapListener): HlsTapAttachment {
+                val boot = hub.attachListener(listener, fallbackSourceGeneration = 1L)
+                return HlsTapAttachment(SimpleSubscription { hub.detachListener(listener) }, boot)
+            }
+        }
+
+        var writtenFileA: File? = null
+        val recorderA = LiveStreamRecorder(
+            callFactory = fakeCallFactory { req -> errorResponse(req, 500) },
+            sinkFactory = createTempSinkFactory { writtenFileA = it },
+            tapProvider = provider
+        )
+        val (room, stream) = sampleHlsRoomAndStream("$sourceABase/index.m3u8")
+        recorderA.startRecording(room, stream)
+
+        // Source A stages seq 100 A0|A1 (unproved by Source A)
+        simulatePlayerReadToEof(teeFactoryGen1.createDataSource(), "$sourceABase/seg100.p0.m4s")
+        simulatePlayerReadToEof(teeFactoryGen1.createDataSource(), "$sourceABase/seg100.p1.m4s")
+        Thread.sleep(80L)
+
+        // Source switches generation to Source B (gen 2), which publishes proof for seq 100 + seg101 BNEXT
+        hub.advanceSourceGeneration(2L)
+        val teeFactoryGen2 = TeeingHlsDataSource.Factory(
+            delegateFactory = InMemoryHlsDataSourceFactory(resources),
+            hub = hub,
+            sourceGeneration = 2L
+        )
+        simulatePlayerReadToEof(teeFactoryGen2.createDataSource(), "$sourceBBase/index.m3u8")
+        simulatePlayerReadToEof(teeFactoryGen2.createDataSource(), "$sourceBBase/init.mp4")
+        simulatePlayerReadToEof(teeFactoryGen2.createDataSource(), "$sourceBBase/seg101.m4s")
+
+        val expectedA = "INIT_A|A0|A1|INIT_B|BNEXT"
+        awaitCondition(timeoutMs = 2_500L) { recorderA.activeBytesWritten >= expectedA.length.toLong() }
+        val stopIdA = recorderA.prepareStop()
+        val savedA = recorderA.stopRecording(stopIdA)
+
+        assertNotNull(savedA)
+        val stateA = recorderA.state.value as RecordingState.Saved
+        assertEquals(expectedA, writtenFileA!!.readText())
+        assertTrue(
+            "Source B's proof for seq 100 MUST NOT validate Source A's staged parts across generation switch",
+            stateA.isPartial && savedA!!.isPartial
+        )
+        assertFalse("Partial save after cross-source switch must have non-blank warning", stateA.warning.isNullOrBlank())
+
+        // Case B: Same generation (gen 1), ABR media playlist switch (1080p.m3u8 -> 720p.m3u8)
+        val hubAbr = HlsStreamTapHub()
+        val abrBase = "https://cdn-abr.example.com/live"
+        val playlist1080 = """
+            #EXTM3U
+            #EXT-X-VERSION:9
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:100
+            #EXT-X-PART:DURATION=1.0,URI="1080p_100_p0.ts",INDEPENDENT=YES
+            #EXT-X-PART:DURATION=1.0,URI="1080p_100_p1.ts"
+        """.trimIndent()
+        val playlist720 = """
+            #EXTM3U
+            #EXT-X-VERSION:9
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:100
+            #EXT-X-PART:DURATION=1.0,URI="720p_100_p0.ts",INDEPENDENT=YES
+            #EXT-X-PART:DURATION=1.0,URI="720p_100_p1.ts"
+            #EXTINF:2.0,
+            720p_100.ts
+            #EXTINF:2.0,
+            720p_101.ts
+        """.trimIndent()
+        val abrResources = mapOf(
+            "$abrBase/1080p.m3u8" to playlist1080.toByteArray(),
+            "$abrBase/1080p_100_p0.ts" to "H0|".toByteArray(),
+            "$abrBase/1080p_100_p1.ts" to "H1|".toByteArray(),
+            "$abrBase/720p.m3u8" to playlist720.toByteArray(),
+            "$abrBase/720p_101.ts" to "LNEXT".toByteArray()
+        )
+        val abrTee = TeeingHlsDataSource.Factory(InMemoryHlsDataSourceFactory(abrResources), hubAbr, sourceGeneration = 1L)
+        simulatePlayerReadToEof(abrTee.createDataSource(), "$abrBase/1080p.m3u8")
+
+        val abrProvider = object : LiveStreamTapProvider {
+            override fun isActivelyStreamingForTap(room: LiveRoom, stream: PlayableStream): Boolean = true
+            override fun attachFlvTap(room: LiveRoom, stream: PlayableStream, listener: FlvStreamTapListener): FlvTapAttachment? = null
+            override fun attachHlsTap(room: LiveRoom, stream: PlayableStream, listener: HlsStreamTapListener): HlsTapAttachment {
+                val boot = hubAbr.attachListener(listener, fallbackSourceGeneration = 1L)
+                return HlsTapAttachment(SimpleSubscription { hubAbr.detachListener(listener) }, boot)
+            }
+        }
+        var writtenFileAbr: File? = null
+        val recorderAbr = LiveStreamRecorder(
+            callFactory = fakeCallFactory { req -> errorResponse(req, 500) },
+            sinkFactory = createTempSinkFactory { writtenFileAbr = it },
+            tapProvider = abrProvider
+        )
+        val (abrRoom, abrStream) = sampleHlsRoomAndStream("$abrBase/1080p.m3u8")
+        recorderAbr.startRecording(abrRoom, abrStream)
+
+        simulatePlayerReadToEof(abrTee.createDataSource(), "$abrBase/1080p_100_p0.ts")
+        simulatePlayerReadToEof(abrTee.createDataSource(), "$abrBase/1080p_100_p1.ts")
+        Thread.sleep(80L)
+        simulatePlayerReadToEof(abrTee.createDataSource(), "$abrBase/720p.m3u8")
+        simulatePlayerReadToEof(abrTee.createDataSource(), "$abrBase/720p_101.ts")
+
+        awaitCondition(timeoutMs = 2_500L) { recorderAbr.activeBytesWritten >= "H0|H1|LNEXT".length.toLong() }
+        val stopAbr = recorderAbr.prepareStop()
+        val savedAbr = recorderAbr.stopRecording(stopAbr)
+
+        assertNotNull(savedAbr)
+        assertEquals("H0|H1|LNEXT", writtenFileAbr!!.readText())
+        assertTrue(
+            "720p.m3u8 proof MUST NOT validate 1080p.m3u8 staged parts within the same generation",
+            savedAbr!!.isPartial && !savedAbr.warning.isNullOrBlank()
+        )
+
+        // Case C (Control): Same sourceScopeKey (even with LL-HLS _HLS_msn/_HLS_part blocking reload query)
+        // with matching concrete expectedPartKeys commits cleanly with isPartial == false!
+        val hubCtrl = HlsStreamTapHub()
+        val ctrlBase = "https://cdn-ctrl.example.com/live"
+        val ctrlPoll1 = """
+            #EXTM3U
+            #EXT-X-VERSION:9
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:100
+            #EXT-X-MAP:URI="init.mp4"
+            #EXT-X-PART:DURATION=1.0,URI="seg100.p0.m4s",INDEPENDENT=YES
+            #EXT-X-PART:DURATION=1.0,URI="seg100.p1.m4s"
+        """.trimIndent()
+        val ctrlPoll2 = """
+            #EXTM3U
+            #EXT-X-VERSION:9
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:100
+            #EXT-X-MAP:URI="init.mp4"
+            #EXT-X-PART:DURATION=1.0,URI="seg100.p0.m4s",INDEPENDENT=YES
+            #EXT-X-PART:DURATION=1.0,URI="seg100.p1.m4s"
+            #EXTINF:2.0,
+            seg100.m4s
+            #EXTINF:2.0,
+            seg101.m4s
+        """.trimIndent()
+        val ctrlResources = mapOf(
+            "$ctrlBase/index.m3u8" to ctrlPoll1.toByteArray(),
+            "$ctrlBase/index.m3u8?_HLS_msn=101&_HLS_part=0" to ctrlPoll2.toByteArray(),
+            "$ctrlBase/init.mp4" to "INIT|".toByteArray(),
+            "$ctrlBase/seg100.p0.m4s" to "P0|".toByteArray(),
+            "$ctrlBase/seg100.p1.m4s" to "P1|".toByteArray(),
+            "$ctrlBase/seg101.m4s" to "NEXT".toByteArray()
+        )
+        val ctrlTee = TeeingHlsDataSource.Factory(InMemoryHlsDataSourceFactory(ctrlResources), hubCtrl, sourceGeneration = 1L)
+        simulatePlayerReadToEof(ctrlTee.createDataSource(), "$ctrlBase/index.m3u8")
+        simulatePlayerReadToEof(ctrlTee.createDataSource(), "$ctrlBase/init.mp4")
+
+        val ctrlProvider = object : LiveStreamTapProvider {
+            override fun isActivelyStreamingForTap(room: LiveRoom, stream: PlayableStream): Boolean = true
+            override fun attachFlvTap(room: LiveRoom, stream: PlayableStream, listener: FlvStreamTapListener): FlvTapAttachment? = null
+            override fun attachHlsTap(room: LiveRoom, stream: PlayableStream, listener: HlsStreamTapListener): HlsTapAttachment {
+                val boot = hubCtrl.attachListener(listener, fallbackSourceGeneration = 1L)
+                return HlsTapAttachment(SimpleSubscription { hubCtrl.detachListener(listener) }, boot)
+            }
+        }
+        var writtenCtrl: File? = null
+        val recorderCtrl = LiveStreamRecorder(
+            callFactory = fakeCallFactory { req -> errorResponse(req, 500) },
+            sinkFactory = createTempSinkFactory { writtenCtrl = it },
+            tapProvider = ctrlProvider
+        )
+        val (ctrlRoom, ctrlStream) = sampleHlsRoomAndStream("$ctrlBase/index.m3u8")
+        recorderCtrl.startRecording(ctrlRoom, ctrlStream)
+
+        simulatePlayerReadToEof(ctrlTee.createDataSource(), "$ctrlBase/seg100.p0.m4s")
+        simulatePlayerReadToEof(ctrlTee.createDataSource(), "$ctrlBase/seg100.p1.m4s")
+        simulatePlayerReadToEof(ctrlTee.createDataSource(), "$ctrlBase/index.m3u8?_HLS_msn=101&_HLS_part=0")
+        simulatePlayerReadToEof(ctrlTee.createDataSource(), "$ctrlBase/seg101.m4s")
+
+        val expectedCtrl = "INIT|P0|P1|NEXT"
+        awaitCondition(timeoutMs = 2_500L) { recorderCtrl.activeBytesWritten >= expectedCtrl.length.toLong() }
+        val stopCtrl = recorderCtrl.prepareStop()
+        val savedCtrl = recorderCtrl.stopRecording(stopCtrl)
+
+        assertNotNull(savedCtrl)
+        assertFalse("Same sourceScopeKey with matching expectedPartKeys must save cleanly", savedCtrl!!.isPartial)
+        assertNull(savedCtrl.warning)
+        assertEquals(expectedCtrl, writtenCtrl!!.readText())
+
+        // Case D: Even within the same sourceScopeKey, mismatched concrete expectedPartKeys MUST be rejected!
+        val tracker = HlsSegmentTracker()
+        val sameScope = "tap:1:https://cdn-ctrl.example.com/live/index.m3u8"
+        assertTrue(
+            tracker.stagePartSegment(
+                StagedHlsPart(
+                    parentSequenceNumber = 200L,
+                    partIndex = 0,
+                    dedupKey = "/live/seg200_a0.m4s",
+                    sourceScopeKey = sameScope,
+                    durationSec = 1.0,
+                    targetDurationSec = 2.0,
+                    initMapCacheKey = null,
+                    initMapUrl = null,
+                    initMapByteRange = null,
+                    chunks = listOf("A0".toByteArray()),
+                    chunkLengths = intArrayOf(2),
+                    totalBytes = 2
+                )
+            )
+        )
+        assertTrue(
+            tracker.stagePartSegment(
+                StagedHlsPart(
+                    parentSequenceNumber = 200L,
+                    partIndex = 1,
+                    dedupKey = "/live/seg200_a1.m4s",
+                    sourceScopeKey = sameScope,
+                    durationSec = 1.0,
+                    targetDurationSec = 2.0,
+                    initMapCacheKey = null,
+                    initMapUrl = null,
+                    initMapByteRange = null,
+                    chunks = listOf("A1".toByteArray()),
+                    chunkLengths = intArrayOf(2),
+                    totalBytes = 2
+                )
+            )
+        )
+        tracker.recordPublishedSegmentPartSpec(
+            HlsPublishedSegmentPartSpec(
+                sequenceNumber = 200L,
+                durationSec = 2.0,
+                expectedPartCount = 2,
+                sourceScopeKey = sameScope,
+                expectedPartKeys = listOf("/live/seg200_b0.m4s", "/live/seg200_b1.m4s")
+            )
+        )
+        val flushMismatch = tracker.takeStagedSequenceForCommit(200L)
+        assertNotNull(flushMismatch)
+        assertFalse(
+            "Published spec with mismatched expectedPartKeys must NOT prove staged parts complete",
+            flushMismatch!!.isProvablyCompleteByManifest
+        )
+    }
+
+    @Test
+    fun round3_finding2_serverEndListWithUnprovedTrailingPartFlushesBytesAndMarksPartial() {
+        // Exact Codex repro 2: server sends #EXT-X-ENDLIST with an unproved trailing #EXT-X-PART
+        // (no #EXTINF covering seq 100, and user did NOT call stopRecording/prepareStop).
+        val endListUnprovedPart = """
+            #EXTM3U
+            #EXT-X-VERSION:9
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:99
+            #EXT-X-MAP:URI="init.mp4"
+            #EXTINF:2.0,
+            seg99.m4s
+            #EXT-X-PART:DURATION=1.0,URI="seg100.p0.m4s",INDEPENDENT=YES
+            #EXT-X-ENDLIST
+        """.trimIndent()
+
+        val callFactory = fakeCallFactory { req ->
+            when (req.url.encodedPath) {
+                "/eof_unproved/index.m3u8" -> textResponse(req, endListUnprovedPart)
+                "/eof_unproved/init.mp4" -> binaryResponse(req, "INIT|".toByteArray())
+                "/eof_unproved/seg99.m4s" -> binaryResponse(req, "SEG99|".toByteArray())
+                "/eof_unproved/seg100.p0.m4s" -> binaryResponse(req, "TRAILING_P0".toByteArray())
+                else -> errorResponse(req, 404)
+            }
+        }
+
+        var writtenFile: File? = null
+        val recorder = LiveStreamRecorder(callFactory, createTempSinkFactory { writtenFile = it })
+        val (room, stream) = sampleHlsRoomAndStream("https://cdn.example.com/eof_unproved/index.m3u8")
+        recorder.startRecording(room, stream)
+        awaitFinished(recorder)
+
+        val state = recorder.state.value as? RecordingState.Saved
+        assertNotNull("Server EOF with unproved trailing part must still flush and save, got ${recorder.state.value}", state)
+        assertEquals("INIT|SEG99|TRAILING_P0", writtenFile!!.readText())
+        assertTrue("Server EOF with unproved trailing part MUST set Saved.isPartial == true", state!!.isPartial)
+        assertTrue("Server EOF with unproved trailing part MUST set item.isPartial == true", state.item.isPartial)
+        assertFalse("Server EOF partial warning must be non-blank", state.warning.isNullOrBlank())
+    }
+
+    @Test
+    fun round3_finding5_strictRfc9110ContentRangeRejectsUnarySignsWhitespaceOverflowAndBadTapOffset() {
+        // 1. Strict RFC 9110 §14.4 syntax & overflow unit checks
+        assertFalse(HlsPlaylistParser.validateByteContentRange("bytes +3-5/+9", 3L, 3L))
+        assertFalse(HlsPlaylistParser.validateByteContentRange("bytes +3-5/9", 3L, 3L))
+        assertFalse(HlsPlaylistParser.validateByteContentRange("bytes 3-+5/9", 3L, 3L))
+        assertFalse(HlsPlaylistParser.validateByteContentRange("bytes 3-5/+9", 3L, 3L))
+        assertFalse(HlsPlaylistParser.validateByteContentRange("bytes -1-5/9", -1L, 7L))
+        assertFalse(HlsPlaylistParser.validateByteContentRange("bytes 3--5/9", 3L, 3L))
+        assertFalse(HlsPlaylistParser.validateByteContentRange("bytes  3-5/9", 3L, 3L))
+        assertFalse(HlsPlaylistParser.validateByteContentRange("bytes 3 - 5 / 9", 3L, 3L))
+        assertFalse(HlsPlaylistParser.validateByteContentRange("bytes 3-5/5", 3L, 3L))
+        assertFalse(
+            "Must reject Long overflow in expectedOffset + (expectedLength - 1)",
+            HlsPlaylistParser.validateByteContentRange(
+                header = "bytes ${Long.MAX_VALUE - 5}-${Long.MAX_VALUE}/*",
+                expectedOffset = Long.MAX_VALUE - 5L,
+                expectedLength = 10L
+            )
+        )
+        assertFalse(
+            "Must reject Long.MAX_VALUE + length 2 overflow",
+            HlsPlaylistParser.validateByteContentRange(
+                header = "bytes ${Long.MAX_VALUE}-${Long.MAX_VALUE}/*",
+                expectedOffset = Long.MAX_VALUE,
+                expectedLength = 2L
+            )
+        )
+        assertTrue(HlsPlaylistParser.validateByteContentRange("bytes 3-5/9", 3L, 3L))
+        assertTrue(HlsPlaylistParser.validateByteContentRange("BYTES 3-5/*", 3L, 3L))
+        assertTrue(
+            HlsPlaylistParser.validateByteContentRange(
+                header = "bytes ${Long.MAX_VALUE}-${Long.MAX_VALUE}/*",
+                expectedOffset = Long.MAX_VALUE,
+                expectedLength = 1L
+            )
+        )
+        assertFalse(LiveStreamRecorder.validateHttpContentRangeHeader("bytes +3-5/+9", 3L, 3L))
+
+        // 2. Standalone recorder rejects unary '+' HTTP 206 Content-Range
+        val playlist = """
+            #EXTM3U
+            #EXT-X-TARGETDURATION:1
+            #EXT-X-MEDIA-SEQUENCE:1
+            #EXTINF:1.0,
+            #EXT-X-BYTERANGE:3@3
+            blob.ts
+            #EXT-X-ENDLIST
+        """.trimIndent()
+        val unaryPlusFactory = fakeCallFactory { req ->
+            when (req.url.encodedPath) {
+                "/r206plus/playlist.m3u8" -> textResponse(req, playlist)
+                "/r206plus/blob.ts" -> Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(206)
+                    .message("Partial Content")
+                    .header("Content-Range", "bytes +3-5/+9")
+                    .body("BBB".toByteArray().toResponseBody("application/octet-stream".toMediaType()))
+                    .build()
+                else -> errorResponse(req, 404)
+            }
+        }
+        val unaryRec = LiveStreamRecorder(unaryPlusFactory, createTempSinkFactory {})
+        val (uRoom, uStream) = sampleHlsRoomAndStream("https://cdn.example.com/r206plus/playlist.m3u8")
+        unaryRec.startRecording(uRoom, uStream)
+        awaitFinished(unaryRec)
+        assertTrue(
+            "Unary '+' Content-Range must be rejected with Failed, got ${unaryRec.state.value}",
+            unaryRec.state.value is RecordingState.Failed
+        )
+
+        // 3. Shared tap TeeingHlsDataSource rejects HTTP 206 with wrong Content-Range offset (same length!)
+        //    and notifies onMediaSegmentDropped so recorder flags Saved(isPartial = true)!
+        val hub = HlsStreamTapHub()
+        val tapBase = "https://cdn-range.example.com/live"
+        val tapPlaylist = """
+            #EXTM3U
+            #EXT-X-TARGETDURATION:1
+            #EXT-X-MEDIA-SEQUENCE:10
+            #EXTINF:1.0,
+            #EXT-X-BYTERANGE:3@0
+            blob.ts
+            #EXTINF:1.0,
+            #EXT-X-BYTERANGE:3@3
+            blob.ts
+            #EXTINF:1.0,
+            #EXT-X-BYTERANGE:3@6
+            blob.ts
+        """.trimIndent()
+
+        val fakeHttpFactory = DataSource.Factory {
+            object : HttpDataSource, ResolvedUrlProvider {
+                private var url: String = ""
+                private var data: ByteArray = ByteArray(0)
+                private var pos: Int = 0
+                private var code: Int = 200
+                private var headers: Map<String, List<String>> = emptyMap()
+
+                override val resolvedUrl: String
+                    get() = url
+
+                override fun addTransferListener(transferListener: TransferListener) = Unit
+                override fun getUri(): Uri? = null
+                override fun getResponseCode(): Int = code
+                override fun getResponseHeaders(): Map<String, List<String>> = headers
+                override fun setRequestProperty(name: String, value: String) = Unit
+                override fun clearRequestProperty(name: String) = Unit
+                override fun clearAllRequestProperties() = Unit
+
+                override fun open(dataSpec: DataSpec): Long {
+                    url = TeeingHlsDataSource.extractDataSpecUrl(dataSpec)
+                    pos = 0
+                    if (url.endsWith("index.m3u8")) {
+                        code = 200
+                        headers = mapOf("Content-Type" to listOf("application/vnd.apple.mpegurl"))
+                        data = tapPlaylist.toByteArray()
+                        return data.size.toLong()
+                    }
+                    code = 206
+                    when (dataSpec.position) {
+                        0L -> {
+                            headers = mapOf("Content-Range" to listOf("bytes 0-2/9"))
+                            data = "AAA".toByteArray()
+                        }
+                        3L -> {
+                            // Exact length 3, WRONG offset (0-2 instead of 3-5)!
+                            headers = mapOf("Content-Range" to listOf("bytes 0-2/9"))
+                            data = "BAD".toByteArray()
+                        }
+                        else -> {
+                            headers = mapOf("Content-Range" to listOf("bytes 6-8/9"))
+                            data = "CCC".toByteArray()
+                        }
+                    }
+                    return data.size.toLong()
+                }
+
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    val rem = data.size - pos
+                    if (rem <= 0) return C.RESULT_END_OF_INPUT
+                    val toRead = minOf(length, rem)
+                    System.arraycopy(data, pos, buffer, offset, toRead)
+                    pos += toRead
+                    return toRead
+                }
+
+                override fun close() {
+                    data = ByteArray(0)
+                    pos = 0
+                }
+            }
+        }
+
+        val teeFactory = TeeingHlsDataSource.Factory(fakeHttpFactory, hub, sourceGeneration = 1L)
+        simulatePlayerReadToEof(teeFactory.createDataSource(), "$tapBase/index.m3u8")
+
+        val tapProvider = object : LiveStreamTapProvider {
+            override fun isActivelyStreamingForTap(room: LiveRoom, stream: PlayableStream): Boolean = true
+            override fun attachFlvTap(room: LiveRoom, stream: PlayableStream, listener: FlvStreamTapListener): FlvTapAttachment? = null
+            override fun attachHlsTap(room: LiveRoom, stream: PlayableStream, listener: HlsStreamTapListener): HlsTapAttachment {
+                val boot = hub.attachListener(listener, fallbackSourceGeneration = 1L)
+                return HlsTapAttachment(SimpleSubscription { hub.detachListener(listener) }, boot)
+            }
+        }
+
+        var tapFile: File? = null
+        val tapRecorder = LiveStreamRecorder(
+            callFactory = fakeCallFactory { req -> errorResponse(req, 500) },
+            sinkFactory = createTempSinkFactory { tapFile = it },
+            tapProvider = tapProvider
+        )
+        val (tRoom, tStream) = sampleHlsRoomAndStream("$tapBase/index.m3u8")
+        tapRecorder.startRecording(tRoom, tStream)
+
+        // Read all 3 byte-ranged segments through TeeingHlsDataSource
+        fun readRange(offset: Long, len: Long) {
+            val ds = teeFactory.createDataSource()
+            ds.open(buildPureJvmDataSpec("$tapBase/blob.ts", position = offset, length = len))
+            val buf = ByteArray(64)
+            try {
+                while (ds.read(buf, 0, buf.size) != C.RESULT_END_OF_INPUT) {
+                    // drain
+                }
+            } finally {
+                ds.close()
+            }
+        }
+        readRange(0L, 3L)
+        readRange(3L, 3L) // wrong Content-Range offset 0-2/9 -> MUST be dropped, NEVER committed!
+        readRange(6L, 3L)
+
+        awaitCondition(timeoutMs = 2_500L) { tapRecorder.activeBytesWritten >= 6L }
+        val stopTap = tapRecorder.prepareStop()
+        val savedTap = tapRecorder.stopRecording(stopTap)
+
+        assertNotNull(savedTap)
+        assertEquals("Wrong-offset 206 segment 'BAD' must NOT be committed", "AAACCC", tapFile!!.readText())
+        assertTrue("Wrong-offset 206 drop must flag Saved.isPartial == true", savedTap!!.isPartial)
+        assertFalse("Wrong-offset 206 drop must carry non-blank warning", savedTap.warning.isNullOrBlank())
+    }
+
+    @Test
+    fun round3_finding6_productionHlsTapHubCompletionBarrierPreventsSilentDropDuringReattach() {
+        // Exact Codex repro #6:
+        // Production HlsStreamTapHub dispatches segmentB outside lock; while paused right at callback
+        // entry (before enqueuing into oldQueue), recorder detaches -> closes subscription -> drains
+        // oldQueue -> reattaches newQueue -> commits segmentC.
+        // Completion barrier MUST make subscription.close() wait until segmentB finishes enqueuing so
+        // output is A|B|C intact (NEVER silent A|C with isPartial == false)!
+        val hub = HlsStreamTapHub()
+        val baseUrl = "https://cdn-barrier.example.com/live"
+        val playlist = """
+            #EXTM3U
+            #EXT-X-TARGETDURATION:1
+            #EXT-X-MEDIA-SEQUENCE:100
+            #EXTINF:1.0,
+            seg100.ts
+            #EXTINF:1.0,
+            seg101.ts
+            #EXTINF:1.0,
+            seg102.ts
+        """.trimIndent()
+        val resources = mapOf(
+            "$baseUrl/index.m3u8" to playlist.toByteArray(),
+            "$baseUrl/seg100.ts" to "A|".toByteArray(),
+            "$baseUrl/seg101.ts" to "B|".toByteArray(),
+            "$baseUrl/seg102.ts" to "C".toByteArray()
+        )
+        val teeFactory = TeeingHlsDataSource.Factory(InMemoryHlsDataSourceFactory(resources), hub, sourceGeneration = 1L)
+        simulatePlayerReadToEof(teeFactory.createDataSource(), "$baseUrl/index.m3u8")
+
+        val enteredSegmentB = CountDownLatch(1)
+        val releaseSegmentB = CountDownLatch(1)
+        val attachCount = AtomicInteger(0)
+        val reattachedLatch = CountDownLatch(1)
+        val firstListenerRef = AtomicReference<HlsStreamTapListener?>(null)
+        val closeCompletedBeforeRelease = AtomicBoolean(false)
+
+        val provider = object : LiveStreamTapProvider {
+            override fun isActivelyStreamingForTap(room: LiveRoom, stream: PlayableStream): Boolean = true
+            override fun attachFlvTap(room: LiveRoom, stream: PlayableStream, listener: FlvStreamTapListener): FlvTapAttachment? = null
+            override fun attachHlsTap(room: LiveRoom, stream: PlayableStream, listener: HlsStreamTapListener): HlsTapAttachment {
+                val idx = attachCount.incrementAndGet()
+                val wrappedListener = if (idx == 1) {
+                    firstListenerRef.set(listener)
+                    object : HlsStreamTapListener by listener {
+                        override fun onMediaSegment(segment: HlsTappedSegment) {
+                            if (segment.sequenceNumber == 101L) {
+                                // Pause right at callback entry BEFORE enqueuing into oldQueue!
+                                enteredSegmentB.countDown()
+                                releaseSegmentB.await(3, TimeUnit.SECONDS)
+                            }
+                            listener.onMediaSegment(segment)
+                        }
+                    }
+                } else {
+                    reattachedLatch.countDown()
+                    listener
+                }
+                val boot = hub.attachListener(wrappedListener, fallbackSourceGeneration = 1L)
+                val sub = SimpleSubscription {
+                    hub.detachListener(wrappedListener)
+                    if (idx == 1 && releaseSegmentB.count > 0L) {
+                        closeCompletedBeforeRelease.set(true)
+                    }
+                }
+                return HlsTapAttachment(sub, boot)
+            }
+        }
+
+        var writtenFile: File? = null
+        val recorder = LiveStreamRecorder(
+            callFactory = fakeCallFactory { req -> errorResponse(req, 500) },
+            sinkFactory = createTempSinkFactory { writtenFile = it },
+            tapProvider = provider
+        )
+        val (room, stream) = sampleHlsRoomAndStream("$baseUrl/index.m3u8")
+        recorder.startRecording(room, stream)
+
+        // 1. Deliver segmentA -> committed
+        simulatePlayerReadToEof(teeFactory.createDataSource(), "$baseUrl/seg100.ts")
+        awaitCondition(timeoutMs = 2_000L) { recorder.activeBytesWritten >= 2L }
+
+        // 2. Start producer thread delivering segmentB; it pauses at callback entry BEFORE oldQueue.onMediaSegment
+        val producerB = Thread {
+            simulatePlayerReadToEof(teeFactory.createDataSource(), "$baseUrl/seg101.ts")
+        }
+        producerB.start()
+        assertTrue("Expected producerB to reach callback entry", enteredSegmentB.await(2, TimeUnit.SECONDS))
+
+        // 3. Signal detach on oldQueue so recorder enters close() -> drain -> reattach while segmentB is in-flight!
+        firstListenerRef.get()!!.onTapDetached("simulated_fast_reattach")
+        Thread.sleep(120L)
+        assertFalse(
+            "subscription.close() MUST block waiting for in-flight segmentB callback before reattaching",
+            reattachedLatch.count == 0L
+        )
+
+        // 4. Release segmentB -> enqueues into oldQueue -> close() returns -> oldQueue drained -> newQueue attached!
+        releaseSegmentB.countDown()
+        producerB.join(3_000L)
+        assertFalse("close() must never return before in-flight callback finished", closeCompletedBeforeRelease.get())
+        assertTrue("Expected recorder to reattach newQueue after barrier", reattachedLatch.await(3, TimeUnit.SECONDS))
+
+        // 5. Deliver segmentC on newQueue
+        simulatePlayerReadToEof(teeFactory.createDataSource(), "$baseUrl/seg102.ts")
+        awaitCondition(timeoutMs = 2_500L) { recorder.activeBytesWritten >= "A|B|C".length.toLong() }
+
+        val stopId = recorder.prepareStop()
+        val saved = recorder.stopRecording(stopId)
+        assertNotNull(saved)
+        assertFalse("Intact barrier handover A|B|C should save cleanly", saved!!.isPartial)
+        assertEquals("A|B|C", writtenFile!!.readText())
+
+        // 6. Belt-and-suspenders check: HlsTapEventQueue.markClosed() flags any late media event immediately!
+        val lateNotified = AtomicBoolean(false)
+        val queue = HlsTapEventQueue(onLateEventAfterClose = { lateNotified.set(true) })
+        queue.markClosed()
+        queue.onMediaSegment(
+            HlsTappedSegment(
+                sourceGeneration = 1L,
+                url = "$baseUrl/late.ts",
+                byteRange = null,
+                sequenceNumber = 999L,
+                partIndex = null,
+                usesFmp4InitMap = false,
+                initMapCacheKey = null,
+                initMapUrl = null,
+                initMapByteRange = null,
+                chunks = listOf("LATE".toByteArray()),
+                chunkLengths = intArrayOf(4),
+                totalBytes = 4
+            )
+        )
+        assertTrue("Late segment arriving after markClosed() must trigger onLateEventAfterClose", lateNotified.get())
+        assertNull("Closed queue must not enqueue late segments silently", queue.channel.tryReceive().getOrNull())
+    }
+
+    @Test
+    fun round3_finding7_playableStreamHasExternalDemuxedAudioRefusesDirectSubPlaylistAndRenewal() {
+        val videoOnlySubPlaylist = """
+            #EXTM3U
+            #EXT-X-TARGETDURATION:1
+            #EXT-X-MEDIA-SEQUENCE:1
+            #EXTINF:1.0,
+            v0.ts
+            #EXT-X-ENDLIST
+        """.trimIndent()
+
+        // Case A: Direct PlayableStream(hasExternalDemuxedAudio = true) refuses both tap attach and silent sub-playlist recording
+        val segmentRequests = AtomicInteger(0)
+        val tapAttachCalls = AtomicInteger(0)
+        val callFactory = fakeCallFactory { req ->
+            when (req.url.encodedPath) {
+                "/twitch/variant_video_only.m3u8" -> textResponse(req, videoOnlySubPlaylist)
+                "/twitch/v0.ts" -> {
+                    segmentRequests.incrementAndGet()
+                    binaryResponse(req, "SILENT_VIDEO_BYTES".toByteArray())
+                }
+                else -> errorResponse(req, 404)
+            }
+        }
+        val tapProvider = object : LiveStreamTapProvider {
+            override fun isActivelyStreamingForTap(room: LiveRoom, stream: PlayableStream): Boolean = true
+            override fun attachFlvTap(room: LiveRoom, stream: PlayableStream, listener: FlvStreamTapListener): FlvTapAttachment? = null
+            override fun attachHlsTap(room: LiveRoom, stream: PlayableStream, listener: HlsStreamTapListener): HlsTapAttachment? {
+                tapAttachCalls.incrementAndGet()
+                return null
+            }
+        }
+
+        val (room, baseStream) = sampleHlsRoomAndStream("https://cdn.example.com/twitch/variant_video_only.m3u8")
+        val demuxedStream = baseStream.copy(hasExternalDemuxedAudio = true)
+
+        val recorder = LiveStreamRecorder(callFactory, createTempSinkFactory {}, tapProvider)
+        recorder.startRecording(room, demuxedStream)
+        awaitFinished(recorder)
+
+        val state = recorder.state.value
+        assertTrue("Expected RecordingState.Failed for hasExternalDemuxedAudio=true sub-playlist, got $state", state is RecordingState.Failed)
+        assertTrue((state as RecordingState.Failed).reason.contains("分离音轨"))
+        assertEquals("Must NOT attach shared HLS tap when stream.hasExternalDemuxedAudio == true", 0, tapAttachCalls.get())
+        assertEquals("Must NEVER download silent video-only segments", 0, segmentRequests.get())
+
+        // Case B: Mid-recording streamRenewer refreshes into a demuxed sub-playlist -> stops without silent video
+        val pollCount = AtomicInteger(0)
+        val renewSegRequests = AtomicInteger(0)
+        val renewCallFactory = fakeCallFactory { req ->
+            when (req.url.encodedPath) {
+                "/twitch/muxed_initial.m3u8" -> {
+                    if (pollCount.incrementAndGet() == 1) {
+                        textResponse(req, "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:1.0,\nseg1.ts")
+                    } else {
+                        errorResponse(req, 403)
+                    }
+                }
+                "/twitch/seg1.ts" -> binaryResponse(req, "MUXED_SEG1".toByteArray())
+                "/twitch/renewed_video_only.m3u8" -> textResponse(req, videoOnlySubPlaylist)
+                "/twitch/v0.ts" -> {
+                    renewSegRequests.incrementAndGet()
+                    binaryResponse(req, "SILENT_AFTER_RENEW".toByteArray())
+                }
+                else -> errorResponse(req, 404)
+            }
+        }
+        var renewFile: File? = null
+        val renewRec = LiveStreamRecorder(renewCallFactory, createTempSinkFactory { renewFile = it })
+        val (_, muxedInitial) = sampleHlsRoomAndStream("https://cdn.example.com/twitch/muxed_initial.m3u8")
+        val renewedDemuxed = muxedInitial.copy(
+            url = "https://cdn.example.com/twitch/renewed_video_only.m3u8",
+            hasExternalDemuxedAudio = true
+        )
+        renewRec.startRecording(room, muxedInitial, streamRenewer = { renewedDemuxed })
+        awaitFinished(renewRec)
+
+        val renewState = renewRec.state.value as? RecordingState.Saved
+        assertNotNull("Prior muxed bytes should be preserved as partial Saved, got ${renewRec.state.value}", renewState)
+        assertTrue(renewState!!.isPartial)
+        assertTrue(renewState.warning.orEmpty().contains("分离音轨"))
+        assertEquals("MUXED_SEG1", renewFile!!.readText())
+        assertEquals("Must NEVER download video-only segments after demuxed renewal", 0, renewSegRequests.get())
+    }
+
+    @Test
+    fun round3_finding8_delayedSessionScopedStopAndResetForANeverStopsOrClobbersRecordingB() {
+        // Exact Codex repro #8:
+        // Start Recording A -> idA = prepareStop() -> A finishes -> Start Recording B ->
+        // delayed async stopRecording(expectedSessionId = idA) and resetState(expectedSessionId = idA)
+        // MUST return A's saved item and NEVER stop or reset active Recording B!
+        val playlistA = """
+            #EXTM3U
+            #EXT-X-TARGETDURATION:1
+            #EXT-X-MEDIA-SEQUENCE:1
+            #EXTINF:1.0,
+            segA.ts
+        """.trimIndent()
+        val playlistB = """
+            #EXTM3U
+            #EXT-X-TARGETDURATION:1
+            #EXT-X-MEDIA-SEQUENCE:1
+            #EXTINF:1.0,
+            segB.ts
+        """.trimIndent()
+
+        val segAServed = CountDownLatch(1)
+        val segBServed = CountDownLatch(1)
+        val callFactory = fakeCallFactory { req ->
+            when (req.url.encodedPath) {
+                "/recA/index.m3u8" -> textResponse(req, playlistA)
+                "/recA/segA.ts" -> {
+                    segAServed.countDown()
+                    binaryResponse(req, "BYTES_OF_RECORDING_A".toByteArray())
+                }
+                "/recB/index.m3u8" -> textResponse(req, playlistB)
+                "/recB/segB.ts" -> {
+                    segBServed.countDown()
+                    binaryResponse(req, "BYTES_OF_RECORDING_B".toByteArray())
+                }
+                else -> errorResponse(req, 404)
+            }
+        }
+
+        val createdFiles = Collections.synchronizedList(ArrayList<File>())
+        val recorder = LiveStreamRecorder(callFactory, createTempSinkFactory { createdFiles.add(it) })
+
+        // 1. Start Recording A and wait for A to write bytes
+        val (baseRoomA, streamA) = sampleHlsRoomAndStream("https://cdn.example.com/recA/index.m3u8")
+        val roomA = baseRoomA.copy(roomId = "roomA", streamerName = "StreamerA")
+        recorder.startRecording(roomA, streamA)
+        val activeIdA = recorder.activeSessionId
+        assertNotNull(activeIdA)
+        assertTrue(segAServed.await(3, TimeUnit.SECONDS))
+        awaitCondition(timeoutMs = 2_000L) { recorder.activeBytesWritten >= "BYTES_OF_RECORDING_A".length.toLong() }
+
+        // 2. prepareStop() returns A's sessionId, and A finishes before delayed coroutine calls stopRecording(idA)
+        val stopHandleA = recorder.prepareStop()
+        assertEquals(activeIdA, stopHandleA)
+        awaitFinished(recorder)
+        assertFalse(recorder.isRecording)
+
+        // 3. User starts Recording B
+        val (baseRoomB, streamB) = sampleHlsRoomAndStream("https://cdn.example.com/recB/index.m3u8")
+        val roomB = baseRoomB.copy(roomId = "roomB", streamerName = "StreamerB")
+        recorder.startRecording(roomB, streamB)
+        val activeIdB = recorder.activeSessionId
+        assertNotNull(activeIdB)
+        assertTrue(activeIdA != activeIdB)
+        assertTrue(segBServed.await(3, TimeUnit.SECONDS))
+        awaitCondition(timeoutMs = 2_000L) { recorder.activeBytesWritten >= "BYTES_OF_RECORDING_B".length.toLong() }
+
+        // 4. Delayed async coroutine for A runs stopRecording(stopHandleA) and resetState(stopHandleA)
+        val delayedResultForA = recorder.stopRecording(expectedSessionId = stopHandleA)
+        recorder.resetState(expectedSessionId = stopHandleA)
+
+        // Assert A's item was returned AND Recording B is completely untouched and still actively Recording!
+        assertNotNull("stopRecording(idA) must still return A's saved item", delayedResultForA)
+        assertEquals(activeIdA, delayedResultForA!!.id)
+        assertTrue("Recording B MUST still be actively recording", recorder.isRecording)
+        assertEquals(activeIdB, recorder.activeSessionId)
+        assertTrue(
+            "Recording B's state MUST still be Recording, got ${recorder.state.value}",
+            recorder.state.value is RecordingState.Recording
+        )
+
+        // Unknown sessionId must also return null without touching Recording B
+        assertNull(recorder.stopRecording(expectedSessionId = "non-existent-session-id"))
+        assertTrue(recorder.isRecording)
+        assertEquals(activeIdB, recorder.activeSessionId)
+
+        // 5. Properly stop Recording B and verify B saved intact; stale resetState(idA) must NOT clobber B's Saved!
+        val stopHandleB = recorder.prepareStop()
+        assertEquals(activeIdB, stopHandleB)
+        val savedB = recorder.stopRecording(expectedSessionId = stopHandleB)
+        assertNotNull(savedB)
+        assertEquals(activeIdB, savedB!!.id)
+        assertEquals("BYTES_OF_RECORDING_B", File(savedB.filePath).readText())
+        assertEquals("BYTES_OF_RECORDING_A", File(delayedResultForA.filePath).readText())
+
+        recorder.resetState(expectedSessionId = stopHandleA)
+        assertTrue(
+            "Stale resetState(idA) must NOT clobber B's terminal Saved state",
+            recorder.state.value is RecordingState.Saved
+        )
+        recorder.resetState(expectedSessionId = stopHandleB)
+        assertEquals(RecordingState.Idle, recorder.state.value)
     }
 
     // =========================================================================

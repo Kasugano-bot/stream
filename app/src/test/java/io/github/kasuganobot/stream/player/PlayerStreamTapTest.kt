@@ -9,6 +9,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.TransferListener
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
@@ -31,6 +32,9 @@ import java.io.IOException
 import java.lang.reflect.Proxy
 import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
@@ -1650,6 +1654,255 @@ class PlayerStreamTapTest {
         )
         assertNotNull(seg209)
         assertEquals(209L, seg209?.sequenceNumber)
+    }
+
+    @Test
+    fun `TeeingHlsDataSource validates HTTP 206 Content-Range offset, missing header, unary signs, and HTTP 200 mismatch`() {
+        val hub = HlsStreamTapHub()
+        val baseUrl = "https://cdn-cr.example.com/live"
+        val playlist = """
+            #EXTM3U
+            #EXT-X-TARGETDURATION:1
+            #EXT-X-MEDIA-SEQUENCE:1
+            #EXTINF:1.0,
+            #EXT-X-BYTERANGE:3@3
+            blob.ts
+        """.trimIndent()
+
+        var nextResponseCode = 206
+        var nextResponseHeaders: Map<String, List<String>> = emptyMap()
+        var nextBody: ByteArray = "BBB".toByteArray()
+
+        val fakeHttpFactory = DataSource.Factory {
+            object : HttpDataSource, ResolvedUrlProvider {
+                private var url: String = ""
+                private var data: ByteArray = ByteArray(0)
+                private var pos: Int = 0
+                private var code: Int = 200
+                private var headers: Map<String, List<String>> = emptyMap()
+
+                override val resolvedUrl: String
+                    get() = url
+
+                override fun addTransferListener(transferListener: TransferListener) = Unit
+                override fun getUri(): Uri? = null
+                override fun getResponseCode(): Int = code
+                override fun getResponseHeaders(): Map<String, List<String>> = headers
+                override fun setRequestProperty(name: String, value: String) = Unit
+                override fun clearRequestProperty(name: String) = Unit
+                override fun clearAllRequestProperties() = Unit
+
+                override fun open(dataSpec: DataSpec): Long {
+                    url = TeeingHlsDataSource.extractDataSpecUrl(dataSpec)
+                    pos = 0
+                    if (url.endsWith("index.m3u8")) {
+                        code = 200
+                        headers = mapOf("Content-Type" to listOf("application/vnd.apple.mpegurl"))
+                        data = playlist.toByteArray()
+                    } else {
+                        code = nextResponseCode
+                        headers = nextResponseHeaders
+                        data = nextBody
+                    }
+                    return data.size.toLong()
+                }
+
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    val rem = data.size - pos
+                    if (rem <= 0) return C.RESULT_END_OF_INPUT
+                    val n = minOf(length, rem)
+                    System.arraycopy(data, pos, buffer, offset, n)
+                    pos += n
+                    return n
+                }
+
+                override fun close() {
+                    data = ByteArray(0)
+                    pos = 0
+                }
+            }
+        }
+
+        val teeFactory = TeeingHlsDataSource.Factory(fakeHttpFactory, hub, sourceGeneration = 1L)
+        readFully(teeFactory.createDataSource(), buildTestDataSpec("$baseUrl/index.m3u8"))
+
+        val committed = ArrayList<HlsTappedSegment>()
+        val dropped = ArrayList<String>()
+        hub.attachListener(
+            object : HlsStreamTapListener by NoopHlsTapListener {
+                override fun onMediaSegment(segment: HlsTappedSegment) {
+                    committed.add(segment)
+                }
+
+                override fun onMediaSegmentDropped(sourceGeneration: Long, reason: String) {
+                    dropped.add(reason)
+                }
+            },
+            fallbackSourceGeneration = 1L
+        )
+
+        // 1. HTTP 206 with wrong offset (0-2/9 instead of 3-5/9) despite matching length 3 -> drop, do NOT commit!
+        nextResponseCode = 206
+        nextResponseHeaders = mapOf("Content-Range" to listOf("bytes 0-2/9"))
+        nextBody = "AAA".toByteArray()
+        readFully(teeFactory.createDataSource(), buildTestDataSpec("$baseUrl/blob.ts", position = 3L, length = 3L))
+        assertEquals(0, committed.size)
+        assertEquals(1, dropped.size)
+
+        // 2. HTTP 206 missing Content-Range -> drop, do NOT commit!
+        nextResponseCode = 206
+        nextResponseHeaders = emptyMap()
+        nextBody = "XXX".toByteArray()
+        readFully(teeFactory.createDataSource(), buildTestDataSpec("$baseUrl/blob.ts", position = 3L, length = 3L))
+        assertEquals(0, committed.size)
+        assertEquals(2, dropped.size)
+
+        // 3. HTTP 206 with unary '+' in Content-Range -> drop, do NOT commit!
+        nextResponseCode = 206
+        nextResponseHeaders = mapOf("Content-Range" to listOf("bytes +3-5/+9"))
+        nextBody = "BBB".toByteArray()
+        readFully(teeFactory.createDataSource(), buildTestDataSpec("$baseUrl/blob.ts", position = 3L, length = 3L))
+        assertEquals(0, committed.size)
+        assertEquals(3, dropped.size)
+
+        // 4. HTTP 206 with duplicate Content-Range headers -> drop, do NOT commit!
+        nextResponseCode = 206
+        nextResponseHeaders = mapOf("Content-Range" to listOf("bytes 3-5/9", "bytes 0-2/9"))
+        nextBody = "BBB".toByteArray()
+        readFully(teeFactory.createDataSource(), buildTestDataSpec("$baseUrl/blob.ts", position = 3L, length = 3L))
+        assertEquals(0, committed.size)
+        assertEquals(4, dropped.size)
+
+        // 5. HTTP 200 with mismatched Content-Range -> drop, do NOT commit!
+        nextResponseCode = 200
+        nextResponseHeaders = mapOf("Content-Range" to listOf("bytes 0-2/9"))
+        nextBody = "AAA".toByteArray()
+        readFully(teeFactory.createDataSource(), buildTestDataSpec("$baseUrl/blob.ts", position = 3L, length = 3L))
+        assertEquals(0, committed.size)
+        assertEquals(5, dropped.size)
+
+        // 6. Positive control: HTTP 206 with valid Content-Range: bytes 3-5/9 -> commits cleanly!
+        nextResponseCode = 206
+        nextResponseHeaders = mapOf("Content-Range" to listOf("bytes 3-5/9"))
+        nextBody = "BBB".toByteArray()
+        readFully(teeFactory.createDataSource(), buildTestDataSpec("$baseUrl/blob.ts", position = 3L, length = 3L))
+        assertEquals(1, committed.size)
+        assertEquals(5, dropped.size)
+        assertArrayEquals("BBB".toByteArray(), flattenTappedSegment(committed.single()))
+    }
+
+    @Test
+    fun `HlsStreamTapHub detachListener waits for in-flight callback and supports reentrant detach without deadlock`() {
+        val hub = HlsStreamTapHub()
+        val baseUrl = "https://cdn-sync.example.com/live"
+        val playlist = """
+            #EXTM3U
+            #EXT-X-TARGETDURATION:1
+            #EXT-X-MEDIA-SEQUENCE:1
+            #EXTINF:1.0,
+            seg1.ts
+            #EXTINF:1.0,
+            seg2.ts
+        """.trimIndent()
+        val resources = mapOf(
+            "$baseUrl/index.m3u8" to FakeHlsResource(playlist.toByteArray(), "application/vnd.apple.mpegurl"),
+            "$baseUrl/seg1.ts" to FakeHlsResource("SEG1".toByteArray(), "video/mp2t"),
+            "$baseUrl/seg2.ts" to FakeHlsResource("SEG2".toByteArray(), "video/mp2t")
+        )
+        val teeFactory = TeeingHlsDataSource.Factory(
+            delegateFactory = DataSource.Factory { FakeHlsUpstreamDataSource(resources) },
+            hub = hub,
+            sourceGeneration = 1L
+        )
+        readFully(teeFactory.createDataSource(), buildTestDataSpec("$baseUrl/index.m3u8"))
+
+        // 1. Cross-thread detach waits for in-flight callback to complete
+        val callbackEntered = CountDownLatch(1)
+        val allowCallbackFinish = CountDownLatch(1)
+        val callbackCompleted = AtomicBoolean(false)
+        val detachReturnedBeforeCallbackCompleted = AtomicBoolean(false)
+
+        val listener = object : HlsStreamTapListener by NoopHlsTapListener {
+            override fun onMediaSegment(segment: HlsTappedSegment) {
+                callbackEntered.countDown()
+                allowCallbackFinish.await(3, TimeUnit.SECONDS)
+                callbackCompleted.set(true)
+            }
+        }
+        hub.attachListener(listener, fallbackSourceGeneration = 1L)
+
+        val producer = Thread {
+            readFully(teeFactory.createDataSource(), buildTestDataSpec("$baseUrl/seg1.ts"))
+        }
+        producer.start()
+        assertTrue(callbackEntered.await(2, TimeUnit.SECONDS))
+
+        val detachFinished = CountDownLatch(1)
+        val detacher = Thread {
+            hub.detachListener(listener)
+            if (!callbackCompleted.get()) {
+                detachReturnedBeforeCallbackCompleted.set(true)
+            }
+            detachFinished.countDown()
+        }
+        detacher.start()
+        assertFalse("detachListener must remain blocked while callback is in flight", detachFinished.await(100, TimeUnit.MILLISECONDS))
+
+        allowCallbackFinish.countDown()
+        assertTrue("detachListener must return promptly after callback completes", detachFinished.await(2, TimeUnit.SECONDS))
+        producer.join(2_000L)
+        detacher.join(2_000L)
+        assertTrue(callbackCompleted.get())
+        assertFalse("detachListener must NEVER return before in-flight callback finishes", detachReturnedBeforeCallbackCompleted.get())
+
+        // 2. Reentrant detachListener from inside callback must NEVER deadlock!
+        val reentrantDone = AtomicBoolean(false)
+        lateinit var reentrantListener: HlsStreamTapListener
+        reentrantListener = object : HlsStreamTapListener by NoopHlsTapListener {
+            override fun onMediaSegment(segment: HlsTappedSegment) {
+                hub.detachListener(reentrantListener)
+                reentrantDone.set(true)
+            }
+        }
+        hub.attachListener(reentrantListener, fallbackSourceGeneration = 1L)
+        readFully(teeFactory.createDataSource(), buildTestDataSpec("$baseUrl/seg2.ts"))
+        assertTrue(reentrantDone.get())
+        assertNull(hub.activeListener)
+    }
+
+    @Test
+    fun `StreamPlayerController propagates PlayableStream hasExternalDemuxedAudio to HlsStreamTapHub`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        lateinit var controller: StreamPlayerController
+        controller = StreamPlayerController(
+            context = ContextWrapper(null),
+            callFactory = Call.Factory { throw UnsupportedOperationException() },
+            mainDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            exoPlayerFactory = { FakeTapExoPlayer().proxy },
+            mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+            clockMs = { testScheduler.currentTime + 1_000L }
+        )
+        try {
+            val demuxedStream = buildPlayableStream(
+                platform = Platform.TWITCH,
+                roomId = "demux_room",
+                realRoomId = "demux_room",
+                url = "https://cdn.example.com/live/variant_video_only.m3u8",
+                format = StreamFormat.HLS
+            ).copy(hasExternalDemuxedAudio = true)
+
+            val ordered = StreamPlayerController.buildOrderedCandidates(demuxedStream)
+            assertTrue(ordered.single().hasExternalDemuxedAudio)
+
+            controller.playStream(demuxedStream)
+            assertTrue(
+                "HlsStreamTapHub must flag hasIncompatibleExternalAudio immediately for pre-resolved demuxed stream",
+                controller.hlsTapHub.hasIncompatibleExternalAudio
+            )
+        } finally {
+            controller.release()
+        }
     }
 
     private object NoopFlvTapListener : FlvStreamTapListener {
