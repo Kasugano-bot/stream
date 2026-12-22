@@ -277,10 +277,13 @@ class BilibiliExtractor(
         val root = executeWbiGetJson(URL_LIST_BY_AREA, params)
         val code = root.int("code", -1)
         if (code == 0) {
-            val list = root.obj("data")?.arr("list")
-            val rooms = parseLiveRoomArray(list)
-            if (rooms.isNotEmpty() || safePage > 1) {
-                return@runCatchingCancellable rooms
+            val dataObj = root.obj("data")
+            if (dataObj != null) {
+                val list = dataObj.arr("list")
+                val rooms = parseLiveRoomArray(list)
+                if (rooms.isNotEmpty() || safePage > 1) {
+                    return@runCatchingCancellable rooms
+                }
             }
         }
 
@@ -414,7 +417,11 @@ class BilibiliExtractor(
         if (code != 0) {
             throw IllegalStateException("获取分区直播间失败 code=$code (${root.str("message")})")
         }
-        val list = root.obj("data")?.arr("list") ?: root.arr("data")
+        val dataObj = root.obj("data")
+        val list = dataObj?.arr("list") ?: root.arr("data")
+        if (dataObj == null && list == null) {
+            throw IOException("Bilibili 分区直播间响应缺少 data 字段")
+        }
         return parseLiveRoomArray(list)
     }
 
@@ -479,7 +486,9 @@ class BilibiliExtractor(
             throw IllegalStateException("Bilibili 搜索失败 code=$code (${root.str("message")})")
         }
 
-        val resultObj = root.obj("data")?.obj("result")
+        val dataObj = root.obj("data")
+            ?: throw IOException("Bilibili 搜索响应缺少 data 字段")
+        val resultObj = dataObj.obj("result")
         val liveRoomsArr = resultObj?.arr("live_room")
         val liveUsersArr = resultObj?.arr("live_user")
 

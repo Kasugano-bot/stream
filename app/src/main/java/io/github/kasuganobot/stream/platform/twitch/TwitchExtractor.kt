@@ -130,6 +130,24 @@ class TwitchExtractor(
         }
     }
 
+    override fun supportsPopularPage(page: Int): Boolean {
+        if (page <= 1) return true
+        return synchronized(cacheLock) {
+            if (popularCursors.isAtOrPastEnd(page)) {
+                false
+            } else {
+                when (popularCursors.lookupCursor(page)) {
+                    is CursorLookup.ReachedEnd -> false
+                    is CursorLookup.Found -> true
+                    is CursorLookup.Missing -> {
+                        val startWalkPage = popularCursors.highestKnownPageBelow(page)
+                        page - startWalkPage <= MAX_COLD_PAGE_WALK
+                    }
+                }
+            }
+        }
+    }
+
     override suspend fun getPopularRooms(page: Int): Result<List<LiveRoom>> = runCatchingCancellable {
         withContext(Dispatchers.IO) {
             checkTransportCircuitBreaker()
@@ -147,6 +165,7 @@ class TwitchExtractor(
                 }.toString()
                 val root = executeGql(payload)
                 root.objectField("data")?.objectField("streams")
+                    ?: throw IOException("Twitch 热门直播响应缺少 data.streams 字段")
             }
         }
     }
@@ -290,11 +309,11 @@ class TwitchExtractor(
             }.toString()
 
             val root = executeGql(payload)
-            val edges = root.objectField("data")
+            val channelsObj = root.objectField("data")
                 ?.objectField("searchFor")
                 ?.objectField("channels")
-                ?.arrayField("edges")
-                .orEmpty()
+                ?: throw IOException("Twitch 搜索响应缺少 searchFor.channels 字段")
+            val edges = channelsObj.arrayField("edges").orEmpty()
 
             val seenLogins = HashSet<String>(edges.size)
             val parsedRooms = ArrayList<LiveRoom>(edges.size)
@@ -1161,6 +1180,11 @@ class TwitchExtractor(
             val raw = nextCursorByTargetPage[targetPage] ?: return CursorLookup.Missing
             return if (raw == END_SENTINEL) CursorLookup.ReachedEnd else CursorLookup.Found(raw)
         }
+
+        fun isAtOrPastEnd(targetPage: Int): Boolean =
+            nextCursorByTargetPage.entries.any { (page, cursor) ->
+                page <= targetPage && cursor == END_SENTINEL
+            }
 
         fun highestKnownPageBelow(targetPage: Int): Int {
             var best = 1

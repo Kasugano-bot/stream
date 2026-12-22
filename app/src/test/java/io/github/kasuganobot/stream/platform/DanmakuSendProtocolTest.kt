@@ -927,4 +927,133 @@ class DanmakuSendProtocolTest {
             assertTrue("Caller cancellation must propagate CancellationException", callerCancelled)
             cancelSender.close()
         }
+
+    @Test
+    fun douyuDanmakuSenderTearsDownSessionOnAckTimeoutSoLateChatResCannotMisattributeToNextSend() =
+        runBlocking {
+            val validCookie =
+                "acf_uid=123456; acf_username=auto_abc; acf_ltkid=998877; acf_stk=stk_xyz; acf_biz=1; dy_did=fedcba0987654321"
+
+            data class CapturedWsSession(
+                val id: Int,
+                val ws: WebSocket,
+                val listener: WebSocketListener,
+                val chatSent: CompletableDeferred<String> = CompletableDeferred(),
+                var closedReason: String? = null
+            )
+
+            val sessions = java.util.Collections.synchronizedList(ArrayList<CapturedWsSession>())
+            val sessionCounter = java.util.concurrent.atomic.AtomicInteger(0)
+
+            val wsClient = object : OkHttpClient() {
+                override fun newWebSocket(request: Request, listener: WebSocketListener): WebSocket {
+                    val id = sessionCounter.incrementAndGet()
+                    lateinit var captured: CapturedWsSession
+                    lateinit var fakeWs: WebSocket
+                    fakeWs = object : WebSocket {
+                        override fun request(): Request = request
+                        override fun queueSize(): Long = 0L
+                        override fun send(text: String): Boolean = true
+                        override fun send(bytes: ByteString): Boolean {
+                            val packets = DouyuSttCodec.decodeAllPackets(bytes.toByteArray())
+                            if (packets.any { it.contains("type@=loginreq") }) {
+                                val loginRes = DouyuSttCodec.encodePacket(
+                                    "type@=loginres/userid@=123456/",
+                                    DouyuSttCodec.SERVER_MSG_TYPE
+                                )
+                                listener.onMessage(fakeWs, loginRes.toByteString())
+                            } else {
+                                val chatPkt = packets.firstOrNull { it.contains("type@=chatmessage") }
+                                if (chatPkt != null) {
+                                    captured.chatSent.complete(chatPkt)
+                                }
+                            }
+                            return true
+                        }
+                        override fun close(code: Int, reason: String?): Boolean {
+                            captured.closedReason = reason
+                            return true
+                        }
+                        override fun cancel() {
+                            captured.closedReason = "cancel"
+                        }
+                    }
+                    captured = CapturedWsSession(id = id, ws = fakeWs, listener = listener)
+                    sessions.add(captured)
+                    val resp = Response.Builder()
+                        .request(request)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(101)
+                        .message("Switching Protocols")
+                        .body(ByteArray(0).toResponseBody(null))
+                        .build()
+                    listener.onOpen(fakeWs, resp)
+                    return fakeWs
+                }
+            }
+
+            val sender = DouyuDanmakuSender(
+                httpClient = wsClient,
+                gatewayBaseUrl = "",
+                fallbackWsUrl = "wss://wsproxy.douyu.com:6671",
+                sendAckTimeoutMs = 150L
+            )
+
+            // Step 1: Send A times out without receiving chatres -> DeliveryUncertain AND session 1 closed!
+            val resultA = withTimeout(2_000L) {
+                sender.send("9999", "消息A", validCookie, "fallback_did")
+            }
+            assertTrue("Expected DeliveryUncertain for timed-out send A, got $resultA", resultA is DanmakuSendResult.DeliveryUncertain)
+            assertEquals(1, sessions.size)
+            val sessionA = sessions[0]
+            assertEquals(
+                "Timed-out session A must be torn down immediately on chatres timeout",
+                "chatres_timeout",
+                sessionA.closedReason
+            )
+
+            // Step 2: Send B must open a brand-new WS session 2 (never reuse session 1!)
+            val resultBDeferred = CompletableDeferred<DanmakuSendResult>()
+            val sendBJob = launch(Dispatchers.Default) {
+                resultBDeferred.complete(
+                    sender.send("9999", "消息B", validCookie, "fallback_did")
+                )
+            }
+
+            // Wait until session 2 is opened and has dispatched chatmessage B
+            withTimeout(2_000L) {
+                while (sessions.size < 2) {
+                    kotlinx.coroutines.delay(5L)
+                }
+                sessions[1].chatSent.await()
+            }
+            val sessionB = sessions[1]
+            assertEquals(2, sessions.size)
+
+            // Step 3: Deliver A's late chatres onto OLD session A's listener -> MUST NOT complete B!
+            val lateChatResA = DouyuSttCodec.encodePacket(
+                "type@=chatres/res@=0/cid@=late_A/",
+                DouyuSttCodec.SERVER_MSG_TYPE
+            )
+            sessionA.listener.onMessage(sessionA.ws, lateChatResA.toByteString())
+            kotlinx.coroutines.delay(30L)
+            assertFalse(
+                "Late chatres on old session A must NEVER complete send B",
+                resultBDeferred.isCompleted
+            )
+
+            // Step 4: Deliver B's own chatres on session B -> completes B with cid=fresh_B!
+            val freshChatResB = DouyuSttCodec.encodePacket(
+                "type@=chatres/res@=0/cid@=fresh_B/",
+                DouyuSttCodec.SERVER_MSG_TYPE
+            )
+            sessionB.listener.onMessage(sessionB.ws, freshChatResB.toByteString())
+
+            val resultB = withTimeout(2_000L) { resultBDeferred.await() }
+            sendBJob.join()
+            assertTrue("Expected Success for send B, got $resultB", resultB is DanmakuSendResult.Success)
+            assertEquals("fresh_B", (resultB as DanmakuSendResult.Success).serverMessageId)
+
+            sender.close()
+        }
 }

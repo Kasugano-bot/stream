@@ -1380,4 +1380,122 @@ class DouyuUnitTest {
                 }
             }
         }
+
+    @Test
+    fun `DouyuDanmakuClient enforces monotonic handshake total deadline when Node 0 spams pingreq without loginres`() =
+        runBlocking {
+            ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).use { node0 ->
+                ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).use { node1 ->
+                    val node0Hits = AtomicInteger(0)
+                    val node1Hits = AtomicInteger(0)
+                    val node0PingReqsSent = AtomicInteger(0)
+                    val node0Stop = CountDownLatch(1)
+
+                    val node0Thread = Thread {
+                        try {
+                            node0.accept().use { conn ->
+                                node0Hits.incrementAndGet()
+                                val input = conn.getInputStream()
+                                val output = conn.getOutputStream()
+                                DouyuSttCodec.readPacket(input)
+                                // Send pingreq every 50ms forever without ever sending loginres!
+                                // Without a monotonic handshake deadline, socket.soTimeout=250ms resets
+                                // on every incoming pingreq and stalls on Node 0 indefinitely.
+                                val pingPacket = DouyuSttCodec.encodePacket(
+                                    "type@=pingreq/",
+                                    DouyuSttCodec.SERVER_MSG_TYPE
+                                )
+                                val stopDeadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+                                while (System.nanoTime() < stopDeadlineNs && node0Stop.count > 0) {
+                                    output.write(pingPacket)
+                                    output.flush()
+                                    node0PingReqsSent.incrementAndGet()
+                                    Thread.sleep(50L)
+                                }
+                            }
+                        } catch (_: Throwable) {
+                            // Expected when client closes socket upon exceeding total handshake deadline
+                        }
+                    }.apply { isDaemon = true; start() }
+
+                    val node1Thread = Thread {
+                        try {
+                            node1.accept().use { conn ->
+                                node1Hits.incrementAndGet()
+                                val input = conn.getInputStream()
+                                val output = conn.getOutputStream()
+                                DouyuSttCodec.readPacket(input)
+                                val reply = ByteArrayOutputStream().apply {
+                                    write(
+                                        DouyuSttCodec.encodePacket(
+                                            "type@=loginres/userid@=0/",
+                                            DouyuSttCodec.SERVER_MSG_TYPE
+                                        )
+                                    )
+                                    write(
+                                        DouyuSttCodec.encodePacket(
+                                            "type@=chatmsg/nn@=单调截止测试/txt@=PingReq泛洪切Node1成功/",
+                                            DouyuSttCodec.SERVER_MSG_TYPE
+                                        )
+                                    )
+                                }.toByteArray()
+                                output.write(reply)
+                                output.flush()
+                                DouyuSttCodec.readPacket(input)
+                                Thread.sleep(500L)
+                            }
+                        } catch (_: Throwable) {
+                        }
+                    }.apply { isDaemon = true; start() }
+
+                    val client = DouyuDanmakuClient(
+                        realRoomId = "6496945",
+                        tcpEndpoints = listOf(
+                            "127.0.0.1" to node0.localPort,
+                            "127.0.0.1" to node1.localPort
+                        ),
+                        wsFallbackUrl = null,
+                        heartbeatIntervalMs = 45_000L,
+                        handshakeTimeoutMs = 250L
+                    )
+
+                    val connectedSeen = CompletableDeferred<Unit>()
+                    val msgReceived = CompletableDeferred<DanmakuEvent.Message>()
+                    val collectJob = launch(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
+                        client.events.collect { ev ->
+                            when (ev) {
+                                is DanmakuEvent.Connected -> connectedSeen.complete(Unit)
+                                is DanmakuEvent.Message -> msgReceived.complete(ev)
+                                else -> Unit
+                            }
+                        }
+                    }
+
+                    val startedNs = System.nanoTime()
+                    client.connect()
+                    withTimeout(2_000L) { connectedSeen.await() }
+                    val msgEvent = withTimeout(2_000L) { msgReceived.await() }
+                    val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNs)
+
+                    node0Stop.countDown()
+                    client.disconnect()
+                    collectJob.cancel()
+                    node0Thread.join(1_000L)
+                    node1Thread.join(1_000L)
+
+                    assertEquals(1, node0Hits.get())
+                    assertEquals(1, node1Hits.get())
+                    assertTrue(
+                        "Expected Node 0 to send >= 2 pingreq frames during 250ms budget, sent ${node0PingReqsSent.get()}",
+                        node0PingReqsSent.get() >= 2
+                    )
+                    assertTrue(
+                        "Client must abort Node 0 after 250ms total deadline and connect to Node 1 in < 900ms (took ${elapsedMs}ms)",
+                        elapsedMs < 900L
+                    )
+                    assertEquals("单调截止测试", msgEvent.message.userName)
+                    assertEquals("PingReq泛洪切Node1成功", msgEvent.message.content)
+                }
+            }
+        }
 }

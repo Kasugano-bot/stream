@@ -34,6 +34,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
@@ -290,7 +291,9 @@ class DouyinExtractor internal constructor(
             referer = URL_LIVE_HOME,
             cookieHeader = cookieHeader
         )
-        if (body.isBlank()) return emptyList()
+        if (body.isBlank()) {
+            throw IOException("抖音热门备用接口返回空响应")
+        }
         return parseFeedRoomsJson(body)
     }
 
@@ -1705,9 +1708,39 @@ class DouyinExtractor internal constructor(
             jsonText: String,
             fallbackAreaName: String = ""
         ): List<LiveRoom> {
-            val root = jsonParser.parseToJsonElement(jsonText).jsonObject
-            val dataObj = root["data"] as? JsonObject ?: return emptyList()
-            val list = dataObj["data"] as? JsonArray ?: return emptyList()
+            val root = jsonParser.parseToJsonElement(jsonText) as? JsonObject
+                ?: throw IOException("抖音分区房间响应格式无效")
+            val statusCode = parseJsonInt(root["status_code"], 0)
+            if (statusCode != 0) {
+                val msg = firstNonBlank(
+                    parseJsonString(root["status_msg"]),
+                    parseJsonString((root["data"] as? JsonObject)?.get("prompts"))
+                )
+                throw IOException(msg.ifBlank { "抖音分区接口返回错误 (status_code=$statusCode)" })
+            }
+            val dataObj = root["data"] as? JsonObject
+                ?: throw IOException("抖音分区接口响应缺少 data 字段")
+            val innerStatus = parseJsonInt(dataObj["status_code"], 0)
+            if (innerStatus != 0) {
+                val msg = parseJsonString(dataObj["prompts"])
+                throw IOException(msg.ifBlank { "抖音分区接口返回错误 (status_code=$innerStatus)" })
+            }
+            val dataListElem = dataObj["data"]
+                ?: throw IOException("抖音分区接口响应缺少 data.data 字段")
+            val list = when (dataListElem) {
+                is JsonArray -> dataListElem
+                is JsonNull -> {
+                    val prompts = parseJsonString(dataObj["prompts"])
+                    if (prompts.isNotEmpty()) {
+                        throw IOException("抖音分区接口受限: $prompts")
+                    }
+                    if ("status_code" !in root) {
+                        throw IOException("抖音分区接口响应缺少有效房间列表")
+                    }
+                    return emptyList()
+                }
+                else -> throw IOException("抖音分区接口 data.data 类型无效")
+            }
             val seen = HashSet<String>(list.size)
             val out = ArrayList<LiveRoom>(list.size)
 
@@ -1760,8 +1793,25 @@ class DouyinExtractor internal constructor(
         }
 
         internal fun parseFeedRoomsJson(jsonText: String): List<LiveRoom> {
-            val root = jsonParser.parseToJsonElement(jsonText).jsonObject
-            val dataArr = root["data"] as? JsonArray ?: return emptyList()
+            val root = jsonParser.parseToJsonElement(jsonText) as? JsonObject
+                ?: throw IOException("抖音热门备用接口响应格式无效")
+            val statusCode = parseJsonInt(root["status_code"], 0)
+            if (statusCode != 0) {
+                val msg = parseJsonString(root["status_msg"])
+                throw IOException(msg.ifBlank { "抖音热门备用接口返回错误 (status_code=$statusCode)" })
+            }
+            val dataElem = root["data"]
+                ?: throw IOException("抖音热门备用接口响应缺少 data 字段")
+            val dataArr = when (dataElem) {
+                is JsonArray -> dataElem
+                is JsonNull -> {
+                    if ("status_code" !in root) {
+                        throw IOException("抖音热门备用接口缺少有效列表")
+                    }
+                    return emptyList()
+                }
+                else -> throw IOException("抖音热门备用接口 data 字段格式无效")
+            }
             val seen = HashSet<String>(dataArr.size)
             val out = ArrayList<LiveRoom>(dataArr.size)
 
@@ -1812,7 +1862,8 @@ class DouyinExtractor internal constructor(
         }
 
         internal fun parseSearchRoomsJson(jsonText: String): List<LiveRoom> {
-            val root = jsonParser.parseToJsonElement(jsonText).jsonObject
+            val root = jsonParser.parseToJsonElement(jsonText) as? JsonObject
+                ?: throw IOException("抖音搜索响应格式无效")
             val statusCode = parseJsonInt(root["status_code"], 0)
             if (statusCode == 2483) {
                 throw SearchLoginRequiredException(SEARCH_LOGIN_REQUIRED_MESSAGE)
@@ -1820,6 +1871,9 @@ class DouyinExtractor internal constructor(
             if (statusCode != 0) {
                 val msg = parseJsonString(root["status_msg"]).ifBlank { "抖音搜索失败 ($statusCode)" }
                 throw IOException(msg)
+            }
+            if ("status_code" !in root && "data" !in root) {
+                throw IOException("抖音搜索响应缺少有效字段")
             }
 
             val dataArr = root["data"] as? JsonArray ?: return emptyList()

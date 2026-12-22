@@ -193,6 +193,8 @@ class KuaishouExtractor internal constructor(
         }
     }
 
+    override fun supportsPopularPage(page: Int): Boolean = page <= 1
+
     override suspend fun getPopularRooms(page: Int): Result<List<LiveRoom>> = runCatchingCancellable {
         if (page > 1) return@runCatchingCancellable emptyList()
 
@@ -202,8 +204,10 @@ class KuaishouExtractor internal constructor(
         val root = KuaishouInitialStateParser.lenientJson.parseToJsonElement(bodyText) as? JsonObject
             ?: throw IOException("快手热门直播列表格式无效")
         val dataObj = root.objectOrNull("data") ?: root
+        validateKuaishouListStatus(root, dataObj, "快手热门直播列表加载失败")
 
-        val groups = dataObj.arrayOrNull("list") ?: return@runCatchingCancellable emptyList()
+        val groups = dataObj.arrayOrNull("list")
+            ?: throw IOException("快手热门直播列表缺少 list 字段")
         val now = clockMs()
         val seenLowerIds = HashSet<String>()
         val rooms = ArrayList<LiveRoom>(48)
@@ -346,10 +350,12 @@ class KuaishouExtractor internal constructor(
         val root = KuaishouInitialStateParser.lenientJson.parseToJsonElement(bodyText) as? JsonObject
             ?: throw IOException("快手分区直播列表格式无效")
         val dataObj = root.objectOrNull("data") ?: root
+        validateKuaishouListStatus(root, dataObj, "快手分区直播列表加载失败")
 
         val nextCursor = dataObj.stringOrEmpty("cursor").trim()
         val hasMore = if ("hasMore" in dataObj) dataObj.boolOrFalse("hasMore") else true
-        val rawList = dataObj.arrayOrNull("list") ?: JsonArray(emptyList())
+        val rawList = dataObj.arrayOrNull("list")
+            ?: throw IOException("快手分区直播列表缺少 list 字段")
 
         val now = clockMs()
         val pageSeenLowerIds = HashSet<String>()
@@ -1572,6 +1578,29 @@ class KuaishouExtractor internal constructor(
         return children
     }
 
+    private fun validateKuaishouListStatus(
+        root: JsonObject,
+        dataObj: JsonObject,
+        defaultMessage: String
+    ) {
+        val result = dataObj.intOrNull("result") ?: root.intOrNull("result")
+        if (result != null && result != 1) {
+            val errMsg = dataObj.stringOrEmpty("error_msg")
+                .ifBlank { dataObj.stringOrEmpty("message") }
+                .ifBlank { root.stringOrEmpty("error_msg") }
+                .ifBlank { root.stringOrEmpty("message") }
+            throw IOException(errMsg.ifBlank { "$defaultMessage (result=$result)" })
+        }
+        val code = dataObj.intOrNull("code") ?: root.intOrNull("code")
+        if (code != null && code != 0 && code != 200) {
+            val errMsg = dataObj.stringOrEmpty("error_msg")
+                .ifBlank { dataObj.stringOrEmpty("message") }
+                .ifBlank { root.stringOrEmpty("error_msg") }
+                .ifBlank { root.stringOrEmpty("message") }
+            throw IOException(errMsg.ifBlank { "$defaultMessage (code=$code)" })
+        }
+    }
+
     private fun parseSearchAuthorJson(
         rawBody: String,
         kwKey: String,
@@ -1581,7 +1610,7 @@ class KuaishouExtractor internal constructor(
             ?: throw IOException("快手主播搜索响应格式无效")
         val dataObj = root.objectOrNull("data") ?: root
 
-        val result = dataObj.intOrNull("result") ?: 1
+        val result = dataObj.intOrNull("result") ?: root.intOrNull("result") ?: 1
         if (result == 2) {
             throw IOException(dataObj.stringOrEmpty("error_msg").ifBlank { "快手搜索请求过快，请稍后重试" })
         }
@@ -1590,6 +1619,10 @@ class KuaishouExtractor internal constructor(
         }
         if (result != 1) {
             throw IOException(dataObj.stringOrEmpty("error_msg").ifBlank { "快手搜索失败 (result=$result)" })
+        }
+        val code = dataObj.intOrNull("code") ?: root.intOrNull("code")
+        if (code != null && code != 0 && code != 200) {
+            throw IOException(dataObj.stringOrEmpty("message").ifBlank { "快手搜索失败 (code=$code)" })
         }
 
         val nextUssid = dataObj.stringOrEmpty("ussid").trim()
@@ -1600,6 +1633,9 @@ class KuaishouExtractor internal constructor(
             }
         }
 
+        if ("list" !in dataObj) {
+            throw IOException("快手主播搜索响应缺少 list 字段")
+        }
         val list = dataObj.arrayOrNull("list") ?: return emptyList()
         val seenIds = HashSet<String>()
         val parsed = ArrayList<LiveRoom>(list.size)
