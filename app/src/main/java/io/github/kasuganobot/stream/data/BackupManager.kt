@@ -17,6 +17,9 @@ import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -136,18 +139,22 @@ class BackupManager(
             val prefsSnapshot = prefsTx.readCurrentSnapshot()
             val pending = prefsTx.decodePendingRestore(prefsSnapshot) ?: return@withRestoreLock
             val libSnapshot = libraryRepo.withRestoreLock { libTx ->
+                // Never delete KEY_PENDING_BACKUP_RESTORE unless libraryRepo read succeeds cleanly.
                 libTx.readPersistedRestoreSnapshotResult().getOrThrow().also { snapshot ->
                     libTx.applySnapshot(snapshot)
                 }
             }
             val lastLibraryTxId = libSnapshot[UserLibraryRepository.KEY_LAST_RESTORE_TX]
-            if (lastLibraryTxId == pending.txId) {
-                val committedPrefs = prefsTx.decodeRawPreferences(prefsSnapshot)
-                prefsTx.publishCommittedRestore(pending.txId, committedPrefs)
-                prefsTx.clearPendingJournal(pending.txId)
-            } else {
-                prefsTx.rollbackPreparedRestore(pending.txId, pending.previousPreferences)
+            withContext(NonCancellable) {
+                if (lastLibraryTxId == pending.txId) {
+                    val committedPrefs = prefsTx.decodeRawPreferences(prefsSnapshot)
+                    prefsTx.publishCommittedRestore(pending.txId, committedPrefs)
+                    prefsTx.clearPendingJournal(pending.txId)
+                } else {
+                    prefsTx.rollbackPreparedRestore(pending.txId, pending.previousPreferences)
+                }
             }
+            currentCoroutineContext().ensureActive()
         }
     }
 
@@ -197,6 +204,8 @@ class BackupManager(
                     // Fixed lock order (prefsRepo -> libraryRepo) prevents interleaving & deadlocks.
                     prefsRepo.withRestoreLock { prefsTx ->
                         libraryRepo.withRestoreLock { libTx ->
+                            currentCoroutineContext().ensureActive()
+
                             // 1. Pre-validate both stores from fresh on-disk snapshots BEFORE writing either.
                             val prefsSnapshot = prefsTx.readCurrentSnapshot()
                             val previousPrefs = prefsTx.decodeRawPreferences(prefsSnapshot)
@@ -215,22 +224,52 @@ class BackupManager(
 
                             val txId = UUID.randomUUID().toString()
 
-                            // 2. Phase 1 (Prepare on prefsRepo): write nextPrefs + persistent rollback journal
-                            // without publishing nextPrefs to preferencesFlow yet.
-                            prefsTx.prepareTwoPhaseRestore(
-                                txId = txId,
-                                previousPreferences = previousPrefs,
-                                nextPreferences = nextPrefs
-                            )
+                            // Abort cleanly BEFORE touching prefsRepo if caller was already cancelled.
+                            currentCoroutineContext().ensureActive()
 
-                            // 3. Phase 2 (Commit on libraryRepo): atomically commit library + txId marker.
-                            val count = try {
-                                libTx.commitRestore(preparedLib, txId = txId)
-                            } catch (t: Throwable) {
+                            // 2. Phase 1 (Prepare on prefsRepo): write nextPrefs + persistent rollback journal
+                            // inside NonCancellable so caller cancellation never detaches an in-flight
+                            // DataStore actor write without publishing nextPrefs to preferencesFlow yet.
+                            withContext(NonCancellable) {
+                                prefsTx.prepareTwoPhaseRestore(
+                                    txId = txId,
+                                    previousPreferences = previousPrefs,
+                                    nextPreferences = nextPrefs
+                                )
+                            }
+
+                            // Abort cleanly BEFORE Phase 2 ever submits an update to libraryRepo if the
+                            // caller was cancelled prior to or during Phase 1!
+                            if (!currentCoroutineContext().isActive) {
                                 withContext(NonCancellable) {
-                                    // Authoritatively probe whether libraryRepo actually persisted txId
-                                    // before deciding to commit-forward, roll back, or leave journal intact.
-                                    val probeResult = libTx.readPersistedRestoreSnapshotResult()
+                                    runCatching {
+                                        prefsTx.rollbackPreparedRestore(txId, previousPrefs)
+                                    }
+                                }
+                                currentCoroutineContext().ensureActive()
+                            }
+
+                            // 3. Phase 2 (Commit on libraryRepo): run inside NonCancellable so caller
+                            // coroutine cancellation NEVER detaches from DataStore's internal actor while
+                            // the library write is in flight.
+                            var phase2Error: Throwable? = null
+                            var count = 0
+                            withContext(NonCancellable) {
+                                try {
+                                    count = libTx.commitRestore(preparedLib, txId = txId)
+                                } catch (t: Throwable) {
+                                    phase2Error = t
+                                }
+                            }
+
+                            val err = phase2Error
+                            if (err != null) {
+                                count = withContext(NonCancellable) {
+                                    // Authoritatively probe libraryRepo behind a DataStore actor barrier
+                                    // before deciding to commit-forward, roll back, or keep the journal.
+                                    val probeResult = libTx.readPersistedRestoreSnapshotResult(
+                                        serializeWithActor = true
+                                    )
                                     if (probeResult.isSuccess) {
                                         val persistedSnapshot = probeResult.getOrThrow()
                                         val persistedTxId =
@@ -239,46 +278,54 @@ class BackupManager(
                                             // Phase 2 ALREADY COMMITTED on disk! Never roll back prefsRepo.
                                             libTx.applySnapshot(persistedSnapshot)
                                             prefsTx.publishCommittedRestore(txId, nextPrefs)
-                                            if (t is CancellationException) {
+                                            if (err is CancellationException) {
                                                 runCatching {
                                                     prefsTx.clearPendingJournal(txId)
                                                 }.exceptionOrNull()?.let { cleanupErr ->
-                                                    t.addSuppressed(cleanupErr)
+                                                    err.addSuppressed(cleanupErr)
                                                 }
-                                                throw t
+                                                throw err
                                             }
                                             preparedLib.restoredCount
-                                        } else {
-                                            // Phase 2 definitely did NOT commit -> safe to roll back prefsRepo.
+                                        } else if (err !is CancellationException) {
+                                            // Phase 2 ran inside NonCancellable and deterministically failed
+                                            // without committing txId -> safe to roll back prefsRepo cleanly.
                                             runCatching {
                                                 prefsTx.rollbackPreparedRestore(txId, previousPrefs)
                                             }.exceptionOrNull()?.let { rollbackErr ->
-                                                t.addSuppressed(rollbackErr)
+                                                err.addSuppressed(rollbackErr)
                                             }
-                                            throw t
+                                            throw err
+                                        } else {
+                                            // CancellationException (e.g. store scope cancelled) with
+                                            // unconfirmed commit outcome -> preserve journal on disk!
+                                            throw err
                                         }
                                     } else {
                                         // Outcome UNKNOWN because libraryRepo could not be read:
                                         // preserve KEY_PENDING_BACKUP_RESTORE on disk for deterministic reconciliation.
                                         probeResult.exceptionOrNull()?.let { probeErr ->
-                                            if (probeErr !== t) {
-                                                t.addSuppressed(probeErr)
+                                            if (probeErr !== err) {
+                                                err.addSuppressed(probeErr)
                                             }
                                         }
-                                        throw t
+                                        throw err
                                     }
                                 }
                             }
 
-                            // Both stores are durably committed; publish nextPrefs in memory immediately.
-                            prefsTx.publishCommittedRestore(txId, nextPrefs)
-
-                            // 4. Phase 3 (Best-effort journal cleanup): failure here never reverts a committed restore.
+                            // 4. Both stores are durably committed; publish nextPrefs in memory and run
+                            // best-effort journal cleanup inside NonCancellable before checking caller cancellation.
                             withContext(NonCancellable) {
+                                prefsTx.publishCommittedRestore(txId, nextPrefs)
                                 runCatching {
                                     prefsTx.clearPendingJournal(txId)
                                 }
                             }
+
+                            // Propagate caller cancellation ONLY AFTER both stores are 100% consistent!
+                            currentCoroutineContext().ensureActive()
+
                             count
                         }
                     }

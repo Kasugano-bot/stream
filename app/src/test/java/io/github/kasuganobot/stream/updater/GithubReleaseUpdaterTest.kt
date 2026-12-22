@@ -45,15 +45,267 @@ class GithubReleaseUpdaterTest {
         override fun getPackageName(): String = "io.github.kasuganobot.stream"
     }
 
+    private data class AxmlAttrSpec(
+        val namespace: String? = null,
+        val name: String,
+        val resId: Int = 0,
+        val stringValue: String? = null,
+        val boolValue: Boolean? = null,
+        val stripName: Boolean = false
+    )
+
+    private fun ByteArrayOutputStream.writeU16Le(v: Int) {
+        write(v and 0xFF)
+        write((v ushr 8) and 0xFF)
+    }
+
+    private fun ByteArrayOutputStream.writeI32Le(v: Int) {
+        write(v and 0xFF)
+        write((v ushr 8) and 0xFF)
+        write((v ushr 16) and 0xFF)
+        write((v ushr 24) and 0xFF)
+    }
+
+    /**
+     * Generates a real Android Binary XML (`AXML`) `AndroidManifest.xml` payload conforming to
+     * AOSP `ResourceTypes.h` (`RES_XML_TYPE` + UTF-16LE or UTF-8 `RES_STRING_POOL_TYPE` +
+     * optional `RES_XML_RESOURCE_MAP_TYPE` + `<manifest>` + optional `<application>`).
+     */
+    private fun buildBinaryAndroidManifest(
+        packageName: String = "io.github.kasuganobot.stream",
+        split: String? = null,
+        configForSplit: String? = null,
+        isFeatureSplit: Boolean? = null,
+        requiredSplitTypes: String? = null,
+        includeApplication: Boolean = true,
+        isSplitRequired: Boolean? = null,
+        utf8StringPool: Boolean = false,
+        stripAttrNamesWithResId: Boolean = false
+    ): ByteArray {
+        val androidNs = "http://schemas.android.com/apk/res/android"
+        val manifestAttrs = buildList {
+            add(AxmlAttrSpec(name = "package", stringValue = packageName))
+            if (split != null) {
+                add(AxmlAttrSpec(name = "split", stringValue = split))
+            }
+            if (configForSplit != null) {
+                add(AxmlAttrSpec(name = "configForSplit", stringValue = configForSplit))
+            }
+            if (isFeatureSplit != null) {
+                add(
+                    AxmlAttrSpec(
+                        namespace = androidNs,
+                        name = "isFeatureSplit",
+                        resId = 0x0101055b,
+                        boolValue = isFeatureSplit,
+                        stripName = stripAttrNamesWithResId
+                    )
+                )
+            }
+            if (requiredSplitTypes != null) {
+                add(
+                    AxmlAttrSpec(
+                        namespace = androidNs,
+                        name = "requiredSplitTypes",
+                        resId = 0x0101064e,
+                        stringValue = requiredSplitTypes,
+                        stripName = stripAttrNamesWithResId
+                    )
+                )
+            }
+        }
+        val appAttrs = buildList {
+            if (isSplitRequired != null) {
+                add(
+                    AxmlAttrSpec(
+                        namespace = androidNs,
+                        name = "isSplitRequired",
+                        resId = 0x01010591,
+                        boolValue = isSplitRequired,
+                        stripName = stripAttrNamesWithResId
+                    )
+                )
+            }
+        }
+
+        // Build string pool (attributes with resource IDs placed first so RES_XML_RESOURCE_MAP aligns)
+        val strings = ArrayList<String>()
+        val resMap = ArrayList<Int>()
+        val attrNameIndexMap = HashMap<AxmlAttrSpec, Int>()
+
+        for (spec in manifestAttrs + appAttrs) {
+            if (spec.resId != 0) {
+                val idx = strings.size
+                strings.add(if (spec.stripName) "" else spec.name)
+                resMap.add(spec.resId)
+                attrNameIndexMap[spec] = idx
+            }
+        }
+        fun intern(s: String): Int {
+            val existing = strings.indexOf(s)
+            // Avoid colliding with resource-mapped stripped slots
+            if (existing >= resMap.size) return existing
+            val idx = strings.size
+            strings.add(s)
+            return idx
+        }
+        for (spec in manifestAttrs + appAttrs) {
+            if (spec.resId == 0) {
+                attrNameIndexMap[spec] = intern(spec.name)
+            }
+            spec.namespace?.let { intern(it) }
+            spec.stringValue?.let { intern(it) }
+        }
+        val manifestTagIdx = intern("manifest")
+        val applicationTagIdx = if (includeApplication) intern("application") else -1
+
+        // 1. Encode RES_STRING_POOL_TYPE chunk
+        val stringDataOut = ByteArrayOutputStream()
+        val stringOffsets = IntArray(strings.size)
+        for ((i, s) in strings.withIndex()) {
+            stringOffsets[i] = stringDataOut.size()
+            if (utf8StringPool) {
+                val utf8Bytes = s.toByteArray(Charsets.UTF_8)
+                val u16Len = s.length
+                if (u16Len >= 0x80) {
+                    stringDataOut.write(((u16Len ushr 8) and 0x7F) or 0x80)
+                    stringDataOut.write(u16Len and 0xFF)
+                } else {
+                    stringDataOut.write(u16Len)
+                }
+                if (utf8Bytes.size >= 0x80) {
+                    stringDataOut.write(((utf8Bytes.size ushr 8) and 0x7F) or 0x80)
+                    stringDataOut.write(utf8Bytes.size and 0xFF)
+                } else {
+                    stringDataOut.write(utf8Bytes.size)
+                }
+                stringDataOut.write(utf8Bytes)
+                stringDataOut.write(0)
+            } else {
+                val u16Len = s.length
+                if (u16Len >= 0x8000) {
+                    stringDataOut.writeU16Le(((u16Len ushr 16) and 0x7FFF) or 0x8000)
+                    stringDataOut.writeU16Le(u16Len and 0xFFFF)
+                } else {
+                    stringDataOut.writeU16Le(u16Len)
+                }
+                stringDataOut.write(s.toByteArray(Charsets.UTF_16LE))
+                stringDataOut.writeU16Le(0)
+            }
+        }
+        while (stringDataOut.size() % 4 != 0) {
+            stringDataOut.write(0)
+        }
+        val stringDataBytes = stringDataOut.toByteArray()
+        val spHeaderSize = 28
+        val stringsStart = spHeaderSize + strings.size * 4
+        val spTotalSize = stringsStart + stringDataBytes.size
+        val spChunk = ByteArrayOutputStream().apply {
+            writeU16Le(0x0001) // RES_STRING_POOL_TYPE
+            writeU16Le(spHeaderSize)
+            writeI32Le(spTotalSize)
+            writeI32Le(strings.size)
+            writeI32Le(0) // styleCount
+            writeI32Le(if (utf8StringPool) (1 shl 8) else 0)
+            writeI32Le(stringsStart)
+            writeI32Le(0) // stylesStart
+            for (off in stringOffsets) writeI32Le(off)
+            write(stringDataBytes)
+        }.toByteArray()
+
+        // 2. Encode optional RES_XML_RESOURCE_MAP_TYPE chunk
+        val resMapChunk = if (resMap.isNotEmpty()) {
+            ByteArrayOutputStream().apply {
+                writeU16Le(0x0180)
+                writeU16Le(8)
+                writeI32Le(8 + resMap.size * 4)
+                for (id in resMap) writeI32Le(id)
+            }.toByteArray()
+        } else {
+            ByteArray(0)
+        }
+
+        fun encodeStartElement(tagIdx: Int, attrs: List<AxmlAttrSpec>): ByteArray {
+            val chunkSize = 16 + 20 + attrs.size * 20
+            return ByteArrayOutputStream().apply {
+                writeU16Le(0x0102) // RES_XML_START_ELEMENT_TYPE
+                writeU16Le(16) // headerSize
+                writeI32Le(chunkSize)
+                writeI32Le(1) // lineNumber
+                writeI32Le(-1) // comment
+                writeI32Le(-1) // ns
+                writeI32Le(tagIdx) // name
+                writeU16Le(20) // attributeStart
+                writeU16Le(20) // attributeSize
+                writeU16Le(attrs.size) // attributeCount
+                writeU16Le(0) // idIndex
+                writeU16Le(0) // classIndex
+                writeU16Le(0) // styleIndex
+                for (attr in attrs) {
+                    val nsIdx = attr.namespace?.let { intern(it) } ?: -1
+                    val nameIdx = attrNameIndexMap.getValue(attr)
+                    writeI32Le(nsIdx)
+                    writeI32Le(nameIdx)
+                    if (attr.stringValue != null) {
+                        val valIdx = intern(attr.stringValue)
+                        writeI32Le(valIdx) // rawValue
+                        writeU16Le(8) // typedValue.size
+                        write(0) // res0
+                        write(0x03) // TYPE_STRING
+                        writeI32Le(valIdx)
+                    } else {
+                        val boolInt = if (attr.boolValue == true) -1 else 0
+                        writeI32Le(-1) // rawValue
+                        writeU16Le(8) // typedValue.size
+                        write(0) // res0
+                        write(0x12) // TYPE_INT_BOOLEAN
+                        writeI32Le(boolInt)
+                    }
+                }
+            }.toByteArray()
+        }
+
+        fun encodeEndElement(tagIdx: Int): ByteArray {
+            return ByteArrayOutputStream().apply {
+                writeU16Le(0x0103) // RES_XML_END_ELEMENT_TYPE
+                writeU16Le(16)
+                writeI32Le(24)
+                writeI32Le(2) // lineNumber
+                writeI32Le(-1) // comment
+                writeI32Le(-1) // ns
+                writeI32Le(tagIdx) // name
+            }.toByteArray()
+        }
+
+        val body = ByteArrayOutputStream().apply {
+            write(spChunk)
+            write(resMapChunk)
+            write(encodeStartElement(manifestTagIdx, manifestAttrs))
+            if (includeApplication) {
+                write(encodeStartElement(applicationTagIdx, appAttrs))
+                write(encodeEndElement(applicationTagIdx))
+            }
+            write(encodeEndElement(manifestTagIdx))
+        }.toByteArray()
+
+        return ByteArrayOutputStream().apply {
+            writeU16Le(0x0003) // RES_XML_TYPE
+            writeU16Le(8)
+            writeI32Le(8 + body.size)
+            write(body)
+        }.toByteArray()
+    }
+
     private fun buildMinimalApkZipBytes(
         includeManifest: Boolean = true,
-        nativeAbis: List<String> = emptyList()
+        nativeAbis: List<String> = emptyList(),
+        manifestBytes: ByteArray? = null
     ): ByteArray {
         val baos = ByteArrayOutputStream()
         ZipOutputStream(baos).use { zos ->
             if (includeManifest) {
                 zos.putNextEntry(ZipEntry("AndroidManifest.xml"))
-                zos.write(byteArrayOf(0x03, 0x00, 0x08, 0x00))
+                zos.write(manifestBytes ?: buildBinaryAndroidManifest())
                 zos.closeEntry()
             }
             for (abi in nativeAbis) {
@@ -950,5 +1202,395 @@ class GithubReleaseUpdaterTest {
         assertTrue("downloadUpdate must reject mismatched APK archive", dlRes.isFailure)
         assertTrue(x86Updater.state.value is UpdateDownloadState.Error)
         assertFalse(File(cacheDir, "updates/PureStream-v2.0.0-release.apk").exists())
+    }
+
+    @Test
+    fun `validateBinaryAndroidManifest rejects split configForSplit isFeatureSplit isSplitRequired and corrupt AXML in both UTF16 and UTF8`() {
+        for (utf8 in listOf(false, true)) {
+            val label = if (utf8) "UTF-8" else "UTF-16LE"
+
+            // Standalone valid APK passes
+            val validStandalone = buildBinaryAndroidManifest(
+                packageName = "io.github.kasuganobot.stream",
+                isFeatureSplit = false,
+                isSplitRequired = false,
+                utf8StringPool = utf8
+            )
+            assertNull("Valid standalone AXML ($label) must pass", GithubReleaseUpdater.validateBinaryAndroidManifest(validStandalone))
+
+            // 1. manifest split="config.arm64_v8a" -> rejected
+            val splitManifest = buildBinaryAndroidManifest(
+                split = "config.arm64_v8a",
+                utf8StringPool = utf8
+            )
+            val splitErr = GithubReleaseUpdater.validateBinaryAndroidManifest(splitManifest)
+            assertNotNull("Expected split AXML ($label) rejection", splitErr)
+            assertTrue(splitErr!!.contains("config.arm64_v8a"))
+
+            // 2. manifest configForSplit="feature_chat" -> rejected
+            val configSplitManifest = buildBinaryAndroidManifest(
+                configForSplit = "feature_chat",
+                utf8StringPool = utf8
+            )
+            val configErr = GithubReleaseUpdater.validateBinaryAndroidManifest(configSplitManifest)
+            assertNotNull("Expected configForSplit AXML ($label) rejection", configErr)
+            assertTrue(configErr!!.contains("feature_chat"))
+
+            // 3. manifest android:isFeatureSplit="true" -> rejected (both named and stripped resource-ID-only)
+            val featureSplitManifest = buildBinaryAndroidManifest(
+                isFeatureSplit = true,
+                utf8StringPool = utf8
+            )
+            val featureErr = GithubReleaseUpdater.validateBinaryAndroidManifest(featureSplitManifest)
+            assertNotNull("Expected isFeatureSplit=true AXML ($label) rejection", featureErr)
+            assertTrue(featureErr!!.contains("isFeatureSplit"))
+
+            val strippedFeatureSplitManifest = buildBinaryAndroidManifest(
+                isFeatureSplit = true,
+                utf8StringPool = utf8,
+                stripAttrNamesWithResId = true
+            )
+            assertNotNull(
+                "Expected resource-ID-only isFeatureSplit=true ($label) rejection",
+                GithubReleaseUpdater.validateBinaryAndroidManifest(strippedFeatureSplitManifest)
+            )
+
+            // 4. application android:isSplitRequired="true" -> rejected (named and resource-ID-only)
+            val splitRequiredManifest = buildBinaryAndroidManifest(
+                isSplitRequired = true,
+                utf8StringPool = utf8,
+                stripAttrNamesWithResId = true
+            )
+            assertNotNull(
+                "Expected isSplitRequired=true ($label) rejection",
+                GithubReleaseUpdater.validateBinaryAndroidManifest(splitRequiredManifest)
+            )
+
+            // 5. manifest android:requiredSplitTypes -> rejected
+            val requiredSplitTypesManifest = buildBinaryAndroidManifest(
+                requiredSplitTypes = "base__abi",
+                utf8StringPool = utf8
+            )
+            assertNotNull(
+                "Expected requiredSplitTypes ($label) rejection",
+                GithubReleaseUpdater.validateBinaryAndroidManifest(requiredSplitTypesManifest)
+            )
+
+            // 6. Missing <application> node -> rejected
+            val noAppManifest = buildBinaryAndroidManifest(
+                includeApplication = false,
+                utf8StringPool = utf8
+            )
+            val noAppErr = GithubReleaseUpdater.validateBinaryAndroidManifest(noAppManifest)
+            assertNotNull("Expected missing <application> ($label) rejection", noAppErr)
+            assertTrue(noAppErr!!.contains("<application>"))
+        }
+
+        // Plain-text XML or truncated/corrupt binary bytes -> rejected
+        val plainXml = """<manifest package="io.github.kasuganobot.stream" split="config.arm64_v8a"><application/></manifest>""".toByteArray()
+        assertNotNull(GithubReleaseUpdater.validateBinaryAndroidManifest(plainXml))
+        assertNotNull(GithubReleaseUpdater.validateBinaryAndroidManifest(byteArrayOf(0x03, 0x00, 0x08, 0x00)))
+    }
+
+    @Test
+    fun `downloadUpdate rejects disguised split APK via binary AXML and automatically falls back to universal APK`() = runBlocking {
+        // Exact Codex Repro 1: innocent filename PureStream-v2.0.0-arm64-v8a.apk actually has
+        // binary AndroidManifest.xml with split="config.arm64_v8a"!
+        val disguisedSplitBytes = buildMinimalApkZipBytes(
+            includeManifest = true,
+            nativeAbis = listOf("arm64-v8a"),
+            manifestBytes = buildBinaryAndroidManifest(
+                packageName = "io.github.kasuganobot.stream",
+                split = "config.arm64_v8a",
+                utf8StringPool = true
+            )
+        )
+        val validUniversalBytes = buildMinimalApkZipBytes(
+            includeManifest = true,
+            nativeAbis = listOf("arm64-v8a", "armeabi-v7a"),
+            manifestBytes = buildBinaryAndroidManifest(
+                packageName = "io.github.kasuganobot.stream",
+                utf8StringPool = false
+            )
+        )
+
+        val releaseJson = """
+            {
+              "tag_name": "v2.0.0",
+              "name": "PureStream v2.0.0",
+              "draft": false,
+              "prerelease": false,
+              "assets": [
+                {
+                  "id": 10,
+                  "name": "PureStream-v2.0.0-arm64-v8a.apk",
+                  "size": ${disguisedSplitBytes.size},
+                  "browser_download_url": "https://cdn.example.com/PureStream-v2.0.0-arm64-v8a.apk",
+                  "url": "https://api.github.com/repos/o/r/releases/assets/10"
+                },
+                {
+                  "id": 11,
+                  "name": "PureStream-v2.0.0-universal.apk",
+                  "size": ${validUniversalBytes.size},
+                  "browser_download_url": "https://cdn.example.com/PureStream-v2.0.0-universal.apk",
+                  "url": "https://api.github.com/repos/o/r/releases/assets/11"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val requestedDownloads = ArrayList<String>()
+        val client = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val url = chain.request().url.toString()
+                when {
+                    url.endsWith("/releases/latest") -> Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(releaseJson.toResponseBody("application/json".toMediaType()))
+                        .build()
+
+                    url.endsWith("PureStream-v2.0.0-arm64-v8a.apk") -> {
+                        requestedDownloads.add("arm64-v8a")
+                        Response.Builder()
+                            .request(chain.request())
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .body(disguisedSplitBytes.toResponseBody("application/vnd.android.package-archive".toMediaType()))
+                            .build()
+                    }
+
+                    url.endsWith("PureStream-v2.0.0-universal.apk") -> {
+                        requestedDownloads.add("universal")
+                        Response.Builder()
+                            .request(chain.request())
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .body(validUniversalBytes.toResponseBody("application/vnd.android.package-archive".toMediaType()))
+                            .build()
+                    }
+
+                    else -> error("Unexpected URL: $url")
+                }
+            }
+            .build()
+
+        val cacheDir = tempFolder.newFolder("axml_split_fallback_cache")
+        val updater = GithubReleaseUpdater(
+            context = TestCacheContext(cacheDir),
+            httpClient = client,
+            currentVersionName = "1.0.0",
+            apiBaseUrl = "https://api.github.com",
+            supportedAbisProvider = { listOf("arm64-v8a", "armeabi-v7a") }
+        )
+
+        val info = updater.checkForUpdate(owner = "o", repo = "r").getOrThrow()
+        assertEquals("PureStream-v2.0.0-arm64-v8a.apk", info.apkAssetName)
+        assertEquals(
+            listOf("PureStream-v2.0.0-universal.apk"),
+            info.fallbackApkCandidates.map { it.apkAssetName }
+        )
+
+        val dlRes = updater.downloadUpdate(info)
+        assertTrue("Expected automatic fallback to universal APK to succeed: ${dlRes.exceptionOrNull()}", dlRes.isSuccess)
+        assertEquals(listOf("arm64-v8a", "universal"), requestedDownloads)
+
+        val readyState = updater.state.value
+        assertTrue("Expected ReadyToInstall state, got $readyState", readyState is UpdateDownloadState.ReadyToInstall)
+        val ready = readyState as UpdateDownloadState.ReadyToInstall
+        assertEquals("PureStream-v2.0.0-universal.apk", ready.info.apkAssetName)
+        assertEquals(File(cacheDir, "updates/PureStream-v2.0.0-universal.apk"), ready.apkFile)
+        assertTrue(ready.apkFile.isFile)
+        assertFalse(File(cacheDir, "updates/PureStream-v2.0.0-arm64-v8a.apk").exists())
+        assertFalse(File(cacheDir, "updates/PureStream-v2.0.0-arm64-v8a.apk.part").exists())
+    }
+
+    @Test
+    fun `downloadUpdate rejects mislabeled native ABI APK and automatically falls back to universal APK`() = runBlocking {
+        // Exact Codex Repro 2: PureStream-v2.0.0-arm64-v8a.apk has standalone AXML but packages
+        // lib/x86_64/libbad.so instead of arm64 -> falls back automatically to universal.apk!
+        val mislabeledArm64Bytes = buildMinimalApkZipBytes(
+            includeManifest = true,
+            nativeAbis = listOf("x86_64")
+        )
+        val validUniversalBytes = buildMinimalApkZipBytes(
+            includeManifest = true,
+            nativeAbis = listOf("arm64-v8a", "x86_64")
+        )
+
+        val releaseJson = """
+            {
+              "tag_name": "v2.0.0",
+              "name": "PureStream v2.0.0",
+              "draft": false,
+              "prerelease": false,
+              "assets": [
+                {
+                  "id": 20,
+                  "name": "PureStream-v2.0.0-arm64-v8a.apk",
+                  "size": ${mislabeledArm64Bytes.size},
+                  "browser_download_url": "https://cdn.example.com/PureStream-v2.0.0-arm64-v8a.apk",
+                  "url": "https://api.github.com/repos/o/r/releases/assets/20"
+                },
+                {
+                  "id": 21,
+                  "name": "PureStream-v2.0.0-universal.apk",
+                  "size": ${validUniversalBytes.size},
+                  "browser_download_url": "https://cdn.example.com/PureStream-v2.0.0-universal.apk",
+                  "url": "https://api.github.com/repos/o/r/releases/assets/21"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val requestedDownloads = ArrayList<String>()
+        val client = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val url = chain.request().url.toString()
+                when {
+                    url.endsWith("/releases/latest") -> Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(releaseJson.toResponseBody("application/json".toMediaType()))
+                        .build()
+
+                    url.endsWith("PureStream-v2.0.0-arm64-v8a.apk") -> {
+                        requestedDownloads.add("arm64-v8a")
+                        Response.Builder()
+                            .request(chain.request())
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .body(mislabeledArm64Bytes.toResponseBody("application/vnd.android.package-archive".toMediaType()))
+                            .build()
+                    }
+
+                    url.endsWith("PureStream-v2.0.0-universal.apk") -> {
+                        requestedDownloads.add("universal")
+                        Response.Builder()
+                            .request(chain.request())
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .body(validUniversalBytes.toResponseBody("application/vnd.android.package-archive".toMediaType()))
+                            .build()
+                    }
+
+                    else -> error("Unexpected URL: $url")
+                }
+            }
+            .build()
+
+        val cacheDir = tempFolder.newFolder("abi_fallback_cache")
+        val updater = GithubReleaseUpdater(
+            context = TestCacheContext(cacheDir),
+            httpClient = client,
+            currentVersionName = "1.0.0",
+            apiBaseUrl = "https://api.github.com",
+            supportedAbisProvider = { listOf("arm64-v8a") }
+        )
+
+        val info = updater.checkForUpdate(owner = "o", repo = "r").getOrThrow()
+        val dlRes = updater.downloadUpdate(info)
+        assertTrue("Expected fallback to universal APK to succeed: ${dlRes.exceptionOrNull()}", dlRes.isSuccess)
+        assertEquals(listOf("arm64-v8a", "universal"), requestedDownloads)
+
+        val ready = updater.state.value as UpdateDownloadState.ReadyToInstall
+        assertEquals("PureStream-v2.0.0-universal.apk", ready.info.apkAssetName)
+        assertEquals(File(cacheDir, "updates/PureStream-v2.0.0-universal.apk"), ready.apkFile)
+        assertFalse(File(cacheDir, "updates/PureStream-v2.0.0-arm64-v8a.apk").exists())
+    }
+
+    @Test
+    fun `downloadUpdate emits Error and cleans temp files when every compatible candidate fails validation`() = runBlocking {
+        val splitArm64Bytes = buildMinimalApkZipBytes(
+            includeManifest = true,
+            nativeAbis = listOf("arm64-v8a"),
+            manifestBytes = buildBinaryAndroidManifest(split = "config.arm64_v8a", utf8StringPool = true)
+        )
+        val splitUniversalBytes = buildMinimalApkZipBytes(
+            includeManifest = true,
+            nativeAbis = listOf("arm64-v8a"),
+            manifestBytes = buildBinaryAndroidManifest(configForSplit = "base", utf8StringPool = false)
+        )
+
+        val releaseJson = """
+            {
+              "tag_name": "v2.0.0",
+              "name": "PureStream v2.0.0",
+              "draft": false,
+              "prerelease": false,
+              "assets": [
+                {
+                  "id": 30,
+                  "name": "PureStream-v2.0.0-arm64-v8a.apk",
+                  "size": ${splitArm64Bytes.size},
+                  "browser_download_url": "https://cdn.example.com/arm64.apk"
+                },
+                {
+                  "id": 31,
+                  "name": "PureStream-v2.0.0-universal.apk",
+                  "size": ${splitUniversalBytes.size},
+                  "browser_download_url": "https://cdn.example.com/universal.apk"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val client = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val url = chain.request().url.toString()
+                when {
+                    url.endsWith("/releases/latest") -> Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(releaseJson.toResponseBody("application/json".toMediaType()))
+                        .build()
+
+                    url.endsWith("arm64.apk") -> Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(splitArm64Bytes.toResponseBody("application/vnd.android.package-archive".toMediaType()))
+                        .build()
+
+                    url.endsWith("universal.apk") -> Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(splitUniversalBytes.toResponseBody("application/vnd.android.package-archive".toMediaType()))
+                        .build()
+
+                    else -> error("Unexpected URL: $url")
+                }
+            }
+            .build()
+
+        val cacheDir = tempFolder.newFolder("all_candidates_fail_cache")
+        val updater = GithubReleaseUpdater(
+            context = TestCacheContext(cacheDir),
+            httpClient = client,
+            currentVersionName = "1.0.0",
+            apiBaseUrl = "https://api.github.com",
+            supportedAbisProvider = { listOf("arm64-v8a") }
+        )
+
+        val info = updater.checkForUpdate(owner = "o", repo = "r").getOrThrow()
+        val dlRes = updater.downloadUpdate(info)
+        assertTrue("Expected failure when every candidate fails AXML validation", dlRes.isFailure)
+        val errState = updater.state.value
+        assertTrue("Expected Error state, got $errState", errState is UpdateDownloadState.Error)
+        assertTrue((errState as UpdateDownloadState.Error).message.contains("configForSplit"))
+        assertTrue(File(cacheDir, "updates").listFiles().orEmpty().isEmpty())
     }
 }
