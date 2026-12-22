@@ -208,23 +208,43 @@ usage() {
   sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
-parse_github_repo_from_url() {
+normalize_remote_host() {
+  local raw="$1"
+  local h
+  h="$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]')"
+  case "$h" in
+    www.github.com|ssh.github.com)
+      printf 'github.com\n'
+      ;;
+    *)
+      printf '%s\n' "$h"
+      ;;
+  esac
+}
+
+# Parses a Git remote URL into "<normalized_host>\t<owner/repo>" (supports github.com,
+# www.github.com, ssh.github.com -> github.com, and GHE hosts). Returns 1 for local paths/file://.
+parse_remote_host_and_repo() {
   local url="$1"
   local lower_url
   lower_url="$(printf '%s' "$url" | tr '[:upper:]' '[:lower:]')"
+  local raw_host=""
   local path=""
-  local re_http='^(https?|git)://([^/@[:space:]]+@)?(www\.)?github\.com(:[0-9]+)?/(.+)$'
-  local re_ssh_url='^ssh://([^/@[:space:]]+@)?(ssh\.)?github\.com(:[0-9]+)?/(.+)$'
-  local re_scp='^[^/@[:space:]]+@(ssh\.)?github\.com:(.+)$'
+  local re_http='^(https?|git)://([^/@[:space:]]+@)?([a-z0-9.-]+\.[a-z0-9-]+)(:[0-9]+)?/(.+)$'
+  local re_ssh_url='^ssh://([^/@[:space:]]+@)?([a-z0-9.-]+\.[a-z0-9-]+)(:[0-9]+)?/(.+)$'
+  local re_scp='^[^/@[:space:]]+@([a-z0-9.-]+\.[a-z0-9-]+):(.+)$'
   local re_slug='^[^/[:space:]]+/[^/[:space:]]+$'
 
   if [[ "$lower_url" =~ $re_http ]]; then
+    raw_host="${BASH_REMATCH[3]}"
     local prefix_len=$(( ${#url} - ${#BASH_REMATCH[5]} ))
     path="${url:$prefix_len}"
   elif [[ "$lower_url" =~ $re_ssh_url ]]; then
+    raw_host="${BASH_REMATCH[2]}"
     local prefix_len=$(( ${#url} - ${#BASH_REMATCH[4]} ))
     path="${url:$prefix_len}"
   elif [[ "$lower_url" =~ $re_scp ]]; then
+    raw_host="${BASH_REMATCH[1]}"
     local prefix_len=$(( ${#url} - ${#BASH_REMATCH[2]} ))
     path="${url:$prefix_len}"
   else
@@ -235,28 +255,45 @@ parse_github_repo_from_url() {
   path="${path%/}"
   path="${path%.git}"
   if [[ "$path" =~ $re_slug ]]; then
-    printf '%s\n' "$path"
+    local norm_host
+    norm_host="$(normalize_remote_host "$raw_host")"
+    printf '%s|%s\n' "$norm_host" "$path"
     return 0
   fi
   return 1
 }
 
-normalize_gh_repo_slug() {
+# Parses GH_REPO ([HOST/]OWNER/REPO or full Git URL) into "<host_or_empty>|<owner/repo>".
+parse_gh_repo_spec() {
   local raw="$1"
   local parsed=""
-  if parsed="$(parse_github_repo_from_url "$raw" 2>/dev/null)"; then
-    printf '%s\n' "$parsed" | tr '[:upper:]' '[:lower:]'
+  if parsed="$(parse_remote_host_and_repo "$raw" 2>/dev/null)"; then
+    printf '%s\n' "$parsed"
     return 0
   fi
-  local lower
-  lower="$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]')"
-  lower="${lower#https://}"
-  lower="${lower#http://}"
-  lower="${lower#github.com/}"
-  lower="${lower#ssh.github.com/}"
-  lower="${lower%/}"
-  lower="${lower%.git}"
-  printf '%s\n' "$lower"
+  local cleaned="${raw#/}"
+  cleaned="${cleaned%/}"
+  cleaned="${cleaned%.git}"
+  local re_host_slug='^([A-Za-z0-9.-]+\.[A-Za-z0-9-]+)/([^/[:space:]]+/[^/[:space:]]+)$'
+  local re_slug='^[^/[:space:]]+/[^/[:space:]]+$'
+  if [[ "$cleaned" =~ $re_host_slug ]]; then
+    local h
+    h="$(normalize_remote_host "${BASH_REMATCH[1]}")"
+    printf '%s|%s\n' "$h" "${BASH_REMATCH[2]}"
+    return 0
+  elif [[ "$cleaned" =~ $re_slug ]]; then
+    printf '|%s\n' "$cleaned"
+    return 0
+  fi
+  return 1
+}
+
+run_gh() {
+  if [[ -n "${PINNED_GH_HOST:-}" ]]; then
+    env -u GH_REPO GH_HOST="$PINNED_GH_HOST" gh "$@"
+  else
+    env -u GH_REPO -u GH_HOST gh "$@"
+  fi
 }
 
 parse_release_json() {
@@ -265,7 +302,7 @@ parse_release_json() {
   local arg="${3:-}"
   if command -v python3 >/dev/null 2>&1; then
     python3 -c '
-import json, sys
+import json, re, sys
 
 mode = sys.argv[1]
 arg = sys.argv[2] if len(sys.argv) > 2 else ""
@@ -281,6 +318,16 @@ def norm_str(v):
     if v is None:
         return ""
     return str(v)
+
+def extract_asset_db_id(a):
+    dbid = norm_str(a.get("databaseId")).strip()
+    if dbid.isdigit():
+        return dbid
+    api_url = norm_str(a.get("apiUrl")).strip()
+    m = re.search(r"/releases/assets/([0-9]+)$", api_url)
+    if m:
+        return m.group(1)
+    return ""
 
 def asset_identity(a):
     return "|".join([
@@ -300,6 +347,9 @@ elif mode == "releaseIdentity":
     dbid = norm_str(data.get("databaseId"))
     tag = norm_str(data.get("tagName"))
     print(f"id={rid}|databaseId={dbid}|tagName={tag}")
+elif mode == "releaseDatabaseId":
+    dbid = norm_str(data.get("databaseId")).strip()
+    print(dbid if dbid else norm_str(data.get("id")).strip())
 elif mode == "assetFingerprint":
     assets = data.get("assets") or []
     rows = []
@@ -320,6 +370,24 @@ elif mode == "assetIdentity":
         sys.exit(1)
     matches.sort()
     print("\n".join(matches))
+elif mode == "assetId":
+    assets = data.get("assets") or []
+    for a in assets:
+        if isinstance(a, dict) and norm_str(a.get("name")) == arg:
+            dbid = extract_asset_db_id(a)
+            print(dbid if dbid else norm_str(a.get("id")).strip())
+            sys.exit(0)
+    sys.exit(1)
+elif mode == "assetDatabaseId":
+    assets = data.get("assets") or []
+    for a in assets:
+        if isinstance(a, dict) and norm_str(a.get("name")) == arg:
+            dbid = extract_asset_db_id(a)
+            if dbid:
+                print(dbid)
+                sys.exit(0)
+            sys.exit(1)
+    sys.exit(1)
 elif mode == "assetSize":
     assets = data.get("assets") or []
     for a in assets:
@@ -349,6 +417,9 @@ else:
       releaseIdentity)
         jq -r '"id=\(.id // "")|databaseId=\(.databaseId // "")|tagName=\(.tagName // "")"' <<<"$json_input"
         ;;
+      releaseDatabaseId)
+        jq -r '((.databaseId // "") | tostring) | if length > 0 then . else "" end' <<<"$json_input"
+        ;;
       assetFingerprint)
         jq -r '(.assets // []) | map("\(.name // "")\tid=\(.id // "")|databaseId=\(.databaseId // "")|apiUrl=\(.apiUrl // "")|url=\(.url // "")|size=\(.size // "")|updatedAt=\(.updatedAt // "")|digest=\(.digest // "")") | sort | .[]' <<<"$json_input"
         ;;
@@ -360,6 +431,15 @@ else:
           [(.assets // [])[] | select((.name // "") == $name) |
             "id=\(.id // "")|databaseId=\(.databaseId // "")|apiUrl=\(.apiUrl // "")|url=\(.url // "")|size=\(.size // "")|updatedAt=\(.updatedAt // "")|digest=\(.digest // "")"]
           | if length == 0 then empty else sort | .[] end
+        ' <<<"$json_input"
+        ;;
+      assetId)
+        jq -e -r --arg name "$arg" 'first((.assets // [])[] | select((.name // "") == $name) | ((.databaseId // .id // "") | tostring))' <<<"$json_input"
+        ;;
+      assetDatabaseId)
+        jq -e -r --arg name "$arg" '
+          first((.assets // [])[] | select((.name // "") == $name) |
+            ((.databaseId // "") | tostring) | select(test("^[0-9]+$")))
         ' <<<"$json_input"
         ;;
       assetSize)
@@ -398,23 +478,21 @@ asset_matches_staged_file() {
   staged_size="$(wc -c < "$staged_file" | tr -d ' ')"
   staged_sha256="$(compute_sha256_hex "$staged_file")"
 
-  if [[ -z "$cur_digest" && -z "$cur_size" ]]; then
+  # 严禁在缺少有效 SHA-256 digest 时仅凭文件大小判定资产归属（防止等长并发文件被误覆写或误删）
+  if [[ ! "$cur_digest" =~ ^[0-9a-f]{64}$ ]]; then
     return 1
   fi
-  if [[ -n "$cur_digest" ]]; then
-    if [[ "$cur_digest" != "$staged_sha256" ]]; then
-      return 1
-    fi
+  if [[ "$cur_digest" != "$staged_sha256" ]]; then
+    return 1
   fi
-  if [[ -n "$cur_size" ]]; then
-    if [[ "$cur_size" != "$staged_size" ]]; then
-      return 1
-    fi
+  if [[ -n "$cur_size" && "$cur_size" != "$staged_size" ]]; then
+    return 1
   fi
   return 0
 }
 
-# Re-verifies clean working tree, HEAD == BUILD_COMMIT, local tag, and live remote origin tag.
+# Re-verifies pinned origin fetch/push URLs, clean working tree, HEAD == BUILD_COMMIT,
+# local tag, and live remote origin tag.
 # Populates VERIFIED_LOCAL_TAG_EXISTS, VERIFIED_LOCAL_TAG_COMMIT,
 # VERIFIED_REMOTE_TAG_EXISTS, and VERIFIED_REMOTE_TAG_COMMIT.
 verify_release_tag_integrity() {
@@ -422,6 +500,30 @@ verify_release_tag_integrity() {
   local tag_name="$2"
   local expected_commit="$3"
   local require_tags_exist="${4:-false}"
+
+  if [[ -n "${PINNED_ORIGIN_FETCH_URL:-}" || -n "${PINNED_ORIGIN_PUSH_URL:-}" ]]; then
+    local cur_fetch_url cur_push_url cur_all_fetch cur_fetch_count cur_all_push cur_push_count
+    if ! cur_fetch_url="$(git remote get-url origin 2>&1)"; then
+      echo "错误（${stage}）：重新校验 Git 远端 origin fetch 地址失败：${cur_fetch_url}" >&2
+      exit 1
+    fi
+    if ! cur_push_url="$(git remote get-url --push origin 2>&1)"; then
+      echo "错误（${stage}）：重新校验 Git 远端 origin push 地址失败：${cur_push_url}" >&2
+      exit 1
+    fi
+    cur_all_fetch="$(git remote get-url --all origin 2>/dev/null || printf '%s\n' "$cur_fetch_url")"
+    cur_fetch_count="$(printf '%s\n' "$cur_all_fetch" | sed '/^$/d' | wc -l | tr -d ' ')"
+    cur_all_push="$(git remote get-url --all --push origin 2>/dev/null || printf '%s\n' "$cur_push_url")"
+    cur_push_count="$(printf '%s\n' "$cur_all_push" | sed '/^$/d' | wc -l | tr -d ' ')"
+    if [[ "$cur_fetch_count" -gt 1 || "$cur_push_count" -gt 1 ]]; then
+      echo "错误（${stage}）：Git 远端 origin 在发布期间变为多 URL 配置，已中止发布！" >&2
+      exit 1
+    fi
+    if [[ "$cur_fetch_url" != "$PINNED_ORIGIN_FETCH_URL" || "$cur_push_url" != "$PINNED_ORIGIN_PUSH_URL" ]]; then
+      echo "错误（${stage}）：Git 远端 origin 地址已漂移（fetch: ${PINNED_ORIGIN_FETCH_URL} -> ${cur_fetch_url}；push: ${PINNED_ORIGIN_PUSH_URL} -> ${cur_push_url}），已中止发布！" >&2
+      exit 1
+    fi
+  fi
 
   if [[ -n "$(git status --porcelain)" ]]; then
     echo "错误（${stage}）：当前 Git 工作区不干净（存在未提交或未跟踪改动），禁止执行 release！" >&2
@@ -496,7 +598,7 @@ inspect_github_release() {
 
   RELEASE_EXISTS=false
   GH_VIEW_OUTPUT=""
-  if GH_VIEW_OUTPUT="$(gh release view "$tag_name" --json id,databaseId,tagName,targetCommitish,assets ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"} 2>&1)"; then
+  if GH_VIEW_OUTPUT="$(run_gh release view "$tag_name" --json id,databaseId,tagName,targetCommitish,assets ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"} 2>&1)"; then
     RELEASE_EXISTS=true
   else
     local gh_view_exit=$?
@@ -687,6 +789,12 @@ case "$CMD" in
       echo "错误：无法获取 Git 远端 origin push 地址：${ORIGIN_PUSH_URL}" >&2
       exit 1
     fi
+    ORIGIN_ALL_FETCH_URLS="$(git remote get-url --all origin 2>/dev/null || printf '%s\n' "$ORIGIN_FETCH_URL")"
+    ORIGIN_FETCH_URL_COUNT="$(printf '%s\n' "$ORIGIN_ALL_FETCH_URLS" | sed '/^$/d' | wc -l | tr -d ' ')"
+    if [[ "$ORIGIN_FETCH_URL_COUNT" -gt 1 ]]; then
+      echo "错误：Git 远端 origin 配置了多个 fetch URL，无法唯一确定发布目标仓库，已中止发布！" >&2
+      exit 1
+    fi
     ORIGIN_ALL_PUSH_URLS="$(git remote get-url --all --push origin 2>/dev/null || printf '%s\n' "$ORIGIN_PUSH_URL")"
     ORIGIN_PUSH_URL_COUNT="$(printf '%s\n' "$ORIGIN_ALL_PUSH_URLS" | sed '/^$/d' | wc -l | tr -d ' ')"
     if [[ "$ORIGIN_PUSH_URL_COUNT" -gt 1 ]]; then
@@ -694,54 +802,124 @@ case "$CMD" in
       exit 1
     fi
 
+    PINNED_ORIGIN_FETCH_URL="$ORIGIN_FETCH_URL"
+    PINNED_ORIGIN_PUSH_URL="$ORIGIN_PUSH_URL"
+
     ORIGIN_RAW_URL="$(git config --get remote.origin.url 2>/dev/null || true)"
-    FETCH_GH_REPO="$(parse_github_repo_from_url "$ORIGIN_FETCH_URL" 2>/dev/null || true)"
-    PUSH_GH_REPO="$(parse_github_repo_from_url "$ORIGIN_PUSH_URL" 2>/dev/null || true)"
-    RAW_GH_REPO=""
+    FETCH_PARSED="$(parse_remote_host_and_repo "$ORIGIN_FETCH_URL" 2>/dev/null || true)"
+    PUSH_PARSED="$(parse_remote_host_and_repo "$ORIGIN_PUSH_URL" 2>/dev/null || true)"
+    RAW_PARSED=""
     if [[ -n "$ORIGIN_RAW_URL" ]]; then
-      RAW_GH_REPO="$(parse_github_repo_from_url "$ORIGIN_RAW_URL" 2>/dev/null || true)"
+      RAW_PARSED="$(parse_remote_host_and_repo "$ORIGIN_RAW_URL" 2>/dev/null || true)"
     fi
 
-    # 严格仅使用生效的 fetch/push URL 推断 GitHub 仓库，严禁回退读取原始 remote.origin.url！
+    FETCH_GH_HOST=""
+    FETCH_GH_REPO=""
+    if [[ -n "$FETCH_PARSED" ]]; then
+      IFS='|' read -r FETCH_GH_HOST FETCH_GH_REPO <<<"$FETCH_PARSED"
+    fi
+    PUSH_GH_HOST=""
+    PUSH_GH_REPO=""
+    if [[ -n "$PUSH_PARSED" ]]; then
+      IFS='|' read -r PUSH_GH_HOST PUSH_GH_REPO <<<"$PUSH_PARSED"
+    fi
+    RAW_GH_HOST=""
+    RAW_GH_REPO=""
+    if [[ -n "$RAW_PARSED" ]]; then
+      IFS='|' read -r RAW_GH_HOST RAW_GH_REPO <<<"$RAW_PARSED"
+    fi
+
+    # 严格仅使用生效的 fetch/push URL 推断主机与 GitHub 仓库，严禁回退读取原始 remote.origin.url！
     if [[ -n "$FETCH_GH_REPO" && -z "$PUSH_GH_REPO" ]] || [[ -z "$FETCH_GH_REPO" && -n "$PUSH_GH_REPO" ]]; then
-      echo "错误：Git 远端 origin 的 fetch 地址 (${ORIGIN_FETCH_URL}) 与 push 地址 (${ORIGIN_PUSH_URL}) 不一致（仅一侧指向 GitHub 仓库），已中止发布！" >&2
+      echo "错误：Git 远端 origin 的 fetch 地址 (${ORIGIN_FETCH_URL}) 与 push 地址 (${ORIGIN_PUSH_URL}) 不一致（仅一侧指向远程 Git 托管仓库），已中止发布！" >&2
       exit 1
     fi
     if [[ -n "$FETCH_GH_REPO" && -n "$PUSH_GH_REPO" ]]; then
-      FETCH_GH_NORM="$(normalize_gh_repo_slug "$FETCH_GH_REPO")"
-      PUSH_GH_NORM="$(normalize_gh_repo_slug "$PUSH_GH_REPO")"
-      if [[ "$FETCH_GH_NORM" != "$PUSH_GH_NORM" ]]; then
-        echo "错误：Git 远端 origin 的 fetch 仓库 (${FETCH_GH_REPO}) 与 push 仓库 (${PUSH_GH_REPO}) 不一致，已中止发布！" >&2
+      FETCH_GH_NORM="$(printf '%s' "$FETCH_GH_REPO" | tr '[:upper:]' '[:lower:]')"
+      PUSH_GH_NORM="$(printf '%s' "$PUSH_GH_REPO" | tr '[:upper:]' '[:lower:]')"
+      if [[ "$FETCH_GH_HOST" != "$PUSH_GH_HOST" || "$FETCH_GH_NORM" != "$PUSH_GH_NORM" ]]; then
+        echo "错误：Git 远端 origin 的 fetch 仓库 (${FETCH_GH_HOST}/${FETCH_GH_REPO}) 与 push 仓库 (${PUSH_GH_HOST}/${PUSH_GH_REPO}) 不一致，已中止发布！" >&2
         exit 1
       fi
     fi
     if [[ -n "$RAW_GH_REPO" ]]; then
-      RAW_GH_NORM="$(normalize_gh_repo_slug "$RAW_GH_REPO")"
-      PUSH_GH_NORM=""
-      if [[ -n "$PUSH_GH_REPO" ]]; then
-        PUSH_GH_NORM="$(normalize_gh_repo_slug "$PUSH_GH_REPO")"
-      fi
-      if [[ -z "$PUSH_GH_REPO" || "$PUSH_GH_NORM" != "$RAW_GH_NORM" ]]; then
-        echo "错误：remote.origin.url (${ORIGIN_RAW_URL}) 指向 GitHub 仓库 ${RAW_GH_REPO}，但生效的 push URL (${ORIGIN_PUSH_URL}) 已被 insteadOf/pushurl 重定向至不同目标，已中止发布！" >&2
+      RAW_GH_NORM="$(printf '%s' "$RAW_GH_REPO" | tr '[:upper:]' '[:lower:]')"
+      PUSH_GH_NORM="$(printf '%s' "$PUSH_GH_REPO" | tr '[:upper:]' '[:lower:]')"
+      if [[ -z "$PUSH_GH_REPO" || "$PUSH_GH_HOST" != "$RAW_GH_HOST" || "$PUSH_GH_NORM" != "$RAW_GH_NORM" ]]; then
+        echo "错误：remote.origin.url (${ORIGIN_RAW_URL}) 指向 ${RAW_GH_HOST}/${RAW_GH_REPO}，但生效的 push URL (${ORIGIN_PUSH_URL}) 已被 insteadOf/pushurl 重定向至不同目标，已中止发布！" >&2
         exit 1
       fi
     fi
 
-    ORIGIN_GH_REPO=""
+    PINNED_GH_HOST=""
+    PINNED_GH_OWNER_REPO=""
+    PINNED_GH_REPO_SPEC=""
     GH_REPO_ARGS=()
     if [[ -n "$PUSH_GH_REPO" ]]; then
-      ORIGIN_GH_REPO="$PUSH_GH_REPO"
-      if [[ -n "${GH_REPO:-}" ]]; then
-        GH_REPO_NORM="$(normalize_gh_repo_slug "${GH_REPO}")"
-        ORIGIN_GH_NORM="$(normalize_gh_repo_slug "${ORIGIN_GH_REPO}")"
-        if [[ "$GH_REPO_NORM" != "$ORIGIN_GH_NORM" ]]; then
-          echo "错误：环境变量 GH_REPO (${GH_REPO}) 与 Git 远端 origin (${ORIGIN_GH_REPO}) 指向不同仓库，已中止发布！" >&2
+      PINNED_GH_HOST="$PUSH_GH_HOST"
+      PINNED_GH_OWNER_REPO="$PUSH_GH_REPO"
+      PINNED_GH_REPO_SPEC="${PINNED_GH_HOST}/${PINNED_GH_OWNER_REPO}"
+
+      if [[ -n "${GH_HOST:-}" ]]; then
+        ENV_GH_HOST_NORM="$(printf '%s' "${GH_HOST}" | tr '[:upper:]' '[:lower:]')"
+        if [[ "$ENV_GH_HOST_NORM" != "$PINNED_GH_HOST" ]]; then
+          echo "错误：环境变量 GH_HOST (${GH_HOST}) 与 Git 远端 origin 主机 (${PINNED_GH_HOST}) 不一致，已中止发布！" >&2
           exit 1
         fi
       fi
-      GH_REPO_ARGS=(-R "$ORIGIN_GH_REPO")
+      if [[ -n "${GH_REPO:-}" ]]; then
+        ENV_GH_REPO_PARSED="$(parse_gh_repo_spec "${GH_REPO}" 2>/dev/null || true)"
+        if [[ -z "$ENV_GH_REPO_PARSED" ]]; then
+          echo "错误：环境变量 GH_REPO (${GH_REPO}) 格式无效，无法与 Git 远端 origin (${PINNED_GH_REPO_SPEC}) 对齐，已中止发布！" >&2
+          exit 1
+        fi
+        ENV_GH_REPO_HOST=""
+        ENV_GH_REPO_SLUG=""
+        IFS='|' read -r ENV_GH_REPO_HOST ENV_GH_REPO_SLUG <<<"$ENV_GH_REPO_PARSED"
+        ENV_GH_REPO_SLUG_NORM="$(printf '%s' "$ENV_GH_REPO_SLUG" | tr '[:upper:]' '[:lower:]')"
+        PINNED_GH_OWNER_REPO_NORM="$(printf '%s' "$PINNED_GH_OWNER_REPO" | tr '[:upper:]' '[:lower:]')"
+        if [[ -n "$ENV_GH_REPO_HOST" && "$ENV_GH_REPO_HOST" != "$PINNED_GH_HOST" ]]; then
+          echo "错误：环境变量 GH_REPO (${GH_REPO}) 的主机 (${ENV_GH_REPO_HOST}) 与 Git 远端 origin 主机 (${PINNED_GH_HOST}) 不一致，已中止发布！" >&2
+          exit 1
+        fi
+        if [[ "$ENV_GH_REPO_SLUG_NORM" != "$PINNED_GH_OWNER_REPO_NORM" ]]; then
+          echo "错误：环境变量 GH_REPO (${GH_REPO}) 与 Git 远端 origin (${PINNED_GH_OWNER_REPO}) 指向不同仓库，已中止发布！" >&2
+          exit 1
+        fi
+      fi
+      GH_REPO_ARGS=(-R "$PINNED_GH_REPO_SPEC")
     elif [[ -n "${GH_REPO:-}" ]]; then
-      GH_REPO_ARGS=(-R "$GH_REPO")
+      ENV_GH_REPO_PARSED="$(parse_gh_repo_spec "${GH_REPO}" 2>/dev/null || true)"
+      ENV_GH_REPO_HOST=""
+      ENV_GH_REPO_SLUG=""
+      if [[ -n "$ENV_GH_REPO_PARSED" ]]; then
+        IFS='|' read -r ENV_GH_REPO_HOST ENV_GH_REPO_SLUG <<<"$ENV_GH_REPO_PARSED"
+        PINNED_GH_OWNER_REPO="$ENV_GH_REPO_SLUG"
+      fi
+      if [[ -n "$ENV_GH_REPO_HOST" && -n "${GH_HOST:-}" ]]; then
+        ENV_GH_HOST_NORM="$(printf '%s' "${GH_HOST}" | tr '[:upper:]' '[:lower:]')"
+        if [[ "$ENV_GH_HOST_NORM" != "$ENV_GH_REPO_HOST" ]]; then
+          echo "错误：环境变量 GH_HOST (${GH_HOST}) 与 GH_REPO (${GH_REPO}) 的主机 (${ENV_GH_REPO_HOST}) 不一致，已中止发布！" >&2
+          exit 1
+        fi
+      fi
+      if [[ -n "$ENV_GH_REPO_HOST" ]]; then
+        PINNED_GH_HOST="$ENV_GH_REPO_HOST"
+        PINNED_GH_REPO_SPEC="${PINNED_GH_HOST}/${PINNED_GH_OWNER_REPO}"
+        GH_REPO_ARGS=(-R "$PINNED_GH_REPO_SPEC")
+      elif [[ -n "${GH_HOST:-}" ]]; then
+        PINNED_GH_HOST="$(printf '%s' "${GH_HOST}" | tr '[:upper:]' '[:lower:]')"
+        if [[ -n "$PINNED_GH_OWNER_REPO" ]]; then
+          PINNED_GH_REPO_SPEC="${PINNED_GH_HOST}/${PINNED_GH_OWNER_REPO}"
+          GH_REPO_ARGS=(-R "$PINNED_GH_REPO_SPEC")
+        else
+          GH_REPO_ARGS=(-R "$GH_REPO")
+        fi
+      else
+        GH_REPO_ARGS=(-R "$GH_REPO")
+      fi
+    elif [[ -n "${GH_HOST:-}" ]]; then
+      PINNED_GH_HOST="$(printf '%s' "${GH_HOST}" | tr '[:upper:]' '[:lower:]')"
     fi
 
     if [[ -n "$(git status --porcelain)" ]]; then
@@ -826,9 +1004,14 @@ case "$CMD" in
     if [[ "$RELEASE_EXISTS" == "true" ]]; then
       echo "==> Release ${TAG_NAME} 已存在且已显式指定 --replace-assets，正在快照 Release 与资产身份并备份已有资产..."
       PRE_RELEASE_IDENTITY="$(parse_release_json "releaseIdentity" "$GH_VIEW_OUTPUT")"
+      PRE_RELEASE_DATABASE_ID="$(parse_release_json "releaseDatabaseId" "$GH_VIEW_OUTPUT" 2>/dev/null || true)"
       PRE_ASSET_FINGERPRINT="$(parse_release_json "assetFingerprint" "$GH_VIEW_OUTPUT")"
       PRE_APK_IDENTITY="$(parse_release_json "assetIdentity" "$GH_VIEW_OUTPUT" "$OUT_APK_NAME" 2>/dev/null || true)"
       PRE_SHA_IDENTITY="$(parse_release_json "assetIdentity" "$GH_VIEW_OUTPUT" "$OUT_SHA_NAME" 2>/dev/null || true)"
+      PRE_APK_ASSET_ID="$(parse_release_json "assetId" "$GH_VIEW_OUTPUT" "$OUT_APK_NAME" 2>/dev/null || true)"
+      PRE_SHA_ASSET_ID="$(parse_release_json "assetId" "$GH_VIEW_OUTPUT" "$OUT_SHA_NAME" 2>/dev/null || true)"
+      PRE_APK_DIGEST="$(parse_release_json "assetDigest" "$GH_VIEW_OUTPUT" "$OUT_APK_NAME" 2>/dev/null || true)"
+      PRE_SHA_DIGEST="$(parse_release_json "assetDigest" "$GH_VIEW_OUTPUT" "$OUT_SHA_NAME" 2>/dev/null || true)"
 
       APK_EXISTED_BEFORE=false
       SHA_EXISTED_BEFORE=false
@@ -849,18 +1032,39 @@ case "$CMD" in
 
       BACKUP_DIR=""
       BACKUP_FILES=()
+      PRE_APK_BACKUP_SHA256=""
+      PRE_SHA_BACKUP_SHA256=""
       if [[ ${#EXISTING_ASSETS_TO_BACKUP[@]} -gt 0 ]]; then
         BACKUP_DIR="$PROJECT_ROOT/dist/.release-backup/${TAG_NAME}-$(date +%Y%m%d%H%M%S)-$$"
         mkdir -p "$BACKUP_DIR"
         for asset_name in "${EXISTING_ASSETS_TO_BACKUP[@]}"; do
-          echo "==> 备份已有 Release 资产：${asset_name} -> ${BACKUP_DIR}"
-          if ! gh release download "$TAG_NAME" --pattern "$asset_name" --dir "$BACKUP_DIR" ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"}; then
+          local_asset_id=""
+          local_expected_digest=""
+          if [[ "$asset_name" == "$OUT_APK_NAME" ]]; then
+            local_asset_id="$PRE_APK_ASSET_ID"
+            local_expected_digest="$PRE_APK_DIGEST"
+          elif [[ "$asset_name" == "$OUT_SHA_NAME" ]]; then
+            local_asset_id="$PRE_SHA_ASSET_ID"
+            local_expected_digest="$PRE_SHA_DIGEST"
+          fi
+          echo "==> 备份已有 Release 资产：${asset_name} (release=${PRE_RELEASE_DATABASE_ID:-unknown}, asset=${local_asset_id:-unknown}) -> ${BACKUP_DIR}"
+          if ! run_gh release download "$TAG_NAME" --pattern "$asset_name" --dir "$BACKUP_DIR" ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"}; then
             echo "错误：备份已有 Release 资产 ${asset_name} 失败，已在执行 --clobber 前中止发布！" >&2
             exit 1
           fi
           if [[ ! -f "${BACKUP_DIR}/${asset_name}" ]]; then
             echo "错误：备份文件 ${BACKUP_DIR}/${asset_name} 未生成，已在执行 --clobber 前中止发布！" >&2
             exit 1
+          fi
+          local_backup_sha256="$(compute_sha256_hex "${BACKUP_DIR}/${asset_name}")"
+          if [[ "$local_expected_digest" =~ ^[0-9a-f]{64}$ && "$local_backup_sha256" != "$local_expected_digest" ]]; then
+            echo "错误：备份资产 ${asset_name} 的 SHA-256 (${local_backup_sha256}) 与远端快照 digest (${local_expected_digest}) 不一致，已在执行 --clobber 前中止发布！" >&2
+            exit 1
+          fi
+          if [[ "$asset_name" == "$OUT_APK_NAME" ]]; then
+            PRE_APK_BACKUP_SHA256="$local_backup_sha256"
+          elif [[ "$asset_name" == "$OUT_SHA_NAME" ]]; then
+            PRE_SHA_BACKUP_SHA256="$local_backup_sha256"
           fi
           BACKUP_FILES+=("${BACKUP_DIR}/${asset_name}")
         done
@@ -885,12 +1089,12 @@ case "$CMD" in
       fi
       verify_staged_sha256 "上传前最终复检" "$STAGED_APK" "$STAGED_SHA"
 
-      if ! gh release upload "$TAG_NAME" "$STAGED_APK" "$STAGED_SHA" --clobber ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"}; then
+      if ! run_gh release upload "$TAG_NAME" "$STAGED_APK" "$STAGED_SHA" --clobber ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"}; then
         echo "错误：覆盖上传 Release ${TAG_NAME} 资产失败！正在核对 Release 与资产身份并执行最小范围回滚..." >&2
         ROLLBACK_HAD_ERROR=false
 
         CUR_GH_VIEW_OUTPUT=""
-        if ! CUR_GH_VIEW_OUTPUT="$(gh release view "$TAG_NAME" --json id,databaseId,tagName,targetCommitish,assets ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"} 2>&1)"; then
+        if ! CUR_GH_VIEW_OUTPUT="$(run_gh release view "$TAG_NAME" --json id,databaseId,tagName,targetCommitish,assets ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"} 2>&1)"; then
           ROLLBACK_HAD_ERROR=true
           echo "警告：回滚前重新查询 Release ${TAG_NAME} 状态失败，为避免覆盖未知状态已跳过自动回滚：${CUR_GH_VIEW_OUTPUT}" >&2
         else
@@ -913,7 +1117,7 @@ case "$CMD" in
                 RESTORE_NAMES+=("$OUT_APK_NAME")
               else
                 ROLLBACK_HAD_ERROR=true
-                echo "警告：资产 ${OUT_APK_NAME} 已被其他发布者修改（与本次上传产物不匹配），跳过自动覆盖恢复，请手动核查！" >&2
+                echo "警告：资产 ${OUT_APK_NAME} 的 SHA-256 digest 缺失或与本次上传产物不一致（无法证明归属，严禁按文件大小匹配覆写其他发布者的资产），跳过自动覆盖恢复，请手动核查！" >&2
               fi
             fi
 
@@ -929,13 +1133,13 @@ case "$CMD" in
                 RESTORE_NAMES+=("$OUT_SHA_NAME")
               else
                 ROLLBACK_HAD_ERROR=true
-                echo "警告：资产 ${OUT_SHA_NAME} 已被其他发布者修改（与本次上传产物不匹配），跳过自动覆盖恢复，请手动核查！" >&2
+                echo "警告：资产 ${OUT_SHA_NAME} 的 SHA-256 digest 缺失或与本次上传产物不一致（无法证明归属，严禁按文件大小匹配覆写其他发布者的资产），跳过自动覆盖恢复，请手动核查！" >&2
               fi
             fi
 
             if [[ ${#RESTORE_FILES[@]} -gt 0 ]]; then
               echo "==> 正在自动恢复上传前已存在的 Release 资产：${RESTORE_NAMES[*]}" >&2
-              if gh release upload "$TAG_NAME" "${RESTORE_FILES[@]}" --clobber ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"}; then
+              if run_gh release upload "$TAG_NAME" "${RESTORE_FILES[@]}" --clobber ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"}; then
                 echo "==> 已自动恢复上传前旧版 Release 资产。本地备份仍保留于：${BACKUP_DIR}" >&2
               else
                 ROLLBACK_HAD_ERROR=true
@@ -955,14 +1159,33 @@ case "$CMD" in
                 elif [[ "$new_asset" == "$OUT_SHA_NAME" ]]; then
                   new_staged_file="$STAGED_SHA"
                 fi
-                if [[ -n "$new_staged_file" ]] && ! asset_matches_staged_file "$CUR_GH_VIEW_OUTPUT" "$new_asset" "$new_staged_file"; then
+                if [[ -z "$new_staged_file" ]] || ! asset_matches_staged_file "$CUR_GH_VIEW_OUTPUT" "$new_asset" "$new_staged_file"; then
                   ROLLBACK_HAD_ERROR=true
-                  echo "警告：新增资产 ${new_asset} 与本次上传产物不匹配（可能由并发发布创建），跳过自动删除，请手动核查！" >&2
+                  echo "警告：新增资产 ${new_asset} 的 SHA-256 digest 缺失或与本次上传产物不一致（无法证明归属，严禁按文件大小匹配删除并发资产），跳过自动删除，请手动核查！" >&2
                   continue
                 fi
-                echo "==> 检查并清理上传失败遗留的新增资产（上传前不存在）：${new_asset}" >&2
+                cur_new_asset_db_id="$(parse_release_json "assetDatabaseId" "$CUR_GH_VIEW_OUTPUT" "$new_asset" 2>/dev/null || true)"
+                echo "==> 检查并清理上传失败遗留的新增资产（上传前不存在）：${new_asset} (assetId=${cur_new_asset_db_id:-unknown})" >&2
                 DELETE_ASSET_OUTPUT=""
-                if DELETE_ASSET_OUTPUT="$(gh release delete-asset "$TAG_NAME" "$new_asset" -y ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"} 2>&1)"; then
+                if [[ -n "$PINNED_GH_OWNER_REPO" && "$cur_new_asset_db_id" =~ ^[0-9]+$ ]]; then
+                  GH_API_HOST_ARGS=()
+                  if [[ -n "$PINNED_GH_HOST" ]]; then
+                    GH_API_HOST_ARGS=(--hostname "$PINNED_GH_HOST")
+                  fi
+                  if DELETE_ASSET_OUTPUT="$(run_gh api -X DELETE ${GH_API_HOST_ARGS[@]+"${GH_API_HOST_ARGS[@]}"} "repos/${PINNED_GH_OWNER_REPO}/releases/assets/${cur_new_asset_db_id}" 2>&1)"; then
+                    echo "==> 已按资产 ID (${cur_new_asset_db_id}) 删除遗留新增资产：${new_asset}" >&2
+                  elif grep -Eiq 'not found|no asset|HTTP 404' <<<"$DELETE_ASSET_OUTPUT"; then
+                    echo "==> 新增资产 ${new_asset} (assetId=${cur_new_asset_db_id}) 已不存在，无需删除。" >&2
+                  else
+                    ROLLBACK_HAD_ERROR=true
+                    echo "警告：按资产 ID (${cur_new_asset_db_id}) 删除遗留新增资产 ${new_asset} 失败：${DELETE_ASSET_OUTPUT}" >&2
+                    if [[ ${#GH_API_HOST_ARGS[@]} -gt 0 ]]; then
+                      echo "手动删除命令：gh api -X DELETE ${GH_API_HOST_ARGS[*]} repos/${PINNED_GH_OWNER_REPO}/releases/assets/${cur_new_asset_db_id}" >&2
+                    else
+                      echo "手动删除命令：gh api -X DELETE repos/${PINNED_GH_OWNER_REPO}/releases/assets/${cur_new_asset_db_id}" >&2
+                    fi
+                  fi
+                elif DELETE_ASSET_OUTPUT="$(run_gh release delete-asset "$TAG_NAME" "$new_asset" -y ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"} 2>&1)"; then
                   echo "==> 已删除遗留新增资产：${new_asset}" >&2
                 elif grep -Eiq 'not found|no asset|HTTP 404' <<<"$DELETE_ASSET_OUTPUT"; then
                   echo "==> 新增资产 ${new_asset} 未残留在 Release 上，无需删除。" >&2
@@ -1018,7 +1241,7 @@ case "$CMD" in
       verify_staged_sha256 "创建 Release 前最终复检" "$STAGED_APK" "$STAGED_SHA"
 
       echo "==> 正在从本机创建 GitHub Release ${TAG_NAME} 并上传 APK 与 SHA-256..."
-      gh release create "$TAG_NAME" "$STAGED_APK" "$STAGED_SHA" \
+      run_gh release create "$TAG_NAME" "$STAGED_APK" "$STAGED_SHA" \
         --verify-tag \
         --title "PureStream ${TAG_NAME}" \
         ${PRERELEASE_FLAG[@]+"${PRERELEASE_FLAG[@]}"} \
@@ -1029,7 +1252,7 @@ case "$CMD" in
       TEMP_NOTES=""
     fi
 
-    echo "==> 本机发版完成：$(gh release view "$TAG_NAME" --json url -q .url ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"})"
+    echo "==> 本机发版完成：$(run_gh release view "$TAG_NAME" --json url -q .url ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"})"
     prune_merged_branches "false"
     ;;
 
