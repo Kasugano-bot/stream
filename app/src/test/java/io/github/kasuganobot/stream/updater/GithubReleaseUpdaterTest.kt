@@ -2896,7 +2896,7 @@ class GithubReleaseUpdaterTest {
             "aarch64",
             "ARM64-V8A",
             "arm64_v8a",
-            " arm64-v8a "
+            "arm64-v8a."
         )
         for (nonStandardDir in invalidArm64Aliases) {
             val safeFileSuffix = nonStandardDir.replace(Regex("[^A-Za-z0-9]"), "_")
@@ -3155,32 +3155,48 @@ class GithubReleaseUpdaterTest {
     }
 
     @Test
-    fun `isValidAospNativeLibraryFileName and validateApkArchive strictly enforce AOSP NativeLibraryHelper filename filter`() {
-        // 1. Direct isValidAospNativeLibraryFileName unit boundary checks
+    fun `isValidAospNativeLibraryFileName and validateApkArchive strictly enforce AOSP ApkParsing and NativeLibraryHelper filename filter`() {
+        // 1. Direct isValidAospSafeSegment & isValidAospNativeLibraryFileName unit boundary checks
+        assertTrue(GithubReleaseUpdater.isValidAospSafeSegment("arm64-v8a"))
+        assertTrue(GithubReleaseUpdater.isValidAospSafeSegment("x86_64"))
+        assertTrue(GithubReleaseUpdater.isValidAospSafeSegment("a+b,c-d.e=f_0"))
+        assertFalse(GithubReleaseUpdater.isValidAospSafeSegment(""))
+        assertFalse(GithubReleaseUpdater.isValidAospSafeSegment("."))
+        assertFalse(GithubReleaseUpdater.isValidAospSafeSegment(".."))
+        assertFalse(GithubReleaseUpdater.isValidAospSafeSegment(" arm64-v8a "))
+        assertFalse(GithubReleaseUpdater.isValidAospSafeSegment("lib bad.so"))
+        assertFalse(GithubReleaseUpdater.isValidAospSafeSegment("a/b"))
+        assertFalse(GithubReleaseUpdater.isValidAospSafeSegment("libfoo$.so"))
+
         assertTrue(GithubReleaseUpdater.isValidAospNativeLibraryFileName("libfoo.so"))
         assertTrue(GithubReleaseUpdater.isValidAospNativeLibraryFileName("liba.so"))
-        assertTrue(GithubReleaseUpdater.isValidAospNativeLibraryFileName("libfoo-1.2+bar_3.so"))
+        assertTrue(GithubReleaseUpdater.isValidAospNativeLibraryFileName("lib.so"))
+        assertTrue(GithubReleaseUpdater.isValidAospNativeLibraryFileName("libtest,dep.so"))
+        assertTrue(GithubReleaseUpdater.isValidAospNativeLibraryFileName("libtest=dep.so"))
+        assertTrue(GithubReleaseUpdater.isValidAospNativeLibraryFileName("libfoo-1.2+bar_3,v=4.so"))
         assertTrue(GithubReleaseUpdater.isValidAospNativeLibraryFileName("libNative_V2.so"))
 
         assertFalse(GithubReleaseUpdater.isValidAospNativeLibraryFileName("libtest.SO"))
         assertFalse(GithubReleaseUpdater.isValidAospNativeLibraryFileName("test.so"))
         assertFalse(GithubReleaseUpdater.isValidAospNativeLibraryFileName("LIBtest.so"))
-        assertFalse(GithubReleaseUpdater.isValidAospNativeLibraryFileName("lib.so"))
+        assertFalse(GithubReleaseUpdater.isValidAospNativeLibraryFileName("libso"))
         assertFalse(GithubReleaseUpdater.isValidAospNativeLibraryFileName(".so"))
         assertFalse(GithubReleaseUpdater.isValidAospNativeLibraryFileName("lib"))
         assertFalse(GithubReleaseUpdater.isValidAospNativeLibraryFileName("lib bad.so"))
         assertFalse(GithubReleaseUpdater.isValidAospNativeLibraryFileName("libfoo$.so"))
         assertFalse(GithubReleaseUpdater.isValidAospNativeLibraryFileName("libfoo/bar.so"))
 
-        // 2. Exact Codex Round 11 Finding #18 repros:
-        // APK contains valid lib/x86_64/libreal.so PLUS decoy arm64-v8a entry ignored by AOSP NativeLibraryHelper.cpp
+        // 2. Exact Codex Round 11 + Round 12 decoy repros:
+        // APK contains valid lib/x86_64/libreal.so PLUS decoy arm64-v8a entry ignored by AOSP ApkParsing/NativeLibraryHelper
         val decoyEntries = listOf(
             "lib/arm64-v8a/libtest.SO",
             "lib/arm64-v8a/test.so",
             "lib/arm64-v8a/LIBtest.so",
-            "lib/arm64-v8a/lib.so",
             "lib/arm64-v8a/lib bad.so",
-            "lib/arm64-v8a/sub/libfoo.so"
+            "lib/arm64-v8a/sub/libfoo.so",
+            "lib/ arm64-v8a /libfoo.so",
+            "lib/./libfoo.so",
+            "lib/../libfoo.so"
         )
         for (decoyPath in decoyEntries) {
             val safeSuffix = decoyPath.replace(Regex("[^A-Za-z0-9]"), "_")
@@ -3205,18 +3221,162 @@ class GithubReleaseUpdaterTest {
             )
         }
 
-        // 3. Positive control: valid AOSP native library filename with allowed punctuation
-        val validControlApk = tempFolder.newFile("codex_r11_18_valid_control.apk").apply {
-            writeBytes(
-                buildApkZipWithNativeEntries(
-                    listOf("lib/x86_64/libreal.so", "lib/arm64-v8a/libfoo-1.2+bar_3.so")
+        // 3. Positive control: valid AOSP native library filename with allowed punctuation (including ',', '=', and lib.so)
+        for (validArm64Path in listOf(
+            "lib/arm64-v8a/libfoo-1.2+bar_3.so",
+            "lib/arm64-v8a/libtest,dep.so",
+            "lib/arm64-v8a/libtest=dep.so",
+            "lib/arm64-v8a/lib.so"
+        )) {
+            val safeSuffix = validArm64Path.replace(Regex("[^A-Za-z0-9]"), "_")
+            val validControlApk = tempFolder.newFile("codex_r12_18_valid_${safeSuffix}_${System.nanoTime()}.apk").apply {
+                writeBytes(
+                    buildApkZipWithNativeEntries(
+                        listOf("lib/x86_64/libreal.so", validArm64Path)
+                    )
                 )
+            }
+            assertNull(
+                "Valid AOSP entry '$validArm64Path' MUST be accepted on arm64-v8a",
+                GithubReleaseUpdater.validateApkArchive(validControlApk, supportedAbis = listOf("arm64-v8a"))
             )
         }
-        assertNull(
-            "Valid lib/arm64-v8a/libfoo-1.2+bar_3.so MUST be accepted on arm64-v8a",
-            GithubReleaseUpdater.validateApkArchive(validControlApk, supportedAbis = listOf("arm64-v8a"))
+
+        // 4. Exact Codex Round 12 Finding #18 repros:
+        // Real x86_64 APKs containing ONLY lib/x86_64/libtest,dep.so, lib/x86_64/libtest=dep.so,
+        // or lib/x86_64/lib.so MUST be recognized as x86_64 native libraries and REJECTED on arm64-v8a!
+        for (x86OnlyPath in listOf(
+            "lib/x86_64/libtest,dep.so",
+            "lib/x86_64/libtest=dep.so",
+            "lib/x86_64/lib.so"
+        )) {
+            val safeSuffix = x86OnlyPath.replace(Regex("[^A-Za-z0-9]"), "_")
+            val x86Apk = tempFolder.newFile("codex_r12_18_x86_${safeSuffix}_${System.nanoTime()}.apk").apply {
+                writeBytes(buildApkZipWithNativeEntries(listOf(x86OnlyPath)))
+            }
+            val errOnArm64 = GithubReleaseUpdater.validateApkArchive(
+                x86Apk,
+                supportedAbis = listOf("arm64-v8a")
+            )
+            assertNotNull(
+                "Real x86_64 APK with '$x86OnlyPath' MUST be rejected on arm64-v8a",
+                errOnArm64
+            )
+            assertTrue(
+                "Error should report x86_64 vs arm64-v8a incompatibility, got: $errOnArm64",
+                errOnArm64!!.contains("x86_64") && errOnArm64.contains("arm64-v8a")
+            )
+            assertNull(
+                "Real x86_64 APK with '$x86OnlyPath' MUST pass on x86_64 device",
+                GithubReleaseUpdater.validateApkArchive(x86Apk, supportedAbis = listOf("x86_64"))
+            )
+        }
+    }
+
+    @Test
+    fun `downloadUpdate rejects preferred APK containing x86_64 comma equals or lib dot so native libs on arm64-v8a and falls back to universal APK`() = runBlocking {
+        val validUniversalBytes = buildMinimalApkZipBytes(
+            includeManifest = true,
+            nativeAbis = listOf("arm64-v8a", "x86_64")
         )
+
+        for ((label, x86LibPath) in listOf(
+            "comma" to "lib/x86_64/libtest,dep.so",
+            "equals" to "lib/x86_64/libtest=dep.so",
+            "lib_dot_so" to "lib/x86_64/lib.so"
+        )) {
+            val mislabeledX86ApkBytes = buildApkZipWithNativeEntries(listOf(x86LibPath))
+            val arm64AssetName = "PureStream-v2.5.0-arm64-v8a-release.apk"
+            val universalAssetName = "PureStream-v2.5.0-universal-release.apk"
+            val releaseJson = """
+                {
+                  "tag_name": "v2.5.0",
+                  "name": "PureStream v2.5.0",
+                  "draft": false,
+                  "prerelease": false,
+                  "assets": [
+                    {
+                      "id": 801,
+                      "name": "$arm64AssetName",
+                      "size": ${mislabeledX86ApkBytes.size},
+                      "browser_download_url": "https://cdn.example.com/$arm64AssetName"
+                    },
+                    {
+                      "id": 802,
+                      "name": "$universalAssetName",
+                      "size": ${validUniversalBytes.size},
+                      "browser_download_url": "https://cdn.example.com/$universalAssetName"
+                    }
+                  ]
+                }
+            """.trimIndent()
+
+            val requestedDownloads = ArrayList<String>()
+            val client = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val url = chain.request().url.toString()
+                    when {
+                        url.endsWith("/releases/latest") -> Response.Builder()
+                            .request(chain.request())
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .body(releaseJson.toResponseBody("application/json".toMediaType()))
+                            .build()
+
+                        url.endsWith(arm64AssetName) -> {
+                            requestedDownloads.add(arm64AssetName)
+                            Response.Builder()
+                                .request(chain.request())
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(200)
+                                .message("OK")
+                                .body(mislabeledX86ApkBytes.toResponseBody("application/vnd.android.package-archive".toMediaType()))
+                                .build()
+                        }
+
+                        url.endsWith(universalAssetName) -> {
+                            requestedDownloads.add(universalAssetName)
+                            Response.Builder()
+                                .request(chain.request())
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(200)
+                                .message("OK")
+                                .body(validUniversalBytes.toResponseBody("application/vnd.android.package-archive".toMediaType()))
+                                .build()
+                        }
+
+                        else -> error("Unexpected URL: $url")
+                    }
+                }
+                .build()
+
+            val cacheDir = tempFolder.newFolder("codex_r12_18_fallback_${label}_${System.nanoTime()}")
+            val updater = GithubReleaseUpdater(
+                context = TestCacheContext(cacheDir),
+                httpClient = client,
+                currentVersionName = "1.0.0",
+                apiBaseUrl = "https://api.github.com",
+                supportedAbisProvider = { listOf("arm64-v8a") }
+            )
+
+            val info = updater.checkForUpdate(owner = "o", repo = "r").getOrThrow()
+            assertEquals(arm64AssetName, info.apkAssetName)
+            assertEquals(listOf(universalAssetName), info.fallbackApkCandidates.map { it.apkAssetName })
+
+            val dlRes = updater.downloadUpdate(info)
+            assertTrue(
+                "Expected fallback to universal APK when preferred APK only packs '$x86LibPath': ${dlRes.exceptionOrNull()}",
+                dlRes.isSuccess
+            )
+            assertEquals(listOf(arm64AssetName, universalAssetName), requestedDownloads)
+
+            val ready = updater.state.value as UpdateDownloadState.ReadyToInstall
+            assertEquals(universalAssetName, ready.info.apkAssetName)
+            assertEquals(File(cacheDir, "updates/$universalAssetName"), ready.apkFile)
+            assertTrue(ready.apkFile.isFile)
+            assertFalse(File(cacheDir, "updates/$arm64AssetName").exists())
+        }
     }
 
     @Test

@@ -1290,26 +1290,37 @@ class GithubReleaseUpdater internal constructor(
         }
 
         /**
-         * Matches Android AOSP `NativeLibraryHelper.cpp` native library filename filtering:
-         * requires exact lowercase `"lib"` prefix, exact lowercase `".so"` suffix, non-empty
-         * stem (length strictly > 6), and safe filename characters (`[a-zA-Z0-9_.\-+]`).
+         * Matches Android AOSP `libs/androidfw/ApkParsing.cpp` (`IsFilenameSafe`) for a single
+         * path segment (rejecting empty segments, `"."`, and `".."`): allows `[a-zA-Z0-9+,-.=_]`.
+         */
+        internal fun isValidAospSafeSegment(segment: String): Boolean {
+            if (segment.isEmpty() || segment == "." || segment == "..") return false
+            return segment.all { c ->
+                (c in 'a'..'z') || (c in 'A'..'Z') || (c in '0'..'9') ||
+                    c == '+' || c == ',' || c == '-' || c == '.' || c == '=' || c == '_'
+            }
+        }
+
+        /**
+         * Matches Android AOSP `libs/androidfw/ApkParsing.cpp` (`IsFilenameSafe`) +
+         * `NativeLibraryHelper.cpp` native library filename filtering:
+         * requires exact lowercase `"lib"` prefix, exact lowercase `".so"` suffix, length >= 6
+         * (allowing `"lib.so"`, since AOSP's minimum length check applies to the full ZIP entry
+         * path `lib/<abi>/lib.so` >= 12 bytes), and AOSP safe filename chars `[a-zA-Z0-9+,-.=_]`.
          */
         internal fun isValidAospNativeLibraryFileName(fileName: String): Boolean {
-            if (fileName.length <= 6) return false // must be strictly longer than "lib" + ".so"
+            if (fileName.length < 6) return false // "lib" (3) + ".so" (3); AOSP min-length check is on full path
             if (!fileName.startsWith("lib") || !fileName.endsWith(".so")) return false
-            return fileName.all { c ->
-                (c in 'a'..'z') || (c in 'A'..'Z') || (c in '0'..'9') ||
-                    c == '_' || c == '-' || c == '.' || c == '+'
-            }
+            return isValidAospSafeSegment(fileName)
         }
 
         /**
          * Validates that a downloaded APK is a readable ZIP archive containing a valid standalone
          * binary `AndroidManifest.xml` (rejecting configuration/feature/split APKs) and, when native
-         * libraries matching AOSP `NativeLibraryHelper.cpp` (`lib/<abi>/lib<name>.so`) are present,
-         * at least one packaged ABI directory name matches an exact AOSP ABI string in [supportedAbis]
-         * byte-for-byte without alias normalization. Returns `null` when valid, or an explanatory
-         * error message.
+         * libraries matching AOSP `ApkParsing.cpp` + `NativeLibraryHelper.cpp` (`lib/<abi>/lib<name>.so`)
+         * are present, at least one packaged ABI directory name matches an exact AOSP ABI string in
+         * [supportedAbis] byte-for-byte without alias normalization. Returns `null` when valid, or an
+         * explanatory error message.
          */
         internal fun validateApkArchive(
             file: File,
@@ -1347,7 +1358,7 @@ class GithubReleaseUpdater internal constructor(
                             if (slashIdx > 0 && slashIdx == rest.lastIndexOf('/')) {
                                 val abiDir = rest.substring(0, slashIdx)
                                 val fileName = rest.substring(slashIdx + 1)
-                                if (abiDir.isNotEmpty() && isValidAospNativeLibraryFileName(fileName)) {
+                                if (isValidAospSafeSegment(abiDir) && isValidAospNativeLibraryFileName(fileName)) {
                                     packagedAbis.add(abiDir)
                                 }
                             }
