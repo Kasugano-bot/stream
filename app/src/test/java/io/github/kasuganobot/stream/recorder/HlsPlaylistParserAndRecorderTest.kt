@@ -944,13 +944,21 @@ class HlsPlaylistParserAndRecorderTest {
             rawText = endListText
         )
         assertFalse(hub.currentScopeHasUnresolvedPlaylistVariables)
+        val plusSeg = hub.findMediaSegment("https://cdn.example/a+b.ts", "https://cdn.example/a+b.ts", null)
         assertNotNull(
             "HlsStreamTapHub MUST register literal '+' segment a+b.ts",
-            hub.findMediaSegment("https://cdn.example/a+b.ts", "https://cdn.example/a+b.ts", null)
+            plusSeg
         )
+        val media3SpaceAlias = hub.findMediaSegment("https://cdn.example/a%20b.ts", "https://cdn.example/a%20b.ts", null)
+        assertNotNull(
+            "HlsStreamTapHub MUST also alias Media3 1.11.1 Uri.getQueryParameter('+') -> a%20b.ts to the same canonical segment",
+            media3SpaceAlias
+        )
+        assertEquals("https://cdn.example/a+b.ts", media3SpaceAlias!!.url)
+        assertEquals(plusSeg!!.sequenceNumber, media3SpaceAlias.sequenceNumber)
         assertNull(
-            "HlsStreamTapHub MUST NOT register space-corrupted a%20b.ts for clip=a+b",
-            hub.findMediaSegment("https://cdn.example/a%20b.ts", "https://cdn.example/a%20b.ts", null)
+            "Percent-encoded clip=a%2Bb MUST NOT produce a Media3 space alias",
+            encodedPlusParsed.segments.single().media3CompatUrl
         )
 
         val callFactory = fakeCallFactory { req ->
@@ -1231,6 +1239,405 @@ class HlsPlaylistParserAndRecorderTest {
         assertEquals("SEG39|", mixedFile!!.readText())
         assertTrue("Mixed playlist with illegal QUERYPARAM MUST set isPartial == true", mixedState!!.isPartial)
         assertTrue(mixedState.warning.orEmpty().contains("#EXT-X-DEFINE"))
+    }
+
+    @Test
+    fun round18ExtXSkipDeltaPlaylistMergesSequenceInitMapByteRangeAndChainedUpdates() {
+        val baseUrl = "https://cdn.example/llhls/index.m3u8"
+        val fullPlaylistText = """
+            #EXTM3U
+            #EXT-X-VERSION:9
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:40
+            #EXT-X-MAP:URI="init1.mp4",BYTERANGE="512@0"
+            #EXTINF:2.0,
+            #EXT-X-BYTERANGE:100@512
+            media.m4s
+        """.trimIndent()
+        val fullParsed = HlsPlaylistParser.parse(fullPlaylistText, baseUrl) as HlsPlaylistParser.HlsParsedPlaylist.Media
+        assertEquals(0L, fullParsed.skippedSegments)
+        assertFalse(fullParsed.hasUnverifiedDeltaSkip)
+        assertEquals(1, fullParsed.segments.size)
+        assertEquals(40L, fullParsed.segments[0].sequenceNumber)
+        assertEquals("https://cdn.example/llhls/init1.mp4", fullParsed.segments[0].initMap?.url)
+        assertEquals(HlsPlaylistParser.HlsByteRange(length = 100L, offset = 512L), fullParsed.segments[0].byteRange)
+
+        // 1. Delta update skipping #40 -> #41 inherits sequenceNumber=41, initMap=init1.mp4, implicit byteRange=200@612
+        val delta1Text = """
+            #EXTM3U
+            #EXT-X-VERSION:9
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:40
+            #EXT-X-SKIP:SKIPPED-SEGMENTS=1
+            #EXTINF:2.0,
+            #EXT-X-BYTERANGE:200
+            media.m4s
+        """.trimIndent()
+        val delta1 = HlsPlaylistParser.parse(
+            playlistText = delta1Text,
+            baseUrl = "$baseUrl?_HLS_skip=YES",
+            previousMediaPlaylist = fullParsed
+        ) as HlsPlaylistParser.HlsParsedPlaylist.Media
+        assertEquals(1L, delta1.skippedSegments)
+        assertFalse("Delta with #40 in previousMediaPlaylist MUST be verified", delta1.hasUnverifiedDeltaSkip)
+        assertEquals(1, delta1.segments.size)
+        assertEquals(41L, delta1.segments[0].sequenceNumber)
+        assertEquals("https://cdn.example/llhls/init1.mp4", delta1.segments[0].initMap?.url)
+        assertEquals(HlsPlaylistParser.HlsByteRange(length = 200L, offset = 612L), delta1.segments[0].byteRange)
+
+        // 2. Chained delta update SKIP=2 -> #42 inherits from #41, and repeated SKIP=2 with LL-HLS PART inherits cleanly!
+        val delta2Text = """
+            #EXTM3U
+            #EXT-X-VERSION:9
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:40
+            #EXT-X-SKIP:SKIPPED-SEGMENTS=2
+            #EXTINF:2.0,
+            #EXT-X-BYTERANGE:300
+            media.m4s
+        """.trimIndent()
+        val delta2 = HlsPlaylistParser.parse(
+            playlistText = delta2Text,
+            baseUrl = "$baseUrl?_HLS_skip=YES",
+            previousMediaPlaylist = delta1
+        ) as HlsPlaylistParser.HlsParsedPlaylist.Media
+        assertEquals(2L, delta2.skippedSegments)
+        assertFalse("Chained delta SKIP=1 -> SKIP=2 MUST be verified", delta2.hasUnverifiedDeltaSkip)
+        assertEquals(42L, delta2.segments.single().sequenceNumber)
+        assertEquals("https://cdn.example/llhls/init1.mp4", delta2.segments.single().initMap?.url)
+        assertEquals(HlsPlaylistParser.HlsByteRange(length = 300L, offset = 812L), delta2.segments.single().byteRange)
+
+        val delta2RepeatWithPartText = """
+            #EXTM3U
+            #EXT-X-VERSION:9
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:40
+            #EXT-X-SKIP:SKIPPED-SEGMENTS=2
+            #EXTINF:2.0,
+            #EXT-X-BYTERANGE:300
+            media.m4s
+            #EXT-X-PART:DURATION=0.5,URI="part43_0.m4s"
+        """.trimIndent()
+        val delta2Repeat = HlsPlaylistParser.parse(
+            playlistText = delta2RepeatWithPartText,
+            baseUrl = "$baseUrl?_HLS_skip=YES",
+            previousMediaPlaylist = delta2
+        ) as HlsPlaylistParser.HlsParsedPlaylist.Media
+        assertFalse("Repeated SKIP=2 MUST find #41 in priorSkippedSegments", delta2Repeat.hasUnverifiedDeltaSkip)
+        assertEquals(42L, delta2Repeat.segments.single().sequenceNumber)
+        assertEquals(43L, delta2Repeat.partSegments.single().parentSequenceNumber)
+        assertEquals("https://cdn.example/llhls/init1.mp4", delta2Repeat.partSegments.single().initMap?.url)
+
+        // 3. Explicit #EXT-X-MAP after #EXT-X-SKIP overrides inherited initMap
+        val deltaOverrideMapText = """
+            #EXTM3U
+            #EXT-X-VERSION:9
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:40
+            #EXT-X-SKIP:SKIPPED-SEGMENTS=1
+            #EXT-X-MAP:URI="init2.mp4"
+            #EXTINF:2.0,
+            seg41.m4s
+        """.trimIndent()
+        val deltaOverride = HlsPlaylistParser.parse(
+            playlistText = deltaOverrideMapText,
+            baseUrl = baseUrl,
+            previousMediaPlaylist = fullParsed
+        ) as HlsPlaylistParser.HlsParsedPlaylist.Media
+        assertFalse(deltaOverride.hasUnverifiedDeltaSkip)
+        assertEquals(41L, deltaOverride.segments.single().sequenceNumber)
+        assertEquals("https://cdn.example/llhls/init2.mp4", deltaOverride.segments.single().initMap?.url)
+
+        // 4. Delta WITHOUT previousMediaPlaylist -> hasUnverifiedDeltaSkip == true, sequence still advances to 41!
+        val unverifiedNoHistory = HlsPlaylistParser.parse(delta1Text, baseUrl) as HlsPlaylistParser.HlsParsedPlaylist.Media
+        assertTrue("Missing previousMediaPlaylist MUST set hasUnverifiedDeltaSkip == true", unverifiedNoHistory.hasUnverifiedDeltaSkip)
+        assertEquals(1L, unverifiedNoHistory.skippedSegments)
+        assertEquals(41L, unverifiedNoHistory.segments.single().sequenceNumber)
+
+        // 5. Malformed / negative / misplaced / duplicate #EXT-X-SKIP -> hasUnverifiedDeltaSkip == true
+        val badSkipPlaylists = listOf(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:40\n#EXT-X-SKIP:SKIPPED-SEGMENTS=-1\n#EXTINF:2.0,\nseg41.ts",
+            "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:40\n#EXT-X-SKIP:\n#EXTINF:2.0,\nseg41.ts",
+            "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:40\n#EXTINF:2.0,\nseg40.ts\n#EXT-X-SKIP:SKIPPED-SEGMENTS=1\n#EXTINF:2.0,\nseg41.ts",
+            "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:40\n#EXT-X-SKIP:SKIPPED-SEGMENTS=1\n#EXT-X-SKIP:SKIPPED-SEGMENTS=1\n#EXTINF:2.0,\nseg42.ts"
+        )
+        for (bad in badSkipPlaylists) {
+            val parsedBad = HlsPlaylistParser.parse(bad, baseUrl, previousMediaPlaylist = fullParsed) as HlsPlaylistParser.HlsParsedPlaylist.Media
+            assertTrue("Malformed/misplaced #EXT-X-SKIP MUST set hasUnverifiedDeltaSkip == true", parsedBad.hasUnverifiedDeltaSkip)
+        }
+
+        // 6. Standalone recorder: strips _HLS_skip, retries full URL once on unverified delta, and fails if still unverified
+        assertEquals(
+            "https://cdn.example/live.m3u8?tok=a+b",
+            HlsPlaylistParser.stripHlsSkipQueryParam("https://cdn.example/live.m3u8?tok=a+b&_HLS_skip=YES")
+        )
+        val requestedUrls = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val pollCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val deltaOnlyEndList = """
+            #EXTM3U
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:40
+            #EXT-X-SKIP:SKIPPED-SEGMENTS=1
+            #EXTINF:2.0,
+            seg41.ts
+            #EXT-X-ENDLIST
+        """.trimIndent()
+        val fullEndList = """
+            #EXTM3U
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:40
+            #EXTINF:2.0,
+            seg40.ts
+            #EXTINF:2.0,
+            seg41.ts
+            #EXT-X-ENDLIST
+        """.trimIndent()
+
+        // Subcase A: initial stream URL has _HLS_skip=YES -> stripped before request; first hit returns unverified delta,
+        // fallback fetch returns full playlist -> saves BOTH #40 and #41 cleanly!
+        val fallbackFactory = fakeCallFactory { req ->
+            requestedUrls.add(req.url.toString())
+            when (req.url.encodedPath) {
+                "/delta-fallback/index.m3u8" -> {
+                    if (pollCount.incrementAndGet() == 1) {
+                        textResponse(req, deltaOnlyEndList)
+                    } else {
+                        textResponse(req, fullEndList)
+                    }
+                }
+                "/delta-fallback/seg40.ts" -> binaryResponse(req, "SEG40|".toByteArray())
+                "/delta-fallback/seg41.ts" -> binaryResponse(req, "SEG41|".toByteArray())
+                else -> errorResponse(req, 404)
+            }
+        }
+        val room = LiveRoom(
+            platform = Platform.TWITCH,
+            roomId = "skip_standalone",
+            title = "Skip Standalone",
+            streamerName = "Tester",
+            status = LiveStatus.LIVE
+        )
+        val q = StreamQuality("720p", "720p")
+        val l = StreamLine("primary", "Primary")
+        val streamWithSkip = PlayableStream(
+            platform = Platform.TWITCH,
+            roomId = "skip_standalone",
+            realRoomId = "skip_standalone",
+            qualities = listOf(q),
+            lines = listOf(l),
+            currentQuality = q,
+            currentLine = l,
+            url = "https://cdn.example/delta-fallback/index.m3u8?_HLS_skip=YES&tok=a+b",
+            format = StreamFormat.HLS
+        )
+        var recoveredFile: File? = null
+        val recRecovered = LiveStreamRecorder(fallbackFactory, createTempSinkFactory { recoveredFile = it })
+        recRecovered.startRecording(room, streamWithSkip)
+        val dl1 = System.currentTimeMillis() + 5_000L
+        while (recRecovered.isRecording && System.currentTimeMillis() < dl1) Thread.sleep(20L)
+        assertTrue(
+            "Standalone polling MUST NEVER request _HLS_skip=YES (saw $requestedUrls)",
+            requestedUrls.none { it.contains("_HLS_skip", ignoreCase = true) }
+        )
+        val savedRecovered = recRecovered.state.value as? RecordingState.Saved
+        assertNotNull("Fallback full playlist fetch should save cleanly, got ${recRecovered.state.value}", savedRecovered)
+        assertFalse(savedRecovered!!.isPartial)
+        assertNull(savedRecovered.warning)
+        assertEquals("SEG40|SEG41|", recoveredFile!!.readText())
+
+        // Subcase B: server always returns unverified delta playlist -> fails explicitly, never downloads seg41
+        val seg41Hits = java.util.concurrent.atomic.AtomicInteger(0)
+        val alwaysDeltaFactory = fakeCallFactory { req ->
+            when (req.url.encodedPath) {
+                "/delta-always/index.m3u8" -> textResponse(req, deltaOnlyEndList)
+                "/delta-always/seg41.ts" -> {
+                    seg41Hits.incrementAndGet()
+                    binaryResponse(req, "UNVERIFIED_41|".toByteArray())
+                }
+                else -> errorResponse(req, 404)
+            }
+        }
+        val recAlwaysDelta = LiveStreamRecorder(alwaysDeltaFactory, createTempSinkFactory {})
+        recAlwaysDelta.startRecording(
+            room,
+            streamWithSkip.copy(url = "https://cdn.example/delta-always/index.m3u8")
+        )
+        val dl2 = System.currentTimeMillis() + 5_000L
+        while (recAlwaysDelta.isRecording && System.currentTimeMillis() < dl2) Thread.sleep(20L)
+        assertEquals("Standalone recorder MUST NOT download segments from unverified delta playlist", 0, seg41Hits.get())
+        val failedState = recAlwaysDelta.state.value as? RecordingState.Failed
+        assertNotNull("Persistent unverified delta MUST fail explicitly, got ${recAlwaysDelta.state.value}", failedState)
+        assertTrue(failedState!!.reason.contains("#EXT-X-SKIP"))
+    }
+
+    @Test
+    fun round18UnresolvedExtXMapMarksSegmentsAndPartsAndBlocksBareMediaInStandaloneRecorder() {
+        val playlistText = """
+            #EXTM3U
+            #EXT-X-VERSION:9
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:40
+            #EXT-X-MAP:URI="{${'$'}missing}.mp4"
+            #EXT-X-PART:DURATION=0.5,URI="part40_0.m4s"
+            #EXTINF:2.0,
+            segment40.m4s
+            #EXT-X-MAP:URI="init2.mp4"
+            #EXTINF:2.0,
+            segment41.m4s
+        """.trimIndent()
+        val parsed = HlsPlaylistParser.parse(playlistText, "https://cdn.example/fmp4/live.m3u8") as HlsPlaylistParser.HlsParsedPlaylist.Media
+        assertTrue(parsed.hasUnresolvedVariables)
+        assertTrue(parsed.hasUnresolvedInitMap)
+        assertTrue(parsed.hasInitMap)
+        assertEquals(2, parsed.segments.size)
+        assertTrue("segment40 MUST have hasUnresolvedInitMap == true", parsed.segments[0].hasUnresolvedInitMap)
+        assertNull("segment40 MUST have initMap == null", parsed.segments[0].initMap)
+        assertTrue("part40_0 MUST have hasUnresolvedInitMap == true", parsed.partSegments.single().hasUnresolvedInitMap)
+        assertFalse("Later valid #EXT-X-MAP MUST clear hasUnresolvedInitMap for segment41", parsed.segments[1].hasUnresolvedInitMap)
+        assertEquals("https://cdn.example/fmp4/init2.mp4", parsed.segments[1].initMap?.url)
+
+        // Standalone recorder: ONLY unresolved #EXT-X-MAP + segment40.m4s -> NEVER fetches bare segment40.m4s, returns Failed!
+        val seg40Requests = java.util.concurrent.atomic.AtomicInteger(0)
+        val onlyUnresolvedMapText = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:40
+            #EXT-X-MAP:URI="{${'$'}missing}.mp4"
+            #EXTINF:2.0,
+            segment40.m4s
+            #EXT-X-ENDLIST
+        """.trimIndent()
+        val callFactoryOnlyBad = fakeCallFactory { req ->
+            when (req.url.encodedPath) {
+                "/fmp4/live.m3u8" -> textResponse(req, onlyUnresolvedMapText)
+                "/fmp4/segment40.m4s" -> {
+                    seg40Requests.incrementAndGet()
+                    binaryResponse(req, "BARE_M4S_BYTES".toByteArray())
+                }
+                else -> errorResponse(req, 404)
+            }
+        }
+        val room = LiveRoom(
+            platform = Platform.TWITCH,
+            roomId = "unresolved_map_standalone",
+            title = "Unresolved Map Standalone",
+            streamerName = "Tester",
+            status = LiveStatus.LIVE
+        )
+        val q = StreamQuality("1080p", "1080p")
+        val l = StreamLine("primary", "Primary")
+        val stream = PlayableStream(
+            platform = Platform.TWITCH,
+            roomId = "unresolved_map_standalone",
+            realRoomId = "unresolved_map_standalone",
+            qualities = listOf(q),
+            lines = listOf(l),
+            currentQuality = q,
+            currentLine = l,
+            url = "https://cdn.example/fmp4/live.m3u8",
+            format = StreamFormat.HLS
+        )
+        val rec = LiveStreamRecorder(callFactoryOnlyBad, createTempSinkFactory {})
+        rec.startRecording(room, stream)
+        val dl = System.currentTimeMillis() + 5_000L
+        while (rec.isRecording && System.currentTimeMillis() < dl) Thread.sleep(20L)
+        assertEquals("Standalone recorder MUST NEVER fetch bare segment40.m4s under unresolved #EXT-X-MAP", 0, seg40Requests.get())
+        assertTrue("Expected Failed state for unresolved #EXT-X-MAP only playlist, got ${rec.state.value}", rec.state.value is RecordingState.Failed)
+    }
+
+    @Test
+    fun round18ExtXDefineChainedValueExpansionAndMedia3QueryParamCompat() {
+        // 1. Chained NAME/VALUE expansion (Media3 1.11.1 HlsPlaylistParser.java:945 parity)
+        val chainedPlaylist = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:42
+            #EXT-X-DEFINE:NAME="prefix",VALUE="file"
+            #EXT-X-DEFINE:NAME="clip",VALUE="{${'$'}prefix}42"
+            #EXTINF:2.0,
+            {${'$'}clip}.ts
+        """.trimIndent()
+        val chainedParsed = HlsPlaylistParser.parse(
+            playlistText = chainedPlaylist,
+            baseUrl = "https://cdn.example/live.m3u8"
+        ) as HlsPlaylistParser.HlsParsedPlaylist.Media
+        assertFalse("Chained NAME/VALUE MUST resolve cleanly", chainedParsed.hasUnresolvedVariables)
+        assertTrue(chainedParsed.usesDefineVariables)
+        assertEquals("https://cdn.example/file42.ts", chainedParsed.segments.single().url)
+        assertNull(chainedParsed.segments.single().media3CompatUrl)
+
+        // 2. Unresolved chained VALUE="{$undef}42" -> hasUnresolvedVariables == true and segment skipped
+        val badChainedPlaylist = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:42
+            #EXT-X-DEFINE:NAME="clip",VALUE="{${'$'}undef}42"
+            #EXTINF:2.0,
+            {${'$'}clip}.ts
+        """.trimIndent()
+        val badChainedParsed = HlsPlaylistParser.parse(
+            playlistText = badChainedPlaylist,
+            baseUrl = "https://cdn.example/live.m3u8"
+        ) as HlsPlaylistParser.HlsParsedPlaylist.Media
+        assertTrue("Unresolved chained VALUE MUST set hasUnresolvedVariables == true", badChainedParsed.hasUnresolvedVariables)
+        assertTrue("Segment depending on unresolved chained VALUE MUST NOT be registered", badChainedParsed.segments.isEmpty())
+
+        // 3. QUERYPARAM ?clip=a+b + chained NAME/VALUE -> canonical a+b_42.ts AND Media3 compat a%20b_42.ts
+        val queryPlusChained = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:42
+            #EXT-X-DEFINE:QUERYPARAM="clip"
+            #EXT-X-DEFINE:NAME="seg",VALUE="{${'$'}clip}_42"
+            #EXTINF:2.0,
+            {${'$'}seg}.ts
+        """.trimIndent()
+        val queryPlusParsed = HlsPlaylistParser.parse(
+            playlistText = queryPlusChained,
+            baseUrl = "https://cdn.example/live.m3u8?clip=a+b"
+        ) as HlsPlaylistParser.HlsParsedPlaylist.Media
+        assertFalse(queryPlusParsed.hasUnresolvedVariables)
+        assertEquals("https://cdn.example/a+b_42.ts", queryPlusParsed.segments.single().url)
+        assertEquals("https://cdn.example/a%20b_42.ts", queryPlusParsed.segments.single().media3CompatUrl)
+
+        // 4. Master QUERYPARAM ?dir=x+y -> Media IMPORT="dir" -> canonical x+y/seg42.ts AND Media3 compat x%20y/seg42.ts
+        val masterText = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-DEFINE:QUERYPARAM="dir"
+            #EXT-X-STREAM-INF:BANDWIDTH=4000000
+            {${'$'}dir}/media.m3u8
+        """.trimIndent()
+        val masterParsed = HlsPlaylistParser.parse(
+            playlistText = masterText,
+            baseUrl = "https://cdn.example/master.m3u8?dir=x+y"
+        ) as HlsPlaylistParser.HlsParsedPlaylist.Master
+        assertEquals("https://cdn.example/x+y/media.m3u8", masterParsed.variants.single().url)
+        assertEquals("https://cdn.example/x%20y/media.m3u8", masterParsed.variants.single().media3CompatUrl)
+        assertEquals("x+y", masterParsed.definedVariables["dir"])
+        assertEquals("x y", masterParsed.media3DefinedVariables["dir"])
+
+        val mediaImportText = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:42
+            #EXT-X-DEFINE:IMPORT="dir"
+            #EXTINF:2.0,
+            /{${'$'}dir}/seg42.ts
+        """.trimIndent()
+        val mediaImportParsed = HlsPlaylistParser.parse(
+            playlistText = mediaImportText,
+            baseUrl = "https://cdn.example/x+y/media.m3u8",
+            inheritedVariables = masterParsed.definedVariables,
+            inheritedMedia3Variables = masterParsed.media3DefinedVariables
+        ) as HlsPlaylistParser.HlsParsedPlaylist.Media
+        assertEquals("https://cdn.example/x+y/seg42.ts", mediaImportParsed.segments.single().url)
+        assertEquals("https://cdn.example/x%20y/seg42.ts", mediaImportParsed.segments.single().media3CompatUrl)
     }
 
     private fun createTempSinkFactory(onCreated: (File) -> Unit): RecordingOutputSinkFactory {

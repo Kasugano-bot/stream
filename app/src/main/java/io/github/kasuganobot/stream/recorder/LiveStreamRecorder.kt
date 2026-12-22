@@ -1385,6 +1385,7 @@ class LiveStreamRecorder private constructor(
         var pendingFirstTapSegment: HlsTappedSegment? = null
         var prefetchedInitialMedia: HlsPlaylistParser.HlsParsedPlaylist.Media? = null
         var standaloneMasterDefinedVariables: Map<String, String> = emptyMap()
+        var lastStandaloneParsedMediaPlaylist: HlsPlaylistParser.HlsParsedPlaylist.Media? = null
 
         val boot = tapAttachment?.initialBootstrap
         val initialTapQueue = tapQueue
@@ -1525,13 +1526,14 @@ class LiveStreamRecorder private constructor(
                 playlistUrl = mediaPlaylistUrl,
                 headers = activeHeaders,
                 requireMasterWithMuxedVariant = requireMasterMuxedProof,
-                inheritedVariables = standaloneMasterDefinedVariables
+                inheritedVariables = standaloneMasterDefinedVariables,
+                previousMediaPlaylist = lastStandaloneParsedMediaPlaylist
             )
             if (initialResolved.resolvedFromMuxedMaster) {
                 requireMasterMuxedProof = false
             }
             standaloneMasterDefinedVariables = initialResolved.masterDefinedVariables
-            mediaPlaylistUrl = initialResolved.media.baseUrl
+            mediaPlaylistUrl = HlsPlaylistParser.stripHlsSkipQueryParam(initialResolved.media.baseUrl)
             resolvedIsFmp4 = initialResolved.media.hasInitMap
             prefetchedInitialMedia = initialResolved.media
         }
@@ -1859,6 +1861,7 @@ class LiveStreamRecorder private constructor(
             }
             currentSourceScopeKey = newScopeKey
             currentSourceScopeRevision = sourceScopeRevision
+            lastStandaloneParsedMediaPlaylist = null
             if (incomingTap != null) {
                 if (incomingTap.first > highestSeenTapGeneration) {
                     highestSeenTapGeneration = incomingTap.first
@@ -2039,6 +2042,7 @@ class LiveStreamRecorder private constructor(
                         requireMasterMuxedProof = true
                         mediaPlaylistUrl = currentStream.url
                         standaloneMasterDefinedVariables = emptyMap()
+                        lastStandaloneParsedMediaPlaylist = null
                         quietly { tapAttachment?.subscription?.close() }
                         tapAttachment = null
                         session.activeTapSubscription = null
@@ -2222,6 +2226,7 @@ class LiveStreamRecorder private constructor(
                                 requireMasterMuxedProof = true
                                 mediaPlaylistUrl = currentStream.url
                                 standaloneMasterDefinedVariables = emptyMap()
+                                lastStandaloneParsedMediaPlaylist = null
                                 quietly { reattached.subscription.close() }
                                 tapAttachment = null
                                 session.activeTapSubscription = null
@@ -2340,13 +2345,14 @@ class LiveStreamRecorder private constructor(
                             playlistUrl = mediaPlaylistUrl,
                             headers = activeHeaders,
                             requireMasterWithMuxedVariant = requireMasterMuxedProof,
-                            inheritedVariables = standaloneMasterDefinedVariables
+                            inheritedVariables = standaloneMasterDefinedVariables,
+                            previousMediaPlaylist = lastStandaloneParsedMediaPlaylist
                         )
                         if (resolved.resolvedFromMuxedMaster) {
                             requireMasterMuxedProof = false
                         }
                         standaloneMasterDefinedVariables = resolved.masterDefinedVariables
-                        mediaPlaylistUrl = resolved.media.baseUrl
+                        mediaPlaylistUrl = HlsPlaylistParser.stripHlsSkipQueryParam(resolved.media.baseUrl)
                         consecutiveErrors = 0
                         resolved.media
                     } catch (e: UnsupportedExternalAudioException) {
@@ -2401,17 +2407,27 @@ class LiveStreamRecorder private constructor(
                     lastTapNormalizedPlaylistUrl = lastTapNormalizedPlaylistUrl
                 )
                 transitionSourceScope(standaloneScopeKey)
+                lastStandaloneParsedMediaPlaylist = mediaPlaylist
                 if (mediaPlaylist.hasUnresolvedVariables) {
                     session.recordUnrecoverableGap("HLS 播放列表包含未解析或非法的 #EXT-X-DEFINE 变量，无法安全解析分片地址")
                 }
-                tracker.recordPublishedSegmentPartSpecs(
-                    HlsStreamTapHub.extractPublishedSegmentPartSpecs(mediaPlaylist, standaloneScopeKey)
-                )
+                if (mediaPlaylist.hasUnverifiedDeltaSkip) {
+                    session.recordUnrecoverableGap("HLS 增量播放列表 (#EXT-X-SKIP) 缺少历史分片上下文，无法安全验证连续性与初始化段")
+                }
+                if (!mediaPlaylist.hasUnverifiedDeltaSkip) {
+                    tracker.recordPublishedSegmentPartSpecs(
+                        HlsStreamTapHub.extractPublishedSegmentPartSpecs(mediaPlaylist, standaloneScopeKey)
+                    )
+                }
 
-                val playlistMaxSequence = maxOf(
-                    mediaPlaylist.segments.lastOrNull()?.sequenceNumber ?: Long.MIN_VALUE,
-                    mediaPlaylist.partSegments.lastOrNull()?.parentSequenceNumber ?: Long.MIN_VALUE
-                )
+                val playlistMaxSequence = if (mediaPlaylist.hasUnverifiedDeltaSkip) {
+                    Long.MIN_VALUE
+                } else {
+                    maxOf(
+                        mediaPlaylist.segments.lastOrNull()?.sequenceNumber ?: Long.MIN_VALUE,
+                        mediaPlaylist.partSegments.lastOrNull()?.parentSequenceNumber ?: Long.MIN_VALUE
+                    )
+                }
                 if (playlistMaxSequence != Long.MIN_VALUE &&
                     tracker.wouldResetForMediaSequence(playlistMaxSequence)
                 ) {
@@ -2420,7 +2436,9 @@ class LiveStreamRecorder private constructor(
                 }
 
                 var skippedSeqCutoff = Long.MIN_VALUE
-                val candidates = if (isFirstStandalonePoll &&
+                val candidates = if (mediaPlaylist.hasUnverifiedDeltaSkip) {
+                    emptyList()
+                } else if (isFirstStandalonePoll &&
                     !hasWrittenAnySegments &&
                     !tracker.hasAnyStagedParts() &&
                     !mediaPlaylist.isEndList &&
@@ -2437,17 +2455,21 @@ class LiveStreamRecorder private constructor(
                 } else {
                     mediaPlaylist.segments
                 }
-                isFirstStandalonePoll = false
+                if (!mediaPlaylist.hasUnverifiedDeltaSkip) {
+                    isFirstStandalonePoll = false
+                }
 
                 val fullBySeq = LinkedHashMap<Long, HlsPlaylistParser.HlsMediaSegment>(candidates.size * 2)
                 for (seg in candidates) {
                     fullBySeq[seg.sequenceNumber] = seg
                 }
                 val partsBySeq = LinkedHashMap<Long, MutableList<HlsPlaylistParser.HlsPartSegment>>()
-                for (part in mediaPlaylist.partSegments) {
-                    if (part.isPreloadHint) continue
-                    if (part.parentSequenceNumber <= skippedSeqCutoff) continue
-                    partsBySeq.getOrPut(part.parentSequenceNumber) { ArrayList() }.add(part)
+                if (!mediaPlaylist.hasUnverifiedDeltaSkip) {
+                    for (part in mediaPlaylist.partSegments) {
+                        if (part.isPreloadHint) continue
+                        if (part.parentSequenceNumber <= skippedSeqCutoff) continue
+                        partsBySeq.getOrPut(part.parentSequenceNumber) { ArrayList() }.add(part)
+                    }
                 }
 
                 val allSeqs = (fullBySeq.keys + partsBySeq.keys).sorted()
@@ -2468,6 +2490,12 @@ class LiveStreamRecorder private constructor(
                             throw IOException(
                                 "Invalid #EXT-X-BYTERANGE declaration in HLS playlist for segment #${fullSeg.sequenceNumber}"
                             )
+                        }
+                        if (fullSeg.hasUnresolvedInitMap) {
+                            session.recordUnrecoverableGap(
+                                "HLS 初始化段 (#EXT-X-MAP) 无法解析，跳过无头媒体分片 #${fullSeg.sequenceNumber}"
+                            )
+                            continue
                         }
                         val dedupKey = normalizeHlsSegmentDedupKey(fullSeg)
                         val standaloneLedgerScopeKey = activeLedgerScopeKey()
@@ -2572,6 +2600,12 @@ class LiveStreamRecorder private constructor(
                                 throw IOException(
                                     "Invalid #EXT-X-BYTERANGE declaration in HLS playlist for part #${part.parentSequenceNumber}.${part.partIndex}"
                                 )
+                            }
+                            if (part.hasUnresolvedInitMap) {
+                                session.recordUnrecoverableGap(
+                                    "HLS 初始化段 (#EXT-X-MAP) 无法解析，跳过无头媒体分片 #${part.parentSequenceNumber}.${part.partIndex}"
+                                )
+                                continue
                             }
                             val partKey = normalizeHlsRawUrlAndRangeDedupKey(
                                 rawUrl = part.url,
@@ -2782,16 +2816,33 @@ class LiveStreamRecorder private constructor(
         playlistUrl: String,
         headers: Map<String, String>,
         requireMasterWithMuxedVariant: Boolean = false,
-        inheritedVariables: Map<String, String> = emptyMap()
+        inheritedVariables: Map<String, String> = emptyMap(),
+        previousMediaPlaylist: HlsPlaylistParser.HlsParsedPlaylist.Media? = null
     ): ResolvedMediaPlaylist {
-        val fetched = fetchPlaylistText(session, playlistUrl, headers)
-        return when (val parsed = HlsPlaylistParser.parse(fetched.text, fetched.finalUrl, inheritedVariables)) {
+        val sanitizedUrl = HlsPlaylistParser.stripHlsSkipQueryParam(playlistUrl)
+        val fetched = fetchPlaylistText(session, sanitizedUrl, headers)
+        val prevForFetched = previousMediaPlaylist?.takeIf { prev ->
+            HlsPlaylistParser.isSamePlaylistResource(prev.baseUrl, fetched.finalUrl)
+        }
+        return when (val parsed = HlsPlaylistParser.parse(
+            playlistText = fetched.text,
+            baseUrl = fetched.finalUrl,
+            inheritedVariables = inheritedVariables,
+            previousMediaPlaylist = prevForFetched
+        )) {
             is HlsPlaylistParser.HlsParsedPlaylist.Media -> {
                 if (requireMasterWithMuxedVariant) {
                     throw UnsupportedExternalAudioException()
                 }
-                ResolvedMediaPlaylist(
+                val finalMedia = maybeRefetchFullPlaylistOnUnverifiedSkip(
+                    session = session,
                     media = parsed,
+                    headers = headers,
+                    inheritedVariables = inheritedVariables,
+                    previousMediaPlaylist = prevForFetched
+                )
+                ResolvedMediaPlaylist(
+                    media = finalMedia,
                     resolvedFromMuxedMaster = false,
                     masterDefinedVariables = inheritedVariables
                 )
@@ -2805,19 +2856,61 @@ class LiveStreamRecorder private constructor(
                 }
                 val best = parsed.bestMuxedVariant()
                     ?: throw UnsupportedExternalAudioException()
-                val subFetched = fetchPlaylistText(session, best.url, headers)
-                when (val subParsed = HlsPlaylistParser.parse(subFetched.text, subFetched.finalUrl, parsed.definedVariables)) {
-                    is HlsPlaylistParser.HlsParsedPlaylist.Media ->
-                        ResolvedMediaPlaylist(
+                val sanitizedBestUrl = HlsPlaylistParser.stripHlsSkipQueryParam(best.url)
+                val subFetched = fetchPlaylistText(session, sanitizedBestUrl, headers)
+                val prevForSub = previousMediaPlaylist?.takeIf { prev ->
+                    HlsPlaylistParser.isSamePlaylistResource(prev.baseUrl, subFetched.finalUrl)
+                }
+                when (val subParsed = HlsPlaylistParser.parse(
+                    playlistText = subFetched.text,
+                    baseUrl = subFetched.finalUrl,
+                    inheritedVariables = parsed.definedVariables,
+                    previousMediaPlaylist = prevForSub
+                )) {
+                    is HlsPlaylistParser.HlsParsedPlaylist.Media -> {
+                        val finalMedia = maybeRefetchFullPlaylistOnUnverifiedSkip(
+                            session = session,
                             media = subParsed,
+                            headers = headers,
+                            inheritedVariables = parsed.definedVariables,
+                            previousMediaPlaylist = prevForSub
+                        )
+                        ResolvedMediaPlaylist(
+                            media = finalMedia,
                             resolvedFromMuxedMaster = true,
                             masterDefinedVariables = parsed.definedVariables
                         )
+                    }
                     is HlsPlaylistParser.HlsParsedPlaylist.Master ->
                         throw IOException("Nested HLS Master playlist is invalid")
                 }
             }
         }
+    }
+
+    private fun maybeRefetchFullPlaylistOnUnverifiedSkip(
+        session: ActiveRecordingSession,
+        media: HlsPlaylistParser.HlsParsedPlaylist.Media,
+        headers: Map<String, String>,
+        inheritedVariables: Map<String, String>,
+        previousMediaPlaylist: HlsPlaylistParser.HlsParsedPlaylist.Media?
+    ): HlsPlaylistParser.HlsParsedPlaylist.Media {
+        if (!media.hasUnverifiedDeltaSkip || session.stopRequested.get()) return media
+        val fullUrl = HlsPlaylistParser.stripHlsSkipQueryParam(media.baseUrl)
+        if (fullUrl.isEmpty()) return media
+        val retryFetched = runCatching {
+            fetchPlaylistText(session, fullUrl, headers)
+        }.getOrNull() ?: return media
+        val prevForRetry = previousMediaPlaylist?.takeIf { prev ->
+            HlsPlaylistParser.isSamePlaylistResource(prev.baseUrl, retryFetched.finalUrl)
+        }
+        val retryParsed = HlsPlaylistParser.parse(
+            playlistText = retryFetched.text,
+            baseUrl = retryFetched.finalUrl,
+            inheritedVariables = inheritedVariables,
+            previousMediaPlaylist = prevForRetry
+        )
+        return (retryParsed as? HlsPlaylistParser.HlsParsedPlaylist.Media) ?: media
     }
 
     @Throws(IOException::class)
