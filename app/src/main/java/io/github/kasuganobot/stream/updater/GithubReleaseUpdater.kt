@@ -7,14 +7,17 @@ import android.provider.Settings
 import androidx.core.content.FileProvider
 import androidx.core.net.toUri
 import io.github.kasuganobot.stream.BuildConfig
+import io.github.kasuganobot.stream.core.model.ReleaseApkCandidate
 import io.github.kasuganobot.stream.core.model.ReleaseUpdateInfo
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import io.github.kasuganobot.stream.core.network.readUtf8Limited
 import io.github.kasuganobot.stream.core.network.useCancellable
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipFile
@@ -252,31 +255,78 @@ class GithubReleaseUpdater internal constructor(
         }
     }
 
+    private data class ResolvedDownloadCandidate(
+        val candidate: ReleaseApkCandidate,
+        val downloadUrl: String,
+        val useAuthenticatedApiAsset: Boolean
+    )
+
+    private fun buildOrderedDownloadCandidates(
+        info: ReleaseUpdateInfo,
+        cleanToken: String
+    ): List<ResolvedDownloadCandidate> {
+        val rawCandidates = ArrayList<ReleaseApkCandidate>(1 + info.fallbackApkCandidates.size)
+        val hasPrimary = !info.apkAssetName.isNullOrBlank() ||
+            !info.browserDownloadUrl.isNullOrBlank() ||
+            !info.apiAssetUrl.isNullOrBlank()
+        if (hasPrimary) {
+            rawCandidates.add(
+                ReleaseApkCandidate(
+                    apkAssetName = info.apkAssetName.orEmpty(),
+                    apkSizeBytes = info.apkSizeBytes,
+                    browserDownloadUrl = info.browserDownloadUrl?.takeIf { it.isNotBlank() },
+                    apiAssetUrl = info.apiAssetUrl?.takeIf { it.isNotBlank() }
+                )
+            )
+        }
+        rawCandidates.addAll(info.fallbackApkCandidates)
+
+        val deduped = ArrayList<ResolvedDownloadCandidate>(rawCandidates.size)
+        val seenKeys = HashSet<String>(rawCandidates.size)
+        for (candidate in rawCandidates) {
+            val apiUrl = candidate.apiAssetUrl?.takeIf { it.isNotBlank() }
+            val useAuthApi = cleanToken.isNotEmpty() && apiUrl != null
+            val resolvedUrl = if (useAuthApi) {
+                apiUrl
+            } else {
+                candidate.browserDownloadUrl?.takeIf { it.isNotBlank() } ?: apiUrl
+            } ?: continue
+
+            val dedupeKey = "${candidate.apkAssetName.trim().lowercase(Locale.ROOT)}|$resolvedUrl"
+            if (seenKeys.add(dedupeKey)) {
+                deduped.add(
+                    ResolvedDownloadCandidate(
+                        candidate = candidate,
+                        downloadUrl = resolvedUrl,
+                        useAuthenticatedApiAsset = useAuthApi
+                    )
+                )
+            }
+        }
+        return deduped
+    }
+
     /**
-     * Downloads the release APK into `cacheDir/updates/<apkAssetName>` and validates its ZIP/APK magic header.
+     * Downloads the release APK into `cacheDir/updates/<apkAssetName>`, validates its ZIP/APK archive
+     * and binary `AndroidManifest.xml` standalone metadata, and automatically falls back across ordered
+     * compatible candidates (e.g., from a disguised split APK to a universal APK) if earlier candidates
+     * fail validation.
      *
      * Private + Public Repo Compatibility:
-     * - When `githubToken.isNotBlank()` and `info.apiAssetUrl != null`: requests `info.apiAssetUrl`
+     * - When `githubToken.isNotBlank()` and `apiAssetUrl != null`: requests `apiAssetUrl`
      *   with `Authorization: Bearer <token>` and `Accept: application/octet-stream` (OkHttp automatically
      *   follows GitHub's 302 redirect to `objects.githubusercontent.com` while stripping `Authorization`
      *   across hosts!).
-     * - When `githubToken.isBlank()`: downloads directly from `info.browserDownloadUrl`.
+     * - When `githubToken.isBlank()`: downloads directly from `browserDownloadUrl`.
      */
     suspend fun downloadUpdate(
         info: ReleaseUpdateInfo,
         githubToken: String = ""
     ): Result<File> {
         val cleanToken = githubToken.trim()
-        val apiAssetUrl = info.apiAssetUrl?.takeIf { it.isNotBlank() }
-        val useAuthenticatedApiAsset = cleanToken.isNotEmpty() && apiAssetUrl != null
-        val downloadUrl = if (apiAssetUrl != null && cleanToken.isNotEmpty()) {
-            apiAssetUrl
-        } else {
-            info.browserDownloadUrl?.takeIf { it.isNotBlank() }
-                ?: apiAssetUrl
-        }
+        val orderedCandidates = buildOrderedDownloadCandidates(info, cleanToken)
 
-        if (downloadUrl.isNullOrBlank()) {
+        if (orderedCandidates.isEmpty()) {
             val msg = if (info.apkAssetName.isNullOrBlank()) {
                 "当前 Release 未提供可下载或适配当前设备架构的 APK 安装包资产"
             } else {
@@ -286,37 +336,15 @@ class GithubReleaseUpdater internal constructor(
             return Result.failure(IllegalStateException(msg))
         }
 
-        val safeAssetName = sanitizeApkFileName(info.apkAssetName)
         val updatesDir = File(context.cacheDir, UPDATES_CACHE_SUBDIR)
-        val targetFile = File(updatesDir, safeAssetName)
-        val tempFile = File(updatesDir, "$safeAssetName.part")
 
         return withContext(Dispatchers.IO) {
+            var currentTempFile: File? = null
             try {
                 if (!updatesDir.exists() && !updatesDir.mkdirs() && !updatesDir.exists()) {
                     throw IOException("无法创建更新缓存目录: ${updatesDir.absolutePath}")
                 }
                 purgeStaleUpdateFiles(updatesDir)
-
-                val initialTotal = info.apkSizeBytes.coerceAtLeast(0L)
-                _state.value = UpdateDownloadState.Downloading(
-                    info = info,
-                    bytesRead = 0L,
-                    totalBytes = initialTotal,
-                    progress = 0f
-                )
-
-                val requestBuilder = Request.Builder()
-                    .url(downloadUrl)
-                    .get()
-                    .header("User-Agent", "PureStream-Android/$currentVersionName")
-                    .header("Accept", "application/octet-stream")
-
-                if (useAuthenticatedApiAsset) {
-                    requestBuilder
-                        .header("Authorization", "Bearer $cleanToken")
-                        .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
-                }
 
                 val downloadClient = httpClient.newBuilder()
                     .readTimeout(60, TimeUnit.SECONDS)
@@ -324,120 +352,201 @@ class GithubReleaseUpdater internal constructor(
                     .followSslRedirects(true)
                     .build()
 
-                downloadClient.newCall(requestBuilder.build()).useCancellable { response ->
-                    if (!response.isSuccessful) {
-                        val isAuthOrNotFound = response.code == 401 || response.code == 403 || response.code == 404
-                        val msg = if (isAuthOrNotFound && cleanToken.isEmpty()) {
-                            "APK 下载失败（HTTP ${response.code}）：若仓库为私有（Private），请在更新设置中配置只读 GitHub Token。"
-                        } else {
-                            "APK 下载失败（HTTP ${response.code} ${response.message}）"
-                        }
-                        _state.value = UpdateDownloadState.Error(
-                            message = msg,
-                            isPrivateOrNotFound = isAuthOrNotFound
+                val supportedAbis = normalizeSupportedAbis(supportedAbisProvider())
+                var lastErrorMessage: String? = null
+                var lastErrorIsPrivateOrNotFound = false
+                var lastException: Exception? = null
+
+                for ((index, resolved) in orderedCandidates.withIndex()) {
+                    coroutineContext.ensureActive()
+                    lastException = null
+                    val candidate = resolved.candidate
+                    val hasMoreCandidates = index + 1 < orderedCandidates.size
+                    val candidateInfo = if (index == 0) {
+                        info
+                    } else {
+                        info.copy(
+                            apkAssetName = candidate.apkAssetName.ifBlank { info.apkAssetName },
+                            apkSizeBytes = candidate.apkSizeBytes,
+                            browserDownloadUrl = candidate.browserDownloadUrl,
+                            apiAssetUrl = candidate.apiAssetUrl
                         )
-                        return@withContext Result.failure(IOException(msg))
                     }
 
-                    val body = response.body
-                    val contentLength = body.contentLength()
-                    val totalBytes = when {
-                        contentLength > 0L -> contentLength
-                        info.apkSizeBytes > 0L -> info.apkSizeBytes
-                        else -> -1L
+                    val safeAssetName = sanitizeApkFileName(
+                        candidate.apkAssetName.ifBlank { info.apkAssetName }
+                    )
+                    val targetFile = File(updatesDir, safeAssetName)
+                    val tempFile = File(updatesDir, "$safeAssetName.part")
+                    currentTempFile = tempFile
+                    if (tempFile.exists()) {
+                        tempFile.delete()
                     }
 
-                    var bytesRead = 0L
-                    var lastEmittedBytes = 0L
-                    var lastEmitTimeMs = monotonicClockMs() - PROGRESS_INTERVAL_MS
+                    val initialTotal = candidate.apkSizeBytes.coerceAtLeast(0L)
+                    _state.value = UpdateDownloadState.Downloading(
+                        info = candidateInfo,
+                        bytesRead = 0L,
+                        totalBytes = initialTotal,
+                        progress = 0f
+                    )
 
-                    body.byteStream().use { input ->
-                        FileOutputStream(tempFile).use { output ->
-                            val buffer = ByteArray(DOWNLOAD_BUFFER_BYTES)
-                            while (true) {
-                                coroutineContext.ensureActive()
-                                val read = input.read(buffer)
-                                if (read < 0) break
-                                if (read == 0) continue
+                    val requestBuilder = Request.Builder()
+                        .url(resolved.downloadUrl)
+                        .get()
+                        .header("User-Agent", "PureStream-Android/$currentVersionName")
+                        .header("Accept", "application/octet-stream")
 
-                                output.write(buffer, 0, read)
-                                bytesRead += read
+                    if (resolved.useAuthenticatedApiAsset) {
+                        requestBuilder
+                            .header("Authorization", "Bearer $cleanToken")
+                            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+                    }
 
-                                val now = monotonicClockMs()
-                                if (bytesRead - lastEmittedBytes >= PROGRESS_STEP_BYTES ||
-                                    now - lastEmitTimeMs >= PROGRESS_INTERVAL_MS
-                                ) {
-                                    lastEmittedBytes = bytesRead
-                                    lastEmitTimeMs = now
-                                    val progress = if (totalBytes > 0L) {
-                                        (bytesRead.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
-                                    } else {
-                                        0f
-                                    }
-                                    _state.value = UpdateDownloadState.Downloading(
-                                        info = info,
-                                        bytesRead = bytesRead,
-                                        totalBytes = totalBytes.coerceAtLeast(bytesRead),
-                                        progress = progress
+                    val candidateFailure: Pair<String, Boolean>? = try {
+                        downloadClient.newCall(requestBuilder.build()).useCancellable { response ->
+                            if (!response.isSuccessful) {
+                                val isAuthOrNotFound =
+                                    response.code == 401 || response.code == 403 || response.code == 404
+                                val msg = if (isAuthOrNotFound && cleanToken.isEmpty()) {
+                                    "APK 下载失败（HTTP ${response.code}）：若仓库为私有（Private），请在更新设置中配置只读 GitHub Token。"
+                                } else {
+                                    "APK 下载失败（HTTP ${response.code} ${response.message}）"
+                                }
+                                // Auth failures (401/403) apply to the whole repository; abort immediately.
+                                if (response.code == 401 || response.code == 403) {
+                                    _state.value = UpdateDownloadState.Error(
+                                        message = msg,
+                                        isPrivateOrNotFound = true
                                     )
+                                    return@withContext Result.failure(IOException(msg))
+                                }
+                                return@useCancellable msg to isAuthOrNotFound
+                            }
+
+                            val body = response.body
+                            val contentLength = body.contentLength()
+                            val totalBytes = when {
+                                contentLength > 0L -> contentLength
+                                candidate.apkSizeBytes > 0L -> candidate.apkSizeBytes
+                                else -> -1L
+                            }
+
+                            var bytesRead = 0L
+                            var lastEmittedBytes = 0L
+                            var lastEmitTimeMs = monotonicClockMs() - PROGRESS_INTERVAL_MS
+
+                            body.byteStream().use { input ->
+                                FileOutputStream(tempFile).use { output ->
+                                    val buffer = ByteArray(DOWNLOAD_BUFFER_BYTES)
+                                    while (true) {
+                                        coroutineContext.ensureActive()
+                                        val read = input.read(buffer)
+                                        if (read < 0) break
+                                        if (read == 0) continue
+
+                                        output.write(buffer, 0, read)
+                                        bytesRead += read
+
+                                        val now = monotonicClockMs()
+                                        if (bytesRead - lastEmittedBytes >= PROGRESS_STEP_BYTES ||
+                                            now - lastEmitTimeMs >= PROGRESS_INTERVAL_MS
+                                        ) {
+                                            lastEmittedBytes = bytesRead
+                                            lastEmitTimeMs = now
+                                            val progress = if (totalBytes > 0L) {
+                                                (bytesRead.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+                                            } else {
+                                                0f
+                                            }
+                                            _state.value = UpdateDownloadState.Downloading(
+                                                info = candidateInfo,
+                                                bytesRead = bytesRead,
+                                                totalBytes = totalBytes.coerceAtLeast(bytesRead),
+                                                progress = progress
+                                            )
+                                        }
+                                    }
+                                    output.flush()
                                 }
                             }
-                            output.flush()
+
+                            coroutineContext.ensureActive()
+                            if (contentLength > 0L && bytesRead < contentLength) {
+                                tempFile.delete()
+                                return@useCancellable "APK 下载不完整：仅接收 $bytesRead / $contentLength 字节" to false
+                            }
+
+                            if (!isValidApkFile(tempFile)) {
+                                tempFile.delete()
+                                return@useCancellable "下载文件校验失败：文件为空或不是有效的 APK 安装包（ZIP Magic 校验未通过）" to false
+                            }
+
+                            val archiveError = validateApkArchive(
+                                file = tempFile,
+                                supportedAbis = supportedAbis
+                            )
+                            if (archiveError != null) {
+                                tempFile.delete()
+                                return@useCancellable archiveError to false
+                            }
+
+                            if (targetFile.exists() && !targetFile.delete()) {
+                                throw IOException("无法覆盖旧安装包缓存文件: ${targetFile.name}")
+                            }
+                            if (!tempFile.renameTo(targetFile)) {
+                                tempFile.copyTo(targetFile, overwrite = true)
+                                tempFile.delete()
+                            }
+                            currentTempFile = null
+
+                            val finalBytes = targetFile.length()
+                            _state.value = UpdateDownloadState.Downloading(
+                                info = candidateInfo,
+                                bytesRead = finalBytes,
+                                totalBytes = finalBytes,
+                                progress = 1f
+                            )
+                            _state.value = UpdateDownloadState.ReadyToInstall(
+                                info = candidateInfo,
+                                apkFile = targetFile
+                            )
+                            return@withContext Result.success(targetFile)
+                        }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (e: Exception) {
+                        tempFile.delete()
+                        if (!hasMoreCandidates) {
+                            throw e
+                        }
+                        lastException = e
+                        ("下载更新失败：${e.message ?: e.javaClass.simpleName}") to false
+                    }
+
+                    tempFile.delete()
+                    currentTempFile = null
+                    if (candidateFailure != null) {
+                        lastErrorMessage = candidateFailure.first
+                        lastErrorIsPrivateOrNotFound = candidateFailure.second
+                        if (hasMoreCandidates) {
+                            continue
                         }
                     }
-
-                    coroutineContext.ensureActive()
-                    if (contentLength > 0L && bytesRead < contentLength) {
-                        tempFile.delete()
-                        val msg = "APK 下载不完整：仅接收 $bytesRead / $contentLength 字节"
-                        _state.value = UpdateDownloadState.Error(msg, isPrivateOrNotFound = false)
-                        return@withContext Result.failure(IOException(msg))
-                    }
-
-                    if (!isValidApkFile(tempFile)) {
-                        tempFile.delete()
-                        val msg = "下载文件校验失败：文件为空或不是有效的 APK 安装包（ZIP Magic 校验未通过）"
-                        _state.value = UpdateDownloadState.Error(msg, isPrivateOrNotFound = false)
-                        return@withContext Result.failure(IOException(msg))
-                    }
-
-                    val archiveError = validateApkArchive(
-                        file = tempFile,
-                        supportedAbis = normalizeSupportedAbis(supportedAbisProvider())
-                    )
-                    if (archiveError != null) {
-                        tempFile.delete()
-                        _state.value = UpdateDownloadState.Error(archiveError, isPrivateOrNotFound = false)
-                        return@withContext Result.failure(IOException(archiveError))
-                    }
-
-                    if (targetFile.exists() && !targetFile.delete()) {
-                        throw IOException("无法覆盖旧安装包缓存文件: ${targetFile.name}")
-                    }
-                    if (!tempFile.renameTo(targetFile)) {
-                        tempFile.copyTo(targetFile, overwrite = true)
-                        tempFile.delete()
-                    }
-
-                    val finalBytes = targetFile.length()
-                    _state.value = UpdateDownloadState.Downloading(
-                        info = info,
-                        bytesRead = finalBytes,
-                        totalBytes = finalBytes,
-                        progress = 1f
-                    )
-                    _state.value = UpdateDownloadState.ReadyToInstall(
-                        info = info,
-                        apkFile = targetFile
-                    )
-                    Result.success(targetFile)
                 }
+
+                val finalMsg = lastErrorMessage ?: "下载更新失败：所有候选 APK 均未通过校验"
+                _state.value = UpdateDownloadState.Error(
+                    message = finalMsg,
+                    isPrivateOrNotFound = lastErrorIsPrivateOrNotFound
+                )
+                Result.failure(lastException ?: IOException(finalMsg))
             } catch (ce: CancellationException) {
-                tempFile.delete()
+                currentTempFile?.delete()
                 _state.value = UpdateDownloadState.Idle
                 throw ce
             } catch (e: Exception) {
-                tempFile.delete()
+                currentTempFile?.delete()
                 val msg = "下载更新失败：${e.message ?: e.javaClass.simpleName}"
                 _state.value = UpdateDownloadState.Error(msg, isPrivateOrNotFound = false)
                 Result.failure(e)
@@ -538,6 +647,23 @@ class GithubReleaseUpdater internal constructor(
         private const val PROGRESS_STEP_BYTES = 64 * 1024L
         private const val PROGRESS_INTERVAL_MS = 50L
         private const val MAX_RELEASE_JSON_BYTES = 2 * 1024 * 1024
+        private const val MAX_MANIFEST_XML_BYTES = 4 * 1024 * 1024
+
+        // Android Binary XML (AXML) constants from AOSP ResourceTypes.h / android.R.attr
+        private const val RES_STRING_POOL_TYPE = 0x0001
+        private const val RES_XML_TYPE = 0x0003
+        private const val RES_XML_RESOURCE_MAP_TYPE = 0x0180
+        private const val RES_XML_START_ELEMENT_TYPE = 0x0102
+        private const val RES_XML_END_ELEMENT_TYPE = 0x0103
+        private const val STRING_POOL_UTF8_FLAG = 1 shl 8
+        private const val AXML_TYPE_STRING = 0x03
+        private const val AXML_TYPE_INT_DEC = 0x10
+        private const val AXML_TYPE_INT_HEX = 0x11
+        private const val AXML_TYPE_INT_BOOLEAN = 0x12
+        private const val MAX_AXML_STRINGS = 1_000_000
+        private const val ATTR_RES_ID_IS_FEATURE_SPLIT = 0x0101055b
+        private const val ATTR_RES_ID_IS_SPLIT_REQUIRED = 0x01010591
+        private const val ATTR_RES_ID_REQUIRED_SPLIT_TYPES = 0x0101064e
 
         private val APK_ZIP_MAGIC = byteArrayOf(0x50, 0x4B, 0x03, 0x04)
 
@@ -682,10 +808,10 @@ class GithubReleaseUpdater internal constructor(
             return abis.mapNotNull(::normalizeAbiName).distinct()
         }
 
-        internal fun selectBestApkAsset(
+        internal fun rankCompatibleApkAssets(
             assets: List<GithubAssetDto>,
             supportedAbis: List<String> = deviceSupportedAbis()
-        ): GithubAssetDto? {
+        ): List<GithubAssetDto> {
             val normalizedAbis = normalizeSupportedAbis(supportedAbis)
             return assets
                 .asSequence()
@@ -694,9 +820,15 @@ class GithubReleaseUpdater internal constructor(
                     val score = scoreApkAsset(asset.name, normalizedAbis) ?: return@mapNotNull null
                     asset to score
                 }
-                .maxByOrNull { it.second }
-                ?.first
+                .sortedByDescending { it.second }
+                .map { it.first }
+                .toList()
         }
+
+        internal fun selectBestApkAsset(
+            assets: List<GithubAssetDto>,
+            supportedAbis: List<String> = deviceSupportedAbis()
+        ): GithubAssetDto? = rankCompatibleApkAssets(assets, supportedAbis).firstOrNull()
 
         internal fun scoreApkAsset(
             fileName: String,
@@ -750,10 +882,321 @@ class GithubReleaseUpdater internal constructor(
             return abiScore + buildVariantBonus
         }
 
+        private fun readU16Le(data: ByteArray, offset: Int): Int {
+            return (data[offset].toInt() and 0xFF) or
+                ((data[offset + 1].toInt() and 0xFF) shl 8)
+        }
+
+        private fun readI32Le(data: ByteArray, offset: Int): Int {
+            return (data[offset].toInt() and 0xFF) or
+                ((data[offset + 1].toInt() and 0xFF) shl 8) or
+                ((data[offset + 2].toInt() and 0xFF) shl 16) or
+                ((data[offset + 3].toInt() and 0xFF) shl 24)
+        }
+
+        private fun readU32Le(data: ByteArray, offset: Int): Long =
+            readI32Le(data, offset).toLong() and 0xFFFF_FFFFL
+
+        private class AxmlStringPool(
+            private val data: ByteArray,
+            private val chunkStart: Int,
+            private val chunkEnd: Int,
+            private val headerSize: Int,
+            private val stringCount: Int,
+            private val stringsStart: Int,
+            private val isUtf8: Boolean
+        ) {
+            private val cache = arrayOfNulls<String>(stringCount)
+
+            fun getString(index: Int): String? {
+                if (index < 0 || index >= stringCount) return null
+                cache[index]?.let { return it }
+                val offsetEntryPos = chunkStart + headerSize + index * 4
+                if (offsetEntryPos + 4 > chunkEnd) return null
+                val relOffset = readU32Le(data, offsetEntryPos)
+                val absStartLong = chunkStart.toLong() + stringsStart.toLong() + relOffset
+                if (absStartLong < 0L || absStartLong >= chunkEnd.toLong()) return null
+                var p = absStartLong.toInt()
+                val decoded = if (isUtf8) {
+                    if (p >= chunkEnd) return null
+                    val u16First = data[p++].toInt() and 0xFF
+                    if ((u16First and 0x80) != 0) {
+                        if (p >= chunkEnd) return null
+                        p++
+                    }
+                    if (p >= chunkEnd) return null
+                    val u8First = data[p++].toInt() and 0xFF
+                    val u8Len = if ((u8First and 0x80) != 0) {
+                        if (p >= chunkEnd) return null
+                        val u8Second = data[p++].toInt() and 0xFF
+                        ((u8First and 0x7F) shl 8) or u8Second
+                    } else {
+                        u8First
+                    }
+                    if (p.toLong() + u8Len.toLong() > chunkEnd.toLong()) return null
+                    String(data, p, u8Len, Charsets.UTF_8)
+                } else {
+                    if (p + 2 > chunkEnd) return null
+                    val w0 = readU16Le(data, p)
+                    p += 2
+                    val u16Len = if ((w0 and 0x8000) != 0) {
+                        if (p + 2 > chunkEnd) return null
+                        val w1 = readU16Le(data, p)
+                        p += 2
+                        ((w0 and 0x7FFF) shl 16) or w1
+                    } else {
+                        w0
+                    }
+                    val byteLenLong = u16Len.toLong() * 2L
+                    if (p.toLong() + byteLenLong > chunkEnd.toLong()) return null
+                    String(data, p, byteLenLong.toInt(), Charsets.UTF_16LE)
+                }
+                cache[index] = decoded
+                return decoded
+            }
+        }
+
+        private fun readEntryBytesLimited(input: InputStream, maxBytes: Int): ByteArray? {
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(8192)
+            var total = 0
+            while (true) {
+                val read = input.read(buf)
+                if (read < 0) break
+                if (read == 0) continue
+                total += read
+                if (total > maxBytes) return null
+                out.write(buf, 0, read)
+            }
+            return out.toByteArray()
+        }
+
         /**
-         * Validates that a downloaded APK is a readable ZIP archive containing `AndroidManifest.xml`
-         * and, when native `.so` libraries under `lib/<abi>/` are present, at least one packaged ABI is
-         * supported by the target device. Returns `null` when valid, or an explanatory error message.
+         * Parses Android Binary XML (`AXML`) `AndroidManifest.xml` to verify that the APK is a valid
+         * standalone package (not a configuration/ABI/feature split APK or split-requiring base APK).
+         * Returns `null` when valid, or a descriptive error message when rejected.
+         */
+        internal fun validateBinaryAndroidManifest(data: ByteArray): String? {
+            val invalidManifestErr =
+                "下载文件校验失败：AndroidManifest.xml 不是有效的 Android 二进制清单（AXML），无法安装"
+            if (data.size < 8) return invalidManifestErr
+
+            val rootType = readU16Le(data, 0)
+            val rootHeaderSize = readU16Le(data, 2)
+            val rootSize = readU32Le(data, 4)
+            if (rootType != RES_XML_TYPE ||
+                rootHeaderSize < 8 ||
+                rootSize < rootHeaderSize.toLong() ||
+                rootSize > data.size.toLong()
+            ) {
+                return invalidManifestErr
+            }
+
+            val xmlEnd = rootSize.toInt()
+            var offset = rootHeaderSize
+            var stringPool: AxmlStringPool? = null
+            var resourceIds = IntArray(0)
+            var elementDepth = 0
+            var sawManifest = false
+            var sawApplication = false
+
+            fun extractAttrString(
+                pool: AxmlStringPool,
+                rawValueIdx: Int,
+                valueType: Int,
+                valueData: Int
+            ): String? {
+                if (valueType == AXML_TYPE_STRING) {
+                    val str = pool.getString(valueData)
+                    if (str != null) return str
+                }
+                if (rawValueIdx >= 0) {
+                    return pool.getString(rawValueIdx)
+                }
+                return null
+            }
+
+            fun extractAttrBoolean(
+                pool: AxmlStringPool,
+                rawValueIdx: Int,
+                valueType: Int,
+                valueData: Int
+            ): Boolean {
+                return when (valueType) {
+                    AXML_TYPE_INT_BOOLEAN, AXML_TYPE_INT_DEC, AXML_TYPE_INT_HEX -> valueData != 0
+                    else -> extractAttrString(pool, rawValueIdx, valueType, valueData)
+                        ?.trim()
+                        .equals("true", ignoreCase = true)
+                }
+            }
+
+            while (offset + 8 <= xmlEnd) {
+                val chunkType = readU16Le(data, offset)
+                val chunkHeaderSize = readU16Le(data, offset + 2)
+                val chunkSizeLong = readU32Le(data, offset + 4)
+                if (chunkHeaderSize < 8 ||
+                    chunkSizeLong < chunkHeaderSize.toLong() ||
+                    offset.toLong() + chunkSizeLong > xmlEnd.toLong()
+                ) {
+                    return invalidManifestErr
+                }
+                val chunkSize = chunkSizeLong.toInt()
+                val chunkEnd = offset + chunkSize
+
+                when (chunkType) {
+                    RES_STRING_POOL_TYPE -> {
+                        if (chunkHeaderSize < 28 || chunkSize < 28) return invalidManifestErr
+                        val stringCountLong = readU32Le(data, offset + 8)
+                        val flags = readI32Le(data, offset + 16)
+                        val stringsStartLong = readU32Le(data, offset + 20)
+                        if (stringCountLong > MAX_AXML_STRINGS.toLong()) return invalidManifestErr
+                        val stringCount = stringCountLong.toInt()
+                        val offsetsEndLong = chunkHeaderSize.toLong() + stringCountLong * 4L
+                        if (offsetsEndLong > chunkSizeLong) return invalidManifestErr
+                        if (stringCount > 0 &&
+                            (stringsStartLong < offsetsEndLong || stringsStartLong > chunkSizeLong)
+                        ) {
+                            return invalidManifestErr
+                        }
+                        if (stringsStartLong > chunkSizeLong) return invalidManifestErr
+                        stringPool = AxmlStringPool(
+                            data = data,
+                            chunkStart = offset,
+                            chunkEnd = chunkEnd,
+                            headerSize = chunkHeaderSize,
+                            stringCount = stringCount,
+                            stringsStart = stringsStartLong.toInt(),
+                            isUtf8 = (flags and STRING_POOL_UTF8_FLAG) != 0
+                        )
+                    }
+
+                    RES_XML_RESOURCE_MAP_TYPE -> {
+                        val bodyBytes = chunkSize - chunkHeaderSize
+                        val count = bodyBytes / 4
+                        val ids = IntArray(count)
+                        var pos = offset + chunkHeaderSize
+                        for (i in 0 until count) {
+                            ids[i] = readI32Le(data, pos)
+                            pos += 4
+                        }
+                        resourceIds = ids
+                    }
+
+                    RES_XML_START_ELEMENT_TYPE -> {
+                        val pool = stringPool ?: return invalidManifestErr
+                        if (chunkHeaderSize < 16 || chunkSize - chunkHeaderSize < 20) {
+                            return invalidManifestErr
+                        }
+                        val extOffset = offset + chunkHeaderSize
+                        val nameIdx = readI32Le(data, extOffset + 4)
+                        val elemName = pool.getString(nameIdx) ?: return invalidManifestErr
+                        val attrStart = readU16Le(data, extOffset + 8)
+                        val attrSize = readU16Le(data, extOffset + 10)
+                        val attrCount = readU16Le(data, extOffset + 12)
+                        val attrsBaseLong = extOffset.toLong() + attrStart.toLong()
+                        if (attrCount > 0 &&
+                            (attrSize < 20 || attrsBaseLong + attrCount.toLong() * attrSize.toLong() > chunkEnd.toLong())
+                        ) {
+                            return invalidManifestErr
+                        }
+
+                        if (elementDepth == 0) {
+                            if (elemName != "manifest") return invalidManifestErr
+                            sawManifest = true
+                            for (i in 0 until attrCount) {
+                                val attrOffset = (attrsBaseLong + i.toLong() * attrSize.toLong()).toInt()
+                                val attrNameIdx = readI32Le(data, attrOffset + 4)
+                                val rawValueIdx = readI32Le(data, attrOffset + 8)
+                                val valueType = data[attrOffset + 15].toInt() and 0xFF
+                                val valueData = readI32Le(data, attrOffset + 16)
+                                val attrName = pool.getString(attrNameIdx).orEmpty()
+                                val attrResId = if (attrNameIdx in resourceIds.indices) {
+                                    resourceIds[attrNameIdx]
+                                } else {
+                                    0
+                                }
+
+                                when {
+                                    attrName == "split" -> {
+                                        val splitVal = extractAttrString(pool, rawValueIdx, valueType, valueData)
+                                        val hasNonEmptyValue = !splitVal.isNullOrBlank() ||
+                                            (valueType != AXML_TYPE_STRING && rawValueIdx < 0 && valueData != 0)
+                                        if (hasNonEmptyValue) {
+                                            return "下载文件校验失败：安装包为非独立分包 APK（manifest split=${splitVal ?: valueData}），无法直接安装"
+                                        }
+                                    }
+
+                                    attrName == "configForSplit" -> {
+                                        val configVal = extractAttrString(pool, rawValueIdx, valueType, valueData)
+                                        val hasNonEmptyValue = !configVal.isNullOrBlank() ||
+                                            (valueType != AXML_TYPE_STRING && rawValueIdx < 0 && valueData != 0)
+                                        if (hasNonEmptyValue) {
+                                            return "下载文件校验失败：安装包为配置分包 APK（manifest configForSplit=${configVal ?: valueData}），无法直接安装"
+                                        }
+                                    }
+
+                                    attrName == "isFeatureSplit" || attrResId == ATTR_RES_ID_IS_FEATURE_SPLIT -> {
+                                        if (extractAttrBoolean(pool, rawValueIdx, valueType, valueData)) {
+                                            return "下载文件校验失败：安装包为动态功能分包 APK（manifest isFeatureSplit=true），无法直接安装"
+                                        }
+                                    }
+
+                                    attrName == "requiredSplitTypes" || attrResId == ATTR_RES_ID_REQUIRED_SPLIT_TYPES -> {
+                                        val reqTypes = extractAttrString(pool, rawValueIdx, valueType, valueData)
+                                        val hasNonEmptyValue = !reqTypes.isNullOrBlank() ||
+                                            (valueType != AXML_TYPE_STRING && rawValueIdx < 0 && valueData != 0)
+                                        if (hasNonEmptyValue) {
+                                            return "下载文件校验失败：安装包依赖外部拆包组件（manifest requiredSplitTypes=${reqTypes ?: valueData}），无法独立安装"
+                                        }
+                                    }
+                                }
+                            }
+                        } else if (elementDepth == 1 && sawManifest && elemName == "application") {
+                            sawApplication = true
+                            for (i in 0 until attrCount) {
+                                val attrOffset = (attrsBaseLong + i.toLong() * attrSize.toLong()).toInt()
+                                val attrNameIdx = readI32Le(data, attrOffset + 4)
+                                val rawValueIdx = readI32Le(data, attrOffset + 8)
+                                val valueType = data[attrOffset + 15].toInt() and 0xFF
+                                val valueData = readI32Le(data, attrOffset + 16)
+                                val attrName = pool.getString(attrNameIdx).orEmpty()
+                                val attrResId = if (attrNameIdx in resourceIds.indices) {
+                                    resourceIds[attrNameIdx]
+                                } else {
+                                    0
+                                }
+                                if (attrName == "isSplitRequired" || attrResId == ATTR_RES_ID_IS_SPLIT_REQUIRED) {
+                                    if (extractAttrBoolean(pool, rawValueIdx, valueType, valueData)) {
+                                        return "下载文件校验失败：安装包为非独立基础包 APK（application isSplitRequired=true），无法独立安装"
+                                    }
+                                }
+                            }
+                        }
+                        elementDepth++
+                    }
+
+                    RES_XML_END_ELEMENT_TYPE -> {
+                        elementDepth = (elementDepth - 1).coerceAtLeast(0)
+                    }
+                }
+
+                offset = chunkEnd
+            }
+
+            if (!sawManifest) {
+                return "下载文件校验失败：AndroidManifest.xml 缺少 <manifest> 根节点，无法安装"
+            }
+            if (!sawApplication) {
+                return "下载文件校验失败：AndroidManifest.xml 缺少 <application> 节点（可能为配置分包 APK），无法独立安装"
+            }
+            return null
+        }
+
+        /**
+         * Validates that a downloaded APK is a readable ZIP archive containing a valid standalone
+         * binary `AndroidManifest.xml` (rejecting configuration/feature/split APKs) and, when native
+         * `.so` libraries under `lib/<abi>/` are present, at least one packaged ABI is supported by
+         * the target device. Returns `null` when valid, or an explanatory error message.
          */
         internal fun validateApkArchive(
             file: File,
@@ -765,9 +1208,20 @@ class GithubReleaseUpdater internal constructor(
             val normalizedDeviceAbis = normalizeSupportedAbis(supportedAbis)
             return try {
                 ZipFile(file).use { zip ->
-                    if (zip.getEntry("AndroidManifest.xml") == null) {
-                        return "下载文件校验失败：安装包缺少 AndroidManifest.xml，无法独立安装"
+                    val manifestEntry = zip.getEntry("AndroidManifest.xml")
+                        ?: return "下载文件校验失败：安装包缺少 AndroidManifest.xml，无法独立安装"
+                    if (manifestEntry.isDirectory) {
+                        return "下载文件校验失败：AndroidManifest.xml 条目无效，无法独立安装"
                     }
+                    val manifestBytes = zip.getInputStream(manifestEntry).use { input ->
+                        readEntryBytesLimited(input, MAX_MANIFEST_XML_BYTES)
+                    } ?: return "下载文件校验失败：AndroidManifest.xml 体积异常，无法校验"
+
+                    val manifestError = validateBinaryAndroidManifest(manifestBytes)
+                    if (manifestError != null) {
+                        return manifestError
+                    }
+
                     val packagedAbis = LinkedHashSet<String>()
                     val entries = zip.entries()
                     while (entries.hasMoreElements()) {
@@ -802,7 +1256,19 @@ class GithubReleaseUpdater internal constructor(
             fallbackHtmlUrl: String = "",
             supportedAbis: List<String> = deviceSupportedAbis()
         ): ReleaseUpdateInfo {
-            val bestApk = selectBestApkAsset(release.assets, supportedAbis)
+            val rankedApks = rankCompatibleApkAssets(release.assets, supportedAbis)
+            val bestApk = rankedApks.firstOrNull()
+            val fallbackCandidates = rankedApks
+                .drop(1)
+                .mapNotNull { asset ->
+                    val name = asset.name.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                    ReleaseApkCandidate(
+                        apkAssetName = name,
+                        apkSizeBytes = asset.size,
+                        browserDownloadUrl = asset.browserDownloadUrl?.takeIf { it.isNotBlank() },
+                        apiAssetUrl = asset.url?.takeIf { it.isNotBlank() }
+                    )
+                }
             val normalizedLatest = VersionComparator.normalizeVersion(release.tagName)
                 .ifBlank { release.tagName }
             val hasUpdate = VersionComparator.isUpdateAvailable(currentVersion, release.tagName)
@@ -819,7 +1285,8 @@ class GithubReleaseUpdater internal constructor(
                 apkSizeBytes = bestApk?.size ?: 0L,
                 browserDownloadUrl = bestApk?.browserDownloadUrl?.takeIf { it.isNotBlank() },
                 apiAssetUrl = bestApk?.url?.takeIf { it.isNotBlank() },
-                htmlReleaseUrl = release.htmlUrl?.takeIf { it.isNotBlank() } ?: fallbackHtmlUrl
+                htmlReleaseUrl = release.htmlUrl?.takeIf { it.isNotBlank() } ?: fallbackHtmlUrl,
+                fallbackApkCandidates = fallbackCandidates
             )
         }
 

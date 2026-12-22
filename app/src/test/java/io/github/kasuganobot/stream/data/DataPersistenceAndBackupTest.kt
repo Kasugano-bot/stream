@@ -2,8 +2,15 @@ package io.github.kasuganobot.stream.data
 
 import android.content.ContextWrapper
 import androidx.datastore.core.DataStore
+import androidx.datastore.core.InterProcessCoordinator
+import androidx.datastore.core.ReadScope
+import androidx.datastore.core.Storage
+import androidx.datastore.core.StorageConnection
+import androidx.datastore.core.WriteScope
+import androidx.datastore.core.okio.OkioStorage
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.PreferencesSerializer
 import androidx.datastore.preferences.core.edit
 import io.github.kasuganobot.stream.core.model.AppPreferences
 import io.github.kasuganobot.stream.core.model.DanmakuConfig
@@ -33,6 +40,7 @@ import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -47,9 +55,13 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.currentTime
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
+import okio.FileSystem
+import okio.Path.Companion.toPath
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -2097,6 +2109,270 @@ class DataPersistenceAndBackupTest {
             assertTrue(reopened.recordings.value.isEmpty())
         } finally {
             closeDataStoreScope(reopenScope)
+        }
+    }
+
+    /**
+     * Real AndroidX DataStore Storage wrapper backed by OkioStorage + PreferencesSerializer that
+     * deterministically pauses inside DataStore's internal actor during a targeted disk write.
+     */
+    private class PausablePreferencesStorage(
+        file: File,
+        private val pauseOnWriteAttempt: Int,
+        private val onWritePaused: CompletableDeferred<Unit>,
+        private val allowWriteToFinish: CompletableDeferred<Unit>
+    ) : Storage<Preferences> {
+        private val delegate: Storage<Preferences> = OkioStorage(
+            fileSystem = FileSystem.SYSTEM,
+            serializer = PreferencesSerializer
+        ) { file.absolutePath.toPath() }
+        private val writeAttempts = AtomicInteger(0)
+
+        override fun createConnection(): StorageConnection<Preferences> {
+            val inner = delegate.createConnection()
+            return object : StorageConnection<Preferences> {
+                override val coordinator: InterProcessCoordinator
+                    get() = inner.coordinator
+
+                override suspend fun <R> readScope(
+                    block: suspend ReadScope<Preferences>.(locked: Boolean) -> R
+                ): R = inner.readScope(block)
+
+                override suspend fun writeScope(
+                    block: suspend WriteScope<Preferences>.() -> Unit
+                ) {
+                    inner.writeScope {
+                        val realWriteScope = this
+                        val wrapped = object : WriteScope<Preferences> {
+                            override suspend fun readData(): Preferences = realWriteScope.readData()
+
+                            override suspend fun writeData(value: Preferences) {
+                                val attempt = writeAttempts.incrementAndGet()
+                                if (attempt == pauseOnWriteAttempt) {
+                                    onWritePaused.complete(Unit)
+                                    allowWriteToFinish.await()
+                                }
+                                realWriteScope.writeData(value)
+                            }
+
+                            override fun close() = realWriteScope.close()
+                        }
+                        block(wrapped)
+                    }
+                }
+
+                override fun close() = inner.close()
+            }
+        }
+    }
+
+    @Test
+    fun `BackupManager waits for in-flight AndroidX DataStore library write on caller cancellation without splitting stores`() = runBlocking {
+        val prefsFile = File(tempFolder.root, "codex_r2_3_inflight_lib_prefs.preferences_pb")
+        val libFile = File(tempFolder.root, "codex_r2_3_inflight_lib_lib.preferences_pb")
+
+        // 1. Seed pre-restore state on disk
+        val seedScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val seedPrefs = AppPreferencesRepository(
+            dataStore = PreferenceDataStoreFactory.create(scope = seedScope) { prefsFile },
+            scope = seedScope
+        )
+        val seedLib = UserLibraryRepository(
+            dataStore = PreferenceDataStoreFactory.create(scope = seedScope) { libFile },
+            scope = seedScope
+        )
+        seedPrefs.awaitLoaded()
+        seedLib.awaitLoaded()
+        val oldRoom = LiveRoom(Platform.BILIBILI, "100", "200", "Old Room", streamerName = "Old")
+        seedPrefs.updatePreferences {
+            it.copy(
+                defaultPlatform = Platform.HUYA,
+                dynamicColor = false,
+                githubToken = "keep_tok_r2_3"
+            )
+        }
+        seedLib.toggleFollow(oldRoom)
+        seedLib.editFollowGroups(FollowGroupEdit.Save(null, "老分组", setOf(oldRoom.followKey)))
+        seedLib.addSearchQuery("old_search")
+        closeDataStoreScope(seedScope)
+
+        // 2. Construct REAL AndroidX DataStore with pausable OkioStorage for libraryRepo
+        val writeEntered = CompletableDeferred<Unit>()
+        val writeRelease = CompletableDeferred<Unit>()
+        val runScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val rawPrefsStore = PreferenceDataStoreFactory.create(scope = runScope) { prefsFile }
+        val pausableLibStore = PreferenceDataStoreFactory.create(
+            storage = PausablePreferencesStorage(
+                file = libFile,
+                pauseOnWriteAttempt = 1,
+                onWritePaused = writeEntered,
+                allowWriteToFinish = writeRelease
+            ),
+            scope = runScope
+        )
+
+        val prefsRepo = AppPreferencesRepository(dataStore = rawPrefsStore, scope = runScope)
+        val libRepo = UserLibraryRepository(dataStore = pausableLibStore, scope = runScope)
+        prefsRepo.awaitLoaded()
+        libRepo.awaitLoaded()
+
+        val manager = BackupManager(prefsRepo, libRepo)
+        val preview = manager.prepareBackupJson(sampleOverwriteBackupJson())
+
+        val restoreJob = launch(Dispatchers.Default) {
+            manager.restore(preview, merge = false)
+        }
+
+        // Wait until real DataStore actor enters writeData(...) for Phase 2 library commit
+        withTimeout(5_000L) { writeEntered.await() }
+
+        // Cancel caller coroutine while libraryRepo's disk write is STILL in flight inside DataStore's actor!
+        restoreJob.cancel()
+        delay(80L)
+
+        // restoreJob MUST stay attached via NonCancellable until DataStore finishes writing
+        // and MUST NOT prematurely roll back prefsRepo or delete KEY_PENDING_BACKUP_RESTORE!
+        assertFalse(
+            "restoreJob must not detach from in-flight Phase 2 DataStore write",
+            restoreJob.isCompleted
+        )
+        assertNotNull(
+            "KEY_PENDING_BACKUP_RESTORE must remain intact while Phase 2 write is still in flight",
+            rawPrefsStore.data.first()[AppPreferencesRepository.KEY_PENDING_BACKUP_RESTORE]
+        )
+
+        // Release gate so DataStore's internal actor finishes committing the new library to disk
+        writeRelease.complete(Unit)
+        withTimeout(5_000L) { restoreJob.join() }
+        assertTrue("Caller cancellation must still propagate after consistent commit", restoreJob.isCancelled)
+
+        // In-memory state of BOTH stores must be 100% consistent (both restored, journal cleaned)
+        assertNull(rawPrefsStore.data.first()[AppPreferencesRepository.KEY_PENDING_BACKUP_RESTORE])
+        assertEquals(Platform.DOUYU, prefsRepo.preferencesFlow.value.defaultPlatform)
+        assertTrue(prefsRepo.preferencesFlow.value.dynamicColor)
+        assertEquals("keep_tok_r2_3", prefsRepo.preferencesFlow.value.githubToken)
+        assertEquals(listOf("huya:lpl"), libRepo.followedRooms.value.map { it.uniqueKey })
+        assertEquals(listOf("新分组"), libRepo.followGroups.value.map { it.name })
+        assertEquals(listOf("new_search"), libRepo.searchHistory.value)
+        closeDataStoreScope(runScope)
+
+        // 3. Reopen fresh repositories from disk -> ZERO split across both stores!
+        val verifyScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val verifyPrefsStore = PreferenceDataStoreFactory.create(scope = verifyScope) { prefsFile }
+            val verifyLibStore = PreferenceDataStoreFactory.create(scope = verifyScope) { libFile }
+            val reopenedPrefs = AppPreferencesRepository(dataStore = verifyPrefsStore, scope = verifyScope)
+            val reopenedLib = UserLibraryRepository(dataStore = verifyLibStore, scope = verifyScope)
+            reopenedPrefs.awaitLoaded()
+            reopenedLib.awaitLoaded()
+
+            assertNull(verifyPrefsStore.data.first()[AppPreferencesRepository.KEY_PENDING_BACKUP_RESTORE])
+            assertEquals(Platform.DOUYU, reopenedPrefs.preferencesFlow.value.defaultPlatform)
+            assertTrue(reopenedPrefs.preferencesFlow.value.dynamicColor)
+            assertEquals("keep_tok_r2_3", reopenedPrefs.preferencesFlow.value.githubToken)
+            assertEquals(listOf("huya:lpl"), reopenedLib.followedRooms.value.map { it.uniqueKey })
+            assertEquals(listOf("新分组"), reopenedLib.followGroups.value.map { it.name })
+            assertEquals(listOf("new_search"), reopenedLib.searchHistory.value)
+        } finally {
+            closeDataStoreScope(verifyScope)
+        }
+    }
+
+    @Test
+    fun `BackupManager rolls back cleanly to pre-restore values when cancelled during Phase 1 prefsRepo write before Phase 2 starts`() = runBlocking {
+        val prefsFile = File(tempFolder.root, "codex_r2_3_phase1_cancel_prefs.preferences_pb")
+        val libFile = File(tempFolder.root, "codex_r2_3_phase1_cancel_lib.preferences_pb")
+
+        // 1. Seed initial pre-restore state on disk
+        val seedScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val seedPrefs = AppPreferencesRepository(
+            dataStore = PreferenceDataStoreFactory.create(scope = seedScope) { prefsFile },
+            scope = seedScope
+        )
+        val seedLib = UserLibraryRepository(
+            dataStore = PreferenceDataStoreFactory.create(scope = seedScope) { libFile },
+            scope = seedScope
+        )
+        seedPrefs.awaitLoaded()
+        seedLib.awaitLoaded()
+        val oldRoom = LiveRoom(Platform.BILIBILI, "100", "200", "Old Room", streamerName = "Old")
+        seedPrefs.updatePreferences {
+            it.copy(
+                defaultPlatform = Platform.HUYA,
+                dynamicColor = false,
+                githubToken = "keep_tok_phase1"
+            )
+        }
+        seedLib.toggleFollow(oldRoom)
+        seedLib.editFollowGroups(FollowGroupEdit.Save(null, "老分组", setOf(oldRoom.followKey)))
+        seedLib.addSearchQuery("old_search")
+        closeDataStoreScope(seedScope)
+
+        // 2. Pause inside REAL AndroidX DataStore during Phase 1 prefsRepo write (attempt 1 only)
+        val prefsWriteEntered = CompletableDeferred<Unit>()
+        val prefsWriteRelease = CompletableDeferred<Unit>()
+        val runScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val pausablePrefsStore = PreferenceDataStoreFactory.create(
+            storage = PausablePreferencesStorage(
+                file = prefsFile,
+                pauseOnWriteAttempt = 1,
+                onWritePaused = prefsWriteEntered,
+                allowWriteToFinish = prefsWriteRelease
+            ),
+            scope = runScope
+        )
+        val rawLibStore = PreferenceDataStoreFactory.create(scope = runScope) { libFile }
+
+        val prefsRepo = AppPreferencesRepository(dataStore = pausablePrefsStore, scope = runScope)
+        val libRepo = UserLibraryRepository(dataStore = rawLibStore, scope = runScope)
+        prefsRepo.awaitLoaded()
+        libRepo.awaitLoaded()
+
+        val manager = BackupManager(prefsRepo, libRepo)
+        val preview = manager.prepareBackupJson(sampleOverwriteBackupJson())
+
+        val restoreJob = launch(Dispatchers.Default) {
+            manager.restore(preview, merge = false)
+        }
+
+        // Wait until Phase 1 pauses mid-writeData, then cancel BEFORE Phase 2 ever starts
+        withTimeout(5_000L) { prefsWriteEntered.await() }
+        restoreJob.cancel()
+        prefsWriteRelease.complete(Unit)
+        withTimeout(5_000L) { restoreJob.join() }
+        assertTrue(restoreJob.isCancelled)
+
+        // Both stores must remain consistently at pre-restore values with journal already cleaned up
+        assertNull(pausablePrefsStore.data.first()[AppPreferencesRepository.KEY_PENDING_BACKUP_RESTORE])
+        assertNull(rawLibStore.data.first()[UserLibraryRepository.KEY_LAST_RESTORE_TX])
+        assertEquals(Platform.HUYA, prefsRepo.preferencesFlow.value.defaultPlatform)
+        assertFalse(prefsRepo.preferencesFlow.value.dynamicColor)
+        assertEquals("keep_tok_phase1", prefsRepo.preferencesFlow.value.githubToken)
+        assertEquals(listOf("bilibili:100"), libRepo.followedRooms.value.map { it.uniqueKey })
+        assertEquals(listOf("老分组"), libRepo.followGroups.value.map { it.name })
+        assertEquals(listOf("old_search"), libRepo.searchHistory.value)
+        closeDataStoreScope(runScope)
+
+        // 3. Reopen fresh stores from disk -> BOTH stores remain 100% at pre-restore values!
+        val verifyScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val verifyPrefsStore = PreferenceDataStoreFactory.create(scope = verifyScope) { prefsFile }
+            val verifyLibStore = PreferenceDataStoreFactory.create(scope = verifyScope) { libFile }
+            val reopenedPrefs = AppPreferencesRepository(dataStore = verifyPrefsStore, scope = verifyScope)
+            val reopenedLib = UserLibraryRepository(dataStore = verifyLibStore, scope = verifyScope)
+            reopenedPrefs.awaitLoaded()
+            reopenedLib.awaitLoaded()
+
+            assertNull(verifyPrefsStore.data.first()[AppPreferencesRepository.KEY_PENDING_BACKUP_RESTORE])
+            assertNull(verifyLibStore.data.first()[UserLibraryRepository.KEY_LAST_RESTORE_TX])
+            assertEquals(Platform.HUYA, reopenedPrefs.preferencesFlow.value.defaultPlatform)
+            assertFalse(reopenedPrefs.preferencesFlow.value.dynamicColor)
+            assertEquals("keep_tok_phase1", reopenedPrefs.preferencesFlow.value.githubToken)
+            assertEquals(listOf("bilibili:100"), reopenedLib.followedRooms.value.map { it.uniqueKey })
+            assertEquals(listOf("老分组"), reopenedLib.followGroups.value.map { it.name })
+            assertEquals(listOf("old_search"), reopenedLib.searchHistory.value)
+        } finally {
+            closeDataStoreScope(verifyScope)
         }
     }
 }

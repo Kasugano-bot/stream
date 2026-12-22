@@ -94,8 +94,46 @@ extract_changelog_notes() {
   ' "$changelog" | sed -e '/^---[[:space:]]*$/d'
 }
 
+compute_sha256_hex() {
+  local target_file="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$target_file" | awk '{print tolower($1)}'
+  else
+    shasum -a 256 "$target_file" | awk '{print tolower($1)}'
+  fi
+}
+
+verify_staged_sha256() {
+  local stage="$1"
+  local apk_file="$2"
+  local sha_file="$3"
+  if [[ ! -f "$apk_file" || ! -f "$sha_file" ]]; then
+    echo "错误（${stage}）：暂存发布产物或 SHA-256 校验文件不存在！" >&2
+    exit 1
+  fi
+  local expected_hex expected_name actual_hex actual_name
+  expected_hex="$(awk 'NR==1 {print tolower($1)}' "$sha_file")"
+  expected_name="$(awk 'NR==1 {print $2}' "$sha_file")"
+  expected_name="${expected_name#\*}"
+  actual_name="$(basename "$apk_file")"
+  actual_hex="$(compute_sha256_hex "$apk_file")"
+  if [[ ! "$expected_hex" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "错误（${stage}）：SHA-256 校验文件格式无效 (${sha_file})！" >&2
+    exit 1
+  fi
+  if [[ "$expected_name" != "$actual_name" ]]; then
+    echo "错误（${stage}）：SHA-256 校验文件名 (${expected_name}) 与暂存 APK (${actual_name}) 不一致！" >&2
+    exit 1
+  fi
+  if [[ "$actual_hex" != "$expected_hex" ]]; then
+    echo "错误（${stage}）：暂存 APK (${apk_file}) SHA-256 (${actual_hex}) 与校验文件 (${expected_hex}) 不一致，已中止上传！" >&2
+    exit 1
+  fi
+}
+
 verify_and_stage_apk() {
   local version_tag="$1"
+  local stage_dir="${2:-}"
   local raw_apk
   raw_apk="$(find "$PROJECT_ROOT/app/build/outputs/apk/release" -maxdepth 2 -name "*.apk" ! -name "*unsigned*" | sort | head -n 1)"
   if [[ -z "$raw_apk" || ! -f "$raw_apk" ]]; then
@@ -103,14 +141,16 @@ verify_and_stage_apk() {
     exit 1
   fi
 
-  mkdir -p "$PROJECT_ROOT/dist"
   local out_name="PureStream-${version_tag}-universal-release.apk"
-  local out_apk="$PROJECT_ROOT/dist/${out_name}"
+  local target_dir="${stage_dir:-$PROJECT_ROOT/dist}"
+  mkdir -p "$target_dir"
+  local out_apk="${target_dir}/${out_name}"
+  local out_sha="${target_dir}/${out_name}.sha256"
   cp -f "$raw_apk" "$out_apk"
   if command -v sha256sum >/dev/null 2>&1; then
-    (cd "$PROJECT_ROOT/dist" && sha256sum "$out_name" > "${out_name}.sha256")
+    (cd "$target_dir" && sha256sum "$out_name" > "${out_name}.sha256")
   else
-    (cd "$PROJECT_ROOT/dist" && shasum -a 256 "$out_name" > "${out_name}.sha256")
+    (cd "$target_dir" && shasum -a 256 "$out_name" > "${out_name}.sha256")
   fi
 
   # 校验 ZIP/APK 魔数 0x504B0304（与 GithubReleaseUpdater 端侧校验一致）
@@ -144,9 +184,18 @@ verify_and_stage_apk() {
     echo "警告：未检测到正式 keystore.properties / KEYSTORE_PATH，当前产物使用了本机 Debug 签名回退！" >&2
   fi
 
+  # 当使用私有发布暂存目录时，先同步一份副本至 dist/ 供本地查阅，再将暂存产物设为只读（上传绝不回读 dist/）
+  if [[ -n "$stage_dir" ]]; then
+    mkdir -p "$PROJECT_ROOT/dist"
+    cp -f "$out_apk" "$PROJECT_ROOT/dist/${out_name}"
+    cp -f "$out_sha" "$PROJECT_ROOT/dist/${out_name}.sha256"
+    chmod 644 "$PROJECT_ROOT/dist/${out_name}" "$PROJECT_ROOT/dist/${out_name}.sha256"
+    chmod 444 "$out_apk" "$out_sha"
+  fi
+
   echo "产物已就绪："
-  ls -lh "$out_apk" "${out_apk}.sha256"
-  cat "${out_apk}.sha256"
+  ls -lh "$out_apk" "$out_sha"
+  cat "$out_sha"
 }
 
 usage() {
@@ -155,40 +204,31 @@ usage() {
 
 parse_github_repo_from_url() {
   local url="$1"
+  local lower_url
+  lower_url="$(printf '%s' "$url" | tr '[:upper:]' '[:lower:]')"
   local path=""
-  case "$url" in
-    git@github.com:*)
-      path="${url#git@github.com:}"
-      ;;
-    ssh://git@github.com/*)
-      path="${url#ssh://git@github.com/}"
-      ;;
-    ssh://git@github.com:*/*)
-      path="${url#ssh://git@github.com:*/}"
-      ;;
-    https://github.com/*)
-      path="${url#https://github.com/}"
-      ;;
-    http://github.com/*)
-      path="${url#http://github.com/}"
-      ;;
-    https://*@github.com/*)
-      path="${url#*@github.com/}"
-      ;;
-    http://*@github.com/*)
-      path="${url#*@github.com/}"
-      ;;
-    git://github.com/*)
-      path="${url#git://github.com/}"
-      ;;
-    *)
-      return 1
-      ;;
-  esac
+  local re_http='^(https?|git)://([^/@[:space:]]+@)?(www\.)?github\.com(:[0-9]+)?/(.+)$'
+  local re_ssh_url='^ssh://([^/@[:space:]]+@)?(ssh\.)?github\.com(:[0-9]+)?/(.+)$'
+  local re_scp='^[^/@[:space:]]+@(ssh\.)?github\.com:(.+)$'
+  local re_slug='^[^/[:space:]]+/[^/[:space:]]+$'
+
+  if [[ "$lower_url" =~ $re_http ]]; then
+    local prefix_len=$(( ${#url} - ${#BASH_REMATCH[5]} ))
+    path="${url:$prefix_len}"
+  elif [[ "$lower_url" =~ $re_ssh_url ]]; then
+    local prefix_len=$(( ${#url} - ${#BASH_REMATCH[4]} ))
+    path="${url:$prefix_len}"
+  elif [[ "$lower_url" =~ $re_scp ]]; then
+    local prefix_len=$(( ${#url} - ${#BASH_REMATCH[2]} ))
+    path="${url:$prefix_len}"
+  else
+    return 1
+  fi
+
   path="${path#/}"
   path="${path%/}"
   path="${path%.git}"
-  if [[ "$path" =~ ^[^/[:space:]]+/[^/[:space:]]+$ ]]; then
+  if [[ "$path" =~ $re_slug ]]; then
     printf '%s\n' "$path"
     return 0
   fi
@@ -197,11 +237,17 @@ parse_github_repo_from_url() {
 
 normalize_gh_repo_slug() {
   local raw="$1"
+  local parsed=""
+  if parsed="$(parse_github_repo_from_url "$raw" 2>/dev/null)"; then
+    printf '%s\n' "$parsed" | tr '[:upper:]' '[:lower:]'
+    return 0
+  fi
   local lower
   lower="$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]')"
   lower="${lower#https://}"
   lower="${lower#http://}"
   lower="${lower#github.com/}"
+  lower="${lower#ssh.github.com/}"
   lower="${lower%/}"
   lower="${lower%.git}"
   printf '%s\n' "$lower"
@@ -534,10 +580,26 @@ case "$CMD" in
       ./gradlew lintRelease testDebugUnitTest assembleRelease "${GRADLE_VER_ARGS[@]}" --no-daemon --stacktrace
     fi
 
-    verify_and_stage_apk "$TAG_NAME"
+    RELEASE_STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/purestream-release-${TAG_NAME}.XXXXXX")"
+    chmod 700 "$RELEASE_STAGE_DIR"
+    TEMP_NOTES=""
+    cleanup_release_temp() {
+      if [[ -n "${TEMP_NOTES:-}" && -f "${TEMP_NOTES}" ]]; then
+        rm -f "${TEMP_NOTES}" || true
+      fi
+      if [[ -n "${RELEASE_STAGE_DIR:-}" && -d "${RELEASE_STAGE_DIR}" ]]; then
+        chmod -R u+w "${RELEASE_STAGE_DIR}" 2>/dev/null || true
+        rm -rf "${RELEASE_STAGE_DIR}" || true
+      fi
+    }
+    trap cleanup_release_temp EXIT
 
-    OUT_APK="$PROJECT_ROOT/dist/PureStream-${TAG_NAME}-universal-release.apk"
-    OUT_SHA="$PROJECT_ROOT/dist/PureStream-${TAG_NAME}-universal-release.apk.sha256"
+    verify_and_stage_apk "$TAG_NAME" "$RELEASE_STAGE_DIR"
+
+    OUT_APK_NAME="PureStream-${TAG_NAME}-universal-release.apk"
+    OUT_SHA_NAME="${OUT_APK_NAME}.sha256"
+    STAGED_APK="${RELEASE_STAGE_DIR}/${OUT_APK_NAME}"
+    STAGED_SHA="${RELEASE_STAGE_DIR}/${OUT_SHA_NAME}"
 
     # ---- 推送前 TOCTOU 复检（防止构建期间 HEAD、工作区或远端 origin 标签发生漂移）----
     verify_release_tag_integrity "推送前复检" "$TAG_NAME" "$BUILD_COMMIT" "$RELEASE_EXISTS"
@@ -560,7 +622,7 @@ case "$CMD" in
       echo "==> 远端标签 ${TAG_NAME} 已指向 ${BUILD_COMMIT}，跳过标签推送"
     fi
 
-    # ---- 上传/创建 Release 前最终复检（确保本地与远端标签均已锁定到 BUILD_COMMIT 且 Release 状态一致）----
+    # ---- 上传/创建 Release 前复检（确保本地与远端标签均已锁定到 BUILD_COMMIT 且 Release 状态一致）----
     verify_release_tag_integrity "上传前复检" "$TAG_NAME" "$BUILD_COMMIT" "true"
     inspect_github_release "上传前复检" "$TAG_NAME" "$BUILD_COMMIT"
 
@@ -571,14 +633,21 @@ case "$CMD" in
 
     if [[ "$RELEASE_EXISTS" == "true" ]]; then
       echo "==> Release ${TAG_NAME} 已存在且已显式指定 --replace-assets，正在备份已有资产并准备覆盖上传..."
-      OUT_APK_NAME="$(basename "$OUT_APK")"
-      OUT_SHA_NAME="$(basename "$OUT_SHA")"
+      APK_EXISTED_BEFORE=false
+      SHA_EXISTED_BEFORE=false
       EXISTING_ASSETS_TO_BACKUP=()
+      NEWLY_ADDED_ASSETS=()
       if release_json_has_asset "$GH_VIEW_OUTPUT" "$OUT_APK_NAME"; then
+        APK_EXISTED_BEFORE=true
         EXISTING_ASSETS_TO_BACKUP+=("$OUT_APK_NAME")
+      else
+        NEWLY_ADDED_ASSETS+=("$OUT_APK_NAME")
       fi
       if release_json_has_asset "$GH_VIEW_OUTPUT" "$OUT_SHA_NAME"; then
+        SHA_EXISTED_BEFORE=true
         EXISTING_ASSETS_TO_BACKUP+=("$OUT_SHA_NAME")
+      else
+        NEWLY_ADDED_ASSETS+=("$OUT_SHA_NAME")
       fi
 
       BACKUP_DIR=""
@@ -600,21 +669,69 @@ case "$CMD" in
         done
       fi
 
-      if ! gh release upload "$TAG_NAME" "$OUT_APK" "$OUT_SHA" --clobber ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"}; then
-        echo "错误：覆盖上传 Release ${TAG_NAME} 资产失败！" >&2
+      # ---- 备份完成后、执行 gh release upload 前最终完整性复检（拦截备份期间的标签漂移、Release 变更与产物篡改）----
+      verify_release_tag_integrity "备份后上传前最终复检" "$TAG_NAME" "$BUILD_COMMIT" "true"
+      inspect_github_release "备份后上传前最终复检" "$TAG_NAME" "$BUILD_COMMIT"
+      if [[ "$RELEASE_EXISTS" != "true" ]]; then
+        echo "错误（备份后上传前最终复检）：Release ${TAG_NAME} 在备份期间状态变化（已不存在），已中止上传！" >&2
+        exit 1
+      fi
+      if [[ "$APK_EXISTED_BEFORE" != "true" ]] && release_json_has_asset "$GH_VIEW_OUTPUT" "$OUT_APK_NAME"; then
+        echo "错误（备份后上传前最终复检）：Release ${TAG_NAME} 在备份期间新增了未备份资产 ${OUT_APK_NAME}，已中止覆盖上传！" >&2
+        exit 1
+      fi
+      if [[ "$SHA_EXISTED_BEFORE" != "true" ]] && release_json_has_asset "$GH_VIEW_OUTPUT" "$OUT_SHA_NAME"; then
+        echo "错误（备份后上传前最终复检）：Release ${TAG_NAME} 在备份期间新增了未备份资产 ${OUT_SHA_NAME}，已中止覆盖上传！" >&2
+        exit 1
+      fi
+      verify_staged_sha256 "上传前最终复检" "$STAGED_APK" "$STAGED_SHA"
+
+      if ! gh release upload "$TAG_NAME" "$STAGED_APK" "$STAGED_SHA" --clobber ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"}; then
+        echo "错误：覆盖上传 Release ${TAG_NAME} 资产失败！正在回滚至上传前完整资产集合..." >&2
+        ROLLBACK_HAD_ERROR=false
+
         if [[ ${#BACKUP_FILES[@]} -gt 0 ]]; then
-          echo "==> 正在尝试自动恢复已备份的旧版 Release 资产..." >&2
+          echo "==> 正在自动恢复上传前已存在的 Release 资产：${EXISTING_ASSETS_TO_BACKUP[*]}" >&2
           if gh release upload "$TAG_NAME" "${BACKUP_FILES[@]}" --clobber ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"}; then
-            echo "==> 已自动恢复旧版 Release 资产。本地备份仍保留于：${BACKUP_DIR}" >&2
+            echo "==> 已自动恢复上传前旧版 Release 资产。本地备份仍保留于：${BACKUP_DIR}" >&2
           else
+            ROLLBACK_HAD_ERROR=true
             echo "警告：自动恢复旧版 Release 资产失败！本地备份保留于：${BACKUP_DIR}" >&2
           fi
+        fi
+
+        if [[ ${#NEWLY_ADDED_ASSETS[@]} -gt 0 ]]; then
+          for new_asset in "${NEWLY_ADDED_ASSETS[@]}"; do
+            echo "==> 检查并清理上传失败遗留的新增资产（上传前不存在）：${new_asset}" >&2
+            DELETE_ASSET_OUTPUT=""
+            if DELETE_ASSET_OUTPUT="$(gh release delete-asset "$TAG_NAME" "$new_asset" -y ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"} 2>&1)"; then
+              echo "==> 已删除遗留新增资产：${new_asset}" >&2
+            elif grep -Eiq 'not found|no asset|HTTP 404' <<<"$DELETE_ASSET_OUTPUT"; then
+              echo "==> 新增资产 ${new_asset} 未残留在 Release 上，无需删除。" >&2
+            else
+              ROLLBACK_HAD_ERROR=true
+              echo "警告：删除遗留新增资产 ${new_asset} 失败：${DELETE_ASSET_OUTPUT}" >&2
+              if [[ ${#GH_REPO_ARGS[@]} -gt 0 ]]; then
+                echo "手动删除命令：gh release delete-asset ${TAG_NAME} ${new_asset} -y ${GH_REPO_ARGS[*]}" >&2
+              else
+                echo "手动删除命令：gh release delete-asset ${TAG_NAME} ${new_asset} -y" >&2
+              fi
+            fi
+          done
+        fi
+
+        if [[ ${#BACKUP_FILES[@]} -gt 0 ]]; then
           echo "手动恢复命令：" >&2
           if [[ ${#GH_REPO_ARGS[@]} -gt 0 ]]; then
             echo "  gh release upload ${TAG_NAME} ${BACKUP_FILES[*]} --clobber ${GH_REPO_ARGS[*]}" >&2
           else
             echo "  gh release upload ${TAG_NAME} ${BACKUP_FILES[*]} --clobber" >&2
           fi
+        fi
+        if [[ "$ROLLBACK_HAD_ERROR" == "true" ]]; then
+          echo "回滚状态：部分回滚步骤失败，请按上述命令核查并手动恢复（备份路径：${BACKUP_DIR:-无}）。" >&2
+        else
+          echo "回滚状态：已回滚至上传前资产集合（备份路径：${BACKUP_DIR:-无}）。" >&2
         fi
         exit 1
       fi
@@ -624,7 +741,6 @@ case "$CMD" in
         rmdir "$PROJECT_ROOT/dist/.release-backup" 2>/dev/null || true
       fi
     else
-      TEMP_NOTES=""
       NOTES_ARGS=()
       if [[ -n "$NOTES_FILE" && -f "$NOTES_FILE" ]]; then
         NOTES_ARGS=(--notes-file "$NOTES_FILE")
@@ -639,8 +755,10 @@ case "$CMD" in
         fi
       fi
 
+      verify_staged_sha256 "创建 Release 前最终复检" "$STAGED_APK" "$STAGED_SHA"
+
       echo "==> 正在从本机创建 GitHub Release ${TAG_NAME} 并上传 APK 与 SHA-256..."
-      gh release create "$TAG_NAME" "$OUT_APK" "$OUT_SHA" \
+      gh release create "$TAG_NAME" "$STAGED_APK" "$STAGED_SHA" \
         --verify-tag \
         --title "PureStream ${TAG_NAME}" \
         ${PRERELEASE_FLAG[@]+"${PRERELEASE_FLAG[@]}"} \
@@ -648,6 +766,7 @@ case "$CMD" in
         ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"}
 
       [[ -n "$TEMP_NOTES" && -f "$TEMP_NOTES" ]] && rm -f "$TEMP_NOTES"
+      TEMP_NOTES=""
     fi
 
     echo "==> 本机发版完成：$(gh release view "$TAG_NAME" --json url -q .url ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"})"

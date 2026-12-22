@@ -31,11 +31,14 @@ import java.io.FileNotFoundException
 import java.io.IOException
 import java.net.URI
 import java.util.Locale
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -513,11 +516,28 @@ class UserLibraryRepository(
 
         suspend fun readLastRestoreTxId(): String? = dataStore.data.first()[KEY_LAST_RESTORE_TX]
 
-        suspend fun readPersistedRestoreSnapshotResult(): Result<Preferences> =
-            runCatchingCancellable { dataStore.data.first() }
+        suspend fun readPersistedRestoreSnapshotResult(
+            serializeWithActor: Boolean = false
+        ): Result<Preferences> = runCatchingCancellable {
+            if (serializeWithActor) {
+                // Fence behind any queued DataStore actor update without mutating preferences on disk.
+                try {
+                    dataStore.edit { }
+                } catch (ce: CancellationException) {
+                    // Only rethrow if the caller coroutine itself is cancelled; ignore synthetic/store
+                    // CancellationException when running inside NonCancellable so direct read still probes.
+                    currentCoroutineContext().ensureActive()
+                } catch (_: Throwable) {
+                    // Fall through to authoritative read for read-only or write-failing stores.
+                }
+            }
+            dataStore.data.first()
+        }
 
-        suspend fun readPersistedRestoreTxIdResult(): Result<String?> =
-            readPersistedRestoreSnapshotResult().map { it[KEY_LAST_RESTORE_TX] }
+        suspend fun readPersistedRestoreTxIdResult(
+            serializeWithActor: Boolean = false
+        ): Result<String?> =
+            readPersistedRestoreSnapshotResult(serializeWithActor).map { it[KEY_LAST_RESTORE_TX] }
 
         fun applySnapshot(snapshot: Preferences) {
             applyPreferencesSnapshot(snapshot)
