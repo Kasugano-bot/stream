@@ -634,6 +634,11 @@ class GithubReleaseUpdater internal constructor(
         val url: String? = null
     )
 
+    internal data class BinaryManifestInspection(
+        val error: String?,
+        val isDebuggable: Boolean = false
+    )
+
     companion object {
         const val DEFAULT_GITHUB_API_BASE_URL = "https://api.github.com"
         const val UPDATES_CACHE_SUBDIR = "updates"
@@ -664,9 +669,13 @@ class GithubReleaseUpdater internal constructor(
         private const val AXML_TYPE_INT_BOOLEAN = 0x12
         private const val MAX_AXML_STRINGS = 1_000_000
         private const val ANDROID_XML_NAMESPACE = "http://schemas.android.com/apk/res/android"
+        private const val ATTR_RES_ID_DEBUGGABLE = 0x0101000f
         private const val ATTR_RES_ID_IS_FEATURE_SPLIT = 0x0101055b
         private const val ATTR_RES_ID_IS_SPLIT_REQUIRED = 0x01010591
         private const val ATTR_RES_ID_REQUIRED_SPLIT_TYPES = 0x0101064e
+        // Matches AOSP libs/androidfw/ApkParsing.cpp ValidLibraryPathLastSlash:
+        // "lib/" (4) + 2 + "/lib" (4) + 1 + ".so" (3) = 14 bytes minimum full ZIP entry path length
+        private const val AOSP_MIN_NATIVE_LIB_PATH_LENGTH = 14
 
         private val APK_ZIP_MAGIC = byteArrayOf(0x50, 0x4B, 0x03, 0x04)
 
@@ -1019,13 +1028,13 @@ class GithubReleaseUpdater internal constructor(
 
         /**
          * Parses Android Binary XML (`AXML`) `AndroidManifest.xml` to verify that the APK is a valid
-         * standalone package (not a configuration/ABI/feature split APK or split-requiring base APK).
-         * Returns `null` when valid, or a descriptive error message when rejected.
+         * standalone package (not a configuration/ABI/feature split APK or split-requiring base APK)
+         * and extracts whether `<application android:debuggable="true">` is enabled.
          */
-        internal fun validateBinaryAndroidManifest(data: ByteArray): String? {
+        internal fun inspectBinaryAndroidManifest(data: ByteArray): BinaryManifestInspection {
             val invalidManifestErr =
                 "下载文件校验失败：AndroidManifest.xml 不是有效的 Android 二进制清单（AXML），无法安装"
-            if (data.size < 8) return invalidManifestErr
+            if (data.size < 8) return BinaryManifestInspection(error = invalidManifestErr)
 
             val rootType = readU16Le(data, 0)
             val rootHeaderSize = readU16Le(data, 2)
@@ -1035,7 +1044,7 @@ class GithubReleaseUpdater internal constructor(
                 rootSize < rootHeaderSize.toLong() ||
                 rootSize > data.size.toLong()
             ) {
-                return invalidManifestErr
+                return BinaryManifestInspection(error = invalidManifestErr)
             }
 
             val xmlEnd = rootSize.toInt()
@@ -1047,6 +1056,7 @@ class GithubReleaseUpdater internal constructor(
             var sawManifestPackageAttr = false
             var manifestPackageName: String? = null
             var sawApplication = false
+            var isDebuggable = false
 
             fun extractAttrString(
                 pool: AxmlStringPool,
@@ -1086,27 +1096,35 @@ class GithubReleaseUpdater internal constructor(
                     chunkSizeLong < chunkHeaderSize.toLong() ||
                     offset.toLong() + chunkSizeLong > xmlEnd.toLong()
                 ) {
-                    return invalidManifestErr
+                    return BinaryManifestInspection(error = invalidManifestErr)
                 }
                 val chunkSize = chunkSizeLong.toInt()
                 val chunkEnd = offset + chunkSize
 
                 when (chunkType) {
                     RES_STRING_POOL_TYPE -> {
-                        if (chunkHeaderSize < 28 || chunkSize < 28) return invalidManifestErr
+                        if (chunkHeaderSize < 28 || chunkSize < 28) {
+                            return BinaryManifestInspection(error = invalidManifestErr)
+                        }
                         val stringCountLong = readU32Le(data, offset + 8)
                         val flags = readI32Le(data, offset + 16)
                         val stringsStartLong = readU32Le(data, offset + 20)
-                        if (stringCountLong > MAX_AXML_STRINGS.toLong()) return invalidManifestErr
+                        if (stringCountLong > MAX_AXML_STRINGS.toLong()) {
+                            return BinaryManifestInspection(error = invalidManifestErr)
+                        }
                         val stringCount = stringCountLong.toInt()
                         val offsetsEndLong = chunkHeaderSize.toLong() + stringCountLong * 4L
-                        if (offsetsEndLong > chunkSizeLong) return invalidManifestErr
+                        if (offsetsEndLong > chunkSizeLong) {
+                            return BinaryManifestInspection(error = invalidManifestErr)
+                        }
                         if (stringCount > 0 &&
                             (stringsStartLong < offsetsEndLong || stringsStartLong > chunkSizeLong)
                         ) {
-                            return invalidManifestErr
+                            return BinaryManifestInspection(error = invalidManifestErr)
                         }
-                        if (stringsStartLong > chunkSizeLong) return invalidManifestErr
+                        if (stringsStartLong > chunkSizeLong) {
+                            return BinaryManifestInspection(error = invalidManifestErr)
+                        }
                         stringPool = AxmlStringPool(
                             data = data,
                             chunkStart = offset,
@@ -1131,17 +1149,18 @@ class GithubReleaseUpdater internal constructor(
                     }
 
                     RES_XML_START_ELEMENT_TYPE -> {
-                        val pool = stringPool ?: return invalidManifestErr
+                        val pool = stringPool ?: return BinaryManifestInspection(error = invalidManifestErr)
                         if (chunkHeaderSize < 16 || chunkSize - chunkHeaderSize < 20) {
-                            return invalidManifestErr
+                            return BinaryManifestInspection(error = invalidManifestErr)
                         }
                         val extOffset = offset + chunkHeaderSize
                         val elemNsIdx = readI32Le(data, extOffset)
                         if (elemNsIdx >= 0 && pool.getString(elemNsIdx) == null) {
-                            return invalidManifestErr
+                            return BinaryManifestInspection(error = invalidManifestErr)
                         }
                         val nameIdx = readI32Le(data, extOffset + 4)
-                        val elemName = pool.getString(nameIdx) ?: return invalidManifestErr
+                        val elemName = pool.getString(nameIdx)
+                            ?: return BinaryManifestInspection(error = invalidManifestErr)
                         val attrStart = readU16Le(data, extOffset + 8)
                         val attrSize = readU16Le(data, extOffset + 10)
                         val attrCount = readU16Le(data, extOffset + 12)
@@ -1149,18 +1168,21 @@ class GithubReleaseUpdater internal constructor(
                         if (attrCount > 0 &&
                             (attrSize < 20 || attrsBaseLong + attrCount.toLong() * attrSize.toLong() > chunkEnd.toLong())
                         ) {
-                            return invalidManifestErr
+                            return BinaryManifestInspection(error = invalidManifestErr)
                         }
 
                         if (elementDepth == 0) {
                             // Match AOSP ApkLiteParseUtils: root element is matched by local name.
-                            if (elemName != "manifest") return invalidManifestErr
+                            if (elemName != "manifest") {
+                                return BinaryManifestInspection(error = invalidManifestErr)
+                            }
                             sawManifest = true
                             for (i in 0 until attrCount) {
                                 val attrOffset = (attrsBaseLong + i.toLong() * attrSize.toLong()).toInt()
                                 val attrNsIdx = readI32Le(data, attrOffset)
                                 val attrNamespaceUri = if (attrNsIdx >= 0) {
-                                    pool.getString(attrNsIdx) ?: return invalidManifestErr
+                                    pool.getString(attrNsIdx)
+                                        ?: return BinaryManifestInspection(error = invalidManifestErr)
                                 } else {
                                     ""
                                 }
@@ -1185,7 +1207,9 @@ class GithubReleaseUpdater internal constructor(
                                             null
                                         }
                                         if (!isValidAndroidPackageName(pkgVal)) {
-                                            return "下载文件校验失败：AndroidManifest.xml 的 package 属性缺失或无效，无法安装"
+                                            return BinaryManifestInspection(
+                                                error = "下载文件校验失败：AndroidManifest.xml 的 package 属性缺失或无效，无法安装"
+                                            )
                                         }
                                         sawManifestPackageAttr = true
                                         manifestPackageName = pkgVal
@@ -1196,7 +1220,9 @@ class GithubReleaseUpdater internal constructor(
                                         val hasNonEmptyValue = !splitVal.isNullOrBlank() ||
                                             (valueType != AXML_TYPE_STRING && rawValueIdx < 0 && valueData != 0)
                                         if (hasNonEmptyValue) {
-                                            return "下载文件校验失败：安装包为非独立分包 APK（manifest split=${splitVal ?: valueData}），无法直接安装"
+                                            return BinaryManifestInspection(
+                                                error = "下载文件校验失败：安装包为非独立分包 APK（manifest split=${splitVal ?: valueData}），无法直接安装"
+                                            )
                                         }
                                     }
 
@@ -1205,21 +1231,27 @@ class GithubReleaseUpdater internal constructor(
                                         val hasNonEmptyValue = !configVal.isNullOrBlank() ||
                                             (valueType != AXML_TYPE_STRING && rawValueIdx < 0 && valueData != 0)
                                         if (hasNonEmptyValue) {
-                                            return "下载文件校验失败：安装包为配置分包 APK（manifest configForSplit=${configVal ?: valueData}），无法直接安装"
+                                            return BinaryManifestInspection(
+                                                error = "下载文件校验失败：安装包为配置分包 APK（manifest configForSplit=${configVal ?: valueData}），无法直接安装"
+                                            )
                                         }
                                     }
 
                                     isAndroidNs &&
                                         (attrResId == ATTR_RES_ID_IS_FEATURE_SPLIT || attrName == "isFeatureSplit") -> {
                                         if (extractAttrBoolean(pool, rawValueIdx, valueType, valueData)) {
-                                            return "下载文件校验失败：安装包为动态功能分包 APK（manifest isFeatureSplit=true），无法直接安装"
+                                            return BinaryManifestInspection(
+                                                error = "下载文件校验失败：安装包为动态功能分包 APK（manifest isFeatureSplit=true），无法直接安装"
+                                            )
                                         }
                                     }
 
                                     isAndroidNs &&
                                         (attrResId == ATTR_RES_ID_IS_SPLIT_REQUIRED || attrName == "isSplitRequired") -> {
                                         if (extractAttrBoolean(pool, rawValueIdx, valueType, valueData)) {
-                                            return "下载文件校验失败：安装包为非独立基础包 APK（manifest isSplitRequired=true），无法独立安装"
+                                            return BinaryManifestInspection(
+                                                error = "下载文件校验失败：安装包为非独立基础包 APK（manifest isSplitRequired=true），无法独立安装"
+                                            )
                                         }
                                     }
 
@@ -1229,7 +1261,9 @@ class GithubReleaseUpdater internal constructor(
                                         val hasNonEmptyValue = !reqTypes.isNullOrBlank() ||
                                             (valueType != AXML_TYPE_STRING && rawValueIdx < 0 && valueData != 0)
                                         if (hasNonEmptyValue) {
-                                            return "下载文件校验失败：安装包依赖外部拆包组件（manifest requiredSplitTypes=${reqTypes ?: valueData}），无法独立安装"
+                                            return BinaryManifestInspection(
+                                                error = "下载文件校验失败：安装包依赖外部拆包组件（manifest requiredSplitTypes=${reqTypes ?: valueData}），无法独立安装"
+                                            )
                                         }
                                     }
                                 }
@@ -1242,7 +1276,8 @@ class GithubReleaseUpdater internal constructor(
                                 val attrOffset = (attrsBaseLong + i.toLong() * attrSize.toLong()).toInt()
                                 val attrNsIdx = readI32Le(data, attrOffset)
                                 val attrNamespaceUri = if (attrNsIdx >= 0) {
-                                    pool.getString(attrNsIdx) ?: return invalidManifestErr
+                                    pool.getString(attrNsIdx)
+                                        ?: return BinaryManifestInspection(error = invalidManifestErr)
                                 } else {
                                     ""
                                 }
@@ -1257,11 +1292,21 @@ class GithubReleaseUpdater internal constructor(
                                     0
                                 }
                                 val isAndroidNs = attrNamespaceUri == ANDROID_XML_NAMESPACE
-                                if (isAndroidNs &&
-                                    (attrResId == ATTR_RES_ID_IS_SPLIT_REQUIRED || attrName == "isSplitRequired")
-                                ) {
-                                    if (extractAttrBoolean(pool, rawValueIdx, valueType, valueData)) {
-                                        return "下载文件校验失败：安装包为非独立基础包 APK（application isSplitRequired=true），无法独立安装"
+                                when {
+                                    isAndroidNs &&
+                                        (attrResId == ATTR_RES_ID_IS_SPLIT_REQUIRED || attrName == "isSplitRequired") -> {
+                                        if (extractAttrBoolean(pool, rawValueIdx, valueType, valueData)) {
+                                            return BinaryManifestInspection(
+                                                error = "下载文件校验失败：安装包为非独立基础包 APK（application isSplitRequired=true），无法独立安装"
+                                            )
+                                        }
+                                    }
+
+                                    isAndroidNs &&
+                                        (attrResId == ATTR_RES_ID_DEBUGGABLE || attrName == "debuggable") -> {
+                                        if (extractAttrBoolean(pool, rawValueIdx, valueType, valueData)) {
+                                            isDebuggable = true
+                                        }
                                     }
                                 }
                             }
@@ -1278,15 +1323,42 @@ class GithubReleaseUpdater internal constructor(
             }
 
             if (!sawManifest) {
-                return "下载文件校验失败：AndroidManifest.xml 缺少 <manifest> 根节点，无法安装"
+                return BinaryManifestInspection(
+                    error = "下载文件校验失败：AndroidManifest.xml 缺少 <manifest> 根节点，无法安装"
+                )
             }
             if (!sawManifestPackageAttr || !isValidAndroidPackageName(manifestPackageName)) {
-                return "下载文件校验失败：AndroidManifest.xml 缺少有效的 package 属性，无法安装"
+                return BinaryManifestInspection(
+                    error = "下载文件校验失败：AndroidManifest.xml 缺少有效的 package 属性，无法安装"
+                )
             }
             if (!sawApplication) {
-                return "下载文件校验失败：AndroidManifest.xml 缺少 <application> 节点（可能为配置分包 APK），无法独立安装"
+                return BinaryManifestInspection(
+                    error = "下载文件校验失败：AndroidManifest.xml 缺少 <application> 节点（可能为配置分包 APK），无法独立安装"
+                )
             }
-            return null
+            return BinaryManifestInspection(error = null, isDebuggable = isDebuggable)
+        }
+
+        /**
+         * Parses Android Binary XML (`AXML`) `AndroidManifest.xml` to verify that the APK is a valid
+         * standalone package (not a configuration/ABI/feature split APK or split-requiring base APK).
+         * Returns `null` when valid, or a descriptive error message when rejected.
+         */
+        internal fun validateBinaryAndroidManifest(data: ByteArray): String? =
+            inspectBinaryAndroidManifest(data).error
+
+        /**
+         * Literal AOSP `libs/androidfw/ApkParsing.cpp` `isFilenameSafe` character check on a
+         * single filename component (where `'/'` is already excluded by splitting on `lastSlash`):
+         * non-empty and every character in `[A-Za-z0-9+,-.=_]`.
+         */
+        internal fun isAospFilenameSafe(fileName: String): Boolean {
+            if (fileName.isEmpty()) return false
+            return fileName.all { c ->
+                (c in 'a'..'z') || (c in 'A'..'Z') || (c in '0'..'9') ||
+                    c == '+' || c == ',' || c == '-' || c == '.' || c == '=' || c == '_'
+            }
         }
 
         /**
@@ -1295,10 +1367,7 @@ class GithubReleaseUpdater internal constructor(
          */
         internal fun isValidAospSafeSegment(segment: String): Boolean {
             if (segment.isEmpty() || segment == "." || segment == "..") return false
-            return segment.all { c ->
-                (c in 'a'..'z') || (c in 'A'..'Z') || (c in '0'..'9') ||
-                    c == '+' || c == ',' || c == '-' || c == '.' || c == '=' || c == '_'
-            }
+            return isAospFilenameSafe(segment)
         }
 
         /**
@@ -1306,7 +1375,7 @@ class GithubReleaseUpdater internal constructor(
          * `NativeLibraryHelper.cpp` native library filename filtering:
          * requires exact lowercase `"lib"` prefix, exact lowercase `".so"` suffix, length >= 6
          * (allowing `"lib.so"`, since AOSP's minimum length check applies to the full ZIP entry
-         * path `lib/<abi>/lib.so` >= 12 bytes), and AOSP safe filename chars `[a-zA-Z0-9+,-.=_]`.
+         * path `lib/<abi>/lib.so` >= 14 bytes), and AOSP safe filename chars `[a-zA-Z0-9+,-.=_]`.
          */
         internal fun isValidAospNativeLibraryFileName(fileName: String): Boolean {
             if (fileName.length < 6) return false // "lib" (3) + ".so" (3); AOSP min-length check is on full path
@@ -1315,15 +1384,38 @@ class GithubReleaseUpdater internal constructor(
         }
 
         /**
+         * Literal AOSP `libs/androidfw/ApkParsing.cpp` (`ValidLibraryPathLastSlash`) rule:
+         * - Full entry path length >= 14 (`"lib/"` + 2 + `"/lib"` + 1 + `".so"`), starts with `"lib/"`.
+         * - Exactly one `'/'` after `"lib/"` (`lastSlash > 4`, `lastSlash + 1 < entryPath.length`,
+         *   and `entryPath.indexOf('/', startIndex = 4) == lastSlash`).
+         * - Basename must satisfy [isAospFilenameSafe].
+         * - When [isDebuggable] is `false`, basename must start with `"lib"` and end with `".so"`;
+         *   when [isDebuggable] is `true`, any safe filename (such as `wrap.sh` or `gdbserver`)
+         *   qualifies as a native payload under `lib/<abi>/`.
+         * - Returns the raw `<abi>` directory segment verbatim (AOSP does not filter `<abi>`).
+         */
+        internal fun extractAospNativeLibraryAbi(entryPath: String, isDebuggable: Boolean): String? {
+            if (entryPath.length < AOSP_MIN_NATIVE_LIB_PATH_LENGTH) return null
+            if (!entryPath.startsWith("lib/")) return null
+            val lastSlash = entryPath.lastIndexOf('/')
+            if (lastSlash <= 4 || lastSlash + 1 >= entryPath.length) return null
+            if (entryPath.indexOf('/', startIndex = 4) != lastSlash) return null
+            val fileName = entryPath.substring(lastSlash + 1)
+            if (!isAospFilenameSafe(fileName)) return null
+            if (!isDebuggable && (!fileName.startsWith("lib") || !fileName.endsWith(".so"))) {
+                return null
+            }
+            return entryPath.substring(4, lastSlash)
+        }
+
+        /**
          * Validates that a downloaded APK is a readable ZIP archive containing a valid standalone
          * binary `AndroidManifest.xml` (rejecting configuration/feature/split APKs) and, when native
-         * libraries matching AOSP `ApkParsing.cpp` + `NativeLibraryHelper.cpp` (`lib/<abi>/lib<name>.so`)
-         * are present (filtering only the library basename via [isValidAospNativeLibraryFileName] and
-         * keeping raw non-empty `<abi>` directory names verbatim so non-canonical ABI dirs such as
-         * `lib/x86_64?/libnormal.so` are never silently treated as pure-DEX universal APKs), at least
-         * one packaged ABI directory name matches an exact AOSP ABI string in [supportedAbis]
-         * byte-for-byte without alias normalization. Returns `null` when valid, or an explanatory
-         * error message.
+         * payloads matching AOSP `ApkParsing.cpp` (`ValidLibraryPathLastSlash`, honoring
+         * `android:debuggable="true"` for non-`.so` debug tools such as `wrap.sh`/`gdbserver` and
+         * keeping raw `<abi>` directory names verbatim) are present, at least one packaged ABI
+         * directory name matches an exact AOSP ABI string in [supportedAbis] byte-for-byte without
+         * alias normalization. Returns `null` when valid, or an explanatory error message.
          */
         internal fun validateApkArchive(
             file: File,
@@ -1344,9 +1436,9 @@ class GithubReleaseUpdater internal constructor(
                         readEntryBytesLimited(input, MAX_MANIFEST_XML_BYTES)
                     } ?: return "下载文件校验失败：AndroidManifest.xml 体积异常，无法校验"
 
-                    val manifestError = validateBinaryAndroidManifest(manifestBytes)
-                    if (manifestError != null) {
-                        return manifestError
+                    val manifestInspection = inspectBinaryAndroidManifest(manifestBytes)
+                    if (manifestInspection.error != null) {
+                        return manifestInspection.error
                     }
 
                     val packagedAbis = LinkedHashSet<String>()
@@ -1354,18 +1446,10 @@ class GithubReleaseUpdater internal constructor(
                     while (entries.hasMoreElements()) {
                         val entry = entries.nextElement()
                         if (entry.isDirectory) continue
-                        val name = entry.name
-                        if (name.startsWith("lib/")) {
-                            val rest = name.removePrefix("lib/")
-                            val slashIdx = rest.indexOf('/')
-                            if (slashIdx > 0 && slashIdx == rest.lastIndexOf('/')) {
-                                val abiDir = rest.substring(0, slashIdx)
-                                val fileName = rest.substring(slashIdx + 1)
-                                if (abiDir.isNotEmpty() && isValidAospNativeLibraryFileName(fileName)) {
-                                    packagedAbis.add(abiDir)
-                                }
-                            }
-                        }
+                        extractAospNativeLibraryAbi(
+                            entryPath = entry.name,
+                            isDebuggable = manifestInspection.isDebuggable
+                        )?.let { packagedAbis.add(it) }
                     }
                     if (packagedAbis.isNotEmpty() &&
                         exactDeviceAbis.isNotEmpty() &&

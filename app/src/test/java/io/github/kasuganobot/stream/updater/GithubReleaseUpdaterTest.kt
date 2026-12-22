@@ -14,6 +14,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -82,6 +83,7 @@ class GithubReleaseUpdaterTest {
         requiredSplitTypes: String? = null,
         includeApplication: Boolean = true,
         isSplitRequired: Boolean? = null,
+        debuggable: Boolean? = null,
         utf8StringPool: Boolean = false,
         stripAttrNamesWithResId: Boolean = false,
         extraManifestAttrs: List<AxmlAttrSpec> = emptyList(),
@@ -143,6 +145,17 @@ class GithubReleaseUpdaterTest {
                         name = "isSplitRequired",
                         resId = 0x01010591,
                         boolValue = isSplitRequired,
+                        stripName = stripAttrNamesWithResId
+                    )
+                )
+            }
+            if (debuggable != null) {
+                add(
+                    AxmlAttrSpec(
+                        namespace = androidNs,
+                        name = "debuggable",
+                        resId = 0x0101000f,
+                        boolValue = debuggable,
                         stripName = stripAttrNamesWithResId
                     )
                 )
@@ -3610,6 +3623,333 @@ class GithubReleaseUpdaterTest {
             val dlRes = updater.downloadUpdate(info)
             assertTrue(
                 "Expected fallback to universal APK when preferred APK packs '$entryPath': ${dlRes.exceptionOrNull()}",
+                dlRes.isSuccess
+            )
+            assertEquals(listOf(arm64AssetName, universalAssetName), requestedDownloads)
+
+            val ready = updater.state.value as UpdateDownloadState.ReadyToInstall
+            assertEquals(universalAssetName, ready.info.apkAssetName)
+            assertEquals(File(cacheDir, "updates/$universalAssetName"), ready.apkFile)
+            assertTrue(ready.apkFile.isFile)
+            assertFalse(File(cacheDir, "updates/$arm64AssetName").exists())
+        }
+    }
+
+    @Test
+    fun `extractAospNativeLibraryAbi validateApkArchive and downloadUpdate honor android debuggable true per AOSP ApkParsing`() = runBlocking {
+        // Exact Codex Round 14 Finding #18 P2-9 Repro:
+        // In AOSP libs/androidfw/ApkParsing.cpp (ValidLibraryPathLastSlash):
+        // - Full path length >= 14, starts with "lib/", single "/" after "lib/", safe basename.
+        // - When android:debuggable="true", skip `lib` prefix & `.so` suffix check so debug tools
+        //   like `lib/x86_64/wrap.sh` and `lib/x86_64/gdbserver` count as native ABI payloads!
+        // - When android:debuggable is false/omitted/custom-namespace, require `lib*.so`.
+
+        // 1. Direct extractAospNativeLibraryAbi boundary checks
+        assertEquals("x86_64", GithubReleaseUpdater.extractAospNativeLibraryAbi("lib/x86_64/wrap.sh", isDebuggable = true))
+        assertEquals("x86_64", GithubReleaseUpdater.extractAospNativeLibraryAbi("lib/x86_64/gdbserver", isDebuggable = true))
+        assertEquals("arm64-v8a", GithubReleaseUpdater.extractAospNativeLibraryAbi("lib/arm64-v8a/wrap.sh", isDebuggable = true))
+        assertEquals("x86", GithubReleaseUpdater.extractAospNativeLibraryAbi("lib/x86/wrap.sh", isDebuggable = true))
+        assertNull("Length 12 < AOSP minLength 14 must return null even when debuggable", GithubReleaseUpdater.extractAospNativeLibraryAbi("lib/x86/a.sh", isDebuggable = true))
+        assertNull("Unsafe filename char (space) must return null even when debuggable", GithubReleaseUpdater.extractAospNativeLibraryAbi("lib/x86_64/bad file.sh", isDebuggable = true))
+        assertNull("Subdirectory under ABI must return null even when debuggable", GithubReleaseUpdater.extractAospNativeLibraryAbi("lib/x86_64/sub/wrap.sh", isDebuggable = true))
+        assertNull("Empty ABI segment must return null", GithubReleaseUpdater.extractAospNativeLibraryAbi("lib//wrap.sh", isDebuggable = true))
+        assertNull("Non-debuggable MUST ignore wrap.sh", GithubReleaseUpdater.extractAospNativeLibraryAbi("lib/x86_64/wrap.sh", isDebuggable = false))
+        assertNull("Non-debuggable MUST ignore gdbserver", GithubReleaseUpdater.extractAospNativeLibraryAbi("lib/x86_64/gdbserver", isDebuggable = false))
+        assertEquals("x86_64", GithubReleaseUpdater.extractAospNativeLibraryAbi("lib/x86_64/libnormal.so", isDebuggable = false))
+
+        // 2. Collect synthetic UTF-16LE, UTF-8, stripped-resId-only, AND real host SDK aapt2 manifests!
+        data class ManifestVariant(
+            val label: String,
+            val debuggableTrue: ByteArray,
+            val debuggableFalse: ByteArray,
+            val debuggableOmitted: ByteArray,
+            val customNsDebuggableTrue: ByteArray
+        )
+
+        val variants = mutableListOf<ManifestVariant>()
+        for (utf8 in listOf(false, true)) {
+            val enc = if (utf8) "synthetic_utf8" else "synthetic_utf16le"
+            variants += ManifestVariant(
+                label = enc,
+                debuggableTrue = buildBinaryAndroidManifest(debuggable = true, utf8StringPool = utf8),
+                debuggableFalse = buildBinaryAndroidManifest(debuggable = false, utf8StringPool = utf8),
+                debuggableOmitted = buildBinaryAndroidManifest(debuggable = null, utf8StringPool = utf8),
+                customNsDebuggableTrue = buildBinaryAndroidManifest(
+                    utf8StringPool = utf8,
+                    extraAppAttrs = listOf(
+                        AxmlAttrSpec(
+                            namespace = "http://example.com/custom",
+                            name = "debuggable",
+                            boolValue = true
+                        )
+                    )
+                )
+            )
+            variants += ManifestVariant(
+                label = "${enc}_stripped_resid",
+                debuggableTrue = buildBinaryAndroidManifest(
+                    debuggable = true,
+                    utf8StringPool = utf8,
+                    stripAttrNamesWithResId = true
+                ),
+                debuggableFalse = buildBinaryAndroidManifest(
+                    debuggable = false,
+                    utf8StringPool = utf8,
+                    stripAttrNamesWithResId = true
+                ),
+                debuggableOmitted = buildBinaryAndroidManifest(debuggable = null, utf8StringPool = utf8),
+                customNsDebuggableTrue = buildBinaryAndroidManifest(
+                    utf8StringPool = utf8,
+                    extraAppAttrs = listOf(
+                        AxmlAttrSpec(
+                            namespace = null,
+                            name = "debuggable",
+                            boolValue = true
+                        )
+                    )
+                )
+            )
+        }
+
+        // Compile REAL binary manifests with host SDK aapt2 when present!
+        val aapt2Tools = findHostAapt2AndAndroidJar()
+        if (aapt2Tools != null) {
+            val (aapt2, androidJar) = aapt2Tools
+            val aaptDir = tempFolder.newFolder("codex_r14_18_p2_9_aapt2_${System.nanoTime()}")
+            fun compileManifestBytes(name: String, xml: String): ByteArray {
+                val outApk = File(aaptDir, "$name.apk")
+                compileRealApkWithAapt2(aapt2, androidJar, xml, outApk)
+                return ZipFile(outApk).use { zip ->
+                    val entry = zip.getEntry("AndroidManifest.xml")
+                        ?: error("Missing AndroidManifest.xml in aapt2 output $outApk")
+                    zip.getInputStream(entry).use { it.readBytes() }
+                }
+            }
+
+            variants += ManifestVariant(
+                label = "real_aapt2",
+                debuggableTrue = compileManifestBytes(
+                    "debuggable_true",
+                    """
+                    <?xml version="1.0" encoding="utf-8"?>
+                    <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                        package="io.github.kasuganobot.stream"
+                        android:versionCode="10"
+                        android:versionName="2.7.0">
+                        <application android:label="PureStream" android:debuggable="true" />
+                    </manifest>
+                    """.trimIndent()
+                ),
+                debuggableFalse = compileManifestBytes(
+                    "debuggable_false",
+                    """
+                    <?xml version="1.0" encoding="utf-8"?>
+                    <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                        package="io.github.kasuganobot.stream"
+                        android:versionCode="10"
+                        android:versionName="2.7.0">
+                        <application android:label="PureStream" android:debuggable="false" />
+                    </manifest>
+                    """.trimIndent()
+                ),
+                debuggableOmitted = compileManifestBytes(
+                    "debuggable_omitted",
+                    """
+                    <?xml version="1.0" encoding="utf-8"?>
+                    <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                        package="io.github.kasuganobot.stream"
+                        android:versionCode="10"
+                        android:versionName="2.7.0">
+                        <application android:label="PureStream" />
+                    </manifest>
+                    """.trimIndent()
+                ),
+                customNsDebuggableTrue = compileManifestBytes(
+                    "custom_ns_debuggable_true",
+                    """
+                    <?xml version="1.0" encoding="utf-8"?>
+                    <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                        xmlns:custom="http://example.com/custom"
+                        package="io.github.kasuganobot.stream"
+                        android:versionCode="10"
+                        android:versionName="2.7.0">
+                        <application android:label="PureStream" custom:debuggable="true" />
+                    </manifest>
+                    """.trimIndent()
+                )
+            )
+        }
+
+        val validUniversalBytes = buildMinimalApkZipBytes(
+            includeManifest = true,
+            nativeAbis = listOf("arm64-v8a", "x86_64")
+        )
+
+        for (variant in variants) {
+            // Inspect manifest debuggable flag directly
+            val inspTrue = GithubReleaseUpdater.inspectBinaryAndroidManifest(variant.debuggableTrue)
+            assertNull("Expected valid debuggable=true manifest (${variant.label})", inspTrue.error)
+            assertTrue("Expected isDebuggable=true (${variant.label})", inspTrue.isDebuggable)
+
+            val inspFalse = GithubReleaseUpdater.inspectBinaryAndroidManifest(variant.debuggableFalse)
+            assertNull("Expected valid debuggable=false manifest (${variant.label})", inspFalse.error)
+            assertFalse("Expected isDebuggable=false (${variant.label})", inspFalse.isDebuggable)
+
+            val inspOmitted = GithubReleaseUpdater.inspectBinaryAndroidManifest(variant.debuggableOmitted)
+            assertNull("Expected valid omitted debuggable manifest (${variant.label})", inspOmitted.error)
+            assertFalse("Expected omitted debuggable -> isDebuggable=false (${variant.label})", inspOmitted.isDebuggable)
+
+            val inspCustom = GithubReleaseUpdater.inspectBinaryAndroidManifest(variant.customNsDebuggableTrue)
+            assertNull("Expected valid custom:debuggable manifest (${variant.label})", inspCustom.error)
+            assertFalse("Custom/non-Android debuggable MUST NOT enable isDebuggable (${variant.label})", inspCustom.isDebuggable)
+
+            // (A) Debuggable APK with ONLY lib/x86_64/wrap.sh or lib/x86_64/gdbserver -> REJECTED on arm64-v8a, ACCEPTED on x86_64!
+            for (debugToolPath in listOf("lib/x86_64/wrap.sh", "lib/x86_64/gdbserver")) {
+                val safeTag = debugToolPath.replace(Regex("[^A-Za-z0-9]"), "_")
+                val debugX86Apk = tempFolder.newFile("r14_p2_9_${variant.label}_${safeTag}_${System.nanoTime()}.apk").apply {
+                    writeBytes(buildApkZipWithNativeEntries(listOf(debugToolPath), manifestBytes = variant.debuggableTrue))
+                }
+                val errOnArm64 = GithubReleaseUpdater.validateApkArchive(debugX86Apk, supportedAbis = listOf("arm64-v8a"))
+                assertNotNull(
+                    "Debuggable APK (${variant.label}) with ONLY '$debugToolPath' MUST be rejected on arm64-v8a",
+                    errOnArm64
+                )
+                assertTrue(
+                    "Error should cite x86_64 vs arm64-v8a (${variant.label}), got: $errOnArm64",
+                    errOnArm64!!.contains("x86_64") && errOnArm64.contains("arm64-v8a")
+                )
+                assertNull(
+                    "Debuggable APK (${variant.label}) with '$debugToolPath' MUST be accepted on x86_64",
+                    GithubReleaseUpdater.validateApkArchive(debugX86Apk, supportedAbis = listOf("x86_64"))
+                )
+            }
+
+            // (B) Debuggable APK with lib/arm64-v8a/wrap.sh -> ACCEPTED on arm64-v8a!
+            val debugArm64Apk = tempFolder.newFile("r14_p2_9_${variant.label}_arm64_wrap_${System.nanoTime()}.apk").apply {
+                writeBytes(buildApkZipWithNativeEntries(listOf("lib/arm64-v8a/wrap.sh"), manifestBytes = variant.debuggableTrue))
+            }
+            assertNull(
+                "Debuggable APK (${variant.label}) with lib/arm64-v8a/wrap.sh MUST be accepted on arm64-v8a",
+                GithubReleaseUpdater.validateApkArchive(debugArm64Apk, supportedAbis = listOf("arm64-v8a"))
+            )
+
+            // (C) Non-debuggable (debuggable=false, omitted, AND custom-namespace debuggable=true) with
+            //     lib/x86_64/libnormal.so + lib/arm64-v8a/wrap.sh -> wrap.sh NOT counted -> REJECTED on arm64-v8a!
+            for ((nonDbgLabel, nonDbgManifest) in listOf(
+                "false" to variant.debuggableFalse,
+                "omitted" to variant.debuggableOmitted,
+                "custom_ns" to variant.customNsDebuggableTrue
+            )) {
+                val mixedApk = tempFolder.newFile("r14_p2_9_${variant.label}_${nonDbgLabel}_${System.nanoTime()}.apk").apply {
+                    writeBytes(
+                        buildApkZipWithNativeEntries(
+                            listOf("lib/x86_64/libnormal.so", "lib/arm64-v8a/wrap.sh"),
+                            manifestBytes = nonDbgManifest
+                        )
+                    )
+                }
+                val errMixed = GithubReleaseUpdater.validateApkArchive(mixedApk, supportedAbis = listOf("arm64-v8a"))
+                assertNotNull(
+                    "Non-debuggable ($nonDbgLabel, ${variant.label}) APK with x86_64/libnormal.so + arm64-v8a/wrap.sh MUST reject on arm64-v8a",
+                    errMixed
+                )
+                assertTrue(
+                    "Error should cite x86_64 vs arm64-v8a ($nonDbgLabel, ${variant.label}), got: $errMixed",
+                    errMixed!!.contains("x86_64") && errMixed.contains("arm64-v8a")
+                )
+            }
+        }
+
+        // 3. End-to-end downloadUpdate() fallback test using real aapt2 manifest when available (else UTF-8 synthetic):
+        // Preferred arm64-named APK is android:debuggable="true" containing ONLY lib/x86_64/wrap.sh ->
+        // downloadUpdate() REJECTS it on arm64-v8a and falls back cleanly to universal APK (ReadyToInstall)!
+        val e2eVariant = variants.lastOrNull { it.label == "real_aapt2" } ?: variants.first()
+        for ((toolLabel, debugToolPath) in listOf("wrap_sh" to "lib/x86_64/wrap.sh", "gdbserver" to "lib/x86_64/gdbserver")) {
+            val badPreferredBytes = buildApkZipWithNativeEntries(
+                listOf(debugToolPath),
+                manifestBytes = e2eVariant.debuggableTrue
+            )
+            val arm64AssetName = "PureStream-v2.7.0-arm64-v8a-release.apk"
+            val universalAssetName = "PureStream-v2.7.0-universal-release.apk"
+            val releaseJson = """
+                {
+                  "tag_name": "v2.7.0",
+                  "name": "PureStream v2.7.0",
+                  "draft": false,
+                  "prerelease": false,
+                  "assets": [
+                    {
+                      "id": 951,
+                      "name": "$arm64AssetName",
+                      "size": ${badPreferredBytes.size},
+                      "browser_download_url": "https://cdn.example.com/$arm64AssetName"
+                    },
+                    {
+                      "id": 952,
+                      "name": "$universalAssetName",
+                      "size": ${validUniversalBytes.size},
+                      "browser_download_url": "https://cdn.example.com/$universalAssetName"
+                    }
+                  ]
+                }
+            """.trimIndent()
+
+            val requestedDownloads = ArrayList<String>()
+            val client = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val url = chain.request().url.toString()
+                    when {
+                        url.endsWith("/releases/latest") -> Response.Builder()
+                            .request(chain.request())
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .body(releaseJson.toResponseBody("application/json".toMediaType()))
+                            .build()
+
+                        url.endsWith(arm64AssetName) -> {
+                            requestedDownloads.add(arm64AssetName)
+                            Response.Builder()
+                                .request(chain.request())
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(200)
+                                .message("OK")
+                                .body(badPreferredBytes.toResponseBody("application/vnd.android.package-archive".toMediaType()))
+                                .build()
+                        }
+
+                        url.endsWith(universalAssetName) -> {
+                            requestedDownloads.add(universalAssetName)
+                            Response.Builder()
+                                .request(chain.request())
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(200)
+                                .message("OK")
+                                .body(validUniversalBytes.toResponseBody("application/vnd.android.package-archive".toMediaType()))
+                                .build()
+                        }
+
+                        else -> error("Unexpected URL: $url")
+                    }
+                }
+                .build()
+
+            val cacheDir = tempFolder.newFolder("codex_r14_18_p2_9_fallback_${toolLabel}_${System.nanoTime()}")
+            val updater = GithubReleaseUpdater(
+                context = TestCacheContext(cacheDir),
+                httpClient = client,
+                currentVersionName = "1.0.0",
+                apiBaseUrl = "https://api.github.com",
+                supportedAbisProvider = { listOf("arm64-v8a") }
+            )
+
+            val info = updater.checkForUpdate(owner = "o", repo = "r").getOrThrow()
+            assertEquals(arm64AssetName, info.apkAssetName)
+            assertEquals(listOf(universalAssetName), info.fallbackApkCandidates.map { it.apkAssetName })
+
+            val dlRes = updater.downloadUpdate(info)
+            assertTrue(
+                "Expected fallback to universal APK when preferred debuggable APK (${e2eVariant.label}) packs ONLY '$debugToolPath': ${dlRes.exceptionOrNull()}",
                 dlRes.isSuccess
             )
             assertEquals(listOf(arm64AssetName, universalAssetName), requestedDownloads)

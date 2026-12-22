@@ -103,6 +103,20 @@ compute_sha256_hex() {
   fi
 }
 
+compute_sha256_string_hex() {
+  local input="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    printf '%s' "$input" | sha256sum | awk '{print tolower($1)}'
+  elif command -v shasum >/dev/null 2>&1; then
+    printf '%s' "$input" | shasum -a 256 | awk '{print tolower($1)}'
+  elif command -v openssl >/dev/null 2>&1; then
+    printf '%s' "$input" | openssl dgst -sha256 | awk '{print tolower($NF)}'
+  else
+    echo "错误：本机缺少 sha256sum / shasum / openssl，无法计算 SHA-256 哈希！" >&2
+    return 1
+  fi
+}
+
 verify_staged_sha256() {
   local stage="$1"
   local apk_file="$2"
@@ -1411,7 +1425,8 @@ check_asset(sha_name, expected_sha_db_id, expected_sha_node_id, expected_sha_sha
 }
 
 # Atomically validates ONE single `gh api graphql` joint response covering:
-#   - live remote tag ref (peeling nested annotated Tag -> Commit OID, rejecting unpeeled Tag leaves) == expected_commit
+#   - live remote tag ref outer `ref.target.oid` == expected_tag_outer_oid (rejecting annotated -> lightweight or tag-object swaps)
+#     AND peeled nested annotated Tag -> Commit leaf (`__typename == "Commit"`, `oid == expected_commit`)
 #   - Release existence, isDraft === false, tagName == expected_tag, tagCommit.oid == expected_commit
 #   - Release databaseId == expected_release_db_id and (when known) id == expected_release_node_id
 #   - non-empty Release url
@@ -1425,16 +1440,17 @@ parse_joint_graphql_verification() {
   local phase_label="$2"
   local expected_tag="$3"
   local expected_commit="$4"
-  local expected_rel_db_id="$5"
-  local expected_rel_node_id="$6"
-  local apk_name="$7"
-  local expected_apk_sha="$8"
-  local expected_apk_node_id="$9"
-  local apk_already_dl_verified="${10}"
-  local sha_name="${11}"
-  local expected_sha_sha="${12}"
-  local expected_sha_node_id="${13}"
-  local sha_already_dl_verified="${14}"
+  local expected_tag_outer_oid="$5"
+  local expected_rel_db_id="$6"
+  local expected_rel_node_id="$7"
+  local apk_name="$8"
+  local expected_apk_sha="$9"
+  local expected_apk_node_id="${10}"
+  local apk_already_dl_verified="${11}"
+  local sha_name="${12}"
+  local expected_sha_sha="${13}"
+  local expected_sha_node_id="${14}"
+  local sha_already_dl_verified="${15}"
 
   if command -v python3 >/dev/null 2>&1; then
     python3 -c '
@@ -1444,6 +1460,7 @@ import json, re, sys
     phase_label,
     expected_tag,
     expected_commit,
+    expected_tag_outer_oid,
     expected_rel_db_id,
     expected_rel_node_id,
     apk_name,
@@ -1454,7 +1471,7 @@ import json, re, sys
     expected_sha_sha,
     expected_sha_node_id,
     sha_dl_ok,
-) = sys.argv[1:14]
+) = sys.argv[1:15]
 
 def fail(msg):
     sys.stderr.write(f"警告（{phase_label}）：{msg}\n")
@@ -1483,15 +1500,31 @@ repo = data.get("repository") if isinstance(data, dict) else None
 if not isinstance(repo, dict):
     fail("原子 GraphQL 联合核查响应缺少 data.repository 对象！")
 
-expected_commit_lc = expected_commit.strip().lower()
 sha40_re = re.compile(r"^[0-9a-fA-F]{40}$")
 digest_re = re.compile(r"^sha256:([0-9a-f]{64})$")
+expected_commit_lc = expected_commit.strip().lower()
+expected_outer_oid_clean = expected_tag_outer_oid.strip()
+if not sha40_re.fullmatch(expected_outer_oid_clean):
+    fail(f"缺少有效的期望标签外层对象 OID ({expected_tag_outer_oid!r})！")
+expected_outer_oid_lc = expected_outer_oid_clean.lower()
 
-# 1. Verify live remote tag ref (peeling nested annotated tags up to 6 hops and verifying Commit leaf)
+# 1. Verify live remote tag ref outer target OID BEFORE peeling, then peel up to 6 hops to Commit leaf
 ref = repo.get("ref")
 if not isinstance(ref, dict):
     fail(f"远端标签 refs/tags/{expected_tag} 不存在或无法解析！")
-target = ref.get("target")
+outer_target = ref.get("target")
+if not isinstance(outer_target, dict):
+    fail(f"远端标签 refs/tags/{expected_tag} 缺少有效 target 对象！")
+outer_oid = outer_target.get("oid")
+if not isinstance(outer_oid, str) or not sha40_re.fullmatch(outer_oid.strip()):
+    fail(f"远端标签 refs/tags/{expected_tag} 外层对象 OID 无效 ({outer_oid!r})！")
+if outer_oid.strip().lower() != expected_outer_oid_lc:
+    fail(
+        f"发版终态标签核查失败：远端标签 {expected_tag} 外层对象 OID 已漂移 "
+        f"({outer_oid.strip()} != {expected_outer_oid_clean}，可能被替换为轻量标签或其他标签对象)！"
+    )
+
+target = outer_target
 hops = 0
 while isinstance(target, dict) and isinstance(target.get("target"), dict) and hops < 6:
     target = target.get("target")
@@ -1501,9 +1534,8 @@ if not isinstance(target, dict):
 if isinstance(target.get("target"), dict):
     fail(f"远端标签嵌套层数超出支持范围，未能剥离至 Commit 对象（refs/tags/{expected_tag}）！")
 leaf_typename = target.get("__typename")
-if leaf_typename is not None:
-    if not isinstance(leaf_typename, str) or leaf_typename.strip() != "Commit":
-        fail(f"远端标签嵌套层数超出支持范围，未能剥离至 Commit 对象（__typename={leaf_typename!r}）！")
+if not isinstance(leaf_typename, str) or leaf_typename.strip() != "Commit":
+    fail(f"远端标签嵌套层数超出支持范围，未能剥离至 Commit 对象（__typename={leaf_typename!r}）！")
 ref_oid = target.get("oid")
 if not isinstance(ref_oid, str) or not sha40_re.fullmatch(ref_oid.strip()):
     fail(f"远端标签 refs/tags/{expected_tag} 目标提交 OID 无效 ({ref_oid!r})！")
@@ -1605,6 +1637,7 @@ print(f"{apk_status}\t{sha_status}\t{rel_url}")
       "$phase_label" \
       "$expected_tag" \
       "$expected_commit" \
+      "$expected_tag_outer_oid" \
       "$expected_rel_db_id" \
       "$expected_rel_node_id" \
       "$apk_name" \
@@ -1622,6 +1655,7 @@ print(f"{apk_status}\t{sha_status}\t{rel_url}")
       --arg phase_label "$phase_label" \
       --arg expected_tag "$expected_tag" \
       --arg expected_commit "$expected_commit" \
+      --arg expected_tag_outer_oid "$expected_tag_outer_oid" \
       --arg expected_rel_db_id "$expected_rel_db_id" \
       --arg expected_rel_node_id "$expected_rel_node_id" \
       --arg apk_name "$apk_name" \
@@ -1679,54 +1713,65 @@ print(f"{apk_status}\t{sha_status}\t{rel_url}")
               end
           end;
 
-      if (type != "object") then fail("原子 GraphQL 联合核查响应格式无效！")
-      elif ((.errors // []) | length) > 0 then fail("原子 GraphQL 联合核查返回 errors：\((.errors[0].message // (.errors[0] | tostring)))")
-      elif ((.data.repository | type) != "object") then fail("原子 GraphQL 联合核查响应缺少 data.repository！")
-      else
-        .data.repository as $repo
-        | if (($repo.ref | type) != "object") then
-            fail("远端标签 refs/tags/\($expected_tag) 不存在或无法解析！")
-          else
-            ($repo.ref.target | peel(6)) as $leaf
-            | if ($leaf | type) != "object" then
-                fail("远端标签 refs/tags/\($expected_tag) 缺少有效 target 对象！")
-              elif (($leaf | has("__typename")) and ($leaf.__typename != null) and ((($leaf.__typename | type) != "string") or (($leaf.__typename | gsub("^\\s+|\\s+$"; "")) != "Commit"))) then
-                fail("远端标签嵌套层数超出支持范围，未能剥离至 Commit 对象（__typename=\($leaf.__typename)）！")
-              else
-                ($leaf.oid // "") as $ref_oid
-                | if (($ref_oid | type) != "string") or ($ref_oid | test("^[0-9a-fA-F]{40}$") | not) then
-                    fail("远端标签 refs/tags/\($expected_tag) 目标提交 OID 无效！")
-                  elif ($ref_oid | ascii_downcase) != ($expected_commit | ascii_downcase) then
-                    fail("发版终态标签核查失败：远端标签 \($expected_tag) 已漂移至 \($ref_oid)，与构建锁定提交 (\($expected_commit)) 不一致！")
-                  elif (($repo.release | type) != "object") then
-                    fail("Release \($expected_tag) 不存在（可能已被删除或转为草稿）！")
-                  else
-                    $repo.release as $rel
-                    | if (($rel.isDraft | type) != "boolean") or ($rel.isDraft != false) then
-                        fail("Release \($expected_tag) 不是已发布状态（isDraft=\($rel.isDraft)），拒绝草稿或未知状态 Release！")
-                      elif ($rel.tagName != $expected_tag) then
-                        fail("Release 标签不匹配（actual=\($rel.tagName), expected=\($expected_tag)）！")
-                      elif ((($rel.tagCommit.oid // "") | type) != "string") or (($rel.tagCommit.oid // "") | test("^[0-9a-fA-F]{40}$") | not) then
-                        fail("Release \($expected_tag) 的 tagCommit.oid 无效！")
-                      elif (($rel.tagCommit.oid | ascii_downcase) != ($expected_commit | ascii_downcase)) then
-                        fail("Release \($expected_tag) 的 tagCommit.oid (\($rel.tagCommit.oid)) 与构建锁定提交 (\($expected_commit)) 不一致！")
-                      elif (($rel.databaseId | type) == "boolean") or (($rel.databaseId | tostring) != $expected_rel_db_id) then
-                        fail("Release \($expected_tag) 对象身份已变更（databaseId: \($expected_rel_db_id) -> \($rel.databaseId), id: \($expected_rel_node_id) -> \($rel.id)）！")
-                      elif (($rel.id | type) != "string") or (($rel.id | gsub("^\\s+|\\s+$"; "")) | length) == 0 then
-                        fail("Release \($expected_tag) 缺少有效 GraphQL node id！")
-                      elif ($expected_rel_node_id != "") and (($rel.id | gsub("^\\s+|\\s+$"; "")) != $expected_rel_node_id) then
-                        fail("Release \($expected_tag) 对象身份已变更（id: \($expected_rel_node_id) -> \($rel.id)）！")
-                      elif (($rel.url | type) != "string") or (($rel.url | gsub("^\\s+|\\s+$"; "")) | length) == 0 or (($rel.url | gsub("^\\s+|\\s+$"; "")) | test("\\s")) then
-                        fail("Release \($expected_tag) (releaseId=\($expected_rel_db_id)) 未获取到有效 Release URL！")
-                      else
-                        (check_asset_conn($rel; "apkAssets"; $apk_name; $expected_apk_sha; $expected_apk_node_id; $apk_dl_ok)) as $apk_st
-                        | (check_asset_conn($rel; "shaAssets"; $sha_name; $expected_sha_sha; $expected_sha_node_id; $sha_dl_ok)) as $sha_st
-                        | "\($apk_st)\t\($sha_st)\t\($rel.url | gsub("^\\s+|\\s+$"; ""))"
-                      end
-                  end
-              end
-          end
-      end
+      ($expected_tag_outer_oid | gsub("^\\s+|\\s+$"; "")) as $exp_outer
+      | if (type != "object") then fail("原子 GraphQL 联合核查响应格式无效！")
+        elif ((.errors // []) | length) > 0 then fail("原子 GraphQL 联合核查返回 errors：\((.errors[0].message // (.errors[0] | tostring)))")
+        elif ((.data.repository | type) != "object") then fail("原子 GraphQL 联合核查响应缺少 data.repository！")
+        elif ($exp_outer | test("^[0-9a-fA-F]{40}$") | not) then fail("缺少有效的期望标签外层对象 OID (\($expected_tag_outer_oid))！")
+        else
+          .data.repository as $repo
+          | if (($repo.ref | type) != "object") then
+              fail("远端标签 refs/tags/\($expected_tag) 不存在或无法解析！")
+            elif (($repo.ref.target | type) != "object") then
+              fail("远端标签 refs/tags/\($expected_tag) 缺少有效 target 对象！")
+            else
+              ($repo.ref.target.oid // "") as $outer_oid
+              | if (($outer_oid | type) != "string") or (($outer_oid | gsub("^\\s+|\\s+$"; "")) | test("^[0-9a-fA-F]{40}$") | not) then
+                  fail("远端标签 refs/tags/\($expected_tag) 外层对象 OID 无效！")
+                elif (($outer_oid | gsub("^\\s+|\\s+$"; "") | ascii_downcase) != ($exp_outer | ascii_downcase)) then
+                  fail("发版终态标签核查失败：远端标签 \($expected_tag) 外层对象 OID 已漂移（\($outer_oid) != \($exp_outer)，可能被替换为轻量标签或其他标签对象）！")
+                else
+                  ($repo.ref.target | peel(6)) as $leaf
+                  | if ($leaf | type) != "object" then
+                      fail("远端标签 refs/tags/\($expected_tag) 缺少有效 target 对象！")
+                    elif (($leaf.__typename | type) != "string") or (($leaf.__typename | gsub("^\\s+|\\s+$"; "")) != "Commit") then
+                      fail("远端标签嵌套层数超出支持范围，未能剥离至 Commit 对象（__typename=\($leaf.__typename)）！")
+                    else
+                      ($leaf.oid // "") as $ref_oid
+                      | if (($ref_oid | type) != "string") or (($ref_oid | gsub("^\\s+|\\s+$"; "")) | test("^[0-9a-fA-F]{40}$") | not) then
+                          fail("远端标签 refs/tags/\($expected_tag) 目标提交 OID 无效！")
+                        elif (($ref_oid | gsub("^\\s+|\\s+$"; "") | ascii_downcase) != ($expected_commit | gsub("^\\s+|\\s+$"; "") | ascii_downcase)) then
+                          fail("发版终态标签核查失败：远端标签 \($expected_tag) 已漂移至 \($ref_oid)，与构建锁定提交 (\($expected_commit)) 不一致！")
+                        elif (($repo.release | type) != "object") then
+                          fail("Release \($expected_tag) 不存在（可能已被删除或转为草稿）！")
+                        else
+                          $repo.release as $rel
+                          | if (($rel.isDraft | type) != "boolean") or ($rel.isDraft != false) then
+                              fail("Release \($expected_tag) 不是已发布状态（isDraft=\($rel.isDraft)），拒绝草稿或未知状态 Release！")
+                            elif ($rel.tagName != $expected_tag) then
+                              fail("Release 标签不匹配（actual=\($rel.tagName), expected=\($expected_tag)）！")
+                            elif ((($rel.tagCommit.oid // "") | type) != "string") or (($rel.tagCommit.oid // "") | test("^[0-9a-fA-F]{40}$") | not) then
+                              fail("Release \($expected_tag) 的 tagCommit.oid 无效！")
+                            elif (($rel.tagCommit.oid | ascii_downcase) != ($expected_commit | ascii_downcase)) then
+                              fail("Release \($expected_tag) 的 tagCommit.oid (\($rel.tagCommit.oid)) 与构建锁定提交 (\($expected_commit)) 不一致！")
+                            elif (($rel.databaseId | type) == "boolean") or (($rel.databaseId | tostring) != $expected_rel_db_id) then
+                              fail("Release \($expected_tag) 对象身份已变更（databaseId: \($expected_rel_db_id) -> \($rel.databaseId), id: \($expected_rel_node_id) -> \($rel.id)）！")
+                            elif (($rel.id | type) != "string") or (($rel.id | gsub("^\\s+|\\s+$"; "")) | length) == 0 then
+                              fail("Release \($expected_tag) 缺少有效 GraphQL node id！")
+                            elif ($expected_rel_node_id != "") and (($rel.id | gsub("^\\s+|\\s+$"; "")) != $expected_rel_node_id) then
+                              fail("Release \($expected_tag) 对象身份已变更（id: \($expected_rel_node_id) -> \($rel.id)）！")
+                            elif (($rel.url | type) != "string") or (($rel.url | gsub("^\\s+|\\s+$"; "")) | length) == 0 or (($rel.url | gsub("^\\s+|\\s+$"; "")) | test("\\s")) then
+                              fail("Release \($expected_tag) (releaseId=\($expected_rel_db_id)) 未获取到有效 Release URL！")
+                            else
+                              (check_asset_conn($rel; "apkAssets"; $apk_name; $expected_apk_sha; $expected_apk_node_id; $apk_dl_ok)) as $apk_st
+                              | (check_asset_conn($rel; "shaAssets"; $sha_name; $expected_sha_sha; $expected_sha_node_id; $sha_dl_ok)) as $sha_st
+                              | "\($apk_st)\t\($sha_st)\t\($rel.url | gsub("^\\s+|\\s+$"; ""))"
+                            end
+                        end
+                    end
+                end
+            end
+        end
     ' <<<"$json_input" 2>&1)"; then
       echo "$jq_out" >&2
       return 1
@@ -2004,10 +2049,11 @@ verify_release_tag_integrity() {
         exit 1
       fi
     else
-      # 仅远端存在标签、本地缺失时：只将远端标签对象抓取至 FETCH_HEAD（不修改任何本地 refs/tags），
+      # 仅远端存在标签、本地缺失时：使用 --refmap="" 禁用所有 remote.origin.fetch 映射，
+      # 只将远端标签对象抓取至 FETCH_HEAD（绝不写入任何本地 refs/tags），
       # 立即核查 FETCH_HEAD 与远端外层 OID 一致且附注标签嵌套层数 <= 5，防止 >5 层远端标签在修改远端后才失败！
       local fetch_tag_out=""
-      if ! fetch_tag_out="$(git fetch --no-tags origin "refs/tags/${tag_name}" 2>&1)"; then
+      if ! fetch_tag_out="$(git fetch --no-tags --refmap="" origin "refs/tags/${tag_name}" 2>&1)"; then
         echo "错误（${stage}）：拉取远端标签对象 ${tag_name} 以校验嵌套层数失败：${fetch_tag_out}" >&2
         exit 1
       fi
@@ -2033,6 +2079,27 @@ verify_release_tag_integrity() {
     if [[ "$VERIFIED_LOCAL_TAG_EXISTS" != "true" || "$VERIFIED_LOCAL_TAG_COMMIT" != "$expected_commit" || "$VERIFIED_REMOTE_TAG_EXISTS" != "true" || "$VERIFIED_REMOTE_TAG_COMMIT" != "$expected_commit" ]]; then
       echo "错误（${stage}）：本地与远端标签 ${tag_name} 必须均存在且指向构建锁定提交 (${expected_commit})。" >&2
       exit 1
+    fi
+  fi
+
+  if [[ -n "${LOCKED_TAG_OUTER_OID:-}" ]]; then
+    local locked_outer_lc
+    locked_outer_lc="$(printf '%s' "$LOCKED_TAG_OUTER_OID" | tr '[:upper:]' '[:lower:]')"
+    if [[ "$VERIFIED_LOCAL_TAG_EXISTS" == "true" ]]; then
+      local local_locked_check_lc
+      local_locked_check_lc="$(printf '%s' "$VERIFIED_LOCAL_TAG_OUTER_OID" | tr '[:upper:]' '[:lower:]')"
+      if [[ "$local_locked_check_lc" != "$locked_outer_lc" ]]; then
+        echo "错误（${stage}）：本地标签 ${tag_name} 外层对象 (${VERIFIED_LOCAL_TAG_OUTER_OID}) 已偏离锁定标签对象 (${LOCKED_TAG_OUTER_OID})，已中止发布！" >&2
+        exit 1
+      fi
+    fi
+    if [[ "$VERIFIED_REMOTE_TAG_EXISTS" == "true" ]]; then
+      local remote_locked_check_lc
+      remote_locked_check_lc="$(printf '%s' "$VERIFIED_REMOTE_TAG_OUTER_OID" | tr '[:upper:]' '[:lower:]')"
+      if [[ "$remote_locked_check_lc" != "$locked_outer_lc" ]]; then
+        echo "错误（${stage}）：远端标签 ${tag_name} 外层对象 (${VERIFIED_REMOTE_TAG_OUTER_OID}) 已偏离锁定标签对象 (${LOCKED_TAG_OUTER_OID})，已中止发布！" >&2
+        exit 1
+      fi
     fi
   fi
 }
@@ -2134,6 +2201,74 @@ resolve_release_publish_lock_path() {
       fi
       return 0
     fi
+  fi
+
+  # Remote HTTPS/SSH origin: derive a cross-clone canonical repo identity so independent clones
+  # targeting the same remote repository (including HTTPS vs SSH / case differences) share ONE
+  # user-private exclusive lock directory under ${TMPDIR:-/tmp}/purestream-release-locks-<uid>.
+  local canonical_repo=""
+  if [[ -n "${PINNED_GH_HOST:-}" && -n "${PINNED_GH_OWNER_REPO:-}" ]]; then
+    canonical_repo="$(printf '%s/%s' "$PINNED_GH_HOST" "$PINNED_GH_OWNER_REPO" | tr '[:upper:]' '[:lower:]')"
+  elif [[ -n "$origin_url" ]]; then
+    local parsed_origin=""
+    if parsed_origin="$(parse_remote_host_and_repo "$origin_url" 2>/dev/null)"; then
+      local parsed_host="" parsed_slug=""
+      IFS='|' read -r parsed_host parsed_slug <<<"$parsed_origin"
+      if [[ -n "$parsed_host" && -n "$parsed_slug" ]]; then
+        canonical_repo="$(printf '%s/%s' "$parsed_host" "$parsed_slug" | tr '[:upper:]' '[:lower:]')"
+      fi
+    fi
+    if [[ -z "$canonical_repo" ]]; then
+      canonical_repo="$(printf '%s' "$origin_url" | tr '[:upper:]' '[:lower:]')"
+      while [[ "$canonical_repo" == */ ]]; do
+        canonical_repo="${canonical_repo%/}"
+      done
+      canonical_repo="${canonical_repo%.git}"
+      while [[ "$canonical_repo" == */ ]]; do
+        canonical_repo="${canonical_repo%/}"
+      done
+    fi
+  fi
+
+  if [[ -n "$canonical_repo" ]]; then
+    local lock_tmp_base="${TMPDIR:-/tmp}"
+    while [[ "$lock_tmp_base" == */ && "$lock_tmp_base" != "/" ]]; do
+      lock_tmp_base="${lock_tmp_base%/}"
+    done
+    [[ -z "$lock_tmp_base" ]] && lock_tmp_base="/tmp"
+    local uid_str=""
+    uid_str="$(id -u 2>/dev/null || echo "0")"
+    local lock_base_dir="${lock_tmp_base%/}/purestream-release-locks-${uid_str}"
+    if [[ -L "$lock_base_dir" ]]; then
+      echo "错误：发布互斥锁目录不能为符号链接 (${lock_base_dir})！" >&2
+      return 1
+    fi
+    if ! mkdir -p "$lock_base_dir" 2>/dev/null; then
+      echo "错误：无法创建跨克隆发布互斥锁目录 (${lock_base_dir})！" >&2
+      return 1
+    fi
+    if [[ ! -d "$lock_base_dir" || -L "$lock_base_dir" || ! -O "$lock_base_dir" ]]; then
+      echo "错误：跨克隆发布互斥锁目录 (${lock_base_dir}) 非当前用户拥有或类型无效！" >&2
+      return 1
+    fi
+    chmod 700 "$lock_base_dir" 2>/dev/null || true
+    local lock_base_abs=""
+    if ! lock_base_abs="$(cd "$lock_base_dir" 2>/dev/null && pwd -P)"; then
+      echo "错误：无法解析跨克隆发布互斥锁目录绝对路径 (${lock_base_dir})！" >&2
+      return 1
+    fi
+    local lock_hash=""
+    if ! lock_hash="$(compute_sha256_string_hex "${canonical_repo}|${tag_name}")" || [[ ! "$lock_hash" =~ ^[0-9a-f]{64}$ ]]; then
+      echo "错误：无法计算跨克隆发布互斥锁哈希 (${canonical_repo}|${tag_name})！" >&2
+      return 1
+    fi
+    local safe_repo safe_tag_part
+    safe_repo="$(printf '%s' "$canonical_repo" | tr -cs 'a-zA-Z0-9._-' '_' | sed 's/^_//; s/_$//')"
+    safe_tag_part="$(printf '%s' "$safe_tag" | tr -cs 'a-zA-Z0-9._-' '_' | sed 's/^_//; s/_$//')"
+    [[ -z "$safe_repo" ]] && safe_repo="repo"
+    [[ -z "$safe_tag_part" ]] && safe_tag_part="tag"
+    printf '%s/%s--%s--%s.lock\n' "$lock_base_abs" "${safe_repo:0:64}" "${safe_tag_part:0:48}" "${lock_hash:0:24}"
+    return 0
   fi
 
   local common_dir=""
@@ -2505,6 +2640,7 @@ case "$CMD" in
     VERIFIED_REMOTE_TAG_EXISTS=false
     VERIFIED_REMOTE_TAG_COMMIT=""
     VERIFIED_REMOTE_TAG_OUTER_OID=""
+    LOCKED_TAG_OUTER_OID=""
     RELEASE_EXISTS=false
     GH_VIEW_OUTPUT=""
 
@@ -2559,6 +2695,11 @@ case "$CMD" in
 
     # ---- 上传/创建 Release 前复检（确保本地与远端标签均已锁定到 BUILD_COMMIT 且 Release 状态一致）----
     verify_release_tag_integrity "上传前复检" "$TAG_NAME" "$BUILD_COMMIT" "true"
+    LOCKED_TAG_OUTER_OID="${VERIFIED_REMOTE_TAG_OUTER_OID:-$VERIFIED_LOCAL_TAG_OUTER_OID}"
+    if [[ ! "$LOCKED_TAG_OUTER_OID" =~ ^[0-9a-fA-F]{40}$ ]]; then
+      echo "错误（上传前复检）：未能锁定标签 ${TAG_NAME} 的外层对象 OID (${LOCKED_TAG_OUTER_OID:-missing})，已中止发布！" >&2
+      exit 1
+    fi
     inspect_github_release "上传前复检" "$TAG_NAME" "$BUILD_COMMIT"
 
     IS_PRERELEASE=false
@@ -2572,19 +2713,20 @@ case "$CMD" in
 
     # Shared atomic single-request GraphQL joint verification for BOTH --replace-assets and fresh create.
     # Verifies in ONE single server-side GraphQL query:
-    #   live remote tag ref (peeled) == BUILD_COMMIT, Release existence, isDraft === false,
-    #   tagName == TAG_NAME, tagCommit.oid == BUILD_COMMIT, exact databaseId & node id,
-    #   non-empty url, and exact APK + SHA256 asset node IDs & SHA-256 digests (with by-ID download
-    #   fallback + post-download atomic GraphQL re-check when GraphQL omits digest).
+    #   live remote tag ref outer `ref.target.oid` == LOCKED_TAG_OUTER_OID AND peeled Commit == BUILD_COMMIT,
+    #   Release existence, isDraft === false, tagName == TAG_NAME, tagCommit.oid == BUILD_COMMIT,
+    #   exact databaseId & node id, non-empty url, and exact APK + SHA256 asset node IDs & SHA-256 digests
+    #   (with by-ID download fallback + post-download atomic GraphQL re-check when GraphQL omits digest).
     verify_release_final_state_atomic() {
       local v_host="$1"
       local v_owner_repo="$2"
-      local v_rel_db_id="$3"
-      local v_rel_node_id="$4"
-      local v_apk_db_id="$5"
-      local v_apk_node_id="$6"
-      local v_sha_db_id="$7"
-      local v_sha_node_id="$8"
+      local v_expected_tag_outer_oid="$3"
+      local v_rel_db_id="$4"
+      local v_rel_node_id="$5"
+      local v_apk_db_id="$6"
+      local v_apk_node_id="$7"
+      local v_sha_db_id="$8"
+      local v_sha_node_id="$9"
 
       local v_owner="${v_owner_repo%%/*}"
       local v_repo_name="${v_owner_repo#*/}"
@@ -2592,6 +2734,10 @@ case "$CMD" in
             "${v_owner}/${v_repo_name}" != "$v_owner_repo" || \
             "$v_repo_name" == */* ]]; then
         echo "警告（发版终态联合复核）：目标仓库标识无效 (${v_host:-missing}/${v_owner_repo:-missing})，无法执行原子 GraphQL 联合核查！" >&2
+        return 1
+      fi
+      if [[ ! "$v_expected_tag_outer_oid" =~ ^[0-9a-fA-F]{40}$ ]]; then
+        echo "警告（发版终态联合复核）：缺少有效的期望标签外层对象 OID (${v_expected_tag_outer_oid:-missing})！" >&2
         return 1
       fi
       if [[ ! "$v_rel_db_id" =~ ^[0-9]+$ ]]; then
@@ -2644,6 +2790,7 @@ case "$CMD" in
             "$phase_label" \
             "$TAG_NAME" \
             "$BUILD_COMMIT" \
+            "$v_expected_tag_outer_oid" \
             "$v_rel_db_id" \
             "$v_rel_node_id" \
             "$OUT_APK_NAME" \
@@ -3443,6 +3590,7 @@ case "$CMD" in
       # ---- 上传成功后、删除本地备份与宣告完成前的单请求原子 GraphQL 终态联合核查 ----
       if ! verify_release_final_state_atomic \
           "$TARGET_GH_HOST" "$TARGET_GH_OWNER_REPO" \
+          "$LOCKED_TAG_OUTER_OID" \
           "$PRE_RELEASE_DATABASE_ID" "$PRE_RELEASE_NODE_ID" \
           "$CREATED_APK_ASSET_DB_ID" "$CREATED_APK_ASSET_NODE_ID" \
           "$CREATED_SHA_ASSET_DB_ID" "$CREATED_SHA_ASSET_NODE_ID"; then
@@ -3877,6 +4025,7 @@ case "$CMD" in
       # ---- 单请求原子 GraphQL 联合终态核查（与 --replace-assets 共用同一严格验证器）----
       if ! verify_release_final_state_atomic \
           "$CREATE_GH_HOST" "$CREATE_GH_OWNER_REPO" \
+          "$LOCKED_TAG_OUTER_OID" \
           "$CREATED_RELEASE_DB_ID" "$CREATED_RELEASE_NODE_ID" \
           "$CREATED_APK_ASSET_DB_ID" "$CREATED_APK_ASSET_NODE_ID" \
           "$CREATED_SHA_ASSET_DB_ID" "$CREATED_SHA_ASSET_NODE_ID"; then

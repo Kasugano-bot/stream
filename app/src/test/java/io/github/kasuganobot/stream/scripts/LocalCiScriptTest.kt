@@ -4822,21 +4822,31 @@ class LocalCiScriptTest {
             [[ "${'$'}draft_out" == ${'$'}'VERIFIED\tVERIFIED' ]]
 
             # 4. parse_joint_graphql_verification via jq: happy path with 3-level nested Tag -> Tag -> Tag -> Commit + aliased apkAssets/shaAssets
+            outerTagOid="1111111111111111111111111111111111111111"
             ok_gql='{"data":{"repository":{"ref":{"target":{"__typename":"Tag","oid":"1111111111111111111111111111111111111111","target":{"__typename":"Tag","oid":"2222222222222222222222222222222222222222","target":{"__typename":"Tag","oid":"3333333333333333333333333333333333333333","target":{"__typename":"Commit","oid":"$commitSha"}}}}},"release":{"id":"REL_100","databaseId":100,"isDraft":false,"tagName":"v1.0.0","tagCommit":{"oid":"$commitSha"},"url":"https://github.com/test/stream/releases/tag/v1.0.0","apkAssets":{"totalCount":1,"pageInfo":{"hasNextPage":false},"nodes":[{"id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":1234,"digest":"sha256:$apkSha"}]},"shaAssets":{"totalCount":1,"pageInfo":{"hasNextPage":false},"nodes":[{"id":"RA_502","name":"PureStream-v1.0.0-universal-release.apk.sha256","size":96,"digest":"sha256:$shaSha"}]}}}}}'
-            gql_out="${'$'}(parse_joint_graphql_verification "${'$'}ok_gql" "jq联合测试" "v1.0.0" "$commitSha" "100" "REL_100" "PureStream-v1.0.0-universal-release.apk" "$apkSha" "RA_501" "false" "PureStream-v1.0.0-universal-release.apk.sha256" "$shaSha" "RA_502" "false")"
+            gql_out="${'$'}(parse_joint_graphql_verification "${'$'}ok_gql" "jq联合测试" "v1.0.0" "$commitSha" "${'$'}outerTagOid" "100" "REL_100" "PureStream-v1.0.0-universal-release.apk" "$apkSha" "RA_501" "false" "PureStream-v1.0.0-universal-release.apk.sha256" "$shaSha" "RA_502" "false")"
             [[ "${'$'}gql_out" == ${'$'}'VERIFIED\tVERIFIED\thttps://github.com/test/stream/releases/tag/v1.0.0' ]]
+
+            # 4b. parse_joint_graphql_verification via jq: MUST reject outer ref.target.oid swap (annotated -> lightweight tag on SAME commit!)
+            lightweight_swap_gql='{"data":{"repository":{"ref":{"target":{"__typename":"Commit","oid":"$commitSha"}},"release":{"id":"REL_100","databaseId":100,"isDraft":false,"tagName":"v1.0.0","tagCommit":{"oid":"$commitSha"},"url":"https://github.com/test/stream/releases/tag/v1.0.0","apkAssets":{"totalCount":1,"pageInfo":{"hasNextPage":false},"nodes":[{"id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":1234,"digest":"sha256:$apkSha"}]},"shaAssets":{"totalCount":1,"pageInfo":{"hasNextPage":false},"nodes":[{"id":"RA_502","name":"PureStream-v1.0.0-universal-release.apk.sha256","size":96,"digest":"sha256:$shaSha"}]}}}}}'
+            outer_swap_err="${'$'}(parse_joint_graphql_verification "${'$'}lightweight_swap_gql" "jq外层OID漂移测试" "v1.0.0" "$commitSha" "${'$'}outerTagOid" "100" "REL_100" "PureStream-v1.0.0-universal-release.apk" "$apkSha" "RA_501" "false" "PureStream-v1.0.0-universal-release.apk.sha256" "$shaSha" "RA_502" "false" 2>&1 || true)"
+            grep -Fq "外层对象 OID 已漂移" <<<"${'$'}outer_swap_err"
+
+            # 4c. parse_joint_graphql_verification via jq: MUST reject missing/invalid expected_tag_outer_oid
+            empty_outer_err="${'$'}(parse_joint_graphql_verification "${'$'}ok_gql" "jq空外层OID测试" "v1.0.0" "$commitSha" "" "100" "REL_100" "PureStream-v1.0.0-universal-release.apk" "$apkSha" "RA_501" "false" "PureStream-v1.0.0-universal-release.apk.sha256" "$shaSha" "RA_502" "false" 2>&1 || true)"
+            grep -Fq "缺少有效的期望标签外层对象 OID" <<<"${'$'}empty_outer_err"
 
             # 5. parse_joint_graphql_verification via jq: MUST reject unpeeled Tag leaf (__typename="Tag")
             unpeeled_gql='{"data":{"repository":{"ref":{"target":{"__typename":"Tag","oid":"1111111111111111111111111111111111111111","target":{"__typename":"Tag","oid":"$commitSha"}}},"release":{"id":"REL_100","databaseId":100,"isDraft":false,"tagName":"v1.0.0","tagCommit":{"oid":"$commitSha"},"url":"https://github.com/test/stream/releases/tag/v1.0.0","apkAssets":{"totalCount":1,"pageInfo":{"hasNextPage":false},"nodes":[{"id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":1234,"digest":"sha256:$apkSha"}]},"shaAssets":{"totalCount":1,"pageInfo":{"hasNextPage":false},"nodes":[{"id":"RA_502","name":"PureStream-v1.0.0-universal-release.apk.sha256","size":96,"digest":"sha256:$shaSha"}]}}}}}'
-            unpeeled_err="${'$'}(parse_joint_graphql_verification "${'$'}unpeeled_gql" "jq深层标签测试" "v1.0.0" "$commitSha" "100" "REL_100" "PureStream-v1.0.0-universal-release.apk" "$apkSha" "RA_501" "false" "PureStream-v1.0.0-universal-release.apk.sha256" "$shaSha" "RA_502" "false" 2>&1 || true)"
+            unpeeled_err="${'$'}(parse_joint_graphql_verification "${'$'}unpeeled_gql" "jq深层标签测试" "v1.0.0" "$commitSha" "${'$'}outerTagOid" "100" "REL_100" "PureStream-v1.0.0-universal-release.apk" "$apkSha" "RA_501" "false" "PureStream-v1.0.0-universal-release.apk.sha256" "$shaSha" "RA_502" "false" 2>&1 || true)"
             grep -Fq "远端标签嵌套层数超出支持范围，未能剥离至 Commit 对象" <<<"${'$'}unpeeled_err"
 
             # 6. parse_joint_graphql_verification via jq: MUST reject empty expected_apk_node_id EVEN when digest matches!
-            empty_nid_err="${'$'}(parse_joint_graphql_verification "${'$'}ok_gql" "jq空节点ID测试" "v1.0.0" "$commitSha" "100" "REL_100" "PureStream-v1.0.0-universal-release.apk" "$apkSha" "" "false" "PureStream-v1.0.0-universal-release.apk.sha256" "$shaSha" "RA_502" "false" 2>&1 || true)"
+            empty_nid_err="${'$'}(parse_joint_graphql_verification "${'$'}ok_gql" "jq空节点ID测试" "v1.0.0" "$commitSha" "${'$'}outerTagOid" "100" "REL_100" "PureStream-v1.0.0-universal-release.apk" "$apkSha" "" "false" "PureStream-v1.0.0-universal-release.apk.sha256" "$shaSha" "RA_502" "false" 2>&1 || true)"
             grep -Fq "缺少期望的 GraphQL node_id" <<<"${'$'}empty_nid_err"
 
             # 7. parse_joint_graphql_verification via jq: MUST reject mismatched node_id EVEN when digest matches!
-            mismatch_nid_err="${'$'}(parse_joint_graphql_verification "${'$'}ok_gql" "jq错节点ID测试" "v1.0.0" "$commitSha" "100" "REL_100" "PureStream-v1.0.0-universal-release.apk" "$apkSha" "RA_999" "false" "PureStream-v1.0.0-universal-release.apk.sha256" "$shaSha" "RA_502" "false" 2>&1 || true)"
+            mismatch_nid_err="${'$'}(parse_joint_graphql_verification "${'$'}ok_gql" "jq错节点ID测试" "v1.0.0" "$commitSha" "${'$'}outerTagOid" "100" "REL_100" "PureStream-v1.0.0-universal-release.apk" "$apkSha" "RA_999" "false" "PureStream-v1.0.0-universal-release.apk.sha256" "$shaSha" "RA_502" "false" 2>&1 || true)"
             grep -Fq "节点 ID 不匹配" <<<"${'$'}mismatch_nid_err"
 
             # 8. verify_published_release_patch_assets_if_present via jq: passes with both assets, skips when omitted, rejects when .sha256 is missing
@@ -5379,5 +5389,440 @@ class LocalCiScriptTest {
                 git(env.repoDir, "rev-parse", "refs/tags/v1.0.0")
             )
         }
+    }
+
+    @Test
+    fun `release default exclusive publish lock blocks concurrent independent clones targeting the same HTTPS or SSH remote repo`() {
+        // Exact Codex Round 14 Finding #4 P1-1 Repro:
+        // Two (or more) independent clones targeting the SAME HTTPS/SSH remote repository WITHOUT
+        // PURESTREAM_RELEASE_LOCK_DIR MUST compute the exact same user-private cross-clone lock path,
+        // block the second clone while the first holds the lock (preserving draft=true on remote),
+        // and cleanly release the lock on normal completion AND failure!
+
+        // Subcase 1: Direct default lock path equivalence across HTTPS, uppercase/trailing-slash HTTPS,
+        // SCP-style SSH, and ssh://ssh.github.com:443 URLs (and distinctness across different repos/tags).
+        run {
+            val scriptFile = locateLocalCiScript()
+            val helperScript = File(tempFolder.root, "r15_p1_1_helpers_${System.nanoTime()}.sh")
+            val helperLines = scriptFile.readLines().takeWhile { !it.startsWith("CMD=") }
+            helperScript.writeText(helperLines.joinToString("\n") + "\n")
+
+            val uniqueOrg = "lock-org-${System.nanoTime()}"
+            val driver = """
+                set -euo pipefail
+                unset PURESTREAM_RELEASE_LOCK_DIR
+                source "${helperScript.absolutePath}"
+
+                resolve_for_url() {
+                  local url="${'$'}1"
+                  local tag="${'$'}2"
+                  PINNED_ORIGIN_FETCH_URL="${'$'}url"
+                  PINNED_ORIGIN_PUSH_URL="${'$'}url"
+                  PINNED_GH_HOST=""
+                  PINNED_GH_OWNER_REPO=""
+                  local parsed=""
+                  if parsed="${'$'}(parse_remote_host_and_repo "${'$'}url" 2>/dev/null || true)"; then
+                    if [[ -n "${'$'}parsed" ]]; then
+                      IFS='|' read -r PINNED_GH_HOST PINNED_GH_OWNER_REPO <<<"${'$'}parsed"
+                    fi
+                  fi
+                  resolve_release_publish_lock_path "${'$'}tag"
+                }
+
+                p_https_git="${'$'}(resolve_for_url "https://github.com/${uniqueOrg}/PureStream.git" "v1.0.0")"
+                p_https_upper="${'$'}(resolve_for_url "https://GITHUB.COM/${uniqueOrg.uppercase()}/purestream/" "v1.0.0")"
+                p_ssh_scp="${'$'}(resolve_for_url "git@github.com:${uniqueOrg}/PureStream.git" "v1.0.0")"
+                p_ssh_alt="${'$'}(resolve_for_url "ssh://git@ssh.github.com:443/${uniqueOrg}/purestream" "v1.0.0")"
+                p_other_repo="${'$'}(resolve_for_url "https://github.com/${uniqueOrg}/other-repo.git" "v1.0.0")"
+                p_other_tag="${'$'}(resolve_for_url "https://github.com/${uniqueOrg}/PureStream.git" "v1.0.1")"
+
+                [[ "${'$'}p_https_git" == "${'$'}p_https_upper" ]]
+                [[ "${'$'}p_https_git" == "${'$'}p_ssh_scp" ]]
+                [[ "${'$'}p_https_git" == "${'$'}p_ssh_alt" ]]
+                [[ "${'$'}p_https_git" != "${'$'}p_other_repo" ]]
+                [[ "${'$'}p_https_git" != "${'$'}p_other_tag" ]]
+
+                lock_parent="${'$'}(dirname "${'$'}p_https_git")"
+                [[ "${'$'}(basename "${'$'}lock_parent")" == "purestream-release-locks-${'$'}(id -u)" ]]
+                perms="${'$'}(stat -f '%Lp' "${'$'}lock_parent" 2>/dev/null || stat -c '%a' "${'$'}lock_parent")"
+                [[ "${'$'}perms" == "700" ]]
+
+                echo "LOCK_PATH=${'$'}p_https_git"
+            """.trimIndent()
+
+            val res = runExec(tempFolder.root, listOf("bash", "-c", driver))
+            assertEquals("Expected cross-clone lock path normalization to pass:\n${res.output}", 0, res.exitCode)
+            assertTrue("Expected LOCK_PATH output:\n${res.output}", res.output.contains("LOCK_PATH="))
+        }
+
+        // Subcase 2: Live end-to-end contention across THREE completely independent clones (2 HTTPS + 1 SSH)
+        // targeting the exact same remote GitHub repository with NO PURESTREAM_RELEASE_LOCK_DIR set!
+        run {
+            val env = createIsolatedRepo()
+            val nonce = System.nanoTime()
+            val remoteHttpsUrl = "https://github.com/p1-1-owner-$nonce/stream.git"
+            val remoteSshUrl = "git@github.com:p1-1-owner-$nonce/stream.git"
+
+            val clone2 = tempFolder.newFolder("r15_p1_1_clone2_https_$nonce")
+            git(clone2, "clone", env.bareOriginDir.absolutePath, ".")
+            git(clone2, "config", "user.name", "Clone 2 Maintainer")
+            git(clone2, "config", "user.email", "clone2@purestream.local")
+
+            val clone3Ssh = tempFolder.newFolder("r15_p1_1_clone3_ssh_$nonce")
+            git(clone3Ssh, "clone", env.bareOriginDir.absolutePath, ".")
+            git(clone3Ssh, "config", "user.name", "Clone 3 Maintainer")
+            git(clone3Ssh, "config", "user.email", "clone3@purestream.local")
+
+            // Point all three independent clones to the SAME remote repo (Clone 1 & 2 HTTPS, Clone 3 SSH)
+            git(env.repoDir, "remote", "set-url", "origin", remoteHttpsUrl)
+            git(clone2, "remote", "set-url", "origin", remoteHttpsUrl)
+            git(clone3Ssh, "remote", "set-url", "origin", remoteSshUrl)
+
+            val gitShimDir = createGitOriginTransportShim(env)
+            val currentPath = System.getenv("PATH").orEmpty()
+            val sharedPath = "${gitShimDir.absolutePath}:${env.binDir.absolutePath}:$currentPath"
+
+            val releaseStateFile = File(env.repoDir.parentFile, "r15_p1_1_state.txt").apply { writeText("missing\n") }
+            val metaFile = File(env.repoDir.parentFile, "r15_p1_1_meta.txt").apply { writeText("REL_100|100|true\n") }
+            val assetsStateFile = File(env.repoDir.parentFile, "r15_p1_1_assets.txt")
+
+            val clone2Out = File(env.repoDir.parentFile, "r15_p1_1_clone2.out")
+            val clone2Exit = File(env.repoDir.parentFile, "r15_p1_1_clone2.exit")
+            val clone3Out = File(env.repoDir.parentFile, "r15_p1_1_clone3.out")
+            val clone3Exit = File(env.repoDir.parentFile, "r15_p1_1_clone3.exit")
+            val midFlightMetaSnapshot = File(env.repoDir.parentFile, "r15_p1_1_midflight_meta.txt")
+            val midFlightLockPathFile = File(env.repoDir.parentFile, "r15_p1_1_midflight_lockpath.txt")
+
+            // When Clone 1 creates draft Release 100 (draft=true), launch BOTH Clone 2 (HTTPS) and
+            // Clone 3 (SSH) concurrently without PURESTREAM_RELEASE_LOCK_DIR!
+            val spawnConcurrentClonesHook = File(env.binDir, "r15_p1_1_spawn_clones.sh").apply {
+                writeText(
+                    """
+                    #!/usr/bin/env bash
+                    set -euo pipefail
+                    lock_root="${'$'}{TMPDIR:-/tmp}"
+                    while [[ "${'$'}lock_root" == */ && "${'$'}lock_root" != "/" ]]; do
+                      lock_root="${'$'}{lock_root%/}"
+                    done
+                    lock_dir="${'$'}{lock_root%/}/purestream-release-locks-${'$'}(id -u)"
+                    lock_dir_abs="${'$'}(cd "${'$'}lock_dir" 2>/dev/null && pwd -P || printf '%s' "${'$'}lock_dir")"
+                    found_lock="${'$'}(find "${'$'}lock_dir_abs" -maxdepth 1 -type d -name "*p1-1-owner-${nonce}*--v1.0.0--*.lock" 2>/dev/null | head -n 1 || true)"
+                    printf '%s\n' "${'$'}found_lock" > "${midFlightLockPathFile.absolutePath}"
+
+                    set +e
+                    (
+                      unset PURESTREAM_RELEASE_LOCK_DIR
+                      cd "${clone2.absolutePath}"
+                      ./scripts/local-ci.sh release v1.0.0 --skip-tests --allow-debug-sign > "${clone2Out.absolutePath}" 2>&1
+                    )
+                    echo "${'$'}?" > "${clone2Exit.absolutePath}"
+
+                    (
+                      unset PURESTREAM_RELEASE_LOCK_DIR
+                      cd "${clone3Ssh.absolutePath}"
+                      ./scripts/local-ci.sh release v1.0.0 --skip-tests --allow-debug-sign > "${clone3Out.absolutePath}" 2>&1
+                    )
+                    echo "${'$'}?" > "${clone3Exit.absolutePath}"
+
+                    # Snapshot remote draft metadata right after both blocked clones exited (still draft=true!)
+                    cp -f "${metaFile.absolutePath}" "${midFlightMetaSnapshot.absolutePath}"
+                    """.trimIndent()
+                )
+                setExecutable(true)
+            }
+
+            val clone1Res = runLocalCiRelease(
+                env,
+                ghReleaseState = "missing",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                extraEnv = mapOf(
+                    "PATH" to sharedPath,
+                    "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
+                    "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_ON_CREATE_SCRIPT" to spawnConcurrentClonesHook.absolutePath
+                )
+            )
+
+            assertEquals("Expected Clone 1 (HTTPS) to succeed cleanly:\n${clone1Res.output}", 0, clone1Res.exitCode)
+            assertTrue(
+                "Expected Clone 1 completion line for p1-1-owner-$nonce/stream:\n${clone1Res.output}",
+                clone1Res.output.contains("==> 本机发版完成：https://github.com/p1-1-owner-$nonce/stream/releases/tag/v1.0.0")
+            )
+
+            val acquiredLockPath = midFlightLockPathFile.readText().trim()
+            assertTrue(
+                "Expected cross-clone shared lock directory to exist mid-flight under purestream-release-locks-<uid>, got: '$acquiredLockPath'",
+                acquiredLockPath.isNotEmpty() && acquiredLockPath.contains("purestream-release-locks-")
+            )
+            assertNotEquals("Expected Clone 2 (HTTPS) to be blocked with non-zero exit", "0", clone2Exit.readText().trim())
+            assertNotEquals("Expected Clone 3 (SSH) to be blocked with non-zero exit", "0", clone3Exit.readText().trim())
+
+            val c2Out = clone2Out.readText()
+            val c3Out = clone3Out.readText()
+            assertTrue("Clone 2 (HTTPS) MUST report lock contention on the exact same lock path ($acquiredLockPath):\n$c2Out", c2Out.contains("错误：检测到并发发布锁已占用") && c2Out.contains(acquiredLockPath))
+            assertTrue("Clone 3 (SSH) MUST report lock contention on the exact same lock path ($acquiredLockPath):\n$c3Out", c3Out.contains("错误：检测到并发发布锁已占用") && c3Out.contains(acquiredLockPath))
+            assertEquals(
+                "Remote draft Release MUST remain unpublished (draft=true) while Clone 2 & Clone 3 were blocked",
+                "REL_100|100|true",
+                midFlightMetaSnapshot.readText().trim()
+            )
+            assertFalse(
+                "Cross-clone exclusive lock MUST be cleanly released after Clone 1 finishes ($acquiredLockPath)",
+                File(acquiredLockPath).exists()
+            )
+
+            // Subcase 3: Verify cross-clone lock is ALSO cleanly released on failure for remote HTTPS origin!
+            File("${env.ghLog.absolutePath}.post_upload_count").delete()
+            val failRes = runLocalCiRelease(
+                env,
+                ghReleaseState = "exists",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                "--replace-assets",
+                extraEnv = mapOf(
+                    "PATH" to sharedPath,
+                    "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
+                    "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_FAIL_FIRST_UPLOAD" to "true"
+                )
+            )
+            assertNotEquals("Expected failing --replace-assets run to exit non-zero", 0, failRes.exitCode)
+            assertFalse(
+                "Cross-clone exclusive lock MUST be cleanly released after failed run ($acquiredLockPath)",
+                File(acquiredLockPath).exists()
+            )
+        }
+    }
+
+    @Test
+    fun `release atomic GraphQL verification rejects outer tag OID swap from annotated tag to lightweight tag in both python3 and jq`() {
+        // Exact Codex Round 14 Finding #4 P2-1 Repro:
+        // After final `git ls-remote` returns and right before GraphQL executes, remote annotated tag
+        // `refs/tags/v1.0.0` is swapped for a lightweight tag pointing to the EXACT SAME `BUILD_COMMIT`!
+        // BOTH python3 and jq atomic GraphQL verifiers MUST reject the outer `ref.target.oid` mismatch,
+        // exit non-zero, NEVER print `本机发版完成`, and preserve local backups!
+
+        // Subcase 1: End-to-end --replace-assets (python3 path) with backup preservation check
+        run {
+            val env = createIsolatedRepo()
+            git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Annotated v1.0.0", env.commitA)
+            val annotatedOid = git(env.repoDir, "rev-parse", "refs/tags/v1.0.0")
+            assertNotEquals("Annotated tag outer OID must differ from peeled commitA", env.commitA, annotatedOid)
+            git(env.repoDir, "push", "origin", "refs/tags/v1.0.0")
+
+            val swapToLightweightOnGraphql = File(env.binDir, "r15_p2_1_swap_lightweight_replace.sh").apply {
+                writeText(
+                    """
+                    #!/usr/bin/env bash
+                    set -euo pipefail
+                    # Swap remote annotated tag for a lightweight tag pointing to the EXACT SAME commitA!
+                    git --git-dir="${env.bareOriginDir.absolutePath}" update-ref refs/tags/v1.0.0 "${env.commitA}"
+                    """.trimIndent()
+                )
+                setExecutable(true)
+            }
+
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "exists",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                "--replace-assets",
+                extraEnv = mapOf(
+                    "STUB_GH_RELEASE_ID" to "REL_201",
+                    "STUB_GH_RELEASE_DB_ID" to "201",
+                    "STUB_GH_ON_GRAPHQL_SCRIPT" to swapToLightweightOnGraphql.absolutePath
+                )
+            )
+            assertNotEquals("Expected non-zero exit when annotated tag was swapped to lightweight tag before GraphQL", 0, res.exitCode)
+            assertFalse("Must NEVER print 本机发版完成 when outer tag OID drifted:\n${res.output}", res.output.contains("本机发版完成"))
+            assertTrue(
+                "Output MUST report outer tag OID drift (${env.commitA} != $annotatedOid):\n${res.output}",
+                res.output.contains("外层对象 OID 已漂移") && res.output.contains(env.commitA) && res.output.contains(annotatedOid)
+            )
+            val backupRoot = File(env.repoDir, "dist/.release-backup")
+            val backupSubDirs = backupRoot.listFiles()?.filter { it.isDirectory }.orEmpty()
+            assertTrue("Local backups under dist/.release-backup MUST be preserved when final GraphQL fails", backupSubDirs.isNotEmpty())
+            assertTrue(
+                "Backed-up APK MUST remain intact on disk",
+                backupSubDirs.any { File(it, "PureStream-v1.0.0-universal-release.apk").isFile }
+            )
+        }
+
+        // Subcase 2: End-to-end fresh create (python3 path) where annotated tag is swapped to lightweight tag right before GraphQL
+        run {
+            val env = createIsolatedRepo()
+            val swapToLightweightOnGraphql = File(env.binDir, "r15_p2_1_swap_lightweight_create.sh").apply {
+                writeText(
+                    """
+                    #!/usr/bin/env bash
+                    set -euo pipefail
+                    git --git-dir="${env.bareOriginDir.absolutePath}" update-ref refs/tags/v1.0.0 "${env.commitA}"
+                    """.trimIndent()
+                )
+                setExecutable(true)
+            }
+
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "missing",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                extraEnv = mapOf(
+                    "STUB_GH_ON_GRAPHQL_SCRIPT" to swapToLightweightOnGraphql.absolutePath
+                )
+            )
+            assertNotEquals("Expected fresh create to fail when remote annotated tag swapped to lightweight before GraphQL", 0, res.exitCode)
+            assertFalse("Must NEVER print 本机发版完成 on fresh create outer tag OID drift:\n${res.output}", res.output.contains("本机发版完成"))
+            assertTrue(
+                "Output MUST report outer tag OID drift:\n${res.output}",
+                res.output.contains("外层对象 OID 已漂移")
+            )
+        }
+
+        // Subcase 3: End-to-end --replace-assets under jq-ONLY PATH (hiding python3 from local-ci.sh!)
+        // proving the jq GraphQL verifier ALSO rejects outer tag OID swap and preserves backups!
+        run {
+            val jqPath = runExec(tempFolder.root, listOf("which", "jq")).output.trim()
+            assertTrue("Expected jq to be installed on local CI host, got: $jqPath", jqPath.isNotEmpty() && File(jqPath).canExecute())
+
+            val env = createIsolatedRepo()
+            git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Annotated v1.0.0 (jq)", env.commitA)
+            val annotatedOid = git(env.repoDir, "rev-parse", "refs/tags/v1.0.0")
+            git(env.repoDir, "push", "origin", "refs/tags/v1.0.0")
+
+            val swapToLightweightOnGraphql = File(env.binDir, "r15_p2_1_swap_lightweight_jq.sh").apply {
+                writeText(
+                    """
+                    #!/usr/bin/env bash
+                    set -euo pipefail
+                    git --git-dir="${env.bareOriginDir.absolutePath}" update-ref refs/tags/v1.0.0 "${env.commitA}"
+                    """.trimIndent()
+                )
+                setExecutable(true)
+            }
+
+            val realSystemPath = System.getenv("PATH").orEmpty()
+            val jqOnlyBin = tempFolder.newFolder("r15_p2_1_jq_only_bin_${System.nanoTime()}")
+            for (tool in listOf(
+                "bash", "jq", "sed", "awk", "grep", "cat", "tr", "mktemp", "rm", "mv", "cp",
+                "cut", "head", "tail", "wc", "sort", "dirname", "basename", "chmod", "env",
+                "git", "find", "mkdir", "rmdir", "ls", "date", "hostname", "id", "stat",
+                "shasum", "sha256sum", "xxd", "od", "openssl"
+            )) {
+                val resolved = runExec(tempFolder.root, listOf("which", tool)).output.trim()
+                if (resolved.isNotEmpty() && File(resolved).exists()) {
+                    java.nio.file.Files.createSymbolicLink(
+                        File(jqOnlyBin, tool).toPath(),
+                        File(resolved).toPath()
+                    )
+                }
+            }
+            // Wrapper for stub `gh` restores full PATH ONLY for the stub gh script itself,
+            // while scripts/local-ci.sh runs completely without python3 on PATH!
+            File(jqOnlyBin, "gh").apply {
+                writeText(
+                    """
+                    #!/usr/bin/env bash
+                    set -euo pipefail
+                    PATH="$realSystemPath" exec "${File(env.binDir, "gh").absolutePath}" "$@"
+                    """.trimIndent()
+                )
+                setExecutable(true)
+            }
+
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "exists",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                "--replace-assets",
+                extraEnv = mapOf(
+                    "PATH" to jqOnlyBin.absolutePath,
+                    "STUB_GH_RELEASE_ID" to "REL_202",
+                    "STUB_GH_RELEASE_DB_ID" to "202",
+                    "STUB_GH_ON_GRAPHQL_SCRIPT" to swapToLightweightOnGraphql.absolutePath
+                )
+            )
+            assertNotEquals("Expected jq-only path to reject outer tag OID swap before GraphQL", 0, res.exitCode)
+            assertFalse("jq-only path MUST NEVER print 本机发版完成:\n${res.output}", res.output.contains("本机发版完成"))
+            assertTrue(
+                "jq-only output MUST report outer tag OID drift (${env.commitA} != $annotatedOid):\n${res.output}",
+                res.output.contains("外层对象 OID 已漂移") && res.output.contains(env.commitA) && res.output.contains(annotatedOid)
+            )
+            val backupRoot = File(env.repoDir, "dist/.release-backup")
+            val backupSubDirs = backupRoot.listFiles()?.filter { it.isDirectory }.orEmpty()
+            assertTrue("jq-only path MUST preserve local backups when GraphQL rejects outer tag OID swap", backupSubDirs.isNotEmpty())
+            assertTrue(
+                "Backed-up APK MUST remain intact under jq-only path",
+                backupSubDirs.any { File(it, "PureStream-v1.0.0-universal-release.apk").isFile }
+            )
+        }
+    }
+
+    @Test
+    fun `release remote 6-level tag preflight with remote origin fetch tag refspec does not pollute local refs tags`() {
+        // Exact Codex Round 14 Finding #4 P2-2 Repro:
+        // Clone lacks target tag locally, has `remote.origin.fetch` containing `+refs/tags/*:refs/tags/*`,
+        // and remote tag is nested 6 levels deep. Pre-check MUST abort BEFORE any build or remote
+        // mutation AND MUST NOT write the 6-level tag into local `refs/tags/<tag>`!
+        fun createNestedAnnotatedTag(repoDir: File, finalTagName: String, commitSha: String, depth: Int): String {
+            var targetOid = commitSha
+            for (level in 1..depth) {
+                val tmpTag = "tmp-p2-2-lvl-$level"
+                git(repoDir, "tag", "-a", tmpTag, "-m", "Nested tag level $level", targetOid)
+                targetOid = git(repoDir, "rev-parse", "refs/tags/$tmpTag")
+                git(repoDir, "tag", "-d", tmpTag)
+            }
+            git(repoDir, "update-ref", "refs/tags/$finalTagName", targetOid)
+            return targetOid
+        }
+
+        val env = createIsolatedRepo()
+        git(env.repoDir, "config", "--add", "remote.origin.fetch", "+refs/tags/*:refs/tags/*")
+
+        // Ensure target tag does NOT exist locally
+        val preVerify = runExec(env.repoDir, listOf("git", "rev-parse", "-q", "--verify", "refs/tags/v1.0.0"))
+        assertNotEquals("Target tag must not exist locally before test", 0, preVerify.exitCode)
+
+        // Push a 6-level nested annotated tag to remote origin from a side clone
+        val sideClone = tempFolder.newFolder("r15_p2_2_side_${System.nanoTime()}")
+        git(sideClone, "clone", env.bareOriginDir.absolutePath, ".")
+        git(sideClone, "config", "user.name", "Other Maintainer")
+        git(sideClone, "config", "user.email", "other@purestream.local")
+        createNestedAnnotatedTag(sideClone, "v1.0.0", env.commitA, depth = 6)
+        git(sideClone, "push", "origin", "refs/tags/v1.0.0")
+
+        val res = runLocalCiRelease(
+            env,
+            ghReleaseState = "missing",
+            "v1.0.0",
+            "--skip-tests",
+            "--allow-debug-sign"
+        )
+        assertNotEquals("Expected preflight to fail for 6-level remote tag", 0, res.exitCode)
+        assertTrue(
+            "Output MUST report remote tag nesting depth exceeded:\n${res.output}",
+            res.output.contains("远端标签 v1.0.0") && res.output.contains("嵌套层数超出支持上限")
+        )
+        assertFalse("gradlew MUST NOT run when remote 6-level tag preflight fails", env.gradlewLog.exists())
+        assertFalse("gh MUST NOT run (zero remote mutations) when preflight fails", env.ghLog.exists())
+
+        // CRITICAL P2-2 assertion: `refs/tags/v1.0.0` MUST STILL NOT exist locally!
+        val postVerify = runExec(env.repoDir, listOf("git", "rev-parse", "-q", "--verify", "refs/tags/v1.0.0"))
+        assertNotEquals(
+            "CRITICAL P2-2: git fetch --no-tags --refmap=\"\" MUST NOT write refs/tags/v1.0.0 into local repo even with remote.origin.fetch=+refs/tags/*:refs/tags/* (got: ${postVerify.output})",
+            0,
+            postVerify.exitCode
+        )
+        assertEquals("Local git tag list must remain empty", "", git(env.repoDir, "tag", "-l", "v1.0.0"))
     }
 }
