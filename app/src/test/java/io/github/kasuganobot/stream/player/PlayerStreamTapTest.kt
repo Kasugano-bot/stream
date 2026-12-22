@@ -7841,14 +7841,15 @@ class PlayerStreamTapTest {
             #EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS="avc1.64002a,mp4a.40.2",AUDIO="grp_b"
             mixed-b.m3u8
         """.trimIndent()
-        val masterShared = """
+        val masterCrossGroupShared = """
             #EXTM3U
             #EXT-X-VERSION:7
-            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="grp_shared",NAME="MuxedDefault",DEFAULT=YES
-            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="grp_shared",NAME="AudioShared",DEFAULT=NO,URI="audio-shared.m3u8"
-            #EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720,CODECS="avc1.4d401f,mp4a.40.2",AUDIO="grp_shared"
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="grp_demux_a",NAME="AudioShared",DEFAULT=YES,URI="audio-shared.m3u8"
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="grp_mixed_b",NAME="MuxedDefault",DEFAULT=YES
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="grp_mixed_b",NAME="AudioShared",DEFAULT=NO,URI="audio-shared.m3u8"
+            #EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720,CODECS="avc1.4d401f,mp4a.40.2",AUDIO="grp_demux_a"
             mixed-a.m3u8
-            #EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS="avc1.64002a,mp4a.40.2",AUDIO="grp_shared"
+            #EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS="avc1.64002a,mp4a.40.2",AUDIO="grp_mixed_b"
             mixed-b.m3u8
         """.trimIndent()
         val muxedA = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:10\n#EXTINF:2.0,\nseg-a-10.ts"
@@ -7961,7 +7962,8 @@ class PlayerStreamTapTest {
         readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/seg-b-21.ts"))
         assertTrue("Video-only B segment 21 MUST NOT leak after refresh", emitted.isEmpty())
 
-        // Subcase 2 (Control: shared mixed-group audio from A MUST STILL be rejected after switching to B!):
+        // Subcase 2 (Control: stale shared audio from demuxed A in a DIFFERENT audio group MUST STILL
+        // be rejected after switching to mixed B using muxed default!):
         val hub2 = HlsStreamTapHub()
         val tee2 = TeeingHlsDataSource.Factory(factory, hub2, sourceGeneration = 1L)
         val emitted2 = ArrayList<HlsTappedSegment>()
@@ -7973,26 +7975,26 @@ class PlayerStreamTapTest {
             },
             fallbackSourceGeneration = 1L
         )
-        activeMaster = masterShared
+        activeMaster = masterCrossGroupShared
         activeMixedB = mixedB1
         readFully(tee2.createDataSource(), buildTestDataSpec("$baseUrl/master.m3u8"))
         readFully(tee2.createDataSource(), buildTestDataSpec("$baseUrl/mixed-a.m3u8"))
-        assertFalse(hub2.hasIncompatibleExternalAudio)
+        assertTrue(hub2.hasIncompatibleExternalAudio)
 
-        // A (which uses grp_shared / audio-shared.m3u8) opens audio-shared.m3u8 FIRST
+        // A (which uses grp_demux_a / audio-shared.m3u8) opens audio-shared.m3u8 FIRST
         val staleSharedAudioA = tee2.createDataSource()
         staleSharedAudioA.open(buildTestDataSpec("$baseUrl/audio-shared.m3u8"))
         assertTrue(staleSharedAudioA.read(scratch, 0, 10) > 0)
 
-        // Switch to mixed-b (choosing muxed rendition)
+        // Switch to mixed-b (distinct audio group grp_mixed_b choosing muxed default rendition)
         readFully(tee2.createDataSource(), buildTestDataSpec("$baseUrl/mixed-b.m3u8"))
         assertFalse(hub2.hasIncompatibleExternalAudio)
 
-        // Stale audio-shared opened while A was active completes -> MUST be rejected so A cannot poison B!
+        // Stale audio-shared opened while demuxed A was active completes -> MUST be rejected!
         while (staleSharedAudioA.read(scratch, 0, scratch.size) != C.RESULT_END_OF_INPUT) {}
         staleSharedAudioA.close()
         assertFalse(
-            "Stale shared audio opened while A used it MUST NOT poison newly active mixed-group B",
+            "Stale shared audio opened while demuxed A used grp_demux_a MUST NOT poison newly active mixed-group B",
             hub2.hasIncompatibleExternalAudio
         )
         readFully(tee2.createDataSource(), buildTestDataSpec("$baseUrl/seg-b-20.ts"))
@@ -8123,6 +8125,263 @@ class PlayerStreamTapTest {
         assertTrue(hub.hasIncompatibleExternalAudio)
         readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/seg-b-20.ts"))
         assertEquals(1, emitted.size)
+    }
+
+    @Test
+    fun `Round18 Finding7 P2-5 preserves confirmed shared external audio across video ABR switch within same mixed audio group while pure muxed switch clears`() {
+        val baseUrl = "https://cdn-r18-p25.example.com/live"
+        val master = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="grp_shared",NAME="MuxedDefault",DEFAULT=YES
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="grp_shared",NAME="AudioShared",DEFAULT=NO,URI="audio-shared.m3u8"
+            #EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720,CODECS="avc1.4d401f,mp4a.40.2",AUDIO="grp_shared"
+            mixed-a.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS="avc1.64002a,mp4a.40.2",AUDIO="grp_shared"
+            mixed-b.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=854x480,CODECS="avc1.4d401f,mp4a.40.2"
+            muxed-c.m3u8
+        """.trimIndent()
+        val mixedA = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:10\n#EXTINF:2.0,\nseg-a-10.ts"
+        val mixedB1 = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:20\n#EXTINF:2.0,\nseg-b-20.ts"
+        val mixedB2 = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:21\n#EXTINF:2.0,\nseg-b-21.ts"
+        val muxedC = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:30\n#EXTINF:2.0,\nseg-c-30.ts"
+        val audioShared = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:10\n#EXTINF:2.0,\naud-shared-10.aac"
+
+        var currentMixedB = mixedB1
+        val factory = DataSource.Factory {
+            object : DataSource, ResolvedUrlProvider {
+                private var url: String = ""
+                private var data: ByteArray = ByteArray(0)
+                private var pos: Int = 0
+                override val resolvedUrl: String get() = url
+                override fun addTransferListener(transferListener: TransferListener) = Unit
+                override fun getUri(): Uri? = null
+                override fun open(dataSpec: DataSpec): Long {
+                    url = TeeingHlsDataSource.extractDataSpecUrl(dataSpec)
+                    data = when (url) {
+                        "$baseUrl/master.m3u8" -> master.toByteArray()
+                        "$baseUrl/mixed-a.m3u8" -> mixedA.toByteArray()
+                        "$baseUrl/mixed-b.m3u8" -> currentMixedB.toByteArray()
+                        "$baseUrl/muxed-c.m3u8" -> muxedC.toByteArray()
+                        "$baseUrl/audio-shared.m3u8" -> audioShared.toByteArray()
+                        "$baseUrl/seg-b-20.ts" -> "VIDEO_ONLY_B20".toByteArray()
+                        "$baseUrl/seg-b-21.ts" -> "VIDEO_ONLY_B21".toByteArray()
+                        "$baseUrl/seg-c-30.ts" -> "MUXED_C30".toByteArray()
+                        else -> throw IOException("404: $url")
+                    }
+                    pos = 0
+                    return data.size.toLong()
+                }
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    val rem = data.size - pos
+                    if (rem <= 0) return C.RESULT_END_OF_INPUT
+                    val n = minOf(length, rem)
+                    System.arraycopy(data, pos, buffer, offset, n)
+                    pos += n
+                    return n
+                }
+                override fun close() {
+                    data = ByteArray(0)
+                    pos = 0
+                }
+            }
+        }
+
+        val hub = HlsStreamTapHub()
+        val tee = TeeingHlsDataSource.Factory(factory, hub, sourceGeneration = 1L)
+        val emitted = ArrayList<HlsTappedSegment>()
+        val formatEvents = ArrayList<Boolean>()
+        hub.attachListener(
+            object : HlsStreamTapListener by NoopHlsTapListener {
+                override fun onPlaylistFormatResolved(
+                    sourceGeneration: Long,
+                    usesFmp4InitMap: Boolean,
+                    hasIncompatibleExternalAudio: Boolean,
+                    sourceScopeRevision: Long
+                ) {
+                    formatEvents.add(hasIncompatibleExternalAudio)
+                }
+                override fun onMediaSegment(segment: HlsTappedSegment) {
+                    emitted.add(segment)
+                }
+            },
+            fallbackSourceGeneration = 1L
+        )
+        val scratch = ByteArray(64)
+
+        // 1. A (grp_shared) commits and loads audio-shared.m3u8 -> hasIncompatibleExternalAudio == true
+        readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/master.m3u8"))
+        readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/mixed-a.m3u8"))
+        assertFalse(hub.hasIncompatibleExternalAudio)
+        readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/audio-shared.m3u8"))
+        assertTrue(hub.hasIncompatibleExternalAudio)
+
+        // 2. Routine refresh of audio-shared.m3u8 opens BEFORE video ABR switch to B
+        val inFlightAudioRefresh = tee.createDataSource()
+        inFlightAudioRefresh.open(buildTestDataSpec("$baseUrl/audio-shared.m3u8"))
+        assertTrue(inFlightAudioRefresh.read(scratch, 0, 10) > 0)
+
+        // 3. Video ABR switches to B (SAME grp_shared) and completes B's video playlist
+        readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/mixed-b.m3u8"))
+        assertEquals("gen:1:$baseUrl/mixed-b.m3u8", hub.currentSourceScopeKey)
+        assertTrue(
+            "Switching A -> B within the SAME shared mixed audio group MUST preserve hasIncompatibleExternalAudio == true",
+            hub.hasIncompatibleExternalAudio
+        )
+        assertTrue("Format event for B MUST keep hasIncompatibleExternalAudio == true", formatEvents.last())
+
+        // 4. In-flight refresh of audio-shared.m3u8 completes -> MUST stay valid (never rejected as stale!)
+        while (inFlightAudioRefresh.read(scratch, 0, scratch.size) != C.RESULT_END_OF_INPUT) {}
+        inFlightAudioRefresh.close()
+        assertTrue(hub.hasIncompatibleExternalAudio)
+
+        // 5. Read B video-only seg 20 BEFORE any next audio segment opens -> MUST NOT emit!
+        readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/seg-b-20.ts"))
+        assertTrue("Video-only B segment 20 MUST NOT leak after same-group ABR switch", emitted.isEmpty())
+
+        // 6. Refresh B -> MUST STAY incompatible and block seg 21 too
+        currentMixedB = mixedB2
+        readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/mixed-b.m3u8"))
+        assertTrue(hub.hasIncompatibleExternalAudio)
+        readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/seg-b-21.ts"))
+        assertTrue("Video-only B segment 21 MUST NOT leak after refresh", emitted.isEmpty())
+
+        // 7. Control: switch from B (grp_shared) to purely muxed C (NO external audio group) -> clears cleanly!
+        readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/muxed-c.m3u8"))
+        assertFalse(
+            "Switching to purely muxed C MUST clear hasIncompatibleExternalAudio = false",
+            hub.hasIncompatibleExternalAudio
+        )
+        readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/seg-c-30.ts"))
+        assertEquals(1, emitted.size)
+        assertEquals(30L, emitted.single().sequenceNumber)
+        assertEquals("MUXED_C30", String(flattenTappedSegment(emitted.single())))
+    }
+
+    @Test
+    fun `Round18 Finding2_6 P2-4 Hub tees Media3 QUERYPARAM plus-as-space and chained EXT-X-DEFINE and flags unmatched DEFINE segments`() {
+        val baseUrl = "https://cdn-r18-p24.example.com/live"
+        val queryPlusMedia = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:42
+            #EXT-X-DEFINE:QUERYPARAM="clip"
+            #EXTINF:2.0,
+            {${'$'}clip}.ts
+        """.trimIndent()
+        val chainedMedia = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:42
+            #EXT-X-DEFINE:NAME="prefix",VALUE="file"
+            #EXT-X-DEFINE:NAME="clip",VALUE="{${'$'}prefix}42"
+            #EXTINF:2.0,
+            {${'$'}clip}.ts
+        """.trimIndent()
+
+        val resources = mapOf(
+            "$baseUrl/qplus.m3u8?clip=a+b" to queryPlusMedia.toByteArray(),
+            "$baseUrl/a%20b.ts" to "MEDIA3_SPACE_42".toByteArray(),
+            "$baseUrl/chained.m3u8" to chainedMedia.toByteArray(),
+            "$baseUrl/file42.ts" to "CHAINED_FILE_42".toByteArray(),
+            "$baseUrl/unexpected99.ts" to "UNEXPECTED_99".toByteArray()
+        )
+        val factory = DataSource.Factory {
+            object : DataSource, ResolvedUrlProvider {
+                private var url: String = ""
+                private var data: ByteArray = ByteArray(0)
+                private var pos: Int = 0
+                override val resolvedUrl: String get() = url
+                override fun addTransferListener(transferListener: TransferListener) = Unit
+                override fun getUri(): Uri? = null
+                override fun open(dataSpec: DataSpec): Long {
+                    url = TeeingHlsDataSource.extractDataSpecUrl(dataSpec)
+                    data = resources[url] ?: throw IOException("404: $url")
+                    pos = 0
+                    return data.size.toLong()
+                }
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    val rem = data.size - pos
+                    if (rem <= 0) return C.RESULT_END_OF_INPUT
+                    val n = minOf(length, rem)
+                    System.arraycopy(data, pos, buffer, offset, n)
+                    pos += n
+                    return n
+                }
+                override fun close() {
+                    data = ByteArray(0)
+                    pos = 0
+                }
+            }
+        }
+
+        // Subcase 1: Media3 1.11.1 QUERYPARAM ?clip=a+b fetches a%20b.ts -> tees cleanly with 0 drops!
+        val hub1 = HlsStreamTapHub()
+        val tee1 = TeeingHlsDataSource.Factory(factory, hub1, sourceGeneration = 1L)
+        val emitted1 = ArrayList<HlsTappedSegment>()
+        val drops1 = ArrayList<String>()
+        hub1.attachListener(
+            object : HlsStreamTapListener by NoopHlsTapListener {
+                override fun onMediaSegment(segment: HlsTappedSegment) {
+                    emitted1.add(segment)
+                }
+                override fun onMediaSegmentDropped(
+                    sourceGeneration: Long,
+                    reason: String,
+                    sourceScopeRevision: Long
+                ) {
+                    drops1.add(reason)
+                }
+            },
+            fallbackSourceGeneration = 1L
+        )
+        readFully(tee1.createDataSource(), buildTestDataSpec("$baseUrl/qplus.m3u8?clip=a+b"))
+        assertTrue(hub1.currentScopeUsesDefineVariables)
+        assertFalse(hub1.currentScopeHasUnresolvedPlaylistVariables)
+        readFully(tee1.createDataSource(), buildTestDataSpec("$baseUrl/a%20b.ts"))
+        assertEquals(1, emitted1.size)
+        assertEquals(42L, emitted1.single().sequenceNumber)
+        assertEquals("MEDIA3_SPACE_42", String(flattenTappedSegment(emitted1.single())))
+        assertTrue("Media3 a%20b.ts match MUST NOT emit drops", drops1.isEmpty())
+
+        // Subcase 2: Chained NAME/VALUE (prefix=file, clip={$prefix}42) -> file42.ts tees cleanly,
+        // AND unmatched segment in DEFINE scope emits explicit drop callback (defense-in-depth)!
+        val hub2 = HlsStreamTapHub()
+        val tee2 = TeeingHlsDataSource.Factory(factory, hub2, sourceGeneration = 1L)
+        val emitted2 = ArrayList<HlsTappedSegment>()
+        val drops2 = ArrayList<String>()
+        hub2.attachListener(
+            object : HlsStreamTapListener by NoopHlsTapListener {
+                override fun onMediaSegment(segment: HlsTappedSegment) {
+                    emitted2.add(segment)
+                }
+                override fun onMediaSegmentDropped(
+                    sourceGeneration: Long,
+                    reason: String,
+                    sourceScopeRevision: Long
+                ) {
+                    drops2.add(reason)
+                }
+            },
+            fallbackSourceGeneration = 1L
+        )
+        readFully(tee2.createDataSource(), buildTestDataSpec("$baseUrl/chained.m3u8"))
+        assertTrue(hub2.currentScopeUsesDefineVariables)
+        assertFalse(hub2.currentScopeHasUnresolvedPlaylistVariables)
+        readFully(tee2.createDataSource(), buildTestDataSpec("$baseUrl/file42.ts"))
+        assertEquals(1, emitted2.size)
+        assertEquals(42L, emitted2.single().sequenceNumber)
+        assertEquals("CHAINED_FILE_42", String(flattenTappedSegment(emitted2.single())))
+        assertTrue(drops2.isEmpty())
+
+        // Defense-in-depth: unmatched segment arriving in a #EXT-X-DEFINE scope MUST emit onMediaSegmentDropped
+        readFully(tee2.createDataSource(), buildTestDataSpec("$baseUrl/unexpected99.ts"))
+        assertEquals(1, emitted2.size)
+        assertEquals(1, drops2.size)
+        assertTrue(drops2.single().contains("#EXT-X-DEFINE"))
     }
 
     private object NoopFlvTapListener : FlvStreamTapListener {
