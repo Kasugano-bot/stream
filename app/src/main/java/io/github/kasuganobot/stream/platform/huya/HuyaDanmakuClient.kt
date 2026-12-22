@@ -40,14 +40,16 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
 import okhttp3.EventListener
+import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.RequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okio.BufferedSink
 import okio.ByteString
 import okio.ByteString.Companion.toByteString
 import java.util.concurrent.ConcurrentHashMap
@@ -512,7 +514,8 @@ class HuyaDanmakuClient internal constructor(
                 is PendingWupOutcome.Response -> parseSendMessageWupResponse(
                     decoded = outcome.packet,
                     rawCookie = auth.rawCookie,
-                    authStore = authStore
+                    authStore = authStore,
+                    expectedRequestId = reqId
                 )
             }
         } finally {
@@ -555,6 +558,38 @@ class HuyaDanmakuClient internal constructor(
         private const val HUYA_WS_UA = "webh5&2405291544&websocket"
         private const val WUP_SEND_RESPONSE_TIMEOUT_MS = 6_000L
         private val OCTET_STREAM_MEDIA_TYPE = "application/octet-stream".toMediaType()
+        internal const val UNCERTAIN_ACK_MESSAGE =
+            "弹幕已提交但服务端未返回有效确认，送达状态未知，请勿重复发送"
+
+        private class OneShotByteArrayRequestBody(
+            private val bytes: ByteArray,
+            private val contentType: MediaType
+        ) : RequestBody() {
+            private val consumed = AtomicBoolean(false)
+
+            override fun contentType(): MediaType = contentType
+
+            override fun contentLength(): Long = bytes.size.toLong()
+
+            override fun isOneShot(): Boolean = true
+
+            override fun writeTo(sink: BufferedSink) {
+                if (!consumed.compareAndSet(false, true)) {
+                    throw IOException("One-shot Huya WUP sendMessage body cannot be replayed")
+                }
+                sink.write(bytes)
+            }
+        }
+
+        private fun isCompleteTupFrame(framedBytes: ByteArray): Boolean {
+            if (framedBytes.size <= 4) return false
+            val declaredSize =
+                ((framedBytes[0].toInt() and 0xFF) shl 24) or
+                    ((framedBytes[1].toInt() and 0xFF) shl 16) or
+                    ((framedBytes[2].toInt() and 0xFF) shl 8) or
+                    (framedBytes[3].toInt() and 0xFF)
+            return declaredSize in 5..framedBytes.size
+        }
 
         const val URI_MESSAGE_NOTICE = 1400L
         const val URI_ONLINE_POPULARITY = 8006L
@@ -621,7 +656,8 @@ class HuyaDanmakuClient internal constructor(
             lChannelId: Long,
             lSubChannelId: Long,
             requestId: Int,
-            authStore: PlatformAuthStore?
+            authStore: PlatformAuthStore?,
+            endpoints: List<String> = listOf(HuyaAntiCodeSigner.WUP_URL, HuyaAntiCodeSigner.WUP_BACKUP_URL)
         ): DanmakuSendResult = withContext(Dispatchers.IO) {
             val wupBytes = encodeSendMessageWupBytes(
                 loginUid = auth.loginUid,
@@ -634,14 +670,16 @@ class HuyaDanmakuClient internal constructor(
                 requestId = requestId
             )
             val wupClient = HuyaAntiCodeSigner.wupClientFor(httpClient)
-            val requestBody = wupBytes.toRequestBody(OCTET_STREAM_MEDIA_TYPE)
             var lastError: Throwable? = null
-            for (endpointUrl in listOf(HuyaAntiCodeSigner.WUP_URL, HuyaAntiCodeSigner.WUP_BACKUP_URL)) {
+            for (endpointUrl in endpoints) {
                 currentCoroutineContext().ensureActive()
                 val requestTransmitted = AtomicBoolean(false)
                 val connectFailedBeforeSend = AtomicBoolean(false)
+                val requestBody = OneShotByteArrayRequestBody(wupBytes, OCTET_STREAM_MEDIA_TYPE)
                 val callClient = wupClient.newBuilder()
                     .retryOnConnectionFailure(false)
+                    .followRedirects(false)
+                    .followSslRedirects(false)
                     .eventListener(
                         object : EventListener() {
                             override fun connectStart(
@@ -697,11 +735,15 @@ class HuyaDanmakuClient internal constructor(
                             "Huya WUP sendMessage"
                         )
                     }
+                    if (!isCompleteTupFrame(responseBytes)) {
+                        return@withContext DanmakuSendResult.DeliveryUncertain(UNCERTAIN_ACK_MESSAGE)
+                    }
                     val decoded = HuyaTarsCodec.decodeTupPacket(responseBytes)
                     return@withContext parseSendMessageWupResponse(
                         decoded = decoded,
                         rawCookie = auth.rawCookie,
-                        authStore = authStore
+                        authStore = authStore,
+                        expectedRequestId = requestId
                     )
                 } catch (ce: CancellationException) {
                     throw ce
@@ -716,9 +758,7 @@ class HuyaDanmakuClient internal constructor(
                         lastError = t
                         continue
                     }
-                    return@withContext DanmakuSendResult.DeliveryUncertain(
-                        "弹幕已提交但未收到确认，送达状态未知，请勿重复发送"
-                    )
+                    return@withContext DanmakuSendResult.DeliveryUncertain(UNCERTAIN_ACK_MESSAGE)
                 }
             }
             DanmakuSendResult.NetworkError("发送失败: ${lastError?.message ?: "网络异常"}")
@@ -922,16 +962,113 @@ class HuyaDanmakuClient internal constructor(
                 val outer = HuyaTarsCodec.Reader(data)
                 if (outer.readInt(0, -1) != CMD_WUP_RSP) return null
                 val vData = outer.readBytes(1) ?: return null
-                if (vData.size < 4) return null
+                if (!isCompleteTupFrame(vData)) return null
                 HuyaTarsCodec.decodeTupPacket(vData)
+            }.getOrNull()
+        }
+
+        private fun isTarsIntType(type: Int): Boolean =
+            type == HuyaTarsCodec.TYPE_ZERO_TAG ||
+                type == HuyaTarsCodec.TYPE_BYTE ||
+                type == HuyaTarsCodec.TYPE_SHORT ||
+                type == HuyaTarsCodec.TYPE_INT ||
+                type == HuyaTarsCodec.TYPE_LONG
+
+        private fun isTarsStringType(type: Int): Boolean =
+            type == HuyaTarsCodec.TYPE_ZERO_TAG ||
+                type == HuyaTarsCodec.TYPE_STRING1 ||
+                type == HuyaTarsCodec.TYPE_STRING4
+
+        private fun parseSendMessageTRsp(tRspBytes: ByteArray): Pair<Int, String>? {
+            if (tRspBytes.isEmpty()) return null
+            return runCatching {
+                val outer = HuyaTarsCodec.Reader(tRspBytes)
+                val firstHead = outer.peekHead() ?: return null
+                if (firstHead.tag == 0 && firstHead.type == HuyaTarsCodec.TYPE_STRUCT_BEGIN) {
+                    outer.readHead()
+                    var status = 0
+                    var toast = ""
+                    var foundStructEnd = false
+                    while (outer.hasRemaining()) {
+                        val h = outer.peekHead() ?: return null
+                        if (h.type == HuyaTarsCodec.TYPE_STRUCT_END) {
+                            outer.readHead()
+                            foundStructEnd = true
+                            break
+                        }
+                        when (h.tag) {
+                            0 -> {
+                                if (!isTarsIntType(h.type)) return null
+                                status = outer.readInt(0)
+                            }
+                            1 -> {
+                                if (!isTarsStringType(h.type)) return null
+                                val msg = outer.readString(1).trim()
+                                if (msg.isNotEmpty()) toast = msg
+                            }
+                            2 -> {
+                                if (!isTarsStringType(h.type)) return null
+                                val msg = outer.readString(2).trim()
+                                if (toast.isEmpty() && msg.isNotEmpty()) toast = msg
+                            }
+                            else -> {
+                                val skipped = outer.readHead()
+                                outer.skipField(skipped.type)
+                            }
+                        }
+                    }
+                    if (!foundStructEnd) return null
+                    status to toast
+                } else {
+                    var hasStatusTag = false
+                    var status = 0
+                    var toast = ""
+                    while (outer.hasRemaining()) {
+                        val h = outer.peekHead() ?: return null
+                        if (h.type == HuyaTarsCodec.TYPE_STRUCT_END) {
+                            outer.readHead()
+                            break
+                        }
+                        when (h.tag) {
+                            0 -> {
+                                if (!isTarsIntType(h.type)) return null
+                                status = outer.readInt(0)
+                                hasStatusTag = true
+                            }
+                            1 -> {
+                                if (!isTarsStringType(h.type)) return null
+                                val msg = outer.readString(1).trim()
+                                if (msg.isNotEmpty()) toast = msg
+                            }
+                            2 -> {
+                                if (!isTarsStringType(h.type)) return null
+                                val msg = outer.readString(2).trim()
+                                if (toast.isEmpty() && msg.isNotEmpty()) toast = msg
+                            }
+                            else -> {
+                                val skipped = outer.readHead()
+                                outer.skipField(skipped.type)
+                            }
+                        }
+                    }
+                    if (!hasStatusTag) return null
+                    status to toast
+                }
             }.getOrNull()
         }
 
         internal fun parseSendMessageWupResponse(
             decoded: HuyaTarsCodec.TupDecodedPacket,
             rawCookie: String,
-            authStore: PlatformAuthStore?
+            authStore: PlatformAuthStore?,
+            expectedRequestId: Int? = null
         ): DanmakuSendResult {
+            if (expectedRequestId != null && decoded.requestId != expectedRequestId) {
+                return DanmakuSendResult.DeliveryUncertain(UNCERTAIN_ACK_MESSAGE)
+            }
+            if (decoded.funcName.isNotEmpty() && decoded.funcName != "sendMessage") {
+                return DanmakuSendResult.DeliveryUncertain(UNCERTAIN_ACK_MESSAGE)
+            }
             if (decoded.retCode != 0) {
                 val desc = decoded.resultDesc.trim()
                 return DanmakuSendResult.Rejected(
@@ -940,24 +1077,10 @@ class HuyaDanmakuClient internal constructor(
             }
             val tRspBytes = decoded.attributes["tRsp"]
                 ?: decoded.attributes["SendMessageRsp"]
-                ?: return DanmakuSendResult.Success()
+                ?: return DanmakuSendResult.DeliveryUncertain(UNCERTAIN_ACK_MESSAGE)
 
-            var status = 0
-            var toast = ""
-            runCatching {
-                val parsed = HuyaTarsCodec.Reader(tRspBytes).readStruct(0) { r ->
-                    val st = r.readInt(0, 0)
-                    val msg = r.readString(1, "").ifBlank { r.readString(2, "") }.trim()
-                    st to msg
-                } ?: run {
-                    val r = HuyaTarsCodec.Reader(tRspBytes)
-                    val st = r.readInt(0, 0)
-                    val msg = r.readString(1, "").ifBlank { r.readString(2, "") }.trim()
-                    st to msg
-                }
-                status = parsed.first
-                toast = parsed.second
-            }
+            val (status, toast) = parseSendMessageTRsp(tRspBytes)
+                ?: return DanmakuSendResult.DeliveryUncertain(UNCERTAIN_ACK_MESSAGE)
 
             if (status == 0) {
                 return DanmakuSendResult.Success()

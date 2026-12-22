@@ -981,6 +981,90 @@ class KickUnitTest {
         }
 
     @Test
+    fun `channel endpoint missing livestream key or invalid livestream type is rejected as transient IOException and never cached as OFFLINE`() =
+        runBlocking {
+            val incompleteCalls = AtomicInteger(0)
+            val invalidTypeCalls = AtomicInteger(0)
+            val confirmedOfflineCalls = AtomicInteger(0)
+            var invalidBody = """{"id": 123, "slug": "badtype", "livestream": "offline"}"""
+
+            val mockClient = OkHttpClient.Builder()
+                .addInterceptor(Interceptor { chain ->
+                    val req = chain.request()
+                    when (req.url.encodedPath) {
+                        "/api/v2/channels/xqc" -> {
+                            incompleteCalls.incrementAndGet()
+                            // Exact Codex Round 5 Repro: HTTP 200 with id & slug ONLY (missing "livestream" key!)
+                            jsonResponse(req, """{"id": 123, "slug": "xqc"}""", code = 200)
+                        }
+                        "/api/v2/channels/badtype" -> {
+                            invalidTypeCalls.incrementAndGet()
+                            jsonResponse(req, invalidBody, code = 200)
+                        }
+                        "/api/v2/channels/confirmed_offline" -> {
+                            confirmedOfflineCalls.incrementAndGet()
+                            // Control: explicit "livestream": null per Kick API v2
+                            jsonResponse(req, """{"id": 123, "slug": "confirmed_offline", "livestream": null}""", code = 200)
+                        }
+                        else -> jsonResponse(req, "{}", code = 404)
+                    }
+                })
+                .build()
+
+            val extractor = KickExtractor(httpClient = mockClient, clockMs = { 1_800_000_000_000L })
+
+            // 1) Exact Codex Repro: two consecutive renewals on {"id": 123, "slug": "xqc"} must BOTH throw IOException
+            //    (NEVER RoomUnavailableException(OFFLINE)) and BOTH hit the network (NOT cached!).
+            val firstRenewal = extractor.resolvePlayableStream("xqc")
+            assertTrue(firstRenewal.isFailure)
+            assertFalse(
+                "Missing livestream key must NOT throw RoomUnavailableException(OFFLINE)",
+                firstRenewal.exceptionOrNull() is RoomUnavailableException
+            )
+            assertTrue(
+                "Expected transient IOException, got ${firstRenewal.exceptionOrNull()}",
+                firstRenewal.exceptionOrNull() is IOException
+            )
+
+            val secondRenewal = extractor.resolvePlayableStream("xqc")
+            assertTrue(secondRenewal.isFailure)
+            assertFalse(secondRenewal.exceptionOrNull() is RoomUnavailableException)
+            assertTrue(secondRenewal.exceptionOrNull() is IOException)
+            assertEquals("Incomplete channel JSON must NOT be cached across renewals", 2, incompleteCalls.get())
+
+            val detailAttempt = extractor.getRoomDetail("xqc")
+            assertTrue(detailAttempt.exceptionOrNull() is IOException)
+            assertEquals(3, incompleteCalls.get())
+
+            // 2) Invalid livestream field types/structures must also throw transient IOException and NOT be cached
+            val malformedPayloads = listOf(
+                """{"id": 123, "slug": "badtype", "livestream": "offline"}""",
+                """{"id": 123, "slug": "badtype", "livestream": false}""",
+                """{"id": 123, "slug": "badtype", "livestream": []}""",
+                """{"id": 123, "slug": "badtype", "livestream": {}}""",
+                """{"id": 123, "slug": "badtype", "livestream": {"is_live": "yes", "id": 1}}"""
+            )
+            for ((idx, payload) in malformedPayloads.withIndex()) {
+                invalidBody = payload
+                val res = extractor.resolvePlayableStream("badtype")
+                assertFalse("Malformed payload $payload must NOT be treated as OFFLINE", res.exceptionOrNull() is RoomUnavailableException)
+                assertTrue("Malformed payload $payload must throw IOException, got ${res.exceptionOrNull()}", res.exceptionOrNull() is IOException)
+                assertEquals("Malformed payload must NOT be cached", idx + 1, invalidTypeCalls.get())
+            }
+
+            // 3) Control: explicit {"id": 123, "slug": "confirmed_offline", "livestream": null} -> confirmed OFFLINE!
+            val offlineRes = extractor.resolvePlayableStream("confirmed_offline")
+            assertTrue(offlineRes.isFailure)
+            val offlineEx = offlineRes.exceptionOrNull()
+            assertTrue("Expected RoomUnavailableException, got $offlineEx", offlineEx is RoomUnavailableException)
+            assertEquals(LiveStatus.OFFLINE, (offlineEx as RoomUnavailableException).status)
+
+            val offlineDetail = extractor.getRoomDetail("confirmed_offline").getOrThrow()
+            assertEquals(LiveStatus.OFFLINE, offlineDetail.status)
+            assertEquals(1, confirmedOfflineCalls.get())
+        }
+
+    @Test
     fun `getPopularRooms recognizes top-level empty array and livestreams empty array on page 1 and page 2 even when fallback fails`() =
         runBlocking {
             for (emptyPayload in listOf("[]", """{"livestreams": []}""")) {

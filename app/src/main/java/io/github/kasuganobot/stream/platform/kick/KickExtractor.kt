@@ -28,9 +28,12 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -83,6 +86,8 @@ class KickExtractor(
     )
 
     override val platform: Platform = Platform.KICK
+
+    internal var optionalFallbackTimeoutMs: Long = OPTIONAL_FALLBACK_TIMEOUT_MS
 
     internal val fastHttpClient: Call.Factory = if (httpClient.javaClass === OkHttpClient::class.java) {
         httpClient.newBuilder()
@@ -199,7 +204,7 @@ class KickExtractor(
             }
 
             primaryResult.getOrElse {
-                try {
+                val fetchFallback: suspend () -> List<LiveRoom> = {
                     val fallbackUrl = "${mainBaseUrl.trimEnd('/')}/stream/livestreams/all"
                         .toHttpUrl()
                         .newBuilder()
@@ -210,10 +215,20 @@ class KickExtractor(
                         .toString()
                     val rawFallback = executeGetString(fallbackUrl)
                     parseLivestreamRoomsFromElement(KickJson.parseElement(rawFallback))
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (fallbackErr: Throwable) {
-                    if (primaryValidEmpty) emptyList() else throw fallbackErr
+                }
+                if (primaryValidEmpty) {
+                    withTimeoutOrNull(optionalFallbackTimeoutMs) {
+                        try {
+                            fetchFallback()
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (_: Throwable) {
+                            currentCoroutineContext().ensureActive()
+                            emptyList()
+                        }
+                    } ?: emptyList()
+                } else {
+                    fetchFallback()
                 }
             }
         }
@@ -1036,14 +1051,58 @@ class KickExtractor(
         val hasChannelIdentity =
             parsedObj.str("id").trim().let { it.isNotEmpty() && it != "0" } ||
             parsedObj.str("slug").trim().isNotEmpty() ||
-            parsedObj.obj("user") != null ||
-            "livestream" in parsedObj
+            parsedObj.obj("user") != null
         if (!hasChannelIdentity) {
             val detail = KickJson.firstNonBlank(parsedObj.str("message"), parsedObj.str("msg"))
             throw IOException(
                 if (detail.isNotEmpty()) "Kick 频道详情响应无效 ($slug): $detail"
                 else "Kick 频道详情响应缺少有效频道字段 ($slug)"
             )
+        }
+        if ("livestream" !in parsedObj) {
+            throw IOException("Kick 频道响应缺少直播状态字段 ($slug)")
+        }
+        when (val livestreamElem = parsedObj["livestream"]) {
+            is JsonNull -> Unit // Explicitly offline per Kick API v2
+            is JsonObject -> validateLivestreamObject(livestreamElem, slug)
+            else -> throw IOException("Kick 频道响应缺少直播状态字段 ($slug)")
+        }
+    }
+
+    private fun validateLivestreamObject(livestreamObj: JsonObject, slug: String) {
+        val hasRecognizableField =
+            "is_live" in livestreamObj ||
+            "id" in livestreamObj ||
+            "session_title" in livestreamObj ||
+            "title" in livestreamObj ||
+            "viewer_count" in livestreamObj ||
+            "viewers" in livestreamObj
+        if (!hasRecognizableField) {
+            throw IOException("Kick 频道响应缺少直播状态字段 ($slug)")
+        }
+        if ("is_live" in livestreamObj) {
+            val isLiveElem = livestreamObj["is_live"]
+            val validBoolean = isLiveElem is JsonPrimitive &&
+                !isLiveElem.isString &&
+                isLiveElem.booleanOrNull != null
+            if (!validBoolean) {
+                throw IOException("Kick 频道响应直播状态字段无效 ($slug)")
+            }
+        }
+        if ("id" in livestreamObj) {
+            val idElem = livestreamObj["id"]
+            val validId = idElem is JsonPrimitive && idElem.content.trim().isNotEmpty()
+            if (!validId) {
+                throw IOException("Kick 频道响应直播状态字段无效 ($slug)")
+            }
+        }
+        for (titleKey in listOf("session_title", "title")) {
+            if (titleKey in livestreamObj) {
+                val titleElem = livestreamObj[titleKey]
+                if (titleElem != null && titleElem !is JsonNull && titleElem !is JsonPrimitive) {
+                    throw IOException("Kick 频道响应直播状态字段无效 ($slug)")
+                }
+            }
         }
     }
 
@@ -1208,6 +1267,7 @@ class KickExtractor(
         internal const val FAST_CONNECT_TIMEOUT_MS = 5_000L
         internal const val FAST_READ_TIMEOUT_MS = 8_000L
         internal const val FAST_WRITE_TIMEOUT_MS = 8_000L
+        internal const val OPTIONAL_FALLBACK_TIMEOUT_MS = 1_500L
 
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val pusherCredentialsMutex = Mutex()

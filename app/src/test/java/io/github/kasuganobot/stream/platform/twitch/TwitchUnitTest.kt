@@ -1835,6 +1835,141 @@ class TwitchUnitTest {
         assertEquals("cur_p3_new", withTimeout(2_000L) { page3AfterSeen.await() })
     }
 
+    @Test
+    fun page2StartedDuringInFlightPage1RefreshReadsOldCursorWithOldGenerationTokenAndCannotPoisonNewGeneration() =
+        runBlocking {
+            fun streamPageJson(login: String, cursor: String, hasNextPage: Boolean): String = """
+                {
+                  "data": {
+                    "streams": {
+                      "pageInfo": { "hasNextPage": $hasNextPage },
+                      "edges": [
+                        {
+                          "cursor": "$cursor",
+                          "node": {
+                            "id": "id_$login",
+                            "title": "Stream $login",
+                            "type": "live",
+                            "viewersCount": 1000,
+                            "previewImageURL": "https://static-cdn.jtvnw.net/$login.jpg",
+                            "broadcaster": { "id": "b_$login", "login": "$login", "displayName": "$login", "profileImageURL": "" },
+                            "game": { "id": "1", "slug": "just-chatting", "name": "Just Chatting", "displayName": "Just Chatting" }
+                          }
+                        }
+                      ]
+                    }
+                  }
+                }
+            """.trimIndent()
+
+            // Exact Codex Round 5 Repro (both without new Page 2 fetched yet, AND with new Page 2 fetched):
+            // Gen 1 populated -> start Page 1 refresh and pause mid-flight -> start Page 2 during that window
+            // (reads Gen 1 cursor) and pause -> release Page 1 refresh (commits Gen 2) -> release old Page 2
+            // returning hasNextPage=false -> must NOT write END_SENTINEL into Gen 2!
+            for (fetchNewPage2BeforeReleasingOld in listOf(false, true)) {
+                val page1Calls = AtomicInteger(0)
+                val gen1Page2Calls = AtomicInteger(0)
+                val refreshPage1Entered = CountDownLatch(1)
+                val releaseRefreshPage1 = CountDownLatch(1)
+                val overlappedOldPage2Entered = CountDownLatch(1)
+                val releaseOverlappedOldPage2 = CountDownLatch(1)
+                val page3AfterSeen = CompletableDeferred<String>()
+
+                val client = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val req = chain.request()
+                        val bodyObj = json.parseToJsonElement(readBody(req)).jsonObject
+                        val afterElem = bodyObj["variables"]!!.jsonObject["after"]
+                        val afterCursor =
+                            if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+
+                        when (afterCursor) {
+                            null -> {
+                                val callNo = page1Calls.incrementAndGet()
+                                if (callNo == 1) {
+                                    jsonResponse(req, streamPageJson("gen1_p1", "cur_p2_gen1", hasNextPage = true))
+                                } else {
+                                    // Pause Page 1 refresh mid-flight!
+                                    refreshPage1Entered.countDown()
+                                    assertTrue(
+                                        "Timed out waiting to release Page 1 refresh",
+                                        releaseRefreshPage1.await(5, TimeUnit.SECONDS)
+                                    )
+                                    jsonResponse(req, streamPageJson("gen2_p1", "cur_p2_gen2", hasNextPage = true))
+                                }
+                            }
+                            "cur_p2_gen1" -> {
+                                val callNo = gen1Page2Calls.incrementAndGet()
+                                if (callNo == 1) {
+                                    jsonResponse(req, streamPageJson("gen1_p2", "cur_p3_gen1", hasNextPage = true))
+                                } else {
+                                    // Started while Page 1 refresh was paused mid-flight!
+                                    overlappedOldPage2Entered.countDown()
+                                    assertTrue(
+                                        "Timed out waiting to release overlapped Page 2",
+                                        releaseOverlappedOldPage2.await(5, TimeUnit.SECONDS)
+                                    )
+                                    jsonResponse(req, streamPageJson("stale_gen1_p2", "cur_end_gen1", hasNextPage = false))
+                                }
+                            }
+                            "cur_p2_gen2" -> {
+                                jsonResponse(req, streamPageJson("gen2_p2", "cur_p3_gen2", hasNextPage = true))
+                            }
+                            "cur_p3_gen2" -> {
+                                page3AfterSeen.complete(afterCursor)
+                                jsonResponse(req, streamPageJson("gen2_p3", "cur_p4_gen2", hasNextPage = true))
+                            }
+                            else -> error("Unexpected cursor: $afterCursor")
+                        }
+                    })
+                    .build()
+
+                val extractor = TwitchExtractor(httpClient = client)
+
+                // 1) Populate Gen 1 (Page 1 + Page 2)
+                assertEquals(listOf("gen1_p1"), extractor.getPopularRooms(1).getOrThrow().map { it.roomId })
+                assertEquals(listOf("gen1_p2"), extractor.getPopularRooms(2).getOrThrow().map { it.roomId })
+
+                // 2) Start Page 1 refresh and pause mid-flight
+                val refreshP1Deferred = async(Dispatchers.IO) { extractor.getPopularRooms(1) }
+                assertTrue("Page 1 refresh never reached network", refreshPage1Entered.await(3, TimeUnit.SECONDS))
+
+                // 3) While Page 1 refresh is paused mid-flight, start Page 2 -> reads Gen 1 cursor (cur_p2_gen1)
+                val overlappedOldP2Deferred = async(Dispatchers.IO) { extractor.getPopularRooms(2) }
+                assertTrue("Overlapped Page 2 never reached network", overlappedOldPage2Entered.await(3, TimeUnit.SECONDS))
+
+                // 4) Release Page 1 refresh -> commits Gen 2 (cur_p2_gen2)
+                releaseRefreshPage1.countDown()
+                assertEquals(
+                    listOf("gen2_p1"),
+                    withTimeout(3_000L) { refreshP1Deferred.await().getOrThrow() }.map { it.roomId }
+                )
+
+                if (fetchNewPage2BeforeReleasingOld) {
+                    assertEquals(listOf("gen2_p2"), extractor.getPopularRooms(2).getOrThrow().map { it.roomId })
+                }
+
+                // 5) Release overlapped old Page 2 returning hasNextPage=false -> MUST be rejected!
+                releaseOverlappedOldPage2.countDown()
+                assertEquals(
+                    listOf("stale_gen1_p2"),
+                    withTimeout(3_000L) { overlappedOldP2Deferred.await().getOrThrow() }.map { it.roomId }
+                )
+
+                assertTrue(
+                    "Overlapped old Page 2 must NOT poison Gen 2 with END_SENTINEL (fetchNewPage2=$fetchNewPage2BeforeReleasingOld)",
+                    extractor.supportsPopularPage(3)
+                )
+
+                if (!fetchNewPage2BeforeReleasingOld) {
+                    assertEquals(listOf("gen2_p2"), extractor.getPopularRooms(2).getOrThrow().map { it.roomId })
+                }
+                val page3 = extractor.getPopularRooms(3).getOrThrow()
+                assertEquals(listOf("gen2_p3"), page3.map { it.roomId })
+                assertEquals("cur_p3_gen2", withTimeout(2_000L) { page3AfterSeen.await() })
+            }
+        }
+
     // -------------------------------------------------------------------------
     // Local HTTP & RFC 6455 WebSocket Test Helpers
     // -------------------------------------------------------------------------

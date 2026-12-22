@@ -29,9 +29,12 @@ import io.github.kasuganobot.stream.core.platform.RoomUnavailableException
 import io.github.kasuganobot.stream.core.text.LiveTextUtils
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -73,6 +76,8 @@ class DouyinExtractor internal constructor(
     )
 
     override val platform: Platform = Platform.DOUYIN
+
+    internal var optionalFallbackTimeoutMs: Long = OPTIONAL_FALLBACK_TIMEOUT_MS
 
     internal val qrLoginClient: DouyinQrLoginClient = DouyinQrLoginClient(
         httpClient = httpClient,
@@ -202,12 +207,19 @@ class DouyinExtractor internal constructor(
         }
 
         // Fast popular fallback on page 1: /webcast/feed/
-        try {
+        if (primarySucceeded) {
+            withTimeoutOrNull(optionalFallbackTimeoutMs) {
+                try {
+                    fetchFeedFallbackRooms()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    currentCoroutineContext().ensureActive()
+                    emptyList()
+                }
+            } ?: emptyList()
+        } else {
             fetchFeedFallbackRooms()
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (fallbackErr: Throwable) {
-            if (primarySucceeded) emptyList() else throw fallbackErr
         }
     }
 
@@ -992,6 +1004,7 @@ class DouyinExtractor internal constructor(
 
         private const val CATEGORIES_TTL_MS = 30 * 60 * 1_000L
         private const val SNAPSHOT_CACHE_TTL_MS = 3_500L
+        internal const val OPTIONAL_FALLBACK_TIMEOUT_MS = 1_500L
         private const val MAX_CACHED_SNAPSHOTS = 24
         private const val PARTITION_PAGE_SIZE = 15
         private const val SEARCH_PAGE_SIZE = 10
