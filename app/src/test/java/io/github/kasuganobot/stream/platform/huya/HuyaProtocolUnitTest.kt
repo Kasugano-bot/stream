@@ -9,6 +9,7 @@ import io.github.kasuganobot.stream.core.model.StreamFormat
 import io.github.kasuganobot.stream.core.model.StreamQuality
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
+import io.github.kasuganobot.stream.core.platform.RoomUnavailableException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -1390,5 +1391,39 @@ class HuyaProtocolUnitTest {
         )
         assertEquals(1, primaryHits.get())
         assertEquals("Zombie fallback POST to snmhuya.yst.aisee.tv must never fire", 0, backupHits.get())
+    }
+
+    @Test
+    fun extractor_resolvePlayableStreamThrowsRoomUnavailableOfflineWhenConfirmedOffline() = runBlocking {
+        val offlineProfileJson = """
+            {
+              "status": 200,
+              "data": {
+                "liveStatus": "OFF",
+                "realLiveStatus": "OFF",
+                "profileInfo": {"uid": 1867489698, "nick": "已下播主播", "profileRoom": 777001},
+                "liveData": {"profileRoom": 777001, "introduction": "休息中"},
+                "stream": {"baseSteamInfoList": []}
+              }
+            }
+        """.trimIndent()
+        val mockClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(offlineProfileJson.toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+
+        val extractor = HuyaExtractor(httpClient = mockClient)
+        val result = extractor.resolvePlayableStream("777001")
+        assertTrue(result.isFailure)
+        val ex = result.exceptionOrNull() as? RoomUnavailableException
+        assertNotNull("Expected RoomUnavailableException on confirmed offline room", ex)
+        assertEquals(LiveStatus.OFFLINE, ex!!.status)
     }
 }

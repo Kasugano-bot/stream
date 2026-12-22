@@ -1283,6 +1283,106 @@ class TwitchUnitTest {
         assertEquals("Cancelled coroutine must not retry embed or PersistedQuery", 1, totalAttempts.get())
     }
 
+    @Test
+    fun popularAndCategoryRooms_coldPageJumpPastMultipleCachedPagesDoesNotThrowCmeAndResumesFromHighestCursor() =
+        runBlocking {
+            val observedPopularCursors = CopyOnWriteArrayList<String>()
+            val observedCategoryCursors = CopyOnWriteArrayList<String>()
+
+            fun streamPageJson(pageTag: String, nextCursor: String?, hasNextPage: Boolean): String = """
+                {
+                  "pageInfo": { "hasNextPage": $hasNextPage },
+                  "edges": [
+                    {
+                      "cursor": "${nextCursor ?: ""}",
+                      "node": {
+                        "id": "id_$pageTag",
+                        "title": "Stream $pageTag",
+                        "type": "live",
+                        "viewersCount": 1000,
+                        "previewImageURL": "https://static-cdn.jtvnw.net/previews-ttv/$pageTag-640x360.jpg",
+                        "broadcaster": { "id": "b_$pageTag", "login": "streamer_$pageTag", "displayName": "Streamer $pageTag", "profileImageURL": "" },
+                        "game": { "id": "21779", "slug": "league-of-legends", "name": "League of Legends", "displayName": "英雄联盟" }
+                      }
+                    }
+                  ]
+                }
+            """.trimIndent()
+
+            fun cursorToPageIndex(after: String?): Int = when (after) {
+                null -> 1
+                "cur_p1" -> 2
+                "cur_p2" -> 3
+                "cur_p3" -> 4
+                "cur_p4" -> 5
+                else -> error("Unexpected cursor: $after")
+            }
+
+            val client = OkHttpClient.Builder()
+                .addInterceptor(Interceptor { chain ->
+                    val req = chain.request()
+                    val bodyObj = json.parseToJsonElement(readBody(req)).jsonObject
+                    val query = (bodyObj["query"] as? JsonPrimitive)?.content.orEmpty()
+                    val vars = bodyObj["variables"]!!.jsonObject
+                    val after = (vars["after"] as? JsonPrimitive)?.takeUnless { it is JsonNull }?.content
+                    val idx = cursorToPageIndex(after)
+                    val nextCursor = if (idx < 5) "cur_p$idx" else null
+                    val hasNext = idx < 5
+
+                    when {
+                        query.contains("PopularStreams") -> {
+                            observedPopularCursors.add(after ?: "NULL")
+                            jsonResponse(req, """{"data":{"streams":${streamPageJson("pop_$idx", nextCursor, hasNext)}}}""")
+                        }
+                        query.contains("CategoryStreams") -> {
+                            observedCategoryCursors.add(after ?: "NULL")
+                            jsonResponse(
+                                req,
+                                """{"data":{"game":{"id":"21779","slug":"league-of-legends","displayName":"英雄联盟","streams":${streamPageJson("cat_$idx", nextCursor, hasNext)}}}}"""
+                            )
+                        }
+                        else -> error("Unexpected query: $query")
+                    }
+                })
+                .build()
+
+            val extractor = TwitchExtractor(httpClient = client)
+
+            // Populate pages 1 and 2 so nextCursorByTargetPage has >= 2 entries ({2 -> cur_p1, 3 -> cur_p2})
+            assertEquals(listOf("streamer_pop_1"), extractor.getPopularRooms(1).getOrThrow().map { it.roomId })
+            assertEquals(listOf("streamer_pop_2"), extractor.getPopularRooms(2).getOrThrow().map { it.roomId })
+            observedPopularCursors.clear()
+
+            // Jump directly to page 4 -> must NOT throw ConcurrentModificationException and must resume from page 3 (cur_p2)!
+            val page4 = extractor.getPopularRooms(4).getOrThrow()
+            assertEquals(listOf("streamer_pop_4"), page4.map { it.roomId })
+            assertEquals(
+                "Cold-walk must resume from highest cached cursor below page 4 (cur_p2) without re-fetching pages 1 & 2",
+                listOf("cur_p2", "cur_p3"),
+                observedPopularCursors.toList()
+            )
+
+            // Fresh cache with pages 1 & 2 populated, jump directly to page 5
+            extractor.clearMemoryCaches()
+            assertEquals(listOf("streamer_pop_1"), extractor.getPopularRooms(1).getOrThrow().map { it.roomId })
+            assertEquals(listOf("streamer_pop_2"), extractor.getPopularRooms(2).getOrThrow().map { it.roomId })
+            observedPopularCursors.clear()
+
+            val page5 = extractor.getPopularRooms(5).getOrThrow()
+            assertEquals(listOf("streamer_pop_5"), page5.map { it.roomId })
+            assertEquals(listOf("cur_p2", "cur_p3", "cur_p4"), observedPopularCursors.toList())
+
+            // Same non-CME cold-walk verification for category rooms
+            val category = LiveCategory(Platform.TWITCH, "league-of-legends", "twitch_top", "英雄联盟")
+            assertEquals(listOf("streamer_cat_1"), extractor.getCategoryRooms(category, 1).getOrThrow().map { it.roomId })
+            assertEquals(listOf("streamer_cat_2"), extractor.getCategoryRooms(category, 2).getOrThrow().map { it.roomId })
+            observedCategoryCursors.clear()
+
+            val catPage4 = extractor.getCategoryRooms(category, 4).getOrThrow()
+            assertEquals(listOf("streamer_cat_4"), catPage4.map { it.roomId })
+            assertEquals(listOf("cur_p2", "cur_p3"), observedCategoryCursors.toList())
+        }
+
     // -------------------------------------------------------------------------
     // Local HTTP & RFC 6455 WebSocket Test Helpers
     // -------------------------------------------------------------------------

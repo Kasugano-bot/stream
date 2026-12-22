@@ -59,7 +59,8 @@ class HuyaDanmakuClient internal constructor(
     private val heartbeatIntervalMs: Long = DEFAULT_HEARTBEAT_INTERVAL_MS,
     private val baseReconnectDelayMs: Long = DEFAULT_RECONNECT_BASE_DELAY_MS,
     private val roomResolver: (suspend (String) -> HuyaExtractor.HuyaRoomSnapshot)? = null,
-    private val authStore: PlatformAuthStore? = null
+    private val authStore: PlatformAuthStore? = null,
+    private val sendAckTimeoutMs: Long = WUP_SEND_RESPONSE_TIMEOUT_MS
 ) : DanmakuSendCapableClient {
 
     constructor(
@@ -94,20 +95,42 @@ class HuyaDanmakuClient internal constructor(
     private var heartbeatJob: Job? = null
     private var reconnectJob: Job? = null
     private var reconnectAttempt: Int = 0
-    private val pendingWupRequests = ConcurrentHashMap<Int, CompletableDeferred<HuyaTarsCodec.TupDecodedPacket>>()
+    private sealed interface PendingWupOutcome {
+        data class Response(val packet: HuyaTarsCodec.TupDecodedPacket) : PendingWupOutcome
+        data class Disconnected(val reason: String) : PendingWupOutcome
+    }
+
+    private val pendingWupRequests = ConcurrentHashMap<Int, CompletableDeferred<PendingWupOutcome>>()
     private val wupRequestIdGenerator = AtomicInteger(100)
 
-    private fun failPendingWupRequests() {
+    private fun drainPendingWupRequestsLocked(): List<CompletableDeferred<PendingWupOutcome>> {
+        if (pendingWupRequests.isEmpty()) return emptyList()
+        val drained = ArrayList<CompletableDeferred<PendingWupOutcome>>(pendingWupRequests.size)
         val iterator = pendingWupRequests.entries.iterator()
         while (iterator.hasNext()) {
             val entry = iterator.next()
             iterator.remove()
-            entry.value.cancel()
+            drained.add(entry.value)
+        }
+        return drained
+    }
+
+    private fun completePendingWupAsDisconnected(
+        drained: List<CompletableDeferred<PendingWupOutcome>>,
+        reason: String
+    ) {
+        if (drained.isEmpty()) return
+        val outcome = PendingWupOutcome.Disconnected(reason)
+        for (deferred in drained) {
+            deferred.complete(outcome)
         }
     }
 
     internal val isScopeActiveForTest: Boolean
         get() = synchronized(lock) { scope?.isActive == true }
+
+    internal val pendingWupRequestCountForTest: Int
+        get() = pendingWupRequests.size
 
     override fun connect() {
         synchronized(lock) {
@@ -123,6 +146,7 @@ class HuyaDanmakuClient internal constructor(
         val wasRunning: Boolean
         val socketToClose: WebSocket?
         val oldScope: CoroutineScope?
+        val drainedPending: List<CompletableDeferred<PendingWupOutcome>>
         synchronized(lock) {
             wasRunning = running.getAndSet(false)
             connectJob?.cancel()
@@ -137,8 +161,9 @@ class HuyaDanmakuClient internal constructor(
             activeWebSocket = null
             oldScope = scope
             scope = null
+            drainedPending = drainPendingWupRequestsLocked()
         }
-        failPendingWupRequests()
+        completePendingWupAsDisconnected(drainedPending, "虎牙弹幕连接已主动关闭")
         try {
             socketToClose?.close(1000, "Client disconnect")
         } catch (_: Throwable) {
@@ -275,12 +300,14 @@ class HuyaDanmakuClient internal constructor(
                     webSocket.close(1000, "Stale socket")
                     return
                 }
-                synchronized(lock) {
-                    activeSubIds = ids
-                }
                 liveLaunchCmd?.let { webSocket.send(it) }
                 webSocket.send(userInfoReg)
                 webSocket.send(groupTopicReg)
+                synchronized(lock) {
+                    if (running.get() && webSocket === activeWebSocket) {
+                        activeSubIds = ids
+                    }
+                }
                 _events.tryEmit(DanmakuEvent.Connected)
                 if (ids.initialPopularity > 0L) {
                     _events.tryEmit(DanmakuEvent.Popularity(ids.initialPopularity))
@@ -295,7 +322,8 @@ class HuyaDanmakuClient internal constructor(
                 if (!isCurrent) return
                 val rawBytes = bytes.toByteArray()
                 decodeWupResponseFrame(rawBytes)?.let { decoded ->
-                    pendingWupRequests.remove(decoded.requestId)?.complete(decoded)
+                    pendingWupRequests.remove(decoded.requestId)
+                        ?.complete(PendingWupOutcome.Response(decoded))
                     return
                 }
                 val parsedEvents = decodeIncomingFrame(rawBytes)
@@ -312,16 +340,19 @@ class HuyaDanmakuClient internal constructor(
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                val drainedPending: List<CompletableDeferred<PendingWupOutcome>>
                 val shouldReconnect = synchronized(lock) {
                     val isCurrent = (webSocket === activeWebSocket) || (activeWebSocket == null && activeListener === this)
                     if (!isCurrent) return
                     activeWebSocket = null
                     activeListener = null
+                    activeSubIds = null
                     heartbeatJob?.cancel()
                     heartbeatJob = null
+                    drainedPending = drainPendingWupRequestsLocked()
                     running.get()
                 }
-                failPendingWupRequests()
+                completePendingWupAsDisconnected(drainedPending, "虎牙弹幕连接已关闭 ($code)")
                 if (shouldReconnect) {
                     _events.tryEmit(DanmakuEvent.Disconnected)
                     scheduleReconnect()
@@ -329,16 +360,22 @@ class HuyaDanmakuClient internal constructor(
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                val drainedPending: List<CompletableDeferred<PendingWupOutcome>>
                 val shouldReconnect = synchronized(lock) {
                     val isCurrent = (webSocket === activeWebSocket) || (activeWebSocket == null && activeListener === this)
                     if (!isCurrent) return
                     activeWebSocket = null
                     activeListener = null
+                    activeSubIds = null
                     heartbeatJob?.cancel()
                     heartbeatJob = null
+                    drainedPending = drainPendingWupRequestsLocked()
                     running.get()
                 }
-                failPendingWupRequests()
+                completePendingWupAsDisconnected(
+                    drainedPending,
+                    "虎牙弹幕连接异常: ${t.message ?: t::class.simpleName}"
+                )
                 if (shouldReconnect) {
                     _events.tryEmit(
                         DanmakuEvent.Error("虎牙弹幕连接异常: ${t.message ?: t::class.simpleName}")
@@ -348,11 +385,14 @@ class HuyaDanmakuClient internal constructor(
             }
         }
 
+        val stalePending: List<CompletableDeferred<PendingWupOutcome>>
         synchronized(lock) {
             if (!running.get() || scope == null) return
             val oldWs = activeWebSocket
             activeWebSocket = null
+            activeSubIds = null
             activeListener = listener
+            stalePending = if (oldWs != null) drainPendingWupRequestsLocked() else emptyList()
             oldWs?.cancel()
             val ws = httpClient.newWebSocket(request, listener)
             if (running.get() && activeListener === listener) {
@@ -361,6 +401,7 @@ class HuyaDanmakuClient internal constructor(
                 ws.cancel()
             }
         }
+        completePendingWupAsDisconnected(stalePending, "虎牙弹幕连接已重置")
     }
 
     private fun startHeartbeat(webSocket: WebSocket) {
@@ -409,12 +450,25 @@ class HuyaDanmakuClient internal constructor(
             is PreparedSendMessageAuth.Ready -> prep
         }
 
-        val (ws, ids) = synchronized(lock) { activeWebSocket to activeSubIds }
+        val reqId = wupRequestIdGenerator.incrementAndGet()
+        val deferred = CompletableDeferred<PendingWupOutcome>()
+        val (ws, ids) = synchronized(lock) {
+            val currentWs = activeWebSocket
+            val currentIds = activeSubIds
+            if (currentWs == null || currentIds == null) {
+                null to null
+            } else {
+                pendingWupRequests[reqId] = deferred
+                currentWs to currentIds
+            }
+        }
         if (ws == null || ids == null) {
-            return DanmakuSendResult.NetworkError("虎牙弹幕通道尚未连接，请稍后重试")
+            return DanmakuSendResult.NetworkError(
+                message = "虎牙弹幕通道尚未连接，请稍后重试",
+                canFallbackHttp = true
+            )
         }
 
-        val reqId = wupRequestIdGenerator.incrementAndGet()
         val frameBytes = encodeSendMessageWsCommand(
             loginUid = auth.loginUid,
             guid = auth.guid,
@@ -426,34 +480,33 @@ class HuyaDanmakuClient internal constructor(
             requestId = reqId
         )
 
-        val deferred = CompletableDeferred<HuyaTarsCodec.TupDecodedPacket>()
-        pendingWupRequests[reqId] = deferred
         return try {
             val enqueued = ws.send(frameBytes.toByteString())
             if (!enqueued) {
-                pendingWupRequests.remove(reqId)
-                return DanmakuSendResult.NetworkError("虎牙弹幕连接已断开，请稍后重试")
+                pendingWupRequests.remove(reqId, deferred)
+                return DanmakuSendResult.NetworkError(
+                    message = "虎牙弹幕连接已断开，请稍后重试",
+                    canFallbackHttp = true
+                )
             }
-            val response = withTimeoutOrNull(WUP_SEND_RESPONSE_TIMEOUT_MS) {
+            val outcome = withTimeoutOrNull(sendAckTimeoutMs) {
                 deferred.await()
             }
-            if (response == null) {
-                DanmakuSendResult.NetworkError("虎牙弹幕发送超时，请稍后确认")
-            } else {
-                parseSendMessageWupResponse(
-                    decoded = response,
+            when (outcome) {
+                null -> DanmakuSendResult.DeliveryUncertain(
+                    "弹幕已发出但等待确认超时，送达状态未知，请勿重复发送"
+                )
+                is PendingWupOutcome.Disconnected -> DanmakuSendResult.DeliveryUncertain(
+                    "弹幕已发出但连接中断，送达状态未知，请勿重复发送"
+                )
+                is PendingWupOutcome.Response -> parseSendMessageWupResponse(
+                    decoded = outcome.packet,
                     rawCookie = auth.rawCookie,
                     authStore = authStore
                 )
             }
-        } catch (ce: CancellationException) {
-            if (!running.get()) {
-                DanmakuSendResult.NetworkError("虎牙弹幕连接已关闭")
-            } else {
-                throw ce
-            }
         } finally {
-            pendingWupRequests.remove(reqId)
+            pendingWupRequests.remove(reqId, deferred)
         }
     }
 

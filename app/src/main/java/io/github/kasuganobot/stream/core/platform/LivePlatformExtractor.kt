@@ -11,6 +11,7 @@ import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.PlatformAuthHealth
 import io.github.kasuganobot.stream.core.model.PlatformAuthStatus
 import io.github.kasuganobot.stream.core.model.PlayableStream
+import java.io.IOException
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
@@ -28,9 +29,10 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 
 /** A valid response has no playable item and explicitly reports an offline or replay room. */
-internal class RoomUnavailableException(val status: LiveStatus) : IllegalStateException(
-    if (status == LiveStatus.REPLAY) "当前轮播暂无可播放地址" else "主播当前未开播"
-) {
+internal class RoomUnavailableException(
+    val status: LiveStatus,
+    message: String = if (status == LiveStatus.REPLAY) "当前轮播暂无可播放地址" else "主播当前未开播"
+) : IllegalStateException(message) {
     init { require(status != LiveStatus.LIVE) }
 }
 
@@ -265,30 +267,79 @@ class LivePlatformRegistry(
         extractorMap.values.forEach { it.clearMemoryCaches() }
     }
 
+    private sealed interface PlatformQueryOutcome {
+        data class Success(val platform: Platform, val rooms: List<LiveRoom>) : PlatformQueryOutcome
+        data class Failure(val platform: Platform, val error: Throwable) : PlatformQueryOutcome
+    }
+
+    private suspend fun queryPlatformBounded(
+        extractor: LivePlatformExtractor,
+        timeoutLabel: String,
+        block: suspend (LivePlatformExtractor) -> Result<List<LiveRoom>>
+    ): PlatformQueryOutcome = try {
+        val result = withTimeout(CROSS_PLATFORM_QUERY_TIMEOUT_MS) {
+            block(extractor)
+        }
+        result.fold(
+            onSuccess = { rooms -> PlatformQueryOutcome.Success(extractor.platform, rooms) },
+            onFailure = { err ->
+                coroutineContext.ensureActive()
+                if (err is CancellationException) throw err
+                PlatformQueryOutcome.Failure(extractor.platform, err)
+            }
+        )
+    } catch (tce: TimeoutCancellationException) {
+        coroutineContext.ensureActive()
+        PlatformQueryOutcome.Failure(
+            extractor.platform,
+            IOException("${extractor.platform.displayName} $timeoutLabel", tce)
+        )
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (e: Exception) {
+        coroutineContext.ensureActive()
+        PlatformQueryOutcome.Failure(extractor.platform, e)
+    }
+
     /**
      * Interleaved cross-platform trending feed ("全平台精选") combining all registered platforms in parallel,
      * bounded per-platform by a 6-second timeout so unreachable domestic/overseas platforms never stall the feed.
+     *
+     * Throws [IOException] when registered platforms exist and every single platform fails or times out,
+     * while returning partial results whenever at least one platform succeeds (including legitimate empty pages).
      */
     suspend fun getAggregatedPopularRooms(page: Int = 1): List<LiveRoom> = coroutineScope {
-        val perPlatform = all().map { extractor ->
+        val extractors = all()
+        if (extractors.isEmpty()) return@coroutineScope emptyList()
+
+        val outcomes = extractors.map { extractor ->
             async {
-                try {
-                    withTimeoutOrNull(CROSS_PLATFORM_QUERY_TIMEOUT_MS) {
-                        extractor.getPopularRooms(page).getOrDefault(emptyList())
-                    } ?: emptyList()
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (_: Exception) {
-                    emptyList()
-                }
+                queryPlatformBounded(extractor, "热门直播加载超时") { it.getPopularRooms(page) }
             }
         }.awaitAll()
 
-        val maxLen = perPlatform.maxOfOrNull { it.size } ?: 0
+        val succeededLists = ArrayList<List<LiveRoom>>(outcomes.size)
+        var firstFailure: Throwable? = null
+        for (outcome in outcomes) {
+            when (outcome) {
+                is PlatformQueryOutcome.Success -> succeededLists.add(outcome.rooms)
+                is PlatformQueryOutcome.Failure -> if (firstFailure == null) firstFailure = outcome.error
+            }
+        }
+
+        if (succeededLists.isEmpty()) {
+            val detail = firstFailure?.message?.takeIf { it.isNotBlank() }
+            throw IOException(
+                detail?.let { "全平台热门直播加载失败：$it" } ?: "全平台热门直播加载失败，请检查网络连接",
+                firstFailure
+            )
+        }
+
+        val maxLen = succeededLists.maxOfOrNull { it.size } ?: 0
         val seen = HashSet<String>()
         buildList {
             for (i in 0 until maxLen) {
-                for (list in perPlatform) {
+                for (list in succeededLists) {
                     if (i < list.size) {
                         val room = list[i]
                         if (seen.add(room.uniqueKey)) {
@@ -302,23 +353,46 @@ class LivePlatformRegistry(
 
     /**
      * Parallel cross-platform search returning unified results bounded by a 6-second per-platform timeout.
+     *
+     * Throws [IOException] when registered platforms exist and every single platform fails or times out,
+     * while returning partial results whenever at least one platform succeeds.
      */
     suspend fun searchAllPlatforms(keyword: String, page: Int = 1): Map<Platform, List<LiveRoom>> =
         coroutineScope {
-            all().map { extractor ->
+            val extractors = all()
+            if (extractors.isEmpty()) return@coroutineScope emptyMap()
+
+            val outcomes = extractors.map { extractor ->
                 async {
-                    val rooms = try {
-                        withTimeoutOrNull(CROSS_PLATFORM_QUERY_TIMEOUT_MS) {
-                            extractor.searchRooms(keyword, page).getOrDefault(emptyList())
-                        } ?: emptyList()
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (_: Exception) {
-                        emptyList()
-                    }
-                    extractor.platform to rooms
+                    queryPlatformBounded(extractor, "搜索请求超时") { it.searchRooms(keyword, page) }
                 }
-            }.awaitAll().toMap()
+            }.awaitAll()
+
+            var succeededCount = 0
+            var firstFailure: Throwable? = null
+            val resultMap = LinkedHashMap<Platform, List<LiveRoom>>(outcomes.size)
+            for (outcome in outcomes) {
+                when (outcome) {
+                    is PlatformQueryOutcome.Success -> {
+                        succeededCount++
+                        resultMap[outcome.platform] = outcome.rooms
+                    }
+                    is PlatformQueryOutcome.Failure -> {
+                        if (firstFailure == null) firstFailure = outcome.error
+                        resultMap[outcome.platform] = emptyList()
+                    }
+                }
+            }
+
+            if (succeededCount == 0) {
+                val detail = firstFailure?.message?.takeIf { it.isNotBlank() }
+                throw IOException(
+                    detail?.let { "全平台搜索失败：$it" } ?: "全平台搜索失败，请检查网络连接",
+                    firstFailure
+                )
+            }
+
+            resultMap
         }
 
     /**

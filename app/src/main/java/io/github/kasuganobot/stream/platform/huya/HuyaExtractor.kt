@@ -26,6 +26,7 @@ import io.github.kasuganobot.stream.core.platform.PlatformSessionCheckResult
 import io.github.kasuganobot.stream.core.platform.QrLoginCapable
 import io.github.kasuganobot.stream.core.platform.QrLoginSession
 import io.github.kasuganobot.stream.core.platform.QrPollStatus
+import io.github.kasuganobot.stream.core.platform.RoomUnavailableException
 import io.github.kasuganobot.stream.core.text.LiveTextUtils
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
@@ -285,7 +286,13 @@ class HuyaExtractor internal constructor(
                 preferredQualityId = preferredQualityId
             )
         }
-        if (candidates.isEmpty() || snapshot.room.status == LiveStatus.OFFLINE) {
+        if (snapshot.room.status == LiveStatus.OFFLINE) {
+            throw RoomUnavailableException(
+                LiveStatus.OFFLINE,
+                "虎牙直播间当前未开播 (${snapshot.room.roomId})"
+            )
+        }
+        if (candidates.isEmpty()) {
             throw IllegalStateException("虎牙直播间当前未开播 (${snapshot.room.roomId})")
         }
 
@@ -721,7 +728,10 @@ class HuyaExtractor internal constructor(
             )
         }
 
-        throw IllegalStateException("虎牙直播间当前未开播 (${snapshot.room.roomId})")
+        throw RoomUnavailableException(
+            LiveStatus.REPLAY,
+            "虎牙直播间当前未开播 (${snapshot.room.roomId})"
+        )
     }
 
     override fun createDanmakuClient(room: LiveRoom): DanmakuClient {

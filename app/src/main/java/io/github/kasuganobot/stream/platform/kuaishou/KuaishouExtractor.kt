@@ -25,6 +25,7 @@ import io.github.kasuganobot.stream.core.platform.PlatformSessionCheckResult
 import io.github.kasuganobot.stream.core.platform.QrLoginCapable
 import io.github.kasuganobot.stream.core.platform.QrLoginSession
 import io.github.kasuganobot.stream.core.platform.QrPollStatus
+import io.github.kasuganobot.stream.core.platform.RoomUnavailableException
 import io.github.kasuganobot.stream.platform.kuaishou.KuaishouInitialStateParser.arrayOrNull
 import io.github.kasuganobot.stream.platform.kuaishou.KuaishouInitialStateParser.boolOrFalse
 import io.github.kasuganobot.stream.platform.kuaishou.KuaishouInitialStateParser.intOrNull
@@ -476,7 +477,10 @@ class KuaishouExtractor internal constructor(
     ): Result<PlayableStream> = runCatchingCancellable {
         val snapshot = fetchRoomSnapshot(roomId)
         if (snapshot.room.status == LiveStatus.OFFLINE) {
-            throw IllegalStateException("快手主播当前未开播 (${snapshot.room.streamerName})")
+            throw RoomUnavailableException(
+                LiveStatus.OFFLINE,
+                "快手主播当前未开播 (${snapshot.room.streamerName})"
+            )
         }
         buildPlayableStreamFromSnapshot(
             requestedRoomId = roomId.trim(),
