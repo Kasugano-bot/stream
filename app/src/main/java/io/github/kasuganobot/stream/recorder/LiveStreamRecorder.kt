@@ -1046,7 +1046,18 @@ class LiveStreamRecorder private constructor(
         val tracker = HlsSegmentTracker()
 
         var currentSourceScopeKey: String? = null
+        var lastTapSourceGeneration: Long? = null
+        var lastTapNormalizedPlaylistUrl: String? = null
+        var preserveDedupKeysOnNextScopeTransition = false
         var standaloneScopeEpoch = 0L
+
+        fun recordObservedTapScope(scopeKey: String) {
+            val parsedTap = parseTapSourceScopeKey(scopeKey) ?: return
+            lastTapSourceGeneration = parsedTap.first
+            if (parsedTap.second.isNotEmpty()) {
+                lastTapNormalizedPlaylistUrl = parsedTap.second
+            }
+        }
 
         var tapIncompatibleExternalAudio =
             currentStream.hasExternalDemuxedAudio ||
@@ -1060,6 +1071,7 @@ class LiveStreamRecorder private constructor(
             val boot = tapAttachment.initialBootstrap
             if (boot.sourceScopeKey.isNotEmpty()) {
                 currentSourceScopeKey = boot.sourceScopeKey
+                recordObservedTapScope(boot.sourceScopeKey)
             }
             tracker.cacheInitMap(boot.initMapCacheKey, boot.initMapBytes)
             tracker.recordPublishedSegmentPartSpecs(boot.publishedSegmentPartSpecs)
@@ -1110,9 +1122,12 @@ class LiveStreamRecorder private constructor(
                     }
 
                     is HlsTapEvent.SourceScopeChanged -> {
-                        if (ev.sourceScopeKey.isNotEmpty() && ev.sourceScopeKey != currentSourceScopeKey) {
-                            tracker.evictPublishedSpecsNotMatchingScope(ev.sourceScopeKey)
-                            currentSourceScopeKey = ev.sourceScopeKey
+                        if (ev.sourceScopeKey.isNotEmpty()) {
+                            if (ev.sourceScopeKey != currentSourceScopeKey) {
+                                tracker.evictPublishedSpecsNotMatchingScope(ev.sourceScopeKey)
+                                currentSourceScopeKey = ev.sourceScopeKey
+                            }
+                            recordObservedTapScope(ev.sourceScopeKey)
                         }
                     }
 
@@ -1123,9 +1138,12 @@ class LiveStreamRecorder private constructor(
 
                     is HlsTapEvent.PublishedSegmentPartSpecs -> {
                         for (spec in ev.specs) {
-                            if (spec.sourceScopeKey.isNotEmpty() && spec.sourceScopeKey != currentSourceScopeKey) {
-                                tracker.evictPublishedSpecsNotMatchingScope(spec.sourceScopeKey)
-                                currentSourceScopeKey = spec.sourceScopeKey
+                            if (spec.sourceScopeKey.isNotEmpty()) {
+                                if (spec.sourceScopeKey != currentSourceScopeKey) {
+                                    tracker.evictPublishedSpecsNotMatchingScope(spec.sourceScopeKey)
+                                    currentSourceScopeKey = spec.sourceScopeKey
+                                }
+                                recordObservedTapScope(spec.sourceScopeKey)
                             }
                             tracker.recordPublishedSegmentPartSpec(spec)
                         }
@@ -1339,7 +1357,12 @@ class LiveStreamRecorder private constructor(
         fun transitionSourceScope(newScopeKey: String) {
             if (newScopeKey.isEmpty()) return
             val prevScope = currentSourceScopeKey
-            if (prevScope == newScopeKey) return
+            if (prevScope == newScopeKey) {
+                recordObservedTapScope(newScopeKey)
+                return
+            }
+            val preserveRecentDedupKeys = preserveDedupKeysOnNextScopeTransition
+            preserveDedupKeysOnNextScopeTransition = false
             if (prevScope != null) {
                 val staleSeqs = tracker.stagedSequencesNotMatchingScope(newScopeKey)
                 for (staleSeq in staleSeqs) {
@@ -1350,8 +1373,19 @@ class LiveStreamRecorder private constructor(
                     )
                 }
                 tracker.evictPublishedSpecsNotMatchingScope(newScopeKey)
+                tracker.resetForNewSourceScope(preserveRecentDedupKeys = preserveRecentDedupKeys)
             }
             currentSourceScopeKey = newScopeKey
+            val parsedTap = parseTapSourceScopeKey(newScopeKey)
+            if (parsedTap != null) {
+                lastTapSourceGeneration = parsedTap.first
+                if (parsedTap.second.isNotEmpty()) {
+                    lastTapNormalizedPlaylistUrl = parsedTap.second
+                }
+            } else {
+                lastTapSourceGeneration = null
+                lastTapNormalizedPlaylistUrl = null
+            }
         }
 
         fun writeTappedSegment(seg: HlsTappedSegment) {
@@ -1359,7 +1393,15 @@ class LiveStreamRecorder private constructor(
                 session.recordUnrecoverableGap("HLS 分片返回空响应体（0 字节）")
                 return
             }
-            val effectiveScopeKey = seg.sourceScopeKey.ifEmpty { "tap:${seg.sourceGeneration}" }
+            val effectiveScopeKey = seg.sourceScopeKey.ifEmpty {
+                val current = currentSourceScopeKey
+                val genBase = "gen:${seg.sourceGeneration}"
+                if (current != null && (current == genBase || current.startsWith("$genBase:"))) {
+                    current
+                } else {
+                    genBase
+                }
+            }
             transitionSourceScope(effectiveScopeKey)
             val initKey = seg.initMapCacheKey
             val initRange = seg.initMapByteRange?.let {
@@ -1700,6 +1742,9 @@ class LiveStreamRecorder private constructor(
                             session.activeTapSubscription = null
                         }
                         requireMasterMuxedProof = tapIncompatibleExternalAudio || renewed.hasExternalDemuxedAudio
+                        lastTapSourceGeneration = null
+                        lastTapNormalizedPlaylistUrl = null
+                        preserveDedupKeysOnNextScopeTransition = true
                         standaloneScopeEpoch += 1L
                         flushAllStagedSequences(StagedCommitReason.SOURCE_SCOPE_CHANGED, allowNetworkInitFetch = !session.stopRequested.get())
                         tracker.resetSequenceTrackingKeepDedupKeys()
@@ -1739,6 +1784,9 @@ class LiveStreamRecorder private constructor(
                                     session.activeTapSubscription = null
                                 }
                                 requireMasterMuxedProof = tapIncompatibleExternalAudio || renewed.hasExternalDemuxedAudio
+                                lastTapSourceGeneration = null
+                                lastTapNormalizedPlaylistUrl = null
+                                preserveDedupKeysOnNextScopeTransition = true
                                 standaloneScopeEpoch += 1L
                                 flushAllStagedSequences(StagedCommitReason.SOURCE_SCOPE_CHANGED, allowNetworkInitFetch = !session.stopRequested.get())
                                 tracker.resetSequenceTrackingKeepDedupKeys()
@@ -1751,7 +1799,12 @@ class LiveStreamRecorder private constructor(
                         continue
                     }
 
-                val standaloneScopeKey = buildStandaloneSourceScopeKey(standaloneScopeEpoch, mediaPlaylist.baseUrl)
+                val standaloneScopeKey = resolveStandaloneSourceScopeKey(
+                    mediaPlaylistUrl = mediaPlaylist.baseUrl,
+                    standaloneEpoch = standaloneScopeEpoch,
+                    lastTapGeneration = lastTapSourceGeneration,
+                    lastTapNormalizedPlaylistUrl = lastTapNormalizedPlaylistUrl
+                )
                 transitionSourceScope(standaloneScopeKey)
                 tracker.recordPublishedSegmentPartSpecs(
                     HlsStreamTapHub.extractPublishedSegmentPartSpecs(mediaPlaylist, standaloneScopeKey)
@@ -1814,6 +1867,11 @@ class LiveStreamRecorder private constructor(
 
                     val fullSeg = fullBySeq[seq]
                     if (fullSeg != null) {
+                        if (fullSeg.hasInvalidByteRange || fullSeg.initMap?.hasInvalidByteRange == true) {
+                            throw IOException(
+                                "Invalid #EXT-X-BYTERANGE declaration in HLS playlist for segment #${fullSeg.sequenceNumber}"
+                            )
+                        }
                         val dedupKey = normalizeHlsSegmentDedupKey(fullSeg)
                         if (!tracker.shouldWriteFullSegment(
                                 sequenceNumber = fullSeg.sequenceNumber,
@@ -1865,6 +1923,11 @@ class LiveStreamRecorder private constructor(
                             if (provider != null && !tapIncompatibleExternalAudio && provider.isActivelyStreamingForTap(session.room, currentStream)) {
                                 abortedPartDownload = true
                                 break
+                            }
+                            if (part.hasInvalidByteRange || part.initMap?.hasInvalidByteRange == true) {
+                                throw IOException(
+                                    "Invalid #EXT-X-BYTERANGE declaration in HLS playlist for part #${part.parentSequenceNumber}.${part.partIndex}"
+                                )
                             }
                             val partKey = normalizeHlsRawUrlAndRangeDedupKey(
                                 rawUrl = part.url,
@@ -2845,6 +2908,11 @@ class LiveStreamRecorder private constructor(
             ring.addLast(key)
         }
 
+        fun clear() {
+            ring.clear()
+            set.clear()
+        }
+
         val size: Int
             get() = set.size
     }
@@ -2933,6 +3001,35 @@ class LiveStreamRecorder private constructor(
             } else {
                 "standalone:$epoch"
             }
+        }
+
+        internal fun parseTapSourceScopeKey(scopeKey: String): Pair<Long, String>? {
+            if (!scopeKey.startsWith("gen:")) return null
+            val rest = scopeKey.substring(4)
+            val colonIdx = rest.indexOf(':')
+            return if (colonIdx < 0) {
+                val gen = rest.toLongOrNull() ?: return null
+                gen to ""
+            } else {
+                val gen = rest.substring(0, colonIdx).toLongOrNull() ?: return null
+                gen to rest.substring(colonIdx + 1)
+            }
+        }
+
+        internal fun resolveStandaloneSourceScopeKey(
+            mediaPlaylistUrl: String,
+            standaloneEpoch: Long,
+            lastTapGeneration: Long?,
+            lastTapNormalizedPlaylistUrl: String?
+        ): String {
+            val normalized = HlsPlaylistParser.normalizePlaylistScopeUrl(mediaPlaylistUrl)
+            if (lastTapGeneration != null &&
+                !lastTapNormalizedPlaylistUrl.isNullOrEmpty() &&
+                normalized == lastTapNormalizedPlaylistUrl
+            ) {
+                return HlsStreamTapHub.buildTapSourceScopeKey(lastTapGeneration, normalized)
+            }
+            return buildStandaloneSourceScopeKey(standaloneEpoch, normalized)
         }
 
         internal fun normalizeHlsSegmentDedupKey(segment: HlsPlaylistParser.HlsMediaSegment): String =

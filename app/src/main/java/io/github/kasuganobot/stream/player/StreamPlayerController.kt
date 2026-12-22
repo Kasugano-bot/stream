@@ -270,6 +270,7 @@ class StreamPlayerController internal constructor(
     private var activeFlvTapListener: FlvStreamTapListener? = null
     private var activeFlvTapRegistration: FlvTapListenerRegistration? = null
     private var activeFlvTapSubscription: FlvTapSubscriptionHandle? = null
+    private val drainingFlvRegistrations = ArrayList<FlvTapListenerRegistration>(2)
     private var activeFlvSplicer: FlvTagSplicer? = null
     private var activeFlvSourceGeneration: Long = 0L
     internal val hlsTapHub = HlsStreamTapHub()
@@ -2773,6 +2774,17 @@ class StreamPlayerController internal constructor(
         }
     }
 
+    private fun pruneDrainingFlvRegistrationsLocked() {
+        if (drainingFlvRegistrations.isEmpty()) return
+        drainingFlvRegistrations.removeAll { it.inFlightCount.get() == 0 }
+    }
+
+    private fun trackDrainingFlvLocked(reg: FlvTapListenerRegistration) {
+        if (reg.inFlightCount.get() > 0 && drainingFlvRegistrations.none { it === reg }) {
+            drainingFlvRegistrations.add(reg)
+        }
+    }
+
     private inner class FlvTapSubscriptionHandle(
         val registration: FlvTapListenerRegistration
     ) : LiveStreamTapSubscription {
@@ -2787,25 +2799,31 @@ class StreamPlayerController internal constructor(
         fun markDetached(): Boolean = attached.getAndSet(false)
 
         override fun close() {
-            if (!markDetached()) return
-            var detachedReg: FlvTapListenerRegistration? = null
+            markDetached()
             synchronized(tapLock) {
+                pruneDrainingFlvRegistrationsLocked()
+                registration.closed.set(true)
                 if (activeFlvTapSubscription === this) {
                     activeFlvTapSubscription = null
-                    detachedReg = activeFlvTapRegistration
                     activeFlvTapRegistration = null
                     activeFlvTapListener = null
-                    detachedReg?.closed?.set(true)
                 }
+                trackDrainingFlvLocked(registration)
             }
-            detachedReg?.awaitInFlightCallbacks()
+            // UNCONDITIONALLY await the shared registration completion barrier outside all locks
+            // so concurrent closers (e.g. player detach + recorder close) never return early before
+            // an in-flight callback finishes delivering.
+            registration.awaitInFlightCallbacks()
         }
     }
 
     private inner class HlsTapSubscriptionHandle(
-        val listener: HlsStreamTapListener
+        val registration: HlsStreamTapHub.ListenerRegistration
     ) : LiveStreamTapSubscription {
         private val attached = AtomicBoolean(true)
+
+        val listener: HlsStreamTapListener
+            get() = registration.listener
 
         override val isAttached: Boolean
             get() = attached.get()
@@ -2813,17 +2831,18 @@ class StreamPlayerController internal constructor(
         fun markDetached(): Boolean = attached.getAndSet(false)
 
         override fun close() {
-            if (!markDetached()) return
-            val detachedHlsReg: HlsStreamTapHub.ListenerRegistration?
+            markDetached()
             synchronized(tapLock) {
+                registration.closed.set(true)
                 if (activeHlsTapSubscription === this) {
                     activeHlsTapSubscription = null
-                    detachedHlsReg = hlsTapHub.beginDetachListener(listener)
-                } else {
-                    detachedHlsReg = null
                 }
+                hlsTapHub.beginDetachRegistration(registration)
             }
-            detachedHlsReg?.awaitInFlightCallbacks()
+            // UNCONDITIONALLY await the shared registration completion barrier outside all locks
+            // so concurrent closers (e.g. player detach + recorder close) never return early before
+            // an in-flight callback finishes delivering.
+            registration.awaitInFlightCallbacks()
         }
     }
 
@@ -2856,11 +2875,12 @@ class StreamPlayerController internal constructor(
     ): FlvTapAttachment? {
         if (released || isHlsStream(stream)) return null
         var replacedFlv: FlvStreamTapListener? = null
-        var replacedFlvReg: FlvTapListenerRegistration? = null
+        val replacedFlvRegs = ArrayList<FlvTapListenerRegistration>(2)
         var replacedHls: HlsStreamTapListener? = null
-        var replacedHlsReg: HlsStreamTapHub.ListenerRegistration? = null
+        val replacedHlsRegs = ArrayList<HlsStreamTapHub.ListenerRegistration>(2)
         val attachment: FlvTapAttachment?
         synchronized(tapLock) {
+            pruneDrainingFlvRegistrationsLocked()
             val current = _currentStream.value
             if (released ||
                 current == null ||
@@ -2872,7 +2892,11 @@ class StreamPlayerController internal constructor(
             }
             activeFlvTapSubscription?.let { prev ->
                 activeFlvTapSubscription = null
-                replacedFlvReg = activeFlvTapRegistration?.also { it.closed.set(true) }
+                activeFlvTapRegistration?.let { reg ->
+                    reg.closed.set(true)
+                    trackDrainingFlvLocked(reg)
+                    replacedFlvRegs.add(reg)
+                }
                 activeFlvTapRegistration = null
                 activeFlvTapListener = null
                 if (prev.markDetached()) {
@@ -2881,7 +2905,7 @@ class StreamPlayerController internal constructor(
             }
             activeHlsTapSubscription?.let { prev ->
                 activeHlsTapSubscription = null
-                replacedHlsReg = hlsTapHub.beginDetachListener(prev.listener)
+                replacedHlsRegs.add(hlsTapHub.beginDetachRegistration(prev.registration))
                 if (prev.markDetached()) {
                     replacedHls = prev.listener
                 }
@@ -2912,8 +2936,8 @@ class StreamPlayerController internal constructor(
                 initialBootstrap = bootstrap
             )
         }
-        replacedFlvReg?.awaitInFlightCallbacks()
-        replacedHlsReg?.awaitInFlightCallbacks()
+        for (reg in replacedFlvRegs) reg.awaitInFlightCallbacks()
+        for (reg in replacedHlsRegs) reg.awaitInFlightCallbacks()
         replacedFlv?.onTapDetached(REASON_TAP_DETACHED_REPLACED)
         replacedHls?.onTapDetached(REASON_TAP_DETACHED_REPLACED)
         return attachment
@@ -2926,12 +2950,12 @@ class StreamPlayerController internal constructor(
     ): HlsTapAttachment? {
         if (released || !isHlsStream(stream)) return null
         var replacedFlv: FlvStreamTapListener? = null
-        var replacedFlvReg: FlvTapListenerRegistration? = null
+        val replacedFlvRegs = ArrayList<FlvTapListenerRegistration>(2)
         var replacedHls: HlsStreamTapListener? = null
-        var replacedHlsReg: HlsStreamTapHub.ListenerRegistration? = null
-        var hubReplacedReg: HlsStreamTapHub.ListenerRegistration? = null
+        val replacedHlsRegs = ArrayList<HlsStreamTapHub.ListenerRegistration>(2)
         val attachment: HlsTapAttachment?
         synchronized(tapLock) {
+            pruneDrainingFlvRegistrationsLocked()
             val current = _currentStream.value
             if (released ||
                 current == null ||
@@ -2943,7 +2967,11 @@ class StreamPlayerController internal constructor(
             }
             activeFlvTapSubscription?.let { prev ->
                 activeFlvTapSubscription = null
-                replacedFlvReg = activeFlvTapRegistration?.also { it.closed.set(true) }
+                activeFlvTapRegistration?.let { reg ->
+                    reg.closed.set(true)
+                    trackDrainingFlvLocked(reg)
+                    replacedFlvRegs.add(reg)
+                }
                 activeFlvTapRegistration = null
                 activeFlvTapListener = null
                 if (prev.markDetached()) {
@@ -2952,25 +2980,28 @@ class StreamPlayerController internal constructor(
             }
             activeHlsTapSubscription?.let { prev ->
                 activeHlsTapSubscription = null
-                replacedHlsReg = hlsTapHub.beginDetachListener(prev.listener)
+                replacedHlsRegs.add(hlsTapHub.beginDetachRegistration(prev.registration))
                 if (prev.markDetached()) {
                     replacedHls = prev.listener
                 }
             }
 
             val sourceGen = mediaSourceGeneration.get()
-            val (bootstrap, prevHubReg) = hlsTapHub.attachListenerNoWait(listener, fallbackSourceGeneration = sourceGen)
-            hubReplacedReg = prevHubReg
-            val sub = HlsTapSubscriptionHandle(listener)
+            val attachResult = hlsTapHub.attachListenerNoWait(listener, fallbackSourceGeneration = sourceGen)
+            for (prevReg in attachResult.replacedRegistrations) {
+                if (replacedHlsRegs.none { it === prevReg }) {
+                    replacedHlsRegs.add(prevReg)
+                }
+            }
+            val sub = HlsTapSubscriptionHandle(attachResult.registration)
             activeHlsTapSubscription = sub
             attachment = HlsTapAttachment(
                 subscription = sub,
-                initialBootstrap = bootstrap
+                initialBootstrap = attachResult.bootstrap
             )
         }
-        replacedFlvReg?.awaitInFlightCallbacks()
-        replacedHlsReg?.awaitInFlightCallbacks()
-        hubReplacedReg?.awaitInFlightCallbacks()
+        for (reg in replacedFlvRegs) reg.awaitInFlightCallbacks()
+        for (reg in replacedHlsRegs) reg.awaitInFlightCallbacks()
         replacedFlv?.onTapDetached(REASON_TAP_DETACHED_REPLACED)
         replacedHls?.onTapDetached(REASON_TAP_DETACHED_REPLACED)
         return attachment
@@ -2978,15 +3009,27 @@ class StreamPlayerController internal constructor(
 
     private fun detachActiveTap(reason: String, clearHlsCache: Boolean) {
         var flvToNotify: FlvStreamTapListener? = null
-        var flvRegToAwait: FlvTapListenerRegistration? = null
+        val flvRegsToAwait = ArrayList<FlvTapListenerRegistration>(2)
         var hlsToNotify: HlsStreamTapListener? = null
-        var hlsRegToAwait: HlsStreamTapHub.ListenerRegistration? = null
+        val hlsRegsToAwait = ArrayList<HlsStreamTapHub.ListenerRegistration>(2)
         synchronized(tapLock) {
+            pruneDrainingFlvRegistrationsLocked()
             val flvSub = activeFlvTapSubscription
             activeFlvTapSubscription = null
-            flvRegToAwait = activeFlvTapRegistration?.also { it.closed.set(true) }
+            val flvReg = activeFlvTapRegistration?.also {
+                it.closed.set(true)
+                trackDrainingFlvLocked(it)
+            }
             activeFlvTapRegistration = null
             activeFlvTapListener = null
+            if (flvReg != null) {
+                flvRegsToAwait.add(flvReg)
+            }
+            for (draining in drainingFlvRegistrations) {
+                if (flvRegsToAwait.none { it === draining }) {
+                    flvRegsToAwait.add(draining)
+                }
+            }
             if (flvSub != null && flvSub.markDetached()) {
                 flvToNotify = flvSub.listener
             }
@@ -2997,16 +3040,23 @@ class StreamPlayerController internal constructor(
                 mediaSourceGeneration.incrementAndGet()
                 activeFlvSplicer = null
                 activeFlvSourceGeneration = 0L
-                hlsRegToAwait = hlsTapHub.clearNoWait(detachActiveListener = true)
+                hlsRegsToAwait.addAll(hlsTapHub.clearNoWait(detachActiveListener = true))
             } else if (hlsSub != null) {
-                hlsRegToAwait = hlsTapHub.beginDetachListener(hlsSub.listener)
+                hlsRegsToAwait.add(hlsTapHub.beginDetachRegistration(hlsSub.registration))
+                for (draining in hlsTapHub.collectDrainingRegistrations(null)) {
+                    if (hlsRegsToAwait.none { it === draining }) {
+                        hlsRegsToAwait.add(draining)
+                    }
+                }
+            } else {
+                hlsRegsToAwait.addAll(hlsTapHub.collectDrainingRegistrations(null))
             }
             if (hlsSub != null && hlsSub.markDetached()) {
                 hlsToNotify = hlsSub.listener
             }
         }
-        flvRegToAwait?.awaitInFlightCallbacks()
-        hlsRegToAwait?.awaitInFlightCallbacks()
+        for (reg in flvRegsToAwait) reg.awaitInFlightCallbacks()
+        for (reg in hlsRegsToAwait) reg.awaitInFlightCallbacks()
         flvToNotify?.onTapDetached(reason)
         hlsToNotify?.onTapDetached(reason)
     }

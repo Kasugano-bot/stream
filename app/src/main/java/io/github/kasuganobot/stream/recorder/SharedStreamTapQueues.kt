@@ -489,6 +489,25 @@ internal class HlsSegmentTracker {
         totalStagedBytes = 0L
     }
 
+    /**
+     * Resets sequence-number deduplication state and `#EXT-X-MAP` written tracking when switching
+     * to a distinct media source scope so independent timelines reusing the same sequence numbers
+     * (e.g. `seq 100`) or relative segment paths are never swallowed.
+     *
+     * When [preserveRecentDedupKeys] is `true` (explicit standalone `streamRenewer` token refresh
+     * of the same broadcast), recently written normalized URL keys are retained to deduplicate
+     * overlapping boundary segments across reconnect.
+     */
+    fun resetForNewSourceScope(preserveRecentDedupKeys: Boolean = false) {
+        lastFullSequence = Long.MIN_VALUE
+        completedFullSequences.clear()
+        writtenPartsBySequence.clear()
+        writtenInitMapKey = null
+        if (!preserveRecentDedupKeys) {
+            recentSegmentKeys.clear()
+        }
+    }
+
     fun recordPublishedSegmentPartSpec(spec: HlsPublishedSegmentPartSpec) {
         if (spec.sourceScopeKey.isNotEmpty() &&
             spec.expectedPartCount > 0 &&

@@ -1905,6 +1905,272 @@ class PlayerStreamTapTest {
         }
     }
 
+    @Test
+    fun `concurrent close and player detach share completion barrier for both HLS and FLV taps`() = runTest {
+        // --- 1. Production StreamPlayerController HLS subscription close() racing with concurrent close() and stop() ---
+        val dispatcherHls = StandardTestDispatcher(testScheduler)
+        val fakeExoHls = FakeTapExoPlayer()
+        val hlsController = StreamPlayerController(
+            context = ContextWrapper(null),
+            callFactory = Call.Factory { throw UnsupportedOperationException() },
+            mainDispatcher = dispatcherHls,
+            ioDispatcher = dispatcherHls,
+            exoPlayerFactory = { fakeExoHls.proxy },
+            mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+            clockMs = { testScheduler.currentTime + 1_000L }
+        )
+        try {
+            val baseUrl = "https://cdn-hls-barrier.example.com/live"
+            val room = buildRoom(platform = Platform.TWITCH, roomId = "hls_barrier", realRoomId = "hls_barrier")
+            val stream = buildPlayableStream(
+                platform = Platform.TWITCH,
+                roomId = "hls_barrier",
+                realRoomId = "hls_barrier",
+                url = "$baseUrl/index.m3u8",
+                format = StreamFormat.HLS
+            )
+            hlsController.playStream(stream)
+            fakeExoHls.playWhenReady = true
+            fakeExoHls.emitState(Player.STATE_READY)
+
+            val sourceGen = hlsController.currentMediaSourceGeneration
+            val playlist = """
+                #EXTM3U
+                #EXT-X-TARGETDURATION:1
+                #EXT-X-MEDIA-SEQUENCE:1
+                #EXTINF:1.0,
+                seg1.ts
+                #EXTINF:1.0,
+                seg2.ts
+            """.trimIndent()
+            val resources = mapOf(
+                "$baseUrl/index.m3u8" to FakeHlsResource(playlist.toByteArray(), "application/vnd.apple.mpegurl"),
+                "$baseUrl/seg1.ts" to FakeHlsResource("A|".toByteArray(), "video/mp2t"),
+                "$baseUrl/seg2.ts" to FakeHlsResource("B".toByteArray(), "video/mp2t")
+            )
+            val teeFactory = TeeingHlsDataSource.Factory(
+                delegateFactory = DataSource.Factory { FakeHlsUpstreamDataSource(resources) },
+                hub = hlsController.hlsTapHub,
+                sourceGeneration = sourceGen
+            )
+            readFully(teeFactory.createDataSource(), buildTestDataSpec("$baseUrl/index.m3u8"))
+
+            val callbackEntered = CountDownLatch(1)
+            val allowCallbackFinish = CountDownLatch(1)
+            val callbackDone = AtomicBoolean(false)
+            val closer1ReturnedEarly = AtomicBoolean(false)
+            val closer2ReturnedEarly = AtomicBoolean(false)
+            val stopReturnedEarly = AtomicBoolean(false)
+
+            val hlsAttach = hlsController.attachHlsTap(
+                room = room,
+                stream = stream,
+                listener = object : HlsStreamTapListener by NoopHlsTapListener {
+                    override fun onMediaSegment(segment: HlsTappedSegment) {
+                        callbackEntered.countDown()
+                        allowCallbackFinish.await(3, TimeUnit.SECONDS)
+                        callbackDone.set(true)
+                    }
+                }
+            )
+            assertNotNull(hlsAttach)
+            val hlsSub = hlsAttach!!.subscription
+
+            val producer = Thread {
+                readFully(teeFactory.createDataSource(), buildTestDataSpec("$baseUrl/seg1.ts"))
+            }
+            producer.start()
+            assertTrue(callbackEntered.await(2, TimeUnit.SECONDS))
+
+            // Closer 1 calls subscription.close() FIRST -> marks isAttached = false & blocks on barrier
+            val closer1Done = CountDownLatch(1)
+            val closer1 = Thread {
+                hlsSub.close()
+                if (!callbackDone.get()) closer1ReturnedEarly.set(true)
+                closer1Done.countDown()
+            }
+            closer1.start()
+            Thread.sleep(60L)
+            assertFalse("isAttached must already be false after closer1 entered", hlsSub.isAttached)
+            assertFalse("closer1 must block while callback is in flight", closer1Done.await(60, TimeUnit.MILLISECONDS))
+
+            // Closer 2 concurrently calls subscription.close() on the SAME subscription -> MUST ALSO block!
+            val closer2Done = CountDownLatch(1)
+            val closer2 = Thread {
+                hlsSub.close()
+                if (!callbackDone.get()) closer2ReturnedEarly.set(true)
+                closer2Done.countDown()
+            }
+            closer2.start()
+
+            // Closer 3 concurrently calls hlsController.stop() (detachActiveTap) -> MUST ALSO block!
+            val stopDone = CountDownLatch(1)
+            val stopper = Thread {
+                hlsController.stop()
+                if (!callbackDone.get()) stopReturnedEarly.set(true)
+                stopDone.countDown()
+            }
+            stopper.start()
+
+            assertFalse("closer2 must NOT return early while callback is in flight", closer2Done.await(100, TimeUnit.MILLISECONDS))
+            assertFalse("player stop() must NOT return early while callback is in flight", stopDone.await(80, TimeUnit.MILLISECONDS))
+
+            allowCallbackFinish.countDown()
+            assertTrue(closer1Done.await(2, TimeUnit.SECONDS))
+            assertTrue(closer2Done.await(2, TimeUnit.SECONDS))
+            assertTrue(stopDone.await(2, TimeUnit.SECONDS))
+            producer.join(2_000L)
+            closer1.join(2_000L)
+            closer2.join(2_000L)
+            stopper.join(2_000L)
+
+            assertTrue(callbackDone.get())
+            assertFalse("closer1 returned before callback finished", closer1ReturnedEarly.get())
+            assertFalse("closer2 returned before callback finished", closer2ReturnedEarly.get())
+            assertFalse("player stop() returned before callback finished", stopReturnedEarly.get())
+        } finally {
+            hlsController.release()
+        }
+
+        // --- 2. Direct HlsStreamTapHub concurrent detachListener() + clear(detachActiveListener = true) ---
+        val hub = HlsStreamTapHub()
+        val directBase = "https://cdn-hub-barrier.example.com/live"
+        val directResources = mapOf(
+            "$directBase/index.m3u8" to FakeHlsResource(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1.0,\ns1.ts".toByteArray(),
+                "application/vnd.apple.mpegurl"
+            ),
+            "$directBase/s1.ts" to FakeHlsResource("S1".toByteArray(), "video/mp2t")
+        )
+        val directTee = TeeingHlsDataSource.Factory(
+            delegateFactory = DataSource.Factory { FakeHlsUpstreamDataSource(directResources) },
+            hub = hub,
+            sourceGeneration = 1L
+        )
+        readFully(directTee.createDataSource(), buildTestDataSpec("$directBase/index.m3u8"))
+
+        val hubEntered = CountDownLatch(1)
+        val hubRelease = CountDownLatch(1)
+        val hubCallbackDone = AtomicBoolean(false)
+        val hubListener = object : HlsStreamTapListener by NoopHlsTapListener {
+            override fun onMediaSegment(segment: HlsTappedSegment) {
+                hubEntered.countDown()
+                hubRelease.await(3, TimeUnit.SECONDS)
+                hubCallbackDone.set(true)
+            }
+        }
+        hub.attachListener(hubListener, fallbackSourceGeneration = 1L)
+        val hubProducer = Thread {
+            readFully(directTee.createDataSource(), buildTestDataSpec("$directBase/s1.ts"))
+        }
+        hubProducer.start()
+        assertTrue(hubEntered.await(2, TimeUnit.SECONDS))
+
+        val hubDetach1Done = CountDownLatch(1)
+        val hubDetach2Done = CountDownLatch(1)
+        val hubDetach2Early = AtomicBoolean(false)
+        val t1 = Thread {
+            hub.clear(detachActiveListener = true)
+            hubDetach1Done.countDown()
+        }
+        t1.start()
+        Thread.sleep(60L)
+        val t2 = Thread {
+            hub.detachListener(hubListener)
+            if (!hubCallbackDone.get()) hubDetach2Early.set(true)
+            hubDetach2Done.countDown()
+        }
+        t2.start()
+        assertFalse("Concurrent hub.detachListener must ALSO wait on draining barrier", hubDetach2Done.await(100, TimeUnit.MILLISECONDS))
+        hubRelease.countDown()
+        assertTrue(hubDetach1Done.await(2, TimeUnit.SECONDS))
+        assertTrue(hubDetach2Done.await(2, TimeUnit.SECONDS))
+        hubProducer.join(2_000L)
+        t1.join(2_000L)
+        t2.join(2_000L)
+        assertFalse(hubDetach2Early.get())
+
+        // --- 3. Production StreamPlayerController FLV subscription close() racing with stop() & second close() ---
+        val dispatcherFlv = StandardTestDispatcher(testScheduler)
+        val fakeExoFlv = FakeTapExoPlayer()
+        val flvController = StreamPlayerController(
+            context = ContextWrapper(null),
+            callFactory = Call.Factory { throw UnsupportedOperationException() },
+            mainDispatcher = dispatcherFlv,
+            ioDispatcher = dispatcherFlv,
+            exoPlayerFactory = { fakeExoFlv.proxy },
+            mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+            clockMs = { testScheduler.currentTime + 1_000L }
+        )
+        try {
+            val room = buildRoom(platform = Platform.HUYA, roomId = "flv_barrier", realRoomId = "flv_barrier")
+            val stream = buildPlayableStream(
+                platform = Platform.HUYA,
+                roomId = "flv_barrier",
+                realRoomId = "flv_barrier",
+                url = "https://tx.flv.huya.com/live/flv_barrier.flv",
+                format = StreamFormat.FLV
+            )
+            flvController.playStream(stream)
+            fakeExoFlv.playWhenReady = true
+            fakeExoFlv.emitState(Player.STATE_READY)
+
+            val flvEntered = CountDownLatch(1)
+            val flvRelease = CountDownLatch(1)
+            val flvCallbackDone = AtomicBoolean(false)
+            val flvCloser2Early = AtomicBoolean(false)
+
+            val flvAttach = flvController.attachFlvTap(
+                room = room,
+                stream = stream,
+                listener = object : FlvStreamTapListener by NoopFlvTapListener {
+                    override fun onSourceReset(bootstrap: FlvTapBootstrap) {
+                        flvEntered.countDown()
+                        flvRelease.await(3, TimeUnit.SECONDS)
+                        flvCallbackDone.set(true)
+                    }
+                }
+            )
+            assertNotNull(flvAttach)
+            val flvSub = flvAttach!!.subscription
+
+            val flvProducer = Thread {
+                flvController.onFlvSplicerReady(flvController.currentMediaSourceGeneration, FlvTagSplicer())
+            }
+            flvProducer.start()
+            assertTrue(flvEntered.await(2, TimeUnit.SECONDS))
+
+            val flvStopDone = CountDownLatch(1)
+            val flvStopper = Thread {
+                flvController.stop()
+                flvStopDone.countDown()
+            }
+            flvStopper.start()
+            Thread.sleep(60L)
+            assertFalse("FLV subscription must already be detached after stop() entered", flvSub.isAttached)
+
+            val flvCloseDone = CountDownLatch(1)
+            val flvCloser = Thread {
+                flvSub.close()
+                if (!flvCallbackDone.get()) flvCloser2Early.set(true)
+                flvCloseDone.countDown()
+            }
+            flvCloser.start()
+            assertFalse("Concurrent FLV subscription.close() must NOT return early while callback is in flight", flvCloseDone.await(100, TimeUnit.MILLISECONDS))
+
+            flvRelease.countDown()
+            assertTrue(flvStopDone.await(2, TimeUnit.SECONDS))
+            assertTrue(flvCloseDone.await(2, TimeUnit.SECONDS))
+            flvProducer.join(2_000L)
+            flvStopper.join(2_000L)
+            flvCloser.join(2_000L)
+            assertTrue(flvCallbackDone.get())
+            assertFalse("Concurrent FLV close() returned before callback finished", flvCloser2Early.get())
+        } finally {
+            flvController.release()
+        }
+    }
+
     private object NoopFlvTapListener : FlvStreamTapListener {
         override fun onSourceReset(bootstrap: FlvTapBootstrap) = Unit
         override fun onFlvHeader(sourceGeneration: Long, headerBytes: ByteArray) = Unit

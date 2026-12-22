@@ -54,7 +54,8 @@ internal class HlsStreamTapHub {
     internal data class RegisteredInitSegment(
         val url: String,
         val byteRange: HlsTapByteRange?,
-        val cacheKey: String
+        val cacheKey: String,
+        val hasInvalidByteRange: Boolean = false
     )
 
     internal data class RegisteredMediaSegment(
@@ -65,7 +66,14 @@ internal class HlsStreamTapHub {
         val initMap: RegisteredInitSegment?,
         val durationSec: Double = 0.0,
         val targetDurationSec: Double = 0.0,
-        val sourceScopeKey: String = ""
+        val sourceScopeKey: String = "",
+        val hasInvalidByteRange: Boolean = false
+    )
+
+    internal data class AttachResult(
+        val bootstrap: HlsTapBootstrap,
+        val registration: ListenerRegistration,
+        val replacedRegistrations: List<ListenerRegistration>
     )
 
     internal class ListenerRegistration(
@@ -116,6 +124,7 @@ internal class HlsStreamTapHub {
 
     private val lock = Any()
     private var activeRegistration: ListenerRegistration? = null
+    private val drainingRegistrations = ArrayList<ListenerRegistration>(2)
 
     @Volatile
     var activeListener: HlsStreamTapListener? = null
@@ -241,22 +250,51 @@ internal class HlsStreamTapHub {
         }
     }
 
+    private fun pruneDrainingRegistrationsLocked() {
+        if (drainingRegistrations.isEmpty()) return
+        drainingRegistrations.removeAll { it.inFlightCount.get() == 0 }
+    }
+
+    private fun trackDrainingLocked(reg: ListenerRegistration) {
+        if (reg.inFlightCount.get() > 0 && drainingRegistrations.none { it === reg }) {
+            drainingRegistrations.add(reg)
+        }
+    }
+
+    internal fun collectDrainingRegistrations(
+        listener: HlsStreamTapListener? = null
+    ): List<ListenerRegistration> {
+        synchronized(lock) {
+            pruneDrainingRegistrationsLocked()
+            if (drainingRegistrations.isEmpty()) return emptyList()
+            return if (listener == null) {
+                ArrayList(drainingRegistrations)
+            } else {
+                drainingRegistrations.filter { it.listener === listener }
+            }
+        }
+    }
+
     /**
      * Attaches [listener] and atomically snapshots the current [HlsTapBootstrap] state without
      * awaiting any previously replaced listener's in-flight callbacks (caller MUST invoke
-     * `previousRegistration?.awaitInFlightCallbacks()` outside external locks).
+     * `awaitInFlightCallbacks()` on every entry in `replacedRegistrations` outside external locks).
      */
     internal fun attachListenerNoWait(
         listener: HlsStreamTapListener,
         fallbackSourceGeneration: Long
-    ): Pair<HlsTapBootstrap, ListenerRegistration?> {
+    ): AttachResult {
         synchronized(lock) {
+            pruneDrainingRegistrationsLocked()
             if (currentSourceGeneration == 0L && fallbackSourceGeneration != 0L) {
                 currentSourceGeneration = fallbackSourceGeneration
             }
             val prev = activeRegistration
+            val replaced = ArrayList<ListenerRegistration>(2)
             if (prev != null && prev.listener !== listener) {
                 prev.closed.set(true)
+                trackDrainingLocked(prev)
+                replaced.add(prev)
             }
             val next = if (prev != null && prev.listener === listener && !prev.closed.get()) {
                 prev
@@ -265,8 +303,11 @@ internal class HlsStreamTapHub {
             }
             activeRegistration = next
             activeListener = listener
-            val replaced = if (prev !== next) prev else null
-            return snapshotBootstrapLocked(currentSourceGeneration) to replaced
+            return AttachResult(
+                bootstrap = snapshotBootstrapLocked(currentSourceGeneration),
+                registration = next,
+                replacedRegistrations = replaced
+            )
         }
     }
 
@@ -274,50 +315,92 @@ internal class HlsStreamTapHub {
      * Attaches [listener] and atomically snapshots the current [HlsTapBootstrap] state.
      */
     fun attachListener(listener: HlsStreamTapListener, fallbackSourceGeneration: Long): HlsTapBootstrap {
-        val (boot, replaced) = attachListenerNoWait(listener, fallbackSourceGeneration)
-        replaced?.awaitInFlightCallbacks()
-        return boot
+        val result = attachListenerNoWait(listener, fallbackSourceGeneration)
+        for (reg in result.replacedRegistrations) {
+            reg.awaitInFlightCallbacks()
+        }
+        return result.bootstrap
     }
 
     /**
-     * Detaches [listener] under [lock] and returns the closed [ListenerRegistration] so the caller
-     * can wait for all in-flight producer callbacks outside external locks.
+     * Marks [registration] closed under [lock], removes it if still active, and records it in
+     * [drainingRegistrations] while callbacks remain in flight so ALL concurrent closers await
+     * the exact same completion barrier.
      */
-    internal fun beginDetachListener(listener: HlsStreamTapListener? = null): ListenerRegistration? {
+    internal fun beginDetachRegistration(registration: ListenerRegistration): ListenerRegistration {
         synchronized(lock) {
-            val current = activeRegistration ?: return null
-            if (listener == null || current.listener === listener) {
+            pruneDrainingRegistrationsLocked()
+            registration.closed.set(true)
+            if (activeRegistration === registration) {
+                activeRegistration = null
+                activeListener = null
+            }
+            trackDrainingLocked(registration)
+            return registration
+        }
+    }
+
+    /**
+     * Detaches [listener] under [lock] and returns ALL matching closed/draining
+     * [ListenerRegistration] barriers so every concurrent caller waits until in-flight callbacks finish.
+     */
+    internal fun beginDetachListener(listener: HlsStreamTapListener? = null): List<ListenerRegistration> {
+        synchronized(lock) {
+            pruneDrainingRegistrationsLocked()
+            val toAwait = ArrayList<ListenerRegistration>(2)
+            val current = activeRegistration
+            if (current != null && (listener == null || current.listener === listener)) {
                 current.closed.set(true)
                 activeRegistration = null
                 activeListener = null
-                return current
+                trackDrainingLocked(current)
+                toAwait.add(current)
             }
-            return null
+            for (draining in drainingRegistrations) {
+                if ((listener == null || draining.listener === listener) &&
+                    toAwait.none { it === draining }
+                ) {
+                    toAwait.add(draining)
+                }
+            }
+            return toAwait
         }
     }
 
     /**
      * Detaches [listener] if it is currently the active listener and waits until all in-flight
-     * producer callbacks on that listener have returned (unless called reentrantly from a callback).
+     * producer callbacks on that listener have returned (unless called reentrantly from a callback),
+     * even when racing with another concurrent `detachListener()` / `clear()` call.
      */
     fun detachListener(listener: HlsStreamTapListener? = null) {
-        beginDetachListener(listener)?.awaitInFlightCallbacks()
+        val regs = beginDetachListener(listener)
+        for (reg in regs) {
+            reg.awaitInFlightCallbacks()
+        }
     }
 
     /**
-     * Clears all cached `#EXT-X-MAP` bytes, segment indices, and playlist metadata, returning any
-     * detached [ListenerRegistration] so callers holding an outer lock can await its barrier outside
-     * that lock.
+     * Clears all cached `#EXT-X-MAP` bytes, segment indices, and playlist metadata, returning ALL
+     * detached/draining [ListenerRegistration] barriers so callers holding an outer lock can await
+     * them outside that lock.
      */
-    internal fun clearNoWait(detachActiveListener: Boolean = false): ListenerRegistration? {
+    internal fun clearNoWait(detachActiveListener: Boolean = false): List<ListenerRegistration> {
         synchronized(lock) {
-            val detached = if (detachActiveListener) {
-                activeRegistration?.also { it.closed.set(true) }.also {
+            pruneDrainingRegistrationsLocked()
+            val toAwait = ArrayList<ListenerRegistration>(2)
+            if (detachActiveListener) {
+                activeRegistration?.let { active ->
+                    active.closed.set(true)
                     activeRegistration = null
                     activeListener = null
+                    trackDrainingLocked(active)
+                    toAwait.add(active)
                 }
-            } else {
-                null
+                for (draining in drainingRegistrations) {
+                    if (toAwait.none { it === draining }) {
+                        toAwait.add(draining)
+                    }
+                }
             }
             currentSourceGeneration = 0L
             currentSourceScopeKey = ""
@@ -332,7 +415,7 @@ internal class HlsStreamTapHub {
             registeredInitSegments.clear()
             initSegmentBytesCache.clear()
             clearMediaSegmentsLocked()
-            return detached
+            return toAwait
         }
     }
 
@@ -340,7 +423,10 @@ internal class HlsStreamTapHub {
      * Clears all cached `#EXT-X-MAP` bytes, segment indices, and playlist metadata.
      */
     fun clear(detachActiveListener: Boolean = false) {
-        clearNoWait(detachActiveListener)?.awaitInFlightCallbacks()
+        val regs = clearNoWait(detachActiveListener)
+        for (reg in regs) {
+            reg.awaitInFlightCallbacks()
+        }
     }
 
     private fun acquireActiveRegistrationLocked(): ListenerRegistration? {
@@ -377,7 +463,7 @@ internal class HlsStreamTapHub {
 
     private fun snapshotBootstrapLocked(sourceGeneration: Long): HlsTapBootstrap {
         val init = latestInitMap
-        val cachedBytes = init?.let { initSegmentBytesCache[it.cacheKey] }
+        val cachedBytes = init?.takeIf { !it.hasInvalidByteRange }?.let { initSegmentBytesCache[it.cacheKey] }
         val activeScope = currentSourceScopeKey
         val specsSnapshot = if (publishedSegmentPartSpecs.isEmpty()) {
             emptyList()
@@ -389,9 +475,9 @@ internal class HlsStreamTapHub {
             playlistKnown = playlistKnown,
             usesFmp4InitMap = usesFmp4InitMap,
             hasIncompatibleExternalAudio = hasIncompatibleExternalAudio,
-            initMapCacheKey = init?.cacheKey,
-            initMapUrl = init?.url,
-            initMapByteRange = init?.byteRange,
+            initMapCacheKey = init?.takeIf { !it.hasInvalidByteRange }?.cacheKey,
+            initMapUrl = init?.takeIf { !it.hasInvalidByteRange }?.url,
+            initMapByteRange = init?.takeIf { !it.hasInvalidByteRange }?.byteRange,
             initMapBytes = cachedBytes,
             publishedSegmentPartSpecs = specsSnapshot,
             sourceScopeKey = activeScope
@@ -633,7 +719,8 @@ internal class HlsStreamTapHub {
                                 initMap = regInit,
                                 durationSec = seg.durationSec,
                                 targetDurationSec = parsed.targetDurationSec,
-                                sourceScopeKey = scopeKey
+                                sourceScopeKey = scopeKey,
+                                hasInvalidByteRange = seg.hasInvalidByteRange
                             )
                             putMediaSegmentLocked(seg.url, tapRange, entry)
                         }
@@ -648,7 +735,8 @@ internal class HlsStreamTapHub {
                                 initMap = regInit,
                                 durationSec = part.durationSec,
                                 targetDurationSec = parsed.targetDurationSec,
-                                sourceScopeKey = scopeKey
+                                sourceScopeKey = scopeKey,
+                                hasInvalidByteRange = part.hasInvalidByteRange
                             )
                             putMediaSegmentLocked(part.url, tapRange, entry)
                         }
@@ -699,6 +787,7 @@ internal class HlsStreamTapHub {
         initSegment: RegisteredInitSegment,
         bytes: ByteArray
     ) {
+        if (initSegment.hasInvalidByteRange) return
         if (bytes.isEmpty() || bytes.size > MAX_INIT_SEGMENT_BYTES) return
         if (sourceGeneration != currentSourceGeneration) return
 
@@ -743,7 +832,8 @@ internal class HlsStreamTapHub {
         }
         if (activeListener == null || hasIncompatibleExternalAudio) return
 
-        val tappedSegment: HlsTappedSegment
+        var tappedSegment: HlsTappedSegment? = null
+        var dropReason: String? = null
         val reg: ListenerRegistration
         synchronized(lock) {
             if (sourceGeneration != currentSourceGeneration || hasIncompatibleExternalAudio) return
@@ -751,35 +841,51 @@ internal class HlsStreamTapHub {
 
             val meta = matchedAtOpen ?: findMediaSegmentLocked(requestUrl, resolvedUrl, requestByteRange)
             val initMap = meta?.initMap ?: latestInitMap
-            val effectiveUsesInitMap = initMap != null || usesFmp4InitMap
-            val effectiveUrl = meta?.url ?: requestUrl.ifEmpty { resolvedUrl }
-            val effectiveRange = meta?.byteRange ?: requestByteRange
-            val effectiveScopeKey = meta?.sourceScopeKey?.ifEmpty { currentSourceScopeKey }
-                ?.ifEmpty { "tap:$sourceGeneration" }
-                ?: currentSourceScopeKey.ifEmpty { "tap:$sourceGeneration" }
+            if (meta?.hasInvalidByteRange == true || meta?.initMap?.hasInvalidByteRange == true) {
+                dropReason = "Invalid #EXT-X-BYTERANGE declaration in HLS playlist"
+                reg = acquireActiveRegistrationLocked() ?: return
+            } else if (initMap?.hasInvalidByteRange == true) {
+                dropReason = "Invalid #EXT-X-MAP BYTERANGE declaration in HLS playlist"
+                reg = acquireActiveRegistrationLocked() ?: return
+            } else {
+                val effectiveUsesInitMap = initMap != null || usesFmp4InitMap
+                val effectiveUrl = meta?.url ?: requestUrl.ifEmpty { resolvedUrl }
+                val effectiveRange = meta?.byteRange ?: requestByteRange
+                val effectiveScopeKey = meta?.sourceScopeKey?.ifEmpty { currentSourceScopeKey }
+                    ?.ifEmpty { "gen:$sourceGeneration" }
+                    ?: currentSourceScopeKey.ifEmpty { "gen:$sourceGeneration" }
 
-            tappedSegment = HlsTappedSegment(
-                sourceGeneration = sourceGeneration,
-                url = effectiveUrl,
-                byteRange = effectiveRange,
-                sequenceNumber = meta?.sequenceNumber,
-                partIndex = meta?.partIndex,
-                usesFmp4InitMap = effectiveUsesInitMap,
-                initMapCacheKey = initMap?.cacheKey,
-                initMapUrl = initMap?.url,
-                initMapByteRange = initMap?.byteRange,
-                chunks = chunks,
-                chunkLengths = chunkLengths,
-                totalBytes = totalBytes,
-                durationSec = meta?.durationSec ?: 0.0,
-                targetDurationSec = meta?.targetDurationSec ?: 0.0,
-                sourceScopeKey = effectiveScopeKey
-            )
-            reg = acquireActiveRegistrationLocked() ?: return
+                tappedSegment = HlsTappedSegment(
+                    sourceGeneration = sourceGeneration,
+                    url = effectiveUrl,
+                    byteRange = effectiveRange,
+                    sequenceNumber = meta?.sequenceNumber,
+                    partIndex = meta?.partIndex,
+                    usesFmp4InitMap = effectiveUsesInitMap,
+                    initMapCacheKey = initMap?.cacheKey,
+                    initMapUrl = initMap?.url,
+                    initMapByteRange = initMap?.byteRange,
+                    chunks = chunks,
+                    chunkLengths = chunkLengths,
+                    totalBytes = totalBytes,
+                    durationSec = meta?.durationSec ?: 0.0,
+                    targetDurationSec = meta?.targetDurationSec ?: 0.0,
+                    sourceScopeKey = effectiveScopeKey
+                )
+                reg = acquireActiveRegistrationLocked() ?: return
+            }
         }
 
+        val reason = dropReason
+        if (reason != null) {
+            dispatchWithBarrier(reg) { listener ->
+                listener.onMediaSegmentDropped(sourceGeneration, reason)
+            }
+            return
+        }
+        val segment = tappedSegment ?: return
         dispatchWithBarrier(reg) { listener ->
-            listener.onMediaSegment(tappedSegment)
+            listener.onMediaSegment(segment)
         }
     }
 
@@ -970,9 +1076,9 @@ internal class HlsStreamTapHub {
         internal fun buildTapSourceScopeKey(sourceGeneration: Long, mediaPlaylistUrl: String): String {
             val normalized = HlsPlaylistParser.normalizePlaylistScopeUrl(mediaPlaylistUrl)
             return if (normalized.isNotEmpty()) {
-                "tap:$sourceGeneration:$normalized"
+                "gen:$sourceGeneration:$normalized"
             } else {
-                "tap:$sourceGeneration"
+                "gen:$sourceGeneration"
             }
         }
 
@@ -992,6 +1098,7 @@ internal class HlsStreamTapHub {
             val result = ArrayList<HlsPublishedSegmentPartSpec>()
             for (seg in media.segments) {
                 if (seg.durationSec <= 0.0) continue
+                if (seg.hasInvalidByteRange || seg.initMap?.hasInvalidByteRange == true) continue
                 val parts = partsBySeq[seg.sequenceNumber] ?: continue
                 if (parts.isEmpty()) continue
                 val sorted = if (parts.size > 1) parts.sortedBy { it.partIndex } else parts
@@ -1000,7 +1107,7 @@ internal class HlsStreamTapHub {
                 val expectedKeys = ArrayList<String>(sorted.size)
                 for (i in sorted.indices) {
                     val p = sorted[i]
-                    if (p.partIndex != i) {
+                    if (p.partIndex != i || p.hasInvalidByteRange || p.initMap?.hasInvalidByteRange == true) {
                         contiguous = false
                         break
                     }
@@ -1038,7 +1145,8 @@ internal class HlsStreamTapHub {
             RegisteredInitSegment(
                 url = url,
                 byteRange = byteRange?.toTapByteRange(),
-                cacheKey = cacheKey
+                cacheKey = cacheKey,
+                hasInvalidByteRange = hasInvalidByteRange
             )
 
         internal fun normalizeUrl(url: String): String {
@@ -1194,6 +1302,15 @@ internal class TeeingHlsDataSource(
         //    so byte-ranged init maps sharing the same .mp4 URI as media segments are classified as init maps).
         val matchedInit = hub.findInitSegment(reqUrl, resUrl, byteRange)
         if (matchedInit != null) {
+            if (matchedInit.hasInvalidByteRange) {
+                if (hub.activeListener != null && !hub.hasIncompatibleExternalAudio) {
+                    captureInvalidRange = true
+                    invalidRangeReason = "Invalid #EXT-X-MAP BYTERANGE declaration in HLS playlist"
+                    invalidRangeNotified = false
+                }
+                mode = CaptureMode.PASS_THROUGH
+                return openedLength
+            }
             val expectedInitRange = matchedInit.byteRange ?: byteRange
             if (expectedInitRange != null) {
                 val rangeErr = validateOpenedByteRange(
@@ -1246,6 +1363,15 @@ internal class TeeingHlsDataSource(
         val listenerAttached = hub.activeListener != null && !hub.hasIncompatibleExternalAudio
         if (listenerAttached) {
             val matchedMedia = hub.findMediaSegment(reqUrl, resUrl, byteRange)
+            if (matchedMedia != null &&
+                (matchedMedia.hasInvalidByteRange || matchedMedia.initMap?.hasInvalidByteRange == true)
+            ) {
+                captureInvalidRange = true
+                invalidRangeReason = "Invalid #EXT-X-BYTERANGE declaration in HLS playlist"
+                invalidRangeNotified = false
+                mode = CaptureMode.PASS_THROUGH
+                return openedLength
+            }
             if (byteRange != null && matchedMedia == null) {
                 // Shifted sub-range retry on a byte-ranged init or media segment (e.g. `origOffset + nextLoadPosition`):
                 // pass through cleanly so partial tails are never emitted as standalone segments.
