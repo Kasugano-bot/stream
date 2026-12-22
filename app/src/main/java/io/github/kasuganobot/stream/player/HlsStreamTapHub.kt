@@ -140,6 +140,13 @@ internal class HlsStreamTapHub {
         val audioOpenedWhileActiveVideoUsedIt: Boolean
     )
 
+    private data class MasterTopologySnapshot(
+        val demuxedOnly: Boolean,
+        val externalAudioScopeUrls: Set<String>,
+        val demuxedVariantScopeUrls: Set<String>,
+        val variantAssociatedAudioScopeUrls: Map<String, Set<String>>
+    )
+
     private val lock = Any()
     private var activeRegistration: ListenerRegistration? = null
     private val drainingRegistrations = ArrayList<ListenerRegistration>(2)
@@ -150,6 +157,7 @@ internal class HlsStreamTapHub {
     private var lastAcceptedMasterPlaylistOpenOrder: Long = 0L
     private var lastMasterSwitchOpenOrder: Long = 0L
     private var lastAcceptedMasterScopeUrl: String = ""
+    private var lastAcceptedMasterTopology: MasterTopologySnapshot? = null
     private var lastAcceptedVideoPlaylistOpenOrder: Long = 0L
     private var masterHasNoMuxedVariants: Boolean = false
 
@@ -329,6 +337,7 @@ internal class HlsStreamTapHub {
             lastAcceptedMasterPlaylistOpenOrder = 0L
             lastMasterSwitchOpenOrder = 0L
             lastAcceptedMasterScopeUrl = ""
+            lastAcceptedMasterTopology = null
             lastAcceptedVideoPlaylistOpenOrder = 0L
             masterHasNoMuxedVariants = false
             currentSourceScopeKey = ""
@@ -524,6 +533,7 @@ internal class HlsStreamTapHub {
             lastAcceptedMasterPlaylistOpenOrder = 0L
             lastMasterSwitchOpenOrder = 0L
             lastAcceptedMasterScopeUrl = ""
+            lastAcceptedMasterTopology = null
             lastAcceptedVideoPlaylistOpenOrder = 0L
             masterHasNoMuxedVariants = false
             stoppingOrSwitchingGeneration = 0L
@@ -937,13 +947,14 @@ internal class HlsStreamTapHub {
         pinnedInit: RegisteredInitSegment?,
         pinnedMedia: RegisteredMediaSegment?
     ): Boolean {
-        if (!isDistinctRedirectUrl(requestUrl, resolvedUrl)) return false
+        val effectiveRequestUrl = requestUrl.ifEmpty { pinnedInit?.url ?: pinnedMedia?.url.orEmpty() }
+        if (!isDistinctRedirectUrl(effectiveRequestUrl, resolvedUrl)) return false
         // 1. Pinned video init/media (or exact current-scope video init/media) redirected to a
         //    known external audio URL that is NOT itself an exact current-scope video resource.
         if ((pinnedInit != null || pinnedMedia != null ||
-                findExactCurrentScopeInitSegmentLocked(requestUrl, "", byteRange) != null ||
-                findExactCurrentScopeMediaSegmentLocked(requestUrl, "", byteRange) != null) &&
-            isResolvedUrlConflictingExternalAudioLocked(requestUrl, resolvedUrl, byteRange)
+                findExactCurrentScopeInitSegmentLocked(effectiveRequestUrl, "", byteRange) != null ||
+                findExactCurrentScopeMediaSegmentLocked(effectiveRequestUrl, "", byteRange) != null) &&
+            isResolvedUrlConflictingExternalAudioLocked(effectiveRequestUrl, resolvedUrl, byteRange)
         ) {
             return true
         }
@@ -960,6 +971,65 @@ internal class HlsStreamTapHub {
             findExactCurrentScopeMediaSegmentLocked(resolvedUrl, "", byteRange) == null
         ) {
             return true
+        }
+        // 4. Same-role media redirect identity conflict: pinned (or exact current-scope) media
+        //    segment redirected to a DIFFERENT concrete registered media segment (e.g. seg41 -> seg42).
+        val effectivePinnedMedia = pinnedMedia
+            ?: if (pinnedInit == null) {
+                findExactCurrentScopeMediaSegmentLocked(effectiveRequestUrl, "", byteRange)
+            } else {
+                null
+            }
+        if (effectivePinnedMedia != null) {
+            val resMedia = lookupExactInMapLocked(registeredMediaSegments, resolvedUrl, byteRange)
+                ?: if (effectivePinnedMedia.byteRange != byteRange) {
+                    lookupExactInMapLocked(registeredMediaSegments, resolvedUrl, effectivePinnedMedia.byteRange)
+                } else {
+                    null
+                }
+                ?: if (byteRange != null && effectivePinnedMedia.byteRange != null) {
+                    lookupExactInMapLocked(registeredMediaSegments, resolvedUrl, null)
+                } else {
+                    null
+                }
+            if (resMedia != null &&
+                (resMedia.sequenceNumber != effectivePinnedMedia.sequenceNumber ||
+                    resMedia.partIndex != effectivePinnedMedia.partIndex ||
+                    resMedia.sourceScopeKey != effectivePinnedMedia.sourceScopeKey ||
+                    resMedia.sourceScopeRevision != effectivePinnedMedia.sourceScopeRevision ||
+                    resMedia.byteRange != effectivePinnedMedia.byteRange ||
+                    resMedia.initMap?.cacheKey != effectivePinnedMedia.initMap?.cacheKey)
+            ) {
+                return true
+            }
+        }
+        // 5. Same-role init redirect identity conflict: pinned (or exact current-scope) init
+        //    segment redirected to a DIFFERENT concrete registered init segment (e.g. init-a -> init-b).
+        val effectivePinnedInit = pinnedInit
+            ?: if (pinnedMedia == null) {
+                findExactCurrentScopeInitSegmentLocked(effectiveRequestUrl, "", byteRange)
+            } else {
+                null
+            }
+        if (effectivePinnedInit != null) {
+            val resInit = lookupExactInMapLocked(registeredInitSegments, resolvedUrl, byteRange)
+                ?: if (effectivePinnedInit.byteRange != byteRange) {
+                    lookupExactInMapLocked(registeredInitSegments, resolvedUrl, effectivePinnedInit.byteRange)
+                } else {
+                    null
+                }
+                ?: if (byteRange != null && effectivePinnedInit.byteRange != null) {
+                    lookupExactInMapLocked(registeredInitSegments, resolvedUrl, null)
+                } else {
+                    null
+                }
+            if (resInit != null &&
+                (resInit.cacheKey != effectivePinnedInit.cacheKey ||
+                    resInit.byteRange != effectivePinnedInit.byteRange ||
+                    resInit.sourceScopeRevision != effectivePinnedInit.sourceScopeRevision)
+            ) {
+                return true
+            }
         }
         return false
     }
@@ -1185,13 +1255,18 @@ internal class HlsStreamTapHub {
                             return
                         }
                     }
+                    val newTopology = buildMasterTopologySnapshot(parsed, parsedDemuxedOnly)
                     val masterScopeUrl = HlsPlaylistParser.normalizePlaylistScopeUrl(baseUrl)
                     val isDifferentMaster = lastAcceptedMasterScopeUrl.isNotEmpty() &&
                         masterScopeUrl.isNotEmpty() &&
                         lastAcceptedMasterScopeUrl != masterScopeUrl
+                    val topologyChanged = lastAcceptedMasterTopology != null &&
+                        lastAcceptedMasterTopology != newTopology
+                    val masterChanged = isDifferentMaster || topologyChanged
+                    lastAcceptedMasterTopology = newTopology
                     if (playlistOpenOrder > 0L) {
                         lastAcceptedMasterPlaylistOpenOrder = playlistOpenOrder
-                        if (isDifferentMaster) {
+                        if (masterChanged) {
                             lastMasterSwitchOpenOrder = playlistOpenOrder
                         }
                     }
@@ -1200,21 +1275,33 @@ internal class HlsStreamTapHub {
                     }
                     if (currentMasterGeneration == 0L) {
                         currentMasterGeneration = 1L
-                    } else if (isDifferentMaster) {
+                    } else if (masterChanged) {
                         currentMasterGeneration += 1L
                     }
+                    val parsedExternalAudioForms = LinkedHashSet<String>()
+                    for (audioUrl in parsed.externalAudioUrls) {
+                        parsedExternalAudioForms.addAll(collectPlaylistUrlForms(audioUrl, ""))
+                    }
                     masterHasNoMuxedVariants = parsedDemuxedOnly
-                    if (isDifferentMaster) {
+                    if (masterChanged) {
+                        val demotedActiveVideoToAudio = activeVideoVariantUrls.any {
+                            it in parsedExternalAudioForms
+                        }
                         variantAssociatedAudioUrls.clear()
                         demuxedVariantUrls.clear()
                         observedExternalAudioPlaylists.clear()
                         lastVideoVariantSwitchOpenOrder = 0L
                         videoVariantCommitEpoch = 0L
                         activeVideoVariantUrls.retainAll(parsedVariantAudio.keys)
+                        if (demotedActiveVideoToAudio) {
+                            nextSourceScopeRevision += 1L
+                            currentSourceScopeRevision = nextSourceScopeRevision
+                            currentSourceScopeKey = ""
+                            publishedSegmentPartSpecs.clear()
+                            latestInitMap = null
+                        }
                     }
-                    for (audioUrl in parsed.externalAudioUrls) {
-                        rememberUrlFormsInMapLocked(externalAudioUrls, collectPlaylistUrlForms(audioUrl, ""))
-                    }
+                    rememberUrlFormsInMapLocked(externalAudioUrls, parsedExternalAudioForms)
                     // Every video variant explicitly declared by this newer Master overrides any
                     // prior external audio classification for that URI (e.g. Master A audio -> Master B video).
                     val newMasterVideoForms = LinkedHashSet<String>(
@@ -1377,7 +1464,6 @@ internal class HlsStreamTapHub {
                     } else {
                         // Video media playlist (muxed or mixed audio-group variant): enforce video
                         // playlist open-order guard BEFORE any state mutation.
-                        val previousAcceptedVideoOpenOrder = lastAcceptedVideoPlaylistOpenOrder
                         if (playlistOpenOrder > 0L) {
                             if (playlistOpenOrder < lastAcceptedVideoPlaylistOpenOrder ||
                                 playlistOpenOrder < lastMasterSwitchOpenOrder
@@ -1395,9 +1481,7 @@ internal class HlsStreamTapHub {
                                 val obs = observedExternalAudioPlaylists[audioForm] ?: continue
                                 if (isObservedExternalAudioApplicableToVariantLocked(
                                         obs = obs,
-                                        videoVariantForms = videoVariantForms,
-                                        videoOpenOrder = playlistOpenOrder,
-                                        previousAcceptedVideoOpenOrder = previousAcceptedVideoOpenOrder
+                                        videoVariantForms = videoVariantForms
                                     )
                                 ) {
                                     matchedAudioForms.add(audioForm)
@@ -1551,9 +1635,10 @@ internal class HlsStreamTapHub {
         val effectiveScopeRevision: Long
         synchronized(lock) {
             if (sourceGeneration != currentSourceGeneration) return
-            if (isResolvedUrlConflictingExternalAudioLocked(requestUrl, resolvedUrl, initSegment.byteRange) ||
+            val effectiveRequestUrl = requestUrl.ifEmpty { initSegment.url }
+            if (isResolvedUrlConflictingExternalAudioLocked(effectiveRequestUrl, resolvedUrl, initSegment.byteRange) ||
                 hasRedirectRoleConflictLocked(
-                    requestUrl = requestUrl,
+                    requestUrl = effectiveRequestUrl,
                     resolvedUrl = resolvedUrl,
                     byteRange = initSegment.byteRange,
                     pinnedInit = initSegment,
@@ -2082,31 +2167,67 @@ internal class HlsStreamTapHub {
         }
     }
 
+    private fun normalizeMasterTopologyUrl(url: String): String {
+        val scope = HlsPlaylistParser.normalizePlaylistScopeUrl(url)
+        return scope.ifEmpty { normalizeUrl(url) }
+    }
+
+    private fun buildMasterTopologySnapshot(
+        parsed: HlsPlaylistParser.HlsParsedPlaylist.Master,
+        demuxedOnly: Boolean
+    ): MasterTopologySnapshot {
+        val extAudio = LinkedHashSet<String>()
+        for (audioUrl in parsed.externalAudioUrls) {
+            val norm = normalizeMasterTopologyUrl(audioUrl)
+            if (norm.isNotEmpty()) extAudio.add(norm)
+        }
+        val demuxedVariants = LinkedHashSet<String>()
+        val variantAudio = LinkedHashMap<String, MutableSet<String>>()
+        for (variant in parsed.variants) {
+            if (variant.isAudioOnly) continue
+            val variantNorm = normalizeMasterTopologyUrl(variant.url)
+            if (variantNorm.isEmpty()) continue
+            val audioSet = variantAudio.getOrPut(variantNorm) { LinkedHashSet() }
+            for (audioUrl in parsed.externalAudioUrlsFor(variant)) {
+                val audioNorm = normalizeMasterTopologyUrl(audioUrl)
+                if (audioNorm.isNotEmpty()) audioSet.add(audioNorm)
+            }
+            if (parsed.hasExternalDemuxedAudioFor(variant)) {
+                demuxedVariants.add(variantNorm)
+            }
+        }
+        return MasterTopologySnapshot(
+            demuxedOnly = demuxedOnly,
+            externalAudioScopeUrls = extAudio,
+            demuxedVariantScopeUrls = demuxedVariants,
+            variantAssociatedAudioScopeUrls = variantAudio.mapValues { it.value.toSet() }
+        )
+    }
+
     private fun isObservedExternalAudioApplicableToVariantLocked(
         obs: ObservedExternalAudio,
-        videoVariantForms: Set<String>,
-        videoOpenOrder: Long,
-        previousAcceptedVideoOpenOrder: Long
+        videoVariantForms: Set<String>
     ): Boolean {
         if (obs.masterGeneration != currentMasterGeneration) return false
+        // 1. Observed while THIS SAME variant B was already the active committed variant
         if (obs.activeVideoUrlsAtObservation.any { it in videoVariantForms }) {
             return obs.openOrder == 0L ||
                 lastVideoVariantSwitchOpenOrder == 0L ||
                 obs.openOrder >= lastVideoVariantSwitchOpenOrder
         }
-        if (obs.activeVideoUrlsAtObservation.isEmpty() && activeVideoVariantUrls.isEmpty()) {
-            return true
-        }
-        if (videoOpenOrder > 0L && obs.openOrder > 0L) {
-            if (obs.openOrder >= videoOpenOrder) return true
+        // 2. Observed while a DIFFERENT variant A was the active committed variant
+        if (obs.activeVideoUrlsAtObservation.isNotEmpty()) {
+            // If A actually used this external audio track, the observation belongs to A
+            // (even if A refreshed it while B was opening!) — NEVER attribute it to B.
             if (obs.audioOpenedWhileActiveVideoUsedIt) return false
-            if (obs.activeVideoUrlsAtObservation.isEmpty()) return false
-            return previousAcceptedVideoOpenOrder > 0L && obs.openOrder > previousAcceptedVideoOpenOrder
+            // Otherwise, this external audio was NOT used by A (exclusive to B or another variant):
+            // A merely refreshing its own playlist must NEVER invalidate this evidence!
+            return obs.openOrder == 0L ||
+                lastVideoVariantSwitchOpenOrder == 0L ||
+                obs.openOrder >= lastVideoVariantSwitchOpenOrder
         }
-        if (obs.activeVideoUrlsAtObservation.isEmpty()) {
-            return activeVideoVariantUrls.isEmpty()
-        }
-        return !obs.audioOpenedWhileActiveVideoUsedIt
+        // 3. Observed before ANY video variant had committed in this Master generation
+        return activeVideoVariantUrls.isEmpty()
     }
 
     private fun isStaleMasterGenerationLocked(
