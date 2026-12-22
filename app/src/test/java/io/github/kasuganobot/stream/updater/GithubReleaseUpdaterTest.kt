@@ -2885,4 +2885,254 @@ class GithubReleaseUpdaterTest {
         assertTrue(ready.apkFile.isFile)
         assertFalse(File(cacheDir, "updates/PureStream-v2.3.0-arm64-v8a.apk").exists())
     }
+
+    @Test
+    fun `validateApkArchive enforces exact AOSP ABI directory names matching NativeLibraryHelper without alias normalization`() {
+        // Exact Codex Round 10 Finding #18 repro:
+        // Android's NativeLibraryHelper.cpp matches ZIP `lib/<abi>/` directory names byte-for-byte
+        // literally against Build.SUPPORTED_ABIS and rejects non-standard aliases or wrong casing!
+        val invalidArm64Aliases = listOf(
+            "arm64",
+            "aarch64",
+            "ARM64-V8A",
+            "arm64_v8a",
+            " arm64-v8a "
+        )
+        for (nonStandardDir in invalidArm64Aliases) {
+            val safeFileSuffix = nonStandardDir.replace(Regex("[^A-Za-z0-9]"), "_")
+            val apk = tempFolder.newFile("codex_r10_18_bad_${safeFileSuffix}_${System.nanoTime()}.apk").apply {
+                writeBytes(buildMinimalApkZipBytes(includeManifest = true, nativeAbis = listOf(nonStandardDir)))
+            }
+            val err = GithubReleaseUpdater.validateApkArchive(
+                apk,
+                supportedAbis = listOf("arm64-v8a")
+            )
+            assertNotNull(
+                "APK with non-AOSP lib/$nonStandardDir/libfoo.so MUST be rejected on arm64-v8a device",
+                err
+            )
+            assertTrue(
+                "Error should report packaged dir '$nonStandardDir' and device ABI 'arm64-v8a', got: $err",
+                err!!.contains(nonStandardDir) && err.contains("arm64-v8a")
+            )
+        }
+
+        // Also verify non-AOSP aliases for other architectures are rejected (no alias normalization!)
+        val amd64Apk = tempFolder.newFile("codex_r10_18_bad_amd64.apk").apply {
+            writeBytes(buildMinimalApkZipBytes(includeManifest = true, nativeAbis = listOf("amd64")))
+        }
+        assertNotNull(
+            "APK with lib/amd64/libfoo.so MUST be rejected on x86_64 device",
+            GithubReleaseUpdater.validateApkArchive(amd64Apk, supportedAbis = listOf("x86_64"))
+        )
+
+        val arm32Apk = tempFolder.newFile("codex_r10_18_bad_arm32.apk").apply {
+            writeBytes(buildMinimalApkZipBytes(includeManifest = true, nativeAbis = listOf("arm32")))
+        }
+        assertNotNull(
+            "APK with lib/arm32/libfoo.so MUST be rejected on armeabi-v7a device",
+            GithubReleaseUpdater.validateApkArchive(arm32Apk, supportedAbis = listOf("armeabi-v7a"))
+        )
+
+        // Exact canonical AOSP directory name MUST pass
+        val exactArm64Apk = tempFolder.newFile("codex_r10_18_exact_arm64_v8a.apk").apply {
+            writeBytes(buildMinimalApkZipBytes(includeManifest = true, nativeAbis = listOf("arm64-v8a")))
+        }
+        assertNull(
+            "APK with exact lib/arm64-v8a/libfoo.so MUST pass on arm64-v8a device",
+            GithubReleaseUpdater.validateApkArchive(exactArm64Apk, supportedAbis = listOf("arm64-v8a"))
+        )
+    }
+
+    @Test
+    fun `downloadUpdate rejects preferred ABI APK with non-AOSP lib directory and falls back to universal APK while accepting exact lib dir under alias filename`() = runBlocking {
+        val validUniversalBytes = buildMinimalApkZipBytes(
+            includeManifest = true,
+            nativeAbis = listOf("arm64-v8a", "armeabi-v7a")
+        )
+
+        // 1. End-to-end fallback repro for both `lib/arm64/` and `lib/aarch64/` inside preferred ABI candidates
+        for ((assetFileName, badLibDir) in listOf(
+            "PureStream-v1.5.0-arm64-release.apk" to "arm64",
+            "PureStream-v1.5.0-aarch64-release.apk" to "aarch64"
+        )) {
+            val badPreferredBytes = buildMinimalApkZipBytes(
+                includeManifest = true,
+                nativeAbis = listOf(badLibDir)
+            )
+            val universalFileName = "PureStream-v1.5.0-universal-release.apk"
+            val releaseJson = """
+                {
+                  "tag_name": "v1.5.0",
+                  "name": "PureStream v1.5.0",
+                  "draft": false,
+                  "prerelease": false,
+                  "assets": [
+                    {
+                      "id": 501,
+                      "name": "$assetFileName",
+                      "size": ${badPreferredBytes.size},
+                      "browser_download_url": "https://cdn.example.com/$assetFileName"
+                    },
+                    {
+                      "id": 502,
+                      "name": "$universalFileName",
+                      "size": ${validUniversalBytes.size},
+                      "browser_download_url": "https://cdn.example.com/$universalFileName"
+                    }
+                  ]
+                }
+            """.trimIndent()
+
+            val requestedDownloads = ArrayList<String>()
+            val client = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val url = chain.request().url.toString()
+                    when {
+                        url.endsWith("/releases/latest") -> Response.Builder()
+                            .request(chain.request())
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .body(releaseJson.toResponseBody("application/json".toMediaType()))
+                            .build()
+
+                        url.endsWith(assetFileName) -> {
+                            requestedDownloads.add(assetFileName)
+                            Response.Builder()
+                                .request(chain.request())
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(200)
+                                .message("OK")
+                                .body(badPreferredBytes.toResponseBody("application/vnd.android.package-archive".toMediaType()))
+                                .build()
+                        }
+
+                        url.endsWith(universalFileName) -> {
+                            requestedDownloads.add(universalFileName)
+                            Response.Builder()
+                                .request(chain.request())
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(200)
+                                .message("OK")
+                                .body(validUniversalBytes.toResponseBody("application/vnd.android.package-archive".toMediaType()))
+                                .build()
+                        }
+
+                        else -> error("Unexpected URL: $url")
+                    }
+                }
+                .build()
+
+            val cacheDir = tempFolder.newFolder("codex_r10_18_fallback_${badLibDir}_${System.nanoTime()}")
+            val updater = GithubReleaseUpdater(
+                context = TestCacheContext(cacheDir),
+                httpClient = client,
+                currentVersionName = "1.0.0",
+                apiBaseUrl = "https://api.github.com",
+                supportedAbisProvider = { listOf("arm64-v8a") }
+            )
+
+            // Filename ranking MUST still select the preferred ABI alias filename first
+            val info = updater.checkForUpdate(owner = "o", repo = "r").getOrThrow()
+            assertEquals(assetFileName, info.apkAssetName)
+            assertEquals(listOf(universalFileName), info.fallbackApkCandidates.map { it.apkAssetName })
+
+            // downloadUpdate MUST reject lib/<badLibDir>/ and fall back cleanly to universal APK
+            val dlRes = updater.downloadUpdate(info)
+            assertTrue(
+                "Expected fallback to universal APK when preferred candidate uses lib/$badLibDir/: ${dlRes.exceptionOrNull()}",
+                dlRes.isSuccess
+            )
+            assertEquals(listOf(assetFileName, universalFileName), requestedDownloads)
+
+            val ready = updater.state.value as UpdateDownloadState.ReadyToInstall
+            assertEquals(universalFileName, ready.info.apkAssetName)
+            assertEquals(File(cacheDir, "updates/$universalFileName"), ready.apkFile)
+            assertTrue(ready.apkFile.isFile)
+            assertFalse(File(cacheDir, "updates/$assetFileName").exists())
+        }
+
+        // 2. Positive control: asset named `PureStream-v1.5.0-aarch64-release.apk` whose internal
+        // ZIP uses exact `lib/arm64-v8a/libfoo.so` -> ranked FIRST AND ACCEPTED without fallback!
+        run {
+            val validAarch64NamedApkBytes = buildMinimalApkZipBytes(
+                includeManifest = true,
+                nativeAbis = listOf("arm64-v8a")
+            )
+            val aarch64FileName = "PureStream-v1.5.0-aarch64-release.apk"
+            val universalFileName = "PureStream-v1.5.0-universal-release.apk"
+            val releaseJson = """
+                {
+                  "tag_name": "v1.5.0",
+                  "name": "PureStream v1.5.0",
+                  "draft": false,
+                  "prerelease": false,
+                  "assets": [
+                    {
+                      "id": 601,
+                      "name": "$universalFileName",
+                      "size": ${validUniversalBytes.size},
+                      "browser_download_url": "https://cdn.example.com/$universalFileName"
+                    },
+                    {
+                      "id": 602,
+                      "name": "$aarch64FileName",
+                      "size": ${validAarch64NamedApkBytes.size},
+                      "browser_download_url": "https://cdn.example.com/$aarch64FileName"
+                    }
+                  ]
+                }
+            """.trimIndent()
+
+            val requestedDownloads = ArrayList<String>()
+            val client = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val url = chain.request().url.toString()
+                    when {
+                        url.endsWith("/releases/latest") -> Response.Builder()
+                            .request(chain.request())
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .body(releaseJson.toResponseBody("application/json".toMediaType()))
+                            .build()
+
+                        url.endsWith(aarch64FileName) -> {
+                            requestedDownloads.add(aarch64FileName)
+                            Response.Builder()
+                                .request(chain.request())
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(200)
+                                .message("OK")
+                                .body(validAarch64NamedApkBytes.toResponseBody("application/vnd.android.package-archive".toMediaType()))
+                                .build()
+                        }
+
+                        else -> error("Should not have requested fallback URL: $url")
+                    }
+                }
+                .build()
+
+            val cacheDir = tempFolder.newFolder("codex_r10_18_positive_control_${System.nanoTime()}")
+            val updater = GithubReleaseUpdater(
+                context = TestCacheContext(cacheDir),
+                httpClient = client,
+                currentVersionName = "1.0.0",
+                apiBaseUrl = "https://api.github.com",
+                supportedAbisProvider = { listOf("arm64-v8a") }
+            )
+
+            val info = updater.checkForUpdate(owner = "o", repo = "r").getOrThrow()
+            assertEquals(aarch64FileName, info.apkAssetName)
+            val dlRes = updater.downloadUpdate(info)
+            assertTrue("Expected aarch64-named APK with exact lib/arm64-v8a/ to succeed: ${dlRes.exceptionOrNull()}", dlRes.isSuccess)
+            assertEquals(listOf(aarch64FileName), requestedDownloads)
+
+            val ready = updater.state.value as UpdateDownloadState.ReadyToInstall
+            assertEquals(aarch64FileName, ready.info.apkAssetName)
+            assertEquals(File(cacheDir, "updates/$aarch64FileName"), ready.apkFile)
+            assertTrue(ready.apkFile.isFile)
+        }
+    }
 }

@@ -352,7 +352,7 @@ class GithubReleaseUpdater internal constructor(
                     .followSslRedirects(true)
                     .build()
 
-                val supportedAbis = normalizeSupportedAbis(supportedAbisProvider())
+                val supportedAbis = exactSupportedAbis(supportedAbisProvider())
                 var lastErrorMessage: String? = null
                 var lastErrorIsPrivateOrNotFound = false
                 var lastException: Exception? = null
@@ -794,9 +794,14 @@ class GithubReleaseUpdater internal constructor(
         private val SIGNED_TOKEN_REGEX = Regex("(?<![a-z0-9])signed(?![a-z0-9])")
         private val DEBUG_TOKEN_REGEX = Regex("(?<![a-z0-9])debug(?![a-z0-9])")
 
+        private fun exactSupportedAbis(abis: List<String>): List<String> {
+            if (abis.isEmpty()) return emptyList()
+            return abis.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        }
+
         internal fun deviceSupportedAbis(): List<String> {
             val abis = runCatching { Build.SUPPORTED_ABIS }.getOrNull() ?: return emptyList()
-            return normalizeSupportedAbis(abis.asList())
+            return exactSupportedAbis(abis.asList())
         }
 
         private fun classifyAbiToken(token: String): AbiRule? =
@@ -1287,8 +1292,10 @@ class GithubReleaseUpdater internal constructor(
         /**
          * Validates that a downloaded APK is a readable ZIP archive containing a valid standalone
          * binary `AndroidManifest.xml` (rejecting configuration/feature/split APKs) and, when native
-         * `.so` libraries under `lib/<abi>/` are present, at least one packaged ABI is supported by
-         * the target device. Returns `null` when valid, or an explanatory error message.
+         * `.so` libraries under `lib/<abi>/` are present, at least one packaged ABI directory name
+         * matches an exact AOSP ABI string in [supportedAbis] (matching Android `NativeLibraryHelper.cpp`
+         * byte-for-byte without alias normalization). Returns `null` when valid, or an explanatory
+         * error message.
          */
         internal fun validateApkArchive(
             file: File,
@@ -1297,7 +1304,7 @@ class GithubReleaseUpdater internal constructor(
             if (!isValidApkFile(file)) {
                 return "下载文件校验失败：文件为空或不是有效的 APK 安装包（ZIP Magic 校验未通过）"
             }
-            val normalizedDeviceAbis = normalizeSupportedAbis(supportedAbis)
+            val exactDeviceAbis = exactSupportedAbis(supportedAbis)
             return try {
                 ZipFile(file).use { zip ->
                     val manifestEntry = zip.getEntry("AndroidManifest.xml")
@@ -1325,15 +1332,17 @@ class GithubReleaseUpdater internal constructor(
                             val slashIdx = rest.indexOf('/')
                             if (slashIdx > 0 && slashIdx == rest.lastIndexOf('/')) {
                                 val abiDir = rest.substring(0, slashIdx)
-                                normalizeAbiName(abiDir)?.let { packagedAbis.add(it) }
+                                if (abiDir.isNotEmpty()) {
+                                    packagedAbis.add(abiDir)
+                                }
                             }
                         }
                     }
                     if (packagedAbis.isNotEmpty() &&
-                        normalizedDeviceAbis.isNotEmpty() &&
-                        packagedAbis.none { it in normalizedDeviceAbis }
+                        exactDeviceAbis.isNotEmpty() &&
+                        packagedAbis.none { it in exactDeviceAbis }
                     ) {
-                        return "下载文件校验失败：安装包原生库架构（${packagedAbis.joinToString(", ")}）与当前设备（${normalizedDeviceAbis.joinToString(", ")}）不兼容"
+                        return "下载文件校验失败：安装包原生库架构（${packagedAbis.joinToString(", ")}）与当前设备（${exactDeviceAbis.joinToString(", ")}）不兼容"
                     }
                     null
                 }

@@ -320,6 +320,11 @@ class LocalCiScriptTest {
 
                 if [[ "${'$'}1" == "release" && "${'$'}2" == "view" ]]; then
                   state="${'$'}{STUB_GH_RELEASE_STATE:-missing}"
+                  if [[ -n "${'$'}{STUB_GH_RELEASE_STATE_FILE:-}" && -f "${'$'}{STUB_GH_RELEASE_STATE_FILE}" ]]; then
+                    state="$(tr -d '\r\n' < "${'$'}{STUB_GH_RELEASE_STATE_FILE}")"
+                  elif [[ -f "${ghLog.absolutePath}.live_release_state" ]]; then
+                    state="$(tr -d '\r\n' < "${ghLog.absolutePath}.live_release_state")"
+                  fi
                   if [[ "${'$'}*" == *"--json url"* ]]; then
                     if [[ "${'$'}{STUB_GH_FAIL_URL_VIEW:-false}" == "true" ]]; then
                       echo "HTTP 404: release not found (simulated --json url failure)" >&2
@@ -546,25 +551,37 @@ class LocalCiScriptTest {
                   exit 1
                 fi
                 if [[ "${'$'}1" == "release" && "${'$'}2" == "create" ]]; then
-                  if [[ -n "${'$'}{STUB_GH_UPLOAD_CAPTURE_DIR:-}" ]]; then
-                    mkdir -p "${'$'}{STUB_GH_UPLOAD_CAPTURE_DIR}"
-                    shift 3
-                    while [[ ${'$'}# -gt 0 ]]; do
-                      case "${'$'}1" in
-                        --title|--notes-file|--notes|-R|--repo)
-                          shift 2
-                          ;;
-                        --verify-tag|--prerelease|--generate-notes)
-                          shift
-                          ;;
-                        *)
-                          if [[ -f "${'$'}1" ]]; then
+                  create_tag="${'$'}3"
+                  create_state_file="${'$'}{STUB_GH_ASSETS_STATE_FILE:-${ghLog.absolutePath}.default_assets_state}"
+                  : > "${'$'}create_state_file"
+                  shift 3
+                  while [[ ${'$'}# -gt 0 ]]; do
+                    case "${'$'}1" in
+                      --title|--notes-file|--notes|-R|--repo)
+                        shift 2
+                        ;;
+                      --verify-tag|--prerelease|--generate-notes)
+                        shift
+                        ;;
+                      *)
+                        if [[ -f "${'$'}1" ]]; then
+                          if [[ -n "${'$'}{STUB_GH_UPLOAD_CAPTURE_DIR:-}" ]]; then
+                            mkdir -p "${'$'}{STUB_GH_UPLOAD_CAPTURE_DIR}"
                             cp -f "${'$'}1" "${'$'}{STUB_GH_UPLOAD_CAPTURE_DIR}/$(basename "${'$'}1")"
                           fi
-                          shift
-                          ;;
-                      esac
-                    done
+                          new_id="$(stub_next_asset_id)"
+                          stub_upsert_asset "${'$'}create_state_file" "$(basename "${'$'}1")" "${'$'}1" "${'$'}new_id"
+                        fi
+                        shift
+                        ;;
+                    esac
+                  done
+                  printf 'exists\n' > "${ghLog.absolutePath}.live_release_state"
+                  if [[ -n "${'$'}{STUB_GH_RELEASE_STATE_FILE:-}" ]]; then
+                    printf 'exists\n' > "${'$'}{STUB_GH_RELEASE_STATE_FILE}"
+                  fi
+                  if [[ -n "${'$'}{STUB_GH_ON_CREATE_SCRIPT:-}" && -x "${'$'}{STUB_GH_ON_CREATE_SCRIPT}" ]]; then
+                    "${'$'}{STUB_GH_ON_CREATE_SCRIPT}" "${'$'}create_tag" "${'$'}create_state_file"
                   fi
                   exit 0
                 fi
@@ -3114,9 +3131,8 @@ class LocalCiScriptTest {
     }
 
     @Test
-    fun `release fresh create fails and never reports completion when post-create Release URL view returns 404 or empty`() {
-        // Exact Codex Round 9 Finding #4B Repro (fresh `gh release create` path):
-        // Subcase A: post-create `gh release view --json url -q .url` returns HTTP 404 -> MUST
+    fun `release fresh create fails and never reports completion when post-create Release view returns 404 or missing URL`() {
+        // Subcase A: post-create verified `gh release view` returns HTTP 404 -> MUST
         // exit non-zero and NEVER print 本机发版完成!
         run {
             val env = createIsolatedRepo()
@@ -3126,21 +3142,30 @@ class LocalCiScriptTest {
                 "v1.0.0",
                 "--skip-tests",
                 "--allow-debug-sign",
-                extraEnv = mapOf("STUB_GH_FAIL_URL_VIEW" to "true")
+                extraEnv = mapOf(
+                    // 2 pre-create views (preflight + pre-upload) run cleanly; 3rd (post-create final check) fails 404
+                    "STUB_GH_FAIL_RELEASE_VIEW_AFTER_COUNT" to "2",
+                    "STUB_GH_RELEASE_VIEW_FAIL_CODE" to "404"
+                )
             )
 
-            assertNotEquals("Expected non-zero exit when post-create URL query returns 404", 0, res.exitCode)
+            assertNotEquals("Expected non-zero exit when post-create Release view returns 404", 0, res.exitCode)
             assertFalse(
-                "Fresh release MUST NEVER print 本机发版完成 when post-create URL view returns 404:\n${res.output}",
+                "Fresh release MUST NEVER print 本机发版完成 when post-create Release view returns 404:\n${res.output}",
                 res.output.contains("本机发版完成")
             )
             assertTrue(
-                "Output MUST report HTTP 404 and URL query failure:\n${res.output}",
-                res.output.contains("HTTP 404") && res.output.contains("查询 Release URL 失败")
+                "Output MUST report HTTP 404 and final verification failure:\n${res.output}",
+                res.output.contains("HTTP 404") && res.output.contains("终态核查")
+            )
+            val ghLines = env.ghLog.readLines().filter { it.isNotBlank() }
+            assertTrue(
+                "Fresh release must NOT use unverified `--json url` view:\n${ghLines.joinToString("\n")}",
+                ghLines.none { it.contains("--json url") }
             )
         }
 
-        // Subcase B: post-create `gh release view --json url -q .url` exits 0 with blank output ->
+        // Subcase B: post-create verified `gh release view` omits URL ->
         // MUST exit non-zero and NEVER print 本机发版完成 with an empty URL!
         run {
             val env = createIsolatedRepo()
@@ -3150,17 +3175,359 @@ class LocalCiScriptTest {
                 "v1.0.0",
                 "--skip-tests",
                 "--allow-debug-sign",
-                extraEnv = mapOf("STUB_GH_EMPTY_URL_VIEW" to "true")
+                extraEnv = mapOf("STUB_GH_OMIT_RELEASE_URL" to "true")
             )
 
-            assertNotEquals("Expected non-zero exit when post-create URL query returns empty string", 0, res.exitCode)
+            assertNotEquals("Expected non-zero exit when post-create Release view omits URL", 0, res.exitCode)
             assertFalse(
-                "Fresh release MUST NEVER print 本机发版完成 when post-create URL is empty:\n${res.output}",
+                "Fresh release MUST NEVER print 本机发版完成 when post-create Release URL is missing:\n${res.output}",
                 res.output.contains("本机发版完成")
             )
             assertTrue(
                 "Output MUST report missing valid Release URL:\n${res.output}",
                 res.output.contains("未获取到有效 Release URL")
+            )
+        }
+    }
+
+    @Test
+    fun `release replace-assets fails post-tag recheck and preserves backups when APK or Release is deleted during final git ls-remote`() {
+        val realGit = runExec(tempFolder.root, listOf("which", "git")).output.trim().ifBlank { "/usr/bin/git" }
+
+        // Exact Codex Round 10 Finding #4A Repro — Subcase 1:
+        // Step 1 final Release view sees valid APK (501) and .sha256 (502).
+        // THEN DURING Step 2's `git ls-remote` inside `verify_release_tag_integrity`, a concurrent
+        // actor deletes APK 501 while remote tag v1.0.0 stays on BUILD_COMMIT!
+        // Step 3 unconditional post-tag identity-bound recheck MUST catch missing APK 501,
+        // exit non-zero, NEVER print 本机发版完成, preserve BOTH backups, and warn for manual check!
+        run {
+            val env = createIsolatedRepo()
+            git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
+            git(env.repoDir, "push", "origin", "v1.0.0")
+
+            val assetsStateFile = File(env.repoDir.parentFile, "r10_4a_delete_apk_during_ls_remote.txt").apply {
+                writeText(
+                    """
+                    PureStream-v1.0.0-universal-release.apk|101|1001|2026-12-22T00:00:00Z|
+                    PureStream-v1.0.0-universal-release.apk.sha256|102|1002|2026-12-22T00:00:00Z|
+                    """.trimIndent() + "\n"
+                )
+            }
+            val markerFile = File(env.repoDir.parentFile, "r10_4a_deleted_apk_once.marker")
+            val gitInterceptDir = tempFolder.newFolder("r10_4a_git_del_apk_${System.nanoTime()}")
+            File(gitInterceptDir, "git").apply {
+                writeText(
+                    """
+                    #!/usr/bin/env bash
+                    set -euo pipefail
+                    if [[ "${'$'}{1:-}" == "ls-remote" && ! -f "${markerFile.absolutePath}" && -f "${env.ghLog.absolutePath}" ]] && \
+                       grep -Fq "api -X POST" "${env.ghLog.absolutePath}"; then
+                      touch "${markerFile.absolutePath}"
+                      awk -F'|' '$2 != "501"' "${assetsStateFile.absolutePath}" > "${assetsStateFile.absolutePath}.tmp" || true
+                      mv "${assetsStateFile.absolutePath}.tmp" "${assetsStateFile.absolutePath}"
+                    fi
+                    exec "$realGit" "$@"
+                    """.trimIndent()
+                )
+                setExecutable(true)
+            }
+
+            val currentPath = System.getenv("PATH").orEmpty()
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "exists",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                "--replace-assets",
+                extraEnv = mapOf(
+                    "PATH" to "${gitInterceptDir.absolutePath}:${env.binDir.absolutePath}:$currentPath",
+                    "STUB_GH_RELEASE_ID" to "REL_201",
+                    "STUB_GH_RELEASE_DB_ID" to "201",
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath
+                )
+            )
+
+            assertTrue("Expected final git ls-remote hook to have fired", markerFile.isFile)
+            assertNotEquals("Expected non-zero exit when APK 501 is deleted during final git ls-remote", 0, res.exitCode)
+            assertFalse(
+                "Script MUST NEVER print 本机发版完成 when APK disappeared during final git ls-remote:\n${res.output}",
+                res.output.contains("本机发版完成")
+            )
+            assertTrue(
+                "Output MUST report 发版终态联合复核 + 发版终态核查失败 + 待人工核查:\n${res.output}",
+                res.output.contains("发版终态联合复核") &&
+                    res.output.contains("发版终态核查失败") &&
+                    res.output.contains("待人工核查")
+            )
+            val backupRoot = File(env.repoDir, "dist/.release-backup")
+            assertTrue("Backup directory MUST be preserved on disk", backupRoot.isDirectory)
+            val preservedBackups = backupRoot.walkTopDown().filter { it.isFile }.map { it.name }.toSet()
+            assertTrue(
+                "BOTH local backup files must be preserved on disk: $preservedBackups",
+                preservedBackups.containsAll(
+                    listOf(
+                        "PureStream-v1.0.0-universal-release.apk",
+                        "PureStream-v1.0.0-universal-release.apk.sha256"
+                    )
+                )
+            )
+        }
+
+        // Exact Codex Round 10 Finding #4A Repro — Subcase 2:
+        // DURING Step 2's `git ls-remote`, the ENTIRE Release is deleted (404) while remote tag
+        // v1.0.0 stays on BUILD_COMMIT -> Step 3 post-tag recheck MUST fail, preserve BOTH backups,
+        // NEVER print 本机发版完成, and warn for manual verification!
+        run {
+            val env = createIsolatedRepo()
+            git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
+            git(env.repoDir, "push", "origin", "v1.0.0")
+
+            val releaseStateFile = File(env.repoDir.parentFile, "r10_4a_release_state.txt").apply {
+                writeText("exists\n")
+            }
+            val assetsStateFile = File(env.repoDir.parentFile, "r10_4a_delete_release_during_ls_remote.txt").apply {
+                writeText(
+                    """
+                    PureStream-v1.0.0-universal-release.apk|101|1001|2026-12-22T00:00:00Z|
+                    PureStream-v1.0.0-universal-release.apk.sha256|102|1002|2026-12-22T00:00:00Z|
+                    """.trimIndent() + "\n"
+                )
+            }
+            val markerFile = File(env.repoDir.parentFile, "r10_4a_deleted_release_once.marker")
+            val gitInterceptDir = tempFolder.newFolder("r10_4a_git_del_rel_${System.nanoTime()}")
+            File(gitInterceptDir, "git").apply {
+                writeText(
+                    """
+                    #!/usr/bin/env bash
+                    set -euo pipefail
+                    if [[ "${'$'}{1:-}" == "ls-remote" && ! -f "${markerFile.absolutePath}" && -f "${env.ghLog.absolutePath}" ]] && \
+                       grep -Fq "api -X POST" "${env.ghLog.absolutePath}"; then
+                      touch "${markerFile.absolutePath}"
+                      printf 'missing\n' > "${releaseStateFile.absolutePath}"
+                    fi
+                    exec "$realGit" "$@"
+                    """.trimIndent()
+                )
+                setExecutable(true)
+            }
+
+            val currentPath = System.getenv("PATH").orEmpty()
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "exists",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                "--replace-assets",
+                extraEnv = mapOf(
+                    "PATH" to "${gitInterceptDir.absolutePath}:${env.binDir.absolutePath}:$currentPath",
+                    "STUB_GH_RELEASE_ID" to "REL_201",
+                    "STUB_GH_RELEASE_DB_ID" to "201",
+                    "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath
+                )
+            )
+
+            assertTrue("Expected final git ls-remote hook to have fired", markerFile.isFile)
+            assertNotEquals("Expected non-zero exit when Release is deleted during final git ls-remote", 0, res.exitCode)
+            assertFalse(
+                "Script MUST NEVER print 本机发版完成 when Release was deleted during final git ls-remote:\n${res.output}",
+                res.output.contains("本机发版完成")
+            )
+            assertTrue(
+                "Output MUST report 发版终态联合复核 + 发版终态核查失败 + 待人工核查:\n${res.output}",
+                res.output.contains("发版终态联合复核") &&
+                    res.output.contains("发版终态核查失败") &&
+                    res.output.contains("待人工核查")
+            )
+            val backupRoot = File(env.repoDir, "dist/.release-backup")
+            assertTrue("Backup directory MUST be preserved when Release was deleted during ls-remote", backupRoot.isDirectory)
+            val preservedBackups = backupRoot.walkTopDown().filter { it.isFile }.map { it.name }.toSet()
+            assertTrue(
+                "BOTH local backup files must be preserved on disk: $preservedBackups",
+                preservedBackups.containsAll(
+                    listOf(
+                        "PureStream-v1.0.0-universal-release.apk",
+                        "PureStream-v1.0.0-universal-release.apk.sha256"
+                    )
+                )
+            )
+        }
+    }
+
+    @Test
+    fun `release fresh create verifies assets and digests and fails when replaced by empty Release on same tag or swapped during verification`() {
+        // Exact Codex Round 10 Finding #4B Repro — Subcase 1:
+        // `gh release create` succeeds creating Release 100 with APK + .sha256.
+        // Immediately after create (before final view runs), Release 100 is deleted and an EMPTY
+        // Release 333 is created on the same tag (same URL!).
+        // Script MUST verify Release assets & digests, fail non-zero, and NEVER print 本机发版完成!
+        run {
+            val env = createIsolatedRepo()
+            val metaFile = File(env.repoDir.parentFile, "r10_4b_meta.txt").apply {
+                writeText("REL_100|100\n")
+            }
+            val assetsStateFile = File(env.repoDir.parentFile, "r10_4b_assets.txt")
+            val swapToEmptyRelease333Hook = File(env.binDir, "swap_to_empty_333_on_create.sh").apply {
+                writeText(
+                    """
+                    #!/usr/bin/env bash
+                    set -euo pipefail
+                    # args: <tag> <state_file>
+                    printf 'REL_333|333\n' > "${metaFile.absolutePath}"
+                    : > "${'$'}2"
+                    """.trimIndent()
+                )
+                setExecutable(true)
+            }
+
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "missing",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                extraEnv = mapOf(
+                    "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_ON_CREATE_SCRIPT" to swapToEmptyRelease333Hook.absolutePath
+                )
+            )
+
+            assertNotEquals("Expected non-zero exit when created Release 100 is replaced by empty Release 333", 0, res.exitCode)
+            assertFalse(
+                "Fresh release MUST NEVER print 本机发版完成 when Release 333 has no APK:\n${res.output}",
+                res.output.contains("本机发版完成")
+            )
+            assertTrue(
+                "Output MUST report missing APK asset on Release 333:\n${res.output}",
+                res.output.contains("333") &&
+                    res.output.contains("PureStream-v1.0.0-universal-release.apk") &&
+                    res.output.contains("终态核查")
+            )
+            val ghLines = env.ghLog.readLines().filter { it.isNotBlank() }
+            assertTrue(
+                "Fresh release must NOT use bare `--json url` view:\n${ghLines.joinToString("\n")}",
+                ghLines.none { it.contains("--json url") }
+            )
+        }
+
+        // Subcase 2: Fresh `release create` happy path WITH `digest` returned in Release JSON ->
+        // verifies Release identity, both assets & digests, prints verified URL, exits 0!
+        run {
+            val env = createIsolatedRepo()
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "missing",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                extraEnv = mapOf(
+                    "STUB_GH_FAIL_URL_VIEW" to "true"
+                )
+            )
+
+            assertEquals("Expected fresh release with digests to succeed:\n${res.output}", 0, res.exitCode)
+            assertTrue(
+                "Expected verified Release URL in completion line:\n${res.output}",
+                res.output.contains("==> 本机发版完成：https://github.com/test/stream/releases/tag/v1.0.0")
+            )
+            val ghLines = env.ghLog.readLines().filter { it.isNotBlank() }
+            assertTrue(
+                "Fresh release must NOT invoke separate `--json url` view:\n${ghLines.joinToString("\n")}",
+                ghLines.none { it.contains("--json url") }
+            )
+            assertFalse(
+                "When valid digests are present, no by-ID download should be needed:\n${ghLines.joinToString("\n")}",
+                ghLines.any { it.contains("releases/assets/") }
+            )
+        }
+
+        // Subcase 3: Fresh `release create` happy path with OMITTED `digest` ->
+        // resolves repo via `repoFromUrls`, downloads exact assets 501 & 502 by ID, hashes both,
+        // runs post-download Release re-query confirming same identity & slots, prints 本机发版完成, exits 0!
+        run {
+            val env = createIsolatedRepo()
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "missing",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                extraEnv = mapOf(
+                    "STUB_GH_OMIT_ASSET_DIGEST" to "true",
+                    "STUB_GH_FAIL_URL_VIEW" to "true"
+                )
+            )
+
+            assertEquals("Expected fresh release with omitted digests to succeed via by-ID verification:\n${res.output}", 0, res.exitCode)
+            assertTrue(
+                "Expected verified Release URL in completion line:\n${res.output}",
+                res.output.contains("==> 本机发版完成：https://github.com/test/stream/releases/tag/v1.0.0")
+            )
+            val ghLines = env.ghLog.readLines().filter { it.isNotBlank() }
+            val dl501Idx = ghLines.indexOfFirst {
+                it.contains("api --hostname github.com -H Accept: application/octet-stream repos/test/stream/releases/assets/501")
+            }
+            val dl502Idx = ghLines.indexOfFirst {
+                it.contains("api --hostname github.com -H Accept: application/octet-stream repos/test/stream/releases/assets/502")
+            }
+            val postDlViewIdx = ghLines.indexOfLast { it.startsWith("release view ") && !it.contains("--json url") }
+            assertTrue("Expected by-ID verification download of created APK 501:\n${ghLines.joinToString("\n")}", dl501Idx >= 0)
+            assertTrue("Expected by-ID verification download of created SHA 502:\n${ghLines.joinToString("\n")}", dl502Idx > dl501Idx)
+            assertTrue(
+                "Expected post-download Release re-query AFTER downloading 502:\n${ghLines.joinToString("\n")}",
+                postDlViewIdx > dl502Idx
+            )
+        }
+
+        // Subcase 4: Fresh `release create` with OMITTED `digest`, and Release 100 is swapped to
+        // empty Release 333 DURING by-ID download of asset 502 -> post-download re-query MUST fail
+        // and NEVER print 本机发版完成!
+        run {
+            val env = createIsolatedRepo()
+            val metaFile = File(env.repoDir.parentFile, "r10_4b_dl_swap_meta.txt").apply {
+                writeText("REL_100|100\n")
+            }
+            val assetsStateFile = File(env.repoDir.parentFile, "r10_4b_dl_swap_assets.txt")
+            val swapDuring502DownloadHook = File(env.binDir, "swap_100_to_333_during_502_dl.sh").apply {
+                writeText(
+                    """
+                    #!/usr/bin/env bash
+                    set -euo pipefail
+                    # args: <dl_name> <dl_id>
+                    if [[ "${'$'}2" == "502" ]]; then
+                      printf 'REL_333|333\n' > "${metaFile.absolutePath}"
+                      : > "${assetsStateFile.absolutePath}"
+                    fi
+                    """.trimIndent()
+                )
+                setExecutable(true)
+            }
+
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "missing",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                extraEnv = mapOf(
+                    "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_OMIT_ASSET_DIGEST" to "true",
+                    "STUB_GH_ON_DOWNLOAD_SCRIPT" to swapDuring502DownloadHook.absolutePath
+                )
+            )
+
+            assertNotEquals("Expected non-zero exit when Release is swapped during fresh-create by-ID download", 0, res.exitCode)
+            assertFalse(
+                "Fresh release MUST NEVER print 本机发版完成 when Release swapped during verification:\n${res.output}",
+                res.output.contains("本机发版完成")
+            )
+            assertTrue(
+                "Output MUST report Release identity change (REL_100 -> REL_333):\n${res.output}",
+                res.output.contains("REL_333") && res.output.contains("终态槽位复核")
             )
         }
     }
