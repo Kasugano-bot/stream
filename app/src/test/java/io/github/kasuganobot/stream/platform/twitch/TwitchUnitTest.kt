@@ -991,6 +991,166 @@ class TwitchUnitTest {
     }
 
     @Test
+    fun resolvePlayableStream_preservesRfc3986CaseSensitivityForVariantPathsAndAudioGroupIds() = runBlocking {
+        // Exact Codex repro: /Video.m3u8 (muxed, 1 Mbps) appears FIRST; /video.m3u8 (external audio, 6 Mbps) appears SECOND
+        val caseSensitivePathMasterM3u8 = """
+            #EXTM3U
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="English",DEFAULT=YES,AUTOSELECT=YES,URI="audio.m3u8"
+            #EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=1280x720,CODECS="avc1.4D401F,mp4a.40.2",STABLE-VARIANT-ID="720p",IVS-GROUPS="landscape"
+            /Video.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS="avc1.64002A",AUDIO="aud",STABLE-VARIANT-ID="1080p",IVS-GROUPS="landscape",IVS-VARIANT-SOURCE="source"
+            /video.m3u8
+        """.trimIndent()
+
+        // Case-sensitive GROUP-ID: "Aud" is muxed (no URI), while "aud" requires external audio.m3u8
+        val caseSensitiveGroupIdMasterM3u8 = """
+            #EXTM3U
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="Aud",NAME="Muxed Upper",DEFAULT=YES,AUTOSELECT=YES
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="External Lower",DEFAULT=YES,AUTOSELECT=YES,URI="audio.m3u8"
+            #EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS="avc1.64002A",AUDIO="aud",STABLE-VARIANT-ID="1080p",IVS-GROUPS="landscape",IVS-VARIANT-SOURCE="source"
+            /video.m3u8
+        """.trimIndent()
+
+        var activeM3u8 = caseSensitivePathMasterM3u8
+        val client = OkHttpClient.Builder()
+            .addInterceptor(Interceptor { chain ->
+                val req = chain.request()
+                if (req.url.host == "usher.ttvnw.net") {
+                    return@Interceptor Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(activeM3u8.toResponseBody("application/vnd.apple.mpegurl".toMediaType()))
+                        .build()
+                }
+                val tokVal = """{"channel":"casetest","authorization":{"forbidden":false,"reason":""},"geoblock_reason":"","private":{"allowed_to_view":true}}"""
+                val escapedVal = tokVal.replace("\"", "\\\"")
+                jsonResponse(
+                    req,
+                    """{"data":{"streamPlaybackAccessToken":{"value":"$escapedVal","signature":"sig_ok"}}}"""
+                )
+            })
+            .build()
+
+        val extractor = TwitchExtractor(httpClient = client)
+
+        val resolved = extractor.resolvePlayableStream("casetest").getOrThrow()
+        assertEquals("https://usher.ttvnw.net/video.m3u8", resolved.url)
+        assertTrue(
+            "Must match /video.m3u8 case-sensitively instead of hitting /Video.m3u8 first",
+            resolved.hasExternalDemuxedAudio
+        )
+        assertTrue(resolved.candidateUrls.single().hasExternalDemuxedAudio)
+
+        activeM3u8 = caseSensitiveGroupIdMasterM3u8
+        val groupResolved = extractor.resolvePlayableStream("casetest").getOrThrow()
+        assertTrue(
+            "GROUP-ID matching must preserve exact case ('aud' != 'Aud')",
+            groupResolved.hasExternalDemuxedAudio
+        )
+        assertTrue(groupResolved.candidateUrls.single().hasExternalDemuxedAudio)
+    }
+
+    @Test
+    fun graphQlErrorsTargetingEdgesFailWithoutEndSentinel_whileUnrelatedLeafErrorsOnValidRoomsSucceed() = runBlocking {
+        var mode = "edges_error"
+
+        val client = OkHttpClient.Builder()
+            .addInterceptor(Interceptor { chain ->
+                val req = chain.request()
+                val body = readBody(req)
+                when {
+                    body.contains("PopularStreams") -> when (mode) {
+                        "edges_error" -> jsonResponse(
+                            req,
+                            """{"data":{"streams":{"edges":[],"pageInfo":{"hasNextPage":false}}},"errors":[{"message":"upstream timeout","path":["streams","edges"]}]}"""
+                        )
+                        "root_error" -> jsonResponse(
+                            req,
+                            """{"data":{"streams":{"edges":[],"pageInfo":{"hasNextPage":false}}},"errors":[{"message":"backend overloaded"}]}"""
+                        )
+                        "leaf_error_with_valid_room" -> jsonResponse(
+                            req,
+                            """
+                            {
+                              "data": {
+                                "streams": {
+                                  "pageInfo": { "hasNextPage": true },
+                                  "edges": [
+                                    {
+                                      "cursor": "cur_leaf_ok",
+                                      "node": {
+                                        "id": "10",
+                                        "title": "Valid Stream Despite Preview Error",
+                                        "type": "live",
+                                        "viewersCount": 8800,
+                                        "previewImageURL": "",
+                                        "broadcaster": { "id": "99", "login": "validstreamer", "displayName": "ValidStreamer", "profileImageURL": "" },
+                                        "game": { "id": "1", "slug": "just-chatting", "name": "Just Chatting", "displayName": "Just Chatting" }
+                                      }
+                                    }
+                                  ]
+                                }
+                              },
+                              "errors": [
+                                {
+                                  "message": "preview image unavailable",
+                                  "path": ["streams", "edges", 0, "node", "previewImageURL"]
+                                }
+                              ]
+                            }
+                            """.trimIndent()
+                        )
+                        else -> error("Unexpected popular mode: $mode")
+                    }
+                    body.contains("CategoryStreams") -> jsonResponse(
+                        req,
+                        """{"data":{"game":{"id":"1","slug":"just-chatting","displayName":"Just Chatting","streams":{"edges":[],"pageInfo":{"hasNextPage":false}}}},"errors":[{"message":"category timeout","path":["game","streams","edges"]}]}"""
+                    )
+                    body.contains("SearchChannels") -> jsonResponse(
+                        req,
+                        """{"data":{"searchFor":{"channels":{"edges":[]}}},"errors":[{"message":"search timeout","path":["searchFor","channels","edges"]}]}"""
+                    )
+                    body.contains("TopCategories") -> jsonResponse(
+                        req,
+                        """{"data":{"games":{"edges":[],"pageInfo":{"hasNextPage":false}}},"errors":[{"message":"games timeout","path":["games","edges"]}]}"""
+                    )
+                    else -> error("Unexpected query: $body")
+                }
+            })
+            .build()
+
+        val extractor = TwitchExtractor(httpClient = client)
+
+        // 1) Exact Codex repro: errors targeting ["streams", "edges"] with empty edges + hasNextPage=false
+        val edgesErr = extractor.getPopularRooms(1)
+        assertTrue("Expected IOException on errors.path=['streams','edges']", edgesErr.exceptionOrNull() is IOException)
+        assertTrue("END_SENTINEL must NOT be written on GraphQL error", extractor.supportsPopularPage(2))
+
+        // 2) Root-level error without path + empty edges
+        mode = "root_error"
+        val rootErr = extractor.getPopularRooms(1)
+        assertTrue("Expected IOException on root-level error with empty edges", rootErr.exceptionOrNull() is IOException)
+        assertTrue("END_SENTINEL must NOT be written on root GraphQL error", extractor.supportsPopularPage(2))
+
+        // 3) Category streams, Search, and Categories container errors
+        val catErr = extractor.getCategoryRooms(
+            LiveCategory(Platform.TWITCH, "just-chatting", "twitch_top", "Just Chatting"),
+            1
+        )
+        assertTrue("Expected IOException on category streams edges error", catErr.exceptionOrNull() is IOException)
+        assertTrue("Expected IOException on search edges error", extractor.searchRooms("shroud", 1).exceptionOrNull() is IOException)
+        assertTrue("Expected IOException on categories edges error", extractor.getCategories().exceptionOrNull() is IOException)
+
+        // 4) Control: unrelated leaf-field error on a valid room still succeeds normally
+        mode = "leaf_error_with_valid_room"
+        val rooms = extractor.getPopularRooms(1).getOrThrow()
+        assertEquals(listOf("validstreamer"), rooms.map { it.roomId })
+        assertTrue(extractor.supportsPopularPage(2))
+    }
+
+    @Test
     fun malformedStreamsAndSearchPayloads_missingEdgesFailWithoutWritingEndSentinel() = runBlocking {
         var mode = "malformed"
         val popularHits = AtomicInteger(0)

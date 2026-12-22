@@ -37,6 +37,8 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -167,8 +169,21 @@ class TwitchExtractor(
                     }
                 }.toString()
                 val root = executeGql(payload)
-                root.objectField("data")?.objectField("streams")
-                    ?: throw IOException("Twitch 热门直播响应缺少 data.streams 字段")
+                val streamsConn = root.objectField("data")?.objectField("streams")
+                if (streamsConn == null) {
+                    throwIfGraphQlErrorsAffectTarget(
+                        root = root,
+                        targetPathPrefixes = POPULAR_STREAMS_ERROR_PATHS,
+                        hasUsableResults = false
+                    )
+                    throw IOException("Twitch 热门直播响应缺少 data.streams 字段")
+                }
+                StreamConnectionResponse(
+                    root = root,
+                    connection = streamsConn,
+                    targetPathPrefixes = POPULAR_STREAMS_ERROR_PATHS,
+                    pageInfoPaths = POPULAR_PAGE_INFO_ERROR_PATHS
+                )
             }
         }
     }
@@ -194,10 +209,24 @@ class TwitchExtractor(
                 }
 
                 checkTransportCircuitBreaker()
-                val page1Conn = fetchGamesConnection(afterCursor = null)
-                    ?: throw IOException("Twitch 分类响应缺少 data.games 字段")
+                val (page1Root, page1Conn) = fetchGamesConnection(afterCursor = null)
+                if (page1Conn == null) {
+                    throwIfGraphQlErrorsAffectTarget(
+                        root = page1Root,
+                        targetPathPrefixes = CATEGORIES_ERROR_PATHS,
+                        hasUsableResults = false
+                    )
+                    throw IOException("Twitch 分类响应缺少 data.games 字段")
+                }
                 val page1Edges = page1Conn.arrayField("edges")
-                    ?: throw IOException("Twitch 分类响应缺少 data.games.edges 数组")
+                if (page1Edges == null) {
+                    throwIfGraphQlErrorsAffectTarget(
+                        root = page1Root,
+                        targetPathPrefixes = CATEGORIES_ERROR_PATHS,
+                        hasUsableResults = false
+                    )
+                    throw IOException("Twitch 分类响应缺少 data.games.edges 数组")
+                }
                 val seenSlugs = HashSet<String>(64)
                 val categories = ArrayList<LiveCategory>(60)
 
@@ -214,13 +243,19 @@ class TwitchExtractor(
                     }
                 }
 
+                throwIfGraphQlErrorsAffectTarget(
+                    root = page1Root,
+                    targetPathPrefixes = CATEGORIES_ERROR_PATHS,
+                    hasUsableResults = categories.isNotEmpty()
+                )
+
                 val hasNextPage = page1Conn.objectField("pageInfo")?.booleanField("hasNextPage")
                     ?: (page1Edges.size >= CATEGORIES_PAGE_SIZE)
 
                 if (hasNextPage && categories.size < TOP_CATEGORIES_TARGET_COUNT) {
                     val page2Cursor = lastPage1Cursor.ifBlank { DETERMINISTIC_GAMES_CURSOR_30 }
                     val page2Conn = try {
-                        fetchGamesConnection(afterCursor = page2Cursor)
+                        fetchGamesConnection(afterCursor = page2Cursor).second
                     } catch (ce: CancellationException) {
                         throw ce
                     } catch (_: Exception) {
@@ -283,15 +318,54 @@ class TwitchExtractor(
                 }.toString()
                 val root = executeGql(payload)
                 val dataObj = root.objectField("data")
-                    ?: throw IOException("Twitch 分类直播响应缺少 data 字段")
+                if (dataObj == null) {
+                    throwIfGraphQlErrorsAffectTarget(
+                        root = root,
+                        targetPathPrefixes = CATEGORY_STREAMS_ERROR_PATHS,
+                        hasUsableResults = false
+                    )
+                    throw IOException("Twitch 分类直播响应缺少 data 字段")
+                }
                 if ("game" !in dataObj) {
+                    throwIfGraphQlErrorsAffectTarget(
+                        root = root,
+                        targetPathPrefixes = CATEGORY_STREAMS_ERROR_PATHS,
+                        hasUsableResults = false
+                    )
                     throw IOException("Twitch 分类直播响应缺少 data.game 字段")
                 }
-                if (dataObj["game"] is JsonNull) return@fetchPaginatedStreams null
+                if (dataObj["game"] is JsonNull) {
+                    return@fetchPaginatedStreams StreamConnectionResponse(
+                        root = root,
+                        connection = null,
+                        targetPathPrefixes = CATEGORY_STREAMS_ERROR_PATHS,
+                        pageInfoPaths = CATEGORY_PAGE_INFO_ERROR_PATHS
+                    )
+                }
                 val gameObj = dataObj.objectField("game")
-                    ?: throw IOException("Twitch 分类直播响应 data.game 格式无效")
-                gameObj.objectField("streams")
-                    ?: throw IOException("Twitch 分类直播响应缺少 game.streams 字段")
+                if (gameObj == null) {
+                    throwIfGraphQlErrorsAffectTarget(
+                        root = root,
+                        targetPathPrefixes = CATEGORY_STREAMS_ERROR_PATHS,
+                        hasUsableResults = false
+                    )
+                    throw IOException("Twitch 分类直播响应 data.game 格式无效")
+                }
+                val streamsConn = gameObj.objectField("streams")
+                if (streamsConn == null) {
+                    throwIfGraphQlErrorsAffectTarget(
+                        root = root,
+                        targetPathPrefixes = CATEGORY_STREAMS_ERROR_PATHS,
+                        hasUsableResults = false
+                    )
+                    throw IOException("Twitch 分类直播响应缺少 game.streams 字段")
+                }
+                StreamConnectionResponse(
+                    root = root,
+                    connection = streamsConn,
+                    targetPathPrefixes = CATEGORY_STREAMS_ERROR_PATHS,
+                    pageInfoPaths = CATEGORY_PAGE_INFO_ERROR_PATHS
+                )
             }
         }
     }
@@ -325,9 +399,23 @@ class TwitchExtractor(
             val channelsObj = root.objectField("data")
                 ?.objectField("searchFor")
                 ?.objectField("channels")
-                ?: throw IOException("Twitch 搜索响应缺少 searchFor.channels 字段")
+            if (channelsObj == null) {
+                throwIfGraphQlErrorsAffectTarget(
+                    root = root,
+                    targetPathPrefixes = SEARCH_CHANNELS_ERROR_PATHS,
+                    hasUsableResults = false
+                )
+                throw IOException("Twitch 搜索响应缺少 searchFor.channels 字段")
+            }
             val edges = channelsObj.arrayField("edges")
-                ?: throw IOException("Twitch 搜索响应缺少 searchFor.channels.edges 数组")
+            if (edges == null) {
+                throwIfGraphQlErrorsAffectTarget(
+                    root = root,
+                    targetPathPrefixes = SEARCH_CHANNELS_ERROR_PATHS,
+                    hasUsableResults = false
+                )
+                throw IOException("Twitch 搜索响应缺少 searchFor.channels.edges 数组")
+            }
 
             val seenLogins = HashSet<String>(edges.size)
             val parsedRooms = ArrayList<LiveRoom>(edges.size)
@@ -338,6 +426,12 @@ class TwitchExtractor(
                     parsedRooms.add(room)
                 }
             }
+
+            throwIfGraphQlErrorsAffectTarget(
+                root = root,
+                targetPathPrefixes = SEARCH_CHANNELS_ERROR_PATHS,
+                hasUsableResults = parsedRooms.isNotEmpty()
+            )
 
             val normalizedQueryLower = effectiveQuery.trim().lowercase(Locale.ROOT)
             // Stable sort: Exact login match pinned to top -> LIVE ahead of REPLAY ahead of OFFLINE
@@ -361,10 +455,22 @@ class TwitchExtractor(
 
             val root = executeGql(payload)
             val userObj = root.objectField("data")?.objectField("user")
-                ?: throw IllegalArgumentException("Twitch 频道不存在: $login")
+            if (userObj == null) {
+                throwIfGraphQlErrorsAffectTarget(
+                    root = root,
+                    targetPathPrefixes = ROOM_DETAIL_ERROR_PATHS,
+                    hasUsableResults = false
+                )
+                throw IllegalArgumentException("Twitch 频道不存在: $login")
+            }
 
-            mapUserNodeToRoom(userObj, requireExists = true)
-                ?: throw IllegalArgumentException("Twitch 频道信息无效: $login")
+            val mappedRoom = mapUserNodeToRoom(userObj, requireExists = false)
+            throwIfGraphQlErrorsAffectTarget(
+                root = root,
+                targetPathPrefixes = ROOM_DETAIL_ERROR_PATHS,
+                hasUsableResults = mappedRoom != null
+            )
+            mappedRoom ?: throw IllegalArgumentException("Twitch 频道信息无效: $login")
         }
     }
 
@@ -457,16 +563,14 @@ class TwitchExtractor(
             val selectedVariant = parsedMaster.selectVariant(preferredQualityId)
                 ?: throw IllegalStateException("Twitch 直播间暂未返回可用视频流 ($login)")
 
-            val hlsMaster = HlsPlaylistParser.parse(masterM3u8, masterUrl) as? HlsPlaylistParser.HlsParsedPlaylist.Master
             val selectedHasExternalAudio = if (selectedVariant.category == TwitchHlsMasterParser.VariantCategory.AUDIO_ONLY) {
                 false
             } else {
-                hlsMaster?.let { master ->
-                    val matched = master.variants.firstOrNull { variant ->
-                        urlsMatchIgnoringSchemeUpgrade(variant.url, selectedVariant.url)
-                    }
-                    matched != null && master.hasExternalDemuxedAudioFor(matched)
-                } ?: false
+                hasExternalDemuxedAudioForSelectedVariant(
+                    masterPlaylist = masterM3u8,
+                    baseUrl = masterUrl,
+                    selectedUrl = selectedVariant.url
+                )
             }
 
             val audioOnlyQuality = parsedMaster.qualities.firstOrNull { it.isAudioOnly }
@@ -551,7 +655,14 @@ class TwitchExtractor(
         val signature: String
     )
 
-    private suspend fun fetchGamesConnection(afterCursor: String?): JsonObject? {
+    private data class StreamConnectionResponse(
+        val root: JsonObject,
+        val connection: JsonObject?,
+        val targetPathPrefixes: List<List<String>>,
+        val pageInfoPaths: List<List<String>>
+    )
+
+    private suspend fun fetchGamesConnection(afterCursor: String?): Pair<JsonObject, JsonObject?> {
         val payload = buildJsonObject {
             put("query", GQL_TOP_CATEGORIES)
             putJsonObject("variables") {
@@ -560,13 +671,13 @@ class TwitchExtractor(
             }
         }.toString()
         val root = executeGql(payload)
-        return root.objectField("data")?.objectField("games")
+        return root to root.objectField("data")?.objectField("games")
     }
 
     private suspend fun fetchPaginatedStreams(
         targetPage: Int,
         cursorCacheKeySlug: String?,
-        fetchConnection: suspend (afterCursor: String?) -> JsonObject?
+        fetchConnection: suspend (afterCursor: String?) -> StreamConnectionResponse
     ): List<LiveRoom> {
         // Check cached cursor for targetPage (page 1 always uses null)
         if (targetPage > 1) {
@@ -640,15 +751,30 @@ class TwitchExtractor(
         page: Int,
         afterCursor: String?,
         cursorCacheKeySlug: String?,
-        fetchConnection: suspend (afterCursor: String?) -> JsonObject?
+        fetchConnection: suspend (afterCursor: String?) -> StreamConnectionResponse
     ): List<LiveRoom> {
-        val streamsConn = fetchConnection(afterCursor) ?: return emptyList()
+        val response = fetchConnection(afterCursor)
+        val streamsConn = response.connection
+        if (streamsConn == null) {
+            throwIfGraphQlErrorsAffectTarget(
+                root = response.root,
+                targetPathPrefixes = response.targetPathPrefixes,
+                hasUsableResults = false
+            )
+            return emptyList()
+        }
         val edges = streamsConn.arrayField("edges")
-            ?: throw IOException("Twitch streams 响应缺少 edges 数组")
+        if (edges == null) {
+            throwIfGraphQlErrorsAffectTarget(
+                root = response.root,
+                targetPathPrefixes = response.targetPathPrefixes,
+                hasUsableResults = false
+            )
+            throw IOException("Twitch streams 响应缺少 edges 数组")
+        }
         val pageInfoObj = streamsConn.objectField("pageInfo")
         val explicitHasNextPage: Boolean? = (pageInfoObj?.get("hasNextPage") as? JsonPrimitive)?.booleanOrNull
         val hasNextPage = explicitHasNextPage == true
-        val reachedExplicitEnd = explicitHasNextPage == false
 
         val previousPageLogins: Set<String> = if (page > 1) {
             synchronized(cacheLock) {
@@ -672,6 +798,16 @@ class TwitchExtractor(
                 rooms.add(room)
             }
         }
+
+        // Check GraphQL errors targeting the stream container/edges BEFORE updating pagination
+        // cursors so partial/empty error responses never poison the cache with END_SENTINEL.
+        throwIfGraphQlErrorsAffectTarget(
+            root = response.root,
+            targetPathPrefixes = response.targetPathPrefixes,
+            hasUsableResults = currentPageLogins.isNotEmpty()
+        )
+        val reachedExplicitEnd = explicitHasNextPage == false &&
+            !hasGraphQlErrorAt(response.root, response.pageInfoPaths)
 
         synchronized(cacheLock) {
             val tracker = cursorCacheFor(cursorCacheKeySlug)
@@ -1454,14 +1590,208 @@ class TwitchExtractor(
         private fun urlEncodeComponent(raw: String): String =
             URLEncoder.encode(raw, StandardCharsets.UTF_8.name()).replace("+", "%20")
 
-        private fun urlsMatchIgnoringSchemeUpgrade(a: String, b: String): Boolean {
-            if (a.equals(b, ignoreCase = true)) return true
-            val isHttpA = a.startsWith("http://", ignoreCase = true) || a.startsWith("https://", ignoreCase = true)
-            val isHttpB = b.startsWith("http://", ignoreCase = true) || b.startsWith("https://", ignoreCase = true)
-            if (!isHttpA || !isHttpB) return false
-            val restA = a.substringAfter("://")
-            val restB = b.substringAfter("://")
-            return restA.equals(restB, ignoreCase = true)
+        private val POPULAR_STREAMS_ERROR_PATHS = listOf(
+            listOf("streams"),
+            listOf("streams", "edges")
+        )
+        private val POPULAR_PAGE_INFO_ERROR_PATHS = listOf(
+            listOf("streams", "pageInfo")
+        )
+        private val CATEGORY_STREAMS_ERROR_PATHS = listOf(
+            listOf("game"),
+            listOf("game", "streams"),
+            listOf("game", "streams", "edges")
+        )
+        private val CATEGORY_PAGE_INFO_ERROR_PATHS = listOf(
+            listOf("game", "streams", "pageInfo")
+        )
+        private val SEARCH_CHANNELS_ERROR_PATHS = listOf(
+            listOf("searchFor"),
+            listOf("searchFor", "channels"),
+            listOf("searchFor", "channels", "edges")
+        )
+        private val CATEGORIES_ERROR_PATHS = listOf(
+            listOf("games"),
+            listOf("games", "edges"),
+            listOf("directoriesWithTags"),
+            listOf("directoriesWithTags", "edges")
+        )
+        private val ROOM_DETAIL_ERROR_PATHS = listOf(
+            listOf("user")
+        )
+
+        internal fun throwIfGraphQlErrorsAffectTarget(
+            root: JsonObject,
+            targetPathPrefixes: List<List<String>>,
+            hasUsableResults: Boolean
+        ) {
+            val errorsArray = root.arrayField("errors")
+            if (errorsArray.isNullOrEmpty()) return
+
+            val blockingMessages = ArrayList<String>(errorsArray.size)
+            for (errElem in errorsArray) {
+                val errObj = errElem as? JsonObject
+                val message = errObj?.stringField("message")?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: (errElem as? JsonPrimitive)?.content?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: "Unknown GraphQL error"
+                val errorPath = extractGraphQlErrorPath(errObj)
+
+                val isBlocking = if (errorPath.isEmpty()) {
+                    !hasUsableResults
+                } else {
+                    val hitsTargetContainer = targetPathPrefixes.any { target ->
+                        errorPath == target || errorPath.isPrefixOf(target)
+                    }
+                    val hitsTargetDescendant = targetPathPrefixes.any { target ->
+                        target.isPrefixOf(errorPath)
+                    }
+                    hitsTargetContainer || (hitsTargetDescendant && !hasUsableResults)
+                }
+
+                if (isBlocking) {
+                    blockingMessages.add(message)
+                }
+            }
+
+            if (blockingMessages.isNotEmpty()) {
+                throw IOException("Twitch GQL 错误: ${blockingMessages.joinToString("; ")}")
+            }
+        }
+
+        private fun hasGraphQlErrorAt(
+            root: JsonObject,
+            targetPathPrefixes: List<List<String>>
+        ): Boolean {
+            val errorsArray = root.arrayField("errors")
+            if (errorsArray.isNullOrEmpty()) return false
+            for (errElem in errorsArray) {
+                val errorPath = extractGraphQlErrorPath(errElem as? JsonObject)
+                if (errorPath.isEmpty()) continue
+                if (targetPathPrefixes.any { target ->
+                        errorPath == target || errorPath.isPrefixOf(target) || target.isPrefixOf(errorPath)
+                    }
+                ) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        private fun extractGraphQlErrorPath(errObj: JsonObject?): List<String> {
+            val rawPath = errObj?.arrayField("path") ?: return emptyList()
+            if (rawPath.isEmpty()) return emptyList()
+            val segments = ArrayList<String>(rawPath.size)
+            for (elem in rawPath) {
+                val seg = (elem as? JsonPrimitive)?.content?.trim().orEmpty()
+                if (seg.isNotEmpty()) segments.add(seg)
+            }
+            return segments
+        }
+
+        private fun List<String>.isPrefixOf(other: List<String>): Boolean {
+            if (size > other.size) return false
+            for (i in indices) {
+                if (this[i] != other[i]) return false
+            }
+            return true
+        }
+
+        internal fun hasExternalDemuxedAudioForSelectedVariant(
+            masterPlaylist: String,
+            baseUrl: String,
+            selectedUrl: String
+        ): Boolean {
+            val lines = masterPlaylist
+                .lineSequence()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .toList()
+            if (lines.isEmpty()) return false
+
+            val audioGroupExternalUrls = LinkedHashMap<String, MutableSet<String>>()
+            val audioGroupHasMuxed = LinkedHashMap<String, Boolean>()
+            var matchedVariantAudioGroup: String? = null
+            var matchedVariantUrl: String? = null
+            var pendingAttrs: Map<String, String>? = null
+
+            for (line in lines) {
+                when {
+                    line.startsWith("#EXT-X-MEDIA:", ignoreCase = true) -> {
+                        val mediaAttrs = HlsPlaylistParser.parseAttributeList(line.substringAfter(':'))
+                        val type = mediaAttrs["TYPE"]?.trim()
+                        val groupId = mediaAttrs["GROUP-ID"]?.trim()
+                        val rawUri = mediaAttrs["URI"]?.trim()
+                        if (type.equals("AUDIO", ignoreCase = true) && !groupId.isNullOrEmpty()) {
+                            if (!rawUri.isNullOrEmpty()) {
+                                audioGroupExternalUrls.getOrPut(groupId) { LinkedHashSet() }
+                                    .add(HlsPlaylistParser.resolveUrl(baseUrl, rawUri))
+                            } else {
+                                // RFC 8216 §4.3.4.2.1: omitting URI declares audio muxed inside variant segments.
+                                audioGroupHasMuxed[groupId] = true
+                            }
+                        }
+                    }
+                    line.startsWith("#EXT-X-STREAM-INF:", ignoreCase = true) -> {
+                        pendingAttrs = HlsPlaylistParser.parseAttributeList(line.substringAfter(':'))
+                    }
+                    !line.startsWith("#") -> {
+                        val attrs = pendingAttrs
+                        pendingAttrs = null
+                        if (attrs != null && matchedVariantUrl == null) {
+                            val resolvedVariantUrl = HlsPlaylistParser.resolveUrl(baseUrl, line)
+                            if (urlsMatchRfc3986(resolvedVariantUrl, selectedUrl)) {
+                                matchedVariantUrl = resolvedVariantUrl
+                                matchedVariantAudioGroup = attrs["AUDIO"]?.trim()?.takeIf { it.isNotEmpty() }
+                            }
+                        }
+                    }
+                }
+            }
+
+            val variantUrl = matchedVariantUrl ?: return false
+            val audioGroup = matchedVariantAudioGroup ?: return false
+            if (audioGroupHasMuxed[audioGroup] == true) return false
+            val externalUrls = audioGroupExternalUrls[audioGroup] ?: return false
+            return externalUrls.any { audioUrl -> !urlsMatchRfc3986(audioUrl, variantUrl) }
+        }
+
+        private fun urlsMatchRfc3986(a: String, b: String): Boolean {
+            if (a == b) return true
+            val urlA = a.toHttpUrlOrNull()
+            val urlB = b.toHttpUrlOrNull()
+            if (urlA != null && urlB != null) {
+                val schemeMatches = urlA.scheme == urlB.scheme ||
+                    ((urlA.scheme == "http" || urlA.scheme == "https") &&
+                        (urlB.scheme == "http" || urlB.scheme == "https"))
+                if (!schemeMatches) return false
+                val portMatches = urlA.port == urlB.port ||
+                    (urlA.scheme != urlB.scheme &&
+                        urlA.port == HttpUrl.defaultPort(urlA.scheme) &&
+                        urlB.port == HttpUrl.defaultPort(urlB.scheme))
+                return portMatches &&
+                    urlA.host == urlB.host &&
+                    urlA.encodedPath == urlB.encodedPath &&
+                    urlA.encodedQuery == urlB.encodedQuery &&
+                    urlA.encodedFragment == urlB.encodedFragment
+            }
+            val schemeEndA = a.indexOf("://")
+            val schemeEndB = b.indexOf("://")
+            if (schemeEndA <= 0 || schemeEndB <= 0) return false
+            val schemeA = a.substring(0, schemeEndA).lowercase(Locale.ROOT)
+            val schemeB = b.substring(0, schemeEndB).lowercase(Locale.ROOT)
+            val schemeMatches = schemeA == schemeB ||
+                ((schemeA == "http" || schemeA == "https") &&
+                    (schemeB == "http" || schemeB == "https"))
+            if (!schemeMatches) return false
+            val afterA = a.substring(schemeEndA + 3)
+            val afterB = b.substring(schemeEndB + 3)
+            val authEndA = afterA.indexOfAny(charArrayOf('/', '?', '#')).let { if (it < 0) afterA.length else it }
+            val authEndB = afterB.indexOfAny(charArrayOf('/', '?', '#')).let { if (it < 0) afterB.length else it }
+            if (!afterA.substring(0, authEndA).equals(afterB.substring(0, authEndB), ignoreCase = true)) {
+                return false
+            }
+            return afterA.substring(authEndA) == afterB.substring(authEndB)
         }
 
         private fun resolveTwitchImageTemplate(raw: String, width: Int, height: Int): String {

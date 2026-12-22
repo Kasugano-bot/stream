@@ -13,6 +13,8 @@ import io.github.kasuganobot.stream.core.platform.LivePlatformExtractor
 import io.github.kasuganobot.stream.core.platform.LivePlatformRegistry
 import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
 import io.github.kasuganobot.stream.core.platform.PlatformSessionCheckResult
+import java.io.IOException
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -27,6 +29,8 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -231,5 +235,171 @@ class PlatformSessionCoordinatorTest {
         assertTrue(job.isCancelled)
         assertEquals(PlatformAuthStatus.VALID, authStore.getAuthHealth(Platform.BILIBILI).status)
         assertEquals("B站用户", authStore.getAuthHealth(Platform.BILIBILI).accountName)
+    }
+
+    @Test
+    fun `verifyAllPlatformSessions does not crash when updateAuthHealth throws IOException from pending restore barrier`() = runTest {
+        val ioDispatcher = StandardTestDispatcher(testScheduler)
+        val delegateStore = InMemoryPlatformAuthStore()
+        var blockAuthHealthWrites = true
+        val inspectCalls = AtomicInteger(0)
+
+        val barrierAuthStore = object : PlatformAuthStore by delegateStore {
+            override suspend fun updateAuthHealth(
+                platform: Platform,
+                transform: (PlatformAuthHealth) -> PlatformAuthHealth
+            ) {
+                if (blockAuthHealthWrites) {
+                    throw IOException("pending restore cannot be reconciled")
+                }
+                delegateStore.updateAuthHealth(platform, transform)
+            }
+
+            override suspend fun updateAuthHealth(
+                platform: Platform,
+                expectedCookie: String?,
+                transform: (PlatformAuthHealth) -> PlatformAuthHealth
+            ) {
+                if (blockAuthHealthWrites) {
+                    throw IOException("pending restore cannot be reconciled")
+                }
+                delegateStore.updateAuthHealth(platform, expectedCookie, transform)
+            }
+        }
+
+        val inspectHandlers = mapOf<Platform, suspend (String) -> PlatformSessionCheckResult>(
+            Platform.BILIBILI to {
+                inspectCalls.incrementAndGet()
+                PlatformSessionCheckResult.Valid(
+                    accountName = "B站用户",
+                    accountId = "2026"
+                )
+            }
+        )
+
+        val coordinator = PlatformSessionCoordinator(
+            authStore = barrierAuthStore,
+            registry = buildRegistry(inspectHandlers),
+            ioDispatcher = ioDispatcher,
+            nowEpochMsProvider = { 1_760_000_000_000L + testScheduler.currentTime },
+            monotonicNowMsProvider = { testScheduler.currentTime }
+        )
+
+        delegateStore.setCookie(Platform.BILIBILI, "SESSDATA=saved_cookie")
+        delegateStore.updateAuthHealth(Platform.BILIBILI) {
+            PlatformAuthHealth(
+                platform = Platform.BILIBILI,
+                status = PlatformAuthStatus.VALID,
+                accountName = "B站用户",
+                accountId = "2026"
+            )
+        }
+
+        // Exact Codex repro: pending-restore barrier throws IOException on updateAuthHealth
+        val resultMap = coordinator.verifyAllPlatformSessions(force = true)
+        assertEquals(PlatformAuthStatus.VALID, resultMap.getValue(Platform.BILIBILI).status)
+        assertEquals(
+            "Verification must defer without rotating unpersistable tokens while storage barrier is active",
+            0,
+            inspectCalls.get()
+        )
+        assertNull(
+            "lastFullCheckMonotonicMs must remain unset so foreground recheck retries once storage recovers",
+            coordinator.lastFullCheckMonotonicMs
+        )
+
+        // Once the pending restore barrier clears, verification succeeds normally
+        blockAuthHealthWrites = false
+        val recoveredMap = coordinator.verifyAllPlatformSessions(force = true)
+        assertEquals(PlatformAuthStatus.VALID, recoveredMap.getValue(Platform.BILIBILI).status)
+        assertEquals(1, inspectCalls.get())
+        assertNotNull(coordinator.lastFullCheckMonotonicMs)
+    }
+
+    @Test
+    fun `storage IOException during cookie CAS renewal or cancellation cleanup never crashes or masks CancellationException`() = runTest {
+        val ioDispatcher = StandardTestDispatcher(testScheduler)
+        val delegateStore = InMemoryPlatformAuthStore()
+        var throwOnCasCookie = true
+        var throwOnUpdateHealth = false
+
+        val flakyStore = object : PlatformAuthStore by delegateStore {
+            override suspend fun updateCookieIfMatch(
+                platform: Platform,
+                expectedCookie: String,
+                newCookie: String
+            ): Boolean {
+                if (throwOnCasCookie) {
+                    throw IOException("pending restore cannot be reconciled during cookie CAS")
+                }
+                return delegateStore.updateCookieIfMatch(platform, expectedCookie, newCookie)
+            }
+
+            override suspend fun updateAuthHealth(
+                platform: Platform,
+                expectedCookie: String?,
+                transform: (PlatformAuthHealth) -> PlatformAuthHealth
+            ) {
+                if (throwOnUpdateHealth) {
+                    throw IOException("pending restore cannot be reconciled during health write")
+                }
+                delegateStore.updateAuthHealth(platform, expectedCookie, transform)
+            }
+        }
+
+        val enteredCancel = CompletableDeferred<Unit>()
+        var mode = "renew"
+        val inspectHandlers = mapOf<Platform, suspend (String) -> PlatformSessionCheckResult>(
+            Platform.DOUYIN to {
+                if (mode == "renew") {
+                    PlatformSessionCheckResult.Valid(
+                        accountName = "抖音号",
+                        updatedCookie = "sessionid=rotated_cookie",
+                        autoRenewed = true
+                    )
+                } else {
+                    enteredCancel.complete(Unit)
+                    delay(30_000L)
+                    PlatformSessionCheckResult.Valid(accountName = "抖音号")
+                }
+            }
+        )
+
+        val coordinator = PlatformSessionCoordinator(
+            authStore = flakyStore,
+            registry = buildRegistry(inspectHandlers),
+            ioDispatcher = ioDispatcher,
+            nowEpochMsProvider = { 1_760_000_000_000L + testScheduler.currentTime },
+            monotonicNowMsProvider = { testScheduler.currentTime }
+        )
+
+        delegateStore.setCookie(Platform.DOUYIN, "sessionid=original_cookie")
+        delegateStore.updateAuthHealth(Platform.DOUYIN) {
+            PlatformAuthHealth(
+                platform = Platform.DOUYIN,
+                status = PlatformAuthStatus.VALID,
+                accountName = "抖音号"
+            )
+        }
+
+        // Case 1: updateCookieIfMatch throws IOException -> must not crash or falsely record auto-renewal
+        val afterCasFail = coordinator.verifyPlatformSession(Platform.DOUYIN, force = true)
+        assertEquals(PlatformAuthStatus.VALID, afterCasFail.status)
+        assertEquals(0L, afterCasFail.lastAutoRenewedAtEpochMs)
+        assertEquals("sessionid=original_cookie", delegateStore.getCookie(Platform.DOUYIN))
+
+        // Case 2: Parent cancels while inspectAndRenewSession is running AND restore updateAuthHealth throws IOException
+        // -> must still propagate CancellationException (never crash parent with IOException)
+        mode = "cancel"
+        throwOnCasCookie = false
+        val job = async {
+            coordinator.verifyPlatformSession(Platform.DOUYIN, force = true)
+        }
+        runCurrent()
+        enteredCancel.await()
+        throwOnUpdateHealth = true
+        job.cancel(CancellationException("Parent cancelled"))
+        job.join()
+        assertTrue(job.isCancelled)
     }
 }
