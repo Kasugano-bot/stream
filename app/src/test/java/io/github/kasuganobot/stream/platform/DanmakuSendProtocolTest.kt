@@ -1367,6 +1367,228 @@ class DanmakuSendProtocolTest {
         }
 
     @Test
+    fun huyaHttpSendRejectsTrailingTupBytesUnclosedTRspAndStatuslessTRspAsDeliveryUncertain() =
+        runBlocking {
+            val authStore = FakeAuthStore(
+                mapOf(Platform.HUYA to "yyuid=88888; guid=0123456789abcdef; udb_biztoken=valid_tok")
+            )
+            val readyAuth = HuyaDanmakuClient.prepareSendMessageAuth("严格边界校验测试", authStore)
+                as HuyaDanmakuClient.PreparedSendMessageAuth.Ready
+
+            val baseClient = OkHttpClient.Builder().build()
+
+            fun runHttpAckTest(responseBody: ByteArray): Pair<DanmakuSendResult, Int> {
+                val hits = AtomicInteger(0)
+                ServerSocket(0, 16, InetAddress.getByName("127.0.0.1")).use { server ->
+                    val port = server.localPort
+                    val serverThread = Thread {
+                        try {
+                            while (!server.isClosed) {
+                                val socket = server.accept()
+                                socket.use { s ->
+                                    s.soTimeout = 3_000
+                                    val input = BufferedInputStream(s.getInputStream())
+                                    val headerBytes = ArrayList<Byte>(256)
+                                    var contentLength = 0
+                                    while (true) {
+                                        val b = input.read()
+                                        if (b < 0) break
+                                        headerBytes.add(b.toByte())
+                                        val n = headerBytes.size
+                                        if (n >= 4 &&
+                                            headerBytes[n - 4] == '\r'.code.toByte() &&
+                                            headerBytes[n - 3] == '\n'.code.toByte() &&
+                                            headerBytes[n - 2] == '\r'.code.toByte() &&
+                                            headerBytes[n - 1] == '\n'.code.toByte()
+                                        ) {
+                                            break
+                                        }
+                                    }
+                                    val headerText = String(headerBytes.toByteArray(), StandardCharsets.US_ASCII)
+                                    for (line in headerText.lineSequence()) {
+                                        if (line.startsWith("Content-Length:", ignoreCase = true)) {
+                                            contentLength = line.substringAfter(':').trim().toIntOrNull() ?: 0
+                                        }
+                                    }
+                                    var remaining = contentLength
+                                    val drainBuf = ByteArray(1024)
+                                    while (remaining > 0) {
+                                        val read = input.read(drainBuf, 0, minOf(drainBuf.size, remaining))
+                                        if (read < 0) break
+                                        remaining -= read
+                                    }
+                                    hits.incrementAndGet()
+                                    val out = s.getOutputStream()
+                                    val head =
+                                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n" +
+                                            "Content-Length: ${responseBody.size}\r\nConnection: close\r\n\r\n"
+                                    out.write(head.toByteArray(StandardCharsets.US_ASCII))
+                                    if (responseBody.isNotEmpty()) out.write(responseBody)
+                                    out.flush()
+                                }
+                            }
+                        } catch (_: IOException) {
+                            // Server closed after test case
+                        }
+                    }.apply { isDaemon = true; start() }
+
+                    val result = runBlocking {
+                        HuyaDanmakuClient.executeHttpSendMessage(
+                            httpClient = baseClient,
+                            auth = readyAuth,
+                            lChannelId = 23456789L,
+                            lSubChannelId = 23456789L,
+                            requestId = 4567,
+                            authStore = authStore,
+                            endpoints = listOf(
+                                "http://127.0.0.1:$port/primary",
+                                "http://127.0.0.1:$port/backup"
+                            )
+                        )
+                    }
+                    server.close()
+                    serverThread.join(1_500L)
+                    return result to hits.get()
+                }
+            }
+
+            val validTRsp = HuyaTarsCodec.buildStructPayload(0) { r ->
+                r.writeInt(0, 0)
+                r.writeString(1, "")
+            }
+            val exactValidPacket = HuyaTarsCodec.encodeTup3Request(
+                servantName = "liveui",
+                funcName = "sendMessage",
+                attributes = mapOf("tRsp" to validTRsp),
+                requestId = 4567
+            )
+
+            // Exact Codex Round 6 Repro 1: Valid TUP packet + 3 extra trailing garbage bytes (declaredSize < bytes.size)
+            val tupWithTrailingGarbage = exactValidPacket + byteArrayOf(0xDE.toByte(), 0xAD.toByte(), 0xBE.toByte())
+            val (resTrailingTup, hitsTrailingTup) = runHttpAckTest(tupWithTrailingGarbage)
+            assertEquals("Must not replay after receiving malformed ACK", 1, hitsTrailingTup)
+            assertTrue(
+                "Valid TUP + 3 trailing garbage bytes must return DeliveryUncertain, got $resTrailingTup",
+                resTrailingTup is DanmakuSendResult.DeliveryUncertain
+            )
+
+            // Exact Codex Round 6 Repro 2a: Valid tRsp struct followed by unclosed trailing Tars struct inside tRsp
+            val tRspPlusUnclosedTrailingStruct = validTRsp + byteArrayOf(0x1A, 0x0C) // tag 1 STRUCT_BEGIN + zero tag, unclosed
+            val packetTrailingStruct = HuyaTarsCodec.encodeTup3Request(
+                servantName = "liveui",
+                funcName = "sendMessage",
+                attributes = mapOf("tRsp" to tRspPlusUnclosedTrailingStruct),
+                requestId = 4567
+            )
+            val (resTrailingStruct, hitsTrailingStruct) = runHttpAckTest(packetTrailingStruct)
+            assertEquals(1, hitsTrailingStruct)
+            assertTrue(
+                "Valid tRsp + unclosed trailing struct must return DeliveryUncertain, got $resTrailingStruct",
+                resTrailingStruct is DanmakuSendResult.DeliveryUncertain
+            )
+
+            // Exact Codex Round 6 Repro 2b: Unclosed nested struct inside tRsp (only one STRUCT_END total)
+            val tRspWithUnclosedInnerStruct = byteArrayOf(
+                0x0A, // outer STRUCT_BEGIN tag 0
+                0x0C, // tag 0 iStatus = 0 (ZERO_TAG)
+                0x3A, // tag 3 nested STRUCT_BEGIN
+                0x0C, // nested tag 0 = 0
+                0x0B  // closes nested struct ONLY; outer struct unclosed!
+            )
+            val packetUnclosedInner = HuyaTarsCodec.encodeTup3Request(
+                servantName = "liveui",
+                funcName = "sendMessage",
+                attributes = mapOf("tRsp" to tRspWithUnclosedInnerStruct),
+                requestId = 4567
+            )
+            val (resUnclosedInner, hitsUnclosedInner) = runHttpAckTest(packetUnclosedInner)
+            assertEquals(1, hitsUnclosedInner)
+            assertTrue(
+                "tRsp with unclosed nested struct must return DeliveryUncertain, got $resUnclosedInner",
+                resUnclosedInner is DanmakuSendResult.DeliveryUncertain
+            )
+
+            // Exact Codex Round 6 Repro 3: Empty tRsp consisting ONLY of STRUCT_BEGIN + STRUCT_END (no iStatus tag 0!)
+            val emptyStructTRsp = byteArrayOf(0x0A, 0x0B)
+            val packetEmptyStruct = HuyaTarsCodec.encodeTup3Request(
+                servantName = "liveui",
+                funcName = "sendMessage",
+                attributes = mapOf("tRsp" to emptyStructTRsp),
+                requestId = 4567
+            )
+            val (resEmptyStruct, hitsEmptyStruct) = runHttpAckTest(packetEmptyStruct)
+            assertEquals(1, hitsEmptyStruct)
+            assertTrue(
+                "Empty tRsp (STRUCT_BEGIN + STRUCT_END without iStatus tag 0) must return DeliveryUncertain, got $resEmptyStruct",
+                resEmptyStruct is DanmakuSendResult.DeliveryUncertain
+            )
+
+            // Also verify status-less struct with only tag 1 string (still missing iStatus tag 0) -> DeliveryUncertain
+            val statuslessStringOnlyTRsp = HuyaTarsCodec.buildStructPayload(0) { r ->
+                r.writeString(1, "ok")
+            }
+            val packetStatusless = HuyaTarsCodec.encodeTup3Request(
+                servantName = "liveui",
+                funcName = "sendMessage",
+                attributes = mapOf("tRsp" to statuslessStringOnlyTRsp),
+                requestId = 4567
+            )
+            val (resStatusless, hitsStatusless) = runHttpAckTest(packetStatusless)
+            assertEquals(1, hitsStatusless)
+            assertTrue(
+                "Status-less tRsp missing tag 0 must return DeliveryUncertain, got $resStatusless",
+                resStatusless is DanmakuSendResult.DeliveryUncertain
+            )
+
+            // Also verify outer TUP packet whose inner sBuffer map has trailing garbage bytes -> DeliveryUncertain!
+            val sBufferWithTrailingBytes = HuyaTarsCodec.buildBytes { w ->
+                w.writeBytesMap(0, mapOf("tRsp" to validTRsp))
+            } + byteArrayOf(0x01, 0x02, 0x03)
+            val bodyWithTrailingSBuffer = HuyaTarsCodec.buildBytes { w ->
+                w.writeShort(1, HuyaTarsCodec.TUP_VERSION_3)
+                w.writeByte(2, 0)
+                w.writeInt(3, 0)
+                w.writeInt(4, 4567)
+                w.writeString(5, "liveui")
+                w.writeString(6, "sendMessage")
+                w.writeBytes(7, sBufferWithTrailingBytes)
+                w.writeInt(8, 0)
+                w.writeStringMap(9, emptyMap())
+                w.writeStringMap(10, emptyMap())
+            }
+            val totalSizeTrailingSBuffer = bodyWithTrailingSBuffer.size + 4
+            val packetTrailingSBuffer = ByteArray(totalSizeTrailingSBuffer).also { out ->
+                out[0] = ((totalSizeTrailingSBuffer ushr 24) and 0xFF).toByte()
+                out[1] = ((totalSizeTrailingSBuffer ushr 16) and 0xFF).toByte()
+                out[2] = ((totalSizeTrailingSBuffer ushr 8) and 0xFF).toByte()
+                out[3] = (totalSizeTrailingSBuffer and 0xFF).toByte()
+                System.arraycopy(bodyWithTrailingSBuffer, 0, out, 4, bodyWithTrailingSBuffer.size)
+            }
+            val (resTrailingSBuffer, hitsTrailingSBuffer) = runHttpAckTest(packetTrailingSBuffer)
+            assertEquals(1, hitsTrailingSBuffer)
+            assertTrue(
+                "TUP packet with trailing garbage inside sBuffer must return DeliveryUncertain, got $resTrailingSBuffer",
+                resTrailingSBuffer is DanmakuSendResult.DeliveryUncertain
+            )
+
+            // Also verify WebSocket WUP response frame rejects trailing TUP bytes
+            val wsFrameWithTrailingTup = HuyaTarsCodec.buildBytes { cmd ->
+                cmd.writeInt(0, HuyaDanmakuClient.CMD_WUP_RSP)
+                cmd.writeBytes(1, tupWithTrailingGarbage)
+            }
+            assertEquals(
+                "decodeWupResponseFrame must reject trailing TUP garbage bytes",
+                null,
+                HuyaDanmakuClient.decodeWupResponseFrame(wsFrameWithTrailingTup)
+            )
+
+            // Control: Exact valid TUP with iStatus = 0 and exact frame boundary -> Success!
+            val (resControl, hitsControl) = runHttpAckTest(exactValidPacket)
+            assertEquals(1, hitsControl)
+            assertTrue("Exact valid TUP ACK must return Success, got $resControl", resControl is DanmakuSendResult.Success)
+        }
+
+    @Test
     fun douyuDanmakuSenderClosesOpenedWsSessionCleanlyWhenCancelledWhileAwaitingLoginRes() =
         runBlocking {
             val validCookie =

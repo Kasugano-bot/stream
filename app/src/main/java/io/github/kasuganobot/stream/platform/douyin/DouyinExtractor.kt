@@ -26,6 +26,7 @@ import io.github.kasuganobot.stream.core.platform.QrLoginCapable
 import io.github.kasuganobot.stream.core.platform.QrLoginSession
 import io.github.kasuganobot.stream.core.platform.QrPollStatus
 import io.github.kasuganobot.stream.core.platform.RoomUnavailableException
+import io.github.kasuganobot.stream.core.platform.remainingOptionalFallbackBudgetMs
 import io.github.kasuganobot.stream.core.text.LiveTextUtils
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -208,16 +209,21 @@ class DouyinExtractor internal constructor(
 
         // Fast popular fallback on page 1: /webcast/feed/
         if (primarySucceeded) {
-            withTimeoutOrNull(optionalFallbackTimeoutMs) {
-                try {
-                    fetchFeedFallbackRooms()
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (_: Throwable) {
-                    currentCoroutineContext().ensureActive()
-                    emptyList()
-                }
-            } ?: emptyList()
+            val budgetMs = remainingOptionalFallbackBudgetMs(optionalFallbackTimeoutMs)
+            if (budgetMs <= 0L) {
+                emptyList()
+            } else {
+                withTimeoutOrNull(budgetMs) {
+                    try {
+                        fetchFeedFallbackRooms()
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        currentCoroutineContext().ensureActive()
+                        emptyList()
+                    }
+                } ?: emptyList()
+            }
         } else {
             fetchFeedFallbackRooms()
         }
