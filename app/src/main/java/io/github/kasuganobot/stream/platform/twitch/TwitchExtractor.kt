@@ -836,9 +836,15 @@ class TwitchExtractor(
                             }
                         }
 
-                        // Case 3: Legitimate missing connection without error (e.g. `data.game == null`),
+                        // Case 3: Missing connection without error (e.g. `data.game == null`),
                         // where `paginationMetadataValid == true`, `claimedHasNextPage == false`, and `nextCursor == null`.
+                        // If a newer request / cache eviction superseded this walk token while in flight,
+                        // re-acquire a fresh PageFetchContext instead of truncating the ColdWalk to emptyList().
                         if (nextCursor == null) {
+                            if (stepResult.supersededByNewerRequest) {
+                                driftedDuringWalk = true
+                                break
+                            }
                             return emptyList()
                         }
                         if (!visitedWalkCursors.add(nextCursor)) {
@@ -963,7 +969,20 @@ class TwitchExtractor(
                     hasUsableResults = false
                 )
                 coroutineContext.ensureActive()
-                if (hasTokenEntryCursorDrifted(cursorCacheKeySlug, token)) {
+                var entryCursorDrifted = false
+                val supersededByNewerRequest = synchronized(cacheLock) {
+                    val tracker = existingCursorCacheFor(cursorCacheKeySlug)
+                    if (tracker != null &&
+                        tracker.instanceId == token.cacheInstanceId &&
+                        tracker.hasEntryCursorDrifted(token)
+                    ) {
+                        entryCursorDrifted = true
+                        false
+                    } else {
+                        tracker == null || tracker.isTokenSuperseded(token)
+                    }
+                }
+                if (entryCursorDrifted) {
                     return driftedPageFetchResult()
                 }
                 val pageInfoErrored = hasGraphQlErrorAt(response.root, response.pageInfoPaths)
@@ -975,7 +994,7 @@ class TwitchExtractor(
                     reachedExplicitEnd = false,
                     paginationMetadataValid = !pageInfoErrored,
                     claimedHasNextPage = false,
-                    supersededByNewerRequest = false
+                    supersededByNewerRequest = supersededByNewerRequest
                 )
             }
             edges = streamsConn.arrayField("edges") ?: run {
