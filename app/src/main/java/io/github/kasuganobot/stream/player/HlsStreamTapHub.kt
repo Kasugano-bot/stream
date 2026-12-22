@@ -136,6 +136,8 @@ internal class HlsStreamTapHub {
     private var activeRegistration: ListenerRegistration? = null
     private val drainingRegistrations = ArrayList<ListenerRegistration>(2)
     private var nextSourceScopeRevision: Long = 0L
+    private var playlistOpenOrderSeq: Long = 0L
+    private var lastAcceptedPlaylistOpenOrder: Long = 0L
 
     @Volatile
     var activeListener: HlsStreamTapListener? = null
@@ -262,6 +264,15 @@ internal class HlsStreamTapHub {
         return false
     }
 
+    internal fun nextPlaylistOpenOrder(sourceGeneration: Long): Long {
+        if (sourceGeneration <= 0L || sourceGeneration != currentSourceGeneration) return 0L
+        synchronized(lock) {
+            if (sourceGeneration != currentSourceGeneration) return 0L
+            playlistOpenOrderSeq += 1L
+            return playlistOpenOrderSeq
+        }
+    }
+
     fun advanceSourceGeneration(
         sourceGeneration: Long,
         initialIncompatibleExternalAudio: Boolean = false
@@ -274,6 +285,7 @@ internal class HlsStreamTapHub {
             }
             nextSourceScopeRevision += 1L
             currentSourceScopeRevision = nextSourceScopeRevision
+            lastAcceptedPlaylistOpenOrder = 0L
             currentSourceScopeKey = ""
             playlistKnown = false
             usesFmp4InitMap = false
@@ -453,6 +465,7 @@ internal class HlsStreamTapHub {
             currentSourceGeneration = 0L
             currentSourceScopeKey = ""
             currentSourceScopeRevision = 0L
+            lastAcceptedPlaylistOpenOrder = 0L
             stoppingOrSwitchingGeneration = 0L
             playlistKnown = false
             usesFmp4InitMap = false
@@ -692,20 +705,36 @@ internal class HlsStreamTapHub {
         }
     }
 
-    fun onExternalAudioResourceOpened(sourceGeneration: Long) {
+    fun onExternalAudioResourceOpened(
+        sourceGeneration: Long,
+        openedAtScopeRevision: Long = 0L,
+        playlistOpenOrder: Long = 0L
+    ) {
         if (sourceGeneration != currentSourceGeneration) return
         var notifyReg: ListenerRegistration? = null
         var notifyUsesInitMap = false
+        var dispatchMinScopeRevision = 0L
         synchronized(lock) {
             if (sourceGeneration != currentSourceGeneration) return
+            if (playlistOpenOrder > 0L) {
+                if (playlistOpenOrder < lastAcceptedPlaylistOpenOrder) return
+                lastAcceptedPlaylistOpenOrder = playlistOpenOrder
+            } else if (openedAtScopeRevision > 0L && openedAtScopeRevision < currentSourceScopeRevision) {
+                return
+            }
             if (!hasIncompatibleExternalAudio) {
                 hasIncompatibleExternalAudio = true
                 notifyUsesInitMap = usesFmp4InitMap
+                dispatchMinScopeRevision = currentSourceScopeRevision
                 notifyReg = acquireActiveRegistrationLocked()
             }
         }
         val reg = notifyReg ?: return
-        dispatchWithBarrier(reg, expectedSourceGeneration = sourceGeneration) { listener ->
+        dispatchWithBarrier(
+            reg,
+            expectedSourceGeneration = sourceGeneration,
+            minScopeRevision = dispatchMinScopeRevision
+        ) { listener ->
             listener.onPlaylistFormatResolved(
                 sourceGeneration = sourceGeneration,
                 usesFmp4InitMap = notifyUsesInitMap,
@@ -726,7 +755,8 @@ internal class HlsStreamTapHub {
         requestUrl: String,
         resolvedUrl: String,
         rawText: String,
-        openedAtScopeRevision: Long = 0L
+        openedAtScopeRevision: Long = 0L,
+        playlistOpenOrder: Long = 0L
     ) {
         if (sourceGeneration != currentSourceGeneration) return
         val cleanedText = rawText.removePrefix("\uFEFF").trim()
@@ -746,6 +776,18 @@ internal class HlsStreamTapHub {
 
         synchronized(lock) {
             if (sourceGeneration != currentSourceGeneration) return
+            if (playlistOpenOrder > 0L) {
+                if (playlistOpenOrder < lastAcceptedPlaylistOpenOrder) {
+                    // Stale playlist fetch opened BEFORE an already-committed newer playlist:
+                    // return immediately BEFORE any Master/Media/demuxed/external-audio state mutation.
+                    return
+                }
+                lastAcceptedPlaylistOpenOrder = playlistOpenOrder
+            } else if (openedAtScopeRevision > 0L && openedAtScopeRevision < currentSourceScopeRevision) {
+                // Legacy / direct callers without playlistOpenOrder: fall back to scope revision
+                // check BEFORE any Master/Media/demuxed/external-audio branch or state mutation.
+                return
+            }
             when (parsed) {
                 is HlsPlaylistParser.HlsParsedPlaylist.Master -> {
                     for (audioUrl in parsed.externalAudioUrls) {
@@ -784,6 +826,7 @@ internal class HlsStreamTapHub {
                             hasIncompatibleExternalAudio = true
                             notifyUsesInitMap = usesFmp4InitMap
                             notifyIncompatibleAudio = true
+                            dispatchMinScopeRevision = currentSourceScopeRevision
                             notifyReg = acquireActiveRegistrationLocked()
                         }
                     } else if (matchesUrlSetLocked(demuxedVariantUrls, requestUrl, resolvedUrl)) {
@@ -794,20 +837,18 @@ internal class HlsStreamTapHub {
                         usesFmp4InitMap = parsed.hasInitMap
                         notifyUsesInitMap = usesFmp4InitMap
                         notifyIncompatibleAudio = true
+                        dispatchMinScopeRevision = currentSourceScopeRevision
                         notifyReg = acquireActiveRegistrationLocked()
                     } else {
-                        if (openedAtScopeRevision > 0L && openedAtScopeRevision < currentSourceScopeRevision) {
-                            // Stale playlist fetch opened under an earlier rendition/scope revision
-                            // that has already been superseded: ignore completely so we never revert
-                            // scope, bump revision past the active rendition, or overwrite active segments.
-                            return
-                        }
                         val scopeKey = buildTapSourceScopeKey(sourceGeneration, baseUrl)
                         val scopeChanged = currentSourceScopeKey != scopeKey
                         if (scopeChanged) {
                             nextSourceScopeRevision += 1L
                             currentSourceScopeRevision = nextSourceScopeRevision
                             publishedSegmentPartSpecs.clear()
+                            latestInitMap = null
+                            usesFmp4InitMap = parsed.segments.any { it.initMap != null } ||
+                                parsed.partSegments.any { it.initMap != null }
                             currentSourceScopeKey = scopeKey
                             notifyScopeKey = scopeKey
                             notifyScopeRevision = currentSourceScopeRevision
@@ -906,15 +947,30 @@ internal class HlsStreamTapHub {
     fun onInitSegmentLoaded(
         sourceGeneration: Long,
         initSegment: RegisteredInitSegment,
-        bytes: ByteArray
+        bytes: ByteArray,
+        sourceScopeRevision: Long = 0L
     ) {
         if (initSegment.hasInvalidByteRange) return
         if (bytes.isEmpty() || bytes.size > MAX_INIT_SEGMENT_BYTES) return
         if (sourceGeneration != currentSourceGeneration) return
 
         val reg: ListenerRegistration?
+        val effectiveScopeRevision: Long
         synchronized(lock) {
             if (sourceGeneration != currentSourceGeneration) return
+            val candidateScopeRevision = if (sourceScopeRevision > 0L) {
+                sourceScopeRevision
+            } else {
+                initSegment.sourceScopeRevision
+            }
+            if (candidateScopeRevision > 0L && candidateScopeRevision < currentSourceScopeRevision) {
+                return
+            }
+            effectiveScopeRevision = if (candidateScopeRevision > 0L) {
+                candidateScopeRevision
+            } else {
+                currentSourceScopeRevision
+            }
             initSegmentBytesCache[initSegment.cacheKey] = bytes
             if (latestInitMap == null) {
                 latestInitMap = initSegment
@@ -924,7 +980,11 @@ internal class HlsStreamTapHub {
         }
 
         if (reg != null) {
-            dispatchWithBarrier(reg, expectedSourceGeneration = sourceGeneration) { listener ->
+            dispatchWithBarrier(
+                reg,
+                expectedSourceGeneration = sourceGeneration,
+                minScopeRevision = effectiveScopeRevision
+            ) { listener ->
                 listener.onInitSegment(
                     sourceGeneration = sourceGeneration,
                     cacheKey = initSegment.cacheKey,
@@ -994,7 +1054,7 @@ internal class HlsStreamTapHub {
             } else {
                 currentSourceScopeRevision
             }
-            val initMap = meta?.initMap ?: latestInitMap
+            val initMap = if (meta != null) meta.initMap else latestInitMap
             if (meta?.hasInvalidByteRange == true || meta?.initMap?.hasInvalidByteRange == true) {
                 dropReason = "Invalid #EXT-X-BYTERANGE declaration in HLS playlist"
                 dropScopeRevision = effectiveScopeRevision
@@ -1004,7 +1064,11 @@ internal class HlsStreamTapHub {
                 dropScopeRevision = effectiveScopeRevision
                 reg = acquireActiveRegistrationLocked() ?: return
             } else {
-                val effectiveUsesInitMap = initMap != null || usesFmp4InitMap
+                val effectiveUsesInitMap = if (meta != null) {
+                    meta.initMap != null
+                } else {
+                    initMap != null || usesFmp4InitMap
+                }
                 val effectiveUrl = meta?.url ?: requestUrl.ifEmpty { resolvedUrl }
                 val effectiveRange = meta?.byteRange ?: requestByteRange
                 val effectiveScopeKey = meta?.sourceScopeKey?.ifEmpty { currentSourceScopeKey }
@@ -1457,6 +1521,7 @@ internal class TeeingHlsDataSource(
     private var activeInitSegment: HlsStreamTapHub.RegisteredInitSegment? = null
     private var activeMediaSegment: HlsStreamTapHub.RegisteredMediaSegment? = null
     private var activeScopeRevision: Long = 0L
+    private var openedPlaylistOrder: Long = 0L
     private var checkMediaForExtM3uPrefix: Boolean = false
     private var captureOverflowed: Boolean = false
     private var captureInvalidRange: Boolean = false
@@ -1491,6 +1556,19 @@ internal class TeeingHlsDataSource(
             (dataSpec.position > 0L || hasOpenEndedSubrangeHeader(dataSpec))
 
         val scopeRevisionAtOpenStart = hub.currentSourceScopeRevision
+        val isPlaylistOrSniffCandidate = !isPartialTailResume &&
+            byteRange == null &&
+            dataSpec.position == 0L &&
+            specLength == C.LENGTH_UNSET.toLong() &&
+            !hasKnownMediaSegmentExtension(reqUrl, reqUrl) &&
+            !hasSubtitleOrKeyExtension(reqUrl)
+        val playlistOrderAtOpenStart = if (isPlaylistOrSniffCandidate &&
+            sourceGeneration == hub.currentSourceGeneration
+        ) {
+            hub.nextPlaylistOpenOrder(sourceGeneration)
+        } else {
+            0L
+        }
         val preOpen = if (!isPartialTailResume &&
             sourceGeneration == hub.currentSourceGeneration &&
             hub.activeListener != null &&
@@ -1573,6 +1651,7 @@ internal class TeeingHlsDataSource(
         requestByteRange = byteRange
         expectedLength = specLength
         activeScopeRevision = preOpen?.sourceScopeRevision?.takeIf { it > 0L } ?: scopeRevisionAtOpenStart
+        openedPlaylistOrder = playlistOrderAtOpenStart
 
         val headers = runCatching { delegate.responseHeaders }.getOrDefault(emptyMap())
 
@@ -1680,7 +1759,11 @@ internal class TeeingHlsDataSource(
 
         // 3. Subtitles, encryption keys, or known external demuxed audio resources -> pass-through
         if (hub.isExternalAudioResource(reqUrl, resUrl)) {
-            hub.onExternalAudioResourceOpened(sourceGeneration)
+            hub.onExternalAudioResourceOpened(
+                sourceGeneration = sourceGeneration,
+                openedAtScopeRevision = activeScopeRevision,
+                playlistOpenOrder = openedPlaylistOrder
+            )
             mode = CaptureMode.PASS_THROUGH
             return openedLength
         }
@@ -2152,7 +2235,8 @@ internal class TeeingHlsDataSource(
                         requestUrl = requestUrl,
                         resolvedUrl = resolvedUrl,
                         rawText = text,
-                        openedAtScopeRevision = activeScopeRevision
+                        openedAtScopeRevision = activeScopeRevision,
+                        playlistOpenOrder = openedPlaylistOrder
                     )
                 }
 
@@ -2162,7 +2246,8 @@ internal class TeeingHlsDataSource(
                     hub.onInitSegmentLoaded(
                         sourceGeneration = sourceGeneration,
                         initSegment = initSeg,
-                        bytes = bytes
+                        bytes = bytes,
+                        sourceScopeRevision = activeScopeRevision
                     )
                 }
 
@@ -2181,7 +2266,8 @@ internal class TeeingHlsDataSource(
                                 requestUrl = requestUrl,
                                 resolvedUrl = resolvedUrl,
                                 rawText = text,
-                                openedAtScopeRevision = activeScopeRevision
+                                openedAtScopeRevision = activeScopeRevision,
+                                playlistOpenOrder = openedPlaylistOrder
                             )
                             return
                         }
@@ -2247,6 +2333,7 @@ internal class TeeingHlsDataSource(
         activeInitSegment = null
         activeMediaSegment = null
         activeScopeRevision = 0L
+        openedPlaylistOrder = 0L
         checkMediaForExtM3uPrefix = false
         captureOverflowed = false
         captureInvalidRange = false
