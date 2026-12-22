@@ -84,6 +84,10 @@ internal fun interface RecordingOutputSinkFactory {
     fun create(fileName: String, mimeType: String): RecordingOutputSink
 }
 
+internal class UnsupportedExternalAudioException(
+    message: String = LiveStreamRecorder.UNSUPPORTED_EXTERNAL_AUDIO_MESSAGE
+) : IOException(message)
+
 /**
  * Crash-safe live stream recorder supporting both:
  * 1. **HTTP-FLV** — including seamless [FlvTagSplicer] keyframe splicing across Douyu `expiresAtEpochSec`
@@ -313,7 +317,8 @@ class LiveStreamRecorder private constructor(
 
         val countingWriter = PeriodicFlushCountingStream(
             delegate = BufferedOutputStream(sink.outputStream, 64 * 1024),
-            bytesCounter = session.bytesWritten
+            bytesCounter = session.bytesWritten,
+            onWriteError = { session.recordSinkWriteError(it) }
         )
         session.countingStream = countingWriter
 
@@ -350,7 +355,9 @@ class LiveStreamRecorder private constructor(
                 standaloneBridge = null
                 session.standalonePullJob = null
                 active.cancelAndClose()
-                quietly { countingWriter.flush() }
+                if (session.sinkWriteError == null) {
+                    countingWriter.flush()
+                }
                 if (logHandover && !session.stopRequested.get()) {
                     AppLog.i(
                         LOG_TAG,
@@ -384,6 +391,7 @@ class LiveStreamRecorder private constructor(
                         isSequenceHeader = ev.isSequenceHeader,
                         out = countingWriter
                     )
+                    session.committedMediaBytes.set(muxer.emittedMediaBytes)
                     countingWriter.maybePeriodicFlush()
                 }
 
@@ -592,9 +600,12 @@ class LiveStreamRecorder private constructor(
                 }
             }
         } finally {
-            stopStandaloneBridge()
+            try {
+                stopStandaloneBridge()
+            } catch (t: Throwable) {
+                session.recordSinkWriteError(t)
+            }
             quietly { tapAttachment?.subscription?.close() }
-            quietly { countingWriter.flush() }
         }
     }
 
@@ -697,11 +708,19 @@ class LiveStreamRecorder private constructor(
 
         val countingWriter = PeriodicFlushCountingStream(
             delegate = BufferedOutputStream(sink.outputStream, 64 * 1024),
-            bytesCounter = session.bytesWritten
+            bytesCounter = session.bytesWritten,
+            onWriteError = { session.recordSinkWriteError(it) }
         )
         session.countingStream = countingWriter
 
-        val splicer = FlvTagSplicer(enableAvSync = false)
+        val splicer = FlvTagSplicer(
+            enableAvSync = false,
+            onTagSliceEmitted = { _, _, length, type, _, _, _, isSequenceHeader ->
+                if (!isSequenceHeader && (type == FlvConstants.TAG_VIDEO || type == FlvConstants.TAG_AUDIO)) {
+                    session.committedMediaBytes.addAndGet(length.toLong())
+                }
+            }
+        )
         try {
             pullStandaloneFlvStream(
                 session = session,
@@ -713,8 +732,13 @@ class LiveStreamRecorder private constructor(
                 }
             )
         } finally {
-            quietly { splicer.flushPendingHeader(countingWriter) }
-            quietly { countingWriter.flush() }
+            if (session.sinkWriteError == null) {
+                try {
+                    splicer.flushPendingHeader(countingWriter)
+                } catch (t: Throwable) {
+                    session.recordSinkWriteError(t)
+                }
+            }
         }
     }
 
@@ -969,6 +993,11 @@ class LiveStreamRecorder private constructor(
                         pendingFirstTapSegment = ev.segment
                     }
 
+                    is HlsTapEvent.MediaSegmentDropped -> {
+                        session.recordUnrecoverableGap(ev.reason)
+                        AppLog.w(LOG_TAG, "HLS tap segment dropped before format resolve: session=${session.sessionId} reason=${ev.reason}")
+                    }
+
                     is HlsTapEvent.TapDetached -> {
                         break
                     }
@@ -1007,7 +1036,8 @@ class LiveStreamRecorder private constructor(
 
         val countingWriter = PeriodicFlushCountingStream(
             delegate = BufferedOutputStream(sink.outputStream, 64 * 1024),
-            bytesCounter = session.bytesWritten
+            bytesCounter = session.bytesWritten,
+            onWriteError = { session.recordSinkWriteError(it) }
         )
         session.countingStream = countingWriter
 
@@ -1020,59 +1050,214 @@ class LiveStreamRecorder private constructor(
         var hasWrittenAnySegments = false
         var standaloneBridgeLogged = false
 
-        fun writeTappedSegment(seg: HlsTappedSegment) {
-            val initKey = seg.initMapCacheKey
+        fun ensureInitMapCached(
+            initKey: String?,
+            initUrl: String?,
+            initRange: HlsPlaylistParser.HlsByteRange?,
+            allowNetworkFetch: Boolean
+        ): ByteArray? {
+            if (initKey.isNullOrEmpty()) return null
+            tracker.getCachedInitMap(initKey)?.let { return it }
+            if (!allowNetworkFetch || initUrl.isNullOrBlank()) return null
+            val downloaded = downloadHlsBytesBounded(
+                session = session,
+                url = initUrl,
+                headers = activeHeaders,
+                byteRange = initRange
+            ) ?: return null
+            tracker.cacheInitMap(initKey, downloaded)
+            return downloaded
+        }
+
+        fun commitInitMapAndMedia(
+            initKey: String?,
+            initBytes: ByteArray?,
+            chunks: List<ByteArray>,
+            chunkLengths: IntArray,
+            totalBytes: Int
+        ) {
+            if (totalBytes <= 0) return
             if (!initKey.isNullOrEmpty() && initKey != tracker.writtenInitMapKey) {
-                val cachedBytes = tracker.getCachedInitMap(initKey)
-                if (cachedBytes != null) {
-                    countingWriter.write(cachedBytes)
-                    tracker.writtenInitMapKey = initKey
-                } else if (!seg.initMapUrl.isNullOrBlank()) {
-                    val range = seg.initMapByteRange?.let {
-                        HlsPlaylistParser.HlsByteRange(length = it.length, offset = it.offset)
-                    }
-                    val initBytes = downloadHlsBytesBounded(
-                        session = session,
-                        url = seg.initMapUrl,
-                        headers = activeHeaders,
-                        byteRange = range
-                    ) ?: return
-                    tracker.cacheInitMap(initKey, initBytes)
+                if (initBytes != null && initBytes.isNotEmpty()) {
                     countingWriter.write(initBytes)
                     tracker.writtenInitMapKey = initKey
                 }
             }
+            for (i in chunks.indices) {
+                val len = chunkLengths[i]
+                if (len > 0) {
+                    countingWriter.write(chunks[i], 0, len)
+                }
+            }
+            session.committedMediaBytes.addAndGet(totalBytes.toLong())
+            hasWrittenAnySegments = true
+            prefetchedInitialMedia = null
+            countingWriter.flush()
+        }
 
+        fun commitStagedSequence(
+            seq: Long,
+            reason: StagedCommitReason,
+            allowNetworkInitFetch: Boolean = true
+        ) {
+            if (session.sinkWriteError != null) return
+            val hadPriorCommitted = tracker.hasCommittedAnySequence
+            val flush = tracker.takeStagedSequenceForCommit(seq) ?: return
+            if (flush.partsToCommit.isEmpty()) return
+
+            when {
+                flush.hasInternalGap -> {
+                    session.recordUnrecoverableGap("LL-HLS 分片 #$seq 存在部分片段缺失，录像可能不完整")
+                }
+
+                flush.missingStartFromZero && hadPriorCommitted -> {
+                    session.recordUnrecoverableGap("LL-HLS 分片 #$seq 缺失起始片段，录像可能不完整")
+                }
+
+                (reason == StagedCommitReason.SEQUENCE_ROLLED_OVER ||
+                    reason == StagedCommitReason.MEMORY_BUDGET_EVICTION) &&
+                    !flush.isCompleteByDuration &&
+                    flush.targetDurationSec > 0.0 &&
+                    flush.totalDurationSec < flush.targetDurationSec - 0.05 -> {
+                    session.recordUnrecoverableGap("LL-HLS 分片 #$seq 在完整前已过期滚动，可能缺失尾段")
+                }
+            }
+
+            for (part in flush.partsToCommit) {
+                val needsInit = !part.initMapCacheKey.isNullOrEmpty() &&
+                    part.initMapCacheKey != tracker.writtenInitMapKey
+                val initBytes = if (needsInit) {
+                    ensureInitMapCached(
+                        initKey = part.initMapCacheKey,
+                        initUrl = part.initMapUrl,
+                        initRange = part.initMapByteRange,
+                        allowNetworkFetch = allowNetworkInitFetch
+                    )
+                } else {
+                    null
+                }
+                if (needsInit && initBytes == null) {
+                    break
+                }
+                commitInitMapAndMedia(
+                    initKey = part.initMapCacheKey,
+                    initBytes = initBytes,
+                    chunks = part.chunks,
+                    chunkLengths = part.chunkLengths,
+                    totalBytes = part.totalBytes
+                )
+                tracker.markPartSegmentWritten(part.parentSequenceNumber, part.partIndex, part.dedupKey)
+            }
+        }
+
+        fun flushStagedSequencesBefore(seq: Long, reason: StagedCommitReason) {
+            val older = tracker.stagedSequencesBefore(seq)
+            for (stagedSeq in older) {
+                commitStagedSequence(stagedSeq, reason, allowNetworkInitFetch = !session.stopRequested.get())
+            }
+        }
+
+        fun flushAllStagedSequences(reason: StagedCommitReason, allowNetworkInitFetch: Boolean) {
+            val all = tracker.allStagedSequencesAscending()
+            for (stagedSeq in all) {
+                commitStagedSequence(stagedSeq, reason, allowNetworkInitFetch = allowNetworkInitFetch)
+            }
+        }
+
+        fun enforceStagedPartMemoryBudget() {
+            while (tracker.totalStagedBytes > MAX_STAGED_PART_BYTES) {
+                val oldest = tracker.oldestStagedSequence() ?: break
+                commitStagedSequence(
+                    oldest,
+                    StagedCommitReason.MEMORY_BUDGET_EVICTION,
+                    allowNetworkInitFetch = !session.stopRequested.get()
+                )
+            }
+        }
+
+        fun writeTappedSegment(seg: HlsTappedSegment) {
+            val initKey = seg.initMapCacheKey
+            val initRange = seg.initMapByteRange?.let {
+                HlsPlaylistParser.HlsByteRange(length = it.length, offset = it.offset)
+            }
             val dedupKey = normalizeHlsRawUrlAndRangeDedupKey(
                 rawUrl = seg.url,
                 rangeOffset = seg.byteRange?.offset,
                 rangeLength = seg.byteRange?.length
             )
             val partIdx = seg.partIndex
-            if (partIdx != null) {
-                if (!tracker.shouldWritePartSegment(seg.sequenceNumber, partIdx, dedupKey)) return
-                for (i in seg.chunks.indices) {
-                    val len = seg.chunkLengths[i]
-                    if (len > 0) {
-                        countingWriter.write(seg.chunks[i], 0, len)
-                    }
+            val seqNum = seg.sequenceNumber
+
+            if (partIdx != null && seqNum != null) {
+                flushStagedSequencesBefore(seqNum, StagedCommitReason.SEQUENCE_ROLLED_OVER)
+                if (!tracker.shouldWritePartSegment(seqNum, partIdx, dedupKey)) return
+                val needsInit = !initKey.isNullOrEmpty() && initKey != tracker.writtenInitMapKey
+                if (needsInit) {
+                    val cached = ensureInitMapCached(
+                        initKey = initKey,
+                        initUrl = seg.initMapUrl,
+                        initRange = initRange,
+                        allowNetworkFetch = !session.stopRequested.get()
+                    )
+                    if (cached == null) return
                 }
-                tracker.markPartSegmentWritten(seg.sequenceNumber, partIdx, dedupKey)
+                val staged = tracker.stagePartSegment(
+                    StagedHlsPart(
+                        parentSequenceNumber = seqNum,
+                        partIndex = partIdx,
+                        dedupKey = dedupKey,
+                        durationSec = seg.durationSec,
+                        targetDurationSec = seg.targetDurationSec,
+                        initMapCacheKey = initKey,
+                        initMapUrl = seg.initMapUrl,
+                        initMapByteRange = initRange,
+                        chunks = seg.chunks,
+                        chunkLengths = seg.chunkLengths,
+                        totalBytes = seg.totalBytes
+                    )
+                )
+                if (!staged) return
+                prefetchedInitialMedia = null
+                if (tracker.isStagedSequenceComplete(seqNum)) {
+                    commitStagedSequence(
+                        seqNum,
+                        StagedCommitReason.COMPLETE_BY_PARTS,
+                        allowNetworkInitFetch = !session.stopRequested.get()
+                    )
+                } else {
+                    enforceStagedPartMemoryBudget()
+                }
+            } else if (partIdx != null) {
+                if (!tracker.shouldWritePartSegment(null, partIdx, dedupKey)) return
+                val needsInit = !initKey.isNullOrEmpty() && initKey != tracker.writtenInitMapKey
+                val initBytes = if (needsInit) {
+                    ensureInitMapCached(initKey, seg.initMapUrl, initRange, allowNetworkFetch = !session.stopRequested.get())
+                        ?: return
+                } else {
+                    null
+                }
+                commitInitMapAndMedia(initKey, initBytes, seg.chunks, seg.chunkLengths, seg.totalBytes)
+                tracker.markPartSegmentWritten(null, partIdx, dedupKey)
             } else {
-                if (!tracker.shouldWriteFullSegment(seg.sequenceNumber, dedupKey, enforceMonotonicSequence = false)) {
+                if (seqNum != null) {
+                    flushStagedSequencesBefore(seqNum, StagedCommitReason.SEQUENCE_ROLLED_OVER)
+                }
+                if (!tracker.shouldWriteFullSegment(seqNum, dedupKey, enforceMonotonicSequence = false)) {
+                    if (seqNum != null) {
+                        tracker.discardStagedParts(seqNum)
+                    }
                     return
                 }
-                for (i in seg.chunks.indices) {
-                    val len = seg.chunkLengths[i]
-                    if (len > 0) {
-                        countingWriter.write(seg.chunks[i], 0, len)
-                    }
+                val needsInit = !initKey.isNullOrEmpty() && initKey != tracker.writtenInitMapKey
+                val initBytes = if (needsInit) {
+                    ensureInitMapCached(initKey, seg.initMapUrl, initRange, allowNetworkFetch = !session.stopRequested.get())
+                        ?: return
+                } else {
+                    null
                 }
-                tracker.markFullSegmentWritten(seg.sequenceNumber, dedupKey)
+                commitInitMapAndMedia(initKey, initBytes, seg.chunks, seg.chunkLengths, seg.totalBytes)
+                tracker.markFullSegmentWritten(seqNum, dedupKey)
             }
-            hasWrittenAnySegments = true
-            prefetchedInitialMedia = null
-            countingWriter.flush()
         }
 
         fun handleHlsTapEvent(ev: HlsTapEvent) {
@@ -1080,6 +1265,7 @@ class LiveStreamRecorder private constructor(
                 is HlsTapEvent.PlaylistFormatResolved -> {
                     if (ev.hasIncompatibleExternalAudio) {
                         incompatibleExternalAudio = true
+                        mediaPlaylistUrl = currentStream.url
                         quietly { tapAttachment?.subscription?.close() }
                         tapAttachment = null
                     } else {
@@ -1102,6 +1288,14 @@ class LiveStreamRecorder private constructor(
                         )
                     }
                     writeTappedSegment(ev.segment)
+                }
+
+                is HlsTapEvent.MediaSegmentDropped -> {
+                    session.recordUnrecoverableGap(ev.reason)
+                    AppLog.w(
+                        LOG_TAG,
+                        "HLS tap unrecoverable segment drop: session=${session.sessionId} reason=${ev.reason}"
+                    )
                 }
 
                 is HlsTapEvent.TapDetached -> {
@@ -1142,6 +1336,7 @@ class LiveStreamRecorder private constructor(
                             tracker.cacheInitMap(rb.initMapCacheKey, rb.initMapBytes)
                             if (rb.hasIncompatibleExternalAudio) {
                                 incompatibleExternalAudio = true
+                                mediaPlaylistUrl = currentStream.url
                                 quietly { reattached.subscription.close() }
                                 tapAttachment = null
                             } else {
@@ -1189,7 +1384,11 @@ class LiveStreamRecorder private constructor(
                         }
                         if (ev != null) {
                             currentQueue.onEventConsumed(ev)
-                            if (!session.stopRequested.get() || ev is HlsTapEvent.MediaSegment || ev is HlsTapEvent.InitSegment) {
+                            if (!session.stopRequested.get() ||
+                                ev is HlsTapEvent.MediaSegment ||
+                                ev is HlsTapEvent.InitSegment ||
+                                ev is HlsTapEvent.MediaSegmentDropped
+                            ) {
                                 handleHlsTapEvent(ev)
                             }
                         }
@@ -1233,6 +1432,7 @@ class LiveStreamRecorder private constructor(
                         currentStream = renewed
                         activeHeaders = mergeStreamHeaders(renewed, emptyMap())
                         mediaPlaylistUrl = renewed.url
+                        flushAllStagedSequences(StagedCommitReason.SEQUENCE_ROLLED_OVER, allowNetworkInitFetch = !session.stopRequested.get())
                         tracker.resetSequenceTrackingKeepDedupKeys()
                     }
                 }
@@ -1243,6 +1443,8 @@ class LiveStreamRecorder private constructor(
                             mediaPlaylistUrl = it.baseUrl
                             consecutiveErrors = 0
                         }
+                    } catch (e: UnsupportedExternalAudioException) {
+                        throw e
                     } catch (e: IOException) {
                         if (session.stopRequested.get()) break
                         consecutiveErrors += 1
@@ -1253,6 +1455,7 @@ class LiveStreamRecorder private constructor(
                                 currentStream = renewed
                                 activeHeaders = mergeStreamHeaders(renewed, emptyMap())
                                 mediaPlaylistUrl = renewed.url
+                                flushAllStagedSequences(StagedCommitReason.SEQUENCE_ROLLED_OVER, allowNetworkInitFetch = !session.stopRequested.get())
                                 tracker.resetSequenceTrackingKeepDedupKeys()
                                 awaitSleepOrStop(session, 500L)
                                 continue
@@ -1267,17 +1470,26 @@ class LiveStreamRecorder private constructor(
                     mediaPlaylist.segments.lastOrNull()?.sequenceNumber ?: Long.MIN_VALUE,
                     mediaPlaylist.partSegments.lastOrNull()?.parentSequenceNumber ?: Long.MIN_VALUE
                 )
-                if (playlistMaxSequence != Long.MIN_VALUE) {
+                if (playlistMaxSequence != Long.MIN_VALUE &&
+                    tracker.wouldResetForMediaSequence(playlistMaxSequence)
+                ) {
+                    flushAllStagedSequences(StagedCommitReason.SEQUENCE_ROLLED_OVER, allowNetworkInitFetch = !session.stopRequested.get())
                     tracker.handleMediaSequenceResetIfNeeded(playlistMaxSequence)
                 }
 
+                var skippedSeqCutoff = Long.MIN_VALUE
                 val candidates = if (isFirstStandalonePoll &&
                     !hasWrittenAnySegments &&
+                    !tracker.hasAnyStagedParts() &&
                     !mediaPlaylist.isEndList &&
                     mediaPlaylist.segments.size > 3
                 ) {
-                    for (skipped in mediaPlaylist.segments.dropLast(3)) {
+                    val skippedList = mediaPlaylist.segments.dropLast(3)
+                    for (skipped in skippedList) {
                         tracker.rememberSkippedKey(normalizeHlsSegmentDedupKey(skipped))
+                        if (skipped.sequenceNumber > skippedSeqCutoff) {
+                            skippedSeqCutoff = skipped.sequenceNumber
+                        }
                     }
                     mediaPlaylist.segments.takeLast(3)
                 } else {
@@ -1285,103 +1497,156 @@ class LiveStreamRecorder private constructor(
                 }
                 isFirstStandalonePoll = false
 
+                val fullBySeq = LinkedHashMap<Long, HlsPlaylistParser.HlsMediaSegment>(candidates.size * 2)
                 for (seg in candidates) {
-                    if (session.stopRequested.get()) break
-                    if (provider != null && !incompatibleExternalAudio && provider.isActivelyStreamingForTap(session.room, currentStream)) {
-                        break
-                    }
-                    val dedupKey = normalizeHlsSegmentDedupKey(seg)
-                    if (!tracker.shouldWriteFullSegment(
-                            sequenceNumber = seg.sequenceNumber,
-                            dedupKey = dedupKey,
-                            enforceMonotonicSequence = true
-                        )
-                    ) {
-                        continue
-                    }
-
-                    val initMap = seg.initMap
-                    if (initMap != null && initMap.cacheKey != tracker.writtenInitMapKey) {
-                        val cached = tracker.getCachedInitMap(initMap.cacheKey)
-                        if (cached != null) {
-                            countingWriter.write(cached)
-                        } else {
-                            val downloadedBytes = downloadHlsBytesBounded(
-                                session = session,
-                                url = initMap.url,
-                                headers = activeHeaders,
-                                byteRange = initMap.byteRange
-                            ) ?: break
-                            tracker.cacheInitMap(initMap.cacheKey, downloadedBytes)
-                            countingWriter.write(downloadedBytes)
-                        }
-                        tracker.writtenInitMapKey = initMap.cacheKey
-                    }
-
-                    val committed = downloadUrlToStream(
-                        session = session,
-                        url = seg.url,
-                        headers = activeHeaders,
-                        byteRange = seg.byteRange,
-                        out = countingWriter
-                    )
-                    if (!committed) break
-                    tracker.markFullSegmentWritten(seg.sequenceNumber, dedupKey)
-                    hasWrittenAnySegments = true
-                    countingWriter.flush()
+                    fullBySeq[seg.sequenceNumber] = seg
                 }
-
-                // Also bridge completed LL-HLS #EXT-X-PART entries (excluding blocking preload hints)
+                val partsBySeq = LinkedHashMap<Long, MutableList<HlsPlaylistParser.HlsPartSegment>>()
                 for (part in mediaPlaylist.partSegments) {
                     if (part.isPreloadHint) continue
+                    if (part.parentSequenceNumber <= skippedSeqCutoff) continue
+                    partsBySeq.getOrPut(part.parentSequenceNumber) { ArrayList() }.add(part)
+                }
+
+                val allSeqs = (fullBySeq.keys + partsBySeq.keys).sorted()
+                val maxPlaylistSeq = allSeqs.lastOrNull() ?: Long.MIN_VALUE
+                if (allSeqs.isNotEmpty()) {
+                    flushStagedSequencesBefore(allSeqs.first(), StagedCommitReason.SEQUENCE_ROLLED_OVER)
+                }
+
+                for (seq in allSeqs) {
                     if (session.stopRequested.get()) break
                     if (provider != null && !incompatibleExternalAudio && provider.isActivelyStreamingForTap(session.room, currentStream)) {
                         break
                     }
-                    val partKey = normalizeHlsRawUrlAndRangeDedupKey(
-                        rawUrl = part.url,
-                        rangeOffset = part.byteRange?.offset,
-                        rangeLength = part.byteRange?.length
-                    )
-                    if (!tracker.shouldWritePartSegment(
-                            parentSequenceNumber = part.parentSequenceNumber,
-                            partIndex = part.partIndex,
-                            dedupKey = partKey,
-                            enforceMonotonicSequence = true
-                        )
-                    ) {
-                        continue
-                    }
+                    flushStagedSequencesBefore(seq, StagedCommitReason.SEQUENCE_ROLLED_OVER)
 
-                    val initMap = part.initMap
-                    if (initMap != null && initMap.cacheKey != tracker.writtenInitMapKey) {
-                        val cached = tracker.getCachedInitMap(initMap.cacheKey)
-                        if (cached != null) {
-                            countingWriter.write(cached)
-                        } else {
-                            val downloadedBytes = downloadHlsBytesBounded(
-                                session = session,
-                                url = initMap.url,
-                                headers = activeHeaders,
-                                byteRange = initMap.byteRange
-                            ) ?: break
-                            tracker.cacheInitMap(initMap.cacheKey, downloadedBytes)
-                            countingWriter.write(downloadedBytes)
+                    val fullSeg = fullBySeq[seq]
+                    if (fullSeg != null) {
+                        val dedupKey = normalizeHlsSegmentDedupKey(fullSeg)
+                        if (!tracker.shouldWriteFullSegment(
+                                sequenceNumber = fullSeg.sequenceNumber,
+                                dedupKey = dedupKey,
+                                enforceMonotonicSequence = true
+                            )
+                        ) {
+                            tracker.discardStagedParts(seq)
+                            continue
                         }
-                        tracker.writtenInitMapKey = initMap.cacheKey
-                    }
 
-                    val committed = downloadUrlToStream(
-                        session = session,
-                        url = part.url,
-                        headers = activeHeaders,
-                        byteRange = part.byteRange,
-                        out = countingWriter
-                    )
-                    if (!committed) break
-                    tracker.markPartSegmentWritten(part.parentSequenceNumber, part.partIndex, partKey)
-                    hasWrittenAnySegments = true
-                    countingWriter.flush()
+                        val initMap = fullSeg.initMap
+                        val needsInit = initMap != null && initMap.cacheKey != tracker.writtenInitMapKey
+                        val initBytes = if (initMap != null && needsInit) {
+                            ensureInitMapCached(
+                                initKey = initMap.cacheKey,
+                                initUrl = initMap.url,
+                                initRange = initMap.byteRange,
+                                allowNetworkFetch = true
+                            ) ?: break
+                        } else {
+                            null
+                        }
+
+                        val downloaded = downloadHlsSlabsBounded(
+                            session = session,
+                            url = fullSeg.url,
+                            headers = activeHeaders,
+                            byteRange = fullSeg.byteRange,
+                            maxBytes = MAX_STANDALONE_HLS_SEGMENT_BYTES
+                        ) ?: break
+
+                        commitInitMapAndMedia(
+                            initKey = initMap?.cacheKey,
+                            initBytes = initBytes,
+                            chunks = downloaded.chunks,
+                            chunkLengths = downloaded.chunkLengths,
+                            totalBytes = downloaded.totalBytes
+                        )
+                        tracker.markFullSegmentWritten(fullSeg.sequenceNumber, dedupKey)
+                    } else {
+                        val parts = partsBySeq[seq].orEmpty().sortedBy { it.partIndex }
+                        var abortedPartDownload = false
+                        for (part in parts) {
+                            if (session.stopRequested.get()) {
+                                abortedPartDownload = true
+                                break
+                            }
+                            if (provider != null && !incompatibleExternalAudio && provider.isActivelyStreamingForTap(session.room, currentStream)) {
+                                abortedPartDownload = true
+                                break
+                            }
+                            val partKey = normalizeHlsRawUrlAndRangeDedupKey(
+                                rawUrl = part.url,
+                                rangeOffset = part.byteRange?.offset,
+                                rangeLength = part.byteRange?.length
+                            )
+                            if (!tracker.shouldWritePartSegment(
+                                    parentSequenceNumber = part.parentSequenceNumber,
+                                    partIndex = part.partIndex,
+                                    dedupKey = partKey,
+                                    enforceMonotonicSequence = true
+                                )
+                            ) {
+                                continue
+                            }
+
+                            val initMap = part.initMap
+                            val needsInit = initMap != null && initMap.cacheKey != tracker.writtenInitMapKey
+                            if (initMap != null && needsInit) {
+                                val cached = ensureInitMapCached(
+                                    initKey = initMap.cacheKey,
+                                    initUrl = initMap.url,
+                                    initRange = initMap.byteRange,
+                                    allowNetworkFetch = true
+                                )
+                                if (cached == null) {
+                                    abortedPartDownload = true
+                                    break
+                                }
+                            }
+
+                            val downloaded = downloadHlsSlabsBounded(
+                                session = session,
+                                url = part.url,
+                                headers = activeHeaders,
+                                byteRange = part.byteRange,
+                                maxBytes = MAX_STANDALONE_HLS_SEGMENT_BYTES
+                            )
+                            if (downloaded == null) {
+                                abortedPartDownload = true
+                                break
+                            }
+
+                            tracker.stagePartSegment(
+                                StagedHlsPart(
+                                    parentSequenceNumber = part.parentSequenceNumber,
+                                    partIndex = part.partIndex,
+                                    dedupKey = partKey,
+                                    durationSec = part.durationSec,
+                                    targetDurationSec = mediaPlaylist.targetDurationSec,
+                                    initMapCacheKey = initMap?.cacheKey,
+                                    initMapUrl = initMap?.url,
+                                    initMapByteRange = initMap?.byteRange,
+                                    chunks = downloaded.chunks,
+                                    chunkLengths = downloaded.chunkLengths,
+                                    totalBytes = downloaded.totalBytes
+                                )
+                            )
+                            enforceStagedPartMemoryBudget()
+                        }
+
+                        if (abortedPartDownload) break
+                        val completeByParts = tracker.isStagedSequenceComplete(seq)
+                        if ((seq < maxPlaylistSeq || mediaPlaylist.isEndList || completeByParts) &&
+                            tracker.hasStagedPartsForSequence(seq)
+                        ) {
+                            commitStagedSequence(
+                                seq,
+                                if (completeByParts) StagedCommitReason.COMPLETE_BY_PARTS else StagedCommitReason.PLAYLIST_RESOLVED_PARTS,
+                                allowNetworkInitFetch = !session.stopRequested.get()
+                            )
+                        }
+                    }
                 }
 
                 if (mediaPlaylist.isEndList || session.stopRequested.get()) {
@@ -1402,20 +1667,34 @@ class LiveStreamRecorder private constructor(
                     waitedMs += step
                 }
             }
-
-            // Lossless final drain of any segments queued prior to prepareStop()/stopRecording()
-            if (tapQueue != null) {
-                while (true) {
-                    val rem = tapQueue.channel.tryReceive().getOrNull() ?: break
-                    tapQueue.onEventConsumed(rem)
-                    if (rem is HlsTapEvent.InitSegment || rem is HlsTapEvent.MediaSegment) {
-                        handleHlsTapEvent(rem)
+        } finally {
+            // Lossless final drain of any tap events & staged parts queued prior to stop / EOF
+            if (session.sinkWriteError == null) {
+                try {
+                    if (tapQueue != null) {
+                        while (true) {
+                            val rem = tapQueue.channel.tryReceive().getOrNull() ?: break
+                            tapQueue.onEventConsumed(rem)
+                            if (rem is HlsTapEvent.InitSegment ||
+                                rem is HlsTapEvent.MediaSegment ||
+                                rem is HlsTapEvent.MediaSegmentDropped
+                            ) {
+                                handleHlsTapEvent(rem)
+                            }
+                        }
+                        if (tapQueue.consumeOverflowDropped() && session.unrecoverableGapCount.get() == 0L) {
+                            session.recordUnrecoverableGap("共享 HLS 录像缓冲队列溢出，已丢弃部分分片")
+                        }
                     }
+                    flushAllStagedSequences(
+                        reason = StagedCommitReason.FINAL_STOP_OR_EOF,
+                        allowNetworkInitFetch = false
+                    )
+                } catch (t: Throwable) {
+                    session.recordSinkWriteError(t)
                 }
             }
-        } finally {
             quietly { tapAttachment?.subscription?.close() }
-            quietly { countingWriter.flush() }
         }
     }
 
@@ -1426,20 +1705,42 @@ class LiveStreamRecorder private constructor(
         }
     }
 
+    private data class FetchedPlaylist(
+        val text: String,
+        val finalUrl: String
+    )
+
+    private class StagedHlsBytes(
+        val chunks: List<ByteArray>,
+        val chunkLengths: IntArray,
+        val totalBytes: Int
+    )
+
+    private enum class StagedCommitReason {
+        COMPLETE_BY_PARTS,
+        PLAYLIST_RESOLVED_PARTS,
+        SEQUENCE_ROLLED_OVER,
+        MEMORY_BUDGET_EVICTION,
+        FINAL_STOP_OR_EOF
+    }
+
     @Throws(IOException::class)
     private fun fetchResolvedMediaPlaylist(
         session: ActiveRecordingSession,
         playlistUrl: String,
         headers: Map<String, String>
     ): HlsPlaylistParser.HlsParsedPlaylist.Media {
-        val text = fetchText(session, playlistUrl, headers)
-        return when (val parsed = HlsPlaylistParser.parse(text, playlistUrl)) {
+        val fetched = fetchPlaylistText(session, playlistUrl, headers)
+        return when (val parsed = HlsPlaylistParser.parse(fetched.text, fetched.finalUrl)) {
             is HlsPlaylistParser.HlsParsedPlaylist.Media -> parsed
             is HlsPlaylistParser.HlsParsedPlaylist.Master -> {
-                val best = parsed.bestVariant()
-                    ?: throw IOException("HLS Master playlist contains no variant streams")
-                val subText = fetchText(session, best.url, headers)
-                when (val subParsed = HlsPlaylistParser.parse(subText, best.url)) {
+                if (parsed.variants.isEmpty()) {
+                    throw IOException("HLS Master playlist contains no variant streams")
+                }
+                val best = parsed.bestMuxedVariant()
+                    ?: throw UnsupportedExternalAudioException()
+                val subFetched = fetchPlaylistText(session, best.url, headers)
+                when (val subParsed = HlsPlaylistParser.parse(subFetched.text, subFetched.finalUrl)) {
                     is HlsPlaylistParser.HlsParsedPlaylist.Media -> subParsed
                     is HlsPlaylistParser.HlsParsedPlaylist.Master ->
                         throw IOException("Nested HLS Master playlist is invalid")
@@ -1449,11 +1750,11 @@ class LiveStreamRecorder private constructor(
     }
 
     @Throws(IOException::class)
-    private fun fetchText(
+    private fun fetchPlaylistText(
         session: ActiveRecordingSession,
         url: String,
         headers: Map<String, String>
-    ): String {
+    ): FetchedPlaylist {
         val reqBuilder = Request.Builder().url(url).get()
         for ((k, v) in headers) {
             if (k.isNotBlank() && v.isNotBlank()) reqBuilder.header(k, v)
@@ -1465,7 +1766,9 @@ class LiveStreamRecorder private constructor(
                 if (!resp.isSuccessful) {
                     throw IOException("HTTP ${resp.code} fetching HLS playlist")
                 }
-                return resp.body.readUtf8Limited(MAX_HLS_PLAYLIST_BYTES, "HLS playlist")
+                val finalUrl = resp.request.url.toString()
+                val text = resp.body.readUtf8Limited(MAX_HLS_PLAYLIST_BYTES, "HLS playlist")
+                return FetchedPlaylist(text = text, finalUrl = finalUrl)
             }
         } finally {
             session.unregisterCall(call)
@@ -1473,40 +1776,44 @@ class LiveStreamRecorder private constructor(
     }
 
     /**
-     * Downloads a standalone HLS media segment into bounded `64 KiB` memory slabs (capped at
-     * [MAX_STANDALONE_HLS_SEGMENT_BYTES] = `16 MiB`) and commits it to [out] **atomically** only
-     * when the entire HTTP response reaches clean EOF before user stop.
-     *
-     * Returns `true` if the complete segment was written to [out], or `false` if user stop aborted
-     * the download mid-segment (leaving the recorded `.ts`/`.mp4` cleanly aligned on segment boundaries).
+     * Downloads a standalone HLS media segment or LL-HLS part into bounded `64 KiB` memory slabs
+     * (capped at [maxBytes]) and returns it ONLY when the entire response reaches clean completion
+     * before user stop.
      */
     @Throws(IOException::class)
-    private fun downloadUrlToStream(
+    private fun downloadHlsSlabsBounded(
         session: ActiveRecordingSession,
         url: String,
         headers: Map<String, String>,
         byteRange: HlsPlaylistParser.HlsByteRange?,
-        out: PeriodicFlushCountingStream
-    ): Boolean {
-        var committed = false
+        maxBytes: Int = MAX_STANDALONE_HLS_SEGMENT_BYTES
+    ): StagedHlsBytes? {
+        var result: StagedHlsBytes? = null
         downloadHlsSegmentSlabsBounded(
             session = session,
             url = url,
             headers = headers,
             byteRange = byteRange,
-            maxBytes = MAX_STANDALONE_HLS_SEGMENT_BYTES
+            maxBytes = maxBytes
         ) { slabs, tailSlab, tailLength ->
+            val chunkCount = slabs.size + if (tailLength > 0) 1 else 0
+            val chunks = ArrayList<ByteArray>(chunkCount)
+            val lengths = IntArray(chunkCount)
+            var total = 0
             for (i in 0 until slabs.size) {
                 val slab = slabs[i]
-                out.write(slab, 0, slab.size)
+                chunks.add(slab)
+                lengths[i] = slab.size
+                total += slab.size
             }
             if (tailLength > 0) {
-                out.write(tailSlab, 0, tailLength)
+                chunks.add(tailSlab)
+                lengths[slabs.size] = tailLength
+                total += tailLength
             }
-            out.maybePeriodicFlush()
-            committed = true
+            result = StagedHlsBytes(chunks = chunks, chunkLengths = lengths, totalBytes = total)
         }
-        return committed
+        return result
     }
 
     @Throws(IOException::class)
@@ -1548,8 +1855,13 @@ class LiveStreamRecorder private constructor(
         commitCompleteSegment: (slabs: List<ByteArray>, tailSlab: ByteArray, tailLength: Int) -> Unit
     ) {
         if (session.stopRequested.get()) return
-        if (byteRange != null && byteRange.length > maxBytes.toLong()) {
-            throw IOException("HLS byte-range exceeds $maxBytes byte cap (${byteRange.length})")
+        if (byteRange != null) {
+            if (byteRange.offset < 0L || byteRange.length <= 0L) {
+                throw IOException("Invalid HLS byte-range (${byteRange.offset}, ${byteRange.length})")
+            }
+            if (byteRange.length > maxBytes.toLong()) {
+                throw IOException("HLS byte-range exceeds $maxBytes byte cap (${byteRange.length})")
+            }
         }
         val reqBuilder = Request.Builder().url(url).get()
         for ((k, v) in headers) {
@@ -1565,44 +1877,163 @@ class LiveStreamRecorder private constructor(
                 if (!resp.isSuccessful) {
                     throw IOException("HTTP ${resp.code} downloading HLS segment")
                 }
+                val code = resp.code
                 val declaredLen = resp.body.contentLength()
-                if (declaredLen > maxBytes.toLong()) {
-                    throw IOException("HLS segment exceeds $maxBytes byte cap ($declaredLen)")
-                }
                 val input = resp.body.byteStream()
                 val slabs = ArrayList<ByteArray>(4)
                 var currentSlab = ByteArray(SEGMENT_BUFFER_SLAB_BYTES)
                 var slabOffset = 0
                 var totalRead = 0
-                var reachedEof = false
 
-                while (!session.stopRequested.get()) {
-                    if (slabOffset == currentSlab.size) {
-                        slabs.add(currentSlab)
-                        currentSlab = ByteArray(SEGMENT_BUFFER_SLAB_BYTES)
-                        slabOffset = 0
-                    }
-                    val n = input.read(currentSlab, slabOffset, currentSlab.size - slabOffset)
-                    if (n < 0) {
-                        reachedEof = true
-                        break
-                    }
-                    if (n == 0) continue
-                    slabOffset += n
-                    totalRead += n
-                    if (totalRead > maxBytes) {
-                        throw IOException("HLS segment exceeded $maxBytes byte cap")
-                    }
-                }
+                if (byteRange != null) {
+                    when (code) {
+                        206 -> {
+                            val contentRange = resp.header("Content-Range")
+                            if (contentRange != null &&
+                                !validateHttpContentRangeHeader(contentRange, byteRange.offset, byteRange.length)
+                            ) {
+                                throw IOException(
+                                    "Mismatched Content-Range '$contentRange' for ${byteRange.httpRangeHeader}"
+                                )
+                            }
+                            if (declaredLen >= 0L && declaredLen != byteRange.length) {
+                                throw IOException(
+                                    "Mismatched Content-Length $declaredLen for ${byteRange.httpRangeHeader}"
+                                )
+                            }
+                            var reachedEof = false
+                            while (!session.stopRequested.get()) {
+                                if (slabOffset == currentSlab.size) {
+                                    slabs.add(currentSlab)
+                                    currentSlab = ByteArray(SEGMENT_BUFFER_SLAB_BYTES)
+                                    slabOffset = 0
+                                }
+                                val n = input.read(currentSlab, slabOffset, currentSlab.size - slabOffset)
+                                if (n < 0) {
+                                    reachedEof = true
+                                    break
+                                }
+                                if (n == 0) continue
+                                slabOffset += n
+                                totalRead += n
+                                if (totalRead.toLong() > byteRange.length || totalRead > maxBytes) {
+                                    throw IOException("HLS byte-range response exceeded expected length (${byteRange.length})")
+                                }
+                            }
+                            if (!reachedEof || session.stopRequested.get()) {
+                                return
+                            }
+                            if (totalRead.toLong() != byteRange.length) {
+                                throw IOException("Truncated HLS byte-range segment ($totalRead / ${byteRange.length} bytes)")
+                            }
+                        }
 
-                if (!reachedEof || session.stopRequested.get()) {
-                    return
-                }
-                if (declaredLen >= 0L && totalRead.toLong() != declaredLen) {
-                    throw IOException("Truncated HLS segment ($totalRead / $declaredLen bytes)")
-                }
-                if (byteRange != null && resp.code == 206 && totalRead.toLong() != byteRange.length) {
-                    throw IOException("Truncated HLS byte-range segment ($totalRead / ${byteRange.length} bytes)")
+                        200 -> {
+                            val contentEncoding = resp.header("Content-Encoding")?.trim()
+                            if (!contentEncoding.isNullOrEmpty() &&
+                                !contentEncoding.equals("identity", ignoreCase = true)
+                            ) {
+                                throw IOException(
+                                    "Unsupported Content-Encoding '$contentEncoding' on HTTP 200 byte-range fallback"
+                                )
+                            }
+                            val requiredEnd = byteRange.offset + byteRange.length
+                            if (requiredEnd < byteRange.offset || requiredEnd > maxBytes.toLong()) {
+                                throw IOException(
+                                    "HTTP 200 full-resource fallback exceeds $maxBytes byte cap ($requiredEnd)"
+                                )
+                            }
+                            if (declaredLen >= 0L && declaredLen < requiredEnd) {
+                                throw IOException(
+                                    "HTTP 200 response too short ($declaredLen < $requiredEnd) for ${byteRange.httpRangeHeader}"
+                                )
+                            }
+
+                            // Skip exactly byteRange.offset bytes cleanly without writing them
+                            var remainingToSkip = byteRange.offset
+                            if (remainingToSkip > 0L) {
+                                val skipBuf = ByteArray(minOf(remainingToSkip, 8L * 1024L).toInt())
+                                while (remainingToSkip > 0L && !session.stopRequested.get()) {
+                                    val toSkip = minOf(remainingToSkip, skipBuf.size.toLong()).toInt()
+                                    val n = input.read(skipBuf, 0, toSkip)
+                                    if (n < 0) {
+                                        throw IOException(
+                                            "Unexpected EOF skipping byte-range offset (${byteRange.offset - remainingToSkip}/${byteRange.offset})"
+                                        )
+                                    }
+                                    if (n == 0) continue
+                                    remainingToSkip -= n.toLong()
+                                }
+                            }
+                            if (session.stopRequested.get()) {
+                                return
+                            }
+
+                            // Read ONLY byteRange.length bytes into bounded slabs
+                            var remainingToRead = byteRange.length
+                            while (remainingToRead > 0L && !session.stopRequested.get()) {
+                                if (slabOffset == currentSlab.size) {
+                                    slabs.add(currentSlab)
+                                    currentSlab = ByteArray(SEGMENT_BUFFER_SLAB_BYTES)
+                                    slabOffset = 0
+                                }
+                                val toRead = minOf(
+                                    (currentSlab.size - slabOffset).toLong(),
+                                    remainingToRead
+                                ).toInt()
+                                val n = input.read(currentSlab, slabOffset, toRead)
+                                if (n < 0) {
+                                    throw IOException(
+                                        "Truncated HLS HTTP 200 byte-range fallback ($totalRead / ${byteRange.length} bytes)"
+                                    )
+                                }
+                                if (n == 0) continue
+                                slabOffset += n
+                                totalRead += n
+                                remainingToRead -= n.toLong()
+                            }
+                            if (session.stopRequested.get()) {
+                                return
+                            }
+                        }
+
+                        else -> {
+                            throw IOException("Unexpected HTTP $code downloading HLS byte-range segment")
+                        }
+                    }
+                } else {
+                    if (code != 200) {
+                        throw IOException("Unexpected HTTP $code downloading HLS segment")
+                    }
+                    if (declaredLen > maxBytes.toLong()) {
+                        throw IOException("HLS segment exceeds $maxBytes byte cap ($declaredLen)")
+                    }
+                    var reachedEof = false
+                    while (!session.stopRequested.get()) {
+                        if (slabOffset == currentSlab.size) {
+                            slabs.add(currentSlab)
+                            currentSlab = ByteArray(SEGMENT_BUFFER_SLAB_BYTES)
+                            slabOffset = 0
+                        }
+                        val n = input.read(currentSlab, slabOffset, currentSlab.size - slabOffset)
+                        if (n < 0) {
+                            reachedEof = true
+                            break
+                        }
+                        if (n == 0) continue
+                        slabOffset += n
+                        totalRead += n
+                        if (totalRead > maxBytes) {
+                            throw IOException("HLS segment exceeded $maxBytes byte cap")
+                        }
+                    }
+
+                    if (!reachedEof || session.stopRequested.get()) {
+                        return
+                    }
+                    if (declaredLen >= 0L && totalRead.toLong() != declaredLen) {
+                        throw IOException("Truncated HLS segment ($totalRead / $declaredLen bytes)")
+                    }
                 }
                 commitCompleteSegment(slabs, currentSlab, slabOffset)
             }
@@ -1704,15 +2135,29 @@ class LiveStreamRecorder private constructor(
             session.tickerJob?.cancel()
             quietly { session.activeTapSubscription?.close() }
             session.standalonePullJob?.cancel()
-            quietly { session.countingStream?.flush() }
-            quietly { session.countingStream?.close() }
+
+            val sink = session.sink
+            val counting = session.countingStream
+            val committedMedia = session.committedMediaBytes.get()
+            var finalizeError: Throwable? = session.sinkWriteError
+            val durationSec = ((recorderMonotonicMs() - session.startedMonoMs) / 1_000L).coerceAtLeast(1L)
+
+            if (sink != null && committedMedia > 0L && finalizeError == null) {
+                try {
+                    // Flush buffered wrapper BEFORE sink.finalizeSink() so FileOutputStream.fd.sync()
+                    // runs while the underlying FD is still open and fully flushed.
+                    counting?.flush()
+                    val totalBytes = session.bytesWritten.get()
+                    sink.finalizeSink(sizeBytes = totalBytes, durationSec = durationSec)
+                } catch (t: Throwable) {
+                    finalizeError = t
+                }
+            }
 
             val totalBytes = session.bytesWritten.get()
-            val durationSec = ((recorderMonotonicMs() - session.startedMonoMs) / 1_000L).coerceAtLeast(1L)
-            val sink = session.sink
-
-            if (sink != null && totalBytes > 0L) {
-                quietly { sink.finalizeSink(sizeBytes = totalBytes, durationSec = durationSec) }
+            if (sink != null && committedMedia > 0L && finalizeError == null) {
+                val warningMsg = buildPartialWarningMessage(session)
+                val isPartial = warningMsg != null
                 val item = RecordedVideoItem(
                     id = session.sessionId,
                     platform = session.room.platform,
@@ -1724,24 +2169,38 @@ class LiveStreamRecorder private constructor(
                     filePath = sink.filePath,
                     sizeBytes = totalBytes,
                     durationSec = durationSec,
-                    createdAtMs = session.startedAtMs
+                    createdAtMs = session.startedAtMs,
+                    isPartial = isPartial,
+                    warning = warningMsg
                 )
                 session.savedItem = item
                 lastCompletedSessionId = session.sessionId
-                _state.value = RecordingState.Saved(item)
+                _state.value = RecordingState.Saved(
+                    item = item,
+                    isPartial = isPartial,
+                    warning = warningMsg
+                )
                 AppLog.i(
                     LOG_TAG,
-                    "Recording saved: session=${session.sessionId} file=${sink.fileName} bytes=$totalBytes durationSec=$durationSec"
+                    "Recording saved: session=${session.sessionId} file=${sink.fileName} bytes=$totalBytes mediaBytes=$committedMedia durationSec=$durationSec partial=$isPartial"
                 )
             } else {
                 quietly { sink?.discardSink() }
-                val reason = session.failureReason
+                quietly { counting?.close() }
+                session.savedItem = null
+                val reason = when {
+                    finalizeError != null -> formatSinkFailureReason(finalizeError)
+                    !session.failureReason.isNullOrBlank() -> session.failureReason!!
+                    !session.partialWarning.isNullOrBlank() -> session.partialWarning!!
+                    session.unrecoverableGapCount.get() > 0L -> "录制过程中分片丢失，未能写入有效视频数据"
+                    else -> null
+                }
                 if (!reason.isNullOrBlank()) {
                     lastCompletedSessionId = session.sessionId
                     _state.value = RecordingState.Failed(reason)
                     AppLog.w(
                         LOG_TAG,
-                        "Recording ended without data: session=${session.sessionId} reason=${LogSanitizer.sanitize(reason)}"
+                        "Recording failed: session=${session.sessionId} reason=${LogSanitizer.sanitize(reason)}"
                     )
                 } else {
                     lastCompletedSessionId = null
@@ -1754,6 +2213,24 @@ class LiveStreamRecorder private constructor(
             }
             session.doneLatch.countDown()
         }
+    }
+
+    private fun buildPartialWarningMessage(session: ActiveRecordingSession): String? {
+        val upstreamErr = session.failureReason?.takeIf { it.isNotBlank() }
+        val gapWarning = session.partialWarning?.takeIf { it.isNotBlank() }
+        val gaps = session.unrecoverableGapCount.get()
+        return when {
+            upstreamErr != null -> "录制因流中断提前结束，已保留此前片段：$upstreamErr"
+            gapWarning != null -> if (gaps > 1L) "$gapWarning（共 $gaps 处分片缺失）" else gapWarning
+            gaps > 0L -> "录制过程中有 $gaps 处分片未能写入，已保留其余内容"
+            else -> null
+        }
+    }
+
+    private fun formatSinkFailureReason(error: Throwable): String {
+        val detail = error.localizedMessage?.takeIf { it.isNotBlank() }
+            ?: error.javaClass.simpleName
+        return "保存录像失败：$detail"
     }
 
     private fun createOutputSink(fileName: String, mimeType: String): RecordingOutputSink {
@@ -1788,13 +2265,14 @@ class LiveStreamRecorder private constructor(
                         override val outputStream: OutputStream = pfdStream
 
                         override fun finalizeSink(sizeBytes: Long, durationSec: Long) {
-                            quietly { pfdStream.close() }
-                            val doneValues = ContentValues().apply {
-                                put(MediaStore.Video.Media.IS_PENDING, 0)
-                                put(MediaStore.Video.Media.SIZE, sizeBytes)
-                                put(MediaStore.Video.Media.DURATION, durationSec * 1_000L)
+                            publishMediaStoreOutput(pfdStream) {
+                                val doneValues = ContentValues().apply {
+                                    put(MediaStore.Video.Media.IS_PENDING, 0)
+                                    put(MediaStore.Video.Media.SIZE, sizeBytes)
+                                    put(MediaStore.Video.Media.DURATION, durationSec * 1_000L)
+                                }
+                                resolver.update(insertedUri, doneValues, null, null)
                             }
-                            quietly { resolver.update(insertedUri, doneValues, null, null) }
                         }
 
                         override fun discardSink() {
@@ -1822,8 +2300,21 @@ class LiveStreamRecorder private constructor(
             override val outputStream: OutputStream = fos
 
             override fun finalizeSink(sizeBytes: Long, durationSec: Long) {
-                quietly { fos.fd.sync() }
-                quietly { fos.close() }
+                var firstError: Throwable? = null
+                try {
+                    fos.flush()
+                    fos.fd.sync()
+                } catch (t: Throwable) {
+                    firstError = t
+                }
+                try {
+                    fos.close()
+                } catch (t: Throwable) {
+                    if (firstError == null) firstError = t
+                }
+                if (firstError != null) {
+                    throw if (firstError is IOException) firstError else IOException("录像落盘同步失败", firstError)
+                }
             }
 
             override fun discardSink() {
@@ -1835,22 +2326,34 @@ class LiveStreamRecorder private constructor(
 
     private class PeriodicFlushCountingStream(
         private val delegate: OutputStream,
-        private val bytesCounter: AtomicLong
+        private val bytesCounter: AtomicLong,
+        private val onWriteError: (Throwable) -> Unit = {}
     ) : OutputStream() {
         private var bytesSinceLastFlush = 0L
         private var lastFlushMonoMs = recorderMonotonicMs()
+        private val closed = AtomicBoolean(false)
 
         override fun write(b: Int) {
-            delegate.write(b)
-            bytesCounter.incrementAndGet()
-            bytesSinceLastFlush += 1L
+            try {
+                delegate.write(b)
+                bytesCounter.incrementAndGet()
+                bytesSinceLastFlush += 1L
+            } catch (t: Throwable) {
+                onWriteError(t)
+                throw t
+            }
         }
 
         override fun write(b: ByteArray, off: Int, len: Int) {
             if (len <= 0) return
-            delegate.write(b, off, len)
-            bytesCounter.addAndGet(len.toLong())
-            bytesSinceLastFlush += len.toLong()
+            try {
+                delegate.write(b, off, len)
+                bytesCounter.addAndGet(len.toLong())
+                bytesSinceLastFlush += len.toLong()
+            } catch (t: Throwable) {
+                onWriteError(t)
+                throw t
+            }
         }
 
         fun maybePeriodicFlush() {
@@ -1861,14 +2364,33 @@ class LiveStreamRecorder private constructor(
         }
 
         override fun flush() {
-            delegate.flush()
-            bytesSinceLastFlush = 0L
-            lastFlushMonoMs = recorderMonotonicMs()
+            try {
+                delegate.flush()
+                bytesSinceLastFlush = 0L
+                lastFlushMonoMs = recorderMonotonicMs()
+            } catch (t: Throwable) {
+                onWriteError(t)
+                throw t
+            }
         }
 
         override fun close() {
-            quietly { flush() }
-            delegate.close()
+            if (!closed.compareAndSet(false, true)) return
+            var firstError: Throwable? = null
+            try {
+                flush()
+            } catch (t: Throwable) {
+                firstError = t
+            }
+            try {
+                delegate.close()
+            } catch (t: Throwable) {
+                if (firstError == null) firstError = t
+            }
+            if (firstError != null) {
+                onWriteError(firstError)
+                throw firstError
+            }
         }
     }
 
@@ -1889,6 +2411,8 @@ class LiveStreamRecorder private constructor(
         @Volatile
         var currentFileName: String = initialFileName
         val bytesWritten = AtomicLong(0L)
+        val committedMediaBytes = AtomicLong(0L)
+        val unrecoverableGapCount = AtomicLong(0L)
         val stopRequested = AtomicBoolean(false)
         val finalized = AtomicBoolean(false)
         val doneLatch = CountDownLatch(1)
@@ -1917,6 +2441,23 @@ class LiveStreamRecorder private constructor(
         var savedItem: RecordedVideoItem? = null
         @Volatile
         var failureReason: String? = null
+        @Volatile
+        var sinkWriteError: Throwable? = null
+        @Volatile
+        var partialWarning: String? = null
+
+        fun recordSinkWriteError(error: Throwable) {
+            if (sinkWriteError == null) {
+                sinkWriteError = error
+            }
+        }
+
+        fun recordUnrecoverableGap(reason: String) {
+            unrecoverableGapCount.incrementAndGet()
+            if (partialWarning.isNullOrBlank() && reason.isNotBlank()) {
+                partialWarning = reason
+            }
+        }
 
         fun registerCall(call: Call) {
             activeCalls.add(call)
@@ -1973,6 +2514,70 @@ class LiveStreamRecorder private constructor(
         private const val SEGMENT_BUFFER_SLAB_BYTES = 64 * 1024
         internal const val MAX_STANDALONE_HLS_INIT_MAP_BYTES = 4 * 1024 * 1024
         internal const val MAX_STANDALONE_HLS_SEGMENT_BYTES = 16 * 1024 * 1024
+        internal const val MAX_STAGED_PART_BYTES = 16L * 1024L * 1024L
+        internal const val UNSUPPORTED_EXTERNAL_AUDIO_MESSAGE =
+            "当前 HLS 直播流采用分离音轨，暂不支持完整录制，请切换线路或使用 FLV 线路"
+
+        @Throws(IOException::class)
+        internal fun publishMediaStoreOutput(
+            outputStream: OutputStream,
+            updatePendingRow: () -> Int
+        ) {
+            var closeError: Throwable? = null
+            try {
+                outputStream.flush()
+            } catch (t: Throwable) {
+                closeError = t
+            }
+            try {
+                outputStream.close()
+            } catch (t: Throwable) {
+                if (closeError == null) closeError = t
+            }
+            if (closeError != null) {
+                throw if (closeError is IOException) {
+                    closeError
+                } else {
+                    IOException("关闭录像文件失败: ${closeError.message}", closeError)
+                }
+            }
+            val updatedRows = try {
+                updatePendingRow()
+            } catch (t: Throwable) {
+                throw if (t is IOException) {
+                    t
+                } else {
+                    IOException("发布录像到媒体库失败: ${t.message}", t)
+                }
+            }
+            if (updatedRows <= 0) {
+                throw IOException("发布录像到媒体库失败 (updatedRows=$updatedRows)")
+            }
+        }
+
+        internal fun validateHttpContentRangeHeader(
+            headerValue: String,
+            expectedOffset: Long,
+            expectedLength: Long
+        ): Boolean {
+            val trimmed = headerValue.trim()
+            if (!trimmed.startsWith("bytes ", ignoreCase = true)) return false
+            val body = trimmed.substring(6).trim()
+            val slashIdx = body.indexOf('/')
+            if (slashIdx <= 0 || slashIdx >= body.length - 1) return false
+            val rangePart = body.substring(0, slashIdx).trim()
+            val totalPart = body.substring(slashIdx + 1).trim()
+            val dashIdx = rangePart.indexOf('-')
+            if (dashIdx <= 0 || dashIdx >= rangePart.length - 1) return false
+            val start = rangePart.substring(0, dashIdx).trim().toLongOrNull() ?: return false
+            val end = rangePart.substring(dashIdx + 1).trim().toLongOrNull() ?: return false
+            if (start != expectedOffset || end != expectedOffset + expectedLength - 1L) return false
+            if (totalPart != "*") {
+                val total = totalPart.toLongOrNull() ?: return false
+                if (total <= end) return false
+            }
+            return true
+        }
 
         private inline fun quietly(block: () -> Unit) {
             try {

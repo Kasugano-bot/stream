@@ -1,5 +1,6 @@
 package io.github.kasuganobot.stream.recorder
 
+import io.github.kasuganobot.stream.core.media.HlsPlaylistParser
 import io.github.kasuganobot.stream.core.platform.FlvStreamTapListener
 import io.github.kasuganobot.stream.core.platform.FlvTapBootstrap
 import io.github.kasuganobot.stream.core.platform.HlsStreamTapListener
@@ -7,6 +8,7 @@ import io.github.kasuganobot.stream.core.platform.HlsTapByteRange
 import io.github.kasuganobot.stream.core.platform.HlsTappedSegment
 import io.github.kasuganobot.stream.player.FlvConstants
 import kotlinx.coroutines.channels.Channel
+import java.util.TreeMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -89,7 +91,6 @@ internal class FlvTapEventQueue(
             return
         }
 
-        lastMediaArrivalAtMs.set(recorderMonotonicMs())
         val byteLen = raw.size.coerceAtLeast(0)
         val afterBytes = queuedMediaBytes.addAndGet(byteLen.toLong())
         val afterTags = queuedMediaTags.incrementAndGet()
@@ -113,6 +114,8 @@ internal class FlvTapEventQueue(
         if (!channel.trySend(event).isSuccess) {
             queuedMediaBytes.addAndGet(-byteLen.toLong())
             queuedMediaTags.decrementAndGet()
+        } else {
+            lastMediaArrivalAtMs.set(recorderMonotonicMs())
         }
     }
 
@@ -156,12 +159,18 @@ internal sealed interface HlsTapEvent {
         val accountedBytes: Int
     ) : HlsTapEvent
 
+    class MediaSegmentDropped(
+        val sourceGeneration: Long,
+        val reason: String
+    ) : HlsTapEvent
+
     class TapDetached(val reason: String) : HlsTapEvent
 }
 
 /**
- * Non-blocking bounded HLS tap event queue (`8 MiB` media byte budget) receiving complete
- * playlists, `#EXT-X-MAP` initialization segments, and media/LL-HLS part segments from ExoPlayer.
+ * Non-blocking bounded HLS tap event queue (`24 MiB` media byte budget, aligned above
+ * `HlsStreamTapHub.MAX_SINGLE_HLS_SEGMENT_BYTES = 16 MiB`) receiving complete playlists,
+ * `#EXT-X-MAP` initialization segments, and media/LL-HLS part segments from ExoPlayer.
  */
 internal class HlsTapEventQueue(
     private val maxMediaBytes: Long = MAX_HLS_TAP_QUEUE_BYTES
@@ -211,18 +220,29 @@ internal class HlsTapEventQueue(
     }
 
     override fun onMediaSegment(segment: HlsTappedSegment) {
-        lastMediaArrivalAtMs.set(recorderMonotonicMs())
         val byteLen = segment.totalBytes.coerceAtLeast(0)
         val afterBytes = queuedMediaBytes.addAndGet(byteLen.toLong())
         if (afterBytes > maxMediaBytes) {
             queuedMediaBytes.addAndGet(-byteLen.toLong())
             overflowDropped.set(true)
+            channel.trySend(
+                HlsTapEvent.MediaSegmentDropped(
+                    sourceGeneration = segment.sourceGeneration,
+                    reason = "共享 HLS 录像缓冲队列溢出，已丢弃分片（${byteLen} 字节）"
+                )
+            )
             return
         }
         val event = HlsTapEvent.MediaSegment(segment = segment, accountedBytes = byteLen)
         if (!channel.trySend(event).isSuccess) {
             queuedMediaBytes.addAndGet(-byteLen.toLong())
+        } else {
+            lastMediaArrivalAtMs.set(recorderMonotonicMs())
         }
+    }
+
+    override fun onMediaSegmentDropped(sourceGeneration: Long, reason: String) {
+        channel.trySend(HlsTapEvent.MediaSegmentDropped(sourceGeneration = sourceGeneration, reason = reason))
     }
 
     override fun onTapDetached(reason: String) {
@@ -239,18 +259,44 @@ internal class HlsTapEventQueue(
     fun consumeOverflowDropped(): Boolean = overflowDropped.getAndSet(false)
 
     companion object {
-        const val MAX_HLS_TAP_QUEUE_BYTES: Long = 8L * 1024L * 1024L
+        const val MAX_HLS_TAP_QUEUE_BYTES: Long = 24L * 1024L * 1024L
     }
 }
+
+internal class StagedHlsPart(
+    val parentSequenceNumber: Long,
+    val partIndex: Int,
+    val dedupKey: String,
+    val durationSec: Double,
+    val targetDurationSec: Double,
+    val initMapCacheKey: String?,
+    val initMapUrl: String?,
+    val initMapByteRange: HlsPlaylistParser.HlsByteRange?,
+    val chunks: List<ByteArray>,
+    val chunkLengths: IntArray,
+    val totalBytes: Int
+)
+
+internal class StagedSequenceFlush(
+    val sequenceNumber: Long,
+    val partsToCommit: List<StagedHlsPart>,
+    val hasInternalGap: Boolean,
+    val missingStartFromZero: Boolean,
+    val isCompleteByDuration: Boolean,
+    val totalDurationSec: Double,
+    val targetDurationSec: Double
+)
 
 /**
  * Unified HLS segment & `#EXT-X-MAP` tracker shared across zero-connection tap mode and
  * pause-fallback standalone `.m3u8` polling.
  *
- * Guarantees exact deduplication for both standard `#EXTINF` full segments and Apple LL-HLS
- * `#EXT-X-PART` partial segments:
- * - Never writes full `seq` if any partial segment of `seq` was already written.
- * - Never writes duplicate partial segments if full `seq` (or that `(seq, partIndex)`) was already written.
+ * Guarantees exact deduplication and coverage completeness for both standard `#EXTINF` full
+ * segments and Apple LL-HLS `#EXT-X-PART` partial segments:
+ * - Stages in-progress `#EXT-X-PART` payloads per parent sequence number BEFORE committing to disk.
+ * - Allows a full `#EXTINF` segment for `seq` to supersede staged (uncommitted) parts of `seq`.
+ * - Never writes full `seq` if any partial segment of `seq` was already committed to disk.
+ * - Never writes duplicate partial segments if full `seq` or `(seq, partIndex)` was already staged or committed.
  */
 internal class HlsSegmentTracker {
 
@@ -275,8 +321,19 @@ internal class HlsSegmentTracker {
             ): Boolean = size > MAX_TRACKED_SEQUENCES
         }
 
+    private val stagedPartsBySequence = TreeMap<Long, TreeMap<Int, StagedHlsPart>>()
+    private val stagedDedupKeys = HashSet<String>()
+
+    var totalStagedBytes: Long = 0L
+        private set
+
     var lastFullSequence: Long = Long.MIN_VALUE
         private set
+
+    val hasCommittedAnySequence: Boolean
+        get() = lastFullSequence != Long.MIN_VALUE ||
+            completedFullSequences.isNotEmpty() ||
+            writtenPartsBySequence.isNotEmpty()
 
     fun cacheInitMap(cacheKey: String?, bytes: ByteArray?) {
         if (!cacheKey.isNullOrEmpty() && bytes != null && bytes.isNotEmpty()) {
@@ -293,8 +350,18 @@ internal class HlsSegmentTracker {
         }
     }
 
+    fun maxTrackedSequence(): Long {
+        val stagedMax = if (stagedPartsBySequence.isEmpty()) Long.MIN_VALUE else stagedPartsBySequence.lastKey()
+        return maxOf(lastFullSequence, stagedMax)
+    }
+
+    fun wouldResetForMediaSequence(playlistLastSequence: Long): Boolean {
+        val trackedMax = maxTrackedSequence()
+        return trackedMax != Long.MIN_VALUE && playlistLastSequence < trackedMax
+    }
+
     fun handleMediaSequenceResetIfNeeded(playlistLastSequence: Long) {
-        if (lastFullSequence != Long.MIN_VALUE && playlistLastSequence < lastFullSequence) {
+        if (wouldResetForMediaSequence(playlistLastSequence)) {
             resetSequenceTrackingKeepDedupKeys()
         }
     }
@@ -303,10 +370,125 @@ internal class HlsSegmentTracker {
         lastFullSequence = Long.MIN_VALUE
         completedFullSequences.clear()
         writtenPartsBySequence.clear()
+        stagedPartsBySequence.clear()
+        stagedDedupKeys.clear()
+        totalStagedBytes = 0L
     }
 
     fun hasAnyWrittenPartForSequence(sequenceNumber: Long): Boolean =
         writtenPartsBySequence[sequenceNumber]?.isNotEmpty() == true
+
+    fun hasAnyStagedParts(): Boolean = stagedPartsBySequence.isNotEmpty()
+
+    fun hasStagedPartsForSequence(sequenceNumber: Long): Boolean =
+        stagedPartsBySequence[sequenceNumber]?.isNotEmpty() == true
+
+    fun isPartStaged(parentSequenceNumber: Long, partIndex: Int, dedupKey: String): Boolean {
+        if (dedupKey.isNotEmpty() && stagedDedupKeys.contains(dedupKey)) return true
+        return stagedPartsBySequence[parentSequenceNumber]?.containsKey(partIndex) == true
+    }
+
+    fun stagePartSegment(part: StagedHlsPart): Boolean {
+        if (completedFullSequences.containsKey(part.parentSequenceNumber)) return false
+        if (writtenPartsBySequence[part.parentSequenceNumber]?.contains(part.partIndex) == true) return false
+        if (part.dedupKey.isNotEmpty() &&
+            (recentSegmentKeys.contains(part.dedupKey) || stagedDedupKeys.contains(part.dedupKey))
+        ) {
+            return false
+        }
+        val seqMap = stagedPartsBySequence.getOrPut(part.parentSequenceNumber) { TreeMap() }
+        if (seqMap.containsKey(part.partIndex)) return false
+        seqMap[part.partIndex] = part
+        if (part.dedupKey.isNotEmpty()) {
+            stagedDedupKeys.add(part.dedupKey)
+        }
+        totalStagedBytes += part.totalBytes.toLong()
+        return true
+    }
+
+    fun discardStagedParts(sequenceNumber: Long) {
+        val removed = stagedPartsBySequence.remove(sequenceNumber) ?: return
+        for (part in removed.values) {
+            totalStagedBytes = (totalStagedBytes - part.totalBytes.toLong()).coerceAtLeast(0L)
+            if (part.dedupKey.isNotEmpty()) {
+                stagedDedupKeys.remove(part.dedupKey)
+            }
+        }
+    }
+
+    fun isStagedSequenceComplete(sequenceNumber: Long): Boolean {
+        val seqMap = stagedPartsBySequence[sequenceNumber] ?: return false
+        if (seqMap.size < 2) return false
+        var sumDuration = 0.0
+        var maxTarget = 0.0
+        for (idx in 0 until seqMap.size) {
+            val p = seqMap[idx] ?: return false
+            sumDuration += p.durationSec.coerceAtLeast(0.0)
+            if (p.targetDurationSec > maxTarget) {
+                maxTarget = p.targetDurationSec
+            }
+        }
+        return maxTarget > 0.0 && sumDuration >= maxTarget - COMPLETE_DURATION_EPSILON_SEC
+    }
+
+    fun takeStagedSequenceForCommit(sequenceNumber: Long): StagedSequenceFlush? {
+        val seqMap = stagedPartsBySequence.remove(sequenceNumber) ?: return null
+        if (seqMap.isEmpty()) return null
+        for (part in seqMap.values) {
+            totalStagedBytes = (totalStagedBytes - part.totalBytes.toLong()).coerceAtLeast(0L)
+            if (part.dedupKey.isNotEmpty()) {
+                stagedDedupKeys.remove(part.dedupKey)
+            }
+        }
+
+        val alreadyWrittenMax = writtenPartsBySequence[sequenceNumber]?.maxOrNull()
+        val expectedStart = if (alreadyWrittenMax != null) alreadyWrittenMax + 1 else 0
+        val startIndex = if (seqMap.containsKey(expectedStart)) expectedStart else seqMap.firstKey()
+        val missingStartFromZero = (expectedStart == 0 && startIndex > 0)
+
+        val contiguous = ArrayList<StagedHlsPart>(seqMap.size)
+        var cursor = startIndex
+        while (true) {
+            val part = seqMap[cursor] ?: break
+            contiguous.add(part)
+            cursor += 1
+        }
+        val hasInternalGap = contiguous.size < seqMap.size
+        var sumDuration = 0.0
+        var maxTarget = 0.0
+        for (part in contiguous) {
+            sumDuration += part.durationSec.coerceAtLeast(0.0)
+            if (part.targetDurationSec > maxTarget) {
+                maxTarget = part.targetDurationSec
+            }
+        }
+        val isCompleteByDuration = !missingStartFromZero &&
+            !hasInternalGap &&
+            contiguous.size >= 2 &&
+            maxTarget > 0.0 &&
+            sumDuration >= maxTarget - COMPLETE_DURATION_EPSILON_SEC
+
+        return StagedSequenceFlush(
+            sequenceNumber = sequenceNumber,
+            partsToCommit = contiguous,
+            hasInternalGap = hasInternalGap,
+            missingStartFromZero = missingStartFromZero,
+            isCompleteByDuration = isCompleteByDuration,
+            totalDurationSec = sumDuration,
+            targetDurationSec = maxTarget
+        )
+    }
+
+    fun oldestStagedSequence(): Long? =
+        if (stagedPartsBySequence.isEmpty()) null else stagedPartsBySequence.firstKey()
+
+    fun stagedSequencesBefore(sequenceNumber: Long): List<Long> =
+        if (stagedPartsBySequence.isEmpty()) emptyList()
+        else ArrayList(stagedPartsBySequence.headMap(sequenceNumber, false).keys)
+
+    fun allStagedSequencesAscending(): List<Long> =
+        if (stagedPartsBySequence.isEmpty()) emptyList()
+        else ArrayList(stagedPartsBySequence.keys)
 
     fun shouldWriteFullSegment(
         sequenceNumber: Long?,
@@ -339,6 +521,7 @@ internal class HlsSegmentTracker {
             recentSegmentKeys.add(dedupKey)
         }
         if (sequenceNumber != null) {
+            discardStagedParts(sequenceNumber)
             completedFullSequences[sequenceNumber] = true
             if (sequenceNumber > lastFullSequence) {
                 lastFullSequence = sequenceNumber
@@ -352,11 +535,16 @@ internal class HlsSegmentTracker {
         dedupKey: String,
         enforceMonotonicSequence: Boolean = false
     ): Boolean {
-        if (dedupKey.isNotEmpty() && recentSegmentKeys.contains(dedupKey)) return false
+        if (dedupKey.isNotEmpty() &&
+            (recentSegmentKeys.contains(dedupKey) || stagedDedupKeys.contains(dedupKey))
+        ) {
+            return false
+        }
         if (parentSequenceNumber != null) {
             if (completedFullSequences.containsKey(parentSequenceNumber)) return false
             val existingParts = writtenPartsBySequence[parentSequenceNumber]
             if (existingParts?.contains(partIndex) == true) return false
+            if (stagedPartsBySequence[parentSequenceNumber]?.containsKey(partIndex) == true) return false
             if (enforceMonotonicSequence && lastFullSequence != Long.MIN_VALUE) {
                 if (parentSequenceNumber < lastFullSequence) return false
                 if (parentSequenceNumber == lastFullSequence &&
@@ -390,5 +578,6 @@ internal class HlsSegmentTracker {
         private const val RECENT_KEY_CAPACITY = 64
         private const val MAX_CACHED_INIT_MAPS = 4
         private const val MAX_TRACKED_SEQUENCES = 32
+        private const val COMPLETE_DURATION_EPSILON_SEC = 0.05
     }
 }

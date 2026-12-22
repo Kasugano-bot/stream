@@ -68,6 +68,9 @@ internal class FlvRecordingMuxer {
     var emittedMediaTagCount: Long = 0L
         private set
 
+    var emittedMediaBytes: Long = 0L
+        private set
+
     fun onBootstrap(bootstrap: FlvTapBootstrap) {
         checkSourceGeneration(bootstrap.sourceGeneration, bootstrapReceived = true)
         bootstrap.flvHeaderBytes?.takeIf { it.size >= 9 }?.let { flvHeaderBytes = it }
@@ -405,6 +408,7 @@ internal class FlvRecordingMuxer {
                 writeTagWithTimestamp(tagToWrite, outTs, out)
                 lastOutVideoTs = outTs
                 emittedMediaTagCount += 1L
+                emittedMediaBytes += tagToWrite.size.toLong()
             }
 
             FlvConstants.TAG_AUDIO -> {
@@ -424,6 +428,7 @@ internal class FlvRecordingMuxer {
                 writeTagWithTimestamp(raw, outTs, out)
                 lastOutAudioTs = outTs
                 emittedMediaTagCount += 1L
+                emittedMediaBytes += raw.size.toLong()
             }
         }
     }

@@ -94,10 +94,27 @@ object HlsPlaylistParser {
         data class Master(
             val baseUrl: String,
             val variants: List<HlsVariantStream>,
-            val externalAudioUrls: Set<String> = emptySet()
+            val externalAudioUrls: Set<String> = emptySet(),
+            val audioGroupExternalUrls: Map<String, Set<String>> = emptyMap()
         ) : HlsParsedPlaylist {
             val hasExternalDemuxedAudio: Boolean
                 get() = externalAudioUrls.isNotEmpty()
+
+            fun externalAudioUrlsFor(variant: HlsVariantStream): Set<String> {
+                if (variant.isAudioOnly) return emptySet()
+                val audioGroup = variant.audioGroupId?.trim()?.lowercase(Locale.US) ?: return emptySet()
+                val groupUrls = audioGroupExternalUrls[audioGroup] ?: return emptySet()
+                val result = LinkedHashSet<String>()
+                for (audioUrl in groupUrls) {
+                    if (!audioUrl.equals(variant.url, ignoreCase = true)) {
+                        result.add(audioUrl)
+                    }
+                }
+                return result
+            }
+
+            fun hasExternalDemuxedAudioFor(variant: HlsVariantStream): Boolean =
+                externalAudioUrlsFor(variant).isNotEmpty()
 
             fun bestVariant(): HlsVariantStream? {
                 val pool = variants.filterNot { it.isAudioOnly }.ifEmpty { variants }
@@ -105,6 +122,27 @@ object HlsPlaylistParser {
                     compareBy<HlsVariantStream> { it.bandwidth }
                         .thenBy { it.pixelCount }
                 ) ?: variants.firstOrNull()
+            }
+
+            /**
+             * Picks the highest-bandwidth non-audio-only variant that does NOT depend on an external
+             * `#EXT-X-MEDIA:TYPE=AUDIO` URI. If the master playlist contains only audio-only variants
+             * (pure audio radio stream), falls back to the highest-bandwidth audio variant. Returns
+             * `null` when video variants exist but every single one requires external demuxed audio.
+             */
+            fun bestMuxedVariant(): HlsVariantStream? {
+                val videoVariants = variants.filterNot { it.isAudioOnly }
+                if (videoVariants.isEmpty()) {
+                    return variants.maxWithOrNull(
+                        compareBy<HlsVariantStream> { it.bandwidth }
+                            .thenBy { it.pixelCount }
+                    )
+                }
+                val muxedVideo = videoVariants.filterNot { hasExternalDemuxedAudioFor(it) }
+                return muxedVideo.maxWithOrNull(
+                    compareBy<HlsVariantStream> { it.bandwidth }
+                        .thenBy { it.pixelCount }
+                )
             }
         }
 
@@ -194,7 +232,8 @@ object HlsPlaylistParser {
         return HlsParsedPlaylist.Master(
             baseUrl = baseUrl,
             variants = variants,
-            externalAudioUrls = referencedExternalAudioUrls
+            externalAudioUrls = referencedExternalAudioUrls,
+            audioGroupExternalUrls = audioGroupUris.mapValues { it.value.toSet() }
         )
     }
 

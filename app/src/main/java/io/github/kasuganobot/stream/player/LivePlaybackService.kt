@@ -221,17 +221,35 @@ class LivePlaybackServiceController(
                     playerController.wantsActivePlayback,
                     playerController.isAudioFocusInterrupted
                 ) { exo, wantsPlay, interrupted ->
-                    Triple(exo != null, wantsPlay, interrupted)
+                    Triple(exo, wantsPlay, interrupted)
                 },
-                playerController.isHostInForeground
-            ) { (bg, room), (hasExo, wantsPlay, interrupted), hostInForeground ->
+                combine(
+                    playerController.isHostInForeground,
+                    playerController.playerError,
+                    playerController.isPlaying,
+                    playerController.isBuffering
+                ) { hostInForeground, playerError, isPlaying, isBuffering ->
+                    PlayerRuntimeSnapshot(
+                        hostInForeground = hostInForeground,
+                        hasError = playerError != null,
+                        isPlaying = isPlaying,
+                        isBuffering = isBuffering
+                    )
+                }
+            ) { (bg, room), (exo, wantsPlay, interrupted), runtime ->
+                val isEndedWithoutRecovery = exo != null &&
+                    exo.playbackState == Player.STATE_ENDED &&
+                    !runtime.isBuffering &&
+                    !runtime.isPlaying
                 ServiceStateSnapshot(
                     bg = bg,
                     room = room,
-                    hasExo = hasExo,
+                    hasExo = exo != null,
                     wantsPlay = wantsPlay,
                     interrupted = interrupted,
-                    hostInForeground = hostInForeground
+                    hostInForeground = runtime.hostInForeground,
+                    hasError = runtime.hasError,
+                    isEndedWithoutRecovery = isEndedWithoutRecovery
                 )
             }.collect { snap ->
                 syncServiceLifecycle(snap)
@@ -239,13 +257,22 @@ class LivePlaybackServiceController(
         }
     }
 
+    private data class PlayerRuntimeSnapshot(
+        val hostInForeground: Boolean,
+        val hasError: Boolean,
+        val isPlaying: Boolean,
+        val isBuffering: Boolean
+    )
+
     private data class ServiceStateSnapshot(
         val bg: Boolean,
         val room: Boolean,
         val hasExo: Boolean,
         val wantsPlay: Boolean,
         val interrupted: Boolean,
-        val hostInForeground: Boolean
+        val hostInForeground: Boolean,
+        val hasError: Boolean,
+        val isEndedWithoutRecovery: Boolean
     )
 
     fun setBackgroundPlayEnabled(enabled: Boolean) {
@@ -256,11 +283,21 @@ class LivePlaybackServiceController(
         _roomActive.value = active
     }
 
+    private fun isEndedWithoutActiveRecovery(exo: ExoPlayer?): Boolean {
+        val state = exo?.playbackState ?: return false
+        return state == Player.STATE_ENDED &&
+            !playerController.isBuffering.value &&
+            !playerController.isPlaying.value
+    }
+
     fun shouldKeepServiceRunning(): Boolean {
+        val exo = playerController.exoPlayer.value
         if (released ||
             !_backgroundPlayEnabled.value ||
             !_roomActive.value ||
-            playerController.exoPlayer.value == null
+            exo == null ||
+            playerController.playerError.value != null ||
+            isEndedWithoutActiveRecovery(exo)
         ) {
             return false
         }
@@ -294,6 +331,8 @@ class LivePlaybackServiceController(
             val keepAlive = snap.bg &&
                 snap.room &&
                 snap.hasExo &&
+                !snap.hasError &&
+                !snap.isEndedWithoutRecovery &&
                 (snap.wantsPlay || snap.interrupted || !snap.hostInForeground)
             if (keepAlive) {
                 LivePlaybackService.activeInstance?.refreshSessionAndNotification()
@@ -306,6 +345,8 @@ class LivePlaybackServiceController(
         val shouldStartFresh = snap.bg &&
             snap.room &&
             snap.hasExo &&
+            !snap.hasError &&
+            !snap.isEndedWithoutRecovery &&
             snap.wantsPlay &&
             !snap.interrupted
         if (!shouldStartFresh) return
@@ -530,11 +571,12 @@ class LivePlaybackService : Service() {
                 combine(
                     pc.isPlaying,
                     pc.isBuffering,
-                    pc.currentStream
-                ) { playing, buffering, stream ->
-                    Triple(playing, buffering, stream?.roomId)
-                }.collect {
-                    if (isForegroundActive && controller.shouldKeepServiceRunning()) {
+                    pc.currentStream,
+                    pc.playerError
+                ) { _, _, _, _ -> Unit }.collect {
+                    if (!controller.shouldKeepServiceRunning()) {
+                        stopForegroundAndSelf()
+                    } else if (isForegroundActive) {
                         updateForegroundNotification()
                     }
                 }
@@ -652,8 +694,7 @@ class LivePlaybackService : Service() {
             ?: stream?.let { "${it.platform.displayName} · ${it.currentQuality.name}" }
             ?: "直播后台播放中"
 
-        val wantsPlay = pc?.wantsActivePlayback?.value == true
-        val isActive = wantsPlay && pc.isAudioFocusInterrupted.value == false
+        val isActive = computeNotificationPlaybackActive(pc)
 
         val playPauseAction = if (isActive) {
             NotificationCompat.Action.Builder(
@@ -719,5 +760,19 @@ class LivePlaybackService : Service() {
 
         @Volatile
         internal var isForegroundActive: Boolean = false
+
+        internal fun computeNotificationPlaybackActive(pc: StreamPlayerController?): Boolean {
+            if (pc == null) return false
+            val wantsPlay = pc.wantsActivePlayback.value
+            val interrupted = pc.isAudioFocusInterrupted.value
+            val exoState = pc.exoPlayer.value?.playbackState ?: Player.STATE_IDLE
+            return wantsPlay &&
+                !interrupted &&
+                pc.playerError.value == null &&
+                (pc.isPlaying.value ||
+                    pc.isBuffering.value ||
+                    exoState == Player.STATE_READY ||
+                    exoState == Player.STATE_BUFFERING)
+        }
     }
 }

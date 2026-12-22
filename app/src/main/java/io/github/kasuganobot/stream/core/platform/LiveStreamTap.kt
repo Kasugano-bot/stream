@@ -86,7 +86,9 @@ class HlsTappedSegment(
     val initMapByteRange: HlsTapByteRange?,
     val chunks: List<ByteArray>,
     val chunkLengths: IntArray,
-    val totalBytes: Int
+    val totalBytes: Int,
+    val durationSec: Double = 0.0,
+    val targetDurationSec: Double = 0.0
 )
 
 /**
@@ -111,6 +113,13 @@ interface HlsStreamTapListener {
     )
 
     fun onMediaSegment(segment: HlsTappedSegment)
+
+    /**
+     * Notifies the attached listener when a complete media segment could not be teed
+     * (e.g. exceeded the single-segment in-memory cap) so recording can flag a partial gap
+     * instead of silently claiming a clean save.
+     */
+    fun onMediaSegmentDropped(sourceGeneration: Long, reason: String) {}
 
     fun onTapDetached(reason: String)
 }

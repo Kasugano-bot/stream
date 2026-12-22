@@ -55,7 +55,9 @@ internal class HlsStreamTapHub {
         val byteRange: HlsTapByteRange?,
         val sequenceNumber: Long,
         val partIndex: Int?,
-        val initMap: RegisteredInitSegment?
+        val initMap: RegisteredInitSegment?,
+        val durationSec: Double = 0.0,
+        val targetDurationSec: Double = 0.0
     )
 
     private val lock = Any()
@@ -392,7 +394,9 @@ internal class HlsStreamTapHub {
                             byteRange = tapRange,
                             sequenceNumber = seg.sequenceNumber,
                             partIndex = null,
-                            initMap = regInit
+                            initMap = regInit,
+                            durationSec = seg.durationSec,
+                            targetDurationSec = parsed.targetDurationSec
                         )
                         putMediaSegmentLocked(seg.url, tapRange, entry)
                     }
@@ -404,7 +408,9 @@ internal class HlsStreamTapHub {
                             byteRange = tapRange,
                             sequenceNumber = part.parentSequenceNumber,
                             partIndex = part.partIndex,
-                            initMap = regInit
+                            initMap = regInit,
+                            durationSec = part.durationSec,
+                            targetDurationSec = parsed.targetDurationSec
                         )
                         putMediaSegmentLocked(part.url, tapRange, entry)
                     }
@@ -497,7 +503,9 @@ internal class HlsStreamTapHub {
                 initMapByteRange = initMap?.byteRange,
                 chunks = chunks,
                 chunkLengths = chunkLengths,
-                totalBytes = totalBytes
+                totalBytes = totalBytes,
+                durationSec = meta?.durationSec ?: 0.0,
+                targetDurationSec = meta?.targetDurationSec ?: 0.0
             )
         }
 
@@ -506,6 +514,18 @@ internal class HlsStreamTapHub {
             sourceGeneration == currentSourceGeneration
         ) {
             snapshotListener.onMediaSegment(tappedSegment)
+        }
+    }
+
+    fun onMediaSegmentDropped(sourceGeneration: Long, reason: String) {
+        if (sourceGeneration != currentSourceGeneration) return
+        val snapshotListener = activeListener ?: return
+        if (hasIncompatibleExternalAudio) return
+        if (activeListener === snapshotListener &&
+            !hasIncompatibleExternalAudio &&
+            sourceGeneration == currentSourceGeneration
+        ) {
+            snapshotListener.onMediaSegmentDropped(sourceGeneration, reason)
         }
     }
 
@@ -874,6 +894,10 @@ internal class TeeingHlsDataSource(
             if (knownLen != C.LENGTH_UNSET.toLong() &&
                 knownLen > HlsStreamTapHub.MAX_SINGLE_HLS_SEGMENT_BYTES.toLong()
             ) {
+                hub.onMediaSegmentDropped(
+                    sourceGeneration = sourceGeneration,
+                    reason = "HLS 分片体积过大（${knownLen} 字节超过 ${HlsStreamTapHub.MAX_SINGLE_HLS_SEGMENT_BYTES} 字节单分片上限）"
+                )
                 mode = CaptureMode.PASS_THROUGH
                 return openedLength
             }
@@ -1048,6 +1072,12 @@ internal class TeeingHlsDataSource(
         if (newTotal > maxCaptureBytes.toLong()) {
             captureOverflowed = true
             clearSlabs()
+            if (mode == CaptureMode.MEDIA_SEGMENT) {
+                hub.onMediaSegmentDropped(
+                    sourceGeneration = sourceGeneration,
+                    reason = "HLS 分片体积超过 ${maxCaptureBytes} 字节单分片缓冲上限"
+                )
+            }
             return
         }
 
