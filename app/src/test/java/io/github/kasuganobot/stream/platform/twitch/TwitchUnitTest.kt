@@ -2219,6 +2219,168 @@ class TwitchUnitTest {
             }
         }
 
+    @Test
+    fun upstreamPageMemberChangeWithSameEndCursorRededupesInFlightPage3FreshlyAndBlocksStaleEndSentinel() =
+        runBlocking {
+            fun multiRoomPageJson(logins: List<String>, endCursor: String, hasNextPage: Boolean): String {
+                val edgesJson = logins.mapIndexed { idx, login ->
+                    val edgeCursor = if (idx == logins.lastIndex) endCursor else "mid_${login}_$idx"
+                    """
+                    {
+                      "cursor": "$edgeCursor",
+                      "node": {
+                        "id": "id_$login",
+                        "title": "Stream $login",
+                        "type": "live",
+                        "viewersCount": ${2000 - idx * 10},
+                        "previewImageURL": "https://static-cdn.jtvnw.net/$login.jpg",
+                        "broadcaster": { "id": "b_$login", "login": "$login", "displayName": "$login", "profileImageURL": "" },
+                        "game": { "id": "1", "slug": "just-chatting", "name": "Just Chatting", "displayName": "Just Chatting" }
+                      }
+                    }
+                    """.trimIndent()
+                }.joinToString(",")
+                return """
+                    {
+                      "data": {
+                        "streams": {
+                          "pageInfo": { "hasNextPage": $hasNextPage },
+                          "edges": [$edgesJson]
+                        }
+                      }
+                    }
+                """.trimIndent()
+            }
+
+            // 1) Exact Codex Round 7 Repro:
+            //    Page 2 initially commits [r1, r2] with cursor C2.
+            //    Page 3 starts (raw response will be [r1, r3, r5] with hasNextPage = false) and pauses mid-flight.
+            //    Page 2 re-runs and commits [r3, r4] with the EXACT SAME cursor C2!
+            //    Release paused Page 3 -> MUST return [r1, r5] (no duplicate r3, no missing r1)
+            //    AND MUST NOT poison supportsPopularPage(4) with stale END_SENTINEL!
+            val page2Calls = AtomicInteger(0)
+            val page3Calls = AtomicInteger(0)
+            val pausedPage3Entered = CountDownLatch(1)
+            val releasePausedPage3 = CountDownLatch(1)
+            val page4CursorSeen = CompletableDeferred<String>()
+
+            val client = OkHttpClient.Builder()
+                .addInterceptor(Interceptor { chain ->
+                    val req = chain.request()
+                    val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                    val afterElem = vars["after"]
+                    val afterCursor =
+                        if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+
+                    when (afterCursor) {
+                        null -> jsonResponse(req, multiRoomPageJson(listOf("r0"), endCursor = "C1", hasNextPage = true))
+                        "C1" -> {
+                            if (page2Calls.incrementAndGet() == 1) {
+                                // Initial Page 2: [r1, r2], cursor C2
+                                jsonResponse(req, multiRoomPageJson(listOf("r1", "r2"), endCursor = "C2", hasNextPage = true))
+                            } else {
+                                // Re-run Page 2: [r3, r4], EXACT SAME end cursor C2!
+                                jsonResponse(req, multiRoomPageJson(listOf("r3", "r4"), endCursor = "C2", hasNextPage = true))
+                            }
+                        }
+                        "C2" -> {
+                            if (page3Calls.incrementAndGet() == 1) {
+                                // Paused Page 3 returning [r1, r3, r5] with hasNextPage = false
+                                pausedPage3Entered.countDown()
+                                assertTrue(
+                                    "Timed out waiting to release paused Page 3",
+                                    releasePausedPage3.await(5, TimeUnit.SECONDS)
+                                )
+                                jsonResponse(req, multiRoomPageJson(listOf("r1", "r3", "r5"), endCursor = "C3_stale", hasNextPage = false))
+                            } else {
+                                // Fresh follow-up Page 3 after paused Page 3 completed
+                                jsonResponse(req, multiRoomPageJson(listOf("r1", "r3", "r5"), endCursor = "C3_fresh", hasNextPage = true))
+                            }
+                        }
+                        "C3_fresh" -> {
+                            page4CursorSeen.complete(afterCursor)
+                            jsonResponse(req, multiRoomPageJson(listOf("r6"), endCursor = "C4", hasNextPage = true))
+                        }
+                        else -> error("Unexpected cursor: $afterCursor")
+                    }
+                })
+                .build()
+
+            val extractor = TwitchExtractor(httpClient = client)
+
+            // Populate Page 1 -> C1, Page 2 (1st run) -> [r1, r2], C2
+            assertEquals(listOf("r0"), extractor.getPopularRooms(1).getOrThrow().map { it.roomId })
+            assertEquals(listOf("r1", "r2"), extractor.getPopularRooms(2).getOrThrow().map { it.roomId })
+
+            // Start Page 3 (capturing old Page 2 = {r1, r2}) and pause mid-flight
+            val pausedPage3Deferred = async(Dispatchers.IO) { extractor.getPopularRooms(3) }
+            assertTrue("Paused Page 3 never reached network", pausedPage3Entered.await(3, TimeUnit.SECONDS))
+
+            // Page 2 re-runs and commits [r3, r4] with the EXACT SAME cursor C2
+            assertEquals(listOf("r3", "r4"), extractor.getPopularRooms(2).getOrThrow().map { it.roomId })
+
+            // Release paused Page 3 -> must deduplicate freshly against Page 2's NEW {r3, r4} -> [r1, r5]!
+            releasePausedPage3.countDown()
+            val pausedPage3Rooms = withTimeout(3_000L) { pausedPage3Deferred.await().getOrThrow() }.map { it.roomId }
+            assertEquals(
+                "In-flight Page 3 must freshly dedup against updated Page 2 {r3, r4} -> [r1, r5] (no duplicate r3, no missing r1)",
+                listOf("r1", "r5"),
+                pausedPage3Rooms
+            )
+
+            // Paused stale Page 3 (hasNextPage=false) must NOT have poisoned supportsPopularPage(4) with END_SENTINEL!
+            assertTrue(
+                "Stale Page 3 invalidated by Page 2 member change must NOT poison supportsPopularPage(4)",
+                extractor.supportsPopularPage(4)
+            )
+
+            // Fresh Page 3 and Page 4 continue normally using C2 -> C3_fresh
+            assertEquals(listOf("r1", "r5"), extractor.getPopularRooms(3).getOrThrow().map { it.roomId })
+            assertEquals(listOf("r6"), extractor.getPopularRooms(4).getOrThrow().map { it.roomId })
+            assertEquals("C3_fresh", withTimeout(2_000L) { page4CursorSeen.await() })
+
+            // 2) Same invariant when Page 1 changes members [r1, r2] -> [r3, r4] with the SAME end cursor C1 while Page 2 is paused!
+            val p1Calls = AtomicInteger(0)
+            val p2Entered = CountDownLatch(1)
+            val releaseP2 = CountDownLatch(1)
+            val clientP1SameCursor = OkHttpClient.Builder()
+                .addInterceptor(Interceptor { chain ->
+                    val req = chain.request()
+                    val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                    val afterElem = vars["after"]
+                    val afterCursor =
+                        if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                    when (afterCursor) {
+                        null -> {
+                            if (p1Calls.incrementAndGet() == 1) {
+                                jsonResponse(req, multiRoomPageJson(listOf("r1", "r2"), endCursor = "C1", hasNextPage = true))
+                            } else {
+                                jsonResponse(req, multiRoomPageJson(listOf("r3", "r4"), endCursor = "C1", hasNextPage = true))
+                            }
+                        }
+                        "C1" -> {
+                            p2Entered.countDown()
+                            assertTrue(releaseP2.await(5, TimeUnit.SECONDS))
+                            jsonResponse(req, multiRoomPageJson(listOf("r1", "r3", "r5"), endCursor = "C2", hasNextPage = false))
+                        }
+                        else -> error("Unexpected cursor: $afterCursor")
+                    }
+                })
+                .build()
+
+            val p1Extractor = TwitchExtractor(httpClient = clientP1SameCursor)
+            assertEquals(listOf("r1", "r2"), p1Extractor.getPopularRooms(1).getOrThrow().map { it.roomId })
+            val pausedP2 = async(Dispatchers.IO) { p1Extractor.getPopularRooms(2) }
+            assertTrue(p2Entered.await(3, TimeUnit.SECONDS))
+            assertEquals(listOf("r3", "r4"), p1Extractor.getPopularRooms(1).getOrThrow().map { it.roomId })
+            releaseP2.countDown()
+            assertEquals(
+                listOf("r1", "r5"),
+                withTimeout(3_000L) { pausedP2.await().getOrThrow() }.map { it.roomId }
+            )
+            assertTrue("Stale Page 2 must not poison supportsPopularPage(3)", p1Extractor.supportsPopularPage(3))
+        }
+
     // -------------------------------------------------------------------------
     // Local HTTP & RFC 6455 WebSocket Test Helpers
     // -------------------------------------------------------------------------

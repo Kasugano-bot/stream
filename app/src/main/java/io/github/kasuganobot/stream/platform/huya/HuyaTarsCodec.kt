@@ -291,13 +291,18 @@ object HuyaTarsCodec {
 
         val body = framedBytes.copyOfRange(4, declaredSize)
 
-        // Pass 1: Verify the entire top-level Tars payload is strictly well-formed with zero trailing/unclosed bytes.
+        // Pass 1: Verify the entire top-level Tars payload is strictly well-formed with zero trailing/unclosed bytes
+        // and strictly unique field tags (a valid Tars struct never repeats the same tag ID).
         val scanner = Reader(body)
+        val seenTopLevelTags = HashSet<Int>()
         var tag5Type: Int? = null
         while (scanner.hasRemaining()) {
             val head = scanner.readHead()
             if (head.type == TYPE_STRUCT_END) {
                 throw IllegalArgumentException("Unexpected top-level Tars STRUCT_END in TUP packet")
+            }
+            if (!seenTopLevelTags.add(head.tag)) {
+                throw IllegalArgumentException("Duplicate top-level Tars tag=${head.tag} in TUP packet")
             }
             if (head.tag == 5) {
                 tag5Type = head.type
@@ -375,7 +380,12 @@ object HuyaTarsCodec {
                 3 -> respReqId = respReader.readIntValueByTypeStrict(head.type)
                 4 -> respMsgType = respReader.readIntValueByTypeStrict(head.type)
                 5 -> retCode = respReader.readIntValueByTypeStrict(head.type)
-                6 -> sBuffer = respReader.readBytesValueByTypeStrict(head.type)
+                6 -> {
+                    if (sBuffer != null) {
+                        throw IllegalArgumentException("Duplicate ResponsePacket sBuffer across tags 6 and 7")
+                    }
+                    sBuffer = respReader.readBytesValueByTypeStrict(head.type)
+                }
                 7 -> when {
                     head.type == TYPE_MAP -> status = respReader.readStringMapValueByTypeStrict(head.type)
                     sBuffer == null && (head.type == TYPE_SIMPLE_LIST || head.type == TYPE_LIST || head.type == TYPE_ZERO_TAG) ->
@@ -441,7 +451,14 @@ object HuyaTarsCodec {
                     throw IllegalArgumentException("Expected TUP2 map value tag 1, got ${vHead.tag}")
                 }
                 val innerMap = r.readBytesMapValueByTypeStrict(vHead.type)
-                out[key] = innerMap.values.firstOrNull() ?: ByteArray(0)
+                if (innerMap.size != 1) {
+                    throw IllegalArgumentException(
+                        "Expected single-entry TUP2 inner attribute map for key=$key, got size=${innerMap.size}"
+                    )
+                }
+                if (out.put(key, innerMap.values.first()) != null) {
+                    throw IllegalArgumentException("Duplicate TUP2 attribute map key: $key")
+                }
             }
             if (r.hasRemaining()) {
                 throw IllegalArgumentException("Trailing ${r.remaining} bytes in TUP2 sBuffer")
@@ -1015,6 +1032,7 @@ object HuyaTarsCodec {
                     if (depth >= MAX_STRICT_STRUCT_DEPTH) {
                         throw IllegalArgumentException("Tars struct nesting depth exceeded")
                     }
+                    val seenStructTags = HashSet<Int>()
                     while (true) {
                         if (!hasRemaining()) {
                             throw IllegalArgumentException("Unclosed Tars struct (missing STRUCT_END)")
@@ -1022,6 +1040,9 @@ object HuyaTarsCodec {
                         val h = readHead()
                         if (h.type == TYPE_STRUCT_END) {
                             return
+                        }
+                        if (!seenStructTags.add(h.tag)) {
+                            throw IllegalArgumentException("Duplicate Tars tag=${h.tag} in nested struct")
                         }
                         skipFieldStrict(h.type, depth + 1)
                     }
@@ -1106,7 +1127,9 @@ object HuyaTarsCodec {
                     throw IllegalArgumentException("Expected Tars MAP value tag 1, got ${vHead.tag}")
                 }
                 val v = readStringValueByTypeStrict(vHead.type)
-                result[k] = v
+                if (result.put(k, v) != null) {
+                    throw IllegalArgumentException("Duplicate Tars string MAP key: $k")
+                }
             }
             return result
         }
@@ -1129,7 +1152,9 @@ object HuyaTarsCodec {
                     throw IllegalArgumentException("Expected Tars MAP value tag 1, got ${vHead.tag}")
                 }
                 val v = readBytesValueByTypeStrict(vHead.type)
-                result[k] = v
+                if (result.put(k, v) != null) {
+                    throw IllegalArgumentException("Duplicate Tars bytes MAP key: $k")
+                }
             }
             return result
         }

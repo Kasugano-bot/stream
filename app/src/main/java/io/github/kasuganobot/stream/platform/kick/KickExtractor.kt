@@ -1081,16 +1081,13 @@ class KickExtractor(
             !elem.isString &&
             elem.booleanOrNull != null
 
-    private fun isValidLivestreamId(elem: JsonElement?): Boolean {
+    private fun isValidPositiveLivestreamId(elem: JsonElement?): Boolean {
         if (elem !is JsonPrimitive || elem is JsonNull) return false
-        if (!elem.isString) {
-            if (elem.booleanOrNull != null) return false
-            return (elem.longOrNull ?: return false) > 0L
-        }
-        val text = elem.content.trim()
-        if (text.isEmpty() || text.equals("null", ignoreCase = true)) return false
-        val numeric = text.toLongOrNull()
-        return numeric == null || numeric > 0L
+        if (!elem.isString && elem.booleanOrNull != null) return false
+        val raw = if (elem.isString) elem.content.trim() else elem.content
+        if (!POSITIVE_LIVESTREAM_ID_REGEX.matches(raw)) return false
+        val numeric = raw.toLongOrNull() ?: return false
+        return numeric > 0L
     }
 
     private fun isValidNonNegativeIntPrimitive(elem: JsonElement?): Boolean {
@@ -1110,7 +1107,7 @@ class KickExtractor(
         if (isValidLivestreamBoolean(isLiveElem)) {
             return (isLiveElem as JsonPrimitive).booleanOrNull == true
         }
-        return isValidLivestreamId(livestreamObj["id"])
+        return isValidPositiveLivestreamId(livestreamObj["id"])
     }
 
     private fun validateLivestreamObject(livestreamObj: JsonObject, slug: String) {
@@ -1124,8 +1121,8 @@ class KickExtractor(
             hasValidIsLive = true
         }
         if ("id" in livestreamObj) {
-            if (!isValidLivestreamId(livestreamObj["id"])) {
-                throw IOException("Kick livestream 字段结构无效 ($slug)")
+            if (!isValidPositiveLivestreamId(livestreamObj["id"])) {
+                throw IOException("Kick livestream.id 格式无效 ($slug)")
             }
             hasValidId = true
         }
@@ -1307,6 +1304,7 @@ class KickExtractor(
         internal const val FAST_WRITE_TIMEOUT_MS = 8_000L
         internal const val OPTIONAL_FALLBACK_TIMEOUT_MS = 1_500L
 
+        private val POSITIVE_LIVESTREAM_ID_REGEX = Regex("^[1-9][0-9]{0,18}$")
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val pusherCredentialsMutex = Mutex()
 

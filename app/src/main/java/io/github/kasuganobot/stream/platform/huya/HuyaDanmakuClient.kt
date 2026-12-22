@@ -962,10 +962,26 @@ class HuyaDanmakuClient internal constructor(
             if (data.isEmpty()) return null
             return runCatching {
                 val outer = HuyaTarsCodec.Reader(data)
-                if (outer.readInt(0, -1) != CMD_WUP_RSP) return null
-                val vData = outer.readBytes(1) ?: return null
-                if (!isExactTupFrame(vData)) return null
-                HuyaTarsCodec.decodeTupPacketStrict(vData)
+                val seenOuterTags = HashSet<Int>()
+                var cmdType: Int? = null
+                var vData: ByteArray? = null
+                while (outer.hasRemaining()) {
+                    val head = outer.readHead()
+                    if (head.type == HuyaTarsCodec.TYPE_STRUCT_END) return null
+                    if (!seenOuterTags.add(head.tag)) return null
+                    when (head.tag) {
+                        0 -> {
+                            if (!isTarsIntType(head.type)) return null
+                            cmdType = outer.readIntValueByTypeStrict(head.type)
+                        }
+                        1 -> vData = outer.readBytesValueByTypeStrict(head.type)
+                        else -> outer.skipFieldStrict(head.type)
+                    }
+                }
+                if (cmdType != CMD_WUP_RSP) return null
+                val payload = vData ?: return null
+                if (!isExactTupFrame(payload)) return null
+                HuyaTarsCodec.decodeTupPacketStrict(payload)
             }.getOrNull()
         }
 
@@ -991,6 +1007,7 @@ class HuyaDanmakuClient internal constructor(
                     reader.readHead()
                 }
 
+                val seenTags = HashSet<Int>()
                 var hasStatusField = false
                 var status = 0
                 var toast = ""
@@ -1005,9 +1022,12 @@ class HuyaDanmakuClient internal constructor(
                         foundStructEnd = true
                         break
                     }
+                    if (!seenTags.add(head.tag)) {
+                        return null
+                    }
                     when (head.tag) {
                         0 -> {
-                            if (hasStatusField || !isTarsIntType(head.type)) return null
+                            if (!isTarsIntType(head.type)) return null
                             status = reader.readIntValueByTypeStrict(head.type)
                             hasStatusField = true
                         }
