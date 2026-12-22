@@ -83,6 +83,7 @@ import io.github.kasuganobot.stream.player.diagnostics.PlaybackMonitor
 import io.github.kasuganobot.stream.player.diagnostics.Visibility
 import io.github.kasuganobot.stream.player.diagnostics.advertisedFrameRate
 import io.github.kasuganobot.stream.recorder.LiveStreamRecorder
+import io.github.kasuganobot.stream.recorder.RecordingStopReason
 import io.github.kasuganobot.stream.ui.DisplayRefreshPolicy
 import io.github.kasuganobot.stream.ui.LiveRoomUiState
 import io.github.kasuganobot.stream.ui.LiveStreamTelemetryUi
@@ -733,6 +734,18 @@ class RealStreamUiBridge(
     }
 
     private suspend fun triggerSilentStartupUpdateCheck() {
+        try {
+            if (backupManager.hasPendingRestore()) {
+                withContext(Dispatchers.IO) {
+                    backupManager.reconcilePendingRestore()
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            AppLog.w("Update", "Deferred silent startup update check until backup restore reconciles: ${t.message}", t)
+            return
+        }
         val prefs = prefsRepo.preferencesFlow.value
         if (!prefs.autoCheckUpdate) return
         if (_updateState.value !is UiUpdateState.Idle) return
@@ -1297,8 +1310,8 @@ class RealStreamUiBridge(
         }
     }
 
-    private fun stopActiveRecordingAsync() {
-        val stoppingSessionId = streamRecorder.prepareStop() ?: return
+    private fun stopActiveRecordingAsync(reason: RecordingStopReason = RecordingStopReason.USER_STOP) {
+        val stoppingSessionId = streamRecorder.prepareStop(reason) ?: return
         appScope.launch(Dispatchers.IO) {
             val saved = streamRecorder.stopRecording(expectedSessionId = stoppingSessionId)
             if (saved != null && markRecordingPersistedOnce(saved.id)) {
@@ -1310,7 +1323,7 @@ class RealStreamUiBridge(
     private fun markUnavailable(room: LiveRoom, status: LiveStatus) {
         streamResolveJob = null
         stopDanmakuSession()
-        stopActiveRecordingAsync()
+        stopActiveRecordingAsync(RecordingStopReason.STREAM_UNAVAILABLE)
         _liveChatMessages.value = emptyList()
         playerController.endMonitoring(if (status == LiveStatus.REPLAY) "replayUnavailable" else "offline")
         playerController.stop()
@@ -2323,17 +2336,32 @@ class RealStreamUiBridge(
     override fun checkForUpdate(githubToken: String) {
         silentStartupUpdateCheckActive = false
         appScope.launch {
-            val prefs = preferences.value
-            val token = githubToken.ifBlank { prefs.githubToken }
-            if (githubToken.isNotBlank() && githubToken != prefs.githubToken) {
-                val _ = executeBridgePreferenceMutation(
-                    onError = { err -> notifyPreferenceSaveError("保存更新令牌失败", err) }
-                ) {
-                    prefsRepo.updatePreferences { it.copy(githubToken = githubToken.trim()) }
+            val reconciled = executeBridgePreferenceMutation(
+                onError = { err -> notifyPreferenceSaveError("检查更新失败", err) }
+            ) {
+                if (backupManager.hasPendingRestore()) {
+                    withContext(Dispatchers.IO) {
+                        backupManager.reconcilePendingRestore()
+                    }
                 }
             }
-            val owner = prefs.githubOwner.ifBlank { BuildConfig.GITHUB_OWNER }
-            val repo = prefs.githubRepo.ifBlank { BuildConfig.GITHUB_REPO }
+            if (!reconciled) return@launch
+
+            val trimmedInputToken = githubToken.trim()
+            val currentPrefs = prefsRepo.preferencesFlow.value
+            if (trimmedInputToken.isNotEmpty() && trimmedInputToken != currentPrefs.githubToken) {
+                val saved = executeBridgePreferenceMutation(
+                    onError = { err -> notifyPreferenceSaveError("保存更新令牌失败", err) }
+                ) {
+                    prefsRepo.updatePreferences { it.copy(githubToken = trimmedInputToken) }
+                }
+                if (!saved) return@launch
+            }
+
+            val effectivePrefs = prefsRepo.preferencesFlow.value
+            val token = trimmedInputToken.ifEmpty { effectivePrefs.githubToken }
+            val owner = effectivePrefs.githubOwner.ifBlank { BuildConfig.GITHUB_OWNER }
+            val repo = effectivePrefs.githubRepo.ifBlank { BuildConfig.GITHUB_REPO }
             updater.checkForUpdate(owner = owner, repo = repo, githubToken = token, force = true)
         }
     }
