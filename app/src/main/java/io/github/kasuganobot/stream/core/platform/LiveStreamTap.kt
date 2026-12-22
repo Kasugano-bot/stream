@@ -64,7 +64,8 @@ data class HlsPublishedSegmentPartSpec(
     val durationSec: Double,
     val expectedPartCount: Int,
     val sourceScopeKey: String = "",
-    val expectedPartKeys: List<String> = emptyList()
+    val expectedPartKeys: List<String> = emptyList(),
+    val sourceScopeRevision: Long = 0L
 )
 
 /**
@@ -81,7 +82,8 @@ class HlsTapBootstrap(
     val initMapByteRange: HlsTapByteRange?,
     val initMapBytes: ByteArray?,
     val publishedSegmentPartSpecs: List<HlsPublishedSegmentPartSpec> = emptyList(),
-    val sourceScopeKey: String = ""
+    val sourceScopeKey: String = "",
+    val sourceScopeRevision: Long = 0L
 )
 
 /**
@@ -106,7 +108,8 @@ class HlsTappedSegment(
     val totalBytes: Int,
     val durationSec: Double = 0.0,
     val targetDurationSec: Double = 0.0,
-    val sourceScopeKey: String = ""
+    val sourceScopeKey: String = "",
+    val sourceScopeRevision: Long = 0L
 )
 
 /**
@@ -129,7 +132,8 @@ interface HlsStreamTapListener {
      */
     fun onSourceScopeChanged(
         sourceGeneration: Long,
-        sourceScopeKey: String
+        sourceScopeKey: String,
+        sourceScopeRevision: Long = 0L
     ) {}
 
     fun onInitSegment(

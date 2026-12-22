@@ -582,6 +582,8 @@ class StreamPlayerController internal constructor(
                     currentSuppressionReason = Player.PLAYBACK_SUPPRESSION_REASON_NONE
                     setAudioFocusInterrupted(false)
                     pendingResyncAfterAudioFocusGain = false
+                    pendingResyncAfterNetworkRestore = false
+                    lastErrorWasNetworkRelated = false
                     smoothRenderStartedAtMs = -1L
                     if (stallRefreshInFlight || pendingAsyncPlayJob != null) {
                         playbackGeneration.incrementAndGet()
@@ -856,18 +858,26 @@ class StreamPlayerController internal constructor(
     }
 
     private fun handleNetworkRestoredOnMain() {
-        if (released || !userWantsPlay || _currentStream.value == null) return
+        if (released || _currentStream.value == null) return
+        val awaitingRestore = pendingResyncAfterNetworkRestore
+        if (!userWantsPlay && !awaitingRestore) return
         if (isAudioFocusSuppressed()) {
-            if (pendingResyncAfterNetworkRestore || stallWatchdogExhausted || _playerError.value != null) {
+            if (awaitingRestore || stallWatchdogExhausted || _playerError.value != null) {
+                if (awaitingRestore) {
+                    userWantsPlay = true
+                }
                 pendingResyncAfterAudioFocusGain = true
             }
             return
         }
         if (liveEdgeResyncInFlight || stallRefreshInFlight) return
-        val shouldRecover = pendingResyncAfterNetworkRestore ||
+        val shouldRecover = awaitingRestore ||
             stallWatchdogExhausted ||
             (_playerError.value != null && lastErrorWasNetworkRelated)
         if (shouldRecover) {
+            if (!userWantsPlay) {
+                userWantsPlay = true
+            }
             consecutiveStallRecoveries = 0
             stallWatchdogExhausted = false
             resyncLiveEdgePreservingSelection(REASON_NETWORK_RESTORED)
@@ -1071,7 +1081,7 @@ class StreamPlayerController internal constructor(
                 if (renewed != null) {
                     StreamRenewResult.Success(renewed)
                 } else {
-                    StreamRenewResult.TransientError(message = null, isNetworkError = true)
+                    StreamRenewResult.TransientError(message = null, isNetworkError = false)
                 }
             }
         }
@@ -1142,6 +1152,8 @@ class StreamPlayerController internal constructor(
         currentSuppressionReason = Player.PLAYBACK_SUPPRESSION_REASON_NONE
         setAudioFocusInterrupted(false)
         pendingResyncAfterAudioFocusGain = false
+        pendingResyncAfterNetworkRestore = false
+        lastErrorWasNetworkRelated = false
         smoothRenderStartedAtMs = -1L
         resetCatchUpPlaybackSpeed(cancelPollJob = true)
         if (stallRefreshInFlight || liveEdgeResyncInFlight || pendingAsyncPlayJob != null) {
@@ -1208,6 +1220,7 @@ class StreamPlayerController internal constructor(
         stallRefresh = null
         stallWatchdogExhausted = false
         consecutiveStallRecoveries = 0
+        networkRenewAttempts = 0
         _stallRecoveryNotice.value = null
         resetStreamTelemetryState()
         cancelStallWatchdogJobs()
@@ -1303,7 +1316,6 @@ class StreamPlayerController internal constructor(
         flvInPlaceRecoveryActive.set(false)
         smoothRenderStartedAtMs = -1L
         lastVideoFrameAtMs = clockMs()
-        networkRenewAttempts = 0
         _stallRecoveryNotice.value = null
         _playerError.value = null
 
@@ -1312,6 +1324,7 @@ class StreamPlayerController internal constructor(
         try {
             lastKnownExoPlayWhenReady = false
             _exoPlayer.value?.let { exo ->
+                hlsTapHub.markPlaybackStoppingOrSwitching()
                 exo.playWhenReady = false
                 exo.stop()
                 exo.clearMediaItems()
@@ -1489,6 +1502,7 @@ class StreamPlayerController internal constructor(
         old.removeListener(playerListener)
         old.removeAnalyticsListener(analyticsListener)
         old.clearVideoFrameMetadataListener(videoFrameMetadataListener)
+        hlsTapHub.markPlaybackStoppingOrSwitching()
         old.playWhenReady = false
         old.stop()
         old.clearMediaItems()
@@ -1973,7 +1987,10 @@ class StreamPlayerController internal constructor(
         }
         val fresh = buildExoPlayer(mode)
         _exoPlayer.value = fresh
-        old?.release()
+        if (old != null) {
+            hlsTapHub.markPlaybackStoppingOrSwitching()
+            old.release()
+        }
         return fresh
     }
 
@@ -2033,7 +2050,7 @@ class StreamPlayerController internal constructor(
 
     private fun syncAwaitingNetworkRestoreState() {
         _isAwaitingNetworkRestore.value = !released &&
-            userWantsPlay &&
+            _currentStream.value != null &&
             pendingResyncAfterNetworkRestore
     }
 
@@ -2754,6 +2771,7 @@ class StreamPlayerController internal constructor(
             resetStreamTelemetryState()
             lastKnownExoPlayWhenReady = false
             _exoPlayer.value?.let { exo ->
+                hlsTapHub.markPlaybackStoppingOrSwitching()
                 exo.playWhenReady = false
                 exo.stop()
             }
@@ -3767,7 +3785,8 @@ class StreamPlayerController internal constructor(
         if (renewer == null || networkRenewAttempts >= MAX_CONTROLLER_RENEW_ATTEMPTS) {
             terminateAfterEof(
                 errorMessage = DEFAULT_EOF_ERROR_MESSAGE,
-                isNetworkError = true
+                isNetworkError = false,
+                awaitNetworkRestore = false
             )
             return
         }
@@ -3869,9 +3888,11 @@ class StreamPlayerController internal constructor(
                 pendingAsyncPlayJob = null
                 val errMsg = lastTransient?.message?.takeIf { it.isNotBlank() }
                     ?: DEFAULT_EOF_ERROR_MESSAGE
+                val transientNetErr = lastTransient?.isNetworkError == true
                 terminateAfterEof(
                     errorMessage = errMsg,
-                    isNetworkError = lastTransient?.isNetworkError ?: true
+                    isNetworkError = transientNetErr,
+                    awaitNetworkRestore = transientNetErr
                 )
             } finally {
                 if (pendingAsyncPlayJob === coroutineContext[Job]) {
@@ -3889,14 +3910,16 @@ class StreamPlayerController internal constructor(
             ?: formatUnavailableStatusMessage(status)
         terminateAfterEof(
             errorMessage = unavailableMsg,
-            isNetworkError = false
+            isNetworkError = false,
+            awaitNetworkRestore = false
         )
         onStreamUnavailableCallback?.invoke(status)
     }
 
     private fun terminateAfterEof(
         errorMessage: String,
-        isNetworkError: Boolean
+        isNetworkError: Boolean,
+        awaitNetworkRestore: Boolean = false
     ) {
         if (released) return
         cancelStallRefresh()
@@ -3910,9 +3933,13 @@ class StreamPlayerController internal constructor(
         userWantsPlay = false
         lastKnownExoPlayWhenReady = false
         lastErrorWasNetworkRelated = isNetworkError
-        pendingResyncAfterNetworkRestore = false
+        pendingResyncAfterNetworkRestore = awaitNetworkRestore &&
+            isNetworkError &&
+            onRenewResultCallback != null &&
+            _currentStream.value != null
         currentPlaybackState = Player.STATE_IDLE
         _exoPlayer.value?.let { exo ->
+            hlsTapHub.markPlaybackStoppingOrSwitching()
             exo.playWhenReady = false
             exo.stop()
         }

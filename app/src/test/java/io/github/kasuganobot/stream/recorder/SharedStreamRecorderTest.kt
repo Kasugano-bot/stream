@@ -803,8 +803,8 @@ class SharedStreamRecorderTest {
             write(makeFlvHeader(0x05))
             write(vSeq1)
             write(aSeq1)
-            write(makeAvcNaluTag(10_000L, isKeyframe = true, nalu = byteArrayOf(0x65, 0x31)))
-            write(makeAacRawTag(10_020L, marker = 0x32))
+            write(makeAvcNaluTag(12_000L, isKeyframe = true, nalu = byteArrayOf(0x65, 0x31)))
+            write(makeAacRawTag(12_020L, marker = 0x32))
         }.toByteArray()
 
         val standaloneCalls = AtomicInteger(0)

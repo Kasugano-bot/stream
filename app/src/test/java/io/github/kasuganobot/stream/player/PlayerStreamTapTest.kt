@@ -2453,6 +2453,248 @@ class PlayerStreamTapTest {
         assertEquals(4, dropped.size)
     }
 
+    @Test
+    fun `Round6 Finding5 TeeingHlsDataSource rejects HTTP 206 and truncated Content-Length on known and sniffed playlists`() {
+        val hub = HlsStreamTapHub()
+        val baseUrl = "https://cdn-r6-f5.example.com/live"
+        val partialPlaylist206 = """
+            #EXTM3U
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:900
+            #EXTINF:2.0,
+            corrupted206.ts
+        """.trimIndent()
+        val fullPlaylist200 = """
+            #EXTM3U
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:100
+            #EXTINF:2.0,
+            valid100.ts
+        """.trimIndent()
+
+        var nextCode = 200
+        var nextHeaders: Map<String, List<String>> = emptyMap()
+        var nextData: ByteArray = ByteArray(0)
+        var nextOpenLen: Long = C.LENGTH_UNSET.toLong()
+
+        val fakeHttpFactory = DataSource.Factory {
+            object : HttpDataSource, ResolvedUrlProvider {
+                private var url: String = ""
+                private var data: ByteArray = ByteArray(0)
+                private var pos: Int = 0
+                private var code: Int = 200
+                private var headers: Map<String, List<String>> = emptyMap()
+
+                override val resolvedUrl: String get() = url
+                override fun addTransferListener(transferListener: TransferListener) = Unit
+                override fun getUri(): Uri? = null
+                override fun getResponseCode(): Int = code
+                override fun getResponseHeaders(): Map<String, List<String>> = headers
+                override fun setRequestProperty(name: String, value: String) = Unit
+                override fun clearRequestProperty(name: String) = Unit
+                override fun clearAllRequestProperties() = Unit
+
+                override fun open(dataSpec: DataSpec): Long {
+                    url = TeeingHlsDataSource.extractDataSpecUrl(dataSpec)
+                    pos = 0
+                    code = nextCode
+                    headers = nextHeaders
+                    data = nextData
+                    return nextOpenLen
+                }
+
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    val rem = data.size - pos
+                    if (rem <= 0) return C.RESULT_END_OF_INPUT
+                    val n = minOf(length, rem)
+                    System.arraycopy(data, pos, buffer, offset, n)
+                    pos += n
+                    return n
+                }
+
+                override fun close() {
+                    data = ByteArray(0)
+                    pos = 0
+                }
+            }
+        }
+
+        val teeFactory = TeeingHlsDataSource.Factory(fakeHttpFactory, hub, sourceGeneration = 1L)
+
+        // 1. Known .m3u8 URL returning HTTP 206 Partial Content -> MUST NOT register/update playlist state!
+        nextCode = 206
+        nextHeaders = mapOf(
+            "Content-Type" to listOf("application/vnd.apple.mpegurl"),
+            "Content-Range" to listOf("bytes 0-${partialPlaylist206.length - 1}/9999")
+        )
+        nextData = partialPlaylist206.toByteArray()
+        nextOpenLen = nextData.size.toLong()
+        readFully(teeFactory.createDataSource(), buildTestDataSpec("$baseUrl/index.m3u8"))
+        assertFalse("HTTP 206 on known .m3u8 MUST NOT mark playlistKnown", hub.playlistKnown)
+        assertNull(hub.findMediaSegment("$baseUrl/corrupted206.ts", "$baseUrl/corrupted206.ts", null))
+
+        // 2. Known .m3u8 URL returning HTTP 200 with truncated Content-Length -> MUST NOT register!
+        nextCode = 200
+        nextHeaders = mapOf(
+            "Content-Type" to listOf("application/vnd.apple.mpegurl"),
+            "Content-Length" to listOf("${partialPlaylist206.length + 50}")
+        )
+        nextData = partialPlaylist206.toByteArray()
+        nextOpenLen = (partialPlaylist206.length + 50).toLong()
+        readFully(teeFactory.createDataSource(), buildTestDataSpec("$baseUrl/index.m3u8"))
+        assertFalse("Truncated Content-Length on known .m3u8 MUST NOT mark playlistKnown", hub.playlistKnown)
+        assertNull(hub.findMediaSegment("$baseUrl/corrupted206.ts", "$baseUrl/corrupted206.ts", null))
+
+        // 3. Extensionless sniffed playlist returning HTTP 206 -> MUST NOT register!
+        nextCode = 206
+        nextHeaders = mapOf("Content-Range" to listOf("bytes 0-${partialPlaylist206.length - 1}/9999"))
+        nextData = partialPlaylist206.toByteArray()
+        nextOpenLen = nextData.size.toLong()
+        readFully(teeFactory.createDataSource(), buildTestDataSpec("$baseUrl/manifest_stream"))
+        assertFalse("HTTP 206 on sniffed extensionless playlist MUST NOT mark playlistKnown", hub.playlistKnown)
+        assertNull(hub.findMediaSegment("$baseUrl/corrupted206.ts", "$baseUrl/corrupted206.ts", null))
+
+        // 4. Positive control: HTTP 200 with matching Content-Length registers cleanly!
+        nextCode = 200
+        nextHeaders = mapOf(
+            "Content-Type" to listOf("application/vnd.apple.mpegurl"),
+            "Content-Length" to listOf("${fullPlaylist200.length}")
+        )
+        nextData = fullPlaylist200.toByteArray()
+        nextOpenLen = nextData.size.toLong()
+        readFully(teeFactory.createDataSource(), buildTestDataSpec("$baseUrl/index.m3u8"))
+        assertTrue(hub.playlistKnown)
+        assertNotNull(hub.findMediaSegment("$baseUrl/valid100.ts", "$baseUrl/valid100.ts", null))
+        assertNull(hub.findMediaSegment("$baseUrl/corrupted206.ts", "$baseUrl/corrupted206.ts", null))
+    }
+
+    @Test
+    fun `Round6 Finding6 TeeingHlsDataSource emits keyed drops on 0-byte EOF and non-stopping early close for media and init maps`() {
+        val hub = HlsStreamTapHub()
+        val baseUrl = "https://cdn-r6-f6.example.com/live"
+        val playlist = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-TARGETDURATION:1
+            #EXT-X-MEDIA-SEQUENCE:50
+            #EXT-X-MAP:URI="init.mp4"
+            #EXTINF:1.0,
+            seg50.m4s
+            #EXTINF:1.0,
+            seg51.m4s
+        """.trimIndent()
+
+        var nextCode = 200
+        var nextHeaders: Map<String, List<String>> = emptyMap()
+        var nextData: ByteArray = ByteArray(0)
+        var nextOpenLen: Long = C.LENGTH_UNSET.toLong()
+
+        val fakeHttpFactory = DataSource.Factory {
+            object : HttpDataSource, ResolvedUrlProvider {
+                private var url: String = ""
+                private var data: ByteArray = ByteArray(0)
+                private var pos: Int = 0
+                private var code: Int = 200
+                private var headers: Map<String, List<String>> = emptyMap()
+
+                override val resolvedUrl: String get() = url
+                override fun addTransferListener(transferListener: TransferListener) = Unit
+                override fun getUri(): Uri? = null
+                override fun getResponseCode(): Int = code
+                override fun getResponseHeaders(): Map<String, List<String>> = headers
+                override fun setRequestProperty(name: String, value: String) = Unit
+                override fun clearRequestProperty(name: String) = Unit
+                override fun clearAllRequestProperties() = Unit
+
+                override fun open(dataSpec: DataSpec): Long {
+                    url = TeeingHlsDataSource.extractDataSpecUrl(dataSpec)
+                    pos = 0
+                    if (url.endsWith("index.m3u8")) {
+                        code = 200
+                        headers = mapOf("Content-Type" to listOf("application/vnd.apple.mpegurl"))
+                        data = playlist.toByteArray()
+                        return data.size.toLong()
+                    }
+                    code = nextCode
+                    headers = nextHeaders
+                    data = nextData
+                    return nextOpenLen
+                }
+
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    val rem = data.size - pos
+                    if (rem <= 0) return C.RESULT_END_OF_INPUT
+                    val n = minOf(length, rem)
+                    System.arraycopy(data, pos, buffer, offset, n)
+                    pos += n
+                    return n
+                }
+
+                override fun close() {
+                    data = ByteArray(0)
+                    pos = 0
+                }
+            }
+        }
+
+        val teeFactory = TeeingHlsDataSource.Factory(fakeHttpFactory, hub, sourceGeneration = 1L)
+        readFully(teeFactory.createDataSource(), buildTestDataSpec("$baseUrl/index.m3u8"))
+
+        val droppedRaw = ArrayList<String>()
+        hub.attachListener(
+            object : HlsStreamTapListener by NoopHlsTapListener {
+                override fun onMediaSegmentDropped(sourceGeneration: Long, reason: String) {
+                    droppedRaw.add(reason)
+                }
+            },
+            fallbackSourceGeneration = 1L
+        )
+
+        // 1. Media segment declares Content-Length: 100 -> immediate 0-byte EOF -> KEYED drop!
+        nextCode = 200
+        nextHeaders = mapOf("Content-Length" to listOf("100"))
+        nextData = ByteArray(0)
+        nextOpenLen = 100L
+        readFully(teeFactory.createDataSource(), buildTestDataSpec("$baseUrl/seg50.m4s"))
+        assertEquals(1, droppedRaw.size)
+        val segZeroKey = HlsStreamTapHub.parseDropReason(droppedRaw[0]).second
+        assertNotNull("0-byte EOF media segment MUST carry recoveryKey", segZeroKey)
+        assertTrue(segZeroKey!!.startsWith("seg:"))
+
+        // 2. Init map declares Content-Length: 50 -> immediate 0-byte EOF -> KEYED drop!
+        nextCode = 200
+        nextHeaders = mapOf("Content-Length" to listOf("50"))
+        nextData = ByteArray(0)
+        nextOpenLen = 50L
+        readFully(teeFactory.createDataSource(), buildTestDataSpec("$baseUrl/init.mp4"))
+        assertEquals(2, droppedRaw.size)
+        val initZeroKey = HlsStreamTapHub.parseDropReason(droppedRaw[1]).second
+        assertNotNull("0-byte EOF init map MUST carry recoveryKey", initZeroKey)
+        assertTrue(initZeroKey!!.startsWith("init:"))
+
+        // 3. Early close() before EOF on active media segment (NOT stopping/switching) -> KEYED drop!
+        nextCode = 200
+        nextHeaders = mapOf("Content-Length" to listOf("100"))
+        nextData = ByteArray(100) { 0x11 }
+        nextOpenLen = 100L
+        val earlyCloseDs = teeFactory.createDataSource()
+        earlyCloseDs.open(buildTestDataSpec("$baseUrl/seg51.m4s"))
+        earlyCloseDs.read(ByteArray(16), 0, 16)
+        earlyCloseDs.close()
+        assertEquals(3, droppedRaw.size)
+        val earlyKey = HlsStreamTapHub.parseDropReason(droppedRaw[2]).second
+        assertNotNull("Non-stopping early close() MUST carry recoveryKey", earlyKey)
+        assertTrue(earlyKey!!.startsWith("seg:"))
+
+        // 4. Intentional playback stopping / source switch BEFORE early close() -> NO spurious drop!
+        val stoppingDs = teeFactory.createDataSource()
+        stoppingDs.open(buildTestDataSpec("$baseUrl/seg51.m4s"))
+        stoppingDs.read(ByteArray(16), 0, 16)
+        hub.markPlaybackStoppingOrSwitching(1L)
+        stoppingDs.close()
+        assertEquals("Intentional stopping early close() must NOT emit spurious drop", 3, droppedRaw.size)
+    }
+
     private object NoopFlvTapListener : FlvStreamTapListener {
         override fun onSourceReset(bootstrap: FlvTapBootstrap) = Unit
         override fun onFlvHeader(sourceGeneration: Long, headerBytes: ByteArray) = Unit

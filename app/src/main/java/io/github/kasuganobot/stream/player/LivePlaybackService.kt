@@ -323,11 +323,13 @@ class LivePlaybackServiceController(
     fun shouldKeepServiceRunning(): Boolean {
         val exo = playerController.exoPlayer.value
         val awaitingNetworkRestore = playerController.isAwaitingNetworkRestore.value
+        val keepForBackgroundNetworkRestore =
+            awaitingNetworkRestore && !playerController.isHostInForeground.value
         if (released ||
             !_backgroundPlayEnabled.value ||
             !_roomActive.value ||
             exo == null ||
-            (playerController.playerError.value != null && !awaitingNetworkRestore) ||
+            (playerController.playerError.value != null && !keepForBackgroundNetworkRestore) ||
             isEndedWithoutActiveRecovery(exo)
         ) {
             return false
@@ -340,7 +342,7 @@ class LivePlaybackServiceController(
         return playerController.wantsActivePlayback.value ||
             playerController.isAudioFocusInterrupted.value ||
             playerController.isAwaitingAudioFocusResume.value ||
-            awaitingNetworkRestore ||
+            keepForBackgroundNetworkRestore ||
             !playerController.isHostInForeground.value
     }
 
@@ -363,12 +365,13 @@ class LivePlaybackServiceController(
         if (released) return
         val isActiveOrStarting = serviceRunning || serviceStartInFlight
         if (isActiveOrStarting) {
+            val keepForBackgroundNetworkRestore = snap.awaitingNetworkRestore && !snap.hostInForeground
             val keepAlive = snap.bg &&
                 snap.room &&
                 snap.hasExo &&
-                (!snap.hasError || snap.awaitingNetworkRestore) &&
+                (!snap.hasError || keepForBackgroundNetworkRestore) &&
                 !snap.isEndedWithoutRecovery &&
-                (snap.wantsPlay || snap.interrupted || snap.awaitingFocusResume || snap.awaitingNetworkRestore || !snap.hostInForeground)
+                (snap.wantsPlay || snap.interrupted || snap.awaitingFocusResume || keepForBackgroundNetworkRestore || !snap.hostInForeground)
             if (keepAlive) {
                 LivePlaybackService.activeInstance?.refreshSessionAndNotification()
             } else {
@@ -614,8 +617,9 @@ class LivePlaybackService : Service() {
                         pc.wantsActivePlayback,
                         pc.isAudioFocusInterrupted,
                         pc.isAwaitingAudioFocusResume,
-                        pc.isAwaitingNetworkRestore
-                    ) { _, _, _, _ -> Unit }
+                        pc.isAwaitingNetworkRestore,
+                        pc.isHostInForeground
+                    ) { _, _, _, _, _ -> Unit }
                 ) { _, _ -> Unit }.collect {
                     if (!controller.shouldKeepServiceRunning()) {
                         stopForegroundAndSelf()

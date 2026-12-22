@@ -8,6 +8,8 @@ import io.github.kasuganobot.stream.core.platform.HlsStreamTapListener
 import io.github.kasuganobot.stream.core.platform.HlsTapByteRange
 import io.github.kasuganobot.stream.core.platform.HlsTappedSegment
 import io.github.kasuganobot.stream.player.FlvConstants
+import io.github.kasuganobot.stream.player.HlsStreamTapHub
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.selects.onTimeout
@@ -45,6 +47,10 @@ internal sealed interface FlvTapEvent {
                 0L
             }
     }
+
+    class SyncBarrier(
+        val done: CompletableDeferred<Unit> = CompletableDeferred()
+    ) : FlvTapEvent
 
     class TapDetached(val reason: String) : FlvTapEvent
 }
@@ -225,7 +231,8 @@ internal sealed interface HlsTapEvent {
 
     class SourceScopeChanged(
         val sourceGeneration: Long,
-        val sourceScopeKey: String
+        val sourceScopeKey: String,
+        val sourceScopeRevision: Long = 0L
     ) : HlsTapEvent
 
     class InitSegment(
@@ -252,12 +259,14 @@ internal sealed interface HlsTapEvent {
 
     class PublishedSegmentPartSpecs(
         val sourceGeneration: Long,
-        val specs: List<HlsPublishedSegmentPartSpec>
+        val specs: List<HlsPublishedSegmentPartSpec>,
+        val sourceScopeRevision: Long = 0L
     ) : HlsTapEvent
 
     class MediaSegmentDropped(
         val sourceGeneration: Long,
-        val reason: String
+        val reason: String,
+        val sourceScopeRevision: Long = 0L
     ) : HlsTapEvent
 
     class TapDetached(val reason: String) : HlsTapEvent
@@ -349,14 +358,19 @@ internal class HlsTapEventQueue(
         }
     }
 
-    override fun onSourceScopeChanged(sourceGeneration: Long, sourceScopeKey: String) {
+    override fun onSourceScopeChanged(
+        sourceGeneration: Long,
+        sourceScopeKey: String,
+        sourceScopeRevision: Long
+    ) {
         if (sourceScopeKey.isEmpty()) return
         synchronized(closeLock) {
             if (closed.get()) return
             channel.trySend(
                 HlsTapEvent.SourceScopeChanged(
                     sourceGeneration = sourceGeneration,
-                    sourceScopeKey = sourceScopeKey
+                    sourceScopeKey = sourceScopeKey,
+                    sourceScopeRevision = sourceScopeRevision
                 )
             )
         }
@@ -391,10 +405,30 @@ internal class HlsTapEventQueue(
             } else {
                 val byteLen = segment.totalBytes
                 if (byteLen <= 0) {
+                    val dedupKey = HlsPlaylistParser.normalizeSegmentDedupKey(
+                        rawUrl = segment.url,
+                        rangeOffset = segment.byteRange?.offset,
+                        rangeLength = segment.byteRange?.length
+                    )
+                    val recoveryKey = if (dedupKey.isNotEmpty()) {
+                        val seq = segment.sequenceNumber
+                        val scope = segment.sourceScopeKey
+                        if (seq != null && scope.isNotEmpty()) {
+                            "seg:$dedupKey|seq:$scope#$seq"
+                        } else {
+                            "seg:$dedupKey"
+                        }
+                    } else {
+                        null
+                    }
                     channel.trySend(
                         HlsTapEvent.MediaSegmentDropped(
                             sourceGeneration = segment.sourceGeneration,
-                            reason = "HLS 分片返回空响应体（0 字节）"
+                            reason = HlsStreamTapHub.encodeDropReason(
+                                displayReason = "HLS 分片返回空响应体（0 字节）",
+                                recoveryKey = recoveryKey
+                            ),
+                            sourceScopeRevision = segment.sourceScopeRevision
                         )
                     )
                 } else {
@@ -405,7 +439,8 @@ internal class HlsTapEventQueue(
                         channel.trySend(
                             HlsTapEvent.MediaSegmentDropped(
                                 sourceGeneration = segment.sourceGeneration,
-                                reason = "共享 HLS 录像缓冲队列溢出，已丢弃分片（${byteLen} 字节）"
+                                reason = "共享 HLS 录像缓冲队列溢出，已丢弃分片（${byteLen} 字节）",
+                                sourceScopeRevision = segment.sourceScopeRevision
                             )
                         )
                     } else {
@@ -429,9 +464,16 @@ internal class HlsTapEventQueue(
         specs: List<HlsPublishedSegmentPartSpec>
     ) {
         if (specs.isEmpty()) return
+        val maxRev = specs.maxOfOrNull { it.sourceScopeRevision } ?: 0L
         synchronized(closeLock) {
             if (closed.get()) return
-            channel.trySend(HlsTapEvent.PublishedSegmentPartSpecs(sourceGeneration = sourceGeneration, specs = specs))
+            channel.trySend(
+                HlsTapEvent.PublishedSegmentPartSpecs(
+                    sourceGeneration = sourceGeneration,
+                    specs = specs,
+                    sourceScopeRevision = maxRev
+                )
+            )
         }
     }
 

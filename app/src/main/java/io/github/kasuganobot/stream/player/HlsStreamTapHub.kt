@@ -67,6 +67,7 @@ internal class HlsStreamTapHub {
         val durationSec: Double = 0.0,
         val targetDurationSec: Double = 0.0,
         val sourceScopeKey: String = "",
+        val sourceScopeRevision: Long = 0L,
         val hasInvalidByteRange: Boolean = false
     )
 
@@ -125,6 +126,7 @@ internal class HlsStreamTapHub {
     private val lock = Any()
     private var activeRegistration: ListenerRegistration? = null
     private val drainingRegistrations = ArrayList<ListenerRegistration>(2)
+    private var nextSourceScopeRevision: Long = 0L
 
     @Volatile
     var activeListener: HlsStreamTapListener? = null
@@ -137,6 +139,13 @@ internal class HlsStreamTapHub {
     @Volatile
     var currentSourceScopeKey: String = ""
         private set
+
+    @Volatile
+    var currentSourceScopeRevision: Long = 0L
+        private set
+
+    @Volatile
+    private var stoppingOrSwitchingGeneration: Long = 0L
 
     @Volatile
     var playlistKnown: Boolean = false
@@ -219,6 +228,27 @@ internal class HlsStreamTapHub {
      * 2s stall refresh, or live-edge resync) while keeping [activeListener] attached and preserving
      * bounded `#EXT-X-MAP` cached bytes in case the reloaded variant references the same init map.
      */
+    fun markPlaybackStoppingOrSwitching(sourceGeneration: Long = currentSourceGeneration) {
+        synchronized(lock) {
+            val target = if (sourceGeneration > 0L) sourceGeneration else currentSourceGeneration
+            if (target > stoppingOrSwitchingGeneration) {
+                stoppingOrSwitchingGeneration = target
+            }
+        }
+    }
+
+    fun isPlaybackStoppingOrSwitching(
+        sourceGeneration: Long,
+        sourceScopeRevision: Long = 0L
+    ): Boolean {
+        if (sourceGeneration <= 0L) return true
+        if (sourceGeneration != currentSourceGeneration) return true
+        if (stoppingOrSwitchingGeneration >= sourceGeneration) return true
+        if (activeListener == null || hasIncompatibleExternalAudio) return true
+        if (sourceScopeRevision > 0L && sourceScopeRevision < currentSourceScopeRevision) return true
+        return false
+    }
+
     fun advanceSourceGeneration(
         sourceGeneration: Long,
         initialIncompatibleExternalAudio: Boolean = false
@@ -226,6 +256,11 @@ internal class HlsStreamTapHub {
         val reg: ListenerRegistration?
         synchronized(lock) {
             currentSourceGeneration = sourceGeneration
+            if (stoppingOrSwitchingGeneration >= sourceGeneration) {
+                stoppingOrSwitchingGeneration = (sourceGeneration - 1L).coerceAtLeast(0L)
+            }
+            nextSourceScopeRevision += 1L
+            currentSourceScopeRevision = nextSourceScopeRevision
             currentSourceScopeKey = ""
             playlistKnown = false
             usesFmp4InitMap = false
@@ -404,6 +439,8 @@ internal class HlsStreamTapHub {
             }
             currentSourceGeneration = 0L
             currentSourceScopeKey = ""
+            currentSourceScopeRevision = 0L
+            stoppingOrSwitchingGeneration = 0L
             playlistKnown = false
             usesFmp4InitMap = false
             hasIncompatibleExternalAudio = false
@@ -483,7 +520,8 @@ internal class HlsStreamTapHub {
             initMapByteRange = init?.takeIf { !it.hasInvalidByteRange }?.byteRange,
             initMapBytes = cachedBytes,
             publishedSegmentPartSpecs = specsSnapshot,
-            sourceScopeKey = activeScope
+            sourceScopeKey = activeScope,
+            sourceScopeRevision = currentSourceScopeRevision
         )
     }
 
@@ -645,6 +683,7 @@ internal class HlsStreamTapHub {
         var notifyIncompatibleAudio = false
         var notifyPartSpecs: List<HlsPublishedSegmentPartSpec> = emptyList()
         var notifyScopeKey = ""
+        var notifyScopeRevision = 0L
         var notifyScopeChanged = false
 
         synchronized(lock) {
@@ -702,11 +741,18 @@ internal class HlsStreamTapHub {
                         val scopeKey = buildTapSourceScopeKey(sourceGeneration, baseUrl)
                         val scopeChanged = currentSourceScopeKey != scopeKey
                         if (scopeChanged) {
+                            nextSourceScopeRevision += 1L
+                            currentSourceScopeRevision = nextSourceScopeRevision
                             publishedSegmentPartSpecs.clear()
                             currentSourceScopeKey = scopeKey
                             notifyScopeKey = scopeKey
+                            notifyScopeRevision = currentSourceScopeRevision
                             notifyScopeChanged = true
+                        } else if (currentSourceScopeRevision == 0L) {
+                            nextSourceScopeRevision += 1L
+                            currentSourceScopeRevision = nextSourceScopeRevision
                         }
+                        val activeScopeRevision = currentSourceScopeRevision
 
                         // If requestUrl differed from post-redirect resolvedUrl (e.g. CDN redirect on media playlist),
                         // also parse relative URLs against requestUrl if needed; primary resolution uses resolvedUrl.
@@ -723,6 +769,7 @@ internal class HlsStreamTapHub {
                                 durationSec = seg.durationSec,
                                 targetDurationSec = parsed.targetDurationSec,
                                 sourceScopeKey = scopeKey,
+                                sourceScopeRevision = activeScopeRevision,
                                 hasInvalidByteRange = seg.hasInvalidByteRange
                             )
                             putMediaSegmentLocked(seg.url, tapRange, entry)
@@ -739,12 +786,13 @@ internal class HlsStreamTapHub {
                                 durationSec = part.durationSec,
                                 targetDurationSec = parsed.targetDurationSec,
                                 sourceScopeKey = scopeKey,
+                                sourceScopeRevision = activeScopeRevision,
                                 hasInvalidByteRange = part.hasInvalidByteRange
                             )
                             putMediaSegmentLocked(part.url, tapRange, entry)
                         }
 
-                        val extractedSpecs = extractPublishedSegmentPartSpecs(parsed, scopeKey)
+                        val extractedSpecs = extractPublishedSegmentPartSpecs(parsed, scopeKey, activeScopeRevision)
                         if (extractedSpecs.isNotEmpty()) {
                             for (spec in extractedSpecs) {
                                 publishedSegmentPartSpecs[ScopedPublishedSpecKey(spec.sourceScopeKey, spec.sequenceNumber)] = spec
@@ -768,7 +816,8 @@ internal class HlsStreamTapHub {
             if (notifyScopeChanged && notifyScopeKey.isNotEmpty()) {
                 listener.onSourceScopeChanged(
                     sourceGeneration = sourceGeneration,
-                    sourceScopeKey = notifyScopeKey
+                    sourceScopeKey = notifyScopeKey,
+                    sourceScopeRevision = notifyScopeRevision
                 )
             }
             listener.onPlaylistFormatResolved(
@@ -826,11 +875,31 @@ internal class HlsStreamTapHub {
         matchedAtOpen: RegisteredMediaSegment?,
         chunks: List<ByteArray>,
         chunkLengths: IntArray,
-        totalBytes: Int
+        totalBytes: Int,
+        openedScopeRevision: Long = 0L
     ) {
         if (sourceGeneration != currentSourceGeneration) return
         if (totalBytes <= 0) {
-            onMediaSegmentDropped(sourceGeneration, "HLS 分片返回空内容（0 字节）")
+            val effectiveUrl = matchedAtOpen?.url ?: requestUrl.ifEmpty { resolvedUrl }
+            val effectiveRange = matchedAtOpen?.byteRange ?: requestByteRange
+            val dedupKey = HlsPlaylistParser.normalizeSegmentDedupKey(
+                rawUrl = effectiveUrl,
+                rangeOffset = effectiveRange?.offset,
+                rangeLength = effectiveRange?.length
+            )
+            val recoveryKey = if (dedupKey.isNotEmpty()) {
+                val seq = matchedAtOpen?.sequenceNumber
+                val scope = matchedAtOpen?.sourceScopeKey.orEmpty()
+                if (seq != null && scope.isNotEmpty()) "seg:$dedupKey|seq:$scope#$seq" else "seg:$dedupKey"
+            } else {
+                null
+            }
+            val effectiveRevision = matchedAtOpen?.sourceScopeRevision?.takeIf { it > 0L } ?: openedScopeRevision
+            onMediaSegmentDropped(
+                sourceGeneration = sourceGeneration,
+                reason = encodeDropReason("HLS 分片返回空内容（0 字节）", recoveryKey),
+                sourceScopeRevision = effectiveRevision
+            )
             return
         }
         if (activeListener == null || hasIncompatibleExternalAudio) return
@@ -843,6 +912,13 @@ internal class HlsStreamTapHub {
             if (isExternalAudioResourceLocked(requestUrl, resolvedUrl)) return
 
             val meta = matchedAtOpen ?: findMediaSegmentLocked(requestUrl, resolvedUrl, requestByteRange)
+            val metaScopeRevision = meta?.sourceScopeRevision ?: 0L
+            val effectiveOpenRevision = if (metaScopeRevision > 0L) metaScopeRevision else openedScopeRevision
+            if (effectiveOpenRevision > 0L && effectiveOpenRevision < currentSourceScopeRevision) {
+                // Late segment from an earlier rendition within the same generation (e.g. rendition A
+                // finished after rendition B became active): drop silently so we never revert scope back to A.
+                return
+            }
             val initMap = meta?.initMap ?: latestInitMap
             if (meta?.hasInvalidByteRange == true || meta?.initMap?.hasInvalidByteRange == true) {
                 dropReason = "Invalid #EXT-X-BYTERANGE declaration in HLS playlist"
@@ -857,6 +933,11 @@ internal class HlsStreamTapHub {
                 val effectiveScopeKey = meta?.sourceScopeKey?.ifEmpty { currentSourceScopeKey }
                     ?.ifEmpty { "gen:$sourceGeneration" }
                     ?: currentSourceScopeKey.ifEmpty { "gen:$sourceGeneration" }
+                val effectiveScopeRevision = if (effectiveOpenRevision > 0L) {
+                    effectiveOpenRevision
+                } else {
+                    currentSourceScopeRevision
+                }
 
                 tappedSegment = HlsTappedSegment(
                     sourceGeneration = sourceGeneration,
@@ -873,7 +954,8 @@ internal class HlsStreamTapHub {
                     totalBytes = totalBytes,
                     durationSec = meta?.durationSec ?: 0.0,
                     targetDurationSec = meta?.targetDurationSec ?: 0.0,
-                    sourceScopeKey = effectiveScopeKey
+                    sourceScopeKey = effectiveScopeKey,
+                    sourceScopeRevision = effectiveScopeRevision
                 )
                 reg = acquireActiveRegistrationLocked() ?: return
             }
@@ -892,12 +974,17 @@ internal class HlsStreamTapHub {
         }
     }
 
-    fun onMediaSegmentDropped(sourceGeneration: Long, reason: String) {
+    fun onMediaSegmentDropped(
+        sourceGeneration: Long,
+        reason: String,
+        sourceScopeRevision: Long = 0L
+    ) {
         if (sourceGeneration != currentSourceGeneration) return
         if (activeListener == null || hasIncompatibleExternalAudio) return
         val reg: ListenerRegistration
         synchronized(lock) {
             if (sourceGeneration != currentSourceGeneration || hasIncompatibleExternalAudio) return
+            if (sourceScopeRevision > 0L && sourceScopeRevision < currentSourceScopeRevision) return
             reg = acquireActiveRegistrationLocked() ?: return
         }
         dispatchWithBarrier(reg, expectedSourceGeneration = sourceGeneration) { listener ->
@@ -1103,7 +1190,8 @@ internal class HlsStreamTapHub {
 
         internal fun extractPublishedSegmentPartSpecs(
             media: HlsPlaylistParser.HlsParsedPlaylist.Media,
-            sourceScopeKey: String
+            sourceScopeKey: String,
+            sourceScopeRevision: Long = 0L
         ): List<HlsPublishedSegmentPartSpec> {
             if (sourceScopeKey.isEmpty() || media.segments.isEmpty() || media.partSegments.isEmpty()) {
                 return emptyList()
@@ -1149,7 +1237,8 @@ internal class HlsStreamTapHub {
                             durationSec = seg.durationSec,
                             expectedPartCount = sorted.size,
                             sourceScopeKey = sourceScopeKey,
-                            expectedPartKeys = expectedKeys
+                            expectedPartKeys = expectedKeys,
+                            sourceScopeRevision = sourceScopeRevision
                         )
                     )
                 }
@@ -1263,6 +1352,7 @@ internal class TeeingHlsDataSource(
     private var maxCaptureBytes: Int = 0
     private var activeInitSegment: HlsStreamTapHub.RegisteredInitSegment? = null
     private var activeMediaSegment: HlsStreamTapHub.RegisteredMediaSegment? = null
+    private var activeScopeRevision: Long = 0L
     private var checkMediaForExtM3uPrefix: Boolean = false
     private var captureOverflowed: Boolean = false
     private var captureInvalidRange: Boolean = false
@@ -1314,6 +1404,7 @@ internal class TeeingHlsDataSource(
         resolvedUrl = resUrl
         requestByteRange = byteRange
         expectedLength = specLength
+        activeScopeRevision = hub.currentSourceScopeRevision
 
         val headers = runCatching { delegate.responseHeaders }.getOrDefault(emptyMap())
 
@@ -1386,7 +1477,27 @@ internal class TeeingHlsDataSource(
 
         // 2. Known playlist (.m3u8 / .m3u path or Content-Type containing mpegurl)
         if (isKnownPlaylistRequest(reqUrl, resUrl, headers)) {
-            val knownLen = if (specLength != C.LENGTH_UNSET.toLong()) specLength else openedLength
+            if (byteRange != null || dataSpec.position != 0L || specLength != C.LENGTH_UNSET.toLong()) {
+                mode = CaptureMode.PASS_THROUGH
+                return openedLength
+            }
+            if (delegate is HttpDataSource && delegate.responseCode != 200) {
+                mode = CaptureMode.PASS_THROUGH
+                return openedLength
+            }
+            val rangelessCheck = validateOpenedRangelessResponse(
+                delegate = delegate,
+                responseHeaders = headers,
+                openedLength = openedLength
+            )
+            if (rangelessCheck.error != null) {
+                mode = CaptureMode.PASS_THROUGH
+                return openedLength
+            }
+            if (rangelessCheck.expectedLength != C.LENGTH_UNSET.toLong()) {
+                expectedLength = rangelessCheck.expectedLength
+            }
+            val knownLen = if (expectedLength != C.LENGTH_UNSET.toLong()) expectedLength else openedLength
             if (knownLen == C.LENGTH_UNSET.toLong() || knownLen <= HlsStreamTapHub.MAX_PLAYLIST_BYTES.toLong()) {
                 maxCaptureBytes = HlsStreamTapHub.MAX_PLAYLIST_BYTES
                 mode = CaptureMode.PLAYLIST
@@ -1479,10 +1590,15 @@ internal class TeeingHlsDataSource(
                 return openedLength
             }
             activeMediaSegment = matchedMedia
+            if (matchedMedia != null && matchedMedia.sourceScopeRevision > 0L) {
+                activeScopeRevision = matchedMedia.sourceScopeRevision
+            }
             maxCaptureBytes = HlsStreamTapHub.MAX_SINGLE_HLS_SEGMENT_BYTES
             checkMediaForExtM3uPrefix = matchedMedia == null &&
                 byteRange == null &&
                 dataSpec.position == 0L &&
+                specLength == C.LENGTH_UNSET.toLong() &&
+                (delegate !is HttpDataSource || delegate.responseCode == 200) &&
                 !hasKnownMediaSegmentExtension(reqUrl, resUrl)
             mode = CaptureMode.MEDIA_SEGMENT
             return openedLength
@@ -1492,12 +1608,30 @@ internal class TeeingHlsDataSource(
         //    0-allocation first-bytes #EXTM3U probe only for extensionless non-ranged URLs.
         if (byteRange != null ||
             dataSpec.position > 0L ||
+            specLength != C.LENGTH_UNSET.toLong() ||
             hasKnownMediaSegmentExtension(reqUrl, resUrl) ||
             hub.isRegisteredMediaSegment(reqUrl, resUrl, null)
         ) {
             mode = CaptureMode.PASS_THROUGH
+        } else if (delegate is HttpDataSource && delegate.responseCode != 200) {
+            mode = CaptureMode.PASS_THROUGH
         } else {
-            mode = CaptureMode.PROBE_EXTM3U_PREFIX
+            val rangelessCheck = validateOpenedRangelessResponse(
+                delegate = delegate,
+                responseHeaders = headers,
+                openedLength = openedLength
+            )
+            if (rangelessCheck.error != null ||
+                (rangelessCheck.expectedLength != C.LENGTH_UNSET.toLong() &&
+                    rangelessCheck.expectedLength > HlsStreamTapHub.MAX_PLAYLIST_BYTES.toLong())
+            ) {
+                mode = CaptureMode.PASS_THROUGH
+            } else {
+                if (rangelessCheck.expectedLength != C.LENGTH_UNSET.toLong()) {
+                    expectedLength = rangelessCheck.expectedLength
+                }
+                mode = CaptureMode.PROBE_EXTM3U_PREFIX
+            }
         }
         return openedLength
     }
@@ -1513,7 +1647,8 @@ internal class TeeingHlsDataSource(
                 invalidRangeNotified = true
                 hub.onMediaSegmentDropped(
                     sourceGeneration = sourceGeneration,
-                    reason = invalidRangeReason ?: "共享 HLS 字节范围响应 Content-Range 校验失败"
+                    reason = invalidRangeReason ?: "共享 HLS 字节范围响应 Content-Range 校验失败",
+                    sourceScopeRevision = activeScopeRevision
                 )
             }
             return n
@@ -1531,29 +1666,26 @@ internal class TeeingHlsDataSource(
             val failedReqUrl = requestUrl
             val failedResUrl = resolvedUrl
             val failedRange = requestByteRange
+            val failedScopeRevision = activeScopeRevision
             abortCapture()
             if (t is IOException &&
-                (failedMode == CaptureMode.MEDIA_SEGMENT || failedMode == CaptureMode.INIT_SEGMENT) &&
-                hub.activeListener != null &&
-                !hub.hasIncompatibleExternalAudio
+                !hub.isPlaybackStoppingOrSwitching(sourceGeneration, failedScopeRevision)
             ) {
-                val recoveryKey = buildDropRecoveryKey(
-                    captureMode = failedMode,
-                    initSeg = failedInit,
-                    mediaSeg = failedMedia,
-                    reqUrl = failedReqUrl,
-                    resUrl = failedResUrl,
-                    range = failedRange
-                )
                 val detail = t.localizedMessage?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
                 val msg = if (failedMode == CaptureMode.INIT_SEGMENT) {
                     "共享 HLS 初始化分片读取失败（$detail）"
                 } else {
                     "共享 HLS 分片读取失败（$detail）"
                 }
-                hub.onMediaSegmentDropped(
-                    sourceGeneration = sourceGeneration,
-                    reason = HlsStreamTapHub.encodeDropReason(msg, recoveryKey)
+                emitKeyedDropIfEligible(
+                    captureMode = failedMode,
+                    initSeg = failedInit,
+                    mediaSeg = failedMedia,
+                    reqUrl = failedReqUrl,
+                    resUrl = failedResUrl,
+                    range = failedRange,
+                    scopeRevision = failedScopeRevision,
+                    displayReason = msg
                 )
             }
             throw t
@@ -1626,12 +1758,67 @@ internal class TeeingHlsDataSource(
             invalidRangeNotified = true
             hub.onMediaSegmentDropped(
                 sourceGeneration = sourceGeneration,
-                reason = invalidRangeReason ?: "共享 HLS 字节范围响应 Content-Range 校验失败"
+                reason = invalidRangeReason ?: "共享 HLS 字节范围响应 Content-Range 校验失败",
+                sourceScopeRevision = activeScopeRevision
+            )
+        } else if (!eofHandled &&
+            !captureOverflowed &&
+            (mode == CaptureMode.MEDIA_SEGMENT || mode == CaptureMode.INIT_SEGMENT) &&
+            !hub.isPlaybackStoppingOrSwitching(sourceGeneration, activeScopeRevision)
+        ) {
+            val msg = if (mode == CaptureMode.INIT_SEGMENT) {
+                "共享 HLS 初始化分片未完整读取即提前关闭"
+            } else {
+                "共享 HLS 分片未完整读取即提前关闭"
+            }
+            emitKeyedDropIfEligible(
+                captureMode = mode,
+                initSeg = activeInitSegment,
+                mediaSeg = activeMediaSegment,
+                reqUrl = requestUrl,
+                resUrl = resolvedUrl,
+                range = requestByteRange,
+                scopeRevision = activeScopeRevision,
+                displayReason = msg
             )
         }
         // Any close() prior to RESULT_END_OF_INPUT discards incomplete slabs without emitting.
         abortCapture()
         delegate.close()
+    }
+
+    private fun emitKeyedDropIfEligible(
+        captureMode: CaptureMode,
+        initSeg: HlsStreamTapHub.RegisteredInitSegment?,
+        mediaSeg: HlsStreamTapHub.RegisteredMediaSegment?,
+        reqUrl: String,
+        resUrl: String,
+        range: HlsTapByteRange?,
+        scopeRevision: Long,
+        displayReason: String
+    ) {
+        if (captureMode != CaptureMode.MEDIA_SEGMENT && captureMode != CaptureMode.INIT_SEGMENT) return
+        if (captureMode == CaptureMode.MEDIA_SEGMENT &&
+            mediaSeg == null &&
+            !hasKnownMediaSegmentExtension(reqUrl, resUrl)
+        ) {
+            return
+        }
+        if (captureMode == CaptureMode.INIT_SEGMENT && initSeg == null) return
+        if (hub.activeListener == null || hub.hasIncompatibleExternalAudio) return
+        val recoveryKey = buildDropRecoveryKey(
+            captureMode = captureMode,
+            initSeg = initSeg,
+            mediaSeg = mediaSeg,
+            reqUrl = reqUrl,
+            resUrl = resUrl,
+            range = range
+        )
+        hub.onMediaSegmentDropped(
+            sourceGeneration = sourceGeneration,
+            reason = HlsStreamTapHub.encodeDropReason(displayReason, recoveryKey),
+            sourceScopeRevision = scopeRevision
+        )
     }
 
     private fun handleExtM3uPrefixProbeBytes(buffer: ByteArray, offset: Int, bytesRead: Int) {
@@ -1741,40 +1928,45 @@ internal class TeeingHlsDataSource(
             if (captureOverflowed) return
             if (sourceGeneration != hub.currentSourceGeneration) return
             if (totalStagedBytes <= 0) {
-                if (mode == CaptureMode.MEDIA_SEGMENT &&
-                    (activeMediaSegment != null || hasKnownMediaSegmentExtension(requestUrl, resolvedUrl))
-                ) {
-                    hub.onMediaSegmentDropped(
-                        sourceGeneration = sourceGeneration,
-                        reason = "HLS 分片返回空响应体（0 字节）"
-                    )
+                val msg = when {
+                    mode == CaptureMode.INIT_SEGMENT && expectedLength > 0L ->
+                        "共享 HLS 初始化分片读取提前截断（0 / $expectedLength 字节）"
+                    mode == CaptureMode.INIT_SEGMENT ->
+                        "共享 HLS 初始化分片返回空响应体（0 字节）"
+                    expectedLength > 0L ->
+                        "共享 HLS 分片读取提前截断（0 / $expectedLength 字节）"
+                    else ->
+                        "HLS 分片返回空响应体（0 字节）"
                 }
+                emitKeyedDropIfEligible(
+                    captureMode = mode,
+                    initSeg = activeInitSegment,
+                    mediaSeg = activeMediaSegment,
+                    reqUrl = requestUrl,
+                    resUrl = resolvedUrl,
+                    range = requestByteRange,
+                    scopeRevision = activeScopeRevision,
+                    displayReason = msg
+                )
                 return
             }
             if (expectedLength != C.LENGTH_UNSET.toLong() && totalStagedBytes.toLong() != expectedLength) {
                 // Byte-range or Content-Length DataSpec truncated before reaching full expected length
-                if ((mode == CaptureMode.MEDIA_SEGMENT || mode == CaptureMode.INIT_SEGMENT) &&
-                    hub.activeListener != null &&
-                    !hub.hasIncompatibleExternalAudio
-                ) {
-                    val recoveryKey = buildDropRecoveryKey(
-                        captureMode = mode,
-                        initSeg = activeInitSegment,
-                        mediaSeg = activeMediaSegment,
-                        reqUrl = requestUrl,
-                        resUrl = resolvedUrl,
-                        range = requestByteRange
-                    )
-                    val msg = if (mode == CaptureMode.INIT_SEGMENT) {
-                        "共享 HLS 初始化分片读取提前截断（$totalStagedBytes / $expectedLength 字节）"
-                    } else {
-                        "共享 HLS 分片读取提前截断（$totalStagedBytes / $expectedLength 字节）"
-                    }
-                    hub.onMediaSegmentDropped(
-                        sourceGeneration = sourceGeneration,
-                        reason = HlsStreamTapHub.encodeDropReason(msg, recoveryKey)
-                    )
+                val msg = if (mode == CaptureMode.INIT_SEGMENT) {
+                    "共享 HLS 初始化分片读取提前截断（$totalStagedBytes / $expectedLength 字节）"
+                } else {
+                    "共享 HLS 分片读取提前截断（$totalStagedBytes / $expectedLength 字节）"
                 }
+                emitKeyedDropIfEligible(
+                    captureMode = mode,
+                    initSeg = activeInitSegment,
+                    mediaSeg = activeMediaSegment,
+                    reqUrl = requestUrl,
+                    resUrl = resolvedUrl,
+                    range = requestByteRange,
+                    scopeRevision = activeScopeRevision,
+                    displayReason = msg
+                )
                 return
             }
 
@@ -1840,7 +2032,8 @@ internal class TeeingHlsDataSource(
                         matchedAtOpen = activeMediaSegment,
                         chunks = chunkList,
                         chunkLengths = chunkLengths,
-                        totalBytes = totalStagedBytes
+                        totalBytes = totalStagedBytes,
+                        openedScopeRevision = activeScopeRevision
                     )
                 }
 
@@ -1878,6 +2071,7 @@ internal class TeeingHlsDataSource(
         prefixLen = 0
         activeInitSegment = null
         activeMediaSegment = null
+        activeScopeRevision = 0L
         checkMediaForExtM3uPrefix = false
         captureOverflowed = false
         captureInvalidRange = false
