@@ -1770,9 +1770,11 @@ class TwitchUnitTest {
         """.trimIndent()
 
         val page1Calls = AtomicInteger(0)
+        val newPage2Calls = AtomicInteger(0)
         val oldPage2Entered = CountDownLatch(1)
         val releaseOldPage2 = CountDownLatch(1)
         val page3AfterSeen = CompletableDeferred<String>()
+        var extractorRef: TwitchExtractor? = null
 
         val client = OkHttpClient.Builder()
             .addInterceptor(Interceptor { chain ->
@@ -1797,6 +1799,13 @@ class TwitchUnitTest {
                         jsonResponse(req, streamPageJson("old_p2", "cur_end_old", hasNextPage = false))
                     }
                     "cur_p2_new" -> {
+                        if (newPage2Calls.incrementAndGet() >= 2) {
+                            // Verify BEFORE retry completes that stale cur_p2_old NEVER poisoned END_SENTINEL!
+                            assertTrue(
+                                "Stale Page 2 from previous generation must NOT poison Page 3 before drift retry",
+                                extractorRef!!.supportsPopularPage(3)
+                            )
+                        }
                         jsonResponse(req, streamPageJson("new_p2", "cur_p3_new", hasNextPage = true))
                     }
                     "cur_p3_new" -> {
@@ -1809,6 +1818,7 @@ class TwitchUnitTest {
             .build()
 
         val extractor = TwitchExtractor(httpClient = client)
+        extractorRef = extractor
 
         // 1) Initial Page 1 (Gen 1) populates cur_p2_old
         assertEquals(listOf("old_p1"), extractor.getPopularRooms(1).getOrThrow().map { it.roomId })
@@ -1822,9 +1832,11 @@ class TwitchUnitTest {
         assertEquals(listOf("new_p2"), extractor.getPopularRooms(2).getOrThrow().map { it.roomId })
         assertTrue("Page 3 must be supported after refreshed Page 2", extractor.supportsPopularPage(3))
 
-        // 4) Resume OLD Page 2 returning hasNextPage=false -> MUST NOT overwrite Page 3 cursor with END_SENTINEL!
+        // 4) Resume OLD Page 2 returning hasNextPage=false -> MUST NOT overwrite Page 3 cursor with END_SENTINEL
+        //    and MUST transparently re-sync to the refreshed cur_p2_new cursor!
         releaseOldPage2.countDown()
-        assertEquals(listOf("old_p2"), withTimeout(3_000L) { oldPage2Deferred.await().getOrThrow() }.map { it.roomId })
+        assertEquals(listOf("new_p2"), withTimeout(3_000L) { oldPage2Deferred.await().getOrThrow() }.map { it.roomId })
+        assertEquals(2, newPage2Calls.get())
 
         assertTrue(
             "Stale Page 2 from previous generation must NOT poison Page 3 with END_SENTINEL",
@@ -1869,11 +1881,13 @@ class TwitchUnitTest {
             for (fetchNewPage2BeforeReleasingOld in listOf(false, true)) {
                 val page1Calls = AtomicInteger(0)
                 val gen1Page2Calls = AtomicInteger(0)
+                val gen2Page2Calls = AtomicInteger(0)
                 val refreshPage1Entered = CountDownLatch(1)
                 val releaseRefreshPage1 = CountDownLatch(1)
                 val overlappedOldPage2Entered = CountDownLatch(1)
                 val releaseOverlappedOldPage2 = CountDownLatch(1)
                 val page3AfterSeen = CompletableDeferred<String>()
+                var extractorRef: TwitchExtractor? = null
 
                 val client = OkHttpClient.Builder()
                     .addInterceptor(Interceptor { chain ->
@@ -1913,6 +1927,12 @@ class TwitchUnitTest {
                                 }
                             }
                             "cur_p2_gen2" -> {
+                                gen2Page2Calls.incrementAndGet()
+                                // Verify stale cur_p2_gen1 NEVER wrote END_SENTINEL before retry ran!
+                                assertTrue(
+                                    "Overlapped old Page 2 must NOT poison Gen 2 before drift retry (fetchNewPage2=$fetchNewPage2BeforeReleasingOld)",
+                                    extractorRef!!.supportsPopularPage(3)
+                                )
                                 jsonResponse(req, streamPageJson("gen2_p2", "cur_p3_gen2", hasNextPage = true))
                             }
                             "cur_p3_gen2" -> {
@@ -1925,6 +1945,7 @@ class TwitchUnitTest {
                     .build()
 
                 val extractor = TwitchExtractor(httpClient = client)
+                extractorRef = extractor
 
                 // 1) Populate Gen 1 (Page 1 + Page 2)
                 assertEquals(listOf("gen1_p1"), extractor.getPopularRooms(1).getOrThrow().map { it.roomId })
@@ -1949,12 +1970,14 @@ class TwitchUnitTest {
                     assertEquals(listOf("gen2_p2"), extractor.getPopularRooms(2).getOrThrow().map { it.roomId })
                 }
 
-                // 5) Release overlapped old Page 2 returning hasNextPage=false -> MUST be rejected!
+                // 5) Release overlapped old Page 2 returning hasNextPage=false -> MUST be rejected
+                //    and transparently re-sync to Gen 2's cur_p2_gen2 cursor!
                 releaseOverlappedOldPage2.countDown()
                 assertEquals(
-                    listOf("stale_gen1_p2"),
+                    listOf("gen2_p2"),
                     withTimeout(3_000L) { overlappedOldP2Deferred.await().getOrThrow() }.map { it.roomId }
                 )
+                assertEquals(if (fetchNewPage2BeforeReleasingOld) 2 else 1, gen2Page2Calls.get())
 
                 assertTrue(
                     "Overlapped old Page 2 must NOT poison Gen 2 with END_SENTINEL (fetchNewPage2=$fetchNewPage2BeforeReleasingOld)",
@@ -1998,9 +2021,11 @@ class TwitchUnitTest {
             """.trimIndent()
 
             val page2Calls = AtomicInteger(0)
+            val cursorBCalls = AtomicInteger(0)
             val pausedPage3Entered = CountDownLatch(1)
             val releasePausedPage3 = CountDownLatch(1)
             val page4CursorSeen = CompletableDeferred<String>()
+            var extractorRef: TwitchExtractor? = null
 
             val client = OkHttpClient.Builder()
                 .addInterceptor(Interceptor { chain ->
@@ -2032,6 +2057,12 @@ class TwitchUnitTest {
                             jsonResponse(req, streamPageJson("stale_p3_a", "cur_end_a", hasNextPage = false))
                         }
                         "cursor_B" -> {
+                            cursorBCalls.incrementAndGet()
+                            // Verify BEFORE retry returns that stale cursor_A NEVER wrote END_SENTINEL!
+                            assertTrue(
+                                "Stale Page 3 using superseded cursor_A must NOT poison Page 4 before drift retry",
+                                extractorRef!!.supportsPopularPage(4)
+                            )
                             jsonResponse(req, streamPageJson("fresh_p3_b", "cur_p4_b", hasNextPage = true))
                         }
                         "cur_p4_b" -> {
@@ -2044,6 +2075,7 @@ class TwitchUnitTest {
                 .build()
 
             val extractor = TwitchExtractor(httpClient = client)
+            extractorRef = extractor
 
             // 1) Page 1 -> cur_p2, Page 2 (1st run) -> cursor_A
             assertEquals(listOf("p1"), extractor.getPopularRooms(1).getOrThrow().map { it.roomId })
@@ -2056,12 +2088,14 @@ class TwitchUnitTest {
             // 3) Same-generation Page 2 re-runs and updates Page 3's cursor from cursor_A to cursor_B!
             assertEquals(listOf("p2_second"), extractor.getPopularRooms(2).getOrThrow().map { it.roomId })
 
-            // 4) Release paused old Page 3 returning hasNextPage=false -> MUST be rejected (entryCursor A != B)!
+            // 4) Release paused old Page 3 returning hasNextPage=false -> MUST be rejected (entryCursor A != B)
+            //    and transparently re-sync to cursor_B!
             releasePausedPage3.countDown()
             assertEquals(
-                listOf("stale_p3_a"),
+                listOf("fresh_p3_b"),
                 withTimeout(3_000L) { pausedPage3Deferred.await().getOrThrow() }.map { it.roomId }
             )
+            assertEquals(1, cursorBCalls.get())
 
             // Page 4 must remain supported (NOT poisoned with END_SENTINEL by stale Page 3!)
             assertTrue(
@@ -2327,6 +2361,11 @@ class TwitchUnitTest {
                 listOf("r1", "r5"),
                 pausedPage3Rooms
             )
+            assertEquals(
+                "Same-cursor Page 2 member change must NOT issue any extra network retry",
+                1,
+                page3Calls.get()
+            )
 
             // Paused stale Page 3 (hasNextPage=false) must NOT have poisoned supportsPopularPage(4) with END_SENTINEL!
             assertTrue(
@@ -2341,6 +2380,7 @@ class TwitchUnitTest {
 
             // 2) Same invariant when Page 1 changes members [r1, r2] -> [r3, r4] with the SAME end cursor C1 while Page 2 is paused!
             val p1Calls = AtomicInteger(0)
+            val p2Calls = AtomicInteger(0)
             val p2Entered = CountDownLatch(1)
             val releaseP2 = CountDownLatch(1)
             val clientP1SameCursor = OkHttpClient.Builder()
@@ -2359,6 +2399,7 @@ class TwitchUnitTest {
                             }
                         }
                         "C1" -> {
+                            p2Calls.incrementAndGet()
                             p2Entered.countDown()
                             assertTrue(releaseP2.await(5, TimeUnit.SECONDS))
                             jsonResponse(req, multiRoomPageJson(listOf("r1", "r3", "r5"), endCursor = "C2", hasNextPage = false))
@@ -2378,7 +2419,526 @@ class TwitchUnitTest {
                 listOf("r1", "r5"),
                 withTimeout(3_000L) { pausedP2.await().getOrThrow() }.map { it.roomId }
             )
+            assertEquals(
+                "Same-cursor Page 1 member change must NOT issue any extra network retry",
+                1,
+                p2Calls.get()
+            )
             assertTrue("Stale Page 2 must not poison supportsPopularPage(3)", p1Extractor.supportsPopularPage(3))
+        }
+
+    @Test
+    fun sameGenerationEntryCursorDriftRetriesWithNewCursorAndHandlesEndSentinelWithoutMismatchedDedup() =
+        runBlocking {
+            fun multiRoomPageJson(logins: List<String>, endCursor: String, hasNextPage: Boolean): String {
+                val edgesJson = logins.mapIndexed { idx, login ->
+                    val edgeCursor = if (idx == logins.lastIndex) endCursor else "mid_${login}_$idx"
+                    """
+                    {
+                      "cursor": "$edgeCursor",
+                      "node": {
+                        "id": "id_$login",
+                        "title": "Stream $login",
+                        "type": "live",
+                        "viewersCount": ${2000 - idx * 10},
+                        "previewImageURL": "https://static-cdn.jtvnw.net/$login.jpg",
+                        "broadcaster": { "id": "b_$login", "login": "$login", "displayName": "$login", "profileImageURL": "" },
+                        "game": { "id": "1", "slug": "just-chatting", "name": "Just Chatting", "displayName": "Just Chatting" }
+                      }
+                    }
+                    """.trimIndent()
+                }.joinToString(",")
+                return """
+                    {
+                      "data": {
+                        "streams": {
+                          "pageInfo": { "hasNextPage": $hasNextPage },
+                          "edges": [$edgesJson]
+                        }
+                      }
+                    }
+                """.trimIndent()
+            }
+
+            // 1) Exact Codex Round 8 #17A Repro:
+            //    Page 2 starts as [A] / C2 (Gen 1).
+            //    Page 3 starts with C2 (previousPageLogins={A}) and pauses mid-flight; its response is [B, C], hasNextPage=false.
+            //    Page 2 updates in the SAME generation to [B] / C2'.
+            //    Release paused Page 3 -> MUST NOT commit stale END_SENTINEL, MUST NOT dedup [B, C] against [B] -> [C],
+            //    MUST transparently retry with C2' returning [B, D, E] deduped against [B] -> [D, E],
+            //    and keep supportsPopularPage(4) == true!
+            val page2Calls = AtomicInteger(0)
+            val c2PrimeCalls = AtomicInteger(0)
+            val pausedPage3Entered = CountDownLatch(1)
+            val releasePausedPage3 = CountDownLatch(1)
+            val page4CursorSeen = CompletableDeferred<String>()
+            var extractorRef: TwitchExtractor? = null
+
+            val client = OkHttpClient.Builder()
+                .addInterceptor(Interceptor { chain ->
+                    val req = chain.request()
+                    val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                    val afterElem = vars["after"]
+                    val afterCursor =
+                        if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+
+                    when (afterCursor) {
+                        null -> jsonResponse(req, multiRoomPageJson(listOf("p1"), endCursor = "C1", hasNextPage = true))
+                        "C1" -> {
+                            if (page2Calls.incrementAndGet() == 1) {
+                                jsonResponse(req, multiRoomPageJson(listOf("room_a"), endCursor = "C2", hasNextPage = true))
+                            } else {
+                                jsonResponse(req, multiRoomPageJson(listOf("room_b"), endCursor = "C2_prime", hasNextPage = true))
+                            }
+                        }
+                        "C2" -> {
+                            pausedPage3Entered.countDown()
+                            assertTrue("Timed out waiting to release paused Page 3", releasePausedPage3.await(5, TimeUnit.SECONDS))
+                            jsonResponse(req, multiRoomPageJson(listOf("room_b", "room_c"), endCursor = "C3_stale", hasNextPage = false))
+                        }
+                        "C2_prime" -> {
+                            c2PrimeCalls.incrementAndGet()
+                            // Prove BEFORE C2_prime commits that stale C2's hasNextPage=false NEVER wrote END_SENTINEL!
+                            assertTrue(
+                                "Stale C2 response with hasNextPage=false must NOT poison supportsPopularPage(4)",
+                                extractorRef!!.supportsPopularPage(4)
+                            )
+                            jsonResponse(
+                                req,
+                                multiRoomPageJson(listOf("room_b", "room_d", "room_e"), endCursor = "C3_prime", hasNextPage = true)
+                            )
+                        }
+                        "C3_prime" -> {
+                            page4CursorSeen.complete(afterCursor)
+                            jsonResponse(req, multiRoomPageJson(listOf("room_f"), endCursor = "C4_prime", hasNextPage = true))
+                        }
+                        else -> error("Unexpected cursor: $afterCursor")
+                    }
+                })
+                .build()
+
+            val extractor = TwitchExtractor(httpClient = client)
+            extractorRef = extractor
+
+            assertEquals(listOf("p1"), extractor.getPopularRooms(1).getOrThrow().map { it.roomId })
+            assertEquals(listOf("room_a"), extractor.getPopularRooms(2).getOrThrow().map { it.roomId })
+
+            val pausedPage3Deferred = async(Dispatchers.IO) { extractor.getPopularRooms(3) }
+            assertTrue("Paused Page 3 never reached network", pausedPage3Entered.await(3, TimeUnit.SECONDS))
+
+            // Same-generation Page 2 updates [room_a]/C2 -> [room_b]/C2_prime
+            assertEquals(listOf("room_b"), extractor.getPopularRooms(2).getOrThrow().map { it.roomId })
+
+            // Release paused Page 3 (C2) -> must retry with C2_prime and dedup [room_b, room_d, room_e] against [room_b] -> [room_d, room_e]
+            releasePausedPage3.countDown()
+            val page3Rooms = withTimeout(3_000L) { pausedPage3Deferred.await().getOrThrow() }.map { it.roomId }
+            assertEquals(
+                "Paused Page 3 must retry using C2_prime and return [room_d, room_e] instead of corrupted [room_c]",
+                listOf("room_d", "room_e"),
+                page3Rooms
+            )
+            assertEquals(1, c2PrimeCalls.get())
+            assertTrue("supportsPopularPage(4) must remain true after C2_prime retry", extractor.supportsPopularPage(4))
+            assertEquals(listOf("room_f"), extractor.getPopularRooms(4).getOrThrow().map { it.roomId })
+            assertEquals("C3_prime", withTimeout(2_000L) { page4CursorSeen.await() })
+
+            // 2) Sub-case: Page 2 updates [room_a]/C2 -> [room_b]/hasNextPage=false (END_SENTINEL) while Page 3 (C2) is paused.
+            //    Paused Page 3 sees ReachedEnd on retry and returns emptyList() (NEVER stale [room_b, room_c] or [room_c])!
+            val endPage2Calls = AtomicInteger(0)
+            val endPage3Calls = AtomicInteger(0)
+            val endPausedP3Entered = CountDownLatch(1)
+            val releaseEndPausedP3 = CountDownLatch(1)
+
+            val endClient = OkHttpClient.Builder()
+                .addInterceptor(Interceptor { chain ->
+                    val req = chain.request()
+                    val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                    val afterElem = vars["after"]
+                    val afterCursor =
+                        if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+
+                    when (afterCursor) {
+                        null -> jsonResponse(req, multiRoomPageJson(listOf("p1"), endCursor = "C1", hasNextPage = true))
+                        "C1" -> {
+                            if (endPage2Calls.incrementAndGet() == 1) {
+                                jsonResponse(req, multiRoomPageJson(listOf("room_a"), endCursor = "C2", hasNextPage = true))
+                            } else {
+                                jsonResponse(req, multiRoomPageJson(listOf("room_b"), endCursor = "C2_end", hasNextPage = false))
+                            }
+                        }
+                        "C2" -> {
+                            endPage3Calls.incrementAndGet()
+                            endPausedP3Entered.countDown()
+                            assertTrue(releaseEndPausedP3.await(5, TimeUnit.SECONDS))
+                            jsonResponse(req, multiRoomPageJson(listOf("room_b", "room_c"), endCursor = "C3_stale", hasNextPage = true))
+                        }
+                        else -> error("Unexpected cursor in END_SENTINEL sub-case: $afterCursor")
+                    }
+                })
+                .build()
+
+            val endExtractor = TwitchExtractor(httpClient = endClient)
+            assertEquals(listOf("p1"), endExtractor.getPopularRooms(1).getOrThrow().map { it.roomId })
+            assertEquals(listOf("room_a"), endExtractor.getPopularRooms(2).getOrThrow().map { it.roomId })
+
+            val endPausedP3 = async(Dispatchers.IO) { endExtractor.getPopularRooms(3) }
+            assertTrue(endPausedP3Entered.await(3, TimeUnit.SECONDS))
+
+            // Page 2 ends the feed with hasNextPage=false -> writes END_SENTINEL for Page 3
+            assertEquals(listOf("room_b"), endExtractor.getPopularRooms(2).getOrThrow().map { it.roomId })
+            assertFalse(endExtractor.supportsPopularPage(3))
+
+            releaseEndPausedP3.countDown()
+            val endPage3Rooms = withTimeout(3_000L) { endPausedP3.await().getOrThrow() }
+            assertTrue(
+                "Paused Page 3 must see ReachedEnd on retry and return emptyList() instead of stale [room_b, room_c] or [room_c]",
+                endPage3Rooms.isEmpty()
+            )
+            assertEquals(1, endPage3Calls.get())
+            assertFalse(endExtractor.supportsPopularPage(3))
+            assertFalse(endExtractor.supportsPopularPage(4))
+        }
+
+    @Test
+    fun continuousEntryCursorDriftExhaustsRetryBudgetWithIoExceptionAndColdWalkDriftRetriesCleanly() =
+        runBlocking {
+            fun multiRoomPageJson(logins: List<String>, endCursor: String, hasNextPage: Boolean): String {
+                val edgesJson = logins.mapIndexed { idx, login ->
+                    val edgeCursor = if (idx == logins.lastIndex) endCursor else "mid_${login}_$idx"
+                    """
+                    {
+                      "cursor": "$edgeCursor",
+                      "node": {
+                        "id": "id_$login",
+                        "title": "Stream $login",
+                        "type": "live",
+                        "viewersCount": ${2000 - idx * 10},
+                        "previewImageURL": "https://static-cdn.jtvnw.net/$login.jpg",
+                        "broadcaster": { "id": "b_$login", "login": "$login", "displayName": "$login", "profileImageURL": "" },
+                        "game": { "id": "1", "slug": "just-chatting", "name": "Just Chatting", "displayName": "Just Chatting" }
+                      }
+                    }
+                    """.trimIndent()
+                }.joinToString(",")
+                return """
+                    {
+                      "data": {
+                        "streams": {
+                          "pageInfo": { "hasNextPage": $hasNextPage },
+                          "edges": [$edgesJson]
+                        }
+                      }
+                    }
+                """.trimIndent()
+            }
+
+            // 1) Continuous cursor drift across all 3 attempts (initial + MAX_CURSOR_DRIFT_RETRIES = 2) ->
+            //    MUST return Result.failure(IOException) and NEVER silently return corrupted [c_stale]!
+            val page2Gen = AtomicInteger(0)
+            val attemptEntered = Array(3) { CountDownLatch(1) }
+            val attemptRelease = Array(3) { CountDownLatch(1) }
+            val observedPage3Cursors = CopyOnWriteArrayList<String>()
+
+            val driftClient = OkHttpClient.Builder()
+                .addInterceptor(Interceptor { chain ->
+                    val req = chain.request()
+                    val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                    val afterElem = vars["after"]
+                    val afterCursor =
+                        if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+
+                    when (afterCursor) {
+                        null -> jsonResponse(req, multiRoomPageJson(listOf("p1"), endCursor = "C1", hasNextPage = true))
+                        "C1" -> {
+                            val idx = page2Gen.getAndIncrement()
+                            jsonResponse(req, multiRoomPageJson(listOf("room_a_$idx"), endCursor = "C2_$idx", hasNextPage = true))
+                        }
+                        "C2_0", "C2_1", "C2_2" -> {
+                            val attemptIdx = afterCursor.substringAfter("C2_").toInt()
+                            observedPage3Cursors.add(afterCursor)
+                            attemptEntered[attemptIdx].countDown()
+                            assertTrue(
+                                "Timed out waiting to release drift attempt $attemptIdx",
+                                attemptRelease[attemptIdx].await(5, TimeUnit.SECONDS)
+                            )
+                            jsonResponse(
+                                req,
+                                multiRoomPageJson(listOf("room_a_${attemptIdx + 1}", "c_stale"), endCursor = "C3_stale", hasNextPage = false)
+                            )
+                        }
+                        else -> error("Unexpected cursor during continuous drift test: $afterCursor")
+                    }
+                })
+                .build()
+
+            val driftExtractor = TwitchExtractor(httpClient = driftClient)
+            assertEquals(listOf("p1"), driftExtractor.getPopularRooms(1).getOrThrow().map { it.roomId })
+            assertEquals(listOf("room_a_0"), driftExtractor.getPopularRooms(2).getOrThrow().map { it.roomId })
+
+            val driftingPage3 = async(Dispatchers.IO) { driftExtractor.getPopularRooms(3) }
+            for (attemptIdx in 0..2) {
+                assertTrue("Drift attempt $attemptIdx never started", attemptEntered[attemptIdx].await(3, TimeUnit.SECONDS))
+                // Drift Page 2's cursor C2_attemptIdx -> C2_(attemptIdx+1) while Page 3 is in flight!
+                assertEquals(listOf("room_a_${attemptIdx + 1}"), driftExtractor.getPopularRooms(2).getOrThrow().map { it.roomId })
+                attemptRelease[attemptIdx].countDown()
+            }
+
+            val driftResult = withTimeout(3_000L) { driftingPage3.await() }
+            assertTrue(
+                "Continuous drift past retry budget must fail with IOException instead of returning corrupted rooms",
+                driftResult.exceptionOrNull() is IOException
+            )
+            assertEquals(listOf("C2_0", "C2_1", "C2_2"), observedPage3Cursors.toList())
+            assertTrue("Drifted stale responses must never poison supportsPopularPage(4)", driftExtractor.supportsPopularPage(4))
+
+            // 2) ColdWalk step drift: Page 4 walk starts at Page 3 (C2), pauses while Page 2 updates to [room_b]/C2_prime,
+            //    then restarts cleanly from C2_prime -> C3_prime -> returns Page 4 [room_g]!
+            val walkPage2Calls = AtomicInteger(0)
+            val walkStep3Entered = CountDownLatch(1)
+            val releaseWalkStep3 = CountDownLatch(1)
+
+            val walkClient = OkHttpClient.Builder()
+                .addInterceptor(Interceptor { chain ->
+                    val req = chain.request()
+                    val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                    val afterElem = vars["after"]
+                    val afterCursor =
+                        if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+
+                    when (afterCursor) {
+                        null -> jsonResponse(req, multiRoomPageJson(listOf("p1"), endCursor = "C1", hasNextPage = true))
+                        "C1" -> {
+                            if (walkPage2Calls.incrementAndGet() == 1) {
+                                jsonResponse(req, multiRoomPageJson(listOf("room_a"), endCursor = "C2", hasNextPage = true))
+                            } else {
+                                jsonResponse(req, multiRoomPageJson(listOf("room_b"), endCursor = "C2_prime", hasNextPage = true))
+                            }
+                        }
+                        "C2" -> {
+                            walkStep3Entered.countDown()
+                            assertTrue(releaseWalkStep3.await(5, TimeUnit.SECONDS))
+                            jsonResponse(req, multiRoomPageJson(listOf("room_b", "room_c"), endCursor = "C3_stale", hasNextPage = false))
+                        }
+                        "C2_prime" -> {
+                            jsonResponse(req, multiRoomPageJson(listOf("room_b", "room_d"), endCursor = "C3_prime", hasNextPage = true))
+                        }
+                        "C3_prime" -> {
+                            jsonResponse(req, multiRoomPageJson(listOf("room_d", "room_g"), endCursor = "C4_prime", hasNextPage = true))
+                        }
+                        else -> error("Unexpected cursor in ColdWalk drift test: $afterCursor")
+                    }
+                })
+                .build()
+
+            val walkExtractor = TwitchExtractor(httpClient = walkClient)
+            assertEquals(listOf("p1"), walkExtractor.getPopularRooms(1).getOrThrow().map { it.roomId })
+            assertEquals(listOf("room_a"), walkExtractor.getPopularRooms(2).getOrThrow().map { it.roomId })
+
+            val coldWalkPage4 = async(Dispatchers.IO) { walkExtractor.getPopularRooms(4) }
+            assertTrue("ColdWalk step 3 never reached network", walkStep3Entered.await(3, TimeUnit.SECONDS))
+
+            // Update Page 2 to [room_b]/C2_prime while ColdWalk step 3 is paused on C2
+            assertEquals(listOf("room_b"), walkExtractor.getPopularRooms(2).getOrThrow().map { it.roomId })
+            releaseWalkStep3.countDown()
+
+            val page4Rooms = withTimeout(3_000L) { coldWalkPage4.await().getOrThrow() }.map { it.roomId }
+            assertEquals(
+                "ColdWalk must retry cleanly from C2_prime -> C3_prime and return fresh Page 4 [room_g]",
+                listOf("room_g"),
+                page4Rooms
+            )
+            assertTrue(walkExtractor.supportsPopularPage(5))
+        }
+
+    @Test
+    fun coldStartDirectPage3WalksPastDedupEmptyIntermediatePageWithHasNextPageTrueForPopularAndCategory() =
+        runBlocking {
+            fun popularPageJson(logins: List<String>, endCursor: String, hasNextPage: Boolean): String {
+                val edgesJson = logins.mapIndexed { idx, login ->
+                    val edgeCursor = if (idx == logins.lastIndex) endCursor else "mid_${login}_$idx"
+                    """
+                    {
+                      "cursor": "$edgeCursor",
+                      "node": {
+                        "id": "id_$login",
+                        "title": "Stream $login",
+                        "type": "live",
+                        "viewersCount": ${2000 - idx * 10},
+                        "previewImageURL": "https://static-cdn.jtvnw.net/$login.jpg",
+                        "broadcaster": { "id": "b_$login", "login": "$login", "displayName": "$login", "profileImageURL": "" },
+                        "game": { "id": "1", "slug": "just-chatting", "name": "Just Chatting", "displayName": "Just Chatting" }
+                      }
+                    }
+                    """.trimIndent()
+                }.joinToString(",")
+                return """
+                    {
+                      "data": {
+                        "streams": {
+                          "pageInfo": { "hasNextPage": $hasNextPage },
+                          "edges": [$edgesJson]
+                        }
+                      }
+                    }
+                """.trimIndent()
+            }
+
+            fun categoryPageJson(slug: String, logins: List<String>, endCursor: String, hasNextPage: Boolean): String {
+                val edgesJson = logins.mapIndexed { idx, login ->
+                    val edgeCursor = if (idx == logins.lastIndex) endCursor else "mid_${login}_$idx"
+                    """
+                    {
+                      "cursor": "$edgeCursor",
+                      "node": {
+                        "id": "id_$login",
+                        "title": "Stream $login",
+                        "type": "live",
+                        "viewersCount": ${2000 - idx * 10},
+                        "previewImageURL": "https://static-cdn.jtvnw.net/$login.jpg",
+                        "broadcaster": { "id": "b_$login", "login": "$login", "displayName": "$login", "profileImageURL": "" },
+                        "game": { "id": "g_$slug", "slug": "$slug", "name": "$slug", "displayName": "$slug" }
+                      }
+                    }
+                    """.trimIndent()
+                }.joinToString(",")
+                return """
+                    {
+                      "data": {
+                        "game": {
+                          "id": "g_$slug",
+                          "slug": "$slug",
+                          "name": "$slug",
+                          "displayName": "$slug",
+                          "streams": {
+                            "pageInfo": { "hasNextPage": $hasNextPage },
+                            "edges": [$edgesJson]
+                          }
+                        }
+                      }
+                    }
+                """.trimIndent()
+            }
+
+            // 1) Exact Codex Round 8 #17B Repro — Popular streams cold-start direct Page 3:
+            //    Page 1: [same_streamer] (C1, hasNextPage=true)
+            //    Page 2: [same_streamer] (C2, hasNextPage=true -> dedups to emptyList()!)
+            //    Page 3: [page3_streamer] (C3, hasNextPage=true)
+            //    FIRST cold call to getPopularRooms(3) MUST issue all 3 page requests and return [page3_streamer]!
+            val popCursors = CopyOnWriteArrayList<String>()
+            val popClient = OkHttpClient.Builder()
+                .addInterceptor(Interceptor { chain ->
+                    val req = chain.request()
+                    val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                    val afterElem = vars["after"]
+                    val afterCursor =
+                        if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                    popCursors.add(afterCursor ?: "<null>")
+                    when (afterCursor) {
+                        null -> jsonResponse(req, popularPageJson(listOf("same_streamer"), endCursor = "C1", hasNextPage = true))
+                        "C1" -> jsonResponse(req, popularPageJson(listOf("same_streamer"), endCursor = "C2", hasNextPage = true))
+                        "C2" -> jsonResponse(req, popularPageJson(listOf("page3_streamer"), endCursor = "C3", hasNextPage = true))
+                        else -> error("Unexpected popular cursor: $afterCursor")
+                    }
+                })
+                .build()
+
+            val popExtractor = TwitchExtractor(httpClient = popClient)
+            val popPage3 = popExtractor.getPopularRooms(3).getOrThrow()
+            assertEquals(
+                "Cold-start getPopularRooms(3) must walk past dedup-empty Page 2 when hasNextPage=true and cursor advances",
+                listOf("page3_streamer"),
+                popPage3.map { it.roomId }
+            )
+            assertEquals(listOf("<null>", "C1", "C2"), popCursors.toList())
+            assertTrue(popExtractor.supportsPopularPage(4))
+
+            // 2) Exact Codex Round 8 #17B Repro — Category streams cold-start direct Page 3:
+            //    Also include same_streamer on Page 3 to verify raw Page 2 pageLogins still dedups Page 3!
+            val catCursors = CopyOnWriteArrayList<String>()
+            val catClient = OkHttpClient.Builder()
+                .addInterceptor(Interceptor { chain ->
+                    val req = chain.request()
+                    val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                    val slug = (vars["slug"] as JsonPrimitive).content
+                    val afterElem = vars["after"]
+                    val afterCursor =
+                        if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                    catCursors.add(afterCursor ?: "<null>")
+                    when (afterCursor) {
+                        null -> jsonResponse(req, categoryPageJson(slug, listOf("same_streamer"), endCursor = "C1", hasNextPage = true))
+                        "C1" -> jsonResponse(req, categoryPageJson(slug, listOf("same_streamer"), endCursor = "C2", hasNextPage = true))
+                        "C2" -> jsonResponse(
+                            req,
+                            categoryPageJson(slug, listOf("same_streamer", "cat_page3_streamer"), endCursor = "C3", hasNextPage = true)
+                        )
+                        else -> error("Unexpected category cursor: $afterCursor")
+                    }
+                })
+                .build()
+
+            val catExtractor = TwitchExtractor(httpClient = catClient)
+            val category = LiveCategory(
+                platform = Platform.TWITCH,
+                id = "valorant",
+                parentId = "twitch_top",
+                name = "VALORANT",
+                parentName = "热门品类"
+            )
+            val catPage3 = catExtractor.getCategoryRooms(category, 3).getOrThrow()
+            assertEquals(
+                "Cold-start getCategoryRooms(cat, 3) must walk past dedup-empty Page 2 and still dedup Page 3 against raw Page 2 logins",
+                listOf("cat_page3_streamer"),
+                catPage3.map { it.roomId }
+            )
+            assertEquals(listOf("<null>", "C1", "C2"), catCursors.toList())
+
+            // 3) Negative control: cold-start getPopularRooms(3) where Page 2 returns [same_streamer] with hasNextPage=false ->
+            //    MUST stop after Page 2 (only 2 requests) and return emptyList()!
+            val endCursors = CopyOnWriteArrayList<String>()
+            val endClient = OkHttpClient.Builder()
+                .addInterceptor(Interceptor { chain ->
+                    val req = chain.request()
+                    val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                    val afterElem = vars["after"]
+                    val afterCursor =
+                        if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                    endCursors.add(afterCursor ?: "<null>")
+                    when (afterCursor) {
+                        null -> jsonResponse(req, popularPageJson(listOf("same_streamer"), endCursor = "C1", hasNextPage = true))
+                        "C1" -> jsonResponse(req, popularPageJson(listOf("same_streamer"), endCursor = "C2", hasNextPage = false))
+                        else -> error("Must not request Page 3 after Page 2 hasNextPage=false (cursor=$afterCursor)")
+                    }
+                })
+                .build()
+
+            val endExtractor = TwitchExtractor(httpClient = endClient)
+            val endPage3 = endExtractor.getPopularRooms(3).getOrThrow()
+            assertTrue("Cold-start walk must stop and return emptyList() when Page 2 has hasNextPage=false", endPage3.isEmpty())
+            assertEquals(listOf("<null>", "C1"), endCursors.toList())
+            assertFalse(endExtractor.supportsPopularPage(3))
+
+            // 4) Negative control: non-progressing identical cursor (C1 -> C1) stops after Page 2!
+            val stuckCursors = CopyOnWriteArrayList<String>()
+            val stuckClient = OkHttpClient.Builder()
+                .addInterceptor(Interceptor { chain ->
+                    val req = chain.request()
+                    val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                    val afterElem = vars["after"]
+                    val afterCursor =
+                        if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                    stuckCursors.add(afterCursor ?: "<null>")
+                    when (afterCursor) {
+                        null -> jsonResponse(req, popularPageJson(listOf("same_streamer"), endCursor = "C1", hasNextPage = true))
+                        "C1" -> jsonResponse(req, popularPageJson(listOf("same_streamer"), endCursor = "C1", hasNextPage = true))
+                        else -> error("Unexpected cursor in stuck cursor control: $afterCursor")
+                    }
+                })
+                .build()
+
+            val stuckExtractor = TwitchExtractor(httpClient = stuckClient)
+            val stuckPage3 = stuckExtractor.getPopularRooms(3).getOrThrow()
+            assertTrue("Cold-start walk must stop on non-progressing identical cursor", stuckPage3.isEmpty())
+            assertEquals(listOf("<null>", "C1"), stuckCursors.toList())
         }
 
     // -------------------------------------------------------------------------

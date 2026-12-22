@@ -679,7 +679,9 @@ class TwitchExtractor(
         val rooms: List<LiveRoom>,
         val pageLogins: Set<String>,
         val nextCursor: String?,
-        val committedGeneration: Long?
+        val committedGeneration: Long?,
+        val reachedExplicitEnd: Boolean = false,
+        val entryCursorDrifted: Boolean = false
     )
 
     private suspend fun fetchPaginatedStreams(
@@ -687,69 +689,74 @@ class TwitchExtractor(
         cursorCacheKeySlug: String?,
         fetchConnection: suspend (afterCursor: String?) -> StreamConnectionResponse
     ): List<LiveRoom> {
-        val context = synchronized(cacheLock) {
-            cursorCacheFor(cursorCacheKeySlug).acquirePageFetchContext(targetPage)
-        }
-        return when (context) {
-            is PageFetchContext.ReachedEnd,
-            is PageFetchContext.Unreachable -> emptyList()
-            is PageFetchContext.FirstPage -> {
-                executeStreamPageFetch(
-                    page = 1,
-                    token = context.token,
-                    afterCursor = null,
-                    previousPageLogins = emptySet(),
-                    cursorCacheKeySlug = cursorCacheKeySlug,
-                    fetchConnection = fetchConnection
-                ).rooms
+        for (attempt in 0..MAX_CURSOR_DRIFT_RETRIES) {
+            val context = synchronized(cacheLock) {
+                cursorCacheFor(cursorCacheKeySlug).acquirePageFetchContext(targetPage)
             }
-            is PageFetchContext.CachedPage -> {
-                executeStreamPageFetch(
-                    page = targetPage,
-                    token = context.token,
-                    afterCursor = context.afterCursor,
-                    previousPageLogins = context.previousPageLogins,
-                    cursorCacheKeySlug = cursorCacheKeySlug,
-                    fetchConnection = fetchConnection
-                ).rooms
-            }
-            is PageFetchContext.ColdWalk -> {
-                val walkCacheInstanceId = context.startToken.cacheInstanceId
-                var walkGeneration = context.generation
-                var curPage = context.startWalkPage
-                var curAfterCursor = context.startAfterCursor
-                var curPrevLogins = context.startPreviousLogins
-                var curToken = context.startToken
-
-                while (curPage < targetPage) {
-                    val stepResult = executeStreamPageFetch(
-                        page = curPage,
-                        token = curToken,
-                        afterCursor = curAfterCursor,
-                        previousPageLogins = curPrevLogins,
+            when (context) {
+                is PageFetchContext.ReachedEnd,
+                is PageFetchContext.Unreachable -> return emptyList()
+                is PageFetchContext.FirstPage -> {
+                    return executeStreamPageFetch(
+                        page = 1,
+                        token = context.token,
+                        afterCursor = null,
+                        previousPageLogins = emptySet(),
+                        cursorCacheKeySlug = cursorCacheKeySlug,
+                        fetchConnection = fetchConnection
+                    ).rooms
+                }
+                is PageFetchContext.CachedPage -> {
+                    val result = executeStreamPageFetch(
+                        page = targetPage,
+                        token = context.token,
+                        afterCursor = context.afterCursor,
+                        previousPageLogins = context.previousPageLogins,
                         cursorCacheKeySlug = cursorCacheKeySlug,
                         fetchConnection = fetchConnection
                     )
-                    if (curPage == 1 && stepResult.committedGeneration != null) {
-                        walkGeneration = stepResult.committedGeneration
+                    if (result.entryCursorDrifted) {
+                        if (attempt < MAX_CURSOR_DRIFT_RETRIES) continue
+                        throw IOException("Twitch 分页游标已变更，请重试")
                     }
-                    if (stepResult.rooms.isEmpty() || stepResult.nextCursor == null) {
-                        return emptyList()
-                    }
-                    curPage++
-                    curAfterCursor = stepResult.nextCursor
-                    curPrevLogins = stepResult.pageLogins
-                    curToken = if (stepResult.committedGeneration == null) {
-                        PageFetchToken(
-                            cacheInstanceId = walkCacheInstanceId,
-                            generation = walkGeneration,
+                    return result.rooms
+                }
+                is PageFetchContext.ColdWalk -> {
+                    val walkCacheInstanceId = context.startToken.cacheInstanceId
+                    var walkGeneration = context.generation
+                    var curPage = context.startWalkPage
+                    var curAfterCursor = context.startAfterCursor
+                    var curPrevLogins = context.startPreviousLogins
+                    var curToken = context.startToken
+                    var driftedDuringWalk = false
+
+                    while (curPage < targetPage) {
+                        val stepResult = executeStreamPageFetch(
                             page = curPage,
-                            requestSeq = BoundedPageCursorCache.INVALID_REQUEST_SEQ,
-                            entryCursor = curAfterCursor,
-                            upstreamMembersRevision = BoundedPageCursorCache.INVALID_MEMBERS_REVISION
+                            token = curToken,
+                            afterCursor = curAfterCursor,
+                            previousPageLogins = curPrevLogins,
+                            cursorCacheKeySlug = cursorCacheKeySlug,
+                            fetchConnection = fetchConnection
                         )
-                    } else {
-                        synchronized(cacheLock) {
+                        if (stepResult.entryCursorDrifted) {
+                            driftedDuringWalk = true
+                            break
+                        }
+                        if (curPage == 1 && stepResult.committedGeneration != null) {
+                            walkGeneration = stepResult.committedGeneration
+                        }
+                        val nextCursor = stepResult.nextCursor
+                        if (nextCursor == null ||
+                            stepResult.reachedExplicitEnd ||
+                            (curAfterCursor != null && nextCursor == curAfterCursor)
+                        ) {
+                            return emptyList()
+                        }
+                        curPage++
+                        curAfterCursor = nextCursor
+                        curPrevLogins = stepResult.pageLogins
+                        val (nextToken, preStepDrifted) = synchronized(cacheLock) {
                             val tracker = existingCursorCacheFor(cursorCacheKeySlug)
                             if (tracker == null || tracker.instanceId != walkCacheInstanceId) {
                                 PageFetchToken(
@@ -757,31 +764,59 @@ class TwitchExtractor(
                                     generation = walkGeneration,
                                     page = curPage,
                                     requestSeq = BoundedPageCursorCache.INVALID_REQUEST_SEQ,
-                                    entryCursor = curAfterCursor,
+                                    entryCursor = nextCursor,
                                     upstreamMembersRevision = BoundedPageCursorCache.INVALID_MEMBERS_REVISION
-                                )
+                                ) to false
                             } else {
-                                tracker.acquireWalkStepToken(
-                                    page = curPage,
-                                    expectedCacheInstanceId = walkCacheInstanceId,
-                                    expectedGeneration = walkGeneration,
-                                    entryCursor = curAfterCursor
-                                )
+                                val candidate = if (stepResult.committedGeneration == null) {
+                                    PageFetchToken(
+                                        cacheInstanceId = walkCacheInstanceId,
+                                        generation = walkGeneration,
+                                        page = curPage,
+                                        requestSeq = BoundedPageCursorCache.INVALID_REQUEST_SEQ,
+                                        entryCursor = nextCursor,
+                                        upstreamMembersRevision = BoundedPageCursorCache.INVALID_MEMBERS_REVISION
+                                    )
+                                } else {
+                                    tracker.acquireWalkStepToken(
+                                        page = curPage,
+                                        expectedCacheInstanceId = walkCacheInstanceId,
+                                        expectedGeneration = walkGeneration,
+                                        entryCursor = nextCursor
+                                    )
+                                }
+                                candidate to tracker.hasEntryCursorDrifted(candidate)
                             }
                         }
+                        if (preStepDrifted) {
+                            driftedDuringWalk = true
+                            break
+                        }
+                        curToken = nextToken
                     }
-                }
 
-                executeStreamPageFetch(
-                    page = targetPage,
-                    token = curToken,
-                    afterCursor = curAfterCursor,
-                    previousPageLogins = curPrevLogins,
-                    cursorCacheKeySlug = cursorCacheKeySlug,
-                    fetchConnection = fetchConnection
-                ).rooms
+                    if (driftedDuringWalk) {
+                        if (attempt < MAX_CURSOR_DRIFT_RETRIES) continue
+                        throw IOException("Twitch 分页游标已变更，请重试")
+                    }
+
+                    val finalResult = executeStreamPageFetch(
+                        page = targetPage,
+                        token = curToken,
+                        afterCursor = curAfterCursor,
+                        previousPageLogins = curPrevLogins,
+                        cursorCacheKeySlug = cursorCacheKeySlug,
+                        fetchConnection = fetchConnection
+                    )
+                    if (finalResult.entryCursorDrifted) {
+                        if (attempt < MAX_CURSOR_DRIFT_RETRIES) continue
+                        throw IOException("Twitch 分页游标已变更，请重试")
+                    }
+                    return finalResult.rooms
+                }
             }
         }
+        throw IOException("Twitch 分页游标已变更，请重试")
     }
 
     private suspend fun executeStreamPageFetch(
@@ -846,10 +881,14 @@ class TwitchExtractor(
             !hasGraphQlErrorAt(response.root, response.pageInfoPaths)
         val nextCursor = if (hasNextPage && lastCursor.isNotEmpty()) lastCursor else null
 
+        var entryCursorDrifted = false
         val (effectivePrevLogins, committedGen) = synchronized(cacheLock) {
             val tracker = existingCursorCacheFor(cursorCacheKeySlug)
             if (tracker == null || tracker.instanceId != token.cacheInstanceId) {
                 previousPageLogins to null
+            } else if (tracker.hasEntryCursorDrifted(token)) {
+                entryCursorDrifted = true
+                emptySet<String>() to null
             } else {
                 val freshPrevLogins = if (page > 1) {
                     tracker.currentPreviousPageLoginsFor(token) ?: previousPageLogins
@@ -867,6 +906,17 @@ class TwitchExtractor(
             }
         }
 
+        if (entryCursorDrifted) {
+            return StreamPageFetchResult(
+                rooms = emptyList(),
+                pageLogins = emptySet(),
+                nextCursor = null,
+                committedGeneration = null,
+                reachedExplicitEnd = false,
+                entryCursorDrifted = true
+            )
+        }
+
         val rooms = if (page > 1 && effectivePrevLogins.isNotEmpty()) {
             rawRooms.filter { it.roomId !in effectivePrevLogins }
         } else {
@@ -877,7 +927,9 @@ class TwitchExtractor(
             rooms = rooms,
             pageLogins = currentPageLogins,
             nextCursor = nextCursor,
-            committedGeneration = committedGen
+            committedGeneration = committedGen,
+            reachedExplicitEnd = reachedExplicitEnd,
+            entryCursorDrifted = false
         )
     }
 
@@ -1578,14 +1630,17 @@ class TwitchExtractor(
         private fun membersRevisionOnPage(page: Int): Long =
             membersByPage[page]?.revision ?: NO_MEMBERS_REVISION
 
+        fun hasEntryCursorDrifted(token: PageFetchToken): Boolean =
+            token.page > 1 &&
+                token.entryCursor != null &&
+                nextCursorByTargetPage[token.page] != token.entryCursor
+
         fun currentPreviousPageLoginsFor(token: PageFetchToken): Set<String>? {
             val prevPage = token.page - 1
             if (prevPage < 1) return null
-            val snapshot = membersByPage[prevPage] ?: return null
-            val sameGeneration = committedGeneration == token.generation
-            val sameEntryCursor =
-                token.entryCursor != null && nextCursorByTargetPage[token.page] == token.entryCursor
-            return if (sameGeneration || sameEntryCursor) snapshot.logins else null
+            val entryCursor = token.entryCursor ?: return null
+            if (nextCursorByTargetPage[token.page] != entryCursor) return null
+            return membersByPage[prevPage]?.logins
         }
 
         fun recordPageResult(
@@ -1733,6 +1788,7 @@ class TwitchExtractor(
         private const val MAX_CACHED_PAGES = 16
         private const val MAX_CACHED_CATEGORY_SLUGS = 8
         private const val MAX_COLD_PAGE_WALK = 5
+        private const val MAX_CURSOR_DRIFT_RETRIES = 2
         private const val MAX_GQL_RESPONSE_BYTES = 2 * 1024 * 1024
         private const val MAX_HLS_PLAYLIST_BYTES = 512 * 1024
 
