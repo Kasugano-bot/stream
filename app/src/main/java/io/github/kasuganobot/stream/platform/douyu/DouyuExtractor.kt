@@ -115,11 +115,17 @@ class DouyuExtractor internal constructor(
             url = url,
             referer = "https://www.douyu.com/"
         )
-        val status = root.intField("error") ?: root.intField("code") ?: 0
+        val status = root.intField("error")
+            ?: root.intField("code")
+            ?: root.intField("status")?.let { if (it == 200) 0 else it }
+            ?: if (root.objectField("data") != null) 0 else throw IOException("Douyu popular rooms missing status/data")
         if (status != 0) {
             throw IOException("Douyu popular rooms error=$status msg=${root.stringField("msg")}")
         }
-        val rl = root.objectField("data")?.arrayField("rl") ?: return@runCatchingCancellable emptyList()
+        val data = root.objectField("data")
+            ?: throw IOException("Douyu popular rooms missing data")
+        val rl = data.arrayField("rl")
+            ?: throw IOException("Douyu popular rooms missing rl array")
         buildList(rl.size) {
             for (elem in rl) {
                 val obj = elem.asObjectOrNull() ?: continue
@@ -228,11 +234,17 @@ class DouyuExtractor internal constructor(
                 url = url,
                 referer = "https://www.douyu.com/"
             )
-            val code = root.intField("code") ?: root.intField("error") ?: 0
+            val code = root.intField("code")
+                ?: root.intField("error")
+                ?: root.intField("status")?.let { if (it == 200) 0 else it }
+                ?: if (root.objectField("data") != null) 0 else throw IOException("Douyu mixList missing status/data")
             if (code != 0) {
                 throw IOException("Douyu mixList failed with code=$code msg=${root.stringField("msg")}")
             }
-            val rl = root.objectField("data")?.arrayField("rl") ?: return@runCatchingCancellable emptyList()
+            val data = root.objectField("data")
+                ?: throw IOException("Douyu mixList missing data")
+            val rl = data.arrayField("rl")
+                ?: throw IOException("Douyu mixList missing rl array")
             buildList(rl.size) {
                 for (elem in rl) {
                     val obj = elem.asObjectOrNull() ?: continue
@@ -281,10 +293,20 @@ class DouyuExtractor internal constructor(
                 )
                 error = root.intField("error") ?: root.intField("code") ?: 0
             }
+            val hasExplicitStatus = root.intField("error") != null || root.intField("code") != null
+            if (!hasExplicitStatus && root.objectField("data") == null) {
+                val statusVal = root.intField("status")
+                throw IOException(
+                    if (statusVal != null) "Douyu searchShow returned status=$statusVal"
+                    else "Douyu searchShow missing status/data"
+                )
+            }
             if (error != 0) {
                 throw IOException("Douyu searchShow failed with error=$error msg=${root.stringField("msg")}")
             }
-            val relateShow = root.objectField("data")?.arrayField("relateShow")
+            val data = root.objectField("data")
+                ?: throw IOException("Douyu searchShow missing data")
+            val relateShow = data.arrayField("relateShow")
                 ?: return@runCatchingCancellable emptyList()
 
             buildList(relateShow.size) {

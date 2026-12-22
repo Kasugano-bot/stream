@@ -182,6 +182,23 @@ interface LivePlatformExtractor {
     suspend fun getRoomDetail(roomId: String): Result<LiveRoom>
 
     /**
+     * Declares whether [getPopularRooms] actively supports fetching [page].
+     * Single-page feeds (or extractors whose pagination is already known to have ended) return
+     * `false` so [LivePlatformRegistry.getAggregatedPopularRooms] does not count a local
+     * short-circuit `Result.success(emptyList())` as a successful response masking other platforms'
+     * failures.
+     */
+    fun supportsPopularPage(page: Int): Boolean = true
+
+    /**
+     * Declares whether [searchRooms] actively supports fetching [page].
+     * Single-page search APIs return `false` for `page > 1` so
+     * [LivePlatformRegistry.searchAllPlatforms] does not count a local short-circuit
+     * `Result.success(emptyList())` as a successful response masking other platforms' failures.
+     */
+    fun supportsSearchPage(page: Int): Boolean = true
+
+    /**
      * Optionally refreshes live status for multiple rooms on this platform in one batched request
      * (e.g. Bilibili `get_status_info_by_uids` or Twitch aliased GraphQL query).
      *
@@ -312,7 +329,10 @@ class LivePlatformRegistry(
         val extractors = all()
         if (extractors.isEmpty()) return@coroutineScope emptyList()
 
-        val outcomes = extractors.map { extractor ->
+        val activeExtractors = extractors.filter { it.supportsPopularPage(page) }
+        if (activeExtractors.isEmpty()) return@coroutineScope emptyList()
+
+        val outcomes = activeExtractors.map { extractor ->
             async {
                 queryPlatformBounded(extractor, "热门直播加载超时") { it.getPopularRooms(page) }
             }
@@ -354,15 +374,22 @@ class LivePlatformRegistry(
     /**
      * Parallel cross-platform search returning unified results bounded by a 6-second per-platform timeout.
      *
-     * Throws [IOException] when registered platforms exist and every single platform fails or times out,
-     * while returning partial results whenever at least one platform succeeds.
+     * Throws [IOException] when participating platforms exist and every participating platform fails or
+     * times out, while returning partial results whenever at least one participating platform succeeds.
      */
     suspend fun searchAllPlatforms(keyword: String, page: Int = 1): Map<Platform, List<LiveRoom>> =
         coroutineScope {
             val extractors = all()
             if (extractors.isEmpty()) return@coroutineScope emptyMap()
 
-            val outcomes = extractors.map { extractor ->
+            val activeExtractors = extractors.filter { it.supportsSearchPage(page) }
+            if (activeExtractors.isEmpty()) {
+                return@coroutineScope extractors.associateTo(LinkedHashMap(extractors.size)) {
+                    it.platform to emptyList()
+                }
+            }
+
+            val outcomes = activeExtractors.map { extractor ->
                 async {
                     queryPlatformBounded(extractor, "搜索请求超时") { it.searchRooms(keyword, page) }
                 }
@@ -370,16 +397,16 @@ class LivePlatformRegistry(
 
             var succeededCount = 0
             var firstFailure: Throwable? = null
-            val resultMap = LinkedHashMap<Platform, List<LiveRoom>>(outcomes.size)
+            val activeResults = HashMap<Platform, List<LiveRoom>>(outcomes.size)
             for (outcome in outcomes) {
                 when (outcome) {
                     is PlatformQueryOutcome.Success -> {
                         succeededCount++
-                        resultMap[outcome.platform] = outcome.rooms
+                        activeResults[outcome.platform] = outcome.rooms
                     }
                     is PlatformQueryOutcome.Failure -> {
                         if (firstFailure == null) firstFailure = outcome.error
-                        resultMap[outcome.platform] = emptyList()
+                        activeResults[outcome.platform] = emptyList()
                     }
                 }
             }
@@ -392,6 +419,10 @@ class LivePlatformRegistry(
                 )
             }
 
+            val resultMap = LinkedHashMap<Platform, List<LiveRoom>>(extractors.size)
+            for (extractor in extractors) {
+                resultMap[extractor.platform] = activeResults[extractor.platform].orEmpty()
+            }
             resultMap
         }
 

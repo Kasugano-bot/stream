@@ -32,6 +32,8 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
 import okio.ByteString.Companion.toByteString
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * On-demand, auto-idling Douyu authenticated write WebSocket (`wsproxy.douyu.com`) danmaku sender.
@@ -108,9 +110,10 @@ internal class DouyuDanmakuSender(
                         }
                     }
                     if (!registered) {
-                        closeActiveSession()
+                        closeSessionIfCurrent(active, "session_closed")
                         return@withLock DanmakuSendResult.NetworkError("斗鱼发言通道已断开，请重试")
                     }
+                    var awaitingUnmatchedAck = false
                     try {
                         val nowMs = clockMs()
                         val packet = DouyuSttCodec.encodePacket(
@@ -128,27 +131,47 @@ internal class DouyuDanmakuSender(
                                     active.pendingChatRes = null
                                 }
                             }
-                            closeActiveSession()
+                            closeSessionIfCurrent(active, "send_enqueue_failed")
                             return@withLock DanmakuSendResult.NetworkError("斗鱼发言通道已断开，请重试")
                         }
+                        awaitingUnmatchedAck = true
                         scheduleIdleClose()
                         val ackOutcome = withTimeoutOrNull(sendAckTimeoutMs) {
                             chatResDeferred.await()
                         }
                         when (ackOutcome) {
-                            null -> DanmakuSendResult.DeliveryUncertain(
-                                "弹幕已发出但等待确认超时，送达状态未知，请勿重复发送"
-                            )
-                            is PendingChatResOutcome.Disconnected -> DanmakuSendResult.DeliveryUncertain(
-                                "弹幕已发出但连接中断，送达状态未知，请勿重复发送"
-                            )
-                            is PendingChatResOutcome.Response -> parseChatRes(ackOutcome.fields, rawCookie)
+                            null -> {
+                                // Douyu STT `chatres` has no client sequence ID; tear down this
+                                // WebSocket immediately so a late `chatres` from this send can
+                                // never be misattributed to a subsequent message on the same socket.
+                                awaitingUnmatchedAck = false
+                                closeSessionIfCurrent(active, "chatres_timeout")
+                                DanmakuSendResult.DeliveryUncertain(
+                                    "弹幕已发出但等待确认超时，送达状态未知，请勿重复发送"
+                                )
+                            }
+                            is PendingChatResOutcome.Disconnected -> {
+                                awaitingUnmatchedAck = false
+                                closeSessionIfCurrent(active, "session_disconnected")
+                                DanmakuSendResult.DeliveryUncertain(
+                                    "弹幕已发出但连接中断，送达状态未知，请勿重复发送"
+                                )
+                            }
+                            is PendingChatResOutcome.Response -> {
+                                awaitingUnmatchedAck = false
+                                parseChatRes(ackOutcome.fields, rawCookie)
+                            }
                         }
                     } finally {
                         synchronized(sessionLock) {
                             if (active.pendingChatRes === chatResDeferred) {
                                 active.pendingChatRes = null
                             }
+                        }
+                        if (awaitingUnmatchedAck) {
+                            // Caller was cancelled before this send's `chatres` arrived; close
+                            // the socket so its late `chatres` cannot match the next send.
+                            closeSessionIfCurrent(active, "chatres_unmatched")
                         }
                     }
                 }
@@ -189,7 +212,8 @@ internal class DouyuDanmakuSender(
 
         val wsUrl = resolveGatewayWsUrl(roomId, rawCookie)
         val loginDeferred = CompletableDeferred<LoginOutcome>()
-        var sessionRef: ActiveWriteSession? = null
+        val closedBeforeAttach = AtomicBoolean(false)
+        val sessionRef = AtomicReference<ActiveWriteSession?>(null)
 
         val request = Request.Builder()
             .url(wsUrl)
@@ -199,6 +223,10 @@ internal class DouyuDanmakuSender(
 
         val listener = object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                val attached = sessionRef.get()
+                if (attached != null && !synchronized(sessionLock) { isSessionActiveLocked(attached, webSocket) }) {
+                    return
+                }
                 val nowSec = clockMs() / 1_000L
                 val loginPacket = DouyuSttCodec.encodePacket(
                     buildAuthenticatedLoginReqStt(
@@ -220,6 +248,10 @@ internal class DouyuDanmakuSender(
                     val map = DouyuSttCodec.parseMap(stt)
                     when (map["type"]) {
                         "loginres" -> {
+                            val attached = sessionRef.get()
+                            if (attached != null && !synchronized(sessionLock) { isSessionActiveLocked(attached, webSocket) }) {
+                                return
+                            }
                             val nowSec = clockMs() / 1_000L
                             val keepLive = DouyuSttCodec.encodePacket(
                                 "type@=keeplive/vbw@=0/cdn@=hs-h5/tick@=$nowSec/kd@=/"
@@ -229,20 +261,45 @@ internal class DouyuDanmakuSender(
                         }
 
                         "pingreq" -> {
+                            val attached = sessionRef.get()
+                            if (attached != null && !synchronized(sessionLock) { isSessionActiveLocked(attached, webSocket) }) {
+                                return
+                            }
                             webSocket.send(DouyuSttCodec.encodePacket("type@=mrkl/").toByteString())
                         }
 
                         "chatres" -> {
-                            val pending = synchronized(sessionLock) { sessionRef?.pendingChatRes }
+                            val pending = synchronized(sessionLock) {
+                                val s = sessionRef.get()
+                                if (isSessionActiveLocked(s, webSocket)) {
+                                    val p = s!!.pendingChatRes
+                                    s.pendingChatRes = null
+                                    p
+                                } else {
+                                    null
+                                }
+                            }
                             pending?.complete(PendingChatResOutcome.Response(map))
                         }
 
                         "error" -> {
                             val errResult = parseErrorPacket(map, rawCookie)
                             if (!loginDeferred.isCompleted) {
-                                loginDeferred.complete(LoginOutcome.Failed(errResult))
+                                val attached = sessionRef.get()
+                                if (attached == null || synchronized(sessionLock) { isSessionActiveLocked(attached, webSocket) }) {
+                                    loginDeferred.complete(LoginOutcome.Failed(errResult))
+                                }
                             } else {
-                                val pending = synchronized(sessionLock) { sessionRef?.pendingChatRes }
+                                val pending = synchronized(sessionLock) {
+                                    val s = sessionRef.get()
+                                    if (isSessionActiveLocked(s, webSocket)) {
+                                        val p = s!!.pendingChatRes
+                                        s.pendingChatRes = null
+                                        p
+                                    } else {
+                                        null
+                                    }
+                                }
                                 pending?.complete(PendingChatResOutcome.Response(map))
                             }
                         }
@@ -256,10 +313,21 @@ internal class DouyuDanmakuSender(
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 val pending = synchronized(sessionLock) {
-                    sessionRef?.isClosed = true
-                    val p = sessionRef?.pendingChatRes
-                    sessionRef?.pendingChatRes = null
-                    p
+                    val s = sessionRef.get()
+                    if (s == null) {
+                        closedBeforeAttach.set(true)
+                        null
+                    } else {
+                        s.isClosed = true
+                        if (activeSession === s && s.webSocket === webSocket) {
+                            activeSession = null
+                            idleCloseJob?.cancel()
+                            idleCloseJob = null
+                        }
+                        val p = s.pendingChatRes
+                        s.pendingChatRes = null
+                        p
+                    }
                 }
                 if (!loginDeferred.isCompleted) {
                     loginDeferred.complete(
@@ -271,10 +339,21 @@ internal class DouyuDanmakuSender(
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 val pending = synchronized(sessionLock) {
-                    sessionRef?.isClosed = true
-                    val p = sessionRef?.pendingChatRes
-                    sessionRef?.pendingChatRes = null
-                    p
+                    val s = sessionRef.get()
+                    if (s == null) {
+                        closedBeforeAttach.set(true)
+                        null
+                    } else {
+                        s.isClosed = true
+                        if (activeSession === s && s.webSocket === webSocket) {
+                            activeSession = null
+                            idleCloseJob?.cancel()
+                            idleCloseJob = null
+                        }
+                        val p = s.pendingChatRes
+                        s.pendingChatRes = null
+                        p
+                    }
                 }
                 if (!loginDeferred.isCompleted) {
                     loginDeferred.complete(
@@ -296,28 +375,42 @@ internal class DouyuDanmakuSender(
             webSocket = ws,
             loginResult = loginDeferred
         )
-        sessionRef = newSession
         synchronized(sessionLock) {
-            activeSession = newSession
+            sessionRef.set(newSession)
+            if (closedBeforeAttach.get()) {
+                newSession.isClosed = true
+            } else {
+                activeSession = newSession
+            }
         }
 
         val loginOutcome = withTimeoutOrNull(HANDSHAKE_TIMEOUT_MS) {
             loginDeferred.await()
         } ?: run {
-            closeActiveSession()
+            closeSessionIfCurrent(newSession, "handshake_timeout")
             return SessionResult.Error(DanmakuSendResult.NetworkError("斗鱼发言鉴权握手超时"))
         }
 
         return when (loginOutcome) {
             is LoginOutcome.Success -> {
-                scheduleIdleClose()
-                SessionResult.Ready(newSession)
+                if (synchronized(sessionLock) { newSession.isClosed || activeSession !== newSession }) {
+                    closeSessionIfCurrent(newSession, "closed_during_handshake")
+                    SessionResult.Error(DanmakuSendResult.NetworkError("斗鱼发言连接已关闭"))
+                } else {
+                    scheduleIdleClose()
+                    SessionResult.Ready(newSession)
+                }
             }
             is LoginOutcome.Failed -> {
-                closeActiveSession()
+                closeSessionIfCurrent(newSession, "handshake_failed")
                 SessionResult.Error(loginOutcome.result)
             }
         }
+    }
+
+    private fun isSessionActiveLocked(session: ActiveWriteSession?, webSocket: WebSocket): Boolean {
+        if (session == null) return false
+        return !session.isClosed && activeSession === session && session.webSocket === webSocket
     }
 
     private fun scheduleIdleClose() {
@@ -330,12 +423,37 @@ internal class DouyuDanmakuSender(
             }
             idleCloseJob = idleScope.launch {
                 delay(idleTimeoutMs)
-                closeActiveSession()
+                closeSessionIfCurrent(current, "Idle close")
             }
         }
     }
 
-    private fun closeActiveSession() {
+    private fun closeSessionIfCurrent(expected: ActiveWriteSession, reason: String) {
+        val pending: CompletableDeferred<PendingChatResOutcome>?
+        val shouldCloseSocket: Boolean
+        synchronized(sessionLock) {
+            val isCurrent = activeSession === expected
+            if (isCurrent) {
+                idleCloseJob?.cancel()
+                idleCloseJob = null
+                activeSession = null
+            }
+            val wasAlreadyClosed = expected.isClosed
+            expected.isClosed = true
+            pending = expected.pendingChatRes
+            expected.pendingChatRes = null
+            shouldCloseSocket = isCurrent || !wasAlreadyClosed
+        }
+        pending?.complete(PendingChatResOutcome.Disconnected("斗鱼发言通道已关闭"))
+        if (shouldCloseSocket) {
+            try {
+                expected.webSocket.close(1000, reason)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun closeActiveSession(reason: String = "Idle close") {
         val old: ActiveWriteSession?
         val pending: CompletableDeferred<PendingChatResOutcome>?
         synchronized(sessionLock) {
@@ -355,7 +473,7 @@ internal class DouyuDanmakuSender(
         if (old != null) {
             pending?.complete(PendingChatResOutcome.Disconnected("斗鱼发言通道已关闭"))
             try {
-                old.webSocket.close(1000, "Idle close")
+                old.webSocket.close(1000, reason)
             } catch (_: Throwable) {
             }
         }

@@ -376,6 +376,8 @@ class KickExtractor(
     // 3. Search Rooms (search/enriched + /api/search fallback, page > 1 -> empty)
     // =========================================================================
 
+    override fun supportsSearchPage(page: Int): Boolean = page <= 1
+
     override suspend fun searchRooms(keyword: String, page: Int): Result<List<LiveRoom>> {
         if (page > 1) return Result.success(emptyList())
         val trimmed = keyword.trim()
@@ -415,13 +417,18 @@ class KickExtractor(
         if (element is JsonArray) {
             return parseChannelsSearchArray(element, existingBySlug = LinkedHashMap())
         }
-        val obj = element.asObj() ?: return emptyList()
+        val obj = element.asObj() ?: throw IOException("Kick 搜索响应格式无效")
         val container = obj.obj("data") ?: obj
+
+        val livestreamsArr = container.arr("livestreams")
+        val channelsArr = container.arr("channels")
+        if (livestreamsArr == null && channelsArr == null) {
+            throw IOException("Kick 搜索响应缺少 channels/livestreams 字段")
+        }
 
         val roomsBySlug = LinkedHashMap<String, LiveRoom>()
 
         // 1. Parse live broadcasts in `livestreams[]` first (richest title, viewer count, category, thumbnail)
-        val livestreamsArr = container.arr("livestreams")
         if (livestreamsArr != null) {
             for (entry in livestreamsArr) {
                 val room = entry.asObj()?.let { parseLivestreamItem(it) } ?: continue
@@ -432,7 +439,6 @@ class KickExtractor(
         }
 
         // 2. Deduplicate and merge `channels[]` by lowercase slug
-        val channelsArr = container.arr("channels")
         if (channelsArr != null) {
             parseChannelsSearchArray(channelsArr, roomsBySlug)
         }
@@ -870,8 +876,8 @@ class KickExtractor(
             is JsonObject -> element.obj("data")?.arr("livestreams")
                 ?: element.arr("data")
                 ?: element.arr("livestreams")
-                ?: return emptyList()
-            else -> return emptyList()
+                ?: throw IOException("Kick 直播列表响应缺少 livestreams/data 数组")
+            else -> throw IOException("Kick 直播列表响应格式无效")
         }
 
         val seenSlugs = HashSet<String>()

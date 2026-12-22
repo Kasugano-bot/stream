@@ -7,17 +7,32 @@ import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.LiveStatus
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.PlayableStream
+import io.github.kasuganobot.stream.platform.douyin.DouyinExtractor
+import io.github.kasuganobot.stream.platform.douyu.DouyuExtractor
+import io.github.kasuganobot.stream.platform.huya.HuyaExtractor
+import io.github.kasuganobot.stream.platform.kick.KickExtractor
+import io.github.kasuganobot.stream.platform.kuaishou.KuaishouExtractor
+import io.github.kasuganobot.stream.platform.twitch.TwitchExtractor
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.currentTime
 import kotlinx.coroutines.test.runTest
+import okhttp3.Interceptor
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -441,4 +456,223 @@ class LivePlatformRegistryTest {
         assertTrue(job.isCancelled)
         assertTrue(wasCancelled)
     }
+
+    private fun jsonHttpClient(
+        bodyProvider: (okhttp3.Request) -> String
+    ): OkHttpClient = OkHttpClient.Builder()
+        .addInterceptor(Interceptor { chain ->
+            val req = chain.request()
+            val body = bodyProvider(req)
+            Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(body.toResponseBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+        })
+        .build()
+
+    @Test
+    fun `getAggregatedPopularRooms page 2 with real KuaishouExtractor does not mask all-platform failure`() =
+        runBlocking {
+            val kuaishouHttpHits = AtomicInteger(0)
+            val realKuaishou = KuaishouExtractor(
+                httpClient = jsonHttpClient {
+                    kuaishouHttpHits.incrementAndGet()
+                    """{"data":{"list":[]}}"""
+                }
+            )
+            assertTrue(realKuaishou.supportsPopularPage(1))
+            assertFalse(realKuaishou.supportsPopularPage(2))
+
+            val registry = LivePlatformRegistry(
+                listOf(
+                    realKuaishou,
+                    FakePlatformExtractor(
+                        platform = Platform.BILIBILI,
+                        onGetPopularRooms = { Result.failure(IOException("Bilibili network down")) }
+                    ),
+                    FakePlatformExtractor(
+                        platform = Platform.HUYA,
+                        onGetPopularRooms = { Result.failure(IOException("Huya network down")) }
+                    )
+                )
+            )
+
+            var caught: Throwable? = null
+            try {
+                registry.getAggregatedPopularRooms(page = 2)
+            } catch (t: Throwable) {
+                caught = t
+            }
+            assertTrue("Expected IOException when all participating page-2 platforms fail, got $caught", caught is IOException)
+            assertEquals("Kuaishou must not be queried on unsupported page 2", 0, kuaishouHttpHits.get())
+        }
+
+    @Test
+    fun `searchAllPlatforms page 2 with real KickExtractor does not mask all-platform failure and preserves map keys on partial success`() =
+        runBlocking {
+            val kickHttpHits = AtomicInteger(0)
+            val realKick = KickExtractor(
+                httpClient = jsonHttpClient {
+                    kickHttpHits.incrementAndGet()
+                    """{"data":{"channels":[]}}"""
+                }
+            )
+            assertTrue(realKick.supportsSearchPage(1))
+            assertFalse(realKick.supportsSearchPage(2))
+
+            val allFailRegistry = LivePlatformRegistry(
+                listOf(
+                    realKick,
+                    FakePlatformExtractor(
+                        platform = Platform.BILIBILI,
+                        onSearchRooms = { _, _ -> Result.failure(IOException("Bilibili search down")) }
+                    )
+                )
+            )
+            var caught: Throwable? = null
+            try {
+                allFailRegistry.searchAllPlatforms(keyword = "valorant", page = 2)
+            } catch (t: Throwable) {
+                caught = t
+            }
+            assertTrue("Expected IOException when all participating page-2 search platforms fail, got $caught", caught is IOException)
+            assertEquals("Kick must not be queried on unsupported search page 2", 0, kickHttpHits.get())
+
+            // When an active platform succeeds on page 2, Kick key is still preserved with emptyList()
+            val bRoom = sampleRoom(Platform.BILIBILI, "6")
+            val partialSuccessRegistry = LivePlatformRegistry(
+                listOf(
+                    realKick,
+                    FakePlatformExtractor(
+                        platform = Platform.BILIBILI,
+                        onSearchRooms = { _, _ -> Result.success(listOf(bRoom)) }
+                    )
+                )
+            )
+            val resultMap = partialSuccessRegistry.searchAllPlatforms(keyword = "valorant", page = 2)
+            assertEquals(setOf(Platform.BILIBILI, Platform.KICK), resultMap.keys)
+            assertEquals(listOf("6"), resultMap.getValue(Platform.BILIBILI).map { it.roomId })
+            assertTrue(resultMap.getValue(Platform.KICK).isEmpty())
+            assertEquals(0, kickHttpHits.get())
+        }
+
+    @Test
+    fun `getAggregatedPopularRooms with real HuyaExtractor fails on HTTP 200 business errors and succeeds on legitimate empty list`() =
+        runBlocking {
+            for (errorJson in listOf(
+                """{"status": 500, "message": "busy"}""",
+                """{"status": 403, "message": "blocked"}""",
+                """{"status": 200, "data": {}}""",
+                """{"error": "rate_limited"}"""
+            )) {
+                val realHuya = HuyaExtractor(httpClient = jsonHttpClient { errorJson })
+                val registry = LivePlatformRegistry(
+                    listOf(
+                        realHuya,
+                        FakePlatformExtractor(
+                            platform = Platform.BILIBILI,
+                            onGetPopularRooms = { Result.failure(IOException("Bilibili offline")) }
+                        )
+                    )
+                )
+                var caught: Throwable? = null
+                try {
+                    registry.getAggregatedPopularRooms(page = 1)
+                } catch (t: Throwable) {
+                    caught = t
+                }
+                assertTrue(
+                    "Expected IOException for Huya HTTP 200 business error '$errorJson', got $caught",
+                    caught is IOException
+                )
+            }
+
+            // Control test: genuine Huya HTTP 200 success with empty datas array returns emptyList()
+            val legitEmptyHuya = HuyaExtractor(
+                httpClient = jsonHttpClient { """{"status": 200, "data": {"datas": []}}""" }
+            )
+            val controlRegistry = LivePlatformRegistry(
+                listOf(
+                    legitEmptyHuya,
+                    FakePlatformExtractor(
+                        platform = Platform.BILIBILI,
+                        onGetPopularRooms = { Result.failure(IOException("Bilibili offline")) }
+                    )
+                )
+            )
+            val rooms = controlRegistry.getAggregatedPopularRooms(page = 1)
+            assertTrue("Valid HTTP 200 status=200 empty datas must succeed with emptyList()", rooms.isEmpty())
+        }
+
+    @Test
+    fun `real platform extractors surface HTTP 200 business error payloads as failures instead of empty success`() =
+        runBlocking {
+            val kuaishouErr = KuaishouExtractor(
+                httpClient = jsonHttpClient { """{"data":{"result":2,"error_msg":"请求过快"}}""" }
+            )
+            assertTrue(kuaishouErr.getPopularRooms(1).exceptionOrNull() is IOException)
+
+            val douyinErr = DouyinExtractor(
+                httpClient = jsonHttpClient { req ->
+                    if (req.url.host == "ttwid.bytedance.com") {
+                        """{"status_code":0}"""
+                    } else {
+                        """{"status_code":10001,"status_msg":"risk control"}"""
+                    }
+                }
+            )
+            assertTrue(douyinErr.getPopularRooms(1).exceptionOrNull() is IOException)
+            assertTrue(douyinErr.getPopularRooms(2).exceptionOrNull() is IOException)
+
+            val douyuErr = DouyuExtractor(
+                httpClient = jsonHttpClient { """{"status":403,"message":"blocked"}""" }
+            )
+            assertTrue(douyuErr.getPopularRooms(1).exceptionOrNull() is IOException)
+            assertTrue(douyuErr.searchRooms("dota", 1).exceptionOrNull() is IOException)
+
+            val kickErr = KickExtractor(
+                httpClient = jsonHttpClient { """{"error":"rate_limited"}""" }
+            )
+            assertTrue(kickErr.getPopularRooms(1).exceptionOrNull() is IOException)
+            assertTrue(kickErr.searchRooms("xqc", 1).exceptionOrNull() is IOException)
+
+            val twitchErr = TwitchExtractor(
+                httpClient = jsonHttpClient { """{"data":{}}""" }
+            )
+            assertTrue(twitchErr.getPopularRooms(1).exceptionOrNull() is IOException)
+            assertTrue(twitchErr.searchRooms("shroud", 1).exceptionOrNull() is IOException)
+
+            val huyaSearchErr = HuyaExtractor(
+                httpClient = jsonHttpClient { """{"status":403,"message":"blocked"}""" }
+            )
+            assertTrue(huyaSearchErr.searchRooms("lpl", 1).exceptionOrNull() is IOException)
+
+            // TwitchExtractor reaching end of page 1 (hasNextPage=false) must not mask page-2 outage
+            val exhaustedTwitch = TwitchExtractor(
+                httpClient = jsonHttpClient {
+                    """{"data":{"streams":{"pageInfo":{"hasNextPage":false},"edges":[]}}}"""
+                }
+            )
+            assertTrue(exhaustedTwitch.getPopularRooms(1).getOrThrow().isEmpty())
+            assertFalse(exhaustedTwitch.supportsPopularPage(2))
+            val twitchOutageRegistry = LivePlatformRegistry(
+                listOf(
+                    exhaustedTwitch,
+                    FakePlatformExtractor(
+                        platform = Platform.BILIBILI,
+                        onGetPopularRooms = { Result.failure(IOException("Bilibili page 2 offline")) }
+                    )
+                )
+            )
+            var twitchPage2Err: Throwable? = null
+            try {
+                twitchOutageRegistry.getAggregatedPopularRooms(page = 2)
+            } catch (t: Throwable) {
+                twitchPage2Err = t
+            }
+            assertTrue("Expected IOException when only active page-2 platform fails, got $twitchPage2Err", twitchPage2Err is IOException)
+        }
 }
