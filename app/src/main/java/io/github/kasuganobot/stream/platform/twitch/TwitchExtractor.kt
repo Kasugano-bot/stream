@@ -685,6 +685,8 @@ class TwitchExtractor(
         val committedGeneration: Long?,
         val reachedExplicitEnd: Boolean = false,
         val paginationMetadataValid: Boolean = true,
+        val claimedHasNextPage: Boolean = false,
+        val supersededByNewerRequest: Boolean = false,
         val entryCursorDrifted: Boolean = false
     )
 
@@ -757,7 +759,11 @@ class TwitchExtractor(
                             cursorCacheKeySlug = cursorCacheKeySlug,
                             fetchConnection = fetchConnection
                         )
-                        if (stepResult.entryCursorDrifted) {
+                        if (stepResult.entryCursorDrifted ||
+                            (stepResult.reachedExplicitEnd &&
+                                stepResult.committedGeneration == null &&
+                                stepResult.supersededByNewerRequest)
+                        ) {
                             driftedDuringWalk = true
                             break
                         }
@@ -773,10 +779,14 @@ class TwitchExtractor(
                         var nextPrevLogins = stepResult.pageLogins
                         var canAcquireWalkToken = stepResult.committedGeneration != null
 
-                        // Case 2: Intermediate walk page returned invalid/errored pageInfo.hasNextPage.
+                        // Case 2: Intermediate walk page returned invalid/errored pageInfo.hasNextPage,
+                        // OR claimed `hasNextPage === true` without providing a continuation cursor
+                        // (e.g. transient empty `edges: []` with `hasNextPage: true`).
                         // Never silently treat the target page as legitimately empty unless a previously
                         // verified cursor/end marker in the cache already answers `curPage + 1`.
-                        if (!stepResult.paginationMetadataValid) {
+                        if (!stepResult.paginationMetadataValid ||
+                            (stepResult.claimedHasNextPage && nextCursor == null)
+                        ) {
                             val fallback = synchronized(cacheLock) {
                                 val tracker = existingCursorCacheFor(cursorCacheKeySlug)
                                     ?.takeIf { it.instanceId == walkCacheInstanceId }
@@ -816,13 +826,18 @@ class TwitchExtractor(
                                     canAcquireWalkToken = true
                                 }
                                 is WalkFallbackCursor.Unavailable -> {
-                                    throw IOException("Twitch 翻页中间页分页元数据无效或报错，无法加载目标页")
+                                    val errorMessage = if (stepResult.claimedHasNextPage && nextCursor == null) {
+                                        "Twitch 翻页中间页声称存在下一页但缺少有效游标，无法加载目标页"
+                                    } else {
+                                        "Twitch 翻页中间页分页元数据无效或报错，无法加载目标页"
+                                    }
+                                    throw IOException(errorMessage)
                                 }
                             }
                         }
 
-                        // Case 3: Valid pagination metadata with no continuation cursor
-                        // (e.g. legitimate `data.game == null` or error-free empty `edges: []`).
+                        // Case 3: Legitimate missing connection without error (e.g. `data.game == null`),
+                        // where `paginationMetadataValid == true`, `claimedHasNextPage == false`, and `nextCursor == null`.
                         if (nextCursor == null) {
                             return emptyList()
                         }
@@ -913,6 +928,8 @@ class TwitchExtractor(
         committedGeneration = null,
         reachedExplicitEnd = false,
         paginationMetadataValid = true,
+        claimedHasNextPage = false,
+        supersededByNewerRequest = false,
         entryCursorDrifted = true
     )
 
@@ -956,7 +973,9 @@ class TwitchExtractor(
                     nextCursor = null,
                     committedGeneration = null,
                     reachedExplicitEnd = false,
-                    paginationMetadataValid = !pageInfoErrored
+                    paginationMetadataValid = !pageInfoErrored,
+                    claimedHasNextPage = false,
+                    supersededByNewerRequest = false
                 )
             }
             edges = streamsConn.arrayField("edges") ?: run {
@@ -1037,6 +1056,7 @@ class TwitchExtractor(
 
         var entryCursorDrifted = false
         var cyclicCursorDetected = false
+        var supersededByNewerRequest = false
         val (effectivePrevLogins, committedGen) = synchronized(cacheLock) {
             val tracker = existingCursorCacheFor(cursorCacheKeySlug)
                 ?.takeIf { it.instanceId == token.cacheInstanceId }
@@ -1052,8 +1072,10 @@ class TwitchExtractor(
                 cyclicCursorDetected = true
                 emptySet<String>() to null
             } else if (tracker == null) {
+                supersededByNewerRequest = true
                 previousPageLogins to null
             } else {
+                supersededByNewerRequest = tracker.isTokenSuperseded(token)
                 val freshPrevLogins = if (page > 1) {
                     tracker.currentPreviousPageLoginsFor(token) ?: previousPageLogins
                 } else {
@@ -1091,6 +1113,8 @@ class TwitchExtractor(
             committedGeneration = committedGen,
             reachedExplicitEnd = reachedExplicitEnd,
             paginationMetadataValid = paginationMetadataValid,
+            claimedHasNextPage = hasNextPage,
+            supersededByNewerRequest = supersededByNewerRequest,
             entryCursorDrifted = false
         )
     }
@@ -1834,6 +1858,21 @@ class TwitchExtractor(
             token.page > 1 &&
                 token.entryCursor != null &&
                 nextCursorByTargetPage[token.page] != token.entryCursor
+
+        fun isTokenSuperseded(token: PageFetchToken): Boolean {
+            if (token.cacheInstanceId != instanceId) return true
+            if (token.requestSeq == INVALID_REQUEST_SEQ) return true
+            return if (token.page == 1) {
+                token.requestSeq != latestPage1Seq || committedGeneration > token.generation
+            } else {
+                token.generation != committedGeneration ||
+                    latestPageRequestSeq[token.page] != token.requestSeq ||
+                    token.entryCursor == null ||
+                    nextCursorByTargetPage[token.page] != token.entryCursor ||
+                    token.upstreamMembersRevision == INVALID_MEMBERS_REVISION ||
+                    membersRevisionOnPage(token.page - 1) != token.upstreamMembersRevision
+            }
+        }
 
         fun currentPreviousPageLoginsFor(token: PageFetchToken): Set<String>? {
             val prevPage = token.page - 1
