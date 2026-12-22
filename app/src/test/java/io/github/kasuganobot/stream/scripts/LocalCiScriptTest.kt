@@ -175,6 +175,9 @@ class LocalCiScriptTest {
         //   each line is "name" OR "name|id|size|updatedAt|digest")
         // - STUB_GH_ON_DOWNLOAD_SCRIPT (optional path to script executed during asset download backup)
         // - STUB_GH_ON_DELETE_SCRIPT (optional path to script executed before DELETE asset)
+        // - STUB_GH_DELETE_DROP_AFTER_SERVER_DELETE_ID (optional asset ID deleted server-side then fails non-404)
+        // - STUB_GH_DELETE_FAIL_BEFORE_SERVER_DELETE_ID (optional asset ID fails DELETE non-404 before server delete)
+        // - STUB_GH_FAIL_RELEASE_VIEW_AFTER_COUNT (optional int N; fails gh release view calls after N successes)
         // - STUB_GH_ON_UPLOAD_ATTEMPT_SCRIPT (optional path to script executed on POST release asset upload;
         //   receives <target_rel_id> <asset_name> <input_file>)
         // - STUB_GH_ON_UPLOAD_FAIL_SCRIPT (optional path to script executed right before simulated upload failure)
@@ -320,6 +323,19 @@ class LocalCiScriptTest {
                     echo "https://github.com/test/stream/releases/tag/${'$'}3"
                     exit 0
                   fi
+                  if [[ -n "${'$'}{STUB_GH_FAIL_RELEASE_VIEW_AFTER_COUNT:-}" ]]; then
+                    rv_count_file="${ghLog.absolutePath}.release_view_count"
+                    rv_count=0
+                    if [[ -f "${'$'}rv_count_file" ]]; then
+                      rv_count="$(cat "${'$'}rv_count_file")"
+                    fi
+                    rv_count=$((rv_count + 1))
+                    echo "${'$'}rv_count" > "${'$'}rv_count_file"
+                    if [[ "${'$'}rv_count" -gt "${'$'}{STUB_GH_FAIL_RELEASE_VIEW_AFTER_COUNT}" ]]; then
+                      echo "HTTP 503: Service Unavailable (simulated release view failure on call ${'$'}rv_count)" >&2
+                      exit 1
+                    fi
+                  fi
                   case "${'$'}state" in
                     exists)
                       IFS='|' read -r rel_host rel_repo <<< "$(stub_extract_repo_and_host "$@")"
@@ -414,9 +430,20 @@ class LocalCiScriptTest {
                     if [[ -n "${'$'}{STUB_GH_ON_DELETE_SCRIPT:-}" && -x "${'$'}{STUB_GH_ON_DELETE_SCRIPT}" ]]; then
                       "${'$'}{STUB_GH_ON_DELETE_SCRIPT}" "${'$'}del_id"
                     fi
+                    if [[ -n "${'$'}{STUB_GH_DELETE_FAIL_BEFORE_SERVER_DELETE_ID:-}" && "${'$'}del_id" == "${'$'}{STUB_GH_DELETE_FAIL_BEFORE_SERVER_DELETE_ID}" ]]; then
+                      echo "Delete transport error before reaching server: dial tcp timeout" >&2
+                      exit 1
+                    fi
                     if [[ -f "${'$'}active_state_file" ]] && awk -F'|' -v id="${'$'}del_id" '$2 == id {found=1} END{exit (found?0:1)}' "${'$'}active_state_file"; then
                       awk -F'|' -v id="${'$'}del_id" '$2 != id' "${'$'}active_state_file" > "${'$'}{active_state_file}.tmp" || true
                       mv "${'$'}{active_state_file}.tmp" "${'$'}active_state_file"
+                      if [[ -n "${'$'}{STUB_GH_DELETE_DROP_AFTER_SERVER_DELETE_ID:-}" && "${'$'}del_id" == "${'$'}{STUB_GH_DELETE_DROP_AFTER_SERVER_DELETE_ID}" ]]; then
+                        if [[ -n "${'$'}{STUB_GH_ON_DELETE_DROP_SCRIPT:-}" && -x "${'$'}{STUB_GH_ON_DELETE_DROP_SCRIPT}" ]]; then
+                          "${'$'}{STUB_GH_ON_DELETE_DROP_SCRIPT}" "${'$'}del_id"
+                        fi
+                        echo "Delete network error: unexpected EOF (connection reset by peer)" >&2
+                        exit 1
+                      fi
                       exit 0
                     else
                       echo "HTTP 404: asset id ${'$'}del_id not found" >&2
@@ -1773,5 +1800,358 @@ class LocalCiScriptTest {
             "Rollback MUST NOT upload tampered local backup file:\n$ghCalls",
             ghCalls.contains("/dist/.release-backup/")
         )
+    }
+
+    @Test
+    fun `release replace-assets reconciles lost-response first DELETE by restoring APK backup and verifying final state`() {
+        // Exact Codex Round 6 Finding #4 Repro 1:
+        // First DELETE (PRE_APK_ASSET_DB_ID=101) succeeds server-side on GitHub, then network drops
+        // before gh api returns (non-zero exit, non-404). Rollback MUST NOT assume "remote untouched":
+        // it re-queries Release 201, discovers 101 is gone, restores APK backup to Release 201, and
+        // re-verifies the final state (both APK & SHA present)!
+        val env = createIsolatedRepo()
+        git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
+        git(env.repoDir, "push", "origin", "v1.0.0")
+
+        val assetsStateFile = File(env.repoDir.parentFile, "r6_repro1_first_delete_drop.txt").apply {
+            writeText(
+                """
+                PureStream-v1.0.0-universal-release.apk|101|1001|2026-12-22T00:00:00Z|
+                PureStream-v1.0.0-universal-release.apk.sha256|102|1002|2026-12-22T00:00:00Z|
+                """.trimIndent() + "\n"
+            )
+        }
+
+        val res = runLocalCiRelease(
+            env,
+            ghReleaseState = "exists",
+            "v1.0.0",
+            "--skip-tests",
+            "--allow-debug-sign",
+            "--replace-assets",
+            extraEnv = mapOf(
+                "STUB_GH_RELEASE_ID" to "REL_201",
+                "STUB_GH_RELEASE_DB_ID" to "201",
+                "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                "STUB_GH_DELETE_DROP_AFTER_SERVER_DELETE_ID" to "101"
+            )
+        )
+        assertNotEquals("Expected non-zero exit when first DELETE drops connection", 0, res.exitCode)
+
+        val ghLines = env.ghLog.readLines().filter { it.isNotBlank() }
+        // Must stop immediately after first DELETE fails: no DELETE 102, no new staged uploads
+        assertFalse(
+            "Must NOT attempt to delete SHA asset 102 after APK DELETE failed:\n${ghLines.joinToString("\n")}",
+            ghLines.any { it.contains("DELETE") && it.contains("releases/assets/102") }
+        )
+        assertFalse(
+            "Must NOT upload new staged APK/SHA after pre-delete failure:\n${ghLines.joinToString("\n")}",
+            ghLines.any { it.contains("api -X POST") && !it.contains("/dist/.release-backup/") }
+        )
+        // Must restore APK backup directly to Release 201 (and NOT touch intact SHA 102)
+        assertTrue(
+            "Rollback MUST restore backed-up APK to Release 201:\n${ghLines.joinToString("\n")}",
+            ghLines.any {
+                it.contains("api -X POST") &&
+                    it.contains("/dist/.release-backup/") &&
+                    it.contains("/releases/201/assets?name=PureStream-v1.0.0-universal-release.apk")
+            }
+        )
+        assertFalse(
+            "Rollback must NOT re-upload untouched SHA backup:\n${ghLines.joinToString("\n")}",
+            ghLines.any {
+                it.contains("api -X POST") &&
+                    it.contains("/releases/201/assets?name=PureStream-v1.0.0-universal-release.apk.sha256")
+            }
+        )
+        // Must perform BOTH reconciliation release view AND post-rollback final verification release view (>= 5 total)
+        val viewCount = ghLines.count { it.startsWith("release view ") && !it.contains("--json url") }
+        assertTrue("Expected reconciliation + post-rollback verification release views (>= 5), got $viewCount", viewCount >= 5)
+
+        // Final Release 201 state MUST have BOTH restored APK (with exact backup SHA-256) and original SHA (102)
+        val finalLines = assetsStateFile.readLines().filter { it.isNotBlank() }
+        assertEquals(
+            setOf("PureStream-v1.0.0-universal-release.apk", "PureStream-v1.0.0-universal-release.apk.sha256"),
+            finalLines.map { it.substringBefore('|') }.toSet()
+        )
+        val expectedApkBackupSha = java.security.MessageDigest.getInstance("SHA-256")
+            .digest("OLD_BACKUP_PureStream-v1.0.0-universal-release.apk_ID_101\n".toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+        val finalApkLine = finalLines.single { it.startsWith("PureStream-v1.0.0-universal-release.apk|") }
+        val finalShaLine = finalLines.single { it.startsWith("PureStream-v1.0.0-universal-release.apk.sha256|") }
+        assertTrue("Restored APK must match backed-up SHA-256 ($expectedApkBackupSha): $finalApkLine", finalApkLine.endsWith("|$expectedApkBackupSha"))
+        assertTrue("Untouched SHA must remain original asset ID 102: $finalShaLine", finalShaLine.contains("|102|"))
+
+        assertTrue("Verified rollback should report 回滚完成:\n${res.output}", res.output.contains("回滚完成"))
+        assertFalse("Verified rollback must NOT report 回滚状态待人工核查:\n${res.output}", res.output.contains("回滚状态待人工核查"))
+    }
+
+    @Test
+    fun `release replace-assets reconciles lost-response second DELETE by restoring both APK and SHA backups and verifying final state`() {
+        // Exact Codex Round 6 Finding #4 Repro 2:
+        // First DELETE (101) succeeds (CONFIRMED_DELETED), second DELETE (102) deletes server-side then
+        // drops connection (UNKNOWN). Rollback reconciles Release 201, restores BOTH APK and SHA backups
+        // directly to Release 201, and verifies final state!
+        val env = createIsolatedRepo()
+        git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
+        git(env.repoDir, "push", "origin", "v1.0.0")
+
+        val assetsStateFile = File(env.repoDir.parentFile, "r6_repro2_second_delete_drop.txt").apply {
+            writeText(
+                """
+                PureStream-v1.0.0-universal-release.apk|101|1001|2026-12-22T00:00:00Z|
+                PureStream-v1.0.0-universal-release.apk.sha256|102|1002|2026-12-22T00:00:00Z|
+                """.trimIndent() + "\n"
+            )
+        }
+
+        val res = runLocalCiRelease(
+            env,
+            ghReleaseState = "exists",
+            "v1.0.0",
+            "--skip-tests",
+            "--allow-debug-sign",
+            "--replace-assets",
+            extraEnv = mapOf(
+                "STUB_GH_RELEASE_ID" to "REL_201",
+                "STUB_GH_RELEASE_DB_ID" to "201",
+                "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                "STUB_GH_DELETE_DROP_AFTER_SERVER_DELETE_ID" to "102"
+            )
+        )
+        assertNotEquals("Expected non-zero exit when second DELETE drops connection", 0, res.exitCode)
+
+        val ghLines = env.ghLog.readLines().filter { it.isNotBlank() }
+        assertTrue(
+            "Rollback MUST restore backed-up APK to Release 201:\n${ghLines.joinToString("\n")}",
+            ghLines.any {
+                it.contains("api -X POST") &&
+                    it.contains("/dist/.release-backup/") &&
+                    it.contains("/releases/201/assets?name=PureStream-v1.0.0-universal-release.apk")
+            }
+        )
+        assertTrue(
+            "Rollback MUST ALSO restore backed-up SHA to Release 201:\n${ghLines.joinToString("\n")}",
+            ghLines.any {
+                it.contains("api -X POST") &&
+                    it.contains("/dist/.release-backup/") &&
+                    it.contains("/releases/201/assets?name=PureStream-v1.0.0-universal-release.apk.sha256")
+            }
+        )
+
+        val finalLines = assetsStateFile.readLines().filter { it.isNotBlank() }
+        assertEquals(
+            setOf("PureStream-v1.0.0-universal-release.apk", "PureStream-v1.0.0-universal-release.apk.sha256"),
+            finalLines.map { it.substringBefore('|') }.toSet()
+        )
+        val expectedApkBackupSha = java.security.MessageDigest.getInstance("SHA-256")
+            .digest("OLD_BACKUP_PureStream-v1.0.0-universal-release.apk_ID_101\n".toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+        val expectedShaBackupSha = java.security.MessageDigest.getInstance("SHA-256")
+            .digest("OLD_BACKUP_PureStream-v1.0.0-universal-release.apk.sha256_ID_102\n".toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+        assertTrue(
+            "Restored APK must match backup SHA-256:\n$finalLines",
+            finalLines.single { it.startsWith("PureStream-v1.0.0-universal-release.apk|") }.endsWith("|$expectedApkBackupSha")
+        )
+        assertTrue(
+            "Restored SHA must match backup SHA-256:\n$finalLines",
+            finalLines.single { it.startsWith("PureStream-v1.0.0-universal-release.apk.sha256|") }.endsWith("|$expectedShaBackupSha")
+        )
+
+        assertTrue("Verified rollback should report 回滚完成:\n${res.output}", res.output.contains("回滚完成"))
+        assertFalse("Verified rollback must NOT report 回滚状态待人工核查:\n${res.output}", res.output.contains("回滚状态待人工核查"))
+    }
+
+    @Test
+    fun `release replace-assets reports manual verification and preserves backups when DELETE reconciliation or post-rollback verification fails`() {
+        // Exact Codex Round 6 Finding #4 Repro 3:
+        // DELETE fails with lost response AND reconciliation query ALSO fails -> script preserves backup
+        // directory and explicitly reports "回滚状态待人工核查" (NEVER prints false "回滚完成")!
+        run {
+            val env = createIsolatedRepo()
+            git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
+            git(env.repoDir, "push", "origin", "v1.0.0")
+
+            val assetsStateFile = File(env.repoDir.parentFile, "r6_repro3_reconcile_query_fail.txt").apply {
+                writeText(
+                    """
+                    PureStream-v1.0.0-universal-release.apk|101|1001|2026-12-22T00:00:00Z|
+                    PureStream-v1.0.0-universal-release.apk.sha256|102|1002|2026-12-22T00:00:00Z|
+                    """.trimIndent() + "\n"
+                )
+            }
+
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "exists",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                "--replace-assets",
+                extraEnv = mapOf(
+                    "STUB_GH_RELEASE_ID" to "REL_201",
+                    "STUB_GH_RELEASE_DB_ID" to "201",
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_DELETE_DROP_AFTER_SERVER_DELETE_ID" to "101",
+                    // 3 pre-mutation release views succeed; 4th (rollback reconciliation) fails!
+                    "STUB_GH_FAIL_RELEASE_VIEW_AFTER_COUNT" to "3"
+                )
+            )
+            assertNotEquals(0, res.exitCode)
+            assertTrue(
+                "Output MUST explicitly report 回滚状态待人工核查:\n${res.output}",
+                res.output.contains("回滚状态待人工核查")
+            )
+            assertFalse(
+                "Output MUST NEVER claim false 回滚完成 when reconciliation failed:\n${res.output}",
+                res.output.contains("回滚完成")
+            )
+            val backupRoot = File(env.repoDir, "dist/.release-backup")
+            assertTrue("Backup directory must be preserved on disk", backupRoot.isDirectory)
+            val backupFiles = backupRoot.walkTopDown().filter { it.isFile }.map { it.name }.toSet()
+            assertTrue(
+                "Both backed-up files must be preserved on disk: $backupFiles",
+                backupFiles.containsAll(
+                    listOf(
+                        "PureStream-v1.0.0-universal-release.apk",
+                        "PureStream-v1.0.0-universal-release.apk.sha256"
+                    )
+                )
+            )
+            assertTrue("Output should include exact backup path:\n${res.output}", res.output.contains("/dist/.release-backup/"))
+        }
+
+        // Subcase B: Reconciliation & restore succeed, then post-rollback final state verification query fails ->
+        // MUST NOT print "回滚完成", MUST preserve backups and report "回滚状态待人工核查"!
+        run {
+            val env = createIsolatedRepo()
+            git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
+            git(env.repoDir, "push", "origin", "v1.0.0")
+
+            val assetsStateFile = File(env.repoDir.parentFile, "r6_repro3b_final_verify_fail.txt").apply {
+                writeText(
+                    """
+                    PureStream-v1.0.0-universal-release.apk|101|1001|2026-12-22T00:00:00Z|
+                    PureStream-v1.0.0-universal-release.apk.sha256|102|1002|2026-12-22T00:00:00Z|
+                    """.trimIndent() + "\n"
+                )
+            }
+
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "exists",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                "--replace-assets",
+                extraEnv = mapOf(
+                    "STUB_GH_RELEASE_ID" to "REL_201",
+                    "STUB_GH_RELEASE_DB_ID" to "201",
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_DELETE_DROP_AFTER_SERVER_DELETE_ID" to "101",
+                    // 4th view (reconciliation) succeeds; 5th view (post-rollback verification) fails!
+                    "STUB_GH_FAIL_RELEASE_VIEW_AFTER_COUNT" to "4"
+                )
+            )
+            assertNotEquals(0, res.exitCode)
+            assertTrue(
+                "Output MUST report 回滚状态待人工核查 when post-rollback verification fails:\n${res.output}",
+                res.output.contains("回滚状态待人工核查")
+            )
+            assertFalse(
+                "Output MUST NOT print 回滚完成 when post-rollback verification failed:\n${res.output}",
+                res.output.contains("回滚完成")
+            )
+            assertTrue("Backup directory must be preserved on disk", File(env.repoDir, "dist/.release-backup").isDirectory)
+        }
+
+        // Subcase C: Lost-response DELETE succeeded server-side AND concurrent publisher uploaded a DIFFERENT asset ID (888)
+        // at the same filename -> rollback MUST NOT overwrite 888, MUST preserve backups and report "回滚状态待人工核查"!
+        run {
+            val env = createIsolatedRepo()
+            git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
+            git(env.repoDir, "push", "origin", "v1.0.0")
+
+            val assetsStateFile = File(env.repoDir.parentFile, "r6_repro3c_concurrent_occupies_after_drop.txt").apply {
+                writeText(
+                    """
+                    PureStream-v1.0.0-universal-release.apk|101|1001|2026-12-22T00:00:00Z|
+                    PureStream-v1.0.0-universal-release.apk.sha256|102|1002|2026-12-22T00:00:00Z|
+                    """.trimIndent() + "\n"
+                )
+            }
+            val occupyAfterDropHook = File(env.binDir, "occupy_888_after_drop.sh").apply {
+                writeText(
+                    """
+                    #!/usr/bin/env bash
+                    set -euo pipefail
+                    printf 'PureStream-v1.0.0-universal-release.apk|888|9999|2026-12-22T00:09:00Z|\n' >> "${assetsStateFile.absolutePath}"
+                    """.trimIndent()
+                )
+                setExecutable(true)
+            }
+
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "exists",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                "--replace-assets",
+                extraEnv = mapOf(
+                    "STUB_GH_RELEASE_ID" to "REL_201",
+                    "STUB_GH_RELEASE_DB_ID" to "201",
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_DELETE_DROP_AFTER_SERVER_DELETE_ID" to "101",
+                    "STUB_GH_ON_DELETE_DROP_SCRIPT" to occupyAfterDropHook.absolutePath
+                )
+            )
+            assertNotEquals(0, res.exitCode)
+            val ghCalls = env.ghLog.readText()
+            assertFalse("Rollback MUST NOT overwrite concurrent asset 888:\n$ghCalls", ghCalls.contains("/dist/.release-backup/"))
+            assertTrue("Concurrent publisher asset 888 must remain intact", assetsStateFile.readText().contains("|888|"))
+            assertTrue("Output MUST report 回滚状态待人工核查:\n${res.output}", res.output.contains("回滚状态待人工核查"))
+            assertFalse("Output MUST NOT claim 回滚完成:\n${res.output}", res.output.contains("回滚完成"))
+        }
+
+        // Subcase D: First DELETE fails with transport error BEFORE reaching server (asset 101 still intact!) ->
+        // reconciliation confirms 101 is still present (CONFIRMED_NOT_DELETED), skips unnecessary re-upload,
+        // verifies final state, and reports verified 回滚完成!
+        run {
+            val env = createIsolatedRepo()
+            git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
+            git(env.repoDir, "push", "origin", "v1.0.0")
+
+            val assetsStateFile = File(env.repoDir.parentFile, "r6_repro3d_delete_intact.txt").apply {
+                writeText(
+                    """
+                    PureStream-v1.0.0-universal-release.apk|101|1001|2026-12-22T00:00:00Z|
+                    PureStream-v1.0.0-universal-release.apk.sha256|102|1002|2026-12-22T00:00:00Z|
+                    """.trimIndent() + "\n"
+                )
+            }
+
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "exists",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                "--replace-assets",
+                extraEnv = mapOf(
+                    "STUB_GH_RELEASE_ID" to "REL_201",
+                    "STUB_GH_RELEASE_DB_ID" to "201",
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_DELETE_FAIL_BEFORE_SERVER_DELETE_ID" to "101"
+                )
+            )
+            assertNotEquals(0, res.exitCode)
+            val ghCalls = env.ghLog.readText()
+            assertFalse("Must NOT re-upload backup when reconciliation confirms asset 101 is still intact:\n$ghCalls", ghCalls.contains("api -X POST"))
+            assertTrue("Asset 101 must remain intact", assetsStateFile.readText().contains("|101|"))
+            assertTrue("Asset 102 must remain intact", assetsStateFile.readText().contains("|102|"))
+            assertTrue("Reconciled intact state should report verified 回滚完成:\n${res.output}", res.output.contains("回滚完成"))
+        }
     }
 }

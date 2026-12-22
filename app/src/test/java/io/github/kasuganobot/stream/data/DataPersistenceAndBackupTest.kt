@@ -3515,4 +3515,139 @@ class DataPersistenceAndBackupTest {
             closeDataStoreScope(reopenScope)
         }
     }
+
+    @Test
+    fun `UserLibraryRepository deduplicateRooms and restoreLibrarySnapshot collapse 5000 aliased rooms in linear time preserving pin and all aliases`() = runBlocking {
+        // Exact Codex Round 6 Finding #10 regression & performance test:
+        // 5,000 short rooms (1..5000) all sharing realRoomId = "999999", with room "5000" pinned.
+        val count = 5_000
+        val rooms = (1..count).map { idx ->
+            LiveRoom(
+                platform = Platform.BILIBILI,
+                roomId = idx.toString(),
+                realRoomId = "999999",
+                title = if (idx == 1) "" else "Live Room $idx",
+                coverUrl = if (idx == 1) "" else "https://example.com/cover_$idx.jpg",
+                streamerName = if (idx == 1) "" else "Anchor 999999",
+                isPinned = idx == count
+            )
+        }
+
+        // 1. Direct deduplicateRooms benchmark: strictly O(N * alpha(N)) + single O(|C|) alias serialization
+        val dedupStartNs = System.nanoTime()
+        val deduped = UserLibraryRepository.deduplicateRooms(rooms, keepPins = true)
+        val dedupElapsedMs = (System.nanoTime() - dedupStartNs) / 1_000_000L
+
+        assertTrue(
+            "Expected O(N) deduplicateRooms of $count aliased rooms to finish well under 1500 ms, took ${dedupElapsedMs} ms",
+            dedupElapsedMs < 1_500L
+        )
+        assertEquals(1, deduped.size)
+        val merged = deduped.single()
+        assertEquals("1", merged.roomId)
+        assertEquals("999999", merged.realRoomId)
+        assertTrue("Merged room MUST preserve isPinned=true from room 5000", merged.isPinned)
+        assertEquals("Live Room 2", merged.title)
+        assertEquals("https://example.com/cover_2.jpg", merged.coverUrl)
+        assertEquals("Anchor 999999", merged.streamerName)
+        assertTrue(merged.matchesRoomId(Platform.BILIBILI, "1"))
+        assertTrue(merged.matchesRoomId(Platform.BILIBILI, "2500"))
+        assertTrue(merged.matchesRoomId(Platform.BILIBILI, "5000"))
+        assertTrue(merged.matchesRoomId(Platform.BILIBILI, "999999"))
+        val persistedAliases = io.github.kasuganobot.stream.core.model.parsePersistedRoomAliases(
+            merged.extraData[io.github.kasuganobot.stream.core.model.ROOM_ALIASES_EXTRA_KEY]
+        ).toSet()
+        assertEquals(count - 1, persistedAliases.size)
+        for (idx in 2..count) {
+            assertTrue("Missing alias $idx in persisted room_aliases", idx.toString() in persistedAliases)
+        }
+
+        // 2. End-to-end restoreLibrarySnapshot on real DataStore (with group referencing room 5000)
+        val libFile = File(tempFolder.root, "codex_r6_10_5000_aliases.preferences_pb")
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val library = UserLibraryRepository(
+                dataStore = PreferenceDataStoreFactory.create(scope = scope) { libFile },
+                scope = scope
+            )
+            library.awaitLoaded()
+
+            val restoreStartNs = System.nanoTime()
+            library.restoreLibrarySnapshot(
+                followed = rooms,
+                categories = null,
+                history = null,
+                merge = false,
+                groups = listOf(FollowGroup(id = "vip", name = "VIP", roomKeys = setOf("bilibili:5000")))
+            )
+            val restoreElapsedMs = (System.nanoTime() - restoreStartNs) / 1_000_000L
+            assertTrue(
+                "Expected restoreLibrarySnapshot of $count aliased rooms to finish well under 3000 ms, took ${restoreElapsedMs} ms",
+                restoreElapsedMs < 3_000L
+            )
+            assertEquals(1, library.followedRooms.value.size)
+            val surviving = library.followedRooms.value.single()
+            assertTrue(surviving.isPinned)
+            assertTrue(surviving.matchesRoomId(Platform.BILIBILI, "1"))
+            assertTrue(surviving.matchesRoomId(Platform.BILIBILI, "2500"))
+            assertTrue(surviving.matchesRoomId(Platform.BILIBILI, "5000"))
+            assertTrue(surviving.matchesRoomId(Platform.BILIBILI, "999999"))
+            assertEquals(
+                setOf(surviving.followKey),
+                library.followGroups.value.single { it.name == "VIP" }.roomKeys
+            )
+
+            // 3. Linear-time transitive component merge inside mutateFollowInPrefs (setFollow)
+            val chainLibFile = File(tempFolder.root, "codex_r6_10_setfollow_chain.preferences_pb")
+            val chainStore = PreferenceDataStoreFactory.create(scope = scope) { chainLibFile }
+            val chainCount = 1_500
+            // Seed a reverse-ordered chain of 1500 rooms bridged when incoming room touches node 1
+            val seededChain = (chainCount downTo 1).map { idx ->
+                LiveRoom(
+                    platform = Platform.BILIBILI,
+                    roomId = "c$idx",
+                    realRoomId = if (idx < chainCount) "c${idx + 1}" else "c$idx",
+                    title = "Chain $idx",
+                    streamerName = "Chain Anchor",
+                    isFollowed = true,
+                    isPinned = idx == chainCount
+                )
+            }
+            chainStore.edit { prefs ->
+                prefs[androidx.datastore.preferences.core.stringPreferencesKey("followed_rooms_json")] =
+                    AppPreferencesRepository.json.encodeToString(
+                        kotlinx.serialization.builtins.ListSerializer(LiveRoom.serializer()),
+                        seededChain
+                    )
+            }
+            val chainLib = UserLibraryRepository(dataStore = chainStore, scope = scope)
+            chainLib.awaitLoaded()
+
+            val followStartNs = System.nanoTime()
+            val followedResult = chainLib.setFollow(
+                LiveRoom(
+                    platform = Platform.BILIBILI,
+                    roomId = "c1",
+                    realRoomId = "c1",
+                    title = "Incoming Bridge",
+                    streamerName = "Chain Anchor"
+                ),
+                follow = true
+            )
+            val followElapsedMs = (System.nanoTime() - followStartNs) / 1_000_000L
+            assertTrue(followedResult)
+            assertTrue(
+                "Expected linear-time setFollow transitive merge of $chainCount chain rooms < 2000 ms, took ${followElapsedMs} ms",
+                followElapsedMs < 2_000L
+            )
+            assertEquals(1, chainLib.followedRooms.value.size)
+            val chainSurviving = chainLib.followedRooms.value.single()
+            assertTrue(chainSurviving.isPinned)
+            assertTrue(chainSurviving.matchesRoomId(Platform.BILIBILI, "c1"))
+            assertTrue(chainSurviving.matchesRoomId(Platform.BILIBILI, "c750"))
+            assertTrue(chainSurviving.matchesRoomId(Platform.BILIBILI, "c$chainCount"))
+        } finally {
+            closeDataStoreScope(scope)
+        }
+    }
 }

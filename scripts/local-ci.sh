@@ -327,6 +327,9 @@ def extract_asset_db_id(a):
     m = re.search(r"/releases/assets/([0-9]+)$", api_url)
     if m:
         return m.group(1)
+    raw_id = norm_str(a.get("id")).strip()
+    if raw_id.isdigit():
+        return raw_id
     return ""
 
 def extract_release_db_id(d):
@@ -421,6 +424,14 @@ elif mode == "hasAsset":
     assets = data.get("assets") or []
     found = any(isinstance(a, dict) and norm_str(a.get("name")) == arg for a in assets)
     sys.exit(0 if found else 1)
+elif mode == "hasAssetByDatabaseId":
+    assets = data.get("assets") or []
+    found = any(isinstance(a, dict) and extract_asset_db_id(a) == arg for a in assets)
+    sys.exit(0 if found else 1)
+elif mode == "assetCountByName":
+    assets = data.get("assets") or []
+    count = sum(1 for a in assets if isinstance(a, dict) and norm_str(a.get("name")) == arg)
+    print(count)
 elif mode == "assetIdentity":
     assets = data.get("assets") or []
     matches = [asset_identity(a) for a in assets if isinstance(a, dict) and norm_str(a.get("name")) == arg]
@@ -515,6 +526,19 @@ else:
         ;;
       hasAsset)
         jq -e --arg name "$arg" 'any((.assets // [])[]; (.name // "") == $name)' >/dev/null <<<"$json_input"
+        ;;
+      hasAssetByDatabaseId)
+        jq -e --arg id "$arg" '
+          any((.assets // [])[];
+            (first(
+              ((.databaseId // "") | tostring | select(test("^[0-9]+$"))),
+              (((.apiUrl // "") | capture("/releases/assets/(?<id>[0-9]+)$") | .id)? // empty),
+              ((.id // "") | tostring | select(test("^[0-9]+$")))
+            ) // "") == $id)
+        ' >/dev/null <<<"$json_input"
+        ;;
+      assetCountByName)
+        jq -r --arg name "$arg" '[(.assets // [])[] | select((.name // "") == $name)] | length' <<<"$json_input"
         ;;
       assetIdentity)
         jq -e -r --arg name "$arg" '
@@ -1316,20 +1340,34 @@ case "$CMD" in
       verify_staged_sha256 "上传前最终复检" "$STAGED_APK" "$STAGED_SHA"
 
       # ---- 严格按验证过的 Release ID 与 Asset ID 执行先删旧资产、再定向上传新资产 ----
-      DELETED_PRE_APK=false
-      DELETED_PRE_SHA=false
+      # 每个既有资产的删除状态显式建模为 4 态：
+      #   NOT_ATTEMPTED | CONFIRMED_DELETED | CONFIRMED_NOT_DELETED | UNKNOWN
+      # 任何非 404 的 DELETE 失败（如服务端已删除但网络中断丢响应）一律标记为 UNKNOWN，
+      # 严禁假设“远端未变更”而跳过回滚核查！
+      APK_DELETE_STATE="NOT_ATTEMPTED"
+      SHA_DELETE_STATE="NOT_ATTEMPTED"
+      APK_PRE_DELETE_REFUSED=false
+      SHA_PRE_DELETE_REFUSED=false
       CREATED_APK_ASSET_DB_ID=""
       CREATED_SHA_ASSET_DB_ID=""
+      UPLOAD_ATTEMPTED_APK=false
+      UPLOAD_ATTEMPTED_SHA=false
       UPLOAD_FAILED=false
 
       if [[ "$APK_EXISTED_BEFORE" == "true" ]]; then
         echo "==> 按验证资产 ID 删除旧资产 ${OUT_APK_NAME} (assetId=${PRE_APK_ASSET_DB_ID})..."
         DEL_PRE_OUTPUT=""
         if DEL_PRE_OUTPUT="$(run_gh api -X DELETE --hostname "$TARGET_GH_HOST" "repos/${TARGET_GH_OWNER_REPO}/releases/assets/${PRE_APK_ASSET_DB_ID}" 2>&1)"; then
-          DELETED_PRE_APK=true
-        else
+          APK_DELETE_STATE="CONFIRMED_DELETED"
+        elif grep -Eiq 'HTTP 404|404 Not Found|"status"[[:space:]]*:[[:space:]]*"?404"?' <<<"$DEL_PRE_OUTPUT"; then
+          APK_DELETE_STATE="CONFIRMED_NOT_DELETED"
+          APK_PRE_DELETE_REFUSED=true
           UPLOAD_FAILED=true
-          echo "错误：按资产 ID (${PRE_APK_ASSET_DB_ID}) 删除旧资产 ${OUT_APK_NAME} 失败（可能已被并发发布者替换或删除），已立即停止上传：${DEL_PRE_OUTPUT}" >&2
+          echo "错误：按资产 ID (${PRE_APK_ASSET_DB_ID}) 删除旧资产 ${OUT_APK_NAME} 返回 404（已被并发发布者替换或删除），已立即停止上传：${DEL_PRE_OUTPUT}" >&2
+        else
+          APK_DELETE_STATE="UNKNOWN"
+          UPLOAD_FAILED=true
+          echo "错误：按资产 ID (${PRE_APK_ASSET_DB_ID}) 删除旧资产 ${OUT_APK_NAME} 结果未知（服务端可能已生效但响应丢失），已停止上传并进入远端状态核查回滚：${DEL_PRE_OUTPUT}" >&2
         fi
       fi
 
@@ -1337,10 +1375,16 @@ case "$CMD" in
         echo "==> 按验证资产 ID 删除旧资产 ${OUT_SHA_NAME} (assetId=${PRE_SHA_ASSET_DB_ID})..."
         DEL_PRE_OUTPUT=""
         if DEL_PRE_OUTPUT="$(run_gh api -X DELETE --hostname "$TARGET_GH_HOST" "repos/${TARGET_GH_OWNER_REPO}/releases/assets/${PRE_SHA_ASSET_DB_ID}" 2>&1)"; then
-          DELETED_PRE_SHA=true
-        else
+          SHA_DELETE_STATE="CONFIRMED_DELETED"
+        elif grep -Eiq 'HTTP 404|404 Not Found|"status"[[:space:]]*:[[:space:]]*"?404"?' <<<"$DEL_PRE_OUTPUT"; then
+          SHA_DELETE_STATE="CONFIRMED_NOT_DELETED"
+          SHA_PRE_DELETE_REFUSED=true
           UPLOAD_FAILED=true
-          echo "错误：按资产 ID (${PRE_SHA_ASSET_DB_ID}) 删除旧资产 ${OUT_SHA_NAME} 失败（可能已被并发发布者替换或删除），已立即停止上传：${DEL_PRE_OUTPUT}" >&2
+          echo "错误：按资产 ID (${PRE_SHA_ASSET_DB_ID}) 删除旧资产 ${OUT_SHA_NAME} 返回 404（已被并发发布者替换或删除），已立即停止上传：${DEL_PRE_OUTPUT}" >&2
+        else
+          SHA_DELETE_STATE="UNKNOWN"
+          UPLOAD_FAILED=true
+          echo "错误：按资产 ID (${PRE_SHA_ASSET_DB_ID}) 删除旧资产 ${OUT_SHA_NAME} 结果未知（服务端可能已生效但响应丢失），已停止上传并进入远端状态核查回滚：${DEL_PRE_OUTPUT}" >&2
         fi
       fi
 
@@ -1349,6 +1393,7 @@ case "$CMD" in
       UPLOAD_ERR_LOG="${RELEASE_STAGE_DIR}/upload_err.log"
 
       if [[ "$UPLOAD_FAILED" != "true" ]]; then
+        UPLOAD_ATTEMPTED_APK=true
         echo "==> 定向上传新资产 ${OUT_APK_NAME} 至 Release ID ${PRE_RELEASE_DATABASE_ID}..."
         APK_UPLOAD_RESP=""
         : > "$UPLOAD_ERR_LOG"
@@ -1371,6 +1416,7 @@ case "$CMD" in
       fi
 
       if [[ "$UPLOAD_FAILED" != "true" ]]; then
+        UPLOAD_ATTEMPTED_SHA=true
         echo "==> 定向上传新资产 ${OUT_SHA_NAME} 至 Release ID ${PRE_RELEASE_DATABASE_ID}..."
         SHA_UPLOAD_RESP=""
         : > "$UPLOAD_ERR_LOG"
@@ -1393,144 +1439,294 @@ case "$CMD" in
       fi
 
       if [[ "$UPLOAD_FAILED" == "true" ]]; then
-        echo "错误：替换上传 Release ${TAG_NAME} (releaseId=${PRE_RELEASE_DATABASE_ID}) 资产失败！正在严格按已记录的 Release ID 与自建 Asset ID 执行安全回滚..." >&2
-        ROLLBACK_HAD_ERROR=false
+        echo "错误：替换上传 Release ${TAG_NAME} (releaseId=${PRE_RELEASE_DATABASE_ID}) 资产失败！正在严格按已记录的 Release ID 与自建 Asset ID 执行状态核查与安全回滚..." >&2
 
-        if [[ "$DELETED_PRE_APK" != "true" && "$DELETED_PRE_SHA" != "true" && -z "$CREATED_APK_ASSET_DB_ID" && -z "$CREATED_SHA_ASSET_DB_ID" ]]; then
-          ROLLBACK_HAD_ERROR=true
-          echo "==> 本次运行尚未修改远端 Release ${PRE_RELEASE_DATABASE_ID} 任何资产，无需远端回滚。" >&2
-        else
-          CUR_GH_VIEW_OUTPUT=""
-          if ! CUR_GH_VIEW_OUTPUT="$(run_gh release view "$TAG_NAME" --json id,databaseId,tagName,targetCommitish,assets,apiUrl,uploadUrl ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"} 2>&1)"; then
+        rollback_replace_assets() {
+          ROLLBACK_HAD_ERROR=false
+          ROLLBACK_VERIFIED=false
+          RESTORED_APK_ASSET_DB_ID=""
+          RESTORED_SHA_ASSET_DB_ID=""
+
+          if [[ "$APK_PRE_DELETE_REFUSED" == "true" || "$SHA_PRE_DELETE_REFUSED" == "true" ]]; then
             ROLLBACK_HAD_ERROR=true
-            echo "警告：回滚前重新查询 Release ${TAG_NAME} 状态失败，禁止修改未知远端状态，已跳过自动回滚：${CUR_GH_VIEW_OUTPUT}" >&2
-          else
-            CUR_RELEASE_IDENTITY="$(parse_release_json "releaseIdentity" "$CUR_GH_VIEW_OUTPUT" 2>/dev/null || true)"
-            CUR_RELEASE_DATABASE_ID="$(parse_release_json "releaseDatabaseId" "$CUR_GH_VIEW_OUTPUT" 2>/dev/null || true)"
-            if [[ -z "$CUR_RELEASE_IDENTITY" || "$CUR_RELEASE_IDENTITY" != "$PRE_RELEASE_IDENTITY" || "$CUR_RELEASE_DATABASE_ID" != "$PRE_RELEASE_DATABASE_ID" ]]; then
-              ROLLBACK_HAD_ERROR=true
-              echo "警告：Release ${TAG_NAME} 对象身份已变更（${PRE_RELEASE_IDENTITY} -> ${CUR_RELEASE_IDENTITY:-unknown}），禁止触碰新的 Release 对象，请手动核查恢复！" >&2
-            else
-              REMOVED_OUR_APK=true
-              REMOVED_OUR_SHA=true
+          fi
 
-              # 1. 仅按本次上传响应返回的确切自建数字资产 ID 删除我们自己创建的资产（严禁按文件名或 SHA-256 digest 猜测删除）
-              if [[ "$CREATED_APK_ASSET_DB_ID" =~ ^[0-9]+$ ]]; then
-                REMOVED_OUR_APK=false
-                echo "==> 按自建资产 ID (${CREATED_APK_ASSET_DB_ID}) 删除本次新创建的资产：${OUT_APK_NAME}" >&2
-                DEL_CREATED_OUT=""
-                if DEL_CREATED_OUT="$(run_gh api -X DELETE --hostname "$TARGET_GH_HOST" "repos/${TARGET_GH_OWNER_REPO}/releases/assets/${CREATED_APK_ASSET_DB_ID}" 2>&1)"; then
-                  REMOVED_OUR_APK=true
-                  echo "==> 已按资产 ID (${CREATED_APK_ASSET_DB_ID}) 删除自建资产：${OUT_APK_NAME}" >&2
-                elif grep -Eiq 'not found|no asset|HTTP 404' <<<"$DEL_CREATED_OUT"; then
-                  REMOVED_OUR_APK=true
-                  echo "==> 自建资产 ${OUT_APK_NAME} (assetId=${CREATED_APK_ASSET_DB_ID}) 已不存在，无需删除。" >&2
-                else
-                  ROLLBACK_HAD_ERROR=true
-                  echo "警告：按资产 ID (${CREATED_APK_ASSET_DB_ID}) 删除自建资产 ${OUT_APK_NAME} 失败：${DEL_CREATED_OUT}" >&2
-                  echo "手动删除命令：gh api -X DELETE --hostname ${TARGET_GH_HOST} repos/${TARGET_GH_OWNER_REPO}/releases/assets/${CREATED_APK_ASSET_DB_ID}" >&2
-                fi
-              fi
+          if [[ "$APK_DELETE_STATE" == "NOT_ATTEMPTED" && "$SHA_DELETE_STATE" == "NOT_ATTEMPTED" && \
+                "$UPLOAD_ATTEMPTED_APK" != "true" && "$UPLOAD_ATTEMPTED_SHA" != "true" && \
+                -z "$CREATED_APK_ASSET_DB_ID" && -z "$CREATED_SHA_ASSET_DB_ID" ]]; then
+            ROLLBACK_HAD_ERROR=true
+            echo "==> 本次运行尚未尝试修改远端 Release ${PRE_RELEASE_DATABASE_ID} 任何资产，无需远端回滚。" >&2
+            return 0
+          fi
 
-              if [[ "$CREATED_SHA_ASSET_DB_ID" =~ ^[0-9]+$ ]]; then
-                REMOVED_OUR_SHA=false
-                echo "==> 按自建资产 ID (${CREATED_SHA_ASSET_DB_ID}) 删除本次新创建的资产：${OUT_SHA_NAME}" >&2
-                DEL_CREATED_OUT=""
-                if DEL_CREATED_OUT="$(run_gh api -X DELETE --hostname "$TARGET_GH_HOST" "repos/${TARGET_GH_OWNER_REPO}/releases/assets/${CREATED_SHA_ASSET_DB_ID}" 2>&1)"; then
-                  REMOVED_OUR_SHA=true
-                  echo "==> 已按资产 ID (${CREATED_SHA_ASSET_DB_ID}) 删除自建资产：${OUT_SHA_NAME}" >&2
-                elif grep -Eiq 'not found|no asset|HTTP 404' <<<"$DEL_CREATED_OUT"; then
-                  REMOVED_OUR_SHA=true
-                  echo "==> 自建资产 ${OUT_SHA_NAME} (assetId=${CREATED_SHA_ASSET_DB_ID}) 已不存在，无需删除。" >&2
-                else
-                  ROLLBACK_HAD_ERROR=true
-                  echo "警告：按资产 ID (${CREATED_SHA_ASSET_DB_ID}) 删除自建资产 ${OUT_SHA_NAME} 失败：${DEL_CREATED_OUT}" >&2
-                  echo "手动删除命令：gh api -X DELETE --hostname ${TARGET_GH_HOST} repos/${TARGET_GH_OWNER_REPO}/releases/assets/${CREATED_SHA_ASSET_DB_ID}" >&2
-                fi
-              fi
+          query_verified_release_json() {
+            local phase_label="$1"
+            local out_var_name="$2"
+            local view_out=""
+            if ! view_out="$(run_gh release view "$TAG_NAME" --json id,databaseId,tagName,targetCommitish,assets,apiUrl,uploadUrl ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"} 2>&1)"; then
+              echo "警告（${phase_label}）：查询 Release ${TAG_NAME} (releaseId=${PRE_RELEASE_DATABASE_ID}) 状态失败，无法确认远端资产状态：${view_out}" >&2
+              return 1
+            fi
+            local cur_identity cur_db_id
+            cur_identity="$(parse_release_json "releaseIdentity" "$view_out" 2>/dev/null || true)"
+            cur_db_id="$(parse_release_json "releaseDatabaseId" "$view_out" 2>/dev/null || true)"
+            if [[ -z "$cur_identity" || "$cur_identity" != "$PRE_RELEASE_IDENTITY" || "$cur_db_id" != "$PRE_RELEASE_DATABASE_ID" ]]; then
+              echo "警告（${phase_label}）：Release ${TAG_NAME} 对象身份已变更（${PRE_RELEASE_IDENTITY} -> ${cur_identity:-unknown}），禁止触碰非原始 Release 对象，请手动核查恢复！" >&2
+              return 1
+            fi
+            printf -v "$out_var_name" '%s' "$view_out"
+            return 0
+          }
 
-              # 2. 再次查询确认 PRE_RELEASE_DATABASE_ID 仍归属 TAG_NAME 且无第三方资产占位后，再按 Release ID 定向恢复备份
-              POST_DEL_GH_VIEW_OUTPUT=""
-              if ! POST_DEL_GH_VIEW_OUTPUT="$(run_gh release view "$TAG_NAME" --json id,databaseId,tagName,targetCommitish,assets,apiUrl,uploadUrl ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"} 2>&1)"; then
-                ROLLBACK_HAD_ERROR=true
-                echo "警告：恢复备份前再次查询 Release ${TAG_NAME} 失败，已跳过自动恢复：${POST_DEL_GH_VIEW_OUTPUT}" >&2
+          reconcile_unknown_delete_state() {
+            local asset_name="$1"
+            local pre_asset_id="$2"
+            local state_var_name="$3"
+            local release_json="$4"
+
+            local cur_state="${!state_var_name}"
+            [[ "$cur_state" != "UNKNOWN" ]] && return 0
+
+            if parse_release_json "hasAssetByDatabaseId" "$release_json" "$pre_asset_id" >/dev/null 2>&1; then
+              local cur_id_for_name cur_name_count
+              cur_id_for_name="$(parse_release_json "assetDatabaseId" "$release_json" "$asset_name" 2>/dev/null || true)"
+              cur_name_count="$(parse_release_json "assetCountByName" "$release_json" "$asset_name" 2>/dev/null || echo 0)"
+              if [[ "$cur_id_for_name" == "$pre_asset_id" && "$cur_name_count" == "1" ]]; then
+                printf -v "$state_var_name" '%s' "CONFIRMED_NOT_DELETED"
+                echo "==> 状态核查确认：旧资产 ${asset_name} (assetId=${pre_asset_id}) 仍完整保留在 Release ${PRE_RELEASE_DATABASE_ID} 上，无需恢复。" >&2
               else
-                POST_DEL_RELEASE_IDENTITY="$(parse_release_json "releaseIdentity" "$POST_DEL_GH_VIEW_OUTPUT" 2>/dev/null || true)"
-                POST_DEL_RELEASE_DATABASE_ID="$(parse_release_json "releaseDatabaseId" "$POST_DEL_GH_VIEW_OUTPUT" 2>/dev/null || true)"
-                if [[ -z "$POST_DEL_RELEASE_IDENTITY" || "$POST_DEL_RELEASE_IDENTITY" != "$PRE_RELEASE_IDENTITY" || "$POST_DEL_RELEASE_DATABASE_ID" != "$PRE_RELEASE_DATABASE_ID" ]]; then
-                  ROLLBACK_HAD_ERROR=true
-                  echo "警告：Release ${TAG_NAME} 对象身份在回滚期间已变更（${PRE_RELEASE_IDENTITY} -> ${POST_DEL_RELEASE_IDENTITY:-unknown}），禁止向新 Release 恢复备份！" >&2
-                else
-                  restore_backup_asset_by_release_id() {
-                    local asset_name="$1"
-                    local encoded_name="$2"
-                    local existed_before="$3"
-                    local deleted_pre="$4"
-                    local removed_our="$5"
-                    local created_id="$6"
-                    local expected_backup_sha="$7"
-                    local expected_pre_digest="$8"
-
-                    if [[ "$existed_before" == "true" && "$deleted_pre" == "true" ]]; then
-                      if [[ "$removed_our" != "true" ]]; then
-                        ROLLBACK_HAD_ERROR=true
-                        echo "警告：自建资产 ${asset_name} (assetId=${created_id}) 未能清理，跳过恢复备份。" >&2
-                        return 0
-                      fi
-                      if release_json_has_asset "$POST_DEL_GH_VIEW_OUTPUT" "$asset_name"; then
-                        ROLLBACK_HAD_ERROR=true
-                        echo "警告：Release ${PRE_RELEASE_DATABASE_ID} 上已存在第三方或未记录归属的资产 ${asset_name}，严禁覆盖或删除，跳过自动恢复，请手动核查！" >&2
-                        return 0
-                      fi
-                      local backup_path="${BACKUP_DIR}/${asset_name}"
-                      if [[ ! -f "$backup_path" || ! -s "$backup_path" ]]; then
-                        ROLLBACK_HAD_ERROR=true
-                        echo "警告：本地备份文件 ${backup_path} 缺失或为空，无法自动恢复！" >&2
-                        return 0
-                      fi
-                      local cur_backup_sha
-                      cur_backup_sha="$(compute_sha256_hex "$backup_path")"
-                      if [[ -z "$expected_backup_sha" || "$cur_backup_sha" != "$expected_backup_sha" ]]; then
-                        ROLLBACK_HAD_ERROR=true
-                        echo "警告：本地备份文件 ${backup_path} 的 SHA-256 (${cur_backup_sha}) 与备份时快照 (${expected_backup_sha:-empty}) 不一致，拒绝上传被篡改备份！" >&2
-                        return 0
-                      fi
-                      if [[ "$expected_pre_digest" =~ ^[0-9a-f]{64}$ && "$cur_backup_sha" != "$expected_pre_digest" ]]; then
-                        ROLLBACK_HAD_ERROR=true
-                        echo "警告：本地备份文件 ${backup_path} 的 SHA-256 (${cur_backup_sha}) 与远端旧资产 digest (${expected_pre_digest}) 不一致，拒绝恢复！" >&2
-                        return 0
-                      fi
-                      echo "==> 正在按 Release ID (${PRE_RELEASE_DATABASE_ID}) 定向恢复旧版备份资产：${asset_name}" >&2
-                      local restore_out=""
-                      if restore_out="$(run_gh api -X POST --hostname "$TARGET_GH_HOST" \
-                          -H "Content-Type: application/octet-stream" \
-                          --input "$backup_path" \
-                          "${RELEASE_UPLOAD_BASE_URL}?name=${encoded_name}" 2>&1)"; then
-                        echo "==> 已定向恢复旧版备份资产至 Release ID ${PRE_RELEASE_DATABASE_ID}：${asset_name}" >&2
-                      else
-                        ROLLBACK_HAD_ERROR=true
-                        echo "警告：定向恢复旧版备份资产 ${asset_name} 至 Release ID ${PRE_RELEASE_DATABASE_ID} 失败：${restore_out}" >&2
-                      fi
-                    elif [[ "$existed_before" != "true" && -z "$created_id" ]] && release_json_has_asset "$POST_DEL_GH_VIEW_OUTPUT" "$asset_name"; then
-                      ROLLBACK_HAD_ERROR=true
-                      echo "警告：Release ${PRE_RELEASE_DATABASE_ID} 上存在新增同名资产 ${asset_name}，但本次上传未记录其自建资产 ID（严禁按文件名或 SHA-256 digest 猜测删除并发发布者的资产），已跳过自动删除，请手动核查！" >&2
-                    fi
-                  }
-
-                  restore_backup_asset_by_release_id \
-                    "$OUT_APK_NAME" "$ENCODED_APK_NAME" \
-                    "$APK_EXISTED_BEFORE" "$DELETED_PRE_APK" "$REMOVED_OUR_APK" \
-                    "$CREATED_APK_ASSET_DB_ID" "$BACKUP_APK_SHA256" "$PRE_APK_DIGEST"
-
-                  restore_backup_asset_by_release_id \
-                    "$OUT_SHA_NAME" "$ENCODED_SHA_NAME" \
-                    "$SHA_EXISTED_BEFORE" "$DELETED_PRE_SHA" "$REMOVED_OUR_SHA" \
-                    "$CREATED_SHA_ASSET_DB_ID" "$BACKUP_SHA_SHA256" "$PRE_SHA_DIGEST"
-                fi
+                ROLLBACK_HAD_ERROR=true
+                echo "警告：状态核查发现旧资产 ID ${pre_asset_id} 仍存在但名称归属异常（${asset_name}），已标记待人工核查！" >&2
               fi
+            elif release_json_has_asset "$release_json" "$asset_name"; then
+              ROLLBACK_HAD_ERROR=true
+              echo "警告：状态核查发现旧资产 ${asset_name} (原 assetId=${pre_asset_id}) 已不存在，但同名位置已被其他资产占用（可能由并发发布者写入），严禁覆盖，已标记待人工核查！" >&2
+            else
+              printf -v "$state_var_name" '%s' "CONFIRMED_DELETED"
+              echo "==> 状态核查确认：旧资产 ${asset_name} (assetId=${pre_asset_id}) 已在服务端被删除且文件名未被占用，将按验证备份定向恢复至 Release ${PRE_RELEASE_DATABASE_ID}。" >&2
+            fi
+          }
+
+          # 1. 查询验证后的 PRE_RELEASE_DATABASE_ID 当前资产状态并核查所有 UNKNOWN 删除状态
+          local cur_gh_view_output=""
+          if ! query_verified_release_json "回滚前状态核查" cur_gh_view_output; then
+            ROLLBACK_HAD_ERROR=true
+            return 0
+          fi
+
+          reconcile_unknown_delete_state "$OUT_APK_NAME" "$PRE_APK_ASSET_DB_ID" APK_DELETE_STATE "$cur_gh_view_output"
+          reconcile_unknown_delete_state "$OUT_SHA_NAME" "$PRE_SHA_ASSET_DB_ID" SHA_DELETE_STATE "$cur_gh_view_output"
+
+          # 2. 仅按本次上传响应返回的确切自建数字资产 ID 删除我们自己创建的资产（严禁按文件名或 SHA-256 digest 猜测删除）
+          local removed_our_apk=true
+          local removed_our_sha=true
+          local deleted_any_created=false
+
+          if [[ "$CREATED_APK_ASSET_DB_ID" =~ ^[0-9]+$ ]]; then
+            removed_our_apk=false
+            deleted_any_created=true
+            echo "==> 按自建资产 ID (${CREATED_APK_ASSET_DB_ID}) 删除本次新创建的资产：${OUT_APK_NAME}" >&2
+            local del_created_out=""
+            if del_created_out="$(run_gh api -X DELETE --hostname "$TARGET_GH_HOST" "repos/${TARGET_GH_OWNER_REPO}/releases/assets/${CREATED_APK_ASSET_DB_ID}" 2>&1)"; then
+              removed_our_apk=true
+              echo "==> 已按资产 ID (${CREATED_APK_ASSET_DB_ID}) 删除自建资产：${OUT_APK_NAME}" >&2
+            elif grep -Eiq 'not found|no asset|HTTP 404' <<<"$del_created_out"; then
+              removed_our_apk=true
+              echo "==> 自建资产 ${OUT_APK_NAME} (assetId=${CREATED_APK_ASSET_DB_ID}) 已不存在，无需删除。" >&2
+            else
+              ROLLBACK_HAD_ERROR=true
+              echo "警告：按资产 ID (${CREATED_APK_ASSET_DB_ID}) 删除自建资产 ${OUT_APK_NAME} 失败：${del_created_out}" >&2
+              echo "手动删除命令：gh api -X DELETE --hostname ${TARGET_GH_HOST} repos/${TARGET_GH_OWNER_REPO}/releases/assets/${CREATED_APK_ASSET_DB_ID}" >&2
             fi
           fi
-        fi
+
+          if [[ "$CREATED_SHA_ASSET_DB_ID" =~ ^[0-9]+$ ]]; then
+            removed_our_sha=false
+            deleted_any_created=true
+            echo "==> 按自建资产 ID (${CREATED_SHA_ASSET_DB_ID}) 删除本次新创建的资产：${OUT_SHA_NAME}" >&2
+            local del_created_out=""
+            if del_created_out="$(run_gh api -X DELETE --hostname "$TARGET_GH_HOST" "repos/${TARGET_GH_OWNER_REPO}/releases/assets/${CREATED_SHA_ASSET_DB_ID}" 2>&1)"; then
+              removed_our_sha=true
+              echo "==> 已按资产 ID (${CREATED_SHA_ASSET_DB_ID}) 删除自建资产：${OUT_SHA_NAME}" >&2
+            elif grep -Eiq 'not found|no asset|HTTP 404' <<<"$del_created_out"; then
+              removed_our_sha=true
+              echo "==> 自建资产 ${OUT_SHA_NAME} (assetId=${CREATED_SHA_ASSET_DB_ID}) 已不存在，无需删除。" >&2
+            else
+              ROLLBACK_HAD_ERROR=true
+              echo "警告：按资产 ID (${CREATED_SHA_ASSET_DB_ID}) 删除自建资产 ${OUT_SHA_NAME} 失败：${del_created_out}" >&2
+              echo "手动删除命令：gh api -X DELETE --hostname ${TARGET_GH_HOST} repos/${TARGET_GH_OWNER_REPO}/releases/assets/${CREATED_SHA_ASSET_DB_ID}" >&2
+            fi
+          fi
+
+          # 3. 若刚清理过自建资产，则恢复备份前再次查询确认 PRE_RELEASE_DATABASE_ID 身份及占位情况
+          local post_del_gh_view_output="$cur_gh_view_output"
+          if [[ "$deleted_any_created" == "true" ]]; then
+            if ! query_verified_release_json "恢复备份前复检" post_del_gh_view_output; then
+              ROLLBACK_HAD_ERROR=true
+              return 0
+            fi
+          fi
+
+          restore_backup_asset_by_release_id() {
+            local asset_name="$1"
+            local encoded_name="$2"
+            local existed_before="$3"
+            local delete_state="$4"
+            local removed_our="$5"
+            local created_id="$6"
+            local expected_backup_sha="$7"
+            local expected_pre_digest="$8"
+            local restored_id_var_name="$9"
+
+            if [[ "$existed_before" == "true" && "$delete_state" == "CONFIRMED_DELETED" ]]; then
+              if [[ "$removed_our" != "true" ]]; then
+                ROLLBACK_HAD_ERROR=true
+                echo "警告：自建资产 ${asset_name} (assetId=${created_id}) 未能清理，跳过恢复备份。" >&2
+                return 0
+              fi
+              if release_json_has_asset "$post_del_gh_view_output" "$asset_name"; then
+                ROLLBACK_HAD_ERROR=true
+                echo "警告：Release ${PRE_RELEASE_DATABASE_ID} 上已存在第三方或未记录归属的资产 ${asset_name}，严禁覆盖或删除，跳过自动恢复，请手动核查！" >&2
+                return 0
+              fi
+              local backup_path="${BACKUP_DIR}/${asset_name}"
+              if [[ ! -f "$backup_path" || ! -s "$backup_path" ]]; then
+                ROLLBACK_HAD_ERROR=true
+                echo "警告：本地备份文件 ${backup_path} 缺失或为空，无法自动恢复！" >&2
+                return 0
+              fi
+              local cur_backup_sha
+              cur_backup_sha="$(compute_sha256_hex "$backup_path")"
+              if [[ -z "$expected_backup_sha" || "$cur_backup_sha" != "$expected_backup_sha" ]]; then
+                ROLLBACK_HAD_ERROR=true
+                echo "警告：本地备份文件 ${backup_path} 的 SHA-256 (${cur_backup_sha}) 与备份时快照 (${expected_backup_sha:-empty}) 不一致，拒绝上传被篡改备份！" >&2
+                return 0
+              fi
+              if [[ "$expected_pre_digest" =~ ^[0-9a-f]{64}$ && "$cur_backup_sha" != "$expected_pre_digest" ]]; then
+                ROLLBACK_HAD_ERROR=true
+                echo "警告：本地备份文件 ${backup_path} 的 SHA-256 (${cur_backup_sha}) 与远端旧资产 digest (${expected_pre_digest}) 不一致，拒绝恢复！" >&2
+                return 0
+              fi
+              echo "==> 正在按 Release ID (${PRE_RELEASE_DATABASE_ID}) 定向恢复旧版备份资产：${asset_name}" >&2
+              local restore_out=""
+              local restore_err_log="${RELEASE_STAGE_DIR}/restore_err.log"
+              : > "$restore_err_log"
+              if restore_out="$(run_gh api -X POST --hostname "$TARGET_GH_HOST" \
+                  -H "Content-Type: application/octet-stream" \
+                  --input "$backup_path" \
+                  "${RELEASE_UPLOAD_BASE_URL}?name=${encoded_name}" 2>"$restore_err_log")"; then
+                local restored_id=""
+                restored_id="$(parse_uploaded_asset_id "$restore_out" 2>/dev/null || true)"
+                if [[ ! "$restored_id" =~ ^[0-9]+$ ]]; then
+                  ROLLBACK_HAD_ERROR=true
+                  echo "警告：恢复旧版备份资产 ${asset_name} 后未能解析出新建资产的数字 ID，待人工核查！" >&2
+                else
+                  printf -v "$restored_id_var_name" '%s' "$restored_id"
+                  echo "==> 已定向恢复旧版备份资产至 Release ID ${PRE_RELEASE_DATABASE_ID}：${asset_name} (assetId=${restored_id})" >&2
+                fi
+              else
+                ROLLBACK_HAD_ERROR=true
+                echo "警告：定向恢复旧版备份资产 ${asset_name} 至 Release ID ${PRE_RELEASE_DATABASE_ID} 失败：$(cat "$restore_err_log" 2>/dev/null || true) ${restore_out}" >&2
+              fi
+            elif [[ "$existed_before" != "true" && -z "$created_id" ]] && release_json_has_asset "$post_del_gh_view_output" "$asset_name"; then
+              ROLLBACK_HAD_ERROR=true
+              echo "警告：Release ${PRE_RELEASE_DATABASE_ID} 上存在新增同名资产 ${asset_name}，但本次上传未记录其自建资产 ID（严禁按文件名或 SHA-256 digest 猜测删除并发发布者的资产），已跳过自动删除，请手动核查！" >&2
+            fi
+          }
+
+          restore_backup_asset_by_release_id \
+            "$OUT_APK_NAME" "$ENCODED_APK_NAME" \
+            "$APK_EXISTED_BEFORE" "$APK_DELETE_STATE" "$removed_our_apk" \
+            "$CREATED_APK_ASSET_DB_ID" "$BACKUP_APK_SHA256" "$PRE_APK_DIGEST" \
+            RESTORED_APK_ASSET_DB_ID
+
+          restore_backup_asset_by_release_id \
+            "$OUT_SHA_NAME" "$ENCODED_SHA_NAME" \
+            "$SHA_EXISTED_BEFORE" "$SHA_DELETE_STATE" "$removed_our_sha" \
+            "$CREATED_SHA_ASSET_DB_ID" "$BACKUP_SHA_SHA256" "$PRE_SHA_DIGEST" \
+            RESTORED_SHA_ASSET_DB_ID
+
+          # 4. 回滚后最终状态复核：必须再次查询 PRE_RELEASE_DATABASE_ID 并确认全部既有资产齐全、摘要一致且无孤儿资产残留
+          if [[ "$ROLLBACK_HAD_ERROR" == "true" || "$APK_DELETE_STATE" == "UNKNOWN" || "$SHA_DELETE_STATE" == "UNKNOWN" ]]; then
+            return 0
+          fi
+
+          local final_gh_view_output=""
+          if ! query_verified_release_json "回滚后最终状态复核" final_gh_view_output; then
+            ROLLBACK_HAD_ERROR=true
+            return 0
+          fi
+
+          if [[ "$CREATED_APK_ASSET_DB_ID" =~ ^[0-9]+$ ]] && \
+             parse_release_json "hasAssetByDatabaseId" "$final_gh_view_output" "$CREATED_APK_ASSET_DB_ID" >/dev/null 2>&1; then
+            ROLLBACK_HAD_ERROR=true
+            echo "警告（回滚后最终状态复核）：自建孤儿资产 ${OUT_APK_NAME} (assetId=${CREATED_APK_ASSET_DB_ID}) 仍残留在 Release ${PRE_RELEASE_DATABASE_ID} 上！" >&2
+            return 0
+          fi
+          if [[ "$CREATED_SHA_ASSET_DB_ID" =~ ^[0-9]+$ ]] && \
+             parse_release_json "hasAssetByDatabaseId" "$final_gh_view_output" "$CREATED_SHA_ASSET_DB_ID" >/dev/null 2>&1; then
+            ROLLBACK_HAD_ERROR=true
+            echo "警告（回滚后最终状态复核）：自建孤儿资产 ${OUT_SHA_NAME} (assetId=${CREATED_SHA_ASSET_DB_ID}) 仍残留在 Release ${PRE_RELEASE_DATABASE_ID} 上！" >&2
+            return 0
+          fi
+
+          verify_final_asset_slot() {
+            local asset_name="$1"
+            local existed_before="$2"
+            local delete_state="$3"
+            local pre_asset_id="$4"
+            local restored_asset_id="$5"
+            local expected_backup_sha="$6"
+
+            if [[ "$existed_before" == "true" ]]; then
+              local expected_id=""
+              if [[ "$delete_state" == "CONFIRMED_DELETED" ]]; then
+                expected_id="$restored_asset_id"
+              else
+                expected_id="$pre_asset_id"
+              fi
+              if [[ ! "$expected_id" =~ ^[0-9]+$ ]]; then
+                echo "警告（回滚后最终状态复核）：资产 ${asset_name} 缺少期望的数字资产 ID，无法确认回滚完成！" >&2
+                return 1
+              fi
+              local final_count final_id final_digest
+              final_count="$(parse_release_json "assetCountByName" "$final_gh_view_output" "$asset_name" 2>/dev/null || echo 0)"
+              final_id="$(parse_release_json "assetDatabaseId" "$final_gh_view_output" "$asset_name" 2>/dev/null || true)"
+              final_digest="$(parse_release_json "assetDigest" "$final_gh_view_output" "$asset_name" 2>/dev/null || true)"
+              if [[ "$final_count" != "1" || "$final_id" != "$expected_id" ]]; then
+                echo "警告（回滚后最终状态复核）：资产 ${asset_name} 当前状态不匹配（count=${final_count}, actualId=${final_id:-missing}, expectedId=${expected_id}）！" >&2
+                return 1
+              fi
+              if [[ "$final_digest" =~ ^[0-9a-f]{64}$ && -n "$expected_backup_sha" && "$final_digest" != "$expected_backup_sha" ]]; then
+                echo "警告（回滚后最终状态复核）：资产 ${asset_name} (assetId=${final_id}) 摘要 (${final_digest}) 与备份 SHA-256 (${expected_backup_sha}) 不一致！" >&2
+                return 1
+              fi
+            else
+              if release_json_has_asset "$final_gh_view_output" "$asset_name"; then
+                echo "警告（回滚后最终状态复核）：上传前不存在的资产 ${asset_name} 仍出现在 Release ${PRE_RELEASE_DATABASE_ID} 上！" >&2
+                return 1
+              fi
+            fi
+            return 0
+          }
+
+          if ! verify_final_asset_slot "$OUT_APK_NAME" "$APK_EXISTED_BEFORE" "$APK_DELETE_STATE" \
+                "$PRE_APK_ASSET_DB_ID" "$RESTORED_APK_ASSET_DB_ID" "$BACKUP_APK_SHA256"; then
+            ROLLBACK_HAD_ERROR=true
+            return 0
+          fi
+          if ! verify_final_asset_slot "$OUT_SHA_NAME" "$SHA_EXISTED_BEFORE" "$SHA_DELETE_STATE" \
+                "$PRE_SHA_ASSET_DB_ID" "$RESTORED_SHA_ASSET_DB_ID" "$BACKUP_SHA_SHA256"; then
+            ROLLBACK_HAD_ERROR=true
+            return 0
+          fi
+
+          ROLLBACK_VERIFIED=true
+        }
+
+        ROLLBACK_HAD_ERROR=false
+        ROLLBACK_VERIFIED=false
+        rollback_replace_assets
 
         if [[ ${#BACKUP_FILES[@]} -gt 0 ]]; then
           echo "手动恢复指引（请先核实 Release ${TAG_NAME} 仍对应 Release ID ${PRE_RELEASE_DATABASE_ID}，本地备份保留于 ${BACKUP_DIR}）：" >&2
@@ -1540,10 +1736,10 @@ case "$CMD" in
             echo "  gh api -X POST --hostname ${TARGET_GH_HOST} -H 'Content-Type: application/octet-stream' --input '${bf}' '${RELEASE_UPLOAD_BASE_URL}?name=${local_bf_encoded}'" >&2
           done
         fi
-        if [[ "$ROLLBACK_HAD_ERROR" == "true" ]]; then
-          echo "回滚状态：部分或全部回滚步骤跳过/失败，请按上述命令核查并手动恢复（备份路径：${BACKUP_DIR:-无}）。" >&2
+        if [[ "$ROLLBACK_VERIFIED" == "true" ]]; then
+          echo "回滚完成：已按 Release ID (${PRE_RELEASE_DATABASE_ID}) 与自建 Asset ID 复核最终资产集合与上传前一致（本地备份保留于：${BACKUP_DIR:-无}）。" >&2
         else
-          echo "回滚状态：已按 Release ID (${PRE_RELEASE_DATABASE_ID}) 与自建 Asset ID 回滚至上传前资产集合（备份路径：${BACKUP_DIR:-无}）。" >&2
+          echo "警告：回滚状态待人工核查！部分或全部回滚/复核步骤跳过或失败，请按上述命令核查并手动恢复（备份路径：${BACKUP_DIR:-无}）。" >&2
         fi
         exit 1
       fi

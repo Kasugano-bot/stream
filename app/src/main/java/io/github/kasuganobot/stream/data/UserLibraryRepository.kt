@@ -246,29 +246,52 @@ class UserLibraryRepository(
         targetFollow: Boolean?
     ): Boolean {
         val current = decodeList(prefs, KEY_FOLLOWED_ROOMS, roomListSerializer)
-        // Transitively collect every pre-existing entry bridged by `room`'s identity keys so
-        // pre-existing duplicate alias rows (e.g. roomId="123" + roomId="456") merge or unfollow cleanly.
-        val activeKeys = HashSet<String>().apply {
-            addAll(room.identityKeys())
-            add(room.followKey)
+        // Transitively collect every pre-existing entry bridged by `room`'s identity keys in O(N + sum|keys|)
+        // using a single-pass key-to-index map and BFS so duplicate alias chains merge or unfollow linearly.
+        val platformRoomIndices = ArrayList<Int>()
+        val keyToIndices = HashMap<String, MutableList<Int>>()
+        val candidateKeysByIndex = HashMap<Int, Set<String>>()
+        for (idx in current.indices) {
+            val candidate = current[idx]
+            if (candidate.platform != room.platform) continue
+            platformRoomIndices.add(idx)
+            val candidateKeys = candidate.identityKeys()
+            candidateKeysByIndex[idx] = candidateKeys
+            keyToIndices.getOrPut(candidate.followKey) { ArrayList(2) }.add(idx)
+            for (key in candidateKeys) {
+                keyToIndices.getOrPut(key) { ArrayList(2) }.add(idx)
+            }
         }
-        val matchedSet = LinkedHashSet<Int>()
-        var expanded = true
-        while (expanded) {
-            expanded = false
-            for (idx in current.indices) {
-                if (idx in matchedSet) continue
-                val candidate = current[idx]
-                if (candidate.platform != room.platform) continue
-                val candidateKeys = candidate.identityKeys()
-                if (candidate.followKey in activeKeys || candidateKeys.any { it in activeKeys }) {
-                    matchedSet.add(idx)
-                    if (activeKeys.add(candidate.followKey)) expanded = true
-                    if (activeKeys.addAll(candidateKeys)) expanded = true
+        val visitedKeys = HashSet<String>()
+        val keyQueue = ArrayDeque<String>()
+        fun enqueueKey(key: String) {
+            if (visitedKeys.add(key)) {
+                keyQueue.addLast(key)
+            }
+        }
+        enqueueKey(room.followKey)
+        for (key in room.identityKeys()) {
+            enqueueKey(key)
+        }
+        val matchedSet = HashSet<Int>()
+        while (keyQueue.isNotEmpty()) {
+            val key = keyQueue.removeFirst()
+            val indices = keyToIndices[key] ?: continue
+            for (idx in indices) {
+                if (matchedSet.add(idx)) {
+                    enqueueKey(current[idx].followKey)
+                    candidateKeysByIndex[idx]?.forEach(::enqueueKey)
                 }
             }
         }
-        val matchingIndices = matchedSet.sorted()
+        val matchingIndices = ArrayList<Int>(matchedSet.size)
+        if (matchedSet.isNotEmpty()) {
+            for (idx in platformRoomIndices) {
+                if (idx in matchedSet) {
+                    matchingIndices.add(idx)
+                }
+            }
+        }
         val shouldFollow = targetFollow ?: matchingIndices.isEmpty()
 
         if (!shouldFollow) {
@@ -289,16 +312,26 @@ class UserLibraryRepository(
             val survivingIndex = matchingIndices.firstOrNull { current[it].isPinned }
                 ?: matchingIndices.first()
             val surviving = current[survivingIndex]
-            var merged = surviving
+            val donors = ArrayList<LiveRoom>(matchingIndices.size)
             for (idx in matchingIndices) {
                 if (idx != survivingIndex) {
-                    merged = mergeRoomAliases(merged, current[idx])
+                    donors.add(current[idx])
                 }
             }
-            merged = mergeRoomAliases(merged, room, preservedRoomId = surviving.roomId).copy(
-                isFollowed = true,
-                isPinned = matchingIndices.any { current[it].isPinned }
-            )
+            donors.add(room)
+            val pinnedFromExisting = matchingIndices.any { current[it].isPinned }
+            val merged = mergeRoomComponent(
+                primary = surviving,
+                donors = donors,
+                preservedRoomId = surviving.roomId,
+                keepPins = false
+            ).let { candidate ->
+                if (candidate.isFollowed && candidate.isPinned == pinnedFromExisting) {
+                    candidate
+                } else {
+                    candidate.copy(isFollowed = true, isPinned = pinnedFromExisting)
+                }
+            }
 
             val survivingKey = merged.followKey
             val removedKeys = matchingIndices
@@ -375,8 +408,21 @@ class UserLibraryRepository(
             val snapshot = editDataStoreAtomic { prefs ->
                 val current = decodeList(prefs, KEY_FOLLOWED_ROOMS, roomListSerializer)
                 // A request in flight must not resurrect the last room after an unfollow.
+                val freshFirstIdxByKey = HashMap<String, Int>(freshList.size * 2)
+                for (idx in freshList.indices) {
+                    for (key in freshList[idx].identityKeys()) {
+                        freshFirstIdxByKey.putIfAbsent(key, idx)
+                    }
+                }
                 val refreshed = current.map { saved ->
-                    val fresh = freshList.firstOrNull { candidate -> saved.matchesSameRoom(candidate) }
+                    var bestFreshIdx = Int.MAX_VALUE
+                    for (key in saved.identityKeys()) {
+                        val idx = freshFirstIdxByKey[key]
+                        if (idx != null && idx < bestFreshIdx) {
+                            bestFreshIdx = idx
+                        }
+                    }
+                    val fresh = if (bestFreshIdx != Int.MAX_VALUE) freshList[bestFreshIdx] else null
                     if (fresh != null) {
                         mergeRoomAliases(fresh, saved, preservedRoomId = saved.roomId).copy(
                             isFollowed = true,
@@ -1299,90 +1345,166 @@ class UserLibraryRepository(
             return null
         }
 
-        internal fun mergeRoomAliases(
+        internal fun mergeRoomComponent(
             primary: LiveRoom,
-            donor: LiveRoom,
-            preservedRoomId: String = primary.roomId
+            donors: List<LiveRoom>,
+            preservedRoomId: String = primary.roomId,
+            keepPins: Boolean = false
         ): LiveRoom {
-            val finalRoomId = preservedRoomId
-            var realRoomId = primary.realRoomId
-            val primaryNeedsBetterRealId = !isMeaningfulRoomAlias(primary.realRoomId) ||
-                primary.realRoomId.trim().equals(finalRoomId.trim(), ignoreCase = true)
-            if (primaryNeedsBetterRealId &&
-                isMeaningfulRoomAlias(donor.realRoomId) &&
-                !donor.realRoomId.trim().equals(finalRoomId.trim(), ignoreCase = true)
-            ) {
-                realRoomId = donor.realRoomId.trim()
+            if (donors.isEmpty() && preservedRoomId == primary.roomId) {
+                return primary
             }
 
-            val allAliases = LinkedHashMap<String, String>()
+            val finalRoomId = preservedRoomId
+            val finalRoomIdTrimmed = finalRoomId.trim()
+            var realRoomId = primary.realRoomId
+            var title = primary.title
+            var coverUrl = primary.coverUrl
+            var streamerName = primary.streamerName
+            var streamerAvatar = primary.streamerAvatar
+            var areaName = primary.areaName
+            var introduction = primary.introduction
+            var mergedPinned = primary.isPinned
+
+            val allAliases = LinkedHashSet<String>()
+            val seenAliasKeys = HashSet<String>()
             fun collectAlias(raw: String?) {
                 if (!isMeaningfulRoomAlias(raw)) return
                 val trimmed = raw!!.trim()
-                val key = trimmed.lowercase(Locale.ROOT)
-                allAliases.putIfAbsent(key, trimmed)
+                if (seenAliasKeys.add(trimmed.lowercase(Locale.ROOT))) {
+                    allAliases.add(trimmed)
+                }
+            }
+            fun collectPersistedAliases(raw: String?) {
+                if (raw.isNullOrBlank()) return
+                for (alias in parsePersistedRoomAliases(raw)) {
+                    collectAlias(alias)
+                }
             }
 
+            var needsBetterRealId = !isMeaningfulRoomAlias(realRoomId) ||
+                realRoomId.trim().equals(finalRoomIdTrimmed, ignoreCase = true)
+
+            // Collect primary's aliases first so insertion order matches earliest canonical provenance.
             collectAlias(finalRoomId)
             collectAlias(primary.roomId)
             collectAlias(primary.realRoomId)
-            collectAlias(realRoomId)
             collectAlias(primary.extraData["short_id"])
             collectAlias(primary.extraData["requestedRoomId"])
-            parsePersistedRoomAliases(primary.extraData[ROOM_ALIASES_EXTRA_KEY]).forEach(::collectAlias)
+            collectPersistedAliases(primary.extraData[ROOM_ALIASES_EXTRA_KEY])
 
-            val donorShortId = donor.extraData["short_id"]
-            collectAlias(donorShortId)
-            collectAlias(donor.roomId)
-            collectAlias(donor.realRoomId)
-            collectAlias(donor.extraData["requestedRoomId"])
-            parsePersistedRoomAliases(donor.extraData[ROOM_ALIASES_EXTRA_KEY]).forEach(::collectAlias)
+            var firstDonorShortId: String? = null
+            for (donor in donors) {
+                if (keepPins && donor.isPinned) {
+                    mergedPinned = true
+                }
+                if (needsBetterRealId &&
+                    isMeaningfulRoomAlias(donor.realRoomId) &&
+                    !donor.realRoomId.trim().equals(finalRoomIdTrimmed, ignoreCase = true)
+                ) {
+                    realRoomId = donor.realRoomId.trim()
+                    needsBetterRealId = false
+                }
+                if (title.isBlank() && donor.title.isNotBlank()) title = donor.title
+                if (coverUrl.isBlank() && donor.coverUrl.isNotBlank()) coverUrl = donor.coverUrl
+                if (streamerName.isBlank() && donor.streamerName.isNotBlank()) streamerName = donor.streamerName
+                if (streamerAvatar.isBlank() && donor.streamerAvatar.isNotBlank()) streamerAvatar = donor.streamerAvatar
+                if (areaName.isBlank() && donor.areaName.isNotBlank()) areaName = donor.areaName
+                if (introduction.isBlank() && donor.introduction.isNotBlank()) introduction = donor.introduction
+
+                val donorShortId = donor.extraData["short_id"]
+                if (firstDonorShortId == null && isMeaningfulRoomAlias(donorShortId)) {
+                    firstDonorShortId = donorShortId!!.trim()
+                }
+                collectAlias(donorShortId)
+                collectAlias(donor.roomId)
+                collectAlias(donor.realRoomId)
+                collectAlias(donor.extraData["requestedRoomId"])
+                collectPersistedAliases(donor.extraData[ROOM_ALIASES_EXTRA_KEY])
+            }
+            collectAlias(realRoomId)
 
             val primaryKeys = HashSet<String>(4).apply {
-                val trimmedRoom = finalRoomId.trim()
-                if (trimmedRoom.isNotEmpty()) add(trimmedRoom.lowercase(Locale.ROOT))
+                if (finalRoomIdTrimmed.isNotEmpty()) add(finalRoomIdTrimmed.lowercase(Locale.ROOT))
                 if (isMeaningfulRoomAlias(realRoomId)) add(realRoomId.trim().lowercase(Locale.ROOT))
             }
 
-            var extraData = primary.extraData
-            if (!isMeaningfulRoomAlias(extraData["short_id"])) {
-                val shortCandidate = donorShortId?.takeIf(::isMeaningfulRoomAlias)?.trim()
-                    ?: allAliases.entries.firstOrNull { (k, _) -> k !in primaryKeys }?.value
-                if (shortCandidate != null) {
-                    extraData = extraData + ("short_id" to shortCandidate)
+            var firstSecondaryAlias: String? = null
+            val secondaryBuilder = StringBuilder()
+            for (alias in allAliases) {
+                if (alias.lowercase(Locale.ROOT) in primaryKeys) continue
+                if (firstSecondaryAlias == null) {
+                    firstSecondaryAlias = alias
+                } else {
+                    secondaryBuilder.append(',')
                 }
+                secondaryBuilder.append(alias)
             }
 
-            val secondaryAliases = allAliases.entries
-                .filter { (k, _) -> k !in primaryKeys }
-                .map { it.value }
-
-            extraData = if (secondaryAliases.isNotEmpty()) {
-                val joined = secondaryAliases.joinToString(",")
-                if (extraData[ROOM_ALIASES_EXTRA_KEY] == joined) {
-                    extraData
-                } else {
-                    extraData + (ROOM_ALIASES_EXTRA_KEY to joined)
-                }
-            } else if (ROOM_ALIASES_EXTRA_KEY in extraData) {
-                extraData - ROOM_ALIASES_EXTRA_KEY
+            val needsShortId = !isMeaningfulRoomAlias(primary.extraData["short_id"])
+            val shortCandidate = if (needsShortId) {
+                firstDonorShortId ?: firstSecondaryAlias
             } else {
-                extraData
+                null
+            }
+            val joinedSecondary = if (firstSecondaryAlias != null) secondaryBuilder.toString() else null
+
+            val extraData = if (shortCandidate == null &&
+                ((joinedSecondary != null && primary.extraData[ROOM_ALIASES_EXTRA_KEY] == joinedSecondary) ||
+                    (joinedSecondary == null && ROOM_ALIASES_EXTRA_KEY !in primary.extraData))
+            ) {
+                primary.extraData
+            } else {
+                LinkedHashMap(primary.extraData).apply {
+                    if (shortCandidate != null) {
+                        put("short_id", shortCandidate)
+                    }
+                    if (joinedSecondary != null) {
+                        put(ROOM_ALIASES_EXTRA_KEY, joinedSecondary)
+                    } else {
+                        remove(ROOM_ALIASES_EXTRA_KEY)
+                    }
+                }
             }
 
             return if (finalRoomId == primary.roomId &&
                 realRoomId == primary.realRoomId &&
-                extraData == primary.extraData
+                title == primary.title &&
+                coverUrl == primary.coverUrl &&
+                streamerName == primary.streamerName &&
+                streamerAvatar == primary.streamerAvatar &&
+                areaName == primary.areaName &&
+                introduction == primary.introduction &&
+                mergedPinned == primary.isPinned &&
+                extraData === primary.extraData
             ) {
                 primary
             } else {
                 primary.copy(
                     roomId = finalRoomId,
                     realRoomId = realRoomId,
+                    title = title,
+                    coverUrl = coverUrl,
+                    streamerName = streamerName,
+                    streamerAvatar = streamerAvatar,
+                    areaName = areaName,
+                    introduction = introduction,
+                    isPinned = mergedPinned,
                     extraData = extraData
                 )
             }
         }
+
+        internal fun mergeRoomAliases(
+            primary: LiveRoom,
+            donor: LiveRoom,
+            preservedRoomId: String = primary.roomId
+        ): LiveRoom = mergeRoomComponent(
+            primary = primary,
+            donors = listOf(donor),
+            preservedRoomId = preservedRoomId,
+            keepPins = false
+        )
 
         private data class DeduplicatedRoomsResult(
             val rooms: List<LiveRoom>,
@@ -1396,10 +1518,12 @@ class UserLibraryRepository(
             if (rooms.size <= 1) {
                 return DeduplicatedRoomsResult(rooms, emptyMap())
             }
-            // Transitive connected-component merging via Union-Find: if roomA("123"), roomB("456"),
-            // and roomC("123" -> "456") all appear in any order, all three collapse into a single
-            // surviving entry (earliest occurrence as canonical root) while remapping every merged followKey.
+            // Transitive connected-component merging via Union-Find (path compression + union by rank)
+            // in O(N * alpha(N)): earliest occurrence in each component stays canonical root, and each
+            // component with size > 1 merges aliases in a single O(|C|) pass.
             val parent = IntArray(rooms.size) { it }
+            val rank = ByteArray(rooms.size)
+            val minIndex = IntArray(rooms.size) { it }
             fun find(x: Int): Int {
                 var r = x
                 while (parent[r] != r) {
@@ -1417,52 +1541,79 @@ class UserLibraryRepository(
                 val ra = find(a)
                 val rb = find(b)
                 if (ra == rb) return
-                if (ra < rb) {
-                    parent[rb] = ra
-                } else {
+                val newRoot: Int
+                if (rank[ra] < rank[rb]) {
                     parent[ra] = rb
+                    newRoot = rb
+                } else if (rank[ra] > rank[rb]) {
+                    parent[rb] = ra
+                    newRoot = ra
+                } else {
+                    parent[rb] = ra
+                    rank[ra] = (rank[ra] + 1).toByte()
+                    newRoot = ra
                 }
+                minIndex[newRoot] = minOf(minIndex[ra], minIndex[rb])
             }
 
             val keyOwner = HashMap<String, Int>(rooms.size * 2)
             for (i in rooms.indices) {
                 val candidate = rooms[i]
-                val keys = candidate.identityKeys().ifEmpty { setOf(candidate.followKey) }
-                for (key in keys) {
-                    val existing = keyOwner.putIfAbsent(key, i)
-                    if (existing != null) {
-                        union(existing, i)
+                val keys = candidate.identityKeys()
+                if (keys.isEmpty()) {
+                    val fKey = candidate.followKey
+                    val existingFollow = keyOwner.putIfAbsent(fKey, i)
+                    if (existingFollow != null) {
+                        union(existingFollow, i)
                     }
-                }
-                val fKey = candidate.followKey
-                val existingFollow = keyOwner.putIfAbsent(fKey, i)
-                if (existingFollow != null) {
-                    union(existingFollow, i)
+                } else {
+                    for (key in keys) {
+                        val existing = keyOwner.putIfAbsent(key, i)
+                        if (existing != null) {
+                            union(existing, i)
+                        }
+                    }
+                    val fKey = candidate.followKey
+                    if (fKey !in keys) {
+                        val existingFollow = keyOwner.putIfAbsent(fKey, i)
+                        if (existingFollow != null) {
+                            union(existingFollow, i)
+                        }
+                    }
                 }
             }
 
             val components = LinkedHashMap<Int, MutableList<Int>>(rooms.size)
             for (i in rooms.indices) {
-                val root = find(i)
-                components.getOrPut(root) { ArrayList(2) }.add(i)
+                val canonicalRoot = minIndex[find(i)]
+                components.getOrPut(canonicalRoot) { ArrayList(2) }.add(i)
             }
 
             val result = ArrayList<LiveRoom>(components.size)
             val remappedKeys = HashMap<String, String>()
             for (members in components.values) {
-                var merged = rooms[members[0]]
-                val survivingKey = merged.followKey
+                val primary = rooms[members[0]]
+                if (members.size == 1) {
+                    result.add(primary)
+                    continue
+                }
+                val survivingKey = primary.followKey
+                val donors = ArrayList<LiveRoom>(members.size - 1)
                 for (m in 1 until members.size) {
                     val donor = rooms[members[m]]
-                    merged = mergeRoomAliases(merged, donor)
-                    if (keepPins && donor.isPinned && !merged.isPinned) {
-                        merged = merged.copy(isPinned = true)
-                    }
+                    donors.add(donor)
                     if (donor.followKey != survivingKey) {
                         remappedKeys[donor.followKey] = survivingKey
                     }
                 }
-                result.add(merged)
+                result.add(
+                    mergeRoomComponent(
+                        primary = primary,
+                        donors = donors,
+                        preservedRoomId = primary.roomId,
+                        keepPins = keepPins
+                    )
+                )
             }
             return DeduplicatedRoomsResult(result, remappedKeys)
         }
