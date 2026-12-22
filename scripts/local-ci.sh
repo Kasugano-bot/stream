@@ -1967,10 +1967,10 @@ if is_draft is True:
 
 if not isinstance(live_tag_raw, str) or live_tag_raw != expected_tag:
     emit(
-        "PUBLIC_INCOMPLETE",
+        "UNKNOWN",
         rel_url=rel_url,
         live_tag=live_tag,
-        detail=f"已发布 Release 标签不匹配（actual={live_tag_raw!r}, expected={expected_tag!r}）",
+        detail=f"tag_drift: 已发布 Release 标签漂移或缺失（expected={expected_tag!r}, actual={live_tag_raw!r}），需人工核查",
     )
 
 if "assets" not in rel or rel["assets"] is None:
@@ -2139,7 +2139,7 @@ emit("PUBLIC_INTACT", apk_st, sha_st, rel_url, live_tag, "")
           elif .draft == true then
             emit("ALREADY_DRAFT"; "UNKNOWN"; "UNKNOWN"; $url; $live_tag; "远端 Release 当前已处于私有草稿状态（draft=true）")
           elif ((.tag_name | type) != "string") or (.tag_name != $expected_tag) then
-            emit("PUBLIC_INCOMPLETE"; "UNKNOWN"; "UNKNOWN"; $url; $live_tag; "已发布 Release 标签不匹配（actual=\(.tag_name), expected=\($expected_tag)）")
+            emit("UNKNOWN"; "UNKNOWN"; "UNKNOWN"; $url; $live_tag; "tag_drift: 已发布 Release 标签漂移或缺失（expected=\($expected_tag), actual=\(.tag_name)），需人工核查")
           elif ((has("assets") | not) or (.assets == null)) then
             emit("NEED_ASSETS_LIST"; "UNKNOWN"; "UNKNOWN"; $url; $live_tag; "REST Release 响应未包含 assets 列表，需拉取分页资产接口核查")
           elif (.assets | type) != "array" then
@@ -2388,9 +2388,13 @@ emit("PUBLIC_INTACT", apk_st, sha_st, "")
 
 # Downloads a bound release asset by numeric ID (`Accept: application/octet-stream`) when REST
 # metadata omits `digest` and checks its SHA-256 against expected digest.
-# Populates LIVE_ASSET_DOWNLOAD_VERDICT (VERIFIED | INCOMPLETE | UNKNOWN) and LIVE_ASSET_DOWNLOAD_DETAIL.
+# Populates LIVE_ASSET_DOWNLOAD_VERDICT (VERIFIED | CONTENT_MISMATCH | READ_FAILED) and
+# LIVE_ASSET_DOWNLOAD_DETAIL.
+# Note: HTTP 404 / transport errors / empty reads NEVER return CONTENT_MISMATCH directly (per
+# GitHub REST troubleshooting docs, 404 on binary download does not prove asset deletion); the
+# caller must re-query fresh Release metadata to distinguish true metadata absence from read failure.
 verify_live_asset_download_by_id() {
-  LIVE_ASSET_DOWNLOAD_VERDICT="UNKNOWN"
+  LIVE_ASSET_DOWNLOAD_VERDICT="READ_FAILED"
   LIVE_ASSET_DOWNLOAD_DETAIL=""
 
   local d_host="$1"
@@ -2413,21 +2417,16 @@ verify_live_asset_download_by_id() {
     local dl_err=""
     dl_err="$(cat "$err_log" 2>/dev/null || true)"
     rm -f "$tmp_file" "$err_log"
-    if grep -Eiq 'HTTP 404|404 Not Found|"status"[[:space:]]*:[[:space:]]*"?404"?' <<<"$dl_err"; then
-      LIVE_ASSET_DOWNLOAD_VERDICT="INCOMPLETE"
-      LIVE_ASSET_DOWNLOAD_DETAIL="按资产 ID (${d_asset_db_id}) 下载复核 ${d_asset_name} 返回 404（资产已不存在）"
-    else
-      LIVE_ASSET_DOWNLOAD_VERDICT="UNKNOWN"
-      LIVE_ASSET_DOWNLOAD_DETAIL="按资产 ID (${d_asset_db_id}) 下载复核 ${d_asset_name} 遇到临时传输错误：${dl_err}"
-    fi
+    LIVE_ASSET_DOWNLOAD_VERDICT="READ_FAILED"
+    LIVE_ASSET_DOWNLOAD_DETAIL="按资产 ID (${d_asset_db_id}) 下载复核 ${d_asset_name} 失败：${dl_err}"
     return 0
   fi
   rm -f "$err_log"
 
   if [[ ! -f "$tmp_file" || ! -s "$tmp_file" ]]; then
     rm -f "$tmp_file"
-    LIVE_ASSET_DOWNLOAD_VERDICT="INCOMPLETE"
-    LIVE_ASSET_DOWNLOAD_DETAIL="按资产 ID (${d_asset_db_id}) 下载复核 ${d_asset_name} 返回空内容"
+    LIVE_ASSET_DOWNLOAD_VERDICT="READ_FAILED"
+    LIVE_ASSET_DOWNLOAD_DETAIL="按资产 ID (${d_asset_db_id}) 下载复核 ${d_asset_name} 返回空内容（0 字节）"
     return 0
   fi
 
@@ -2436,8 +2435,14 @@ verify_live_asset_download_by_id() {
   expected_sha_lc="$(printf '%s' "$d_expected_sha" | tr '[:upper:]' '[:lower:]')"
   rm -f "$tmp_file"
 
+  if [[ ! "$downloaded_sha" =~ ^[0-9a-f]{64}$ ]]; then
+    LIVE_ASSET_DOWNLOAD_VERDICT="READ_FAILED"
+    LIVE_ASSET_DOWNLOAD_DETAIL="按资产 ID (${d_asset_db_id}) 下载复核 ${d_asset_name} 后计算 SHA-256 失败"
+    return 0
+  fi
+
   if [[ "$downloaded_sha" != "$expected_sha_lc" ]]; then
-    LIVE_ASSET_DOWNLOAD_VERDICT="INCOMPLETE"
+    LIVE_ASSET_DOWNLOAD_VERDICT="CONTENT_MISMATCH"
     LIVE_ASSET_DOWNLOAD_DETAIL="按资产 ID (${d_asset_db_id}) 下载复核 ${d_asset_name} SHA-256 (${downloaded_sha}) 与期望 (${expected_sha_lc}) 不一致"
     return 0
   fi
@@ -2448,9 +2453,8 @@ verify_live_asset_download_by_id() {
   return 0
 }
 
-# Shared live same-identity Release + assets state verifier used by BOTH:
-#   1) dropped-response publish PATCH failure handling (#4 P1-1), and
-#   2) pre-rollback live verification immediately before `PATCH {"draft":true}` (#4 P2-1).
+# Shared read-only live same-identity Release + assets state verifier used by all post-publish
+# failure / ambiguity paths (`report_post_publish_live_state_for_manual_check`).
 #
 # Populates:
 #   LIVE_RELEASE_ASSET_STATE: ALREADY_DRAFT | PUBLIC_INTACT | PUBLIC_INCOMPLETE | UNKNOWN
@@ -2489,13 +2493,22 @@ verify_live_published_release_assets_state() {
   local stage_tmp_dir="${RELEASE_STAGE_DIR:-/tmp}"
   local apk_dl_ok="false"
   local sha_dl_ok="false"
-  local attempt=0
+  local meta_verdict="" meta_apk_st="" meta_sha_st="" meta_url="" meta_live_tag="" meta_detail=""
 
-  while [[ "$attempt" -lt 2 ]]; do
-    attempt=$((attempt + 1))
+  fetch_and_evaluate_live_release_metadata() {
+    local use_prefetched="$1"
+    local cur_apk_dl_ok="$2"
+    local cur_sha_dl_ok="$3"
+
+    meta_verdict="UNKNOWN"
+    meta_apk_st="UNKNOWN"
+    meta_sha_st="UNKNOWN"
+    meta_url=""
+    meta_live_tag=""
+    meta_detail=""
 
     local rel_json=""
-    if [[ "$attempt" -eq 1 && -n "$prefetched_release_json" ]]; then
+    if [[ "$use_prefetched" == "true" && -n "$prefetched_release_json" ]]; then
       rel_json="$prefetched_release_json"
     else
       local get_err_log=""
@@ -2506,8 +2519,8 @@ verify_live_published_release_assets_state() {
         local get_err_msg=""
         get_err_msg="$(cat "$get_err_log" 2>/dev/null || true)"
         rm -f "$get_err_log"
-        LIVE_RELEASE_ASSET_STATE="UNKNOWN"
-        LIVE_RELEASE_DETAIL="实时查询 GET repos/${v_owner_repo}/releases/${v_rel_db_id} 失败：${get_err_msg} ${rel_json}"
+        meta_verdict="UNKNOWN"
+        meta_detail="实时查询 GET repos/${v_owner_repo}/releases/${v_rel_db_id} 失败：${get_err_msg} ${rel_json}"
         return 0
       fi
       rm -f "$get_err_log"
@@ -2517,24 +2530,19 @@ verify_live_published_release_assets_state() {
     eval_out="$(evaluate_live_release_rest_json \
       "$rel_json" \
       "$v_rel_db_id" "$v_rel_node_id" "$v_tag_name" \
-      "$v_apk_name" "$v_apk_db_id" "$v_apk_node_id" "$v_apk_sha256" "$apk_dl_ok" \
-      "$v_sha_name" "$v_sha_db_id" "$v_sha_node_id" "$v_sha_sha256" "$sha_dl_ok")"
+      "$v_apk_name" "$v_apk_db_id" "$v_apk_node_id" "$v_apk_sha256" "$cur_apk_dl_ok" \
+      "$v_sha_name" "$v_sha_db_id" "$v_sha_node_id" "$v_sha_sha256" "$cur_sha_dl_ok")"
 
-    local verdict="" apk_st="" sha_st="" rel_url="" live_tag="" detail=""
     {
-      IFS= read -r verdict || true
-      IFS= read -r apk_st || true
-      IFS= read -r sha_st || true
-      IFS= read -r rel_url || true
-      IFS= read -r live_tag || true
-      IFS= read -r detail || true
+      IFS= read -r meta_verdict || true
+      IFS= read -r meta_apk_st || true
+      IFS= read -r meta_sha_st || true
+      IFS= read -r meta_url || true
+      IFS= read -r meta_live_tag || true
+      IFS= read -r meta_detail || true
     } <<<"$eval_out"
 
-    LIVE_RELEASE_URL="$rel_url"
-    LIVE_RELEASE_TAG_NAME="$live_tag"
-    LIVE_RELEASE_DETAIL="$detail"
-
-    if [[ "$verdict" == "NEED_ASSETS_LIST" ]]; then
+    if [[ "$meta_verdict" == "NEED_ASSETS_LIST" ]]; then
       local pages_dir=""
       pages_dir="$(mktemp -d "${stage_tmp_dir}/live-assets-pages.XXXXXX")"
       local page=1
@@ -2551,15 +2559,15 @@ verify_live_published_release_assets_state() {
           local p_err_msg=""
           p_err_msg="$(cat "$p_err" 2>/dev/null || true)"
           rm -rf "$pages_dir"
-          LIVE_RELEASE_ASSET_STATE="UNKNOWN"
-          LIVE_RELEASE_DETAIL="分页查询 Release 资产列表失败 (page=${page})：${p_err_msg}"
+          meta_verdict="UNKNOWN"
+          meta_detail="分页查询 Release 资产列表失败 (page=${page})：${p_err_msg}"
           return 0
         fi
         local p_len=""
         if ! p_len="$(json_array_length_from_file "$p_file")"; then
           rm -rf "$pages_dir"
-          LIVE_RELEASE_ASSET_STATE="UNKNOWN"
-          LIVE_RELEASE_DETAIL="Release 资产分页响应不是有效的 JSON 数组 (page=${page})"
+          meta_verdict="UNKNOWN"
+          meta_detail="Release 资产分页响应不是有效的 JSON 数组 (page=${page})"
           return 0
         fi
         page_files+=("$p_file")
@@ -2575,30 +2583,45 @@ verify_live_published_release_assets_state() {
       local merged_assets_file="${pages_dir}/merged_assets.json"
       if ! merge_json_array_files "$merged_assets_file" "${page_files[@]}"; then
         rm -rf "$pages_dir"
-        LIVE_RELEASE_ASSET_STATE="UNKNOWN"
-        LIVE_RELEASE_DETAIL="合并 Release 资产分页 JSON 失败"
+        meta_verdict="UNKNOWN"
+        meta_detail="合并 Release 资产分页 JSON 失败"
         return 0
       fi
 
       local assets_eval_out=""
       assets_eval_out="$(evaluate_live_assets_array_json \
         "$merged_assets_file" "$is_truncated" \
-        "$v_apk_name" "$v_apk_db_id" "$v_apk_node_id" "$v_apk_sha256" "$apk_dl_ok" \
-        "$v_sha_name" "$v_sha_db_id" "$v_sha_node_id" "$v_sha_sha256" "$sha_dl_ok")"
+        "$v_apk_name" "$v_apk_db_id" "$v_apk_node_id" "$v_apk_sha256" "$cur_apk_dl_ok" \
+        "$v_sha_name" "$v_sha_db_id" "$v_sha_node_id" "$v_sha_sha256" "$cur_sha_dl_ok")"
       rm -rf "$pages_dir"
 
       {
-        IFS= read -r verdict || true
-        IFS= read -r apk_st || true
-        IFS= read -r sha_st || true
-        IFS= read -r detail || true
+        IFS= read -r meta_verdict || true
+        IFS= read -r meta_apk_st || true
+        IFS= read -r meta_sha_st || true
+        IFS= read -r meta_detail || true
       } <<<"$assets_eval_out"
-      LIVE_RELEASE_DETAIL="$detail"
+    fi
+    return 0
+  }
+
+  local attempt=0
+  while [[ "$attempt" -lt 2 ]]; do
+    attempt=$((attempt + 1))
+
+    local use_prefetched="false"
+    if [[ "$attempt" -eq 1 && -n "$prefetched_release_json" ]]; then
+      use_prefetched="true"
     fi
 
-    case "$verdict" in
+    fetch_and_evaluate_live_release_metadata "$use_prefetched" "$apk_dl_ok" "$sha_dl_ok"
+    LIVE_RELEASE_URL="$meta_url"
+    LIVE_RELEASE_TAG_NAME="$meta_live_tag"
+    LIVE_RELEASE_DETAIL="$meta_detail"
+
+    case "$meta_verdict" in
       ALREADY_DRAFT|PUBLIC_INTACT|PUBLIC_INCOMPLETE|UNKNOWN)
-        LIVE_RELEASE_ASSET_STATE="$verdict"
+        LIVE_RELEASE_ASSET_STATE="$meta_verdict"
         return 0
         ;;
       NEED_DOWNLOAD)
@@ -2607,34 +2630,78 @@ verify_live_published_release_assets_state() {
           LIVE_RELEASE_DETAIL="下载复核后仍无法确认资产摘要状态"
           return 0
         fi
-        if [[ "$apk_st" == "NEED_DOWNLOAD" ]]; then
+        local any_read_failed="false"
+        local read_failed_details=""
+        if [[ "$meta_apk_st" == "NEED_DOWNLOAD" ]]; then
           verify_live_asset_download_by_id "$v_host" "$v_owner_repo" "$v_apk_name" "$v_apk_db_id" "$v_apk_sha256"
           case "$LIVE_ASSET_DOWNLOAD_VERDICT" in
-            VERIFIED) apk_dl_ok="true" ;;
-            INCOMPLETE)
+            VERIFIED)
+              apk_dl_ok="true"
+              ;;
+            CONTENT_MISMATCH)
               LIVE_RELEASE_ASSET_STATE="PUBLIC_INCOMPLETE"
               LIVE_RELEASE_DETAIL="$LIVE_ASSET_DOWNLOAD_DETAIL"
               return 0
               ;;
             *)
-              LIVE_RELEASE_ASSET_STATE="UNKNOWN"
-              LIVE_RELEASE_DETAIL="$LIVE_ASSET_DOWNLOAD_DETAIL"
-              return 0
+              any_read_failed="true"
+              read_failed_details="$LIVE_ASSET_DOWNLOAD_DETAIL"
               ;;
           esac
         fi
-        if [[ "$sha_st" == "NEED_DOWNLOAD" ]]; then
+        if [[ "$meta_sha_st" == "NEED_DOWNLOAD" ]]; then
           verify_live_asset_download_by_id "$v_host" "$v_owner_repo" "$v_sha_name" "$v_sha_db_id" "$v_sha_sha256"
           case "$LIVE_ASSET_DOWNLOAD_VERDICT" in
-            VERIFIED) sha_dl_ok="true" ;;
-            INCOMPLETE)
+            VERIFIED)
+              sha_dl_ok="true"
+              ;;
+            CONTENT_MISMATCH)
               LIVE_RELEASE_ASSET_STATE="PUBLIC_INCOMPLETE"
               LIVE_RELEASE_DETAIL="$LIVE_ASSET_DOWNLOAD_DETAIL"
               return 0
               ;;
             *)
+              any_read_failed="true"
+              if [[ -n "$read_failed_details" ]]; then
+                read_failed_details="${read_failed_details}; ${LIVE_ASSET_DOWNLOAD_DETAIL}"
+              else
+                read_failed_details="$LIVE_ASSET_DOWNLOAD_DETAIL"
+              fi
+              ;;
+          esac
+        fi
+
+        if [[ "$any_read_failed" == "true" ]]; then
+          # Binary download failed (including HTTP 404 or empty read). Re-query fresh Release
+          # metadata once: ONLY if fresh non-truncated metadata positively proves asset absence
+          # or id/node_id/digest mismatch may we classify as PUBLIC_INCOMPLETE. If the asset ID
+          # is STILL listed in metadata (or re-query fails), classify strictly as UNKNOWN!
+          fetch_and_evaluate_live_release_metadata "false" "$apk_dl_ok" "$sha_dl_ok"
+          if [[ -n "$meta_url" ]]; then
+            LIVE_RELEASE_URL="$meta_url"
+          fi
+          if [[ -n "$meta_live_tag" ]]; then
+            LIVE_RELEASE_TAG_NAME="$meta_live_tag"
+          fi
+          case "$meta_verdict" in
+            PUBLIC_INCOMPLETE)
+              LIVE_RELEASE_ASSET_STATE="PUBLIC_INCOMPLETE"
+              LIVE_RELEASE_DETAIL="二进制下载复核失败后经实时元数据确认资产缺失或不匹配：${meta_detail}（原下载异常：${read_failed_details}）"
+              return 0
+              ;;
+            ALREADY_DRAFT|PUBLIC_INTACT)
+              LIVE_RELEASE_ASSET_STATE="$meta_verdict"
+              LIVE_RELEASE_DETAIL="$meta_detail"
+              return 0
+              ;;
+            NEED_DOWNLOAD)
               LIVE_RELEASE_ASSET_STATE="UNKNOWN"
-              LIVE_RELEASE_DETAIL="$LIVE_ASSET_DOWNLOAD_DETAIL"
+              LIVE_RELEASE_DETAIL="binary_read_failed: asset still listed in metadata（${read_failed_details}）"
+              return 0
+              ;;
+            *)
+              LIVE_RELEASE_ASSET_STATE="UNKNOWN"
+              LIVE_RELEASE_DETAIL="binary_read_failed: 实时元数据复核未能确认资产缺失（${meta_detail:-未知原因}；原下载异常：${read_failed_details}）"
               return 0
               ;;
           esac
@@ -2642,7 +2709,7 @@ verify_live_published_release_assets_state() {
         ;;
       *)
         LIVE_RELEASE_ASSET_STATE="UNKNOWN"
-        LIVE_RELEASE_DETAIL="实时核查返回未知状态 (${verdict:-empty})"
+        LIVE_RELEASE_DETAIL="实时核查返回未知状态 (${meta_verdict:-empty})"
         return 0
         ;;
     esac
@@ -2653,13 +2720,18 @@ verify_live_published_release_assets_state() {
   return 0
 }
 
-# Non-destructively retracts a freshly-published Release back to private draft (`draft: true`)
-# ONLY after a fresh live same-identity verification right before `PATCH {"draft":true}` confirms
-# the Release is still public (`draft=false`) with incomplete/mismatched assets.
-# Aborts rollback without sending PATCH if the Release has already recovered full integrity
-# (`PUBLIC_INTACT`), is already a draft (`ALREADY_DRAFT`), or cannot be conclusively verified
-# (`UNKNOWN`). NEVER sends DELETE (zero data loss); caller must still exit non-zero.
-revert_incomplete_published_release_to_draft() {
+# Unified 100% read-only post-publish live same-identity state verifier and manual-check reporter.
+# Always queries live GitHub REST state by bound (databaseId, nodeId) via
+# `verify_live_published_release_assets_state` and prints an explicit status classification
+# (`PUBLIC_INCOMPLETE` | `PUBLIC_INTACT` | `ALREADY_DRAFT` | `UNKNOWN`) plus exact manual
+# inspection / remediation commands.
+#
+# CRITICAL INVARIANT:
+# Because GitHub REST `PATCH /releases/{id}` has NO atomic asset-set precondition to coordinate
+# with uncoordinated external writers (and `DELETE` has no `If-Draft`), this helper is strictly
+# 100% read-only: ZERO automatic `PATCH {"draft":true}`, ZERO automatic `DELETE`. Callers must
+# still exit non-zero.
+report_post_publish_live_state_for_manual_check() {
   local r_host="$1"
   local r_owner_repo="$2"
   local r_rel_db_id="$3"
@@ -2675,7 +2747,7 @@ revert_incomplete_published_release_to_draft() {
   local r_sha_sha256="${13}"
   local r_reason="${14}"
 
-  echo "==> ${r_reason}：正在执行撤回前实时同身份状态与资产复核 (releaseId=${r_rel_db_id}, nodeId=${r_rel_node_id})..." >&2
+  echo "==> ${r_reason}：正在执行发布后只读实时同身份状态与资产核查 (releaseId=${r_rel_db_id}, nodeId=${r_rel_node_id})..." >&2
 
   verify_live_published_release_assets_state \
     "$r_host" "$r_owner_repo" \
@@ -2683,78 +2755,47 @@ revert_incomplete_published_release_to_draft() {
     "$r_apk_name" "$r_apk_db_id" "$r_apk_node_id" "$r_apk_sha256" \
     "$r_sha_name" "$r_sha_db_id" "$r_sha_node_id" "$r_sha_sha256"
 
-  case "$LIVE_RELEASE_ASSET_STATE" in
+  local live_state="${LIVE_RELEASE_ASSET_STATE:-UNKNOWN}"
+  local live_url="${LIVE_RELEASE_URL:-unknown}"
+  local live_tag="${LIVE_RELEASE_TAG_NAME:-${r_tag_name}}"
+  local live_detail="${LIVE_RELEASE_DETAIL:-未知原因}"
+
+  case "$live_state" in
+    PUBLIC_INCOMPLETE)
+      echo "严重警告 [PUBLIC_INCOMPLETE]：实时同身份核查确认公开 Release（draft=false）资产不完整或校验不匹配（${live_detail}）！" >&2
+      echo "  databaseId=${r_rel_db_id} | nodeId=${r_rel_node_id} | tagName=${live_tag} | draft=false | url=${live_url}" >&2
+      echo "  expected assets: apk=${r_apk_name} (assetId=${r_apk_db_id}, nodeId=${r_apk_node_id}) | sha256=${r_sha_name} (assetId=${r_sha_db_id}, nodeId=${r_sha_node_id})" >&2
+      echo "说明：GitHub REST PATCH /releases/{id} 不支持资产集合原子前置条件，无法与未协同的外部写入方排他协调；已禁用自动 PATCH {\"draft\":true} 撤回（亦绝不自动 DELETE），避免误将并发恢复完整的公开 Release 隐藏。" >&2
+      echo "请立即人工核查并按需手动撤回为私有草稿：" >&2
+      echo "  人工核查命令：gh api --hostname ${r_host} repos/${r_owner_repo}/releases/${r_rel_db_id}" >&2
+      echo "  人工撤回草稿命令：gh api -X PATCH --hostname ${r_host} -H 'Accept: application/vnd.github+json' repos/${r_owner_repo}/releases/${r_rel_db_id} -F draft=true" >&2
+      ;;
     PUBLIC_INTACT)
-      echo "==> 撤回前实时同身份核查确认 Release (releaseId=${r_rel_db_id}, nodeId=${r_rel_node_id}, tagName=${r_tag_name}) 已恢复完整资产（APK 与 SHA-256 资产 ID、node_id 与 SHA-256 digest 均完整一致），已中止撤回（未发送 PATCH {\"draft\":true}），保留完整公开 Release！" >&2
-      echo "  databaseId=${r_rel_db_id} | nodeId=${r_rel_node_id} | tagName=${r_tag_name} | draft=false | url=${LIVE_RELEASE_URL:-unknown}" >&2
+      echo "警告 [PUBLIC_INTACT]：实时同身份核查确认该已发布 Release（draft=false）的 APK 与 SHA-256 资产（ID、node_id 与 SHA-256 digest）均完整无误，保持公开状态（未发送 PATCH {\"draft\":true}，绝不执行 DELETE）：" >&2
+      echo "  databaseId=${r_rel_db_id} | nodeId=${r_rel_node_id} | tagName=${r_tag_name} | draft=false | url=${live_url}" >&2
       echo "  apk=${r_apk_name} (assetId=${r_apk_db_id}, nodeId=${r_apk_node_id}) | sha256=${r_sha_name} (assetId=${r_sha_db_id}, nodeId=${r_sha_node_id})" >&2
-      echo "手动复核命令：gh api --hostname ${r_host} repos/${r_owner_repo}/releases/${r_rel_db_id}" >&2
-      return 0
+      echo "由于发布响应或终态核查异常，脚本以非零状态退出，请人工复核确认发版结果（切勿盲目撤回或删除）：" >&2
+      echo "  人工核查命令：gh api --hostname ${r_host} repos/${r_owner_repo}/releases/${r_rel_db_id}" >&2
       ;;
     ALREADY_DRAFT)
-      echo "==> 撤回前实时核查确认 Release (releaseId=${r_rel_db_id}, nodeId=${r_rel_node_id}) 已处于私有草稿状态（draft=true），无需重复发送 PATCH {\"draft\":true}：" >&2
-      echo "  databaseId=${r_rel_db_id} | nodeId=${r_rel_node_id} | tagName=${LIVE_RELEASE_TAG_NAME:-${r_tag_name}} | draft=true" >&2
+      echo "==> [ALREADY_DRAFT] 实时同身份核查确认远端 Release 当前仍为私有未发布草稿（draft=true，不对外公开可见），已保持只读未做任何远端修改（未发送 PATCH {\"draft\":true}，亦未执行自动 DELETE）：" >&2
+      echo "  databaseId=${r_rel_db_id} | nodeId=${r_rel_node_id} | tagName=${live_tag} | draft=true | url=${live_url}" >&2
       echo "请人工核查草稿资产状态：" >&2
-      echo "  gh api --hostname ${r_host} repos/${r_owner_repo}/releases/${r_rel_db_id}" >&2
-      return 0
-      ;;
-    UNKNOWN)
-      echo "警告：撤回前实时核查未能确认 Release (releaseId=${r_rel_db_id}, nodeId=${r_rel_node_id}) 的当前公开与资产完整性状态（${LIVE_RELEASE_DETAIL:-未知原因}），拒绝盲目发送 PATCH {\"draft\":true}（亦绝不执行 DELETE），请立即人工核查！" >&2
-      echo "  核查命令：gh api --hostname ${r_host} repos/${r_owner_repo}/releases/${r_rel_db_id}" >&2
-      echo "  确认不完整后手动撤回草稿命令：gh api -X PATCH --hostname ${r_host} -H 'Accept: application/vnd.github+json' repos/${r_owner_repo}/releases/${r_rel_db_id} -F draft=true" >&2
-      return 1
-      ;;
-    PUBLIC_INCOMPLETE)
-      echo "==> 撤回前实时同身份核查确认公开 Release 资产仍不完整（${LIVE_RELEASE_DETAIL:-资产缺失或校验不匹配}）；正在将 Release (releaseId=${r_rel_db_id}, nodeId=${r_rel_node_id}) 非破坏性撤回为私有草稿 (PATCH {\"draft\":true}，绝不执行 DELETE)..." >&2
+      echo "  人工核查命令：gh api --hostname ${r_host} repos/${r_owner_repo}/releases/${r_rel_db_id}" >&2
+      if [[ "$live_tag" == "$r_tag_name" ]]; then
+        echo "如需人工清理该未发布草稿，请在确认其仍为 draft=true 后手动执行：" >&2
+        echo "  gh api -X DELETE --hostname ${r_host} repos/${r_owner_repo}/releases/${r_rel_db_id}" >&2
+      else
+        echo "注意：草稿标签已漂移（expected=${r_tag_name}, live=${live_tag}），请先人工核查再决定后续处理。" >&2
+      fi
       ;;
     *)
-      echo "警告：撤回前实时核查返回未知状态 (${LIVE_RELEASE_ASSET_STATE:-empty})，拒绝盲目发送 PATCH {\"draft\":true}，请人工核查！" >&2
-      echo "  核查命令：gh api --hostname ${r_host} repos/${r_owner_repo}/releases/${r_rel_db_id}" >&2
-      return 1
+      echo "严重警告 [UNKNOWN]：实时同身份核查未能得出确定的公开/资产完整性结论（${live_detail}）；已保持只读未做任何远端修改（未发送 PATCH {\"draft\":true}，亦绝不自动 DELETE），请立即人工核查！" >&2
+      echo "  databaseId=${r_rel_db_id} | nodeId=${r_rel_node_id} | expectedTag=${r_tag_name} | liveTag=${LIVE_RELEASE_TAG_NAME:-unknown} | url=${live_url}" >&2
+      echo "  人工核查命令：gh api --hostname ${r_host} repos/${r_owner_repo}/releases/${r_rel_db_id}" >&2
       ;;
   esac
-
-  local stage_tmp_dir="${RELEASE_STAGE_DIR:-/tmp}"
-  local revert_payload_file=""
-  local revert_err_log=""
-  revert_payload_file="$(mktemp "${stage_tmp_dir}/revert-draft-payload.XXXXXX")"
-  revert_err_log="$(mktemp "${stage_tmp_dir}/revert-draft-err.XXXXXX")"
-  printf '{"draft":true}\n' > "$revert_payload_file"
-
-  local revert_resp=""
-  if revert_resp="$(run_gh api -X PATCH --hostname "$r_host" \
-      -H "Accept: application/vnd.github+json" \
-      "repos/${r_owner_repo}/releases/${r_rel_db_id}" \
-      --input "$revert_payload_file" 2>"$revert_err_log")"; then
-    rm -f "$revert_payload_file" "$revert_err_log"
-    local rev_db_id rev_node_id rev_is_draft rev_tag_name
-    rev_db_id="$(parse_created_release_json "databaseId" "$revert_resp" 2>/dev/null || true)"
-    rev_node_id="$(parse_created_release_json "nodeId" "$revert_resp" 2>/dev/null || true)"
-    rev_is_draft="$(parse_created_release_json "isDraft" "$revert_resp" 2>/dev/null || echo "unknown")"
-    rev_tag_name="$(parse_created_release_json "tagName" "$revert_resp" 2>/dev/null || true)"
-
-    if [[ "$rev_db_id" == "$r_rel_db_id" && "$rev_node_id" == "$r_rel_node_id" && "$rev_is_draft" == "true" ]]; then
-      echo "==> 已安全将不完整 Release 撤回为私有草稿（draft=true，不再对外公开可见，未执行 DELETE）：" >&2
-      echo "  databaseId=${rev_db_id} | nodeId=${rev_node_id} | tagName=${rev_tag_name:-unknown} | draft=true" >&2
-      echo "请人工核查草稿资产状态：" >&2
-      echo "  gh api --hostname ${r_host} repos/${r_owner_repo}/releases/${r_rel_db_id}" >&2
-      return 0
-    else
-      echo "严重警告：撤回 Release 为私有草稿的 PATCH 响应未确认目标对象已回到 draft=true（expected: databaseId=${r_rel_db_id}, nodeId=${r_rel_node_id}, draft=true；actual: databaseId=${rev_db_id:-unknown}, nodeId=${rev_node_id:-unknown}, draft=${rev_is_draft}），请立即人工介入！" >&2
-      echo "立即人工核查命令：gh api --hostname ${r_host} repos/${r_owner_repo}/releases/${r_rel_db_id}" >&2
-      echo "立即人工撤回草稿命令：gh api -X PATCH --hostname ${r_host} -H 'Accept: application/vnd.github+json' repos/${r_owner_repo}/releases/${r_rel_db_id} -F draft=true" >&2
-      return 1
-    fi
-  else
-    local revert_err_msg=""
-    revert_err_msg="$(cat "$revert_err_log" 2>/dev/null || true)"
-    rm -f "$revert_payload_file" "$revert_err_log"
-    echo "严重警告：将不完整 Release (releaseId=${r_rel_db_id}, nodeId=${r_rel_node_id}) 撤回为私有草稿 (PATCH {\"draft\":true}) 失败：${revert_err_msg} ${revert_resp}" >&2
-    echo "该不完整 Release 可能仍处于公开可见状态，请立即人工核查并处理（绝未自动执行 DELETE）：" >&2
-    echo "  核查命令：gh api --hostname ${r_host} repos/${r_owner_repo}/releases/${r_rel_db_id}" >&2
-    echo "  撤回草稿命令：gh api -X PATCH --hostname ${r_host} -H 'Accept: application/vnd.github+json' repos/${r_owner_repo}/releases/${r_rel_db_id} -F draft=true" >&2
-    return 1
-  fi
+  return 0
 }
 
 url_encode_query_value() {
@@ -3713,7 +3754,6 @@ case "$CMD" in
     fi
 
     FINAL_RELEASE_URL=""
-    FINAL_ATOMIC_VERIFY_FAILURE_KIND=""
     EXPECTED_NEW_APK_SHA256="$(compute_sha256_hex "$STAGED_APK")"
     EXPECTED_NEW_SHA_SHA256="$(compute_sha256_hex "$STAGED_SHA")"
 
@@ -3724,7 +3764,6 @@ case "$CMD" in
     #   exact databaseId & node id, non-empty url, and exact APK + SHA256 asset node IDs & SHA-256 digests
     #   (with by-ID download fallback + post-download atomic GraphQL re-check when GraphQL omits digest).
     verify_release_final_state_atomic() {
-      FINAL_ATOMIC_VERIFY_FAILURE_KIND=""
       local v_host="$1"
       local v_owner_repo="$2"
       local v_expected_tag_outer_oid="$3"
@@ -3810,9 +3849,6 @@ case "$CMD" in
             "$v_sha_node_id" \
             "$sha_dl_ok")" || parse_rc=$?
         if [[ "$parse_rc" -ne 0 ]]; then
-          if [[ "$parse_rc" -eq 2 ]]; then
-            FINAL_ATOMIC_VERIFY_FAILURE_KIND="CONFIRMED_PUBLIC_INCOMPLETE_ASSETS"
-          fi
           return 1
         fi
         printf -v "$out_summary_var" '%s' "$parsed_summary"
@@ -3837,16 +3873,12 @@ case "$CMD" in
           local verify_err_msg=""
           verify_err_msg="$(cat "$verify_err_log" 2>/dev/null || true)"
           rm -f "$verify_tmp_file" "$verify_err_log"
-          if grep -Eiq 'HTTP 404|404 Not Found|"status"[[:space:]]*:[[:space:]]*"?404"?' <<<"$verify_err_msg"; then
-            FINAL_ATOMIC_VERIFY_FAILURE_KIND="CONFIRMED_PUBLIC_INCOMPLETE_ASSETS"
-          fi
           echo "警告（${phase_label}）：按资产 ID (${asset_db_id}) 下载复核 ${asset_name} 失败：${verify_err_msg}" >&2
           return 1
         fi
         rm -f "$verify_err_log"
         if [[ ! -f "$verify_tmp_file" || ! -s "$verify_tmp_file" ]]; then
           rm -f "$verify_tmp_file"
-          FINAL_ATOMIC_VERIFY_FAILURE_KIND="CONFIRMED_PUBLIC_INCOMPLETE_ASSETS"
           echo "警告（${phase_label}）：按资产 ID (${asset_db_id}) 下载复核 ${asset_name} 为空，无法确认内容完整性！" >&2
           return 1
         fi
@@ -3854,7 +3886,6 @@ case "$CMD" in
         downloaded_sha="$(compute_sha256_hex "$verify_tmp_file")"
         rm -f "$verify_tmp_file"
         if [[ "$downloaded_sha" != "$expected_sha" ]]; then
-          FINAL_ATOMIC_VERIFY_FAILURE_KIND="CONFIRMED_PUBLIC_INCOMPLETE_ASSETS"
           echo "警告（${phase_label}）：按资产 ID (${asset_db_id}) 下载复核 ${asset_name} 内容 SHA-256 (${downloaded_sha}) 与上传产物 SHA-256 (${expected_sha}) 不一致！" >&2
           return 1
         fi
@@ -4723,7 +4754,6 @@ case "$CMD" in
 
       report_failed_draft_release_for_manual_check() {
         local reason="$1"
-        local allow_incomplete_publish_retract="${2:-false}"
         echo "==> ${reason}：GitHub REST DELETE 接口不支持 If-Draft 原子前置条件，禁止自动删除远端 Release；正在执行只读状态核查 (releaseId=${CREATED_RELEASE_DB_ID}, nodeId=${CREATED_RELEASE_NODE_ID})..." >&2
         local inspect_resp=""
         local inspect_err_log="${RELEASE_STAGE_DIR}/inspect_failed_draft_err.log"
@@ -4743,50 +4773,10 @@ case "$CMD" in
             echo "警告：只读核查发现远端 Release 对象身份与本次草稿不一致（expected: databaseId=${CREATED_RELEASE_DB_ID}, nodeId=${CREATED_RELEASE_NODE_ID}; live: databaseId=${live_db_id:-unknown}, nodeId=${live_node_id:-unknown}, tagName=${live_tag_name:-unknown}, draft=${live_is_draft}），已安全保留远端对象且未执行 DELETE！" >&2
             echo "手动核查命令：gh api --hostname ${CREATE_GH_HOST} repos/${CREATE_GH_OWNER_REPO}/releases/${CREATED_RELEASE_DB_ID}" >&2
           elif [[ "$live_is_draft" == "false" ]]; then
-            if [[ "$allow_incomplete_publish_retract" == "true" ]]; then
-              verify_live_published_release_assets_state \
-                "$CREATE_GH_HOST" "$CREATE_GH_OWNER_REPO" \
-                "$CREATED_RELEASE_DB_ID" "$CREATED_RELEASE_NODE_ID" "$TAG_NAME" \
-                "$OUT_APK_NAME" "$CREATED_APK_ASSET_DB_ID" "$CREATED_APK_ASSET_NODE_ID" "$EXPECTED_NEW_APK_SHA256" \
-                "$OUT_SHA_NAME" "$CREATED_SHA_ASSET_DB_ID" "$CREATED_SHA_ASSET_NODE_ID" "$EXPECTED_NEW_SHA_SHA256" \
-                "$inspect_resp"
-              case "$LIVE_RELEASE_ASSET_STATE" in
-                PUBLIC_INCOMPLETE)
-                  echo "严重警告：发布请求响应丢失，但实时同身份核查确认 Release 已公开（draft=false）且资产不完整或校验不匹配（${LIVE_RELEASE_DETAIL:-资产不完整}），正在将其非破坏性撤回为私有草稿！" >&2
-                  echo "  databaseId=${live_db_id} | nodeId=${live_node_id} | tagName=${live_tag_name:-unknown} | draft=false | url=${LIVE_RELEASE_URL:-${live_url:-unknown}}" >&2
-                  revert_incomplete_published_release_to_draft \
-                    "$CREATE_GH_HOST" "$CREATE_GH_OWNER_REPO" \
-                    "$CREATED_RELEASE_DB_ID" "$CREATED_RELEASE_NODE_ID" "$TAG_NAME" \
-                    "$OUT_APK_NAME" "$CREATED_APK_ASSET_DB_ID" "$CREATED_APK_ASSET_NODE_ID" "$EXPECTED_NEW_APK_SHA256" \
-                    "$OUT_SHA_NAME" "$CREATED_SHA_ASSET_DB_ID" "$CREATED_SHA_ASSET_NODE_ID" "$EXPECTED_NEW_SHA_SHA256" \
-                    "PATCH 发布响应丢失且实时核查确认公开 Release 资产不完整" || true
-                  ;;
-                PUBLIC_INTACT)
-                  echo "警告：发布请求响应丢失，但实时同身份核查确认该已发布 Release（draft=false）的 APK 与 SHA-256 资产（ID、node_id 与 SHA-256 digest）均完整无误，保持公开状态（绝不撤回草稿、绝不执行 DELETE）：" >&2
-                  echo "  databaseId=${live_db_id} | nodeId=${live_node_id} | tagName=${TAG_NAME} | draft=false | url=${LIVE_RELEASE_URL:-${live_url:-unknown}}" >&2
-                  echo "  apk=${OUT_APK_NAME} (assetId=${CREATED_APK_ASSET_DB_ID}, nodeId=${CREATED_APK_ASSET_NODE_ID}) | sha256=${OUT_SHA_NAME} (assetId=${CREATED_SHA_ASSET_DB_ID}, nodeId=${CREATED_SHA_ASSET_NODE_ID})" >&2
-                  echo "请人工确认发版状态（切勿盲目删除）：" >&2
-                  echo "  gh api --hostname ${CREATE_GH_HOST} repos/${CREATE_GH_OWNER_REPO}/releases/${CREATED_RELEASE_DB_ID}" >&2
-                  ;;
-                ALREADY_DRAFT)
-                  echo "==> 实时复核确认远端 Release 已回到私有未发布草稿（draft=true），已安全保留草稿且未执行自动 DELETE：" >&2
-                  echo "  databaseId=${live_db_id} | nodeId=${live_node_id} | tagName=${LIVE_RELEASE_TAG_NAME:-${live_tag_name:-unknown}} | draft=true" >&2
-                  echo "如需人工清理该未发布草稿，请在确认其仍为 draft=true 后手动执行：" >&2
-                  echo "  gh api -X DELETE --hostname ${CREATE_GH_HOST} repos/${CREATE_GH_OWNER_REPO}/releases/${CREATED_RELEASE_DB_ID}" >&2
-                  ;;
-                *)
-                  echo "严重警告：发布请求响应丢失且检测到 Release 已公开（draft=false），但实时资产完整性核查未能得出确定结论（${LIVE_RELEASE_DETAIL:-未知原因}）；严禁盲目撤回或删除，请立即人工核查！" >&2
-                  echo "  databaseId=${live_db_id} | nodeId=${live_node_id} | tagName=${live_tag_name:-unknown} | draft=false | url=${LIVE_RELEASE_URL:-${live_url:-unknown}}" >&2
-                  echo "请立即人工核查该已发布 Release 及其资产完整性（严禁盲目删除）：" >&2
-                  echo "  gh api --hostname ${CREATE_GH_HOST} repos/${CREATE_GH_OWNER_REPO}/releases/${CREATED_RELEASE_DB_ID}" >&2
-                  ;;
-              esac
-            else
-              echo "严重警告：检测到 Release 已被并发发布（draft=false），严禁自动删除已发布的 Release！" >&2
-              echo "  databaseId=${live_db_id} | nodeId=${live_node_id} | tagName=${live_tag_name:-unknown} | draft=false | url=${live_url:-unknown}" >&2
-              echo "请立即人工核查该已发布 Release 及其资产完整性（严禁盲目删除）：" >&2
-              echo "  gh api --hostname ${CREATE_GH_HOST} repos/${CREATE_GH_OWNER_REPO}/releases/${CREATED_RELEASE_DB_ID}" >&2
-            fi
+            echo "严重警告：检测到 Release 已被并发发布（draft=false），严禁自动删除已发布的 Release！" >&2
+            echo "  databaseId=${live_db_id} | nodeId=${live_node_id} | tagName=${live_tag_name:-unknown} | draft=false | url=${live_url:-unknown}" >&2
+            echo "请立即人工核查该已发布 Release 及其资产完整性（严禁盲目删除）：" >&2
+            echo "  gh api --hostname ${CREATE_GH_HOST} repos/${CREATE_GH_OWNER_REPO}/releases/${CREATED_RELEASE_DB_ID}" >&2
           elif [[ "$live_is_draft" == "true" ]]; then
             echo "==> 只读核查确认远端对象仍为私有未发布草稿（draft=true，不对外公开可见），已安全保留草稿且未执行自动 DELETE：" >&2
             echo "  databaseId=${live_db_id} | nodeId=${live_node_id} | tagName=${live_tag_name:-unknown} | draft=true" >&2
@@ -5028,6 +5018,19 @@ case "$CMD" in
       fi
 
       # ---- 紧贴最终草稿 GET 之后立即发布精确绑定的草稿 Release（PATCH {"draft": false}）----
+      report_current_publish_live_state() {
+        local post_publish_reason="$1"
+        report_post_publish_live_state_for_manual_check \
+          "$CREATE_GH_HOST" \
+          "$CREATE_GH_OWNER_REPO" \
+          "$CREATED_RELEASE_DB_ID" \
+          "$CREATED_RELEASE_NODE_ID" \
+          "$TAG_NAME" \
+          "$OUT_APK_NAME" "$CREATED_APK_ASSET_DB_ID" "$CREATED_APK_ASSET_NODE_ID" "$EXPECTED_NEW_APK_SHA256" \
+          "$OUT_SHA_NAME" "$CREATED_SHA_ASSET_DB_ID" "$CREATED_SHA_ASSET_NODE_ID" "$EXPECTED_NEW_SHA_SHA256" \
+          "$post_publish_reason"
+      }
+
       echo "==> 草稿资产核验通过，正在发布 Release ${TAG_NAME} (releaseId=${CREATED_RELEASE_DB_ID}, nodeId=${CREATED_RELEASE_NODE_ID})..."
       PUBLISH_RELEASE_RESP=""
       PUBLISH_ERR_LOG="${RELEASE_STAGE_DIR}/publish_release_err.log"
@@ -5037,7 +5040,7 @@ case "$CMD" in
           "repos/${CREATE_GH_OWNER_REPO}/releases/${CREATED_RELEASE_DB_ID}" \
           --input "$PUBLISH_PAYLOAD_FILE" 2>"$PUBLISH_ERR_LOG")"; then
         echo "错误：发布草稿 Release ${TAG_NAME} (releaseId=${CREATED_RELEASE_DB_ID}) 失败：$(cat "$PUBLISH_ERR_LOG" 2>/dev/null || true) ${PUBLISH_RELEASE_RESP}" >&2
-        report_failed_draft_release_for_manual_check "发布草稿 Release (PATCH) 失败" "true"
+        report_current_publish_live_state "发布草稿 Release (PATCH) 失败或响应丢失"
         exit 1
       fi
 
@@ -5049,18 +5052,22 @@ case "$CMD" in
 
       if [[ "$PUBLISHED_RELEASE_DB_ID" != "$CREATED_RELEASE_DB_ID" || "$PUBLISHED_RELEASE_NODE_ID" != "$CREATED_RELEASE_NODE_ID" ]]; then
         echo "错误：发布 Release ${TAG_NAME} 响应对象身份不匹配（databaseId: ${CREATED_RELEASE_DB_ID} -> ${PUBLISHED_RELEASE_DB_ID:-missing}, node_id: ${CREATED_RELEASE_NODE_ID} -> ${PUBLISHED_RELEASE_NODE_ID:-missing}）！" >&2
+        report_current_publish_live_state "发布 Release (PATCH) 响应对象身份不匹配"
         exit 1
       fi
       if [[ "$PUBLISHED_RELEASE_IS_DRAFT" != "false" ]]; then
         echo "错误：发布 Release ${TAG_NAME} (releaseId=${CREATED_RELEASE_DB_ID}) 后状态仍非已发布（draft=${PUBLISHED_RELEASE_IS_DRAFT}）！" >&2
+        report_current_publish_live_state "发布 Release (PATCH) 响应 draft 状态异常"
         exit 1
       fi
       if [[ "$PUBLISHED_RELEASE_TAG_NAME" != "$TAG_NAME" ]]; then
         echo "错误：发布 Release (releaseId=${CREATED_RELEASE_DB_ID}) 响应标签 (${PUBLISHED_RELEASE_TAG_NAME:-missing}) 与目标标签 (${TAG_NAME}) 不一致！" >&2
+        report_current_publish_live_state "发布 Release (PATCH) 响应标签不匹配"
         exit 1
       fi
       if [[ -z "${PUBLISHED_RELEASE_HTML_URL// /}" ]] || [[ "$PUBLISHED_RELEASE_HTML_URL" =~ [[:space:]] ]]; then
         echo "错误：发布 Release ${TAG_NAME} (releaseId=${CREATED_RELEASE_DB_ID}) 未获取到有效 Release URL！" >&2
+        report_current_publish_live_state "发布 Release (PATCH) 响应缺少有效 html_url"
         exit 1
       fi
       if ! verify_published_release_patch_assets_if_present \
@@ -5076,16 +5083,8 @@ case "$CMD" in
           "$CREATED_SHA_ASSET_DB_ID" \
           "$CREATED_SHA_ASSET_NODE_ID" \
           "$EXPECTED_NEW_SHA_SHA256"; then
-        echo "错误：发布 Release ${TAG_NAME} (releaseId=${CREATED_RELEASE_DB_ID}) 的 PATCH 响应中已绑定资产校验失败，正在复核实时状态并按需撤回为私有草稿！" >&2
-        revert_incomplete_published_release_to_draft \
-          "$CREATE_GH_HOST" \
-          "$CREATE_GH_OWNER_REPO" \
-          "$CREATED_RELEASE_DB_ID" \
-          "$CREATED_RELEASE_NODE_ID" \
-          "$TAG_NAME" \
-          "$OUT_APK_NAME" "$CREATED_APK_ASSET_DB_ID" "$CREATED_APK_ASSET_NODE_ID" "$EXPECTED_NEW_APK_SHA256" \
-          "$OUT_SHA_NAME" "$CREATED_SHA_ASSET_DB_ID" "$CREATED_SHA_ASSET_NODE_ID" "$EXPECTED_NEW_SHA_SHA256" \
-          "PATCH 发布响应资产完整性核验失败" || true
+        echo "错误：发布 Release ${TAG_NAME} (releaseId=${CREATED_RELEASE_DB_ID}) 的 PATCH 响应中已绑定资产校验失败！" >&2
+        report_current_publish_live_state "发布 Release (PATCH) 响应资产完整性核验失败"
         exit 1
       fi
 
@@ -5096,21 +5095,8 @@ case "$CMD" in
           "$CREATED_RELEASE_DB_ID" "$CREATED_RELEASE_NODE_ID" \
           "$CREATED_APK_ASSET_DB_ID" "$CREATED_APK_ASSET_NODE_ID" \
           "$CREATED_SHA_ASSET_DB_ID" "$CREATED_SHA_ASSET_NODE_ID"; then
-        if [[ "${FINAL_ATOMIC_VERIFY_FAILURE_KIND:-}" == "CONFIRMED_PUBLIC_INCOMPLETE_ASSETS" ]]; then
-          echo "错误：创建并发布 Release ${TAG_NAME} (releaseId=${CREATED_RELEASE_DB_ID}) 后原子 GraphQL 核查确认公开 Release 资产不完整或已被篡改，正在复核实时状态并按需撤回为私有草稿！" >&2
-          revert_incomplete_published_release_to_draft \
-            "$CREATE_GH_HOST" \
-            "$CREATE_GH_OWNER_REPO" \
-            "$CREATED_RELEASE_DB_ID" \
-            "$CREATED_RELEASE_NODE_ID" \
-            "$TAG_NAME" \
-            "$OUT_APK_NAME" "$CREATED_APK_ASSET_DB_ID" "$CREATED_APK_ASSET_NODE_ID" "$EXPECTED_NEW_APK_SHA256" \
-            "$OUT_SHA_NAME" "$CREATED_SHA_ASSET_DB_ID" "$CREATED_SHA_ASSET_NODE_ID" "$EXPECTED_NEW_SHA_SHA256" \
-            "发版终态原子 GraphQL 确认公开资产不完整" || true
-        else
-          echo "错误：创建并发布 Release ${TAG_NAME} (releaseId=${CREATED_RELEASE_DB_ID}) 后终态核查失败，待人工核查远端 Release 与资产状态！" >&2
-          echo "手动核查 Release 命令：gh api --hostname ${CREATE_GH_HOST} repos/${CREATE_GH_OWNER_REPO}/releases/${CREATED_RELEASE_DB_ID}" >&2
-        fi
+        echo "错误：创建并发布 Release ${TAG_NAME} (releaseId=${CREATED_RELEASE_DB_ID}) 后原子 GraphQL 联合终态核查失败！" >&2
+        report_current_publish_live_state "发版终态原子 GraphQL 联合核查失败"
         exit 1
       fi
     fi

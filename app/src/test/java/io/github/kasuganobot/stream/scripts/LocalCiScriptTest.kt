@@ -772,6 +772,7 @@ class LocalCiScriptTest {
                     if [[ -n "${'$'}{STUB_GH_ON_PATCH_SCRIPT:-}" && -x "${'$'}{STUB_GH_ON_PATCH_SCRIPT}" ]]; then
                       "${'$'}{STUB_GH_ON_PATCH_SCRIPT}" "${'$'}req_rel_id" "${'$'}active_state_file" "${'$'}patch_req_draft"
                     fi
+                    live_tag="$(stub_current_release_tag)"
                     if [[ -n "${'$'}{STUB_GH_FAIL_REVERT_PATCH_CODE:-}" && "${'$'}patch_req_draft" == "true" ]]; then
                       echo "HTTP ${'$'}{STUB_GH_FAIL_REVERT_PATCH_CODE}: simulated revert PATCH /releases/${'$'}req_rel_id failure" >&2
                       exit 1
@@ -798,7 +799,10 @@ class LocalCiScriptTest {
                       echo "HTTP ${'$'}{STUB_GH_PUBLISH_PATCH_DROP_AFTER_APPLY_CODE}: Service Unavailable (simulated dropped publish PATCH response after server publish)" >&2
                       exit 1
                     fi
-                    patch_html_url="https://${'$'}api_host/${'$'}patch_repo/releases/tag/${'$'}live_tag"
+                    resp_rel_db_id="${'$'}{STUB_GH_PATCH_RESPONSE_DB_ID_OVERRIDE:-${'$'}rel_db_id}"
+                    resp_patch_draft="${'$'}{STUB_GH_PATCH_RESPONSE_DRAFT_OVERRIDE:-${'$'}patch_draft}"
+                    resp_patch_tag="${'$'}{STUB_GH_PATCH_RESPONSE_TAG_OVERRIDE:-${'$'}live_tag}"
+                    patch_html_url="https://${'$'}api_host/${'$'}patch_repo/releases/tag/${'$'}resp_patch_tag"
                     if [[ "${'$'}{STUB_GH_OMIT_PATCH_URL:-false}" == "true" ]]; then
                       patch_html_url=""
                     fi
@@ -831,7 +835,7 @@ class LocalCiScriptTest {
                       patch_assets_field=",\"assets\":${'$'}patch_assets_json"
                     fi
                     printf '{"id":%s,"node_id":"%s","draft":%s,"tag_name":"%s","html_url":"%s","url":"https://api.%s/repos/%s/releases/%s","upload_url":"https://uploads.%s/repos/%s/releases/%s/assets{?name,label}"%s}\n' \
-                      "${'$'}rel_db_id" "${'$'}rel_id" "${'$'}patch_draft" "${'$'}live_tag" "${'$'}patch_html_url" \
+                      "${'$'}resp_rel_db_id" "${'$'}rel_id" "${'$'}resp_patch_draft" "${'$'}resp_patch_tag" "${'$'}patch_html_url" \
                       "${'$'}api_host" "${'$'}patch_repo" "${'$'}rel_db_id" \
                       "${'$'}api_host" "${'$'}patch_repo" "${'$'}rel_db_id" \
                       "${'$'}patch_assets_field"
@@ -865,6 +869,9 @@ class LocalCiScriptTest {
                   # 1. GET repos/<owner>/<repo>/releases/assets/<asset_id> (JSON metadata backfill OR octet-stream download)
                   if [[ "${'$'}method" == "GET" && "${'$'}endpoint" =~ /releases/assets/([0-9]+)$ ]]; then
                     dl_id="${'$'}{BASH_REMATCH[1]}"
+                    if [[ "${'$'}accept_header" == *"application/octet-stream"* && -n "${'$'}{STUB_GH_BEFORE_DOWNLOAD_SCRIPT:-}" && -x "${'$'}{STUB_GH_BEFORE_DOWNLOAD_SCRIPT}" ]]; then
+                      "${'$'}{STUB_GH_BEFORE_DOWNLOAD_SCRIPT}" "${'$'}dl_id" "${'$'}active_state_file"
+                    fi
                     matched_line="$(awk -F'|' -v id="${'$'}dl_id" '$2 == id {print; exit}' "${'$'}active_state_file" || true)"
                     if [[ "${'$'}accept_header" != *"application/octet-stream"* ]]; then
                       if [[ "${'$'}{STUB_GH_FAIL_ASSET_META_GET:-false}" == "true" ]]; then
@@ -883,8 +890,14 @@ class LocalCiScriptTest {
                       fi
                       exit 0
                     fi
+                    if [[ -n "${'$'}{STUB_GH_FAIL_DOWNLOAD_AFTER_PATCH_ASSET_ID:-}" && "${'$'}dl_id" == "${'$'}{STUB_GH_FAIL_DOWNLOAD_AFTER_PATCH_ASSET_ID}" ]] && grep -q 'api -X PATCH' "${ghLog.absolutePath}" 2>/dev/null; then
+                      dl_fail_code="${'$'}{STUB_GH_FAIL_DOWNLOAD_ASSET_CODE:-404}"
+                      echo "HTTP ${'$'}dl_fail_code: simulated post-publish binary download error for asset ${'$'}dl_id" >&2
+                      exit 1
+                    fi
                     if [[ -n "${'$'}{STUB_GH_FAIL_DOWNLOAD_ASSET_ID:-}" && "${'$'}dl_id" == "${'$'}{STUB_GH_FAIL_DOWNLOAD_ASSET_ID}" ]]; then
-                      echo "HTTP 502: Bad Gateway downloading asset ${'$'}dl_id" >&2
+                      dl_fail_code="${'$'}{STUB_GH_FAIL_DOWNLOAD_ASSET_CODE:-502}"
+                      echo "HTTP ${'$'}dl_fail_code: simulated download error for asset ${'$'}dl_id" >&2
                       exit 1
                     fi
                     if [[ -z "${'$'}matched_line" ]]; then
@@ -6068,13 +6081,17 @@ class LocalCiScriptTest {
     }
 
     @Test
-    fun `release retracts half-baked published Release back to private draft without DELETE when PATCH or GraphQL detects missing assets`() {
-        // Exact Codex Round 15 Finding #4 P1-1 Part B Repro:
+    fun `release reports read-only live verification and never issues unguarded auto-retract PATCH or DELETE when PATCH or GraphQL detects missing assets`() {
+        // Round 18 (#4 P2-1): GitHub REST PATCH /releases/{id} lacks an atomic asset-set precondition,
+        // so automatic PATCH {"draft":true} retraction is disabled across ALL post-publish failure paths.
+        // Instead, EVERY path runs unified read-only live same-identity verification, classifies the exact
+        // live state, prints loud manual inspect/retract commands, NEVER sends PATCH {"draft":true} or DELETE,
+        // and exits non-zero!
 
         // Subcase 1: Out-of-band writer removes .sha256 between final draft GET and PATCH {"draft":false}.
-        // PATCH {"draft":false} succeeds with draft=false & ONLY the APK. Script MUST detect the missing
-        // .sha256, IMMEDIATELY send non-destructive PATCH {"draft":true} (NEVER DELETE!), leave remote
-        // Release as private draft (draft=true), and exit non-zero!
+        // PATCH {"draft":false} returns draft=false & ONLY the APK -> script runs live same-identity GET,
+        // classifies PUBLIC_INCOMPLETE, prints loud warning + manual inspect & retract commands,
+        // sends ZERO PATCH {"draft":true} and ZERO DELETE, and exits non-zero!
         run {
             val env = createIsolatedRepo()
             val releaseStateFile = File(env.repoDir.parentFile, "r16_p1_1b_patch_state.txt").apply { writeText("missing\n") }
@@ -6111,30 +6128,35 @@ class LocalCiScriptTest {
             )
 
             assertNotEquals("Expected non-zero exit when PATCH response misses .sha256", 0, res.exitCode)
-            assertFalse("Must NEVER print 本机发版完成 after retracting incomplete publish:\n${res.output}", res.output.contains("本机发版完成"))
+            assertFalse("Must NEVER print 本机发版完成 after incomplete publish:\n${res.output}", res.output.contains("本机发版完成"))
             val ghCalls = env.ghLog.readText()
-            assertFalse("CRITICAL: MUST NEVER send DELETE when retracting incomplete publish:\n$ghCalls", ghCalls.contains("api -X DELETE"))
-            assertFalse("Should retract immediately on PATCH response failure before calling GraphQL:\n$ghCalls", ghCalls.contains("api graphql"))
+            assertFalse("CRITICAL: MUST NEVER send DELETE:\n$ghCalls", ghCalls.contains("api -X DELETE"))
+            assertFalse("Should report immediately on PATCH response failure before calling GraphQL:\n$ghCalls", ghCalls.contains("api graphql"))
             val patchPayloads = File("${env.ghLog.absolutePath}.patch_payloads.jsonl").readLines().filter { it.isNotBlank() }
             assertEquals(
-                "Expected exact two PATCH payloads: publish {\"draft\":false} followed by retract {\"draft\":true}:\n$patchPayloads",
-                listOf("{\"draft\":false}", "{\"draft\":true}"),
+                "CRITICAL (#4 P2-1): MUST NEVER send unguarded PATCH {\"draft\":true} — only initial publish {\"draft\":false}:\n$patchPayloads",
+                listOf("{\"draft\":false}"),
                 patchPayloads
             )
             assertEquals("Release MUST still exist (zero DELETE data loss)", "exists", releaseStateFile.readText().trim())
-            assertEquals("Release MUST be safely retracted back to private draft (draft=true)", "REL_100|100|true", metaFile.readText().trim())
+            assertEquals("Release MUST remain untouched pending manual review", "REL_100|100|false", metaFile.readText().trim())
             assertTrue(
-                "Output MUST report retraction back to private draft (draft=true):\n${res.output}",
-                res.output.contains("已安全将不完整 Release 撤回为私有草稿") &&
+                "Output MUST loudly report PUBLIC_INCOMPLETE with identity, reason, and manual inspect & retract commands:\n${res.output}",
+                res.output.contains("严重警告") &&
+                    res.output.contains("PUBLIC_INCOMPLETE") &&
                     res.output.contains("databaseId=100") &&
                     res.output.contains("nodeId=REL_100") &&
-                    res.output.contains("draft=true")
+                    res.output.contains("tagName=v1.0.0") &&
+                    res.output.contains("draft=false") &&
+                    res.output.contains("gh api --hostname github.com repos/test/stream/releases/100") &&
+                    res.output.contains("-F draft=true")
             )
         }
 
         // Subcase 2: PATCH {"draft":false} omits `assets`, and GraphQL positively observes our published
-        // Release 100 (REL_100, isDraft=false) missing .sha256 -> MUST retract back to private draft
-        // via PATCH {"draft":true}, NEVER DELETE, and exit non-zero (verified in BOTH python3 AND jq-only PATH)!
+        // Release 100 (REL_100, isDraft=false) missing .sha256 -> MUST run read-only live same-identity
+        // verification, classify PUBLIC_INCOMPLETE, print manual inspect & retract commands, issue ZERO
+        // PATCH {"draft":true} and ZERO DELETE, and exit non-zero (BOTH python3 AND jq-only PATH)!
         for (useJqOnly in listOf(false, true)) {
             val env = createIsolatedRepo()
             val mode = if (useJqOnly) "jq" else "py3"
@@ -6162,33 +6184,7 @@ class LocalCiScriptTest {
                 "STUB_GH_ON_GRAPHQL_SCRIPT" to dropShaBeforeGraphqlHook.absolutePath
             )
             if (useJqOnly) {
-                val realSystemPath = System.getenv("PATH").orEmpty()
-                val jqOnlyBin = tempFolder.newFolder("r16_p1_1b_jq_only_bin_${System.nanoTime()}")
-                for (tool in listOf(
-                    "bash", "jq", "sed", "awk", "grep", "cat", "tr", "mktemp", "rm", "mv", "cp",
-                    "cut", "head", "tail", "wc", "sort", "dirname", "basename", "chmod", "env",
-                    "git", "find", "mkdir", "rmdir", "ls", "date", "hostname", "id", "stat",
-                    "shasum", "sha256sum", "xxd", "od", "openssl"
-                )) {
-                    val resolved = runExec(tempFolder.root, listOf("which", tool)).output.trim()
-                    if (resolved.isNotEmpty() && File(resolved).exists()) {
-                        java.nio.file.Files.createSymbolicLink(
-                            File(jqOnlyBin, tool).toPath(),
-                            File(resolved).toPath()
-                        )
-                    }
-                }
-                File(jqOnlyBin, "gh").apply {
-                    writeText(
-                        """
-                        #!/usr/bin/env bash
-                        set -euo pipefail
-                        PATH="$realSystemPath" exec "${File(env.binDir, "gh").absolutePath}" "$@"
-                        """.trimIndent()
-                    )
-                    setExecutable(true)
-                }
-                extraEnv["PATH"] = jqOnlyBin.absolutePath
+                extraEnv["PATH"] = createJqOnlyBinDir(env, "r16_p1_1b").absolutePath
             }
 
             val res = runLocalCiRelease(
@@ -6207,20 +6203,24 @@ class LocalCiScriptTest {
             assertTrue("Expected GraphQL verification to have run ($mode):\n$ghCalls", ghCalls.contains("api graphql"))
             val patchPayloads = File("${env.ghLog.absolutePath}.patch_payloads.jsonl").readLines().filter { it.isNotBlank() }
             assertEquals(
-                "Expected publish {\"draft\":false} followed by GraphQL-triggered retract {\"draft\":true} ($mode):\n$patchPayloads",
-                listOf("{\"draft\":false}", "{\"draft\":true}"),
+                "CRITICAL (#4 P2-1, $mode): MUST NEVER send unguarded PATCH {\"draft\":true}:\n$patchPayloads",
+                listOf("{\"draft\":false}"),
                 patchPayloads
             )
             assertEquals("Release MUST remain intact ($mode)", "exists", releaseStateFile.readText().trim())
-            assertEquals("Release MUST be retracted back to private draft=true ($mode)", "REL_100|100|true", metaFile.readText().trim())
+            assertEquals("Release MUST remain untouched pending manual review ($mode)", "REL_100|100|false", metaFile.readText().trim())
             assertTrue(
-                "Output ($mode) MUST report retraction back to private draft:\n${res.output}",
-                res.output.contains("已安全将不完整 Release 撤回为私有草稿") && res.output.contains("draft=true")
+                "Output ($mode) MUST loudly report PUBLIC_INCOMPLETE and manual inspect/retract commands:\n${res.output}",
+                res.output.contains("严重警告") &&
+                    res.output.contains("PUBLIC_INCOMPLETE") &&
+                    res.output.contains("databaseId=100") &&
+                    res.output.contains("nodeId=REL_100") &&
+                    res.output.contains("-F draft=true")
             )
         }
 
-        // Subcase 3 (Control): Unknown GraphQL transport error (HTTP 503) MUST NOT blindly revert
-        // Release 100 to draft (did not positively observe broken assets!), still exits non-zero.
+        // Subcase 3 (Control): Unknown GraphQL transport error (HTTP 503) -> runs unified read-only live
+        // REST check, confirms PUBLIC_INTACT on server, sends ZERO PATCH {"draft":true} and ZERO DELETE, exits 1!
         run {
             val env = createIsolatedRepo()
             val releaseStateFile = File(env.repoDir.parentFile, "r16_p1_1b_503_state.txt").apply { writeText("missing\n") }
@@ -6243,59 +6243,16 @@ class LocalCiScriptTest {
             assertFalse("Must NEVER print 本机发版完成 on GraphQL 503:\n${res.output}", res.output.contains("本机发版完成"))
             val patchPayloads = File("${env.ghLog.absolutePath}.patch_payloads.jsonl").readLines().filter { it.isNotBlank() }
             assertEquals(
-                "Unknown GraphQL 503 transport failure MUST NOT blindly send a second revert PATCH:\n$patchPayloads",
+                "GraphQL 503 transport failure MUST NOT send a second revert PATCH:\n$patchPayloads",
                 listOf("{\"draft\":false}"),
                 patchPayloads
             )
-            assertEquals("Published Release stays intact pending manual check on 503", "REL_100|100|false", metaFile.readText().trim())
-        }
-
-        // Subcase 4: Revert PATCH {"draft":true} itself fails (e.g. HTTP 422 Immutable Release) ->
-        // MUST log loud manual intervention warning with exact manual inspect/retract commands,
-        // NEVER issue DELETE, and exit non-zero!
-        run {
-            val env = createIsolatedRepo()
-            val releaseStateFile = File(env.repoDir.parentFile, "r16_p1_1b_revfail_state.txt").apply { writeText("missing\n") }
-            val metaFile = File(env.repoDir.parentFile, "r16_p1_1b_revfail_meta.txt").apply { writeText("REL_100|100|true\n") }
-            val assetsStateFile = File(env.repoDir.parentFile, "r16_p1_1b_revfail_assets.txt")
-
-            val dropShaOnPublishPatchHook = File(env.binDir, "r16_p1_1b_revfail_drop_sha.sh").apply {
-                writeText(
-                    """
-                    #!/usr/bin/env bash
-                    set -euo pipefail
-                    if [[ "${'$'}{3:-false}" == "false" ]]; then
-                      awk -F'|' '${'$'}2 != "502"' "${'$'}2" > "${'$'}2.tmp" || true
-                      mv "${'$'}2.tmp" "${'$'}2"
-                    fi
-                    """.trimIndent()
-                )
-                setExecutable(true)
-            }
-
-            val res = runLocalCiRelease(
-                env,
-                ghReleaseState = "missing",
-                "v1.0.0",
-                "--skip-tests",
-                "--allow-debug-sign",
-                extraEnv = mapOf(
-                    "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
-                    "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
-                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
-                    "STUB_GH_ON_PATCH_SCRIPT" to dropShaOnPublishPatchHook.absolutePath,
-                    "STUB_GH_FAIL_REVERT_PATCH_CODE" to "422"
-                )
-            )
-            assertNotEquals("Expected non-zero exit when revert PATCH fails", 0, res.exitCode)
-            val ghCalls = env.ghLog.readText()
-            assertFalse("MUST NEVER fall back to DELETE when revert PATCH fails:\n$ghCalls", ghCalls.contains("api -X DELETE"))
+            assertEquals("Published Release stays intact and public on GraphQL 503", "REL_100|100|false", metaFile.readText().trim())
             assertTrue(
-                "Output MUST loudly warn for immediate manual intervention with exact inspect & retract commands:\n${res.output}",
-                res.output.contains("严重警告") &&
-                    res.output.contains("HTTP 422") &&
-                    res.output.contains("gh api --hostname github.com repos/test/stream/releases/100") &&
-                    res.output.contains("-F draft=true")
+                "Unified live REST check after GraphQL 503 should confirm PUBLIC_INTACT:\n${res.output}",
+                res.output.contains("PUBLIC_INTACT") &&
+                    res.output.contains("保持公开状态") &&
+                    res.output.contains("gh api --hostname github.com repos/test/stream/releases/100")
             )
         }
     }
@@ -6456,12 +6413,11 @@ class LocalCiScriptTest {
     }
 
     @Test
-    fun `release dropped publish PATCH response inspects live same-identity assets and retracts only when confirmed incomplete`() {
-        // Exact Codex Round 16 Finding #4 P1-1 Repro:
+    fun `release dropped publish PATCH response performs read-only live same-identity verification across all status classifications`() {
         // Subcase 1 (both python3 AND jq-only): Final draft GET succeeds; server publishes Release
         // (`draft=false`) while `.sha256` is missing AND returns HTTP 503 (dropped response) to
         // `PATCH {"draft":false}`. Script MUST inspect live Release + assets, detect PUBLIC_INCOMPLETE,
-        // retract back to private draft (`PATCH {"draft":true}`, ZERO DELETE), and exit 1!
+        // print loud manual inspect & retract commands, send ZERO PATCH {"draft":true} and ZERO DELETE, and exit 1!
         for (useJqOnly in listOf(false, true)) {
             val env = createIsolatedRepo()
             val mode = if (useJqOnly) "jq" else "py3"
@@ -6509,24 +6465,27 @@ class LocalCiScriptTest {
             assertFalse("CRITICAL ($mode): MUST NEVER issue DELETE:\n$ghCalls", ghCalls.contains("api -X DELETE"))
             val patchPayloads = File("${env.ghLog.absolutePath}.patch_payloads.jsonl").readLines().filter { it.isNotBlank() }
             assertEquals(
-                "Expected publish {\"draft\":false} followed by live-verified retract {\"draft\":true} ($mode):\n$patchPayloads",
-                listOf("{\"draft\":false}", "{\"draft\":true}"),
+                "CRITICAL (#4 P2-1, $mode): MUST NEVER send unguarded PATCH {\"draft\":true}:\n$patchPayloads",
+                listOf("{\"draft\":false}"),
                 patchPayloads
             )
             assertEquals("Release MUST still exist without DELETE ($mode)", "exists", releaseStateFile.readText().trim())
-            assertEquals("Release MUST end safely retracted to private draft=true ($mode)", "REL_100|100|true", metaFile.readText().trim())
+            assertEquals("Release MUST remain untouched pending manual review ($mode)", "REL_100|100|false", metaFile.readText().trim())
             assertTrue(
-                "Output ($mode) MUST report retraction back to private draft:\n${res.output}",
-                res.output.contains("已安全将不完整 Release 撤回为私有草稿") &&
+                "Output ($mode) MUST loudly report PUBLIC_INCOMPLETE with identity and manual inspect/retract commands:\n${res.output}",
+                res.output.contains("严重警告") &&
+                    res.output.contains("PUBLIC_INCOMPLETE") &&
                     res.output.contains("databaseId=100") &&
                     res.output.contains("nodeId=REL_100") &&
-                    res.output.contains("draft=true")
+                    res.output.contains("draft=false") &&
+                    res.output.contains("gh api --hostname github.com repos/test/stream/releases/100") &&
+                    res.output.contains("-F draft=true")
             )
         }
 
         // Subcase 2 (Control 1 — BOTH digest-present AND omitted-digest by-ID download verification):
         // Dropped HTTP 503 publish response where BOTH APK + .sha256 ARE intact (exact IDs, Node IDs,
-        // names, digests) on the confirmed-public Release -> MUST keep Release public (NO retract!), exit 1!
+        // names, digests) on the confirmed-public Release -> classifies PUBLIC_INTACT, keeps Release public, exits 1!
         for (omitDigest in listOf(false, true)) {
             val env = createIsolatedRepo()
             val label = if (omitDigest) "no_digest_dl" else "with_digest"
@@ -6559,14 +6518,15 @@ class LocalCiScriptTest {
             assertFalse("MUST NEVER issue DELETE ($label):\n$ghCalls", ghCalls.contains("api -X DELETE"))
             val patchPayloads = File("${env.ghLog.absolutePath}.patch_payloads.jsonl").readLines().filter { it.isNotBlank() }
             assertEquals(
-                "CRITICAL ($label): Intact public Release MUST NOT be retracted with PATCH {\"draft\":true}:\n$patchPayloads",
+                "CRITICAL ($label): Intact public Release MUST NOT receive PATCH {\"draft\":true}:\n$patchPayloads",
                 listOf("{\"draft\":false}"),
                 patchPayloads
             )
             assertEquals("Intact published Release MUST remain public draft=false ($label)", "REL_100|100|false", metaFile.readText().trim())
             assertTrue(
-                "Output ($label) MUST confirm both assets intact, keep public, and print live URL:\n${res.output}",
-                res.output.contains("保持公开状态") &&
+                "Output ($label) MUST confirm PUBLIC_INTACT, keep public, and print live URL:\n${res.output}",
+                res.output.contains("PUBLIC_INTACT") &&
+                    res.output.contains("保持公开状态") &&
                     res.output.contains("https://github.com/test/stream/releases/tag/v1.0.0") &&
                     res.output.contains("assetId=501") &&
                     res.output.contains("assetId=502")
@@ -6574,7 +6534,7 @@ class LocalCiScriptTest {
         }
 
         // Subcase 3 (Control 2): Dropped HTTP 503 publish response AND follow-up live GET ALSO fails
-        // with HTTP 503 (UNKNOWN) -> MUST NOT send PATCH {"draft":true} or DELETE, prints manual guidance, exits 1!
+        // with HTTP 503 (UNKNOWN) -> MUST NOT send PATCH {"draft":true} or DELETE, prints UNKNOWN + manual guidance, exits 1!
         run {
             val env = createIsolatedRepo()
             val releaseStateFile = File(env.repoDir.parentFile, "r17_p1_1_unk_state.txt").apply { writeText("missing\n") }
@@ -6615,20 +6575,21 @@ class LocalCiScriptTest {
             assertFalse("MUST NEVER issue DELETE on UNKNOWN:\n$ghCalls", ghCalls.contains("api -X DELETE"))
             val patchPayloads = File("${env.ghLog.absolutePath}.patch_payloads.jsonl").readLines().filter { it.isNotBlank() }
             assertEquals(
-                "UNKNOWN follow-up GET 503 MUST NOT blindly issue PATCH {\"draft\":true}:\n$patchPayloads",
+                "UNKNOWN follow-up GET 503 MUST NOT send PATCH {\"draft\":true}:\n$patchPayloads",
                 listOf("{\"draft\":false}"),
                 patchPayloads
             )
             assertEquals("Release stays untouched on UNKNOWN", "REL_100|100|false", metaFile.readText().trim())
             assertTrue(
-                "Output MUST print manual check command:\n${res.output}",
-                res.output.contains("gh api --hostname github.com repos/test/stream/releases/100")
+                "Output MUST report UNKNOWN and print manual check command:\n${res.output}",
+                res.output.contains("[UNKNOWN]") &&
+                    res.output.contains("gh api --hostname github.com repos/test/stream/releases/100")
             )
         }
 
         // Subcase 4 (Paginated `/releases/{id}/assets` fallback): Dropped 503 publish where follow-up
         // `GET /releases/100` omits `assets` field -> script falls back to `GET /releases/100/assets?per_page=100`,
-        // positively confirms `.sha256` is absent, and retracts Release back to private draft!
+        // positively confirms `.sha256` is absent, classifies PUBLIC_INCOMPLETE (read-only!), ZERO PATCH {"draft":true}, exits 1!
         run {
             val env = createIsolatedRepo()
             val releaseStateFile = File(env.repoDir.parentFile, "r17_p1_1_pag_state.txt").apply { writeText("missing\n") }
@@ -6673,54 +6634,54 @@ class LocalCiScriptTest {
             )
             assertFalse("MUST NEVER issue DELETE:\n$ghCalls", ghCalls.contains("api -X DELETE"))
             val patchPayloads = File("${env.ghLog.absolutePath}.patch_payloads.jsonl").readLines().filter { it.isNotBlank() }
-            assertEquals(listOf("{\"draft\":false}", "{\"draft\":true}"), patchPayloads)
-            assertEquals("Release MUST be retracted to draft=true after /assets confirms missing .sha256", "REL_100|100|true", metaFile.readText().trim())
+            assertEquals("MUST NEVER send unguarded PATCH {\"draft\":true}", listOf("{\"draft\":false}"), patchPayloads)
+            assertEquals("Release stays untouched pending manual review", "REL_100|100|false", metaFile.readText().trim())
+            assertTrue(
+                "Output MUST report PUBLIC_INCOMPLETE + manual retract command after /assets confirms missing .sha256:\n${res.output}",
+                res.output.contains("PUBLIC_INCOMPLETE") &&
+                    res.output.contains("-F draft=true")
+            )
         }
     }
 
     @Test
-    fun `release pre-rollback live verification aborts draft retraction if assets recovered and only retracts when confirmed incomplete`() {
-        // Exact Codex Round 16 Finding #4 P2-1 Repro:
-        // Subcase 1 (both python3 AND jq-only): External writer temporarily renames `.sha256` during
-        // `PATCH {"draft":false}` (so the PATCH response lacks `.sha256`), then restores `.sha256` back
-        // to its EXACT original ID, Node ID, name, and SHA-256 digest BEFORE pre-rollback fresh GET runs!
-        // `revert_incomplete_published_release_to_draft` MUST re-verify live state via fresh GET,
-        // detect PUBLIC_INTACT, ABORT rollback (NO `PATCH {"draft":true}`!), keep complete Release public
-        // (`draft=false`), and exit 1!
-        for (useJqOnly in listOf(false, true)) {
-            val env = createIsolatedRepo()
-            val mode = if (useJqOnly) "jq" else "py3"
-            val releaseStateFile = File(env.repoDir.parentFile, "r17_p2_1_rec_${mode}_state.txt").apply { writeText("missing\n") }
-            val metaFile = File(env.repoDir.parentFile, "r17_p2_1_rec_${mode}_meta.txt").apply { writeText("REL_100|100|true\n") }
-            val assetsStateFile = File(env.repoDir.parentFile, "r17_p2_1_rec_${mode}_assets.txt")
-            val savedShaLineFile = File(env.repoDir.parentFile, "r17_p2_1_rec_${mode}_saved_sha.txt")
+    fun `release routes malformed or incomplete 200 publish PATCH responses through unified read-only live verification`() {
+        // Exact Codex Round 17 Finding #4 P1-1 Repro:
+        // Final draft GET passes; mock publishes Release (`draft=false`) with `.sha256` missing AND
+        // returns HTTP 200 with malformed/incomplete fields:
+        //   A) missing `html_url`
+        //   B) mismatched `tag_name`
+        //   C) `draft=true` in PATCH response (even though server actually flipped to `draft=false`)
+        //   D) wrong `databaseId`
+        // In EVERY case, script MUST NOT exit early before running live same-identity verification!
+        // It MUST call `GET /releases/100`, accurately detect `PUBLIC_INCOMPLETE` (missing `.sha256`),
+        // print loud manual inspect & retract commands, issue ZERO `PATCH {"draft":true}` and ZERO `DELETE`,
+        // and exit 1!
+        data class MalformedPatchCase(
+            val label: String,
+            val extraPatchEnv: Map<String, String>
+        )
 
-            val tempRenameShaOnPublishPatchHook = File(env.binDir, "r17_p2_1_rename_sha_${mode}.sh").apply {
+        val incompleteCases = listOf(
+            MalformedPatchCase("missing_html_url", mapOf("STUB_GH_OMIT_PATCH_URL" to "true")),
+            MalformedPatchCase("mismatched_tag_name", mapOf("STUB_GH_PATCH_RESPONSE_TAG_OVERRIDE" to "v9.9.9")),
+            MalformedPatchCase("stale_draft_true_response", mapOf("STUB_GH_PATCH_RESPONSE_DRAFT_OVERRIDE" to "true")),
+            MalformedPatchCase("wrong_database_id", mapOf("STUB_GH_PATCH_RESPONSE_DB_ID_OVERRIDE" to "999"))
+        )
+
+        for (tc in incompleteCases) {
+            val env = createIsolatedRepo()
+            val releaseStateFile = File(env.repoDir.parentFile, "r18_p1_1_${tc.label}_state.txt").apply { writeText("missing\n") }
+            val metaFile = File(env.repoDir.parentFile, "r18_p1_1_${tc.label}_meta.txt").apply { writeText("REL_100|100|true\n") }
+            val assetsStateFile = File(env.repoDir.parentFile, "r18_p1_1_${tc.label}_assets.txt")
+
+            val dropShaOnPublishHook = File(env.binDir, "r18_p1_1_${tc.label}_drop_sha.sh").apply {
                 writeText(
                     """
                     #!/usr/bin/env bash
                     set -euo pipefail
                     if [[ "${'$'}{3:-false}" == "false" ]]; then
-                      awk -F'|' '${'$'}2 == "502"' "${'$'}2" > "${savedShaLineFile.absolutePath}"
-                      awk -F'|' 'BEGIN{OFS="|"} ${'$'}2 == "502" { ${'$'}1 = ${'$'}1 ".tmp" } { print }' "${'$'}2" > "${'$'}2.tmp"
-                      mv "${'$'}2.tmp" "${'$'}2"
-                    fi
-                    """.trimIndent()
-                )
-                setExecutable(true)
-            }
-
-            val restoreShaBeforeRollbackGetHook = File(env.binDir, "r17_p2_1_restore_sha_${mode}.sh").apply {
-                writeText(
-                    """
-                    #!/usr/bin/env bash
-                    set -euo pipefail
-                    # Once PATCH {"draft":false} has run and saved the original asset 502 line,
-                    # restore asset 502 back to its exact original name, ID, node_id, and digest
-                    # right before pre-rollback fresh GET reads it!
-                    if [[ -s "${savedShaLineFile.absolutePath}" ]]; then
                       awk -F'|' '${'$'}2 != "502"' "${'$'}2" > "${'$'}2.tmp" || true
-                      cat "${savedShaLineFile.absolutePath}" >> "${'$'}2.tmp"
                       mv "${'$'}2.tmp" "${'$'}2"
                     fi
                     """.trimIndent()
@@ -6732,12 +6693,9 @@ class LocalCiScriptTest {
                 "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
                 "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
                 "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
-                "STUB_GH_ON_PATCH_SCRIPT" to tempRenameShaOnPublishPatchHook.absolutePath,
-                "STUB_GH_ON_DRAFT_GET_SCRIPT" to restoreShaBeforeRollbackGetHook.absolutePath
+                "STUB_GH_ON_PATCH_SCRIPT" to dropShaOnPublishHook.absolutePath
             )
-            if (useJqOnly) {
-                extraEnv["PATH"] = createJqOnlyBinDir(env, "r17_p2_1_rec").absolutePath
-            }
+            extraEnv.putAll(tc.extraPatchEnv)
 
             val res = runLocalCiRelease(
                 env,
@@ -6748,142 +6706,360 @@ class LocalCiScriptTest {
                 extraEnv = extraEnv
             )
 
-            assertNotEquals("Expected non-zero exit ($mode) after stale PATCH response failure", 0, res.exitCode)
-            assertFalse("Must NEVER print 本机发版完成 ($mode):\n${res.output}", res.output.contains("本机发版完成"))
+            assertNotEquals("Expected non-zero exit (${tc.label})", 0, res.exitCode)
+            assertFalse("Must NEVER print 本机发版完成 (${tc.label}):\n${res.output}", res.output.contains("本机发版完成"))
             val ghCalls = env.ghLog.readText()
-            assertFalse("CRITICAL ($mode): MUST NEVER send DELETE:\n$ghCalls", ghCalls.contains("api -X DELETE"))
+            assertFalse("CRITICAL (${tc.label}): MUST NEVER send DELETE:\n$ghCalls", ghCalls.contains("api -X DELETE"))
+            val getAfterPatch = ghCalls.substringAfter("api -X PATCH", "")
+            assertTrue(
+                "CRITICAL P1-1 (${tc.label}): MUST run live GET repos/test/stream/releases/100 AFTER malformed PATCH response:\n$ghCalls",
+                getAfterPatch.contains("repos/test/stream/releases/100")
+            )
             val patchPayloads = File("${env.ghLog.absolutePath}.patch_payloads.jsonl").readLines().filter { it.isNotBlank() }
             assertEquals(
-                "CRITICAL P2-1 ($mode): Recovered intact Release MUST NOT be retracted with PATCH {\"draft\":true}:\n$patchPayloads",
+                "CRITICAL (${tc.label}): ZERO unguarded PATCH {\"draft\":true} allowed:\n$patchPayloads",
                 listOf("{\"draft\":false}"),
                 patchPayloads
             )
-            assertEquals("Recovered complete Release MUST remain public draft=false ($mode)", "REL_100|100|false", metaFile.readText().trim())
             assertTrue(
-                "Output ($mode) MUST report aborting rollback because live verification confirmed full recovery:\n${res.output}",
-                res.output.contains("已恢复完整资产") &&
-                    res.output.contains("已中止撤回") &&
+                "Output (${tc.label}) MUST accurately report PUBLIC_INCOMPLETE + missing .sha256 + manual retract command:\n${res.output}",
+                res.output.contains("严重警告") &&
+                    res.output.contains("PUBLIC_INCOMPLETE") &&
                     res.output.contains("databaseId=100") &&
-                    res.output.contains("nodeId=REL_100")
-            )
-        }
-
-        // Subcase 2 (Control 1): `.sha256` remains renamed/missing on fresh pre-rollback GET ->
-        // `revert_incomplete_published_release_to_draft` DOES issue `PATCH {"draft":true}` and retracts to draft!
-        run {
-            val env = createIsolatedRepo()
-            val releaseStateFile = File(env.repoDir.parentFile, "r17_p2_1_still_bad_state.txt").apply { writeText("missing\n") }
-            val metaFile = File(env.repoDir.parentFile, "r17_p2_1_still_bad_meta.txt").apply { writeText("REL_100|100|true\n") }
-            val assetsStateFile = File(env.repoDir.parentFile, "r17_p2_1_still_bad_assets.txt")
-
-            val renameShaPermanentlyHook = File(env.binDir, "r17_p2_1_rename_sha_perm.sh").apply {
-                writeText(
-                    """
-                    #!/usr/bin/env bash
-                    set -euo pipefail
-                    if [[ "${'$'}{3:-false}" == "false" ]]; then
-                      awk -F'|' 'BEGIN{OFS="|"} ${'$'}2 == "502" { ${'$'}1 = ${'$'}1 ".tmp" } { print }' "${'$'}2" > "${'$'}2.tmp"
-                      mv "${'$'}2.tmp" "${'$'}2"
-                    fi
-                    """.trimIndent()
-                )
-                setExecutable(true)
-            }
-
-            val res = runLocalCiRelease(
-                env,
-                ghReleaseState = "missing",
-                "v1.0.0",
-                "--skip-tests",
-                "--allow-debug-sign",
-                extraEnv = mapOf(
-                    "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
-                    "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
-                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
-                    "STUB_GH_ON_PATCH_SCRIPT" to renameShaPermanentlyHook.absolutePath
-                )
-            )
-
-            assertNotEquals("Expected non-zero exit when .sha256 remains renamed", 0, res.exitCode)
-            val ghCalls = env.ghLog.readText()
-            assertFalse("MUST NEVER send DELETE:\n$ghCalls", ghCalls.contains("api -X DELETE"))
-            val patchPayloads = File("${env.ghLog.absolutePath}.patch_payloads.jsonl").readLines().filter { it.isNotBlank() }
-            assertEquals(
-                "Expected publish {\"draft\":false} followed by retract {\"draft\":true} when still incomplete:\n$patchPayloads",
-                listOf("{\"draft\":false}", "{\"draft\":true}"),
-                patchPayloads
-            )
-            assertEquals("Release MUST be retracted to private draft=true", "REL_100|100|true", metaFile.readText().trim())
-            assertTrue(res.output.contains("已安全将不完整 Release 撤回为私有草稿"))
-        }
-
-        // Subcase 3 (Control 2): Pre-rollback fresh GET fails with HTTP 503 (UNKNOWN) ->
-        // MUST NOT blindly send `PATCH {"draft":true}` or DELETE, prints manual check & retract commands, exits 1!
-        run {
-            val env = createIsolatedRepo()
-            val releaseStateFile = File(env.repoDir.parentFile, "r17_p2_1_unk_get_state.txt").apply { writeText("missing\n") }
-            val metaFile = File(env.repoDir.parentFile, "r17_p2_1_unk_get_meta.txt").apply { writeText("REL_100|100|true\n") }
-            val assetsStateFile = File(env.repoDir.parentFile, "r17_p2_1_unk_get_assets.txt")
-
-            val dropShaOnPublishHook = File(env.binDir, "r17_p2_1_unk_drop_sha.sh").apply {
-                writeText(
-                    """
-                    #!/usr/bin/env bash
-                    set -euo pipefail
-                    if [[ "${'$'}{3:-false}" == "false" ]]; then
-                      awk -F'|' '${'$'}2 != "502"' "${'$'}2" > "${'$'}2.tmp" || true
-                      mv "${'$'}2.tmp" "${'$'}2"
-                    fi
-                    """.trimIndent()
-                )
-                setExecutable(true)
-            }
-
-            val failPreRollbackGetHook = File(env.binDir, "r17_p2_1_fail_pre_rollback_get.sh").apply {
-                writeText(
-                    """
-                    #!/usr/bin/env bash
-                    set -euo pipefail
-                    if grep -q 'api -X PATCH' "${env.ghLog.absolutePath}" 2>/dev/null; then
-                      echo "HTTP 503: Service Unavailable (simulated pre-rollback GET failure)" >&2
-                      exit 1
-                    fi
-                    """.trimIndent()
-                )
-                setExecutable(true)
-            }
-
-            val res = runLocalCiRelease(
-                env,
-                ghReleaseState = "missing",
-                "v1.0.0",
-                "--skip-tests",
-                "--allow-debug-sign",
-                extraEnv = mapOf(
-                    "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
-                    "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
-                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
-                    "STUB_GH_ON_PATCH_SCRIPT" to dropShaOnPublishHook.absolutePath,
-                    "STUB_GH_ON_DRAFT_GET_SCRIPT" to failPreRollbackGetHook.absolutePath
-                )
-            )
-
-            assertNotEquals("Expected non-zero exit when pre-rollback GET returns 503", 0, res.exitCode)
-            val ghCalls = env.ghLog.readText()
-            assertFalse("MUST NEVER send DELETE on UNKNOWN pre-rollback GET:\n$ghCalls", ghCalls.contains("api -X DELETE"))
-            val patchPayloads = File("${env.ghLog.absolutePath}.patch_payloads.jsonl").readLines().filter { it.isNotBlank() }
-            assertEquals(
-                "CRITICAL: Pre-rollback GET 503 (UNKNOWN) MUST NOT blindly send PATCH {\"draft\":true}:\n$patchPayloads",
-                listOf("{\"draft\":false}"),
-                patchPayloads
-            )
-            assertEquals("Release stays untouched on UNKNOWN pre-rollback GET", "REL_100|100|false", metaFile.readText().trim())
-            assertTrue(
-                "Output MUST warn and print manual check & manual retract commands:\n${res.output}",
-                res.output.contains("拒绝盲目发送 PATCH") &&
+                    res.output.contains("nodeId=REL_100") &&
+                    res.output.contains("draft=false") &&
+                    res.output.contains("PureStream-v1.0.0-universal-release.apk.sha256") &&
                     res.output.contains("gh api --hostname github.com repos/test/stream/releases/100") &&
                     res.output.contains("-F draft=true")
             )
+        }
+
+        // Control E: Server genuinely remained `draft=true` when PATCH returned `draft=true` ->
+        // live same-identity verification accurately reports ALREADY_DRAFT (ZERO PATCH {"draft":true}, ZERO DELETE, exit 1)!
+        run {
+            val env = createIsolatedRepo()
+            val releaseStateFile = File(env.repoDir.parentFile, "r18_p1_1_already_draft_state.txt").apply { writeText("missing\n") }
+            val metaFile = File(env.repoDir.parentFile, "r18_p1_1_already_draft_meta.txt").apply { writeText("REL_100|100|true\n") }
+            val assetsStateFile = File(env.repoDir.parentFile, "r18_p1_1_already_draft_assets.txt")
+
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "missing",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                extraEnv = mapOf(
+                    "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
+                    "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_PATCH_RETURN_DRAFT" to "true"
+                )
+            )
+
+            assertNotEquals("Expected non-zero exit when Release stays draft=true", 0, res.exitCode)
+            val ghCalls = env.ghLog.readText()
+            assertFalse("MUST NEVER send DELETE:\n$ghCalls", ghCalls.contains("api -X DELETE"))
+            val patchPayloads = File("${env.ghLog.absolutePath}.patch_payloads.jsonl").readLines().filter { it.isNotBlank() }
+            assertEquals("ZERO unguarded PATCH {\"draft\":true} allowed", listOf("{\"draft\":false}"), patchPayloads)
+            assertEquals("Release stays draft=true", "REL_100|100|true", metaFile.readText().trim())
+            assertTrue(
+                "Output MUST classify live state as ALREADY_DRAFT:\n${res.output}",
+                res.output.contains("ALREADY_DRAFT") &&
+                    res.output.contains("draft=true") &&
+                    res.output.contains("gh api --hostname github.com repos/test/stream/releases/100")
+            )
+        }
+    }
+
+    @Test
+    fun `release never issues unguarded auto-retract PATCH when external writer restores sha256 after publish or after final GET`() {
+        // Exact Codex Round 17 Finding #4 P2-1 Repro (in BOTH python3 AND jq-only PATH):
+        // Subcase 1: External writer removes `.sha256` during publish PATCH, then restores `.sha256`
+        // BEFORE the post-publish live GET -> live check confirms PUBLIC_INTACT, ZERO PATCH {"draft":true},
+        // intact Release stays public (`draft=false`), exits 1!
+        // Subcase 2: External writer removes `.sha256` during publish PATCH, keeps it missing during the
+        // post-publish live GET, and restores `.sha256` RIGHT AFTER that live GET (the exact TOCTOU window
+        // Codex P2-1 exploited!) -> because automatic `PATCH {"draft":true}` is REMOVED, the restored intact
+        // Release stays PUBLIC (`draft=false`) and is NEVER hidden! Script prints read-only PUBLIC_INCOMPLETE
+        // diagnostics + manual inspect/retract commands, and exits 1!
+        for (useJqOnly in listOf(false, true)) {
+            for (restoreBeforeLiveGet in listOf(true, false)) {
+                val env = createIsolatedRepo()
+                val mode = if (useJqOnly) "jq" else "py3"
+                val timing = if (restoreBeforeLiveGet) "before_get" else "after_get"
+                val releaseStateFile = File(env.repoDir.parentFile, "r18_p2_1_${mode}_${timing}_state.txt").apply { writeText("missing\n") }
+                val metaFile = File(env.repoDir.parentFile, "r18_p2_1_${mode}_${timing}_meta.txt").apply { writeText("REL_100|100|true\n") }
+                val assetsStateFile = File(env.repoDir.parentFile, "r18_p2_1_${mode}_${timing}_assets.txt")
+                val savedShaLineFile = File(env.repoDir.parentFile, "r18_p2_1_${mode}_${timing}_saved_sha.txt")
+
+                val removeShaOnPublishHook = File(env.binDir, "r18_p2_1_${mode}_${timing}_remove_sha.sh").apply {
+                    writeText(
+                        """
+                        #!/usr/bin/env bash
+                        set -euo pipefail
+                        if [[ "${'$'}{3:-false}" == "false" ]]; then
+                          awk -F'|' '${'$'}2 == "502"' "${'$'}2" > "${savedShaLineFile.absolutePath}"
+                          awk -F'|' '${'$'}2 != "502"' "${'$'}2" > "${'$'}2.tmp" || true
+                          mv "${'$'}2.tmp" "${'$'}2"
+                        fi
+                        """.trimIndent()
+                    )
+                    setExecutable(true)
+                }
+
+                val restoreShaHook = File(env.binDir, "r18_p2_1_${mode}_${timing}_restore_sha.sh").apply {
+                    writeText(
+                        """
+                        #!/usr/bin/env bash
+                        set -euo pipefail
+                        if [[ -s "${savedShaLineFile.absolutePath}" ]]; then
+                          awk -F'|' '${'$'}2 != "502"' "${'$'}2" > "${'$'}2.tmp" || true
+                          cat "${savedShaLineFile.absolutePath}" >> "${'$'}2.tmp"
+                          mv "${'$'}2.tmp" "${'$'}2"
+                        fi
+                        """.trimIndent()
+                    )
+                    setExecutable(true)
+                }
+
+                val extraEnv = mutableMapOf(
+                    "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
+                    "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_ON_PATCH_SCRIPT" to removeShaOnPublishHook.absolutePath
+                )
+                if (restoreBeforeLiveGet) {
+                    extraEnv["STUB_GH_ON_DRAFT_GET_SCRIPT"] = restoreShaHook.absolutePath
+                }
+                if (useJqOnly) {
+                    extraEnv["PATH"] = createJqOnlyBinDir(env, "r18_p2_1_${timing}").absolutePath
+                }
+
+                val res = runLocalCiRelease(
+                    env,
+                    ghReleaseState = "missing",
+                    "v1.0.0",
+                    "--skip-tests",
+                    "--allow-debug-sign",
+                    extraEnv = extraEnv
+                )
+
+                assertNotEquals("Expected non-zero exit ($mode/$timing)", 0, res.exitCode)
+                assertFalse("Must NEVER print 本机发版完成 ($mode/$timing):\n${res.output}", res.output.contains("本机发版完成"))
+                val ghCalls = env.ghLog.readText()
+                assertFalse("CRITICAL ($mode/$timing): MUST NEVER send DELETE:\n$ghCalls", ghCalls.contains("api -X DELETE"))
+                val patchPayloads = File("${env.ghLog.absolutePath}.patch_payloads.jsonl").readLines().filter { it.isNotBlank() }
+                assertEquals(
+                    "CRITICAL P2-1 ($mode/$timing): Script MUST NEVER send unguarded PATCH {\"draft\":true}:\n$patchPayloads",
+                    listOf("{\"draft\":false}"),
+                    patchPayloads
+                )
+                assertEquals("Public Release MUST stay draft=false and NEVER be auto-hidden ($mode/$timing)", "REL_100|100|false", metaFile.readText().trim())
+                if (restoreBeforeLiveGet) {
+                    assertTrue(
+                        "Expected PUBLIC_INTACT when .sha256 recovered before live GET ($mode):\n${res.output}",
+                        res.output.contains("PUBLIC_INTACT") &&
+                            res.output.contains("保持公开状态")
+                    )
+                } else {
+                    assertTrue(
+                        "Expected read-only PUBLIC_INCOMPLETE + manual retract guidance when .sha256 absent during live GET ($mode):\n${res.output}",
+                        res.output.contains("严重警告") &&
+                            res.output.contains("PUBLIC_INCOMPLETE") &&
+                            res.output.contains("原子前置条件") &&
+                            res.output.contains("gh api --hostname github.com repos/test/stream/releases/100") &&
+                            res.output.contains("-F draft=true")
+                    )
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `release live state verification classifies tag drift and metadata-present binary download 404 strictly as UNKNOWN in both python3 and jq modes`() {
+        // Exact Codex Round 17 Finding #4 P2-2 Repro in BOTH python3 AND jq-only PATH:
+        // Case A (Tag drift): Same databaseId=100 & node_id=REL_100, both intact assets, `tag_name`
+        //   changed `v1.0.0 -> v2.0.0` -> MUST be strictly classified as `UNKNOWN` (`tag_drift`),
+        //   NOT `PUBLIC_INCOMPLETE`! ZERO `PATCH {"draft":true}`, ZERO `DELETE`, exits 1!
+        // Case B (Binary download HTTP 404 while asset ID 502 IS still listed in Release metadata
+        //   without `digest`): MUST re-query fresh Release metadata, observe asset ID 502 still listed,
+        //   and classify strictly as `UNKNOWN` (`binary_read_failed`), NOT `PUBLIC_INCOMPLETE`!
+        //   ZERO `PATCH {"draft":true}`, ZERO `DELETE`, exits 1!
+        // Control: Binary download HTTP 404 followed by fresh metadata confirming asset 502 was
+        //   ACTUALLY deleted from non-truncated asset list -> classified as `PUBLIC_INCOMPLETE`
+        //   (still strictly read-only + manual retract guidance, ZERO `PATCH {"draft":true}`, exits 1)!
+        for (useJqOnly in listOf(false, true)) {
+            val mode = if (useJqOnly) "jq" else "py3"
+
+            // Case A: Tag drift v1.0.0 -> v2.0.0 with intact assets
+            run {
+                val env = createIsolatedRepo()
+                val releaseStateFile = File(env.repoDir.parentFile, "r18_p2_2_tag_${mode}_state.txt").apply { writeText("missing\n") }
+                val metaFile = File(env.repoDir.parentFile, "r18_p2_2_tag_${mode}_meta.txt").apply { writeText("REL_100|100|true\n") }
+                val assetsStateFile = File(env.repoDir.parentFile, "r18_p2_2_tag_${mode}_assets.txt")
+
+                val driftTagOnPublishHook = File(env.binDir, "r18_p2_2_drift_tag_${mode}.sh").apply {
+                    writeText(
+                        """
+                        #!/usr/bin/env bash
+                        set -euo pipefail
+                        if [[ "${'$'}{3:-false}" == "false" ]]; then
+                          printf 'v2.0.0\n' > "${env.ghLog.absolutePath}.live_release_tag"
+                        fi
+                        """.trimIndent()
+                    )
+                    setExecutable(true)
+                }
+
+                val extraEnv = mutableMapOf(
+                    "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
+                    "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_ON_PATCH_SCRIPT" to driftTagOnPublishHook.absolutePath
+                )
+                if (useJqOnly) {
+                    extraEnv["PATH"] = createJqOnlyBinDir(env, "r18_p2_2_tag").absolutePath
+                }
+
+                val res = runLocalCiRelease(
+                    env,
+                    ghReleaseState = "missing",
+                    "v1.0.0",
+                    "--skip-tests",
+                    "--allow-debug-sign",
+                    extraEnv = extraEnv
+                )
+
+                assertNotEquals("Expected non-zero exit on tag drift ($mode)", 0, res.exitCode)
+                val ghCalls = env.ghLog.readText()
+                assertFalse("MUST NEVER send DELETE ($mode):\n$ghCalls", ghCalls.contains("api -X DELETE"))
+                val patchPayloads = File("${env.ghLog.absolutePath}.patch_payloads.jsonl").readLines().filter { it.isNotBlank() }
+                assertEquals("ZERO unguarded PATCH {\"draft\":true} ($mode)", listOf("{\"draft\":false}"), patchPayloads)
+                assertEquals("Release stays untouched on tag drift ($mode)", "REL_100|100|false", metaFile.readText().trim())
+                assertTrue(
+                    "CRITICAL P2-2 Case A ($mode): Tag drift MUST be classified as [UNKNOWN] with tag_drift diagnostic:\n${res.output}",
+                    res.output.contains("[UNKNOWN]") &&
+                        res.output.contains("tag_drift") &&
+                        res.output.contains("v2.0.0") &&
+                        res.output.contains("gh api --hostname github.com repos/test/stream/releases/100")
+                )
+                assertFalse(
+                    "CRITICAL P2-2 Case A ($mode): Tag drift MUST NEVER be misclassified as PUBLIC_INCOMPLETE:\n${res.output}",
+                    res.output.contains("PUBLIC_INCOMPLETE")
+                )
+            }
+
+            // Case B: Binary download HTTP 404 while asset ID 502 IS still listed in Release metadata (no digest)
+            run {
+                val env = createIsolatedRepo()
+                val releaseStateFile = File(env.repoDir.parentFile, "r18_p2_2_dl404_${mode}_state.txt").apply { writeText("missing\n") }
+                val metaFile = File(env.repoDir.parentFile, "r18_p2_2_dl404_${mode}_meta.txt").apply { writeText("REL_100|100|true\n") }
+                val assetsStateFile = File(env.repoDir.parentFile, "r18_p2_2_dl404_${mode}_assets.txt")
+
+                val extraEnv = mutableMapOf(
+                    "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
+                    "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_OMIT_ASSET_DIGEST" to "true",
+                    "STUB_GH_PUBLISH_PATCH_DROP_AFTER_APPLY_CODE" to "503",
+                    "STUB_GH_FAIL_DOWNLOAD_AFTER_PATCH_ASSET_ID" to "502",
+                    "STUB_GH_FAIL_DOWNLOAD_ASSET_CODE" to "404"
+                )
+                if (useJqOnly) {
+                    extraEnv["PATH"] = createJqOnlyBinDir(env, "r18_p2_2_dl404").absolutePath
+                }
+
+                val res = runLocalCiRelease(
+                    env,
+                    ghReleaseState = "missing",
+                    "v1.0.0",
+                    "--skip-tests",
+                    "--allow-debug-sign",
+                    extraEnv = extraEnv
+                )
+
+                assertNotEquals("Expected non-zero exit on post-publish binary download 404 ($mode)", 0, res.exitCode)
+                val ghCalls = env.ghLog.readText()
+                assertFalse("MUST NEVER send DELETE ($mode):\n$ghCalls", ghCalls.contains("api -X DELETE"))
+                val patchPayloads = File("${env.ghLog.absolutePath}.patch_payloads.jsonl").readLines().filter { it.isNotBlank() }
+                assertEquals("ZERO unguarded PATCH {\"draft\":true} ($mode)", listOf("{\"draft\":false}"), patchPayloads)
+                // Verify fresh metadata re-query actually occurred after binary download 404 (at least 2 GET /releases/100 after PATCH)
+                val postPatchGets = ghCalls.substringAfter("api -X PATCH", "")
+                    .lineSequence()
+                    .count { it.contains("repos/test/stream/releases/100") && !it.contains("/assets") }
+                assertTrue(
+                    "Expected at least 2 live GET /releases/100 calls after PATCH (initial + post-404 metadata re-check), got $postPatchGets ($mode):\n$ghCalls",
+                    postPatchGets >= 2
+                )
+                assertTrue(
+                    "CRITICAL P2-2 Case B ($mode): Binary download 404 while asset 502 is still listed in metadata MUST be classified as [UNKNOWN] with binary_read_failed diagnostic:\n${res.output}",
+                    res.output.contains("[UNKNOWN]") &&
+                        res.output.contains("binary_read_failed: asset still listed in metadata") &&
+                        res.output.contains("gh api --hostname github.com repos/test/stream/releases/100")
+                )
+                assertFalse(
+                    "CRITICAL P2-2 Case B ($mode): Binary download 404 while asset is still listed in metadata MUST NEVER be misclassified as PUBLIC_INCOMPLETE:\n${res.output}",
+                    res.output.contains("PUBLIC_INCOMPLETE")
+                )
+            }
+
+            // Control: Binary download HTTP 404 followed by fresh metadata confirming asset 502 was
+            // ACTUALLY deleted from non-truncated asset list -> classified as PUBLIC_INCOMPLETE (read-only)!
+            run {
+                val env = createIsolatedRepo()
+                val releaseStateFile = File(env.repoDir.parentFile, "r18_p2_2_ctrl_${mode}_state.txt").apply { writeText("missing\n") }
+                val metaFile = File(env.repoDir.parentFile, "r18_p2_2_ctrl_${mode}_meta.txt").apply { writeText("REL_100|100|true\n") }
+                val assetsStateFile = File(env.repoDir.parentFile, "r18_p2_2_ctrl_${mode}_assets.txt")
+
+                val deleteShaRightBeforePostPatchDownloadHook = File(env.binDir, "r18_p2_2_ctrl_del_${mode}.sh").apply {
+                    writeText(
+                        """
+                        #!/usr/bin/env bash
+                        set -euo pipefail
+                        # args: <dl_id> <active_state_file>
+                        if [[ "${'$'}1" == "502" ]] && grep -q 'api -X PATCH' "${env.ghLog.absolutePath}" 2>/dev/null; then
+                          awk -F'|' '${'$'}2 != "502"' "${'$'}2" > "${'$'}2.tmp" || true
+                          mv "${'$'}2.tmp" "${'$'}2"
+                        fi
+                        """.trimIndent()
+                    )
+                    setExecutable(true)
+                }
+
+                val extraEnv = mutableMapOf(
+                    "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
+                    "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_OMIT_ASSET_DIGEST" to "true",
+                    "STUB_GH_PUBLISH_PATCH_DROP_AFTER_APPLY_CODE" to "503",
+                    "STUB_GH_BEFORE_DOWNLOAD_SCRIPT" to deleteShaRightBeforePostPatchDownloadHook.absolutePath
+                )
+                if (useJqOnly) {
+                    extraEnv["PATH"] = createJqOnlyBinDir(env, "r18_p2_2_ctrl").absolutePath
+                }
+
+                val res = runLocalCiRelease(
+                    env,
+                    ghReleaseState = "missing",
+                    "v1.0.0",
+                    "--skip-tests",
+                    "--allow-debug-sign",
+                    extraEnv = extraEnv
+                )
+
+                assertNotEquals("Expected non-zero exit when deleted asset causes 404 + metadata absence ($mode)", 0, res.exitCode)
+                val ghCalls = env.ghLog.readText()
+                assertFalse("MUST NEVER send DELETE ($mode):\n$ghCalls", ghCalls.contains("api -X DELETE"))
+                val patchPayloads = File("${env.ghLog.absolutePath}.patch_payloads.jsonl").readLines().filter { it.isNotBlank() }
+                assertEquals("ZERO unguarded PATCH {\"draft\":true} ($mode)", listOf("{\"draft\":false}"), patchPayloads)
+                assertTrue(
+                    "Control ($mode): Genuine deletion confirmed by post-404 fresh metadata MUST be classified as PUBLIC_INCOMPLETE with manual retract guidance:\n${res.output}",
+                    res.output.contains("严重警告") &&
+                        res.output.contains("PUBLIC_INCOMPLETE") &&
+                        res.output.contains("PureStream-v1.0.0-universal-release.apk.sha256") &&
+                        res.output.contains("-F draft=true")
+                )
+            }
         }
     }
 }

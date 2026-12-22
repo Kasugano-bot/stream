@@ -4499,14 +4499,16 @@ class GithubReleaseUpdaterTest {
             GithubReleaseUpdater.validateApkArchive(relCodenameApk, supportedAbis = listOf("arm64-v8a"), deviceSdkInt = 37, deviceSdkCodename = "REL")
         )
 
-        // 3. Direct validateApkArchive checks for maxSdkVersion, preview codename, custom namespace
+        // 3. Direct validateApkArchive checks for maxSdkVersion (AOSP: NOT enforced for normal APKs),
+        //    preview codename, and custom namespace
         val max33Apk = tempFolder.newFile("r16_p2_9_max33_${System.nanoTime()}.apk").apply {
             writeBytes(buildMinimalApkZipBytes(includeManifest = true, nativeAbis = listOf("arm64-v8a"), manifestBytes = realMax33Manifest))
         }
         assertNull("maxSdkVersion=33 MUST pass on API 33", GithubReleaseUpdater.validateApkArchive(max33Apk, supportedAbis = listOf("arm64-v8a"), deviceSdkInt = 33))
-        val max33Err = GithubReleaseUpdater.validateApkArchive(max33Apk, supportedAbis = listOf("arm64-v8a"), deviceSdkInt = 34)
-        assertNotNull("maxSdkVersion=33 MUST be rejected on API 34", max33Err)
-        assertTrue("Expected maxSdkVersion error message, got: $max33Err", max33Err!!.contains("API 33") && max33Err.contains("API 34"))
+        assertNull(
+            "AOSP ParsingPackageUtils only enforces maxSdkVersion for APEX packages; normal APK with maxSdkVersion=33 MUST pass on API 34",
+            GithubReleaseUpdater.validateApkArchive(max33Apk, supportedAbis = listOf("arm64-v8a"), deviceSdkInt = 34)
+        )
 
         val previewApk = tempFolder.newFile("r16_p2_9_preview_${System.nanoTime()}.apk").apply {
             writeBytes(buildMinimalApkZipBytes(includeManifest = true, nativeAbis = listOf("arm64-v8a"), manifestBytes = realPreviewCodenameManifest))
@@ -4671,6 +4673,488 @@ class GithubReleaseUpdaterTest {
                 assertEquals(arm64AssetName, ready.info.apkAssetName)
                 assertEquals(File(cacheDir, "updates/$arm64AssetName"), ready.apkFile)
                 assertTrue(ready.apkFile.isFile)
+                assertFalse(File(cacheDir, "updates/$universalAssetName").exists())
+            }
+        }
+    }
+
+    @Test
+    fun `validateApkArchive and downloadUpdate align uses-sdk maxSdkVersion targetSdkCodename and preview codename matching with AOSP`() = runBlocking {
+        // Exact Codex Round 17 Finding #18 P2-7 Repro against real host SDK 37 aapt2:
+        // 1. maxSdkVersion MUST NOT reject normal APKs (`min=28, target=34, max=33` on API 34 REL -> ACCEPTED!).
+        // 2. targetSdkVersion preview codename MUST be validated (`min=28, target=CinnamonBun` on REL -> REJECTED + fallback;
+        //    on active CinnamonBun -> ACCEPTED!).
+        // 3. Preview codename fingerprint suffix stripping & active codename set matching (`CinnamonBun.123456` on active
+        //    CinnamonBun -> ACCEPTED; on REL or active OtherPreview -> REJECTED + fallback!).
+        val androidNs = "http://schemas.android.com/apk/res/android"
+        assertEquals(emptySet<String>(), GithubReleaseUpdater.deviceActiveCodenames())
+        assertTrue(GithubReleaseUpdater.matchAospPreviewCodename(setOf("CinnamonBun"), "CinnamonBun"))
+        assertTrue(GithubReleaseUpdater.matchAospPreviewCodename(setOf("CinnamonBun"), "CinnamonBun.123456"))
+        assertTrue(GithubReleaseUpdater.matchAospPreviewCodename(setOf("Baklava", "CinnamonBun"), "CinnamonBun.123456"))
+        assertTrue(GithubReleaseUpdater.matchAospPreviewCodename(setOf("CinnamonBun.999999"), "CinnamonBun.123456"))
+        assertFalse(GithubReleaseUpdater.matchAospPreviewCodename(emptySet(), "CinnamonBun"))
+        assertFalse(GithubReleaseUpdater.matchAospPreviewCodename(emptySet(), "CinnamonBun.123456"))
+        assertFalse(GithubReleaseUpdater.matchAospPreviewCodename(setOf("OtherPreview"), "CinnamonBun.123456"))
+        assertFalse(GithubReleaseUpdater.matchAospPreviewCodename(setOf("REL"), "REL"))
+        assertFalse(GithubReleaseUpdater.matchAospPreviewCodename(setOf("CinnamonBun"), "REL.123456"))
+        assertFalse(GithubReleaseUpdater.matchAospPreviewCodename(setOf("CinnamonBun"), ".123456"))
+        assertFalse(GithubReleaseUpdater.matchAospPreviewCodename(setOf("CinnamonBun"), "cinnamonbun"))
+
+        val aapt2Tools = findHostAapt2AndAndroidJar()
+        assertNotNull("Expected host Android SDK aapt2 and android.jar for real SDK 37 manifest verification", aapt2Tools)
+        val (aapt2, androidJar) = aapt2Tools!!
+        val aaptDir = tempFolder.newFolder("codex_r17_18_p2_7_aapt2_${System.nanoTime()}")
+
+        fun compileManifestWithAapt2(name: String, xml: String): ByteArray {
+            val outApk = File(aaptDir, "$name.apk")
+            compileRealApkWithAapt2(
+                aapt2 = aapt2,
+                androidJar = androidJar,
+                manifestXml = xml,
+                outputApk = outApk,
+                minSdkVersion = null,
+                targetSdkVersion = null
+            )
+            return ZipFile(outApk).use { zip ->
+                val entry = zip.getEntry("AndroidManifest.xml")
+                    ?: error("Missing AndroidManifest.xml in aapt2 output $outApk")
+                zip.getInputStream(entry).use { it.readBytes() }
+            }
+        }
+
+        val manifestMin28Target34Max33 = compileManifestWithAapt2(
+            "min28_target34_max33",
+            """
+            <?xml version="1.0" encoding="utf-8"?>
+            <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                package="io.github.kasuganobot.stream"
+                android:versionCode="30"
+                android:versionName="3.0.0">
+                <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="34" android:maxSdkVersion="33" />
+                <application android:label="PureStream" />
+            </manifest>
+            """.trimIndent()
+        )
+        val manifestMin28Target34 = compileManifestWithAapt2(
+            "min28_target34",
+            """
+            <?xml version="1.0" encoding="utf-8"?>
+            <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                package="io.github.kasuganobot.stream"
+                android:versionCode="30"
+                android:versionName="3.0.0">
+                <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="34" />
+                <application android:label="PureStream" />
+            </manifest>
+            """.trimIndent()
+        )
+        val manifestMin28TargetCinnamonBun = compileManifestWithAapt2(
+            "min28_target_cinnamonbun",
+            """
+            <?xml version="1.0" encoding="utf-8"?>
+            <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                package="io.github.kasuganobot.stream"
+                android:versionCode="30"
+                android:versionName="3.0.0">
+                <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="CinnamonBun" />
+                <application android:label="PureStream" />
+            </manifest>
+            """.trimIndent()
+        )
+        val manifestMinCinnamonBunFp = compileManifestWithAapt2(
+            "min_cinnamonbun_fp",
+            """
+            <?xml version="1.0" encoding="utf-8"?>
+            <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                package="io.github.kasuganobot.stream"
+                android:versionCode="30"
+                android:versionName="3.0.0">
+                <uses-sdk android:minSdkVersion="CinnamonBun.123456" />
+                <application android:label="PureStream" />
+            </manifest>
+            """.trimIndent()
+        )
+        val manifestMin28TargetCinnamonBunFp = compileManifestWithAapt2(
+            "min28_target_cinnamonbun_fp",
+            """
+            <?xml version="1.0" encoding="utf-8"?>
+            <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                package="io.github.kasuganobot.stream"
+                android:versionCode="30"
+                android:versionName="3.0.0">
+                <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="CinnamonBun.123456" />
+                <application android:label="PureStream" />
+            </manifest>
+            """.trimIndent()
+        )
+        val manifestTargetRef = compileManifestWithAapt2(
+            "target_ref",
+            """
+            <?xml version="1.0" encoding="utf-8"?>
+            <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                package="io.github.kasuganobot.stream"
+                android:versionCode="30"
+                android:versionName="3.0.0">
+                <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="@android:integer/config_shortAnimTime" />
+                <application android:label="PureStream" />
+            </manifest>
+            """.trimIndent()
+        )
+        val manifestCustomNsTargetPreview = compileManifestWithAapt2(
+            "custom_ns_target_preview",
+            """
+            <?xml version="1.0" encoding="utf-8"?>
+            <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                xmlns:custom="http://example.com/custom"
+                package="io.github.kasuganobot.stream"
+                android:versionCode="30"
+                android:versionName="3.0.0">
+                <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="34" custom:targetSdkVersion="CinnamonBun" />
+                <application android:label="PureStream" />
+            </manifest>
+            """.trimIndent()
+        )
+
+        // Direct BinaryManifestInspection checks
+        val inspMax33 = GithubReleaseUpdater.inspectBinaryAndroidManifest(manifestMin28Target34Max33)
+        assertNull(inspMax33.error)
+        assertEquals(28, inspMax33.minSdkVersion)
+        assertEquals(34, inspMax33.targetSdkVersion)
+        assertNull(inspMax33.targetSdkCodename)
+        assertEquals(33, inspMax33.maxSdkVersion)
+
+        val inspTargetCb = GithubReleaseUpdater.inspectBinaryAndroidManifest(manifestMin28TargetCinnamonBun)
+        assertNull(inspTargetCb.error)
+        assertEquals(28, inspTargetCb.minSdkVersion)
+        assertEquals("CinnamonBun", inspTargetCb.targetSdkCodename)
+
+        val inspMinCbFp = GithubReleaseUpdater.inspectBinaryAndroidManifest(manifestMinCinnamonBunFp)
+        assertNull(inspMinCbFp.error)
+        assertEquals("CinnamonBun.123456", inspMinCbFp.minSdkCodename)
+
+        val inspTargetCbFp = GithubReleaseUpdater.inspectBinaryAndroidManifest(manifestMin28TargetCinnamonBunFp)
+        assertNull(inspTargetCbFp.error)
+        assertEquals("CinnamonBun.123456", inspTargetCbFp.targetSdkCodename)
+
+        assertNotNull(
+            "Unresolvable @resource targetSdkVersion reference MUST be rejected",
+            GithubReleaseUpdater.inspectBinaryAndroidManifest(manifestTargetRef).error
+        )
+
+        val inspCustomNsTarget = GithubReleaseUpdater.inspectBinaryAndroidManifest(manifestCustomNsTargetPreview)
+        assertNull(inspCustomNsTarget.error)
+        assertEquals(34, inspCustomNsTarget.targetSdkVersion)
+        assertNull("custom:targetSdkVersion=CinnamonBun MUST be ignored", inspCustomNsTarget.targetSdkCodename)
+
+        // Synthetic AXML checks for targetSdkVersion (0x01010270) across UTF-8, UTF-16LE, stripped resId-only, and numeric string
+        for (utf8 in listOf(false, true)) {
+            for (stripped in listOf(false, true)) {
+                val synTargetPreview = buildBinaryAndroidManifest(
+                    utf8StringPool = utf8,
+                    usesSdkElements = listOf(
+                        null to listOf(
+                            AxmlAttrSpec(
+                                namespace = androidNs,
+                                name = "minSdkVersion",
+                                resId = 0x0101020c,
+                                intValue = 28,
+                                stripName = stripped
+                            ),
+                            AxmlAttrSpec(
+                                namespace = androidNs,
+                                name = "targetSdkVersion",
+                                resId = 0x01010270,
+                                stringValue = "CinnamonBun.123456",
+                                stripName = stripped
+                            )
+                        )
+                    )
+                )
+                val synInsp = GithubReleaseUpdater.inspectBinaryAndroidManifest(synTargetPreview)
+                assertNull("Expected valid synthetic targetSdkVersion (utf8=$utf8, stripped=$stripped)", synInsp.error)
+                assertEquals("CinnamonBun.123456", synInsp.targetSdkCodename)
+
+                val synTargetNumericStr = buildBinaryAndroidManifest(
+                    utf8StringPool = utf8,
+                    usesSdkElements = listOf(
+                        null to listOf(
+                            AxmlAttrSpec(
+                                namespace = androidNs,
+                                name = "minSdkVersion",
+                                resId = 0x0101020c,
+                                intValue = 28,
+                                stripName = stripped
+                            ),
+                            AxmlAttrSpec(
+                                namespace = androidNs,
+                                name = "targetSdkVersion",
+                                resId = 0x01010270,
+                                stringValue = "37",
+                                stripName = stripped
+                            )
+                        )
+                    )
+                )
+                val synNumInsp = GithubReleaseUpdater.inspectBinaryAndroidManifest(synTargetNumericStr)
+                assertNull(synNumInsp.error)
+                assertEquals(37, synNumInsp.targetSdkVersion)
+                assertNull(synNumInsp.targetSdkCodename)
+            }
+        }
+
+        // Direct validateApkArchive tests for all 4 Codex Round 17 #18 P2-7 scenarios
+        val apkMax33 = tempFolder.newFile("r18_p2_7_max33_${System.nanoTime()}.apk").apply {
+            writeBytes(buildMinimalApkZipBytes(includeManifest = true, nativeAbis = listOf("arm64-v8a"), manifestBytes = manifestMin28Target34Max33))
+        }
+        val apkTargetCb = tempFolder.newFile("r18_p2_7_target_cb_${System.nanoTime()}.apk").apply {
+            writeBytes(buildMinimalApkZipBytes(includeManifest = true, nativeAbis = listOf("arm64-v8a"), manifestBytes = manifestMin28TargetCinnamonBun))
+        }
+        val apkMinCbFp = tempFolder.newFile("r18_p2_7_min_cb_fp_${System.nanoTime()}.apk").apply {
+            writeBytes(buildMinimalApkZipBytes(includeManifest = true, nativeAbis = listOf("arm64-v8a"), manifestBytes = manifestMinCinnamonBunFp))
+        }
+        val apkTargetCbFp = tempFolder.newFile("r18_p2_7_target_cb_fp_${System.nanoTime()}.apk").apply {
+            writeBytes(buildMinimalApkZipBytes(includeManifest = true, nativeAbis = listOf("arm64-v8a"), manifestBytes = manifestMin28TargetCinnamonBunFp))
+        }
+
+        // 1. min=28, target=34, max=33 on API 34 (REL) -> ACCEPTED!
+        assertNull(
+            "Normal APK with min=28, target=34, max=33 MUST be accepted on API 34 REL (AOSP maxSdkVersion is APEX-only)",
+            GithubReleaseUpdater.validateApkArchive(apkMax33, supportedAbis = listOf("arm64-v8a"), deviceSdkInt = 34, deviceSdkCodename = "REL")
+        )
+
+        // 2. min=28, target=CinnamonBun -> REJECTED on REL, ACCEPTED on active CinnamonBun
+        val targetCbRelErr = GithubReleaseUpdater.validateApkArchive(apkTargetCb, supportedAbis = listOf("arm64-v8a"), deviceSdkInt = 36, deviceSdkCodename = "REL")
+        assertNotNull("min=28, target=CinnamonBun MUST be rejected on REL", targetCbRelErr)
+        assertTrue("Expected targetSdkVersion codename error, got: $targetCbRelErr", targetCbRelErr!!.contains("targetSdkVersion") && targetCbRelErr.contains("CinnamonBun"))
+        assertNull(
+            "min=28, target=CinnamonBun MUST be accepted on active CinnamonBun",
+            GithubReleaseUpdater.validateApkArchive(apkTargetCb, supportedAbis = listOf("arm64-v8a"), deviceSdkInt = 36, deviceSdkCodename = "CinnamonBun")
+        )
+        assertNull(
+            "min=28, target=CinnamonBun MUST be accepted when CinnamonBun is in deviceActiveCodenames",
+            GithubReleaseUpdater.validateApkArchive(apkTargetCb, supportedAbis = listOf("arm64-v8a"), deviceSdkInt = 36, deviceActiveCodenames = setOf("Baklava", "CinnamonBun"))
+        )
+
+        // 3. min=CinnamonBun.123456 -> ACCEPTED on active CinnamonBun, REJECTED on REL or OtherPreview
+        assertNull(
+            "min=CinnamonBun.123456 MUST strip fingerprint suffix and match active CinnamonBun",
+            GithubReleaseUpdater.validateApkArchive(apkMinCbFp, supportedAbis = listOf("arm64-v8a"), deviceSdkInt = 36, deviceSdkCodename = "CinnamonBun")
+        )
+        assertNull(
+            "min=CinnamonBun.123456 MUST match when CinnamonBun is in deviceActiveCodenames",
+            GithubReleaseUpdater.validateApkArchive(apkMinCbFp, supportedAbis = listOf("arm64-v8a"), deviceSdkInt = 36, deviceActiveCodenames = setOf("Baklava", "CinnamonBun"))
+        )
+        assertNotNull(
+            "min=CinnamonBun.123456 MUST be rejected on REL",
+            GithubReleaseUpdater.validateApkArchive(apkMinCbFp, supportedAbis = listOf("arm64-v8a"), deviceSdkInt = 37, deviceSdkCodename = "REL")
+        )
+        assertNotNull(
+            "min=CinnamonBun.123456 MUST be rejected on OtherPreview",
+            GithubReleaseUpdater.validateApkArchive(apkMinCbFp, supportedAbis = listOf("arm64-v8a"), deviceSdkInt = 36, deviceSdkCodename = "OtherPreview")
+        )
+
+        // 4. target=CinnamonBun.123456 -> ACCEPTED on active CinnamonBun, REJECTED on REL or OtherPreview
+        assertNull(
+            "target=CinnamonBun.123456 MUST strip fingerprint suffix and match active CinnamonBun",
+            GithubReleaseUpdater.validateApkArchive(apkTargetCbFp, supportedAbis = listOf("arm64-v8a"), deviceSdkInt = 36, deviceSdkCodename = "CinnamonBun")
+        )
+        assertNotNull(
+            "target=CinnamonBun.123456 MUST be rejected on REL",
+            GithubReleaseUpdater.validateApkArchive(apkTargetCbFp, supportedAbis = listOf("arm64-v8a"), deviceSdkInt = 37, deviceSdkCodename = "REL")
+        )
+        assertNotNull(
+            "target=CinnamonBun.123456 MUST be rejected on OtherPreview",
+            GithubReleaseUpdater.validateApkArchive(apkTargetCbFp, supportedAbis = listOf("arm64-v8a"), deviceSdkInt = 36, deviceSdkCodename = "OtherPreview")
+        )
+
+        // End-to-end checkForUpdate + downloadUpdate fallback verification for all #18 P2-7 scenarios
+        val universalCompatibleBytes = buildMinimalApkZipBytes(
+            includeManifest = true,
+            nativeAbis = listOf("arm64-v8a", "x86_64"),
+            manifestBytes = manifestMin28Target34
+        )
+
+        data class EndToEndUsesSdkScenario(
+            val label: String,
+            val primaryManifestBytes: ByteArray,
+            val deviceSdkInt: Int,
+            val deviceCodename: String,
+            val deviceActiveCodenames: Set<String>?,
+            val expectFallbackToUniversal: Boolean
+        )
+
+        val e2eScenarios = listOf(
+            EndToEndUsesSdkScenario(
+                label = "max33_on_api34_rel_accepted",
+                primaryManifestBytes = manifestMin28Target34Max33,
+                deviceSdkInt = 34,
+                deviceCodename = "REL",
+                deviceActiveCodenames = null,
+                expectFallbackToUniversal = false
+            ),
+            EndToEndUsesSdkScenario(
+                label = "target_cinnamonbun_on_rel_fallback",
+                primaryManifestBytes = manifestMin28TargetCinnamonBun,
+                deviceSdkInt = 36,
+                deviceCodename = "REL",
+                deviceActiveCodenames = null,
+                expectFallbackToUniversal = true
+            ),
+            EndToEndUsesSdkScenario(
+                label = "target_cinnamonbun_on_active_cinnamonbun_accepted",
+                primaryManifestBytes = manifestMin28TargetCinnamonBun,
+                deviceSdkInt = 36,
+                deviceCodename = "CinnamonBun",
+                deviceActiveCodenames = setOf("Baklava", "CinnamonBun"),
+                expectFallbackToUniversal = false
+            ),
+            EndToEndUsesSdkScenario(
+                label = "min_cinnamonbun_fp_on_active_cinnamonbun_accepted",
+                primaryManifestBytes = manifestMinCinnamonBunFp,
+                deviceSdkInt = 36,
+                deviceCodename = "CinnamonBun",
+                deviceActiveCodenames = setOf("CinnamonBun"),
+                expectFallbackToUniversal = false
+            ),
+            EndToEndUsesSdkScenario(
+                label = "min_cinnamonbun_fp_on_rel_fallback",
+                primaryManifestBytes = manifestMinCinnamonBunFp,
+                deviceSdkInt = 37,
+                deviceCodename = "REL",
+                deviceActiveCodenames = null,
+                expectFallbackToUniversal = true
+            ),
+            EndToEndUsesSdkScenario(
+                label = "min_cinnamonbun_fp_on_other_preview_fallback",
+                primaryManifestBytes = manifestMinCinnamonBunFp,
+                deviceSdkInt = 36,
+                deviceCodename = "OtherPreview",
+                deviceActiveCodenames = setOf("OtherPreview"),
+                expectFallbackToUniversal = true
+            ),
+            EndToEndUsesSdkScenario(
+                label = "target_cinnamonbun_fp_on_rel_fallback",
+                primaryManifestBytes = manifestMin28TargetCinnamonBunFp,
+                deviceSdkInt = 37,
+                deviceCodename = "REL",
+                deviceActiveCodenames = null,
+                expectFallbackToUniversal = true
+            ),
+            EndToEndUsesSdkScenario(
+                label = "target_cinnamonbun_fp_on_active_cinnamonbun_accepted",
+                primaryManifestBytes = manifestMin28TargetCinnamonBunFp,
+                deviceSdkInt = 36,
+                deviceCodename = "CinnamonBun",
+                deviceActiveCodenames = setOf("CinnamonBun"),
+                expectFallbackToUniversal = false
+            )
+        )
+
+        for (scenario in e2eScenarios) {
+            val primaryBytes = buildMinimalApkZipBytes(
+                includeManifest = true,
+                nativeAbis = listOf("arm64-v8a"),
+                manifestBytes = scenario.primaryManifestBytes
+            )
+            val arm64AssetName = "PureStream-v3.0.0-arm64-v8a-release.apk"
+            val universalAssetName = "PureStream-v3.0.0-universal-release.apk"
+            val releaseJson = """
+                {
+                  "tag_name": "v3.0.0",
+                  "name": "PureStream v3.0.0",
+                  "draft": false,
+                  "prerelease": false,
+                  "assets": [
+                    {
+                      "id": 1001,
+                      "name": "$arm64AssetName",
+                      "size": ${primaryBytes.size},
+                      "browser_download_url": "https://cdn.example.com/$arm64AssetName"
+                    },
+                    {
+                      "id": 1002,
+                      "name": "$universalAssetName",
+                      "size": ${universalCompatibleBytes.size},
+                      "browser_download_url": "https://cdn.example.com/$universalAssetName"
+                    }
+                  ]
+                }
+            """.trimIndent()
+
+            val requestedDownloads = ArrayList<String>()
+            val client = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val url = chain.request().url.toString()
+                    when {
+                        url.endsWith("/releases/latest") -> Response.Builder()
+                            .request(chain.request())
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .body(releaseJson.toResponseBody("application/json".toMediaType()))
+                            .build()
+
+                        url.endsWith(arm64AssetName) -> {
+                            requestedDownloads.add(arm64AssetName)
+                            Response.Builder()
+                                .request(chain.request())
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(200)
+                                .message("OK")
+                                .body(primaryBytes.toResponseBody("application/vnd.android.package-archive".toMediaType()))
+                                .build()
+                        }
+
+                        url.endsWith(universalAssetName) -> {
+                            requestedDownloads.add(universalAssetName)
+                            Response.Builder()
+                                .request(chain.request())
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(200)
+                                .message("OK")
+                                .body(universalCompatibleBytes.toResponseBody("application/vnd.android.package-archive".toMediaType()))
+                                .build()
+                        }
+
+                        else -> error("Unexpected URL: $url")
+                    }
+                }
+                .build()
+
+            val cacheDir = tempFolder.newFolder("codex_r17_18_p2_7_${scenario.label}_${System.nanoTime()}")
+            val updater = GithubReleaseUpdater(
+                context = TestCacheContext(cacheDir),
+                httpClient = client,
+                currentVersionName = "1.0.0",
+                apiBaseUrl = "https://api.github.com",
+                supportedAbisProvider = { listOf("arm64-v8a") },
+                deviceSdkIntProvider = { scenario.deviceSdkInt },
+                deviceSdkCodenameProvider = { scenario.deviceCodename },
+                deviceActiveCodenamesProvider = scenario.deviceActiveCodenames?.let { set -> { set } }
+            )
+
+            val info = updater.checkForUpdate(owner = "o", repo = "r").getOrThrow()
+            assertEquals(arm64AssetName, info.apkAssetName)
+            val dlRes = updater.downloadUpdate(info)
+            assertTrue("Expected downloadUpdate to succeed (${scenario.label}): ${dlRes.exceptionOrNull()}", dlRes.isSuccess)
+            val ready = updater.state.value as UpdateDownloadState.ReadyToInstall
+            if (scenario.expectFallbackToUniversal) {
+                assertEquals(
+                    "Scenario ${scenario.label} MUST reject incompatible ARM64 and fall back to universal",
+                    listOf(arm64AssetName, universalAssetName),
+                    requestedDownloads
+                )
+                assertEquals(universalAssetName, ready.info.apkAssetName)
+                assertEquals(File(cacheDir, "updates/$universalAssetName"), ready.apkFile)
+                assertFalse(File(cacheDir, "updates/$arm64AssetName").exists())
+            } else {
+                assertEquals(
+                    "Scenario ${scenario.label} MUST accept compatible ARM64 directly without fallback",
+                    listOf(arm64AssetName),
+                    requestedDownloads
+                )
+                assertEquals(arm64AssetName, ready.info.apkAssetName)
+                assertEquals(File(cacheDir, "updates/$arm64AssetName"), ready.apkFile)
                 assertFalse(File(cacheDir, "updates/$universalAssetName").exists())
             }
         }
