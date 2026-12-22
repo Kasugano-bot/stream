@@ -56,20 +56,35 @@ class BackupManager(
     /**
      * Exports preferences, followed rooms, favorite categories, watch history, and search history
      * into a clean UTF-8 JSON document suitable for Android SAF `CreateDocument` without permissions.
+     *
+     * Deterministically reconciles any pending two-phase restore journal first and reads both stores
+     * under the fixed lock order (`restoreMutex -> prefsRepo.writeMutex -> libraryRepo.writeMutex`)
+     * so an export can never observe a mixed old-preferences + new-library snapshot.
      */
-    fun exportBackupJson(): String {
-        val payload = PureStreamBackupPayload(
-            schemaVersion = CURRENT_SCHEMA_VERSION,
-            appName = "PureStream",
-            exportedAtEpochMs = System.currentTimeMillis(),
-            preferences = prefsRepo.preferencesFlow.value.copy(githubToken = ""),
-            followedRooms = libraryRepo.followedRooms.value.forBackup(),
-            followGroups = libraryRepo.followGroups.value,
-            favoriteCategories = libraryRepo.favoriteCategories.value,
-            watchHistory = libraryRepo.watchHistory.value.forBackup(),
-            searchHistory = libraryRepo.searchHistory.value
-        )
-        return backupJson.encodeToString(PureStreamBackupPayload.serializer(), payload)
+    suspend fun exportBackupJson(): String = restoreMutex.withLock {
+        prefsRepo.awaitLoaded()
+        libraryRepo.awaitLoaded()
+        reconcilePendingRestoreLocked()
+        prefsRepo.withLockedSnapshot { prefs ->
+            libraryRepo.withLockedLibrarySnapshot { lib ->
+                val payload = PureStreamBackupPayload(
+                    schemaVersion = CURRENT_SCHEMA_VERSION,
+                    appName = "PureStream",
+                    exportedAtEpochMs = System.currentTimeMillis(),
+                    preferences = prefs.copy(githubToken = ""),
+                    followedRooms = lib.followedRooms.forBackup(),
+                    followGroups = lib.followGroups,
+                    favoriteCategories = lib.favoriteCategories,
+                    watchHistory = lib.watchHistory.forBackup(),
+                    searchHistory = lib.searchHistory
+                )
+                backupJson.encodeToString(PureStreamBackupPayload.serializer(), payload)
+            }
+        }
+    }
+
+    internal suspend fun hasPendingRestore(): Boolean = prefsRepo.withRestoreLock { tx ->
+        tx.decodePendingRestore(tx.readCurrentSnapshot()) != null
     }
 
     suspend fun importBackupJson(jsonString: String, merge: Boolean = false): Result<Int> =

@@ -1,8 +1,10 @@
 package io.github.kasuganobot.stream.data
 
+import android.annotation.SuppressLint
 import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
+import android.os.Environment
 import android.provider.MediaStore
 import androidx.core.net.toUri
 import androidx.datastore.core.DataStore
@@ -411,23 +413,41 @@ class UserLibraryRepository(
         fun deleteContentUri(uriString: String): Int
         fun probeContentUri(uriString: String): StoragePresence
         fun fileExists(file: File): Boolean = file.exists()
+        fun probeFile(file: File): StoragePresence =
+            if (fileExists(file)) StoragePresence.EXISTS else StoragePresence.ABSENT
         fun deleteFile(file: File): Boolean = file.delete()
     }
 
-    suspend fun deleteRecording(context: Context, item: RecordedVideoItem): Result<Unit> {
-        val storage = object : RecordingStorageAccess {
-            private fun requireResolver(): ContentResolver =
-                context.contentResolver ?: throw IOException("无法访问系统存储服务，未能删除录像文件")
+    internal class AndroidRecordingStorageAccess(
+        private val context: Context
+    ) : RecordingStorageAccess {
+        private fun requireResolver(): ContentResolver =
+            context.contentResolver ?: throw IOException("无法访问系统存储服务，未能删除录像文件")
 
-            override fun deleteContentUri(uriString: String): Int {
-                return requireResolver().delete(uriString.toUri(), null, null)
-            }
-
-            override fun probeContentUri(uriString: String): StoragePresence {
-                return Companion.probeContentUri(requireResolver(), uriString.toUri())
-            }
+        override fun deleteContentUri(uriString: String): Int {
+            return requireResolver().delete(uriString.toUri(), null, null)
         }
-        return deleteRecording(item, storage)
+
+        override fun probeContentUri(uriString: String): StoragePresence {
+            return Companion.probeContentUri(requireResolver(), uriString.toUri())
+        }
+
+        override fun probeFile(file: File): StoragePresence {
+            return probeFileWith(
+                fileExists = { fileExists(file) },
+                externalStorageStateProvider = { resolveExternalStorageState(file) },
+                isExternalStoragePath = { isExternalStorageFile(context, file) },
+                parentDirReadable = {
+                    val parent = file.parentFile
+                    parent != null && parent.exists() && parent.isDirectory && parent.canRead()
+                },
+                storageRootAvailable = { isStorageRootAvailable(context, file) }
+            )
+        }
+    }
+
+    suspend fun deleteRecording(context: Context, item: RecordedVideoItem): Result<Unit> {
+        return deleteRecording(item, AndroidRecordingStorageAccess(context))
     }
 
     internal suspend fun deleteRecording(
@@ -472,10 +492,24 @@ class UserLibraryRepository(
             }
 
             for (file in fileTargets.values) {
-                if (!storage.fileExists(file)) continue
-                val deleted = storage.deleteFile(file)
-                if (!deleted && storage.fileExists(file)) {
-                    throw IOException("无法删除录像文件：${file.name}")
+                when (storage.probeFile(file)) {
+                    StoragePresence.ABSENT -> continue
+                    StoragePresence.UNKNOWN ->
+                        throw IOException("外部存储卷当前不可访问，已保留录像记录，请挂载后重试")
+                    StoragePresence.EXISTS -> {
+                        val deleted = storage.deleteFile(file)
+                        if (!deleted) {
+                            when (storage.probeFile(file)) {
+                                StoragePresence.ABSENT -> Unit
+                                StoragePresence.EXISTS ->
+                                    throw IOException("无法删除录像文件：${file.name}")
+                                StoragePresence.UNKNOWN ->
+                                    throw IOException("外部存储卷当前不可访问，已保留录像记录，请挂载后重试")
+                            }
+                        } else if (storage.fileExists(file)) {
+                            throw IOException("无法删除录像文件：${file.name}")
+                        }
+                    }
                 }
             }
         }
@@ -632,6 +666,34 @@ class UserLibraryRepository(
         }
     }
 
+    internal data class LibraryBackupSnapshot(
+        val followedRooms: List<LiveRoom>,
+        val followGroups: List<FollowGroup>,
+        val favoriteCategories: List<LiveCategory>,
+        val watchHistory: List<LiveRoom>,
+        val searchHistory: List<String>
+    )
+
+    internal suspend fun <T> withLockedLibrarySnapshot(
+        block: suspend (LibraryBackupSnapshot) -> T
+    ): T {
+        return writeMutex.withLock {
+            val prefs = dataStore.data.first()
+            val snapshot = LibraryBackupSnapshot(
+                followedRooms = sortFollowedRooms(
+                    decodeList(prefs, KEY_FOLLOWED_ROOMS, roomListSerializer)
+                ),
+                followGroups = decodeList(prefs, KEY_FOLLOW_GROUPS, groupListSerializer),
+                favoriteCategories = decodeList(prefs, KEY_FAVORITE_CATEGORIES, categoryListSerializer),
+                watchHistory = decodeList(prefs, KEY_WATCH_HISTORY, roomListSerializer)
+                    .take(MAX_WATCH_HISTORY),
+                searchHistory = decodeList(prefs, KEY_SEARCH_HISTORY, stringListSerializer)
+                    .take(MAX_SEARCH_HISTORY)
+            )
+            block(snapshot)
+        }
+    }
+
     internal suspend fun <T> withRestoreLock(block: suspend (RestoreTransaction) -> T): T {
         return writeMutex.withLock {
             block(RestoreTransaction())
@@ -760,6 +822,187 @@ class UserLibraryRepository(
                     resolver.openAssetFileDescriptor(uri, "r")
                 }
             )
+        }
+
+        private val GENERIC_MOUNT_CONTAINERS = setOf(
+            "",
+            "/",
+            "/storage",
+            "/storage/emulated",
+            "/mnt",
+            "/mnt/media_rw",
+            "/mnt/runtime"
+        )
+
+        internal fun probeFileWith(
+            fileExists: () -> Boolean,
+            externalStorageStateProvider: () -> String?,
+            isExternalStoragePath: () -> Boolean,
+            parentDirReadable: () -> Boolean,
+            storageRootAvailable: () -> Boolean
+        ): StoragePresence {
+            val exists = try {
+                fileExists()
+            } catch (_: Exception) {
+                return StoragePresence.UNKNOWN
+            }
+            if (exists) return StoragePresence.EXISTS
+
+            val isExternal = try {
+                isExternalStoragePath()
+            } catch (_: Exception) {
+                return StoragePresence.UNKNOWN
+            }
+            if (isExternal) {
+                val state = try {
+                    externalStorageStateProvider()
+                } catch (_: Exception) {
+                    return StoragePresence.UNKNOWN
+                }
+                if (state != Environment.MEDIA_MOUNTED && state != Environment.MEDIA_MOUNTED_READ_ONLY) {
+                    return StoragePresence.UNKNOWN
+                }
+            }
+
+            val parentReadable = try {
+                parentDirReadable()
+            } catch (_: Exception) {
+                return StoragePresence.UNKNOWN
+            }
+            if (parentReadable) return StoragePresence.ABSENT
+
+            val rootAvailable = try {
+                storageRootAvailable()
+            } catch (_: Exception) {
+                return StoragePresence.UNKNOWN
+            }
+            return if (rootAvailable) StoragePresence.ABSENT else StoragePresence.UNKNOWN
+        }
+
+        private fun normalizedPath(file: File): String {
+            val raw = runCatching { file.canonicalFile.path }.getOrElse { file.absoluteFile.path }
+            return raw.trimEnd('/')
+        }
+
+        private fun isWithinDir(filePath: String, dir: File?): Boolean {
+            if (dir == null) return false
+            val dirPath = normalizedPath(dir)
+            if (dirPath.isEmpty()) return false
+            return filePath == dirPath || filePath.startsWith("$dirPath/")
+        }
+
+        private fun resolveExternalStorageState(file: File): String? {
+            return runCatching { Environment.getExternalStorageState(file) }.getOrNull()
+        }
+
+        @SuppressLint("SdCardPath")
+        private fun resolveExternalVolumeMountPoint(filePath: String): File? {
+            return when {
+                filePath.startsWith("/storage/emulated/") -> {
+                    val parts = filePath.split('/').filter { it.isNotEmpty() }
+                    if (parts.size >= 3) File("/${parts[0]}/${parts[1]}/${parts[2]}") else null
+                }
+                filePath.startsWith("/storage/") -> {
+                    val parts = filePath.split('/').filter { it.isNotEmpty() }
+                    if (parts.size >= 2) File("/${parts[0]}/${parts[1]}") else null
+                }
+                filePath.startsWith("/mnt/media_rw/") -> {
+                    val parts = filePath.split('/').filter { it.isNotEmpty() }
+                    if (parts.size >= 3) File("/${parts[0]}/${parts[1]}/${parts[2]}") else null
+                }
+                filePath == "/sdcard" || filePath.startsWith("/sdcard/") -> File("/sdcard")
+                else -> null
+            }
+        }
+
+        @SuppressLint("SdCardPath")
+        internal fun isExternalStorageFile(context: Context, file: File): Boolean {
+            val filePath = normalizedPath(file)
+            val internalDirs = listOfNotNull(
+                runCatching { context.filesDir }.getOrNull(),
+                runCatching { context.cacheDir }.getOrNull(),
+                runCatching { context.dataDir }.getOrNull()
+            )
+            if (internalDirs.any { isWithinDir(filePath, it) }) {
+                return false
+            }
+
+            val externalDirs = buildList {
+                runCatching { context.getExternalFilesDirs(null) }.getOrNull()
+                    ?.filterNotNull()
+                    ?.let(::addAll)
+                runCatching { context.getExternalFilesDir(null) }.getOrNull()?.let(::add)
+                runCatching { context.externalCacheDir }.getOrNull()?.let(::add)
+                runCatching { Environment.getExternalStorageDirectory() }.getOrNull()?.let(::add)
+            }
+            if (externalDirs.any { isWithinDir(filePath, it) }) {
+                return true
+            }
+
+            return filePath == "/sdcard" ||
+                filePath.startsWith("/sdcard/") ||
+                filePath.startsWith("/storage/") ||
+                filePath.startsWith("/mnt/media_rw/") ||
+                filePath.startsWith("/mnt/sdcard/") ||
+                filePath.startsWith("/mnt/runtime/") ||
+                filePath.startsWith("/mnt/extsd/") ||
+                filePath.contains("/Android/data/") ||
+                filePath.contains("/Android/media/")
+        }
+
+        internal fun isStorageRootAvailable(context: Context, file: File): Boolean {
+            val filePath = normalizedPath(file)
+
+            val externalRoots = buildList {
+                runCatching { context.getExternalFilesDirs(null) }.getOrNull()
+                    ?.filterNotNull()
+                    ?.let(::addAll)
+                runCatching { context.getExternalFilesDir(null) }.getOrNull()?.let(::add)
+                runCatching { context.externalCacheDir }.getOrNull()?.let(::add)
+                runCatching { Environment.getExternalStorageDirectory() }.getOrNull()?.let(::add)
+            }
+            val matchedExtRoot = externalRoots.firstOrNull { isWithinDir(filePath, it) }
+            if (matchedExtRoot != null) {
+                val state = resolveExternalStorageState(matchedExtRoot)
+                val mounted = state == Environment.MEDIA_MOUNTED ||
+                    state == Environment.MEDIA_MOUNTED_READ_ONLY
+                return mounted &&
+                    matchedExtRoot.exists() &&
+                    matchedExtRoot.isDirectory &&
+                    matchedExtRoot.canRead()
+            }
+
+            val internalRoots = listOfNotNull(
+                runCatching { context.filesDir }.getOrNull(),
+                runCatching { context.cacheDir }.getOrNull(),
+                runCatching { context.dataDir }.getOrNull()
+            )
+            val matchedInternalRoot = internalRoots.firstOrNull { isWithinDir(filePath, it) }
+            if (matchedInternalRoot != null) {
+                return matchedInternalRoot.exists() &&
+                    matchedInternalRoot.isDirectory &&
+                    matchedInternalRoot.canRead()
+            }
+
+            if (isExternalStorageFile(context, file)) {
+                val volumeRoot = resolveExternalVolumeMountPoint(filePath) ?: return false
+                val state = resolveExternalStorageState(volumeRoot)
+                val mounted = state == Environment.MEDIA_MOUNTED ||
+                    state == Environment.MEDIA_MOUNTED_READ_ONLY
+                return mounted &&
+                    volumeRoot.exists() &&
+                    volumeRoot.isDirectory &&
+                    volumeRoot.canRead()
+            }
+
+            var cursor = file.parentFile
+            while (cursor != null && !cursor.exists()) {
+                cursor = cursor.parentFile
+            }
+            if (cursor == null || cursor.parentFile == null) return false
+            val cursorPath = normalizedPath(cursor)
+            if (cursorPath in GENERIC_MOUNT_CONTAINERS) return false
+            return cursor.isDirectory && cursor.canRead()
         }
 
         private fun resolveFileFromFileUri(rawUri: String): File? {

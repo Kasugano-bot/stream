@@ -1056,7 +1056,7 @@ class GithubReleaseUpdaterTest {
     }
 
     @Test
-    fun `selectBestApkAsset and scoreApkAsset reject non-standalone split APKs and unrecognized ABI spellings`() {
+    fun `selectBestApkAsset and scoreApkAsset penalize split-hinted filenames and strictly exclude incompatible or unrecognized ABIs`() {
         fun asset(id: Long, name: String) = GithubReleaseUpdater.GithubAssetDto(
             id = id,
             name = name,
@@ -1068,11 +1068,22 @@ class GithubReleaseUpdaterTest {
         val arm64Device = listOf("arm64-v8a", "armeabi-v7a")
         val x8664Device = listOf("x86_64", "x86")
 
-        // 1. Exact Codex repro: ARM64 device with [split_config.arm64_v8a.apk, PureStream-v2.0.0-universal.apk]
-        // MUST pick universal and NEVER pick split_config.arm64_v8a.apk!
+        // 1. ARM64 device with [split_config.arm64_v8a.apk, PureStream-v2.0.0-universal.apk]
+        // MUST pick universal first (split_config is strongly penalized below clean universal, not preferred!)
         val splitArm64 = asset(1, "split_config.arm64_v8a.apk")
         val universal = asset(2, "PureStream-v2.0.0-universal.apk")
-        assertNull(GithubReleaseUpdater.scoreApkAsset(splitArm64.name, supportedAbis = arm64Device))
+        val splitArm64Score = GithubReleaseUpdater.scoreApkAsset(splitArm64.name, supportedAbis = arm64Device)
+        val universalScore = GithubReleaseUpdater.scoreApkAsset(universal.name, supportedAbis = arm64Device)
+        assertNotNull(splitArm64Score)
+        assertNotNull(universalScore)
+        assertTrue(
+            "Clean universal ($universalScore) must outrank split_config ($splitArm64Score)",
+            universalScore!! > splitArm64Score!!
+        )
+        assertNull(
+            "Incompatible-ABI split APK must still be hard-excluded",
+            GithubReleaseUpdater.scoreApkAsset("split_config.x86_64.apk", supportedAbis = arm64Device)
+        )
         assertEquals(
             universal.name,
             GithubReleaseUpdater.selectBestApkAsset(
@@ -1081,8 +1092,8 @@ class GithubReleaseUpdaterTest {
             )?.name
         )
 
-        // 2. Reject other split / config / density / bundle-base APK names
-        for (nonStandalone in listOf(
+        // 2. Other split / config / density / bundle-base APK names are strongly penalized below clean universal
+        for (splitHinted in listOf(
             "config.arm64_v8a.apk",
             "split-xxhdpi.apk",
             "base-arm64_v8a.apk",
@@ -1091,9 +1102,11 @@ class GithubReleaseUpdaterTest {
             "feature-chat.apk",
             "PureStream-v2.0.0-xxhdpi-release.apk"
         )) {
-            assertNull(
-                "Non-standalone split APK '$nonStandalone' must be rejected",
-                GithubReleaseUpdater.scoreApkAsset(nonStandalone, supportedAbis = arm64Device)
+            val score = GithubReleaseUpdater.scoreApkAsset(splitHinted, supportedAbis = arm64Device)
+            assertNotNull("ABI-compatible filename '$splitHinted' should remain eligible for AXML validation", score)
+            assertTrue(
+                "Clean universal ($universalScore) must outrank split-hinted '$splitHinted' ($score)",
+                universalScore > score!!
             )
         }
 
@@ -1592,5 +1605,227 @@ class GithubReleaseUpdaterTest {
         assertTrue("Expected Error state, got $errState", errState is UpdateDownloadState.Error)
         assertTrue((errState as UpdateDownloadState.Error).message.contains("configForSplit"))
         assertTrue(File(cacheDir, "updates").listFiles().orEmpty().isEmpty())
+    }
+
+    @Test
+    fun `scoreApkAsset and downloadUpdate accept standalone feature or hdpi APKs while AXML still rejects real split APKs`() = runBlocking {
+        val arm64Only = listOf("arm64-v8a")
+
+        // 1. Exact Codex #18 repro: legitimate standalone filenames containing "feature" or "hdpi" are NOT excluded
+        val cleanUniversalScore = GithubReleaseUpdater.scoreApkAsset(
+            "PureStream-universal-release.apk",
+            supportedAbis = arm64Only
+        )
+        val featurePreviewScore = GithubReleaseUpdater.scoreApkAsset(
+            "PureStream-feature-preview-universal.apk",
+            supportedAbis = arm64Only
+        )
+        val hdpiUniversalScore = GithubReleaseUpdater.scoreApkAsset(
+            "PureStream-hdpi-universal.apk",
+            supportedAbis = arm64Only
+        )
+        val strongSplitScore = GithubReleaseUpdater.scoreApkAsset(
+            "split_config.arm64_v8a.apk",
+            supportedAbis = arm64Only
+        )
+
+        assertNotNull(cleanUniversalScore)
+        assertNotNull("PureStream-feature-preview-universal.apk must NOT be excluded by filename", featurePreviewScore)
+        assertNotNull("PureStream-hdpi-universal.apk must NOT be excluded by filename", hdpiUniversalScore)
+        assertNotNull(strongSplitScore)
+        assertTrue(cleanUniversalScore!! > featurePreviewScore!!)
+        assertTrue(cleanUniversalScore > hdpiUniversalScore!!)
+        assertTrue(featurePreviewScore > strongSplitScore!!)
+        assertTrue(hdpiUniversalScore > strongSplitScore)
+
+        // 2. Release with ONLY PureStream-feature-preview-universal.apk (valid standalone binary AXML) -> ReadyToInstall!
+        val validStandaloneBytes = buildMinimalApkZipBytes(
+            includeManifest = true,
+            nativeAbis = listOf("arm64-v8a", "armeabi-v7a"),
+            manifestBytes = buildBinaryAndroidManifest(
+                packageName = "io.github.kasuganobot.stream",
+                utf8StringPool = true
+            )
+        )
+        val featureReleaseJson = """
+            {
+              "tag_name": "v2.1.0",
+              "name": "PureStream v2.1.0 Feature Preview",
+              "draft": false,
+              "prerelease": false,
+              "assets": [
+                {
+                  "id": 101,
+                  "name": "PureStream-feature-preview-universal.apk",
+                  "size": ${validStandaloneBytes.size},
+                  "browser_download_url": "https://cdn.example.com/PureStream-feature-preview-universal.apk"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val featureClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val url = chain.request().url.toString()
+                when {
+                    url.endsWith("/releases/latest") -> Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(featureReleaseJson.toResponseBody("application/json".toMediaType()))
+                        .build()
+
+                    url.endsWith("PureStream-feature-preview-universal.apk") -> Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(validStandaloneBytes.toResponseBody("application/vnd.android.package-archive".toMediaType()))
+                        .build()
+
+                    else -> error("Unexpected URL: $url")
+                }
+            }
+            .build()
+
+        val featureCacheDir = tempFolder.newFolder("codex_r3_18_feature_cache")
+        val featureUpdater = GithubReleaseUpdater(
+            context = TestCacheContext(featureCacheDir),
+            httpClient = featureClient,
+            currentVersionName = "1.0.0",
+            apiBaseUrl = "https://api.github.com",
+            supportedAbisProvider = { arm64Only }
+        )
+
+        val featureInfo = featureUpdater.checkForUpdate(owner = "o", repo = "r").getOrThrow()
+        assertEquals("PureStream-feature-preview-universal.apk", featureInfo.apkAssetName)
+        val featureDl = featureUpdater.downloadUpdate(featureInfo)
+        assertTrue("Expected standalone feature preview APK to pass AXML validation", featureDl.isSuccess)
+        assertTrue(featureUpdater.state.value is UpdateDownloadState.ReadyToInstall)
+        assertEquals(
+            File(featureCacheDir, "updates/PureStream-feature-preview-universal.apk"),
+            (featureUpdater.state.value as UpdateDownloadState.ReadyToInstall).apkFile
+        )
+
+        // 3. Release with ONLY PureStream-hdpi-universal.apk (valid standalone binary AXML) -> ReadyToInstall!
+        val hdpiReleaseJson = """
+            {
+              "tag_name": "v2.1.0",
+              "name": "PureStream v2.1.0 HDPI",
+              "draft": false,
+              "prerelease": false,
+              "assets": [
+                {
+                  "id": 102,
+                  "name": "PureStream-hdpi-universal.apk",
+                  "size": ${validStandaloneBytes.size},
+                  "browser_download_url": "https://cdn.example.com/PureStream-hdpi-universal.apk"
+                }
+              ]
+            }
+        """.trimIndent()
+        val hdpiClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val url = chain.request().url.toString()
+                when {
+                    url.endsWith("/releases/latest") -> Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(hdpiReleaseJson.toResponseBody("application/json".toMediaType()))
+                        .build()
+
+                    url.endsWith("PureStream-hdpi-universal.apk") -> Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(validStandaloneBytes.toResponseBody("application/vnd.android.package-archive".toMediaType()))
+                        .build()
+
+                    else -> error("Unexpected URL: $url")
+                }
+            }
+            .build()
+        val hdpiUpdater = GithubReleaseUpdater(
+            context = TestCacheContext(tempFolder.newFolder("codex_r3_18_hdpi_cache")),
+            httpClient = hdpiClient,
+            currentVersionName = "1.0.0",
+            apiBaseUrl = "https://api.github.com",
+            supportedAbisProvider = { arm64Only }
+        )
+        val hdpiInfo = hdpiUpdater.checkForUpdate(owner = "o", repo = "r").getOrThrow()
+        assertEquals("PureStream-hdpi-universal.apk", hdpiInfo.apkAssetName)
+        assertTrue(hdpiUpdater.downloadUpdate(hdpiInfo).isSuccess)
+        assertTrue(hdpiUpdater.state.value is UpdateDownloadState.ReadyToInstall)
+
+        // 4. Release with ONLY split_config.arm64_v8a.apk (real split AXML) -> STILL rejected by AXML validation!
+        val realSplitBytes = buildMinimalApkZipBytes(
+            includeManifest = true,
+            nativeAbis = listOf("arm64-v8a"),
+            manifestBytes = buildBinaryAndroidManifest(
+                packageName = "io.github.kasuganobot.stream",
+                split = "config.arm64_v8a",
+                utf8StringPool = true
+            )
+        )
+        val splitOnlyReleaseJson = """
+            {
+              "tag_name": "v2.1.0",
+              "name": "PureStream v2.1.0 Split Only",
+              "draft": false,
+              "prerelease": false,
+              "assets": [
+                {
+                  "id": 103,
+                  "name": "split_config.arm64_v8a.apk",
+                  "size": ${realSplitBytes.size},
+                  "browser_download_url": "https://cdn.example.com/split_config.arm64_v8a.apk"
+                }
+              ]
+            }
+        """.trimIndent()
+        val splitOnlyClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val url = chain.request().url.toString()
+                when {
+                    url.endsWith("/releases/latest") -> Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(splitOnlyReleaseJson.toResponseBody("application/json".toMediaType()))
+                        .build()
+
+                    url.endsWith("split_config.arm64_v8a.apk") -> Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(realSplitBytes.toResponseBody("application/vnd.android.package-archive".toMediaType()))
+                        .build()
+
+                    else -> error("Unexpected URL: $url")
+                }
+            }
+            .build()
+        val splitCacheDir = tempFolder.newFolder("codex_r3_18_split_only_cache")
+        val splitUpdater = GithubReleaseUpdater(
+            context = TestCacheContext(splitCacheDir),
+            httpClient = splitOnlyClient,
+            currentVersionName = "1.0.0",
+            apiBaseUrl = "https://api.github.com",
+            supportedAbisProvider = { arm64Only }
+        )
+        val splitInfo = splitUpdater.checkForUpdate(owner = "o", repo = "r").getOrThrow()
+        assertEquals("split_config.arm64_v8a.apk", splitInfo.apkAssetName)
+        val splitDl = splitUpdater.downloadUpdate(splitInfo)
+        assertTrue("Real split APK must still be rejected by binary AXML validation", splitDl.isFailure)
+        val splitErr = splitUpdater.state.value
+        assertTrue("Expected Error state, got $splitErr", splitErr is UpdateDownloadState.Error)
+        assertTrue((splitErr as UpdateDownloadState.Error).message.contains("config.arm64_v8a"))
+        assertFalse(File(splitCacheDir, "updates/split_config.arm64_v8a.apk").exists())
     }
 }
