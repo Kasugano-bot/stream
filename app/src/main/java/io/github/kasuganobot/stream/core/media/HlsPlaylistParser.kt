@@ -95,10 +95,15 @@ object HlsPlaylistParser {
             val baseUrl: String,
             val variants: List<HlsVariantStream>,
             val externalAudioUrls: Set<String> = emptySet(),
-            val audioGroupExternalUrls: Map<String, Set<String>> = emptyMap()
+            val audioGroupExternalUrls: Map<String, Set<String>> = emptyMap(),
+            val audioGroupHasMuxedRendition: Map<String, Boolean> = emptyMap()
         ) : HlsParsedPlaylist {
             val hasExternalDemuxedAudio: Boolean
-                get() = externalAudioUrls.isNotEmpty()
+                get() = if (variants.isNotEmpty()) {
+                    variants.any { hasExternalDemuxedAudioFor(it) }
+                } else {
+                    externalAudioUrls.isNotEmpty()
+                }
 
             fun externalAudioUrlsFor(variant: HlsVariantStream): Set<String> {
                 if (variant.isAudioOnly) return emptySet()
@@ -113,8 +118,12 @@ object HlsPlaylistParser {
                 return result
             }
 
-            fun hasExternalDemuxedAudioFor(variant: HlsVariantStream): Boolean =
-                externalAudioUrlsFor(variant).isNotEmpty()
+            fun hasExternalDemuxedAudioFor(variant: HlsVariantStream): Boolean {
+                if (variant.isAudioOnly) return false
+                val audioGroup = variant.audioGroupId?.trim()?.lowercase(Locale.US) ?: return false
+                if (audioGroupHasMuxedRendition[audioGroup] == true) return false
+                return externalAudioUrlsFor(variant).isNotEmpty()
+            }
 
             fun bestVariant(): HlsVariantStream? {
                 val pool = variants.filterNot { it.isAudioOnly }.ifEmpty { variants }
@@ -179,6 +188,7 @@ object HlsPlaylistParser {
     private fun parseMaster(lines: List<String>, baseUrl: String): HlsParsedPlaylist.Master {
         val variants = ArrayList<HlsVariantStream>()
         val audioGroupUris = LinkedHashMap<String, MutableSet<String>>()
+        val audioGroupHasMuxed = LinkedHashMap<String, Boolean>()
         var pendingAttrs: Map<String, String>? = null
 
         for (line in lines) {
@@ -187,12 +197,16 @@ object HlsPlaylistParser {
                 val type = mediaAttrs["TYPE"]?.trim()
                 val groupId = mediaAttrs["GROUP-ID"]?.trim()
                 val rawUri = mediaAttrs["URI"]?.trim()
-                if (type.equals("AUDIO", ignoreCase = true) &&
-                    !groupId.isNullOrEmpty() &&
-                    !rawUri.isNullOrEmpty()
-                ) {
-                    audioGroupUris.getOrPut(groupId.lowercase(Locale.US)) { LinkedHashSet() }
-                        .add(resolveUrl(baseUrl, rawUri))
+                if (type.equals("AUDIO", ignoreCase = true) && !groupId.isNullOrEmpty()) {
+                    val groupKey = groupId.lowercase(Locale.US)
+                    if (!rawUri.isNullOrEmpty()) {
+                        audioGroupUris.getOrPut(groupKey) { LinkedHashSet() }
+                            .add(resolveUrl(baseUrl, rawUri))
+                    } else {
+                        // RFC 8216 §4.3.4.2.1: omitting URI on EXT-X-MEDIA:TYPE=AUDIO declares
+                        // that this audio rendition is muxed directly inside the variant's segments.
+                        audioGroupHasMuxed[groupKey] = true
+                    }
                 }
             } else if (line.startsWith("#EXT-X-STREAM-INF:", ignoreCase = true)) {
                 pendingAttrs = parseAttributeList(line.substringAfter(':'))
@@ -233,7 +247,8 @@ object HlsPlaylistParser {
             baseUrl = baseUrl,
             variants = variants,
             externalAudioUrls = referencedExternalAudioUrls,
-            audioGroupExternalUrls = audioGroupUris.mapValues { it.value.toSet() }
+            audioGroupExternalUrls = audioGroupUris.mapValues { it.value.toSet() },
+            audioGroupHasMuxedRendition = audioGroupHasMuxed.toMap()
         )
     }
 

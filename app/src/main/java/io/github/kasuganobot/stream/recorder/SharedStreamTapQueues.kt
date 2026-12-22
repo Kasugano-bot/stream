@@ -3,6 +3,7 @@ package io.github.kasuganobot.stream.recorder
 import io.github.kasuganobot.stream.core.media.HlsPlaylistParser
 import io.github.kasuganobot.stream.core.platform.FlvStreamTapListener
 import io.github.kasuganobot.stream.core.platform.FlvTapBootstrap
+import io.github.kasuganobot.stream.core.platform.HlsPublishedSegmentPartSpec
 import io.github.kasuganobot.stream.core.platform.HlsStreamTapListener
 import io.github.kasuganobot.stream.core.platform.HlsTapByteRange
 import io.github.kasuganobot.stream.core.platform.HlsTappedSegment
@@ -12,6 +13,7 @@ import java.util.TreeMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
 
 private val RECORDER_MONOTONIC_ORIGIN_NS: Long = System.nanoTime()
 
@@ -159,6 +161,11 @@ internal sealed interface HlsTapEvent {
         val accountedBytes: Int
     ) : HlsTapEvent
 
+    class PublishedSegmentPartSpecs(
+        val sourceGeneration: Long,
+        val specs: List<HlsPublishedSegmentPartSpec>
+    ) : HlsTapEvent
+
     class MediaSegmentDropped(
         val sourceGeneration: Long,
         val reason: String
@@ -220,7 +227,16 @@ internal class HlsTapEventQueue(
     }
 
     override fun onMediaSegment(segment: HlsTappedSegment) {
-        val byteLen = segment.totalBytes.coerceAtLeast(0)
+        val byteLen = segment.totalBytes
+        if (byteLen <= 0) {
+            channel.trySend(
+                HlsTapEvent.MediaSegmentDropped(
+                    sourceGeneration = segment.sourceGeneration,
+                    reason = "HLS 分片返回空响应体（0 字节）"
+                )
+            )
+            return
+        }
         val afterBytes = queuedMediaBytes.addAndGet(byteLen.toLong())
         if (afterBytes > maxMediaBytes) {
             queuedMediaBytes.addAndGet(-byteLen.toLong())
@@ -239,6 +255,14 @@ internal class HlsTapEventQueue(
         } else {
             lastMediaArrivalAtMs.set(recorderMonotonicMs())
         }
+    }
+
+    override fun onPublishedSegmentPartSpecs(
+        sourceGeneration: Long,
+        specs: List<HlsPublishedSegmentPartSpec>
+    ) {
+        if (specs.isEmpty()) return
+        channel.trySend(HlsTapEvent.PublishedSegmentPartSpecs(sourceGeneration = sourceGeneration, specs = specs))
     }
 
     override fun onMediaSegmentDropped(sourceGeneration: Long, reason: String) {
@@ -282,9 +306,8 @@ internal class StagedSequenceFlush(
     val partsToCommit: List<StagedHlsPart>,
     val hasInternalGap: Boolean,
     val missingStartFromZero: Boolean,
-    val isCompleteByDuration: Boolean,
-    val totalDurationSec: Double,
-    val targetDurationSec: Double
+    val isProvablyCompleteByManifest: Boolean,
+    val totalDurationSec: Double
 )
 
 /**
@@ -323,6 +346,12 @@ internal class HlsSegmentTracker {
 
     private val stagedPartsBySequence = TreeMap<Long, TreeMap<Int, StagedHlsPart>>()
     private val stagedDedupKeys = HashSet<String>()
+    private val publishedSegmentPartSpecs =
+        object : LinkedHashMap<Long, HlsPublishedSegmentPartSpec>(64, 0.75f, true) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<Long, HlsPublishedSegmentPartSpec>?
+            ): Boolean = size > MAX_TRACKED_SEQUENCES
+        }
 
     var totalStagedBytes: Long = 0L
         private set
@@ -372,7 +401,20 @@ internal class HlsSegmentTracker {
         writtenPartsBySequence.clear()
         stagedPartsBySequence.clear()
         stagedDedupKeys.clear()
+        publishedSegmentPartSpecs.clear()
         totalStagedBytes = 0L
+    }
+
+    fun recordPublishedSegmentPartSpec(spec: HlsPublishedSegmentPartSpec) {
+        if (spec.expectedPartCount > 0 && spec.durationSec > 0.0) {
+            publishedSegmentPartSpecs[spec.sequenceNumber] = spec
+        }
+    }
+
+    fun recordPublishedSegmentPartSpecs(specs: List<HlsPublishedSegmentPartSpec>) {
+        for (spec in specs) {
+            recordPublishedSegmentPartSpec(spec)
+        }
     }
 
     fun hasAnyWrittenPartForSequence(sequenceNumber: Long): Boolean =
@@ -416,21 +458,6 @@ internal class HlsSegmentTracker {
         }
     }
 
-    fun isStagedSequenceComplete(sequenceNumber: Long): Boolean {
-        val seqMap = stagedPartsBySequence[sequenceNumber] ?: return false
-        if (seqMap.size < 2) return false
-        var sumDuration = 0.0
-        var maxTarget = 0.0
-        for (idx in 0 until seqMap.size) {
-            val p = seqMap[idx] ?: return false
-            sumDuration += p.durationSec.coerceAtLeast(0.0)
-            if (p.targetDurationSec > maxTarget) {
-                maxTarget = p.targetDurationSec
-            }
-        }
-        return maxTarget > 0.0 && sumDuration >= maxTarget - COMPLETE_DURATION_EPSILON_SEC
-    }
-
     fun takeStagedSequenceForCommit(sequenceNumber: Long): StagedSequenceFlush? {
         val seqMap = stagedPartsBySequence.remove(sequenceNumber) ?: return null
         if (seqMap.isEmpty()) return null
@@ -455,27 +482,24 @@ internal class HlsSegmentTracker {
         }
         val hasInternalGap = contiguous.size < seqMap.size
         var sumDuration = 0.0
-        var maxTarget = 0.0
         for (part in contiguous) {
             sumDuration += part.durationSec.coerceAtLeast(0.0)
-            if (part.targetDurationSec > maxTarget) {
-                maxTarget = part.targetDurationSec
-            }
         }
-        val isCompleteByDuration = !missingStartFromZero &&
+        val publishedSpec = publishedSegmentPartSpecs[sequenceNumber]
+        val isProvablyCompleteByManifest = publishedSpec != null &&
+            alreadyWrittenMax == null &&
+            !missingStartFromZero &&
             !hasInternalGap &&
-            contiguous.size >= 2 &&
-            maxTarget > 0.0 &&
-            sumDuration >= maxTarget - COMPLETE_DURATION_EPSILON_SEC
+            contiguous.size == publishedSpec.expectedPartCount &&
+            abs(sumDuration - publishedSpec.durationSec) <= COMPLETE_DURATION_EPSILON_SEC
 
         return StagedSequenceFlush(
             sequenceNumber = sequenceNumber,
             partsToCommit = contiguous,
             hasInternalGap = hasInternalGap,
             missingStartFromZero = missingStartFromZero,
-            isCompleteByDuration = isCompleteByDuration,
-            totalDurationSec = sumDuration,
-            targetDurationSec = maxTarget
+            isProvablyCompleteByManifest = isProvablyCompleteByManifest,
+            totalDurationSec = sumDuration
         )
     }
 

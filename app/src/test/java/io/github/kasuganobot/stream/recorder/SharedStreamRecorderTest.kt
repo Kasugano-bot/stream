@@ -470,6 +470,7 @@ class SharedStreamRecorderTest {
         val part101_0 = "LL_PART_101_0|".toByteArray()
         val part101_1 = "LL_PART_101_1|".toByteArray()
         val fullSeg101 = "FULL_SEG_101_SHOULD_DEDUP|".toByteArray()
+        val seg102Bytes = "FULL_SEG_102|".toByteArray()
 
         val llFmp4Playlist = """
             #EXTM3U
@@ -491,8 +492,12 @@ class SharedStreamRecorderTest {
             #EXT-X-MAP:URI="init.mp4"
             #EXTINF:2.0,
             seg100.m4s
+            #EXT-X-PART:DURATION=1.0,URI="seg101.part0.m4s",INDEPENDENT=YES
+            #EXT-X-PART:DURATION=1.0,URI="seg101.part1.m4s"
             #EXTINF:2.0,
             seg101.m4s
+            #EXTINF:2.0,
+            seg102.m4s
         """.trimIndent()
 
         val playerResources = HashMap<String, ByteArray>().apply {
@@ -502,6 +507,7 @@ class SharedStreamRecorderTest {
             put("$baseUrl/seg101.part0.m4s", part101_0)
             put("$baseUrl/seg101.part1.m4s", part101_1)
             put("$baseUrl/seg101.m4s", fullSeg101)
+            put("$baseUrl/seg102.m4s", seg102Bytes)
         }
         val teeFactory = TeeingHlsDataSource.Factory(
             delegateFactory = InMemoryHlsDataSourceFactory(playerResources),
@@ -544,13 +550,15 @@ class SharedStreamRecorderTest {
         fmp4Recorder.startRecording(hlsRoom, hlsStream)
 
         // Player reads 150KiB multi-slab seg100 (+ duplicate seg100), LL-HLS parts 0 & 1 of seq 101,
-        // and then rolled-over full seg101 (which must be skipped because parts of 101 were written!)
+        // reloads playlist proving parts 0..1 cover #EXTINF:2.0 seg101, rolls forward to seg102
+        // (committing parts 0 & 1 cleanly), and any late full seg101 must be deduplicated!
         simulatePlayerReadToEof(teeFactory.createDataSource(), "$baseUrl/seg100.m4s")
         simulatePlayerReadToEof(teeFactory.createDataSource(), "$baseUrl/seg100.m4s")
         simulatePlayerReadToEof(teeFactory.createDataSource(), "$baseUrl/seg101.part0.m4s")
         simulatePlayerReadToEof(teeFactory.createDataSource(), "$baseUrl/seg101.part1.m4s")
         playerResources["$baseUrl/index.m3u8"] = llFmp4RolloverPlaylist.toByteArray()
         simulatePlayerReadToEof(teeFactory.createDataSource(), "$baseUrl/index.m3u8")
+        simulatePlayerReadToEof(teeFactory.createDataSource(), "$baseUrl/seg102.m4s")
         simulatePlayerReadToEof(teeFactory.createDataSource(), "$baseUrl/seg101.m4s")
 
         val expectedFmp4Bytes = ByteArrayOutputStream().apply {
@@ -558,13 +566,15 @@ class SharedStreamRecorderTest {
             write(multiSlabSeg100)
             write(part101_0)
             write(part101_1)
+            write(seg102Bytes)
         }.toByteArray()
 
         awaitBytesAtLeast(fmp4Recorder, minBytes = expectedFmp4Bytes.size.toLong())
         fmp4Recorder.prepareStop()
         val savedFmp4 = fmp4Recorder.stopRecording()
         assertNotNull(savedFmp4)
-        assertTrue("fMP4 shared tap must save as .mp4", savedFmp4!!.fileName.endsWith(".mp4"))
+        assertFalse("Provably complete LL-HLS rollover must save cleanly", savedFmp4!!.isPartial)
+        assertTrue("fMP4 shared tap must save as .mp4", savedFmp4.fileName.endsWith(".mp4"))
         assertEquals("Expected 0 recorder HTTP calls for fMP4 + LL-HLS shared tap", 0, fmp4RecorderHttpCalls.get())
         assertArrayEquals(expectedFmp4Bytes, fmp4File!!.readBytes())
 

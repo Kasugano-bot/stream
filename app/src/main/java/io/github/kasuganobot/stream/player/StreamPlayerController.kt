@@ -179,6 +179,9 @@ class StreamPlayerController internal constructor(
     private val _isAudioFocusInterrupted = MutableStateFlow(false)
     val isAudioFocusInterrupted: StateFlow<Boolean> = _isAudioFocusInterrupted.asStateFlow()
 
+    private val _isAwaitingAudioFocusResume = MutableStateFlow(false)
+    val isAwaitingAudioFocusResume: StateFlow<Boolean> = _isAwaitingAudioFocusResume.asStateFlow()
+
     private val _isHostInForeground = MutableStateFlow(true)
     val isHostInForeground: StateFlow<Boolean> = _isHostInForeground.asStateFlow()
 
@@ -314,6 +317,7 @@ class StreamPlayerController internal constructor(
         set(value) {
             field = value
             _wantsActivePlayback.value = value
+            syncAwaitingAudioFocusResumeState()
         }
     @Volatile
     private var lastKnownExoPlayWhenReady: Boolean = false
@@ -321,9 +325,17 @@ class StreamPlayerController internal constructor(
     private var currentPlaybackState: Int = Player.STATE_IDLE
     @Volatile
     private var currentSuppressionReason: Int = Player.PLAYBACK_SUPPRESSION_REASON_NONE
+        set(value) {
+            field = value
+            syncAwaitingAudioFocusResumeState()
+        }
     private var pausedOrInterruptedSinceMs: Long = -1L
     @Volatile
     private var pendingResyncAfterAudioFocusGain: Boolean = false
+        set(value) {
+            field = value
+            syncAwaitingAudioFocusResumeState()
+        }
     @Volatile
     private var pendingResyncAfterNetworkRestore: Boolean = false
     private var lastErrorWasNetworkRelated: Boolean = false
@@ -453,7 +465,7 @@ class StreamPlayerController internal constructor(
                 }
                 val wasSuppressed = isAudioFocusSuppressed()
                 currentSuppressionReason = playbackSuppressionReason
-                _isAudioFocusInterrupted.value = true
+                setAudioFocusInterrupted(true)
                 smoothRenderStartedAtMs = -1L
                 resetCatchUpPlaybackSpeed(cancelPollJob = true)
                 if (!wasSuppressed || pausedOrInterruptedSinceMs < 0L) {
@@ -487,19 +499,30 @@ class StreamPlayerController internal constructor(
                 } else {
                     0L
                 }
+                val exoStateAtGain = _exoPlayer.value?.playbackState ?: currentPlaybackState
+                val needsLiveEdgeResync = wasSuppressed &&
+                    userWantsPlay &&
+                    _currentStream.value != null &&
+                    (pendingResyncAfterAudioFocusGain ||
+                        pendingResyncAfterNetworkRestore ||
+                        exoStateAtGain == Player.STATE_ENDED ||
+                        (hasEnteredReadyForAttempt && interruptedMs >= LIVE_PAUSE_RESYNC_THRESHOLD_MS))
+                if (needsLiveEdgeResync) {
+                    // Keep pendingResyncAfterAudioFocusGain true until resyncLiveEdgePreservingSelection
+                    // synchronously stops ExoPlayer (leaving STATE_ENDED), avoiding any transient window
+                    // where LivePlaybackServiceController could observe STATE_ENDED with !awaitingFocusResume.
+                    pendingResyncAfterAudioFocusGain = true
+                }
                 currentSuppressionReason = Player.PLAYBACK_SUPPRESSION_REASON_NONE
-                _isAudioFocusInterrupted.value = false
+                setAudioFocusInterrupted(false)
                 if (!wasSuppressed) return
 
                 if (userWantsPlay && _currentStream.value != null) {
                     pausedOrInterruptedSinceMs = -1L
-                    val needsLiveEdgeResync = pendingResyncAfterAudioFocusGain ||
-                        pendingResyncAfterNetworkRestore ||
-                        (hasEnteredReadyForAttempt && interruptedMs >= LIVE_PAUSE_RESYNC_THRESHOLD_MS)
-                    pendingResyncAfterAudioFocusGain = false
                     if (needsLiveEdgeResync) {
                         resyncLiveEdgePreservingSelection("audio_focus_gain_${interruptedMs}ms")
                     } else {
+                        pendingResyncAfterAudioFocusGain = false
                         // Brief audio dip (< 4.5s, e.g. notification chime): resume from buffer without reload
                         lastVideoFrameAtMs = clockMs()
                         val exo = _exoPlayer.value
@@ -536,7 +559,7 @@ class StreamPlayerController internal constructor(
                     }
                     userWantsPlay = false
                     currentSuppressionReason = Player.PLAYBACK_SUPPRESSION_REASON_NONE
-                    _isAudioFocusInterrupted.value = false
+                    setAudioFocusInterrupted(false)
                     pendingResyncAfterAudioFocusGain = false
                     smoothRenderStartedAtMs = -1L
                     if (stallRefreshInFlight || pendingAsyncPlayJob != null) {
@@ -575,10 +598,10 @@ class StreamPlayerController internal constructor(
                 val needsResync = pendingResyncAfterAudioFocusGain ||
                     pendingResyncAfterNetworkRestore ||
                     (hasEnteredReadyForAttempt && pausedMs >= LIVE_PAUSE_RESYNC_THRESHOLD_MS)
-                pendingResyncAfterAudioFocusGain = false
                 if (needsResync) {
                     resyncLiveEdgePreservingSelection("play_when_ready_resume_${pausedMs}ms")
                 } else {
+                    pendingResyncAfterAudioFocusGain = false
                     lastVideoFrameAtMs = clockMs()
                     _exoPlayer.value?.let { exo ->
                         if (!exo.playWhenReady) {
@@ -1005,7 +1028,7 @@ class StreamPlayerController internal constructor(
 
         userWantsPlay = !keepPaused
         currentSuppressionReason = Player.PLAYBACK_SUPPRESSION_REASON_NONE
-        _isAudioFocusInterrupted.value = false
+        setAudioFocusInterrupted(false)
         pausedOrInterruptedSinceMs = if (keepPaused) clockMs() else -1L
         pendingResyncAfterAudioFocusGain = false
         pendingResyncAfterNetworkRestore = false
@@ -1069,11 +1092,11 @@ class StreamPlayerController internal constructor(
         val needsLiveEdgeResync = pendingResyncAfterAudioFocusGain ||
             pendingResyncAfterNetworkRestore ||
             (hasEnteredReadyForAttempt && pausedMs >= LIVE_PAUSE_RESYNC_THRESHOLD_MS)
-        pendingResyncAfterAudioFocusGain = false
         if (needsLiveEdgeResync) {
             resyncLiveEdgePreservingSelection("resume_after_pause_${pausedMs}ms")
             return
         }
+        pendingResyncAfterAudioFocusGain = false
 
         val exo = _exoPlayer.value
         if (exo == null || exo.playbackState == Player.STATE_IDLE || exo.playbackState == Player.STATE_ENDED) {
@@ -1098,7 +1121,7 @@ class StreamPlayerController internal constructor(
         }
         userWantsPlay = false
         currentSuppressionReason = Player.PLAYBACK_SUPPRESSION_REASON_NONE
-        _isAudioFocusInterrupted.value = false
+        setAudioFocusInterrupted(false)
         pendingResyncAfterAudioFocusGain = false
         smoothRenderStartedAtMs = -1L
         resetCatchUpPlaybackSpeed(cancelPollJob = true)
@@ -1227,7 +1250,6 @@ class StreamPlayerController internal constructor(
 
         stallRefresh = null
         stallWatchdogExhausted = false
-        pendingResyncAfterAudioFocusGain = false
         pendingResyncAfterNetworkRestore = false
         lastErrorWasNetworkRelated = false
         pausedOrInterruptedSinceMs = -1L
@@ -1256,6 +1278,8 @@ class StreamPlayerController internal constructor(
         }
         currentPlaybackState = Player.STATE_IDLE
         _isPlaying.value = false
+        // Clear pending audio-focus resync flag AFTER exo.stop() has moved ExoPlayer out of STATE_ENDED.
+        pendingResyncAfterAudioFocusGain = false
 
         val renewer = onRenewCallback
         if (renewer != null) {
@@ -1419,7 +1443,7 @@ class StreamPlayerController internal constructor(
         lastBufferingStateAtMs = -1L
         userWantsPlay = false
         currentSuppressionReason = Player.PLAYBACK_SUPPRESSION_REASON_NONE
-        _isAudioFocusInterrupted.value = false
+        setAudioFocusInterrupted(false)
         pausedOrInterruptedSinceMs = -1L
         pendingResyncAfterAudioFocusGain = false
         pendingResyncAfterNetworkRestore = false
@@ -1660,7 +1684,7 @@ class StreamPlayerController internal constructor(
         unregisterNetworkCallbackIfNeeded()
         userWantsPlay = false
         currentSuppressionReason = Player.PLAYBACK_SUPPRESSION_REASON_NONE
-        _isAudioFocusInterrupted.value = false
+        setAudioFocusInterrupted(false)
         pausedOrInterruptedSinceMs = -1L
         pendingResyncAfterAudioFocusGain = false
         pendingResyncAfterNetworkRestore = false
@@ -1921,6 +1945,17 @@ class StreamPlayerController internal constructor(
     private fun isAudioFocusSuppressed(): Boolean {
         return currentSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE ||
             _isAudioFocusInterrupted.value
+    }
+
+    private fun setAudioFocusInterrupted(interrupted: Boolean) {
+        _isAudioFocusInterrupted.value = interrupted
+        syncAwaitingAudioFocusResumeState()
+    }
+
+    private fun syncAwaitingAudioFocusResumeState() {
+        _isAwaitingAudioFocusResume.value = !released &&
+            userWantsPlay &&
+            (isAudioFocusSuppressed() || pendingResyncAfterAudioFocusGain)
     }
 
     private fun shouldRunStallWatchdog(): Boolean {

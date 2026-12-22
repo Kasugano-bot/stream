@@ -3762,4 +3762,139 @@ class StreamPlayerControllerTest {
             controller.release()
         }
     }
+
+    @Test
+    fun `Round2 Finding8A mid-call background EOF keeps LivePlaybackService alive until AUDIOFOCUS_GAIN resync`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val createdPlayers = ArrayList<FakeExoPlayerHandle>()
+        val preparedUrls = ArrayList<String>()
+        var renewInvocations = 0
+        val renewGate = CompletableDeferred<PlayableStream?>()
+
+        val initialStream = sampleStream(
+            url = "https://example.com/live/mid_call_eof.m3u8",
+            format = StreamFormat.HLS
+        )
+        val postCallStream = initialStream.copy(
+            url = "https://example.com/live/post_call_resynced.m3u8"
+        )
+
+        val controller = StreamPlayerController(
+            context = ContextWrapper(null),
+            callFactory = dummyCallFactory,
+            mainDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            exoPlayerFactory = { mode ->
+                FakeExoPlayerHandle(mode).also { createdPlayers.add(it) }.proxy
+            },
+            mediaSourceBuilder = { _, candidate ->
+                preparedUrls.add(candidate.url)
+                fakeMediaSource()
+            },
+            clockMs = { testScheduler.currentTime }
+        )
+        val serviceController = LivePlaybackServiceController(
+            context = ContextWrapper(null),
+            playerController = controller,
+            initialBackgroundPlay = true,
+            initialRoomActive = true,
+            scope = backgroundScope
+        )
+
+        try {
+            controller.playStream(
+                stream = initialStream,
+                onRenewStream = {
+                    renewInvocations += 1
+                    renewGate.await()
+                }
+            )
+            val player = createdPlayers.single()
+            player.emitPlaybackState(Player.STATE_READY)
+            player.emitIsPlaying(true)
+            runCurrent()
+
+            // Move host to background (screen-off audio playback)
+            controller.setHostForegroundState(false)
+            runCurrent()
+            assertFalse(controller.isAwaitingAudioFocusResume.value)
+            assertTrue(serviceController.shouldKeepServiceRunning())
+            assertTrue(LivePlaybackService.computeNotificationPlaybackActive(controller))
+
+            // Incoming phone call (AUDIOFOCUS_LOSS_TRANSIENT)
+            player.emitPlaybackSuppressionReason(Player.PLAYBACK_SUPPRESSION_REASON_TRANSIENT_AUDIO_FOCUS_LOSS)
+            runCurrent()
+            assertTrue(controller.isAudioFocusInterrupted.value)
+            assertTrue(controller.isAwaitingAudioFocusResume.value)
+            assertTrue(serviceController.shouldKeepServiceRunning())
+            assertFalse(LivePlaybackService.computeNotificationPlaybackActive(controller))
+
+            // Mid-call live stream EOF (STATE_ENDED while audio focus is transiently lost)
+            advanceTimeBy(20_000L)
+            player.emitPlaybackState(Player.STATE_ENDED)
+            runCurrent()
+
+            assertEquals(Player.STATE_ENDED, player.playbackState)
+            assertFalse(controller.isPlaying.value)
+            assertFalse(controller.isBuffering.value)
+            assertNull(controller.playerError.value)
+            assertEquals(0, renewInvocations)
+            assertTrue(
+                "Mid-call EOF must keep isAwaitingAudioFocusResume == true",
+                controller.isAwaitingAudioFocusResume.value
+            )
+            assertTrue(
+                "Mid-call background EOF must keep LivePlaybackService alive so playback resumes after call",
+                serviceController.shouldKeepServiceRunning()
+            )
+            assertFalse(
+                "Notification must NOT show active Pause state while audio focus is interrupted",
+                LivePlaybackService.computeNotificationPlaybackActive(controller)
+            )
+
+            // Phone call ends (AUDIOFOCUS_GAIN -> PLAYBACK_SUPPRESSION_REASON_NONE) -> triggers live-edge resync!
+            player.emitPlaybackSuppressionReason(Player.PLAYBACK_SUPPRESSION_REASON_NONE)
+            assertEquals(1, player.stopCount)
+            assertEquals(Player.STATE_IDLE, player.playbackState)
+            assertFalse(controller.isAudioFocusInterrupted.value)
+            assertFalse(controller.isAwaitingAudioFocusResume.value)
+            assertTrue(
+                "LivePlaybackService must stay alive across AUDIOFOCUS_GAIN resync handoff",
+                serviceController.shouldKeepServiceRunning()
+            )
+
+            runCurrent()
+            assertEquals(1, renewInvocations)
+            renewGate.complete(postCallStream)
+            runCurrent()
+
+            assertEquals("https://example.com/live/post_call_resynced.m3u8", preparedUrls.last())
+            assertTrue(player.playWhenReady)
+            assertEquals(2, player.prepareCount)
+
+            player.emitPlaybackState(Player.STATE_READY)
+            player.emitIsPlaying(true)
+            runCurrent()
+            assertTrue(serviceController.shouldKeepServiceRunning())
+            assertTrue(LivePlaybackService.computeNotificationPlaybackActive(controller))
+
+            // Verify that permanent audio-focus loss during mid-call EOF DOES clear isAwaitingAudioFocusResume & stop FGS
+            player.emitPlaybackSuppressionReason(Player.PLAYBACK_SUPPRESSION_REASON_TRANSIENT_AUDIO_FOCUS_LOSS)
+            player.emitPlaybackState(Player.STATE_ENDED)
+            runCurrent()
+            assertTrue(controller.isAwaitingAudioFocusResume.value)
+            assertTrue(serviceController.shouldKeepServiceRunning())
+
+            player.emitPlayWhenReadyChanged(false, Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS)
+            runCurrent()
+            assertFalse(controller.isAwaitingAudioFocusResume.value)
+            assertFalse(
+                "Permanent focus loss while STATE_ENDED must allow LivePlaybackService to stop",
+                serviceController.shouldKeepServiceRunning()
+            )
+        } finally {
+            serviceController.release()
+            controller.release()
+        }
+    }
 }

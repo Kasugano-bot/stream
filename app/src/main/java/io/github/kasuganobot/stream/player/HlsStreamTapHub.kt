@@ -7,6 +7,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.TransferListener
+import io.github.kasuganobot.stream.core.platform.HlsPublishedSegmentPartSpec
 import io.github.kasuganobot.stream.core.platform.HlsStreamTapListener
 import io.github.kasuganobot.stream.core.platform.HlsTapBootstrap
 import io.github.kasuganobot.stream.core.platform.HlsTapByteRange
@@ -14,6 +15,7 @@ import io.github.kasuganobot.stream.core.platform.HlsTappedSegment
 import io.github.kasuganobot.stream.core.media.HlsPlaylistParser
 import java.io.IOException
 import java.util.Locale
+import kotlin.math.abs
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 /**
@@ -89,10 +91,22 @@ internal class HlsStreamTapHub {
             size > MAX_EXTERNAL_AUDIO_URLS
     }
 
+    private val demuxedVariantUrls = object : LinkedHashMap<String, Boolean>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?): Boolean =
+            size > MAX_EXTERNAL_AUDIO_URLS
+    }
+
     private val externalAudioSegmentUrls = object : LinkedHashMap<String, Boolean>(32, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?): Boolean =
             size > MAX_EXTERNAL_AUDIO_SEGMENT_URLS
     }
+
+    private val publishedSegmentPartSpecs =
+        object : LinkedHashMap<Long, HlsPublishedSegmentPartSpec>(32, 0.75f, true) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<Long, HlsPublishedSegmentPartSpec>?
+            ): Boolean = size > MAX_PUBLISHED_PART_SPECS
+        }
 
     private val registeredInitSegments =
         object : LinkedHashMap<TapResourceKey, RegisteredInitSegment>(16, 0.75f, true) {
@@ -147,7 +161,9 @@ internal class HlsStreamTapHub {
             hasIncompatibleExternalAudio = false
             latestInitMap = null
             externalAudioUrls.clear()
+            demuxedVariantUrls.clear()
             externalAudioSegmentUrls.clear()
+            publishedSegmentPartSpecs.clear()
             registeredInitSegments.clear()
             clearMediaSegmentsLocked()
         }
@@ -191,7 +207,9 @@ internal class HlsStreamTapHub {
             hasIncompatibleExternalAudio = false
             latestInitMap = null
             externalAudioUrls.clear()
+            demuxedVariantUrls.clear()
             externalAudioSegmentUrls.clear()
+            publishedSegmentPartSpecs.clear()
             registeredInitSegments.clear()
             initSegmentBytesCache.clear()
             clearMediaSegmentsLocked()
@@ -208,6 +226,11 @@ internal class HlsStreamTapHub {
     private fun snapshotBootstrapLocked(sourceGeneration: Long): HlsTapBootstrap {
         val init = latestInitMap
         val cachedBytes = init?.let { initSegmentBytesCache[it.cacheKey] }
+        val specsSnapshot = if (publishedSegmentPartSpecs.isEmpty()) {
+            emptyList()
+        } else {
+            ArrayList(publishedSegmentPartSpecs.values)
+        }
         return HlsTapBootstrap(
             sourceGeneration = sourceGeneration,
             playlistKnown = playlistKnown,
@@ -216,7 +239,8 @@ internal class HlsStreamTapHub {
             initMapCacheKey = init?.cacheKey,
             initMapUrl = init?.url,
             initMapByteRange = init?.byteRange,
-            initMapBytes = cachedBytes
+            initMapBytes = cachedBytes,
+            publishedSegmentPartSpecs = specsSnapshot
         )
     }
 
@@ -331,6 +355,28 @@ internal class HlsStreamTapHub {
         }
     }
 
+    fun onExternalAudioResourceOpened(sourceGeneration: Long) {
+        if (sourceGeneration != currentSourceGeneration) return
+        var notifyListener: HlsStreamTapListener? = null
+        var notifyUsesInitMap = false
+        synchronized(lock) {
+            if (sourceGeneration != currentSourceGeneration) return
+            if (!hasIncompatibleExternalAudio) {
+                hasIncompatibleExternalAudio = true
+                notifyListener = activeListener
+                notifyUsesInitMap = usesFmp4InitMap
+            }
+        }
+        val listener = notifyListener
+        if (listener != null && activeListener === listener && sourceGeneration == currentSourceGeneration) {
+            listener.onPlaylistFormatResolved(
+                sourceGeneration = sourceGeneration,
+                usesFmp4InitMap = notifyUsesInitMap,
+                hasIncompatibleExternalAudio = true
+            )
+        }
+    }
+
     private fun isExternalAudioResourceLocked(requestUrl: String, resolvedUrl: String): Boolean {
         if (externalAudioUrls.isEmpty() && externalAudioSegmentUrls.isEmpty()) return false
         if (matchesUrlSetLocked(externalAudioUrls, requestUrl, resolvedUrl)) return true
@@ -354,6 +400,7 @@ internal class HlsStreamTapHub {
         var notifyListener: HlsStreamTapListener? = null
         var notifyUsesInitMap = false
         var notifyIncompatibleAudio = false
+        var notifyPartSpecs: List<HlsPublishedSegmentPartSpec> = emptyList()
 
         synchronized(lock) {
             if (sourceGeneration != currentSourceGeneration) return
@@ -362,7 +409,16 @@ internal class HlsStreamTapHub {
                     for (audioUrl in parsed.externalAudioUrls) {
                         rememberUrlInMapLocked(externalAudioUrls, audioUrl)
                     }
-                    if (parsed.hasExternalDemuxedAudio) {
+                    for (variant in parsed.variants) {
+                        if (parsed.hasExternalDemuxedAudioFor(variant)) {
+                            rememberUrlInMapLocked(demuxedVariantUrls, variant.url)
+                        }
+                    }
+                    // Immediately flag incompatible external audio when NO muxed video variant exists
+                    // in the master playlist. When a master contains muxed variants or a mixed
+                    // muxed+external audio group (RFC 8216 §4.3.4.2.1), wait to see whether ExoPlayer
+                    // actually loads a demuxed variant or an external audio rendition URI.
+                    if (parsed.hasExternalDemuxedAudio && parsed.bestMuxedVariant() == null) {
                         hasIncompatibleExternalAudio = true
                         notifyListener = activeListener
                         notifyUsesInitMap = usesFmp4InitMap
@@ -380,47 +436,71 @@ internal class HlsStreamTapHub {
                         for (part in parsed.partSegments) {
                             rememberUrlInMapLocked(externalAudioSegmentUrls, part.url)
                         }
-                        return
-                    }
+                        // ExoPlayer actually opened an external audio rendition playlist: the
+                        // active audio track is external (not muxed in video segments).
+                        if (!hasIncompatibleExternalAudio) {
+                            hasIncompatibleExternalAudio = true
+                            notifyListener = activeListener
+                            notifyUsesInitMap = usesFmp4InitMap
+                            notifyIncompatibleAudio = true
+                        }
+                    } else if (matchesUrlSetLocked(demuxedVariantUrls, requestUrl, resolvedUrl)) {
+                        if (!hasIncompatibleExternalAudio) {
+                            hasIncompatibleExternalAudio = true
+                        }
+                        playlistKnown = true
+                        usesFmp4InitMap = parsed.hasInitMap
+                        notifyListener = activeListener
+                        notifyUsesInitMap = usesFmp4InitMap
+                        notifyIncompatibleAudio = true
+                    } else {
+                        // If requestUrl differed from post-redirect resolvedUrl (e.g. CDN redirect on media playlist),
+                        // also parse relative URLs against requestUrl if needed; primary resolution uses resolvedUrl.
+                        parsed.latestInitMap?.let { registerInitSegmentLocked(it) }
+                        for (seg in parsed.segments) {
+                            val regInit = seg.initMap?.let { registerInitSegmentLocked(it) }
+                            val tapRange = seg.byteRange?.toTapByteRange()
+                            val entry = RegisteredMediaSegment(
+                                url = seg.url,
+                                byteRange = tapRange,
+                                sequenceNumber = seg.sequenceNumber,
+                                partIndex = null,
+                                initMap = regInit,
+                                durationSec = seg.durationSec,
+                                targetDurationSec = parsed.targetDurationSec
+                            )
+                            putMediaSegmentLocked(seg.url, tapRange, entry)
+                        }
+                        for (part in parsed.partSegments) {
+                            val regInit = part.initMap?.let { registerInitSegmentLocked(it) }
+                            val tapRange = part.byteRange?.toTapByteRange()
+                            val entry = RegisteredMediaSegment(
+                                url = part.url,
+                                byteRange = tapRange,
+                                sequenceNumber = part.parentSequenceNumber,
+                                partIndex = part.partIndex,
+                                initMap = regInit,
+                                durationSec = part.durationSec,
+                                targetDurationSec = parsed.targetDurationSec
+                            )
+                            putMediaSegmentLocked(part.url, tapRange, entry)
+                        }
 
-                    // If requestUrl differed from post-redirect resolvedUrl (e.g. CDN redirect on media playlist),
-                    // also parse relative URLs against requestUrl if needed; primary resolution uses resolvedUrl.
-                    parsed.latestInitMap?.let { registerInitSegmentLocked(it) }
-                    for (seg in parsed.segments) {
-                        val regInit = seg.initMap?.let { registerInitSegmentLocked(it) }
-                        val tapRange = seg.byteRange?.toTapByteRange()
-                        val entry = RegisteredMediaSegment(
-                            url = seg.url,
-                            byteRange = tapRange,
-                            sequenceNumber = seg.sequenceNumber,
-                            partIndex = null,
-                            initMap = regInit,
-                            durationSec = seg.durationSec,
-                            targetDurationSec = parsed.targetDurationSec
-                        )
-                        putMediaSegmentLocked(seg.url, tapRange, entry)
-                    }
-                    for (part in parsed.partSegments) {
-                        val regInit = part.initMap?.let { registerInitSegmentLocked(it) }
-                        val tapRange = part.byteRange?.toTapByteRange()
-                        val entry = RegisteredMediaSegment(
-                            url = part.url,
-                            byteRange = tapRange,
-                            sequenceNumber = part.parentSequenceNumber,
-                            partIndex = part.partIndex,
-                            initMap = regInit,
-                            durationSec = part.durationSec,
-                            targetDurationSec = parsed.targetDurationSec
-                        )
-                        putMediaSegmentLocked(part.url, tapRange, entry)
-                    }
+                        val extractedSpecs = extractPublishedSegmentPartSpecs(parsed)
+                        if (extractedSpecs.isNotEmpty()) {
+                            for (spec in extractedSpecs) {
+                                publishedSegmentPartSpecs[spec.sequenceNumber] = spec
+                            }
+                            notifyPartSpecs = extractedSpecs
+                        }
 
-                    playlistKnown = true
-                    usesFmp4InitMap = parsed.hasInitMap
-                    latestInitMap = parsed.latestInitMap?.toRegisteredInitSegment()
-                    notifyListener = activeListener
-                    notifyUsesInitMap = usesFmp4InitMap
-                    notifyIncompatibleAudio = hasIncompatibleExternalAudio
+                        playlistKnown = true
+                        usesFmp4InitMap = parsed.hasInitMap
+                        latestInitMap = parsed.latestInitMap?.toRegisteredInitSegment()
+                        notifyListener = activeListener
+                        notifyUsesInitMap = usesFmp4InitMap
+                        notifyIncompatibleAudio = hasIncompatibleExternalAudio
+                    }
                 }
             }
         }
@@ -432,6 +512,12 @@ internal class HlsStreamTapHub {
                 usesFmp4InitMap = notifyUsesInitMap,
                 hasIncompatibleExternalAudio = notifyIncompatibleAudio
             )
+            if (notifyPartSpecs.isNotEmpty() && !notifyIncompatibleAudio) {
+                listener.onPublishedSegmentPartSpecs(
+                    sourceGeneration = sourceGeneration,
+                    specs = notifyPartSpecs
+                )
+            }
         }
     }
 
@@ -475,7 +561,11 @@ internal class HlsStreamTapHub {
         chunkLengths: IntArray,
         totalBytes: Int
     ) {
-        if (totalBytes <= 0 || sourceGeneration != currentSourceGeneration) return
+        if (sourceGeneration != currentSourceGeneration) return
+        if (totalBytes <= 0) {
+            onMediaSegmentDropped(sourceGeneration, "HLS 分片返回空内容（0 字节）")
+            return
+        }
         val snapshotListener = activeListener ?: return
         if (hasIncompatibleExternalAudio) return
 
@@ -695,6 +785,47 @@ internal class HlsStreamTapHub {
         internal const val MAX_REGISTERED_MEDIA_SEGMENTS: Int = 192
         private const val MAX_EXTERNAL_AUDIO_URLS: Int = 64
         private const val MAX_EXTERNAL_AUDIO_SEGMENT_URLS: Int = 128
+        private const val MAX_PUBLISHED_PART_SPECS: Int = 32
+        private const val PUBLISHED_PART_DURATION_EPSILON_SEC: Double = 0.05
+
+        internal fun extractPublishedSegmentPartSpecs(
+            media: HlsPlaylistParser.HlsParsedPlaylist.Media
+        ): List<HlsPublishedSegmentPartSpec> {
+            if (media.segments.isEmpty() || media.partSegments.isEmpty()) return emptyList()
+            val partsBySeq = HashMap<Long, ArrayList<HlsPlaylistParser.HlsPartSegment>>()
+            for (part in media.partSegments) {
+                if (part.isPreloadHint) continue
+                partsBySeq.getOrPut(part.parentSequenceNumber) { ArrayList() }.add(part)
+            }
+            if (partsBySeq.isEmpty()) return emptyList()
+            val result = ArrayList<HlsPublishedSegmentPartSpec>()
+            for (seg in media.segments) {
+                if (seg.durationSec <= 0.0) continue
+                val parts = partsBySeq[seg.sequenceNumber] ?: continue
+                if (parts.isEmpty()) continue
+                val sorted = if (parts.size > 1) parts.sortedBy { it.partIndex } else parts
+                var contiguous = true
+                var sumDur = 0.0
+                for (i in sorted.indices) {
+                    val p = sorted[i]
+                    if (p.partIndex != i) {
+                        contiguous = false
+                        break
+                    }
+                    sumDur += p.durationSec.coerceAtLeast(0.0)
+                }
+                if (contiguous && abs(sumDur - seg.durationSec) <= PUBLISHED_PART_DURATION_EPSILON_SEC) {
+                    result.add(
+                        HlsPublishedSegmentPartSpec(
+                            sequenceNumber = seg.sequenceNumber,
+                            durationSec = seg.durationSec,
+                            expectedPartCount = sorted.size
+                        )
+                    )
+                }
+            }
+            return result
+        }
 
         private fun HlsPlaylistParser.HlsByteRange.toTapByteRange(): HlsTapByteRange =
             HlsTapByteRange(offset = offset, length = length)
@@ -880,9 +1011,12 @@ internal class TeeingHlsDataSource(
         }
 
         // 3. Subtitles, encryption keys, or known external demuxed audio resources -> pass-through
-        if (isNonMediaAuxiliaryRequest(reqUrl, resUrl, headers) ||
-            hub.isExternalAudioResource(reqUrl, resUrl)
-        ) {
+        if (hub.isExternalAudioResource(reqUrl, resUrl)) {
+            hub.onExternalAudioResourceOpened(sourceGeneration)
+            mode = CaptureMode.PASS_THROUGH
+            return openedLength
+        }
+        if (isNonMediaAuxiliaryRequest(reqUrl, resUrl, headers)) {
             mode = CaptureMode.PASS_THROUGH
             return openedLength
         }
@@ -1120,8 +1254,19 @@ internal class TeeingHlsDataSource(
         eofHandled = true
 
         try {
-            if (captureOverflowed || totalStagedBytes <= 0) return
+            if (captureOverflowed) return
             if (sourceGeneration != hub.currentSourceGeneration) return
+            if (totalStagedBytes <= 0) {
+                if (mode == CaptureMode.MEDIA_SEGMENT &&
+                    (activeMediaSegment != null || hasKnownMediaSegmentExtension(requestUrl, resolvedUrl))
+                ) {
+                    hub.onMediaSegmentDropped(
+                        sourceGeneration = sourceGeneration,
+                        reason = "HLS 分片返回空响应体（0 字节）"
+                    )
+                }
+                return
+            }
             if (expectedLength != C.LENGTH_UNSET.toLong() && totalStagedBytes.toLong() != expectedLength) {
                 // Byte-range or Content-Length DataSpec truncated before reaching full expected length
                 return

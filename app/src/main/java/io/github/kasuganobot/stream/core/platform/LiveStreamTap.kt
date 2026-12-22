@@ -53,6 +53,18 @@ data class HlsTapByteRange(
 }
 
 /**
+ * Authoritative LL-HLS published `#EXTINF` segment part-coverage specification derived from a
+ * Media playlist: proves that full segment [sequenceNumber] (duration [durationSec]) was published
+ * with [expectedPartCount] contiguous non-preload `#EXT-X-PART` entries (`0..expectedPartCount-1`)
+ * matching [durationSec].
+ */
+data class HlsPublishedSegmentPartSpec(
+    val sequenceNumber: Long,
+    val durationSec: Double,
+    val expectedPartCount: Int
+)
+
+/**
  * Snapshot of cached HLS variant format and `#EXT-X-MAP` initialization segment from the active
  * playback HLS tap hub.
  */
@@ -64,7 +76,8 @@ class HlsTapBootstrap(
     val initMapCacheKey: String?,
     val initMapUrl: String?,
     val initMapByteRange: HlsTapByteRange?,
-    val initMapBytes: ByteArray?
+    val initMapBytes: ByteArray?,
+    val publishedSegmentPartSpecs: List<HlsPublishedSegmentPartSpec> = emptyList()
 )
 
 /**
@@ -113,6 +126,16 @@ interface HlsStreamTapListener {
     )
 
     fun onMediaSegment(segment: HlsTappedSegment)
+
+    /**
+     * Notifies the attached listener of authoritative LL-HLS `#EXTINF` segment part-coverage specs
+     * observed in a Media playlist so staged `#EXT-X-PART` fragments can only be treated as
+     * complete when provably matching the published `#EXTINF` manifest.
+     */
+    fun onPublishedSegmentPartSpecs(
+        sourceGeneration: Long,
+        specs: List<HlsPublishedSegmentPartSpec>
+    ) {}
 
     /**
      * Notifies the attached listener when a complete media segment could not be teed
