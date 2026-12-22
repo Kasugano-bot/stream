@@ -185,8 +185,11 @@ class DouyinExtractor internal constructor(
 
     override suspend fun getPopularRooms(page: Int): Result<List<LiveRoom>> = runCatchingCancellable {
         val safePage = page.coerceAtLeast(1)
+        var primarySucceeded = false
         val primaryRooms = try {
-            fetchPartitionRooms(partitionId = "720", partitionType = "1", page = safePage)
+            val fetched = fetchPartitionRooms(partitionId = "720", partitionType = "1", page = safePage)
+            primarySucceeded = true
+            fetched
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: Throwable) {
@@ -199,7 +202,13 @@ class DouyinExtractor internal constructor(
         }
 
         // Fast popular fallback on page 1: /webcast/feed/
-        fetchFeedFallbackRooms()
+        try {
+            fetchFeedFallbackRooms()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (fallbackErr: Throwable) {
+            if (primarySucceeded) emptyList() else throw fallbackErr
+        }
     }
 
     override suspend fun getCategoryRooms(
@@ -301,6 +310,9 @@ class DouyinExtractor internal constructor(
     // 3. Search Live Rooms (Direct ID / Share Link Shortcut + www.douyin.com Search)
     // =========================================================================
 
+    override fun supportsSearchPage(keyword: String, page: Int): Boolean =
+        page <= 1 || !isDirectRoomQuery(keyword)
+
     override suspend fun searchRooms(
         keyword: String,
         page: Int
@@ -400,7 +412,7 @@ class DouyinExtractor internal constructor(
             )
         }
         if (snapshot.tiers.isEmpty()) {
-            throw IllegalStateException("主播当前未开播 (${snapshot.room.streamerName.ifBlank { snapshot.room.roomId }})")
+            throw IOException("抖音直播流暂不可用，请重试 (${snapshot.room.streamerName.ifBlank { snapshot.room.roomId }})")
         }
 
         val qualities = snapshot.tiers.map { it.quality }
@@ -409,7 +421,7 @@ class DouyinExtractor internal constructor(
 
         val tierCandidates = selectedTier.candidates
         if (tierCandidates.isEmpty()) {
-            throw IllegalStateException("当前画质暂无可用播放线路 (${selectedTier.quality.name})")
+            throw IOException("当前画质暂无可用播放线路 (${selectedTier.quality.name})")
         }
 
         val lines = tierCandidates.map { it.line }
@@ -493,19 +505,21 @@ class DouyinExtractor internal constructor(
             }
 
             val storedAt = clockMs()
-            synchronized(snapshotCache) {
-                evictExpiredSnapshotsLocked(storedAt)
-                val entry = CachedRoomSnapshot(fresh, storedAt, cookieHash)
-                snapshotCache[target.cacheKey] = entry
-                if (fresh.room.roomId.isNotEmpty()) {
-                    snapshotCache["web:${fresh.room.roomId}"] = entry
-                }
-                if (fresh.room.realRoomId.isNotEmpty()) {
-                    snapshotCache["reflow:${fresh.room.realRoomId}:"] = entry
-                }
-                while (snapshotCache.size > MAX_CACHED_SNAPSHOTS) {
-                    val eldest = snapshotCache.keys.firstOrNull() ?: break
-                    snapshotCache.remove(eldest)
+            if (fresh.room.status != LiveStatus.LIVE || fresh.tiers.isNotEmpty()) {
+                synchronized(snapshotCache) {
+                    evictExpiredSnapshotsLocked(storedAt)
+                    val entry = CachedRoomSnapshot(fresh, storedAt, cookieHash)
+                    snapshotCache[target.cacheKey] = entry
+                    if (fresh.room.roomId.isNotEmpty()) {
+                        snapshotCache["web:${fresh.room.roomId}"] = entry
+                    }
+                    if (fresh.room.realRoomId.isNotEmpty()) {
+                        snapshotCache["reflow:${fresh.room.realRoomId}:"] = entry
+                    }
+                    while (snapshotCache.size > MAX_CACHED_SNAPSHOTS) {
+                        val eldest = snapshotCache.keys.firstOrNull() ?: break
+                        snapshotCache.remove(eldest)
+                    }
                 }
             }
             fresh
@@ -684,6 +698,14 @@ class DouyinExtractor internal constructor(
         }
 
         val root = enterJson ?: throw IOException("获取抖音直播间详情失败 ($webRid)")
+        val rootStatusCode = parseJsonInt(root["status_code"], 0)
+        if (rootStatusCode != 0) {
+            val statusMsg = firstNonBlank(
+                parseJsonString(root["status_msg"]),
+                parseJsonString((root["data"] as? JsonObject)?.get("prompts"))
+            )
+            throw IOException(statusMsg.ifBlank { "抖音直播间接口返回错误 (status_code=$rootStatusCode)" })
+        }
         val dataObj = root["data"] as? JsonObject
             ?: throw IOException("抖音直播间接口缺少 data 字段 ($webRid)")
 
@@ -718,7 +740,9 @@ class DouyinExtractor internal constructor(
                 explicitWebRid = webRid
             )
             // If room is marked LIVE on web/enter yet stream tiers were withheld, try H5 Reflow fallback
-            if (parsed.room.status == LiveStatus.LIVE && parsed.tiers.isEmpty() && secUid.isNotEmpty()) {
+            val hasReflowLookupKey = secUid.isNotEmpty() ||
+                (parsed.room.realRoomId.length > 16 && parsed.room.realRoomId.all(Char::isDigit))
+            if (parsed.room.status == LiveStatus.LIVE && parsed.tiers.isEmpty() && hasReflowLookupKey) {
                 val reflowRoomId = parsed.room.realRoomId.takeIf { it.length > 16 } ?: "2"
                 val reflowSnap = runCatchingCancellable {
                     fetchReflowSnapshot(roomId = reflowRoomId, secUid = secUid, fallbackWebRid = webRid)
@@ -813,6 +837,14 @@ class DouyinExtractor internal constructor(
             throw IOException("抖音 H5 Reflow 接口返回空响应 ($effectiveRoomId)")
         }
         val root = jsonParser.parseToJsonElement(body).jsonObject
+        val reflowStatusCode = parseJsonInt(root["status_code"], 0)
+        if (reflowStatusCode != 0) {
+            val statusMsg = firstNonBlank(
+                parseJsonString(root["status_msg"]),
+                parseJsonString((root["data"] as? JsonObject)?.get("prompts"))
+            )
+            throw IOException(statusMsg.ifBlank { "抖音 H5 Reflow 接口返回错误 (status_code=$reflowStatusCode)" })
+        }
         val dataObj = root["data"] as? JsonObject
             ?: throw IOException("抖音 H5 Reflow 响应缺少 data 字段 ($effectiveRoomId)")
         val roomObj = dataObj["room"] as? JsonObject
@@ -1422,8 +1454,7 @@ class DouyinExtractor internal constructor(
             } else {
                 emptyList()
             }
-            val isLive = (statusInt == 2) && (finishTime <= 0L) &&
-                (streamUrlObj == null || tiers.isNotEmpty())
+            val isLive = (statusInt == 2) && (finishTime <= 0L)
 
             val streamerName = firstNonBlank(
                 parseJsonString(ownerObj?.get("nickname")),

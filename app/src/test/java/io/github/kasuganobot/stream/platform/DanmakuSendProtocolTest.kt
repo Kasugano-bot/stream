@@ -21,7 +21,12 @@ import io.github.kasuganobot.stream.platform.twitch.TwitchExtractor
 import io.github.kasuganobot.stream.player.FlvDemuxer
 import io.github.kasuganobot.stream.player.SeamlessFlvRenewalDataSource
 import io.github.kasuganobot.stream.ui.screens.isPlatformReadyForDanmakuSend
+import java.io.EOFException
 import java.io.IOException
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -1054,6 +1059,212 @@ class DanmakuSendProtocolTest {
             assertTrue("Expected Success for send B, got $resultB", resultB is DanmakuSendResult.Success)
             assertEquals("fresh_B", (resultB as DanmakuSendResult.Success).serverMessageId)
 
+            sender.close()
+        }
+
+    @Test
+    fun huyaHttpSendReturnsDeliveryUncertainWithoutRetryingBackupOnPostSendErrorsAndRetriesOnlyOnPreSendConnectFailure() =
+        runBlocking {
+            val authStore = FakeAuthStore(
+                mapOf(Platform.HUYA to "yyuid=88888; guid=0123456789abcdef; udb_biztoken=valid_tok")
+            )
+            val room = LiveRoom(
+                platform = Platform.HUYA,
+                roomId = "660000",
+                realRoomId = "660000",
+                title = "虎牙HTTP防重发测试",
+                coverUrl = "",
+                streamerName = "主播",
+                extraData = mapOf("lChannelId" to "23456789", "lSubChannelId" to "23456789")
+            )
+
+            val okRspStruct = HuyaTarsCodec.buildStructPayload(0) { r ->
+                r.writeInt(0, 0)
+                r.writeString(1, "")
+            }
+            val okRspPacket = HuyaTarsCodec.encodeTup3Request(
+                servantName = "liveui",
+                funcName = "sendMessage",
+                attributes = mapOf("tRsp" to okRspStruct),
+                requestId = 1
+            )
+
+            // 1) Post-send failures on endpoint 1 (SocketTimeoutException, EOFException, corrupt response decode)
+            //    must return DeliveryUncertain and MUST NOT send any request to backup endpoint 2!
+            for (failureMode in listOf("read_timeout", "eof", "corrupt_body")) {
+                val primaryHits = AtomicInteger(0)
+                val backupHits = AtomicInteger(0)
+                val client = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val req = chain.request()
+                        if (req.url.host == "wup.huya.com") {
+                            primaryHits.incrementAndGet()
+                            when (failureMode) {
+                                "read_timeout" -> throw SocketTimeoutException("Read timed out")
+                                "eof" -> throw EOFException("Unexpected EOF")
+                                "corrupt_body" -> Response.Builder()
+                                    .request(req)
+                                    .protocol(Protocol.HTTP_1_1)
+                                    .code(200)
+                                    .message("OK")
+                                    .body(byteArrayOf(0x01, 0x02).toResponseBody("application/octet-stream".toMediaType()))
+                                    .build()
+                                else -> error("Unknown mode")
+                            }
+                        } else {
+                            backupHits.incrementAndGet()
+                            Response.Builder()
+                                .request(req)
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(200)
+                                .message("OK")
+                                .body(okRspPacket.toResponseBody("application/octet-stream".toMediaType()))
+                                .build()
+                        }
+                    })
+                    .build()
+
+                val extractor = HuyaExtractor(authStore = authStore, httpClient = client)
+                val res = extractor.sendDanmaku(room, "防重复发送-$failureMode")
+                assertTrue(
+                    "Expected DeliveryUncertain for $failureMode, got $res",
+                    res is DanmakuSendResult.DeliveryUncertain
+                )
+                assertEquals("Primary endpoint must be called once ($failureMode)", 1, primaryHits.get())
+                assertEquals("Backup endpoint must receive ZERO requests on $failureMode", 0, backupHits.get())
+            }
+
+            // 2) Pre-send ConnectException / UnknownHostException on endpoint 1 MUST retry endpoint 2 and succeed!
+            for (preSendEx in listOf(
+                ConnectException("Connection refused"),
+                UnknownHostException("wup.huya.com")
+            )) {
+                val primaryHits = AtomicInteger(0)
+                val backupHits = AtomicInteger(0)
+                val client = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val req = chain.request()
+                        if (req.url.host == "wup.huya.com") {
+                            primaryHits.incrementAndGet()
+                            throw preSendEx
+                        } else {
+                            backupHits.incrementAndGet()
+                            Response.Builder()
+                                .request(req)
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(200)
+                                .message("OK")
+                                .body(okRspPacket.toResponseBody("application/octet-stream".toMediaType()))
+                                .build()
+                        }
+                    })
+                    .build()
+
+                val extractor = HuyaExtractor(authStore = authStore, httpClient = client)
+                val res = extractor.sendDanmaku(room, "预发送失败重试")
+                assertTrue("Expected Success via backup endpoint on ${preSendEx::class.simpleName}, got $res", res is DanmakuSendResult.Success)
+                assertEquals(1, primaryHits.get())
+                assertEquals(1, backupHits.get())
+            }
+        }
+
+    @Test
+    fun douyuDanmakuSenderClosesOpenedWsSessionCleanlyWhenCancelledWhileAwaitingLoginRes() =
+        runBlocking {
+            val validCookie =
+                "acf_uid=123456; acf_username=auto_abc; acf_ltkid=998877; acf_stk=stk_xyz; acf_biz=1; dy_did=fedcba0987654321"
+
+            val loginReqSent = CompletableDeferred<Unit>()
+            val firstWsCloseReason = CompletableDeferred<String?>()
+            val sessionCounter = AtomicInteger(0)
+
+            val wsClient = object : OkHttpClient() {
+                override fun newWebSocket(request: Request, listener: WebSocketListener): WebSocket {
+                    val sessionId = sessionCounter.incrementAndGet()
+                    lateinit var fakeWs: WebSocket
+                    fakeWs = object : WebSocket {
+                        override fun request(): Request = request
+                        override fun queueSize(): Long = 0L
+                        override fun send(text: String): Boolean = true
+                        override fun send(bytes: ByteString): Boolean {
+                            val packets = DouyuSttCodec.decodeAllPackets(bytes.toByteArray())
+                            if (packets.any { it.contains("type@=loginreq") }) {
+                                if (sessionId == 1) {
+                                    // Stall before loginres so caller cancels while awaiting loginres
+                                    loginReqSent.complete(Unit)
+                                } else {
+                                    listener.onMessage(
+                                        fakeWs,
+                                        DouyuSttCodec.encodePacket(
+                                            "type@=loginres/userid@=123456/",
+                                            DouyuSttCodec.SERVER_MSG_TYPE
+                                        ).toByteString()
+                                    )
+                                }
+                            } else if (packets.any { it.contains("type@=chatmessage") } && sessionId == 2) {
+                                listener.onMessage(
+                                    fakeWs,
+                                    DouyuSttCodec.encodePacket(
+                                        "type@=chatres/res@=0/cid@=after_cancel_ok/",
+                                        DouyuSttCodec.SERVER_MSG_TYPE
+                                    ).toByteString()
+                                )
+                            }
+                            return true
+                        }
+                        override fun close(code: Int, reason: String?): Boolean {
+                            if (sessionId == 1) firstWsCloseReason.complete(reason)
+                            return true
+                        }
+                        override fun cancel() {
+                            if (sessionId == 1) firstWsCloseReason.complete("cancel")
+                        }
+                    }
+                    val resp = Response.Builder()
+                        .request(request)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(101)
+                        .message("Switching Protocols")
+                        .body(ByteArray(0).toResponseBody(null))
+                        .build()
+                    listener.onOpen(fakeWs, resp)
+                    return fakeWs
+                }
+            }
+
+            val sender = DouyuDanmakuSender(
+                httpClient = wsClient,
+                gatewayBaseUrl = "",
+                fallbackWsUrl = "wss://wsproxy.douyu.com:6671"
+            )
+
+            var caughtCancel = false
+            val job = launch(Dispatchers.Default) {
+                try {
+                    sender.send("9999", "登录取消测试", validCookie, "fallback_did")
+                } catch (ce: CancellationException) {
+                    caughtCancel = true
+                    throw ce
+                }
+            }
+
+            withTimeout(2_000L) { loginReqSent.await() }
+            job.cancel()
+            job.join()
+
+            assertTrue("Caller cancellation during loginres must propagate CancellationException", caughtCancel)
+            assertEquals(
+                "Cancelled loginres session must be closed immediately by identity",
+                "login_cancelled",
+                withTimeout(2_000L) { firstWsCloseReason.await() }
+            )
+
+            // Subsequent send opens a fresh session 2 cleanly
+            val nextRes = withTimeout(2_000L) {
+                sender.send("9999", "重连发送测试", validCookie, "fallback_did")
+            }
+            assertTrue("Expected Success on fresh session 2, got $nextRes", nextRes is DanmakuSendResult.Success)
+            assertEquals(2, sessionCounter.get())
             sender.close()
         }
 }

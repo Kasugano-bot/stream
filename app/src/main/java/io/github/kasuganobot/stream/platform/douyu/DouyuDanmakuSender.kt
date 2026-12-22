@@ -384,8 +384,13 @@ internal class DouyuDanmakuSender(
             }
         }
 
-        val loginOutcome = withTimeoutOrNull(HANDSHAKE_TIMEOUT_MS) {
-            loginDeferred.await()
+        val loginOutcome = try {
+            withTimeoutOrNull(HANDSHAKE_TIMEOUT_MS) {
+                loginDeferred.await()
+            }
+        } catch (ce: CancellationException) {
+            closeSessionIfCurrent(newSession, "login_cancelled")
+            throw ce
         } ?: run {
             closeSessionIfCurrent(newSession, "handshake_timeout")
             return SessionResult.Error(DanmakuSendResult.NetworkError("斗鱼发言鉴权握手超时"))

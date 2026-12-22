@@ -10,6 +10,7 @@ import io.github.kasuganobot.stream.core.model.StreamFormat
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import io.github.kasuganobot.stream.core.platform.LivePlatformExtractor
 import io.github.kasuganobot.stream.core.platform.QrLoginCapable
+import io.github.kasuganobot.stream.core.platform.RoomUnavailableException
 import java.io.IOException
 import java.util.Collections
 import java.util.concurrent.CopyOnWriteArrayList
@@ -913,6 +914,101 @@ class KickUnitTest {
                 .build()
             val okExtractor = KickExtractor(httpClient = okClient)
             assertTrue(okExtractor.getPopularRooms(2).getOrThrow().isEmpty())
+        }
+
+    @Test
+    fun `channel endpoint HTTP 200 business error is not cached and throws IOException instead of OFFLINE`() =
+        runBlocking {
+            val channelCalls = AtomicInteger(0)
+            var returnErrorEnvelope = true
+
+            val mockClient = OkHttpClient.Builder()
+                .addInterceptor(Interceptor { chain ->
+                    val req = chain.request()
+                    when (req.url.encodedPath) {
+                        "/api/v2/channels/flakykick" -> {
+                            channelCalls.incrementAndGet()
+                            if (returnErrorEnvelope) {
+                                jsonResponse(req, """{"status": 503, "error": "busy", "message": "try again"}""", code = 200)
+                            } else {
+                                jsonResponse(
+                                    req,
+                                    """
+                                    {
+                                      "id": 77711,
+                                      "slug": "flakykick",
+                                      "playback_url": "https://example.live-video.net/master.m3u8",
+                                      "livestream": { "id": 11, "is_live": true, "session_title": "Recovered Live" }
+                                    }
+                                    """.trimIndent()
+                                )
+                            }
+                        }
+                        "/api/v2/channels/no_identity_kick" -> {
+                            jsonResponse(req, """{"message": "temporarily unavailable"}""", code = 200)
+                        }
+                        else -> jsonResponse(req, "{}", code = 404)
+                    }
+                })
+                .build()
+
+            val extractor = KickExtractor(httpClient = mockClient, clockMs = { 1_800_000_000_000L })
+
+            // 1) HTTP 200 error envelope must throw IOException (NOT RoomUnavailableException(OFFLINE))
+            val streamErr = extractor.resolvePlayableStream("flakykick")
+            assertTrue(streamErr.isFailure)
+            assertFalse(
+                "Error envelope must NOT be misclassified as RoomUnavailableException(OFFLINE)",
+                streamErr.exceptionOrNull() is RoomUnavailableException
+            )
+            assertTrue("Expected IOException, got ${streamErr.exceptionOrNull()}", streamErr.exceptionOrNull() is IOException)
+
+            val detailErr = extractor.getRoomDetail("flakykick")
+            assertTrue(detailErr.exceptionOrNull() is IOException)
+            assertEquals("Error envelope must NOT be cached in channelJsonCache", 2, channelCalls.get())
+
+            // 2) Next call after transient error recovers hits network immediately (not poisoned cache)
+            returnErrorEnvelope = false
+            val recoveredDetail = extractor.getRoomDetail("flakykick").getOrThrow()
+            assertEquals(3, channelCalls.get())
+            assertEquals(LiveStatus.LIVE, recoveredDetail.status)
+            assertEquals("Recovered Live", recoveredDetail.title)
+
+            // 3) Envelope lacking channel identity fields (id/slug/user/livestream) is also rejected as IOException
+            val missingIdErr = extractor.resolvePlayableStream("no_identity_kick")
+            assertFalse(missingIdErr.exceptionOrNull() is RoomUnavailableException)
+            assertTrue(missingIdErr.exceptionOrNull() is IOException)
+        }
+
+    @Test
+    fun `getPopularRooms recognizes top-level empty array and livestreams empty array on page 1 and page 2 even when fallback fails`() =
+        runBlocking {
+            for (emptyPayload in listOf("[]", """{"livestreams": []}""")) {
+                val fallbackHits = AtomicInteger(0)
+                val client = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val req = chain.request()
+                        if (req.url.host == "web.kick.com") {
+                            jsonResponse(req, emptyPayload, code = 200)
+                        } else {
+                            fallbackHits.incrementAndGet()
+                            jsonResponse(req, """{"status": 503, "error": "down"}""", code = 503)
+                        }
+                    })
+                    .build()
+
+                val extractor = KickExtractor(httpClient = client)
+                assertTrue(
+                    "Page 2 valid empty '$emptyPayload' must succeed without falling back to broken endpoint",
+                    extractor.getPopularRooms(2).getOrThrow().isEmpty()
+                )
+                assertEquals(0, fallbackHits.get())
+
+                assertTrue(
+                    "Page 1 valid empty '$emptyPayload' must preserve empty success when fallback fails",
+                    extractor.getPopularRooms(1).getOrThrow().isEmpty()
+                )
+            }
         }
 
     // =========================================================================

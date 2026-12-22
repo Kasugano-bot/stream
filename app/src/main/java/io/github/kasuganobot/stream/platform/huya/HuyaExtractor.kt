@@ -206,9 +206,12 @@ class HuyaExtractor internal constructor(
             .build()
             .toString()
 
+        var primarySucceeded = false
         val primaryRooms = try {
             val body = httpGetText(primaryUrl, userAgent = NetworkClientFactory.DESKTOP_CHROME_UA)
-            parseLiveListByPageJson(body, fallbackAreaName = category.name)
+            val fetched = parseLiveListByPageJson(body, fallbackAreaName = category.name)
+            primarySucceeded = true
+            fetched
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Throwable) {
@@ -220,14 +223,20 @@ class HuyaExtractor internal constructor(
         }
 
         // Fallback to live.huya.com/liveHttpUI/getLiveList
-        val fallbackUrl = URL_LIVE_HTTP_UI_LIST.toHttpUrl().newBuilder()
-            .addQueryParameter("iGid", gid)
-            .addQueryParameter("iPageNo", safePage.toString())
-            .addQueryParameter("iPageSize", "30")
-            .build()
-            .toString()
-        val fallbackBody = httpGetText(fallbackUrl, userAgent = NetworkClientFactory.DESKTOP_CHROME_UA)
-        parseLiveHttpUiListJson(fallbackBody, fallbackAreaName = category.name)
+        try {
+            val fallbackUrl = URL_LIVE_HTTP_UI_LIST.toHttpUrl().newBuilder()
+                .addQueryParameter("iGid", gid)
+                .addQueryParameter("iPageNo", safePage.toString())
+                .addQueryParameter("iPageSize", "30")
+                .build()
+                .toString()
+            val fallbackBody = httpGetText(fallbackUrl, userAgent = NetworkClientFactory.DESKTOP_CHROME_UA)
+            parseLiveHttpUiListJson(fallbackBody, fallbackAreaName = category.name)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (fallbackErr: Throwable) {
+            if (primarySucceeded) emptyList() else throw fallbackErr
+        }
     }
 
     override suspend fun searchRooms(

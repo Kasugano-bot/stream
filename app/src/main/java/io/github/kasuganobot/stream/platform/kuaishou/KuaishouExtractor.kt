@@ -387,6 +387,9 @@ class KuaishouExtractor internal constructor(
         rooms
     }
 
+    override fun supportsSearchPage(keyword: String, page: Int): Boolean =
+        page <= 1 || extractDirectKuaishouTargetOrNull(keyword) == null
+
     override suspend fun searchRooms(
         keyword: String,
         page: Int
@@ -1584,29 +1587,24 @@ class KuaishouExtractor internal constructor(
         dataObj: JsonObject,
         defaultMessage: String
     ) {
-        val result = dataObj.intOrNull("result") ?: root.intOrNull("result")
-        if (result != null && result != 1) {
-            val errMsg = dataObj.stringOrEmpty("error_msg")
-                .ifBlank { dataObj.stringOrEmpty("message") }
-                .ifBlank { root.stringOrEmpty("error_msg") }
-                .ifBlank { root.stringOrEmpty("message") }
-            throw IOException(errMsg.ifBlank { "$defaultMessage (result=$result)" })
-        }
-        val code = dataObj.intOrNull("code") ?: root.intOrNull("code")
-        if (code != null && code != 0 && code != 200) {
-            val errMsg = dataObj.stringOrEmpty("error_msg")
-                .ifBlank { dataObj.stringOrEmpty("message") }
-                .ifBlank { root.stringOrEmpty("error_msg") }
-                .ifBlank { root.stringOrEmpty("message") }
-            throw IOException(errMsg.ifBlank { "$defaultMessage (code=$code)" })
-        }
-        val status = dataObj.intOrNull("status") ?: root.intOrNull("status")
-        if (status != null && status != 0 && status !in 200..299) {
-            val errMsg = dataObj.stringOrEmpty("error_msg")
-                .ifBlank { dataObj.stringOrEmpty("message") }
-                .ifBlank { root.stringOrEmpty("error_msg") }
-                .ifBlank { root.stringOrEmpty("message") }
-            throw IOException(errMsg.ifBlank { "$defaultMessage (status=$status)" })
+        val errMsg = dataObj.stringOrEmpty("error_msg")
+            .ifBlank { dataObj.stringOrEmpty("message") }
+            .ifBlank { root.stringOrEmpty("error_msg") }
+            .ifBlank { root.stringOrEmpty("message") }
+        val targets = if (dataObj === root) listOf(root) else listOf(root, dataObj)
+        for (obj in targets) {
+            val result = obj.intOrNull("result")
+            if (result != null && result != 1) {
+                throw IOException(errMsg.ifBlank { "$defaultMessage (result=$result)" })
+            }
+            val code = obj.intOrNull("code")
+            if (code != null && code != 0 && code != 200) {
+                throw IOException(errMsg.ifBlank { "$defaultMessage (code=$code)" })
+            }
+            val status = obj.intOrNull("status")
+            if (status != null && status != 0 && status !in 200..299) {
+                throw IOException(errMsg.ifBlank { "$defaultMessage (status=$status)" })
+            }
         }
     }
 
@@ -1619,23 +1617,28 @@ class KuaishouExtractor internal constructor(
             ?: throw IOException("快手主播搜索响应格式无效")
         val dataObj = root.objectOrNull("data") ?: root
 
-        val result = dataObj.intOrNull("result") ?: root.intOrNull("result") ?: 1
-        if (result == 2) {
-            throw IOException(dataObj.stringOrEmpty("error_msg").ifBlank { "快手搜索请求过快，请稍后重试" })
-        }
-        if (result == 10) {
-            throw IOException(dataObj.stringOrEmpty("error_msg").ifBlank { "快手搜索服务繁忙 (result=10)" })
-        }
-        if (result != 1) {
-            throw IOException(dataObj.stringOrEmpty("error_msg").ifBlank { "快手搜索失败 (result=$result)" })
-        }
-        val code = dataObj.intOrNull("code") ?: root.intOrNull("code")
-        if (code != null && code != 0 && code != 200) {
-            throw IOException(dataObj.stringOrEmpty("message").ifBlank { "快手搜索失败 (code=$code)" })
-        }
-        val status = dataObj.intOrNull("status") ?: root.intOrNull("status")
-        if (status != null && status != 0 && status !in 200..299) {
-            throw IOException(dataObj.stringOrEmpty("message").ifBlank { "快手搜索失败 (status=$status)" })
+        val searchErrMsg = dataObj.stringOrEmpty("error_msg")
+            .ifBlank { dataObj.stringOrEmpty("message") }
+            .ifBlank { root.stringOrEmpty("error_msg") }
+            .ifBlank { root.stringOrEmpty("message") }
+        val targets = if (dataObj === root) listOf(root) else listOf(root, dataObj)
+        for (obj in targets) {
+            val result = obj.intOrNull("result")
+            if (result != null && result != 1) {
+                when (result) {
+                    2 -> throw IOException(searchErrMsg.ifBlank { "快手搜索请求过快，请稍后重试" })
+                    10 -> throw IOException(searchErrMsg.ifBlank { "快手搜索服务繁忙 (result=10)" })
+                    else -> throw IOException(searchErrMsg.ifBlank { "快手搜索失败 (result=$result)" })
+                }
+            }
+            val code = obj.intOrNull("code")
+            if (code != null && code != 0 && code != 200) {
+                throw IOException(searchErrMsg.ifBlank { "快手搜索失败 (code=$code)" })
+            }
+            val status = obj.intOrNull("status")
+            if (status != null && status != 0 && status !in 200..299) {
+                throw IOException(searchErrMsg.ifBlank { "快手搜索失败 (status=$status)" })
+            }
         }
 
         val nextUssid = dataObj.stringOrEmpty("ussid").trim()
@@ -1727,8 +1730,12 @@ class KuaishouExtractor internal constructor(
         val root = KuaishouInitialStateParser.lenientJson.parseToJsonElement(rawBody) as? JsonObject
             ?: return emptyList()
         val dataObj = root.objectOrNull("data") ?: root
-        val result = dataObj.intOrNull("result") ?: -1
-        if (result != 1) return emptyList()
+        val outerResult = root.intOrNull("result")
+        val innerResult = dataObj.intOrNull("result")
+        if ((outerResult != null && outerResult != 1) || (innerResult != null && innerResult != 1)) {
+            return emptyList()
+        }
+        if (outerResult == null && innerResult == null) return emptyList()
 
         val nextUssid = dataObj.stringOrEmpty("ussid").trim()
         synchronized(paginationLock) {

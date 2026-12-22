@@ -920,4 +920,73 @@ class LivePlatformRegistryTest {
             val rooms = controlRegistry.getAggregatedPopularRooms(page = 1)
             assertEquals(listOf("healthy_channel"), rooms.map { it.roomId })
         }
+
+    @Test
+    fun `searchAllPlatforms page 2 with direct-ID query skips Kuaishou and Douyin shortcuts so other platforms failures are not masked`() =
+        runBlocking {
+            val kuaishouHits = AtomicInteger(0)
+            val douyinHits = AtomicInteger(0)
+            val realKuaishou = KuaishouExtractor(
+                httpClient = jsonHttpClient {
+                    kuaishouHits.incrementAndGet()
+                    """{"data":{"result":1,"list":[]}}"""
+                }
+            )
+            val realDouyin = DouyinExtractor(
+                httpClient = jsonHttpClient {
+                    douyinHits.incrementAndGet()
+                    """{"status_code":0,"data":[]}"""
+                }
+            )
+
+            // Direct-ID / direct-URL queries must NOT claim page 2 support
+            val kuaishouDirectUrl = "https://live.kuaishou.com/u/3x12345"
+            val douyinDirectRoomId = "954422906607"
+
+            assertTrue(realKuaishou.supportsSearchPage(kuaishouDirectUrl, 1))
+            assertFalse(realKuaishou.supportsSearchPage(kuaishouDirectUrl, 2))
+            assertTrue(realKuaishou.supportsSearchPage("王者荣耀", 2))
+
+            assertTrue(realDouyin.supportsSearchPage(douyinDirectRoomId, 1))
+            assertFalse(realDouyin.supportsSearchPage(douyinDirectRoomId, 2))
+            assertTrue(realDouyin.supportsSearchPage("王者荣耀", 2))
+
+            // 1) Kuaishou direct-URL query on page 2 with failing peer -> must throw IOException!
+            val ksRegistry = LivePlatformRegistry(
+                listOf(
+                    realKuaishou,
+                    FakePlatformExtractor(
+                        platform = Platform.BILIBILI,
+                        onSearchRooms = { _, _ -> Result.failure(IOException("Bilibili search down")) }
+                    )
+                )
+            )
+            var ksErr: Throwable? = null
+            try {
+                ksRegistry.searchAllPlatforms(keyword = kuaishouDirectUrl, page = 2)
+            } catch (t: Throwable) {
+                ksErr = t
+            }
+            assertTrue("Expected IOException when Kuaishou direct-ID query skips page 2 and Bilibili fails, got $ksErr", ksErr is IOException)
+            assertEquals("Kuaishou direct-ID page 2 must make 0 HTTP requests", 0, kuaishouHits.get())
+
+            // 2) Douyin direct-ID query on page 2 with failing peer -> must throw IOException!
+            val dyRegistry = LivePlatformRegistry(
+                listOf(
+                    realDouyin,
+                    FakePlatformExtractor(
+                        platform = Platform.BILIBILI,
+                        onSearchRooms = { _, _ -> Result.failure(IOException("Bilibili search down")) }
+                    )
+                )
+            )
+            var dyErr: Throwable? = null
+            try {
+                dyRegistry.searchAllPlatforms(keyword = douyinDirectRoomId, page = 2)
+            } catch (t: Throwable) {
+                dyErr = t
+            }
+            assertTrue("Expected IOException when Douyin direct-ID query skips page 2 and Bilibili fails, got $dyErr", dyErr is IOException)
+            assertEquals("Douyin direct-ID page 2 must make 0 HTTP requests", 0, douyinHits.get())
+        }
 }

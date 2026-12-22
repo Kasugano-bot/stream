@@ -10,9 +10,11 @@ import io.github.kasuganobot.stream.core.model.StreamFormat
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
@@ -51,6 +53,7 @@ import java.security.MessageDigest
 import java.util.Base64
 import java.util.Collections
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -1685,6 +1688,152 @@ class TwitchUnitTest {
             assertEquals(listOf("streamer_cat_4"), catPage4.map { it.roomId })
             assertEquals(listOf("cur_p2", "cur_p3"), observedCategoryCursors.toList())
         }
+
+    @Test
+    fun searchRooms_succeedsOnValidEmptyEdgesWhenGraphQlErrorOnlyTargetsUnusedSiblingField() = runBlocking {
+        var mode = "unused_cursor_error"
+        val client = OkHttpClient.Builder()
+            .addInterceptor(Interceptor { chain ->
+                val req = chain.request()
+                when (mode) {
+                    "unused_cursor_error" -> jsonResponse(
+                        req,
+                        """
+                        {
+                          "data": { "searchFor": { "channels": { "cursor": null, "edges": [] } } },
+                          "errors": [ { "message": "cursor unavailable", "path": ["searchFor", "channels", "cursor"] } ]
+                        }
+                        """.trimIndent()
+                    )
+                    "edge_item_error" -> jsonResponse(
+                        req,
+                        """
+                        {
+                          "data": { "searchFor": { "channels": { "edges": [ { "item": null } ] } } },
+                          "errors": [ { "message": "item lookup failed", "path": ["searchFor", "channels", "edges", 0, "item"] } ]
+                        }
+                        """.trimIndent()
+                    )
+                    "channels_container_error" -> jsonResponse(
+                        req,
+                        """
+                        {
+                          "data": { "searchFor": { "channels": { "edges": [] } } },
+                          "errors": [ { "message": "channels unavailable", "path": ["searchFor", "channels"] } ]
+                        }
+                        """.trimIndent()
+                    )
+                    else -> error("Unknown mode $mode")
+                }
+            })
+            .build()
+
+        val extractor = TwitchExtractor(httpClient = client)
+
+        // 1) Unused sibling error on ["searchFor", "channels", "cursor"] with valid empty edges -> succeeds!
+        val emptyOk = extractor.searchRooms("nonexistent_xyz", 1).getOrThrow()
+        assertTrue("Valid empty edges must succeed when error only targets unused cursor field", emptyOk.isEmpty())
+
+        // 2) Control: error on consumed descendant ["searchFor", "channels", "edges", 0, "item"] with 0 usable results -> fails!
+        mode = "edge_item_error"
+        assertTrue(extractor.searchRooms("nonexistent_xyz", 1).exceptionOrNull() is IOException)
+
+        // 3) Control: error on ancestor ["searchFor", "channels"] -> fails!
+        mode = "channels_container_error"
+        assertTrue(extractor.searchRooms("nonexistent_xyz", 1).exceptionOrNull() is IOException)
+    }
+
+    @Test
+    fun stalePage2FromPreviousGenerationCannotOverwriteRefreshedPage3CursorWithEndSentinel() = runBlocking {
+        fun streamPageJson(login: String, cursor: String, hasNextPage: Boolean): String = """
+            {
+              "data": {
+                "streams": {
+                  "pageInfo": { "hasNextPage": $hasNextPage },
+                  "edges": [
+                    {
+                      "cursor": "$cursor",
+                      "node": {
+                        "id": "id_$login",
+                        "title": "Stream $login",
+                        "type": "live",
+                        "viewersCount": 1000,
+                        "previewImageURL": "https://static-cdn.jtvnw.net/$login.jpg",
+                        "broadcaster": { "id": "b_$login", "login": "$login", "displayName": "$login", "profileImageURL": "" },
+                        "game": { "id": "1", "slug": "just-chatting", "name": "Just Chatting", "displayName": "Just Chatting" }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+        """.trimIndent()
+
+        val page1Calls = AtomicInteger(0)
+        val oldPage2Entered = CountDownLatch(1)
+        val releaseOldPage2 = CountDownLatch(1)
+        val page3AfterSeen = CompletableDeferred<String>()
+
+        val client = OkHttpClient.Builder()
+            .addInterceptor(Interceptor { chain ->
+                val req = chain.request()
+                val bodyObj = json.parseToJsonElement(readBody(req)).jsonObject
+                val afterElem = bodyObj["variables"]!!.jsonObject["after"]
+                val afterCursor = if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+
+                when (afterCursor) {
+                    null -> {
+                        val gen = page1Calls.incrementAndGet()
+                        if (gen == 1) {
+                            jsonResponse(req, streamPageJson("old_p1", "cur_p2_old", hasNextPage = true))
+                        } else {
+                            jsonResponse(req, streamPageJson("new_p1", "cur_p2_new", hasNextPage = true))
+                        }
+                    }
+                    "cur_p2_old" -> {
+                        oldPage2Entered.countDown()
+                        assertTrue("Timed out waiting to resume old Page 2", releaseOldPage2.await(5, TimeUnit.SECONDS))
+                        // Stale Page 2 finishes late claiming end of feed (hasNextPage = false)!
+                        jsonResponse(req, streamPageJson("old_p2", "cur_end_old", hasNextPage = false))
+                    }
+                    "cur_p2_new" -> {
+                        jsonResponse(req, streamPageJson("new_p2", "cur_p3_new", hasNextPage = true))
+                    }
+                    "cur_p3_new" -> {
+                        page3AfterSeen.complete(afterCursor)
+                        jsonResponse(req, streamPageJson("new_p3", "cur_p4_new", hasNextPage = true))
+                    }
+                    else -> error("Unexpected after cursor: $afterCursor")
+                }
+            })
+            .build()
+
+        val extractor = TwitchExtractor(httpClient = client)
+
+        // 1) Initial Page 1 (Gen 1) populates cur_p2_old
+        assertEquals(listOf("old_p1"), extractor.getPopularRooms(1).getOrThrow().map { it.roomId })
+
+        // 2) Start OLD Page 2 and pause it in flight
+        val oldPage2Deferred = async(Dispatchers.IO) { extractor.getPopularRooms(2) }
+        assertTrue("Old Page 2 never reached network", oldPage2Entered.await(3, TimeUnit.SECONDS))
+
+        // 3) Refresh Page 1 (Gen 2) and complete NEW Page 2 -> caches cur_p3_new for Page 3!
+        assertEquals(listOf("new_p1"), extractor.getPopularRooms(1).getOrThrow().map { it.roomId })
+        assertEquals(listOf("new_p2"), extractor.getPopularRooms(2).getOrThrow().map { it.roomId })
+        assertTrue("Page 3 must be supported after refreshed Page 2", extractor.supportsPopularPage(3))
+
+        // 4) Resume OLD Page 2 returning hasNextPage=false -> MUST NOT overwrite Page 3 cursor with END_SENTINEL!
+        releaseOldPage2.countDown()
+        assertEquals(listOf("old_p2"), withTimeout(3_000L) { oldPage2Deferred.await().getOrThrow() }.map { it.roomId })
+
+        assertTrue(
+            "Stale Page 2 from previous generation must NOT poison Page 3 with END_SENTINEL",
+            extractor.supportsPopularPage(3)
+        )
+        val page3 = extractor.getPopularRooms(3).getOrThrow()
+        assertEquals(listOf("new_p3"), page3.map { it.roomId })
+        assertEquals("cur_p3_new", withTimeout(2_000L) { page3AfterSeen.await() })
+    }
 
     // -------------------------------------------------------------------------
     // Local HTTP & RFC 6455 WebSocket Test Helpers

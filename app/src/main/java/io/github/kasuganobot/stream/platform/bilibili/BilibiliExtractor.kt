@@ -277,6 +277,7 @@ class BilibiliExtractor(
         )
         val root = executeWbiGetJson(URL_LIST_BY_AREA, params)
         val code = root.int("code", -1)
+        var primaryValidEmpty = false
         if (code == 0) {
             val list = root.obj("data")?.arr("list")
             if (list != null) {
@@ -284,11 +285,20 @@ class BilibiliExtractor(
                 if (rooms.isNotEmpty() || safePage > 1) {
                     return@runCatchingCancellable rooms
                 }
+                if (list.isEmpty()) {
+                    primaryValidEmpty = true
+                }
             }
         }
 
         // Graceful fallback to room/v3/area/getRoomList
-        fetchAreaRoomListFallback(parentId = "0", areaId = "0", page = safePage)
+        try {
+            fetchAreaRoomListFallback(parentId = "0", areaId = "0", page = safePage)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (fallbackErr: Throwable) {
+            if (primaryValidEmpty) emptyList() else throw fallbackErr
+        }
     }
 
     override suspend fun getCategories(): Result<List<LiveCategoryGroup>> = runCatchingCancellable {
