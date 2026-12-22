@@ -1795,7 +1795,13 @@ class LiveStreamRecorder private constructor(
                 // older sequences that are already provably complete or exceed the sliding window.
                 flushProvablyCompleteStagedPrefix(seqNum)
                 enforceStagedSequenceWindow(seqNum)
-                if (!tracker.shouldWritePartSegment(seqNum, partIdx, dedupKey)) return
+                if (!tracker.shouldWritePartSegment(
+                        parentSequenceNumber = seqNum,
+                        partIndex = partIdx,
+                        dedupKey = dedupKey,
+                        enforceMonotonicSequence = true
+                    )
+                ) return
                 val needsInit = !initKey.isNullOrEmpty() && initKey != tracker.writtenInitMapKey
                 if (needsInit) {
                     val cached = ensureInitMapCached(
@@ -1848,7 +1854,7 @@ class LiveStreamRecorder private constructor(
                 tracker.markPartSegmentWritten(null, partIdx, dedupKey)
                 session.clearRecoverableGapBySegmentKey(dedupKey)
             } else {
-                if (!tracker.shouldWriteFullSegment(seqNum, dedupKey, enforceMonotonicSequence = false)) {
+                if (!tracker.shouldWriteFullSegment(seqNum, dedupKey, enforceMonotonicSequence = true)) {
                     if (seqNum != null) {
                         tracker.discardStagedParts(seqNum)
                     }
