@@ -6355,6 +6355,326 @@ class TwitchUnitTest {
             }
         }
 
+    @Test
+    fun coldWalkStaleMissingGameConnectionSupersededByConcurrentCommitRetriesAndReachesTargetPage() =
+        runBlocking {
+            fun edgeJson(login: String, cursor: String): String = """
+                {
+                  "cursor": "$cursor",
+                  "node": {
+                    "id": "id_$login",
+                    "title": "Stream $login",
+                    "type": "live",
+                    "viewersCount": 3200,
+                    "previewImageURL": "https://static-cdn.jtvnw.net/$login.jpg",
+                    "broadcaster": { "id": "b_$login", "login": "$login", "displayName": "$login", "profileImageURL": "" },
+                    "game": { "id": "g_valorant", "slug": "valorant", "name": "VALORANT", "displayName": "VALORANT" }
+                  }
+                }
+            """.trimIndent()
+
+            fun categoryJson(slug: String, edgesBody: String, hasNextPage: Boolean): String =
+                """{"data":{"game":{"id":"g_$slug","slug":"$slug","displayName":"$slug","streams":{"pageInfo":{"hasNextPage":$hasNextPage},"edges":[$edgesBody]}}}}"""
+
+            val category = LiveCategory(
+                platform = Platform.TWITCH,
+                id = "valorant",
+                parentId = "twitch_top",
+                name = "VALORANT"
+            )
+
+            // 1) Exact Codex Round 15 #17 P2-5 Repro:
+            //    Pause getCategoryRooms(category, 3) ColdWalk Page 1 -> concurrent getCategoryRooms(category, 1)
+            //    commits valid cursor A -> release paused Page 1 returning error-free {"data":{"game":null}} ->
+            //    retry picks up committed cursor A -> walks Page 2 (B) -> returns Page 3 rooms (NOT Success([])).
+            run {
+                val walkP1Entered = CountDownLatch(1)
+                val releaseWalkP1 = CountDownLatch(1)
+                val p1Calls = AtomicInteger(0)
+                val trace = CopyOnWriteArrayList<String>()
+
+                val client = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val req = chain.request()
+                        val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                        val slug = (vars["slug"] as JsonPrimitive).content
+                        val afterElem = vars["after"]
+                        val afterCursor =
+                            if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                        trace.add(afterCursor ?: "<null>")
+                        when (afterCursor) {
+                            null -> {
+                                val callNo = p1Calls.incrementAndGet()
+                                if (callNo == 1) {
+                                    walkP1Entered.countDown()
+                                    assertTrue(releaseWalkP1.await(5, TimeUnit.SECONDS))
+                                    jsonResponse(req, """{"data":{"game":null}}""")
+                                } else {
+                                    jsonResponse(req, categoryJson(slug, edgeJson("cat_p1_fresh", "A"), hasNextPage = true))
+                                }
+                            }
+                            "A" -> jsonResponse(req, categoryJson(slug, edgeJson("cat_p2", "B"), hasNextPage = true))
+                            "B" -> jsonResponse(
+                                req,
+                                categoryJson(
+                                    slug,
+                                    "${edgeJson("cat_p2", "B_dup")},${edgeJson("cat_p3", "C")}",
+                                    hasNextPage = true
+                                )
+                            )
+                            else -> error("Unexpected cursor in P2-5 Page 1 missing-game repro: $afterCursor")
+                        }
+                    })
+                    .build()
+
+                val extractor = TwitchExtractor(httpClient = client)
+                val walkJob = async(Dispatchers.IO) { extractor.getCategoryRooms(category, 3) }
+                assertTrue("Walk Page 1 did not enter network", walkP1Entered.await(5, TimeUnit.SECONDS))
+
+                assertEquals(listOf("cat_p1_fresh"), extractor.getCategoryRooms(category, 1).getOrThrow().map { it.roomId })
+                releaseWalkP1.countDown()
+
+                assertEquals(
+                    "Superseded stale Page 1 data.game==null must retry via committed cursor A and return Page 3",
+                    listOf("cat_p3"),
+                    withTimeout(5_000L) { walkJob.await().getOrThrow() }.map { it.roomId }
+                )
+                assertEquals("Page 1 must only run twice (paused walk + concurrent commit); retry reuses cursor A", 2, p1Calls.get())
+                assertTrue("Retry must walk A -> B after concurrent Page 1 commit", trace.containsAll(listOf("A", "B")))
+            }
+
+            // 2) Intermediate Page 2 returning stale {"data":{"game":null}} during ColdWalk to Page 4
+            //    after concurrent Page 2 commits cursor B -> retries directly from cached B -> C -> Page 4!
+            run {
+                val walkP2Entered = CountDownLatch(1)
+                val releaseWalkP2 = CountDownLatch(1)
+                val p2Calls = AtomicInteger(0)
+                val trace = CopyOnWriteArrayList<String>()
+
+                val client = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val req = chain.request()
+                        val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                        val slug = (vars["slug"] as JsonPrimitive).content
+                        val afterElem = vars["after"]
+                        val afterCursor =
+                            if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                        trace.add(afterCursor ?: "<null>")
+                        when (afterCursor) {
+                            null -> jsonResponse(req, categoryJson(slug, edgeJson("cat_p1", "A"), hasNextPage = true))
+                            "A" -> {
+                                val callNo = p2Calls.incrementAndGet()
+                                if (callNo == 1) {
+                                    walkP2Entered.countDown()
+                                    assertTrue(releaseWalkP2.await(5, TimeUnit.SECONDS))
+                                    jsonResponse(req, """{"data":{"game":null}}""")
+                                } else {
+                                    jsonResponse(req, categoryJson(slug, edgeJson("cat_p2_fresh", "B"), hasNextPage = true))
+                                }
+                            }
+                            "B" -> jsonResponse(
+                                req,
+                                categoryJson(
+                                    slug,
+                                    "${edgeJson("cat_p2_fresh", "B_dup")},${edgeJson("cat_p3", "C")}",
+                                    hasNextPage = true
+                                )
+                            )
+                            "C" -> jsonResponse(
+                                req,
+                                categoryJson(
+                                    slug,
+                                    "${edgeJson("cat_p3", "C_dup")},${edgeJson("cat_p4", "D")}",
+                                    hasNextPage = true
+                                )
+                            )
+                            else -> error("Unexpected cursor in P2-5 Page 2 missing-game test: $afterCursor")
+                        }
+                    })
+                    .build()
+
+                val extractor = TwitchExtractor(httpClient = client)
+                assertEquals(listOf("cat_p1"), extractor.getCategoryRooms(category, 1).getOrThrow().map { it.roomId })
+
+                val walkJob = async(Dispatchers.IO) { extractor.getCategoryRooms(category, 4) }
+                assertTrue("Walk Page 2 did not enter network", walkP2Entered.await(5, TimeUnit.SECONDS))
+
+                assertEquals(listOf("cat_p2_fresh"), extractor.getCategoryRooms(category, 2).getOrThrow().map { it.roomId })
+                releaseWalkP2.countDown()
+
+                assertEquals(
+                    "Superseded stale Page 2 data.game==null must retry from cached cursor B and reach Page 4",
+                    listOf("cat_p4"),
+                    withTimeout(5_000L) { walkJob.await().getOrThrow() }.map { it.roomId }
+                )
+                assertEquals("Page 2 must only run twice (paused walk + concurrent commit); retry jumps to B -> C", 2, p2Calls.get())
+                assertTrue(trace.containsAll(listOf("B", "C")))
+            }
+
+            // 3) Cache eviction / instance replacement (clearMemoryCaches & LRU eviction, with and without
+            //    subsequent recreation) while ColdWalk Page 1 is paused returning {"data":{"game":null}}:
+            //    tracker == null || instanceId mismatch -> supersededByNewerRequest == true -> retries cleanly!
+            for (evictionMode in listOf("clearMemoryCaches", "lruEviction")) {
+                for (recreateWithNewInstance in listOf(false, true)) {
+                    val walkP1Entered = CountDownLatch(1)
+                    val releaseWalkP1 = CountDownLatch(1)
+                    val valorantP1Calls = AtomicInteger(0)
+
+                    val client = OkHttpClient.Builder()
+                        .addInterceptor(Interceptor { chain ->
+                            val req = chain.request()
+                            val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                            val slug = (vars["slug"] as JsonPrimitive).content
+                            val afterElem = vars["after"]
+                            val afterCursor =
+                                if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+
+                            if (slug != "valorant") {
+                                return@Interceptor jsonResponse(
+                                    req,
+                                    categoryJson(slug, edgeJson("${slug}_p1", "cur_${slug}_p2"), hasNextPage = true)
+                                )
+                            }
+
+                            when (afterCursor) {
+                                null -> {
+                                    val callNo = valorantP1Calls.incrementAndGet()
+                                    if (callNo == 1) {
+                                        walkP1Entered.countDown()
+                                        assertTrue(releaseWalkP1.await(5, TimeUnit.SECONDS))
+                                        jsonResponse(req, """{"data":{"game":null}}""")
+                                    } else {
+                                        jsonResponse(req, categoryJson(slug, edgeJson("cat_p1_reborn", "A"), hasNextPage = true))
+                                    }
+                                }
+                                "A" -> jsonResponse(req, categoryJson(slug, edgeJson("cat_p2", "B"), hasNextPage = true))
+                                "B" -> jsonResponse(req, categoryJson(slug, edgeJson("cat_p3", "C"), hasNextPage = true))
+                                else -> error("Unexpected cursor in eviction test ($evictionMode, recreate=$recreateWithNewInstance): $afterCursor")
+                            }
+                        })
+                        .build()
+
+                    val extractor = TwitchExtractor(httpClient = client)
+                    val walkJob = async(Dispatchers.IO) { extractor.getCategoryRooms(category, 3) }
+                    assertTrue(
+                        "Walk Page 1 did not enter network ($evictionMode, recreate=$recreateWithNewInstance)",
+                        walkP1Entered.await(5, TimeUnit.SECONDS)
+                    )
+
+                    if (evictionMode == "clearMemoryCaches") {
+                        extractor.clearMemoryCaches()
+                    } else {
+                        for (idx in 1..10) {
+                            val otherCat = LiveCategory(Platform.TWITCH, "other_cat_$idx", "twitch_top", "Other $idx")
+                            assertEquals(
+                                listOf("other_cat_${idx}_p1"),
+                                extractor.getCategoryRooms(otherCat, 1).getOrThrow().map { it.roomId }
+                            )
+                        }
+                    }
+
+                    if (recreateWithNewInstance) {
+                        assertEquals(
+                            listOf("cat_p1_reborn"),
+                            extractor.getCategoryRooms(category, 1).getOrThrow().map { it.roomId }
+                        )
+                    }
+
+                    releaseWalkP1.countDown()
+                    assertEquals(
+                        "Evicted/replaced cache instance returning data.game==null must retry and reach Page 3 ($evictionMode, recreate=$recreateWithNewInstance)",
+                        listOf("cat_p3"),
+                        withTimeout(5_000L) { walkJob.await().getOrThrow() }.map { it.roomId }
+                    )
+                    assertEquals(2, valorantP1Calls.get())
+                }
+            }
+
+            // 4) Control 1: Genuine {"data":{"game":null}} with NO concurrent request returns Success(emptyList())
+            //    in exactly 1 network call (no unnecessary retry) on both ColdWalk Page 1, ColdWalk Page 2, and Direct Page 1.
+            run {
+                val missingCalls = AtomicInteger(0)
+                val p2MissingCalls = AtomicInteger(0)
+                val client = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val req = chain.request()
+                        val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                        val slug = (vars["slug"] as JsonPrimitive).content
+                        val afterElem = vars["after"]
+                        val afterCursor =
+                            if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                        when (slug) {
+                            "nonexistent-slug" -> {
+                                missingCalls.incrementAndGet()
+                                jsonResponse(req, """{"data":{"game":null}}""")
+                            }
+                            "vanishing-page2-slug" -> when (afterCursor) {
+                                null -> jsonResponse(req, categoryJson(slug, edgeJson("p1_ok", "A"), hasNextPage = true))
+                                "A" -> {
+                                    p2MissingCalls.incrementAndGet()
+                                    jsonResponse(req, """{"data":{"game":null}}""")
+                                }
+                                else -> error("Unexpected cursor for vanishing-page2-slug: $afterCursor")
+                            }
+                            else -> error("Unexpected slug: $slug")
+                        }
+                    })
+                    .build()
+
+                val extractor = TwitchExtractor(httpClient = client)
+                val missingCat = category.copy(id = "nonexistent-slug", name = "Missing")
+                assertEquals(emptyList<String>(), extractor.getCategoryRooms(missingCat, 3).getOrThrow().map { it.roomId })
+                assertEquals("Genuine data.game==null ColdWalk must issue exactly 1 network call", 1, missingCalls.get())
+
+                assertEquals(emptyList<String>(), extractor.getCategoryRooms(missingCat, 1).getOrThrow().map { it.roomId })
+                assertEquals("Direct Page 1 genuine data.game==null must issue exactly 1 network call", 2, missingCalls.get())
+
+                val vanishingP2Cat = category.copy(id = "vanishing-page2-slug", name = "VanishingP2")
+                assertEquals(emptyList<String>(), extractor.getCategoryRooms(vanishingP2Cat, 4).getOrThrow().map { it.roomId })
+                assertEquals("Non-superseded Page 2 data.game==null during ColdWalk must issue exactly 1 Page 2 call", 1, p2MissingCalls.get())
+            }
+
+            // 5) Control 2: Concurrent Page 1 started and threw transient error (leaving latestPage1Seq > token.requestSeq)
+            //    while paused Page 1 returns genuine {"data":{"game":null}} -> retries once with fresh seq and returns Success(emptyList()).
+            run {
+                val walkP1Entered = CountDownLatch(1)
+                val releaseWalkP1 = CountDownLatch(1)
+                val p1Calls = AtomicInteger(0)
+
+                val client = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val req = chain.request()
+                        when (p1Calls.incrementAndGet()) {
+                            1 -> {
+                                walkP1Entered.countDown()
+                                assertTrue(releaseWalkP1.await(5, TimeUnit.SECONDS))
+                                jsonResponse(req, """{"data":{"game":null}}""")
+                            }
+                            2 -> jsonResponse(req, """{"error":"upstream 500"}""", code = 500)
+                            3 -> jsonResponse(req, """{"data":{"game":null}}""")
+                            else -> error("Unexpected retry count after fresh seq confirmed genuine data.game==null")
+                        }
+                    })
+                    .build()
+
+                val extractor = TwitchExtractor(httpClient = client)
+                val missingCat = category.copy(id = "missing-with-failed-peer", name = "MissingPeerFail")
+                val walkJob = async(Dispatchers.IO) { extractor.getCategoryRooms(missingCat, 3) }
+                assertTrue("Walk Page 1 did not enter network", walkP1Entered.await(5, TimeUnit.SECONDS))
+
+                val failedPeer = extractor.getCategoryRooms(missingCat, 1)
+                assertTrue("Concurrent Page 1 peer should fail with HTTP 500 IOException", failedPeer.exceptionOrNull() is IOException)
+                releaseWalkP1.countDown()
+
+                assertEquals(
+                    "After failed concurrent peer advanced latestPage1Seq, ColdWalk must retry once with fresh seq and return Success(emptyList())",
+                    emptyList<String>(),
+                    withTimeout(5_000L) { walkJob.await().getOrThrow() }.map { it.roomId }
+                )
+                assertEquals("Expected exactly 3 calls (paused walk + failed peer + single fresh-seq confirmation)", 3, p1Calls.get())
+            }
+        }
+
     // -------------------------------------------------------------------------
     // Local HTTP & RFC 6455 WebSocket Test Helpers
     // -------------------------------------------------------------------------
