@@ -2171,6 +2171,288 @@ class PlayerStreamTapTest {
         }
     }
 
+    @Test
+    fun `Round5 Finding5B TeeingHlsDataSource rejects HTTP 206 on range-less request and conflicting Content-Length on 206 byte-range`() {
+        val hub = HlsStreamTapHub()
+        val baseUrl = "https://cdn-r5-5b.example.com/live"
+        val playlist = """
+            #EXTM3U
+            #EXT-X-TARGETDURATION:1
+            #EXT-X-MEDIA-SEQUENCE:1
+            #EXTINF:1.0,
+            full.ts
+            #EXTINF:1.0,
+            #EXT-X-BYTERANGE:3@3
+            blob.ts
+        """.trimIndent()
+
+        var nextResponseCode = 200
+        var nextResponseHeaders: Map<String, List<String>> = emptyMap()
+        var nextBody: ByteArray = "BBB".toByteArray()
+
+        val fakeHttpFactory = DataSource.Factory {
+            object : HttpDataSource, ResolvedUrlProvider {
+                private var url: String = ""
+                private var data: ByteArray = ByteArray(0)
+                private var pos: Int = 0
+                private var code: Int = 200
+                private var headers: Map<String, List<String>> = emptyMap()
+
+                override val resolvedUrl: String get() = url
+                override fun addTransferListener(transferListener: TransferListener) = Unit
+                override fun getUri(): Uri? = null
+                override fun getResponseCode(): Int = code
+                override fun getResponseHeaders(): Map<String, List<String>> = headers
+                override fun setRequestProperty(name: String, value: String) = Unit
+                override fun clearRequestProperty(name: String) = Unit
+                override fun clearAllRequestProperties() = Unit
+
+                override fun open(dataSpec: DataSpec): Long {
+                    url = TeeingHlsDataSource.extractDataSpecUrl(dataSpec)
+                    pos = 0
+                    if (url.endsWith("index.m3u8")) {
+                        code = 200
+                        headers = mapOf("Content-Type" to listOf("application/vnd.apple.mpegurl"))
+                        data = playlist.toByteArray()
+                    } else {
+                        code = nextResponseCode
+                        headers = nextResponseHeaders
+                        data = nextBody
+                    }
+                    return data.size.toLong()
+                }
+
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    val rem = data.size - pos
+                    if (rem <= 0) return C.RESULT_END_OF_INPUT
+                    val n = minOf(length, rem)
+                    System.arraycopy(data, pos, buffer, offset, n)
+                    pos += n
+                    return n
+                }
+
+                override fun close() {
+                    data = ByteArray(0)
+                    pos = 0
+                }
+            }
+        }
+
+        val teeFactory = TeeingHlsDataSource.Factory(fakeHttpFactory, hub, sourceGeneration = 1L)
+        readFully(teeFactory.createDataSource(), buildTestDataSpec("$baseUrl/index.m3u8"))
+
+        val committed = ArrayList<HlsTappedSegment>()
+        val dropped = ArrayList<String>()
+        hub.attachListener(
+            object : HlsStreamTapListener by NoopHlsTapListener {
+                override fun onMediaSegment(segment: HlsTappedSegment) {
+                    committed.add(segment)
+                }
+
+                override fun onMediaSegmentDropped(sourceGeneration: Long, reason: String) {
+                    dropped.add(reason)
+                }
+            },
+            fallbackSourceGeneration = 1L
+        )
+
+        // 1. Range-less request receiving HTTP 206 -> MUST reject & notify onMediaSegmentDropped!
+        nextResponseCode = 206
+        nextResponseHeaders = mapOf("Content-Range" to listOf("bytes 0-2/9"))
+        nextBody = "PAR".toByteArray()
+        readFully(teeFactory.createDataSource(), buildTestDataSpec("$baseUrl/full.ts"))
+        assertEquals(0, committed.size)
+        assertEquals(1, dropped.size)
+
+        // 2. Byte-range HTTP 206 with valid Content-Range BUT conflicting Content-Length: 9 -> MUST reject!
+        nextResponseCode = 206
+        nextResponseHeaders = mapOf(
+            "Content-Range" to listOf("bytes 3-5/9"),
+            "Content-Length" to listOf("9")
+        )
+        nextBody = "BBB".toByteArray()
+        readFully(teeFactory.createDataSource(), buildTestDataSpec("$baseUrl/blob.ts", position = 3L, length = 3L))
+        assertEquals(0, committed.size)
+        assertEquals(2, dropped.size)
+
+        // 3. Byte-range HTTP 206 with invalid non-numeric Content-Length -> MUST reject!
+        nextResponseCode = 206
+        nextResponseHeaders = mapOf(
+            "Content-Range" to listOf("bytes 3-5/9"),
+            "Content-Length" to listOf("+3")
+        )
+        nextBody = "BBB".toByteArray()
+        readFully(teeFactory.createDataSource(), buildTestDataSpec("$baseUrl/blob.ts", position = 3L, length = 3L))
+        assertEquals(0, committed.size)
+        assertEquals(3, dropped.size)
+
+        // 4. Positive control: Byte-range HTTP 206 with matching Content-Range AND Content-Length: 3 -> commits!
+        nextResponseCode = 206
+        nextResponseHeaders = mapOf(
+            "Content-Range" to listOf("bytes 3-5/9"),
+            "Content-Length" to listOf("3")
+        )
+        nextBody = "BBB".toByteArray()
+        readFully(teeFactory.createDataSource(), buildTestDataSpec("$baseUrl/blob.ts", position = 3L, length = 3L))
+        assertEquals(1, committed.size)
+        assertEquals(3, dropped.size)
+        assertArrayEquals("BBB".toByteArray(), flattenTappedSegment(committed.single()))
+    }
+
+    @Test
+    fun `Round5 Finding6B TeeingHlsDataSource notifies onMediaSegmentDropped on truncated EOF, read IOException, and bad init-map`() {
+        val hub = HlsStreamTapHub()
+        val baseUrl = "https://cdn-r5-6b.example.com/live"
+        val playlist = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-TARGETDURATION:1
+            #EXT-X-MEDIA-SEQUENCE:1
+            #EXT-X-MAP:URI="init.mp4",BYTERANGE="4@0"
+            #EXTINF:1.0,
+            trunc_rangeless.m4s
+            #EXTINF:1.0,
+            #EXT-X-BYTERANGE:10@0
+            trunc_range.m4s
+            #EXTINF:1.0,
+            io_err.m4s
+        """.trimIndent()
+
+        var nextCode = 200
+        var nextHeaders: Map<String, List<String>> = emptyMap()
+        var nextData: ByteArray = ByteArray(0)
+        var nextOpenLen: Long = C.LENGTH_UNSET.toLong()
+        var nextThrowOnSecondRead = false
+
+        val fakeHttpFactory = DataSource.Factory {
+            object : HttpDataSource, ResolvedUrlProvider {
+                private var url: String = ""
+                private var data: ByteArray = ByteArray(0)
+                private var pos: Int = 0
+                private var code: Int = 200
+                private var headers: Map<String, List<String>> = emptyMap()
+                private var throwOnSecondRead = false
+
+                override val resolvedUrl: String get() = url
+                override fun addTransferListener(transferListener: TransferListener) = Unit
+                override fun getUri(): Uri? = null
+                override fun getResponseCode(): Int = code
+                override fun getResponseHeaders(): Map<String, List<String>> = headers
+                override fun setRequestProperty(name: String, value: String) = Unit
+                override fun clearRequestProperty(name: String) = Unit
+                override fun clearAllRequestProperties() = Unit
+
+                override fun open(dataSpec: DataSpec): Long {
+                    url = TeeingHlsDataSource.extractDataSpecUrl(dataSpec)
+                    pos = 0
+                    if (url.endsWith("index.m3u8")) {
+                        code = 200
+                        headers = mapOf("Content-Type" to listOf("application/vnd.apple.mpegurl"))
+                        data = playlist.toByteArray()
+                        throwOnSecondRead = false
+                        return data.size.toLong()
+                    }
+                    code = nextCode
+                    headers = nextHeaders
+                    data = nextData
+                    throwOnSecondRead = nextThrowOnSecondRead
+                    return nextOpenLen
+                }
+
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    if (throwOnSecondRead && pos > 0) {
+                        throw IOException("Simulated upstream read IOException")
+                    }
+                    val rem = data.size - pos
+                    if (rem <= 0) return C.RESULT_END_OF_INPUT
+                    val n = if (throwOnSecondRead) minOf(2, length, rem) else minOf(length, rem)
+                    System.arraycopy(data, pos, buffer, offset, n)
+                    pos += n
+                    return n
+                }
+
+                override fun close() {
+                    data = ByteArray(0)
+                    pos = 0
+                }
+            }
+        }
+
+        val teeFactory = TeeingHlsDataSource.Factory(fakeHttpFactory, hub, sourceGeneration = 1L)
+        readFully(teeFactory.createDataSource(), buildTestDataSpec("$baseUrl/index.m3u8"))
+
+        val committed = ArrayList<HlsTappedSegment>()
+        val inits = ArrayList<ByteArray>()
+        val dropped = ArrayList<String>()
+        hub.attachListener(
+            object : HlsStreamTapListener by NoopHlsTapListener {
+                override fun onInitSegment(
+                    sourceGeneration: Long,
+                    cacheKey: String,
+                    url: String,
+                    byteRange: HlsTapByteRange?,
+                    bytes: ByteArray
+                ) {
+                    inits.add(bytes)
+                }
+
+                override fun onMediaSegment(segment: HlsTappedSegment) {
+                    committed.add(segment)
+                }
+
+                override fun onMediaSegmentDropped(sourceGeneration: Long, reason: String) {
+                    dropped.add(reason)
+                }
+            },
+            fallbackSourceGeneration = 1L
+        )
+
+        // 1. Truncated EOF on range-less segment (Content-Length: 10, EOF at 4 bytes) -> drop notified!
+        nextCode = 200
+        nextHeaders = mapOf("Content-Length" to listOf("10"))
+        nextData = "1234".toByteArray()
+        nextOpenLen = 10L
+        nextThrowOnSecondRead = false
+        readFully(teeFactory.createDataSource(), buildTestDataSpec("$baseUrl/trunc_rangeless.m4s"))
+        assertEquals(0, committed.size)
+        assertEquals(1, dropped.size)
+
+        // 2. Truncated EOF on byte-ranged segment (byteRange 10@0, EOF at 5 bytes) -> drop notified!
+        nextCode = 206
+        nextHeaders = mapOf("Content-Range" to listOf("bytes 0-9/20"), "Content-Length" to listOf("10"))
+        nextData = "12345".toByteArray()
+        nextOpenLen = 10L
+        nextThrowOnSecondRead = false
+        readFully(teeFactory.createDataSource(), buildTestDataSpec("$baseUrl/trunc_range.m4s", position = 0L, length = 10L))
+        assertEquals(0, committed.size)
+        assertEquals(2, dropped.size)
+
+        // 3. Upstream read() IOException -> rethrown AND drop notified!
+        nextCode = 200
+        nextHeaders = mapOf("Content-Length" to listOf("10"))
+        nextData = "1234567890".toByteArray()
+        nextOpenLen = 10L
+        nextThrowOnSecondRead = true
+        try {
+            readFully(teeFactory.createDataSource(), buildTestDataSpec("$baseUrl/io_err.m4s"))
+            fail("Expected IOException")
+        } catch (_: IOException) {
+            // expected
+        }
+        assertEquals(0, committed.size)
+        assertEquals(3, dropped.size)
+
+        // 4. Invalid init-map byte-range response (wrong Content-Range on 206) -> NOT cached AND drop notified!
+        nextCode = 206
+        nextHeaders = mapOf("Content-Range" to listOf("bytes 4-7/16"))
+        nextData = "BAD!".toByteArray()
+        nextOpenLen = 4L
+        nextThrowOnSecondRead = false
+        readFully(teeFactory.createDataSource(), buildTestDataSpec("$baseUrl/init.mp4", position = 0L, length = 4L))
+        assertEquals(0, inits.size)
+        assertEquals(4, dropped.size)
+    }
+
     private object NoopFlvTapListener : FlvStreamTapListener {
         override fun onSourceReset(bootstrap: FlvTapBootstrap) = Unit
         override fun onFlvHeader(sourceGeneration: Long, headerBytes: ByteArray) = Unit

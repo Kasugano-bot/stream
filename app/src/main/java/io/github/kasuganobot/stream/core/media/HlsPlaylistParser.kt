@@ -117,7 +117,7 @@ object HlsPlaylistParser {
                 val groupUrls = audioGroupExternalUrls[audioGroup] ?: return emptySet()
                 val result = LinkedHashSet<String>()
                 for (audioUrl in groupUrls) {
-                    if (!audioUrl.equals(variant.url, ignoreCase = true)) {
+                    if (!urlsEqualRfc3986(audioUrl, variant.url)) {
                         result.add(audioUrl)
                     }
                 }
@@ -243,7 +243,7 @@ object HlsPlaylistParser {
             val audioGroup = variant.audioGroupId?.trim()?.takeIf { it.isNotEmpty() } ?: continue
             val groupUrls = audioGroupUris[audioGroup] ?: continue
             for (audioUrl in groupUrls) {
-                if (!audioUrl.equals(variant.url, ignoreCase = true)) {
+                if (!urlsEqualRfc3986(audioUrl, variant.url)) {
                     referencedExternalAudioUrls.add(audioUrl)
                 }
             }
@@ -265,10 +265,11 @@ object HlsPlaylistParser {
         var currentInitMap: HlsInitSegment? = null
 
         var pendingExtInfDuration: Double? = null
-        var pendingByteRange: HlsByteRange? = null
-        var pendingByteRangeInvalid = false
-        var nextAutoByteRangeOffset: Long? = null
-        var nextPartByteRangeOffset: Long? = null
+        var pendingByteRangeSpec: String? = null
+        var lastSegmentRangeUri: String? = null
+        var lastSegmentRangeEnd: Long? = null
+        var lastPartRangeUri: String? = null
+        var lastPartRangeEnd: Long? = null
         var currentPartIndex = 0
 
         val segments = ArrayList<HlsMediaSegment>()
@@ -314,17 +315,28 @@ object HlsPlaylistParser {
                     val attrs = parseAttributeList(line.substringAfter(':'))
                     val rawUri = attrs["URI"]
                     if (!rawUri.isNullOrBlank()) {
+                        val resolvedPartUrl = resolveUrl(baseUrl, rawUri)
                         val dur = attrs["DURATION"]?.trim()?.toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.5
                         val indep = attrs["INDEPENDENT"].equals("YES", ignoreCase = true)
                         val hasByteRangeAttr = attrs.containsKey("BYTERANGE")
                         val partRange: HlsByteRange?
                         val partInvalidRange: Boolean
                         if (hasByteRangeAttr) {
-                            val parsed = parseByteRangeSpec(attrs["BYTERANGE"].orEmpty(), nextPartByteRangeOffset)
+                            // RFC 8216bis §4.4.4.9: omitted @offset is valid ONLY when the previous
+                            // partial segment is a sub-range of the exact same resolved URI.
+                            val defaultOffset = if (lastPartRangeUri != null &&
+                                lastPartRangeUri == resolvedPartUrl
+                            ) {
+                                lastPartRangeEnd
+                            } else {
+                                null
+                            }
+                            val parsed = parseByteRangeSpec(attrs["BYTERANGE"].orEmpty(), defaultOffset)
                             if (parsed != null) {
                                 partRange = parsed
                                 partInvalidRange = false
-                                nextPartByteRangeOffset = if (parsed.offset <= Long.MAX_VALUE - parsed.length) {
+                                lastPartRangeUri = resolvedPartUrl
+                                lastPartRangeEnd = if (parsed.offset <= Long.MAX_VALUE - parsed.length) {
                                     parsed.offset + parsed.length
                                 } else {
                                     null
@@ -332,19 +344,21 @@ object HlsPlaylistParser {
                             } else {
                                 partRange = null
                                 partInvalidRange = true
-                                nextPartByteRangeOffset = null
+                                lastPartRangeUri = null
+                                lastPartRangeEnd = null
                             }
                         } else {
                             partRange = null
                             partInvalidRange = false
-                            nextPartByteRangeOffset = null
+                            lastPartRangeUri = null
+                            lastPartRangeEnd = null
                         }
                         val parentSeq = mediaSequence + segments.size.toLong()
                         partSegments.add(
                             HlsPartSegment(
                                 parentSequenceNumber = parentSeq,
                                 partIndex = currentPartIndex,
-                                url = resolveUrl(baseUrl, rawUri),
+                                url = resolvedPartUrl,
                                 durationSec = dur,
                                 independent = indep,
                                 isPreloadHint = false,
@@ -405,21 +419,9 @@ object HlsPlaylistParser {
 
                 line.startsWith("#EXT-X-BYTERANGE:", ignoreCase = true) ||
                     line.equals("#EXT-X-BYTERANGE", ignoreCase = true) -> {
-                    val spec = if (':' in line) line.substringAfter(':').trim() else ""
-                    val parsed = parseByteRangeSpec(spec, nextAutoByteRangeOffset)
-                    if (parsed != null) {
-                        pendingByteRange = parsed
-                        pendingByteRangeInvalid = false
-                        nextAutoByteRangeOffset = if (parsed.offset <= Long.MAX_VALUE - parsed.length) {
-                            parsed.offset + parsed.length
-                        } else {
-                            null
-                        }
-                    } else {
-                        pendingByteRange = null
-                        pendingByteRangeInvalid = true
-                        nextAutoByteRangeOffset = null
-                    }
+                    // Defer parsing until the segment URI line so implicit @offset can verify exact
+                    // same-URI binding per RFC 8216 §4.3.2.2.
+                    pendingByteRangeSpec = if (':' in line) line.substringAfter(':').trim() else ""
                 }
 
                 line.startsWith("#EXTINF:", ignoreCase = true) -> {
@@ -430,24 +432,53 @@ object HlsPlaylistParser {
                 !line.startsWith("#") -> {
                     val dur = pendingExtInfDuration ?: targetDurationSec
                     val seq = mediaSequence + segments.size.toLong()
-                    val segInvalidRange = pendingByteRangeInvalid
-                    if (pendingByteRange == null) {
-                        // A non-ranged or invalid-ranged segment must NOT seed subsequent implicit sub-ranges.
-                        nextAutoByteRangeOffset = null
+                    val resolvedSegUrl = resolveUrl(baseUrl, line)
+                    val segByteRange: HlsByteRange?
+                    val segInvalidRange: Boolean
+                    val rawSpec = pendingByteRangeSpec
+                    if (rawSpec != null) {
+                        val defaultOffset = if (lastSegmentRangeUri != null &&
+                            lastSegmentRangeUri == resolvedSegUrl
+                        ) {
+                            lastSegmentRangeEnd
+                        } else {
+                            null
+                        }
+                        val parsed = parseByteRangeSpec(rawSpec, defaultOffset)
+                        if (parsed != null) {
+                            segByteRange = parsed
+                            segInvalidRange = false
+                            lastSegmentRangeUri = resolvedSegUrl
+                            lastSegmentRangeEnd = if (parsed.offset <= Long.MAX_VALUE - parsed.length) {
+                                parsed.offset + parsed.length
+                            } else {
+                                null
+                            }
+                        } else {
+                            segByteRange = null
+                            segInvalidRange = true
+                            lastSegmentRangeUri = null
+                            lastSegmentRangeEnd = null
+                        }
+                    } else {
+                        segByteRange = null
+                        segInvalidRange = false
+                        // A non-ranged segment must NOT seed subsequent implicit sub-ranges.
+                        lastSegmentRangeUri = null
+                        lastSegmentRangeEnd = null
                     }
                     segments.add(
                         HlsMediaSegment(
                             sequenceNumber = seq,
-                            url = resolveUrl(baseUrl, line),
+                            url = resolvedSegUrl,
                             durationSec = dur,
                             initMap = currentInitMap,
-                            byteRange = pendingByteRange,
+                            byteRange = segByteRange,
                             hasInvalidByteRange = segInvalidRange
                         )
                     )
                     pendingExtInfDuration = null
-                    pendingByteRange = null
-                    pendingByteRangeInvalid = false
+                    pendingByteRangeSpec = null
                     currentPartIndex = 0
                 }
             }
@@ -497,8 +528,86 @@ object HlsPlaylistParser {
         return "$parentDir/$ref"
     }
 
-    private val SEGMENT_ID_QUERY_KEYS = listOf("seq", "segment", "part", "num", "index")
     private val TRANSIENT_LL_HLS_QUERY_KEYS = setOf("_hls_msn", "_hls_part", "_hls_skip")
+    private val EPHEMERAL_AUTH_QUERY_KEYS = setOf(
+        "token", "auth_token", "access_token", "auth_key", "auth",
+        "sig", "sign", "signature", "hmac",
+        "txsecret", "txtime", "wssecret", "wstime", "wsabstime", "wsiphost",
+        "expires", "expire", "exp",
+        "hdntl", "hdnts",
+        "x-amz-signature", "x-amz-credential", "x-amz-date", "x-amz-expires",
+        "x-amz-security-token", "x-amz-signedheaders", "x-amz-algorithm",
+        "nonce", "policy"
+    )
+
+    private fun isEphemeralQueryKey(rawKey: String): Boolean {
+        val lower = rawKey.lowercase(Locale.ROOT)
+        return lower in EPHEMERAL_AUTH_QUERY_KEYS || lower.startsWith("_hls_")
+    }
+
+    /**
+     * RFC 3986 URI equality: case-insensitive scheme and host with default-port normalization
+     * (`http:80`, `https:443`), while keeping path, query, fragment, and userinfo strictly
+     * case-sensitive.
+     */
+    fun urlsEqualRfc3986(first: String, second: String): Boolean {
+        val a = first.trim()
+        val b = second.trim()
+        if (a == b) return true
+        val parsedA = a.toHttpUrlOrNull()
+        val parsedB = b.toHttpUrlOrNull()
+        if (parsedA != null && parsedB != null) {
+            return parsedA.scheme == parsedB.scheme &&
+                parsedA.host == parsedB.host &&
+                parsedA.port == parsedB.port &&
+                parsedA.encodedUsername == parsedB.encodedUsername &&
+                parsedA.encodedPassword == parsedB.encodedPassword &&
+                parsedA.encodedPath == parsedB.encodedPath &&
+                parsedA.encodedQuery == parsedB.encodedQuery &&
+                parsedA.encodedFragment == parsedB.encodedFragment
+        }
+        return canonicalizeFallbackRfc3986(a) == canonicalizeFallbackRfc3986(b)
+    }
+
+    private fun canonicalizeFallbackRfc3986(url: String): String {
+        val schemeIdx = url.indexOf("://")
+        if (schemeIdx < 0) return url
+        val scheme = url.substring(0, schemeIdx).lowercase(Locale.ROOT)
+        val afterScheme = schemeIdx + 3
+        val pathIdx = url.indexOfAny(charArrayOf('/', '?', '#'), startIndex = afterScheme)
+        val rawAuthority = if (pathIdx >= 0) url.substring(afterScheme, pathIdx) else url.substring(afterScheme)
+        val rest = if (pathIdx >= 0) url.substring(pathIdx) else ""
+        val atIdx = rawAuthority.lastIndexOf('@')
+        val userInfoPrefix = if (atIdx >= 0) rawAuthority.substring(0, atIdx + 1) else ""
+        val hostPort = if (atIdx >= 0) rawAuthority.substring(atIdx + 1) else rawAuthority
+        val normalizedHostPort = normalizeFallbackHostPort(scheme, hostPort)
+        return "$scheme://$userInfoPrefix$normalizedHostPort$rest"
+    }
+
+    private fun normalizeFallbackHostPort(scheme: String, hostPort: String): String {
+        if (hostPort.isEmpty()) return ""
+        val defaultPort = when (scheme) {
+            "https" -> "443"
+            "http" -> "80"
+            else -> null
+        }
+        if (hostPort.startsWith('[')) {
+            val closeBracket = hostPort.indexOf(']')
+            if (closeBracket > 0) {
+                val host = hostPort.substring(0, closeBracket + 1).lowercase(Locale.ROOT)
+                val portPart = hostPort.substring(closeBracket + 1)
+                return if (defaultPort != null && portPart == ":$defaultPort") host else "$host$portPart"
+            }
+        }
+        val colonIdx = hostPort.lastIndexOf(':')
+        return if (colonIdx > 0) {
+            val host = hostPort.substring(0, colonIdx).lowercase(Locale.ROOT)
+            val port = hostPort.substring(colonIdx + 1)
+            if (defaultPort != null && port == defaultPort) host else "$host:$port"
+        } else {
+            hostPort.lowercase(Locale.ROOT)
+        }
+    }
 
     /**
      * Strict RFC 9110 §14.4 `Content-Range` validator for single byte-range responses:
@@ -570,6 +679,11 @@ object HlsPlaylistParser {
     /**
      * Computes the canonical segment/part deduplication key shared between playlist manifest proof
      * extraction and recorder staging/dedup tracking.
+     *
+     * Preserves canonical `scheme://host[:non-default-port]` (lowercased), strictly case-sensitive
+     * path, and all non-ephemeral/structural query parameters while stripping only known ephemeral
+     * auth/CDN signature and LL-HLS reload query parameters so distinct hosts or query-distinguished
+     * resources never collide across renewals.
      */
     fun normalizeSegmentDedupKey(
         rawUrl: String,
@@ -578,22 +692,68 @@ object HlsPlaylistParser {
     ): String {
         val trimmed = rawUrl.trim()
         val parsed = trimmed.toHttpUrlOrNull()
-        val basePath = if (parsed != null) {
-            val segQueryPart = SEGMENT_ID_QUERY_KEYS.mapNotNull { key ->
-                parsed.queryParameter(key)?.takeIf { it.isNotEmpty() }?.let { "$key=$it" }
-            }.joinToString("&")
-            if (segQueryPart.isNotEmpty()) "${parsed.encodedPath}?$segQueryPart" else parsed.encodedPath
+        val baseKey = if (parsed != null) {
+            val scheme = parsed.scheme.lowercase(Locale.ROOT)
+            val rawHost = parsed.host.lowercase(Locale.ROOT)
+            val host = if (':' in rawHost && !rawHost.startsWith('[')) "[$rawHost]" else rawHost
+            val defaultPort = when (scheme) {
+                "https" -> 443
+                "http" -> 80
+                else -> -1
+            }
+            val authority = if (parsed.port > 0 && parsed.port != defaultPort) {
+                "$host:${parsed.port}"
+            } else {
+                host
+            }
+            val keptQuery = filterNonEphemeralEncodedQuery(parsed.encodedQuery)
+            if (keptQuery.isNotEmpty()) {
+                "$scheme://$authority${parsed.encodedPath}?$keptQuery"
+            } else {
+                "$scheme://$authority${parsed.encodedPath}"
+            }
         } else {
-            val withoutQuery = trimmed.substringBefore('?').substringBefore('#')
-            val schemeEnd = withoutQuery.indexOf("://")
-            val pathStart = if (schemeEnd >= 0) withoutQuery.indexOf('/', schemeEnd + 3) else -1
-            if (pathStart >= 0) withoutQuery.substring(pathStart) else withoutQuery
+            val noFragment = trimmed.substringBefore('#')
+            val queryIdx = noFragment.indexOf('?')
+            val head = canonicalizeFallbackRfc3986(
+                if (queryIdx >= 0) noFragment.substring(0, queryIdx) else noFragment
+            )
+            val rawQuery = if (queryIdx >= 0) noFragment.substring(queryIdx + 1) else null
+            val keptQuery = filterNonEphemeralEncodedQuery(rawQuery)
+            if (keptQuery.isNotEmpty()) "$head?$keptQuery" else head
         }
         return if (rangeOffset != null && rangeLength != null) {
-            "$basePath#$rangeOffset:$rangeLength"
+            "$baseKey#$rangeOffset:$rangeLength"
         } else {
-            basePath
+            baseKey
         }
+    }
+
+    /**
+     * Returns `true` when [firstUrl] and [secondUrl] refer to the exact same canonical media
+     * playlist resource (identical lowercased scheme/host/effective-port, exact case-sensitive
+     * path, and identical non-auth structural query parameters), differing at most in ephemeral
+     * auth/CDN signature query parameters or fragments.
+     */
+    fun isSamePlaylistResource(firstUrl: String, secondUrl: String): Boolean {
+        val a = normalizeSegmentDedupKey(firstUrl)
+        val b = normalizeSegmentDedupKey(secondUrl)
+        return a.isNotEmpty() && a == b
+    }
+
+    private fun filterNonEphemeralEncodedQuery(encodedQuery: String?): String {
+        if (encodedQuery.isNullOrEmpty()) return ""
+        val parts = encodedQuery.split('&')
+        val kept = ArrayList<String>(parts.size)
+        for (part in parts) {
+            if (part.isEmpty()) continue
+            val eqIdx = part.indexOf('=')
+            val key = if (eqIdx >= 0) part.substring(0, eqIdx) else part
+            if (!isEphemeralQueryKey(key)) {
+                kept.add(part)
+            }
+        }
+        return kept.joinToString("&")
     }
 
     internal fun parseStrictAsciiDigitsLong(raw: String): Long? {

@@ -88,6 +88,9 @@ class HlsPlaylistParserAndRecorderTest {
             seg_5020.m4s?sign=1
             #EXTINF:1.984,
             #EXT-X-BYTERANGE:98304
+            seg_5020.m4s?sign=1
+            #EXTINF:2.000,
+            #EXT-X-BYTERANGE:4096
             /abs/seg_5021.m4s?sign=2
         """.trimIndent()
 
@@ -100,7 +103,7 @@ class HlsPlaylistParserAndRecorderTest {
         assertTrue(media.hasInitMap)
         assertFalse(media.isEndList)
         assertEquals(5020L, media.mediaSequence)
-        assertEquals(2, media.segments.size)
+        assertEquals(3, media.segments.size)
 
         val first = media.segments[0]
         assertEquals(5020L, first.sequenceNumber)
@@ -108,13 +111,22 @@ class HlsPlaylistParserAndRecorderTest {
         assertEquals("https://cdn.example.com/live/room88/init_h264.mp4", first.initMap?.url)
         assertEquals("bytes=0-719", first.initMap?.byteRange?.httpRangeHeader)
         assertEquals("bytes=720-103119", first.byteRange?.httpRangeHeader)
+        assertFalse(first.hasInvalidByteRange)
 
         val second = media.segments[1]
         assertEquals(5021L, second.sequenceNumber)
-        assertEquals("https://cdn.example.com/abs/seg_5021.m4s?sign=2", second.url)
-        // Auto-advancing byte range offset: 720 + 102400 = 103120
+        assertEquals("https://cdn.example.com/live/room88/seg_5020.m4s?sign=1", second.url)
+        // RFC 8216 §4.3.2.2 auto-advancing byte range offset on exact same URI: 720 + 102400 = 103120
         assertEquals(103120L, second.byteRange?.offset)
         assertEquals(98304L, second.byteRange?.length)
+        assertFalse(second.hasInvalidByteRange)
+
+        val third = media.segments[2]
+        assertEquals(5022L, third.sequenceNumber)
+        assertEquals("https://cdn.example.com/abs/seg_5021.m4s?sign=2", third.url)
+        // RFC 8216 §4.3.2.2 forbids omitted @offset when URI differs from previous sub-range
+        assertTrue(third.hasInvalidByteRange)
+        assertEquals(null, third.byteRange)
     }
 
     @Test
@@ -380,18 +392,19 @@ class HlsPlaylistParserAndRecorderTest {
             #EXT-X-TARGETDURATION:1
             #EXT-X-MEDIA-SEQUENCE:300
             #EXTINF:1.0,
-            /live/channel/seg_300.ts?sig=old1
+            https://edge-a.ttvnw.net/live/channel/seg_300.ts?sig=old1
             #EXTINF:1.0,
-            /live/channel/seg_301.ts?sig=old1
+            https://edge-a.ttvnw.net/live/channel/seg_301.ts?sig=old1
         """.trimIndent()
 
-        // Renewed Session 2 resets #EXT-X-MEDIA-SEQUENCE from 300 -> 1, with seg_301 overlapping across reconnect window!
+        // Renewed Session 2 resolves to the same media playlist resource with a refreshed token
+        // and resets #EXT-X-MEDIA-SEQUENCE from 300 -> 1, with seg_301 overlapping across reconnect!
         val session2Master = """
             #EXTM3U
             #EXT-X-STREAM-INF:BANDWIDTH=256000,CODECS="mp4a.40.2",VIDEO="audio_only"
-            /weaver/session2_audio.m3u8
+            https://video-weaver.sjc05.hls.ttvnw.net/weaver/session_audio.m3u8?token=new2
             #EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=1920x1080,CODECS="avc1.64002a,mp4a.40.2"
-            /weaver/session2_1080p.m3u8
+            https://video-weaver.sjc05.hls.ttvnw.net/weaver/session_1080p.m3u8?token=new2
         """.trimIndent()
 
         val session2MediaPoll1 = """
@@ -399,11 +412,11 @@ class HlsPlaylistParserAndRecorderTest {
             #EXT-X-TARGETDURATION:1
             #EXT-X-MEDIA-SEQUENCE:1
             #EXTINF:1.0,
-            https://edge-b.ttvnw.net/live/channel/seg_301.ts?sig=new2
+            https://edge-a.ttvnw.net/live/channel/seg_301.ts?sig=new2
             #EXTINF:1.0,
-            https://edge-b.ttvnw.net/live/channel/seg_new_1.ts?sig=new2
+            https://edge-a.ttvnw.net/live/channel/seg_new_1.ts?sig=new2
             #EXTINF:1.0,
-            https://edge-b.ttvnw.net/live/channel/seg_new_2.ts?sig=new2
+            https://edge-a.ttvnw.net/live/channel/seg_new_2.ts?sig=new2
         """.trimIndent()
 
         val session2MediaPoll2 = """
@@ -411,28 +424,30 @@ class HlsPlaylistParserAndRecorderTest {
             #EXT-X-TARGETDURATION:1
             #EXT-X-MEDIA-SEQUENCE:2
             #EXTINF:1.0,
-            https://edge-b.ttvnw.net/live/channel/seg_new_1.ts?sig=new2
+            https://edge-a.ttvnw.net/live/channel/seg_new_1.ts?sig=new2
             #EXTINF:1.0,
-            https://edge-b.ttvnw.net/live/channel/seg_new_2.ts?sig=new2
+            https://edge-a.ttvnw.net/live/channel/seg_new_2.ts?sig=new2
             #EXTINF:1.0,
-            https://edge-b.ttvnw.net/live/channel/seg_new_3.ts?sig=new2
+            https://edge-a.ttvnw.net/live/channel/seg_new_3.ts?sig=new2
             #EXT-X-ENDLIST
         """.trimIndent()
 
         val callFactory = fakeCallFactory { request ->
             when (request.url.encodedPath) {
-                "/weaver/session1_1080p.m3u8" -> {
-                    if (session1Polls.incrementAndGet() == 1) {
-                        textResponse(request, session1MediaPoll1)
+                "/weaver/session_1080p.m3u8" -> {
+                    val token = request.url.queryParameter("token")
+                    if (token == "old1") {
+                        if (session1Polls.incrementAndGet() == 1) {
+                            textResponse(request, session1MediaPoll1)
+                        } else {
+                            errorResponse(request, 403)
+                        }
                     } else {
-                        errorResponse(request, 403)
+                        val body = if (session2Polls.incrementAndGet() == 1) session2MediaPoll1 else session2MediaPoll2
+                        textResponse(request, body)
                     }
                 }
                 "/usher/master_v2.m3u8" -> textResponse(request, session2Master)
-                "/weaver/session2_1080p.m3u8" -> {
-                    val body = if (session2Polls.incrementAndGet() == 1) session2MediaPoll1 else session2MediaPoll2
-                    textResponse(request, body)
-                }
                 "/live/channel/seg_300.ts" -> binaryResponse(request, "S300|".toByteArray())
                 "/live/channel/seg_301.ts" -> binaryResponse(request, "S301|".toByteArray())
                 "/live/channel/seg_new_1.ts" -> binaryResponse(request, "N1|".toByteArray())
@@ -465,7 +480,7 @@ class HlsPlaylistParserAndRecorderTest {
             lines = listOf(line),
             currentQuality = q,
             currentLine = line,
-            url = "https://video-weaver.sjc05.hls.ttvnw.net/weaver/session1_1080p.m3u8",
+            url = "https://video-weaver.sjc05.hls.ttvnw.net/weaver/session_1080p.m3u8?token=old1",
             format = StreamFormat.HLS
         )
         val renewedStream = initialStream.copy(

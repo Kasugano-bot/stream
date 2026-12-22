@@ -240,7 +240,7 @@ internal class HlsStreamTapHub {
             reg = if (initialIncompatibleExternalAudio) acquireActiveRegistrationLocked() else null
         }
         if (reg != null) {
-            dispatchWithBarrier(reg) { listener ->
+            dispatchWithBarrier(reg, expectedSourceGeneration = sourceGeneration) { listener ->
                 listener.onPlaylistFormatResolved(
                     sourceGeneration = sourceGeneration,
                     usesFmp4InitMap = false,
@@ -438,12 +438,15 @@ internal class HlsStreamTapHub {
 
     private inline fun dispatchWithBarrier(
         reg: ListenerRegistration,
+        expectedSourceGeneration: Long = 0L,
         block: (HlsStreamTapListener) -> Unit
     ) {
         val prevDepth = callbackDepth.get() ?: 0
         callbackDepth.set(prevDepth + 1)
         try {
-            block(reg.listener)
+            if (expectedSourceGeneration == 0L || currentSourceGeneration == expectedSourceGeneration) {
+                block(reg.listener)
+            }
         } finally {
             if (prevDepth == 0) {
                 callbackDepth.remove()
@@ -608,7 +611,7 @@ internal class HlsStreamTapHub {
             }
         }
         val reg = notifyReg ?: return
-        dispatchWithBarrier(reg) { listener ->
+        dispatchWithBarrier(reg, expectedSourceGeneration = sourceGeneration) { listener ->
             listener.onPlaylistFormatResolved(
                 sourceGeneration = sourceGeneration,
                 usesFmp4InitMap = notifyUsesInitMap,
@@ -761,7 +764,7 @@ internal class HlsStreamTapHub {
         }
 
         val reg = notifyReg ?: return
-        dispatchWithBarrier(reg) { listener ->
+        dispatchWithBarrier(reg, expectedSourceGeneration = sourceGeneration) { listener ->
             if (notifyScopeChanged && notifyScopeKey.isNotEmpty()) {
                 listener.onSourceScopeChanged(
                     sourceGeneration = sourceGeneration,
@@ -803,7 +806,7 @@ internal class HlsStreamTapHub {
         }
 
         if (reg != null) {
-            dispatchWithBarrier(reg) { listener ->
+            dispatchWithBarrier(reg, expectedSourceGeneration = sourceGeneration) { listener ->
                 listener.onInitSegment(
                     sourceGeneration = sourceGeneration,
                     cacheKey = initSegment.cacheKey,
@@ -878,13 +881,13 @@ internal class HlsStreamTapHub {
 
         val reason = dropReason
         if (reason != null) {
-            dispatchWithBarrier(reg) { listener ->
+            dispatchWithBarrier(reg, expectedSourceGeneration = sourceGeneration) { listener ->
                 listener.onMediaSegmentDropped(sourceGeneration, reason)
             }
             return
         }
         val segment = tappedSegment ?: return
-        dispatchWithBarrier(reg) { listener ->
+        dispatchWithBarrier(reg, expectedSourceGeneration = sourceGeneration) { listener ->
             listener.onMediaSegment(segment)
         }
     }
@@ -897,7 +900,7 @@ internal class HlsStreamTapHub {
             if (sourceGeneration != currentSourceGeneration || hasIncompatibleExternalAudio) return
             reg = acquireActiveRegistrationLocked() ?: return
         }
-        dispatchWithBarrier(reg) { listener ->
+        dispatchWithBarrier(reg, expectedSourceGeneration = sourceGeneration) { listener ->
             listener.onMediaSegmentDropped(sourceGeneration, reason)
         }
     }
@@ -1070,8 +1073,24 @@ internal class HlsStreamTapHub {
         private const val MAX_EXTERNAL_AUDIO_SEGMENT_URLS: Int = 128
         private const val MAX_PUBLISHED_PART_SPECS: Int = 32
         private const val PUBLISHED_PART_DURATION_EPSILON_SEC: Double = 0.05
+        internal const val DROP_RECOVERY_KEY_DELIMITER: String = "\u001Fkey="
 
         private val callbackDepth = ThreadLocal<Int>()
+
+        internal fun encodeDropReason(displayReason: String, recoveryKey: String?): String =
+            if (recoveryKey.isNullOrEmpty()) {
+                displayReason
+            } else {
+                "$displayReason$DROP_RECOVERY_KEY_DELIMITER$recoveryKey"
+            }
+
+        internal fun parseDropReason(rawReason: String): Pair<String, String?> {
+            val idx = rawReason.indexOf(DROP_RECOVERY_KEY_DELIMITER)
+            if (idx < 0) return rawReason to null
+            val display = rawReason.substring(0, idx)
+            val key = rawReason.substring(idx + DROP_RECOVERY_KEY_DELIMITER.length).takeIf { it.isNotEmpty() }
+            return display to key
+        }
 
         internal fun buildTapSourceScopeKey(sourceGeneration: Long, mediaPlaylistUrl: String): String {
             val normalized = HlsPlaylistParser.normalizePlaylistScopeUrl(mediaPlaylistUrl)
@@ -1320,10 +1339,39 @@ internal class TeeingHlsDataSource(
                     expectedRange = expectedInitRange
                 )
                 if (rangeErr != null) {
+                    if (hub.activeListener != null && !hub.hasIncompatibleExternalAudio) {
+                        captureInvalidRange = true
+                        invalidRangeReason = HlsStreamTapHub.encodeDropReason(
+                            displayReason = rangeErr,
+                            recoveryKey = "init:${matchedInit.cacheKey}"
+                        )
+                        invalidRangeNotified = false
+                    }
                     mode = CaptureMode.PASS_THROUGH
                     return openedLength
                 }
                 expectedLength = expectedInitRange.length
+            } else {
+                val rangelessCheck = validateOpenedRangelessResponse(
+                    delegate = delegate,
+                    responseHeaders = headers,
+                    openedLength = openedLength
+                )
+                if (rangelessCheck.error != null) {
+                    if (hub.activeListener != null && !hub.hasIncompatibleExternalAudio) {
+                        captureInvalidRange = true
+                        invalidRangeReason = HlsStreamTapHub.encodeDropReason(
+                            displayReason = rangelessCheck.error,
+                            recoveryKey = "init:${matchedInit.cacheKey}"
+                        )
+                        invalidRangeNotified = false
+                    }
+                    mode = CaptureMode.PASS_THROUGH
+                    return openedLength
+                }
+                if (rangelessCheck.expectedLength != C.LENGTH_UNSET.toLong()) {
+                    expectedLength = rangelessCheck.expectedLength
+                }
             }
             val knownLen = if (expectedLength != C.LENGTH_UNSET.toLong()) expectedLength else openedLength
             if (knownLen == C.LENGTH_UNSET.toLong() || knownLen <= HlsStreamTapHub.MAX_INIT_SEGMENT_BYTES.toLong()) {
@@ -1379,6 +1427,14 @@ internal class TeeingHlsDataSource(
                 return openedLength
             }
             val expectedMediaRange = matchedMedia?.byteRange ?: byteRange
+            val dropRecoveryKey = buildDropRecoveryKey(
+                captureMode = CaptureMode.MEDIA_SEGMENT,
+                initSeg = null,
+                mediaSeg = matchedMedia,
+                reqUrl = reqUrl,
+                resUrl = resUrl,
+                range = expectedMediaRange
+            )
             if (expectedMediaRange != null) {
                 val rangeErr = validateOpenedByteRange(
                     dataSpec = dataSpec,
@@ -1388,12 +1444,28 @@ internal class TeeingHlsDataSource(
                 )
                 if (rangeErr != null) {
                     captureInvalidRange = true
-                    invalidRangeReason = rangeErr
+                    invalidRangeReason = HlsStreamTapHub.encodeDropReason(rangeErr, dropRecoveryKey)
                     invalidRangeNotified = false
                     mode = CaptureMode.PASS_THROUGH
                     return openedLength
                 }
                 expectedLength = expectedMediaRange.length
+            } else {
+                val rangelessCheck = validateOpenedRangelessResponse(
+                    delegate = delegate,
+                    responseHeaders = headers,
+                    openedLength = openedLength
+                )
+                if (rangelessCheck.error != null) {
+                    captureInvalidRange = true
+                    invalidRangeReason = HlsStreamTapHub.encodeDropReason(rangelessCheck.error, dropRecoveryKey)
+                    invalidRangeNotified = false
+                    mode = CaptureMode.PASS_THROUGH
+                    return openedLength
+                }
+                if (rangelessCheck.expectedLength != C.LENGTH_UNSET.toLong()) {
+                    expectedLength = rangelessCheck.expectedLength
+                }
             }
             val knownLen = if (expectedLength != C.LENGTH_UNSET.toLong()) expectedLength else openedLength
             if (knownLen != C.LENGTH_UNSET.toLong() &&
@@ -1453,7 +1525,37 @@ internal class TeeingHlsDataSource(
         val bytesRead = try {
             delegate.read(buffer, offset, length)
         } catch (t: Throwable) {
+            val failedMode = mode
+            val failedInit = activeInitSegment
+            val failedMedia = activeMediaSegment
+            val failedReqUrl = requestUrl
+            val failedResUrl = resolvedUrl
+            val failedRange = requestByteRange
             abortCapture()
+            if (t is IOException &&
+                (failedMode == CaptureMode.MEDIA_SEGMENT || failedMode == CaptureMode.INIT_SEGMENT) &&
+                hub.activeListener != null &&
+                !hub.hasIncompatibleExternalAudio
+            ) {
+                val recoveryKey = buildDropRecoveryKey(
+                    captureMode = failedMode,
+                    initSeg = failedInit,
+                    mediaSeg = failedMedia,
+                    reqUrl = failedReqUrl,
+                    resUrl = failedResUrl,
+                    range = failedRange
+                )
+                val detail = t.localizedMessage?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+                val msg = if (failedMode == CaptureMode.INIT_SEGMENT) {
+                    "共享 HLS 初始化分片读取失败（$detail）"
+                } else {
+                    "共享 HLS 分片读取失败（$detail）"
+                }
+                hub.onMediaSegmentDropped(
+                    sourceGeneration = sourceGeneration,
+                    reason = HlsStreamTapHub.encodeDropReason(msg, recoveryKey)
+                )
+            }
             throw t
         }
 
@@ -1651,6 +1753,28 @@ internal class TeeingHlsDataSource(
             }
             if (expectedLength != C.LENGTH_UNSET.toLong() && totalStagedBytes.toLong() != expectedLength) {
                 // Byte-range or Content-Length DataSpec truncated before reaching full expected length
+                if ((mode == CaptureMode.MEDIA_SEGMENT || mode == CaptureMode.INIT_SEGMENT) &&
+                    hub.activeListener != null &&
+                    !hub.hasIncompatibleExternalAudio
+                ) {
+                    val recoveryKey = buildDropRecoveryKey(
+                        captureMode = mode,
+                        initSeg = activeInitSegment,
+                        mediaSeg = activeMediaSegment,
+                        reqUrl = requestUrl,
+                        resUrl = resolvedUrl,
+                        range = requestByteRange
+                    )
+                    val msg = if (mode == CaptureMode.INIT_SEGMENT) {
+                        "共享 HLS 初始化分片读取提前截断（$totalStagedBytes / $expectedLength 字节）"
+                    } else {
+                        "共享 HLS 分片读取提前截断（$totalStagedBytes / $expectedLength 字节）"
+                    }
+                    hub.onMediaSegmentDropped(
+                        sourceGeneration = sourceGeneration,
+                        reason = HlsStreamTapHub.encodeDropReason(msg, recoveryKey)
+                    )
+                }
                 return
             }
 
@@ -1828,6 +1952,115 @@ internal class TeeingHlsDataSource(
             return HlsTapByteRange(offset = start, length = (endInclusive - start) + 1L)
         }
 
+        private data class RangelessResponseCheck(
+            val error: String?,
+            val expectedLength: Long = C.LENGTH_UNSET.toLong()
+        )
+
+        private fun buildDropRecoveryKey(
+            captureMode: CaptureMode,
+            initSeg: HlsStreamTapHub.RegisteredInitSegment?,
+            mediaSeg: HlsStreamTapHub.RegisteredMediaSegment?,
+            reqUrl: String,
+            resUrl: String,
+            range: HlsTapByteRange?
+        ): String? {
+            return when (captureMode) {
+                CaptureMode.INIT_SEGMENT ->
+                    initSeg?.cacheKey?.takeIf { it.isNotEmpty() }?.let { "init:$it" }
+
+                CaptureMode.MEDIA_SEGMENT -> {
+                    val effectiveUrl = mediaSeg?.url ?: reqUrl.ifEmpty { resUrl }
+                    val effectiveRange = mediaSeg?.byteRange ?: range
+                    val dedupKey = HlsPlaylistParser.normalizeSegmentDedupKey(
+                        rawUrl = effectiveUrl,
+                        rangeOffset = effectiveRange?.offset,
+                        rangeLength = effectiveRange?.length
+                    )
+                    if (dedupKey.isEmpty()) {
+                        null
+                    } else {
+                        val seq = mediaSeg?.sequenceNumber
+                        val scope = mediaSeg?.sourceScopeKey.orEmpty()
+                        if (seq != null && scope.isNotEmpty()) {
+                            "seg:$dedupKey|seq:$scope#$seq"
+                        } else {
+                            "seg:$dedupKey"
+                        }
+                    }
+                }
+
+                else -> null
+            }
+        }
+
+        private fun parseConsistentContentLength(
+            responseHeaders: Map<String, List<String>>
+        ): Pair<Long?, String?> {
+            val rawValues = findAllHeaderValues(responseHeaders, "Content-Length")
+            if (rawValues.isEmpty()) return null to null
+            var resolved: Long? = null
+            for (raw in rawValues) {
+                val parts = raw.split(',')
+                for (part in parts) {
+                    val trimmed = part.trim()
+                    val parsed = HlsPlaylistParser.parseStrictAsciiDigitsLong(trimmed)
+                        ?: return null to "共享 HLS 响应包含无效的 Content-Length（${rawValues.joinToString(",")}）"
+                    if (resolved != null && resolved != parsed) {
+                        return null to "共享 HLS 响应包含冲突的 Content-Length（${rawValues.joinToString(",")}）"
+                    }
+                    resolved = parsed
+                }
+            }
+            return resolved to null
+        }
+
+        private fun validateOpenedRangelessResponse(
+            delegate: DataSource,
+            responseHeaders: Map<String, List<String>>,
+            openedLength: Long
+        ): RangelessResponseCheck {
+            if (delegate is HttpDataSource && delegate.responseCode == 206) {
+                return RangelessResponseCheck(
+                    error = "共享 HLS 非字节范围请求意外收到 HTTP 206 Partial Content 响应"
+                )
+            }
+            val contentEncoding = findHeaderValue(responseHeaders, "Content-Encoding")?.trim()
+            val isIdentityEncoding = contentEncoding.isNullOrEmpty() ||
+                contentEncoding.equals("identity", ignoreCase = true)
+            if (!isIdentityEncoding) {
+                return RangelessResponseCheck(error = null, expectedLength = C.LENGTH_UNSET.toLong())
+            }
+            val (parsedContentLength, clErr) = parseConsistentContentLength(responseHeaders)
+            if (clErr != null) {
+                return RangelessResponseCheck(error = clErr)
+            }
+            if (parsedContentLength != null) {
+                if (openedLength >= 0L && openedLength != parsedContentLength) {
+                    return RangelessResponseCheck(
+                        error = "共享 HLS 响应 Content-Length（$parsedContentLength）与打开长度（$openedLength）冲突"
+                    )
+                }
+                return RangelessResponseCheck(error = null, expectedLength = parsedContentLength)
+            }
+            return RangelessResponseCheck(
+                error = null,
+                expectedLength = if (openedLength >= 0L) openedLength else C.LENGTH_UNSET.toLong()
+            )
+        }
+
+        private fun validateByteRangeContentLength(
+            responseHeaders: Map<String, List<String>>,
+            expectedLength: Long
+        ): String? {
+            val (parsedContentLength, clErr) = parseConsistentContentLength(responseHeaders)
+            if (clErr != null) return clErr
+            if (parsedContentLength != null && parsedContentLength != expectedLength) {
+                return "共享 HLS HTTP 206 响应 Content-Length（$parsedContentLength）与预期字节长度 $expectedLength 冲突"
+            }
+            return null
+        }
+
         internal fun validateOpenedByteRange(
             dataSpec: DataSpec,
             delegate: DataSource,
@@ -1856,7 +2089,7 @@ internal class TeeingHlsDataSource(
                         ) {
                             "共享 HLS HTTP 206 响应缺失或返回不匹配的 Content-Range（${contentRangeValues.joinToString(",")}）"
                         } else {
-                            null
+                            validateByteRangeContentLength(responseHeaders, expectedRange.length)
                         }
                     }
 
@@ -1871,6 +2104,14 @@ internal class TeeingHlsDataSource(
                             (dataSpec.length != expectedRange.length && dataSpec.length != C.LENGTH_UNSET.toLong())
                         ) {
                             return "共享 HLS HTTP 200 响应字节偏移或长度不匹配（pos=${dataSpec.position}, len=${dataSpec.length}）"
+                        }
+                        val (parsedContentLength, clErr) = parseConsistentContentLength(responseHeaders)
+                        if (clErr != null) return clErr
+                        if (parsedContentLength != null &&
+                            expectedRange.offset <= Long.MAX_VALUE - expectedRange.length &&
+                            parsedContentLength < expectedRange.offset + expectedRange.length
+                        ) {
+                            return "共享 HLS HTTP 200 字节范围回退 Content-Length（$parsedContentLength）短于预期范围"
                         }
                         if (contentRangeValues.isNotEmpty()) {
                             val value = contentRangeValues.singleOrNull()

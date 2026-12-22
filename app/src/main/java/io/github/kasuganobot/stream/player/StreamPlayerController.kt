@@ -185,6 +185,9 @@ class StreamPlayerController internal constructor(
     private val _isAwaitingAudioFocusResume = MutableStateFlow(false)
     val isAwaitingAudioFocusResume: StateFlow<Boolean> = _isAwaitingAudioFocusResume.asStateFlow()
 
+    private val _isAwaitingNetworkRestore = MutableStateFlow(false)
+    val isAwaitingNetworkRestore: StateFlow<Boolean> = _isAwaitingNetworkRestore.asStateFlow()
+
     private val _isHostInForeground = MutableStateFlow(true)
     val isHostInForeground: StateFlow<Boolean> = _isHostInForeground.asStateFlow()
 
@@ -292,11 +295,13 @@ class StreamPlayerController internal constructor(
     private var appliedCatchUpSpeed: Float = 1.0f
     private var consecutiveHighBufferSamples: Int = 0
     private var lastBufferingStateAtMs: Long = -1L
-    private var onRenewCallback: (suspend () -> PlayableStream?)? = null
     private var onRenewResultCallback: (suspend () -> StreamRenewResult)? = null
     private var onStreamUnavailableCallback: ((LiveStatus) -> Unit)? = null
     internal var eofRenewBackoffMs: (Int) -> Long = ::defaultEofRenewBackoffMs
+    internal var stablePlaybackResetMs: Long = STABLE_PLAYBACK_RESET_MS
     private var networkRenewAttempts: Int = 0
+    private var becameReadyAtMonoMs: Long = -1L
+    private var stablePlaybackResetJob: Job? = null
     private var pendingAsyncPlayJob: Job? = null
     private var hlsRenewalJob: Job? = null
     private var flvCatchUpJob: Job? = null
@@ -323,6 +328,7 @@ class StreamPlayerController internal constructor(
             field = value
             _wantsActivePlayback.value = value
             syncAwaitingAudioFocusResumeState()
+            syncAwaitingNetworkRestoreState()
         }
     @Volatile
     private var lastKnownExoPlayWhenReady: Boolean = false
@@ -343,6 +349,10 @@ class StreamPlayerController internal constructor(
         }
     @Volatile
     private var pendingResyncAfterNetworkRestore: Boolean = false
+        set(value) {
+            field = value
+            syncAwaitingNetworkRestoreState()
+        }
     private var lastErrorWasNetworkRelated: Boolean = false
     private var liveEdgeResyncInFlight: Boolean = false
     private var hasEnteredReadyForAttempt: Boolean = false
@@ -387,6 +397,7 @@ class StreamPlayerController internal constructor(
                 smoothRenderStartedAtMs = -1L
                 resetCatchUpPlaybackSpeed(cancelPollJob = true)
             }
+            syncStablePlaybackResetTimer()
             syncStallWatchdogState()
             syncLiveCatchUpState()
             syncStreamTelemetryState()
@@ -394,6 +405,9 @@ class StreamPlayerController internal constructor(
 
         override fun onPlaybackStateChanged(playbackState: Int) {
             val prevState = currentPlaybackState
+            if (prevState == Player.STATE_READY && playbackState != Player.STATE_READY) {
+                checkAndResetStablePlaybackBudget()
+            }
             currentPlaybackState = playbackState
             if (isAudioFocusSuppressed()) {
                 _isBuffering.value = false
@@ -427,7 +441,6 @@ class StreamPlayerController internal constructor(
                     activeBufferingTimeoutMs = 0L
                     activeBufferingIsMidPlayback = false
                     _playerError.value = null
-                    networkRenewAttempts = 0
                     if (prevState != Player.STATE_READY) {
                         lastVideoFrameAtMs = clockMs()
                     }
@@ -451,6 +464,7 @@ class StreamPlayerController internal constructor(
                     smoothRenderStartedAtMs = -1L
                 }
             }
+            syncStablePlaybackResetTimer()
             syncStallWatchdogState()
             syncLiveCatchUpState()
             syncStreamTelemetryState()
@@ -488,6 +502,7 @@ class StreamPlayerController internal constructor(
                     }
                 }
                 cancelStallWatchdogJobs()
+                cancelStablePlaybackResetTimer()
                 _stallRecoveryNotice.value = null
                 _isBuffering.value = false
                 _isPlaying.value = false
@@ -538,6 +553,7 @@ class StreamPlayerController internal constructor(
                         if (_isBuffering.value) {
                             startBufferingStallTimer(forceRestart = true)
                         }
+                        syncStablePlaybackResetTimer()
                         syncStallWatchdogState()
                         syncLiveCatchUpState()
                         syncStreamTelemetryState()
@@ -999,6 +1015,7 @@ class StreamPlayerController internal constructor(
         pendingAsyncPlayJob = null
         hlsRenewalJob?.cancel()
         hlsRenewalJob = null
+        cancelStablePlaybackResetTimer()
         resetCatchUpPlaybackSpeed(cancelPollJob = true)
         resetStreamTelemetryState()
         cancelStallWatchdogJobs()
@@ -1048,9 +1065,6 @@ class StreamPlayerController internal constructor(
         activeCandidates = orderedCandidates
         activeCandidateIndex = 0
         activeCandidateIsHls = nextPrimaryIsHls
-        onRenewCallback = onRenewStream ?: onRenewStreamResult?.let { rich ->
-            { (rich.invoke() as? StreamRenewResult.Success)?.stream }
-        }
         onRenewResultCallback = onRenewStreamResult ?: onRenewStream?.let { legacy ->
             {
                 val renewed = legacy.invoke()
@@ -1139,6 +1153,7 @@ class StreamPlayerController internal constructor(
             _isBuffering.value = false
         }
         cancelStallWatchdogJobs()
+        cancelStablePlaybackResetTimer()
         _stallRecoveryNotice.value = null
         lastKnownExoPlayWhenReady = false
         _exoPlayer.value?.let { exo ->
@@ -1196,32 +1211,54 @@ class StreamPlayerController internal constructor(
         _stallRecoveryNotice.value = null
         resetStreamTelemetryState()
         cancelStallWatchdogJobs()
-        val renewer = onRenewCallback
+        cancelStablePlaybackResetTimer()
         val richRenewer = onRenewResultCallback
         val unavailableCb = onStreamUnavailableCallback
-        if (renewer != null) {
+        if (richRenewer != null) {
             pendingAsyncPlayJob?.cancel()
             val gen = playbackGeneration.incrementAndGet()
             _isBuffering.value = true
             _playerError.value = null
             pendingAsyncPlayJob = controllerScope.launch {
-                val fresh = withContext(ioDispatcher) {
-                    runCatchingCancellable { renewer.invoke() }.getOrNull()
+                val result = withContext(ioDispatcher) {
+                    runCatchingCancellable { richRenewer.invoke() }.getOrElse { err ->
+                        StreamRenewResult.TransientError(
+                            message = err.localizedMessage,
+                            isNetworkError = true
+                        )
+                    }
                 }
                 if (released || playbackGeneration.get() != gen || !userWantsPlay) return@launch
                 pendingAsyncPlayJob = null
-                playStream(
-                    stream = fresh ?: stream,
-                    onRenewStream = renewer,
-                    onRenewStreamResult = richRenewer,
-                    onStreamUnavailable = unavailableCb
-                )
+                when (result) {
+                    is StreamRenewResult.Success -> {
+                        playStream(
+                            stream = result.stream,
+                            onRenewStream = null,
+                            onRenewStreamResult = richRenewer,
+                            onStreamUnavailable = unavailableCb
+                        )
+                    }
+
+                    is StreamRenewResult.Unavailable -> {
+                        terminateAfterStreamUnavailable(result.status, result.message)
+                    }
+
+                    is StreamRenewResult.TransientError -> {
+                        playStream(
+                            stream = stream,
+                            onRenewStream = null,
+                            onRenewStreamResult = richRenewer,
+                            onStreamUnavailable = unavailableCb
+                        )
+                    }
+                }
             }
         } else {
             playStream(
                 stream = stream,
                 onRenewStream = null,
-                onRenewStreamResult = richRenewer,
+                onRenewStreamResult = null,
                 onStreamUnavailable = unavailableCb
             )
         }
@@ -1230,7 +1267,7 @@ class StreamPlayerController internal constructor(
     /**
      * Immediately stops and clears any stale buffered pre-call / pre-pause media from [ExoPlayer]
      * (guaranteeing 0 ms of stale audio/video playback), resolves a fresh live-edge URL via
-     * [onRenewCallback], and resumes playback while preserving the user's current CDN line
+     * [onRenewResultCallback], and resumes playback while preserving the user's current CDN line
      * (`TX` stays `TX`) without incrementing [_stallRecoveryCount] or flashing [_stallRecoveryNotice].
      */
     internal fun resyncLiveEdgePreservingSelection(reason: String) {
@@ -1249,6 +1286,7 @@ class StreamPlayerController internal constructor(
         pendingAsyncPlayJob = null
         hlsRenewalJob?.cancel()
         hlsRenewalJob = null
+        cancelStablePlaybackResetTimer()
         resetCatchUpPlaybackSpeed(cancelPollJob = true)
         resetStreamTelemetryState()
         cancelStallWatchdogJobs()
@@ -1286,14 +1324,19 @@ class StreamPlayerController internal constructor(
         // Clear pending audio-focus resync flag AFTER exo.stop() has moved ExoPlayer out of STATE_ENDED.
         pendingResyncAfterAudioFocusGain = false
 
-        val renewer = onRenewCallback
+        val renewer = onRenewResultCallback
         if (renewer != null) {
             liveEdgeResyncInFlight = true
             _isBuffering.value = true
             pendingAsyncPlayJob = controllerScope.launch {
                 try {
-                    val fresh = withContext(ioDispatcher) {
-                        runCatchingCancellable { renewer.invoke() }.getOrNull()
+                    val result = withContext(ioDispatcher) {
+                        runCatchingCancellable { renewer.invoke() }.getOrElse { err ->
+                            StreamRenewResult.TransientError(
+                                message = err.localizedMessage,
+                                isNetworkError = true
+                            )
+                        }
                     }
                     if (released || playbackGeneration.get() != gen || !userWantsPlay) {
                         return@launch
@@ -1304,17 +1347,39 @@ class StreamPlayerController internal constructor(
                         return@launch
                     }
                     pendingAsyncPlayJob = null
-                    val targetStream = fresh ?: stream
-                    _currentStream.value = targetStream
-                    val ordered = buildOrderedCandidates(targetStream)
-                    activeCandidates = ordered
-                    activeCandidateIndex = selectPreservedCandidateIndex(
-                        candidates = ordered,
-                        previousCandidate = previousCandidate,
-                        targetStream = targetStream
-                    )
-                    liveEdgeResyncInFlight = false
-                    prepareCurrentCandidate(targetStream)
+                    when (result) {
+                        is StreamRenewResult.Unavailable -> {
+                            liveEdgeResyncInFlight = false
+                            terminateAfterStreamUnavailable(result.status, result.message)
+                        }
+
+                        is StreamRenewResult.Success -> {
+                            val targetStream = result.stream
+                            _currentStream.value = targetStream
+                            val ordered = buildOrderedCandidates(targetStream)
+                            activeCandidates = ordered
+                            activeCandidateIndex = selectPreservedCandidateIndex(
+                                candidates = ordered,
+                                previousCandidate = previousCandidate,
+                                targetStream = targetStream
+                            )
+                            liveEdgeResyncInFlight = false
+                            prepareCurrentCandidate(targetStream)
+                        }
+
+                        is StreamRenewResult.TransientError -> {
+                            _currentStream.value = stream
+                            val ordered = buildOrderedCandidates(stream)
+                            activeCandidates = ordered
+                            activeCandidateIndex = selectPreservedCandidateIndex(
+                                candidates = ordered,
+                                previousCandidate = previousCandidate,
+                                targetStream = stream
+                            )
+                            liveEdgeResyncInFlight = false
+                            prepareCurrentCandidate(stream)
+                        }
+                    }
                 } finally {
                     if (playbackGeneration.get() == gen) {
                         liveEdgeResyncInFlight = false
@@ -1367,6 +1432,7 @@ class StreamPlayerController internal constructor(
         pendingAsyncPlayJob = null
         hlsRenewalJob?.cancel()
         hlsRenewalJob = null
+        cancelStablePlaybackResetTimer()
         resetCatchUpPlaybackSpeed(cancelPollJob = true)
         cancelStallWatchdogJobs()
         streamTelemetryJob?.cancel()
@@ -1465,13 +1531,13 @@ class StreamPlayerController internal constructor(
         flvInPlaceRecoveryActive.set(false)
         smoothRenderStartedAtMs = -1L
         cancelStallWatchdogJobs()
+        cancelStablePlaybackResetTimer()
         _stallRecoveryNotice.value = null
 
         _currentStream.value = null
         _roomMetadata.value = RoomMediaMetadata()
         activeCandidates = emptyList()
         activeCandidateIndex = 0
-        onRenewCallback = null
         onRenewResultCallback = null
         onStreamUnavailableCallback = null
         networkRenewAttempts = 0
@@ -1716,16 +1782,17 @@ class StreamPlayerController internal constructor(
         sleepTimerJob?.cancel()
         sleepTimerJob = null
         cancelStallWatchdogJobs()
+        cancelStablePlaybackResetTimer()
         _stallRecoveryNotice.value = null
         controllerScope.cancel()
         _currentStream.value = null
         _roomMetadata.value = RoomMediaMetadata()
         activeCandidates = emptyList()
         activeCandidateIndex = 0
-        onRenewCallback = null
         onRenewResultCallback = null
         onStreamUnavailableCallback = null
         networkRenewAttempts = 0
+        _isAwaitingNetworkRestore.value = false
         _playerError.value = null
         activeAllocator?.trim()
         activeAllocator = null
@@ -1920,6 +1987,7 @@ class StreamPlayerController internal constructor(
             _activePlaybackSpeed.value = 1.0f
         }
         cancelStallRefresh()
+        cancelStablePlaybackResetTimer()
         liveEdgeResyncInFlight = false
         hasEnteredReadyForAttempt = false
         readyEnteredAtMs = -1L
@@ -1961,6 +2029,69 @@ class StreamPlayerController internal constructor(
         _isAwaitingAudioFocusResume.value = !released &&
             userWantsPlay &&
             (isAudioFocusSuppressed() || pendingResyncAfterAudioFocusGain)
+    }
+
+    private fun syncAwaitingNetworkRestoreState() {
+        _isAwaitingNetworkRestore.value = !released &&
+            userWantsPlay &&
+            pendingResyncAfterNetworkRestore
+    }
+
+    private fun cancelStablePlaybackResetTimer() {
+        becameReadyAtMonoMs = -1L
+        stablePlaybackResetJob?.cancel()
+        stablePlaybackResetJob = null
+    }
+
+    private fun checkAndResetStablePlaybackBudget() {
+        val startedAt = becameReadyAtMonoMs
+        if (startedAt >= 0L && (clockMs() - startedAt) >= stablePlaybackResetMs) {
+            networkRenewAttempts = 0
+        }
+    }
+
+    private fun syncStablePlaybackResetTimer() {
+        val stablyPlaying = !released &&
+            currentPlaybackState == Player.STATE_READY &&
+            _isPlaying.value &&
+            !isAudioFocusSuppressed()
+        if (!stablyPlaying) {
+            cancelStablePlaybackResetTimer()
+            return
+        }
+        val now = clockMs()
+        if (becameReadyAtMonoMs < 0L) {
+            becameReadyAtMonoMs = now
+        }
+        if (networkRenewAttempts <= 0) {
+            stablePlaybackResetJob?.cancel()
+            stablePlaybackResetJob = null
+            return
+        }
+        val elapsed = (now - becameReadyAtMonoMs).coerceAtLeast(0L)
+        if (elapsed >= stablePlaybackResetMs) {
+            networkRenewAttempts = 0
+            stablePlaybackResetJob?.cancel()
+            stablePlaybackResetJob = null
+            return
+        }
+        if (stablePlaybackResetJob?.isActive == true) return
+        val gen = playbackGeneration.get()
+        val remainingMs = (stablePlaybackResetMs - elapsed).coerceAtLeast(1L)
+        stablePlaybackResetJob = controllerScope.launch {
+            delay(remainingMs)
+            if (released || playbackGeneration.get() != gen) return@launch
+            val startedAt = becameReadyAtMonoMs
+            if (startedAt >= 0L &&
+                currentPlaybackState == Player.STATE_READY &&
+                _isPlaying.value &&
+                !isAudioFocusSuppressed() &&
+                (clockMs() - startedAt) >= stablePlaybackResetMs
+            ) {
+                networkRenewAttempts = 0
+            }
+            stablePlaybackResetJob = null
+        }
     }
 
     private fun shouldRunStallWatchdog(): Boolean {
@@ -2659,14 +2790,19 @@ class StreamPlayerController internal constructor(
         pendingAsyncPlayJob = null
         cancelStallWatchdogJobs()
 
-        val renewer = onRenewCallback
+        val renewer = onRenewResultCallback
         if (renewer != null) {
             _isBuffering.value = true
             _playerError.value = null
             val job = controllerScope.launch(start = CoroutineStart.LAZY) {
                 try {
-                    val fresh = withContext(ioDispatcher) {
-                        runCatchingCancellable { renewer.invoke() }.getOrNull()
+                    val result = withContext(ioDispatcher) {
+                        runCatchingCancellable { renewer.invoke() }.getOrElse { err ->
+                            StreamRenewResult.TransientError(
+                                message = err.localizedMessage,
+                                isNetworkError = true
+                            )
+                        }
                     }
                     if (!isActive || released || playbackGeneration.get() != gen || !userWantsPlay ||
                         !_autoRefreshOnStall.value || mediaSourceGeneration.get() != sourceGen ||
@@ -2681,18 +2817,41 @@ class StreamPlayerController internal constructor(
                         return@launch
                     }
                     pendingAsyncPlayJob = null
-                    playbackGeneration.incrementAndGet()
-                    val targetStream = fresh ?: stream
-                    _currentStream.value = targetStream
-                    val ordered = buildOrderedCandidates(targetStream)
-                    activeCandidates = ordered
-                    activeCandidateIndex = selectNextCandidateIndexAfterStall(
-                        candidates = ordered,
-                        previousCandidate = previousCandidate,
-                        previousIndex = previousCandidateIndex
-                    )
-                    stallRefresh = null
-                    prepareCurrentCandidate(targetStream)
+                    when (result) {
+                        is StreamRenewResult.Unavailable -> {
+                            stallRefresh = null
+                            terminateAfterStreamUnavailable(result.status, result.message)
+                        }
+
+                        is StreamRenewResult.Success -> {
+                            playbackGeneration.incrementAndGet()
+                            val targetStream = result.stream
+                            _currentStream.value = targetStream
+                            val ordered = buildOrderedCandidates(targetStream)
+                            activeCandidates = ordered
+                            activeCandidateIndex = selectNextCandidateIndexAfterStall(
+                                candidates = ordered,
+                                previousCandidate = previousCandidate,
+                                previousIndex = previousCandidateIndex
+                            )
+                            stallRefresh = null
+                            prepareCurrentCandidate(targetStream)
+                        }
+
+                        is StreamRenewResult.TransientError -> {
+                            playbackGeneration.incrementAndGet()
+                            _currentStream.value = stream
+                            val ordered = buildOrderedCandidates(stream)
+                            activeCandidates = ordered
+                            activeCandidateIndex = selectNextCandidateIndexAfterStall(
+                                candidates = ordered,
+                                previousCandidate = previousCandidate,
+                                previousIndex = previousCandidateIndex
+                            )
+                            stallRefresh = null
+                            prepareCurrentCandidate(stream)
+                        }
+                    }
                 } finally {
                     if (stallRefresh?.job === coroutineContext[Job]) stallRefresh = null
                     if (pendingAsyncPlayJob === coroutineContext[Job]) pendingAsyncPlayJob = null
@@ -3192,7 +3351,7 @@ class StreamPlayerController internal constructor(
             format = StreamFormat.FLV,
             candidateUrls = remainingFlvCandidates
         )
-        val guardedRenewer: (suspend () -> PlayableStream?)? = onRenewCallback?.let { cb ->
+        val guardedRenewer: (suspend () -> PlayableStream?)? = onRenewResultCallback?.let { cb ->
             {
                 if (released ||
                     playbackGeneration.get() != playbackGen ||
@@ -3205,12 +3364,29 @@ class StreamPlayerController internal constructor(
                     }
                     null
                 } else {
-                    cb.invoke()?.takeIf {
-                        !released &&
-                            playbackGeneration.get() == playbackGen &&
-                            mediaSourceGeneration.get() == sourceGen &&
-                            userWantsPlay &&
-                            !isAudioFocusSuppressed()
+                    when (val res = cb.invoke()) {
+                        is StreamRenewResult.Success -> res.stream.takeIf {
+                            !released &&
+                                playbackGeneration.get() == playbackGen &&
+                                mediaSourceGeneration.get() == sourceGen &&
+                                userWantsPlay &&
+                                !isAudioFocusSuppressed()
+                        }
+
+                        is StreamRenewResult.Unavailable -> {
+                            controllerScope.launch {
+                                if (!released &&
+                                    playbackGeneration.get() == playbackGen &&
+                                    mediaSourceGeneration.get() == sourceGen &&
+                                    userWantsPlay
+                                ) {
+                                    terminateAfterStreamUnavailable(res.status, res.message)
+                                }
+                            }
+                            null
+                        }
+
+                        is StreamRenewResult.TransientError -> null
                     }
                 }
             }
@@ -3383,7 +3559,7 @@ class StreamPlayerController internal constructor(
         hlsRenewalJob?.cancel()
         hlsRenewalJob = null
         val expiresAtSec = stream.expiresAtEpochSec ?: return
-        val renewer = onRenewCallback ?: return
+        val renewer = onRenewResultCallback ?: return
 
         val gen = playbackGeneration.get()
         val nowMs = System.currentTimeMillis()
@@ -3397,19 +3573,36 @@ class StreamPlayerController internal constructor(
                 pendingResyncAfterAudioFocusGain = true
                 return@launch
             }
-            val fresh = withContext(ioDispatcher) {
-                runCatchingCancellable { renewer.invoke() }.getOrNull()
-            } ?: return@launch
+            val result = withContext(ioDispatcher) {
+                runCatchingCancellable { renewer.invoke() }.getOrElse { err ->
+                    StreamRenewResult.TransientError(
+                        message = err.localizedMessage,
+                        isNetworkError = true
+                    )
+                }
+            }
             if (released || playbackGeneration.get() != gen || !userWantsPlay) return@launch
             if (isAudioFocusSuppressed()) {
                 pendingResyncAfterAudioFocusGain = true
                 return@launch
             }
-            if (_currentStream.value?.roomId == stream.roomId) {
-                _currentStream.value = fresh
-                activeCandidates = buildOrderedCandidates(fresh)
-                activeCandidateIndex = 0
-                prepareCurrentCandidate(fresh)
+            when (result) {
+                is StreamRenewResult.Success -> {
+                    if (_currentStream.value?.roomId == stream.roomId) {
+                        _currentStream.value = result.stream
+                        activeCandidates = buildOrderedCandidates(result.stream)
+                        activeCandidateIndex = 0
+                        prepareCurrentCandidate(result.stream)
+                    }
+                }
+
+                is StreamRenewResult.Unavailable -> {
+                    if (_currentStream.value?.roomId == stream.roomId) {
+                        terminateAfterStreamUnavailable(result.status, result.message)
+                    }
+                }
+
+                is StreamRenewResult.TransientError -> Unit
             }
         }
     }
@@ -3460,12 +3653,14 @@ class StreamPlayerController internal constructor(
             return
         }
 
+        checkAndResetStablePlaybackBudget()
+        cancelStablePlaybackResetTimer()
         val isNetworkError = isNetworkOrIoPlaybackError(error)
         val isLocalRendererFailure = error.errorCode in 5000..5999 || isDecoderPlaybackError(error)
         val playedHealthilyLongEnough = hasEnteredReadyForAttempt &&
             readyEnteredAtMs >= 0L &&
             (clockMs() - readyEnteredAtMs) > STALE_CANDIDATE_SKIP_THRESHOLD_MS
-        val skipStaleCandidates = playedHealthilyLongEnough && onRenewCallback != null
+        val skipStaleCandidates = playedHealthilyLongEnough && onRenewResultCallback != null
 
         // 2. Automatic CDN candidate failover (skip for local AudioTrack/decoder hardware failures)
         if (!isLocalRendererFailure && !skipStaleCandidates && activeCandidateIndex + 1 < activeCandidates.size) {
@@ -3474,8 +3669,8 @@ class StreamPlayerController internal constructor(
             return
         }
 
-        // 3. Automatic stream URL renewal via extractor callback
-        val renewer = onRenewCallback
+        // 3. Automatic stream URL renewal via typed extractor callback
+        val renewer = onRenewResultCallback
         if (!isLocalRendererFailure && renewer != null && networkRenewAttempts < MAX_CONTROLLER_RENEW_ATTEMPTS) {
             networkRenewAttempts += 1
             _isBuffering.value = true
@@ -3491,8 +3686,13 @@ class StreamPlayerController internal constructor(
                     _isBuffering.value = false
                     return@launch
                 }
-                val fresh = withContext(ioDispatcher) {
-                    runCatchingCancellable { renewer.invoke() }.getOrNull()
+                val result = withContext(ioDispatcher) {
+                    runCatchingCancellable { renewer.invoke() }.getOrElse { err ->
+                        StreamRenewResult.TransientError(
+                            message = err.localizedMessage,
+                            isNetworkError = true
+                        )
+                    }
                 }
                 if (released || playbackGeneration.get() != gen || !userWantsPlay) return@launch
                 if (isAudioFocusSuppressed()) {
@@ -3501,23 +3701,31 @@ class StreamPlayerController internal constructor(
                     return@launch
                 }
                 pendingAsyncPlayJob = null
-                if (fresh != null) {
-                    _currentStream.value = fresh
-                    activeCandidates = buildOrderedCandidates(fresh)
-                    activeCandidateIndex = 0
-                    prepareCurrentCandidate(fresh)
-                } else {
-                    currentPlaybackState = Player.STATE_IDLE
-                    cancelStallWatchdogJobs()
-                    _stallRecoveryNotice.value = null
-                    _isBuffering.value = false
-                    _isPlaying.value = false
-                    resetStreamTelemetryState()
-                    lastErrorWasNetworkRelated = isNetworkError
-                    if (isNetworkError && userWantsPlay) {
-                        pendingResyncAfterNetworkRestore = true
+                when (result) {
+                    is StreamRenewResult.Success -> {
+                        _currentStream.value = result.stream
+                        activeCandidates = buildOrderedCandidates(result.stream)
+                        activeCandidateIndex = 0
+                        prepareCurrentCandidate(result.stream)
                     }
-                    _playerError.value = formatPlaybackError(error)
+
+                    is StreamRenewResult.Unavailable -> {
+                        terminateAfterStreamUnavailable(result.status, result.message)
+                    }
+
+                    is StreamRenewResult.TransientError -> {
+                        currentPlaybackState = Player.STATE_IDLE
+                        cancelStallWatchdogJobs()
+                        _stallRecoveryNotice.value = null
+                        _isBuffering.value = false
+                        _isPlaying.value = false
+                        resetStreamTelemetryState()
+                        lastErrorWasNetworkRelated = isNetworkError
+                        if (isNetworkError && userWantsPlay) {
+                            pendingResyncAfterNetworkRestore = true
+                        }
+                        _playerError.value = formatPlaybackError(error)
+                    }
                 }
             }
             return
@@ -3553,6 +3761,8 @@ class StreamPlayerController internal constructor(
         }
         if (!userWantsPlay) return
 
+        checkAndResetStablePlaybackBudget()
+        cancelStablePlaybackResetTimer()
         val renewer = onRenewResultCallback
         if (renewer == null || networkRenewAttempts >= MAX_CONTROLLER_RENEW_ATTEMPTS) {
             terminateAfterEof(
@@ -3638,13 +3848,7 @@ class StreamPlayerController internal constructor(
 
                         is StreamRenewResult.Unavailable -> {
                             pendingAsyncPlayJob = null
-                            val unavailableMsg = result.message?.takeIf { it.isNotBlank() }
-                                ?: formatUnavailableStatusMessage(result.status)
-                            terminateAfterEof(
-                                errorMessage = unavailableMsg,
-                                isNetworkError = false
-                            )
-                            onStreamUnavailableCallback?.invoke(result.status)
+                            terminateAfterStreamUnavailable(result.status, result.message)
                             return@launch
                         }
 
@@ -3677,6 +3881,19 @@ class StreamPlayerController internal constructor(
         }
     }
 
+    private fun terminateAfterStreamUnavailable(
+        status: LiveStatus,
+        message: String?
+    ) {
+        val unavailableMsg = message?.takeIf { it.isNotBlank() }
+            ?: formatUnavailableStatusMessage(status)
+        terminateAfterEof(
+            errorMessage = unavailableMsg,
+            isNetworkError = false
+        )
+        onStreamUnavailableCallback?.invoke(status)
+    }
+
     private fun terminateAfterEof(
         errorMessage: String,
         isNetworkError: Boolean
@@ -3684,6 +3901,7 @@ class StreamPlayerController internal constructor(
         if (released) return
         cancelStallRefresh()
         cancelStallWatchdogJobs()
+        cancelStablePlaybackResetTimer()
         resetCatchUpPlaybackSpeed(cancelPollJob = true)
         resetStreamTelemetryState()
         _stallRecoveryNotice.value = null
@@ -3705,6 +3923,7 @@ class StreamPlayerController internal constructor(
         private val flvTapCallbackDepth = ThreadLocal<Int>()
         private const val MAX_CONTROLLER_RENEW_ATTEMPTS = 2
         internal const val MAX_EOF_RENEW_RETRIES = 2
+        internal const val STABLE_PLAYBACK_RESET_MS = 15_000L
         private const val DEFAULT_EOF_ERROR_MESSAGE = "直播流已中断，请点击重试或切换线路"
 
         private fun defaultEofRenewBackoffMs(retryIndex: Int): Long = when {

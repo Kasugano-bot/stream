@@ -233,23 +233,27 @@ class LivePlaybackServiceController(
                     playerController.isHostInForeground,
                     playerController.playerError,
                     playerController.isPlaying,
-                    playerController.isBuffering
-                ) { hostInForeground, playerError, isPlaying, isBuffering ->
+                    playerController.isBuffering,
+                    playerController.isAwaitingNetworkRestore
+                ) { hostInForeground, playerError, isPlaying, isBuffering, awaitingNetworkRestore ->
                     PlayerRuntimeSnapshot(
                         hostInForeground = hostInForeground,
                         hasError = playerError != null,
                         isPlaying = isPlaying,
-                        isBuffering = isBuffering
+                        isBuffering = isBuffering,
+                        awaitingNetworkRestore = awaitingNetworkRestore
                     )
                 }
             ) { (bg, room), focus, runtime ->
                 val exo = focus.exo
                 val awaitingFocusResume = focus.awaitingFocusResume || (focus.interrupted && focus.wantsPlay)
+                val awaitingNetworkRestore = runtime.awaitingNetworkRestore
                 val isEndedWithoutRecovery = exo != null &&
                     exo.playbackState == Player.STATE_ENDED &&
                     !runtime.isBuffering &&
                     !runtime.isPlaying &&
-                    !awaitingFocusResume
+                    !awaitingFocusResume &&
+                    !awaitingNetworkRestore
                 ServiceStateSnapshot(
                     bg = bg,
                     room = room,
@@ -257,6 +261,7 @@ class LivePlaybackServiceController(
                     wantsPlay = focus.wantsPlay,
                     interrupted = focus.interrupted,
                     awaitingFocusResume = awaitingFocusResume,
+                    awaitingNetworkRestore = awaitingNetworkRestore,
                     hostInForeground = runtime.hostInForeground,
                     hasError = runtime.hasError,
                     isEndedWithoutRecovery = isEndedWithoutRecovery
@@ -278,7 +283,8 @@ class LivePlaybackServiceController(
         val hostInForeground: Boolean,
         val hasError: Boolean,
         val isPlaying: Boolean,
-        val isBuffering: Boolean
+        val isBuffering: Boolean,
+        val awaitingNetworkRestore: Boolean
     )
 
     private data class ServiceStateSnapshot(
@@ -288,6 +294,7 @@ class LivePlaybackServiceController(
         val wantsPlay: Boolean,
         val interrupted: Boolean,
         val awaitingFocusResume: Boolean,
+        val awaitingNetworkRestore: Boolean,
         val hostInForeground: Boolean,
         val hasError: Boolean,
         val isEndedWithoutRecovery: Boolean
@@ -305,30 +312,35 @@ class LivePlaybackServiceController(
         val state = exo?.playbackState ?: return false
         val awaitingFocusResume = playerController.isAwaitingAudioFocusResume.value ||
             (playerController.isAudioFocusInterrupted.value && playerController.wantsActivePlayback.value)
+        val awaitingNetworkRestore = playerController.isAwaitingNetworkRestore.value
         return state == Player.STATE_ENDED &&
             !playerController.isBuffering.value &&
             !playerController.isPlaying.value &&
-            !awaitingFocusResume
+            !awaitingFocusResume &&
+            !awaitingNetworkRestore
     }
 
     fun shouldKeepServiceRunning(): Boolean {
         val exo = playerController.exoPlayer.value
+        val awaitingNetworkRestore = playerController.isAwaitingNetworkRestore.value
         if (released ||
             !_backgroundPlayEnabled.value ||
             !_roomActive.value ||
             exo == null ||
-            playerController.playerError.value != null ||
+            (playerController.playerError.value != null && !awaitingNetworkRestore) ||
             isEndedWithoutActiveRecovery(exo)
         ) {
             return false
         }
         // Keep an already-started FGS & MediaSession alive across transient audio-focus interruptions
-        // (phone calls / notification chimes, including mid-call live EOF awaiting focus gain) and
-        // background lockscreen/Bluetooth headset pauses so post-call resume and Bluetooth "Play"
-        // work while screen-off under Android 16/17 FGS rules.
+        // (phone calls / notification chimes, including mid-call live EOF awaiting focus gain),
+        // recoverable background network outages awaiting connectivity restore, and background
+        // lockscreen/Bluetooth headset pauses so post-call / post-outage / Bluetooth resume works
+        // while screen-off under Android 16/17 FGS rules.
         return playerController.wantsActivePlayback.value ||
             playerController.isAudioFocusInterrupted.value ||
             playerController.isAwaitingAudioFocusResume.value ||
+            awaitingNetworkRestore ||
             !playerController.isHostInForeground.value
     }
 
@@ -354,9 +366,9 @@ class LivePlaybackServiceController(
             val keepAlive = snap.bg &&
                 snap.room &&
                 snap.hasExo &&
-                !snap.hasError &&
+                (!snap.hasError || snap.awaitingNetworkRestore) &&
                 !snap.isEndedWithoutRecovery &&
-                (snap.wantsPlay || snap.interrupted || snap.awaitingFocusResume || !snap.hostInForeground)
+                (snap.wantsPlay || snap.interrupted || snap.awaitingFocusResume || snap.awaitingNetworkRestore || !snap.hostInForeground)
             if (keepAlive) {
                 LivePlaybackService.activeInstance?.refreshSessionAndNotification()
             } else {
@@ -601,8 +613,9 @@ class LivePlaybackService : Service() {
                     combine(
                         pc.wantsActivePlayback,
                         pc.isAudioFocusInterrupted,
-                        pc.isAwaitingAudioFocusResume
-                    ) { _, _, _ -> Unit }
+                        pc.isAwaitingAudioFocusResume,
+                        pc.isAwaitingNetworkRestore
+                    ) { _, _, _, _ -> Unit }
                 ) { _, _ -> Unit }.collect {
                     if (!controller.shouldKeepServiceRunning()) {
                         stopForegroundAndSelf()
@@ -798,6 +811,7 @@ class LivePlaybackService : Service() {
             val exoState = pc.exoPlayer.value?.playbackState ?: Player.STATE_IDLE
             return wantsPlay &&
                 !interrupted &&
+                !pc.isAwaitingNetworkRestore.value &&
                 pc.playerError.value == null &&
                 (pc.isPlaying.value ||
                     pc.isBuffering.value ||

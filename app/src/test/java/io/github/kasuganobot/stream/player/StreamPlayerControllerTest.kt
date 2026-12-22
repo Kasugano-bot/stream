@@ -3897,4 +3897,294 @@ class StreamPlayerControllerTest {
             controller.release()
         }
     }
+
+    @Test
+    fun `Round5 Finding8A CDN 404 and post-call audio-focus resume receiving Unavailable terminate cleanly and invoke callback`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val createdPlayers = ArrayList<FakeExoPlayerHandle>()
+        val preparedUrls = ArrayList<String>()
+        val controller = StreamPlayerController(
+            context = ContextWrapper(null),
+            callFactory = dummyCallFactory,
+            mainDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            exoPlayerFactory = { mode ->
+                FakeExoPlayerHandle(mode).also { createdPlayers.add(it) }.proxy
+            },
+            mediaSourceBuilder = { _, candidate ->
+                preparedUrls.add(candidate.url)
+                fakeMediaSource()
+            },
+            clockMs = { testScheduler.currentTime }
+        )
+
+        try {
+            // Subcase A: CDN 404 (ERROR_CODE_IO_BAD_HTTP_STATUS) -> typed renewer returns Unavailable(OFFLINE)
+            val unavailableStatusesA = ArrayList<LiveStatus>()
+            val streamA = sampleStream(roomId = "cdn404", url = "https://example.com/live/cdn404.m3u8", format = StreamFormat.HLS)
+            controller.playStream(
+                stream = streamA,
+                onRenewStreamResult = { StreamRenewResult.Unavailable(LiveStatus.OFFLINE) },
+                onStreamUnavailable = { unavailableStatusesA.add(it) }
+            )
+            val playerA = createdPlayers.single()
+            playerA.emitPlaybackState(Player.STATE_READY)
+            playerA.emitIsPlaying(true)
+            runCurrent()
+
+            val http404Error = PlaybackException("HTTP 404", null, PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS)
+            playerA.listeners.single().onPlayerError(http404Error)
+            advanceTimeBy(500L)
+            runCurrent()
+
+            assertEquals(listOf(LiveStatus.OFFLINE), unavailableStatusesA)
+            assertFalse(controller.wantsActivePlayback.value)
+            assertFalse(controller.isPlaying.value)
+            assertFalse(controller.isBuffering.value)
+            assertFalse(controller.isAwaitingNetworkRestore.value)
+            assertNotNull(controller.playerError.value)
+            assertEquals(Player.STATE_IDLE, playerA.playbackState)
+            assertFalse(playerA.playWhenReady)
+
+            // Subcase B: Post-call audio-focus resume -> typed renewer returns Unavailable(OFFLINE)
+            val unavailableStatusesB = ArrayList<LiveStatus>()
+            val streamB = sampleStream(roomId = "call_offline", url = "https://example.com/live/call_offline.m3u8", format = StreamFormat.HLS)
+            controller.playStream(
+                stream = streamB,
+                onRenewStreamResult = { StreamRenewResult.Unavailable(LiveStatus.OFFLINE) },
+                onStreamUnavailable = { unavailableStatusesB.add(it) }
+            )
+            val playerB = createdPlayers.last()
+            val preparesBeforeCall = playerB.prepareCount
+            playerB.emitPlaybackState(Player.STATE_READY)
+            playerB.emitIsPlaying(true)
+            runCurrent()
+
+            playerB.emitPlaybackSuppressionReason(Player.PLAYBACK_SUPPRESSION_REASON_TRANSIENT_AUDIO_FOCUS_LOSS)
+            advanceTimeBy(10_000L)
+            playerB.emitPlaybackSuppressionReason(Player.PLAYBACK_SUPPRESSION_REASON_NONE)
+            runCurrent()
+
+            assertEquals(listOf(LiveStatus.OFFLINE), unavailableStatusesB)
+            assertEquals(
+                "Post-call Unavailable must terminate cleanly without re-preparing stale URL",
+                preparesBeforeCall,
+                playerB.prepareCount
+            )
+            assertFalse(controller.wantsActivePlayback.value)
+            assertFalse(controller.isAwaitingNetworkRestore.value)
+            assertFalse(controller.isAwaitingAudioFocusResume.value)
+            assertNotNull(controller.playerError.value)
+            assertEquals(Player.STATE_IDLE, playerB.playbackState)
+        } finally {
+            controller.release()
+        }
+    }
+
+    @Test
+    fun `Round5 Finding8B rapid READY-to-EOF cycles do not reset retry budget while stable playback resets it`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val createdPlayers = ArrayList<FakeExoPlayerHandle>()
+        val controller = StreamPlayerController(
+            context = ContextWrapper(null),
+            callFactory = dummyCallFactory,
+            mainDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            exoPlayerFactory = { mode ->
+                FakeExoPlayerHandle(mode).also { createdPlayers.add(it) }.proxy
+            },
+            mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+            clockMs = { testScheduler.currentTime }
+        )
+
+        try {
+            // Case A: Rapid READY (< 15s) -> EOF loop MUST terminate after bounded retries (no infinite loop!)
+            var renewCountA = 0
+            val streamA = sampleStream(roomId = "flapping", url = "https://example.com/live/flap0.m3u8", format = StreamFormat.HLS)
+            controller.playStream(
+                stream = streamA,
+                onRenewStreamResult = {
+                    renewCountA += 1
+                    StreamRenewResult.Success(streamA.copy(url = "https://example.com/live/flap$renewCountA.m3u8"))
+                }
+            )
+            val playerA = createdPlayers.single()
+
+            // Cycle 1: READY for 2s (< 15s) -> EOF -> renews (attempt 1)
+            playerA.emitPlaybackState(Player.STATE_READY)
+            playerA.emitIsPlaying(true)
+            advanceTimeBy(2_000L)
+            playerA.emitIsPlaying(false)
+            playerA.emitPlaybackState(Player.STATE_ENDED)
+            runCurrent()
+            assertEquals(1, renewCountA)
+            assertTrue(controller.wantsActivePlayback.value)
+
+            // Cycle 2: READY for 2s (< 15s) -> EOF -> renews (attempt 2, budget now full)
+            playerA.emitPlaybackState(Player.STATE_READY)
+            playerA.emitIsPlaying(true)
+            advanceTimeBy(2_000L)
+            playerA.emitIsPlaying(false)
+            playerA.emitPlaybackState(Player.STATE_ENDED)
+            runCurrent()
+            assertEquals(2, renewCountA)
+            assertTrue(controller.wantsActivePlayback.value)
+
+            // Cycle 3: READY for 2s (< 15s) -> EOF -> MUST NOT renew again, terminates cleanly!
+            playerA.emitPlaybackState(Player.STATE_READY)
+            playerA.emitIsPlaying(true)
+            advanceTimeBy(2_000L)
+            playerA.emitIsPlaying(false)
+            playerA.emitPlaybackState(Player.STATE_ENDED)
+            runCurrent()
+            assertEquals("Rapid READY->EOF cycles must NOT reset retry budget", 2, renewCountA)
+            assertFalse(controller.wantsActivePlayback.value)
+            assertNotNull(controller.playerError.value)
+            assertEquals(Player.STATE_IDLE, playerA.playbackState)
+
+            // Case B: Stable playback (>= 15s) DOES reset retry budget!
+            var renewCountB = 0
+            val streamB = sampleStream(roomId = "stable", url = "https://example.com/live/stable0.m3u8", format = StreamFormat.HLS)
+            controller.playStream(
+                stream = streamB,
+                onRenewStreamResult = {
+                    renewCountB += 1
+                    StreamRenewResult.Success(streamB.copy(url = "https://example.com/live/stable$renewCountB.m3u8"))
+                }
+            )
+            val playerB = createdPlayers.last()
+
+            // 1st EOF consumes budget 1
+            playerB.emitPlaybackState(Player.STATE_READY)
+            playerB.emitIsPlaying(true)
+            advanceTimeBy(2_000L)
+            playerB.emitIsPlaying(false)
+            playerB.emitPlaybackState(Player.STATE_ENDED)
+            runCurrent()
+            assertEquals(1, renewCountB)
+
+            // 2nd EOF consumes budget 2
+            playerB.emitPlaybackState(Player.STATE_READY)
+            playerB.emitIsPlaying(true)
+            advanceTimeBy(2_000L)
+            playerB.emitIsPlaying(false)
+            playerB.emitPlaybackState(Player.STATE_ENDED)
+            runCurrent()
+            assertEquals(2, renewCountB)
+
+            // Now play stably for >= 15s -> budget resets to 0!
+            playerB.emitPlaybackState(Player.STATE_READY)
+            playerB.emitIsPlaying(true)
+            advanceTimeBy(StreamPlayerController.STABLE_PLAYBACK_RESET_MS + 1_000L)
+            runCurrent()
+
+            // Next EOF succeeds with attempt #3 because budget reset after stable playback!
+            playerB.emitIsPlaying(false)
+            playerB.emitPlaybackState(Player.STATE_ENDED)
+            runCurrent()
+            assertEquals("Stable playback >= 15s must reset retry budget", 3, renewCountB)
+            assertTrue(controller.wantsActivePlayback.value)
+            assertNull(controller.playerError.value)
+        } finally {
+            controller.release()
+        }
+    }
+
+    @Test
+    fun `Round5 Finding8C recoverable background network error keeps FGS alive with inactive notification while terminal EOF stops FGS`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val createdPlayers = ArrayList<FakeExoPlayerHandle>()
+        val controller = StreamPlayerController(
+            context = ContextWrapper(null),
+            callFactory = dummyCallFactory,
+            mainDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            exoPlayerFactory = { mode ->
+                FakeExoPlayerHandle(mode).also { createdPlayers.add(it) }.proxy
+            },
+            mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+            clockMs = { testScheduler.currentTime }
+        )
+        val serviceController = LivePlaybackServiceController(
+            context = ContextWrapper(null),
+            playerController = controller,
+            initialBackgroundPlay = true,
+            initialRoomActive = true,
+            scope = backgroundScope
+        )
+
+        try {
+            var nextRenewResult: StreamRenewResult = StreamRenewResult.TransientError(isNetworkError = true)
+            val stream = sampleStream(url = "https://example.com/live/bg_net.m3u8", format = StreamFormat.HLS)
+            controller.playStream(
+                stream = stream,
+                onRenewStreamResult = { nextRenewResult }
+            )
+            val player = createdPlayers.single()
+            player.emitPlaybackState(Player.STATE_READY)
+            player.emitIsPlaying(true)
+            runCurrent()
+
+            // Move to background (screen-off)
+            controller.setHostForegroundState(false)
+            runCurrent()
+            assertTrue(serviceController.shouldKeepServiceRunning())
+            assertTrue(LivePlaybackService.computeNotificationPlaybackActive(controller))
+
+            // Trigger recoverable network outage in background -> renewal returns TransientError
+            val netError = PlaybackException("network lost", null, PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED)
+            player.playbackState = Player.STATE_IDLE
+            player.emitIsPlaying(false)
+            player.listeners.single().onPlayerError(netError)
+            advanceTimeBy(500L)
+            runCurrent()
+
+            assertNotNull(controller.playerError.value)
+            assertTrue(controller.wantsActivePlayback.value)
+            assertTrue(
+                "Recoverable background network error MUST set isAwaitingNetworkRestore == true",
+                controller.isAwaitingNetworkRestore.value
+            )
+            assertTrue(
+                "Background recoverable network error MUST keep LivePlaybackService alive for network-restore recovery",
+                serviceController.shouldKeepServiceRunning()
+            )
+            assertFalse(
+                "Notification MUST NOT show active Pause state during recoverable network outage",
+                LivePlaybackService.computeNotificationPlaybackActive(controller)
+            )
+
+            // Network restores -> resyncs and clears isAwaitingNetworkRestore!
+            nextRenewResult = StreamRenewResult.Success(stream.copy(url = "https://example.com/live/bg_net_restored.m3u8"))
+            controller.onNetworkRestored()
+            runCurrent()
+            assertFalse(controller.isAwaitingNetworkRestore.value)
+            assertTrue(serviceController.shouldKeepServiceRunning())
+
+            player.emitPlaybackState(Player.STATE_READY)
+            player.emitIsPlaying(true)
+            runCurrent()
+            assertTrue(LivePlaybackService.computeNotificationPlaybackActive(controller))
+
+            // Contrast: Terminal EOF exhausted -> isAwaitingNetworkRestore == false AND FGS MUST stop!
+            nextRenewResult = StreamRenewResult.TransientError(isNetworkError = true)
+            player.emitIsPlaying(false)
+            player.emitPlaybackState(Player.STATE_ENDED)
+            advanceUntilIdle()
+
+            assertFalse(controller.wantsActivePlayback.value)
+            assertFalse(
+                "Terminal EOF exhausted MUST keep isAwaitingNetworkRestore == false",
+                controller.isAwaitingNetworkRestore.value
+            )
+            assertFalse(
+                "Terminal EOF exhausted MUST stop LivePlaybackService",
+                serviceController.shouldKeepServiceRunning()
+            )
+            assertFalse(LivePlaybackService.computeNotificationPlaybackActive(controller))
+        } finally {
+            serviceController.release()
+            controller.release()
+        }
+    }
 }

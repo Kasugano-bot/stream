@@ -8,7 +8,10 @@ import io.github.kasuganobot.stream.core.platform.HlsStreamTapListener
 import io.github.kasuganobot.stream.core.platform.HlsTapByteRange
 import io.github.kasuganobot.stream.core.platform.HlsTappedSegment
 import io.github.kasuganobot.stream.player.FlvConstants
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.selects.onTimeout
+import kotlinx.coroutines.selects.select
 import java.util.TreeMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -32,7 +35,16 @@ internal sealed interface FlvTapEvent {
         val isKeyframe: Boolean,
         val isSequenceHeader: Boolean,
         val accountedBytes: Int
-    ) : FlvTapEvent
+    ) : FlvTapEvent {
+        private val bytesReleased = AtomicBoolean(false)
+
+        fun claimAccountedBytesForRelease(): Long =
+            if (accountedBytes > 0 && bytesReleased.compareAndSet(false, true)) {
+                accountedBytes.toLong()
+            } else {
+                0L
+            }
+    }
 
     class TapDetached(val reason: String) : FlvTapEvent
 }
@@ -49,18 +61,62 @@ internal sealed interface FlvTapEvent {
 internal class FlvTapEventQueue(
     private val maxMediaBytes: Long = MAX_FLV_TAP_QUEUE_BYTES,
     private val maxMediaTags: Int = MAX_FLV_TAP_QUEUE_TAGS,
-    @Volatile var onLateEventAfterClose: (() -> Unit)? = null
+    @Volatile var onLateEventAfterClose: (() -> Unit)? = null,
+    @Volatile var onEventUndelivered: ((FlvTapEvent) -> Unit)? = null
 ) : FlvStreamTapListener {
-
-    val channel = Channel<FlvTapEvent>(Channel.UNLIMITED)
 
     private val closeLock = Any()
     private val closed = AtomicBoolean(false)
     private val queuedMediaBytes = AtomicLong(0L)
     private val queuedMediaTags = AtomicInteger(0)
     private val overflowDropped = AtomicBoolean(false)
+    private val undeliveredDropped = AtomicBoolean(false)
     val detached = AtomicBoolean(false)
     val lastMediaArrivalAtMs = AtomicLong(0L)
+
+    val channel: Channel<FlvTapEvent> = Channel(
+        capacity = Channel.UNLIMITED,
+        onUndeliveredElement = { ev -> handleUndeliveredEvent(ev) }
+    )
+
+    internal val currentQueuedMediaBytes: Long
+        get() = queuedMediaBytes.get()
+
+    internal val currentQueuedMediaTags: Int
+        get() = queuedMediaTags.get()
+
+    private fun handleUndeliveredEvent(ev: FlvTapEvent) {
+        releaseEventAccounting(ev)
+        if (ev is FlvTapEvent.Tag && ev.accountedBytes > 0) {
+            undeliveredDropped.set(true)
+            onEventUndelivered?.invoke(ev)
+        }
+    }
+
+    private fun releaseEventAccounting(event: FlvTapEvent) {
+        if (event is FlvTapEvent.Tag) {
+            val released = event.claimAccountedBytesForRelease()
+            if (released > 0L) {
+                queuedMediaBytes.addAndGet(-released)
+                queuedMediaTags.decrementAndGet()
+            }
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    suspend fun receiveOrTimeout(timeoutMs: Long): FlvTapEvent? {
+        if (timeoutMs <= 0L) {
+            return channel.tryReceive().getOrNull()
+        }
+        return select {
+            channel.onReceiveCatching { result ->
+                result.getOrNull()
+            }
+            onTimeout(timeoutMs) {
+                null
+            }
+        }
+    }
 
     fun markClosed() {
         synchronized(closeLock) {
@@ -129,8 +185,7 @@ internal class FlvTapEventQueue(
                         accountedBytes = byteLen
                     )
                     if (!channel.trySend(event).isSuccess) {
-                        queuedMediaBytes.addAndGet(-byteLen.toLong())
-                        queuedMediaTags.decrementAndGet()
+                        releaseEventAccounting(event)
                     } else {
                         lastMediaArrivalAtMs.set(recorderMonotonicMs())
                     }
@@ -148,13 +203,12 @@ internal class FlvTapEventQueue(
     }
 
     fun onEventConsumed(event: FlvTapEvent) {
-        if (event is FlvTapEvent.Tag && event.accountedBytes > 0) {
-            queuedMediaBytes.addAndGet(-event.accountedBytes.toLong())
-            queuedMediaTags.decrementAndGet()
-        }
+        releaseEventAccounting(event)
     }
 
     fun consumeOverflowDropped(): Boolean = overflowDropped.getAndSet(false)
+
+    fun consumeUndeliveredDropped(): Boolean = undeliveredDropped.getAndSet(false)
 
     companion object {
         const val MAX_FLV_TAP_QUEUE_BYTES: Long = 6L * 1024L * 1024L
@@ -185,7 +239,16 @@ internal sealed interface HlsTapEvent {
     class MediaSegment(
         val segment: HlsTappedSegment,
         val accountedBytes: Int
-    ) : HlsTapEvent
+    ) : HlsTapEvent {
+        private val bytesReleased = AtomicBoolean(false)
+
+        fun claimAccountedBytesForRelease(): Long =
+            if (accountedBytes > 0 && bytesReleased.compareAndSet(false, true)) {
+                accountedBytes.toLong()
+            } else {
+                0L
+            }
+    }
 
     class PublishedSegmentPartSpecs(
         val sourceGeneration: Long,
@@ -207,18 +270,58 @@ internal sealed interface HlsTapEvent {
  */
 internal class HlsTapEventQueue(
     private val maxMediaBytes: Long = MAX_HLS_TAP_QUEUE_BYTES,
-    @Volatile var onLateEventAfterClose: (() -> Unit)? = null
+    @Volatile var onLateEventAfterClose: (() -> Unit)? = null,
+    @Volatile var onEventUndelivered: ((HlsTapEvent) -> Unit)? = null
 ) : HlsStreamTapListener {
-
-    val channel = Channel<HlsTapEvent>(Channel.UNLIMITED)
 
     private val closeLock = Any()
     private val closed = AtomicBoolean(false)
     private val queuedMediaBytes = AtomicLong(0L)
     private val overflowDropped = AtomicBoolean(false)
+    private val undeliveredDropped = AtomicBoolean(false)
     val detached = AtomicBoolean(false)
     val incompatibleExternalAudio = AtomicBoolean(false)
     val lastMediaArrivalAtMs = AtomicLong(0L)
+
+    val channel: Channel<HlsTapEvent> = Channel(
+        capacity = Channel.UNLIMITED,
+        onUndeliveredElement = { ev -> handleUndeliveredEvent(ev) }
+    )
+
+    internal val currentQueuedMediaBytes: Long
+        get() = queuedMediaBytes.get()
+
+    private fun handleUndeliveredEvent(ev: HlsTapEvent) {
+        releaseEventAccounting(ev)
+        if (ev is HlsTapEvent.MediaSegment || ev is HlsTapEvent.MediaSegmentDropped) {
+            undeliveredDropped.set(true)
+            onEventUndelivered?.invoke(ev)
+        }
+    }
+
+    private fun releaseEventAccounting(event: HlsTapEvent) {
+        if (event is HlsTapEvent.MediaSegment) {
+            val released = event.claimAccountedBytesForRelease()
+            if (released > 0L) {
+                queuedMediaBytes.addAndGet(-released)
+            }
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    suspend fun receiveOrTimeout(timeoutMs: Long): HlsTapEvent? {
+        if (timeoutMs <= 0L) {
+            return channel.tryReceive().getOrNull()
+        }
+        return select {
+            channel.onReceiveCatching { result ->
+                result.getOrNull()
+            }
+            onTimeout(timeoutMs) {
+                null
+            }
+        }
+    }
 
     fun markClosed() {
         synchronized(closeLock) {
@@ -308,7 +411,7 @@ internal class HlsTapEventQueue(
                     } else {
                         val event = HlsTapEvent.MediaSegment(segment = segment, accountedBytes = byteLen)
                         if (!channel.trySend(event).isSuccess) {
-                            queuedMediaBytes.addAndGet(-byteLen.toLong())
+                            releaseEventAccounting(event)
                         } else {
                             lastMediaArrivalAtMs.set(recorderMonotonicMs())
                         }
@@ -352,12 +455,12 @@ internal class HlsTapEventQueue(
     }
 
     fun onEventConsumed(event: HlsTapEvent) {
-        if (event is HlsTapEvent.MediaSegment && event.accountedBytes > 0) {
-            queuedMediaBytes.addAndGet(-event.accountedBytes.toLong())
-        }
+        releaseEventAccounting(event)
     }
 
     fun consumeOverflowDropped(): Boolean = overflowDropped.getAndSet(false)
+
+    fun consumeUndeliveredDropped(): Boolean = undeliveredDropped.getAndSet(false)
 
     companion object {
         const val MAX_HLS_TAP_QUEUE_BYTES: Long = 24L * 1024L * 1024L
@@ -469,9 +572,15 @@ internal class HlsSegmentTracker {
     }
 
     fun wouldResetForMediaSequence(playlistLastSequence: Long): Boolean {
-        val trackedMax = maxTrackedSequence()
-        return trackedMax != Long.MIN_VALUE && playlistLastSequence < trackedMax
+        if (lastFullSequence != Long.MIN_VALUE) {
+            return playlistLastSequence < lastFullSequence
+        }
+        val oldestStaged = oldestStagedSequence()
+        return oldestStaged != null && playlistLastSequence < oldestStaged
     }
+
+    fun hasAlreadyCommittedDedupKey(dedupKey: String): Boolean =
+        dedupKey.isNotEmpty() && recentSegmentKeys.contains(dedupKey)
 
     fun handleMediaSequenceResetIfNeeded(playlistLastSequence: Long) {
         if (wouldResetForMediaSequence(playlistLastSequence)) {
@@ -666,8 +775,48 @@ internal class HlsSegmentTracker {
         return abs(sumDurationSec - spec.durationSec) <= COMPLETE_DURATION_EPSILON_SEC
     }
 
+    fun isStagedSequenceProvablyComplete(sequenceNumber: Long): Boolean {
+        val seqMap = stagedPartsBySequence[sequenceNumber] ?: return false
+        if (seqMap.isEmpty()) return false
+        val alreadyWrittenMax = writtenPartsBySequence[sequenceNumber]?.maxOrNull()
+        val expectedStart = if (alreadyWrittenMax != null) alreadyWrittenMax + 1 else 0
+        val startIndex = if (seqMap.containsKey(expectedStart)) expectedStart else seqMap.firstKey()
+        val missingStartFromZero = (expectedStart == 0 && startIndex > 0)
+        val contiguous = ArrayList<StagedHlsPart>(seqMap.size)
+        var cursor = startIndex
+        while (true) {
+            val part = seqMap[cursor] ?: break
+            contiguous.add(part)
+            cursor += 1
+        }
+        val hasInternalGap = contiguous.size < seqMap.size
+        var sumDuration = 0.0
+        for (part in contiguous) {
+            sumDuration += part.durationSec.coerceAtLeast(0.0)
+        }
+        val firstScopeKey = contiguous.firstOrNull()?.sourceScopeKey.orEmpty()
+        val uniformScope = firstScopeKey.isNotEmpty() && contiguous.all { it.sourceScopeKey == firstScopeKey }
+        val publishedSpec = if (uniformScope) {
+            publishedSegmentPartSpecs[ScopedSequenceKey(firstScopeKey, sequenceNumber)]
+        } else {
+            null
+        }
+        return isStagedSequenceProvablyComplete(
+            spec = publishedSpec,
+            stagedScopeKey = if (uniformScope) firstScopeKey else "",
+            contiguousParts = contiguous,
+            alreadyWrittenMax = alreadyWrittenMax,
+            missingStartFromZero = missingStartFromZero,
+            hasInternalGap = hasInternalGap,
+            sumDurationSec = sumDuration
+        )
+    }
+
     fun oldestStagedSequence(): Long? =
         if (stagedPartsBySequence.isEmpty()) null else stagedPartsBySequence.firstKey()
+
+    fun maxStagedSequence(): Long? =
+        if (stagedPartsBySequence.isEmpty()) null else stagedPartsBySequence.lastKey()
 
     fun stagedSequencesBefore(sequenceNumber: Long): List<Long> =
         if (stagedPartsBySequence.isEmpty()) emptyList()
