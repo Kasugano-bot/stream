@@ -34,9 +34,16 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.MapSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
+
+@Serializable
+internal data class PendingBackupRestore(
+    val txId: String,
+    val previousPreferences: AppPreferences
+)
 
 private val Context.appPreferencesDataStore: DataStore<Preferences> by preferencesDataStore(
     name = "pure_stream_preferences"
@@ -57,6 +64,9 @@ class AppPreferencesRepository(
     private val stateLock = Any()
     private val writeMutex = Mutex()
     private val verifyingOverlay = LinkedHashMap<Platform, PlatformAuthHealth>()
+
+    @Volatile
+    private var committedPendingTxId: String? = null
 
     private val _preferencesFlow = MutableStateFlow(AppPreferences())
     val preferencesFlow: StateFlow<AppPreferences> = _preferencesFlow.asStateFlow()
@@ -130,7 +140,7 @@ class AppPreferencesRepository(
     }
 
     private fun applyPreferencesSnapshot(prefs: Preferences) {
-        val decodedPreferences = decodePreferences(prefs)
+        val decodedPreferences = decodeEffectivePreferences(prefs)
         val decodedCookies = decodeCookies(prefs)
         val decodedHealth = decodeAuthHealth(prefs)
         synchronized(stateLock) {
@@ -167,11 +177,94 @@ class AppPreferencesRepository(
     suspend fun updatePreferences(transform: (AppPreferences) -> AppPreferences) {
         writeMutex.withLock {
             val snapshot = dataStore.edit { prefs ->
-                val current = decodePreferences(prefs)
+                val current = decodeEffectivePreferences(prefs)
                 val next = transform(current)
                 prefs[KEY_APP_PREFERENCES] = json.encodeToString(AppPreferences.serializer(), next)
             }
-            _preferencesFlow.value = decodePreferences(snapshot)
+            _preferencesFlow.value = decodeEffectivePreferences(snapshot)
+        }
+    }
+
+    internal inner class RestoreTransaction {
+        suspend fun readCurrentSnapshot(): Preferences = dataStore.data.first()
+
+        fun decodeRawPreferences(prefs: Preferences): AppPreferences = decodePreferences(prefs)
+
+        fun decodePendingRestore(prefs: Preferences): PendingBackupRestore? =
+            decodePendingBackupRestore(prefs)
+
+        suspend fun applySingleStoreRestore(nextPreferences: AppPreferences) {
+            val snapshot = dataStore.edit { prefs ->
+                prefs[KEY_APP_PREFERENCES] = json.encodeToString(
+                    AppPreferences.serializer(),
+                    nextPreferences
+                )
+            }
+            committedPendingTxId = null
+            _preferencesFlow.value = decodeEffectivePreferences(snapshot)
+        }
+
+        suspend fun prepareTwoPhaseRestore(
+            txId: String,
+            previousPreferences: AppPreferences,
+            nextPreferences: AppPreferences
+        ) {
+            val pending = PendingBackupRestore(
+                txId = txId,
+                previousPreferences = previousPreferences
+            )
+            dataStore.edit { prefs ->
+                prefs[KEY_APP_PREFERENCES] = json.encodeToString(
+                    AppPreferences.serializer(),
+                    nextPreferences
+                )
+                prefs[KEY_PENDING_BACKUP_RESTORE] = json.encodeToString(
+                    PendingBackupRestore.serializer(),
+                    pending
+                )
+            }
+            // Do not publish nextPreferences to _preferencesFlow until Phase 2 commits.
+        }
+
+        fun publishCommittedRestore(txId: String, committedPreferences: AppPreferences) {
+            committedPendingTxId = txId
+            _preferencesFlow.value = committedPreferences
+        }
+
+        suspend fun clearPendingJournal(txId: String) {
+            val snapshot = dataStore.edit { prefs ->
+                val pending = decodePendingBackupRestore(prefs)
+                if (pending != null && pending.txId == txId) {
+                    prefs.remove(KEY_PENDING_BACKUP_RESTORE)
+                }
+            }
+            if (committedPendingTxId == txId) {
+                committedPendingTxId = null
+            }
+            _preferencesFlow.value = decodeEffectivePreferences(snapshot)
+        }
+
+        suspend fun rollbackPreparedRestore(txId: String, previousPreferences: AppPreferences) {
+            val snapshot = dataStore.edit { prefs ->
+                val pending = decodePendingBackupRestore(prefs)
+                if (pending == null || pending.txId == txId) {
+                    prefs[KEY_APP_PREFERENCES] = json.encodeToString(
+                        AppPreferences.serializer(),
+                        previousPreferences
+                    )
+                    prefs.remove(KEY_PENDING_BACKUP_RESTORE)
+                }
+            }
+            if (committedPendingTxId == txId) {
+                committedPendingTxId = null
+            }
+            _preferencesFlow.value = decodeEffectivePreferences(snapshot)
+        }
+    }
+
+    internal suspend fun <T> withRestoreLock(block: suspend (RestoreTransaction) -> T): T {
+        return writeMutex.withLock {
+            block(RestoreTransaction())
         }
     }
 
@@ -402,6 +495,21 @@ class AppPreferencesRepository(
         }.getOrElse { AppPreferences() }
     }
 
+    private fun decodePendingBackupRestore(prefs: Preferences): PendingBackupRestore? {
+        val raw = prefs[KEY_PENDING_BACKUP_RESTORE] ?: return null
+        return runCatching {
+            json.decodeFromString(PendingBackupRestore.serializer(), raw)
+        }.getOrNull()
+    }
+
+    private fun decodeEffectivePreferences(prefs: Preferences): AppPreferences {
+        val pending = decodePendingBackupRestore(prefs)
+        if (pending != null && pending.txId != committedPendingTxId) {
+            return pending.previousPreferences
+        }
+        return decodePreferences(prefs)
+    }
+
     private fun decodeCookies(prefs: Preferences): Map<Platform, String> {
         val raw = prefs[KEY_PLATFORM_COOKIES] ?: return emptyMap()
         val rawMap = runCatching {
@@ -482,6 +590,7 @@ class AppPreferencesRepository(
         private const val PRELOAD_TIMEOUT_MS = 500L
 
         internal val KEY_APP_PREFERENCES = stringPreferencesKey("app_preferences_json")
+        internal val KEY_PENDING_BACKUP_RESTORE = stringPreferencesKey("pending_backup_restore_json")
         internal val KEY_PLATFORM_COOKIES = stringPreferencesKey("platform_cookies_json")
         internal val KEY_PLATFORM_AUTH_HEALTH = stringPreferencesKey("platform_auth_health_json")
 

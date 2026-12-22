@@ -2,6 +2,7 @@ package io.github.kasuganobot.stream.updater
 
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import androidx.core.net.toUri
@@ -36,7 +37,8 @@ class GithubReleaseUpdater internal constructor(
     private val httpClient: OkHttpClient,
     private val currentVersionName: String = BuildConfig.VERSION_NAME,
     private val apiBaseUrl: String = DEFAULT_GITHUB_API_BASE_URL,
-    private val monotonicClockMs: () -> Long = { System.nanoTime() / 1_000_000L }
+    private val monotonicClockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val supportedAbisProvider: () -> List<String> = { deviceSupportedAbis() }
 ) {
 
     @JvmOverloads
@@ -49,14 +51,16 @@ class GithubReleaseUpdater internal constructor(
         httpClient = httpClient,
         currentVersionName = BuildConfig.VERSION_NAME,
         apiBaseUrl = DEFAULT_GITHUB_API_BASE_URL,
-        monotonicClockMs = monotonicClockMs
+        monotonicClockMs = monotonicClockMs,
+        supportedAbisProvider = { deviceSupportedAbis() }
     )
 
     private data class CheckCacheKey(
         val owner: String,
         val repo: String,
         val githubToken: String,
-        val currentVersionName: String
+        val currentVersionName: String,
+        val supportedAbis: List<String>
     )
 
     private data class CachedCheckEntry(
@@ -121,11 +125,13 @@ class GithubReleaseUpdater internal constructor(
             return Result.failure(IllegalArgumentException(msg))
         }
 
+        val supportedAbis = normalizeSupportedAbis(supportedAbisProvider())
         val cacheKey = CheckCacheKey(
             owner = cleanOwner,
             repo = cleanRepo,
             githubToken = cleanToken,
-            currentVersionName = currentVersionName
+            currentVersionName = currentVersionName,
+            supportedAbis = supportedAbis
         )
 
         if (!force) {
@@ -228,7 +234,8 @@ class GithubReleaseUpdater internal constructor(
                 val info = toReleaseUpdateInfo(
                     release = selectedRelease,
                     currentVersion = currentVersionName,
-                    fallbackHtmlUrl = "https://github.com/$cleanOwner/$cleanRepo/releases"
+                    fallbackHtmlUrl = "https://github.com/$cleanOwner/$cleanRepo/releases",
+                    supportedAbis = supportedAbis
                 )
                 cacheCheckSuccess(cacheKey, info)
                 applyCheckSuccessState(info)
@@ -269,7 +276,11 @@ class GithubReleaseUpdater internal constructor(
         }
 
         if (downloadUrl.isNullOrBlank()) {
-            val msg = "当前 Release 未提供可下载的 APK 安装包资产"
+            val msg = if (info.apkAssetName.isNullOrBlank()) {
+                "当前 Release 未提供可下载或适配当前设备架构的 APK 安装包资产"
+            } else {
+                "当前 Release 未提供可下载的 APK 安装包资产"
+            }
             _state.value = UpdateDownloadState.Error(msg, isPrivateOrNotFound = false)
             return Result.failure(IllegalStateException(msg))
         }
@@ -544,31 +555,134 @@ class GithubReleaseUpdater internal constructor(
             } ?: published.first()
         }
 
-        internal fun selectBestApkAsset(assets: List<GithubAssetDto>): GithubAssetDto? {
-            val apkAssets = assets.filter { it.name.endsWith(".apk", ignoreCase = true) }
-            if (apkAssets.isEmpty()) return null
-            return apkAssets.maxByOrNull { scoreApkAsset(it.name) }
+        private data class AbiTokenSpec(
+            val token: String,
+            val canonicalAbi: String?,
+            val isCanonical: Boolean = false,
+            val isUniversal: Boolean = false
+        )
+
+        // Composite & longer tokens MUST precede shorter prefixes (e.g. x86_64 before x86, armeabi-v7a before armeabi).
+        private val ABI_TOKEN_SPECS: List<AbiTokenSpec> = listOf(
+            AbiTokenSpec("arm64-v8a", canonicalAbi = "arm64-v8a", isCanonical = true),
+            AbiTokenSpec("arm64_v8a", canonicalAbi = "arm64-v8a", isCanonical = false),
+            AbiTokenSpec("armeabi-v7a", canonicalAbi = "armeabi-v7a", isCanonical = true),
+            AbiTokenSpec("armeabi_v7a", canonicalAbi = "armeabi-v7a", isCanonical = false),
+            AbiTokenSpec("arm-v7a", canonicalAbi = "armeabi-v7a", isCanonical = false),
+            AbiTokenSpec("arm_v7a", canonicalAbi = "armeabi-v7a", isCanonical = false),
+            AbiTokenSpec("x86_64", canonicalAbi = "x86_64", isCanonical = true),
+            AbiTokenSpec("x86-64", canonicalAbi = "x86_64", isCanonical = false),
+            AbiTokenSpec("riscv-64", canonicalAbi = "riscv64", isCanonical = false),
+            AbiTokenSpec("riscv_64", canonicalAbi = "riscv64", isCanonical = false),
+            AbiTokenSpec("riscv64", canonicalAbi = "riscv64", isCanonical = true),
+            AbiTokenSpec("mips-64", canonicalAbi = "mips64", isCanonical = false),
+            AbiTokenSpec("mips_64", canonicalAbi = "mips64", isCanonical = false),
+            AbiTokenSpec("mips64", canonicalAbi = "mips64", isCanonical = true),
+            AbiTokenSpec("aarch64", canonicalAbi = "arm64-v8a", isCanonical = false),
+            AbiTokenSpec("arm64", canonicalAbi = "arm64-v8a", isCanonical = false),
+            AbiTokenSpec("armv8a", canonicalAbi = "arm64-v8a", isCanonical = false),
+            AbiTokenSpec("armv8", canonicalAbi = "arm64-v8a", isCanonical = false),
+            AbiTokenSpec("armeabi", canonicalAbi = "armeabi", isCanonical = true),
+            AbiTokenSpec("armv7a", canonicalAbi = "armeabi-v7a", isCanonical = false),
+            AbiTokenSpec("armv7", canonicalAbi = "armeabi-v7a", isCanonical = false),
+            AbiTokenSpec("arm32", canonicalAbi = "armeabi-v7a", isCanonical = false),
+            AbiTokenSpec("amd64", canonicalAbi = "x86_64", isCanonical = false),
+            AbiTokenSpec("x64", canonicalAbi = "x86_64", isCanonical = false),
+            AbiTokenSpec("x86", canonicalAbi = "x86", isCanonical = true),
+            AbiTokenSpec("i686", canonicalAbi = "x86", isCanonical = false),
+            AbiTokenSpec("i386", canonicalAbi = "x86", isCanonical = false),
+            AbiTokenSpec("ia32", canonicalAbi = "x86", isCanonical = false),
+            AbiTokenSpec("mips", canonicalAbi = "mips", isCanonical = true),
+            AbiTokenSpec("universal", canonicalAbi = null, isUniversal = true),
+            AbiTokenSpec("fat", canonicalAbi = null, isUniversal = true),
+            AbiTokenSpec("all", canonicalAbi = null, isUniversal = true)
+        )
+
+        private val ABI_TOKEN_SPEC_BY_TOKEN: Map<String, AbiTokenSpec> =
+            ABI_TOKEN_SPECS.associateBy { it.token }
+
+        private val ABI_TOKEN_REGEX = Regex(
+            "(?<![a-z0-9])(${ABI_TOKEN_SPECS.joinToString("|") { Regex.escape(it.token) }})(?![a-z0-9])"
+        )
+
+        private val RELEASE_TOKEN_REGEX = Regex("(?<![a-z0-9])release(?![a-z0-9])")
+        private val SIGNED_TOKEN_REGEX = Regex("(?<![a-z0-9])signed(?![a-z0-9])")
+        private val DEBUG_TOKEN_REGEX = Regex("(?<![a-z0-9])debug(?![a-z0-9])")
+
+        internal fun deviceSupportedAbis(): List<String> {
+            val abis = runCatching { Build.SUPPORTED_ABIS }.getOrNull() ?: return emptyList()
+            return normalizeSupportedAbis(abis.asList())
         }
 
-        internal fun scoreApkAsset(fileName: String): Int {
-            val lower = fileName.lowercase(Locale.ROOT)
-            val abiScore = when {
-                "arm64-v8a" in lower -> 100
-                "arm64" in lower || "aarch64" in lower -> 95
-                "universal" in lower -> 90
-                "armeabi-v7a" !in lower &&
-                    "armeabi" !in lower &&
-                    "x86_64" !in lower &&
-                    "x86" !in lower -> 85
-                "x86_64" in lower -> 50
-                "armeabi-v7a" in lower || "armeabi" in lower -> 40
-                "x86" in lower -> 30
-                else -> 60
+        private fun normalizeAbiName(raw: String): String? {
+            val cleaned = raw.trim().lowercase(Locale.ROOT)
+            if (cleaned.isEmpty()) return null
+            val matched = ABI_TOKEN_SPEC_BY_TOKEN[cleaned]?.canonicalAbi
+            return matched ?: cleaned
+        }
+
+        private fun normalizeSupportedAbis(abis: List<String>): List<String> {
+            if (abis.isEmpty()) return emptyList()
+            return abis.mapNotNull(::normalizeAbiName).distinct()
+        }
+
+        internal fun selectBestApkAsset(
+            assets: List<GithubAssetDto>,
+            supportedAbis: List<String> = deviceSupportedAbis()
+        ): GithubAssetDto? {
+            val normalizedAbis = normalizeSupportedAbis(supportedAbis)
+            return assets
+                .asSequence()
+                .filter { it.name.endsWith(".apk", ignoreCase = true) }
+                .mapNotNull { asset ->
+                    val score = scoreApkAsset(asset.name, normalizedAbis) ?: return@mapNotNull null
+                    asset to score
+                }
+                .maxByOrNull { it.second }
+                ?.first
+        }
+
+        internal fun scoreApkAsset(
+            fileName: String,
+            supportedAbis: List<String> = deviceSupportedAbis()
+        ): Int? {
+            val base = fileName.trim().lowercase(Locale.ROOT).removeSuffix(".apk")
+            if (base.isEmpty()) return null
+
+            val advertisedAbis = LinkedHashMap<String, Boolean>()
+            var hasUniversalToken = false
+            for (match in ABI_TOKEN_REGEX.findAll(base)) {
+                val spec = ABI_TOKEN_SPEC_BY_TOKEN[match.groupValues[1]] ?: continue
+                if (spec.isUniversal) {
+                    hasUniversalToken = true
+                } else {
+                    val canonical = spec.canonicalAbi ?: continue
+                    val prevCanonical = advertisedAbis[canonical] ?: false
+                    advertisedAbis[canonical] = prevCanonical || spec.isCanonical
+                }
             }
+
+            val abiScore: Int = when {
+                advertisedAbis.isEmpty() && hasUniversalToken -> 90
+                advertisedAbis.isEmpty() -> 85
+                else -> {
+                    val normalizedDeviceAbis = normalizeSupportedAbis(supportedAbis)
+                    if (normalizedDeviceAbis.isEmpty()) return null
+                    val bestIndex = normalizedDeviceAbis.indexOfFirst { it in advertisedAbis }
+                    if (bestIndex < 0) return null
+                    if (bestIndex == 0) {
+                        val isCanonicalName = advertisedAbis[normalizedDeviceAbis[0]] == true
+                        if (isCanonicalName) 100 else 95
+                    } else {
+                        (70 - bestIndex * 5).coerceAtLeast(10)
+                    }
+                }
+            }
+
             val buildVariantBonus = when {
-                "release" in lower -> 3
-                "signed" in lower -> 2
-                "debug" in lower -> -2
+                RELEASE_TOKEN_REGEX.containsMatchIn(base) -> 3
+                SIGNED_TOKEN_REGEX.containsMatchIn(base) -> 2
+                DEBUG_TOKEN_REGEX.containsMatchIn(base) -> -2
                 else -> 0
             }
             return abiScore + buildVariantBonus
@@ -577,9 +691,10 @@ class GithubReleaseUpdater internal constructor(
         internal fun toReleaseUpdateInfo(
             release: GithubReleaseDto,
             currentVersion: String,
-            fallbackHtmlUrl: String = ""
+            fallbackHtmlUrl: String = "",
+            supportedAbis: List<String> = deviceSupportedAbis()
         ): ReleaseUpdateInfo {
-            val bestApk = selectBestApkAsset(release.assets)
+            val bestApk = selectBestApkAsset(release.assets, supportedAbis)
             val normalizedLatest = VersionComparator.normalizeVersion(release.tagName)
                 .ifBlank { release.tagName }
             val hasUpdate = VersionComparator.isUpdateAvailable(currentVersion, release.tagName)
