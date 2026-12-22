@@ -64,18 +64,31 @@ data class LiveRoom(
     }
 }
 
+const val ROOM_ALIASES_EXTRA_KEY: String = "room_aliases"
+
 fun isMeaningfulRoomAlias(id: String?): Boolean {
     val trimmed = id?.trim() ?: return false
     return trimmed.isNotEmpty() && trimmed != "0"
 }
 
 /**
+ * Parses all meaningful persisted room aliases stored in [ROOM_ALIASES_EXTRA_KEY].
+ */
+fun parsePersistedRoomAliases(raw: String?): List<String> {
+    if (raw.isNullOrBlank()) return emptyList()
+    return raw.split(',', ';', '|')
+        .map { it.trim() }
+        .filter { isMeaningfulRoomAlias(it) }
+}
+
+/**
  * All canonical lowercase identity keys (`"<platform>:<id>"`) representing this room across
- * public room IDs, resolved real room IDs, and platform aliases such as Bilibili `short_id`.
+ * public room IDs, resolved real room IDs, and platform aliases such as Bilibili `short_id`
+ * and merged historical aliases in [ROOM_ALIASES_EXTRA_KEY].
  */
 fun LiveRoom.identityKeys(): Set<String> {
     val prefix = "${platform.id}:"
-    val keys = LinkedHashSet<String>(4)
+    val keys = LinkedHashSet<String>(6)
     val primary = roomId.trim()
     if (primary.isNotEmpty()) {
         keys.add((prefix + primary).lowercase(Locale.ROOT))
@@ -90,6 +103,9 @@ fun LiveRoom.identityKeys(): Set<String> {
     val requestedId = extraData["requestedRoomId"]
     if (isMeaningfulRoomAlias(requestedId)) {
         keys.add((prefix + requestedId!!.trim()).lowercase(Locale.ROOT))
+    }
+    for (alias in parsePersistedRoomAliases(extraData[ROOM_ALIASES_EXTRA_KEY])) {
+        keys.add((prefix + alias).lowercase(Locale.ROOT))
     }
     return keys
 }
@@ -110,6 +126,9 @@ fun LiveRoom.matchesRoomId(targetPlatform: Platform, targetRoomId: String): Bool
     val requestedId = extraData["requestedRoomId"]
     if (isMeaningfulRoomAlias(requestedId) && requestedId!!.trim().equals(cleanTarget, ignoreCase = true)) {
         return true
+    }
+    for (alias in parsePersistedRoomAliases(extraData[ROOM_ALIASES_EXTRA_KEY])) {
+        if (alias.equals(cleanTarget, ignoreCase = true)) return true
     }
     return false
 }
