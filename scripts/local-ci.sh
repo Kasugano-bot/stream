@@ -1587,6 +1587,14 @@ if not isinstance(rel_url, str) or not rel_url.strip() or re.search(r"\s", rel_u
 rel_url = rel_url.strip()
 
 # 3. Verify aliased name-filtered releaseAssets connections (apkAssets & shaAssets)
+# At this point we have POSITIVELY verified that `release` is our exact published Release
+# (isDraft === False, databaseId == expected_rel_db_id, id == expected_rel_node_id).
+# Exit with code 2 on remote asset mismatch/incompleteness so callers can retract an
+# incomplete freshly-published Release back to private draft without guessing on network errors.
+def fail_asset(msg):
+    sys.stderr.write(f"警告（{phase_label}）：{msg}\n")
+    sys.exit(2)
+
 def verify_asset_connection(conn_key, asset_name, expected_sha, expected_node_id, already_dl_ok):
     expected_node_id = expected_node_id.strip()
     if not expected_node_id:
@@ -1594,36 +1602,36 @@ def verify_asset_connection(conn_key, asset_name, expected_sha, expected_node_id
 
     conn = rel.get(conn_key)
     if not isinstance(conn, dict):
-        fail(f"Release {expected_tag} (releaseId={expected_rel_db_id}) 缺少 {conn_key} 列表！")
+        fail_asset(f"Release {expected_tag} (releaseId={expected_rel_db_id}) 缺少 {conn_key} 列表！")
     page_info = conn.get("pageInfo")
     if isinstance(page_info, dict) and page_info.get("hasNextPage") is True:
-        fail(f"Release {expected_tag} (releaseId={expected_rel_db_id}) 资产 {asset_name} 分页未完整返回 (hasNextPage=true)！")
+        fail_asset(f"Release {expected_tag} (releaseId={expected_rel_db_id}) 资产 {asset_name} 分页未完整返回 (hasNextPage=true)！")
     total_count = conn.get("totalCount")
     if total_count is not None:
         if isinstance(total_count, bool) or total_count != 1:
-            fail(f"Release {expected_tag} (releaseId={expected_rel_db_id}) 资产 {asset_name} 总数异常（totalCount={total_count!r}，期望 1）！")
+            fail_asset(f"Release {expected_tag} (releaseId={expected_rel_db_id}) 资产 {asset_name} 总数异常（totalCount={total_count!r}，期望 1）！")
     nodes = conn.get("nodes")
     if not isinstance(nodes, list):
-        fail(f"Release {expected_tag} (releaseId={expected_rel_db_id}) {conn_key}.nodes 无效！")
+        fail_asset(f"Release {expected_tag} (releaseId={expected_rel_db_id}) {conn_key}.nodes 无效！")
 
     matches = [n for n in nodes if isinstance(n, dict) and n.get("name") == asset_name]
     if len(matches) != 1:
-        fail(f"Release {expected_tag} (releaseId={expected_rel_db_id}) 资产 {asset_name} 数量异常（count={len(matches)}，期望 1）！")
+        fail_asset(f"Release {expected_tag} (releaseId={expected_rel_db_id}) 资产 {asset_name} 数量异常（count={len(matches)}，期望 1）！")
     node = matches[0]
     node_id = node.get("id")
     if not isinstance(node_id, str) or not node_id.strip():
-        fail(f"资产 {asset_name} 缺少有效 GraphQL node id！")
+        fail_asset(f"资产 {asset_name} 缺少有效 GraphQL node id！")
     node_id = node_id.strip()
     if node_id != expected_node_id:
-        fail(f"资产 {asset_name} 节点 ID 不匹配（actual={node_id}, expected={expected_node_id}）！")
+        fail_asset(f"资产 {asset_name} 节点 ID 不匹配（actual={node_id}, expected={expected_node_id}）！")
 
     raw_digest = node.get("digest")
     if isinstance(raw_digest, str) and raw_digest.strip():
         m = digest_re.fullmatch(raw_digest.strip().lower())
         if not m:
-            fail(f"资产 {asset_name} (nodeId={node_id}) 远端 digest 格式无效 ({raw_digest!r})！")
+            fail_asset(f"资产 {asset_name} (nodeId={node_id}) 远端 digest 格式无效 ({raw_digest!r})！")
         if m.group(1) != expected_sha.strip().lower():
-            fail(f"资产 {asset_name} (nodeId={node_id}) 远端 sha256 digest ({m.group(1)}) 与上传产物 SHA-256 ({expected_sha}) 不一致！")
+            fail_asset(f"资产 {asset_name} (nodeId={node_id}) 远端 sha256 digest ({m.group(1)}) 与上传产物 SHA-256 ({expected_sha}) 不一致！")
         return "VERIFIED"
 
     if already_dl_ok == "true":
@@ -1667,6 +1675,7 @@ print(f"{apk_status}\t{sha_status}\t{rel_url}")
       --arg expected_sha_node_id "$expected_sha_node_id" \
       --arg sha_dl_ok "$sha_already_dl_verified" '
       def fail($m): error("警告（\($phase_label)）：\($m)");
+      def fail_asset($m): error("ASSET_MISMATCH|警告（\($phase_label)）：\($m)");
       def peel($rem):
         if (type == "object") and ((.target | type) == "object") then
           if $rem > 0 then .target | peel($rem - 1)
@@ -1678,33 +1687,33 @@ print(f"{apk_status}\t{sha_status}\t{rel_url}")
         | if ($exp_nid | length) == 0 then
             fail("资产 \($aname) 缺少期望的 GraphQL node_id，拒绝跳过资产身份绑定校验！")
           elif (($rel[$conn_key] | type) != "object") then
-            fail("Release \($expected_tag) (releaseId=\($expected_rel_db_id)) 缺少 \($conn_key) 列表！")
+            fail_asset("Release \($expected_tag) (releaseId=\($expected_rel_db_id)) 缺少 \($conn_key) 列表！")
           else
             $rel[$conn_key] as $conn
             | if (($conn.pageInfo.hasNextPage // false) == true) then
-                fail("Release \($expected_tag) (releaseId=\($expected_rel_db_id)) 资产 \($aname) 分页未完整返回 (hasNextPage=true)！")
+                fail_asset("Release \($expected_tag) (releaseId=\($expected_rel_db_id)) 资产 \($aname) 分页未完整返回 (hasNextPage=true)！")
               elif (($conn | has("totalCount")) and ($conn.totalCount != null) and ((($conn.totalCount | type) != "number") or ($conn.totalCount != 1))) then
-                fail("Release \($expected_tag) (releaseId=\($expected_rel_db_id)) 资产 \($aname) 总数异常（totalCount=\($conn.totalCount)，期望 1）！")
+                fail_asset("Release \($expected_tag) (releaseId=\($expected_rel_db_id)) 资产 \($aname) 总数异常（totalCount=\($conn.totalCount)，期望 1）！")
               elif (($conn.nodes | type) != "array") then
-                fail("Release \($expected_tag) (releaseId=\($expected_rel_db_id)) \($conn_key).nodes 无效！")
+                fail_asset("Release \($expected_tag) (releaseId=\($expected_rel_db_id)) \($conn_key).nodes 无效！")
               else
                 [$conn.nodes[] | select((type == "object") and (.name == $aname))] as $m
                 | if ($m | length) != 1 then
-                    fail("Release \($expected_tag) (releaseId=\($expected_rel_db_id)) 资产 \($aname) 数量异常（count=\($m | length)，期望 1）！")
+                    fail_asset("Release \($expected_tag) (releaseId=\($expected_rel_db_id)) 资产 \($aname) 数量异常（count=\($m | length)，期望 1）！")
                   else
                     $m[0] as $n
                     | if (($n.id | type) != "string") or (($n.id | gsub("^\\s+|\\s+$"; "")) | length) == 0 then
-                        fail("资产 \($aname) 缺少有效 GraphQL node id！")
+                        fail_asset("资产 \($aname) 缺少有效 GraphQL node id！")
                       else
                         ($n.id | gsub("^\\s+|\\s+$"; "")) as $nid
                         | if $nid != $exp_nid then
-                            fail("资产 \($aname) 节点 ID 不匹配（actual=\($nid), expected=\($exp_nid)）！")
+                            fail_asset("资产 \($aname) 节点 ID 不匹配（actual=\($nid), expected=\($exp_nid)）！")
                           elif (($n.digest | type) == "string") and (($n.digest | gsub("^\\s+|\\s+$"; "")) | length) > 0 then
                             ($n.digest | gsub("^\\s+|\\s+$"; "") | ascii_downcase) as $d
                             | if ($d | test("^sha256:[0-9a-f]{64}$") | not) then
-                                fail("资产 \($aname) (nodeId=\($nid)) 远端 digest 格式无效！")
+                                fail_asset("资产 \($aname) (nodeId=\($nid)) 远端 digest 格式无效！")
                               elif ($d | sub("^sha256:"; "")) != ($esha | ascii_downcase) then
-                                fail("资产 \($aname) (nodeId=\($nid)) 远端 sha256 digest 与上传产物 SHA-256 不一致！")
+                                fail_asset("资产 \($aname) (nodeId=\($nid)) 远端 sha256 digest 与上传产物 SHA-256 不一致！")
                               else "VERIFIED" end
                           elif $dl_ok == "true" then "VERIFIED"
                           else "NEED_DOWNLOAD" end
@@ -1773,6 +1782,10 @@ print(f"{apk_status}\t{sha_status}\t{rel_url}")
             end
         end
     ' <<<"$json_input" 2>&1)"; then
+      if [[ "$jq_out" == *"ASSET_MISMATCH|"* ]]; then
+        echo "${jq_out/ASSET_MISMATCH|/}" >&2
+        return 2
+      fi
       echo "$jq_out" >&2
       return 1
     fi
@@ -1780,6 +1793,62 @@ print(f"{apk_status}\t{sha_status}\t{rel_url}")
     return 0
   else
     echo "错误：本机缺少 python3 与 jq，无法解析原子 GraphQL 联合核查响应。" >&2
+    return 1
+  fi
+}
+
+# Non-destructively retracts a freshly-published Release back to private draft (`draft: true`)
+# when post-PATCH response validation or post-publish atomic GraphQL verification positively
+# observes our own Release ID as public with incomplete/mismatched assets.
+# NEVER sends DELETE (zero data loss); caller must still exit non-zero after calling this.
+revert_incomplete_published_release_to_draft() {
+  local r_host="$1"
+  local r_owner_repo="$2"
+  local r_rel_db_id="$3"
+  local r_rel_node_id="$4"
+  local r_reason="$5"
+
+  echo "==> ${r_reason}：正在将刚公开但资产不完整的 Release (releaseId=${r_rel_db_id}, nodeId=${r_rel_node_id}) 非破坏性撤回为私有草稿 (PATCH {\"draft\":true}，绝不执行 DELETE)..." >&2
+
+  local stage_tmp_dir="${RELEASE_STAGE_DIR:-/tmp}"
+  local revert_payload_file=""
+  local revert_err_log=""
+  revert_payload_file="$(mktemp "${stage_tmp_dir}/revert-draft-payload.XXXXXX")"
+  revert_err_log="$(mktemp "${stage_tmp_dir}/revert-draft-err.XXXXXX")"
+  printf '{"draft":true}\n' > "$revert_payload_file"
+
+  local revert_resp=""
+  if revert_resp="$(run_gh api -X PATCH --hostname "$r_host" \
+      -H "Accept: application/vnd.github+json" \
+      "repos/${r_owner_repo}/releases/${r_rel_db_id}" \
+      --input "$revert_payload_file" 2>"$revert_err_log")"; then
+    rm -f "$revert_payload_file" "$revert_err_log"
+    local rev_db_id rev_node_id rev_is_draft rev_tag_name
+    rev_db_id="$(parse_created_release_json "databaseId" "$revert_resp" 2>/dev/null || true)"
+    rev_node_id="$(parse_created_release_json "nodeId" "$revert_resp" 2>/dev/null || true)"
+    rev_is_draft="$(parse_created_release_json "isDraft" "$revert_resp" 2>/dev/null || echo "unknown")"
+    rev_tag_name="$(parse_created_release_json "tagName" "$revert_resp" 2>/dev/null || true)"
+
+    if [[ "$rev_db_id" == "$r_rel_db_id" && "$rev_node_id" == "$r_rel_node_id" && "$rev_is_draft" == "true" ]]; then
+      echo "==> 已安全将不完整 Release 撤回为私有草稿（draft=true，不再对外公开可见，未执行 DELETE）：" >&2
+      echo "  databaseId=${rev_db_id} | nodeId=${rev_node_id} | tagName=${rev_tag_name:-unknown} | draft=true" >&2
+      echo "请人工核查草稿资产状态：" >&2
+      echo "  gh api --hostname ${r_host} repos/${r_owner_repo}/releases/${r_rel_db_id}" >&2
+      return 0
+    else
+      echo "严重警告：撤回 Release 为私有草稿的 PATCH 响应未确认目标对象已回到 draft=true（expected: databaseId=${r_rel_db_id}, nodeId=${r_rel_node_id}, draft=true；actual: databaseId=${rev_db_id:-unknown}, nodeId=${rev_node_id:-unknown}, draft=${rev_is_draft}），请立即人工介入！" >&2
+      echo "立即人工核查命令：gh api --hostname ${r_host} repos/${r_owner_repo}/releases/${r_rel_db_id}" >&2
+      echo "立即人工撤回草稿命令：gh api -X PATCH --hostname ${r_host} -H 'Accept: application/vnd.github+json' repos/${r_owner_repo}/releases/${r_rel_db_id} -F draft=true" >&2
+      return 1
+    fi
+  else
+    local revert_err_msg=""
+    revert_err_msg="$(cat "$revert_err_log" 2>/dev/null || true)"
+    rm -f "$revert_payload_file" "$revert_err_log"
+    echo "严重警告：将不完整 Release (releaseId=${r_rel_db_id}, nodeId=${r_rel_node_id}) 撤回为私有草稿 (PATCH {\"draft\":true}) 失败：${revert_err_msg} ${revert_resp}" >&2
+    echo "该不完整 Release 可能仍处于公开可见状态，请立即人工核查并处理（绝未自动执行 DELETE）：" >&2
+    echo "  核查命令：gh api --hostname ${r_host} repos/${r_owner_repo}/releases/${r_rel_db_id}" >&2
+    echo "  撤回草稿命令：gh api -X PATCH --hostname ${r_host} -H 'Accept: application/vnd.github+json' repos/${r_owner_repo}/releases/${r_rel_db_id} -F draft=true" >&2
     return 1
   fi
 }
@@ -2204,8 +2273,10 @@ resolve_release_publish_lock_path() {
   fi
 
   # Remote HTTPS/SSH origin: derive a cross-clone canonical repo identity so independent clones
-  # targeting the same remote repository (including HTTPS vs SSH / case differences) share ONE
-  # user-private exclusive lock directory under ${TMPDIR:-/tmp}/purestream-release-locks-<uid>.
+  # targeting the same remote repository (including HTTPS vs SSH / case differences / different
+  # TMPDIR or HOME values) share ONE OS-stable, environment-independent, user-private exclusive
+  # lock directory under /tmp/purestream-release-locks-<uid> (falling back to /var/tmp only if
+  # /tmp itself is unavailable or unwritable; NEVER reading TMPDIR, HOME, or XDG_RUNTIME_DIR).
   local canonical_repo=""
   if [[ -n "${PINNED_GH_HOST:-}" && -n "${PINNED_GH_OWNER_REPO:-}" ]]; then
     canonical_repo="$(printf '%s/%s' "$PINNED_GH_HOST" "$PINNED_GH_OWNER_REPO" | tr '[:upper:]' '[:lower:]')"
@@ -2231,21 +2302,36 @@ resolve_release_publish_lock_path() {
   fi
 
   if [[ -n "$canonical_repo" ]]; then
-    local lock_tmp_base="${TMPDIR:-/tmp}"
-    while [[ "$lock_tmp_base" == */ && "$lock_tmp_base" != "/" ]]; do
-      lock_tmp_base="${lock_tmp_base%/}"
-    done
-    [[ -z "$lock_tmp_base" ]] && lock_tmp_base="/tmp"
     local uid_str=""
     uid_str="$(id -u 2>/dev/null || echo "0")"
-    local lock_base_dir="${lock_tmp_base%/}/purestream-release-locks-${uid_str}"
+    local lock_base_dir=""
+    if [[ -d "/tmp" && -w "/tmp" ]]; then
+      lock_base_dir="/tmp/purestream-release-locks-${uid_str}"
+    elif [[ -d "/var/tmp" && -w "/var/tmp" ]]; then
+      lock_base_dir="/var/tmp/purestream-release-locks-${uid_str}"
+    else
+      echo "错误：系统临时目录 /tmp 与 /var/tmp 均不可用或不可写，无法创建跨克隆发布互斥锁目录！" >&2
+      return 1
+    fi
     if [[ -L "$lock_base_dir" ]]; then
       echo "错误：发布互斥锁目录不能为符号链接 (${lock_base_dir})！" >&2
       return 1
     fi
-    if ! mkdir -p "$lock_base_dir" 2>/dev/null; then
-      echo "错误：无法创建跨克隆发布互斥锁目录 (${lock_base_dir})！" >&2
-      return 1
+    if ! mkdir -m 700 -p "$lock_base_dir" 2>/dev/null; then
+      if [[ "$lock_base_dir" == "/tmp/"* && ! -e "$lock_base_dir" && -d "/var/tmp" && -w "/var/tmp" ]]; then
+        lock_base_dir="/var/tmp/purestream-release-locks-${uid_str}"
+        if [[ -L "$lock_base_dir" ]]; then
+          echo "错误：发布互斥锁目录不能为符号链接 (${lock_base_dir})！" >&2
+          return 1
+        fi
+        if ! mkdir -m 700 -p "$lock_base_dir" 2>/dev/null; then
+          echo "错误：无法创建跨克隆发布互斥锁目录 (${lock_base_dir})！" >&2
+          return 1
+        fi
+      else
+        echo "错误：无法创建跨克隆发布互斥锁目录 (${lock_base_dir})！" >&2
+        return 1
+      fi
     fi
     if [[ ! -d "$lock_base_dir" || -L "$lock_base_dir" || ! -O "$lock_base_dir" ]]; then
       echo "错误：跨克隆发布互斥锁目录 (${lock_base_dir}) 非当前用户拥有或类型无效！" >&2
@@ -2670,11 +2756,26 @@ case "$CMD" in
     # ---- 推送前 TOCTOU 复检（防止构建期间 HEAD、工作区或远端 origin 标签发生漂移）----
     verify_release_tag_integrity "推送前复检" "$TAG_NAME" "$BUILD_COMMIT" "$RELEASE_EXISTS"
 
-    # 确保本地与远端存在对应 Git 标签（若仅远端已存在且已通过深度<=5校验，则同步同一外层对象至本地；已指向 BUILD_COMMIT 时跳过重复推送，并兼容 detached HEAD）
+    # 确保本地与远端存在对应 Git 标签（若仅远端已存在且已通过深度<=5校验，则原子创建本地标签指向同一外层对象，绝不覆盖并发创建的本地标签；已指向 BUILD_COMMIT 时跳过重复推送，并兼容 detached HEAD）
     if [[ "$VERIFIED_LOCAL_TAG_EXISTS" != "true" ]]; then
       if [[ "$VERIFIED_REMOTE_TAG_EXISTS" == "true" && -n "$VERIFIED_REMOTE_TAG_OUTER_OID" ]]; then
         echo "==> 同步已校验的远端标签 ${TAG_NAME} (${VERIFIED_REMOTE_TAG_OUTER_OID}) 至本地"
-        git update-ref "refs/tags/${TAG_NAME}" "$VERIFIED_REMOTE_TAG_OUTER_OID"
+        UPDATE_REF_ERR=""
+        if ! UPDATE_REF_ERR="$(git update-ref "refs/tags/${TAG_NAME}" "$VERIFIED_REMOTE_TAG_OUTER_OID" "" 2>&1)"; then
+          CONCURRENT_LOCAL_OUTER_OID="$(git rev-parse --verify -q "refs/tags/${TAG_NAME}" 2>/dev/null || true)"
+          CONCURRENT_LOCAL_LC="$(printf '%s' "$CONCURRENT_LOCAL_OUTER_OID" | tr '[:upper:]' '[:lower:]')"
+          VERIFIED_REMOTE_LC="$(printf '%s' "$VERIFIED_REMOTE_TAG_OUTER_OID" | tr '[:upper:]' '[:lower:]')"
+          if [[ -n "$CONCURRENT_LOCAL_OUTER_OID" && "$CONCURRENT_LOCAL_LC" == "$VERIFIED_REMOTE_LC" ]]; then
+            echo "==> 检测到另一进程已并发创建完全相同的本地标签对象 ${TAG_NAME} (${CONCURRENT_LOCAL_OUTER_OID})，继续后续标签完整性复检。"
+          elif [[ -n "$CONCURRENT_LOCAL_OUTER_OID" ]]; then
+            echo "错误：同步远端标签 ${TAG_NAME} 时检测到本地已并发创建不同外层标签对象（local=${CONCURRENT_LOCAL_OUTER_OID}, remote=${VERIFIED_REMOTE_TAG_OUTER_OID}），已拒绝覆盖本地标签并中止发布！" >&2
+            echo "git update-ref 详情：${UPDATE_REF_ERR}" >&2
+            exit 1
+          else
+            echo "错误：原子创建本地标签 ${TAG_NAME} (${VERIFIED_REMOTE_TAG_OUTER_OID}) 失败：${UPDATE_REF_ERR}" >&2
+            exit 1
+          fi
+        fi
       else
         echo "==> 创建本地 Git 标签 ${TAG_NAME} -> ${BUILD_COMMIT}"
         git tag -a "$TAG_NAME" -m "PureStream ${TAG_NAME}" "$BUILD_COMMIT"
@@ -2708,6 +2809,7 @@ case "$CMD" in
     fi
 
     FINAL_RELEASE_URL=""
+    FINAL_ATOMIC_VERIFY_FAILURE_KIND=""
     EXPECTED_NEW_APK_SHA256="$(compute_sha256_hex "$STAGED_APK")"
     EXPECTED_NEW_SHA_SHA256="$(compute_sha256_hex "$STAGED_SHA")"
 
@@ -2718,6 +2820,7 @@ case "$CMD" in
     #   exact databaseId & node id, non-empty url, and exact APK + SHA256 asset node IDs & SHA-256 digests
     #   (with by-ID download fallback + post-download atomic GraphQL re-check when GraphQL omits digest).
     verify_release_final_state_atomic() {
+      FINAL_ATOMIC_VERIFY_FAILURE_KIND=""
       local v_host="$1"
       local v_owner_repo="$2"
       local v_expected_tag_outer_oid="$3"
@@ -2785,7 +2888,8 @@ case "$CMD" in
         rm -f "$graphql_err_log"
 
         local parsed_summary=""
-        if ! parsed_summary="$(parse_joint_graphql_verification \
+        local parse_rc=0
+        parsed_summary="$(parse_joint_graphql_verification \
             "$graphql_resp" \
             "$phase_label" \
             "$TAG_NAME" \
@@ -2800,7 +2904,11 @@ case "$CMD" in
             "$OUT_SHA_NAME" \
             "$EXPECTED_NEW_SHA_SHA256" \
             "$v_sha_node_id" \
-            "$sha_dl_ok")"; then
+            "$sha_dl_ok")" || parse_rc=$?
+        if [[ "$parse_rc" -ne 0 ]]; then
+          if [[ "$parse_rc" -eq 2 ]]; then
+            FINAL_ATOMIC_VERIFY_FAILURE_KIND="CONFIRMED_PUBLIC_INCOMPLETE_ASSETS"
+          fi
           return 1
         fi
         printf -v "$out_summary_var" '%s' "$parsed_summary"
@@ -2825,12 +2933,16 @@ case "$CMD" in
           local verify_err_msg=""
           verify_err_msg="$(cat "$verify_err_log" 2>/dev/null || true)"
           rm -f "$verify_tmp_file" "$verify_err_log"
+          if grep -Eiq 'HTTP 404|404 Not Found|"status"[[:space:]]*:[[:space:]]*"?404"?' <<<"$verify_err_msg"; then
+            FINAL_ATOMIC_VERIFY_FAILURE_KIND="CONFIRMED_PUBLIC_INCOMPLETE_ASSETS"
+          fi
           echo "警告（${phase_label}）：按资产 ID (${asset_db_id}) 下载复核 ${asset_name} 失败：${verify_err_msg}" >&2
           return 1
         fi
         rm -f "$verify_err_log"
         if [[ ! -f "$verify_tmp_file" || ! -s "$verify_tmp_file" ]]; then
           rm -f "$verify_tmp_file"
+          FINAL_ATOMIC_VERIFY_FAILURE_KIND="CONFIRMED_PUBLIC_INCOMPLETE_ASSETS"
           echo "警告（${phase_label}）：按资产 ID (${asset_db_id}) 下载复核 ${asset_name} 为空，无法确认内容完整性！" >&2
           return 1
         fi
@@ -2838,6 +2950,7 @@ case "$CMD" in
         downloaded_sha="$(compute_sha256_hex "$verify_tmp_file")"
         rm -f "$verify_tmp_file"
         if [[ "$downloaded_sha" != "$expected_sha" ]]; then
+          FINAL_ATOMIC_VERIFY_FAILURE_KIND="CONFIRMED_PUBLIC_INCOMPLETE_ASSETS"
           echo "警告（${phase_label}）：按资产 ID (${asset_db_id}) 下载复核 ${asset_name} 内容 SHA-256 (${downloaded_sha}) 与上传产物 SHA-256 (${expected_sha}) 不一致！" >&2
           return 1
         fi
@@ -4018,7 +4131,13 @@ case "$CMD" in
           "$CREATED_SHA_ASSET_DB_ID" \
           "$CREATED_SHA_ASSET_NODE_ID" \
           "$EXPECTED_NEW_SHA_SHA256"; then
-        echo "错误：发布 Release ${TAG_NAME} (releaseId=${CREATED_RELEASE_DB_ID}) 的 PATCH 响应中已绑定资产校验失败，请人工核查远端 Release 状态！" >&2
+        echo "错误：发布 Release ${TAG_NAME} (releaseId=${CREATED_RELEASE_DB_ID}) 的 PATCH 响应中已绑定资产校验失败，立即撤回为私有草稿！" >&2
+        revert_incomplete_published_release_to_draft \
+          "$CREATE_GH_HOST" \
+          "$CREATE_GH_OWNER_REPO" \
+          "$CREATED_RELEASE_DB_ID" \
+          "$CREATED_RELEASE_NODE_ID" \
+          "PATCH 发布响应资产完整性核验失败" || true
         exit 1
       fi
 
@@ -4029,8 +4148,18 @@ case "$CMD" in
           "$CREATED_RELEASE_DB_ID" "$CREATED_RELEASE_NODE_ID" \
           "$CREATED_APK_ASSET_DB_ID" "$CREATED_APK_ASSET_NODE_ID" \
           "$CREATED_SHA_ASSET_DB_ID" "$CREATED_SHA_ASSET_NODE_ID"; then
-        echo "错误：创建并发布 Release ${TAG_NAME} (releaseId=${CREATED_RELEASE_DB_ID}) 后终态核查失败，待人工核查远端 Release 与资产状态！" >&2
-        echo "手动清理 Release 命令：gh api -X DELETE --hostname ${CREATE_GH_HOST} repos/${CREATE_GH_OWNER_REPO}/releases/${CREATED_RELEASE_DB_ID}" >&2
+        if [[ "${FINAL_ATOMIC_VERIFY_FAILURE_KIND:-}" == "CONFIRMED_PUBLIC_INCOMPLETE_ASSETS" ]]; then
+          echo "错误：创建并发布 Release ${TAG_NAME} (releaseId=${CREATED_RELEASE_DB_ID}) 后原子 GraphQL 核查确认公开 Release 资产不完整或已被篡改，立即撤回为私有草稿！" >&2
+          revert_incomplete_published_release_to_draft \
+            "$CREATE_GH_HOST" \
+            "$CREATE_GH_OWNER_REPO" \
+            "$CREATED_RELEASE_DB_ID" \
+            "$CREATED_RELEASE_NODE_ID" \
+            "发版终态原子 GraphQL 确认公开资产不完整" || true
+        else
+          echo "错误：创建并发布 Release ${TAG_NAME} (releaseId=${CREATED_RELEASE_DB_ID}) 后终态核查失败，待人工核查远端 Release 与资产状态！" >&2
+          echo "手动核查 Release 命令：gh api --hostname ${CREATE_GH_HOST} repos/${CREATE_GH_OWNER_REPO}/releases/${CREATED_RELEASE_DB_ID}" >&2
+        fi
         exit 1
       fi
     fi

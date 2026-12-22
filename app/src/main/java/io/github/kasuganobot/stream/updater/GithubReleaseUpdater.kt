@@ -1385,20 +1385,23 @@ class GithubReleaseUpdater internal constructor(
 
         /**
          * Literal AOSP `libs/androidfw/ApkParsing.cpp` (`ValidLibraryPathLastSlash`) rule:
-         * - Full entry path length >= 14 (`"lib/"` + 2 + `"/lib"` + 1 + `".so"`), starts with `"lib/"`.
-         * - Exactly one `'/'` after `"lib/"` (`lastSlash > 4`, `lastSlash + 1 < entryPath.length`,
-         *   and `entryPath.indexOf('/', startIndex = 4) == lastSlash`).
+         * - Full entry path UTF-8 byte length >= 14 (`"lib/"` + 2 + `"/lib"` + 1 + `".so"`,
+         *   matching AOSP `std::string_view::size()` in UTF-8 bytes rather than UTF-16 code units),
+         *   starting with `"lib/"`.
+         * - Exactly one `'/'` at or after index 4 (`lastSlash >= 4`, `lastSlash + 1 < entryPath.length`,
+         *   and `entryPath.indexOf('/', startIndex = 4) == lastSlash`), preserving empty `<abi>` (`""`)
+         *   for paths like `lib//libnormal.so` exactly as AOSP `ApkParsing.cpp` & `aapt2` do.
          * - Basename must satisfy [isAospFilenameSafe].
          * - When [isDebuggable] is `false`, basename must start with `"lib"` and end with `".so"`;
          *   when [isDebuggable] is `true`, any safe filename (such as `wrap.sh` or `gdbserver`)
          *   qualifies as a native payload under `lib/<abi>/`.
-         * - Returns the raw `<abi>` directory segment verbatim (AOSP does not filter `<abi>`).
+         * - Returns the raw `<abi>` directory segment verbatim (including `""` and non-ASCII UTF-8 ABIs).
          */
         internal fun extractAospNativeLibraryAbi(entryPath: String, isDebuggable: Boolean): String? {
-            if (entryPath.length < AOSP_MIN_NATIVE_LIB_PATH_LENGTH) return null
             if (!entryPath.startsWith("lib/")) return null
+            if (entryPath.toByteArray(Charsets.UTF_8).size < AOSP_MIN_NATIVE_LIB_PATH_LENGTH) return null
             val lastSlash = entryPath.lastIndexOf('/')
-            if (lastSlash <= 4 || lastSlash + 1 >= entryPath.length) return null
+            if (lastSlash < 4 || lastSlash + 1 >= entryPath.length) return null
             if (entryPath.indexOf('/', startIndex = 4) != lastSlash) return null
             val fileName = entryPath.substring(lastSlash + 1)
             if (!isAospFilenameSafe(fileName)) return null
@@ -1455,7 +1458,10 @@ class GithubReleaseUpdater internal constructor(
                         exactDeviceAbis.isNotEmpty() &&
                         packagedAbis.none { it in exactDeviceAbis }
                     ) {
-                        return "下载文件校验失败：安装包原生库架构（${packagedAbis.joinToString(", ")}）与当前设备（${exactDeviceAbis.joinToString(", ")}）不兼容"
+                        val formattedPackagedAbis = packagedAbis.joinToString(", ") { abi ->
+                            abi.ifEmpty { "<empty>" }
+                        }
+                        return "下载文件校验失败：安装包原生库架构（$formattedPackagedAbis）与当前设备（${exactDeviceAbis.joinToString(", ")}）不兼容"
                     }
                     null
                 }

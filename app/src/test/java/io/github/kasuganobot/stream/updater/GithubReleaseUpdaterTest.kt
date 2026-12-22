@@ -3652,7 +3652,9 @@ class GithubReleaseUpdaterTest {
         assertNull("Length 12 < AOSP minLength 14 must return null even when debuggable", GithubReleaseUpdater.extractAospNativeLibraryAbi("lib/x86/a.sh", isDebuggable = true))
         assertNull("Unsafe filename char (space) must return null even when debuggable", GithubReleaseUpdater.extractAospNativeLibraryAbi("lib/x86_64/bad file.sh", isDebuggable = true))
         assertNull("Subdirectory under ABI must return null even when debuggable", GithubReleaseUpdater.extractAospNativeLibraryAbi("lib/x86_64/sub/wrap.sh", isDebuggable = true))
-        assertNull("Empty ABI segment must return null", GithubReleaseUpdater.extractAospNativeLibraryAbi("lib//wrap.sh", isDebuggable = true))
+        assertNull("UTF-8 byte length 12 < AOSP minLength 14 must return null even when debuggable", GithubReleaseUpdater.extractAospNativeLibraryAbi("lib//wrap.sh", isDebuggable = true))
+        assertEquals("Empty ABI with UTF-8 byte length 14 >= 14 must return empty ABI when debuggable", "", GithubReleaseUpdater.extractAospNativeLibraryAbi("lib//wrap12.sh", isDebuggable = true))
+        assertNull("Non-debuggable MUST ignore lib//wrap12.sh", GithubReleaseUpdater.extractAospNativeLibraryAbi("lib//wrap12.sh", isDebuggable = false))
         assertNull("Non-debuggable MUST ignore wrap.sh", GithubReleaseUpdater.extractAospNativeLibraryAbi("lib/x86_64/wrap.sh", isDebuggable = false))
         assertNull("Non-debuggable MUST ignore gdbserver", GithubReleaseUpdater.extractAospNativeLibraryAbi("lib/x86_64/gdbserver", isDebuggable = false))
         assertEquals("x86_64", GithubReleaseUpdater.extractAospNativeLibraryAbi("lib/x86_64/libnormal.so", isDebuggable = false))
@@ -3950,6 +3952,246 @@ class GithubReleaseUpdaterTest {
             val dlRes = updater.downloadUpdate(info)
             assertTrue(
                 "Expected fallback to universal APK when preferred debuggable APK (${e2eVariant.label}) packs ONLY '$debugToolPath': ${dlRes.exceptionOrNull()}",
+                dlRes.isSuccess
+            )
+            assertEquals(listOf(arm64AssetName, universalAssetName), requestedDownloads)
+
+            val ready = updater.state.value as UpdateDownloadState.ReadyToInstall
+            assertEquals(universalAssetName, ready.info.apkAssetName)
+            assertEquals(File(cacheDir, "updates/$universalAssetName"), ready.apkFile)
+            assertTrue(ready.apkFile.isFile)
+            assertFalse(File(cacheDir, "updates/$arm64AssetName").exists())
+        }
+    }
+
+    @Test
+    fun `extractAospNativeLibraryAbi validateApkArchive and downloadUpdate use UTF-8 byte length and preserve empty ABI per AOSP ApkParsing and SDK 37 aapt2`() = runBlocking {
+        // Exact Codex Round 15 Finding #18 P2-6 Repro:
+        // 1. AOSP `ValidLibraryPathLastSlash(std::string_view)` measures UTF-8 BYTE length (>= 14),
+        //    NOT UTF-16 `String.length`. `lib/甲/lib.so` has UTF-16 length 12 but 14 UTF-8 bytes
+        //    ("lib/" 4 + "甲" 3 + "/lib.so" 7 = 14) -> AOSP & SDK 37 aapt2 recognize ABI "甲"!
+        // 2. AOSP checks `last_slash >= 4` (not `> 4`), preserving empty ABI `""` for paths such as
+        //    `lib//libnormal.so` (17 UTF-8 bytes >= 14) -> AOSP & SDK 37 aapt2 report ABI ""!
+
+        // 1. Direct extractAospNativeLibraryAbi UTF-8 byte-length and empty-ABI boundary checks
+        assertEquals("甲", GithubReleaseUpdater.extractAospNativeLibraryAbi("lib/甲/lib.so", isDebuggable = false))
+        assertEquals("甲", GithubReleaseUpdater.extractAospNativeLibraryAbi("lib/甲/lib.so", isDebuggable = true))
+        assertEquals("", GithubReleaseUpdater.extractAospNativeLibraryAbi("lib//libnormal.so", isDebuggable = false))
+        assertEquals("", GithubReleaseUpdater.extractAospNativeLibraryAbi("lib//libnormal.so", isDebuggable = true))
+        assertEquals("", GithubReleaseUpdater.extractAospNativeLibraryAbi("lib//lib123.so", isDebuggable = false))
+        assertNull("13 UTF-8 bytes < 14 must return null", GithubReleaseUpdater.extractAospNativeLibraryAbi("lib//lib12.so", isDebuggable = false))
+        assertNull("12 UTF-8 bytes < 14 must return null", GithubReleaseUpdater.extractAospNativeLibraryAbi("lib/a/lib.so", isDebuggable = false))
+        assertNull("13 UTF-8 bytes < 14 must return null", GithubReleaseUpdater.extractAospNativeLibraryAbi("lib/ab/lib.so", isDebuggable = false))
+        assertEquals("abc", GithubReleaseUpdater.extractAospNativeLibraryAbi("lib/abc/lib.so", isDebuggable = false))
+        assertNull("2-byte UTF-8 'é' yields 13 UTF-8 bytes < 14 -> null", GithubReleaseUpdater.extractAospNativeLibraryAbi("lib/é/lib.so", isDebuggable = false))
+        assertEquals("é", GithubReleaseUpdater.extractAospNativeLibraryAbi("lib/é/lib1.so", isDebuggable = false))
+        assertEquals("😀", GithubReleaseUpdater.extractAospNativeLibraryAbi("lib/😀/lib.so", isDebuggable = false))
+        assertEquals("arm64-v8a", GithubReleaseUpdater.extractAospNativeLibraryAbi("lib/arm64-v8a/libnormal.so", isDebuggable = false))
+        assertNull("Nested subdir under ABI must return null", GithubReleaseUpdater.extractAospNativeLibraryAbi("lib/arm64-v8a/sub/libfoo.so", isDebuggable = false))
+        assertNull("Triple slash lib///libnormal.so must return null", GithubReleaseUpdater.extractAospNativeLibraryAbi("lib///libnormal.so", isDebuggable = false))
+
+        // 2. Compile REAL standalone binary manifest with host SDK 37 aapt2 when available (else UTF-8 synthetic)
+        val aapt2Tools = findHostAapt2AndAndroidJar()
+        val realManifestBytes: ByteArray = if (aapt2Tools != null) {
+            val (aapt2, androidJar) = aapt2Tools
+            val aaptDir = tempFolder.newFolder("codex_r15_18_p2_6_aapt2_${System.nanoTime()}")
+            val baseApk = File(aaptDir, "standalone_base.apk")
+            compileRealApkWithAapt2(
+                aapt2 = aapt2,
+                androidJar = androidJar,
+                manifestXml = """
+                    <?xml version="1.0" encoding="utf-8"?>
+                    <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                        package="io.github.kasuganobot.stream"
+                        android:versionCode="11"
+                        android:versionName="2.8.0">
+                        <application android:label="PureStream" />
+                    </manifest>
+                """.trimIndent(),
+                outputApk = baseApk
+            )
+            ZipFile(baseApk).use { zip ->
+                val entry = zip.getEntry("AndroidManifest.xml")
+                    ?: error("Missing AndroidManifest.xml in aapt2 output $baseApk")
+                zip.getInputStream(entry).use { it.readBytes() }
+            }
+        } else {
+            buildBinaryAndroidManifest(utf8StringPool = true)
+        }
+
+        fun dumpBadgingNativeCodeLines(aapt2: File, apkFile: File): List<String> {
+            val proc = ProcessBuilder(aapt2.absolutePath, "dump", "badging", apkFile.absolutePath)
+                .redirectErrorStream(true)
+                .start()
+            val out = proc.inputStream.bufferedReader(Charsets.UTF_8).readText()
+            assertTrue("aapt2 dump badging timed out", proc.waitFor(15, TimeUnit.SECONDS))
+            assertEquals("aapt2 dump badging failed:\n$out", 0, proc.exitValue())
+            return out.lineSequence().filter { it.startsWith("native-code:") }.toList()
+        }
+
+        val validUniversalBytes = buildMinimalApkZipBytes(
+            includeManifest = true,
+            nativeAbis = listOf("arm64-v8a", "x86_64"),
+            manifestBytes = realManifestBytes
+        )
+
+        // 3. Negative control: APK with ONLY `lib/a/lib.so` (12 UTF-8 bytes < 14) -> ignored by AOSP/aapt2
+        //    and therefore treated as pure-DEX (accepted on arm64-v8a)!
+        run {
+            val shortLibApk = tempFolder.newFile("codex_r15_18_p2_6_short_${System.nanoTime()}.apk").apply {
+                writeBytes(buildApkZipWithNativeEntries(listOf("lib/a/lib.so"), manifestBytes = realManifestBytes))
+            }
+            if (aapt2Tools != null) {
+                assertEquals(
+                    "Host aapt2 dump badging must ignore 12-byte lib/a/lib.so",
+                    emptyList<String>(),
+                    dumpBadgingNativeCodeLines(aapt2Tools.first, shortLibApk)
+                )
+            }
+            assertNull(
+                "APK containing only 12-byte lib/a/lib.so should be treated as pure-DEX on arm64-v8a",
+                GithubReleaseUpdater.validateApkArchive(shortLibApk, supportedAbis = listOf("arm64-v8a"))
+            )
+        }
+
+        // 4. Both Codex Round 15 adversarial cases (`lib/甲/lib.so` and `lib//libnormal.so`):
+        //    - Confirm real host SDK 37 aapt2 dump badging reports the exact ABI (`'甲'` / `''`)
+        //    - Confirm validateApkArchive REJECTS both on arm64-v8a with clear diagnostic output
+        //    - Confirm end-to-end downloadUpdate() rejects preferred candidate and falls back to universal APK!
+        data class AdversarialNativeCase(
+            val label: String,
+            val entryPath: String,
+            val expectedBadgingToken: String,
+            val expectedErrorToken: String
+        )
+
+        val cases = listOf(
+            AdversarialNativeCase(
+                label = "utf8_multibyte_abi",
+                entryPath = "lib/甲/lib.so",
+                expectedBadgingToken = "'甲'",
+                expectedErrorToken = "甲"
+            ),
+            AdversarialNativeCase(
+                label = "empty_abi_segment",
+                entryPath = "lib//libnormal.so",
+                expectedBadgingToken = "''",
+                expectedErrorToken = "<empty>"
+            )
+        )
+
+        for (case in cases) {
+            val badApkBytes = buildApkZipWithNativeEntries(
+                listOf(case.entryPath),
+                manifestBytes = realManifestBytes
+            )
+            val badApkFile = tempFolder.newFile("codex_r15_18_p2_6_${case.label}_${System.nanoTime()}.apk").apply {
+                writeBytes(badApkBytes)
+            }
+
+            if (aapt2Tools != null) {
+                val nativeLines = dumpBadgingNativeCodeLines(aapt2Tools.first, badApkFile)
+                assertTrue(
+                    "Host SDK aapt2 dump badging must recognize ${case.entryPath} as ${case.expectedBadgingToken}, got: $nativeLines",
+                    nativeLines.any { it.contains(case.expectedBadgingToken) }
+                )
+            }
+
+            val err = GithubReleaseUpdater.validateApkArchive(
+                badApkFile,
+                supportedAbis = listOf("arm64-v8a")
+            )
+            assertNotNull(
+                "APK containing ONLY '${case.entryPath}' MUST be rejected on arm64-v8a (NOT accepted as pure-DEX!)",
+                err
+            )
+            assertTrue(
+                "Error for '${case.entryPath}' should cite '${case.expectedErrorToken}' and 'arm64-v8a', got: $err",
+                err!!.contains(case.expectedErrorToken) && err.contains("arm64-v8a")
+            )
+
+            // End-to-end downloadUpdate() fallback verification
+            val arm64AssetName = "PureStream-v2.8.0-arm64-v8a-release.apk"
+            val universalAssetName = "PureStream-v2.8.0-universal-release.apk"
+            val releaseJson = """
+                {
+                  "tag_name": "v2.8.0",
+                  "name": "PureStream v2.8.0",
+                  "draft": false,
+                  "prerelease": false,
+                  "assets": [
+                    {
+                      "id": 981,
+                      "name": "$arm64AssetName",
+                      "size": ${badApkBytes.size},
+                      "browser_download_url": "https://cdn.example.com/$arm64AssetName"
+                    },
+                    {
+                      "id": 982,
+                      "name": "$universalAssetName",
+                      "size": ${validUniversalBytes.size},
+                      "browser_download_url": "https://cdn.example.com/$universalAssetName"
+                    }
+                  ]
+                }
+            """.trimIndent()
+
+            val requestedDownloads = ArrayList<String>()
+            val client = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val url = chain.request().url.toString()
+                    when {
+                        url.endsWith("/releases/latest") -> Response.Builder()
+                            .request(chain.request())
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .body(releaseJson.toResponseBody("application/json".toMediaType()))
+                            .build()
+
+                        url.endsWith(arm64AssetName) -> {
+                            requestedDownloads.add(arm64AssetName)
+                            Response.Builder()
+                                .request(chain.request())
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(200)
+                                .message("OK")
+                                .body(badApkBytes.toResponseBody("application/vnd.android.package-archive".toMediaType()))
+                                .build()
+                        }
+
+                        url.endsWith(universalAssetName) -> {
+                            requestedDownloads.add(universalAssetName)
+                            Response.Builder()
+                                .request(chain.request())
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(200)
+                                .message("OK")
+                                .body(validUniversalBytes.toResponseBody("application/vnd.android.package-archive".toMediaType()))
+                                .build()
+                        }
+
+                        else -> error("Unexpected URL: $url")
+                    }
+                }
+                .build()
+
+            val cacheDir = tempFolder.newFolder("codex_r15_18_p2_6_fallback_${case.label}_${System.nanoTime()}")
+            val updater = GithubReleaseUpdater(
+                context = TestCacheContext(cacheDir),
+                httpClient = client,
+                currentVersionName = "1.0.0",
+                apiBaseUrl = "https://api.github.com",
+                supportedAbisProvider = { listOf("arm64-v8a") }
+            )
+
+            val info = updater.checkForUpdate(owner = "o", repo = "r").getOrThrow()
+            assertEquals(arm64AssetName, info.apkAssetName)
+            assertEquals(listOf(universalAssetName), info.fallbackApkCandidates.map { it.apkAssetName })
+
+            val dlRes = updater.downloadUpdate(info)
+            assertTrue(
+                "Expected downloadUpdate() fallback to universal APK for '${case.entryPath}': ${dlRes.exceptionOrNull()}",
                 dlRes.isSuccess
             )
             assertEquals(listOf(arm64AssetName, universalAssetName), requestedDownloads)

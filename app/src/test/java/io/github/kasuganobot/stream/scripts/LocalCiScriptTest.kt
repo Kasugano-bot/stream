@@ -706,9 +706,16 @@ class LocalCiScriptTest {
                     active_state_file="$(stub_active_state_file "${'$'}live_tag")"
                     if [[ -n "${'$'}input_file" && -f "${'$'}input_file" ]]; then
                       cp -f "${'$'}input_file" "${ghLog.absolutePath}.publish_release_payload.json"
+                      tr -d '\r\n' < "${'$'}input_file" >> "${ghLog.absolutePath}.patch_payloads.jsonl"
+                      printf '\n' >> "${ghLog.absolutePath}.patch_payloads.jsonl"
                     fi
+                    patch_req_draft="$(python3 -c 'import json, sys; d = json.load(open(sys.argv[1], "r", encoding="utf-8")); print("true" if d.get("draft") else "false")' "${'$'}input_file")"
                     if [[ -n "${'$'}{STUB_GH_ON_PATCH_SCRIPT:-}" && -x "${'$'}{STUB_GH_ON_PATCH_SCRIPT}" ]]; then
-                      "${'$'}{STUB_GH_ON_PATCH_SCRIPT}" "${'$'}req_rel_id" "${'$'}active_state_file"
+                      "${'$'}{STUB_GH_ON_PATCH_SCRIPT}" "${'$'}req_rel_id" "${'$'}active_state_file" "${'$'}patch_req_draft"
+                    fi
+                    if [[ -n "${'$'}{STUB_GH_FAIL_REVERT_PATCH_CODE:-}" && "${'$'}patch_req_draft" == "true" ]]; then
+                      echo "HTTP ${'$'}{STUB_GH_FAIL_REVERT_PATCH_CODE}: simulated revert PATCH /releases/${'$'}req_rel_id failure" >&2
+                      exit 1
                     fi
                     if [[ -n "${'$'}{STUB_GH_FAIL_PATCH_CODE:-}" ]]; then
                       echo "HTTP ${'$'}{STUB_GH_FAIL_PATCH_CODE}: simulated PATCH /releases/${'$'}req_rel_id failure" >&2
@@ -723,7 +730,7 @@ class LocalCiScriptTest {
                       echo "HTTP 404: Release ${'$'}req_rel_id not found (current live release is ${'$'}rel_db_id)" >&2
                       exit 1
                     fi
-                    patch_draft="$(python3 -c 'import json, sys; d = json.load(open(sys.argv[1], "r", encoding="utf-8")); print("true" if d.get("draft") else "false")' "${'$'}input_file")"
+                    patch_draft="${'$'}patch_req_draft"
                     if [[ -n "${'$'}{STUB_GH_PATCH_RETURN_DRAFT:-}" ]]; then
                       patch_draft="${'$'}{STUB_GH_PATCH_RETURN_DRAFT}"
                     fi
@@ -5500,11 +5507,7 @@ class LocalCiScriptTest {
                     """
                     #!/usr/bin/env bash
                     set -euo pipefail
-                    lock_root="${'$'}{TMPDIR:-/tmp}"
-                    while [[ "${'$'}lock_root" == */ && "${'$'}lock_root" != "/" ]]; do
-                      lock_root="${'$'}{lock_root%/}"
-                    done
-                    lock_dir="${'$'}{lock_root%/}/purestream-release-locks-${'$'}(id -u)"
+                    lock_dir="/tmp/purestream-release-locks-${'$'}(id -u)"
                     lock_dir_abs="${'$'}(cd "${'$'}lock_dir" 2>/dev/null && pwd -P || printf '%s' "${'$'}lock_dir")"
                     found_lock="${'$'}(find "${'$'}lock_dir_abs" -maxdepth 1 -type d -name "*p1-1-owner-${nonce}*--v1.0.0--*.lock" 2>/dev/null | head -n 1 || true)"
                     printf '%s\n' "${'$'}found_lock" > "${midFlightLockPathFile.absolutePath}"
@@ -5824,5 +5827,538 @@ class LocalCiScriptTest {
             postVerify.exitCode
         )
         assertEquals("Local git tag list must remain empty", "", git(env.repoDir, "tag", "-l", "v1.0.0"))
+    }
+
+    @Test
+    fun `release default cross-clone lock root ignores TMPDIR HOME and XDG_RUNTIME_DIR across concurrent clones`() {
+        // Exact Codex Round 15 Finding #4 P1-1 Part A Repro:
+        // Two processes running as the same user with DIFFERENT TMPDIR / HOME / XDG_RUNTIME_DIR
+        // env vars targeting the exact same canonical remote repo + tag MUST resolve the EXACT SAME
+        // OS-stable lock path under /tmp/purestream-release-locks-<uid> (canonicalized via pwd -P)
+        // and serialize live concurrent release invocations across separate clones!
+
+        // Subcase 1: Direct resolve_release_publish_lock_path equivalence across divergent TMPDIR, HOME, XDG_RUNTIME_DIR
+        run {
+            val scriptFile = locateLocalCiScript()
+            val helperScript = File(tempFolder.root, "r16_p1_1a_helpers_${System.nanoTime()}.sh")
+            val helperLines = scriptFile.readLines().takeWhile { !it.startsWith("CMD=") }
+            helperScript.writeText(helperLines.joinToString("\n") + "\n")
+
+            val tmpA = tempFolder.newFolder("r16_p1_1a_tmp_a_${System.nanoTime()}")
+            val tmpB = tempFolder.newFolder("r16_p1_1a_tmp_b_${System.nanoTime()}")
+            val homeA = tempFolder.newFolder("r16_p1_1a_home_a_${System.nanoTime()}")
+            val homeB = tempFolder.newFolder("r16_p1_1a_home_b_${System.nanoTime()}")
+            val xdgA = tempFolder.newFolder("r16_p1_1a_xdg_a_${System.nanoTime()}")
+            val xdgB = tempFolder.newFolder("r16_p1_1a_xdg_b_${System.nanoTime()}")
+            val uniqueOrg = "env-indep-org-${System.nanoTime()}"
+
+            val driver = """
+                set -euo pipefail
+                unset PURESTREAM_RELEASE_LOCK_DIR
+                source "${helperScript.absolutePath}"
+
+                resolve_with_env() {
+                  local tmp_val="${'$'}1"
+                  local home_val="${'$'}2"
+                  local xdg_val="${'$'}3"
+                  local url="${'$'}4"
+                  (
+                    export TMPDIR="${'$'}tmp_val"
+                    export HOME="${'$'}home_val"
+                    export XDG_RUNTIME_DIR="${'$'}xdg_val"
+                    PINNED_ORIGIN_FETCH_URL="${'$'}url"
+                    PINNED_ORIGIN_PUSH_URL="${'$'}url"
+                    PINNED_GH_HOST=""
+                    PINNED_GH_OWNER_REPO=""
+                    local parsed=""
+                    if parsed="${'$'}(parse_remote_host_and_repo "${'$'}url" 2>/dev/null || true)"; then
+                      if [[ -n "${'$'}parsed" ]]; then
+                        IFS='|' read -r PINNED_GH_HOST PINNED_GH_OWNER_REPO <<<"${'$'}parsed"
+                      fi
+                    fi
+                    resolve_release_publish_lock_path "v1.0.0"
+                  )
+                }
+
+                p_a="${'$'}(resolve_with_env "${tmpA.absolutePath}" "${homeA.absolutePath}" "${xdgA.absolutePath}" "https://github.com/${uniqueOrg}/PureStream.git")"
+                p_b="${'$'}(resolve_with_env "${tmpB.absolutePath}" "${homeB.absolutePath}" "${xdgB.absolutePath}" "git@github.com:${uniqueOrg}/purestream.git")"
+                p_unset="${'$'}(
+                  unset TMPDIR HOME XDG_RUNTIME_DIR PURESTREAM_RELEASE_LOCK_DIR
+                  PINNED_ORIGIN_FETCH_URL="https://github.com/${uniqueOrg}/PureStream.git"
+                  PINNED_ORIGIN_PUSH_URL="https://github.com/${uniqueOrg}/PureStream.git"
+                  PINNED_GH_HOST="github.com"
+                  PINNED_GH_OWNER_REPO="${uniqueOrg}/PureStream"
+                  resolve_release_publish_lock_path "v1.0.0"
+                )"
+
+                [[ "${'$'}p_a" == "${'$'}p_b" ]]
+                [[ "${'$'}p_a" == "${'$'}p_unset" ]]
+                [[ "${'$'}p_a" != "${tmpA.absolutePath}"* ]]
+                [[ "${'$'}p_a" != "${tmpB.absolutePath}"* ]]
+
+                expected_root="${'$'}(cd /tmp && pwd -P)/purestream-release-locks-${'$'}(id -u)"
+                [[ "${'$'}(dirname "${'$'}p_a")" == "${'$'}expected_root" ]]
+                perms="${'$'}(stat -f '%Lp' "${'$'}expected_root" 2>/dev/null || stat -c '%a' "${'$'}expected_root")"
+                [[ "${'$'}perms" == "700" ]]
+
+                echo "STABLE_LOCK_PATH=${'$'}p_a"
+            """.trimIndent()
+
+            val res = runExec(tempFolder.root, listOf("bash", "-c", driver))
+            assertEquals("Expected env-independent lock root check to pass:\n${res.output}", 0, res.exitCode)
+            assertTrue("Expected STABLE_LOCK_PATH output:\n${res.output}", res.output.contains("STABLE_LOCK_PATH="))
+        }
+
+        // Subcase 2: Live end-to-end concurrent releases from TWO separate clones with DIFFERENT TMPDIR & HOME!
+        run {
+            val env = createIsolatedRepo()
+            val nonce = System.nanoTime()
+            val remoteHttpsUrl = "https://github.com/r16-tmpdir-owner-$nonce/stream.git"
+            val remoteSshUrl = "git@github.com:r16-tmpdir-owner-$nonce/stream.git"
+
+            val tmpA = tempFolder.newFolder("r16_live_tmp_a_$nonce")
+            val tmpB = tempFolder.newFolder("r16_live_tmp_b_$nonce")
+            val homeA = tempFolder.newFolder("r16_live_home_a_$nonce")
+            val homeB = tempFolder.newFolder("r16_live_home_b_$nonce")
+
+            val clone2 = tempFolder.newFolder("r16_live_clone2_$nonce")
+            git(clone2, "clone", env.bareOriginDir.absolutePath, ".")
+            git(clone2, "config", "user.name", "Clone 2 Maintainer")
+            git(clone2, "config", "user.email", "clone2@purestream.local")
+
+            git(env.repoDir, "remote", "set-url", "origin", remoteHttpsUrl)
+            git(clone2, "remote", "set-url", "origin", remoteSshUrl)
+
+            val gitShimDir = createGitOriginTransportShim(env)
+            val currentPath = System.getenv("PATH").orEmpty()
+            val sharedPath = "${gitShimDir.absolutePath}:${env.binDir.absolutePath}:$currentPath"
+
+            val releaseStateFile = File(env.repoDir.parentFile, "r16_p1_1a_state.txt").apply { writeText("missing\n") }
+            val metaFile = File(env.repoDir.parentFile, "r16_p1_1a_meta.txt").apply { writeText("REL_100|100|true\n") }
+            val assetsStateFile = File(env.repoDir.parentFile, "r16_p1_1a_assets.txt")
+
+            val clone2Out = File(env.repoDir.parentFile, "r16_p1_1a_clone2.out")
+            val clone2Exit = File(env.repoDir.parentFile, "r16_p1_1a_clone2.exit")
+            val midFlightLockPathFile = File(env.repoDir.parentFile, "r16_p1_1a_midflight_lockpath.txt")
+            val midFlightMetaSnapshot = File(env.repoDir.parentFile, "r16_p1_1a_midflight_meta.txt")
+
+            val spawnSecondWithDifferentTmpdirHook = File(env.binDir, "r16_p1_1a_spawn_clone2.sh").apply {
+                writeText(
+                    """
+                    #!/usr/bin/env bash
+                    set -euo pipefail
+                    lock_dir_abs="${'$'}(cd /tmp && pwd -P)/purestream-release-locks-${'$'}(id -u)"
+                    found_lock="${'$'}(find "${'$'}lock_dir_abs" -maxdepth 1 -type d -name "*r16-tmpdir-owner-${nonce}*--v1.0.0--*.lock" 2>/dev/null | head -n 1 || true)"
+                    printf '%s\n' "${'$'}found_lock" > "${midFlightLockPathFile.absolutePath}"
+
+                    set +e
+                    (
+                      unset PURESTREAM_RELEASE_LOCK_DIR
+                      export TMPDIR="${tmpB.absolutePath}"
+                      export HOME="${homeB.absolutePath}"
+                      cd "${clone2.absolutePath}"
+                      ./scripts/local-ci.sh release v1.0.0 --skip-tests --allow-debug-sign > "${clone2Out.absolutePath}" 2>&1
+                    )
+                    echo "${'$'}?" > "${clone2Exit.absolutePath}"
+
+                    cp -f "${metaFile.absolutePath}" "${midFlightMetaSnapshot.absolutePath}"
+                    """.trimIndent()
+                )
+                setExecutable(true)
+            }
+
+            val clone1Res = runLocalCiRelease(
+                env,
+                ghReleaseState = "missing",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                extraEnv = mapOf(
+                    "PATH" to sharedPath,
+                    "TMPDIR" to tmpA.absolutePath,
+                    "HOME" to homeA.absolutePath,
+                    "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
+                    "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_ON_CREATE_SCRIPT" to spawnSecondWithDifferentTmpdirHook.absolutePath
+                )
+            )
+
+            assertEquals("Expected Clone 1 (TMPDIR=tmpA) to succeed cleanly:\n${clone1Res.output}", 0, clone1Res.exitCode)
+            val acquiredLockPath = midFlightLockPathFile.readText().trim()
+            assertTrue(
+                "Expected OS-stable lock under /tmp/purestream-release-locks-<uid>, got: '$acquiredLockPath'",
+                acquiredLockPath.isNotEmpty() &&
+                    acquiredLockPath.contains("purestream-release-locks-") &&
+                    !acquiredLockPath.startsWith(tmpA.absolutePath) &&
+                    !acquiredLockPath.startsWith(tmpB.absolutePath)
+            )
+            assertNotEquals("Expected Clone 2 (TMPDIR=tmpB) to be blocked with non-zero exit", "0", clone2Exit.readText().trim())
+            val c2Out = clone2Out.readText()
+            assertTrue(
+                "Clone 2 with DIFFERENT TMPDIR MUST be blocked by the EXACT SAME lock ($acquiredLockPath):\n$c2Out",
+                c2Out.contains("错误：检测到并发发布锁已占用") && c2Out.contains(acquiredLockPath)
+            )
+            assertEquals("Remote draft MUST stay unpublished while Clone 2 was blocked", "REL_100|100|true", midFlightMetaSnapshot.readText().trim())
+            assertFalse("Shared lock MUST be cleanly released after Clone 1 finishes ($acquiredLockPath)", File(acquiredLockPath).exists())
+        }
+    }
+
+    @Test
+    fun `release retracts half-baked published Release back to private draft without DELETE when PATCH or GraphQL detects missing assets`() {
+        // Exact Codex Round 15 Finding #4 P1-1 Part B Repro:
+
+        // Subcase 1: Out-of-band writer removes .sha256 between final draft GET and PATCH {"draft":false}.
+        // PATCH {"draft":false} succeeds with draft=false & ONLY the APK. Script MUST detect the missing
+        // .sha256, IMMEDIATELY send non-destructive PATCH {"draft":true} (NEVER DELETE!), leave remote
+        // Release as private draft (draft=true), and exit non-zero!
+        run {
+            val env = createIsolatedRepo()
+            val releaseStateFile = File(env.repoDir.parentFile, "r16_p1_1b_patch_state.txt").apply { writeText("missing\n") }
+            val metaFile = File(env.repoDir.parentFile, "r16_p1_1b_patch_meta.txt").apply { writeText("REL_100|100|true\n") }
+            val assetsStateFile = File(env.repoDir.parentFile, "r16_p1_1b_patch_assets.txt")
+
+            val dropShaBeforePublishPatchHook = File(env.binDir, "r16_p1_1b_drop_sha_on_publish_patch.sh").apply {
+                writeText(
+                    """
+                    #!/usr/bin/env bash
+                    set -euo pipefail
+                    # args: <req_rel_id> <active_state_file> <patch_req_draft>
+                    if [[ "${'$'}{3:-false}" == "false" ]]; then
+                      awk -F'|' '${'$'}2 != "502"' "${'$'}2" > "${'$'}2.tmp" || true
+                      mv "${'$'}2.tmp" "${'$'}2"
+                    fi
+                    """.trimIndent()
+                )
+                setExecutable(true)
+            }
+
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "missing",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                extraEnv = mapOf(
+                    "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
+                    "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_ON_PATCH_SCRIPT" to dropShaBeforePublishPatchHook.absolutePath
+                )
+            )
+
+            assertNotEquals("Expected non-zero exit when PATCH response misses .sha256", 0, res.exitCode)
+            assertFalse("Must NEVER print 本机发版完成 after retracting incomplete publish:\n${res.output}", res.output.contains("本机发版完成"))
+            val ghCalls = env.ghLog.readText()
+            assertFalse("CRITICAL: MUST NEVER send DELETE when retracting incomplete publish:\n$ghCalls", ghCalls.contains("api -X DELETE"))
+            assertFalse("Should retract immediately on PATCH response failure before calling GraphQL:\n$ghCalls", ghCalls.contains("api graphql"))
+            val patchPayloads = File("${env.ghLog.absolutePath}.patch_payloads.jsonl").readLines().filter { it.isNotBlank() }
+            assertEquals(
+                "Expected exact two PATCH payloads: publish {\"draft\":false} followed by retract {\"draft\":true}:\n$patchPayloads",
+                listOf("{\"draft\":false}", "{\"draft\":true}"),
+                patchPayloads
+            )
+            assertEquals("Release MUST still exist (zero DELETE data loss)", "exists", releaseStateFile.readText().trim())
+            assertEquals("Release MUST be safely retracted back to private draft (draft=true)", "REL_100|100|true", metaFile.readText().trim())
+            assertTrue(
+                "Output MUST report retraction back to private draft (draft=true):\n${res.output}",
+                res.output.contains("已安全将不完整 Release 撤回为私有草稿") &&
+                    res.output.contains("databaseId=100") &&
+                    res.output.contains("nodeId=REL_100") &&
+                    res.output.contains("draft=true")
+            )
+        }
+
+        // Subcase 2: PATCH {"draft":false} omits `assets`, and GraphQL positively observes our published
+        // Release 100 (REL_100, isDraft=false) missing .sha256 -> MUST retract back to private draft
+        // via PATCH {"draft":true}, NEVER DELETE, and exit non-zero (verified in BOTH python3 AND jq-only PATH)!
+        for (useJqOnly in listOf(false, true)) {
+            val env = createIsolatedRepo()
+            val mode = if (useJqOnly) "jq" else "py3"
+            val releaseStateFile = File(env.repoDir.parentFile, "r16_p1_1b_gql_${mode}_state.txt").apply { writeText("missing\n") }
+            val metaFile = File(env.repoDir.parentFile, "r16_p1_1b_gql_${mode}_meta.txt").apply { writeText("REL_100|100|true\n") }
+            val assetsStateFile = File(env.repoDir.parentFile, "r16_p1_1b_gql_${mode}_assets.txt")
+
+            val dropShaBeforeGraphqlHook = File(env.binDir, "r16_p1_1b_drop_sha_on_gql_${mode}.sh").apply {
+                writeText(
+                    """
+                    #!/usr/bin/env bash
+                    set -euo pipefail
+                    awk -F'|' '${'$'}2 != "502"' "${'$'}2" > "${'$'}2.tmp" || true
+                    mv "${'$'}2.tmp" "${'$'}2"
+                    """.trimIndent()
+                )
+                setExecutable(true)
+            }
+
+            val extraEnv = mutableMapOf(
+                "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
+                "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
+                "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                "STUB_GH_OMIT_PATCH_ASSETS" to "true",
+                "STUB_GH_ON_GRAPHQL_SCRIPT" to dropShaBeforeGraphqlHook.absolutePath
+            )
+            if (useJqOnly) {
+                val realSystemPath = System.getenv("PATH").orEmpty()
+                val jqOnlyBin = tempFolder.newFolder("r16_p1_1b_jq_only_bin_${System.nanoTime()}")
+                for (tool in listOf(
+                    "bash", "jq", "sed", "awk", "grep", "cat", "tr", "mktemp", "rm", "mv", "cp",
+                    "cut", "head", "tail", "wc", "sort", "dirname", "basename", "chmod", "env",
+                    "git", "find", "mkdir", "rmdir", "ls", "date", "hostname", "id", "stat",
+                    "shasum", "sha256sum", "xxd", "od", "openssl"
+                )) {
+                    val resolved = runExec(tempFolder.root, listOf("which", tool)).output.trim()
+                    if (resolved.isNotEmpty() && File(resolved).exists()) {
+                        java.nio.file.Files.createSymbolicLink(
+                            File(jqOnlyBin, tool).toPath(),
+                            File(resolved).toPath()
+                        )
+                    }
+                }
+                File(jqOnlyBin, "gh").apply {
+                    writeText(
+                        """
+                        #!/usr/bin/env bash
+                        set -euo pipefail
+                        PATH="$realSystemPath" exec "${File(env.binDir, "gh").absolutePath}" "$@"
+                        """.trimIndent()
+                    )
+                    setExecutable(true)
+                }
+                extraEnv["PATH"] = jqOnlyBin.absolutePath
+            }
+
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "missing",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                extraEnv = extraEnv
+            )
+
+            assertNotEquals("Expected non-zero exit ($mode) when GraphQL observes missing .sha256", 0, res.exitCode)
+            assertFalse("Must NEVER print 本机发版完成 ($mode):\n${res.output}", res.output.contains("本机发版完成"))
+            val ghCalls = env.ghLog.readText()
+            assertFalse("CRITICAL ($mode): MUST NEVER send DELETE:\n$ghCalls", ghCalls.contains("api -X DELETE"))
+            assertTrue("Expected GraphQL verification to have run ($mode):\n$ghCalls", ghCalls.contains("api graphql"))
+            val patchPayloads = File("${env.ghLog.absolutePath}.patch_payloads.jsonl").readLines().filter { it.isNotBlank() }
+            assertEquals(
+                "Expected publish {\"draft\":false} followed by GraphQL-triggered retract {\"draft\":true} ($mode):\n$patchPayloads",
+                listOf("{\"draft\":false}", "{\"draft\":true}"),
+                patchPayloads
+            )
+            assertEquals("Release MUST remain intact ($mode)", "exists", releaseStateFile.readText().trim())
+            assertEquals("Release MUST be retracted back to private draft=true ($mode)", "REL_100|100|true", metaFile.readText().trim())
+            assertTrue(
+                "Output ($mode) MUST report retraction back to private draft:\n${res.output}",
+                res.output.contains("已安全将不完整 Release 撤回为私有草稿") && res.output.contains("draft=true")
+            )
+        }
+
+        // Subcase 3 (Control): Unknown GraphQL transport error (HTTP 503) MUST NOT blindly revert
+        // Release 100 to draft (did not positively observe broken assets!), still exits non-zero.
+        run {
+            val env = createIsolatedRepo()
+            val releaseStateFile = File(env.repoDir.parentFile, "r16_p1_1b_503_state.txt").apply { writeText("missing\n") }
+            val metaFile = File(env.repoDir.parentFile, "r16_p1_1b_503_meta.txt").apply { writeText("REL_100|100|true\n") }
+
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "missing",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                extraEnv = mapOf(
+                    "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
+                    "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
+                    "STUB_GH_OMIT_PATCH_ASSETS" to "true",
+                    "STUB_GH_FAIL_GRAPHQL_CODE" to "503"
+                )
+            )
+            assertNotEquals("Expected non-zero exit on GraphQL HTTP 503", 0, res.exitCode)
+            assertFalse("Must NEVER print 本机发版完成 on GraphQL 503:\n${res.output}", res.output.contains("本机发版完成"))
+            val patchPayloads = File("${env.ghLog.absolutePath}.patch_payloads.jsonl").readLines().filter { it.isNotBlank() }
+            assertEquals(
+                "Unknown GraphQL 503 transport failure MUST NOT blindly send a second revert PATCH:\n$patchPayloads",
+                listOf("{\"draft\":false}"),
+                patchPayloads
+            )
+            assertEquals("Published Release stays intact pending manual check on 503", "REL_100|100|false", metaFile.readText().trim())
+        }
+
+        // Subcase 4: Revert PATCH {"draft":true} itself fails (e.g. HTTP 422 Immutable Release) ->
+        // MUST log loud manual intervention warning with exact manual inspect/retract commands,
+        // NEVER issue DELETE, and exit non-zero!
+        run {
+            val env = createIsolatedRepo()
+            val releaseStateFile = File(env.repoDir.parentFile, "r16_p1_1b_revfail_state.txt").apply { writeText("missing\n") }
+            val metaFile = File(env.repoDir.parentFile, "r16_p1_1b_revfail_meta.txt").apply { writeText("REL_100|100|true\n") }
+            val assetsStateFile = File(env.repoDir.parentFile, "r16_p1_1b_revfail_assets.txt")
+
+            val dropShaOnPublishPatchHook = File(env.binDir, "r16_p1_1b_revfail_drop_sha.sh").apply {
+                writeText(
+                    """
+                    #!/usr/bin/env bash
+                    set -euo pipefail
+                    if [[ "${'$'}{3:-false}" == "false" ]]; then
+                      awk -F'|' '${'$'}2 != "502"' "${'$'}2" > "${'$'}2.tmp" || true
+                      mv "${'$'}2.tmp" "${'$'}2"
+                    fi
+                    """.trimIndent()
+                )
+                setExecutable(true)
+            }
+
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "missing",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                extraEnv = mapOf(
+                    "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
+                    "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_ON_PATCH_SCRIPT" to dropShaOnPublishPatchHook.absolutePath,
+                    "STUB_GH_FAIL_REVERT_PATCH_CODE" to "422"
+                )
+            )
+            assertNotEquals("Expected non-zero exit when revert PATCH fails", 0, res.exitCode)
+            val ghCalls = env.ghLog.readText()
+            assertFalse("MUST NEVER fall back to DELETE when revert PATCH fails:\n$ghCalls", ghCalls.contains("api -X DELETE"))
+            assertTrue(
+                "Output MUST loudly warn for immediate manual intervention with exact inspect & retract commands:\n${res.output}",
+                res.output.contains("严重警告") &&
+                    res.output.contains("HTTP 422") &&
+                    res.output.contains("gh api --hostname github.com repos/test/stream/releases/100") &&
+                    res.output.contains("-F draft=true")
+            )
+        }
+    }
+
+    @Test
+    fun `release remote tag sync uses atomic conditional git update-ref and refuses to overwrite concurrently created local tag object`() {
+        // Exact Codex Round 15 Finding #4 P2-1 Repro:
+        // Local tag `refs/tags/v1.0.0` is absent at pre-check; remote has annotated tag object B
+        // pointing to BUILD_COMMIT (`commitA`). Between pre-check and `git update-ref`, another Git
+        // process concurrently creates local annotated tag object A pointing to the SAME `commitA` (A != B).
+        // `local-ci.sh` MUST use atomic conditional `git update-ref refs/tags/<tag> <B> ""`,
+        // detect the conflict, abort with non-zero exit, and PRESERVE local `refs/tags/v1.0.0` == A!
+        val realGit = runExec(tempFolder.root, listOf("which", "git")).output.trim().ifBlank { "/usr/bin/git" }
+
+        // Subcase 1: Concurrent local annotated tag object A (same commitA, A != B) -> ABORTS and preserves A!
+        run {
+            val env = createIsolatedRepo()
+            val sideClone = tempFolder.newFolder("r16_p2_1_remote_tag_b_${System.nanoTime()}")
+            git(sideClone, "clone", env.bareOriginDir.absolutePath, ".")
+            git(sideClone, "config", "user.name", "Remote Maintainer")
+            git(sideClone, "config", "user.email", "remote@purestream.local")
+            git(sideClone, "tag", "-a", "v1.0.0", "-m", "Remote Tag Object B", env.commitA)
+            val remoteOuterOidB = git(sideClone, "rev-parse", "refs/tags/v1.0.0")
+            git(sideClone, "push", "origin", "refs/tags/v1.0.0")
+
+            // Create an independent annotated tag object A in env.repoDir pointing to the exact same commitA,
+            // capture its OID A, then delete the temporary ref so local refs/tags/v1.0.0 does NOT exist at pre-check!
+            git(env.repoDir, "tag", "-a", "tmp-local-tag-a", "-m", "Concurrent Local Tag Object A", env.commitA)
+            val localOuterOidA = git(env.repoDir, "rev-parse", "refs/tags/tmp-local-tag-a")
+            git(env.repoDir, "tag", "-d", "tmp-local-tag-a")
+            assertNotEquals("Concurrent tag object A and remote tag object B MUST differ", localOuterOidA, remoteOuterOidB)
+            assertEquals("Tag A peels to commitA", env.commitA, git(env.repoDir, "rev-parse", "${localOuterOidA}^{commit}"))
+            assertEquals("Local refs/tags/v1.0.0 must be absent before test", "", git(env.repoDir, "tag", "-l", "v1.0.0"))
+
+            val raceFiredMarker = File(env.repoDir.parentFile, "r16_p2_1_race_a_fired.marker")
+            val gitWrapDir = tempFolder.newFolder("r16_p2_1_git_wrap_a_${System.nanoTime()}")
+            File(gitWrapDir, "git").apply {
+                writeText(
+                    """
+                    #!/usr/bin/env bash
+                    set -euo pipefail
+                    if [[ "${'$'}{1:-}" == "update-ref" && "${'$'}{2:-}" == "refs/tags/v1.0.0" && ! -f "${raceFiredMarker.absolutePath}" ]]; then
+                      touch "${raceFiredMarker.absolutePath}"
+                      # Simulate concurrent Git process creating local refs/tags/v1.0.0 -> A right before update-ref executes!
+                      "$realGit" update-ref refs/tags/v1.0.0 "$localOuterOidA" ""
+                    fi
+                    exec "$realGit" "$@"
+                    """.trimIndent()
+                )
+                setExecutable(true)
+            }
+
+            val currentPath = System.getenv("PATH").orEmpty()
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "missing",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                extraEnv = mapOf("PATH" to "${gitWrapDir.absolutePath}:${env.binDir.absolutePath}:$currentPath")
+            )
+
+            assertTrue("Expected git update-ref race hook to fire", raceFiredMarker.isFile)
+            assertNotEquals("Expected non-zero exit when concurrent local tag A conflicts with remote tag B", 0, res.exitCode)
+            assertFalse("Must NEVER print 本机发版完成 on concurrent tag conflict:\n${res.output}", res.output.contains("本机发版完成"))
+            assertEquals(
+                "CRITICAL P2-1: local refs/tags/v1.0.0 MUST remain untouched as concurrent object A (NEVER overwritten with B!)",
+                localOuterOidA,
+                git(env.repoDir, "rev-parse", "refs/tags/v1.0.0")
+            )
+            assertTrue(
+                "Output MUST explicitly report conflicting local ($localOuterOidA) vs remote ($remoteOuterOidB) outer OIDs:\n${res.output}",
+                res.output.contains(localOuterOidA) && res.output.contains(remoteOuterOidB) && res.output.contains("已拒绝覆盖本地标签")
+            )
+            val ghCalls = if (env.ghLog.exists()) env.ghLog.readText() else ""
+            assertFalse("Must NOT create Release after aborting on concurrent local tag conflict:\n$ghCalls", ghCalls.contains("api -X POST"))
+        }
+
+        // Subcase 2 (Positive control): Concurrent process creates local refs/tags/v1.0.0 pointing to the
+        // EXACT SAME remote outer tag object B -> logs clearly, proceeds through re-verification, and succeeds!
+        run {
+            val env = createIsolatedRepo()
+            val sideClone = tempFolder.newFolder("r16_p2_1_remote_tag_b_ok_${System.nanoTime()}")
+            git(sideClone, "clone", env.bareOriginDir.absolutePath, ".")
+            git(sideClone, "config", "user.name", "Remote Maintainer")
+            git(sideClone, "config", "user.email", "remote@purestream.local")
+            git(sideClone, "tag", "-a", "v1.0.0", "-m", "Remote Tag Object B (Same)", env.commitA)
+            val remoteOuterOidB = git(sideClone, "rev-parse", "refs/tags/v1.0.0")
+            git(sideClone, "push", "origin", "refs/tags/v1.0.0")
+
+            val raceFiredMarker = File(env.repoDir.parentFile, "r16_p2_1_race_b_fired.marker")
+            val gitWrapDir = tempFolder.newFolder("r16_p2_1_git_wrap_b_${System.nanoTime()}")
+            File(gitWrapDir, "git").apply {
+                writeText(
+                    """
+                    #!/usr/bin/env bash
+                    set -euo pipefail
+                    if [[ "${'$'}{1:-}" == "update-ref" && "${'$'}{2:-}" == "refs/tags/v1.0.0" && ! -f "${raceFiredMarker.absolutePath}" ]]; then
+                      touch "${raceFiredMarker.absolutePath}"
+                      # Simulate concurrent process creating local refs/tags/v1.0.0 pointing to the EXACT SAME outer OID B!
+                      "$realGit" update-ref refs/tags/v1.0.0 "$remoteOuterOidB" ""
+                    fi
+                    exec "$realGit" "$@"
+                    """.trimIndent()
+                )
+                setExecutable(true)
+            }
+
+            val currentPath = System.getenv("PATH").orEmpty()
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "missing",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                extraEnv = mapOf("PATH" to "${gitWrapDir.absolutePath}:${env.binDir.absolutePath}:$currentPath")
+            )
+
+            assertTrue("Expected git update-ref same-OID race hook to fire", raceFiredMarker.isFile)
+            assertEquals("Expected sync to succeed when concurrent process created the exact same outer tag OID B:\n${res.output}", 0, res.exitCode)
+            assertTrue("Expected completion URL:\n${res.output}", res.output.contains("==> 本机发版完成：https://github.com/test/stream/releases/tag/v1.0.0"))
+            assertTrue(
+                "Output should note identical concurrent local tag object:\n${res.output}",
+                res.output.contains("已并发创建完全相同的本地标签对象") && res.output.contains(remoteOuterOidB)
+            )
+            assertEquals("Local refs/tags/v1.0.0 must point to exact verified outer OID B", remoteOuterOidB, git(env.repoDir, "rev-parse", "refs/tags/v1.0.0"))
+        }
     }
 }
