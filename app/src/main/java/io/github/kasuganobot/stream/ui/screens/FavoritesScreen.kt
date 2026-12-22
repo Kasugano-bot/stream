@@ -71,6 +71,8 @@ import androidx.compose.ui.unit.dp
 import io.github.kasuganobot.stream.core.model.FollowGroups
 import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.LiveStatus
+import io.github.kasuganobot.stream.core.model.buildRoomIdentityIndex
+import io.github.kasuganobot.stream.core.model.findMatchingRoom
 import io.github.kasuganobot.stream.ui.StreamUiBridge
 import io.github.kasuganobot.stream.ui.components.ExpressiveMorphChip
 import io.github.kasuganobot.stream.ui.components.LiveRoomCard
@@ -114,6 +116,9 @@ fun FavoritesScreen(
                 .thenBy { it.status.ordinal }
                 .thenByDescending { it.viewerCount }
         )
+    }
+    val followedIndex = remember(sortedRooms) {
+        sortedRooms.buildRoomIdentityIndex()
     }
 
     val groupedRooms = remember(sortedRooms, groups, activeGroupId) {
@@ -411,9 +416,7 @@ fun FavoritesScreen(
     }
 
     quickActionRoom?.let { target ->
-        val current = sortedRooms.firstOrNull {
-            it.uniqueKey.equals(target.uniqueKey, ignoreCase = true)
-        }
+        val current = followedIndex.findMatchingRoom(target)
         val isFollowed = current != null
         val isPinned = current?.isPinned == true
         RoomQuickActionsSheet(
@@ -423,10 +426,10 @@ fun FavoritesScreen(
             onDismiss = { quickActionRoom = null },
             onEnterRoom = { onEnterRoom(current ?: target) },
             onToggleFollow = {
-                bridge.toggleFollow(current ?: target)
+                bridge.setFollow(current ?: target, !isFollowed)
                 if (isFollowed) quickActionRoom = null
             },
-            onTogglePin = { bridge.togglePinRoom(target.platform, target.roomId) },
+            onTogglePin = { bridge.togglePinRoom(target.platform, current?.roomId ?: target.roomId) },
             onSetGroups = { groupTarget = current ?: target }
         )
     }
