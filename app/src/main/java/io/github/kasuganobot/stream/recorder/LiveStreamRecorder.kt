@@ -1554,6 +1554,27 @@ class LiveStreamRecorder private constructor(
             countingWriter.flush()
         }
 
+        fun recordMissingInitGap(dedupKey: String, scopeKey: String, seqNum: Long?) {
+            if (session.stopRequested.get()) {
+                session.recordUnrecoverableGap("停止录像时缺少必需的 fMP4 初始化分片，部分片段未能写入")
+                return
+            }
+            val segRecoveryKey = if (dedupKey.isNotEmpty()) {
+                if (seqNum != null && scopeKey.isNotEmpty()) {
+                    "seg:$dedupKey|seq:$scopeKey#$seqNum"
+                } else {
+                    "seg:$dedupKey"
+                }
+            } else {
+                null
+            }
+            if (segRecoveryKey != null) {
+                session.recordRecoverableGap(segRecoveryKey, "缺少必需的 fMP4 初始化分片，部分录像片段未能写入")
+            } else {
+                session.recordUnrecoverableGap("缺少必需的 fMP4 初始化分片，部分录像片段未能写入")
+            }
+        }
+
         fun commitStagedSequence(
             seq: Long,
             reason: StagedCommitReason,
@@ -1588,7 +1609,8 @@ class LiveStreamRecorder private constructor(
                 }
             }
 
-            for (part in flush.partsToCommit) {
+            for (partIdxInFlush in flush.partsToCommit.indices) {
+                val part = flush.partsToCommit[partIdxInFlush]
                 val needsInit = !part.initMapCacheKey.isNullOrEmpty() &&
                     part.initMapCacheKey != tracker.writtenInitMapKey
                 val initBytes = if (needsInit) {
@@ -1602,6 +1624,18 @@ class LiveStreamRecorder private constructor(
                     null
                 }
                 if (needsInit && initBytes == null) {
+                    if (session.stopRequested.get() || !allowNetworkInitFetch) {
+                        session.recordUnrecoverableGap("停止录像时缺少必需的 fMP4 初始化分片，部分片段未能写入")
+                    } else {
+                        for (remIdx in partIdxInFlush until flush.partsToCommit.size) {
+                            val remPart = flush.partsToCommit[remIdx]
+                            recordMissingInitGap(
+                                dedupKey = remPart.dedupKey,
+                                scopeKey = remPart.sourceScopeKey,
+                                seqNum = remPart.parentSequenceNumber
+                            )
+                        }
+                    }
                     break
                 }
                 commitInitMapAndMedia(
@@ -1757,7 +1791,10 @@ class LiveStreamRecorder private constructor(
                         initRange = initRange,
                         allowNetworkFetch = !session.stopRequested.get()
                     )
-                    if (cached == null) return
+                    if (cached == null) {
+                        recordMissingInitGap(dedupKey, effectiveScopeKey, seqNum)
+                        return
+                    }
                 }
                 val staged = tracker.stagePartSegment(
                     StagedHlsPart(
@@ -1784,7 +1821,10 @@ class LiveStreamRecorder private constructor(
                 val needsInit = !initKey.isNullOrEmpty() && initKey != tracker.writtenInitMapKey
                 val initBytes = if (needsInit) {
                     ensureInitMapCached(initKey, seg.initMapUrl, initRange, allowNetworkFetch = !session.stopRequested.get())
-                        ?: return
+                        ?: run {
+                            recordMissingInitGap(dedupKey, effectiveScopeKey, null)
+                            return
+                        }
                 } else {
                     null
                 }
@@ -1801,7 +1841,10 @@ class LiveStreamRecorder private constructor(
                 val needsInit = !initKey.isNullOrEmpty() && initKey != tracker.writtenInitMapKey
                 val initBytes = if (needsInit) {
                     ensureInitMapCached(initKey, seg.initMapUrl, initRange, allowNetworkFetch = !session.stopRequested.get())
-                        ?: return
+                        ?: run {
+                            recordMissingInitGap(dedupKey, effectiveScopeKey, seqNum)
+                            return
+                        }
                 } else {
                     null
                 }
@@ -2278,7 +2321,12 @@ class LiveStreamRecorder private constructor(
                                 initUrl = initMap.url,
                                 initRange = initMap.byteRange,
                                 allowNetworkFetch = true
-                            ) ?: break
+                            ) ?: run {
+                                if (!session.stopRequested.get()) {
+                                    recordMissingInitGap(dedupKey, standaloneScopeKey, fullSeg.sequenceNumber)
+                                }
+                                break
+                            }
                         } else {
                             null
                         }
@@ -2358,6 +2406,9 @@ class LiveStreamRecorder private constructor(
                                     allowNetworkFetch = true
                                 )
                                 if (cached == null) {
+                                    if (!session.stopRequested.get()) {
+                                        recordMissingInitGap(partKey, standaloneScopeKey, part.parentSequenceNumber)
+                                    }
                                     abortedPartDownload = true
                                     break
                                 }
