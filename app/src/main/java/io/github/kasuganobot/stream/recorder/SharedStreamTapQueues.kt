@@ -410,17 +410,13 @@ internal class HlsTapEventQueue(
                         rangeOffset = segment.byteRange?.offset,
                         rangeLength = segment.byteRange?.length
                     )
-                    val recoveryKey = if (dedupKey.isNotEmpty()) {
-                        val seq = segment.sequenceNumber
-                        val scope = segment.sourceScopeKey
-                        if (seq != null && scope.isNotEmpty()) {
-                            "seg:$dedupKey|seq:$scope#$seq"
-                        } else {
-                            "seg:$dedupKey"
-                        }
-                    } else {
-                        null
-                    }
+                    val recoveryKey = HlsStreamTapHub.buildSegmentRecoveryKey(
+                        dedupKey = dedupKey,
+                        sourceScopeKey = segment.sourceScopeKey,
+                        sourceScopeRevision = segment.sourceScopeRevision,
+                        sequenceNumber = segment.sequenceNumber,
+                        partIndex = segment.partIndex
+                    )
                     channel.trySend(
                         HlsTapEvent.MediaSegmentDropped(
                             sourceGeneration = segment.sourceGeneration,
@@ -531,7 +527,8 @@ internal class StagedHlsPart(
     val initMapByteRange: HlsPlaylistParser.HlsByteRange?,
     val chunks: List<ByteArray>,
     val chunkLengths: IntArray,
-    val totalBytes: Int
+    val totalBytes: Int,
+    val sourceScopeRevision: Long = 0L
 )
 
 internal class StagedSequenceFlush(
@@ -1202,7 +1199,8 @@ internal class HlsSegmentTracker {
         dedupKey: String,
         sourceScopeKey: String = ""
     ): Boolean {
-        if (dedupKey.isNotEmpty() && recentSegmentKeys.contains(dedupKey)) return true
+        val matchesActiveScope = sourceScopeKey.isEmpty() || sourceScopeKey == activeScopeKey
+        if (matchesActiveScope && dedupKey.isNotEmpty() && recentSegmentKeys.contains(dedupKey)) return true
         if (sequenceNumber != null) {
             val ledger = ledgerForQuery(sourceScopeKey) ?: return false
             if (ledger.hasCommittedFull(sequenceNumber)) return true
@@ -1217,7 +1215,9 @@ internal class HlsSegmentTracker {
         dedupKey: String,
         sourceScopeKey: String = ""
     ): Boolean {
-        if (dedupKey.isNotEmpty() &&
+        val matchesActiveScope = sourceScopeKey.isEmpty() || sourceScopeKey == activeScopeKey
+        if (matchesActiveScope &&
+            dedupKey.isNotEmpty() &&
             (recentSegmentKeys.contains(dedupKey) || stagedDedupKeys.contains(dedupKey))
         ) {
             return true
@@ -1228,7 +1228,7 @@ internal class HlsSegmentTracker {
                 if (ledger.hasCommittedFull(sequenceNumber)) return true
                 if (ledger.hasCommittedPart(sequenceNumber, partIndex)) return true
             }
-            if ((sourceScopeKey.isEmpty() || sourceScopeKey == activeScopeKey) &&
+            if (matchesActiveScope &&
                 stagedPartsBySequence[sequenceNumber]?.containsKey(partIndex) == true
             ) {
                 return true
