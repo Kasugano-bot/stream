@@ -38,6 +38,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
@@ -62,22 +63,16 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.Platform
+import io.github.kasuganobot.stream.core.model.buildRoomIdentityIndex
+import io.github.kasuganobot.stream.core.model.findMatchingRoom
 import io.github.kasuganobot.stream.ui.StreamUiBridge
 import io.github.kasuganobot.stream.ui.components.LiveRoomCard
 import io.github.kasuganobot.stream.ui.components.PlatformFilterRow
 import io.github.kasuganobot.stream.ui.components.RoomQuickActionsSheet
 import java.util.Locale
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
-
-private data class FeedBucket(
-    val rooms: List<LiveRoom> = emptyList(),
-    val currentPage: Int = 0,
-    val hasMore: Boolean = true,
-    val isInitialLoading: Boolean = false,
-    val isRefreshing: Boolean = false,
-    val isLoadingMore: Boolean = false,
-    val error: String? = null
-)
 
 @Composable
 fun ExploreScreen(
@@ -86,8 +81,8 @@ fun ExploreScreen(
     onEnterRoom: (LiveRoom) -> Unit
 ) {
     val followedRooms by bridge.followedRooms.collectAsState()
-    val followedMap = remember(followedRooms) {
-        followedRooms.associateBy { it.uniqueKey.lowercase(Locale.ROOT) }
+    val followedIndex = remember(followedRooms) {
+        followedRooms.buildRoomIdentityIndex()
     }
 
     // "" = 精选聚合 (null platform), otherwise platform.id
@@ -96,9 +91,11 @@ fun ExploreScreen(
         if (selectedFilterId.isEmpty()) null else Platform.fromId(selectedFilterId)
     }
 
-    val buckets = remember { mutableStateMapOf<String, FeedBucket>() }
+    val buckets = remember { mutableStateMapOf<String, PagedRoomFeedState>() }
+    val refreshJobs = remember { HashMap<String, Job>() }
+    val appendJobs = remember { HashMap<String, Job>() }
     val currentKey = selectedPlatform?.id ?: "all"
-    val bucket = buckets[currentKey] ?: FeedBucket()
+    val bucket = buckets[currentKey] ?: PagedRoomFeedState()
 
     val scope = rememberCoroutineScope()
     val gridState = rememberLazyGridState()
@@ -106,65 +103,97 @@ fun ExploreScreen(
 
     var quickActionRoom by remember { mutableStateOf<LiveRoom?>(null) }
 
-    fun loadPage(
+    fun loadRefresh(
         key: String,
         platform: Platform?,
-        page: Int,
-        isPullRefresh: Boolean = false,
-        forceRefresh: Boolean = isPullRefresh
+        forceRefresh: Boolean
     ) {
-        val existing = buckets[key] ?: FeedBucket()
-        if (page == 1 && (existing.isInitialLoading || existing.isRefreshing)) return
-        if (page > 1 && (existing.isLoadingMore || !existing.hasMore)) return
+        val existing = buckets[key] ?: PagedRoomFeedState()
+        val started = PagedRoomFeedReducer.startRefresh(existing) ?: return
+        appendJobs.remove(key)?.cancel()
+        refreshJobs.remove(key)?.cancel()
+        buckets[key] = started.state
 
-        buckets[key] = when {
-            isPullRefresh -> existing.copy(isRefreshing = true, error = null)
-            page == 1 && existing.rooms.isEmpty() -> existing.copy(isInitialLoading = true, error = null)
-            page == 1 -> existing.copy(isRefreshing = true, error = null)
-            else -> existing.copy(isLoadingMore = true, error = null)
-        }
-
-        scope.launch {
-            val result = bridge.loadExploreRooms(
-                platform = platform,
-                page = page,
-                forceRefresh = forceRefresh
-            )
-            val prev = buckets[key] ?: FeedBucket()
-            result.fold(
-                onSuccess = { fetched ->
-                    val merged = if (page == 1) {
-                        fetched.distinctBy { it.uniqueKey.lowercase(Locale.ROOT) }
-                    } else {
-                        val seen = prev.rooms.mapTo(HashSet()) { it.uniqueKey.lowercase(Locale.ROOT) }
-                        prev.rooms + fetched.filter { seen.add(it.uniqueKey.lowercase(Locale.ROOT)) }
-                    }
-                    buckets[key] = prev.copy(
-                        rooms = merged,
-                        currentPage = page,
-                        hasMore = fetched.isNotEmpty(),
-                        isInitialLoading = false,
-                        isRefreshing = false,
-                        isLoadingMore = false,
-                        error = null
+        var launchedJob: Job? = null
+        launchedJob = scope.launch {
+            try {
+                val result = try {
+                    bridge.loadExploreRooms(
+                        platform = platform,
+                        page = 1,
+                        forceRefresh = forceRefresh
                     )
-                },
-                onFailure = { err ->
-                    buckets[key] = prev.copy(
-                        isInitialLoading = false,
-                        isRefreshing = false,
-                        isLoadingMore = false,
-                        error = err.message ?: "加载热门直播失败，请检查网络连接"
-                    )
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    Result.failure(t)
                 }
-            )
+                val latest = buckets[key] ?: return@launch
+                buckets[key] = PagedRoomFeedReducer.completeRefresh(
+                    state = latest,
+                    token = started.token,
+                    result = result,
+                    defaultErrorMessage = "加载热门直播失败，请检查网络连接"
+                )
+            } finally {
+                if (refreshJobs[key] === launchedJob) {
+                    refreshJobs.remove(key)
+                }
+            }
+        }
+        if (launchedJob.isActive) {
+            refreshJobs[key] = launchedJob
+        }
+    }
+
+    fun loadAppend(
+        key: String,
+        platform: Platform?,
+        page: Int
+    ) {
+        val existing = buckets[key] ?: PagedRoomFeedState()
+        val started = PagedRoomFeedReducer.startAppend(existing, page = page) ?: return
+        appendJobs.remove(key)?.cancel()
+        buckets[key] = started.state
+
+        var launchedJob: Job? = null
+        launchedJob = scope.launch {
+            try {
+                val result = try {
+                    bridge.loadExploreRooms(
+                        platform = platform,
+                        page = started.page,
+                        forceRefresh = false
+                    )
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    Result.failure(t)
+                }
+                val latest = buckets[key] ?: return@launch
+                buckets[key] = PagedRoomFeedReducer.completeAppend(
+                    state = latest,
+                    generation = started.generation,
+                    token = started.token,
+                    page = started.page,
+                    result = result,
+                    defaultErrorMessage = "加载更多直播失败"
+                )
+            } finally {
+                if (appendJobs[key] === launchedJob) {
+                    appendJobs.remove(key)
+                }
+            }
+        }
+        if (launchedJob.isActive) {
+            appendJobs[key] = launchedJob
         }
     }
 
     LaunchedEffect(currentKey) {
         val b = buckets[currentKey]
-        if (b == null || (b.rooms.isEmpty() && !b.isInitialLoading && b.error == null)) {
-            loadPage(key = currentKey, platform = selectedPlatform, page = 1)
+        if (b == null || (b.rooms.isEmpty() && !b.isInitialLoading && !b.isRefreshing && b.refreshError == null)) {
+            loadRefresh(key = currentKey, platform = selectedPlatform, forceRefresh = false)
         }
     }
 
@@ -177,9 +206,18 @@ fun ExploreScreen(
         }
     }
 
-    LaunchedEffect(shouldLoadMore, bucket.currentPage, bucket.hasMore, bucket.isLoadingMore) {
-        if (shouldLoadMore && bucket.currentPage >= 1 && bucket.hasMore && !bucket.isLoadingMore && bucket.error == null) {
-            loadPage(key = currentKey, platform = selectedPlatform, page = bucket.currentPage + 1)
+    LaunchedEffect(
+        currentKey,
+        shouldLoadMore,
+        bucket.isInitialLoading,
+        bucket.isRefreshing,
+        bucket.isLoadingMore,
+        bucket.hasMore,
+        bucket.currentPage,
+        bucket.appendError
+    ) {
+        if (shouldLoadMore && bucket.canAutoLoadMore) {
+            loadAppend(key = currentKey, platform = selectedPlatform, page = bucket.nextAppendPage)
         }
     }
 
@@ -206,7 +244,7 @@ fun ExploreScreen(
 
         PullToRefreshBox(
             isRefreshing = bucket.isRefreshing,
-            onRefresh = { loadPage(key = currentKey, platform = selectedPlatform, page = 1, isPullRefresh = true) },
+            onRefresh = { loadRefresh(key = currentKey, platform = selectedPlatform, forceRefresh = true) },
             state = pullRefreshState,
             indicator = {
                 PullToRefreshDefaults.LoadingIndicator(
@@ -265,7 +303,7 @@ fun ExploreScreen(
                                 }
                             }
                             Text(
-                                text = bucket.error ?: "暂无直播房间数据",
+                                text = bucket.refreshError ?: "暂无直播房间数据",
                                 style = MaterialTheme.typography.titleMedium,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
@@ -276,10 +314,9 @@ fun ExploreScreen(
                             )
                             FilledTonalButton(
                                 onClick = {
-                                    loadPage(
+                                    loadRefresh(
                                         key = currentKey,
                                         platform = selectedPlatform,
-                                        page = 1,
                                         forceRefresh = true
                                     )
                                 }
@@ -308,11 +345,26 @@ fun ExploreScreen(
                             verticalArrangement = Arrangement.spacedBy(12.dp),
                             modifier = Modifier.fillMaxSize()
                         ) {
+                            if (bucket.refreshError != null) {
+                                item(key = "explore_refresh_error", span = { GridItemSpan(maxLineSpan) }) {
+                                    FeedRefreshErrorBanner(
+                                        message = bucket.refreshError,
+                                        onRetry = {
+                                            loadRefresh(
+                                                key = currentKey,
+                                                platform = selectedPlatform,
+                                                forceRefresh = true
+                                            )
+                                        }
+                                    )
+                                }
+                            }
+
                             items(
                                 items = bucket.rooms,
                                 key = { it.uniqueKey.lowercase(Locale.ROOT) }
                             ) { room ->
-                                val saved = followedMap[room.uniqueKey.lowercase(Locale.ROOT)]
+                                val saved = followedIndex.findMatchingRoom(room)
                                 val displayRoom = room.copy(
                                     isFollowed = saved != null,
                                     isPinned = saved?.isPinned == true
@@ -326,7 +378,7 @@ fun ExploreScreen(
                             }
 
                             if (bucket.isLoadingMore) {
-                                item(span = { GridItemSpan(maxLineSpan) }) {
+                                item(key = "explore_loading_more", span = { GridItemSpan(maxLineSpan) }) {
                                     Box(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -346,8 +398,8 @@ fun ExploreScreen(
                                         }
                                     }
                                 }
-                            } else if (bucket.error != null) {
-                                item(span = { GridItemSpan(maxLineSpan) }) {
+                            } else if (bucket.appendError != null) {
+                                item(key = "explore_append_error", span = { GridItemSpan(maxLineSpan) }) {
                                     Box(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -356,11 +408,10 @@ fun ExploreScreen(
                                     ) {
                                         OutlinedButton(
                                             onClick = {
-                                                loadPage(
+                                                loadAppend(
                                                     key = currentKey,
                                                     platform = selectedPlatform,
-                                                    page = (bucket.currentPage + 1).coerceAtLeast(1),
-                                                    forceRefresh = true
+                                                    page = bucket.nextAppendPage
                                                 )
                                             }
                                         ) {
@@ -377,7 +428,7 @@ fun ExploreScreen(
     }
 
     quickActionRoom?.let { target ->
-        val saved = followedMap[target.uniqueKey.lowercase(Locale.ROOT)]
+        val saved = followedIndex.findMatchingRoom(target)
         val isFollowed = saved != null
         val isPinned = saved?.isPinned == true
         RoomQuickActionsSheet(
@@ -386,9 +437,57 @@ fun ExploreScreen(
             isPinned = isPinned,
             onDismiss = { quickActionRoom = null },
             onEnterRoom = { onEnterRoom(target) },
-            onToggleFollow = { bridge.toggleFollow(target) },
-            onTogglePin = { bridge.togglePinRoom(target.platform, target.roomId) }
+            onToggleFollow = { bridge.setFollow(target, !isFollowed) },
+            onTogglePin = { bridge.togglePinRoom(target.platform, saved?.roomId ?: target.roomId) }
         )
+    }
+}
+
+@Composable
+internal fun FeedRefreshErrorBanner(
+    message: String,
+    onRetry: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.errorContainer,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.35f)),
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Filled.CloudOff,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.error,
+                modifier = Modifier.size(18.dp)
+            )
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            TextButton(
+                onClick = onRetry,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+            ) {
+                Text(
+                    text = "重试",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.error,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
     }
 }
 

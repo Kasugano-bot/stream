@@ -34,12 +34,15 @@ internal class UiFeedCacheCoordinator(
     private var globalEpoch: Long = 0L
     private var anyPlatformEpoch: Long = 0L
     private val platformEpochs = HashMap<Platform, Long>()
+    private var fetchSeq: Long = 0L
 
     private val explorePage1Cache = HashMap<Platform?, TimedEntry<List<LiveRoom>>>()
     private val inFlightExplorePage1 = HashMap<Platform?, Deferred<Result<List<LiveRoom>>>>()
+    private val latestExploreSeq = HashMap<Platform?, Long>()
 
     private val categoriesCache = HashMap<Platform, TimedEntry<List<LiveCategoryGroup>>>()
     private val inFlightCategories = HashMap<Platform, Deferred<Result<List<LiveCategoryGroup>>>>()
+    private val latestCategoriesSeq = HashMap<Platform, Long>()
 
     private val categoryRoomsPage1Cache = object : LinkedHashMap<Pair<Platform, String>, TimedEntry<List<LiveRoom>>>(
         16,
@@ -52,6 +55,7 @@ internal class UiFeedCacheCoordinator(
     }
     private val inFlightCategoryRoomsPage1 =
         HashMap<Pair<Platform, String>, Deferred<Result<List<LiveRoom>>>>()
+    private val latestCategoryRoomsSeq = HashMap<Pair<Platform, String>, Long>()
 
     private val followedRefreshLock = Any()
     private var inFlightFollowedRefresh: Deferred<Result<List<LiveRoom>>>? = null
@@ -82,10 +86,13 @@ internal class UiFeedCacheCoordinator(
         synchronized(cacheLock) {
             toCancel.addAll(inFlightExplorePage1.values)
             inFlightExplorePage1.clear()
+            latestExploreSeq.clear()
             toCancel.addAll(inFlightCategories.values)
             inFlightCategories.clear()
+            latestCategoriesSeq.clear()
             toCancel.addAll(inFlightCategoryRoomsPage1.values)
             inFlightCategoryRoomsPage1.clear()
+            latestCategoryRoomsSeq.clear()
         }
         synchronized(followedRefreshLock) {
             inFlightFollowedRefresh?.let { toCancel.add(it) }
@@ -102,10 +109,13 @@ internal class UiFeedCacheCoordinator(
             anyPlatformEpoch += 1L
             explorePage1Cache.clear()
             inFlightExplorePage1.clear()
+            latestExploreSeq.clear()
             categoriesCache.clear()
             inFlightCategories.clear()
+            latestCategoriesSeq.clear()
             categoryRoomsPage1Cache.clear()
             inFlightCategoryRoomsPage1.clear()
+            latestCategoryRoomsSeq.clear()
         }
     }
 
@@ -117,8 +127,11 @@ internal class UiFeedCacheCoordinator(
             explorePage1Cache.remove(null)
             inFlightExplorePage1.remove(platform)
             inFlightExplorePage1.remove(null)
+            latestExploreSeq.remove(platform)
+            latestExploreSeq.remove(null)
             categoriesCache.remove(platform)
             inFlightCategories.remove(platform)
+            latestCategoriesSeq.remove(platform)
             val iter = categoryRoomsPage1Cache.entries.iterator()
             while (iter.hasNext()) {
                 if (iter.next().key.first == platform) {
@@ -129,6 +142,12 @@ internal class UiFeedCacheCoordinator(
             while (inFlightIter.hasNext()) {
                 if (inFlightIter.next().key.first == platform) {
                     inFlightIter.remove()
+                }
+            }
+            val seqIter = latestCategoryRoomsSeq.entries.iterator()
+            while (seqIter.hasNext()) {
+                if (seqIter.next().key.first == platform) {
+                    seqIter.remove()
                 }
             }
         }
@@ -178,6 +197,8 @@ internal class UiFeedCacheCoordinator(
         fetcher: suspend () -> Result<List<LiveRoom>>
     ): Deferred<Result<List<LiveRoom>>> {
         val epochSnapshot = currentEpochFor(platform)
+        val seq = ++fetchSeq
+        latestExploreSeq[platform] = seq
         lateinit var created: Deferred<Result<List<LiveRoom>>>
         created = scope.async(ioDispatcher) {
             try {
@@ -188,10 +209,10 @@ internal class UiFeedCacheCoordinator(
                 } catch (e: Exception) {
                     Result.failure(e)
                 }
-                val rooms = res.getOrNull()
-                if (!rooms.isNullOrEmpty()) {
+                if (res.isSuccess) {
+                    val rooms = res.getOrNull().orEmpty()
                     synchronized(cacheLock) {
-                        if (isSameEpoch(platform, epochSnapshot)) {
+                        if (isSameEpoch(platform, epochSnapshot) && latestExploreSeq[platform] == seq) {
                             explorePage1Cache[platform] = TimedEntry(rooms, clockMs())
                         }
                     }
@@ -201,6 +222,7 @@ internal class UiFeedCacheCoordinator(
                 synchronized(cacheLock) {
                     if (inFlightExplorePage1[platform] === created) {
                         inFlightExplorePage1.remove(platform)
+                        latestExploreSeq.remove(platform)
                     }
                 }
             }
@@ -244,6 +266,8 @@ internal class UiFeedCacheCoordinator(
         fetcher: suspend () -> Result<List<LiveCategoryGroup>>
     ): Deferred<Result<List<LiveCategoryGroup>>> {
         val epochSnapshot = currentEpochFor(platform)
+        val seq = ++fetchSeq
+        latestCategoriesSeq[platform] = seq
         lateinit var created: Deferred<Result<List<LiveCategoryGroup>>>
         created = scope.async(ioDispatcher) {
             try {
@@ -254,10 +278,10 @@ internal class UiFeedCacheCoordinator(
                 } catch (e: Exception) {
                     Result.failure(e)
                 }
-                val groups = res.getOrNull()
-                if (!groups.isNullOrEmpty()) {
+                if (res.isSuccess) {
+                    val groups = res.getOrNull().orEmpty()
                     synchronized(cacheLock) {
-                        if (isSameEpoch(platform, epochSnapshot)) {
+                        if (isSameEpoch(platform, epochSnapshot) && latestCategoriesSeq[platform] == seq) {
                             categoriesCache[platform] = TimedEntry(groups, clockMs())
                         }
                     }
@@ -267,6 +291,7 @@ internal class UiFeedCacheCoordinator(
                 synchronized(cacheLock) {
                     if (inFlightCategories[platform] === created) {
                         inFlightCategories.remove(platform)
+                        latestCategoriesSeq.remove(platform)
                     }
                 }
             }
@@ -319,6 +344,8 @@ internal class UiFeedCacheCoordinator(
         fetcher: suspend () -> Result<List<LiveRoom>>
     ): Deferred<Result<List<LiveRoom>>> {
         val epochSnapshot = currentEpochFor(key.first)
+        val seq = ++fetchSeq
+        latestCategoryRoomsSeq[key] = seq
         lateinit var created: Deferred<Result<List<LiveRoom>>>
         created = scope.async(ioDispatcher) {
             try {
@@ -329,10 +356,10 @@ internal class UiFeedCacheCoordinator(
                 } catch (e: Exception) {
                     Result.failure(e)
                 }
-                val rooms = res.getOrNull()
-                if (!rooms.isNullOrEmpty()) {
+                if (res.isSuccess) {
+                    val rooms = res.getOrNull().orEmpty()
                     synchronized(cacheLock) {
-                        if (isSameEpoch(key.first, epochSnapshot)) {
+                        if (isSameEpoch(key.first, epochSnapshot) && latestCategoryRoomsSeq[key] == seq) {
                             categoryRoomsPage1Cache[key] = TimedEntry(rooms, clockMs())
                         }
                     }
@@ -342,6 +369,7 @@ internal class UiFeedCacheCoordinator(
                 synchronized(cacheLock) {
                     if (inFlightCategoryRoomsPage1[key] === created) {
                         inFlightCategoryRoomsPage1.remove(key)
+                        latestCategoryRoomsSeq.remove(key)
                     }
                 }
             }

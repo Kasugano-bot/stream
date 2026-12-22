@@ -4,7 +4,9 @@ import io.github.kasuganobot.stream.core.model.LiveCategory
 import io.github.kasuganobot.stream.core.model.LiveCategoryGroup
 import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.Platform
+import java.io.IOException
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
@@ -398,5 +400,223 @@ class UiFeedCacheCoordinatorTest {
         assertTrue(afterReturn.isSuccess)
         assertEquals(2, followedAttempts.get())
         assertTrue(coordinator.lastFollowedRefreshCompletedAtMs > 0L)
+    }
+
+    @Test
+    fun `stale in-flight request completing after newer forceRefresh cannot overwrite cache across all 3 caches`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val coordinator = UiFeedCacheCoordinator(
+            scope = backgroundScope,
+            ioDispatcher = dispatcher,
+            clockMs = { testScheduler.currentTime + 1_000L }
+        )
+
+        // 1. Explore page-1 cache (single platform & aggregated null)
+        val staleExploreGate = CompletableDeferred<Unit>()
+        val exploreCalls = AtomicInteger(0)
+        val staleExploreJob = async {
+            coordinator.loadExploreRooms(Platform.BILIBILI, page = 1, forceRefresh = false, annotator = { it }) {
+                exploreCalls.incrementAndGet()
+                staleExploreGate.await()
+                Result.success(listOf(sampleRoom(Platform.BILIBILI, "stale_room")))
+            }
+        }
+        runCurrent()
+        assertEquals(1, exploreCalls.get())
+
+        val freshExploreResult = coordinator.loadExploreRooms(Platform.BILIBILI, page = 1, forceRefresh = true, annotator = { it }) {
+            exploreCalls.incrementAndGet()
+            Result.success(listOf(sampleRoom(Platform.BILIBILI, "fresh_room")))
+        }
+        assertEquals("fresh_room", freshExploreResult.getOrThrow().single().roomId)
+        assertEquals(2, exploreCalls.get())
+
+        // Old request finishes AFTER newer forceRefresh completed
+        staleExploreGate.complete(Unit)
+        assertEquals("stale_room", staleExploreJob.await().getOrThrow().single().roomId)
+
+        val cachedExplore = coordinator.loadExploreRooms(Platform.BILIBILI, page = 1, forceRefresh = false, annotator = { it }) {
+            exploreCalls.incrementAndGet()
+            Result.success(listOf(sampleRoom(Platform.BILIBILI, "unexpected_fetch")))
+        }
+        assertEquals("fresh_room", cachedExplore.getOrThrow().single().roomId)
+        assertEquals(2, exploreCalls.get())
+
+        // 2. Categories cache
+        val staleCatGate = CompletableDeferred<Unit>()
+        val catCalls = AtomicInteger(0)
+        val staleGroup = LiveCategoryGroup(Platform.HUYA, "g_stale", "旧分类", emptyList())
+        val freshGroup = LiveCategoryGroup(Platform.HUYA, "g_fresh", "新分类", emptyList())
+
+        val staleCatJob = async {
+            coordinator.loadCategories(Platform.HUYA, forceRefresh = false) {
+                catCalls.incrementAndGet()
+                staleCatGate.await()
+                Result.success(listOf(staleGroup))
+            }
+        }
+        runCurrent()
+        assertEquals(1, catCalls.get())
+
+        val freshCatResult = coordinator.loadCategories(Platform.HUYA, forceRefresh = true) {
+            catCalls.incrementAndGet()
+            Result.success(listOf(freshGroup))
+        }
+        assertEquals("g_fresh", freshCatResult.getOrThrow().single().id)
+        assertEquals(2, catCalls.get())
+
+        staleCatGate.complete(Unit)
+        assertEquals("g_stale", staleCatJob.await().getOrThrow().single().id)
+
+        val cachedCat = coordinator.loadCategories(Platform.HUYA, forceRefresh = false) {
+            catCalls.incrementAndGet()
+            Result.success(emptyList())
+        }
+        assertEquals("g_fresh", cachedCat.getOrThrow().single().id)
+        assertEquals(2, catCalls.get())
+
+        // 3. Category rooms page-1 cache
+        val category = LiveCategory(Platform.DOUYU, id = "lol", parentId = "game", name = "英雄联盟")
+        val staleCatRoomsGate = CompletableDeferred<Unit>()
+        val catRoomCalls = AtomicInteger(0)
+
+        val staleCatRoomsJob = async {
+            coordinator.loadCategoryRooms(category, page = 1, forceRefresh = false, annotator = { it }) {
+                catRoomCalls.incrementAndGet()
+                staleCatRoomsGate.await()
+                Result.success(listOf(sampleRoom(Platform.DOUYU, "stale_cat_room")))
+            }
+        }
+        runCurrent()
+        assertEquals(1, catRoomCalls.get())
+
+        val freshCatRoomsResult = coordinator.loadCategoryRooms(category, page = 1, forceRefresh = true, annotator = { it }) {
+            catRoomCalls.incrementAndGet()
+            Result.success(listOf(sampleRoom(Platform.DOUYU, "fresh_cat_room")))
+        }
+        assertEquals("fresh_cat_room", freshCatRoomsResult.getOrThrow().single().roomId)
+        assertEquals(2, catRoomCalls.get())
+
+        staleCatRoomsGate.complete(Unit)
+        assertEquals("stale_cat_room", staleCatRoomsJob.await().getOrThrow().single().roomId)
+
+        val cachedCatRooms = coordinator.loadCategoryRooms(category, page = 1, forceRefresh = false, annotator = { it }) {
+            catRoomCalls.incrementAndGet()
+            Result.success(listOf(sampleRoom(Platform.DOUYU, "unexpected_fetch")))
+        }
+        assertEquals("fresh_cat_room", cachedCatRooms.getOrThrow().single().roomId)
+        assertEquals(2, catRoomCalls.get())
+    }
+
+    @Test
+    fun `successful empty list replaces stale cache while failure preserves existing cache across all 3 caches`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val coordinator = UiFeedCacheCoordinator(
+            scope = backgroundScope,
+            ioDispatcher = dispatcher,
+            clockMs = { testScheduler.currentTime + 1_000L }
+        )
+
+        // 1. Explore page-1 cache
+        val exploreCalls = AtomicInteger(0)
+        coordinator.loadExploreRooms(Platform.DOUYIN, page = 1, forceRefresh = false, annotator = { it }) {
+            exploreCalls.incrementAndGet()
+            Result.success(listOf(sampleRoom(Platform.DOUYIN, "old_explore")))
+        }
+        // Failed forceRefresh keeps existing cache intact
+        val exploreFail = coordinator.loadExploreRooms(Platform.DOUYIN, page = 1, forceRefresh = true, annotator = { it }) {
+            exploreCalls.incrementAndGet()
+            Result.failure(IOException("transient error"))
+        }
+        assertTrue(exploreFail.isFailure)
+        val afterExploreFail = coordinator.loadExploreRooms(Platform.DOUYIN, page = 1, forceRefresh = false, annotator = { it }) {
+            exploreCalls.incrementAndGet()
+            Result.success(listOf(sampleRoom(Platform.DOUYIN, "unexpected")))
+        }
+        assertEquals("old_explore", afterExploreFail.getOrThrow().single().roomId)
+        assertEquals(2, exploreCalls.get())
+
+        // Successful empty list replaces stale cache
+        val exploreEmpty = coordinator.loadExploreRooms(Platform.DOUYIN, page = 1, forceRefresh = true, annotator = { it }) {
+            exploreCalls.incrementAndGet()
+            Result.success(emptyList())
+        }
+        assertTrue(exploreEmpty.getOrThrow().isEmpty())
+        val afterExploreEmpty = coordinator.loadExploreRooms(Platform.DOUYIN, page = 1, forceRefresh = false, annotator = { it }) {
+            exploreCalls.incrementAndGet()
+            Result.success(listOf(sampleRoom(Platform.DOUYIN, "should_not_hit_network")))
+        }
+        assertTrue("Subsequent non-forced read must return emptyList instead of stale room", afterExploreEmpty.getOrThrow().isEmpty())
+        assertEquals(3, exploreCalls.get())
+
+        // 2. Categories cache
+        val catCalls = AtomicInteger(0)
+        val oldGroup = LiveCategoryGroup(Platform.KUAISHOU, "g1", "旧分区", emptyList())
+        coordinator.loadCategories(Platform.KUAISHOU, forceRefresh = false) {
+            catCalls.incrementAndGet()
+            Result.success(listOf(oldGroup))
+        }
+        val catFail = coordinator.loadCategories(Platform.KUAISHOU, forceRefresh = true) {
+            catCalls.incrementAndGet()
+            Result.failure(IOException("network error"))
+        }
+        assertTrue(catFail.isFailure)
+        assertEquals(
+            "g1",
+            coordinator.loadCategories(Platform.KUAISHOU, forceRefresh = false) {
+                catCalls.incrementAndGet()
+                Result.success(emptyList())
+            }.getOrThrow().single().id
+        )
+        assertEquals(2, catCalls.get())
+
+        assertTrue(
+            coordinator.loadCategories(Platform.KUAISHOU, forceRefresh = true) {
+                catCalls.incrementAndGet()
+                Result.success(emptyList())
+            }.getOrThrow().isEmpty()
+        )
+        assertTrue(
+            coordinator.loadCategories(Platform.KUAISHOU, forceRefresh = false) {
+                catCalls.incrementAndGet()
+                Result.success(listOf(oldGroup))
+            }.getOrThrow().isEmpty()
+        )
+        assertEquals(3, catCalls.get())
+
+        // 3. Category rooms page-1 cache
+        val category = LiveCategory(Platform.TWITCH, id = "just_chatting", parentId = "all", name = "Just Chatting")
+        val catRoomCalls = AtomicInteger(0)
+        coordinator.loadCategoryRooms(category, page = 1, forceRefresh = false, annotator = { it }) {
+            catRoomCalls.incrementAndGet()
+            Result.success(listOf(sampleRoom(Platform.TWITCH, "old_cat_room")))
+        }
+        val catRoomFail = coordinator.loadCategoryRooms(category, page = 1, forceRefresh = true, annotator = { it }) {
+            catRoomCalls.incrementAndGet()
+            Result.failure(IOException("timeout"))
+        }
+        assertTrue(catRoomFail.isFailure)
+        assertEquals(
+            "old_cat_room",
+            coordinator.loadCategoryRooms(category, page = 1, forceRefresh = false, annotator = { it }) {
+                catRoomCalls.incrementAndGet()
+                Result.success(emptyList())
+            }.getOrThrow().single().roomId
+        )
+        assertEquals(2, catRoomCalls.get())
+
+        assertTrue(
+            coordinator.loadCategoryRooms(category, page = 1, forceRefresh = true, annotator = { it }) {
+                catRoomCalls.incrementAndGet()
+                Result.success(emptyList())
+            }.getOrThrow().isEmpty()
+        )
+        assertTrue(
+            coordinator.loadCategoryRooms(category, page = 1, forceRefresh = false, annotator = { it }) {
+                catRoomCalls.incrementAndGet()
+                Result.success(listOf(sampleRoom(Platform.TWITCH, "should_not_hit_network")))
+            }.getOrThrow().isEmpty()
+        )
+        assertEquals(3, catRoomCalls.get())
     }
 }

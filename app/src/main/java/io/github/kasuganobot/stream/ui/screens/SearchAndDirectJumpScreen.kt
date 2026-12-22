@@ -90,6 +90,8 @@ import io.github.kasuganobot.stream.core.model.LiveStatus
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.PlatformAuthHealth
 import io.github.kasuganobot.stream.core.model.RoomInputParser
+import io.github.kasuganobot.stream.core.model.buildRoomIdentityIndex
+import io.github.kasuganobot.stream.core.model.findMatchingRoom
 import io.github.kasuganobot.stream.ui.StreamUiBridge
 import io.github.kasuganobot.stream.ui.components.LiveRoomCard
 import io.github.kasuganobot.stream.ui.components.PlatformBrandPill
@@ -100,9 +102,7 @@ import io.github.kasuganobot.stream.ui.theme.brandColor
 import io.github.kasuganobot.stream.ui.theme.onBrandContentColor
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalAnimationApi::class)
@@ -130,8 +130,8 @@ fun SearchAndDirectJumpScreen(
     val followedRooms by bridge.followedRooms.collectAsState()
     val cookies by bridge.platformCookies.collectAsState()
     val authHealthMap by bridge.platformAuthHealth.collectAsState()
-    val followedMap = remember(followedRooms) {
-        followedRooms.associateBy { it.uniqueKey.lowercase(Locale.ROOT) }
+    val followedIndex = remember(followedRooms) {
+        followedRooms.buildRoomIdentityIndex()
     }
 
     var query by rememberSaveable { mutableStateOf("") }
@@ -140,21 +140,35 @@ fun SearchAndDirectJumpScreen(
     val selectedPlatform = if (selectedPlatformId.isEmpty()) null else Platform.fromId(selectedPlatformId)
     var onlyLive by rememberSaveable { mutableStateOf(false) }
 
-    var resultsByPlatform by remember { mutableStateOf<Map<Platform, List<LiveRoom>>>(emptyMap()) }
-    var platformSearchErrors by remember { mutableStateOf<Map<Platform, String>>(emptyMap()) }
-    var isSearching by remember { mutableStateOf(false) }
-    var searchError by remember { mutableStateOf<String?>(null) }
+    var sessionState by remember { mutableStateOf(SearchSessionState()) }
+    var searchJob by remember { mutableStateOf<Job?>(null) }
     var quickActionRoom by remember { mutableStateOf<LiveRoom?>(null) }
     var activeLoginPlatform by remember { mutableStateOf<Platform?>(null) }
+
+    val resultsByPlatform = sessionState.resultsByPlatform
+    val platformSearchErrors = sessionState.platformSearchErrors
+    val searchError = sessionState.searchError
+    val effectiveSearching = sessionState.isEffectivelySearching(submittedQuery)
 
     fun dismissKeyboardAndFocus() {
         focusManager.clearFocus(force = true)
         keyboardController?.hide()
     }
 
+    fun cancelActiveSearch() {
+        searchJob?.cancel()
+        searchJob = null
+        val previousLoaded = sessionState.loadedQuery
+        sessionState = SearchSessionReducer.cancelActiveSearch(sessionState)
+        if (submittedQuery.isNotBlank() && previousLoaded != submittedQuery) {
+            submittedQuery = previousLoaded.orEmpty()
+        }
+    }
+
     fun exitSearch() {
         if (isExitingSearch) return
         isExitingSearch = true
+        cancelActiveSearch()
         quickActionRoom = null
         activeLoginPlatform = null
         dismissKeyboardAndFocus()
@@ -180,60 +194,62 @@ fun SearchAndDirectJumpScreen(
         }
     }
 
-    fun executeKeywordSearch(rawKeyword: String) {
+    fun executeKeywordSearch(rawKeyword: String, recordHistory: Boolean = true) {
         val keyword = rawKeyword.trim()
         if (keyword.isEmpty()) return
         dismissKeyboardAndFocus()
 
-        // If user hit Enter on an unambiguous URL, also record query and allow direct jump or search
-        val direct = RoomInputParser.parseUrlOrPrefixed(keyword)
+        // If user hit Enter on an unambiguous URL, cancel any active search and jump directly
+        val direct = if (recordHistory) RoomInputParser.parseUrlOrPrefixed(keyword) else null
         if (direct != null && keyword.contains("://")) {
+            cancelActiveSearch()
             bridge.addSearchQuery(keyword)
             onDirectJumpToRoom(direct.platform, direct.roomId)
             return
         }
 
+        searchJob?.cancel()
         submittedQuery = keyword
-        bridge.addSearchQuery(keyword)
-        isSearching = true
-        searchError = null
-        platformSearchErrors = emptyMap()
+        if (recordHistory) {
+            bridge.addSearchQuery(keyword)
+        }
+        val started = SearchSessionReducer.startSearch(sessionState, keyword)
+        sessionState = started.state
 
-        scope.launch {
+        var launchedJob: Job? = null
+        launchedJob = scope.launch {
             try {
-                val outcomes = coroutineScope {
-                    Platform.entries.map { p ->
-                        async {
-                            p to bridge.searchPlatform(platform = p, keyword = keyword, page = 1)
-                        }
-                    }.awaitAll()
-                }
-                val resultMap = LinkedHashMap<Platform, List<LiveRoom>>()
-                val errorMap = LinkedHashMap<Platform, String>()
-                for ((p, res) in outcomes) {
-                    res.fold(
-                        onSuccess = { rooms -> resultMap[p] = rooms },
-                        onFailure = { err ->
-                            resultMap[p] = emptyList()
-                            val msg = err.message?.trim().orEmpty()
-                            if (msg.isNotEmpty()) {
-                                errorMap[p] = msg
-                            }
-                        }
-                    )
-                }
-                resultsByPlatform = resultMap
-                platformSearchErrors = errorMap
-                if (resultMap.values.all { it.isEmpty() } && errorMap.size == Platform.entries.size) {
-                    searchError = errorMap.values.firstOrNull() ?: "跨平台搜索请求失败"
-                }
-                isSearching = false
+                val outcomes = executeAllPlatformSearch(
+                    keyword = keyword,
+                    searchPlatform = bridge::searchPlatform
+                )
+                sessionState = SearchSessionReducer.completeSearch(
+                    state = sessionState,
+                    requestSeq = started.requestSeq,
+                    outcomes = outcomes
+                )
             } catch (ce: CancellationException) {
                 throw ce
             } catch (err: Throwable) {
-                searchError = err.message ?: "跨平台搜索请求失败"
-                isSearching = false
+                sessionState = SearchSessionReducer.failSearch(
+                    state = sessionState,
+                    requestSeq = started.requestSeq,
+                    error = err
+                )
+            } finally {
+                if (searchJob === launchedJob) {
+                    searchJob = null
+                }
             }
+        }
+        if (launchedJob.isActive) {
+            searchJob = launchedJob
+        }
+    }
+
+    LaunchedEffect(submittedQuery) {
+        if (sessionState.needsRestoreQuery(submittedQuery)) {
+            executeKeywordSearch(submittedQuery, recordHistory = false)
         }
     }
 
@@ -373,6 +389,7 @@ fun SearchAndDirectJumpScreen(
                         .padding(horizontal = 16.dp, vertical = 6.dp)
                         .clip(RoundedCornerShape(20.dp))
                         .clickable {
+                            cancelActiveSearch()
                             bridge.addSearchQuery(query.trim())
                             dismissKeyboardAndFocus()
                             onDirectJumpToRoom(target.platform, target.roomId)
@@ -432,6 +449,7 @@ fun SearchAndDirectJumpScreen(
 
                         Button(
                             onClick = {
+                                cancelActiveSearch()
                                 bridge.addSearchQuery(query.trim())
                                 dismissKeyboardAndFocus()
                                 onDirectJumpToRoom(target.platform, target.roomId)
@@ -491,6 +509,7 @@ fun SearchAndDirectJumpScreen(
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(14.dp))
                                         .clickable {
+                                            cancelActiveSearch()
                                             bridge.addSearchQuery("${platform.shortName} $roomSlug")
                                             dismissKeyboardAndFocus()
                                             onDirectJumpToRoom(platform, roomSlug)
@@ -523,7 +542,7 @@ fun SearchAndDirectJumpScreen(
         }
 
         // 3. Recent Search History (shown before search submission or while typing empty)
-        if (submittedQuery.isEmpty() && !isSearching) {
+        if (submittedQuery.isEmpty() && !effectiveSearching) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -573,6 +592,7 @@ fun SearchAndDirectJumpScreen(
                                         query = item
                                         val direct = RoomInputParser.parseUrlOrPrefixed(item)
                                         if (direct != null) {
+                                            cancelActiveSearch()
                                             dismissKeyboardAndFocus()
                                             onDirectJumpToRoom(direct.platform, direct.roomId)
                                         } else {
@@ -645,7 +665,7 @@ fun SearchAndDirectJumpScreen(
                     onSelectPlatform = { p -> selectedPlatformId = p?.id ?: "" },
                     includeAggregated = true,
                     aggregatedLabel = "全部平台",
-                    countsByPlatform = if (isSearching) null else countsByTab,
+                    countsByPlatform = if (effectiveSearching) null else countsByTab,
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
                     modifier = Modifier.weight(1f)
                 )
@@ -683,7 +703,7 @@ fun SearchAndDirectJumpScreen(
             }
 
             when {
-                isSearching -> {
+                effectiveSearching -> {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
@@ -779,6 +799,13 @@ fun SearchAndDirectJumpScreen(
                                     )
                                 }
                             }
+                            if (!activePlatformError.isNullOrBlank() && submittedQuery.isNotBlank()) {
+                                FilledTonalButton(
+                                    onClick = { executeKeywordSearch(submittedQuery, recordHistory = false) }
+                                ) {
+                                    Text("重新搜索")
+                                }
+                            }
                             if (onlyLive) {
                                 FilledTonalButton(onClick = { onlyLive = false }) {
                                     Text("显示包含未开播主播")
@@ -854,7 +881,7 @@ fun SearchAndDirectJumpScreen(
                                 items = displayedRooms,
                                 key = { it.uniqueKey.lowercase(Locale.ROOT) }
                             ) { room ->
-                                val saved = followedMap[room.uniqueKey.lowercase(Locale.ROOT)]
+                                val saved = followedIndex.findMatchingRoom(room)
                                 val display = room.copy(
                                     isFollowed = saved != null,
                                     isPinned = saved?.isPinned == true
@@ -878,18 +905,19 @@ fun SearchAndDirectJumpScreen(
 
     if (!hideOverlaysForExit) {
         quickActionRoom?.let { target ->
-            val saved = followedMap[target.uniqueKey.lowercase(Locale.ROOT)]
+            val saved = followedIndex.findMatchingRoom(target)
+            val isFollowed = saved != null
             RoomQuickActionsSheet(
                 room = target,
-                isFollowed = saved != null,
+                isFollowed = isFollowed,
                 isPinned = saved?.isPinned == true,
                 onDismiss = { quickActionRoom = null },
                 onEnterRoom = {
                     dismissKeyboardAndFocus()
                     onEnterRoom(target)
                 },
-                onToggleFollow = { bridge.toggleFollow(target) },
-                onTogglePin = { bridge.togglePinRoom(target.platform, target.roomId) }
+                onToggleFollow = { bridge.setFollow(target, !isFollowed) },
+                onTogglePin = { bridge.togglePinRoom(target.platform, saved?.roomId ?: target.roomId) }
             )
         }
 
@@ -901,7 +929,7 @@ fun SearchAndDirectJumpScreen(
                 authHealth = authHealthMap[targetPlatform],
                 onLoginSaved = {
                     if (submittedQuery.isNotBlank()) {
-                        executeKeywordSearch(submittedQuery)
+                        executeKeywordSearch(submittedQuery, recordHistory = false)
                     }
                 },
                 onDismiss = { activeLoginPlatform = null }

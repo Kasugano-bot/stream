@@ -3,6 +3,8 @@ package io.github.kasuganobot.stream.ui
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import io.github.kasuganobot.stream.core.model.DanmakuSendCapability
+import io.github.kasuganobot.stream.core.model.DanmakuSendResult
 import io.github.kasuganobot.stream.core.model.DecodeMode
 import io.github.kasuganobot.stream.core.model.DirectRoomTarget
 import io.github.kasuganobot.stream.core.model.LiveCategory
@@ -13,11 +15,14 @@ import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.PlatformAuthHealth
 import io.github.kasuganobot.stream.core.model.PlatformAuthStatus
 import io.github.kasuganobot.stream.core.model.PlayableStream
+import io.github.kasuganobot.stream.core.model.RecordedVideoItem
 import io.github.kasuganobot.stream.core.model.RecordingState
 import io.github.kasuganobot.stream.core.model.StreamLine
 import io.github.kasuganobot.stream.core.model.StreamQuality
 import io.github.kasuganobot.stream.core.model.RoomInputParser
 import io.github.kasuganobot.stream.core.model.ThemeModePreference
+import io.github.kasuganobot.stream.core.model.buildRoomIdentityIndex
+import io.github.kasuganobot.stream.core.model.findMatchingRoom
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
 import io.github.kasuganobot.stream.core.platform.LivePlatformExtractor
@@ -29,9 +34,15 @@ import io.github.kasuganobot.stream.di.PlatformSessionCoordinator
 import io.github.kasuganobot.stream.platform.kuaishou.KuaishouCookieHelper
 import io.github.kasuganobot.stream.ui.components.UiFormatters
 import io.github.kasuganobot.stream.ui.screens.ChatAutoScrollLogic
+import io.github.kasuganobot.stream.ui.screens.DEFAULT_PLATFORM_SEARCH_ERROR
 import io.github.kasuganobot.stream.ui.screens.DragActivationDecision
+import io.github.kasuganobot.stream.ui.screens.PagedRoomFeedReducer
+import io.github.kasuganobot.stream.ui.screens.PagedRoomFeedState
+import io.github.kasuganobot.stream.ui.screens.SearchSessionReducer
+import io.github.kasuganobot.stream.ui.screens.SearchSessionState
 import io.github.kasuganobot.stream.ui.screens.decodeSavedCategory
 import io.github.kasuganobot.stream.ui.screens.encodeSavedCategory
+import io.github.kasuganobot.stream.ui.screens.executeAllPlatformSearch
 import io.github.kasuganobot.stream.ui.screens.LoginHeaderBadgeTone
 import io.github.kasuganobot.stream.ui.screens.PlatformWebLoginHelper
 import io.github.kasuganobot.stream.ui.screens.PlayerGestureGuard
@@ -39,9 +50,12 @@ import io.github.kasuganobot.stream.ui.screens.QrCodeGenerator
 import io.github.kasuganobot.stream.ui.screens.ViewportDoubleTapAction
 import io.github.kasuganobot.stream.ui.screens.formatAccountLoginSubtitle
 import io.github.kasuganobot.stream.ui.screens.formatDirectJumpTargetTitle
+import io.github.kasuganobot.stream.ui.screens.formatPartialRecordingWarning
 import io.github.kasuganobot.stream.ui.screens.formatPlatformAuthPrimaryLine
+import io.github.kasuganobot.stream.ui.screens.formatRecordingSavedToast
 import io.github.kasuganobot.stream.ui.screens.formatRelativeCheckTime
 import io.github.kasuganobot.stream.ui.screens.matchesRouteRoomId
+import io.github.kasuganobot.stream.ui.screens.resolveDanmakuSendOutcome
 import io.github.kasuganobot.stream.ui.screens.resolveExploreTopBadgeLabel
 import io.github.kasuganobot.stream.ui.screens.resolveLoginSheetHeaderBadge
 import io.github.kasuganobot.stream.ui.screens.resolveSearchLoginPromptPlatform
@@ -1756,5 +1770,364 @@ class PureStreamUiTest {
         val encoded = encodeSavedCategory(category)
         assertEquals(6, encoded.size)
         assertEquals(category, decodeSavedCategory(encoded))
+    }
+
+    @Test
+    fun roomIdentityIndexAndMatchesRouteRoomIdHandleBilibiliShortIdsAndRejectZeroCollisions() {
+        val savedShortRoom = LiveRoom(
+            platform = Platform.BILIBILI,
+            roomId = "100",
+            realRoomId = "200",
+            title = "B站短号直播间",
+            streamerName = "测试主播",
+            isFollowed = true,
+            isPinned = true
+        )
+        val exploreRealRoom = LiveRoom(
+            platform = Platform.BILIBILI,
+            roomId = "200",
+            realRoomId = "200",
+            title = "B站短号直播间",
+            streamerName = "测试主播"
+        )
+        val index = listOf(savedShortRoom).buildRoomIdentityIndex()
+        val matched = index.findMatchingRoom(exploreRealRoom)
+        assertNotNull("Saved short-id room (100 -> real 200) must match real-id room 200", matched)
+        assertEquals("100", matched?.roomId)
+        assertTrue(matched?.isPinned == true)
+
+        // Reverse direction via extraData["short_id"]
+        val roomWithShortExtra = LiveRoom(
+            platform = Platform.BILIBILI,
+            roomId = "200",
+            realRoomId = "200",
+            title = "B站直播间",
+            streamerName = "测试主播",
+            extraData = mapOf("short_id" to "100")
+        )
+        assertTrue(roomWithShortExtra.matchesRouteRoomId(Platform.BILIBILI, "100"))
+        assertTrue(roomWithShortExtra.matchesRouteRoomId(Platform.BILIBILI, "200"))
+
+        // Guard against "0" collisions (Bilibili uses short_id = "0" when no short ID exists)
+        val roomA = LiveRoom(
+            platform = Platform.BILIBILI,
+            roomId = "10001",
+            realRoomId = "10001",
+            title = "Room A",
+            streamerName = "A",
+            extraData = mapOf("short_id" to "0")
+        )
+        val roomB = LiveRoom(
+            platform = Platform.BILIBILI,
+            roomId = "20002",
+            realRoomId = "0",
+            title = "Room B",
+            streamerName = "B",
+            extraData = mapOf("short_id" to "0")
+        )
+        assertFalse(roomA.matchesRouteRoomId(Platform.BILIBILI, "0"))
+        assertFalse(roomB.matchesRouteRoomId(Platform.BILIBILI, "0"))
+        val zeroGuardIndex = listOf(roomA).buildRoomIdentityIndex()
+        assertNull("Two rooms with short_id=0 / realRoomId=0 must never collide", zeroGuardIndex.findMatchingRoom(roomB))
+
+        // Explicit setFollow(target, true) on an already-followed aliased room never accidentally unfollows
+        val bridge = PreviewStreamUiBridge(initialFollowed = listOf(savedShortRoom))
+        bridge.setFollow(exploreRealRoom, follow = true)
+        assertEquals(1, bridge.followedRooms.value.size)
+        bridge.setFollow(exploreRealRoom, follow = false)
+        assertTrue(bridge.followedRooms.value.isEmpty())
+    }
+
+    @Test
+    fun searchSessionRejectsLateResultsHandlesNullErrorMessagesAndRestoresSavedQueryWithoutEmptyFlash() = runBlocking {
+        val roomA = LiveRoom(Platform.BILIBILI, "101", title = "A 直播", streamerName = "主播A")
+        val roomB = LiveRoom(Platform.HUYA, "202", title = "B 直播", streamerName = "主播B")
+
+        // 1. Search A starts (slow), Search B starts and completes first, Search A arrives late -> ignored!
+        var state = SearchSessionState()
+        val startA = SearchSessionReducer.startSearch(state, "关键词A")
+        state = startA.state
+        assertTrue(state.isSearching)
+        assertEquals("关键词A", state.activeQuery)
+
+        val startB = SearchSessionReducer.startSearch(state, "关键词B")
+        state = startB.state
+        assertEquals("关键词B", state.activeQuery)
+
+        val outcomesB = Platform.entries.associateWith { p ->
+            Result.success(if (p == Platform.HUYA) listOf(roomB) else emptyList())
+        }
+        state = SearchSessionReducer.completeSearch(state, startB.requestSeq, outcomesB)
+        assertFalse(state.isSearching)
+        assertEquals("关键词B", state.loadedQuery)
+        assertEquals(listOf(roomB), state.resultsByPlatform[Platform.HUYA])
+
+        // Late completion AND late failure from Search A are completely rejected
+        val outcomesA = Platform.entries.associateWith { p ->
+            Result.success(if (p == Platform.BILIBILI) listOf(roomA) else emptyList())
+        }
+        val afterLateA = SearchSessionReducer.completeSearch(state, startA.requestSeq, outcomesA)
+        assertEquals(state, afterLateA)
+        assertEquals("关键词B", afterLateA.loadedQuery)
+        assertEquals(listOf(roomB), afterLateA.resultsByPlatform[Platform.HUYA])
+        assertTrue(afterLateA.resultsByPlatform[Platform.BILIBILI].orEmpty().isEmpty())
+
+        val afterLateAFail = SearchSessionReducer.failSearch(afterLateA, startA.requestSeq, IOException("late failure"))
+        assertEquals(afterLateA, afterLateAFail)
+
+        // 2. Coroutine race with executeAllPlatformSearch + CompletableDeferred
+        val gateA = CompletableDeferred<Unit>()
+        val deferredA = async {
+            executeAllPlatformSearch("英雄联盟") { p, _, _ ->
+                if (p == Platform.BILIBILI) gateA.await()
+                Result.success(if (p == Platform.BILIBILI) listOf(roomA) else emptyList())
+            }
+        }
+        val startRaceA = SearchSessionReducer.startSearch(SearchSessionState(), "英雄联盟")
+        val startRaceB = SearchSessionReducer.startSearch(startRaceA.state, "王者荣耀")
+        val outcomesRaceB = executeAllPlatformSearch("王者荣耀") { p, _, _ ->
+            Result.success(if (p == Platform.HUYA) listOf(roomB) else emptyList())
+        }
+        var raceState = SearchSessionReducer.completeSearch(startRaceB.state, startRaceB.requestSeq, outcomesRaceB)
+        gateA.complete(Unit)
+        raceState = SearchSessionReducer.completeSearch(raceState, startRaceA.requestSeq, deferredA.await())
+        assertEquals("王者荣耀", raceState.loadedQuery)
+        assertEquals(listOf(roomB), raceState.resultsByPlatform[Platform.HUYA])
+
+        // 3. All platforms fail with null / blank exception messages -> still records error & global searchError
+        val startFail = SearchSessionReducer.startSearch(SearchSessionState(), "断网关键词")
+        val nullMsgOutcomes = Platform.entries.associateWith { p ->
+            Result.failure<List<LiveRoom>>(if (p == Platform.BILIBILI) IOException() else IOException("   "))
+        }
+        val failedState = SearchSessionReducer.completeSearch(startFail.state, startFail.requestSeq, nullMsgOutcomes)
+        assertFalse(failedState.isSearching)
+        assertEquals(Platform.entries.size, failedState.platformSearchErrors.size)
+        for (p in Platform.entries) {
+            assertEquals(DEFAULT_PLATFORM_SEARCH_ERROR, failedState.platformSearchErrors[p])
+        }
+        assertNotNull("All-platform failure must set global searchError even when messages are null/blank", failedState.searchError)
+
+        // 4. Restored submittedQuery = "英雄联盟" with empty in-memory SearchSessionState
+        val restoredState = SearchSessionState()
+        assertTrue(
+            "Restored query with empty in-memory results must be treated as pending re-query",
+            restoredState.needsRestoreQuery("英雄联盟")
+        )
+        assertTrue(
+            "Restored query must render searching state immediately (no 1-frame empty flash)",
+            restoredState.isEffectivelySearching("英雄联盟")
+        )
+        val restoredStart = SearchSessionReducer.startSearch(restoredState, "英雄联盟")
+        assertFalse(restoredStart.state.needsRestoreQuery("英雄联盟"))
+        assertTrue(restoredStart.state.isEffectivelySearching("英雄联盟"))
+        val restoredDone = SearchSessionReducer.completeSearch(restoredStart.state, restoredStart.requestSeq, outcomesA)
+        assertFalse(restoredDone.needsRestoreQuery("英雄联盟"))
+        assertFalse(restoredDone.isEffectivelySearching("英雄联盟"))
+        assertEquals(listOf(roomA), restoredDone.resultsByPlatform[Platform.BILIBILI])
+
+        // 5. Cancelling active search bumps token and rejects late completion
+        val cancelledStart = SearchSessionReducer.startSearch(SearchSessionState(), "取消词")
+        val cancelledState = SearchSessionReducer.cancelActiveSearch(cancelledStart.state)
+        assertFalse(cancelledState.isSearching)
+        assertEquals(
+            cancelledState,
+            SearchSessionReducer.completeSearch(cancelledState, cancelledStart.requestSeq, outcomesA)
+        )
+    }
+
+    @Test
+    fun pagedRoomFeedReducerPreventsRefreshAppendRacesPreservesRoomsOnRefreshFailureAndSupportsAppendRetry() {
+        fun room(id: String) = LiveRoom(Platform.BILIBILI, id, title = "Room $id", streamerName = "Streamer $id")
+
+        // 1. Initial load page 1 succeeds, then advance to page 3
+        val s0 = PagedRoomFeedState()
+        val r1 = PagedRoomFeedReducer.startRefresh(s0)!!
+        assertTrue(r1.state.isInitialLoading)
+        assertFalse(r1.state.isRefreshing)
+        var state = PagedRoomFeedReducer.completeRefresh(r1.state, r1.token, Result.success(listOf(room("1"), room("2"))))
+        assertEquals(1, state.currentPage)
+        assertEquals(listOf("1", "2"), state.rooms.map { it.roomId })
+        assertTrue(state.canAutoLoadMore)
+
+        // Start page 4 append (simulating user scrolled to page 3 previously)
+        state = state.copy(currentPage = 3)
+        val appendPage4 = PagedRoomFeedReducer.startAppend(state, page = 4)!!
+        state = appendPage4.state
+        assertTrue(state.isLoadingMore)
+        assertEquals(4, appendPage4.page)
+
+        // Pull-to-refresh starts while page 4 is still in flight
+        val refresh2 = PagedRoomFeedReducer.startRefresh(state)!!
+        state = refresh2.state
+        assertFalse(state.isInitialLoading)
+        assertTrue(state.isRefreshing)
+        assertFalse(state.isLoadingMore)
+
+        // Scenario A: Old page 4 append completes WHILE page 1 refresh is still running -> ignored, isRefreshing stays true!
+        val afterMidRefreshAppend = PagedRoomFeedReducer.completeAppend(
+            state = state,
+            generation = appendPage4.generation,
+            token = appendPage4.token,
+            page = appendPage4.page,
+            result = Result.success(listOf(room("401")))
+        )
+        assertTrue("Stale append finishing mid-refresh must NOT clear isRefreshing", afterMidRefreshAppend.isRefreshing)
+        assertEquals(listOf("1", "2"), afterMidRefreshAppend.rooms.map { it.roomId })
+
+        // Fresh page 1 refresh completes
+        state = PagedRoomFeedReducer.completeRefresh(
+            state = afterMidRefreshAppend,
+            token = refresh2.token,
+            result = Result.success(listOf(room("fresh_1")))
+        )
+        assertFalse(state.isRefreshing)
+        assertEquals(1, state.currentPage)
+        assertEquals(listOf("fresh_1"), state.rooms.map { it.roomId })
+
+        // Scenario B: Old page 4 response arrives AFTER fresh page 1 refresh completed -> completely ignored!
+        val afterLatePage4 = PagedRoomFeedReducer.completeAppend(
+            state = state,
+            generation = appendPage4.generation,
+            token = appendPage4.token,
+            page = appendPage4.page,
+            result = Result.success(listOf(room("stale_401")))
+        )
+        assertEquals(1, afterLatePage4.currentPage)
+        assertEquals(listOf("fresh_1"), afterLatePage4.rooms.map { it.roomId })
+
+        // Scenario C: Page 1 refresh fails when rooms are already populated -> previous rooms preserved & refreshError set!
+        val refresh3 = PagedRoomFeedReducer.startRefresh(afterLatePage4)!!
+        assertNull("Appending must be refused while refresh is active", PagedRoomFeedReducer.startAppend(refresh3.state))
+        val afterRefreshFail = PagedRoomFeedReducer.completeRefresh(
+            state = refresh3.state,
+            token = refresh3.token,
+            result = Result.failure(IOException("网络连接超时"))
+        )
+        assertFalse(afterRefreshFail.isRefreshing)
+        assertEquals(listOf("fresh_1"), afterRefreshFail.rooms.map { it.roomId })
+        assertEquals(1, afterRefreshFail.currentPage)
+        assertTrue(afterRefreshFail.hasMore)
+        assertEquals("网络连接超时", afterRefreshFail.refreshError)
+        assertNull(afterRefreshFail.appendError)
+
+        // Scenario D: Page 2 append fails -> appendError set, hasMore stays true, auto-load pauses, manual retry of page 2 succeeds!
+        val appendPage2 = PagedRoomFeedReducer.startAppend(afterRefreshFail, page = afterRefreshFail.nextAppendPage)!!
+        assertEquals(2, appendPage2.page)
+        val afterAppendFail = PagedRoomFeedReducer.completeAppend(
+            state = appendPage2.state,
+            generation = appendPage2.generation,
+            token = appendPage2.token,
+            page = appendPage2.page,
+            result = Result.failure(IOException("分页请求失败"))
+        )
+        assertFalse(afterAppendFail.isLoadingMore)
+        assertEquals("分页请求失败", afterAppendFail.appendError)
+        assertTrue("Failed append must keep hasMore = true for manual retry", afterAppendFail.hasMore)
+        assertFalse("Auto-load-more must pause while appendError != null", afterAppendFail.canAutoLoadMore)
+        assertEquals(2, afterAppendFail.nextAppendPage)
+
+        val retryPage2 = PagedRoomFeedReducer.startAppend(afterAppendFail, page = afterAppendFail.nextAppendPage)!!
+        assertEquals(2, retryPage2.page)
+        assertNull(retryPage2.state.appendError)
+        val afterRetrySuccess = PagedRoomFeedReducer.completeAppend(
+            state = retryPage2.state,
+            generation = retryPage2.generation,
+            token = retryPage2.token,
+            page = retryPage2.page,
+            result = Result.success(listOf(room("fresh_1"), room("page2_room")))
+        )
+        assertNull(afterRetrySuccess.appendError)
+        assertEquals(2, afterRetrySuccess.currentPage)
+        assertEquals(listOf("fresh_1", "page2_room"), afterRetrySuccess.rooms.map { it.roomId })
+        assertTrue(afterRetrySuccess.hasMore)
+        assertTrue(afterRetrySuccess.canAutoLoadMore)
+
+        // Scenario E: Empty initial load failure (e.g. all-platform explore error with blank message) sets fallback refreshError
+        val emptyStart = PagedRoomFeedReducer.startRefresh(PagedRoomFeedState())!!
+        val emptyFail = PagedRoomFeedReducer.completeRefresh(
+            state = emptyStart.state,
+            token = emptyStart.token,
+            result = Result.failure(IOException()),
+            defaultErrorMessage = "加载热门直播失败，请检查网络连接"
+        )
+        assertTrue(emptyFail.rooms.isEmpty())
+        assertEquals("加载热门直播失败，请检查网络连接", emptyFail.refreshError)
+    }
+
+    @Test
+    fun partialRecordingFeedbackAndDanmakuDeliveryUncertainOutcomePreserveUserSafety() {
+        val completeItem = RecordedVideoItem(
+            id = "rec_1",
+            platform = Platform.BILIBILI,
+            roomId = "6",
+            streamerName = "主播",
+            title = "完整场次",
+            fileName = "full.flv",
+            uriString = "content://recordings/1",
+            sizeBytes = 10_485_760L,
+            durationSec = 120L,
+            createdAtMs = 1_760_000_000_000L
+        )
+        assertNull(formatPartialRecordingWarning(completeItem))
+        assertEquals(
+            "直播录像已保存：full.flv (10.0 MB)",
+            formatRecordingSavedToast(RecordingState.Saved(completeItem))
+        )
+
+        val partialWithWarning = completeItem.copy(
+            id = "rec_2",
+            fileName = "partial.flv",
+            isPartial = true,
+            warning = "写入磁盘失败"
+        )
+        assertEquals("写入磁盘失败", formatPartialRecordingWarning(partialWithWarning))
+        assertEquals(
+            "写入磁盘失败，已保留部分录像：partial.flv (10.0 MB)",
+            formatRecordingSavedToast(RecordingState.Saved(partialWithWarning))
+        )
+
+        val partialWithoutWarning = completeItem.copy(
+            id = "rec_3",
+            fileName = "partial_nowarn.flv",
+            isPartial = true,
+            warning = null
+        )
+        assertEquals("录制中途中断，已保留部分片段", formatPartialRecordingWarning(partialWithoutWarning))
+        assertEquals(
+            "录制过程出现异常，已保留部分录像：partial_nowarn.flv (10.0 MB)",
+            formatRecordingSavedToast(RecordingState.Saved(partialWithoutWarning))
+        )
+
+        // DeliveryUncertain preserves draft, does NOT notify success, and shows prominent notice
+        val cap = DanmakuSendCapability.Supported(maxLength = 40, cooldownMs = 2_000L)
+        val uncertainOutcome = resolveDanmakuSendOutcome(
+            currentDraft = "666666",
+            capability = cap,
+            result = DanmakuSendResult.DeliveryUncertain("弹幕已发出但连接中断，送达状态未知，请勿重复发送")
+        )
+        assertEquals("666666", uncertainOutcome.nextDraft)
+        assertFalse(uncertainOutcome.shouldNotifySentSuccess)
+        assertFalse(uncertainOutcome.shouldRequestRelogin)
+        assertTrue(uncertainOutcome.isDeliveryUncertain)
+        assertEquals("弹幕已发出但连接中断，送达状态未知，请勿重复发送", uncertainOutcome.errorNotice)
+
+        val successOutcome = resolveDanmakuSendOutcome(
+            currentDraft = "hello",
+            capability = cap,
+            result = DanmakuSendResult.Success("msg_1")
+        )
+        assertEquals("", successOutcome.nextDraft)
+        assertTrue(successOutcome.shouldNotifySentSuccess)
+        assertNull(successOutcome.errorNotice)
+        assertEquals(2, successOutcome.nextCooldownSec)
+
+        val expiredOutcome = resolveDanmakuSendOutcome(
+            currentDraft = "hello",
+            capability = cap,
+            result = DanmakuSendResult.AuthExpired()
+        )
+        assertEquals("hello", expiredOutcome.nextDraft)
+        assertFalse(expiredOutcome.shouldNotifySentSuccess)
+        assertTrue(expiredOutcome.shouldRequestRelogin)
     }
 }

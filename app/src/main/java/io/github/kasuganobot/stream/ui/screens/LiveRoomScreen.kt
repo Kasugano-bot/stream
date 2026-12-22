@@ -147,6 +147,8 @@ import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.LiveStatus
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.RecordingState
+import io.github.kasuganobot.stream.core.model.matchesRoomId
+import io.github.kasuganobot.stream.core.model.matchesSameRoom
 import io.github.kasuganobot.stream.ui.LiveRoomUiState
 import io.github.kasuganobot.stream.ui.StreamUiBridge
 import io.github.kasuganobot.stream.ui.components.LiveStatusBadge
@@ -401,12 +403,19 @@ private data class GestureHudState(
  * - short-link / share-token aliases stored in `extraData["requestedRoomId"]` (`v.douyin.com:*`, `v.kuaishou.com:*`, `ks_f:*`, `reflow:*`),
  * - case-insensitive Kuaishou `principalId` / custom room slugs.
  */
-fun LiveRoom.matchesRouteRoomId(routePlatform: Platform, routeRoomId: String): Boolean {
-    val target = routeRoomId.trim()
-    if (target.isEmpty() || platform != routePlatform) return false
-    return roomId.equals(target, ignoreCase = true) ||
-        realRoomId.equals(target, ignoreCase = true) ||
-        extraData["requestedRoomId"]?.equals(target, ignoreCase = true) == true
+fun LiveRoom.matchesRouteRoomId(routePlatform: Platform, routeRoomId: String): Boolean =
+    matchesRoomId(routePlatform, routeRoomId)
+
+internal fun formatRecordingSavedToast(state: RecordingState.Saved): String {
+    val sizeText = UiFormatters.formatByteSize(state.item.sizeBytes)
+    val warning = state.warning?.trim().orEmpty().ifEmpty { state.item.warning?.trim().orEmpty() }
+    val isPartial = state.isPartial || state.item.isPartial || warning.isNotEmpty()
+    return if (isPartial) {
+        val reason = warning.ifEmpty { "录制过程出现异常" }
+        "${reason}，已保留部分录像：${state.item.fileName} ($sizeText)"
+    } else {
+        "直播录像已保存：${state.item.fileName} ($sizeText)"
+    }
 }
 
 @OptIn(ExperimentalAnimationApi::class)
@@ -435,11 +444,8 @@ fun LiveRoomScreen(
     val followedEntry = remember(followedRooms, currentRoomKey, liveState.room) {
         val activeRoom = liveState.room?.takeIf { it.matchesRouteRoomId(platform, roomId) }
         followedRooms.firstOrNull { saved ->
-            saved.matchesRouteRoomId(platform, roomId) ||
-                (activeRoom != null && (
-                    saved.matchesRouteRoomId(activeRoom.platform, activeRoom.roomId) ||
-                        saved.matchesRouteRoomId(activeRoom.platform, activeRoom.realRoomId)
-                    ))
+            saved.matchesRoomId(platform, roomId) ||
+                (activeRoom != null && saved.matchesSameRoom(activeRoom))
         }
     }
     val isFollowed = followedEntry != null
@@ -472,7 +478,7 @@ fun LiveRoomScreen(
             is RecordingState.Saved -> {
                 Toast.makeText(
                     context,
-                    "直播录像已保存：${rec.item.fileName} (${UiFormatters.formatByteSize(rec.item.sizeBytes)})",
+                    formatRecordingSavedToast(rec),
                     Toast.LENGTH_LONG
                 ).show()
             }
@@ -678,8 +684,10 @@ fun LiveRoomScreen(
                         danmakuConnected = liveState.chatConnection,
                         isFollowed = isFollowed,
                         isPinned = isPinned,
-                        onToggleFollow = { bridge.toggleFollow(displayRoom) },
-                        onTogglePin = { bridge.togglePinRoom(displayRoom.platform, displayRoom.roomId) }
+                        onToggleFollow = { bridge.setFollow(displayRoom, !isFollowed) },
+                        onTogglePin = {
+                            bridge.togglePinRoom(displayRoom.platform, followedEntry?.roomId ?: displayRoom.roomId)
+                        }
                     )
 
                     if (!isAuthBannerDismissedInSession) {
@@ -759,8 +767,10 @@ fun LiveRoomScreen(
                     danmakuConnected = liveState.chatConnection,
                     isFollowed = isFollowed,
                     isPinned = isPinned,
-                    onToggleFollow = { bridge.toggleFollow(displayRoom) },
-                    onTogglePin = { bridge.togglePinRoom(displayRoom.platform, displayRoom.roomId) }
+                    onToggleFollow = { bridge.setFollow(displayRoom, !isFollowed) },
+                    onTogglePin = {
+                        bridge.togglePinRoom(displayRoom.platform, followedEntry?.roomId ?: displayRoom.roomId)
+                    }
                 )
 
                 if (!isAuthBannerDismissedInSession) {

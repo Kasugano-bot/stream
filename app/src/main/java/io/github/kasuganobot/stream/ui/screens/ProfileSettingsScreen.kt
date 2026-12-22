@@ -124,6 +124,7 @@ import io.github.kasuganobot.stream.ui.components.PlatformAsyncImage
 import io.github.kasuganobot.stream.ui.components.PlatformBrandPill
 import io.github.kasuganobot.stream.ui.components.UiFormatters
 import io.github.kasuganobot.stream.ui.theme.adaptiveBrandColor
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -184,8 +185,16 @@ private fun BackupRestoreDialog(
                 onClick = {
                     if (saving) return@TextButton
                     saving = true
+                    error = null
                     scope.launch {
-                        bridge.restoreBackup(backup, merge).fold(
+                        val result = try {
+                            bridge.restoreBackup(backup, merge)
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (t: Throwable) {
+                            Result.failure(t)
+                        }
+                        result.fold(
                             onSuccess = {
                                 Toast.makeText(context, if (merge) "备份已合并" else "备份已恢复", Toast.LENGTH_SHORT).show()
                                 onDismiss()
@@ -1218,6 +1227,15 @@ internal fun SettingsSwitchRow(
     }
 }
 
+internal fun formatPartialRecordingWarning(item: RecordedVideoItem): String? {
+    val warning = item.warning?.trim().orEmpty()
+    return when {
+        warning.isNotEmpty() -> warning
+        item.isPartial -> "录制中途中断，已保留部分片段"
+        else -> null
+    }
+}
+
 /**
  * 直播录像库 Bottom Sheet: Play via Intent, Share, and Delete with confirmation.
  */
@@ -1289,6 +1307,7 @@ fun RecordingsSheet(
                         .heightIn(max = 420.dp)
                 ) {
                     items(items = recordings, key = { it.id }) { rec ->
+                        val partialWarning = formatPartialRecordingWarning(rec)
                         Surface(
                             shape = RoundedCornerShape(16.dp),
                             color = MaterialTheme.colorScheme.surfaceContainer,
@@ -1311,6 +1330,20 @@ fun RecordingsSheet(
                                         overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.weight(1f)
                                     )
+                                    if (partialWarning != null) {
+                                        Surface(
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = MaterialTheme.colorScheme.errorContainer
+                                        ) {
+                                            Text(
+                                                text = "部分录像",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
                                 }
 
                                 Text(
@@ -1318,6 +1351,27 @@ fun RecordingsSheet(
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
+
+                                if (partialWarning != null) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.ErrorOutline,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.error,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                        Text(
+                                            text = partialWarning,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.error,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
 
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
@@ -1385,24 +1439,74 @@ fun RecordingsSheet(
     }
 
     pendingDelete?.let { item ->
+        var isDeleting by remember(item.id) { mutableStateOf(false) }
+        var deleteError by remember(item.id) { mutableStateOf<String?>(null) }
+
         AlertDialog(
-            onDismissRequest = { pendingDelete = null },
+            onDismissRequest = {
+                if (!isDeleting) {
+                    pendingDelete = null
+                }
+            },
             title = { Text("删除直播录像") },
-            text = { Text("确定要彻底删除「${item.fileName}」吗？此操作不可撤销。") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("确定要彻底删除「${item.fileName}」吗？此操作不可撤销。")
+                    deleteError?.let { errMsg ->
+                        Text(
+                            text = errMsg,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+            },
             confirmButton = {
                 TextButton(
+                    enabled = !isDeleting,
                     onClick = {
+                        if (isDeleting) return@TextButton
+                        isDeleting = true
+                        deleteError = null
                         scope.launch {
-                            onDelete(item)
-                            pendingDelete = null
+                            val result = try {
+                                onDelete(item)
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (t: Throwable) {
+                                Result.failure(t)
+                            }
+                            result.fold(
+                                onSuccess = {
+                                    isDeleting = false
+                                    deleteError = null
+                                    pendingDelete = null
+                                },
+                                onFailure = { err ->
+                                    val msg = err.message?.trim().orEmpty().ifEmpty { "删除录像失败" }
+                                    isDeleting = false
+                                    deleteError = msg
+                                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                }
+                            )
                         }
                     }
                 ) {
-                    Text("删除", color = MaterialTheme.colorScheme.error)
+                    Text(
+                        text = if (isDeleting) "删除中…" else "删除",
+                        color = if (isDeleting) {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        } else {
+                            MaterialTheme.colorScheme.error
+                        }
+                    )
                 }
             },
             dismissButton = {
-                TextButton(onClick = { pendingDelete = null }) {
+                TextButton(
+                    enabled = !isDeleting,
+                    onClick = { pendingDelete = null }
+                ) {
                     Text("取消")
                 }
             }

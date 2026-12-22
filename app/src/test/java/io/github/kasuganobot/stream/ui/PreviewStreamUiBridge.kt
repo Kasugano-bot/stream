@@ -30,6 +30,7 @@ import io.github.kasuganobot.stream.core.model.StreamLine
 import io.github.kasuganobot.stream.core.model.StreamQuality
 import io.github.kasuganobot.stream.core.model.VideoAspectMode
 import io.github.kasuganobot.stream.core.model.followKey
+import io.github.kasuganobot.stream.core.model.matchesRoomId
 import io.github.kasuganobot.stream.core.model.matchesSameRoom
 import io.github.kasuganobot.stream.core.platform.QrLoginSession
 import io.github.kasuganobot.stream.core.platform.QrPollStatus
@@ -160,7 +161,7 @@ class PreviewStreamUiBridge(
 
     override fun togglePinRoom(platform: Platform, roomId: String) {
         followedRooms.value = followedRooms.value.map {
-            if (it.platform == platform && it.roomId.equals(roomId, ignoreCase = true)) {
+            if (it.matchesRoomId(platform, roomId)) {
                 it.copy(isPinned = !it.isPinned)
             } else {
                 it
