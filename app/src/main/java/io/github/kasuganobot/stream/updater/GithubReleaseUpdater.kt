@@ -1290,11 +1290,25 @@ class GithubReleaseUpdater internal constructor(
         }
 
         /**
+         * Matches Android AOSP `NativeLibraryHelper.cpp` native library filename filtering:
+         * requires exact lowercase `"lib"` prefix, exact lowercase `".so"` suffix, non-empty
+         * stem (length strictly > 6), and safe filename characters (`[a-zA-Z0-9_.\-+]`).
+         */
+        internal fun isValidAospNativeLibraryFileName(fileName: String): Boolean {
+            if (fileName.length <= 6) return false // must be strictly longer than "lib" + ".so"
+            if (!fileName.startsWith("lib") || !fileName.endsWith(".so")) return false
+            return fileName.all { c ->
+                (c in 'a'..'z') || (c in 'A'..'Z') || (c in '0'..'9') ||
+                    c == '_' || c == '-' || c == '.' || c == '+'
+            }
+        }
+
+        /**
          * Validates that a downloaded APK is a readable ZIP archive containing a valid standalone
          * binary `AndroidManifest.xml` (rejecting configuration/feature/split APKs) and, when native
-         * `.so` libraries under `lib/<abi>/` are present, at least one packaged ABI directory name
-         * matches an exact AOSP ABI string in [supportedAbis] (matching Android `NativeLibraryHelper.cpp`
-         * byte-for-byte without alias normalization). Returns `null` when valid, or an explanatory
+         * libraries matching AOSP `NativeLibraryHelper.cpp` (`lib/<abi>/lib<name>.so`) are present,
+         * at least one packaged ABI directory name matches an exact AOSP ABI string in [supportedAbis]
+         * byte-for-byte without alias normalization. Returns `null` when valid, or an explanatory
          * error message.
          */
         internal fun validateApkArchive(
@@ -1327,12 +1341,13 @@ class GithubReleaseUpdater internal constructor(
                         val entry = entries.nextElement()
                         if (entry.isDirectory) continue
                         val name = entry.name
-                        if (name.startsWith("lib/") && name.endsWith(".so", ignoreCase = true)) {
+                        if (name.startsWith("lib/")) {
                             val rest = name.removePrefix("lib/")
                             val slashIdx = rest.indexOf('/')
                             if (slashIdx > 0 && slashIdx == rest.lastIndexOf('/')) {
                                 val abiDir = rest.substring(0, slashIdx)
-                                if (abiDir.isNotEmpty()) {
+                                val fileName = rest.substring(slashIdx + 1)
+                                if (abiDir.isNotEmpty() && isValidAospNativeLibraryFileName(fileName)) {
                                     packagedAbis.add(abiDir)
                                 }
                             }
