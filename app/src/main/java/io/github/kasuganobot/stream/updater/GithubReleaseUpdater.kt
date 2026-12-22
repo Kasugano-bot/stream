@@ -1318,9 +1318,12 @@ class GithubReleaseUpdater internal constructor(
          * Validates that a downloaded APK is a readable ZIP archive containing a valid standalone
          * binary `AndroidManifest.xml` (rejecting configuration/feature/split APKs) and, when native
          * libraries matching AOSP `ApkParsing.cpp` + `NativeLibraryHelper.cpp` (`lib/<abi>/lib<name>.so`)
-         * are present, at least one packaged ABI directory name matches an exact AOSP ABI string in
-         * [supportedAbis] byte-for-byte without alias normalization. Returns `null` when valid, or an
-         * explanatory error message.
+         * are present (filtering only the library basename via [isValidAospNativeLibraryFileName] and
+         * keeping raw non-empty `<abi>` directory names verbatim so non-canonical ABI dirs such as
+         * `lib/x86_64?/libnormal.so` are never silently treated as pure-DEX universal APKs), at least
+         * one packaged ABI directory name matches an exact AOSP ABI string in [supportedAbis]
+         * byte-for-byte without alias normalization. Returns `null` when valid, or an explanatory
+         * error message.
          */
         internal fun validateApkArchive(
             file: File,
@@ -1358,7 +1361,7 @@ class GithubReleaseUpdater internal constructor(
                             if (slashIdx > 0 && slashIdx == rest.lastIndexOf('/')) {
                                 val abiDir = rest.substring(0, slashIdx)
                                 val fileName = rest.substring(slashIdx + 1)
-                                if (isValidAospSafeSegment(abiDir) && isValidAospNativeLibraryFileName(fileName)) {
+                                if (abiDir.isNotEmpty() && isValidAospNativeLibraryFileName(fileName)) {
                                     packagedAbis.add(abiDir)
                                 }
                             }

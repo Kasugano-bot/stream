@@ -1248,6 +1248,168 @@ print(f"{apk_st}\t{sha_st}")
   fi
 }
 
+# If REST `PATCH repos/{owner}/{repo}/releases/{release_id}` response includes an `assets` array,
+# verify BOTH bound assets (exact name count 1, exact numeric id, exact node_id, and when present,
+# matching sha256 digest) are still attached right in the PATCH response.
+# If `assets` is omitted or null, succeeds so post-publish atomic GraphQL verification remains authoritative.
+verify_published_release_patch_assets_if_present() {
+  local json_input="$1"
+  local phase_label="$2"
+  local expected_tag="$3"
+  local expected_rel_db_id="$4"
+  local apk_name="$5"
+  local expected_apk_db_id="$6"
+  local expected_apk_node_id="$7"
+  local expected_apk_sha="$8"
+  local sha_name="$9"
+  local expected_sha_db_id="${10}"
+  local expected_sha_node_id="${11}"
+  local expected_sha_sha="${12}"
+
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import json, re, sys
+
+(
+    phase_label,
+    expected_tag,
+    expected_rel_db_id,
+    apk_name,
+    expected_apk_db_id,
+    expected_apk_node_id,
+    expected_apk_sha,
+    sha_name,
+    expected_sha_db_id,
+    expected_sha_node_id,
+    expected_sha_sha,
+) = sys.argv[1:12]
+
+def fail(msg):
+    sys.stderr.write(f"警告（{phase_label}）：{msg}\n")
+    sys.exit(1)
+
+try:
+    rel = json.load(sys.stdin)
+except Exception as exc:
+    fail(f"解析 PATCH 发布响应 JSON 失败：{exc}")
+
+if not isinstance(rel, dict):
+    fail("PATCH 发布响应格式无效（非 JSON 对象）！")
+
+if "assets" not in rel or rel["assets"] is None:
+    sys.exit(0)
+
+assets = rel["assets"]
+if not isinstance(assets, list):
+    fail(f"Release {expected_tag} (releaseId={expected_rel_db_id}) PATCH 响应中的 assets 字段格式无效！")
+
+digest_re = re.compile(r"^sha256:([0-9a-f]{64})$")
+
+def check_asset(asset_name, expected_db_id, expected_node_id, expected_sha):
+    expected_node_id = expected_node_id.strip()
+    if not expected_node_id:
+        fail(f"PATCH 响应核验：资产 {asset_name} 缺少期望的 node_id！")
+    matches = [a for a in assets if isinstance(a, dict) and a.get("name") == asset_name]
+    if len(matches) != 1:
+        fail(f"Release {expected_tag} (releaseId={expected_rel_db_id}) PATCH 响应中资产 {asset_name} 数量异常（count={len(matches)}，期望 1）！")
+    a = matches[0]
+    aid = a.get("id")
+    if aid is None or isinstance(aid, bool) or str(aid).strip() != expected_db_id:
+        fail(f"PATCH 响应中资产 {asset_name} 数字 ID 不匹配（actual={aid!r}, expected={expected_db_id}）！")
+    nid = a.get("node_id")
+    if not isinstance(nid, str) or not nid.strip():
+        fail(f"PATCH 响应中资产 {asset_name} (assetId={expected_db_id}) 缺少有效 node_id！")
+    nid = nid.strip()
+    if nid != expected_node_id:
+        fail(f"PATCH 响应中资产 {asset_name} node_id 不匹配（actual={nid}, expected={expected_node_id}）！")
+    raw_digest = a.get("digest")
+    if isinstance(raw_digest, str) and raw_digest.strip():
+        m = digest_re.fullmatch(raw_digest.strip().lower())
+        if not m:
+            fail(f"PATCH 响应中资产 {asset_name} (assetId={expected_db_id}, nodeId={nid}) digest 格式无效 ({raw_digest!r})！")
+        if m.group(1) != expected_sha.strip().lower():
+            fail(f"PATCH 响应中资产 {asset_name} (assetId={expected_db_id}, nodeId={nid}) sha256 digest ({m.group(1)}) 与上传产物 SHA-256 ({expected_sha}) 不一致！")
+
+check_asset(apk_name, expected_apk_db_id, expected_apk_node_id, expected_apk_sha)
+check_asset(sha_name, expected_sha_db_id, expected_sha_node_id, expected_sha_sha)
+' \
+      "$phase_label" \
+      "$expected_tag" \
+      "$expected_rel_db_id" \
+      "$apk_name" \
+      "$expected_apk_db_id" \
+      "$expected_apk_node_id" \
+      "$expected_apk_sha" \
+      "$sha_name" \
+      "$expected_sha_db_id" \
+      "$expected_sha_node_id" \
+      "$expected_sha_sha" <<<"$json_input"
+    return $?
+  elif command -v jq >/dev/null 2>&1; then
+    local jq_out=""
+    if ! jq_out="$(jq -e -r \
+      --arg phase_label "$phase_label" \
+      --arg expected_tag "$expected_tag" \
+      --arg expected_rel_db_id "$expected_rel_db_id" \
+      --arg apk_name "$apk_name" \
+      --arg expected_apk_db_id "$expected_apk_db_id" \
+      --arg expected_apk_node_id "$expected_apk_node_id" \
+      --arg expected_apk_sha "$expected_apk_sha" \
+      --arg sha_name "$sha_name" \
+      --arg expected_sha_db_id "$expected_sha_db_id" \
+      --arg expected_sha_node_id "$expected_sha_node_id" \
+      --arg expected_sha_sha "$expected_sha_sha" '
+      def fail($m): error("警告（\($phase_label)）：\($m)");
+      def check_patch_asset($assets; $aname; $eid; $enode; $esha):
+        ($enode | gsub("^\\s+|\\s+$"; "")) as $exp_nid
+        | if ($exp_nid | length) == 0 then
+            fail("PATCH 响应核验：资产 \($aname) 缺少期望的 node_id！")
+          else
+            [$assets[] | select((type == "object") and (.name == $aname))] as $m
+            | if ($m | length) != 1 then
+                fail("Release \($expected_tag) (releaseId=\($expected_rel_db_id)) PATCH 响应中资产 \($aname) 数量异常（count=\($m | length)，期望 1）！")
+              else
+                $m[0] as $a
+                | (if ($a.id | type) == "number" or (($a.id | type) == "string" and ($a.id | test("^[0-9]+$"))) then ($a.id | tostring) else "" end) as $aid
+                | if $aid != $eid then
+                    fail("PATCH 响应中资产 \($aname) 数字 ID 不匹配（actual=\($aid), expected=\($eid)）！")
+                  elif (($a.node_id | type) != "string") or (($a.node_id | gsub("^\\s+|\\s+$"; "")) | length) == 0 then
+                    fail("PATCH 响应中资产 \($aname) (assetId=\($aid)) 缺少有效 node_id！")
+                  else
+                    ($a.node_id | gsub("^\\s+|\\s+$"; "")) as $nid
+                    | if $nid != $exp_nid then
+                        fail("PATCH 响应中资产 \($aname) node_id 不匹配（actual=\($nid), expected=\($exp_nid)）！")
+                      elif (($a.digest | type) == "string") and (($a.digest | gsub("^\\s+|\\s+$"; "")) | length) > 0 then
+                        ($a.digest | gsub("^\\s+|\\s+$"; "") | ascii_downcase) as $d
+                        | if ($d | test("^sha256:[0-9a-f]{64}$") | not) then
+                            fail("PATCH 响应中资产 \($aname) (assetId=\($aid), nodeId=\($nid)) digest 格式无效！")
+                          elif ($d | sub("^sha256:"; "")) != ($esha | ascii_downcase) then
+                            fail("PATCH 响应中资产 \($aname) (assetId=\($aid), nodeId=\($nid)) sha256 digest 与上传产物 SHA-256 不一致！")
+                          else "OK" end
+                      else "OK" end
+                  end
+              end
+          end;
+
+      if (type != "object") then fail("PATCH 发布响应格式无效！")
+      elif ((has("assets") | not) or (.assets == null)) then "SKIPPED"
+      elif ((.assets | type) != "array") then fail("Release \($expected_tag) (releaseId=\($expected_rel_db_id)) PATCH 响应中的 assets 字段格式无效！")
+      else
+        (check_patch_asset(.assets; $apk_name; $expected_apk_db_id; $expected_apk_node_id; $expected_apk_sha)) as $_a
+        | (check_patch_asset(.assets; $sha_name; $expected_sha_db_id; $expected_sha_node_id; $expected_sha_sha)) as $_s
+        | "OK"
+      end
+    ' <<<"$json_input" 2>&1)"; then
+      echo "$jq_out" >&2
+      return 1
+    fi
+    return 0
+  else
+    echo "错误：本机缺少 python3 与 jq，无法校验 PATCH 发布响应资产。" >&2
+    return 1
+  fi
+}
+
 # Atomically validates ONE single `gh api graphql` joint response covering:
 #   - live remote tag ref (peeling nested annotated Tag -> Commit OID, rejecting unpeeled Tag leaves) == expected_commit
 #   - Release existence, isDraft === false, tagName == expected_tag, tagCommit.oid == expected_commit
@@ -1672,10 +1834,69 @@ release_json_has_asset() {
   parse_release_json "hasAsset" "$json" "$asset_name"
 }
 
+# Walks annotated tag objects starting from `start_oid` up to MAX_TAG_PEEL_DEPTH=5 hops,
+# verifying the final object is a `commit` matching `expected_commit` (case-insensitive 40-hex).
+# Outputs the peeled commit OID on stdout when valid.
+verify_tag_object_peel_depth() {
+  local stage="$1"
+  local label="$2"
+  local start_oid="$3"
+  local expected_commit="$4"
+  local max_tag_peel_depth=5
+
+  if [[ ! "$start_oid" =~ ^[0-9a-fA-F]{40}$ ]]; then
+    echo "错误（${stage}）：${label}对象哈希无效 (${start_oid:-missing})，已中止发布！" >&2
+    return 1
+  fi
+
+  local cur_obj="$start_oid"
+  local tag_depth=0
+  local tag_type=""
+  local next_obj=""
+  while true; do
+    if ! tag_type="$(git cat-file -t "$cur_obj" 2>/dev/null)"; then
+      echo "错误（${stage}）：无法读取${label}对象类型 (${cur_obj})，已中止发布！" >&2
+      return 1
+    fi
+    if [[ "$tag_type" == "commit" ]]; then
+      break
+    fi
+    if [[ "$tag_type" != "tag" ]]; then
+      echo "错误（${stage}）：${label}指向非提交对象（类型=${tag_type}, oid=${cur_obj}），已中止发布！" >&2
+      return 1
+    fi
+    tag_depth=$((tag_depth + 1))
+    if [[ "$tag_depth" -gt "$max_tag_peel_depth" ]]; then
+      echo "错误（${stage}）：${label}嵌套层数超出支持上限（最大 ${max_tag_peel_depth} 层附注标签），已中止发布！" >&2
+      return 1
+    fi
+    next_obj="$(git cat-file tag "$cur_obj" 2>/dev/null | awk '$1 == "object" { print $2; exit }')"
+    if [[ ! "$next_obj" =~ ^[0-9a-fA-F]{40}$ ]]; then
+      echo "错误（${stage}）：无法剥离${label}（第 ${tag_depth} 层, oid=${cur_obj}）的目标对象，已中止发布！" >&2
+      return 1
+    fi
+    cur_obj="$next_obj"
+  done
+
+  local cur_lc exp_lc
+  cur_lc="$(printf '%s' "$cur_obj" | tr '[:upper:]' '[:lower:]')"
+  exp_lc="$(printf '%s' "$expected_commit" | tr '[:upper:]' '[:lower:]')"
+  if [[ "$cur_lc" != "$exp_lc" ]]; then
+    echo "错误（${stage}）：${label}指向提交 ${cur_obj}，与构建锁定提交 (${expected_commit}) 不一致！" >&2
+    echo "为防止将当前提交的 APK 覆盖到旧版本标签，已中止发布。" >&2
+    echo "如需发布新版本，请递增版本号标签；如需重传旧版本资产，请先 checkout 到对应标签并显式传入 --replace-assets。" >&2
+    return 1
+  fi
+
+  printf '%s\n' "$cur_obj"
+  return 0
+}
+
 # Re-verifies pinned origin fetch/push URLs, clean working tree, HEAD == BUILD_COMMIT,
-# local tag, and live remote origin tag.
-# Populates VERIFIED_LOCAL_TAG_EXISTS, VERIFIED_LOCAL_TAG_COMMIT,
-# VERIFIED_REMOTE_TAG_EXISTS, and VERIFIED_REMOTE_TAG_COMMIT.
+# local tag (peel depth <= 5), and live remote origin tag (matching outer OID or fetched
+# into FETCH_HEAD and verified peel depth <= 5 without mutating local refs).
+# Populates VERIFIED_LOCAL_TAG_EXISTS, VERIFIED_LOCAL_TAG_COMMIT, VERIFIED_LOCAL_TAG_OUTER_OID,
+# VERIFIED_REMOTE_TAG_EXISTS, VERIFIED_REMOTE_TAG_COMMIT, and VERIFIED_REMOTE_TAG_OUTER_OID.
 verify_release_tag_integrity() {
   local stage="$1"
   local tag_name="$2"
@@ -1721,48 +1942,19 @@ verify_release_tag_integrity() {
 
   VERIFIED_LOCAL_TAG_EXISTS=false
   VERIFIED_LOCAL_TAG_COMMIT=""
-  local local_tag_obj=""
-  if local_tag_obj="$(git rev-parse -q --verify "refs/tags/${tag_name}" 2>/dev/null)"; then
+  VERIFIED_LOCAL_TAG_OUTER_OID=""
+  local local_tag_outer_oid=""
+  if local_tag_outer_oid="$(git rev-parse -q --verify "refs/tags/${tag_name}" 2>/dev/null)"; then
     VERIFIED_LOCAL_TAG_EXISTS=true
-    local max_tag_peel_depth=5
-    local tag_depth=0
-    local tag_type=""
-    local next_tag_obj=""
-    while true; do
-      if ! tag_type="$(git cat-file -t "$local_tag_obj" 2>/dev/null)"; then
-        echo "错误（${stage}）：无法读取本地标签 ${tag_name} 对象类型 (${local_tag_obj})，已中止发布！" >&2
-        exit 1
-      fi
-      if [[ "$tag_type" == "commit" ]]; then
-        break
-      fi
-      if [[ "$tag_type" != "tag" ]]; then
-        echo "错误（${stage}）：本地标签 ${tag_name} 指向非提交对象（类型=${tag_type}, oid=${local_tag_obj}），已中止发布！" >&2
-        exit 1
-      fi
-      tag_depth=$((tag_depth + 1))
-      if [[ "$tag_depth" -gt "$max_tag_peel_depth" ]]; then
-        echo "错误（${stage}）：本地标签 ${tag_name} 嵌套层数超出支持上限（最大 ${max_tag_peel_depth} 层附注标签），已中止发布！" >&2
-        exit 1
-      fi
-      next_tag_obj="$(git cat-file tag "$local_tag_obj" 2>/dev/null | awk '$1 == "object" { print $2; exit }')"
-      if [[ ! "$next_tag_obj" =~ ^[0-9a-fA-F]{40}$ ]]; then
-        echo "错误（${stage}）：无法剥离本地附注标签 ${tag_name}（第 ${tag_depth} 层, oid=${local_tag_obj}）的目标对象，已中止发布！" >&2
-        exit 1
-      fi
-      local_tag_obj="$next_tag_obj"
-    done
-    VERIFIED_LOCAL_TAG_COMMIT="$local_tag_obj"
-    if [[ "$VERIFIED_LOCAL_TAG_COMMIT" != "$expected_commit" ]]; then
-      echo "错误（${stage}）：本地标签 ${tag_name} 指向提交 ${VERIFIED_LOCAL_TAG_COMMIT}，与构建锁定提交 (${expected_commit}) 不一致！" >&2
-      echo "为防止将当前提交的 APK 覆盖到旧版本标签，已中止发布。" >&2
-      echo "如需发布新版本，请递增版本号标签；如需重传旧版本资产，请先 checkout 到 ${tag_name} 并显式传入 --replace-assets。" >&2
+    VERIFIED_LOCAL_TAG_OUTER_OID="$local_tag_outer_oid"
+    if ! VERIFIED_LOCAL_TAG_COMMIT="$(verify_tag_object_peel_depth "$stage" "本地标签 ${tag_name} " "$local_tag_outer_oid" "$expected_commit")"; then
       exit 1
     fi
   fi
 
   VERIFIED_REMOTE_TAG_EXISTS=false
   VERIFIED_REMOTE_TAG_COMMIT=""
+  VERIFIED_REMOTE_TAG_OUTER_OID=""
   local remote_tag_lines
   if ! remote_tag_lines="$(git ls-remote --tags origin "refs/tags/${tag_name}" "refs/tags/${tag_name}^{}" 2>&1)"; then
     echo "错误（${stage}）：查询远端 origin 标签 ${tag_name} 失败：${remote_tag_lines}" >&2
@@ -1770,24 +1962,70 @@ verify_release_tag_integrity() {
   fi
   if [[ -n "$remote_tag_lines" ]]; then
     VERIFIED_REMOTE_TAG_EXISTS=true
+    local remote_tag_outer_oid=""
+    remote_tag_outer_oid="$(printf '%s\n' "$remote_tag_lines" | awk -v tag="refs/tags/${tag_name}" '
+      $2 == tag { print $1; exit }
+    ')"
     VERIFIED_REMOTE_TAG_COMMIT="$(printf '%s\n' "$remote_tag_lines" | awk -v tag="refs/tags/${tag_name}" '
       $2 == tag "^{}" { peeled = $1 }
       $2 == tag { direct = $1 }
       END { print (peeled != "" ? peeled : direct) }
     ')"
+    if [[ ! "$remote_tag_outer_oid" =~ ^[0-9a-fA-F]{40}$ ]]; then
+      echo "错误（${stage}）：无法解析远端 origin 标签 ${tag_name} 的外层对象哈希 (${remote_tag_outer_oid:-missing})，已中止发布！" >&2
+      exit 1
+    fi
+    VERIFIED_REMOTE_TAG_OUTER_OID="$remote_tag_outer_oid"
     if [[ -z "$VERIFIED_REMOTE_TAG_COMMIT" ]]; then
       echo "错误（${stage}）：无法解析远端 origin 标签 ${tag_name} 指向的提交哈希。" >&2
       exit 1
     fi
-    if [[ "$VERIFIED_REMOTE_TAG_COMMIT" != "$expected_commit" ]]; then
+    local remote_commit_lc expected_commit_lc
+    remote_commit_lc="$(printf '%s' "$VERIFIED_REMOTE_TAG_COMMIT" | tr '[:upper:]' '[:lower:]')"
+    expected_commit_lc="$(printf '%s' "$expected_commit" | tr '[:upper:]' '[:lower:]')"
+    if [[ "$remote_commit_lc" != "$expected_commit_lc" ]]; then
       echo "错误（${stage}）：远端 origin 标签 ${tag_name} 指向提交 ${VERIFIED_REMOTE_TAG_COMMIT}，与构建锁定提交 (${expected_commit}) 不一致！" >&2
       echo "为防止将当前提交的 APK 覆盖到旧版本标签，已中止发布。" >&2
       echo "如需发布新版本，请递增版本号标签；如需重传旧版本资产，请先 checkout 到 ${tag_name} 并显式传入 --replace-assets。" >&2
       exit 1
     fi
-    if [[ "$VERIFIED_LOCAL_TAG_EXISTS" == "true" && "$VERIFIED_LOCAL_TAG_COMMIT" != "$VERIFIED_REMOTE_TAG_COMMIT" ]]; then
-      echo "错误（${stage}）：本地标签 ${tag_name} (${VERIFIED_LOCAL_TAG_COMMIT}) 与远端标签 (${VERIFIED_REMOTE_TAG_COMMIT}) 不一致，已中止发布。" >&2
-      exit 1
+
+    if [[ "$VERIFIED_LOCAL_TAG_EXISTS" == "true" ]]; then
+      local local_commit_lc local_outer_lc remote_outer_lc
+      local_commit_lc="$(printf '%s' "$VERIFIED_LOCAL_TAG_COMMIT" | tr '[:upper:]' '[:lower:]')"
+      if [[ "$local_commit_lc" != "$remote_commit_lc" ]]; then
+        echo "错误（${stage}）：本地标签 ${tag_name} (${VERIFIED_LOCAL_TAG_COMMIT}) 与远端标签 (${VERIFIED_REMOTE_TAG_COMMIT}) 不一致，已中止发布。" >&2
+        exit 1
+      fi
+      local_outer_lc="$(printf '%s' "$local_tag_outer_oid" | tr '[:upper:]' '[:lower:]')"
+      remote_outer_lc="$(printf '%s' "$remote_tag_outer_oid" | tr '[:upper:]' '[:lower:]')"
+      if [[ "$remote_outer_lc" != "$local_outer_lc" ]]; then
+        echo "错误（${stage}）：远端标签 ${tag_name} 外层对象 (${remote_tag_outer_oid}) 与已验证的本地标签对象 (${local_tag_outer_oid}) 不一致（可能存在不同标签对象或超限嵌套附注标签），已中止发布！" >&2
+        exit 1
+      fi
+    else
+      # 仅远端存在标签、本地缺失时：只将远端标签对象抓取至 FETCH_HEAD（不修改任何本地 refs/tags），
+      # 立即核查 FETCH_HEAD 与远端外层 OID 一致且附注标签嵌套层数 <= 5，防止 >5 层远端标签在修改远端后才失败！
+      local fetch_tag_out=""
+      if ! fetch_tag_out="$(git fetch --no-tags origin "refs/tags/${tag_name}" 2>&1)"; then
+        echo "错误（${stage}）：拉取远端标签对象 ${tag_name} 以校验嵌套层数失败：${fetch_tag_out}" >&2
+        exit 1
+      fi
+      local fetched_outer_oid=""
+      if ! fetched_outer_oid="$(git rev-parse -q --verify FETCH_HEAD 2>/dev/null)"; then
+        echo "错误（${stage}）：无法读取远端标签 ${tag_name} 的 FETCH_HEAD 对象，已中止发布！" >&2
+        exit 1
+      fi
+      local fetched_outer_lc remote_outer_lc
+      fetched_outer_lc="$(printf '%s' "$fetched_outer_oid" | tr '[:upper:]' '[:lower:]')"
+      remote_outer_lc="$(printf '%s' "$remote_tag_outer_oid" | tr '[:upper:]' '[:lower:]')"
+      if [[ "$fetched_outer_lc" != "$remote_outer_lc" ]]; then
+        echo "错误（${stage}）：拉取到的远端标签 ${tag_name} FETCH_HEAD (${fetched_outer_oid}) 与 ls-remote 外层对象 (${remote_tag_outer_oid}) 不一致（可能发生并发改写），已中止发布！" >&2
+        exit 1
+      fi
+      if ! VERIFIED_REMOTE_TAG_COMMIT="$(verify_tag_object_peel_depth "$stage" "远端标签 ${tag_name} " "$fetched_outer_oid" "$expected_commit")"; then
+        exit 1
+      fi
     fi
   fi
 
@@ -1852,6 +2090,101 @@ inspect_github_release() {
     if [[ "$VERIFIED_LOCAL_TAG_EXISTS" != "true" || "$VERIFIED_LOCAL_TAG_COMMIT" != "$expected_commit" || "$VERIFIED_REMOTE_TAG_EXISTS" != "true" || "$VERIFIED_REMOTE_TAG_COMMIT" != "$expected_commit" ]]; then
       echo "错误（${stage}）：即使指定了 --replace-assets，也必须确保本地与远端标签 ${tag_name} 均存在且指向当前 HEAD (${expected_commit})。" >&2
       exit 1
+    fi
+  fi
+}
+
+resolve_release_publish_lock_path() {
+  local tag_name="$1"
+  local safe_tag="${tag_name//\//_}"
+
+  if [[ -n "${PURESTREAM_RELEASE_LOCK_DIR:-}" ]]; then
+    local lock_parent="${PURESTREAM_RELEASE_LOCK_DIR%/}"
+    [[ -z "$lock_parent" ]] && lock_parent="/"
+    if ! mkdir -p "$lock_parent" 2>/dev/null; then
+      echo "错误：无法创建发布互斥锁目录 (${lock_parent})，请检查 PURESTREAM_RELEASE_LOCK_DIR 权限！" >&2
+      return 1
+    fi
+    local lock_parent_abs=""
+    if ! lock_parent_abs="$(cd "$lock_parent" 2>/dev/null && pwd -P)"; then
+      echo "错误：无法解析发布互斥锁目录绝对路径 (${lock_parent})！" >&2
+      return 1
+    fi
+    printf '%s/%s.lock\n' "$lock_parent_abs" "$safe_tag"
+    return 0
+  fi
+
+  local origin_url="${PINNED_ORIGIN_PUSH_URL:-${PINNED_ORIGIN_FETCH_URL:-}}"
+  if [[ -z "$origin_url" ]]; then
+    origin_url="$(git remote get-url --push origin 2>/dev/null || git remote get-url origin 2>/dev/null || true)"
+  fi
+  local candidate_dir=""
+  if [[ "$origin_url" == file://* ]]; then
+    candidate_dir="${origin_url#file://}"
+  elif [[ -n "$origin_url" && ! "$origin_url" =~ ^[a-zA-Z][a-zA-Z0-9+.-]*:// && "$origin_url" != *:* ]]; then
+    candidate_dir="$origin_url"
+  fi
+  if [[ -n "$candidate_dir" && -d "$candidate_dir" ]]; then
+    local origin_abs_dir=""
+    if origin_abs_dir="$(cd "$candidate_dir" 2>/dev/null && pwd -P)"; then
+      if [[ -d "${origin_abs_dir}/.git" ]]; then
+        printf '%s/.git/.purestream-release-lock-%s\n' "$origin_abs_dir" "$safe_tag"
+      else
+        printf '%s/.purestream-release-lock-%s\n' "$origin_abs_dir" "$safe_tag"
+      fi
+      return 0
+    fi
+  fi
+
+  local common_dir=""
+  common_dir="$(git rev-parse --git-common-dir 2>/dev/null || true)"
+  if [[ -z "$common_dir" ]]; then
+    echo "错误：无法确定 Git 公共目录以创建发布互斥锁！" >&2
+    return 1
+  fi
+  local common_abs_dir=""
+  if ! common_abs_dir="$(cd "$common_dir" 2>/dev/null && pwd -P)"; then
+    echo "错误：无法解析 Git 公共目录绝对路径 (${common_dir})！" >&2
+    return 1
+  fi
+  printf '%s/purestream-release-lock-%s\n' "$common_abs_dir" "$safe_tag"
+  return 0
+}
+
+acquire_release_publish_lock() {
+  local tag_name="$1"
+  local lock_path=""
+  if ! lock_path="$(resolve_release_publish_lock_path "$tag_name")"; then
+    exit 1
+  fi
+  if mkdir "$lock_path" 2>/dev/null; then
+    RELEASE_LOCK_PATH="$lock_path"
+    RELEASE_LOCK_ACQUIRED=true
+    local lock_host=""
+    lock_host="$(hostname 2>/dev/null || echo "unknown")"
+    printf 'pid=%s\nhost=%s\ntag=%s\n' "$$" "$lock_host" "$tag_name" > "${lock_path}/owner" 2>/dev/null || true
+    echo "==> 已获取发布互斥锁：${lock_path}"
+  else
+    if [[ -e "$lock_path" ]]; then
+      echo "错误：检测到并发发布锁已占用 (${lock_path})，请等待另一发布任务完成后重试！" >&2
+      if [[ -f "${lock_path}/owner" ]]; then
+        local owner_info=""
+        owner_info="$(tr '\n' ' ' < "${lock_path}/owner" 2>/dev/null | sed 's/[[:space:]]*$//' || true)"
+        [[ -n "$owner_info" ]] && echo "锁持有者信息：${owner_info}" >&2
+      fi
+    else
+      echo "错误：无法创建发布互斥锁 (${lock_path})，请检查目录权限！" >&2
+    fi
+    exit 1
+  fi
+}
+
+release_publish_lock() {
+  if [[ "${RELEASE_LOCK_ACQUIRED:-false}" == "true" && -n "${RELEASE_LOCK_PATH:-}" ]]; then
+    RELEASE_LOCK_ACQUIRED=false
+    if [[ -d "$RELEASE_LOCK_PATH" ]]; then
+      rm -f "${RELEASE_LOCK_PATH}/owner" 2>/dev/null || true
+      rmdir "$RELEASE_LOCK_PATH" 2>/dev/null || true
     fi
   fi
 }
@@ -2145,10 +2478,33 @@ case "$CMD" in
 
     BUILD_COMMIT="$(git rev-parse HEAD)"
 
+    RELEASE_LOCK_PATH=""
+    RELEASE_LOCK_ACQUIRED=false
+    RELEASE_STAGE_DIR=""
+    TEMP_NOTES=""
+    cleanup_release_stage() {
+      release_publish_lock
+      if [[ -n "${TEMP_NOTES:-}" && -f "${TEMP_NOTES}" ]]; then
+        rm -f "${TEMP_NOTES}" || true
+      fi
+      if [[ -n "${RELEASE_STAGE_DIR:-}" && -d "${RELEASE_STAGE_DIR}" ]]; then
+        chmod -R u+w "${RELEASE_STAGE_DIR}" 2>/dev/null || true
+        rm -rf "${RELEASE_STAGE_DIR}" || true
+      fi
+    }
+    trap cleanup_release_stage EXIT
+    trap 'cleanup_release_stage; exit 130' INT
+    trap 'cleanup_release_stage; exit 143' TERM
+
+    # 在任何远端查询、构建或修改之前先获取针对该标签的独占发布互斥锁
+    acquire_release_publish_lock "$TAG_NAME"
+
     VERIFIED_LOCAL_TAG_EXISTS=false
     VERIFIED_LOCAL_TAG_COMMIT=""
+    VERIFIED_LOCAL_TAG_OUTER_OID=""
     VERIFIED_REMOTE_TAG_EXISTS=false
     VERIFIED_REMOTE_TAG_COMMIT=""
+    VERIFIED_REMOTE_TAG_OUTER_OID=""
     RELEASE_EXISTS=false
     GH_VIEW_OUTPUT=""
 
@@ -2160,17 +2516,6 @@ case "$CMD" in
     RELEASE_BUILD_DIR="${RELEASE_STAGE_DIR}/gradle-build"
     mkdir -p "$RELEASE_BUILD_DIR"
     chmod 700 "$RELEASE_BUILD_DIR"
-    TEMP_NOTES=""
-    cleanup_release_temp() {
-      if [[ -n "${TEMP_NOTES:-}" && -f "${TEMP_NOTES}" ]]; then
-        rm -f "${TEMP_NOTES}" || true
-      fi
-      if [[ -n "${RELEASE_STAGE_DIR:-}" && -d "${RELEASE_STAGE_DIR}" ]]; then
-        chmod -R u+w "${RELEASE_STAGE_DIR}" 2>/dev/null || true
-        rm -rf "${RELEASE_STAGE_DIR}" || true
-      fi
-    }
-    trap cleanup_release_temp EXIT
 
     RELEASE_GRADLE_ARGS=("${GRADLE_VER_ARGS[@]}" "-PpureStreamBuildDir=${RELEASE_BUILD_DIR}")
     if [[ "$SKIP_TESTS" == "true" ]]; then
@@ -2189,10 +2534,15 @@ case "$CMD" in
     # ---- 推送前 TOCTOU 复检（防止构建期间 HEAD、工作区或远端 origin 标签发生漂移）----
     verify_release_tag_integrity "推送前复检" "$TAG_NAME" "$BUILD_COMMIT" "$RELEASE_EXISTS"
 
-    # 确保本地与远端存在对应 Git 标签（已指向 BUILD_COMMIT 时跳过重复创建/推送，并兼容 detached HEAD）
+    # 确保本地与远端存在对应 Git 标签（若仅远端已存在且已通过深度<=5校验，则同步同一外层对象至本地；已指向 BUILD_COMMIT 时跳过重复推送，并兼容 detached HEAD）
     if [[ "$VERIFIED_LOCAL_TAG_EXISTS" != "true" ]]; then
-      echo "==> 创建本地 Git 标签 ${TAG_NAME} -> ${BUILD_COMMIT}"
-      git tag -a "$TAG_NAME" -m "PureStream ${TAG_NAME}" "$BUILD_COMMIT"
+      if [[ "$VERIFIED_REMOTE_TAG_EXISTS" == "true" && -n "$VERIFIED_REMOTE_TAG_OUTER_OID" ]]; then
+        echo "==> 同步已校验的远端标签 ${TAG_NAME} (${VERIFIED_REMOTE_TAG_OUTER_OID}) 至本地"
+        git update-ref "refs/tags/${TAG_NAME}" "$VERIFIED_REMOTE_TAG_OUTER_OID"
+      else
+        echo "==> 创建本地 Git 标签 ${TAG_NAME} -> ${BUILD_COMMIT}"
+        git tag -a "$TAG_NAME" -m "PureStream ${TAG_NAME}" "$BUILD_COMMIT"
+      fi
     fi
     if git symbolic-ref -q HEAD >/dev/null 2>&1; then
       echo "==> 推送当前分支 HEAD 至 origin（远端 GitHub CI 已关闭，不会触发云端构建）"
@@ -3206,22 +3556,53 @@ case "$CMD" in
         exit 1
       fi
 
-      cleanup_unpublished_draft_release() {
+      report_failed_draft_release_for_manual_check() {
         local reason="$1"
-        echo "==> ${reason}：正在尝试自动清理未发布的草稿 Release (releaseId=${CREATED_RELEASE_DB_ID})..." >&2
-        local del_draft_out=""
-        if del_draft_out="$(run_gh api -X DELETE --hostname "$CREATE_GH_HOST" \
-            "repos/${CREATE_GH_OWNER_REPO}/releases/${CREATED_RELEASE_DB_ID}" 2>&1)"; then
-          echo "==> 已自动清理未发布的草稿 Release (releaseId=${CREATED_RELEASE_DB_ID})，未对外暴露任何半成品 Release。" >&2
+        echo "==> ${reason}：GitHub REST DELETE 接口不支持 If-Draft 原子前置条件，禁止自动删除远端 Release；正在执行只读状态核查 (releaseId=${CREATED_RELEASE_DB_ID}, nodeId=${CREATED_RELEASE_NODE_ID})..." >&2
+        local inspect_resp=""
+        local inspect_err_log="${RELEASE_STAGE_DIR}/inspect_failed_draft_err.log"
+        : > "$inspect_err_log"
+        if inspect_resp="$(run_gh api --hostname "$CREATE_GH_HOST" \
+            -H "Accept: application/vnd.github+json" \
+            "repos/${CREATE_GH_OWNER_REPO}/releases/${CREATED_RELEASE_DB_ID}" 2>"$inspect_err_log")"; then
+          rm -f "$inspect_err_log"
+          local live_db_id live_node_id live_is_draft live_tag_name live_url
+          live_db_id="$(parse_created_release_json "databaseId" "$inspect_resp" 2>/dev/null || true)"
+          live_node_id="$(parse_created_release_json "nodeId" "$inspect_resp" 2>/dev/null || true)"
+          live_is_draft="$(parse_created_release_json "isDraft" "$inspect_resp" 2>/dev/null || echo "unknown")"
+          live_tag_name="$(parse_created_release_json "tagName" "$inspect_resp" 2>/dev/null || true)"
+          live_url="$(parse_created_release_json "releaseUrl" "$inspect_resp" 2>/dev/null || true)"
+
+          if [[ "$live_db_id" != "$CREATED_RELEASE_DB_ID" || "$live_node_id" != "$CREATED_RELEASE_NODE_ID" ]]; then
+            echo "警告：只读核查发现远端 Release 对象身份与本次草稿不一致（expected: databaseId=${CREATED_RELEASE_DB_ID}, nodeId=${CREATED_RELEASE_NODE_ID}; live: databaseId=${live_db_id:-unknown}, nodeId=${live_node_id:-unknown}, tagName=${live_tag_name:-unknown}, draft=${live_is_draft}），已安全保留远端对象且未执行 DELETE！" >&2
+            echo "手动核查命令：gh api --hostname ${CREATE_GH_HOST} repos/${CREATE_GH_OWNER_REPO}/releases/${CREATED_RELEASE_DB_ID}" >&2
+          elif [[ "$live_is_draft" == "false" ]]; then
+            echo "严重警告：检测到 Release 已被并发发布（draft=false），严禁自动删除已发布的 Release！" >&2
+            echo "  databaseId=${live_db_id} | nodeId=${live_node_id} | tagName=${live_tag_name:-unknown} | draft=false | url=${live_url:-unknown}" >&2
+            echo "请立即人工核查该已发布 Release 及其资产完整性（严禁盲目删除）：" >&2
+            echo "  gh api --hostname ${CREATE_GH_HOST} repos/${CREATE_GH_OWNER_REPO}/releases/${CREATED_RELEASE_DB_ID}" >&2
+          elif [[ "$live_is_draft" == "true" ]]; then
+            echo "==> 只读核查确认远端对象仍为私有未发布草稿（draft=true，不对外公开可见），已安全保留草稿且未执行自动 DELETE：" >&2
+            echo "  databaseId=${live_db_id} | nodeId=${live_node_id} | tagName=${live_tag_name:-unknown} | draft=true" >&2
+            echo "如需人工清理该未发布草稿，请在确认其仍为 draft=true 后手动执行：" >&2
+            echo "  gh api -X DELETE --hostname ${CREATE_GH_HOST} repos/${CREATE_GH_OWNER_REPO}/releases/${CREATED_RELEASE_DB_ID}" >&2
+          else
+            echo "警告：只读核查无法确认远端 Release 的草稿状态（databaseId=${live_db_id:-unknown}, nodeId=${live_node_id:-unknown}, tagName=${live_tag_name:-unknown}, draft=${live_is_draft}），已安全保留远端对象且未执行 DELETE！" >&2
+            echo "手动核查命令：gh api --hostname ${CREATE_GH_HOST} repos/${CREATE_GH_OWNER_REPO}/releases/${CREATED_RELEASE_DB_ID}" >&2
+          fi
         else
-          echo "警告：自动清理草稿 Release (releaseId=${CREATED_RELEASE_DB_ID}) 失败：${del_draft_out}" >&2
-          echo "手动清理草稿 Release 命令：gh api -X DELETE --hostname ${CREATE_GH_HOST} repos/${CREATE_GH_OWNER_REPO}/releases/${CREATED_RELEASE_DB_ID}" >&2
+          local inspect_err_msg=""
+          inspect_err_msg="$(cat "$inspect_err_log" 2>/dev/null || true)"
+          rm -f "$inspect_err_log"
+          echo "警告：只读核查远端 Release 状态失败（databaseId=${CREATED_RELEASE_DB_ID}, nodeId=${CREATED_RELEASE_NODE_ID}）：${inspect_err_msg} ${inspect_resp}" >&2
+          echo "已安全保留远端对象且未执行自动 DELETE，请手动核查：" >&2
+          echo "  gh api --hostname ${CREATE_GH_HOST} repos/${CREATE_GH_OWNER_REPO}/releases/${CREATED_RELEASE_DB_ID}" >&2
         fi
       }
 
       if [[ "$CREATED_RELEASE_TAG_NAME" != "$TAG_NAME" ]]; then
         echo "错误：创建的草稿 Release (releaseId=${CREATED_RELEASE_DB_ID}) 标签 (${CREATED_RELEASE_TAG_NAME:-missing}) 与目标标签 (${TAG_NAME}) 不一致，已中止上传！" >&2
-        cleanup_unpublished_draft_release "草稿 Release 标签校验失败"
+        report_failed_draft_release_for_manual_check "草稿 Release 标签校验失败"
         exit 1
       fi
       if [[ "$CREATED_RELEASE_TARGET_COMMITISH" =~ ^[0-9a-fA-F]{40}$ ]]; then
@@ -3229,21 +3610,21 @@ case "$CMD" in
         BUILD_COMMIT_LC="$(printf '%s' "$BUILD_COMMIT" | tr '[:upper:]' '[:lower:]')"
         if [[ "$CREATED_TC_LC" != "$BUILD_COMMIT_LC" ]]; then
           echo "错误：创建的草稿 Release ${TAG_NAME} (releaseId=${CREATED_RELEASE_DB_ID}) target_commitish (${CREATED_RELEASE_TARGET_COMMITISH}) 与构建锁定提交 (${BUILD_COMMIT}) 不一致！" >&2
-          cleanup_unpublished_draft_release "草稿 Release target_commitish 校验失败"
+          report_failed_draft_release_for_manual_check "草稿 Release target_commitish 校验失败"
           exit 1
         fi
       fi
       if [[ -z "$CREATED_RELEASE_RAW_UPLOAD_URL" ]]; then
         echo "错误：创建的草稿 Release ${TAG_NAME} (releaseId=${CREATED_RELEASE_DB_ID}) 响应缺少 upload_url，无法按 Release ID 绑定上传资产！" >&2
-        cleanup_unpublished_draft_release "草稿 Release 缺少 upload_url"
+        report_failed_draft_release_for_manual_check "草稿 Release 缺少 upload_url"
         exit 1
       fi
       if ! validate_release_api_url_if_present "$CREATED_RELEASE_API_URL" "$CREATE_GH_HOST" "$CREATE_GH_OWNER_REPO" "$CREATED_RELEASE_DB_ID"; then
-        cleanup_unpublished_draft_release "草稿 Release apiUrl 校验失败"
+        report_failed_draft_release_for_manual_check "草稿 Release apiUrl 校验失败"
         exit 1
       fi
       if ! CREATED_UPLOAD_BASE_URL="$(resolve_and_validate_upload_base_url "$CREATED_RELEASE_RAW_UPLOAD_URL" "$CREATE_GH_HOST" "$CREATE_GH_OWNER_REPO" "$CREATED_RELEASE_DB_ID")"; then
-        cleanup_unpublished_draft_release "草稿 Release uploadUrl 校验失败"
+        report_failed_draft_release_for_manual_check "草稿 Release uploadUrl 校验失败"
         exit 1
       fi
 
@@ -3265,18 +3646,18 @@ case "$CMD" in
           --input "$STAGED_APK" \
           "${CREATED_UPLOAD_BASE_URL}?name=${ENCODED_APK_NAME}" 2>"$CREATE_UPLOAD_ERR_LOG")"; then
         echo "错误：向草稿 Release ID ${CREATED_RELEASE_DB_ID} 上传 ${OUT_APK_NAME} 失败：$(cat "$CREATE_UPLOAD_ERR_LOG" 2>/dev/null || true) ${APK_UPLOAD_RESP}" >&2
-        cleanup_unpublished_draft_release "草稿 APK 上传失败"
+        report_failed_draft_release_for_manual_check "草稿 APK 上传失败"
         exit 1
       fi
       CREATED_APK_ASSET_DB_ID="$(parse_uploaded_asset_id "$APK_UPLOAD_RESP" 2>/dev/null || true)"
       if [[ ! "$CREATED_APK_ASSET_DB_ID" =~ ^[0-9]+$ ]]; then
         echo "错误：向草稿 Release ID ${CREATED_RELEASE_DB_ID} 上传 ${OUT_APK_NAME} 后未能解析新建资产数字 ID！" >&2
-        cleanup_unpublished_draft_release "草稿 APK 资产 ID 解析失败"
+        report_failed_draft_release_for_manual_check "草稿 APK 资产 ID 解析失败"
         exit 1
       fi
       if ! CREATED_APK_ASSET_NODE_ID="$(resolve_uploaded_asset_node_id "$CREATE_GH_HOST" "$CREATE_GH_OWNER_REPO" "$OUT_APK_NAME" "$CREATED_APK_ASSET_DB_ID" "$APK_UPLOAD_RESP")"; then
         echo "错误：向草稿 Release ID ${CREATED_RELEASE_DB_ID} 上传 ${OUT_APK_NAME} (assetId=${CREATED_APK_ASSET_DB_ID}) 后未能解析或回查到资产 node_id，已中止发布！" >&2
-        cleanup_unpublished_draft_release "草稿 APK 资产 node_id 绑定失败"
+        report_failed_draft_release_for_manual_check "草稿 APK 资产 node_id 绑定失败"
         exit 1
       fi
       echo "==> 已上传草稿资产 ${OUT_APK_NAME} (assetId=${CREATED_APK_ASSET_DB_ID}, nodeId=${CREATED_APK_ASSET_NODE_ID})"
@@ -3289,26 +3670,30 @@ case "$CMD" in
           --input "$STAGED_SHA" \
           "${CREATED_UPLOAD_BASE_URL}?name=${ENCODED_SHA_NAME}" 2>"$CREATE_UPLOAD_ERR_LOG")"; then
         echo "错误：向草稿 Release ID ${CREATED_RELEASE_DB_ID} 上传 ${OUT_SHA_NAME} 失败（已上传草稿 APK assetId=${CREATED_APK_ASSET_DB_ID}）：$(cat "$CREATE_UPLOAD_ERR_LOG" 2>/dev/null || true) ${SHA_UPLOAD_RESP}" >&2
-        cleanup_unpublished_draft_release "草稿 SHA-256 上传失败"
+        report_failed_draft_release_for_manual_check "草稿 SHA-256 上传失败"
         exit 1
       fi
       CREATED_SHA_ASSET_DB_ID="$(parse_uploaded_asset_id "$SHA_UPLOAD_RESP" 2>/dev/null || true)"
       if [[ ! "$CREATED_SHA_ASSET_DB_ID" =~ ^[0-9]+$ ]]; then
         echo "错误：向草稿 Release ID ${CREATED_RELEASE_DB_ID} 上传 ${OUT_SHA_NAME} 后未能解析新建资产数字 ID！" >&2
-        cleanup_unpublished_draft_release "草稿 SHA-256 资产 ID 解析失败"
+        report_failed_draft_release_for_manual_check "草稿 SHA-256 资产 ID 解析失败"
         exit 1
       fi
       if ! CREATED_SHA_ASSET_NODE_ID="$(resolve_uploaded_asset_node_id "$CREATE_GH_HOST" "$CREATE_GH_OWNER_REPO" "$OUT_SHA_NAME" "$CREATED_SHA_ASSET_DB_ID" "$SHA_UPLOAD_RESP")"; then
         echo "错误：向草稿 Release ID ${CREATED_RELEASE_DB_ID} 上传 ${OUT_SHA_NAME} (assetId=${CREATED_SHA_ASSET_DB_ID}) 后未能解析或回查到资产 node_id，已中止发布！" >&2
-        cleanup_unpublished_draft_release "草稿 SHA-256 资产 node_id 绑定失败"
+        report_failed_draft_release_for_manual_check "草稿 SHA-256 资产 node_id 绑定失败"
         exit 1
       fi
       echo "==> 已上传草稿资产 ${OUT_SHA_NAME} (assetId=${CREATED_SHA_ASSET_DB_ID}, nodeId=${CREATED_SHA_ASSET_NODE_ID})"
 
-      # ---- 发布前草稿资产核验（按精确 Release DB ID 查验 draft==true、双资产 ID/node_id 与密码学 SHA-256）----
-      DRAFT_STILL_OWNED_AND_UNPUBLISHED=false
+      # ---- 发布前草稿核验（严格先查本地/远端标签，再紧贴 PATCH {"draft":false} 执行最终草稿 GET 资产核验）----
       verify_draft_release_before_publish() {
         local draft_get_err_log="${RELEASE_STAGE_DIR}/draft_get_err.log"
+
+        # 1. FIRST 核查本地与远端标签完整性（严禁在最终草稿 GET 与 PATCH {"draft":false} 之间插入 git ls-remote！）
+        if ! ( verify_release_tag_integrity "发布草稿 Release 前标签核查" "$TAG_NAME" "$BUILD_COMMIT" "true" ); then
+          return 1
+        fi
 
         query_and_check_draft_once() {
           local phase_label="$1"
@@ -3321,7 +3706,6 @@ case "$CMD" in
           if ! draft_resp="$(run_gh api --hostname "$CREATE_GH_HOST" \
               -H "Accept: application/vnd.github+json" \
               "repos/${CREATE_GH_OWNER_REPO}/releases/${CREATED_RELEASE_DB_ID}" 2>"$draft_get_err_log")"; then
-            DRAFT_STILL_OWNED_AND_UNPUBLISHED=false
             local err_msg=""
             err_msg="$(cat "$draft_get_err_log" 2>/dev/null || true)"
             rm -f "$draft_get_err_log"
@@ -3329,16 +3713,6 @@ case "$CMD" in
             return 1
           fi
           rm -f "$draft_get_err_log"
-
-          local cur_id cur_nid cur_draft
-          cur_id="$(parse_created_release_json "databaseId" "$draft_resp" 2>/dev/null || true)"
-          cur_nid="$(parse_created_release_json "nodeId" "$draft_resp" 2>/dev/null || true)"
-          cur_draft="$(parse_created_release_json "isDraft" "$draft_resp" 2>/dev/null || echo "unknown")"
-          if [[ "$cur_id" == "$CREATED_RELEASE_DB_ID" && "$cur_nid" == "$CREATED_RELEASE_NODE_ID" && "$cur_draft" == "true" ]]; then
-            DRAFT_STILL_OWNED_AND_UNPUBLISHED=true
-          else
-            DRAFT_STILL_OWNED_AND_UNPUBLISHED=false
-          fi
 
           local parsed=""
           if ! parsed="$(verify_draft_release_rest_json \
@@ -3400,6 +3774,7 @@ case "$CMD" in
           return 0
         }
 
+        # 2. THEN 执行草稿 Release 资产 GET 核查
         local draft_summary=""
         if ! query_and_check_draft_once "发布前草稿核验" "false" "false" draft_summary; then
           return 1
@@ -3418,6 +3793,10 @@ case "$CMD" in
             download_and_verify_draft_asset_by_id "$OUT_SHA_NAME" "$CREATED_SHA_ASSET_DB_ID" "$EXPECTED_NEW_SHA_SHA256" || return 1
             sha_dl_done="true"
           fi
+          # 下载复核后先复查标签，再执行紧贴 PATCH 的最终草稿 GET 复核
+          if ! ( verify_release_tag_integrity "发布草稿 Release 前标签核查" "$TAG_NAME" "$BUILD_COMMIT" "true" ); then
+            return 1
+          fi
           local post_dl_draft_summary=""
           if ! query_and_check_draft_once "发布前草稿复核" "$apk_dl_done" "$sha_dl_done" post_dl_draft_summary; then
             return 1
@@ -3429,26 +3808,20 @@ case "$CMD" in
           echo "警告（发布前草稿核验）：草稿资产核验结果不完整（apk=${draft_apk_st:-missing}, sha=${draft_sha_st:-missing}）！" >&2
           return 1
         fi
-        if ! ( verify_release_tag_integrity "发布草稿 Release 前标签核查" "$TAG_NAME" "$BUILD_COMMIT" "true" ); then
-          return 1
-        fi
         return 0
       }
 
-      echo "==> 正在按 Release ID (${CREATED_RELEASE_DB_ID}) 执行发布前草稿资产完整性核验..."
+      PUBLISH_PAYLOAD_FILE="${RELEASE_STAGE_DIR}/publish_release_payload.json"
+      printf '{"draft":false}\n' > "$PUBLISH_PAYLOAD_FILE"
+
+      echo "==> 正在按 Release ID (${CREATED_RELEASE_DB_ID}) 执行发布前标签与草稿资产完整性核验..."
       if ! verify_draft_release_before_publish; then
         echo "错误：发布前草稿 Release ${TAG_NAME} (releaseId=${CREATED_RELEASE_DB_ID}) 核验未通过，已在公开前中止发布！" >&2
-        if [[ "$DRAFT_STILL_OWNED_AND_UNPUBLISHED" == "true" ]]; then
-          cleanup_unpublished_draft_release "发布前草稿核验失败"
-        else
-          echo "手动清理 Release 命令：gh api -X DELETE --hostname ${CREATE_GH_HOST} repos/${CREATE_GH_OWNER_REPO}/releases/${CREATED_RELEASE_DB_ID}" >&2
-        fi
+        report_failed_draft_release_for_manual_check "发布前草稿核验失败"
         exit 1
       fi
 
-      # ---- 发布精确绑定的草稿 Release（PATCH {"draft": false}）----
-      PUBLISH_PAYLOAD_FILE="${RELEASE_STAGE_DIR}/publish_release_payload.json"
-      printf '{"draft":false}\n' > "$PUBLISH_PAYLOAD_FILE"
+      # ---- 紧贴最终草稿 GET 之后立即发布精确绑定的草稿 Release（PATCH {"draft": false}）----
       echo "==> 草稿资产核验通过，正在发布 Release ${TAG_NAME} (releaseId=${CREATED_RELEASE_DB_ID}, nodeId=${CREATED_RELEASE_NODE_ID})..."
       PUBLISH_RELEASE_RESP=""
       PUBLISH_ERR_LOG="${RELEASE_STAGE_DIR}/publish_release_err.log"
@@ -3458,7 +3831,7 @@ case "$CMD" in
           "repos/${CREATE_GH_OWNER_REPO}/releases/${CREATED_RELEASE_DB_ID}" \
           --input "$PUBLISH_PAYLOAD_FILE" 2>"$PUBLISH_ERR_LOG")"; then
         echo "错误：发布草稿 Release ${TAG_NAME} (releaseId=${CREATED_RELEASE_DB_ID}) 失败：$(cat "$PUBLISH_ERR_LOG" 2>/dev/null || true) ${PUBLISH_RELEASE_RESP}" >&2
-        echo "手动核查/清理 Release 命令：gh api -X DELETE --hostname ${CREATE_GH_HOST} repos/${CREATE_GH_OWNER_REPO}/releases/${CREATED_RELEASE_DB_ID}" >&2
+        report_failed_draft_release_for_manual_check "发布草稿 Release (PATCH) 失败"
         exit 1
       fi
 
@@ -3482,6 +3855,22 @@ case "$CMD" in
       fi
       if [[ -z "${PUBLISHED_RELEASE_HTML_URL// /}" ]] || [[ "$PUBLISHED_RELEASE_HTML_URL" =~ [[:space:]] ]]; then
         echo "错误：发布 Release ${TAG_NAME} (releaseId=${CREATED_RELEASE_DB_ID}) 未获取到有效 Release URL！" >&2
+        exit 1
+      fi
+      if ! verify_published_release_patch_assets_if_present \
+          "$PUBLISH_RELEASE_RESP" \
+          "发布草稿 Release 响应核验" \
+          "$TAG_NAME" \
+          "$CREATED_RELEASE_DB_ID" \
+          "$OUT_APK_NAME" \
+          "$CREATED_APK_ASSET_DB_ID" \
+          "$CREATED_APK_ASSET_NODE_ID" \
+          "$EXPECTED_NEW_APK_SHA256" \
+          "$OUT_SHA_NAME" \
+          "$CREATED_SHA_ASSET_DB_ID" \
+          "$CREATED_SHA_ASSET_NODE_ID" \
+          "$EXPECTED_NEW_SHA_SHA256"; then
+        echo "错误：发布 Release ${TAG_NAME} (releaseId=${CREATED_RELEASE_DB_ID}) 的 PATCH 响应中已绑定资产校验失败，请人工核查远端 Release 状态！" >&2
         exit 1
       fi
 

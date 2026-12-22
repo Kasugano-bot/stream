@@ -702,11 +702,13 @@ class LocalCiScriptTest {
                   if [[ "${'$'}method" == "PATCH" && "${'$'}endpoint" =~ ^repos/([^/]+/[^/]+)/releases/([0-9]+)$ ]]; then
                     patch_repo="${'$'}{BASH_REMATCH[1]}"
                     req_rel_id="${'$'}{BASH_REMATCH[2]}"
+                    live_tag="$(stub_current_release_tag)"
+                    active_state_file="$(stub_active_state_file "${'$'}live_tag")"
                     if [[ -n "${'$'}input_file" && -f "${'$'}input_file" ]]; then
                       cp -f "${'$'}input_file" "${ghLog.absolutePath}.publish_release_payload.json"
                     fi
                     if [[ -n "${'$'}{STUB_GH_ON_PATCH_SCRIPT:-}" && -x "${'$'}{STUB_GH_ON_PATCH_SCRIPT}" ]]; then
-                      "${'$'}{STUB_GH_ON_PATCH_SCRIPT}" "${'$'}req_rel_id"
+                      "${'$'}{STUB_GH_ON_PATCH_SCRIPT}" "${'$'}req_rel_id" "${'$'}active_state_file"
                     fi
                     if [[ -n "${'$'}{STUB_GH_FAIL_PATCH_CODE:-}" ]]; then
                       echo "HTTP ${'$'}{STUB_GH_FAIL_PATCH_CODE}: simulated PATCH /releases/${'$'}req_rel_id failure" >&2
@@ -726,15 +728,43 @@ class LocalCiScriptTest {
                       patch_draft="${'$'}{STUB_GH_PATCH_RETURN_DRAFT}"
                     fi
                     stub_write_release_meta "${'$'}rel_id" "${'$'}rel_db_id" "${'$'}patch_draft"
-                    live_tag="$(stub_current_release_tag)"
                     patch_html_url="https://${'$'}api_host/${'$'}patch_repo/releases/tag/${'$'}live_tag"
                     if [[ "${'$'}{STUB_GH_OMIT_PATCH_URL:-false}" == "true" ]]; then
                       patch_html_url=""
                     fi
-                    printf '{"id":%s,"node_id":"%s","draft":%s,"tag_name":"%s","html_url":"%s","url":"https://api.%s/repos/%s/releases/%s","upload_url":"https://uploads.%s/repos/%s/releases/%s/assets{?name,label}"}\n' \
+                    patch_assets_field=""
+                    if [[ "${'$'}{STUB_GH_OMIT_PATCH_ASSETS:-false}" != "true" ]]; then
+                      patch_assets_json="$(python3 -c '
+                import json, os, sys
+
+                state_file, omit_digest = sys.argv[1:3]
+                items = []
+                idx = 1
+                if os.path.isfile(state_file):
+                    with open(state_file, "r", encoding="utf-8") as fh:
+                        for raw in fh:
+                            line = raw.rstrip("\r\n")
+                            if not line:
+                                continue
+                            parts = line.split("|")
+                            aname = parts[0] if len(parts) > 0 else ""
+                            aid = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else (100 + idx)
+                            asize = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else (1000 + idx)
+                            adigest = parts[4] if len(parts) > 4 else ""
+                            idx += 1
+                            entry = {"id": aid, "node_id": f"RA_{aid}", "name": aname, "size": asize}
+                            if adigest and omit_digest != "true":
+                                entry["digest"] = f"sha256:{adigest}"
+                            items.append(entry)
+                print(json.dumps(items))
+                ' "${'$'}active_state_file" "${'$'}{STUB_GH_OMIT_ASSET_DIGEST:-false}")"
+                      patch_assets_field=",\"assets\":${'$'}patch_assets_json"
+                    fi
+                    printf '{"id":%s,"node_id":"%s","draft":%s,"tag_name":"%s","html_url":"%s","url":"https://api.%s/repos/%s/releases/%s","upload_url":"https://uploads.%s/repos/%s/releases/%s/assets{?name,label}"%s}\n' \
                       "${'$'}rel_db_id" "${'$'}rel_id" "${'$'}patch_draft" "${'$'}live_tag" "${'$'}patch_html_url" \
                       "${'$'}api_host" "${'$'}patch_repo" "${'$'}rel_db_id" \
-                      "${'$'}api_host" "${'$'}patch_repo" "${'$'}rel_db_id"
+                      "${'$'}api_host" "${'$'}patch_repo" "${'$'}rel_db_id" \
+                      "${'$'}patch_assets_field"
                     exit 0
                   fi
 
@@ -4325,13 +4355,17 @@ class LocalCiScriptTest {
     }
 
     @Test
-    fun `release fresh create uses draft-first lifecycle cleans up unpublished draft on 2nd upload failure and supports immutable releases`() {
-        // Round 12 Finding #4A — Subcase 1:
-        // 2nd asset upload (.sha256) fails -> draft Release 100 MUST be auto-deleted and NEVER published (no PATCH)!
+    fun `release fresh create uses draft-first lifecycle preserves unpublished draft without unguarded DELETE on failures and supports immutable releases`() {
+        // Round 12/14 Finding #4A + P1-1 — Subcase 1:
+        // 2nd asset upload (.sha256) fails -> NEVER issues unguarded DELETE and NEVER publishes (no PATCH);
+        // performs read-only GET inspect, safely preserves private draft (draft == true), and prints manual delete command!
         run {
             val env = createIsolatedRepo()
             val releaseStateFile = File(env.repoDir.parentFile, "r12_4a_fail_second_state.txt").apply {
                 writeText("missing\n")
+            }
+            val metaFile = File(env.repoDir.parentFile, "r12_4a_fail_second_meta.txt").apply {
+                writeText("REL_100|100|true\n")
             }
             val res = runLocalCiRelease(
                 env,
@@ -4341,6 +4375,7 @@ class LocalCiScriptTest {
                 "--allow-debug-sign",
                 extraEnv = mapOf(
                     "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
+                    "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
                     "STUB_GH_FAIL_SECOND_UPLOAD" to "true"
                 )
             )
@@ -4348,27 +4383,39 @@ class LocalCiScriptTest {
             assertNotEquals("Expected non-zero exit when 2nd asset upload fails during draft creation", 0, res.exitCode)
             assertFalse("Must NEVER print 本机发版完成 when 2nd upload fails:\n${res.output}", res.output.contains("本机发版完成"))
             val ghCalls = env.ghLog.readText()
-            assertTrue(
-                "Expected draft Release cleanup via DELETE repos/test/stream/releases/100:\n$ghCalls",
-                ghCalls.contains("api -X DELETE --hostname github.com repos/test/stream/releases/100")
+            assertFalse(
+                "Draft-create failure path MUST NEVER issue unguarded DELETE /releases/100:\n$ghCalls",
+                ghCalls.contains("api -X DELETE")
             )
             assertFalse(
                 "PATCH publish MUST NEVER run when 2nd asset upload fails:\n$ghCalls",
                 ghCalls.contains("api -X PATCH")
             )
-            assertEquals(
-                "Remote release state MUST be cleaned up (missing) with zero public half-baked release exposed",
-                "missing",
-                releaseStateFile.readText().trim()
+            assertTrue(
+                "Expected read-only GET inspect on failed draft Release 100:\n$ghCalls",
+                ghCalls.contains("api --hostname github.com -H Accept: application/vnd.github+json repos/test/stream/releases/100")
+            )
+            assertEquals("Private unpublished draft MUST remain preserved without DELETE", "exists", releaseStateFile.readText().trim())
+            assertEquals("ZERO public Release may exist (draft MUST stay true)", "REL_100|100|true", metaFile.readText().trim())
+            assertTrue(
+                "Output MUST report databaseId, nodeId, draft=true, and explicit manual DELETE command:\n${res.output}",
+                res.output.contains("databaseId=100") &&
+                    res.output.contains("nodeId=REL_100") &&
+                    res.output.contains("draft=true") &&
+                    res.output.contains("gh api -X DELETE --hostname github.com repos/test/stream/releases/100")
             )
         }
 
-        // Round 12 Finding #4A — Subcase 2:
-        // Pre-publish GET /releases/100 detects tampered draft asset digest -> aborts BEFORE PATCH publish and deletes draft!
+        // Round 12/14 Finding #4A + P1-1 — Subcase 2:
+        // Pre-publish GET /releases/100 detects tampered draft asset digest -> aborts BEFORE PATCH publish,
+        // NEVER issues unguarded DELETE, and preserves private draft (draft == true)!
         run {
             val env = createIsolatedRepo()
             val releaseStateFile = File(env.repoDir.parentFile, "r12_4a_draft_tamper_state.txt").apply {
                 writeText("missing\n")
+            }
+            val metaFile = File(env.repoDir.parentFile, "r12_4a_draft_tamper_meta.txt").apply {
+                writeText("REL_100|100|true\n")
             }
             val tamperDraftAssetHook = File(env.binDir, "tamper_draft_asset_digest.sh").apply {
                 writeText(
@@ -4391,6 +4438,7 @@ class LocalCiScriptTest {
                 "--allow-debug-sign",
                 extraEnv = mapOf(
                     "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
+                    "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
                     "STUB_GH_ON_DRAFT_GET_SCRIPT" to tamperDraftAssetHook.absolutePath
                 )
             )
@@ -4399,11 +4447,16 @@ class LocalCiScriptTest {
             assertFalse("Must NEVER print 本机发版完成 when pre-publish draft verification fails:\n${res.output}", res.output.contains("本机发版完成"))
             val ghCalls = env.ghLog.readText()
             assertFalse("PATCH publish MUST NEVER run when pre-publish draft verification fails:\n$ghCalls", ghCalls.contains("api -X PATCH"))
+            assertFalse("Draft verification failure MUST NEVER issue unguarded DELETE /releases/100:\n$ghCalls", ghCalls.contains("api -X DELETE"))
+            assertEquals("exists", releaseStateFile.readText().trim())
+            assertEquals("ZERO public Release may exist (draft MUST stay true)", "REL_100|100|true", metaFile.readText().trim())
             assertTrue(
-                "Expected unpublished draft to be cleaned up via DELETE repos/test/stream/releases/100:\n$ghCalls",
-                ghCalls.contains("api -X DELETE --hostname github.com repos/test/stream/releases/100")
+                "Output MUST report databaseId, nodeId, draft=true, and explicit manual DELETE command:\n${res.output}",
+                res.output.contains("databaseId=100") &&
+                    res.output.contains("nodeId=REL_100") &&
+                    res.output.contains("draft=true") &&
+                    res.output.contains("gh api -X DELETE --hostname github.com repos/test/stream/releases/100")
             )
-            assertEquals("missing", releaseStateFile.readText().trim())
         }
 
         // Round 12 Finding #4A — Subcase 3:
@@ -4542,12 +4595,16 @@ class LocalCiScriptTest {
             assertTrue("Backup directory MUST be preserved after rollback", File(env.repoDir, "dist/.release-backup").isDirectory)
         }
 
-        // Round 12 Finding #4B — Subcase 4:
-        // On fresh create, upload omits node_id AND backfill ALSO omits node_id -> aborts BEFORE publishing draft and deletes draft!
+        // Round 12/14 Finding #4B + P1-1 — Subcase 4:
+        // On fresh create, upload omits node_id AND backfill ALSO omits node_id -> aborts BEFORE publishing draft,
+        // NEVER issues unguarded DELETE, and preserves private draft (draft == true)!
         run {
             val env = createIsolatedRepo()
             val releaseStateFile = File(env.repoDir.parentFile, "r12_4b_create_missing_nid_state.txt").apply {
                 writeText("missing\n")
+            }
+            val metaFile = File(env.repoDir.parentFile, "r12_4b_create_missing_nid_meta.txt").apply {
+                writeText("REL_100|100|true\n")
             }
             val res = runLocalCiRelease(
                 env,
@@ -4557,6 +4614,7 @@ class LocalCiScriptTest {
                 "--allow-debug-sign",
                 extraEnv = mapOf(
                     "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
+                    "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
                     "STUB_GH_OMIT_UPLOAD_NODE_ID" to "true",
                     "STUB_GH_OMIT_ASSET_META_NODE_ID" to "true"
                 )
@@ -4565,11 +4623,16 @@ class LocalCiScriptTest {
             assertFalse("Must NEVER print 本机发版完成 when node_id backfill fails:\n${res.output}", res.output.contains("本机发版完成"))
             val ghCalls = env.ghLog.readText()
             assertFalse("PATCH publish MUST NEVER run when node_id backfill fails:\n$ghCalls", ghCalls.contains("api -X PATCH"))
+            assertFalse("Fresh create failure MUST NEVER issue unguarded DELETE /releases/100:\n$ghCalls", ghCalls.contains("api -X DELETE"))
+            assertEquals("exists", releaseStateFile.readText().trim())
+            assertEquals("ZERO public Release may exist (draft MUST stay true)", "REL_100|100|true", metaFile.readText().trim())
             assertTrue(
-                "Unpublished draft MUST be deleted via DELETE /releases/100:\n$ghCalls",
-                ghCalls.contains("api -X DELETE --hostname github.com repos/test/stream/releases/100")
+                "Output MUST report databaseId, nodeId, draft=true, and explicit manual DELETE command:\n${res.output}",
+                res.output.contains("databaseId=100") &&
+                    res.output.contains("nodeId=REL_100") &&
+                    res.output.contains("draft=true") &&
+                    res.output.contains("gh api -X DELETE --hostname github.com repos/test/stream/releases/100")
             )
-            assertEquals("missing", releaseStateFile.readText().trim())
         }
     }
 
@@ -4776,6 +4839,14 @@ class LocalCiScriptTest {
             mismatch_nid_err="${'$'}(parse_joint_graphql_verification "${'$'}ok_gql" "jq错节点ID测试" "v1.0.0" "$commitSha" "100" "REL_100" "PureStream-v1.0.0-universal-release.apk" "$apkSha" "RA_999" "false" "PureStream-v1.0.0-universal-release.apk.sha256" "$shaSha" "RA_502" "false" 2>&1 || true)"
             grep -Fq "节点 ID 不匹配" <<<"${'$'}mismatch_nid_err"
 
+            # 8. verify_published_release_patch_assets_if_present via jq: passes with both assets, skips when omitted, rejects when .sha256 is missing
+            patch_ok_json='{"id":100,"node_id":"REL_100","draft":false,"tag_name":"v1.0.0","assets":[{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","digest":"sha256:$apkSha"},{"id":502,"node_id":"RA_502","name":"PureStream-v1.0.0-universal-release.apk.sha256","digest":"sha256:$shaSha"}]}'
+            verify_published_release_patch_assets_if_present "${'$'}patch_ok_json" "jq-PATCH测试" "v1.0.0" "100" "PureStream-v1.0.0-universal-release.apk" "501" "RA_501" "$apkSha" "PureStream-v1.0.0-universal-release.apk.sha256" "502" "RA_502" "$shaSha"
+            verify_published_release_patch_assets_if_present '{"id":100,"node_id":"REL_100","draft":false,"tag_name":"v1.0.0"}' "jq-PATCH缺assets" "v1.0.0" "100" "PureStream-v1.0.0-universal-release.apk" "501" "RA_501" "$apkSha" "PureStream-v1.0.0-universal-release.apk.sha256" "502" "RA_502" "$shaSha"
+            patch_missing_sha='{"id":100,"node_id":"REL_100","draft":false,"tag_name":"v1.0.0","assets":[{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","digest":"sha256:$apkSha"}]}'
+            patch_missing_err="${'$'}(verify_published_release_patch_assets_if_present "${'$'}patch_missing_sha" "jq-PATCH缺sha" "v1.0.0" "100" "PureStream-v1.0.0-universal-release.apk" "501" "RA_501" "$apkSha" "PureStream-v1.0.0-universal-release.apk.sha256" "502" "RA_502" "$shaSha" 2>&1 || true)"
+            grep -Fq "count=0" <<<"${'$'}patch_missing_err"
+
             echo "JQ_FALLBACK_ALL_OK"
         """.trimIndent()
 
@@ -4786,5 +4857,527 @@ class LocalCiScriptTest {
         )
         assertEquals("Expected jq fallback path tests to pass cleanly:\n${res.output}", 0, res.exitCode)
         assertTrue("Expected JQ_FALLBACK_ALL_OK marker:\n${res.output}", res.output.contains("JQ_FALLBACK_ALL_OK"))
+    }
+
+    @Test
+    fun `release lost-response upload with concurrent publish NEVER deletes published Release and reports exact live state`() {
+        // Exact Codex Round 13 Finding #4 P1-1 Repro:
+        // Subcase 1: .sha256 upload succeeds server-side with lost HTTP response; another maintainer
+        // concurrently publishes draft Release 100 (draft=false); local script enters upload-failure
+        // branch -> MUST exit non-zero, MUST NOT issue DELETE against the published Release, and
+        // MUST perform read-only GET inspect reporting databaseId, nodeId, tagName, url, and draft=false!
+        run {
+            val env = createIsolatedRepo()
+            val releaseStateFile = File(env.repoDir.parentFile, "r14_p1_1_state.txt").apply {
+                writeText("missing\n")
+            }
+            val metaFile = File(env.repoDir.parentFile, "r14_p1_1_meta.txt").apply {
+                writeText("REL_100|100|true\n")
+            }
+            val assetsStateFile = File(env.repoDir.parentFile, "r14_p1_1_assets.txt")
+
+            val lostResponseAndConcurrentPublishHook = File(env.binDir, "r14_p1_1_lost_resp_publish.sh").apply {
+                writeText(
+                    """
+                    #!/usr/bin/env bash
+                    set -euo pipefail
+                    # args: <target_rel_id> <asset_name> <input_file>
+                    asset_name="${'$'}2"
+                    input_file="${'$'}3"
+                    fsize="${'$'}(wc -c < "${'$'}input_file" | tr -d ' ')"
+                    if command -v sha256sum >/dev/null 2>&1; then
+                      fsha="${'$'}(sha256sum "${'$'}input_file" | awk '{print tolower(${'$'}1)}')"
+                    else
+                      fsha="${'$'}(shasum -a 256 "${'$'}input_file" | awk '{print tolower(${'$'}1)}')"
+                    fi
+                    # 1. Server-side .sha256 upload actually succeeded before client lost response
+                    printf '%s|502|%s|2026-12-22T00:05:00Z|%s\n' "${'$'}asset_name" "${'$'}fsize" "${'$'}fsha" >> "${assetsStateFile.absolutePath}"
+                    # 2. Another maintainer concurrently publishes the draft (draft=false)
+                    printf 'REL_100|100|false\n' > "${metaFile.absolutePath}"
+                    """.trimIndent()
+                )
+                setExecutable(true)
+            }
+
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "missing",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                extraEnv = mapOf(
+                    "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
+                    "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_FAIL_SECOND_UPLOAD" to "true",
+                    "STUB_GH_ON_UPLOAD_FAIL_SCRIPT" to lostResponseAndConcurrentPublishHook.absolutePath
+                )
+            )
+
+            assertNotEquals("Expected non-zero exit on lost-response .sha256 upload", 0, res.exitCode)
+            assertFalse("Must NEVER print 本机发版完成 on lost-response upload:\n${res.output}", res.output.contains("本机发版完成"))
+            val ghCalls = env.ghLog.readText()
+            assertFalse(
+                "CRITICAL P1-1: MUST NEVER issue DELETE against concurrently published Release 100:\n$ghCalls",
+                ghCalls.contains("api -X DELETE")
+            )
+            assertFalse("PATCH must NOT run from local failure path:\n$ghCalls", ghCalls.contains("api -X PATCH"))
+            assertTrue(
+                "Expected read-only GET repos/test/stream/releases/100 to inspect live draft state:\n$ghCalls",
+                ghCalls.contains("api --hostname github.com -H Accept: application/vnd.github+json repos/test/stream/releases/100")
+            )
+            assertEquals("Published Release MUST remain intact (exists)", "exists", releaseStateFile.readText().trim())
+            assertEquals("Published Release meta MUST remain draft=false", "REL_100|100|false", metaFile.readText().trim())
+            assertTrue(
+                "Output MUST loudly warn about concurrent publish with databaseId, nodeId, tagName, url, and draft=false:\n${res.output}",
+                res.output.contains("已被并发发布") &&
+                    res.output.contains("databaseId=100") &&
+                    res.output.contains("nodeId=REL_100") &&
+                    res.output.contains("tagName=v1.0.0") &&
+                    res.output.contains("draft=false") &&
+                    res.output.contains("https://github.com/test/stream/releases/tag/v1.0.0")
+            )
+        }
+
+        // Subcase 2: Read-only GET inspect itself fails (HTTP 503) during upload-failure handling ->
+        // MUST still NEVER issue DELETE and MUST report databaseId, nodeId, and manual inspect command!
+        run {
+            val env = createIsolatedRepo()
+            val releaseStateFile = File(env.repoDir.parentFile, "r14_p1_1_getfail_state.txt").apply {
+                writeText("missing\n")
+            }
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "missing",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                extraEnv = mapOf(
+                    "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
+                    "STUB_GH_FAIL_SECOND_UPLOAD" to "true",
+                    "STUB_GH_FAIL_DRAFT_GET_CODE" to "503"
+                )
+            )
+            assertNotEquals("Expected non-zero exit when upload and inspect GET both fail", 0, res.exitCode)
+            val ghCalls = env.ghLog.readText()
+            assertFalse("MUST NEVER issue DELETE when read-only GET fails:\n$ghCalls", ghCalls.contains("api -X DELETE"))
+            assertEquals("Remote object MUST be preserved intact", "exists", releaseStateFile.readText().trim())
+            assertTrue(
+                "Output MUST preserve remote object and report databaseId, nodeId, and manual inspect command:\n${res.output}",
+                res.output.contains("databaseId=100") &&
+                    res.output.contains("nodeId=REL_100") &&
+                    res.output.contains("gh api --hostname github.com repos/test/stream/releases/100")
+            )
+        }
+    }
+
+    @Test
+    fun `release runs pre-publish tag check BEFORE final draft GET catches deletion during ls-remote and validates PATCH assets`() {
+        val realGit = runExec(tempFolder.root, listOf("which", "git")).output.trim().ifBlank { "/usr/bin/git" }
+
+        // Exact Codex Round 13 Finding #4 P1-2 Repro — Subcase 1:
+        // During pre-publish `git ls-remote` (after both APK & .sha256 uploads), a concurrent actor
+        // deletes .sha256 from draft Release 100. Because pre-publish `verify_release_tag_integrity`
+        // runs BEFORE the final draft `GET /releases/100`, the immediately following final draft `GET`
+        // catches the missing .sha256 and `PATCH {"draft":false}` is NEVER sent!
+        run {
+            val env = createIsolatedRepo()
+            val releaseStateFile = File(env.repoDir.parentFile, "r14_p1_2_del_sha_state.txt").apply {
+                writeText("missing\n")
+            }
+            val metaFile = File(env.repoDir.parentFile, "r14_p1_2_del_sha_meta.txt").apply {
+                writeText("REL_100|100|true\n")
+            }
+            val assetsStateFile = File(env.repoDir.parentFile, "r14_p1_2_del_sha_assets.txt")
+            val hookFiredMarker = File(env.repoDir.parentFile, "r14_p1_2_ls_remote_fired.marker")
+            val draftGetSeenBeforeLsRemoteMarker = File(env.repoDir.parentFile, "r14_p1_2_get_seen_before_ls_remote.marker")
+
+            val gitWrapDir = tempFolder.newFolder("r14_p1_2_git_wrap_${System.nanoTime()}")
+            File(gitWrapDir, "git").apply {
+                writeText(
+                    """
+                    #!/usr/bin/env bash
+                    set -euo pipefail
+                    if [[ "${'$'}{1:-}" == "ls-remote" && ! -f "${hookFiredMarker.absolutePath}" && -f "${env.ghLog.absolutePath}" ]] && \
+                       grep -q '/releases/100/assets?name=PureStream-v1.0.0-universal-release.apk.sha256' "${env.ghLog.absolutePath}"; then
+                      touch "${hookFiredMarker.absolutePath}"
+                      if grep -q 'api --hostname github.com -H Accept: application/vnd.github+json repos/test/stream/releases/100' "${env.ghLog.absolutePath}"; then
+                        touch "${draftGetSeenBeforeLsRemoteMarker.absolutePath}"
+                      fi
+                      # Delete .sha256 (asset 502) from draft Release 100 during pre-publish git ls-remote!
+                      awk -F'|' '${'$'}2 != "502"' "${assetsStateFile.absolutePath}" > "${assetsStateFile.absolutePath}.tmp" || true
+                      mv "${assetsStateFile.absolutePath}.tmp" "${assetsStateFile.absolutePath}"
+                    fi
+                    exec "$realGit" "$@"
+                    """.trimIndent()
+                )
+                setExecutable(true)
+            }
+
+            val currentPath = System.getenv("PATH").orEmpty()
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "missing",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                extraEnv = mapOf(
+                    "PATH" to "${gitWrapDir.absolutePath}:${env.binDir.absolutePath}:$currentPath",
+                    "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
+                    "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath
+                )
+            )
+
+            assertTrue("Expected pre-publish git ls-remote hook to have fired after both uploads", hookFiredMarker.isFile)
+            assertFalse(
+                "Pre-publish git ls-remote MUST run BEFORE the final draft GET (not after it!)",
+                draftGetSeenBeforeLsRemoteMarker.isFile
+            )
+            assertNotEquals("Expected non-zero exit when .sha256 was deleted during pre-publish git ls-remote", 0, res.exitCode)
+            assertFalse("Must NEVER print 本机发版完成 when .sha256 disappeared before publish:\n${res.output}", res.output.contains("本机发版完成"))
+            val ghCalls = env.ghLog.readText()
+            assertFalse(
+                "CRITICAL P1-2: PATCH {\"draft\":false} MUST NEVER be sent when .sha256 was deleted during pre-publish git ls-remote:\n$ghCalls",
+                ghCalls.contains("api -X PATCH")
+            )
+            assertFalse("MUST NEVER issue unguarded DELETE:\n$ghCalls", ghCalls.contains("api -X DELETE"))
+            assertEquals("Draft MUST remain unpublished (draft=true)", "REL_100|100|true", metaFile.readText().trim())
+            assertTrue(
+                "Output MUST report missing .sha256 asset (count=0):\n${res.output}",
+                res.output.contains("PureStream-v1.0.0-universal-release.apk.sha256") && res.output.contains("count=0")
+            )
+        }
+
+        // Subcase 2: Happy-path exact event timeline verification —
+        // ZERO intervening `git ls-remote` calls between the final draft `GET /releases/100` and `PATCH /releases/100`!
+        run {
+            val env = createIsolatedRepo()
+            val timelineLog = File(env.repoDir.parentFile, "r14_p1_2_timeline.log")
+
+            val gitWrapDir = tempFolder.newFolder("r14_p1_2_timeline_git_${System.nanoTime()}")
+            File(gitWrapDir, "git").apply {
+                writeText(
+                    """
+                    #!/usr/bin/env bash
+                    set -euo pipefail
+                    if [[ "${'$'}{1:-}" == "ls-remote" ]]; then
+                      printf 'GIT_LS_REMOTE\n' >> "${timelineLog.absolutePath}"
+                    fi
+                    exec "$realGit" "$@"
+                    """.trimIndent()
+                )
+                setExecutable(true)
+            }
+            val ghWrapDir = tempFolder.newFolder("r14_p1_2_timeline_gh_${System.nanoTime()}")
+            File(ghWrapDir, "gh").apply {
+                writeText(
+                    """
+                    #!/usr/bin/env bash
+                    set -euo pipefail
+                    printf 'GH:%s\n' "$*" >> "${timelineLog.absolutePath}"
+                    exec "${File(env.binDir, "gh").absolutePath}" "$@"
+                    """.trimIndent()
+                )
+                setExecutable(true)
+            }
+
+            val currentPath = System.getenv("PATH").orEmpty()
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "missing",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                extraEnv = mapOf(
+                    "PATH" to "${gitWrapDir.absolutePath}:${ghWrapDir.absolutePath}:${env.binDir.absolutePath}:$currentPath"
+                )
+            )
+            assertEquals("Expected happy-path fresh create to succeed:\n${res.output}", 0, res.exitCode)
+            val events = timelineLog.readLines().filter { it.isNotBlank() }
+            val shaUploadIdx = events.indexOfFirst { it.contains("GH:api -X POST") && it.contains(".sha256") }
+            val draftGetIdx = events.indexOfLast { it.contains("GH:api --hostname github.com -H Accept: application/vnd.github+json repos/test/stream/releases/100") }
+            val patchIdx = events.indexOfFirst { it.contains("GH:api -X PATCH") && it.contains("repos/test/stream/releases/100") }
+            val prePublishLsRemoteIdx = events.withIndex()
+                .firstOrNull { (i, line) -> i > shaUploadIdx && i < draftGetIdx && line == "GIT_LS_REMOTE" }
+                ?.index ?: -1
+
+            assertTrue("Expected pre-publish git ls-remote AFTER .sha256 upload and BEFORE final draft GET:\n${events.joinToString("\n")}", prePublishLsRemoteIdx in (shaUploadIdx + 1) until draftGetIdx)
+            assertEquals(
+                "PATCH {\"draft\":false} MUST immediately follow the final draft GET with ZERO intervening git ls-remote or gh calls:\n${events.joinToString("\n")}",
+                draftGetIdx + 1,
+                patchIdx
+            )
+        }
+
+        // Subcase 3: If PATCH response includes an `assets` array missing `.sha256`, script rejects it immediately!
+        run {
+            val env = createIsolatedRepo()
+            val assetsStateFile = File(env.repoDir.parentFile, "r14_p1_2_patch_assets.txt")
+            val dropShaOnPatchHook = File(env.binDir, "r14_p1_2_drop_sha_on_patch.sh").apply {
+                writeText(
+                    """
+                    #!/usr/bin/env bash
+                    set -euo pipefail
+                    awk -F'|' '${'$'}2 != "502"' "${'$'}2" > "${'$'}2.tmp" || true
+                    mv "${'$'}2.tmp" "${'$'}2"
+                    """.trimIndent()
+                )
+                setExecutable(true)
+            }
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "missing",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                extraEnv = mapOf(
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_ON_PATCH_SCRIPT" to dropShaOnPatchHook.absolutePath
+                )
+            )
+            assertNotEquals("Expected non-zero exit when PATCH response assets array misses .sha256", 0, res.exitCode)
+            assertFalse("Must NEVER print 本机发版完成 when PATCH response misses .sha256:\n${res.output}", res.output.contains("本机发版完成"))
+            assertTrue(
+                "Output MUST report PATCH response asset verification failure:\n${res.output}",
+                res.output.contains("PATCH 响应") && res.output.contains("count=0")
+            )
+            val ghCalls = env.ghLog.readText()
+            assertFalse("Should fail immediately on PATCH response check before calling GraphQL:\n$ghCalls", ghCalls.contains("api graphql"))
+        }
+    }
+
+    @Test
+    fun `release exclusive publish lock blocks concurrent second publisher before remote mutation and releases cleanly on success or failure`() {
+        // Subcase 1: Pre-existing lock in bareOriginDir blocks publisher immediately BEFORE build/remote mutations
+        // AND does NOT remove the pre-existing lock owned by another publisher!
+        run {
+            val env = createIsolatedRepo()
+            val preExistingLock = File(env.bareOriginDir, ".purestream-release-lock-v1.0.0").apply { mkdirs() }
+            File(preExistingLock, "owner").writeText("pid=99999\nhost=other-host\ntag=v1.0.0\n")
+
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "missing",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign"
+            )
+            assertNotEquals("Expected non-zero exit when exclusive publish lock is already held", 0, res.exitCode)
+            assertTrue(
+                "Output MUST report exclusive lock contention:\n${res.output}",
+                res.output.contains("错误：检测到并发发布锁已占用") && res.output.contains(".purestream-release-lock-v1.0.0")
+            )
+            assertFalse("gradlew MUST NOT run when lock is held", env.gradlewLog.exists())
+            assertFalse("gh MUST NOT run when lock is held", env.ghLog.exists())
+            assertEquals("Remote must NOT receive any tag when lock is held", "", git(env.bareOriginDir, "ls-remote", "--tags", ".", "refs/tags/v1.0.0"))
+            assertTrue("Blocked publisher MUST NOT delete another publisher's lock directory", preExistingLock.isDirectory)
+            assertTrue("Owner marker inside pre-existing lock MUST remain untouched", File(preExistingLock, "owner").isFile)
+        }
+
+        // Subcase 2: PURESTREAM_RELEASE_LOCK_DIR override blocks BOTH fresh create and --replace-assets,
+        // and cleanly releases the lock on both normal completion AND failure!
+        run {
+            val env = createIsolatedRepo()
+            git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
+            git(env.repoDir, "push", "origin", "v1.0.0")
+            val customLockDir = tempFolder.newFolder("r14_custom_locks_${System.nanoTime()}")
+            val lockEntry = File(customLockDir, "v1.0.0.lock").apply { mkdirs() }
+
+            val blockedReplace = runLocalCiRelease(
+                env,
+                ghReleaseState = "exists",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                "--replace-assets",
+                extraEnv = mapOf("PURESTREAM_RELEASE_LOCK_DIR" to customLockDir.absolutePath)
+            )
+            assertNotEquals("Expected --replace-assets to abort when custom lock is held", 0, blockedReplace.exitCode)
+            assertTrue(blockedReplace.output.contains("错误：检测到并发发布锁已占用"))
+            assertFalse("gradlew MUST NOT run on locked --replace-assets", env.gradlewLog.exists())
+            assertFalse("gh MUST NOT run on locked --replace-assets", env.ghLog.exists())
+            assertTrue("Blocked --replace-assets MUST NOT remove existing lock", lockEntry.isDirectory)
+
+            // Remove manual lock -> run a failing release -> verify lock is cleanly released on failure!
+            assertTrue(lockEntry.delete())
+            val failingRes = runLocalCiRelease(
+                env,
+                ghReleaseState = "exists",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                "--replace-assets",
+                extraEnv = mapOf(
+                    "PURESTREAM_RELEASE_LOCK_DIR" to customLockDir.absolutePath,
+                    "STUB_GH_FAIL_FIRST_UPLOAD" to "true"
+                )
+            )
+            assertNotEquals("Expected failing upload run to exit non-zero", 0, failingRes.exitCode)
+            assertFalse("Lock MUST be cleanly released after failed run", lockEntry.exists())
+        }
+
+        // Subcase 3: Live multi-clone contention — Publisher 1 holds shared bareOriginDir lock while creating
+        // Release 100; a concurrent Publisher 2 from a second clone targeting the SAME bareOriginDir is
+        // blocked immediately with ZERO remote mutations; after Publisher 1 completes, lock is cleanly released!
+        run {
+            val env = createIsolatedRepo()
+            val secondClone = tempFolder.newFolder("r14_second_clone_${System.nanoTime()}")
+            git(secondClone, "clone", env.bareOriginDir.absolutePath, ".")
+            git(secondClone, "config", "user.name", "Second Maintainer")
+            git(secondClone, "config", "user.email", "second@purestream.local")
+            val secondOutputFile = File(env.repoDir.parentFile, "r14_second_publisher.out")
+            val secondExitFile = File(env.repoDir.parentFile, "r14_second_publisher.exit")
+            val lockSeenMidFlight = File(env.repoDir.parentFile, "r14_lock_seen_midflight.marker")
+
+            val concurrentSecondPublisherHook = File(env.binDir, "r14_spawn_second_publisher.sh").apply {
+                writeText(
+                    """
+                    #!/usr/bin/env bash
+                    set -euo pipefail
+                    if [[ -d "${env.bareOriginDir.absolutePath}/.purestream-release-lock-v1.0.0" && -f "${env.bareOriginDir.absolutePath}/.purestream-release-lock-v1.0.0/owner" ]]; then
+                      touch "${lockSeenMidFlight.absolutePath}"
+                    fi
+                    set +e
+                    (
+                      cd "${secondClone.absolutePath}"
+                      ./scripts/local-ci.sh release v1.0.0 --skip-tests --allow-debug-sign > "${secondOutputFile.absolutePath}" 2>&1
+                    )
+                    echo "${'$'}?" > "${secondExitFile.absolutePath}"
+                    """.trimIndent()
+                )
+                setExecutable(true)
+            }
+
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "missing",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                extraEnv = mapOf(
+                    "STUB_GH_ON_CREATE_SCRIPT" to concurrentSecondPublisherHook.absolutePath
+                )
+            )
+            assertEquals("Expected Publisher 1 to succeed cleanly:\n${res.output}", 0, res.exitCode)
+            assertTrue("Expected exclusive lock + owner file to exist mid-flight during draft creation", lockSeenMidFlight.isFile)
+            assertNotEquals("Expected concurrent Publisher 2 to fail with non-zero exit", "0", secondExitFile.readText().trim())
+            val secondOut = secondOutputFile.readText()
+            assertTrue(
+                "Expected Publisher 2 to be blocked by shared exclusive lock:\n$secondOut",
+                secondOut.contains("错误：检测到并发发布锁已占用")
+            )
+            assertFalse(
+                "Exclusive lock MUST be cleanly released after Publisher 1 completes",
+                File(env.bareOriginDir, ".purestream-release-lock-v1.0.0").exists()
+            )
+        }
+    }
+
+    @Test
+    fun `release rejects remote 6-level nested tag or mismatched remote outer tag OID BEFORE any build or remote modification`() {
+        fun createNestedAnnotatedTag(repoDir: File, finalTagName: String, commitSha: String, depth: Int): String {
+            var targetOid = commitSha
+            for (level in 1..depth) {
+                val tmpTag = "tmp-p2-1-lvl-$level"
+                git(repoDir, "tag", "-a", tmpTag, "-m", "Nested tag level $level", targetOid)
+                targetOid = git(repoDir, "rev-parse", "refs/tags/$tmpTag")
+                git(repoDir, "tag", "-d", tmpTag)
+            }
+            git(repoDir, "update-ref", "refs/tags/$finalTagName", targetOid)
+            return targetOid
+        }
+
+        // Exact Codex Round 13 Finding #4 P2-1 Repro — Subcase 1:
+        // Local tag is 1-level annotated tag pointing to BUILD_COMMIT (oid = L);
+        // Remote tag is 6-level nested annotated tag pointing to the SAME BUILD_COMMIT (oid = R != L)!
+        // Script MUST abort in preflight BEFORE build or ANY gh POST/PATCH/DELETE calls (on BOTH fresh create & --replace-assets)!
+        for ((label, ghState, extraArgs) in listOf(
+            Triple("fresh-create", "missing", emptyList<String>()),
+            Triple("replace-assets", "exists", listOf("--replace-assets"))
+        )) {
+            val env = createIsolatedRepo()
+            git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Local 1-level tag", env.commitA)
+            val localOuterOid = git(env.repoDir, "rev-parse", "refs/tags/v1.0.0")
+
+            val sideClone = tempFolder.newFolder("r14_p2_1_remote6_${label}_${System.nanoTime()}")
+            git(sideClone, "clone", env.bareOriginDir.absolutePath, ".")
+            git(sideClone, "config", "user.name", "Other Maintainer")
+            git(sideClone, "config", "user.email", "other@purestream.local")
+            val remoteOuterOid = createNestedAnnotatedTag(sideClone, "v1.0.0", env.commitA, depth = 6)
+            git(sideClone, "push", "origin", "refs/tags/v1.0.0")
+            assertNotEquals("Local 1-level OID and remote 6-level OID must differ", localOuterOid, remoteOuterOid)
+            assertEquals("Both tags peel to the exact same commitA", env.commitA, git(sideClone, "rev-parse", "refs/tags/v1.0.0^{commit}"))
+
+            val args = arrayOf("v1.0.0", "--skip-tests", "--allow-debug-sign") + extraArgs.toTypedArray()
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = ghState,
+                *args
+            )
+            assertNotEquals("Expected non-zero exit ($label) when remote 6-level tag outer OID differs from local 1-level tag", 0, res.exitCode)
+            assertTrue(
+                "Output ($label) MUST report mismatched outer tag OIDs ($remoteOuterOid vs $localOuterOid):\n${res.output}",
+                res.output.contains("外层对象") && res.output.contains(remoteOuterOid) && res.output.contains(localOuterOid)
+            )
+            assertFalse("gradlew MUST NOT run ($label) when remote outer tag OID mismatches local tag", env.gradlewLog.exists())
+            assertFalse("gh MUST NOT run ($label) when remote outer tag OID mismatches local tag", env.ghLog.exists())
+        }
+
+        // Subcase 2: Remote-only 6-level nested annotated tag (local tag absent!) pointing to BUILD_COMMIT ->
+        // Script fetches ONLY into FETCH_HEAD (without mutating local refs/tags), detects depth > 5,
+        // and aborts BEFORE build or ANY gh POST/PATCH/DELETE calls!
+        run {
+            val env = createIsolatedRepo()
+            val sideClone = tempFolder.newFolder("r14_p2_1_remote_only_6_${System.nanoTime()}")
+            git(sideClone, "clone", env.bareOriginDir.absolutePath, ".")
+            git(sideClone, "config", "user.name", "Other Maintainer")
+            git(sideClone, "config", "user.email", "other@purestream.local")
+            createNestedAnnotatedTag(sideClone, "v1.0.0", env.commitA, depth = 6)
+            git(sideClone, "push", "origin", "refs/tags/v1.0.0")
+
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "missing",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign"
+            )
+            assertNotEquals("Expected non-zero exit for remote-only 6-level nested tag", 0, res.exitCode)
+            assertTrue(
+                "Output MUST report tag nesting depth exceeded for remote tag:\n${res.output}",
+                res.output.contains("远端标签 v1.0.0") && res.output.contains("嵌套层数超出支持上限")
+            )
+            assertFalse("gradlew MUST NOT run for remote-only 6-level tag", env.gradlewLog.exists())
+            assertFalse("gh MUST NOT run for remote-only 6-level tag", env.ghLog.exists())
+            assertEquals("Local refs/tags MUST NOT be mutated when preflight rejects remote tag", "", git(env.repoDir, "tag", "-l", "v1.0.0"))
+        }
+
+        // Subcase 3 (Positive control): Remote-only valid 2-level nested annotated tag (local tag absent!) ->
+        // Preflight verifies depth <= 5 via FETCH_HEAD, syncs local tag to the EXACT same outer OID, and succeeds!
+        run {
+            val env = createIsolatedRepo()
+            val sideClone = tempFolder.newFolder("r14_p2_1_remote_only_2_ok_${System.nanoTime()}")
+            git(sideClone, "clone", env.bareOriginDir.absolutePath, ".")
+            git(sideClone, "config", "user.name", "Other Maintainer")
+            git(sideClone, "config", "user.email", "other@purestream.local")
+            val remoteOuterOid = createNestedAnnotatedTag(sideClone, "v1.0.0", env.commitA, depth = 2)
+            git(sideClone, "push", "origin", "refs/tags/v1.0.0")
+
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "missing",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign"
+            )
+            assertEquals("Expected remote-only 2-level nested tag to sync and publish cleanly:\n${res.output}", 0, res.exitCode)
+            assertTrue(res.output.contains("==> 本机发版完成：https://github.com/test/stream/releases/tag/v1.0.0"))
+            assertEquals(
+                "Local tag MUST be synced to exact verified remote outer OID",
+                remoteOuterOid,
+                git(env.repoDir, "rev-parse", "refs/tags/v1.0.0")
+            )
+        }
     }
 }
