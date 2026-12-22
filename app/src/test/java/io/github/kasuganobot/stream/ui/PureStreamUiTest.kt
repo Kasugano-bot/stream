@@ -29,8 +29,10 @@ import io.github.kasuganobot.stream.core.platform.LivePlatformExtractor
 import io.github.kasuganobot.stream.core.platform.LivePlatformRegistry
 import io.github.kasuganobot.stream.core.platform.PlatformAuthAnomaly
 import io.github.kasuganobot.stream.core.platform.PlatformSessionCheckResult
+import io.github.kasuganobot.stream.core.platform.RoomPageResult
 import io.github.kasuganobot.stream.data.AppPreferencesRepository
 import io.github.kasuganobot.stream.di.PlatformSessionCoordinator
+import io.github.kasuganobot.stream.di.UiFeedCacheCoordinator
 import io.github.kasuganobot.stream.platform.kuaishou.KuaishouCookieHelper
 import io.github.kasuganobot.stream.ui.components.UiFormatters
 import io.github.kasuganobot.stream.ui.screens.ChatAutoScrollLogic
@@ -2286,5 +2288,241 @@ class PureStreamUiTest {
         assertEquals("hello", expiredOutcome.nextDraft)
         assertFalse(expiredOutcome.shouldNotifySentSuccess)
         assertTrue(expiredOutcome.shouldRequestRelogin)
+    }
+
+    @Test
+    fun pagedRoomFeedPageOverloadsPreserveHasMoreAcrossDedupEmptyPagesAndCapConsecutiveEmptyAutoAppends() = runBlocking {
+        fun room(id: String) = LiveRoom(Platform.TWITCH, id, title = "Stream $id", streamerName = id)
+
+        // 1. Page 1 -> dedup-empty Page 2 (hasMore=true) -> Page 3 ([unique_p3], hasMore=false)
+        val r1 = PagedRoomFeedReducer.startRefresh(PagedRoomFeedState())!!
+        var state = PagedRoomFeedReducer.completeRefreshPage(
+            state = r1.state,
+            token = r1.token,
+            result = Result.success(RoomPageResult(rooms = listOf(room("repeated")), hasMore = true))
+        )
+        assertEquals(1, state.currentPage)
+        assertTrue(state.hasMore)
+        assertEquals(0, state.consecutiveEmptyAppends)
+        assertTrue(state.canAutoLoadMore)
+        assertFalse(state.needsManualLoadMore)
+
+        val a2 = PagedRoomFeedReducer.startAppend(state, page = state.nextAppendPage, expectedGeneration = state.refreshGeneration)!!
+        state = PagedRoomFeedReducer.completeAppendPage(
+            state = a2.state,
+            generation = a2.generation,
+            token = a2.token,
+            page = a2.page,
+            result = Result.success(RoomPageResult(rooms = emptyList(), hasMore = true))
+        )
+        assertEquals(2, state.currentPage)
+        assertEquals(listOf("repeated"), state.rooms.map { it.roomId })
+        assertTrue("Dedup-empty intermediate page with hasMore=true must keep hasMore=true", state.hasMore)
+        assertEquals(1, state.consecutiveEmptyAppends)
+        assertTrue(state.canAutoLoadMore)
+        assertFalse(state.needsManualLoadMore)
+
+        val a3 = PagedRoomFeedReducer.startAppend(state, page = state.nextAppendPage, expectedGeneration = state.refreshGeneration)!!
+        state = PagedRoomFeedReducer.completeAppendPage(
+            state = a3.state,
+            generation = a3.generation,
+            token = a3.token,
+            page = a3.page,
+            result = Result.success(RoomPageResult(rooms = listOf(room("unique_p3")), hasMore = false))
+        )
+        assertEquals(3, state.currentPage)
+        assertEquals(listOf("repeated", "unique_p3"), state.rooms.map { it.roomId })
+        assertFalse(state.hasMore)
+        assertEquals(0, state.consecutiveEmptyAppends)
+        assertFalse(state.canAutoLoadMore)
+        assertFalse(state.needsManualLoadMore)
+
+        // 2. Refresh with explicit hasMore=false on non-empty Page 1 stops pagination immediately
+        val rEnd = PagedRoomFeedReducer.startRefresh(PagedRoomFeedState())!!
+        val endedOnP1 = PagedRoomFeedReducer.completeRefreshPage(
+            state = rEnd.state,
+            token = rEnd.token,
+            result = Result.success(RoomPageResult(rooms = listOf(room("only_one")), hasMore = false))
+        )
+        assertFalse(endedOnP1.hasMore)
+        assertFalse(endedOnP1.canAutoLoadMore)
+        assertNull(PagedRoomFeedReducer.startAppend(endedOnP1))
+
+        // 3. Pathological server returning consecutive dedup-empty pages with hasMore=true hits MAX_AUTO_SKIP_EMPTY_PAGES cap
+        val rCap = PagedRoomFeedReducer.startRefresh(PagedRoomFeedState())!!
+        var capState = PagedRoomFeedReducer.completeRefreshPage(
+            state = rCap.state,
+            token = rCap.token,
+            result = Result.success(RoomPageResult(rooms = listOf(room("loop_chan")), hasMore = true))
+        )
+        for (emptyIdx in 1..PagedRoomFeedReducer.MAX_AUTO_SKIP_EMPTY_PAGES) {
+            assertTrue("Before reaching cap ($emptyIdx), auto-load must remain active", capState.canAutoLoadMore)
+            val step = PagedRoomFeedReducer.startAppend(capState, page = capState.nextAppendPage, expectedGeneration = capState.refreshGeneration)!!
+            capState = PagedRoomFeedReducer.completeAppendPage(
+                state = step.state,
+                generation = step.generation,
+                token = step.token,
+                page = step.page,
+                result = Result.success(RoomPageResult(rooms = emptyList(), hasMore = true))
+            )
+            assertEquals(emptyIdx, capState.consecutiveEmptyAppends)
+            assertTrue(capState.hasMore)
+        }
+        assertFalse("Auto-pagination MUST stop once consecutiveEmptyAppends reaches cap", capState.canAutoLoadMore)
+        assertTrue("Manual load-more fallback MUST activate once auto-skip cap is reached", capState.needsManualLoadMore)
+
+        // Failed pull-to-refresh on a capped feed preserves consecutiveEmptyAppends so it never re-triggers runaway auto-skip
+        val failedRefreshStart = PagedRoomFeedReducer.startRefresh(capState)!!
+        val afterFailedRefresh = PagedRoomFeedReducer.completeRefreshPage(
+            state = failedRefreshStart.state,
+            token = failedRefreshStart.token,
+            result = Result.failure(IOException("transient error"))
+        )
+        assertEquals(PagedRoomFeedReducer.MAX_AUTO_SKIP_EMPTY_PAGES, afterFailedRefresh.consecutiveEmptyAppends)
+        assertFalse(afterFailedRefresh.canAutoLoadMore)
+        assertTrue(afterFailedRefresh.needsManualLoadMore)
+
+        // Manual append past the cap is still permitted; another empty page stays single-step manual
+        val manualEmpty = PagedRoomFeedReducer.startAppend(
+            afterFailedRefresh,
+            page = afterFailedRefresh.nextAppendPage,
+            expectedGeneration = afterFailedRefresh.refreshGeneration
+        )!!
+        val afterManualEmpty = PagedRoomFeedReducer.completeAppendPage(
+            state = manualEmpty.state,
+            generation = manualEmpty.generation,
+            token = manualEmpty.token,
+            page = manualEmpty.page,
+            result = Result.success(RoomPageResult(rooms = emptyList(), hasMore = true))
+        )
+        assertEquals(PagedRoomFeedReducer.MAX_AUTO_SKIP_EMPTY_PAGES + 1, afterManualEmpty.consecutiveEmptyAppends)
+        assertFalse(afterManualEmpty.canAutoLoadMore)
+        assertTrue(afterManualEmpty.needsManualLoadMore)
+
+        // Manual append returning a new room resets consecutiveEmptyAppends to 0 and restores auto-load!
+        val manualRecovered = PagedRoomFeedReducer.startAppend(
+            afterManualEmpty,
+            page = afterManualEmpty.nextAppendPage,
+            expectedGeneration = afterManualEmpty.refreshGeneration
+        )!!
+        val afterManualRecovered = PagedRoomFeedReducer.completeAppendPage(
+            state = manualRecovered.state,
+            generation = manualRecovered.generation,
+            token = manualRecovered.token,
+            page = manualRecovered.page,
+            result = Result.success(RoomPageResult(rooms = listOf(room("new_room_after_cap")), hasMore = true))
+        )
+        assertEquals(0, afterManualRecovered.consecutiveEmptyAppends)
+        assertTrue(afterManualRecovered.canAutoLoadMore)
+        assertFalse(afterManualRecovered.needsManualLoadMore)
+
+        // Error on append resets consecutiveEmptyAppends to 0 and pauses both auto & manual-skip buttons in favor of retry button
+        val errStep = PagedRoomFeedReducer.startAppend(afterManualRecovered)!!
+        val afterErr = PagedRoomFeedReducer.completeAppendPage(
+            state = errStep.state,
+            generation = errStep.generation,
+            token = errStep.token,
+            page = errStep.page,
+            result = Result.failure(IOException("timeout"))
+        )
+        assertEquals(0, afterErr.consecutiveEmptyAppends)
+        assertNotNull(afterErr.appendError)
+        assertFalse(afterErr.canAutoLoadMore)
+        assertFalse(afterErr.needsManualLoadMore)
+
+        // Default StreamUiBridge.loadExploreRoomPage / loadCategoryRoomPage wrap legacy methods cleanly
+        val previewBridge: StreamUiBridge = PreviewStreamUiBridge(initialExplore = listOf(room("preview_1")))
+        val previewExplore = previewBridge.loadExploreRoomPage(Platform.TWITCH, page = 1).getOrThrow()
+        assertEquals(listOf("preview_1"), previewExplore.rooms.map { it.roomId })
+        assertNull(previewExplore.hasMore)
+        val previewCategory = previewBridge.loadCategoryRoomPage(
+            LiveCategory(Platform.TWITCH, id = "valorant", parentId = "twitch_top", name = "VALORANT"),
+            page = 1
+        ).getOrThrow()
+        assertTrue(previewCategory.rooms.isEmpty())
+        assertNull(previewCategory.hasMore)
+    }
+
+    @Test
+    fun uiFeedCacheCoordinatorLoadRoomPagePreservesHasMoreAcrossTtlCacheHits() = runBlocking {
+        var nowMs = 1_000L
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val coordinator = UiFeedCacheCoordinator(
+                scope = scope,
+                ioDispatcher = Dispatchers.Unconfined,
+                clockMs = { nowMs }
+            )
+            val followedIds = HashSet<String>()
+            val annotator: (List<LiveRoom>) -> List<LiveRoom> = { rooms ->
+                rooms.map { it.copy(isFollowed = it.roomId in followedIds) }
+            }
+            val r1 = LiveRoom(Platform.TWITCH, "shroud", title = "Live", streamerName = "shroud")
+            val category = LiveCategory(Platform.TWITCH, id = "valorant", parentId = "twitch_top", name = "VALORANT")
+
+            // 1) Explore Page 1 caches RoomPageResult(rooms, hasMore=false) and preserves hasMore on TTL cache hit
+            var exploreCalls = 0
+            val e1 = coordinator.loadExploreRoomPage(Platform.TWITCH, page = 1, forceRefresh = false, annotator = annotator) {
+                exploreCalls++
+                Result.success(RoomPageResult(rooms = listOf(r1), hasMore = false))
+            }.getOrThrow()
+            assertEquals(1, exploreCalls)
+            assertEquals(false, e1.hasMore)
+            assertFalse(e1.rooms.single().isFollowed)
+
+            followedIds.add("shroud")
+            nowMs += 5_000L
+            val e1Cached = coordinator.loadExploreRoomPage(Platform.TWITCH, page = 1, forceRefresh = false, annotator = annotator) {
+                exploreCalls++
+                Result.success(RoomPageResult(rooms = listOf(r1), hasMore = true))
+            }.getOrThrow()
+            assertEquals("TTL cache hit must not invoke network fetcher", 1, exploreCalls)
+            assertEquals("TTL cache hit must preserve cached hasMore=false", false, e1Cached.hasMore)
+            assertTrue("TTL cache hit must re-run follow-state annotator", e1Cached.rooms.single().isFollowed)
+
+            // Explore Page 2 bypasses Page 1 cache and preserves hasMore=true on dedup-empty intermediate page
+            val e2 = coordinator.loadExploreRoomPage(Platform.TWITCH, page = 2, forceRefresh = false, annotator = annotator) {
+                exploreCalls++
+                Result.success(RoomPageResult(rooms = emptyList(), hasMore = true))
+            }.getOrThrow()
+            assertEquals(2, exploreCalls)
+            assertTrue(e2.rooms.isEmpty())
+            assertEquals(true, e2.hasMore)
+
+            // 2) Category Page 1 caches RoomPageResult(rooms, hasMore=true) and preserves hasMore on TTL cache hit
+            var categoryCalls = 0
+            val c1 = coordinator.loadCategoryRoomPage(category, page = 1, forceRefresh = false, annotator = annotator) {
+                categoryCalls++
+                Result.success(RoomPageResult(rooms = listOf(r1), hasMore = true))
+            }.getOrThrow()
+            assertEquals(1, categoryCalls)
+            assertEquals(true, c1.hasMore)
+
+            nowMs += 5_000L
+            val c1Cached = coordinator.loadCategoryRoomPage(category, page = 1, forceRefresh = false, annotator = annotator) {
+                categoryCalls++
+                Result.success(RoomPageResult(rooms = emptyList(), hasMore = false))
+            }.getOrThrow()
+            assertEquals(1, categoryCalls)
+            assertEquals("Category TTL cache hit must preserve hasMore=true", true, c1Cached.hasMore)
+            assertTrue(c1Cached.rooms.single().isFollowed)
+
+            // Force refresh updates cached hasMore atomically
+            val c1Forced = coordinator.loadCategoryRoomPage(category, page = 1, forceRefresh = true, annotator = annotator) {
+                categoryCalls++
+                Result.success(RoomPageResult(rooms = listOf(r1), hasMore = false))
+            }.getOrThrow()
+            assertEquals(2, categoryCalls)
+            assertEquals(false, c1Forced.hasMore)
+
+            val c1AfterForce = coordinator.loadCategoryRoomPage(category, page = 1, forceRefresh = false, annotator = annotator) {
+                categoryCalls++
+                Result.success(RoomPageResult(rooms = listOf(r1), hasMore = true))
+            }.getOrThrow()
+            assertEquals(2, categoryCalls)
+            assertEquals(false, c1AfterForce.hasMore)
+        } finally {
+            scope.cancel()
+        }
     }
 }

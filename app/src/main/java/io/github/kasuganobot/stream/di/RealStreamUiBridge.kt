@@ -60,6 +60,7 @@ import io.github.kasuganobot.stream.core.platform.LivePlatformRegistry
 import io.github.kasuganobot.stream.core.platform.QrLoginCapable
 import io.github.kasuganobot.stream.core.platform.QrLoginSession
 import io.github.kasuganobot.stream.core.platform.QrPollStatus
+import io.github.kasuganobot.stream.core.platform.RoomPageResult
 import io.github.kasuganobot.stream.core.platform.RoomUnavailableException
 import io.github.kasuganobot.stream.core.text.LiveTextUtils
 import io.github.kasuganobot.stream.danmaku.DanmakuFilter
@@ -951,22 +952,28 @@ class RealStreamUiBridge(
         }
     }
 
-    override suspend fun loadExploreRooms(
+    override suspend fun loadExploreRoomPage(
         platform: Platform?,
         page: Int,
         forceRefresh: Boolean
-    ): Result<List<LiveRoom>> = feedCacheCoordinator.loadExploreRooms(
+    ): Result<RoomPageResult> = feedCacheCoordinator.loadExploreRoomPage(
         platform = platform,
         page = page,
         forceRefresh = forceRefresh,
         annotator = ::annotateFollowState
     ) {
-        if (platform == null) {
-            runCatchingCancellable { registry.getAggregatedPopularRooms(page) }
-        } else {
-            registry.get(platform).getPopularRooms(page)
-        }
+        registry.getAggregatedPopularRoomPage(platform = platform, page = page)
     }
+
+    override suspend fun loadExploreRooms(
+        platform: Platform?,
+        page: Int,
+        forceRefresh: Boolean
+    ): Result<List<LiveRoom>> = loadExploreRoomPage(
+        platform = platform,
+        page = page,
+        forceRefresh = forceRefresh
+    ).map { it.rooms }
 
     override suspend fun loadCategories(
         platform: Platform,
@@ -978,18 +985,28 @@ class RealStreamUiBridge(
         registry.get(platform).getCategories()
     }
 
-    override suspend fun loadCategoryRooms(
+    override suspend fun loadCategoryRoomPage(
         category: LiveCategory,
         page: Int,
         forceRefresh: Boolean
-    ): Result<List<LiveRoom>> = feedCacheCoordinator.loadCategoryRooms(
+    ): Result<RoomPageResult> = feedCacheCoordinator.loadCategoryRoomPage(
         category = category,
         page = page,
         forceRefresh = forceRefresh,
         annotator = ::annotateFollowState
     ) {
-        registry.get(category.platform).getCategoryRooms(category, page)
+        registry.getCategoryRoomPage(category = category, page = page)
     }
+
+    override suspend fun loadCategoryRooms(
+        category: LiveCategory,
+        page: Int,
+        forceRefresh: Boolean
+    ): Result<List<LiveRoom>> = loadCategoryRoomPage(
+        category = category,
+        page = page,
+        forceRefresh = forceRefresh
+    ).map { it.rooms }
 
     override suspend fun searchAllPlatforms(
         keyword: String,

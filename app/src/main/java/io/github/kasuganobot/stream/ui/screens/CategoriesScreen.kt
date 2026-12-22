@@ -549,7 +549,7 @@ fun CategoryRoomsScreen(
         launchedJob = scope.launch {
             try {
                 val result = try {
-                    bridge.loadCategoryRooms(
+                    bridge.loadCategoryRoomPage(
                         category = requestCategory,
                         page = 1,
                         forceRefresh = forceRefresh
@@ -560,7 +560,7 @@ fun CategoryRoomsScreen(
                     Result.failure(t)
                 }
                 if (activeCategoryKey != requestKey) return@launch
-                feedState = PagedRoomFeedReducer.completeRefresh(
+                feedState = PagedRoomFeedReducer.completeRefreshPage(
                     state = feedState,
                     token = started.token,
                     result = result,
@@ -596,7 +596,7 @@ fun CategoryRoomsScreen(
         launchedJob = scope.launch {
             try {
                 val result = try {
-                    bridge.loadCategoryRooms(
+                    bridge.loadCategoryRoomPage(
                         category = requestCategory,
                         page = started.page,
                         forceRefresh = false
@@ -607,7 +607,7 @@ fun CategoryRoomsScreen(
                     Result.failure(t)
                 }
                 if (activeCategoryKey != requestKey) return@launch
-                feedState = PagedRoomFeedReducer.completeAppend(
+                feedState = PagedRoomFeedReducer.completeAppendPage(
                     state = feedState,
                     generation = started.generation,
                     token = started.token,
@@ -650,7 +650,8 @@ fun CategoryRoomsScreen(
         feedState.hasMore,
         feedState.currentPage,
         autoAppendGeneration,
-        feedState.appendError
+        feedState.appendError,
+        feedState.consecutiveEmptyAppends
     ) {
         if (shouldLoadMore && feedState.canAutoLoadMore) {
             loadAppend(
@@ -829,6 +830,28 @@ fun CategoryRoomsScreen(
                                             }
                                         ) {
                                             Text("加载更多失败 · 点击重试")
+                                        }
+                                    }
+                                }
+                            } else if (feedState.needsManualLoadMore) {
+                                item(key = "category_manual_load_more", span = { GridItemSpan(maxLineSpan) }) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 12.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        val nextPage = feedState.nextAppendPage
+                                        val nextGeneration = feedState.refreshGeneration
+                                        OutlinedButton(
+                                            onClick = {
+                                                loadAppend(
+                                                    page = nextPage,
+                                                    expectedGeneration = nextGeneration
+                                                )
+                                            }
+                                        ) {
+                                            Text("加载更多")
                                         }
                                     }
                                 }

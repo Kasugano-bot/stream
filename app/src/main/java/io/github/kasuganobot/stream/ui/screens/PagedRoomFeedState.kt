@@ -1,6 +1,7 @@
 package io.github.kasuganobot.stream.ui.screens
 
 import io.github.kasuganobot.stream.core.model.LiveRoom
+import io.github.kasuganobot.stream.core.platform.RoomPageResult
 import java.util.Locale
 
 internal data class PagedRoomFeedState(
@@ -14,7 +15,8 @@ internal data class PagedRoomFeedState(
     val activeRefreshToken: Long = 0L,
     val activeAppendToken: Long = 0L,
     val refreshError: String? = null,
-    val appendError: String? = null
+    val appendError: String? = null,
+    val consecutiveEmptyAppends: Int = 0
 ) {
     val canAutoLoadMore: Boolean
         get() = currentPage >= 1 &&
@@ -22,7 +24,17 @@ internal data class PagedRoomFeedState(
             !isInitialLoading &&
             !isRefreshing &&
             !isLoadingMore &&
-            appendError == null
+            appendError == null &&
+            consecutiveEmptyAppends < PagedRoomFeedReducer.MAX_AUTO_SKIP_EMPTY_PAGES
+
+    val needsManualLoadMore: Boolean
+        get() = currentPage >= 1 &&
+            hasMore &&
+            !isInitialLoading &&
+            !isRefreshing &&
+            !isLoadingMore &&
+            appendError == null &&
+            consecutiveEmptyAppends >= PagedRoomFeedReducer.MAX_AUTO_SKIP_EMPTY_PAGES
 
     val nextAppendPage: Int
         get() = (currentPage + 1).coerceAtLeast(2)
@@ -43,6 +55,7 @@ internal data class AppendStartResult(
 internal object PagedRoomFeedReducer {
     const val DEFAULT_REFRESH_ERROR = "加载失败，请检查网络连接"
     const val DEFAULT_APPEND_ERROR = "加载更多失败"
+    const val MAX_AUTO_SKIP_EMPTY_PAGES = 3
 
     fun startRefresh(state: PagedRoomFeedState): RefreshStartResult? {
         if (state.isInitialLoading || state.isRefreshing) return null
@@ -65,20 +78,23 @@ internal object PagedRoomFeedReducer {
         state: PagedRoomFeedState,
         token: Long,
         result: Result<List<LiveRoom>>,
-        defaultErrorMessage: String = DEFAULT_REFRESH_ERROR
+        defaultErrorMessage: String = DEFAULT_REFRESH_ERROR,
+        hasMoreHint: Boolean? = null
     ): PagedRoomFeedState {
         if (token != state.activeRefreshToken) return state
         return result.fold(
             onSuccess = { fetched ->
                 val deduped = fetched.distinctBy { it.uniqueKey.lowercase(Locale.ROOT) }
+                val resolvedHasMore = hasMoreHint ?: fetched.isNotEmpty()
                 state.copy(
                     rooms = deduped,
                     currentPage = 1,
-                    hasMore = fetched.isNotEmpty(),
+                    hasMore = resolvedHasMore,
                     isInitialLoading = false,
                     isRefreshing = false,
                     refreshError = null,
-                    appendError = null
+                    appendError = null,
+                    consecutiveEmptyAppends = 0
                 )
             },
             onFailure = { err ->
@@ -91,6 +107,19 @@ internal object PagedRoomFeedReducer {
             }
         )
     }
+
+    fun completeRefreshPage(
+        state: PagedRoomFeedState,
+        token: Long,
+        result: Result<RoomPageResult>,
+        defaultErrorMessage: String = DEFAULT_REFRESH_ERROR
+    ): PagedRoomFeedState = completeRefresh(
+        state = state,
+        token = token,
+        result = result.map { it.rooms },
+        defaultErrorMessage = defaultErrorMessage,
+        hasMoreHint = result.getOrNull()?.hasMore
+    )
 
     fun startAppend(
         state: PagedRoomFeedState,
@@ -123,7 +152,8 @@ internal object PagedRoomFeedReducer {
         token: Long,
         page: Int,
         result: Result<List<LiveRoom>>,
-        defaultErrorMessage: String = DEFAULT_APPEND_ERROR
+        defaultErrorMessage: String = DEFAULT_APPEND_ERROR,
+        hasMoreHint: Boolean? = null
     ): PagedRoomFeedState {
         if (
             !state.isLoadingMore ||
@@ -140,12 +170,19 @@ internal object PagedRoomFeedReducer {
                 }
                 val newRooms = fetched.filter { seen.add(it.uniqueKey.lowercase(Locale.ROOT)) }
                 val merged = if (newRooms.isEmpty()) state.rooms else state.rooms + newRooms
+                val resolvedHasMore = hasMoreHint ?: fetched.isNotEmpty()
+                val nextConsecutiveEmptyAppends = if (newRooms.isEmpty() && resolvedHasMore) {
+                    state.consecutiveEmptyAppends + 1
+                } else {
+                    0
+                }
                 state.copy(
                     rooms = merged,
                     currentPage = page,
-                    hasMore = fetched.isNotEmpty(),
+                    hasMore = resolvedHasMore,
                     isLoadingMore = false,
-                    appendError = null
+                    appendError = null,
+                    consecutiveEmptyAppends = nextConsecutiveEmptyAppends
                 )
             },
             onFailure = { err ->
@@ -153,9 +190,27 @@ internal object PagedRoomFeedReducer {
                 state.copy(
                     hasMore = true,
                     isLoadingMore = false,
-                    appendError = message
+                    appendError = message,
+                    consecutiveEmptyAppends = 0
                 )
             }
         )
     }
+
+    fun completeAppendPage(
+        state: PagedRoomFeedState,
+        generation: Long,
+        token: Long,
+        page: Int,
+        result: Result<RoomPageResult>,
+        defaultErrorMessage: String = DEFAULT_APPEND_ERROR
+    ): PagedRoomFeedState = completeAppend(
+        state = state,
+        generation = generation,
+        token = token,
+        page = page,
+        result = result.map { it.rooms },
+        defaultErrorMessage = defaultErrorMessage,
+        hasMoreHint = result.getOrNull()?.hasMore
+    )
 }

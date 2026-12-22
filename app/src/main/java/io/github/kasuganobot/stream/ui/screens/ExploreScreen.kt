@@ -118,7 +118,7 @@ fun ExploreScreen(
         launchedJob = scope.launch {
             try {
                 val result = try {
-                    bridge.loadExploreRooms(
+                    bridge.loadExploreRoomPage(
                         platform = platform,
                         page = 1,
                         forceRefresh = forceRefresh
@@ -129,7 +129,7 @@ fun ExploreScreen(
                     Result.failure(t)
                 }
                 val latest = buckets[key] ?: return@launch
-                buckets[key] = PagedRoomFeedReducer.completeRefresh(
+                buckets[key] = PagedRoomFeedReducer.completeRefreshPage(
                     state = latest,
                     token = started.token,
                     result = result,
@@ -165,7 +165,7 @@ fun ExploreScreen(
         launchedJob = scope.launch {
             try {
                 val result = try {
-                    bridge.loadExploreRooms(
+                    bridge.loadExploreRoomPage(
                         platform = platform,
                         page = started.page,
                         forceRefresh = false
@@ -176,7 +176,7 @@ fun ExploreScreen(
                     Result.failure(t)
                 }
                 val latest = buckets[key] ?: return@launch
-                buckets[key] = PagedRoomFeedReducer.completeAppend(
+                buckets[key] = PagedRoomFeedReducer.completeAppendPage(
                     state = latest,
                     generation = started.generation,
                     token = started.token,
@@ -197,7 +197,7 @@ fun ExploreScreen(
 
     LaunchedEffect(currentKey) {
         val b = buckets[currentKey]
-        if (b == null || (b.rooms.isEmpty() && !b.isInitialLoading && !b.isRefreshing && b.refreshError == null)) {
+        if (b == null || (b.rooms.isEmpty() && !b.isInitialLoading && !b.isRefreshing && !b.isLoadingMore && b.refreshError == null)) {
             loadRefresh(key = currentKey, platform = selectedPlatform, forceRefresh = false)
         }
     }
@@ -220,7 +220,8 @@ fun ExploreScreen(
         bucket.hasMore,
         bucket.currentPage,
         bucket.refreshGeneration,
-        bucket.appendError
+        bucket.appendError,
+        bucket.consecutiveEmptyAppends
     ) {
         if (shouldLoadMore && bucket.canAutoLoadMore) {
             loadAppend(
@@ -430,6 +431,30 @@ fun ExploreScreen(
                                             }
                                         ) {
                                             Text("加载更多失败 · 点击重试")
+                                        }
+                                    }
+                                }
+                            } else if (bucket.needsManualLoadMore) {
+                                item(key = "explore_manual_load_more", span = { GridItemSpan(maxLineSpan) }) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 12.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        val nextPage = bucket.nextAppendPage
+                                        val nextGeneration = bucket.refreshGeneration
+                                        OutlinedButton(
+                                            onClick = {
+                                                loadAppend(
+                                                    key = currentKey,
+                                                    platform = selectedPlatform,
+                                                    page = nextPage,
+                                                    expectedGeneration = nextGeneration
+                                                )
+                                            }
+                                        ) {
+                                            Text("加载更多")
                                         }
                                     }
                                 }
