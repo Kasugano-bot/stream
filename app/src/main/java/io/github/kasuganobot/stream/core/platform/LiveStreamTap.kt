@@ -122,7 +122,8 @@ interface HlsStreamTapListener {
     fun onPlaylistFormatResolved(
         sourceGeneration: Long,
         usesFmp4InitMap: Boolean,
-        hasIncompatibleExternalAudio: Boolean
+        hasIncompatibleExternalAudio: Boolean,
+        sourceScopeRevision: Long = 0L
     )
 
     /**

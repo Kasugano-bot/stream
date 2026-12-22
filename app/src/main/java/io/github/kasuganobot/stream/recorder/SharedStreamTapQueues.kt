@@ -227,7 +227,8 @@ internal sealed interface HlsTapEvent {
     class PlaylistFormatResolved(
         val sourceGeneration: Long,
         val usesFmp4InitMap: Boolean,
-        val hasIncompatibleExternalAudio: Boolean
+        val hasIncompatibleExternalAudio: Boolean,
+        val sourceScopeRevision: Long = 0L
     ) : HlsTapEvent
 
     class SourceScopeChanged(
@@ -290,7 +291,6 @@ internal class HlsTapEventQueue(
     private val overflowDropped = AtomicBoolean(false)
     private val undeliveredDropped = AtomicBoolean(false)
     val detached = AtomicBoolean(false)
-    val incompatibleExternalAudio = AtomicBoolean(false)
     val lastMediaArrivalAtMs = AtomicLong(0L)
 
     val channel: Channel<HlsTapEvent> = Channel(
@@ -342,18 +342,17 @@ internal class HlsTapEventQueue(
     override fun onPlaylistFormatResolved(
         sourceGeneration: Long,
         usesFmp4InitMap: Boolean,
-        hasIncompatibleExternalAudio: Boolean
+        hasIncompatibleExternalAudio: Boolean,
+        sourceScopeRevision: Long
     ) {
-        if (hasIncompatibleExternalAudio) {
-            incompatibleExternalAudio.set(true)
-        }
         synchronized(closeLock) {
             if (closed.get()) return
             channel.trySend(
                 HlsTapEvent.PlaylistFormatResolved(
                     sourceGeneration = sourceGeneration,
                     usesFmp4InitMap = usesFmp4InitMap,
-                    hasIncompatibleExternalAudio = hasIncompatibleExternalAudio
+                    hasIncompatibleExternalAudio = hasIncompatibleExternalAudio,
+                    sourceScopeRevision = sourceScopeRevision
                 )
             )
         }
@@ -612,6 +611,9 @@ internal class HlsSegmentTracker {
 
     fun getCachedInitMap(cacheKey: String?): ByteArray? =
         if (cacheKey.isNullOrEmpty()) null else cachedInitMaps[cacheKey]
+
+    fun hasCachedInitMap(cacheKey: String?): Boolean =
+        getCachedInitMap(cacheKey)?.isNotEmpty() == true
 
     fun rememberSkippedKey(dedupKey: String) {
         if (dedupKey.isNotEmpty()) {
