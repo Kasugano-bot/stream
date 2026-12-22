@@ -885,6 +885,119 @@ class HlsPlaylistParserAndRecorderTest {
         assertEquals("SEG40|SEG41|", writtenFile!!.readText())
     }
 
+    @Test
+    fun round16QueryParamPreservesLiteralPlusAndPerformsRfc3986PercentDecodingOnce() {
+        val playlistText = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:10
+            #EXT-X-DEFINE:QUERYPARAM="clip"
+            #EXTINF:2.0,
+            {${'$'}clip}.ts
+        """.trimIndent()
+
+        // 1. Literal '+' in query parameter MUST remain literal '+' (NOT turned into space / %20!)
+        val literalPlusParsed = HlsPlaylistParser.parse(
+            playlistText = playlistText,
+            baseUrl = "https://cdn.example/live.m3u8?clip=a+b"
+        ) as HlsPlaylistParser.HlsParsedPlaylist.Media
+        assertFalse(literalPlusParsed.hasUnresolvedVariables)
+        assertEquals("https://cdn.example/a+b.ts", literalPlusParsed.segments.single().url)
+
+        // 2. Percent-encoded %2B decodes once to '+'
+        val encodedPlusParsed = HlsPlaylistParser.parse(
+            playlistText = playlistText,
+            baseUrl = "https://cdn.example/live.m3u8?clip=a%2Bb"
+        ) as HlsPlaylistParser.HlsParsedPlaylist.Media
+        assertFalse(encodedPlusParsed.hasUnresolvedVariables)
+        assertEquals("https://cdn.example/a+b.ts", encodedPlusParsed.segments.single().url)
+
+        // 3. Percent-encoded %20 decodes once to space ' ' (resolved in URI path as %20)
+        val encodedSpaceParsed = HlsPlaylistParser.parse(
+            playlistText = playlistText,
+            baseUrl = "https://cdn.example/live.m3u8?clip=a%20b"
+        ) as HlsPlaylistParser.HlsParsedPlaylist.Media
+        assertFalse(encodedSpaceParsed.hasUnresolvedVariables)
+        assertEquals("https://cdn.example/a%20b.ts", encodedSpaceParsed.segments.single().url)
+
+        // 4. Multi-byte UTF-8, percent-encoded parameter name, malformed %ZZ preserved literally,
+        //    and double-encoded %252B decoded strictly ONCE
+        assertEquals("中+ v1", HlsPlaylistParser.percentDecodeRfc3986("%E4%B8%AD%2B%20v1"))
+        assertEquals("a+b%ZZ%2", HlsPlaylistParser.percentDecodeRfc3986("a+b%ZZ%2"))
+        assertEquals("a%2Bb", HlsPlaylistParser.percentDecodeRfc3986("a%252Bb"))
+        val encodedKeyParsed = HlsPlaylistParser.parse(
+            playlistText = playlistText,
+            baseUrl = "https://cdn.example/live.m3u8?c%6cip=%E4%B8%AD+1"
+        ) as HlsPlaylistParser.HlsParsedPlaylist.Media
+        assertFalse(encodedKeyParsed.hasUnresolvedVariables)
+        assertEquals("https://cdn.example/%E4%B8%AD+1.ts", encodedKeyParsed.segments.single().url)
+
+        // 5. End-to-end alignment across standalone LiveStreamRecorder AND HlsStreamTapHub with clip=a+b
+        val endListText = "$playlistText\n#EXT-X-ENDLIST"
+        val hub = io.github.kasuganobot.stream.player.HlsStreamTapHub()
+        hub.ensureInitialSourceGeneration(1L)
+        hub.onPlaylistLoaded(
+            sourceGeneration = 1L,
+            requestUrl = "https://cdn.example/live.m3u8?clip=a+b",
+            resolvedUrl = "https://cdn.example/live.m3u8?clip=a+b",
+            rawText = endListText
+        )
+        assertFalse(hub.currentScopeHasUnresolvedPlaylistVariables)
+        assertNotNull(
+            "HlsStreamTapHub MUST register literal '+' segment a+b.ts",
+            hub.findMediaSegment("https://cdn.example/a+b.ts", "https://cdn.example/a+b.ts", null)
+        )
+        assertNull(
+            "HlsStreamTapHub MUST NOT register space-corrupted a%20b.ts for clip=a+b",
+            hub.findMediaSegment("https://cdn.example/a%20b.ts", "https://cdn.example/a%20b.ts", null)
+        )
+
+        val callFactory = fakeCallFactory { req ->
+            when (req.url.encodedPath) {
+                "/live.m3u8" -> textResponse(req, endListText)
+                "/a+b.ts" -> binaryResponse(req, "PLUS_SEG|".toByteArray())
+                else -> errorResponse(req, 404)
+            }
+        }
+        var writtenFile: File? = null
+        val recorder = LiveStreamRecorder(
+            callFactory = callFactory,
+            sinkFactory = createTempSinkFactory { writtenFile = it }
+        )
+        val room = LiveRoom(
+            platform = Platform.TWITCH,
+            roomId = "queryparam_plus",
+            title = "QUERYPARAM Literal Plus",
+            streamerName = "Tester",
+            status = LiveStatus.LIVE
+        )
+        val q = StreamQuality("720p", "720p")
+        val l = StreamLine("primary", "Primary")
+        val stream = PlayableStream(
+            platform = Platform.TWITCH,
+            roomId = "queryparam_plus",
+            realRoomId = "queryparam_plus",
+            qualities = listOf(q),
+            lines = listOf(l),
+            currentQuality = q,
+            currentLine = l,
+            url = "https://cdn.example/live.m3u8?clip=a+b",
+            format = StreamFormat.HLS
+        )
+        recorder.startRecording(room = room, stream = stream)
+        val deadline = System.currentTimeMillis() + 5_000L
+        while (recorder.isRecording && System.currentTimeMillis() < deadline) {
+            Thread.sleep(20L)
+        }
+        val state = recorder.state.value
+        assertTrue("Expected Saved, got $state", state is RecordingState.Saved)
+        val saved = state as RecordingState.Saved
+        assertFalse(saved.isPartial)
+        assertNull(saved.warning)
+        assertEquals("PLUS_SEG|", writtenFile!!.readText())
+    }
+
     private fun createTempSinkFactory(onCreated: (File) -> Unit): RecordingOutputSinkFactory {
         return RecordingOutputSinkFactory { fileName, _ ->
             val file = File(tempFolder.root, fileName)
