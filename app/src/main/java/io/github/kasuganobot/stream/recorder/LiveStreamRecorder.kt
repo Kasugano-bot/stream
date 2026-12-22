@@ -1370,7 +1370,7 @@ class LiveStreamRecorder private constructor(
                 initialTapQueue.onEventConsumed(ev)
                 when (ev) {
                     is HlsTapEvent.PlaylistFormatResolved -> {
-                        if (!acceptTapScope(ev.sourceGeneration)) continue
+                        if (!acceptTapScope(ev.sourceGeneration, ev.sourceScopeRevision)) continue
                         if (ev.hasIncompatibleExternalAudio) {
                             tapIncompatibleExternalAudio = true
                             requireMasterMuxedProof = true
@@ -1395,9 +1395,13 @@ class LiveStreamRecorder private constructor(
 
                     is HlsTapEvent.InitSegment -> {
                         if (!acceptTapScope(ev.sourceGeneration)) continue
-                        tracker.cacheInitMap(ev.cacheKey, ev.bytes)
-                        session.clearRecoverableGapByInitKey(ev.cacheKey)
-                        resolvedIsFmp4 = true
+                        if (ev.bytes.isNotEmpty()) {
+                            tracker.cacheInitMap(ev.cacheKey, ev.bytes)
+                            if (tracker.hasCachedInitMap(ev.cacheKey)) {
+                                session.clearRecoverableGapByInitKey(ev.cacheKey)
+                            }
+                            resolvedIsFmp4 = true
+                        }
                     }
 
                     is HlsTapEvent.PublishedSegmentPartSpecs -> {
@@ -1498,7 +1502,10 @@ class LiveStreamRecorder private constructor(
             allowNetworkFetch: Boolean
         ): ByteArray? {
             if (initKey.isNullOrEmpty()) return null
-            tracker.getCachedInitMap(initKey)?.let { return it }
+            tracker.getCachedInitMap(initKey)?.takeIf { it.isNotEmpty() }?.let {
+                session.clearRecoverableGapByInitKey(initKey)
+                return it
+            }
             if (!allowNetworkFetch || initUrl.isNullOrBlank()) return null
             val downloaded = downloadHlsBytesBounded(
                 session = session,
@@ -1506,8 +1513,11 @@ class LiveStreamRecorder private constructor(
                 headers = activeHeaders,
                 byteRange = initRange
             ) ?: return null
+            if (downloaded.isEmpty()) return null
             tracker.cacheInitMap(initKey, downloaded)
-            session.clearRecoverableGapByInitKey(initKey)
+            if (tracker.hasCachedInitMap(initKey)) {
+                session.clearRecoverableGapByInitKey(initKey)
+            }
             return downloaded
         }
 
@@ -1803,7 +1813,7 @@ class LiveStreamRecorder private constructor(
         fun handleHlsTapEvent(ev: HlsTapEvent) {
             when (ev) {
                 is HlsTapEvent.PlaylistFormatResolved -> {
-                    if (!acceptTapScope(ev.sourceGeneration)) return
+                    if (!acceptTapScope(ev.sourceGeneration, ev.sourceScopeRevision)) return
                     if (ev.hasIncompatibleExternalAudio) {
                         tapIncompatibleExternalAudio = true
                         requireMasterMuxedProof = true
@@ -1824,8 +1834,12 @@ class LiveStreamRecorder private constructor(
 
                 is HlsTapEvent.InitSegment -> {
                     if (!acceptTapScope(ev.sourceGeneration)) return
-                    tracker.cacheInitMap(ev.cacheKey, ev.bytes)
-                    session.clearRecoverableGapByInitKey(ev.cacheKey)
+                    if (ev.bytes.isNotEmpty()) {
+                        tracker.cacheInitMap(ev.cacheKey, ev.bytes)
+                        if (tracker.hasCachedInitMap(ev.cacheKey)) {
+                            session.clearRecoverableGapByInitKey(ev.cacheKey)
+                        }
+                    }
                     lastTapActivityMonoMs = recorderMonotonicMs()
                 }
 
@@ -1891,14 +1905,6 @@ class LiveStreamRecorder private constructor(
                 ) {
                     handleHlsTapEvent(ev)
                 }
-            }
-            if (queue.incompatibleExternalAudio.get() && !tapIncompatibleExternalAudio) {
-                tapIncompatibleExternalAudio = true
-                requireMasterMuxedProof = true
-                mediaPlaylistUrl = currentStream.url
-                quietly { tapAttachment?.subscription?.close() }
-                tapAttachment = null
-                session.activeTapSubscription = null
             }
             if (queue.consumeOverflowDropped()) {
                 AppLog.w(LOG_TAG, "HLS tap queue overflow drop: session=${session.sessionId}")
@@ -1975,7 +1981,13 @@ class LiveStreamRecorder private constructor(
                             }
                             if (acceptedBootGen) {
                                 tracker.cacheInitMap(rb.initMapCacheKey, rb.initMapBytes)
-                                rb.initMapCacheKey?.let { session.clearRecoverableGapByInitKey(it) }
+                                val initKey = rb.initMapCacheKey
+                                if (!initKey.isNullOrEmpty() &&
+                                    ((rb.initMapBytes != null && rb.initMapBytes.isNotEmpty()) ||
+                                        tracker.hasCachedInitMap(initKey))
+                                ) {
+                                    session.clearRecoverableGapByInitKey(initKey)
+                                }
                                 for (spec in rb.publishedSegmentPartSpecs) {
                                     if (!acceptTapScope(rb.sourceGeneration, spec.sourceScopeRevision)) continue
                                     if (spec.sourceScopeKey.isNotEmpty()) {

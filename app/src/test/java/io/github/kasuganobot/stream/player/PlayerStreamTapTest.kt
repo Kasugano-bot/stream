@@ -513,7 +513,8 @@ class PlayerStreamTapTest {
             override fun onPlaylistFormatResolved(
                 sourceGeneration: Long,
                 usesFmp4InitMap: Boolean,
-                hasIncompatibleExternalAudio: Boolean
+                hasIncompatibleExternalAudio: Boolean,
+                sourceScopeRevision: Long
             ) = Unit
 
             override fun onInitSegment(
@@ -642,7 +643,8 @@ class PlayerStreamTapTest {
                 override fun onPlaylistFormatResolved(
                     sourceGeneration: Long,
                     usesFmp4InitMap: Boolean,
-                    hasIncompatibleExternalAudio: Boolean
+                    hasIncompatibleExternalAudio: Boolean,
+                    sourceScopeRevision: Long
                 ) {
                     formatResolvedCount += 1
                     assertTrue(usesFmp4InitMap)
@@ -773,7 +775,8 @@ class PlayerStreamTapTest {
                 override fun onPlaylistFormatResolved(
                     sourceGeneration: Long,
                     usesFmp4InitMap: Boolean,
-                    hasIncompatibleExternalAudio: Boolean
+                    hasIncompatibleExternalAudio: Boolean,
+                    sourceScopeRevision: Long
                 ) {
                     formatEvents.add(usesFmp4InitMap to hasIncompatibleExternalAudio)
                 }
@@ -1365,7 +1368,8 @@ class PlayerStreamTapTest {
             override fun onPlaylistFormatResolved(
                 sourceGeneration: Long,
                 usesFmp4InitMap: Boolean,
-                hasIncompatibleExternalAudio: Boolean
+                hasIncompatibleExternalAudio: Boolean,
+                sourceScopeRevision: Long
             ) = Unit
 
             override fun onInitSegment(
@@ -3185,7 +3189,8 @@ class PlayerStreamTapTest {
                 override fun onPlaylistFormatResolved(
                     sourceGeneration: Long,
                     usesFmp4InitMap: Boolean,
-                    hasIncompatibleExternalAudio: Boolean
+                    hasIncompatibleExternalAudio: Boolean,
+                    sourceScopeRevision: Long
                 ) {
                     formatEvents.add(usesFmp4InitMap to hasIncompatibleExternalAudio)
                 }
@@ -4031,7 +4036,8 @@ class PlayerStreamTapTest {
                 override fun onPlaylistFormatResolved(
                     sourceGeneration: Long,
                     usesFmp4InitMap: Boolean,
-                    hasIncompatibleExternalAudio: Boolean
+                    hasIncompatibleExternalAudio: Boolean,
+                    sourceScopeRevision: Long
                 ) {
                     formatEvents1.add(hasIncompatibleExternalAudio)
                 }
@@ -4064,7 +4070,8 @@ class PlayerStreamTapTest {
                 override fun onPlaylistFormatResolved(
                     sourceGeneration: Long,
                     usesFmp4InitMap: Boolean,
-                    hasIncompatibleExternalAudio: Boolean
+                    hasIncompatibleExternalAudio: Boolean,
+                    sourceScopeRevision: Long
                 ) {
                     formatEvents2.add(hasIncompatibleExternalAudio)
                 }
@@ -4110,6 +4117,451 @@ class PlayerStreamTapTest {
         assertFalse(hub2.hasIncompatibleExternalAudio)
     }
 
+    @Test
+    fun `Round10 Finding7A already attached listener never receives incompatible external audio before delayed muxed B commits and detects mixed or demuxed variant on commit`() {
+        val baseUrl = "https://cdn-r10-f7a.example.com/live"
+        val masterPlaylist = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="ext_a",NAME="DemuxedA",DEFAULT=YES,URI="audio-a.m3u8"
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="mixed",NAME="English",DEFAULT=YES
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="mixed",NAME="Spanish",DEFAULT=NO,URI="audio-es.m3u8"
+            #EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS="avc1.64002a,mp4a.40.2",AUDIO="ext_a"
+            video-a.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=4500000,RESOLUTION=1280x720,CODECS="avc1.4d401f,mp4a.40.2",AUDIO="mixed"
+            video-v.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720,CODECS="avc1.4d401f,mp4a.40.2"
+            muxed-b.m3u8
+        """.trimIndent()
+        val audioA = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:2.0,\naud-a-1.aac"
+        val audioEs = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:2.0,\naud-es-1.aac"
+        val videoA = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:2.0,\nvid-a-1.ts"
+        val videoV = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:50\n#EXTINF:2.0,\nvid-v-50.ts"
+        val muxedB = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:100\n#EXTINF:2.0,\nseg-b-100.ts"
+
+        val resources = mapOf(
+            "$baseUrl/master.m3u8" to masterPlaylist.toByteArray(),
+            "$baseUrl/audio-a.m3u8" to audioA.toByteArray(),
+            "$baseUrl/aud-a-1.aac" to "AUD_A_1".toByteArray(),
+            "$baseUrl/audio-es.m3u8" to audioEs.toByteArray(),
+            "$baseUrl/aud-es-1.aac" to "AUD_ES_1".toByteArray(),
+            "$baseUrl/video-a.m3u8" to videoA.toByteArray(),
+            "$baseUrl/video-v.m3u8" to videoV.toByteArray(),
+            "$baseUrl/muxed-b.m3u8" to muxedB.toByteArray(),
+            "$baseUrl/seg-b-100.ts" to "SEG_B_100".toByteArray()
+        )
+        val factory = DataSource.Factory {
+            object : DataSource, ResolvedUrlProvider {
+                private var url: String = ""
+                private var data: ByteArray = ByteArray(0)
+                private var pos: Int = 0
+                override val resolvedUrl: String get() = url
+                override fun addTransferListener(transferListener: TransferListener) = Unit
+                override fun getUri(): Uri? = null
+                override fun open(dataSpec: DataSpec): Long {
+                    url = TeeingHlsDataSource.extractDataSpecUrl(dataSpec)
+                    data = resources[url] ?: throw IOException("404: $url")
+                    pos = 0
+                    return data.size.toLong()
+                }
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    val rem = data.size - pos
+                    if (rem <= 0) return C.RESULT_END_OF_INPUT
+                    val n = minOf(length, rem)
+                    System.arraycopy(data, pos, buffer, offset, n)
+                    pos += n
+                    return n
+                }
+                override fun close() {
+                    data = ByteArray(0)
+                    pos = 0
+                }
+            }
+        }
+
+        // Case 1: Listener ALREADY attached before muxed B finishes; audio-a.m3u8 + aud-a-1.aac finish first!
+        val hub1 = HlsStreamTapHub()
+        val tee1 = TeeingHlsDataSource.Factory(factory, hub1, sourceGeneration = 1L)
+        val formatEvents1 = ArrayList<Pair<Boolean, Long>>()
+        val emitted1 = ArrayList<HlsTappedSegment>()
+        readFully(tee1.createDataSource(), buildTestDataSpec("$baseUrl/master.m3u8"))
+        hub1.attachListener(
+            object : HlsStreamTapListener by NoopHlsTapListener {
+                override fun onPlaylistFormatResolved(
+                    sourceGeneration: Long,
+                    usesFmp4InitMap: Boolean,
+                    hasIncompatibleExternalAudio: Boolean,
+                    sourceScopeRevision: Long
+                ) {
+                    formatEvents1.add(hasIncompatibleExternalAudio to sourceScopeRevision)
+                }
+
+                override fun onMediaSegment(segment: HlsTappedSegment) {
+                    emitted1.add(segment)
+                }
+            },
+            fallbackSourceGeneration = 1L
+        )
+
+        val delayedB = tee1.createDataSource()
+        delayedB.open(buildTestDataSpec("$baseUrl/muxed-b.m3u8"))
+        val scratch = ByteArray(64)
+        assertTrue(delayedB.read(scratch, 0, 8) > 0)
+
+        // Old A's external audio playlist + segment finish BEFORE delayed muxed B commits!
+        readFully(tee1.createDataSource(), buildTestDataSpec("$baseUrl/audio-a.m3u8"))
+        readFully(tee1.createDataSource(), buildTestDataSpec("$baseUrl/aud-a-1.aac"))
+        assertFalse(
+            "External audio arriving before video variant commits on a muxed Master MUST NOT set hasIncompatibleExternalAudio",
+            hub1.hasIncompatibleExternalAudio
+        )
+        assertTrue(
+            "Attached listener MUST NOT receive premature incompatible external audio callback",
+            formatEvents1.isEmpty()
+        )
+
+        // Now muxed B finishes -> commits cleanly with hasIncompatibleExternalAudio == false and scopeRevision > 0
+        while (delayedB.read(scratch, 0, scratch.size) != C.RESULT_END_OF_INPUT) {}
+        delayedB.close()
+        assertFalse(hub1.hasIncompatibleExternalAudio)
+        assertEquals(1, formatEvents1.size)
+        assertFalse(formatEvents1.single().first)
+        assertEquals(hub1.currentSourceScopeRevision, formatEvents1.single().second)
+
+        readFully(tee1.createDataSource(), buildTestDataSpec("$baseUrl/seg-b-100.ts"))
+        assertEquals(1, emitted1.size)
+        assertEquals("SEG_B_100", String(flattenTappedSegment(emitted1.single())))
+
+        // Case 2: Mixed-group variant V whose own audio-es.m3u8 finishes BEFORE V commits -> flags on V commit!
+        val hub2 = HlsStreamTapHub()
+        val tee2 = TeeingHlsDataSource.Factory(factory, hub2, sourceGeneration = 1L)
+        val formatEvents2 = ArrayList<Pair<Boolean, Long>>()
+        readFully(tee2.createDataSource(), buildTestDataSpec("$baseUrl/master.m3u8"))
+        hub2.attachListener(
+            object : HlsStreamTapListener by NoopHlsTapListener {
+                override fun onPlaylistFormatResolved(
+                    sourceGeneration: Long,
+                    usesFmp4InitMap: Boolean,
+                    hasIncompatibleExternalAudio: Boolean,
+                    sourceScopeRevision: Long
+                ) {
+                    formatEvents2.add(hasIncompatibleExternalAudio to sourceScopeRevision)
+                }
+            },
+            fallbackSourceGeneration = 1L
+        )
+        readFully(tee2.createDataSource(), buildTestDataSpec("$baseUrl/audio-es.m3u8"))
+        assertFalse("Must wait for video variant commit before flagging", hub2.hasIncompatibleExternalAudio)
+        assertTrue(formatEvents2.isEmpty())
+
+        readFully(tee2.createDataSource(), buildTestDataSpec("$baseUrl/video-v.m3u8"))
+        assertTrue(
+            "Committing mixed-group variant V after its own audio-es.m3u8 MUST flag hasIncompatibleExternalAudio",
+            hub2.hasIncompatibleExternalAudio
+        )
+        assertEquals(1, formatEvents2.size)
+        assertTrue(formatEvents2.single().first)
+        assertEquals(hub2.currentSourceScopeRevision, formatEvents2.single().second)
+
+        // Case 3: Demuxed variant A committing after audio-a.m3u8 -> flags on A commit!
+        val hub3 = HlsStreamTapHub()
+        val tee3 = TeeingHlsDataSource.Factory(factory, hub3, sourceGeneration = 1L)
+        val formatEvents3 = ArrayList<Boolean>()
+        readFully(tee3.createDataSource(), buildTestDataSpec("$baseUrl/master.m3u8"))
+        hub3.attachListener(
+            object : HlsStreamTapListener by NoopHlsTapListener {
+                override fun onPlaylistFormatResolved(
+                    sourceGeneration: Long,
+                    usesFmp4InitMap: Boolean,
+                    hasIncompatibleExternalAudio: Boolean,
+                    sourceScopeRevision: Long
+                ) {
+                    formatEvents3.add(hasIncompatibleExternalAudio)
+                }
+            },
+            fallbackSourceGeneration = 1L
+        )
+        readFully(tee3.createDataSource(), buildTestDataSpec("$baseUrl/audio-a.m3u8"))
+        assertFalse(hub3.hasIncompatibleExternalAudio)
+        readFully(tee3.createDataSource(), buildTestDataSpec("$baseUrl/video-a.m3u8"))
+        assertTrue(hub3.hasIncompatibleExternalAudio)
+        assertEquals(listOf(true), formatEvents3)
+    }
+
+    @Test
+    fun `Round10 Finding7B late stale demuxed-only Master A never overwrites committed muxed Master B and Video B`() {
+        val baseUrl = "https://cdn-r10-f7b.example.com/live"
+        val demuxedOnlyMasterA = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud_a",NAME="AudioA",DEFAULT=YES,URI="audio-a.m3u8"
+            #EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS="avc1.64002a,mp4a.40.2",AUDIO="aud_a"
+            video-a.m3u8
+        """.trimIndent()
+        val muxedMasterB = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1280x720,CODECS="avc1.4d401f,mp4a.40.2"
+            video-b.m3u8
+        """.trimIndent()
+        val videoB1 = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:10\n#EXTINF:2.0,\nseg-b-10.ts"
+        val videoB2 = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:11\n#EXTINF:2.0,\nseg-b-11.ts"
+
+        var activeVideoBText = videoB1
+        val factory = DataSource.Factory {
+            object : DataSource, ResolvedUrlProvider {
+                private var url: String = ""
+                private var data: ByteArray = ByteArray(0)
+                private var pos: Int = 0
+                override val resolvedUrl: String get() = url
+                override fun addTransferListener(transferListener: TransferListener) = Unit
+                override fun getUri(): Uri? = null
+                override fun open(dataSpec: DataSpec): Long {
+                    url = TeeingHlsDataSource.extractDataSpecUrl(dataSpec)
+                    data = when (url) {
+                        "$baseUrl/master-a.m3u8" -> demuxedOnlyMasterA.toByteArray()
+                        "$baseUrl/master-b.m3u8" -> muxedMasterB.toByteArray()
+                        "$baseUrl/video-b.m3u8" -> activeVideoBText.toByteArray()
+                        "$baseUrl/seg-b-10.ts" -> "SEG_B_10".toByteArray()
+                        "$baseUrl/seg-b-11.ts" -> "SEG_B_11".toByteArray()
+                        else -> throw IOException("404: $url")
+                    }
+                    pos = 0
+                    return data.size.toLong()
+                }
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    val rem = data.size - pos
+                    if (rem <= 0) return C.RESULT_END_OF_INPUT
+                    val n = minOf(length, rem)
+                    System.arraycopy(data, pos, buffer, offset, n)
+                    pos += n
+                    return n
+                }
+                override fun close() {
+                    data = ByteArray(0)
+                    pos = 0
+                }
+            }
+        }
+
+        val hub = HlsStreamTapHub()
+        val tee = TeeingHlsDataSource.Factory(factory, hub, sourceGeneration = 1L)
+        val formatEvents = ArrayList<Pair<Boolean, Long>>()
+        val emitted = ArrayList<HlsTappedSegment>()
+        hub.attachListener(
+            object : HlsStreamTapListener by NoopHlsTapListener {
+                override fun onPlaylistFormatResolved(
+                    sourceGeneration: Long,
+                    usesFmp4InitMap: Boolean,
+                    hasIncompatibleExternalAudio: Boolean,
+                    sourceScopeRevision: Long
+                ) {
+                    formatEvents.add(hasIncompatibleExternalAudio to sourceScopeRevision)
+                }
+
+                override fun onMediaSegment(segment: HlsTappedSegment) {
+                    emitted.add(segment)
+                }
+            },
+            fallbackSourceGeneration = 1L
+        )
+
+        // 1. Demuxed-only Master A opens FIRST (order = 1) and stalls mid-read
+        val staleMasterA = tee.createDataSource()
+        staleMasterA.open(buildTestDataSpec("$baseUrl/master-a.m3u8"))
+        val scratch = ByteArray(64)
+        assertTrue(staleMasterA.read(scratch, 0, 8) > 0)
+
+        // 2. Muxed Master B (order = 2) and Video B (order = 3) open and commit cleanly
+        readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/master-b.m3u8"))
+        readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/video-b.m3u8"))
+        val revB = hub.currentSourceScopeRevision
+        val scopeB = hub.currentSourceScopeKey
+        assertFalse(hub.hasIncompatibleExternalAudio)
+        assertTrue(scopeB.endsWith("video-b.m3u8"))
+
+        // 3. Stale demuxed-only Master A (order = 1) finally finishes EOF -> MUST be rejected!
+        while (staleMasterA.read(scratch, 0, scratch.size) != C.RESULT_END_OF_INPUT) {}
+        staleMasterA.close()
+
+        assertFalse(
+            "Late demuxed-only Master A MUST NOT poison hasIncompatibleExternalAudio after Master B + Video B committed",
+            hub.hasIncompatibleExternalAudio
+        )
+        assertEquals(scopeB, hub.currentSourceScopeKey)
+        assertEquals(revB, hub.currentSourceScopeRevision)
+        assertTrue("No incompatible audio event may fire for stale Master A", formatEvents.none { it.first })
+
+        // 4. Direct callers (playlistOpenOrder == 0L) with stale scope revision OR unrelated demuxed-only Master
+        //    MUST ALSO be rejected!
+        hub.onPlaylistLoaded(
+            sourceGeneration = 1L,
+            requestUrl = "$baseUrl/master-a.m3u8",
+            resolvedUrl = "$baseUrl/master-a.m3u8",
+            rawText = demuxedOnlyMasterA,
+            openedAtScopeRevision = revB - 1L,
+            playlistOpenOrder = 0L
+        )
+        hub.onPlaylistLoaded(
+            sourceGeneration = 1L,
+            requestUrl = "$baseUrl/master-a.m3u8",
+            resolvedUrl = "$baseUrl/master-a.m3u8",
+            rawText = demuxedOnlyMasterA,
+            openedAtScopeRevision = 0L,
+            playlistOpenOrder = 0L
+        )
+        assertFalse(hub.hasIncompatibleExternalAudio)
+        assertTrue(formatEvents.none { it.first })
+
+        // 5. Refreshing Video B and reading B segments stays compatible and delivers all bytes!
+        activeVideoBText = videoB2
+        readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/video-b.m3u8"))
+        assertFalse("Refreshing Video B MUST keep hasIncompatibleExternalAudio == false", hub.hasIncompatibleExternalAudio)
+        readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/seg-b-10.ts"))
+        readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/seg-b-11.ts"))
+        assertEquals(listOf("SEG_B_10", "SEG_B_11"), emitted.map { String(flattenTappedSegment(it)) })
+    }
+
+    @Test
+    fun `Round10 Finding7C shared URI with distinct byte ranges classifies muxed B range as video and keeps old external audio range pass-through`() {
+        val baseUrl = "https://cdn-r10-f7c.example.com/live"
+        val masterPlaylist = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="ext_a",NAME="DemuxedA",DEFAULT=YES,URI="audio-a.m3u8"
+            #EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS="avc1.64002a,mp4a.40.2",AUDIO="ext_a"
+            video-a.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720,CODECS="avc1.4d401f,mp4a.40.2"
+            muxed-b.m3u8
+        """.trimIndent()
+        val audioAPlaylist = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:10
+            #EXTINF:2.0,
+            #EXT-X-BYTERANGE:64@0
+            common.m4s
+        """.trimIndent()
+        val muxedBPlaylist = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:20
+            #EXTINF:2.0,
+            #EXT-X-BYTERANGE:64@64
+            common.m4s
+        """.trimIndent()
+
+        val audioPayload = ByteArray(64) { ('A'.code + (it % 26)).toByte() }
+        val videoPayload = ByteArray(64) { ('V'.code + (it % 5)).toByte() }
+        val combinedCommonM4s = audioPayload + videoPayload
+
+        val resources = mapOf(
+            "$baseUrl/master.m3u8" to masterPlaylist.toByteArray(),
+            "$baseUrl/audio-a.m3u8" to audioAPlaylist.toByteArray(),
+            "$baseUrl/muxed-b.m3u8" to muxedBPlaylist.toByteArray(),
+            "$baseUrl/common.m4s" to combinedCommonM4s
+        )
+        val factory = DataSource.Factory {
+            object : DataSource, ResolvedUrlProvider {
+                private var url: String = ""
+                private var data: ByteArray = ByteArray(0)
+                private var pos: Int = 0
+                override val resolvedUrl: String get() = url
+                override fun addTransferListener(transferListener: TransferListener) = Unit
+                override fun getUri(): Uri? = null
+                override fun open(dataSpec: DataSpec): Long {
+                    url = TeeingHlsDataSource.extractDataSpecUrl(dataSpec)
+                    val full = resources[url] ?: throw IOException("404: $url")
+                    val start = dataSpec.position.toInt().coerceIn(0, full.size)
+                    val end = if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
+                        (start + dataSpec.length.toInt()).coerceIn(start, full.size)
+                    } else {
+                        full.size
+                    }
+                    data = full.copyOfRange(start, end)
+                    pos = 0
+                    return data.size.toLong()
+                }
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    val rem = data.size - pos
+                    if (rem <= 0) return C.RESULT_END_OF_INPUT
+                    val n = minOf(length, rem)
+                    System.arraycopy(data, pos, buffer, offset, n)
+                    pos += n
+                    return n
+                }
+                override fun close() {
+                    data = ByteArray(0)
+                    pos = 0
+                }
+            }
+        }
+
+        val hub = HlsStreamTapHub()
+        val tee = TeeingHlsDataSource.Factory(factory, hub, sourceGeneration = 1L)
+        val emitted = ArrayList<HlsTappedSegment>()
+        val drops = ArrayList<String>()
+        hub.attachListener(
+            object : HlsStreamTapListener by NoopHlsTapListener {
+                override fun onMediaSegment(segment: HlsTappedSegment) {
+                    emitted.add(segment)
+                }
+
+                override fun onMediaSegmentDropped(
+                    sourceGeneration: Long,
+                    reason: String,
+                    sourceScopeRevision: Long
+                ) {
+                    drops.add(reason)
+                }
+            },
+            fallbackSourceGeneration = 1L
+        )
+
+        // 1. Load Master, old A's external audio playlist (common.m4s 64@0), and muxed B (common.m4s 64@64)
+        readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/master.m3u8"))
+        readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/audio-a.m3u8"))
+        readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/muxed-b.m3u8"))
+        assertFalse(hub.hasIncompatibleExternalAudio)
+
+        // Byte-range-aware classification checks
+        assertTrue(
+            hub.isExternalAudioResource(
+                "$baseUrl/common.m4s",
+                "$baseUrl/common.m4s",
+                HlsTapByteRange(offset = 0L, length = 64L)
+            )
+        )
+        assertFalse(
+            hub.isExternalAudioResource(
+                "$baseUrl/common.m4s",
+                "$baseUrl/common.m4s",
+                HlsTapByteRange(offset = 64L, length = 64L)
+            )
+        )
+        val peekAudio = hub.peekRegisteredResource("$baseUrl/common.m4s", HlsTapByteRange(0L, 64L))
+        assertTrue("common.m4s 64@0 MUST be classified as external audio", peekAudio.isExternalAudio)
+        val peekVideo = hub.peekRegisteredResource("$baseUrl/common.m4s", HlsTapByteRange(64L, 64L))
+        assertFalse("common.m4s 64@64 MUST NOT be misclassified as external audio", peekVideo.isExternalAudio)
+        assertNotNull("common.m4s 64@64 MUST resolve to B's registered video media segment", peekVideo.mediaSegment)
+
+        // 2. Read old external audio common.m4s 64@0 -> pass-through (0 emitted, stays compatible)
+        readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/common.m4s", position = 0L, length = 64L))
+        assertTrue("External audio range 64@0 MUST remain pass-through", emitted.isEmpty())
+        assertFalse(hub.hasIncompatibleExternalAudio)
+
+        // 3. Read B's video common.m4s 64@64 -> MUST deliver B's 64 video bytes cleanly!
+        readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/common.m4s", position = 64L, length = 64L))
+        assertEquals("B's video range 64@64 MUST emit 1 segment", 1, emitted.size)
+        val segB = emitted.single()
+        assertEquals(20L, segB.sequenceNumber)
+        assertEquals(HlsTapByteRange(offset = 64L, length = 64L), segB.byteRange)
+        assertArrayEquals(videoPayload, flattenTappedSegment(segB))
+        assertTrue(drops.isEmpty())
+    }
+
     private object NoopFlvTapListener : FlvStreamTapListener {
         override fun onSourceReset(bootstrap: FlvTapBootstrap) = Unit
         override fun onFlvHeader(sourceGeneration: Long, headerBytes: ByteArray) = Unit
@@ -4129,7 +4581,8 @@ class PlayerStreamTapTest {
         override fun onPlaylistFormatResolved(
             sourceGeneration: Long,
             usesFmp4InitMap: Boolean,
-            hasIncompatibleExternalAudio: Boolean
+            hasIncompatibleExternalAudio: Boolean,
+            sourceScopeRevision: Long
         ) = Unit
         override fun onInitSegment(
             sourceGeneration: Long,
