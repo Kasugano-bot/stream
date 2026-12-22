@@ -153,6 +153,200 @@ usage() {
   sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
+parse_github_repo_from_url() {
+  local url="$1"
+  local path=""
+  case "$url" in
+    git@github.com:*)
+      path="${url#git@github.com:}"
+      ;;
+    ssh://git@github.com/*)
+      path="${url#ssh://git@github.com/}"
+      ;;
+    ssh://git@github.com:*/*)
+      path="${url#ssh://git@github.com:*/}"
+      ;;
+    https://github.com/*)
+      path="${url#https://github.com/}"
+      ;;
+    http://github.com/*)
+      path="${url#http://github.com/}"
+      ;;
+    https://*@github.com/*)
+      path="${url#*@github.com/}"
+      ;;
+    http://*@github.com/*)
+      path="${url#*@github.com/}"
+      ;;
+    git://github.com/*)
+      path="${url#git://github.com/}"
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+  path="${path#/}"
+  path="${path%/}"
+  path="${path%.git}"
+  if [[ "$path" =~ ^[^/[:space:]]+/[^/[:space:]]+$ ]]; then
+    printf '%s\n' "$path"
+    return 0
+  fi
+  return 1
+}
+
+normalize_gh_repo_slug() {
+  local raw="$1"
+  local lower
+  lower="$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]')"
+  lower="${lower#https://}"
+  lower="${lower#http://}"
+  lower="${lower#github.com/}"
+  lower="${lower%/}"
+  lower="${lower%.git}"
+  printf '%s\n' "$lower"
+}
+
+extract_json_string_field() {
+  local json="$1"
+  local field="$2"
+  printf '%s' "$json" \
+    | tr '\n' ' ' \
+    | grep -oE "\"${field}\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" \
+    | head -n 1 \
+    | sed -E 's/^[^:]*:[[:space:]]*"([^"]*)"$/\1/'
+}
+
+release_json_has_asset() {
+  local json="$1"
+  local asset_name="$2"
+  local escaped
+  escaped="$(printf '%s' "$asset_name" | sed 's/[.[\*^$()+?{|\\]/\\&/g')"
+  printf '%s' "$json" | grep -Eq "\"name\"[[:space:]]*:[[:space:]]*\"${escaped}\""
+}
+
+# Re-verifies clean working tree, HEAD == BUILD_COMMIT, local tag, and live remote origin tag.
+# Populates VERIFIED_LOCAL_TAG_EXISTS, VERIFIED_LOCAL_TAG_COMMIT,
+# VERIFIED_REMOTE_TAG_EXISTS, and VERIFIED_REMOTE_TAG_COMMIT.
+verify_release_tag_integrity() {
+  local stage="$1"
+  local tag_name="$2"
+  local expected_commit="$3"
+  local require_tags_exist="${4:-false}"
+
+  if [[ -n "$(git status --porcelain)" ]]; then
+    echo "错误（${stage}）：当前 Git 工作区不干净（存在未提交或未跟踪改动），禁止执行 release！" >&2
+    echo "请先提交或清理工作区后再重试。" >&2
+    exit 1
+  fi
+
+  local current_head
+  current_head="$(git rev-parse HEAD)"
+  if [[ "$current_head" != "$expected_commit" ]]; then
+    echo "错误（${stage}）：当前 HEAD (${current_head}) 已偏离构建锁定提交 (${expected_commit})，已中止发布！" >&2
+    exit 1
+  fi
+
+  VERIFIED_LOCAL_TAG_EXISTS=false
+  VERIFIED_LOCAL_TAG_COMMIT=""
+  if git rev-parse -q --verify "refs/tags/${tag_name}" >/dev/null 2>&1; then
+    VERIFIED_LOCAL_TAG_EXISTS=true
+    VERIFIED_LOCAL_TAG_COMMIT="$(git rev-parse "${tag_name}^{commit}")"
+    if [[ "$VERIFIED_LOCAL_TAG_COMMIT" != "$expected_commit" ]]; then
+      echo "错误（${stage}）：本地标签 ${tag_name} 指向提交 ${VERIFIED_LOCAL_TAG_COMMIT}，与构建锁定提交 (${expected_commit}) 不一致！" >&2
+      echo "为防止将当前提交的 APK 覆盖到旧版本标签，已中止发布。" >&2
+      echo "如需发布新版本，请递增版本号标签；如需重传旧版本资产，请先 checkout 到 ${tag_name} 并显式传入 --replace-assets。" >&2
+      exit 1
+    fi
+  fi
+
+  VERIFIED_REMOTE_TAG_EXISTS=false
+  VERIFIED_REMOTE_TAG_COMMIT=""
+  local remote_tag_lines
+  if ! remote_tag_lines="$(git ls-remote --tags origin "refs/tags/${tag_name}" "refs/tags/${tag_name}^{}" 2>&1)"; then
+    echo "错误（${stage}）：查询远端 origin 标签 ${tag_name} 失败：${remote_tag_lines}" >&2
+    exit 1
+  fi
+  if [[ -n "$remote_tag_lines" ]]; then
+    VERIFIED_REMOTE_TAG_EXISTS=true
+    VERIFIED_REMOTE_TAG_COMMIT="$(printf '%s\n' "$remote_tag_lines" | awk -v tag="refs/tags/${tag_name}" '
+      $2 == tag "^{}" { peeled = $1 }
+      $2 == tag { direct = $1 }
+      END { print (peeled != "" ? peeled : direct) }
+    ')"
+    if [[ -z "$VERIFIED_REMOTE_TAG_COMMIT" ]]; then
+      echo "错误（${stage}）：无法解析远端 origin 标签 ${tag_name} 指向的提交哈希。" >&2
+      exit 1
+    fi
+    if [[ "$VERIFIED_REMOTE_TAG_COMMIT" != "$expected_commit" ]]; then
+      echo "错误（${stage}）：远端 origin 标签 ${tag_name} 指向提交 ${VERIFIED_REMOTE_TAG_COMMIT}，与构建锁定提交 (${expected_commit}) 不一致！" >&2
+      echo "为防止将当前提交的 APK 覆盖到旧版本标签，已中止发布。" >&2
+      echo "如需发布新版本，请递增版本号标签；如需重传旧版本资产，请先 checkout 到 ${tag_name} 并显式传入 --replace-assets。" >&2
+      exit 1
+    fi
+    if [[ "$VERIFIED_LOCAL_TAG_EXISTS" == "true" && "$VERIFIED_LOCAL_TAG_COMMIT" != "$VERIFIED_REMOTE_TAG_COMMIT" ]]; then
+      echo "错误（${stage}）：本地标签 ${tag_name} (${VERIFIED_LOCAL_TAG_COMMIT}) 与远端标签 (${VERIFIED_REMOTE_TAG_COMMIT}) 不一致，已中止发布。" >&2
+      exit 1
+    fi
+  fi
+
+  if [[ "$require_tags_exist" == "true" ]]; then
+    if [[ "$VERIFIED_LOCAL_TAG_EXISTS" != "true" || "$VERIFIED_LOCAL_TAG_COMMIT" != "$expected_commit" || "$VERIFIED_REMOTE_TAG_EXISTS" != "true" || "$VERIFIED_REMOTE_TAG_COMMIT" != "$expected_commit" ]]; then
+      echo "错误（${stage}）：本地与远端标签 ${tag_name} 必须均存在且指向构建锁定提交 (${expected_commit})。" >&2
+      exit 1
+    fi
+  fi
+}
+
+# Queries GitHub Release state and verifies targetCommitish (when a 40-char SHA) & --replace-assets policy.
+# Populates RELEASE_EXISTS and GH_VIEW_OUTPUT.
+inspect_github_release() {
+  local stage="$1"
+  local tag_name="$2"
+  local expected_commit="$3"
+
+  RELEASE_EXISTS=false
+  GH_VIEW_OUTPUT=""
+  if GH_VIEW_OUTPUT="$(gh release view "$tag_name" --json tagName,assets,targetCommitish ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"} 2>&1)"; then
+    RELEASE_EXISTS=true
+  else
+    local gh_view_exit=$?
+    if grep -Eiq 'release not found|not found \(HTTP 404\)|HTTP 404' <<<"$GH_VIEW_OUTPUT"; then
+      RELEASE_EXISTS=false
+    else
+      echo "错误（${stage}）：查询 GitHub Release ${tag_name} 状态失败（exit=${gh_view_exit}），请检查 gh 登录状态或网络连接：" >&2
+      echo "$GH_VIEW_OUTPUT" >&2
+      exit 1
+    fi
+  fi
+
+  if [[ "$RELEASE_EXISTS" == "true" ]]; then
+    local target_commitish
+    target_commitish="$(extract_json_string_field "$GH_VIEW_OUTPUT" "targetCommitish" || true)"
+    if [[ "$target_commitish" =~ ^[0-9a-fA-F]{40}$ ]]; then
+      local tc_lc ec_lc
+      tc_lc="$(printf '%s' "$target_commitish" | tr '[:upper:]' '[:lower:]')"
+      ec_lc="$(printf '%s' "$expected_commit" | tr '[:upper:]' '[:lower:]')"
+      if [[ "$tc_lc" != "$ec_lc" ]]; then
+        echo "错误（${stage}）：GitHub Release ${tag_name} 的 targetCommitish (${target_commitish}) 与构建锁定提交 (${expected_commit}) 不一致，已中止发布！" >&2
+        exit 1
+      fi
+    fi
+
+    if [[ "$REPLACE_ASSETS" != "true" ]]; then
+      echo "错误（${stage}）：GitHub Release ${tag_name} 已存在，默认禁止覆盖已有发布资产（--clobber）！" >&2
+      echo "恢复指引：" >&2
+      echo "  1) 若要发布新版本，请递增版本号标签，例如：./scripts/local-ci.sh release vX.Y.Z" >&2
+      echo "  2) 若已确认当前 HEAD (${expected_commit}) 与 ${tag_name} 标签一致且确需替换该 Release 的资产，请显式追加 --replace-assets" >&2
+      exit 1
+    fi
+    if [[ "$VERIFIED_LOCAL_TAG_EXISTS" != "true" || "$VERIFIED_LOCAL_TAG_COMMIT" != "$expected_commit" || "$VERIFIED_REMOTE_TAG_EXISTS" != "true" || "$VERIFIED_REMOTE_TAG_COMMIT" != "$expected_commit" ]]; then
+      echo "错误（${stage}）：即使指定了 --replace-assets，也必须确保本地与远端标签 ${tag_name} 均存在且指向当前 HEAD (${expected_commit})。" >&2
+      exit 1
+    fi
+  fi
+}
+
 prune_merged_branches() {
   local local_only="${1:-false}"
   echo "==> 执行已合并分支与失效 Worktree 清理 (local_only=${local_only})..."
@@ -293,84 +487,46 @@ case "$CMD" in
     fi
 
     # ---- 发版前安全预检（在任何 Gradle 编译、git tag、git push 或 gh release 操作之前）----
+    if ! ORIGIN_URL="$(git remote get-url origin 2>&1)"; then
+      echo "错误：无法获取 Git 远端 origin 地址：${ORIGIN_URL}" >&2
+      exit 1
+    fi
+
+    ORIGIN_GH_REPO=""
+    GH_REPO_ARGS=()
+    ORIGIN_CONFIG_URL="$(git config --get remote.origin.url 2>/dev/null || true)"
+    if ORIGIN_GH_REPO="$(parse_github_repo_from_url "$ORIGIN_URL")" || \
+       { [[ -n "$ORIGIN_CONFIG_URL" ]] && ORIGIN_GH_REPO="$(parse_github_repo_from_url "$ORIGIN_CONFIG_URL")"; }; then
+      if [[ -n "${GH_REPO:-}" ]]; then
+        GH_REPO_NORM="$(normalize_gh_repo_slug "${GH_REPO}")"
+        ORIGIN_GH_NORM="$(normalize_gh_repo_slug "${ORIGIN_GH_REPO}")"
+        if [[ "$GH_REPO_NORM" != "$ORIGIN_GH_NORM" ]]; then
+          echo "错误：环境变量 GH_REPO (${GH_REPO}) 与 Git 远端 origin (${ORIGIN_GH_REPO}) 指向不同仓库，已中止发布！" >&2
+          exit 1
+        fi
+      fi
+      GH_REPO_ARGS=(-R "$ORIGIN_GH_REPO")
+    elif [[ -n "${GH_REPO:-}" ]]; then
+      GH_REPO_ARGS=(-R "$GH_REPO")
+    fi
+
     if [[ -n "$(git status --porcelain)" ]]; then
       echo "错误：当前 Git 工作区不干净（存在未提交或未跟踪改动），禁止执行 release！" >&2
       echo "请先提交或清理工作区后再重试。" >&2
       exit 1
     fi
 
-    HEAD_COMMIT="$(git rev-parse HEAD)"
+    BUILD_COMMIT="$(git rev-parse HEAD)"
 
-    LOCAL_TAG_EXISTS=false
-    LOCAL_TAG_COMMIT=""
-    if git rev-parse -q --verify "refs/tags/${TAG_NAME}" >/dev/null 2>&1; then
-      LOCAL_TAG_EXISTS=true
-      LOCAL_TAG_COMMIT="$(git rev-parse "${TAG_NAME}^{commit}")"
-      if [[ "$LOCAL_TAG_COMMIT" != "$HEAD_COMMIT" ]]; then
-        echo "错误：本地标签 ${TAG_NAME} 指向提交 ${LOCAL_TAG_COMMIT}，与当前 HEAD (${HEAD_COMMIT}) 不一致！" >&2
-        echo "为防止将当前提交的 APK 覆盖到旧版本标签，已中止发布。" >&2
-        echo "如需发布新版本，请递增版本号标签；如需重传旧版本资产，请先 checkout 到 ${TAG_NAME} 并显式传入 --replace-assets。" >&2
-        exit 1
-      fi
-    fi
-
-    REMOTE_TAG_EXISTS=false
-    REMOTE_TAG_COMMIT=""
-    if ! REMOTE_TAG_LINES="$(git ls-remote --tags origin "refs/tags/${TAG_NAME}" "refs/tags/${TAG_NAME}^{}" 2>&1)"; then
-      echo "错误：查询远端 origin 标签 ${TAG_NAME} 失败：${REMOTE_TAG_LINES}" >&2
-      exit 1
-    fi
-    if [[ -n "$REMOTE_TAG_LINES" ]]; then
-      REMOTE_TAG_EXISTS=true
-      REMOTE_TAG_COMMIT="$(printf '%s\n' "$REMOTE_TAG_LINES" | awk -v tag="refs/tags/${TAG_NAME}" '
-        $2 == tag "^{}" { peeled = $1 }
-        $2 == tag { direct = $1 }
-        END { print (peeled != "" ? peeled : direct) }
-      ')"
-      if [[ -z "$REMOTE_TAG_COMMIT" ]]; then
-        echo "错误：无法解析远端 origin 标签 ${TAG_NAME} 指向的提交哈希。" >&2
-        exit 1
-      fi
-      if [[ "$REMOTE_TAG_COMMIT" != "$HEAD_COMMIT" ]]; then
-        echo "错误：远端 origin 标签 ${TAG_NAME} 指向提交 ${REMOTE_TAG_COMMIT}，与当前 HEAD (${HEAD_COMMIT}) 不一致！" >&2
-        echo "为防止将当前提交的 APK 覆盖到旧版本标签，已中止发布。" >&2
-        echo "如需发布新版本，请递增版本号标签；如需重传旧版本资产，请先 checkout 到 ${TAG_NAME} 并显式传入 --replace-assets。" >&2
-        exit 1
-      fi
-      if [[ "$LOCAL_TAG_EXISTS" == "true" && "$LOCAL_TAG_COMMIT" != "$REMOTE_TAG_COMMIT" ]]; then
-        echo "错误：本地标签 ${TAG_NAME} (${LOCAL_TAG_COMMIT}) 与远端标签 (${REMOTE_TAG_COMMIT}) 不一致，已中止发布。" >&2
-        exit 1
-      fi
-    fi
-
+    VERIFIED_LOCAL_TAG_EXISTS=false
+    VERIFIED_LOCAL_TAG_COMMIT=""
+    VERIFIED_REMOTE_TAG_EXISTS=false
+    VERIFIED_REMOTE_TAG_COMMIT=""
     RELEASE_EXISTS=false
     GH_VIEW_OUTPUT=""
-    if GH_VIEW_OUTPUT="$(gh release view "$TAG_NAME" --json tagName,assets 2>&1)"; then
-      RELEASE_EXISTS=true
-    else
-      GH_VIEW_EXIT=$?
-      if grep -Eiq 'release not found|not found \(HTTP 404\)|HTTP 404' <<<"$GH_VIEW_OUTPUT"; then
-        RELEASE_EXISTS=false
-      else
-        echo "错误：查询 GitHub Release ${TAG_NAME} 状态失败（exit=${GH_VIEW_EXIT}），请检查 gh 登录状态或网络连接：" >&2
-        echo "$GH_VIEW_OUTPUT" >&2
-        exit 1
-      fi
-    fi
 
-    if [[ "$RELEASE_EXISTS" == "true" ]]; then
-      if [[ "$REPLACE_ASSETS" != "true" ]]; then
-        echo "错误：GitHub Release ${TAG_NAME} 已存在，默认禁止覆盖已有发布资产（--clobber）！" >&2
-        echo "恢复指引：" >&2
-        echo "  1) 若要发布新版本，请递增版本号标签，例如：./scripts/local-ci.sh release vX.Y.Z" >&2
-        echo "  2) 若已确认当前 HEAD (${HEAD_COMMIT}) 与 ${TAG_NAME} 标签一致且确需替换该 Release 的资产，请显式追加 --replace-assets" >&2
-        exit 1
-      fi
-      if [[ "$LOCAL_TAG_EXISTS" != "true" || "$LOCAL_TAG_COMMIT" != "$HEAD_COMMIT" || "$REMOTE_TAG_EXISTS" != "true" || "$REMOTE_TAG_COMMIT" != "$HEAD_COMMIT" ]]; then
-        echo "错误：即使指定了 --replace-assets，也必须确保本地与远端标签 ${TAG_NAME} 均存在且指向当前 HEAD (${HEAD_COMMIT})。" >&2
-        exit 1
-      fi
-    fi
+    verify_release_tag_integrity "发版前预检" "$TAG_NAME" "$BUILD_COMMIT" "false"
+    inspect_github_release "发版前预检" "$TAG_NAME" "$BUILD_COMMIT"
 
     if [[ "$SKIP_TESTS" == "true" ]]; then
       ./gradlew assembleRelease "${GRADLE_VER_ARGS[@]}" --no-daemon --stacktrace
@@ -383,23 +539,30 @@ case "$CMD" in
     OUT_APK="$PROJECT_ROOT/dist/PureStream-${TAG_NAME}-universal-release.apk"
     OUT_SHA="$PROJECT_ROOT/dist/PureStream-${TAG_NAME}-universal-release.apk.sha256"
 
-    # 确保本地与远端存在对应 Git 标签（已指向 HEAD 时跳过重复创建/推送，并兼容 detached HEAD）
-    if [[ "$LOCAL_TAG_EXISTS" != "true" ]]; then
-      echo "==> 创建本地 Git 标签 ${TAG_NAME}"
-      git tag -a "$TAG_NAME" -m "PureStream ${TAG_NAME}"
+    # ---- 推送前 TOCTOU 复检（防止构建期间 HEAD、工作区或远端 origin 标签发生漂移）----
+    verify_release_tag_integrity "推送前复检" "$TAG_NAME" "$BUILD_COMMIT" "$RELEASE_EXISTS"
+
+    # 确保本地与远端存在对应 Git 标签（已指向 BUILD_COMMIT 时跳过重复创建/推送，并兼容 detached HEAD）
+    if [[ "$VERIFIED_LOCAL_TAG_EXISTS" != "true" ]]; then
+      echo "==> 创建本地 Git 标签 ${TAG_NAME} -> ${BUILD_COMMIT}"
+      git tag -a "$TAG_NAME" -m "PureStream ${TAG_NAME}" "$BUILD_COMMIT"
     fi
     if git symbolic-ref -q HEAD >/dev/null 2>&1; then
       echo "==> 推送当前分支 HEAD 至 origin（远端 GitHub CI 已关闭，不会触发云端构建）"
       git push origin HEAD
     else
-      echo "==> 当前处于 detached HEAD (${HEAD_COMMIT})，跳过分支推送"
+      echo "==> 当前处于 detached HEAD (${BUILD_COMMIT})，跳过分支推送"
     fi
-    if [[ "$REMOTE_TAG_EXISTS" != "true" ]]; then
+    if [[ "$VERIFIED_REMOTE_TAG_EXISTS" != "true" ]]; then
       echo "==> 推送标签 ${TAG_NAME} 至 origin"
       git push origin "$TAG_NAME"
     else
-      echo "==> 远端标签 ${TAG_NAME} 已指向 ${HEAD_COMMIT}，跳过标签推送"
+      echo "==> 远端标签 ${TAG_NAME} 已指向 ${BUILD_COMMIT}，跳过标签推送"
     fi
+
+    # ---- 上传/创建 Release 前最终复检（确保本地与远端标签均已锁定到 BUILD_COMMIT 且 Release 状态一致）----
+    verify_release_tag_integrity "上传前复检" "$TAG_NAME" "$BUILD_COMMIT" "true"
+    inspect_github_release "上传前复检" "$TAG_NAME" "$BUILD_COMMIT"
 
     PRERELEASE_FLAG=()
     if [[ "$TAG_NAME" == *-* ]]; then
@@ -407,8 +570,59 @@ case "$CMD" in
     fi
 
     if [[ "$RELEASE_EXISTS" == "true" ]]; then
-      echo "==> Release ${TAG_NAME} 已存在且已显式指定 --replace-assets，正在使用本机编译产物覆盖上传..."
-      gh release upload "$TAG_NAME" "$OUT_APK" "$OUT_SHA" --clobber
+      echo "==> Release ${TAG_NAME} 已存在且已显式指定 --replace-assets，正在备份已有资产并准备覆盖上传..."
+      OUT_APK_NAME="$(basename "$OUT_APK")"
+      OUT_SHA_NAME="$(basename "$OUT_SHA")"
+      EXISTING_ASSETS_TO_BACKUP=()
+      if release_json_has_asset "$GH_VIEW_OUTPUT" "$OUT_APK_NAME"; then
+        EXISTING_ASSETS_TO_BACKUP+=("$OUT_APK_NAME")
+      fi
+      if release_json_has_asset "$GH_VIEW_OUTPUT" "$OUT_SHA_NAME"; then
+        EXISTING_ASSETS_TO_BACKUP+=("$OUT_SHA_NAME")
+      fi
+
+      BACKUP_DIR=""
+      BACKUP_FILES=()
+      if [[ ${#EXISTING_ASSETS_TO_BACKUP[@]} -gt 0 ]]; then
+        BACKUP_DIR="$PROJECT_ROOT/dist/.release-backup/${TAG_NAME}-$(date +%Y%m%d%H%M%S)-$$"
+        mkdir -p "$BACKUP_DIR"
+        for asset_name in "${EXISTING_ASSETS_TO_BACKUP[@]}"; do
+          echo "==> 备份已有 Release 资产：${asset_name} -> ${BACKUP_DIR}"
+          if ! gh release download "$TAG_NAME" --pattern "$asset_name" --dir "$BACKUP_DIR" ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"}; then
+            echo "错误：备份已有 Release 资产 ${asset_name} 失败，已在执行 --clobber 前中止发布！" >&2
+            exit 1
+          fi
+          if [[ ! -f "${BACKUP_DIR}/${asset_name}" ]]; then
+            echo "错误：备份文件 ${BACKUP_DIR}/${asset_name} 未生成，已在执行 --clobber 前中止发布！" >&2
+            exit 1
+          fi
+          BACKUP_FILES+=("${BACKUP_DIR}/${asset_name}")
+        done
+      fi
+
+      if ! gh release upload "$TAG_NAME" "$OUT_APK" "$OUT_SHA" --clobber ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"}; then
+        echo "错误：覆盖上传 Release ${TAG_NAME} 资产失败！" >&2
+        if [[ ${#BACKUP_FILES[@]} -gt 0 ]]; then
+          echo "==> 正在尝试自动恢复已备份的旧版 Release 资产..." >&2
+          if gh release upload "$TAG_NAME" "${BACKUP_FILES[@]}" --clobber ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"}; then
+            echo "==> 已自动恢复旧版 Release 资产。本地备份仍保留于：${BACKUP_DIR}" >&2
+          else
+            echo "警告：自动恢复旧版 Release 资产失败！本地备份保留于：${BACKUP_DIR}" >&2
+          fi
+          echo "手动恢复命令：" >&2
+          if [[ ${#GH_REPO_ARGS[@]} -gt 0 ]]; then
+            echo "  gh release upload ${TAG_NAME} ${BACKUP_FILES[*]} --clobber ${GH_REPO_ARGS[*]}" >&2
+          else
+            echo "  gh release upload ${TAG_NAME} ${BACKUP_FILES[*]} --clobber" >&2
+          fi
+        fi
+        exit 1
+      fi
+
+      if [[ -n "$BACKUP_DIR" && -d "$BACKUP_DIR" ]]; then
+        rm -rf "$BACKUP_DIR"
+        rmdir "$PROJECT_ROOT/dist/.release-backup" 2>/dev/null || true
+      fi
     else
       TEMP_NOTES=""
       NOTES_ARGS=()
@@ -427,14 +641,16 @@ case "$CMD" in
 
       echo "==> 正在从本机创建 GitHub Release ${TAG_NAME} 并上传 APK 与 SHA-256..."
       gh release create "$TAG_NAME" "$OUT_APK" "$OUT_SHA" \
+        --verify-tag \
         --title "PureStream ${TAG_NAME}" \
         ${PRERELEASE_FLAG[@]+"${PRERELEASE_FLAG[@]}"} \
-        ${NOTES_ARGS[@]+"${NOTES_ARGS[@]}"}
+        ${NOTES_ARGS[@]+"${NOTES_ARGS[@]}"} \
+        ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"}
 
       [[ -n "$TEMP_NOTES" && -f "$TEMP_NOTES" ]] && rm -f "$TEMP_NOTES"
     fi
 
-    echo "==> 本机发版完成：$(gh release view "$TAG_NAME" --json url -q .url)"
+    echo "==> 本机发版完成：$(gh release view "$TAG_NAME" --json url -q .url ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"})"
     prune_merged_branches "false"
     ;;
 

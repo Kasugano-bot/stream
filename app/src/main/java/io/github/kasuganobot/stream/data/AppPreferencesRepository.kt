@@ -68,6 +68,9 @@ class AppPreferencesRepository(
     @Volatile
     private var committedPendingTxId: String? = null
 
+    @Volatile
+    internal var pendingRestoreReconciler: (suspend () -> Unit)? = null
+
     private val _preferencesFlow = MutableStateFlow(AppPreferences())
     val preferencesFlow: StateFlow<AppPreferences> = _preferencesFlow.asStateFlow()
 
@@ -174,8 +177,50 @@ class AppPreferencesRepository(
         initialLoadComplete.await()
     }
 
+    /**
+     * Ensures any persisted two-phase backup restore journal is deterministically reconciled
+     * BEFORE executing any normal mutation on `pure_stream_preferences`.
+     *
+     * Lock ordering invariant: never hold `writeMutex` while invoking `pendingRestoreReconciler`
+     * (which acquires `BackupManager.restoreMutex -> prefsRepo.writeMutex -> libraryRepo.writeMutex`).
+     */
+    private suspend fun <T> withReconciledWriteLock(block: suspend () -> T): T {
+        var lastReconciledTxId: String? = null
+        while (true) {
+            var hasResult = false
+            var result: Any? = null
+            var pendingTxId: String? = null
+            writeMutex.withLock {
+                val currentSnapshot = dataStore.data.first()
+                val pending = decodePendingBackupRestore(currentSnapshot)
+                if (pending == null) {
+                    result = block()
+                    hasResult = true
+                } else {
+                    pendingTxId = pending.txId
+                }
+            }
+            if (hasResult) {
+                @Suppress("UNCHECKED_CAST")
+                return result as T
+            }
+            val txId = pendingTxId
+            if (txId != null && txId == lastReconciledTxId) {
+                throw IllegalStateException(
+                    "Pending backup restore ($txId) remained unresolved after reconciliation"
+                )
+            }
+            val reconciler = pendingRestoreReconciler
+                ?: throw IllegalStateException(
+                    "Pending backup restore must be reconciled before mutating preferences"
+                )
+            reconciler.invoke()
+            lastReconciledTxId = txId
+        }
+    }
+
     suspend fun updatePreferences(transform: (AppPreferences) -> AppPreferences) {
-        writeMutex.withLock {
+        withReconciledWriteLock {
             val snapshot = dataStore.edit { prefs ->
                 val current = decodeEffectivePreferences(prefs)
                 val next = transform(current)
@@ -301,7 +346,7 @@ class AppPreferencesRepository(
     override suspend fun setCookie(platform: Platform, cookie: String) {
         if (!platform.supportsAccountLogin) return
         val cleaned = cookie.trim()
-        writeMutex.withLock {
+        withReconciledWriteLock {
             val snapshot = dataStore.edit { prefs ->
                 val currentCookies = decodeCookies(prefs).toMutableMap()
                 val prevDurableHealth = decodeAuthHealth(prefs)
@@ -347,7 +392,7 @@ class AppPreferencesRepository(
         if (!platform.supportsAccountLogin) return false
         val expected = expectedCookie.trim()
         val replacement = newCookie.trim()
-        return writeMutex.withLock {
+        return withReconciledWriteLock {
             var matched = false
             val snapshot = dataStore.edit { prefs ->
                 matched = false
@@ -383,7 +428,7 @@ class AppPreferencesRepository(
 
     override suspend fun clearCookie(platform: Platform) {
         if (!platform.supportsAccountLogin) return
-        writeMutex.withLock {
+        withReconciledWriteLock {
             val snapshot = dataStore.edit { prefs ->
                 val currentCookies = decodeCookies(prefs).toMutableMap()
                 val prevDurableHealth = decodeAuthHealth(prefs)
@@ -417,7 +462,7 @@ class AppPreferencesRepository(
         transform: (PlatformAuthHealth) -> PlatformAuthHealth
     ) {
         if (!platform.supportsAccountLogin) return
-        writeMutex.withLock {
+        withReconciledWriteLock {
             var applied = true
             val snapshot = dataStore.edit { prefs ->
                 applied = true
