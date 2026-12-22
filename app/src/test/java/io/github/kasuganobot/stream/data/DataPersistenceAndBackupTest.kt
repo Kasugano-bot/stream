@@ -3730,4 +3730,219 @@ class DataPersistenceAndBackupTest {
             fastPathElapsedMs < 100L
         )
     }
+
+    @Test
+    fun `FollowGroups restore and UserLibraryRepository restore deterministically migrate group ownership regardless of pin status or list order`() = runBlocking {
+        // Exact Codex Round 8 Finding #10 repro:
+        // Historical room P has roomId="9000", realRoomId="20000", extraData["short_id"]="10000"
+        // and belongs to Group G ("bilibili:9000").
+        // Old-format backup (no groups field) overwrites followed rooms with two independent rooms:
+        // 10000 (roomId="10000", realRoomId="10000") and 20000 (roomId="20000", realRoomId="20000").
+        // Regardless of which room is pinned, LIVE, or ordered first in the backup, canonical
+        // realRoomId (20000, role rank 1) MUST deterministically beat short_id (10000, role rank 2)!
+        val historicalRoom = LiveRoom(
+            platform = Platform.BILIBILI,
+            roomId = "9000",
+            realRoomId = "20000",
+            title = "Historical Room 9000",
+            streamerName = "Anchor",
+            extraData = mapOf("short_id" to "10000")
+        )
+
+        data class RestoreVariant(
+            val label: String,
+            val rooms: List<LiveRoom>
+        )
+
+        val variants = listOf(
+            RestoreVariant(
+                label = "10000 pinned+LIVE first, 20000 unpinned+OFFLINE second",
+                rooms = listOf(
+                    LiveRoom(
+                        platform = Platform.BILIBILI,
+                        roomId = "10000",
+                        realRoomId = "10000",
+                        title = "Short 10000",
+                        streamerName = "Anchor A",
+                        status = LiveStatus.LIVE,
+                        isPinned = true
+                    ),
+                    LiveRoom(
+                        platform = Platform.BILIBILI,
+                        roomId = "20000",
+                        realRoomId = "20000",
+                        title = "Real 20000",
+                        streamerName = "Anchor B",
+                        status = LiveStatus.OFFLINE,
+                        isPinned = false
+                    )
+                )
+            ),
+            RestoreVariant(
+                label = "20000 pinned+LIVE first, 10000 unpinned+OFFLINE second",
+                rooms = listOf(
+                    LiveRoom(
+                        platform = Platform.BILIBILI,
+                        roomId = "20000",
+                        realRoomId = "20000",
+                        title = "Real 20000",
+                        streamerName = "Anchor B",
+                        status = LiveStatus.LIVE,
+                        isPinned = true
+                    ),
+                    LiveRoom(
+                        platform = Platform.BILIBILI,
+                        roomId = "10000",
+                        realRoomId = "10000",
+                        title = "Short 10000",
+                        streamerName = "Anchor A",
+                        status = LiveStatus.OFFLINE,
+                        isPinned = false
+                    )
+                )
+            ),
+            RestoreVariant(
+                label = "unpinned reverse order [10000, 20000]",
+                rooms = listOf(
+                    LiveRoom(
+                        platform = Platform.BILIBILI,
+                        roomId = "10000",
+                        realRoomId = "10000",
+                        title = "Short 10000",
+                        streamerName = "Anchor A",
+                        status = LiveStatus.OFFLINE,
+                        isPinned = false
+                    ),
+                    LiveRoom(
+                        platform = Platform.BILIBILI,
+                        roomId = "20000",
+                        realRoomId = "20000",
+                        title = "Real 20000",
+                        streamerName = "Anchor B",
+                        status = LiveStatus.OFFLINE,
+                        isPinned = false
+                    )
+                )
+            ),
+            RestoreVariant(
+                label = "unpinned order [20000, 10000]",
+                rooms = listOf(
+                    LiveRoom(
+                        platform = Platform.BILIBILI,
+                        roomId = "20000",
+                        realRoomId = "20000",
+                        title = "Real 20000",
+                        streamerName = "Anchor B",
+                        status = LiveStatus.OFFLINE,
+                        isPinned = false
+                    ),
+                    LiveRoom(
+                        platform = Platform.BILIBILI,
+                        roomId = "10000",
+                        realRoomId = "10000",
+                        title = "Short 10000",
+                        streamerName = "Anchor A",
+                        status = LiveStatus.OFFLINE,
+                        isPinned = false
+                    )
+                )
+            )
+        )
+
+        for ((idx, variant) in variants.withIndex()) {
+            val lib = createLibraryRepo("codex_r8_10_repro_$idx.preferences_pb")
+            lib.awaitLoaded()
+            lib.toggleFollow(historicalRoom)
+            lib.editFollowGroups(FollowGroupEdit.Save(null, "Group G", setOf(historicalRoom.followKey)))
+
+            // Old-format backup overwrite (merge = false, groups = null)
+            lib.restoreLibrarySnapshot(
+                followed = variant.rooms,
+                categories = null,
+                history = null,
+                merge = false,
+                groups = null
+            )
+
+            assertEquals(
+                "Variant '${variant.label}' must keep both independent surviving rooms",
+                setOf("bilibili:10000", "bilibili:20000"),
+                lib.followedRooms.value.map { it.followKey }.toSet()
+            )
+            val migratedGroup = lib.followGroups.value.single { it.name == "Group G" }
+            assertEquals(
+                "Variant '${variant.label}' MUST deterministically migrate Group G to canonical realRoomId bilibili:20000",
+                setOf("bilibili:20000"),
+                migratedGroup.roomKeys
+            )
+        }
+
+        // Symmetric secondary-alias tie-break: both surviving rooms enter historical room P2 via
+        // equal-rank room_aliases (role rank 2) -> canonical lexicographical tie-break MUST stay
+        // 100% invariant when pin/status/list order reverses!
+        val symmetricHistorical = LiveRoom(
+            platform = Platform.BILIBILI,
+            roomId = "9000",
+            realRoomId = "9000",
+            title = "Symmetric Alias Room",
+            streamerName = "Anchor",
+            extraData = mapOf(
+                io.github.kasuganobot.stream.core.model.ROOM_ALIASES_EXTRA_KEY to "20000,10000"
+            )
+        )
+        val symPin10000Lib = createLibraryRepo("codex_r8_10_sym_10000.preferences_pb")
+        val symPin20000Lib = createLibraryRepo("codex_r8_10_sym_20000.preferences_pb")
+        symPin10000Lib.awaitLoaded()
+        symPin20000Lib.awaitLoaded()
+
+        for (lib in listOf(symPin10000Lib, symPin20000Lib)) {
+            lib.toggleFollow(symmetricHistorical)
+            lib.editFollowGroups(FollowGroupEdit.Save(null, "SymGroup", setOf("bilibili:9000")))
+        }
+
+        symPin10000Lib.restoreLibrarySnapshot(
+            followed = variants[0].rooms, // 10000 pinned+LIVE first
+            categories = null,
+            history = null,
+            merge = false,
+            groups = null
+        )
+        symPin20000Lib.restoreLibrarySnapshot(
+            followed = variants[1].rooms, // 20000 pinned+LIVE first
+            categories = null,
+            history = null,
+            merge = false,
+            groups = null
+        )
+
+        val winner1 = symPin10000Lib.followGroups.value.single { it.name == "SymGroup" }.roomKeys
+        val winner2 = symPin20000Lib.followGroups.value.single { it.name == "SymGroup" }.roomKeys
+        assertEquals(
+            "Symmetric secondary-alias migration MUST be invariant to pin/live/list ordering",
+            setOf("bilibili:10000"),
+            winner1
+        )
+        assertEquals(winner1, winner2)
+
+        // Direct surviving room conflict (same alias present directly on two surviving rooms at
+        // different direct tiers, and at equal direct tiers): order-independent!
+        val directPrimary = LiveRoom(Platform.BILIBILI, roomId = "5555", realRoomId = "5555", title = "Primary", streamerName = "A")
+        val directSecondary = LiveRoom(
+            Platform.BILIBILI,
+            roomId = "1111",
+            realRoomId = "1111",
+            title = "Secondary",
+            streamerName = "B",
+            extraData = mapOf("short_id" to "5555")
+        )
+        val gDirect = listOf(FollowGroup(id = "d", name = "Direct", roomKeys = setOf("bilibili:5555")))
+        assertEquals(
+            setOf("bilibili:5555"),
+            FollowGroups.restore(gDirect, listOf(directSecondary, directPrimary)).single().roomKeys
+        )
+        assertEquals(
+            setOf("bilibili:5555"),
+            FollowGroups.restore(gDirect, listOf(directPrimary, directSecondary)).single().roomKeys
+        )
+    }
 }
