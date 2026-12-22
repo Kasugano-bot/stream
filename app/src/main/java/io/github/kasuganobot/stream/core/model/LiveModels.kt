@@ -204,7 +204,9 @@ data class StreamCandidateUrl(
     val line: StreamLine,
     val url: String,
     val format: StreamFormat,
-    val headers: Map<String, String> = emptyMap()
+    val headers: Map<String, String> = emptyMap(),
+    /** True when the master HLS playlist declared this variant requires external `#EXT-X-MEDIA:TYPE=AUDIO`. */
+    val hasExternalDemuxedAudio: Boolean = false
 )
 
 data class PlayableStream(
@@ -221,7 +223,9 @@ data class PlayableStream(
     val format: StreamFormat = if (url.contains(".m3u8", ignoreCase = true)) StreamFormat.HLS else StreamFormat.FLV,
     val expiresAtEpochSec: Long? = null,
     /** Separate from video quality ranking on platforms which expose an optional audio playlist. */
-    val audioOnlyQuality: StreamQuality? = null
+    val audioOnlyQuality: StreamQuality? = null,
+    /** True when the chosen HLS media playlist relies on an external demuxed audio rendition. */
+    val hasExternalDemuxedAudio: Boolean = false
 )
 
 @Serializable
@@ -380,6 +384,14 @@ sealed interface RecordingState {
 }
 
 @Serializable
+data class ReleaseApkCandidate(
+    val apkAssetName: String,
+    val apkSizeBytes: Long,
+    val browserDownloadUrl: String?,
+    val apiAssetUrl: String?
+)
+
+@Serializable
 data class ReleaseUpdateInfo(
     val currentVersionName: String,
     val latestTagName: String,
@@ -392,7 +404,8 @@ data class ReleaseUpdateInfo(
     val apkSizeBytes: Long,
     val browserDownloadUrl: String?,
     val apiAssetUrl: String?,
-    val htmlReleaseUrl: String
+    val htmlReleaseUrl: String,
+    val fallbackApkCandidates: List<ReleaseApkCandidate> = emptyList()
 )
 
 @Serializable
