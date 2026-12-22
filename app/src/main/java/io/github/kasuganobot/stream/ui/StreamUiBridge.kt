@@ -296,6 +296,7 @@ interface StreamUiBridge {
     // --- Library & Persistence Actions ---
     suspend fun refreshFollowedRooms(force: Boolean = true): Result<List<LiveRoom>>
     fun toggleFollow(room: LiveRoom)
+    fun setFollow(room: LiveRoom, follow: Boolean)
     suspend fun editFollowGroups(edit: FollowGroupEdit)
     fun togglePinRoom(platform: Platform, roomId: String)
     fun toggleFavoriteCategory(category: LiveCategory)
@@ -303,7 +304,7 @@ interface StreamUiBridge {
     fun addSearchQuery(query: String)
     fun removeSearchQuery(query: String)
     fun clearSearchHistory()
-    fun deleteRecording(item: RecordedVideoItem)
+    suspend fun deleteRecording(item: RecordedVideoItem): Result<Unit>
 
     // --- Live Room Playback, Decoder, Aspect, Sleep Timer & Recording Controls ---
     fun openLiveRoom(platform: Platform, roomId: String, initialRoom: LiveRoom? = null)

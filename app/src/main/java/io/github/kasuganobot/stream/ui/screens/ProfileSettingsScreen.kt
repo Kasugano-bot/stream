@@ -1224,10 +1224,11 @@ internal fun SettingsSwitchRow(
 @Composable
 fun RecordingsSheet(
     recordings: List<RecordedVideoItem>,
-    onDelete: (RecordedVideoItem) -> Unit,
+    onDelete: suspend (RecordedVideoItem) -> Result<Unit>,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     @Suppress("DEPRECATION")
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var pendingDelete by remember { mutableStateOf<RecordedVideoItem?>(null) }
@@ -1391,8 +1392,10 @@ fun RecordingsSheet(
             confirmButton = {
                 TextButton(
                     onClick = {
-                        onDelete(item)
-                        pendingDelete = null
+                        scope.launch {
+                            onDelete(item)
+                            pendingDelete = null
+                        }
                     }
                 ) {
                     Text("删除", color = MaterialTheme.colorScheme.error)

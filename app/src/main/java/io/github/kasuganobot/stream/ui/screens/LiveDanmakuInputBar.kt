@@ -280,6 +280,9 @@ private fun AuthenticatedDanmakuComposer(
                     is DanmakuSendResult.NetworkError -> {
                         errorNotice = result.message
                     }
+                    is DanmakuSendResult.DeliveryUncertain -> {
+                        errorNotice = result.message
+                    }
                 }
             } finally {
                 isSending = false

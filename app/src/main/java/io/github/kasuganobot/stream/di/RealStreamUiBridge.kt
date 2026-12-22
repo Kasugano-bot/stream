@@ -38,6 +38,7 @@ import io.github.kasuganobot.stream.core.model.FollowGroup
 import io.github.kasuganobot.stream.core.model.FollowGroupEdit
 import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.LiveStatus
+import io.github.kasuganobot.stream.core.model.matchesSameRoom
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.PlatformAuthHealth
 import io.github.kasuganobot.stream.core.model.PlatformAuthStatus
@@ -985,10 +986,26 @@ class RealStreamUiBridge(
             val nowFollowed = libraryRepo.toggleFollow(room)
             _liveRoomState.update { st ->
                 val active = st.room
-                if (active != null && active.platform == room.platform &&
-                    (active.roomId.equals(room.roomId, ignoreCase = true) ||
-                        active.realRoomId.equals(room.realRoomId, ignoreCase = true))
-                ) {
+                if (active != null && active.matchesSameRoom(room)) {
+                    st.copy(room = active.copy(isFollowed = nowFollowed))
+                } else {
+                    st
+                }
+            }
+        }
+    }
+
+    override fun setFollow(room: LiveRoom, follow: Boolean) {
+        appScope.launch {
+            val currentlyFollowed = libraryRepo.followedRooms.value.any { it.matchesSameRoom(room) }
+            val nowFollowed = if (currentlyFollowed != follow) {
+                libraryRepo.toggleFollow(room)
+            } else {
+                currentlyFollowed
+            }
+            _liveRoomState.update { st ->
+                val active = st.room
+                if (active != null && active.matchesSameRoom(room)) {
                     st.copy(room = active.copy(isFollowed = nowFollowed))
                 } else {
                     st
@@ -1048,11 +1065,10 @@ class RealStreamUiBridge(
         }
     }
 
-    override fun deleteRecording(item: RecordedVideoItem) {
-        appScope.launch {
-            libraryRepo.deleteRecording(appContext, item)
-        }
-    }
+    override suspend fun deleteRecording(item: RecordedVideoItem): Result<Unit> =
+        appScope.async(Dispatchers.IO) {
+            runCatching { libraryRepo.deleteRecording(appContext, item) }.map {}
+        }.await()
 
     override fun openLiveRoom(platform: Platform, roomId: String, initialRoom: LiveRoom?) {
         val cleanId = roomId.trim()

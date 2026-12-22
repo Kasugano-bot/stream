@@ -75,15 +75,17 @@ object FollowGroups {
         require(imported.size <= MAX_GROUPS) { "备份中的关注分组过多" }
         val keys = mutableMapOf<String, String>()
         for (room in rooms) {
-            if (room.realRoomId.isNotBlank() && room.realRoomId != "0") {
-                keys["${room.platform.id}:${room.realRoomId}".lowercase(Locale.ROOT)] = room.followKey
+            for (aliasKey in room.identityKeys()) {
+                keys[aliasKey] = room.followKey
             }
         }
         rooms.forEach { keys[it.followKey] = it.followKey }
         for (previous in previousRooms) {
-            if (previous.realRoomId.isBlank() || previous.realRoomId == "0") continue
-            val alias = "${previous.platform.id}:${previous.realRoomId}".lowercase(Locale.ROOT)
-            keys[alias]?.let { keys.putIfAbsent(previous.followKey, it) }
+            val resolved = previous.identityKeys().firstNotNullOfOrNull { keys[it] } ?: continue
+            keys.putIfAbsent(previous.followKey, resolved)
+            for (aliasKey in previous.identityKeys()) {
+                keys.putIfAbsent(aliasKey, resolved)
+            }
         }
         val result = mutableListOf<FollowGroup>()
         for (group in existing + imported) {

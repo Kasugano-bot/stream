@@ -64,6 +64,97 @@ data class LiveRoom(
     }
 }
 
+fun isMeaningfulRoomAlias(id: String?): Boolean {
+    val trimmed = id?.trim() ?: return false
+    return trimmed.isNotEmpty() && trimmed != "0"
+}
+
+/**
+ * All canonical lowercase identity keys (`"<platform>:<id>"`) representing this room across
+ * public room IDs, resolved real room IDs, and platform aliases such as Bilibili `short_id`.
+ */
+fun LiveRoom.identityKeys(): Set<String> {
+    val prefix = "${platform.id}:"
+    val keys = LinkedHashSet<String>(4)
+    val primary = roomId.trim()
+    if (primary.isNotEmpty()) {
+        keys.add((prefix + primary).lowercase(Locale.ROOT))
+    }
+    if (isMeaningfulRoomAlias(realRoomId)) {
+        keys.add((prefix + realRoomId.trim()).lowercase(Locale.ROOT))
+    }
+    val shortId = extraData["short_id"]
+    if (isMeaningfulRoomAlias(shortId)) {
+        keys.add((prefix + shortId!!.trim()).lowercase(Locale.ROOT))
+    }
+    val requestedId = extraData["requestedRoomId"]
+    if (isMeaningfulRoomAlias(requestedId)) {
+        keys.add((prefix + requestedId!!.trim()).lowercase(Locale.ROOT))
+    }
+    return keys
+}
+
+fun LiveRoom.matchesRoomId(targetPlatform: Platform, targetRoomId: String): Boolean {
+    if (platform != targetPlatform) return false
+    val cleanTarget = targetRoomId.trim()
+    if (cleanTarget.isEmpty()) return false
+    if (roomId.trim().equals(cleanTarget, ignoreCase = true)) return true
+    if (!isMeaningfulRoomAlias(cleanTarget)) return false
+    if (isMeaningfulRoomAlias(realRoomId) && realRoomId.trim().equals(cleanTarget, ignoreCase = true)) {
+        return true
+    }
+    val shortId = extraData["short_id"]
+    if (isMeaningfulRoomAlias(shortId) && shortId!!.trim().equals(cleanTarget, ignoreCase = true)) {
+        return true
+    }
+    val requestedId = extraData["requestedRoomId"]
+    if (isMeaningfulRoomAlias(requestedId) && requestedId!!.trim().equals(cleanTarget, ignoreCase = true)) {
+        return true
+    }
+    return false
+}
+
+fun LiveRoom.matchesSameRoom(other: LiveRoom): Boolean {
+    if (platform != other.platform) return false
+    val aPrimary = roomId.trim()
+    val bPrimary = other.roomId.trim()
+    if (aPrimary.isNotEmpty() && aPrimary.equals(bPrimary, ignoreCase = true)) return true
+    val aKeys = identityKeys()
+    val bKeys = other.identityKeys()
+    return aKeys.any { it in bKeys }
+}
+
+/**
+ * Builds an O(1) lookup index from all canonical room identity keys to their saved [LiveRoom].
+ * Primary `followKey` entries take precedence over secondary aliases.
+ */
+fun Iterable<LiveRoom>.buildRoomIdentityIndex(): Map<String, LiveRoom> {
+    val index = LinkedHashMap<String, LiveRoom>()
+    for (room in this) {
+        val primary = room.roomId.trim()
+        if (primary.isNotEmpty()) {
+            index["${room.platform.id}:$primary".lowercase(Locale.ROOT)] = room
+        }
+    }
+    for (room in this) {
+        for (key in room.identityKeys()) {
+            index.putIfAbsent(key, room)
+        }
+    }
+    return index
+}
+
+fun Map<String, LiveRoom>.findMatchingRoom(room: LiveRoom): LiveRoom? {
+    val primary = room.roomId.trim()
+    if (primary.isNotEmpty()) {
+        this["${room.platform.id}:$primary".lowercase(Locale.ROOT)]?.let { return it }
+    }
+    for (key in room.identityKeys()) {
+        this[key]?.let { return it }
+    }
+    return null
+}
+
 @Serializable
 data class LiveCategoryGroup(
     val platform: Platform,
@@ -175,7 +266,18 @@ sealed interface DanmakuSendResult {
     ) : DanmakuSendResult
     data class Rejected(val message: String) : DanmakuSendResult
     data class Unsupported(val message: String) : DanmakuSendResult
-    data class NetworkError(val message: String) : DanmakuSendResult
+    data class NetworkError(
+        val message: String,
+        val canFallbackHttp: Boolean = false
+    ) : DanmakuSendResult
+    /**
+     * The danmaku payload was already handed off to the transport, but the connection dropped or timed
+     * out before the server acknowledged it. Callers MUST NOT silently auto-retry (to avoid duplicates)
+     * and MUST inform the user that delivery status is uncertain.
+     */
+    data class DeliveryUncertain(
+        val message: String = "弹幕已发出但连接中断，送达状态未知，请勿重复发送"
+    ) : DanmakuSendResult
 }
 
 sealed interface DanmakuEvent {
@@ -256,7 +358,9 @@ data class RecordedVideoItem(
     val filePath: String = "",
     val sizeBytes: Long,
     val durationSec: Long,
-    val createdAtMs: Long
+    val createdAtMs: Long,
+    val isPartial: Boolean = false,
+    val warning: String? = null
 )
 
 sealed interface RecordingState {
@@ -267,7 +371,11 @@ sealed interface RecordingState {
         val bytesWritten: Long,
         val durationSec: Long
     ) : RecordingState
-    data class Saved(val item: RecordedVideoItem) : RecordingState
+    data class Saved(
+        val item: RecordedVideoItem,
+        val isPartial: Boolean = item.isPartial,
+        val warning: String? = item.warning
+    ) : RecordingState
     data class Failed(val reason: String) : RecordingState
 }
 
