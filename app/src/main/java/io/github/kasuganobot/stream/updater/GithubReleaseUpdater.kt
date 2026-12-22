@@ -42,7 +42,9 @@ class GithubReleaseUpdater internal constructor(
     private val currentVersionName: String = BuildConfig.VERSION_NAME,
     private val apiBaseUrl: String = DEFAULT_GITHUB_API_BASE_URL,
     private val monotonicClockMs: () -> Long = { System.nanoTime() / 1_000_000L },
-    private val supportedAbisProvider: () -> List<String> = { deviceSupportedAbis() }
+    private val supportedAbisProvider: () -> List<String> = { deviceSupportedAbis() },
+    private val deviceSdkIntProvider: () -> Int = { deviceApiLevel() },
+    private val deviceSdkCodenameProvider: () -> String = { deviceSdkCodename() }
 ) {
 
     @JvmOverloads
@@ -56,7 +58,9 @@ class GithubReleaseUpdater internal constructor(
         currentVersionName = BuildConfig.VERSION_NAME,
         apiBaseUrl = DEFAULT_GITHUB_API_BASE_URL,
         monotonicClockMs = monotonicClockMs,
-        supportedAbisProvider = { deviceSupportedAbis() }
+        supportedAbisProvider = { deviceSupportedAbis() },
+        deviceSdkIntProvider = { deviceApiLevel() },
+        deviceSdkCodenameProvider = { deviceSdkCodename() }
     )
 
     private data class CheckCacheKey(
@@ -353,6 +357,8 @@ class GithubReleaseUpdater internal constructor(
                     .build()
 
                 val supportedAbis = exactSupportedAbis(supportedAbisProvider())
+                val deviceSdkInt = deviceSdkIntProvider()
+                val deviceSdkCodename = deviceSdkCodenameProvider()
                 var lastErrorMessage: String? = null
                 var lastErrorIsPrivateOrNotFound = false
                 var lastException: Exception? = null
@@ -484,7 +490,9 @@ class GithubReleaseUpdater internal constructor(
 
                             val archiveError = validateApkArchive(
                                 file = tempFile,
-                                supportedAbis = supportedAbis
+                                supportedAbis = supportedAbis,
+                                deviceSdkInt = deviceSdkInt,
+                                deviceSdkCodename = deviceSdkCodename
                             )
                             if (archiveError != null) {
                                 tempFile.delete()
@@ -636,7 +644,10 @@ class GithubReleaseUpdater internal constructor(
 
     internal data class BinaryManifestInspection(
         val error: String?,
-        val isDebuggable: Boolean = false
+        val isDebuggable: Boolean = false,
+        val minSdkVersion: Int = 1,
+        val minSdkCodename: String? = null,
+        val maxSdkVersion: Int? = null
     )
 
     companion object {
@@ -656,6 +667,9 @@ class GithubReleaseUpdater internal constructor(
         // Matches AOSP FrameworkParsingPackageUtils.MAX_FILE_NAME_SIZE (223 ASCII chars/bytes)
         internal const val MAX_ANDROID_PACKAGE_NAME_LENGTH: Int = 223
 
+        // Matches app/build.gradle.kts minSdk = 28; used only when Build.VERSION.SDK_INT == 0 (plain JVM tests)
+        private const val APP_MIN_SDK_FALLBACK = 28
+
         // Android Binary XML (AXML) constants from AOSP ResourceTypes.h / android.R.attr
         private const val RES_STRING_POOL_TYPE = 0x0001
         private const val RES_XML_TYPE = 0x0003
@@ -663,6 +677,7 @@ class GithubReleaseUpdater internal constructor(
         private const val RES_XML_START_ELEMENT_TYPE = 0x0102
         private const val RES_XML_END_ELEMENT_TYPE = 0x0103
         private const val STRING_POOL_UTF8_FLAG = 1 shl 8
+        private const val AXML_TYPE_NULL = 0x00
         private const val AXML_TYPE_STRING = 0x03
         private const val AXML_TYPE_INT_DEC = 0x10
         private const val AXML_TYPE_INT_HEX = 0x11
@@ -670,6 +685,8 @@ class GithubReleaseUpdater internal constructor(
         private const val MAX_AXML_STRINGS = 1_000_000
         private const val ANDROID_XML_NAMESPACE = "http://schemas.android.com/apk/res/android"
         private const val ATTR_RES_ID_DEBUGGABLE = 0x0101000f
+        private const val ATTR_RES_ID_MIN_SDK_VERSION = 0x0101020c
+        private const val ATTR_RES_ID_MAX_SDK_VERSION = 0x01010271
         private const val ATTR_RES_ID_IS_FEATURE_SPLIT = 0x0101055b
         private const val ATTR_RES_ID_IS_SPLIT_REQUIRED = 0x01010591
         private const val ATTR_RES_ID_REQUIRED_SPLIT_TYPES = 0x0101064e
@@ -811,6 +828,16 @@ class GithubReleaseUpdater internal constructor(
         internal fun deviceSupportedAbis(): List<String> {
             val abis = runCatching { Build.SUPPORTED_ABIS }.getOrNull() ?: return emptyList()
             return exactSupportedAbis(abis.asList())
+        }
+
+        internal fun deviceApiLevel(): Int {
+            val sdkInt = runCatching { Build.VERSION.SDK_INT }.getOrDefault(0)
+            return if (sdkInt > 0) sdkInt else APP_MIN_SDK_FALLBACK
+        }
+
+        internal fun deviceSdkCodename(): String {
+            val codename = runCatching { Build.VERSION.CODENAME }.getOrNull()?.trim()
+            return if (!codename.isNullOrEmpty()) codename else "REL"
         }
 
         private fun classifyAbiToken(token: String): AbiRule? =
@@ -1057,6 +1084,9 @@ class GithubReleaseUpdater internal constructor(
             var manifestPackageName: String? = null
             var sawApplication = false
             var isDebuggable = false
+            var minSdkVersion = 1
+            var minSdkCodename: String? = null
+            var maxSdkVersion: Int? = null
 
             fun extractAttrString(
                 pool: AxmlStringPool,
@@ -1310,6 +1340,123 @@ class GithubReleaseUpdater internal constructor(
                                     }
                                 }
                             }
+                        } else if (elementDepth == 1 && sawManifest && elemName == "uses-sdk") {
+                            // Match AOSP ParsingPackageUtils#parseBaseApkTags & parseUsesSdk:
+                            // match <uses-sdk> by local element name and enforce strict Android
+                            // namespace checks on android:minSdkVersion / android:maxSdkVersion.
+                            // Multiple <uses-sdk> tags are evaluated strictly (highest minSdkVersion,
+                            // lowest maxSdkVersion) so an incompatible tag cannot be bypassed.
+                            for (i in 0 until attrCount) {
+                                val attrOffset = (attrsBaseLong + i.toLong() * attrSize.toLong()).toInt()
+                                val attrNsIdx = readI32Le(data, attrOffset)
+                                val attrNamespaceUri = if (attrNsIdx >= 0) {
+                                    pool.getString(attrNsIdx)
+                                        ?: return BinaryManifestInspection(error = invalidManifestErr)
+                                } else {
+                                    ""
+                                }
+                                val attrNameIdx = readI32Le(data, attrOffset + 4)
+                                val rawValueIdx = readI32Le(data, attrOffset + 8)
+                                val valueType = data[attrOffset + 15].toInt() and 0xFF
+                                val valueData = readI32Le(data, attrOffset + 16)
+                                val attrName = pool.getString(attrNameIdx).orEmpty()
+                                val attrResId = if (attrNameIdx in resourceIds.indices) {
+                                    resourceIds[attrNameIdx]
+                                } else {
+                                    0
+                                }
+                                val isAndroidNs = attrNamespaceUri == ANDROID_XML_NAMESPACE
+                                when {
+                                    isAndroidNs &&
+                                        (attrResId == ATTR_RES_ID_MIN_SDK_VERSION || attrName == "minSdkVersion") -> {
+                                        when {
+                                            valueType == AXML_TYPE_INT_DEC || valueType == AXML_TYPE_INT_HEX -> {
+                                                if (valueData > 0) {
+                                                    minSdkVersion = maxOf(minSdkVersion, valueData)
+                                                }
+                                            }
+
+                                            valueType == AXML_TYPE_STRING ||
+                                                (valueType == AXML_TYPE_NULL && rawValueIdx >= 0) -> {
+                                                val rawStr = extractAttrString(
+                                                    pool,
+                                                    rawValueIdx,
+                                                    valueType,
+                                                    valueData
+                                                )?.trim()
+                                                if (rawStr.isNullOrEmpty()) {
+                                                    return BinaryManifestInspection(
+                                                        error = "下载文件校验失败：AndroidManifest.xml 的 minSdkVersion 属性为空，无法安装"
+                                                    )
+                                                }
+                                                if (rawStr.all { it in '0'..'9' }) {
+                                                    val parsedMin = rawStr.toIntOrNull()
+                                                        ?: return BinaryManifestInspection(
+                                                            error = "下载文件校验失败：AndroidManifest.xml 的 minSdkVersion 属性无效（$rawStr），无法安装"
+                                                        )
+                                                    if (parsedMin > 0) {
+                                                        minSdkVersion = maxOf(minSdkVersion, parsedMin)
+                                                    }
+                                                } else {
+                                                    if (minSdkCodename != null && minSdkCodename != rawStr) {
+                                                        return BinaryManifestInspection(
+                                                            error = "下载文件校验失败：AndroidManifest.xml 包含冲突的预览版 minSdkVersion 代号（$minSdkCodename / $rawStr），无法安装"
+                                                        )
+                                                    }
+                                                    minSdkCodename = rawStr
+                                                }
+                                            }
+
+                                            else -> {
+                                                return BinaryManifestInspection(
+                                                    error = "下载文件校验失败：AndroidManifest.xml 的 minSdkVersion 属性无法解析（type=0x${valueType.toString(16)}），无法安装"
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    isAndroidNs &&
+                                        (attrResId == ATTR_RES_ID_MAX_SDK_VERSION || attrName == "maxSdkVersion") -> {
+                                        when {
+                                            valueType == AXML_TYPE_INT_DEC || valueType == AXML_TYPE_INT_HEX -> {
+                                                if (valueData > 0) {
+                                                    maxSdkVersion = maxSdkVersion?.let { minOf(it, valueData) }
+                                                        ?: valueData
+                                                }
+                                            }
+
+                                            valueType == AXML_TYPE_STRING ||
+                                                (valueType == AXML_TYPE_NULL && rawValueIdx >= 0) -> {
+                                                val rawStr = extractAttrString(
+                                                    pool,
+                                                    rawValueIdx,
+                                                    valueType,
+                                                    valueData
+                                                )?.trim()
+                                                if (rawStr.isNullOrEmpty() || !rawStr.all { it in '0'..'9' }) {
+                                                    return BinaryManifestInspection(
+                                                        error = "下载文件校验失败：AndroidManifest.xml 的 maxSdkVersion 属性无效（${rawStr.orEmpty()}），无法安装"
+                                                    )
+                                                }
+                                                val parsedMax = rawStr.toIntOrNull()
+                                                    ?: return BinaryManifestInspection(
+                                                        error = "下载文件校验失败：AndroidManifest.xml 的 maxSdkVersion 属性无效（$rawStr），无法安装"
+                                                    )
+                                                if (parsedMax > 0) {
+                                                    maxSdkVersion = maxSdkVersion?.let { minOf(it, parsedMax) }
+                                                        ?: parsedMax
+                                                }
+                                            }
+
+                                            else -> {
+                                                return BinaryManifestInspection(
+                                                    error = "下载文件校验失败：AndroidManifest.xml 的 maxSdkVersion 属性无法解析（type=0x${valueType.toString(16)}），无法安装"
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                         elementDepth++
                     }
@@ -1337,7 +1484,13 @@ class GithubReleaseUpdater internal constructor(
                     error = "下载文件校验失败：AndroidManifest.xml 缺少 <application> 节点（可能为配置分包 APK），无法独立安装"
                 )
             }
-            return BinaryManifestInspection(error = null, isDebuggable = isDebuggable)
+            return BinaryManifestInspection(
+                error = null,
+                isDebuggable = isDebuggable,
+                minSdkVersion = minSdkVersion,
+                minSdkCodename = minSdkCodename,
+                maxSdkVersion = maxSdkVersion
+            )
         }
 
         /**
@@ -1422,7 +1575,9 @@ class GithubReleaseUpdater internal constructor(
          */
         internal fun validateApkArchive(
             file: File,
-            supportedAbis: List<String> = deviceSupportedAbis()
+            supportedAbis: List<String> = deviceSupportedAbis(),
+            deviceSdkInt: Int = deviceApiLevel(),
+            deviceSdkCodename: String = deviceSdkCodename()
         ): String? {
             if (!isValidApkFile(file)) {
                 return "下载文件校验失败：文件为空或不是有效的 APK 安装包（ZIP Magic 校验未通过）"
@@ -1442,6 +1597,26 @@ class GithubReleaseUpdater internal constructor(
                     val manifestInspection = inspectBinaryAndroidManifest(manifestBytes)
                     if (manifestInspection.error != null) {
                         return manifestInspection.error
+                    }
+
+                    if (manifestInspection.minSdkCodename != null) {
+                        val activeCodename = deviceSdkCodename.trim()
+                        if (activeCodename.isEmpty() ||
+                            activeCodename.equals("REL", ignoreCase = true) ||
+                            activeCodename != manifestInspection.minSdkCodename
+                        ) {
+                            return "下载文件校验失败：安装包要求预览版系统代号（${manifestInspection.minSdkCodename}），与当前设备系统（${activeCodename.ifEmpty { "REL" }}）不兼容，无法安装"
+                        }
+                    }
+                    if (deviceSdkInt > 0 && manifestInspection.minSdkVersion > deviceSdkInt) {
+                        return "下载文件校验失败：安装包最低系统版本要求（API ${manifestInspection.minSdkVersion}）高于当前设备系统版本（API $deviceSdkInt），无法安装"
+                    }
+                    if (manifestInspection.maxSdkVersion != null &&
+                        manifestInspection.maxSdkVersion > 0 &&
+                        deviceSdkInt > 0 &&
+                        deviceSdkInt > manifestInspection.maxSdkVersion
+                    ) {
+                        return "下载文件校验失败：安装包最高支持系统版本（API ${manifestInspection.maxSdkVersion}）低于当前设备系统版本（API $deviceSdkInt），无法安装"
                     }
 
                     val packagedAbis = LinkedHashSet<String>()

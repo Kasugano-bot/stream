@@ -53,6 +53,8 @@ class GithubReleaseUpdaterTest {
         val stringValue: String? = null,
         val boolValue: Boolean? = null,
         val intValue: Int? = null,
+        val customValueType: Int? = null,
+        val customValueData: Int = 0,
         val rawValueWithNonStringType: String? = null,
         val stripName: Boolean = false
     )
@@ -89,7 +91,8 @@ class GithubReleaseUpdaterTest {
         extraManifestAttrs: List<AxmlAttrSpec> = emptyList(),
         extraAppAttrs: List<AxmlAttrSpec> = emptyList(),
         manifestElementNamespace: String? = null,
-        applicationElementNamespace: String? = null
+        applicationElementNamespace: String? = null,
+        usesSdkElements: List<Pair<String?, List<AxmlAttrSpec>>> = emptyList()
     ): ByteArray {
         val androidNs = "http://schemas.android.com/apk/res/android"
         val manifestAttrs = buildList {
@@ -167,8 +170,10 @@ class GithubReleaseUpdaterTest {
         val strings = ArrayList<String>()
         val resMap = ArrayList<Int>()
         val attrNameIndexMap = HashMap<AxmlAttrSpec, Int>()
+        val allUsesSdkAttrs = usesSdkElements.flatMap { it.second }
+        val allAttrs = manifestAttrs + appAttrs + allUsesSdkAttrs
 
-        for (spec in manifestAttrs + appAttrs) {
+        for (spec in allAttrs) {
             if (spec.resId != 0) {
                 val idx = strings.size
                 strings.add(if (spec.stripName) "" else spec.name)
@@ -184,7 +189,7 @@ class GithubReleaseUpdaterTest {
             strings.add(s)
             return idx
         }
-        for (spec in manifestAttrs + appAttrs) {
+        for (spec in allAttrs) {
             if (spec.resId == 0) {
                 attrNameIndexMap[spec] = intern(spec.name)
             }
@@ -194,8 +199,10 @@ class GithubReleaseUpdaterTest {
         }
         val manifestTagIdx = intern("manifest")
         val applicationTagIdx = if (includeApplication) intern("application") else -1
+        val usesSdkTagIdx = if (usesSdkElements.isNotEmpty()) intern("uses-sdk") else -1
         val manifestElemNsIdx = manifestElementNamespace?.let { intern(it) } ?: -1
         val appElemNsIdx = applicationElementNamespace?.let { intern(it) } ?: -1
+        val usesSdkElemNsIndices = usesSdkElements.map { (ns, _) -> ns?.let { intern(it) } ?: -1 }
 
         // 1. Encode RES_STRING_POOL_TYPE chunk
         val stringDataOut = ByteArrayOutputStream()
@@ -284,7 +291,14 @@ class GithubReleaseUpdaterTest {
                     val nameIdx = attrNameIndexMap.getValue(attr)
                     writeI32Le(nsIdx)
                     writeI32Le(nameIdx)
-                    if (attr.stringValue != null) {
+                    if (attr.customValueType != null) {
+                        val rawIdx = attr.rawValueWithNonStringType?.let { intern(it) } ?: -1
+                        writeI32Le(rawIdx) // rawValue
+                        writeU16Le(8) // typedValue.size
+                        write(0) // res0
+                        write(attr.customValueType and 0xFF)
+                        writeI32Le(attr.customValueData)
+                    } else if (attr.stringValue != null) {
                         val valIdx = intern(attr.stringValue)
                         writeI32Le(valIdx) // rawValue
                         writeU16Le(8) // typedValue.size
@@ -327,6 +341,11 @@ class GithubReleaseUpdaterTest {
             write(spChunk)
             write(resMapChunk)
             write(encodeStartElement(manifestTagIdx, manifestAttrs, manifestElemNsIdx))
+            for ((idx, pair) in usesSdkElements.withIndex()) {
+                val nsIdx = usesSdkElemNsIndices[idx]
+                write(encodeStartElement(usesSdkTagIdx, pair.second, nsIdx))
+                write(encodeEndElement(usesSdkTagIdx, nsIdx))
+            }
             if (includeApplication) {
                 write(encodeStartElement(applicationTagIdx, appAttrs, appElemNsIdx))
                 write(encodeEndElement(applicationTagIdx, appElemNsIdx))
@@ -1907,19 +1926,26 @@ class GithubReleaseUpdaterTest {
         aapt2: File,
         androidJar: File,
         manifestXml: String,
-        outputApk: File
+        outputApk: File,
+        minSdkVersion: String? = "26",
+        targetSdkVersion: String? = "35"
     ) {
         val manifestFile = File(outputApk.parentFile, "${outputApk.nameWithoutExtension}_AndroidManifest.xml")
         manifestFile.writeText(manifestXml)
-        val process = ProcessBuilder(
+        val cmd = mutableListOf(
             aapt2.absolutePath,
             "link",
             "-I", androidJar.absolutePath,
             "--manifest", manifestFile.absolutePath,
-            "-o", outputApk.absolutePath,
-            "--min-sdk-version", "26",
-            "--target-sdk-version", "35"
-        ).redirectErrorStream(true).start()
+            "-o", outputApk.absolutePath
+        )
+        if (minSdkVersion != null) {
+            cmd += listOf("--min-sdk-version", minSdkVersion)
+        }
+        if (targetSdkVersion != null) {
+            cmd += listOf("--target-sdk-version", targetSdkVersion)
+        }
+        val process = ProcessBuilder(cmd).redirectErrorStream(true).start()
         val output = process.inputStream.bufferedReader(Charsets.UTF_8).readText()
         val finished = process.waitFor(30, TimeUnit.SECONDS)
         assertTrue("aapt2 link timed out:\n$output", finished)
@@ -4201,6 +4227,452 @@ class GithubReleaseUpdaterTest {
             assertEquals(File(cacheDir, "updates/$universalAssetName"), ready.apkFile)
             assertTrue(ready.apkFile.isFile)
             assertFalse(File(cacheDir, "updates/$arm64AssetName").exists())
+        }
+    }
+
+    @Test
+    fun `validateApkArchive and downloadUpdate enforce uses-sdk minSdkVersion minSdkCodename and maxSdkVersion against device API level`() = runBlocking {
+        // Exact Codex Round 16 Finding #18 P2-9 Repro:
+        // Two standalone APKs compiled with host SDK 37 aapt2 (same package name):
+        // - Preferred ARM64 asset declares minSdkVersion=37
+        // - Fallback universal asset declares minSdkVersion=28
+        // On API 28 (default JVM fallback matching app minSdk=28), 34, and 36: ARM64 (minSdk=37)
+        // MUST be rejected and downloadUpdate() MUST fall back cleanly to universal (minSdk=28)!
+        // On API 37: ARM64 (minSdk=37) MUST be accepted directly!
+        val androidNs = "http://schemas.android.com/apk/res/android"
+        assertEquals(
+            "Plain JVM fallback deviceApiLevel() must match app minSdk=28",
+            28,
+            GithubReleaseUpdater.deviceApiLevel()
+        )
+        assertEquals(
+            "Plain JVM fallback deviceSdkCodename() must default to REL",
+            "REL",
+            GithubReleaseUpdater.deviceSdkCodename()
+        )
+
+        val aapt2Tools = findHostAapt2AndAndroidJar()
+        assertNotNull("Expected host Android SDK aapt2 and android.jar for real SDK 37 manifest verification", aapt2Tools)
+        val (aapt2, androidJar) = aapt2Tools!!
+        val aaptDir = tempFolder.newFolder("codex_r16_18_p2_9_aapt2_${System.nanoTime()}")
+
+        fun compileManifestWithAapt2(name: String, xml: String): ByteArray {
+            val outApk = File(aaptDir, "$name.apk")
+            compileRealApkWithAapt2(
+                aapt2 = aapt2,
+                androidJar = androidJar,
+                manifestXml = xml,
+                outputApk = outApk,
+                minSdkVersion = null,
+                targetSdkVersion = null
+            )
+            return ZipFile(outApk).use { zip ->
+                val entry = zip.getEntry("AndroidManifest.xml")
+                    ?: error("Missing AndroidManifest.xml in aapt2 output $outApk")
+                zip.getInputStream(entry).use { it.readBytes() }
+            }
+        }
+
+        val realMin37Manifest = compileManifestWithAapt2(
+            "min37",
+            """
+            <?xml version="1.0" encoding="utf-8"?>
+            <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                package="io.github.kasuganobot.stream"
+                android:versionCode="29"
+                android:versionName="2.9.0">
+                <uses-sdk android:minSdkVersion="37" android:targetSdkVersion="37" />
+                <application android:label="PureStream" />
+            </manifest>
+            """.trimIndent()
+        )
+        val realMin28Manifest = compileManifestWithAapt2(
+            "min28",
+            """
+            <?xml version="1.0" encoding="utf-8"?>
+            <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                package="io.github.kasuganobot.stream"
+                android:versionCode="29"
+                android:versionName="2.9.0">
+                <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="37" />
+                <application android:label="PureStream" />
+            </manifest>
+            """.trimIndent()
+        )
+        val realMax33Manifest = compileManifestWithAapt2(
+            "max33",
+            """
+            <?xml version="1.0" encoding="utf-8"?>
+            <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                package="io.github.kasuganobot.stream"
+                android:versionCode="29"
+                android:versionName="2.9.0">
+                <uses-sdk android:minSdkVersion="28" android:maxSdkVersion="33" />
+                <application android:label="PureStream" />
+            </manifest>
+            """.trimIndent()
+        )
+        val realPreviewCodenameManifest = compileManifestWithAapt2(
+            "preview_cinnamonbun",
+            """
+            <?xml version="1.0" encoding="utf-8"?>
+            <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                package="io.github.kasuganobot.stream"
+                android:versionCode="29"
+                android:versionName="2.9.0">
+                <uses-sdk android:minSdkVersion="CinnamonBun" />
+                <application android:label="PureStream" />
+            </manifest>
+            """.trimIndent()
+        )
+        val realCustomNsMin37Manifest = compileManifestWithAapt2(
+            "custom_ns_min37",
+            """
+            <?xml version="1.0" encoding="utf-8"?>
+            <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                xmlns:custom="http://example.com/custom"
+                package="io.github.kasuganobot.stream"
+                android:versionCode="29"
+                android:versionName="2.9.0">
+                <uses-sdk android:minSdkVersion="28" custom:minSdkVersion="37" />
+                <application android:label="PureStream" />
+            </manifest>
+            """.trimIndent()
+        )
+        val realPrefixedUsesSdkManifest = compileManifestWithAapt2(
+            "prefixed_uses_sdk",
+            """
+            <?xml version="1.0" encoding="utf-8"?>
+            <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                xmlns:x="http://example.com/x"
+                package="io.github.kasuganobot.stream"
+                android:versionCode="29"
+                android:versionName="2.9.0">
+                <x:uses-sdk android:minSdkVersion="37" />
+                <application android:label="PureStream" />
+            </manifest>
+            """.trimIndent()
+        )
+        val realMultiUsesSdkManifest = compileManifestWithAapt2(
+            "multi_uses_sdk",
+            """
+            <?xml version="1.0" encoding="utf-8"?>
+            <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                package="io.github.kasuganobot.stream"
+                android:versionCode="29"
+                android:versionName="2.9.0">
+                <uses-sdk android:minSdkVersion="37" />
+                <uses-sdk android:minSdkVersion="28" />
+                <application android:label="PureStream" />
+            </manifest>
+            """.trimIndent()
+        )
+        val realRefMinSdkManifest = compileManifestWithAapt2(
+            "ref_min_sdk",
+            """
+            <?xml version="1.0" encoding="utf-8"?>
+            <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                package="io.github.kasuganobot.stream"
+                android:versionCode="29"
+                android:versionName="2.9.0">
+                <uses-sdk android:minSdkVersion="@android:integer/config_shortAnimTime" />
+                <application android:label="PureStream" />
+            </manifest>
+            """.trimIndent()
+        )
+
+        // 1. Direct BinaryManifestInspection checks on real aapt2 manifests
+        val insp37 = GithubReleaseUpdater.inspectBinaryAndroidManifest(realMin37Manifest)
+        assertNull(insp37.error)
+        assertEquals(37, insp37.minSdkVersion)
+        assertNull(insp37.minSdkCodename)
+        assertNull(insp37.maxSdkVersion)
+
+        val insp28 = GithubReleaseUpdater.inspectBinaryAndroidManifest(realMin28Manifest)
+        assertNull(insp28.error)
+        assertEquals(28, insp28.minSdkVersion)
+
+        val inspMax33 = GithubReleaseUpdater.inspectBinaryAndroidManifest(realMax33Manifest)
+        assertNull(inspMax33.error)
+        assertEquals(28, inspMax33.minSdkVersion)
+        assertEquals(33, inspMax33.maxSdkVersion)
+
+        val inspPreview = GithubReleaseUpdater.inspectBinaryAndroidManifest(realPreviewCodenameManifest)
+        assertNull(inspPreview.error)
+        assertEquals("CinnamonBun", inspPreview.minSdkCodename)
+
+        val inspCustomNs = GithubReleaseUpdater.inspectBinaryAndroidManifest(realCustomNsMin37Manifest)
+        assertNull(inspCustomNs.error)
+        assertEquals("custom:minSdkVersion=37 MUST be ignored", 28, inspCustomNs.minSdkVersion)
+
+        val inspPrefixed = GithubReleaseUpdater.inspectBinaryAndroidManifest(realPrefixedUsesSdkManifest)
+        assertNull(inspPrefixed.error)
+        assertEquals("Prefix-qualified <x:uses-sdk android:minSdkVersion=37> MUST be parsed", 37, inspPrefixed.minSdkVersion)
+
+        val inspMulti = GithubReleaseUpdater.inspectBinaryAndroidManifest(realMultiUsesSdkManifest)
+        assertNull(inspMulti.error)
+        assertEquals("Multiple <uses-sdk> tags MUST enforce strictest minSdkVersion=37", 37, inspMulti.minSdkVersion)
+
+        val inspRef = GithubReleaseUpdater.inspectBinaryAndroidManifest(realRefMinSdkManifest)
+        assertNotNull("Unresolvable @resource minSdkVersion reference MUST be rejected", inspRef.error)
+
+        // 2. Synthetic AXML checks (UTF-8, UTF-16LE, stripped resId-only, string numeric, REL codename)
+        for (utf8 in listOf(false, true)) {
+            for (stripped in listOf(false, true)) {
+                val synMin37 = buildBinaryAndroidManifest(
+                    utf8StringPool = utf8,
+                    usesSdkElements = listOf(
+                        null to listOf(
+                            AxmlAttrSpec(
+                                namespace = androidNs,
+                                name = "minSdkVersion",
+                                resId = 0x0101020c,
+                                intValue = 37,
+                                stripName = stripped
+                            ),
+                            AxmlAttrSpec(
+                                namespace = androidNs,
+                                name = "maxSdkVersion",
+                                resId = 0x01010271,
+                                intValue = 38,
+                                stripName = stripped
+                            )
+                        )
+                    )
+                )
+                val synInsp = GithubReleaseUpdater.inspectBinaryAndroidManifest(synMin37)
+                assertNull("Expected valid synthetic uses-sdk (utf8=$utf8, stripped=$stripped)", synInsp.error)
+                assertEquals(37, synInsp.minSdkVersion)
+                assertEquals(38, synInsp.maxSdkVersion)
+
+                val synStringNumeric = buildBinaryAndroidManifest(
+                    utf8StringPool = utf8,
+                    usesSdkElements = listOf(
+                        null to listOf(
+                            AxmlAttrSpec(
+                                namespace = androidNs,
+                                name = "minSdkVersion",
+                                resId = 0x0101020c,
+                                stringValue = "37",
+                                stripName = stripped
+                            ),
+                            AxmlAttrSpec(
+                                namespace = androidNs,
+                                name = "maxSdkVersion",
+                                resId = 0x01010271,
+                                stringValue = "39",
+                                stripName = stripped
+                            )
+                        )
+                    )
+                )
+                val synStrInsp = GithubReleaseUpdater.inspectBinaryAndroidManifest(synStringNumeric)
+                assertNull(synStrInsp.error)
+                assertEquals(37, synStrInsp.minSdkVersion)
+                assertEquals(39, synStrInsp.maxSdkVersion)
+            }
+        }
+
+        // Adversarial minSdkVersion="REL" MUST be rejected on REL devices (matching AOSP ACTIVE_CODENAMES=[])
+        val relCodenameApk = tempFolder.newFile("r16_p2_9_rel_codename_${System.nanoTime()}.apk").apply {
+            writeBytes(
+                buildMinimalApkZipBytes(
+                    includeManifest = true,
+                    nativeAbis = listOf("arm64-v8a"),
+                    manifestBytes = buildBinaryAndroidManifest(
+                        usesSdkElements = listOf(
+                            null to listOf(
+                                AxmlAttrSpec(
+                                    namespace = androidNs,
+                                    name = "minSdkVersion",
+                                    resId = 0x0101020c,
+                                    stringValue = "REL"
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        }
+        assertNotNull(
+            "Adversarial minSdkVersion=\"REL\" MUST be rejected on REL devices",
+            GithubReleaseUpdater.validateApkArchive(relCodenameApk, supportedAbis = listOf("arm64-v8a"), deviceSdkInt = 37, deviceSdkCodename = "REL")
+        )
+
+        // 3. Direct validateApkArchive checks for maxSdkVersion, preview codename, custom namespace
+        val max33Apk = tempFolder.newFile("r16_p2_9_max33_${System.nanoTime()}.apk").apply {
+            writeBytes(buildMinimalApkZipBytes(includeManifest = true, nativeAbis = listOf("arm64-v8a"), manifestBytes = realMax33Manifest))
+        }
+        assertNull("maxSdkVersion=33 MUST pass on API 33", GithubReleaseUpdater.validateApkArchive(max33Apk, supportedAbis = listOf("arm64-v8a"), deviceSdkInt = 33))
+        val max33Err = GithubReleaseUpdater.validateApkArchive(max33Apk, supportedAbis = listOf("arm64-v8a"), deviceSdkInt = 34)
+        assertNotNull("maxSdkVersion=33 MUST be rejected on API 34", max33Err)
+        assertTrue("Expected maxSdkVersion error message, got: $max33Err", max33Err!!.contains("API 33") && max33Err.contains("API 34"))
+
+        val previewApk = tempFolder.newFile("r16_p2_9_preview_${System.nanoTime()}.apk").apply {
+            writeBytes(buildMinimalApkZipBytes(includeManifest = true, nativeAbis = listOf("arm64-v8a"), manifestBytes = realPreviewCodenameManifest))
+        }
+        val previewRelErr = GithubReleaseUpdater.validateApkArchive(previewApk, supportedAbis = listOf("arm64-v8a"), deviceSdkInt = 37, deviceSdkCodename = "REL")
+        assertNotNull("Preview codename CinnamonBun MUST be rejected on REL", previewRelErr)
+        assertTrue("Expected preview codename error, got: $previewRelErr", previewRelErr!!.contains("CinnamonBun"))
+        assertNotNull(
+            "Preview codename CinnamonBun MUST be rejected on Baklava",
+            GithubReleaseUpdater.validateApkArchive(previewApk, supportedAbis = listOf("arm64-v8a"), deviceSdkInt = 36, deviceSdkCodename = "Baklava")
+        )
+        assertNull(
+            "Preview codename CinnamonBun MUST be accepted on CinnamonBun",
+            GithubReleaseUpdater.validateApkArchive(previewApk, supportedAbis = listOf("arm64-v8a"), deviceSdkInt = 36, deviceSdkCodename = "CinnamonBun")
+        )
+
+        val customNsApk = tempFolder.newFile("r16_p2_9_custom_ns_${System.nanoTime()}.apk").apply {
+            writeBytes(buildMinimalApkZipBytes(includeManifest = true, nativeAbis = listOf("arm64-v8a"), manifestBytes = realCustomNsMin37Manifest))
+        }
+        assertNull(
+            "custom:minSdkVersion=37 MUST be ignored so APK passes on API 28",
+            GithubReleaseUpdater.validateApkArchive(customNsApk, supportedAbis = listOf("arm64-v8a"), deviceSdkInt = 28)
+        )
+
+        // 4. End-to-end checkForUpdate + downloadUpdate exact Codex Round 16 repro:
+        // Preferred ARM64 (minSdk=37) vs Universal (minSdk=28) across default JVM (API 28), API 34, API 36, AND API 37!
+        val arm64Min37Bytes = buildMinimalApkZipBytes(
+            includeManifest = true,
+            nativeAbis = listOf("arm64-v8a"),
+            manifestBytes = realMin37Manifest
+        )
+        val universalMin28Bytes = buildMinimalApkZipBytes(
+            includeManifest = true,
+            nativeAbis = listOf("arm64-v8a", "x86_64"),
+            manifestBytes = realMin28Manifest
+        )
+
+        val arm64AssetName = "PureStream-v2.9.0-arm64-v8a-release.apk"
+        val universalAssetName = "PureStream-v2.9.0-universal-release.apk"
+        val releaseJson = """
+            {
+              "tag_name": "v2.9.0",
+              "name": "PureStream v2.9.0",
+              "draft": false,
+              "prerelease": false,
+              "assets": [
+                {
+                  "id": 991,
+                  "name": "$arm64AssetName",
+                  "size": ${arm64Min37Bytes.size},
+                  "browser_download_url": "https://cdn.example.com/$arm64AssetName"
+                },
+                {
+                  "id": 992,
+                  "name": "$universalAssetName",
+                  "size": ${universalMin28Bytes.size},
+                  "browser_download_url": "https://cdn.example.com/$universalAssetName"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        data class ApiLevelScenario(
+            val label: String,
+            val explicitSdkInt: Int?, // null => use default GithubReleaseUpdater deviceApiLevel() (28 on JVM)
+            val expectFallbackToUniversal: Boolean
+        )
+
+        val scenarios = listOf(
+            ApiLevelScenario("default_jvm_api28", explicitSdkInt = null, expectFallbackToUniversal = true),
+            ApiLevelScenario("explicit_api34", explicitSdkInt = 34, expectFallbackToUniversal = true),
+            ApiLevelScenario("explicit_api36", explicitSdkInt = 36, expectFallbackToUniversal = true),
+            ApiLevelScenario("explicit_api37", explicitSdkInt = 37, expectFallbackToUniversal = false)
+        )
+
+        for (scenario in scenarios) {
+            val requestedDownloads = ArrayList<String>()
+            val client = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val url = chain.request().url.toString()
+                    when {
+                        url.endsWith("/releases/latest") -> Response.Builder()
+                            .request(chain.request())
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .body(releaseJson.toResponseBody("application/json".toMediaType()))
+                            .build()
+
+                        url.endsWith(arm64AssetName) -> {
+                            requestedDownloads.add(arm64AssetName)
+                            Response.Builder()
+                                .request(chain.request())
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(200)
+                                .message("OK")
+                                .body(arm64Min37Bytes.toResponseBody("application/vnd.android.package-archive".toMediaType()))
+                                .build()
+                        }
+
+                        url.endsWith(universalAssetName) -> {
+                            requestedDownloads.add(universalAssetName)
+                            Response.Builder()
+                                .request(chain.request())
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(200)
+                                .message("OK")
+                                .body(universalMin28Bytes.toResponseBody("application/vnd.android.package-archive".toMediaType()))
+                                .build()
+                        }
+
+                        else -> error("Unexpected URL: $url")
+                    }
+                }
+                .build()
+
+            val cacheDir = tempFolder.newFolder("codex_r16_18_p2_9_${scenario.label}_${System.nanoTime()}")
+            val updater = if (scenario.explicitSdkInt == null) {
+                GithubReleaseUpdater(
+                    context = TestCacheContext(cacheDir),
+                    httpClient = client,
+                    currentVersionName = "1.0.0",
+                    apiBaseUrl = "https://api.github.com",
+                    supportedAbisProvider = { listOf("arm64-v8a") }
+                )
+            } else {
+                GithubReleaseUpdater(
+                    context = TestCacheContext(cacheDir),
+                    httpClient = client,
+                    currentVersionName = "1.0.0",
+                    apiBaseUrl = "https://api.github.com",
+                    supportedAbisProvider = { listOf("arm64-v8a") },
+                    deviceSdkIntProvider = { scenario.explicitSdkInt },
+                    deviceSdkCodenameProvider = { "REL" }
+                )
+            }
+
+            val info = updater.checkForUpdate(owner = "o", repo = "r").getOrThrow()
+            assertEquals(arm64AssetName, info.apkAssetName)
+            assertEquals(listOf(universalAssetName), info.fallbackApkCandidates.map { it.apkAssetName })
+
+            val dlRes = updater.downloadUpdate(info)
+            assertTrue("Expected downloadUpdate to succeed (${scenario.label}): ${dlRes.exceptionOrNull()}", dlRes.isSuccess)
+
+            val ready = updater.state.value as UpdateDownloadState.ReadyToInstall
+            if (scenario.expectFallbackToUniversal) {
+                assertEquals(
+                    "Scenario ${scenario.label} MUST reject minSdk=37 ARM64 and fall back to minSdk=28 universal",
+                    listOf(arm64AssetName, universalAssetName),
+                    requestedDownloads
+                )
+                assertEquals(universalAssetName, ready.info.apkAssetName)
+                assertEquals(File(cacheDir, "updates/$universalAssetName"), ready.apkFile)
+                assertTrue(ready.apkFile.isFile)
+                assertFalse(File(cacheDir, "updates/$arm64AssetName").exists())
+            } else {
+                assertEquals(
+                    "Scenario ${scenario.label} MUST accept minSdk=37 ARM64 directly without fallback",
+                    listOf(arm64AssetName),
+                    requestedDownloads
+                )
+                assertEquals(arm64AssetName, ready.info.apkAssetName)
+                assertEquals(File(cacheDir, "updates/$arm64AssetName"), ready.apkFile)
+                assertTrue(ready.apkFile.isFile)
+                assertFalse(File(cacheDir, "updates/$universalAssetName").exists())
+            }
         }
     }
 }
