@@ -4250,6 +4250,526 @@ class TwitchUnitTest {
             }
         }
 
+    @Test
+    fun errorFreeEmptyPageWithHasNextPageTruePreservesVerifiedDownstreamCursorWhileExplicitEndCommitsSentinel() =
+        runBlocking {
+            fun edgeJson(login: String, cursor: String): String = """
+                {
+                  "cursor": "$cursor",
+                  "node": {
+                    "id": "id_$login",
+                    "title": "Stream $login",
+                    "type": "live",
+                    "viewersCount": 1900,
+                    "previewImageURL": "https://static-cdn.jtvnw.net/$login.jpg",
+                    "broadcaster": { "id": "b_$login", "login": "$login", "displayName": "$login", "profileImageURL": "" },
+                    "game": { "id": "g_valorant", "slug": "valorant", "name": "VALORANT", "displayName": "VALORANT" }
+                  }
+                }
+            """.trimIndent()
+
+            fun popularConnJson(edgesBody: String, hasNextPage: Boolean?): String {
+                val pageInfoPart = if (hasNextPage != null) """"pageInfo":{"hasNextPage":$hasNextPage},""" else ""
+                return """{"data":{"streams":{${pageInfoPart}"edges":[$edgesBody]}}}"""
+            }
+
+            fun categoryConnJson(slug: String, edgesBody: String, hasNextPage: Boolean?): String {
+                val pageInfoPart = if (hasNextPage != null) """"pageInfo":{"hasNextPage":$hasNextPage},""" else ""
+                return """{"data":{"game":{"id":"g_$slug","slug":"$slug","name":"$slug","displayName":"$slug","streams":{${pageInfoPart}"edges":[$edgesBody]}}}}"""
+            }
+
+            val category = LiveCategory(
+                platform = Platform.TWITCH,
+                id = "valorant",
+                parentId = "twitch_top",
+                name = "VALORANT",
+                parentName = "热门品类"
+            )
+
+            // 1) Exact Codex Round 11 #17A Repro — Popular streams:
+            //    Page 1 (A) -> Page 2 (B) -> Page 3 (p3_room).
+            //    Re-fetch Page 2 returning edges=[], hasNextPage=true, NO errors ->
+            //    returns emptyList(), preserves Page 3 cursor B (and Page 2 members),
+            //    so immediate getPopularRooms(3) requests B directly (NOT A!) and returns [p3_room].
+            //    Also verify non-empty Page 2 with omitted pageInfo and transient empty Page 1 preserve B,
+            //    while explicit hasNextPage=false DOES commit END_SENTINEL.
+            run {
+                var p1Mode = "normal"
+                var p2Mode = "normal"
+                val trace = CopyOnWriteArrayList<String>()
+                val client = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val req = chain.request()
+                        val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                        val afterElem = vars["after"]
+                        val afterCursor =
+                            if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                        trace.add(afterCursor ?: "<null>")
+                        when (afterCursor) {
+                            null -> when (p1Mode) {
+                                "normal" -> jsonResponse(req, popularConnJson(edgeJson("p1_room", "A"), hasNextPage = true))
+                                "transient_empty" -> jsonResponse(req, popularConnJson(edgesBody = "", hasNextPage = true))
+                                "explicit_end" -> jsonResponse(req, popularConnJson(edgesBody = "", hasNextPage = false))
+                                else -> error("Unknown p1Mode: $p1Mode")
+                            }
+                            "A" -> when (p2Mode) {
+                                "normal" -> jsonResponse(req, popularConnJson(edgeJson("p2_room", "B"), hasNextPage = true))
+                                "transient_empty" -> jsonResponse(req, popularConnJson(edgesBody = "", hasNextPage = true))
+                                "omitted_page_info" -> jsonResponse(req, popularConnJson(edgeJson("p2_room", "B"), hasNextPage = null))
+                                "explicit_end" -> jsonResponse(req, popularConnJson(edgesBody = "", hasNextPage = false))
+                                else -> error("Unknown p2Mode: $p2Mode")
+                            }
+                            "B" -> jsonResponse(
+                                req,
+                                popularConnJson(
+                                    edgesBody = "${edgeJson("p2_room", "B_dup")},${edgeJson("p3_room", "C")}",
+                                    hasNextPage = true
+                                )
+                            )
+                            else -> error("Unexpected popular cursor in #17A test: $afterCursor")
+                        }
+                    })
+                    .build()
+
+                val extractor = TwitchExtractor(httpClient = client)
+                assertEquals(listOf("p1_room"), extractor.getPopularRooms(1).getOrThrow().map { it.roomId })
+                assertEquals(listOf("p2_room"), extractor.getPopularRooms(2).getOrThrow().map { it.roomId })
+                assertEquals(listOf("p3_room"), extractor.getPopularRooms(3).getOrThrow().map { it.roomId })
+
+                // Re-fetch Page 2 with error-free edges=[], hasNextPage=true
+                trace.clear()
+                p2Mode = "transient_empty"
+                assertEquals(emptyList<String>(), extractor.getPopularRooms(2).getOrThrow().map { it.roomId })
+                assertTrue("supportsPopularPage(3) must remain true after transient empty Page 2", extractor.supportsPopularPage(3))
+
+                // Immediate Page 3 must use preserved cursor B directly (NOT re-request A!) and still dedupe p2_room
+                assertEquals(listOf("p3_room"), extractor.getPopularRooms(3).getOrThrow().map { it.roomId })
+                assertEquals(listOf("A", "B"), trace.toList())
+
+                // Non-empty Page 2 with omitted pageInfo also preserves verified cursor B
+                trace.clear()
+                p2Mode = "omitted_page_info"
+                assertEquals(listOf("p2_room"), extractor.getPopularRooms(2).getOrThrow().map { it.roomId })
+                assertEquals(listOf("p3_room"), extractor.getPopularRooms(3).getOrThrow().map { it.roomId })
+                assertEquals(listOf("A", "B"), trace.toList())
+
+                // Ambiguous empty Page 1 (edges=[], hasNextPage=true) preserves active committed session (A & B)
+                trace.clear()
+                p1Mode = "transient_empty"
+                assertEquals(emptyList<String>(), extractor.getPopularRooms(1).getOrThrow().map { it.roomId })
+                assertEquals(listOf("p3_room"), extractor.getPopularRooms(3).getOrThrow().map { it.roomId })
+                assertEquals(listOf("<null>", "B"), trace.toList())
+
+                // Explicit end control on Page 2: edges=[], hasNextPage=false DOES commit END_SENTINEL
+                trace.clear()
+                p2Mode = "explicit_end"
+                assertEquals(emptyList<String>(), extractor.getPopularRooms(2).getOrThrow().map { it.roomId })
+                assertFalse("Explicit hasNextPage=false on Page 2 must mark supportsPopularPage(3) false", extractor.supportsPopularPage(3))
+                assertEquals(emptyList<String>(), extractor.getPopularRooms(3).getOrThrow().map { it.roomId })
+                assertEquals("Page 3 after explicit end must short-circuit without hitting network", listOf("A"), trace.toList())
+
+                // Explicit end control on Page 1: edges=[], hasNextPage=false DOES commit END_SENTINEL
+                trace.clear()
+                p1Mode = "explicit_end"
+                assertEquals(emptyList<String>(), extractor.getPopularRooms(1).getOrThrow().map { it.roomId })
+                assertFalse("Explicit hasNextPage=false on Page 1 must mark supportsPopularPage(2) false", extractor.supportsPopularPage(2))
+                assertEquals(emptyList<String>(), extractor.getPopularRooms(2).getOrThrow().map { it.roomId })
+                assertEquals(listOf("<null>"), trace.toList())
+            }
+
+            // 2) Exact Codex Round 11 #17A Repro — Category streams (plus explicit end control):
+            run {
+                var p1Mode = "normal"
+                var p2Mode = "normal"
+                val trace = CopyOnWriteArrayList<String>()
+                val client = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val req = chain.request()
+                        val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                        val slug = (vars["slug"] as JsonPrimitive).content
+                        val afterElem = vars["after"]
+                        val afterCursor =
+                            if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                        trace.add(afterCursor ?: "<null>")
+                        when (afterCursor) {
+                            null -> when (p1Mode) {
+                                "normal" -> jsonResponse(req, categoryConnJson(slug, edgeJson("cat_p1", "A"), hasNextPage = true))
+                                "transient_empty" -> jsonResponse(req, categoryConnJson(slug, edgesBody = "", hasNextPage = true))
+                                else -> error("Unknown category p1Mode: $p1Mode")
+                            }
+                            "A" -> when (p2Mode) {
+                                "normal" -> jsonResponse(req, categoryConnJson(slug, edgeJson("cat_p2", "B"), hasNextPage = true))
+                                "transient_empty" -> jsonResponse(req, categoryConnJson(slug, edgesBody = "", hasNextPage = true))
+                                "explicit_end" -> jsonResponse(req, categoryConnJson(slug, edgesBody = "", hasNextPage = false))
+                                else -> error("Unknown category p2Mode: $p2Mode")
+                            }
+                            "B" -> jsonResponse(
+                                req,
+                                categoryConnJson(
+                                    slug = slug,
+                                    edgesBody = "${edgeJson("cat_p2", "B_dup")},${edgeJson("cat_p3", "C")}",
+                                    hasNextPage = true
+                                )
+                            )
+                            else -> error("Unexpected category cursor in #17A test: $afterCursor")
+                        }
+                    })
+                    .build()
+
+                val extractor = TwitchExtractor(httpClient = client)
+                assertEquals(listOf("cat_p1"), extractor.getCategoryRooms(category, 1).getOrThrow().map { it.roomId })
+                assertEquals(listOf("cat_p2"), extractor.getCategoryRooms(category, 2).getOrThrow().map { it.roomId })
+                assertEquals(listOf("cat_p3"), extractor.getCategoryRooms(category, 3).getOrThrow().map { it.roomId })
+
+                trace.clear()
+                p2Mode = "transient_empty"
+                assertEquals(emptyList<String>(), extractor.getCategoryRooms(category, 2).getOrThrow().map { it.roomId })
+                assertEquals(listOf("cat_p3"), extractor.getCategoryRooms(category, 3).getOrThrow().map { it.roomId })
+                assertEquals(listOf("A", "B"), trace.toList())
+
+                trace.clear()
+                p1Mode = "transient_empty"
+                assertEquals(emptyList<String>(), extractor.getCategoryRooms(category, 1).getOrThrow().map { it.roomId })
+                assertEquals(listOf("cat_p3"), extractor.getCategoryRooms(category, 3).getOrThrow().map { it.roomId })
+                assertEquals(listOf("<null>", "B"), trace.toList())
+
+                // Explicit end control: category Page 2 edges=[], hasNextPage=false short-circuits Page 3
+                trace.clear()
+                p2Mode = "explicit_end"
+                assertEquals(emptyList<String>(), extractor.getCategoryRooms(category, 2).getOrThrow().map { it.roomId })
+                assertEquals(emptyList<String>(), extractor.getCategoryRooms(category, 3).getOrThrow().map { it.roomId })
+                assertEquals(listOf("A"), trace.toList())
+            }
+        }
+
+    @Test
+    fun longCursorCyclePastLruEvictionRejectedAcrossFullSupportedRangeAndEnforcesMaxPageBound() =
+        runBlocking {
+            fun popularPageJson(login: String, endCursor: String, hasNextPage: Boolean): String = """
+                {
+                  "data": {
+                    "streams": {
+                      "pageInfo": { "hasNextPage": $hasNextPage },
+                      "edges": [
+                        {
+                          "cursor": "$endCursor",
+                          "node": {
+                            "id": "id_$login",
+                            "title": "Stream $login",
+                            "type": "live",
+                            "viewersCount": 2100,
+                            "previewImageURL": "https://static-cdn.jtvnw.net/$login.jpg",
+                            "broadcaster": { "id": "b_$login", "login": "$login", "displayName": "$login", "profileImageURL": "" },
+                            "game": { "id": "1", "slug": "just-chatting", "name": "Just Chatting", "displayName": "Just Chatting" }
+                          }
+                        }
+                      ]
+                    }
+                  }
+                }
+            """.trimIndent()
+
+            fun categoryPageJson(slug: String, login: String, endCursor: String, hasNextPage: Boolean): String = """
+                {
+                  "data": {
+                    "game": {
+                      "id": "g_$slug",
+                      "slug": "$slug",
+                      "name": "$slug",
+                      "displayName": "$slug",
+                      "streams": {
+                        "pageInfo": { "hasNextPage": $hasNextPage },
+                        "edges": [
+                          {
+                            "cursor": "$endCursor",
+                            "node": {
+                              "id": "id_$login",
+                              "title": "Stream $login",
+                              "type": "live",
+                              "viewersCount": 2100,
+                              "previewImageURL": "https://static-cdn.jtvnw.net/$login.jpg",
+                              "broadcaster": { "id": "b_$login", "login": "$login", "displayName": "$login", "profileImageURL": "" },
+                              "game": { "id": "g_$slug", "slug": "$slug", "name": "$slug", "displayName": "$slug" }
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  }
+                }
+            """.trimIndent()
+
+            val category = LiveCategory(
+                platform = Platform.TWITCH,
+                id = "valorant",
+                parentId = "twitch_top",
+                name = "VALORANT",
+                parentName = "热门品类"
+            )
+
+            // 1) Exact Codex Round 11 #17B Repro — Popular streams (> 16 pages LRU eviction):
+            //    Walk Page 1 (C1) -> Page 2 (C2) -> ... -> Page 17 (C17) [evicts 2 -> C1 from 16-entry LRU].
+            //    Page 18 (after = C17) returns C1 with hasNextPage = true ->
+            //    MUST fail with IOException BEFORE caching C1 for Page 19, and Page 19 must NOT request C1!
+            //    Recovery control: once Page 18 returns C18, Page 18 and Page 19 succeed cleanly.
+            run {
+                val healed = AtomicBoolean(false)
+                val trace = CopyOnWriteArrayList<String>()
+                val client = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val req = chain.request()
+                        val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                        val afterElem = vars["after"]
+                        val afterCursor =
+                            if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                        trace.add(afterCursor ?: "<null>")
+                        val pageIdx = if (afterCursor == null) {
+                            1
+                        } else {
+                            afterCursor.removePrefix("C").toIntOrNull()
+                                ?.plus(1)
+                                ?: error("Unexpected popular cursor in #17B test: $afterCursor")
+                        }
+                        when (pageIdx) {
+                            18 -> {
+                                if (!healed.get()) {
+                                    jsonResponse(req, popularPageJson("p18_loop", "C1", hasNextPage = true))
+                                } else {
+                                    jsonResponse(req, popularPageJson("p18_ok", "C18", hasNextPage = true))
+                                }
+                            }
+                            else -> jsonResponse(req, popularPageJson("p$pageIdx", "C$pageIdx", hasNextPage = true))
+                        }
+                    })
+                    .build()
+
+                val extractor = TwitchExtractor(httpClient = client)
+                for (p in 1..17) {
+                    assertEquals(listOf("p$p"), extractor.getPopularRooms(p).getOrThrow().map { it.roomId })
+                }
+
+                // Page 18 returning evicted upstream cursor C1 MUST fail with IOException before caching
+                trace.clear()
+                assertTrue(
+                    "Popular Page 18 returning evicted upstream cursor C1 must fail with IOException",
+                    extractor.getPopularRooms(18).exceptionOrNull() is IOException
+                )
+                assertEquals(listOf("C17"), trace.toList())
+
+                // Calling Page 19 while Page 18 is still broken must NOT use C1 (retries Page 18 via C17 and fails)
+                trace.clear()
+                assertTrue(
+                    "Popular Page 19 must not have cached C1 from rejected Page 18",
+                    extractor.getPopularRooms(19).exceptionOrNull() is IOException
+                )
+                assertEquals(listOf("C17"), trace.toList())
+
+                // Recovery control: Page 18 now returns fresh C18 -> Page 18 and Page 19 succeed cleanly
+                trace.clear()
+                healed.set(true)
+                assertEquals(listOf("p18_ok"), extractor.getPopularRooms(18).getOrThrow().map { it.roomId })
+                assertEquals(listOf("p19"), extractor.getPopularRooms(19).getOrThrow().map { it.roomId })
+                assertEquals(listOf("C17", "C18"), trace.toList())
+            }
+
+            // 2) Exact Codex Round 11 #17B Repro — Category streams (> 16 pages LRU eviction + recovery):
+            run {
+                val healed = AtomicBoolean(false)
+                val trace = CopyOnWriteArrayList<String>()
+                val client = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val req = chain.request()
+                        val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                        val slug = (vars["slug"] as JsonPrimitive).content
+                        val afterElem = vars["after"]
+                        val afterCursor =
+                            if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                        trace.add(afterCursor ?: "<null>")
+                        val pageIdx = if (afterCursor == null) {
+                            1
+                        } else {
+                            afterCursor.removePrefix("C").toIntOrNull()
+                                ?.plus(1)
+                                ?: error("Unexpected category cursor in #17B test: $afterCursor")
+                        }
+                        when (pageIdx) {
+                            18 -> {
+                                if (!healed.get()) {
+                                    jsonResponse(req, categoryPageJson(slug, "cat_p18_loop", "C1", hasNextPage = true))
+                                } else {
+                                    jsonResponse(req, categoryPageJson(slug, "cat_p18_ok", "C18", hasNextPage = true))
+                                }
+                            }
+                            else -> jsonResponse(req, categoryPageJson(slug, "cat_p$pageIdx", "C$pageIdx", hasNextPage = true))
+                        }
+                    })
+                    .build()
+
+                val extractor = TwitchExtractor(httpClient = client)
+                for (p in 1..17) {
+                    assertEquals(listOf("cat_p$p"), extractor.getCategoryRooms(category, p).getOrThrow().map { it.roomId })
+                }
+
+                trace.clear()
+                assertTrue(
+                    "Category Page 18 returning evicted upstream cursor C1 must fail with IOException",
+                    extractor.getCategoryRooms(category, 18).exceptionOrNull() is IOException
+                )
+                assertEquals(listOf("C17"), trace.toList())
+
+                trace.clear()
+                assertTrue(
+                    "Category Page 19 must not have cached C1 from rejected Page 18",
+                    extractor.getCategoryRooms(category, 19).exceptionOrNull() is IOException
+                )
+                assertEquals(listOf("C17"), trace.toList())
+
+                trace.clear()
+                healed.set(true)
+                assertEquals(listOf("cat_p18_ok"), extractor.getCategoryRooms(category, 18).getOrThrow().map { it.roomId })
+                assertEquals(listOf("cat_p19"), extractor.getCategoryRooms(category, 19).getOrThrow().map { it.roomId })
+                assertEquals(listOf("C17", "C18"), trace.toList())
+            }
+
+            // 3) Full supported pagination upper bound (MAX_GENERATION_CURSOR_HISTORY + 1) and zero-request cap past bound:
+            run {
+                val maxSupportedPage = TwitchExtractor.MAX_GENERATION_CURSOR_HISTORY + 1
+                val overBoundPage = maxSupportedPage + 1
+                val boundaryHealed = AtomicBoolean(false)
+                val requestCount = AtomicInteger(0)
+
+                val client = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        requestCount.incrementAndGet()
+                        val req = chain.request()
+                        val body = readBody(req)
+                        val vars = json.parseToJsonElement(body).jsonObject["variables"]!!.jsonObject
+                        val afterElem = vars["after"]
+                        val afterCursor =
+                            if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                        val isCategory = body.contains("CategoryStreams")
+                        val slug = (vars["slug"] as? JsonPrimitive)?.content.orEmpty()
+                        val pageIdx = if (afterCursor == null) {
+                            1
+                        } else {
+                            afterCursor.removePrefix("C").toIntOrNull()
+                                ?: error("Unexpected cursor at boundary test: $afterCursor")
+                        }.let { if (afterCursor == null) 1 else it + 1 }
+
+                        val endCursor = if (pageIdx == maxSupportedPage && !boundaryHealed.get()) {
+                            "C1"
+                        } else {
+                            "C$pageIdx"
+                        }
+                        val payload = if (isCategory) {
+                            categoryPageJson(slug, "bound_cat_p$pageIdx", endCursor, hasNextPage = true)
+                        } else {
+                            popularPageJson("bound_p$pageIdx", endCursor, hasNextPage = true)
+                        }
+                        jsonResponse(req, payload)
+                    })
+                    .build()
+
+                val extractor = TwitchExtractor(httpClient = client)
+
+                // Cold over-bound check: supportsPopularPage returns false and fetches issue 0 requests
+                assertFalse(
+                    "supportsPopularPage($overBoundPage) must return false past MAX_GENERATION_CURSOR_HISTORY + 1",
+                    extractor.supportsPopularPage(overBoundPage)
+                )
+                assertEquals(emptyList<String>(), extractor.getPopularRooms(overBoundPage).getOrThrow().map { it.roomId })
+                assertEquals(emptyList<String>(), extractor.getCategoryRooms(category, overBoundPage).getOrThrow().map { it.roomId })
+                assertEquals("Over-bound requests must not hit network", 0, requestCount.get())
+
+                // Walk popular all the way to maxSupportedPage - 1 (recording MAX_GENERATION_CURSOR_HISTORY cursors)
+                for (p in 1 until maxSupportedPage) {
+                    assertEquals(listOf("bound_p$p"), extractor.getPopularRooms(p).getOrThrow().map { it.roomId })
+                }
+                assertTrue(
+                    "Last supported page ($maxSupportedPage) must still be supported",
+                    extractor.supportsPopularPage(maxSupportedPage)
+                )
+
+                // Even on the final supported page (257), C1 from Page 1 is STILL detected as a cycle!
+                assertTrue(
+                    "Cycle back to C1 on final supported page ($maxSupportedPage) must still fail with IOException",
+                    extractor.getPopularRooms(maxSupportedPage).exceptionOrNull() is IOException
+                )
+
+                // Heal final supported page -> succeeds, while overBoundPage (258) terminates cleanly with 0 requests!
+                boundaryHealed.set(true)
+                assertEquals(
+                    listOf("bound_p$maxSupportedPage"),
+                    extractor.getPopularRooms(maxSupportedPage).getOrThrow().map { it.roomId }
+                )
+                val callsBeforeOverBound = requestCount.get()
+                assertFalse(
+                    "supportsPopularPage($overBoundPage) must return false after walking to maxSupportedPage",
+                    extractor.supportsPopularPage(overBoundPage)
+                )
+                assertEquals(emptyList<String>(), extractor.getPopularRooms(overBoundPage).getOrThrow().map { it.roomId })
+                assertEquals("Popular over-bound page after full walk must issue 0 requests", callsBeforeOverBound, requestCount.get())
+
+                // Same full-range cycle & upper-bound check for Category streams
+                boundaryHealed.set(false)
+                for (p in 1 until maxSupportedPage) {
+                    assertEquals(listOf("bound_cat_p$p"), extractor.getCategoryRooms(category, p).getOrThrow().map { it.roomId })
+                }
+                assertTrue(
+                    "Category cycle back to C1 on final supported page ($maxSupportedPage) must fail with IOException",
+                    extractor.getCategoryRooms(category, maxSupportedPage).exceptionOrNull() is IOException
+                )
+                boundaryHealed.set(true)
+                assertEquals(
+                    listOf("bound_cat_p$maxSupportedPage"),
+                    extractor.getCategoryRooms(category, maxSupportedPage).getOrThrow().map { it.roomId }
+                )
+                val catCallsBeforeOverBound = requestCount.get()
+                assertEquals(emptyList<String>(), extractor.getCategoryRooms(category, overBoundPage).getOrThrow().map { it.roomId })
+                assertEquals("Category over-bound page after full walk must issue 0 requests", catCallsBeforeOverBound, requestCount.get())
+            }
+
+            // 4) Cold-walk across the 16-entry LRU eviction boundary (walk Pages 1..16, jump directly to Page 19
+            //    where Page 17 -> C17 evicts 2 -> C1 and Page 18 returns C1): MUST fail at Page 18 before requesting C1!
+            run {
+                val trace = CopyOnWriteArrayList<String>()
+                val client = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val req = chain.request()
+                        val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                        val afterElem = vars["after"]
+                        val afterCursor =
+                            if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                        trace.add(afterCursor ?: "<null>")
+                        val pageIdx = if (afterCursor == null) {
+                            1
+                        } else {
+                            afterCursor.removePrefix("C").toIntOrNull()
+                                ?.plus(1)
+                                ?: error("Unexpected cursor in cold-walk LRU cycle test: $afterCursor")
+                        }
+                        val nextCur = if (pageIdx == 18) "C1" else "C$pageIdx"
+                        jsonResponse(req, popularPageJson("cw_p$pageIdx", nextCur, hasNextPage = true))
+                    })
+                    .build()
+
+                val extractor = TwitchExtractor(httpClient = client)
+                for (p in 1..16) {
+                    assertEquals(listOf("cw_p$p"), extractor.getPopularRooms(p).getOrThrow().map { it.roomId })
+                }
+                trace.clear()
+                assertTrue(
+                    "Cold-walk jumping Page 16 -> Page 19 must reject evicted upstream cursor C1 at Page 18",
+                    extractor.getPopularRooms(19).exceptionOrNull() is IOException
+                )
+                assertEquals(
+                    "Cold-walk must stop at Page 18 (C17) without requesting C1",
+                    listOf("C16", "C17"),
+                    trace.toList()
+                )
+            }
+        }
+
     // -------------------------------------------------------------------------
     // Local HTTP & RFC 6455 WebSocket Test Helpers
     // -------------------------------------------------------------------------

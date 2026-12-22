@@ -140,6 +140,7 @@ class TwitchExtractor(
 
     override fun supportsPopularPage(page: Int): Boolean {
         if (page <= 1) return true
+        if (page > MAX_SUPPORTED_PAGINATION_PAGE) return false
         return synchronized(cacheLock) {
             if (popularCursors.isAtOrPastEnd(page)) {
                 false
@@ -1579,6 +1580,7 @@ class TwitchExtractor(
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, String>?): Boolean =
                 size > maxPages
         }
+        private val visitedCursorTargetPageByCursor = LinkedHashMap<String, Int>(64)
         private val membersByPage = object : LinkedHashMap<Int, PageMembersSnapshot>(16, 0.75f, true) {
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, PageMembersSnapshot>?): Boolean =
                 size > maxPages
@@ -1700,18 +1702,31 @@ class TwitchExtractor(
         }
 
         fun isAtOrPastEnd(targetPage: Int): Boolean =
-            nextCursorByTargetPage.entries.any { (page, cursor) ->
-                page <= targetPage && cursor == END_SENTINEL
-            }
+            targetPage > MAX_SUPPORTED_PAGINATION_PAGE ||
+                nextCursorByTargetPage.entries.any { (page, cursor) ->
+                    page <= targetPage && cursor == END_SENTINEL
+                }
 
-        fun isVisitedUpstreamCursor(page: Int, candidateNextCursor: String): Boolean =
-            nextCursorByTargetPage.entries.any { (p, cursor) ->
+        fun isVisitedUpstreamCursor(page: Int, candidateNextCursor: String): Boolean {
+            if (candidateNextCursor == END_SENTINEL) return false
+            val seenAtTargetPage = visitedCursorTargetPageByCursor[candidateNextCursor]
+            if (seenAtTargetPage != null && seenAtTargetPage <= page) return true
+            return nextCursorByTargetPage.entries.any { (p, cursor) ->
                 p <= page && cursor != END_SENTINEL && cursor == candidateNextCursor
             }
+        }
 
         fun upstreamCursorsUpTo(page: Int): Set<String> {
-            if (page <= 1 || nextCursorByTargetPage.isEmpty()) return emptySet()
+            if (page <= 1) return emptySet()
+            if (visitedCursorTargetPageByCursor.isEmpty() && nextCursorByTargetPage.isEmpty()) {
+                return emptySet()
+            }
             val cursors = LinkedHashSet<String>()
+            for ((cursor, targetPage) in visitedCursorTargetPageByCursor.entries) {
+                if (targetPage <= page) {
+                    cursors.add(cursor)
+                }
+            }
             for ((p, cursor) in nextCursorByTargetPage.entries) {
                 if (p <= page && cursor != END_SENTINEL) {
                     cursors.add(cursor)
@@ -1760,16 +1775,25 @@ class TwitchExtractor(
             }
             if (page == 1) {
                 if (token.page != 1 || token.requestSeq != latestPage1Seq) return null
+                if (logins.isEmpty() && nextCursor == null && !reachedExplicitEnd && committedGeneration > 0L) {
+                    return null
+                }
                 committedGeneration++
                 latestPageRequestSeq.clear()
                 nextCursorByTargetPage.clear()
+                visitedCursorTargetPageByCursor.clear()
                 membersByPage.clear()
                 membersByPage[1] = PageMembersSnapshot(
                     logins = logins,
                     revision = globalMembersRevisionSeq.incrementAndGet()
                 )
                 when {
-                    nextCursor != null -> nextCursorByTargetPage[2] = nextCursor
+                    nextCursor != null -> {
+                        nextCursorByTargetPage[2] = nextCursor
+                        if (nextCursor != END_SENTINEL) {
+                            visitedCursorTargetPageByCursor[nextCursor] = 2
+                        }
+                    }
                     reachedExplicitEnd -> nextCursorByTargetPage[2] = END_SENTINEL
                     else -> nextCursorByTargetPage.remove(2)
                 }
@@ -1786,6 +1810,16 @@ class TwitchExtractor(
                 return null
             }
 
+            val targetNextPage = page + 1
+            val newNextValue: String? = when {
+                nextCursor != null -> nextCursor
+                reachedExplicitEnd -> END_SENTINEL
+                else -> null
+            }
+            if (newNextValue == null && logins.isEmpty()) {
+                return null
+            }
+
             val previousSnapshot = membersByPage[page]
             val membersChanged = previousSnapshot == null || previousSnapshot.logins != logins
             val effectiveRevision = if (membersChanged) {
@@ -1795,23 +1829,31 @@ class TwitchExtractor(
             }
             membersByPage[page] = PageMembersSnapshot(logins = logins, revision = effectiveRevision)
 
-            val targetNextPage = page + 1
-            val newNextValue: String? = when {
-                nextCursor != null -> nextCursor
-                reachedExplicitEnd -> END_SENTINEL
-                else -> null
+            if (newNextValue == null) {
+                // Neither a continuation cursor nor an explicit end signal was present:
+                // preserve any previously verified downstream cursors, members, and request seqs.
+                return committedGeneration
             }
+
             val previousNextValue = nextCursorByTargetPage[targetNextPage]
             val nextCursorChanged = previousNextValue != newNextValue
-            if (newNextValue != null) {
+            if (targetNextPage <= MAX_SUPPORTED_PAGINATION_PAGE) {
                 nextCursorByTargetPage[targetNextPage] = newNextValue
-            } else {
-                nextCursorByTargetPage.remove(targetNextPage)
             }
             if (nextCursorChanged || membersChanged) {
                 nextCursorByTargetPage.keys.removeAll { it > targetNextPage }
                 membersByPage.keys.removeAll { it >= targetNextPage }
                 latestPageRequestSeq.keys.removeAll { it >= targetNextPage }
+                visitedCursorTargetPageByCursor.entries.removeAll { (_, targetP) ->
+                    targetP > targetNextPage || (nextCursorChanged && targetP == targetNextPage)
+                }
+            }
+            if (newNextValue != END_SENTINEL &&
+                targetNextPage <= MAX_SUPPORTED_PAGINATION_PAGE &&
+                (newNextValue in visitedCursorTargetPageByCursor ||
+                    visitedCursorTargetPageByCursor.size < MAX_GENERATION_CURSOR_HISTORY)
+            ) {
+                visitedCursorTargetPageByCursor[newNextValue] = targetNextPage
             }
             return committedGeneration
         }
@@ -1821,6 +1863,7 @@ class TwitchExtractor(
             latestPage1Seq = globalRequestSeq.incrementAndGet()
             latestPageRequestSeq.clear()
             nextCursorByTargetPage.clear()
+            visitedCursorTargetPageByCursor.clear()
             membersByPage.clear()
         }
 
@@ -1891,6 +1934,8 @@ class TwitchExtractor(
 
         private const val CATEGORIES_CACHE_TTL_MS = 10 * 60 * 1_000L
         private const val MAX_CACHED_PAGES = 16
+        internal const val MAX_GENERATION_CURSOR_HISTORY = 256
+        private const val MAX_SUPPORTED_PAGINATION_PAGE = MAX_GENERATION_CURSOR_HISTORY + 1
         private const val MAX_CACHED_CATEGORY_SLUGS = 8
         private const val MAX_COLD_PAGE_WALK = 5
         private const val MAX_CURSOR_DRIFT_RETRIES = 2
