@@ -149,10 +149,15 @@ fun ExploreScreen(
     fun loadAppend(
         key: String,
         platform: Platform?,
-        page: Int
+        page: Int,
+        expectedGeneration: Long
     ) {
         val existing = buckets[key] ?: PagedRoomFeedState()
-        val started = PagedRoomFeedReducer.startAppend(existing, page = page) ?: return
+        val started = PagedRoomFeedReducer.startAppend(
+            state = existing,
+            page = page,
+            expectedGeneration = expectedGeneration
+        ) ?: return
         appendJobs.remove(key)?.cancel()
         buckets[key] = started.state
 
@@ -214,10 +219,16 @@ fun ExploreScreen(
         bucket.isLoadingMore,
         bucket.hasMore,
         bucket.currentPage,
+        bucket.refreshGeneration,
         bucket.appendError
     ) {
         if (shouldLoadMore && bucket.canAutoLoadMore) {
-            loadAppend(key = currentKey, platform = selectedPlatform, page = bucket.nextAppendPage)
+            loadAppend(
+                key = currentKey,
+                platform = selectedPlatform,
+                page = bucket.nextAppendPage,
+                expectedGeneration = bucket.refreshGeneration
+            )
         }
     }
 
@@ -406,12 +417,15 @@ fun ExploreScreen(
                                             .padding(vertical = 12.dp),
                                         contentAlignment = Alignment.Center
                                     ) {
+                                        val retryPage = bucket.nextAppendPage
+                                        val retryGeneration = bucket.refreshGeneration
                                         OutlinedButton(
                                             onClick = {
                                                 loadAppend(
                                                     key = currentKey,
                                                     platform = selectedPlatform,
-                                                    page = bucket.nextAppendPage
+                                                    page = retryPage,
+                                                    expectedGeneration = retryGeneration
                                                 )
                                             }
                                         ) {

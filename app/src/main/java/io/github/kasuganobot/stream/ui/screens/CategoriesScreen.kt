@@ -577,13 +577,21 @@ fun CategoryRoomsScreen(
         }
     }
 
-    fun loadAppend(page: Int) {
-        val started = PagedRoomFeedReducer.startAppend(feedState, page = page) ?: return
+    fun loadAppend(
+        page: Int,
+        expectedGeneration: Long
+    ) {
+        val requestCategory = category
+        val requestKey = requestCategory.uniqueKey
+        if (activeCategoryKey != requestKey) return
+        val started = PagedRoomFeedReducer.startAppend(
+            state = feedState,
+            page = page,
+            expectedGeneration = expectedGeneration
+        ) ?: return
         appendJob?.cancel()
         feedState = started.state
 
-        val requestCategory = category
-        val requestKey = requestCategory.uniqueKey
         var launchedJob: Job? = null
         launchedJob = scope.launch {
             try {
@@ -631,6 +639,8 @@ fun CategoryRoomsScreen(
         }
     }
 
+    val autoAppendPage = feedState.nextAppendPage
+    val autoAppendGeneration = feedState.refreshGeneration
     LaunchedEffect(
         category.uniqueKey,
         shouldLoadMore,
@@ -639,10 +649,14 @@ fun CategoryRoomsScreen(
         feedState.isLoadingMore,
         feedState.hasMore,
         feedState.currentPage,
+        autoAppendGeneration,
         feedState.appendError
     ) {
         if (shouldLoadMore && feedState.canAutoLoadMore) {
-            loadAppend(page = feedState.nextAppendPage)
+            loadAppend(
+                page = autoAppendPage,
+                expectedGeneration = autoAppendGeneration
+            )
         }
     }
 
@@ -804,8 +818,15 @@ fun CategoryRoomsScreen(
                                             .padding(vertical = 12.dp),
                                         contentAlignment = Alignment.Center
                                     ) {
+                                        val retryPage = feedState.nextAppendPage
+                                        val retryGeneration = feedState.refreshGeneration
                                         OutlinedButton(
-                                            onClick = { loadAppend(page = feedState.nextAppendPage) }
+                                            onClick = {
+                                                loadAppend(
+                                                    page = retryPage,
+                                                    expectedGeneration = retryGeneration
+                                                )
+                                            }
                                         ) {
                                             Text("加载更多失败 · 点击重试")
                                         }

@@ -94,9 +94,11 @@ internal object PagedRoomFeedReducer {
 
     fun startAppend(
         state: PagedRoomFeedState,
-        page: Int = state.nextAppendPage
+        page: Int = state.nextAppendPage,
+        expectedGeneration: Long? = null
     ): AppendStartResult? {
-        if (page <= 1) return null
+        if (state.currentPage < 1 || page <= 1 || page != state.nextAppendPage) return null
+        if (expectedGeneration != null && expectedGeneration != state.refreshGeneration) return null
         if (state.isInitialLoading || state.isRefreshing || state.isLoadingMore || !state.hasMore) {
             return null
         }
@@ -123,7 +125,12 @@ internal object PagedRoomFeedReducer {
         result: Result<List<LiveRoom>>,
         defaultErrorMessage: String = DEFAULT_APPEND_ERROR
     ): PagedRoomFeedState {
-        if (generation != state.refreshGeneration || token != state.activeAppendToken) {
+        if (
+            !state.isLoadingMore ||
+            generation != state.refreshGeneration ||
+            token != state.activeAppendToken ||
+            page != state.nextAppendPage
+        ) {
             return state
         }
         return result.fold(
