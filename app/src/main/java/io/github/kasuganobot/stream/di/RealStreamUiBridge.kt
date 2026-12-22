@@ -38,6 +38,7 @@ import io.github.kasuganobot.stream.core.model.FollowGroup
 import io.github.kasuganobot.stream.core.model.FollowGroupEdit
 import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.LiveStatus
+import io.github.kasuganobot.stream.core.model.matchesRoomId
 import io.github.kasuganobot.stream.core.model.matchesSameRoom
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.PlatformAuthHealth
@@ -53,6 +54,7 @@ import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import io.github.kasuganobot.stream.core.network.runCatchingCancellable
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
 import io.github.kasuganobot.stream.core.platform.DanmakuSendCapableClient
+import io.github.kasuganobot.stream.core.platform.LivePlatformExtractor
 import io.github.kasuganobot.stream.core.platform.LivePlatformRegistry
 import io.github.kasuganobot.stream.core.platform.QrLoginCapable
 import io.github.kasuganobot.stream.core.platform.QrLoginSession
@@ -74,6 +76,7 @@ import io.github.kasuganobot.stream.platform.twitch.TwitchExtractor
 import io.github.kasuganobot.stream.player.LivePlaybackServiceController
 import io.github.kasuganobot.stream.player.LiveVideoSurface
 import io.github.kasuganobot.stream.player.StreamPlayerController
+import io.github.kasuganobot.stream.player.StreamRenewResult
 import io.github.kasuganobot.stream.player.diagnostics.MixedPower
 import io.github.kasuganobot.stream.player.diagnostics.PlaybackMonitor
 import io.github.kasuganobot.stream.player.diagnostics.Visibility
@@ -88,6 +91,7 @@ import io.github.kasuganobot.stream.ui.snapshotMapped
 import io.github.kasuganobot.stream.updater.GithubReleaseUpdater
 import io.github.kasuganobot.stream.updater.UpdateDownloadState
 import java.io.File
+import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
@@ -400,6 +404,11 @@ class RealStreamUiBridge(
     }
 
     init {
+        // Reconcile any interrupted two-phase backup restore transaction on startup
+        appScope.launch(Dispatchers.IO) {
+            val _ = runCatching { backupManager.reconcilePendingRestore() }
+        }
+
         // Sync initial decode mode & stall auto-refresh setting from persisted user preferences
         playerController.setDecodeMode(prefsRepo.preferencesFlow.value.decodeMode)
         playerController.setAutoRefreshOnStall(prefsRepo.preferencesFlow.value.autoRefreshOnStall)
@@ -564,9 +573,7 @@ class RealStreamUiBridge(
                     // Never leak a finishing background recording's Saved state into a newly switched room
                     if (recState is RecordingState.Saved &&
                         state.room != null &&
-                        (state.room.platform != recState.item.platform ||
-                            (!state.room.roomId.equals(recState.item.roomId, ignoreCase = true) &&
-                                !state.room.realRoomId.equals(recState.item.roomId, ignoreCase = true)))
+                        !state.room.matchesRoomId(recState.item.platform, recState.item.roomId)
                     ) {
                         state
                     } else {
@@ -888,10 +895,9 @@ class RealStreamUiBridge(
 
     private fun annotateFollowState(rooms: List<LiveRoom>): List<LiveRoom> {
         return rooms.map { room ->
-            val followed = libraryRepo.isFollowed(room.platform, room.roomId) ||
-                libraryRepo.isFollowed(room.platform, room.realRoomId)
-            val pinned = libraryRepo.isPinned(room.platform, room.roomId) ||
-                libraryRepo.isPinned(room.platform, room.realRoomId)
+            val saved = libraryRepo.findFollowed(room)
+            val followed = saved != null
+            val pinned = saved?.isPinned == true
             if (room.isFollowed == followed && room.isPinned == pinned) {
                 room
             } else {
@@ -997,12 +1003,7 @@ class RealStreamUiBridge(
 
     override fun setFollow(room: LiveRoom, follow: Boolean) {
         appScope.launch {
-            val currentlyFollowed = libraryRepo.followedRooms.value.any { it.matchesSameRoom(room) }
-            val nowFollowed = if (currentlyFollowed != follow) {
-                libraryRepo.toggleFollow(room)
-            } else {
-                currentlyFollowed
-            }
+            val nowFollowed = libraryRepo.setFollow(room, follow)
             _liveRoomState.update { st ->
                 val active = st.room
                 if (active != null && active.matchesSameRoom(room)) {
@@ -1023,10 +1024,7 @@ class RealStreamUiBridge(
             val nowPinned = libraryRepo.togglePin(platform, roomId)
             _liveRoomState.update { st ->
                 val active = st.room
-                if (active != null && active.platform == platform &&
-                    (active.roomId.equals(roomId, ignoreCase = true) ||
-                        active.realRoomId.equals(roomId, ignoreCase = true))
-                ) {
+                if (active != null && active.matchesRoomId(platform, roomId)) {
                     st.copy(room = active.copy(isPinned = nowPinned))
                 } else {
                     st
@@ -1067,7 +1065,7 @@ class RealStreamUiBridge(
 
     override suspend fun deleteRecording(item: RecordedVideoItem): Result<Unit> =
         appScope.async(Dispatchers.IO) {
-            runCatching { libraryRepo.deleteRecording(appContext, item) }.map {}
+            libraryRepo.deleteRecording(appContext, item)
         }.await()
 
     override fun openLiveRoom(platform: Platform, roomId: String, initialRoom: LiveRoom?) {
@@ -1203,12 +1201,11 @@ class RealStreamUiBridge(
                 } else {
                     fresh.extraData
                 }
-                fresh.copy(
-                    isFollowed = libraryRepo.isFollowed(platform, fresh.roomId) ||
-                        libraryRepo.isFollowed(platform, fresh.realRoomId),
-                    isPinned = libraryRepo.isPinned(platform, fresh.roomId) ||
-                        libraryRepo.isPinned(platform, fresh.realRoomId),
-                    extraData = enrichedExtra
+                val enrichedRoom = fresh.copy(extraData = enrichedExtra)
+                val saved = libraryRepo.findFollowed(enrichedRoom)
+                enrichedRoom.copy(
+                    isFollowed = saved != null,
+                    isPinned = saved?.isPinned == true
                 )
             }
 
@@ -1287,6 +1284,49 @@ class RealStreamUiBridge(
     private fun streamTargetRoomId(room: LiveRoom): String = when (room.platform) {
         Platform.DOUYIN, Platform.TWITCH, Platform.KICK -> room.roomId.ifBlank { room.realRoomId }
         else -> room.realRoomId.ifBlank { room.roomId }
+    }
+
+    private suspend fun renewStreamForPlayback(
+        token: Long,
+        extractor: LivePlatformExtractor,
+        targetId: String,
+        preferredQualityId: String?,
+        preferredLineId: String?
+    ): StreamRenewResult {
+        if (token != activeRoomSessionToken) {
+            return StreamRenewResult.TransientError(null, isNetworkError = false)
+        }
+        val result = extractor.resolvePlayableStream(
+            roomId = targetId,
+            preferredQualityId = preferredQualityId,
+            preferredLineId = preferredLineId
+        )
+        if (token != activeRoomSessionToken) {
+            return StreamRenewResult.TransientError(null, isNetworkError = false)
+        }
+        val fresh = result.getOrNull()
+        if (fresh != null) {
+            return StreamRenewResult.Success(fresh)
+        }
+        val err = result.exceptionOrNull()
+        if (err is RoomUnavailableException) {
+            return StreamRenewResult.Unavailable(err.status, err.message)
+        }
+        if (err !is IOException) {
+            val detail = runCatchingCancellable { extractor.getRoomDetail(targetId) }
+                .getOrNull()
+                ?.getOrNull()
+            if (token != activeRoomSessionToken) {
+                return StreamRenewResult.TransientError(null, isNetworkError = false)
+            }
+            if (detail != null && detail.status != LiveStatus.LIVE) {
+                return StreamRenewResult.Unavailable(detail.status)
+            }
+        }
+        return StreamRenewResult.TransientError(
+            message = err?.message,
+            isNetworkError = err is IOException
+        )
     }
 
     private fun resolveAndPlayStream(
@@ -1396,16 +1436,20 @@ class RealStreamUiBridge(
                     }
                     playerController.playStream(
                         stream = playable,
-                        onRenewStream = {
-                            if (token != activeRoomSessionToken) {
-                                null
-                            } else {
-                                val active = _liveRoomState.value.stream ?: playable
-                                extractor.resolvePlayableStream(
-                                    roomId = targetId,
-                                    preferredQualityId = active.currentQuality.id,
-                                    preferredLineId = active.currentLine.id
-                                ).getOrNull()?.takeIf { token == activeRoomSessionToken }
+                        onRenewStreamResult = {
+                            val active = _liveRoomState.value.stream ?: playable
+                            renewStreamForPlayback(
+                                token = token,
+                                extractor = extractor,
+                                targetId = targetId,
+                                preferredQualityId = active.currentQuality.id,
+                                preferredLineId = active.currentLine.id
+                            )
+                        },
+                        onStreamUnavailable = { status ->
+                            val current = _liveRoomState.value.room
+                            if (token == activeRoomSessionToken && current != null) {
+                                markUnavailable(current, status)
                             }
                         }
                     )
@@ -1603,9 +1647,7 @@ class RealStreamUiBridge(
         val activeSender = activeDanmakuClient as? DanmakuSendCapableClient
         val result = if (activeSender != null && room.platform == Platform.HUYA) {
             val wsRes = activeSender.sendDanmakuMessage(trimmed)
-            if (wsRes is DanmakuSendResult.NetworkError &&
-                (wsRes.message.contains("尚未连接") || wsRes.message.contains("已断开"))
-            ) {
+            if (wsRes is DanmakuSendResult.NetworkError && wsRes.canFallbackHttp) {
                 registry.sendDanmaku(room, trimmed)
             } else {
                 wsRes
@@ -1832,6 +1874,10 @@ class RealStreamUiBridge(
                     stallRecoveryNotice = null
                 )
             }
+        } else if (state.errorMessage != null || playerController.playerError.value != null) {
+            if (state.canResumeRoom) {
+                reloadStream()
+            }
         } else if (playerController.currentStream.value != null) {
             playerController.play()
         } else if (state.canResumeRoom) {
@@ -1953,15 +1999,19 @@ class RealStreamUiBridge(
             val targetId = streamTargetRoomId(currentRoom)
             playerController.playStream(
                 stream = updatedStream,
-                onRenewStream = {
-                    if (token != activeRoomSessionToken) {
-                        null
-                    } else {
-                        extractor.resolvePlayableStream(
-                            roomId = targetId,
-                            preferredQualityId = updatedStream.currentQuality.id,
-                            preferredLineId = updatedStream.currentLine.id
-                        ).getOrNull()?.takeIf { token == activeRoomSessionToken }
+                onRenewStreamResult = {
+                    renewStreamForPlayback(
+                        token = token,
+                        extractor = extractor,
+                        targetId = targetId,
+                        preferredQualityId = updatedStream.currentQuality.id,
+                        preferredLineId = updatedStream.currentLine.id
+                    )
+                },
+                onStreamUnavailable = { status ->
+                    val current = _liveRoomState.value.room
+                    if (token == activeRoomSessionToken && current != null) {
+                        markUnavailable(current, status)
                     }
                 }
             )
