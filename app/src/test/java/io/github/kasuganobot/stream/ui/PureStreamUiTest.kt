@@ -2055,6 +2055,163 @@ class PureStreamUiTest {
     }
 
     @Test
+    fun pagedRoomFeedRejectsStaleRetryAfterRefreshSoPagesAreNeverSkipped() {
+        fun room(id: String) = LiveRoom(Platform.BILIBILI, id, title = "Room $id", streamerName = "Streamer $id")
+
+        // Before Page 1 loads (currentPage == 0), startAppend must be rejected
+        assertNull(
+            "Cannot append before Page 1 has loaded",
+            PagedRoomFeedReducer.startAppend(PagedRoomFeedState(), page = 2)
+        )
+
+        // Generation 1: load Pages 1, 2, 3 cleanly
+        val r1 = PagedRoomFeedReducer.startRefresh(PagedRoomFeedState())!!
+        var state = PagedRoomFeedReducer.completeRefresh(
+            state = r1.state,
+            token = r1.token,
+            result = Result.success(listOf(room("g1_p1")))
+        )
+        assertEquals(1L, state.refreshGeneration)
+        assertEquals(1, state.currentPage)
+        assertEquals(2, state.nextAppendPage)
+
+        val a2 = PagedRoomFeedReducer.startAppend(state, page = state.nextAppendPage, expectedGeneration = state.refreshGeneration)!!
+        state = PagedRoomFeedReducer.completeAppend(a2.state, a2.generation, a2.token, a2.page, Result.success(listOf(room("g1_p2"))))
+        val a3 = PagedRoomFeedReducer.startAppend(state, page = state.nextAppendPage, expectedGeneration = state.refreshGeneration)!!
+        state = PagedRoomFeedReducer.completeAppend(a3.state, a3.generation, a3.token, a3.page, Result.success(listOf(room("g1_p3"))))
+        assertEquals(1L, state.refreshGeneration)
+        assertEquals(3, state.currentPage)
+        assertEquals(4, state.nextAppendPage)
+
+        // Page 4 fails in generation 1 -> retry footer captures page = 4, generation = 1
+        val a4FailStart = PagedRoomFeedReducer.startAppend(state, page = state.nextAppendPage, expectedGeneration = state.refreshGeneration)!!
+        assertEquals(4, a4FailStart.page)
+        val failedPage4State = PagedRoomFeedReducer.completeAppend(
+            state = a4FailStart.state,
+            generation = a4FailStart.generation,
+            token = a4FailStart.token,
+            page = a4FailStart.page,
+            result = Result.failure(IOException("第4页超时"))
+        )
+        assertEquals(3, failedPage4State.currentPage)
+        assertEquals(1L, failedPage4State.refreshGeneration)
+        assertEquals(4, failedPage4State.nextAppendPage)
+        assertNotNull(failedPage4State.appendError)
+
+        val staleCapturedPage = failedPage4State.nextAppendPage
+        val staleCapturedGeneration = failedPage4State.refreshGeneration
+
+        // Valid retry in the SAME generation (page = 4, expectedGeneration = 1) succeeds cleanly
+        val validRetryStart = PagedRoomFeedReducer.startAppend(
+            state = failedPage4State,
+            page = staleCapturedPage,
+            expectedGeneration = staleCapturedGeneration
+        )
+        assertNotNull("Valid retry in same generation must succeed", validRetryStart)
+        assertEquals(4, validRetryStart!!.page)
+        assertEquals(1L, validRetryStart.generation)
+        assertNull(validRetryStart.state.appendError)
+        assertTrue(validRetryStart.state.isLoadingMore)
+        val retriedPage4State = PagedRoomFeedReducer.completeAppend(
+            state = validRetryStart.state,
+            generation = validRetryStart.generation,
+            token = validRetryStart.token,
+            page = validRetryStart.page,
+            result = Result.success(listOf(room("g1_p4")))
+        )
+        assertEquals(4, retriedPage4State.currentPage)
+        assertEquals(5, retriedPage4State.nextAppendPage)
+        assertNull(retriedPage4State.appendError)
+        assertEquals(listOf("g1_p1", "g1_p2", "g1_p3", "g1_p4"), retriedPage4State.rooms.map { it.roomId })
+
+        // Duplicate/replayed completion of Page 4 is ignored (idempotent)
+        assertEquals(
+            retriedPage4State,
+            PagedRoomFeedReducer.completeAppend(
+                state = retriedPage4State,
+                generation = validRetryStart.generation,
+                token = validRetryStart.token,
+                page = validRetryStart.page,
+                result = Result.success(listOf(room("dup_p4")))
+            )
+        )
+
+        // Exact Codex repro: from failedPage4State (gen 1, currentPage = 3, appendError != null),
+        // Page 1 refresh commits to generation 2 (currentPage = 1, nextAppendPage = 2)
+        val r2 = PagedRoomFeedReducer.startRefresh(failedPage4State)!!
+        val refreshedGen2 = PagedRoomFeedReducer.completeRefresh(
+            state = r2.state,
+            token = r2.token,
+            result = Result.success(listOf(room("g2_p1")))
+        )
+        assertEquals(2L, refreshedGen2.refreshGeneration)
+        assertEquals(1, refreshedGen2.currentPage)
+        assertEquals(2, refreshedGen2.nextAppendPage)
+        assertNull(refreshedGen2.appendError)
+
+        // Stale retry callback fires with captured page = 4 (both without and with expectedGeneration = 1) -> REJECTED!
+        assertNull(
+            "Stale retry with page=4 after refresh to currentPage=1 must be rejected even without expectedGeneration",
+            PagedRoomFeedReducer.startAppend(refreshedGen2, page = staleCapturedPage)
+        )
+        assertNull(
+            "Stale retry with page=4 and expectedGeneration=1 must be rejected after refresh to generation=2",
+            PagedRoomFeedReducer.startAppend(
+                state = refreshedGen2,
+                page = staleCapturedPage,
+                expectedGeneration = staleCapturedGeneration
+            )
+        )
+        assertNull(
+            "Skipped page=4 must still be rejected even if caller passes current generation=2",
+            PagedRoomFeedReducer.startAppend(
+                state = refreshedGen2,
+                page = staleCapturedPage,
+                expectedGeneration = refreshedGen2.refreshGeneration
+            )
+        )
+        assertNull(
+            "Stale retry with matching page=2 from earlier generation=1 must be rejected after refresh to generation=2",
+            PagedRoomFeedReducer.startAppend(
+                state = refreshedGen2,
+                page = refreshedGen2.nextAppendPage,
+                expectedGeneration = staleCapturedGeneration
+            )
+        )
+        assertNull(
+            "Regressing page=2 when currentPage=3 must be rejected",
+            PagedRoomFeedReducer.startAppend(
+                state = failedPage4State,
+                page = 2,
+                expectedGeneration = failedPage4State.refreshGeneration
+            )
+        )
+
+        // State remains untouched and normal sequential Page 2 append in generation 2 works cleanly
+        assertEquals(1, refreshedGen2.currentPage)
+        assertFalse(refreshedGen2.isLoadingMore)
+        assertEquals(listOf("g2_p1"), refreshedGen2.rooms.map { it.roomId })
+
+        val validGen2Page2 = PagedRoomFeedReducer.startAppend(
+            state = refreshedGen2,
+            page = refreshedGen2.nextAppendPage,
+            expectedGeneration = refreshedGen2.refreshGeneration
+        )
+        assertNotNull("Valid Page 2 append in generation 2 must succeed", validGen2Page2)
+        assertEquals(2, validGen2Page2!!.page)
+        assertEquals(2L, validGen2Page2.generation)
+        val afterGen2Page2 = PagedRoomFeedReducer.completeAppend(
+            state = validGen2Page2.state,
+            generation = validGen2Page2.generation,
+            token = validGen2Page2.token,
+            page = validGen2Page2.page,
+            result = Result.success(listOf(room("g2_p2")))
+        )
+        assertEquals(2, afterGen2Page2.currentPage)
+        assertEquals(listOf("g2_p1", "g2_p2"), afterGen2Page2.rooms.map { it.roomId })
+    }
+
+    @Test
     fun partialRecordingFeedbackAndDanmakuDeliveryUncertainOutcomePreserveUserSafety() {
         val completeItem = RecordedVideoItem(
             id = "rec_1",
