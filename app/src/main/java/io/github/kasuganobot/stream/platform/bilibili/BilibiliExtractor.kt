@@ -24,6 +24,7 @@ import io.github.kasuganobot.stream.core.platform.QrLoginCapable
 import io.github.kasuganobot.stream.core.platform.QrLoginSession
 import io.github.kasuganobot.stream.core.platform.QrPollStatus
 import io.github.kasuganobot.stream.core.platform.RoomUnavailableException
+import io.github.kasuganobot.stream.core.platform.remainingOptionalFallbackBudgetMs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -297,16 +298,21 @@ class BilibiliExtractor(
 
         // Graceful fallback to room/v3/area/getRoomList
         if (primaryValidEmpty) {
-            withTimeoutOrNull(optionalFallbackTimeoutMs) {
-                try {
-                    fetchAreaRoomListFallback(parentId = "0", areaId = "0", page = safePage)
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (_: Throwable) {
-                    currentCoroutineContext().ensureActive()
-                    emptyList()
-                }
-            } ?: emptyList()
+            val budgetMs = remainingOptionalFallbackBudgetMs(optionalFallbackTimeoutMs)
+            if (budgetMs <= 0L) {
+                emptyList()
+            } else {
+                withTimeoutOrNull(budgetMs) {
+                    try {
+                        fetchAreaRoomListFallback(parentId = "0", areaId = "0", page = safePage)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        currentCoroutineContext().ensureActive()
+                        emptyList()
+                    }
+                } ?: emptyList()
+            }
         } else {
             fetchAreaRoomListFallback(parentId = "0", areaId = "0", page = safePage)
         }

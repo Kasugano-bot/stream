@@ -19,6 +19,7 @@ import io.github.kasuganobot.stream.core.network.useCancellable
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
 import io.github.kasuganobot.stream.core.platform.LivePlatformExtractor
 import io.github.kasuganobot.stream.core.platform.RoomUnavailableException
+import io.github.kasuganobot.stream.core.platform.remainingOptionalFallbackBudgetMs
 import java.io.IOException
 import java.util.Locale
 import java.util.UUID
@@ -217,16 +218,21 @@ class KickExtractor(
                     parseLivestreamRoomsFromElement(KickJson.parseElement(rawFallback))
                 }
                 if (primaryValidEmpty) {
-                    withTimeoutOrNull(optionalFallbackTimeoutMs) {
-                        try {
-                            fetchFallback()
-                        } catch (ce: CancellationException) {
-                            throw ce
-                        } catch (_: Throwable) {
-                            currentCoroutineContext().ensureActive()
-                            emptyList()
-                        }
-                    } ?: emptyList()
+                    val budgetMs = remainingOptionalFallbackBudgetMs(optionalFallbackTimeoutMs)
+                    if (budgetMs <= 0L) {
+                        emptyList()
+                    } else {
+                        withTimeoutOrNull(budgetMs) {
+                            try {
+                                fetchFallback()
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (_: Throwable) {
+                                currentCoroutineContext().ensureActive()
+                                emptyList()
+                            }
+                        } ?: emptyList()
+                    }
                 } else {
                     fetchFallback()
                 }
@@ -687,12 +693,12 @@ class KickExtractor(
         val bio = KickJson.cleanText(userObj?.str("bio").orEmpty())
 
         val livestreamObj = root.obj("livestream")
-        val isLive = livestreamObj != null && livestreamObj.bool("is_live", default = true)
+        val isLive = resolveLivestreamIsLive(livestreamObj)
         val livestreamId = livestreamObj?.str("id").orEmpty().trim()
             .takeIf { it.isNotEmpty() && it != "0" }.orEmpty()
 
         val title = KickJson.cleanText(
-            if (isLive) {
+            if (isLive && livestreamObj != null) {
                 KickJson.firstNonBlank(
                     livestreamObj.str("session_title"),
                     livestreamObj.str("title"),
@@ -715,13 +721,13 @@ class KickExtractor(
             )
         )
 
-        val viewerCount = if (isLive) {
+        val viewerCount = if (isLive && livestreamObj != null) {
             livestreamObj.long("viewer_count", livestreamObj.long("viewers", 0L)).coerceAtLeast(0L)
         } else {
             0L
         }
 
-        val coverUrl = if (isLive) {
+        val coverUrl = if (isLive && livestreamObj != null) {
             KickJson.extractThumbnailUrl(
                 element = livestreamObj["thumbnail"],
                 channelId = channelId,
@@ -772,7 +778,7 @@ class KickExtractor(
             val channelId = channelObj.str("id").trim().takeIf { it.isNotEmpty() && it != "0" }.orEmpty()
 
             val livestreamObj = channelObj.obj("livestream")
-            val isLive = livestreamObj != null && livestreamObj.bool("is_live", default = true)
+            val isLive = resolveLivestreamIsLive(livestreamObj)
             val playbackUrl = KickJson.enforceHttpsIfRemote(channelObj.str("playback_url").trim())
 
             if (!isLive) {
@@ -1069,40 +1075,72 @@ class KickExtractor(
         }
     }
 
-    private fun validateLivestreamObject(livestreamObj: JsonObject, slug: String) {
-        val hasRecognizableField =
-            "is_live" in livestreamObj ||
-            "id" in livestreamObj ||
-            "session_title" in livestreamObj ||
-            "title" in livestreamObj ||
-            "viewer_count" in livestreamObj ||
-            "viewers" in livestreamObj
-        if (!hasRecognizableField) {
-            throw IOException("Kick 频道响应缺少直播状态字段 ($slug)")
+    private fun isValidLivestreamBoolean(elem: JsonElement?): Boolean =
+        elem is JsonPrimitive &&
+            elem !is JsonNull &&
+            !elem.isString &&
+            elem.booleanOrNull != null
+
+    private fun isValidLivestreamId(elem: JsonElement?): Boolean {
+        if (elem !is JsonPrimitive || elem is JsonNull) return false
+        if (!elem.isString) {
+            if (elem.booleanOrNull != null) return false
+            return (elem.longOrNull ?: return false) > 0L
         }
+        val text = elem.content.trim()
+        if (text.isEmpty() || text.equals("null", ignoreCase = true)) return false
+        val numeric = text.toLongOrNull()
+        return numeric == null || numeric > 0L
+    }
+
+    private fun isValidNonNegativeIntPrimitive(elem: JsonElement?): Boolean {
+        if (elem !is JsonPrimitive || elem is JsonNull) return false
+        if (elem.isString || elem.booleanOrNull != null) return false
+        return (elem.longOrNull ?: return false) >= 0L
+    }
+
+    private fun isValidNullableStringPrimitive(elem: JsonElement?): Boolean {
+        if (elem == null || elem is JsonNull) return true
+        return elem is JsonPrimitive && elem.isString
+    }
+
+    private fun resolveLivestreamIsLive(livestreamObj: JsonObject?): Boolean {
+        if (livestreamObj == null) return false
+        val isLiveElem = livestreamObj["is_live"]
+        if (isValidLivestreamBoolean(isLiveElem)) {
+            return (isLiveElem as JsonPrimitive).booleanOrNull == true
+        }
+        return isValidLivestreamId(livestreamObj["id"])
+    }
+
+    private fun validateLivestreamObject(livestreamObj: JsonObject, slug: String) {
+        var hasValidIsLive = false
+        var hasValidId = false
+
         if ("is_live" in livestreamObj) {
-            val isLiveElem = livestreamObj["is_live"]
-            val validBoolean = isLiveElem is JsonPrimitive &&
-                !isLiveElem.isString &&
-                isLiveElem.booleanOrNull != null
-            if (!validBoolean) {
-                throw IOException("Kick 频道响应直播状态字段无效 ($slug)")
+            if (!isValidLivestreamBoolean(livestreamObj["is_live"])) {
+                throw IOException("Kick livestream 字段结构无效 ($slug)")
             }
+            hasValidIsLive = true
         }
         if ("id" in livestreamObj) {
-            val idElem = livestreamObj["id"]
-            val validId = idElem is JsonPrimitive && idElem.content.trim().isNotEmpty()
-            if (!validId) {
-                throw IOException("Kick 频道响应直播状态字段无效 ($slug)")
+            if (!isValidLivestreamId(livestreamObj["id"])) {
+                throw IOException("Kick livestream 字段结构无效 ($slug)")
+            }
+            hasValidId = true
+        }
+        for (viewerKey in listOf("viewer_count", "viewers")) {
+            if (viewerKey in livestreamObj && !isValidNonNegativeIntPrimitive(livestreamObj[viewerKey])) {
+                throw IOException("Kick livestream 字段结构无效 ($slug)")
             }
         }
-        for (titleKey in listOf("session_title", "title")) {
-            if (titleKey in livestreamObj) {
-                val titleElem = livestreamObj[titleKey]
-                if (titleElem != null && titleElem !is JsonNull && titleElem !is JsonPrimitive) {
-                    throw IOException("Kick 频道响应直播状态字段无效 ($slug)")
-                }
+        for (textKey in listOf("session_title", "title", "playback_url")) {
+            if (textKey in livestreamObj && !isValidNullableStringPrimitive(livestreamObj[textKey])) {
+                throw IOException("Kick livestream 字段结构无效 ($slug)")
             }
+        }
+        if (!hasValidIsLive && !hasValidId) {
+            throw IOException("Kick livestream 字段结构无效 ($slug)")
         }
     }
 

@@ -56,6 +56,7 @@ import java.util.Base64
 import java.util.Locale
 import java.util.concurrent.ThreadLocalRandom
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 100% guest/anonymous [LivePlatformExtractor] for Twitch (`twitch.tv`).
@@ -713,6 +714,7 @@ class TwitchExtractor(
                 ).rooms
             }
             is PageFetchContext.ColdWalk -> {
+                val walkCacheInstanceId = context.startToken.cacheInstanceId
                 var walkGeneration = context.generation
                 var curPage = context.startWalkPage
                 var curAfterCursor = context.startAfterCursor
@@ -737,11 +739,34 @@ class TwitchExtractor(
                     curPage++
                     curAfterCursor = stepResult.nextCursor
                     curPrevLogins = stepResult.pageLogins
-                    curToken = synchronized(cacheLock) {
-                        cursorCacheFor(cursorCacheKeySlug).acquireWalkStepToken(
+                    curToken = if (stepResult.committedGeneration == null) {
+                        PageFetchToken(
+                            cacheInstanceId = walkCacheInstanceId,
+                            generation = walkGeneration,
                             page = curPage,
-                            expectedGeneration = walkGeneration
+                            requestSeq = BoundedPageCursorCache.INVALID_REQUEST_SEQ,
+                            entryCursor = curAfterCursor
                         )
+                    } else {
+                        synchronized(cacheLock) {
+                            val tracker = existingCursorCacheFor(cursorCacheKeySlug)
+                            if (tracker == null || tracker.instanceId != walkCacheInstanceId) {
+                                PageFetchToken(
+                                    cacheInstanceId = walkCacheInstanceId,
+                                    generation = walkGeneration,
+                                    page = curPage,
+                                    requestSeq = BoundedPageCursorCache.INVALID_REQUEST_SEQ,
+                                    entryCursor = curAfterCursor
+                                )
+                            } else {
+                                tracker.acquireWalkStepToken(
+                                    page = curPage,
+                                    expectedCacheInstanceId = walkCacheInstanceId,
+                                    expectedGeneration = walkGeneration,
+                                    entryCursor = curAfterCursor
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -820,14 +845,18 @@ class TwitchExtractor(
         val nextCursor = if (hasNextPage && lastCursor.isNotEmpty()) lastCursor else null
 
         val committedGen = synchronized(cacheLock) {
-            val tracker = cursorCacheFor(cursorCacheKeySlug)
-            tracker.recordPageResult(
-                page = page,
-                token = token,
-                logins = currentPageLogins,
-                nextCursor = nextCursor,
-                reachedExplicitEnd = reachedExplicitEnd
-            )
+            val tracker = existingCursorCacheFor(cursorCacheKeySlug)
+            if (tracker == null || tracker.instanceId != token.cacheInstanceId) {
+                null
+            } else {
+                tracker.recordPageResult(
+                    page = page,
+                    token = token,
+                    logins = currentPageLogins,
+                    nextCursor = nextCursor,
+                    reachedExplicitEnd = reachedExplicitEnd
+                )
+            }
         }
 
         return StreamPageFetchResult(
@@ -836,6 +865,11 @@ class TwitchExtractor(
             nextCursor = nextCursor,
             committedGeneration = committedGen
         )
+    }
+
+    private fun existingCursorCacheFor(slug: String?): BoundedPageCursorCache? {
+        if (slug == null) return popularCursors
+        return categoryCursorsBySlug[slug]
     }
 
     private fun cursorCacheFor(slug: String?): BoundedPageCursorCache {
@@ -1349,9 +1383,11 @@ class TwitchExtractor(
     }
 
     private data class PageFetchToken(
+        val cacheInstanceId: Long,
         val generation: Long,
         val page: Int,
-        val requestSeq: Long
+        val requestSeq: Long,
+        val entryCursor: String?
     )
 
     private sealed interface PageFetchContext {
@@ -1373,8 +1409,8 @@ class TwitchExtractor(
     }
 
     private class BoundedPageCursorCache(private val maxPages: Int) {
+        val instanceId: Long = globalCacheInstanceSeq.incrementAndGet()
         private var committedGeneration: Long = 0L
-        private var nextRequestSeq: Long = 0L
         private var latestPage1Seq: Long = 0L
         private val latestPageRequestSeq = object : LinkedHashMap<Int, Long>(16, 0.75f, true) {
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, Long>?): Boolean =
@@ -1391,13 +1427,15 @@ class TwitchExtractor(
 
         fun acquirePageFetchContext(targetPage: Int): PageFetchContext {
             if (targetPage <= 1) {
-                val seq = ++nextRequestSeq
+                val seq = globalRequestSeq.incrementAndGet()
                 latestPage1Seq = seq
                 return PageFetchContext.FirstPage(
                     token = PageFetchToken(
+                        cacheInstanceId = instanceId,
                         generation = committedGeneration,
                         page = 1,
-                        requestSeq = seq
+                        requestSeq = seq,
+                        entryCursor = null
                     )
                 )
             }
@@ -1407,15 +1445,17 @@ class TwitchExtractor(
             return when (val lookup = lookupCursor(targetPage)) {
                 is CursorLookup.ReachedEnd -> PageFetchContext.ReachedEnd
                 is CursorLookup.Found -> {
-                    val seq = ++nextRequestSeq
+                    val seq = globalRequestSeq.incrementAndGet()
                     latestPageRequestSeq[targetPage] = seq
                     PageFetchContext.CachedPage(
                         afterCursor = lookup.cursor,
                         previousPageLogins = loginsOnPage(targetPage - 1),
                         token = PageFetchToken(
+                            cacheInstanceId = instanceId,
                             generation = committedGeneration,
                             page = targetPage,
-                            requestSeq = seq
+                            requestSeq = seq,
+                            entryCursor = lookup.cursor
                         )
                     )
                 }
@@ -1432,7 +1472,7 @@ class TwitchExtractor(
                             else -> return PageFetchContext.ReachedEnd
                         }
                     }
-                    val seq = ++nextRequestSeq
+                    val seq = globalRequestSeq.incrementAndGet()
                     if (startWalkPage == 1) {
                         latestPage1Seq = seq
                     } else {
@@ -1444,29 +1484,43 @@ class TwitchExtractor(
                         startAfterCursor = startCursor,
                         startPreviousLogins = if (startWalkPage > 1) loginsOnPage(startWalkPage - 1) else emptySet(),
                         startToken = PageFetchToken(
+                            cacheInstanceId = instanceId,
                             generation = committedGeneration,
                             page = startWalkPage,
-                            requestSeq = seq
+                            requestSeq = seq,
+                            entryCursor = startCursor
                         )
                     )
                 }
             }
         }
 
-        fun acquireWalkStepToken(page: Int, expectedGeneration: Long): PageFetchToken {
-            if (committedGeneration != expectedGeneration) {
+        fun acquireWalkStepToken(
+            page: Int,
+            expectedCacheInstanceId: Long,
+            expectedGeneration: Long,
+            entryCursor: String
+        ): PageFetchToken {
+            if (instanceId != expectedCacheInstanceId ||
+                committedGeneration != expectedGeneration ||
+                nextCursorByTargetPage[page] != entryCursor
+            ) {
                 return PageFetchToken(
+                    cacheInstanceId = expectedCacheInstanceId,
                     generation = expectedGeneration,
                     page = page,
-                    requestSeq = -1L
+                    requestSeq = INVALID_REQUEST_SEQ,
+                    entryCursor = entryCursor
                 )
             }
-            val seq = ++nextRequestSeq
+            val seq = globalRequestSeq.incrementAndGet()
             latestPageRequestSeq[page] = seq
             return PageFetchToken(
+                cacheInstanceId = instanceId,
                 generation = expectedGeneration,
                 page = page,
-                requestSeq = seq
+                requestSeq = seq,
+                entryCursor = entryCursor
             )
         }
 
@@ -1499,8 +1553,11 @@ class TwitchExtractor(
             nextCursor: String?,
             reachedExplicitEnd: Boolean
         ): Long? {
+            if (token.cacheInstanceId != instanceId || token.requestSeq == INVALID_REQUEST_SEQ) {
+                return null
+            }
             if (page == 1) {
-                if (token.requestSeq != latestPage1Seq) return null
+                if (token.page != 1 || token.requestSeq != latestPage1Seq) return null
                 committedGeneration++
                 latestPageRequestSeq.clear()
                 nextCursorByTargetPage.clear()
@@ -1514,20 +1571,36 @@ class TwitchExtractor(
                 return committedGeneration
             }
 
+            if (token.page != page) return null
             if (token.generation != committedGeneration) return null
             if (latestPageRequestSeq[page] != token.requestSeq) return null
+            if (token.entryCursor == null || nextCursorByTargetPage[page] != token.entryCursor) return null
+
             loginsByPage[page] = logins
-            when {
-                nextCursor != null -> nextCursorByTargetPage[page + 1] = nextCursor
-                reachedExplicitEnd -> nextCursorByTargetPage[page + 1] = END_SENTINEL
-                else -> nextCursorByTargetPage.remove(page + 1)
+            val targetNextPage = page + 1
+            val newNextValue: String? = when {
+                nextCursor != null -> nextCursor
+                reachedExplicitEnd -> END_SENTINEL
+                else -> null
+            }
+            val previousNextValue = nextCursorByTargetPage[targetNextPage]
+            val nextCursorChanged = previousNextValue != newNextValue
+            if (newNextValue != null) {
+                nextCursorByTargetPage[targetNextPage] = newNextValue
+            } else {
+                nextCursorByTargetPage.remove(targetNextPage)
+            }
+            if (nextCursorChanged) {
+                nextCursorByTargetPage.keys.removeAll { it > targetNextPage }
+                loginsByPage.keys.removeAll { it >= targetNextPage }
+                latestPageRequestSeq.keys.removeAll { it >= targetNextPage }
             }
             return committedGeneration
         }
 
         fun clear() {
             committedGeneration++
-            latestPage1Seq = ++nextRequestSeq
+            latestPage1Seq = globalRequestSeq.incrementAndGet()
             latestPageRequestSeq.clear()
             nextCursorByTargetPage.clear()
             loginsByPage.clear()
@@ -1535,6 +1608,9 @@ class TwitchExtractor(
 
         companion object {
             private const val END_SENTINEL = "__END_OF_FEED__"
+            const val INVALID_REQUEST_SEQ = -1L
+            private val globalCacheInstanceSeq = AtomicLong(0L)
+            private val globalRequestSeq = AtomicLong(0L)
         }
     }
 

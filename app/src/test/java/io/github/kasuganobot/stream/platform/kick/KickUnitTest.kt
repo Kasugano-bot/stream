@@ -1534,6 +1534,94 @@ class KickUnitTest {
             assertTrue(subscribedChannels.all { it.contains("chatrooms.999888.v2") })
         }
 
+    @Test
+    fun `validateLivestreamObject rejects malformed viewer_count object and missing live evidence without caching and never defaults to LIVE`() =
+        runBlocking {
+            val channelHits = AtomicInteger(0)
+            var currentBody = """{"id": 123, "slug": "xqc", "livestream": {"viewer_count": {}}}"""
+
+            val client = OkHttpClient.Builder()
+                .addInterceptor(Interceptor { chain ->
+                    val req = chain.request()
+                    if (req.url.encodedPath.startsWith("/api/v2/channels/")) {
+                        channelHits.incrementAndGet()
+                        jsonResponse(req, currentBody, code = 200)
+                    } else {
+                        error("Unexpected URL: ${req.url}")
+                    }
+                })
+                .build()
+
+            val extractor = KickExtractor(httpClient = client)
+
+            // 1. Exact Codex Round 6 Repro: {"id": 123, "slug": "xqc", "livestream": {"viewer_count": {}}}
+            // Must fail with transient IOException, MUST NOT be cached, and MUST NEVER return LIVE!
+            val firstRes = extractor.getRoomDetail("xqc")
+            assertTrue("Malformed viewer_count object must fail, got $firstRes", firstRes.isFailure)
+            assertTrue(
+                "Malformed viewer_count object must throw transient IOException, got ${firstRes.exceptionOrNull()}",
+                firstRes.exceptionOrNull() is IOException
+            )
+            assertFalse(
+                "Malformed viewer_count object must not throw RoomUnavailableException",
+                firstRes.exceptionOrNull() is RoomUnavailableException
+            )
+            assertEquals(1, channelHits.get())
+
+            // Second request MUST hit network again (proving invalid payload was NEVER cached!)
+            val secondRes = extractor.getRoomDetail("xqc")
+            assertTrue(secondRes.isFailure)
+            assertTrue(secondRes.exceptionOrNull() is IOException)
+            assertEquals("Invalid livestream payload must NOT be cached", 2, channelHits.get())
+
+            // resolvePlayableStream must also reject as transient IOException and hit network
+            val streamRes = extractor.resolvePlayableStream("xqc")
+            assertTrue(streamRes.isFailure)
+            assertTrue(streamRes.exceptionOrNull() is IOException)
+            assertEquals(3, channelHits.get())
+
+            // 2. Additional malformed livestream objects: invalid field types or missing both is_live and id
+            val invalidPayloads = listOf(
+                """{"id": 123, "slug": "xqc", "livestream": {"viewer_count": 42}}""",
+                """{"id": 123, "slug": "xqc", "livestream": {"session_title": "No ID or is_live"}}""",
+                """{"id": 123, "slug": "xqc", "livestream": {"id": 999, "viewer_count": {}}}""",
+                """{"id": 123, "slug": "xqc", "livestream": {"id": 999, "is_live": true, "viewer_count": -1}}""",
+                """{"id": 123, "slug": "xqc", "livestream": {"id": 999, "is_live": true, "viewers": true}}""",
+                """{"id": 123, "slug": "xqc", "livestream": {"id": 999, "is_live": true, "viewer_count": "42"}}""",
+                """{"id": 123, "slug": "xqc", "livestream": {"id": 0, "is_live": true}}""",
+                """{"id": 123, "slug": "xqc", "livestream": {"id": {}, "is_live": true}}""",
+                """{"id": 123, "slug": "xqc", "livestream": {"id": null, "is_live": true}}""",
+                """{"id": 123, "slug": "xqc", "livestream": {"id": 999, "is_live": true, "session_title": {}}}""",
+                """{"id": 123, "slug": "xqc", "livestream": {"id": 999, "is_live": true, "title": 123}}""",
+                """{"id": 123, "slug": "xqc", "livestream": {"id": 999, "is_live": true, "playback_url": []}}"""
+            )
+            for (payload in invalidPayloads) {
+                currentBody = payload
+                val beforeHits = channelHits.get()
+                val res = extractor.getRoomDetail("xqc")
+                assertTrue("Expected failure for $payload, got $res", res.isFailure)
+                assertTrue(
+                    "Expected transient IOException for $payload, got ${res.exceptionOrNull()}",
+                    res.exceptionOrNull() is IOException
+                )
+                assertEquals("Must hit network for uncached invalid payload $payload", beforeHits + 1, channelHits.get())
+            }
+
+            // 3. Control: valid live object succeeds as LIVE
+            currentBody = """{"id": 123, "slug": "xqc", "livestream": {"id": 999, "is_live": true, "session_title": "Live", "viewer_count": 42}}"""
+            val validLive = extractor.getRoomDetail("xqc").getOrThrow()
+            assertEquals(LiveStatus.LIVE, validLive.status)
+            assertEquals("Live", validLive.title)
+            assertEquals(42L, validLive.viewerCount)
+            assertEquals("999", validLive.extraData["livestreamId"])
+
+            // 4. Control: valid explicit is_live=false succeeds as OFFLINE (never defaults to LIVE)
+            currentBody = """{"id": 124, "slug": "xqc_off", "livestream": {"id": 1000, "is_live": false, "session_title": "Ended"}}"""
+            val validOffline = extractor.getRoomDetail("xqc_off").getOrThrow()
+            assertEquals(LiveStatus.OFFLINE, validOffline.status)
+            assertEquals(0L, validOffline.viewerCount)
+        }
+
     private fun jsonResponse(
         request: Request,
         body: String,

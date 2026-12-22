@@ -581,14 +581,14 @@ class HuyaDanmakuClient internal constructor(
             }
         }
 
-        private fun isCompleteTupFrame(framedBytes: ByteArray): Boolean {
+        private fun isExactTupFrame(framedBytes: ByteArray): Boolean {
             if (framedBytes.size <= 4) return false
             val declaredSize =
                 ((framedBytes[0].toInt() and 0xFF) shl 24) or
                     ((framedBytes[1].toInt() and 0xFF) shl 16) or
                     ((framedBytes[2].toInt() and 0xFF) shl 8) or
                     (framedBytes[3].toInt() and 0xFF)
-            return declaredSize in 5..framedBytes.size
+            return declaredSize == framedBytes.size
         }
 
         const val URI_MESSAGE_NOTICE = 1400L
@@ -735,10 +735,12 @@ class HuyaDanmakuClient internal constructor(
                             "Huya WUP sendMessage"
                         )
                     }
-                    if (!isCompleteTupFrame(responseBytes)) {
+                    if (!isExactTupFrame(responseBytes)) {
                         return@withContext DanmakuSendResult.DeliveryUncertain(UNCERTAIN_ACK_MESSAGE)
                     }
-                    val decoded = HuyaTarsCodec.decodeTupPacket(responseBytes)
+                    val decoded = runCatching {
+                        HuyaTarsCodec.decodeTupPacketStrict(responseBytes)
+                    }.getOrNull() ?: return@withContext DanmakuSendResult.DeliveryUncertain(UNCERTAIN_ACK_MESSAGE)
                     return@withContext parseSendMessageWupResponse(
                         decoded = decoded,
                         rawCookie = auth.rawCookie,
@@ -962,8 +964,8 @@ class HuyaDanmakuClient internal constructor(
                 val outer = HuyaTarsCodec.Reader(data)
                 if (outer.readInt(0, -1) != CMD_WUP_RSP) return null
                 val vData = outer.readBytes(1) ?: return null
-                if (!isCompleteTupFrame(vData)) return null
-                HuyaTarsCodec.decodeTupPacket(vData)
+                if (!isExactTupFrame(vData)) return null
+                HuyaTarsCodec.decodeTupPacketStrict(vData)
             }.getOrNull()
         }
 
@@ -982,78 +984,53 @@ class HuyaDanmakuClient internal constructor(
         private fun parseSendMessageTRsp(tRspBytes: ByteArray): Pair<Int, String>? {
             if (tRspBytes.isEmpty()) return null
             return runCatching {
-                val outer = HuyaTarsCodec.Reader(tRspBytes)
-                val firstHead = outer.peekHead() ?: return null
-                if (firstHead.tag == 0 && firstHead.type == HuyaTarsCodec.TYPE_STRUCT_BEGIN) {
-                    outer.readHead()
-                    var status = 0
-                    var toast = ""
-                    var foundStructEnd = false
-                    while (outer.hasRemaining()) {
-                        val h = outer.peekHead() ?: return null
-                        if (h.type == HuyaTarsCodec.TYPE_STRUCT_END) {
-                            outer.readHead()
-                            foundStructEnd = true
-                            break
-                        }
-                        when (h.tag) {
-                            0 -> {
-                                if (!isTarsIntType(h.type)) return null
-                                status = outer.readInt(0)
-                            }
-                            1 -> {
-                                if (!isTarsStringType(h.type)) return null
-                                val msg = outer.readString(1).trim()
-                                if (msg.isNotEmpty()) toast = msg
-                            }
-                            2 -> {
-                                if (!isTarsStringType(h.type)) return null
-                                val msg = outer.readString(2).trim()
-                                if (toast.isEmpty() && msg.isNotEmpty()) toast = msg
-                            }
-                            else -> {
-                                val skipped = outer.readHead()
-                                outer.skipField(skipped.type)
-                            }
-                        }
-                    }
-                    if (!foundStructEnd) return null
-                    status to toast
-                } else {
-                    var hasStatusTag = false
-                    var status = 0
-                    var toast = ""
-                    while (outer.hasRemaining()) {
-                        val h = outer.peekHead() ?: return null
-                        if (h.type == HuyaTarsCodec.TYPE_STRUCT_END) {
-                            outer.readHead()
-                            break
-                        }
-                        when (h.tag) {
-                            0 -> {
-                                if (!isTarsIntType(h.type)) return null
-                                status = outer.readInt(0)
-                                hasStatusTag = true
-                            }
-                            1 -> {
-                                if (!isTarsStringType(h.type)) return null
-                                val msg = outer.readString(1).trim()
-                                if (msg.isNotEmpty()) toast = msg
-                            }
-                            2 -> {
-                                if (!isTarsStringType(h.type)) return null
-                                val msg = outer.readString(2).trim()
-                                if (toast.isEmpty() && msg.isNotEmpty()) toast = msg
-                            }
-                            else -> {
-                                val skipped = outer.readHead()
-                                outer.skipField(skipped.type)
-                            }
-                        }
-                    }
-                    if (!hasStatusTag) return null
-                    status to toast
+                val reader = HuyaTarsCodec.Reader(tRspBytes)
+                val firstHead = reader.peekHead() ?: return null
+                val isWrappedStruct = firstHead.tag == 0 && firstHead.type == HuyaTarsCodec.TYPE_STRUCT_BEGIN
+                if (isWrappedStruct) {
+                    reader.readHead()
                 }
+
+                var hasStatusField = false
+                var status = 0
+                var toast = ""
+                var foundStructEnd = false
+
+                while (reader.hasRemaining()) {
+                    val head = reader.readHead()
+                    if (head.type == HuyaTarsCodec.TYPE_STRUCT_END) {
+                        if (!isWrappedStruct) {
+                            return null
+                        }
+                        foundStructEnd = true
+                        break
+                    }
+                    when (head.tag) {
+                        0 -> {
+                            if (hasStatusField || !isTarsIntType(head.type)) return null
+                            status = reader.readIntValueByTypeStrict(head.type)
+                            hasStatusField = true
+                        }
+                        1 -> {
+                            if (!isTarsStringType(head.type)) return null
+                            val msg = reader.readStringValueByTypeStrict(head.type).trim()
+                            if (msg.isNotEmpty()) toast = msg
+                        }
+                        2 -> {
+                            if (!isTarsStringType(head.type)) return null
+                            val msg = reader.readStringValueByTypeStrict(head.type).trim()
+                            if (toast.isEmpty() && msg.isNotEmpty()) toast = msg
+                        }
+                        else -> {
+                            reader.skipFieldStrict(head.type)
+                        }
+                    }
+                }
+
+                if (isWrappedStruct && !foundStructEnd) return null
+                if (reader.hasRemaining()) return null
+                if (!hasStatusField) return null
+                status to toast
             }.getOrNull()
         }
 

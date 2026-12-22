@@ -12,6 +12,8 @@ import io.github.kasuganobot.stream.core.model.PlatformAuthHealth
 import io.github.kasuganobot.stream.core.model.PlatformAuthStatus
 import io.github.kasuganobot.stream.core.model.PlayableStream
 import java.io.IOException
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
@@ -25,8 +27,42 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
+
+/**
+ * Carries the monotonic deadline of an enclosing [LivePlatformRegistry] per-platform query so
+ * extractors running optional secondary fallbacks after a confirmed valid empty primary page
+ * never overrun the parent timeout and convert a valid empty response into a timeout error.
+ */
+internal class PlatformAggregationDeadline(
+    val deadlineMonoMs: Long,
+    private val clockMonoMs: () -> Long = DEFAULT_MONO_CLOCK_MS
+) : AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<PlatformAggregationDeadline> {
+        internal val DEFAULT_MONO_CLOCK_MS: () -> Long = { System.nanoTime() / 1_000_000L }
+    }
+
+    fun remainingMs(nowMonoMs: Long = clockMonoMs()): Long =
+        (deadlineMonoMs - nowMonoMs).coerceAtLeast(0L)
+}
+
+internal const val DEFAULT_OPTIONAL_FALLBACK_SAFETY_MARGIN_MS = 350L
+internal const val MIN_USEFUL_OPTIONAL_FALLBACK_BUDGET_MS = 150L
+
+internal suspend fun remainingOptionalFallbackBudgetMs(
+    defaultBudgetMs: Long = 1_500L,
+    safetyMarginMs: Long = DEFAULT_OPTIONAL_FALLBACK_SAFETY_MARGIN_MS,
+    minUsefulBudgetMs: Long = MIN_USEFUL_OPTIONAL_FALLBACK_BUDGET_MS
+): Long {
+    val safeDefault = defaultBudgetMs.coerceAtLeast(0L)
+    val deadline = coroutineContext[PlatformAggregationDeadline] ?: return safeDefault
+    val safeMargin = safetyMarginMs.coerceAtLeast(0L)
+    val remaining = (deadline.remainingMs() - safeMargin).coerceAtLeast(0L)
+    val bounded = remaining.coerceAtMost(safeDefault)
+    return if (bounded < minUsefulBudgetMs.coerceAtMost(safeDefault)) 0L else bounded
+}
 
 /** A valid response has no playable item and explicitly reports an offline or replay room. */
 internal class RoomUnavailableException(
@@ -292,6 +328,8 @@ class LivePlatformRegistry(
         extractorMap.values.forEach { it.clearMemoryCaches() }
     }
 
+    internal var crossPlatformQueryTimeoutMs: Long = CROSS_PLATFORM_QUERY_TIMEOUT_MS
+
     private sealed interface PlatformQueryOutcome {
         data class Success(val platform: Platform, val rooms: List<LiveRoom>) : PlatformQueryOutcome
         data class Failure(val platform: Platform, val error: Throwable) : PlatformQueryOutcome
@@ -302,8 +340,17 @@ class LivePlatformRegistry(
         timeoutLabel: String,
         block: suspend (LivePlatformExtractor) -> Result<List<LiveRoom>>
     ): PlatformQueryOutcome = try {
-        val result = withTimeout(CROSS_PLATFORM_QUERY_TIMEOUT_MS) {
-            block(extractor)
+        val timeoutMs = crossPlatformQueryTimeoutMs.coerceAtLeast(1L)
+        val nowMonoMs = PlatformAggregationDeadline.DEFAULT_MONO_CLOCK_MS()
+        val proposedDeadlineMs = nowMonoMs + timeoutMs
+        val existingDeadline = coroutineContext[PlatformAggregationDeadline]
+        val effectiveDeadlineMs = existingDeadline?.deadlineMonoMs?.let { minOf(it, proposedDeadlineMs) }
+            ?: proposedDeadlineMs
+        val deadline = PlatformAggregationDeadline(deadlineMonoMs = effectiveDeadlineMs)
+        val result = withContext(deadline) {
+            withTimeout(timeoutMs) {
+                block(extractor)
+            }
         }
         result.fold(
             onSuccess = { rooms -> PlatformQueryOutcome.Success(extractor.platform, rooms) },

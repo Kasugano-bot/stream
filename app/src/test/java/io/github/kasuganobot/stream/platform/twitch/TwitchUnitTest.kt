@@ -1970,6 +1970,255 @@ class TwitchUnitTest {
             }
         }
 
+    @Test
+    fun sameGenerationPage2CursorUpdateInvalidatesPausedPage3SoStaleHasNextPageFalseCannotPoisonPage4() =
+        runBlocking {
+            fun streamPageJson(login: String, cursor: String, hasNextPage: Boolean): String = """
+                {
+                  "data": {
+                    "streams": {
+                      "pageInfo": { "hasNextPage": $hasNextPage },
+                      "edges": [
+                        {
+                          "cursor": "$cursor",
+                          "node": {
+                            "id": "id_$login",
+                            "title": "Stream $login",
+                            "type": "live",
+                            "viewersCount": 1000,
+                            "previewImageURL": "https://static-cdn.jtvnw.net/$login.jpg",
+                            "broadcaster": { "id": "b_$login", "login": "$login", "displayName": "$login", "profileImageURL": "" },
+                            "game": { "id": "1", "slug": "just-chatting", "name": "Just Chatting", "displayName": "Just Chatting" }
+                          }
+                        }
+                      ]
+                    }
+                  }
+                }
+            """.trimIndent()
+
+            val page2Calls = AtomicInteger(0)
+            val pausedPage3Entered = CountDownLatch(1)
+            val releasePausedPage3 = CountDownLatch(1)
+            val page4CursorSeen = CompletableDeferred<String>()
+
+            val client = OkHttpClient.Builder()
+                .addInterceptor(Interceptor { chain ->
+                    val req = chain.request()
+                    val bodyObj = json.parseToJsonElement(readBody(req)).jsonObject
+                    val afterElem = bodyObj["variables"]!!.jsonObject["after"]
+                    val afterCursor =
+                        if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+
+                    when (afterCursor) {
+                        null -> jsonResponse(req, streamPageJson("p1", "cur_p2", hasNextPage = true))
+                        "cur_p2" -> {
+                            val callNo = page2Calls.incrementAndGet()
+                            if (callNo == 1) {
+                                // First Page 2 run returns cursor A for Page 3
+                                jsonResponse(req, streamPageJson("p2_first", "cursor_A", hasNextPage = true))
+                            } else {
+                                // Same-generation Page 2 re-run returns NEW cursor B (!= A) for Page 3!
+                                jsonResponse(req, streamPageJson("p2_second", "cursor_B", hasNextPage = true))
+                            }
+                        }
+                        "cursor_A" -> {
+                            // Paused old Page 3 that fetched using superseded cursor A!
+                            pausedPage3Entered.countDown()
+                            assertTrue(
+                                "Timed out waiting to release paused Page 3",
+                                releasePausedPage3.await(5, TimeUnit.SECONDS)
+                            )
+                            jsonResponse(req, streamPageJson("stale_p3_a", "cur_end_a", hasNextPage = false))
+                        }
+                        "cursor_B" -> {
+                            jsonResponse(req, streamPageJson("fresh_p3_b", "cur_p4_b", hasNextPage = true))
+                        }
+                        "cur_p4_b" -> {
+                            page4CursorSeen.complete(afterCursor)
+                            jsonResponse(req, streamPageJson("fresh_p4_b", "cur_p5_b", hasNextPage = true))
+                        }
+                        else -> error("Unexpected cursor: $afterCursor")
+                    }
+                })
+                .build()
+
+            val extractor = TwitchExtractor(httpClient = client)
+
+            // 1) Page 1 -> cur_p2, Page 2 (1st run) -> cursor_A
+            assertEquals(listOf("p1"), extractor.getPopularRooms(1).getOrThrow().map { it.roomId })
+            assertEquals(listOf("p2_first"), extractor.getPopularRooms(2).getOrThrow().map { it.roomId })
+
+            // 2) Start Page 3 using cursor_A and pause mid-flight
+            val pausedPage3Deferred = async(Dispatchers.IO) { extractor.getPopularRooms(3) }
+            assertTrue("Paused Page 3 never reached network", pausedPage3Entered.await(3, TimeUnit.SECONDS))
+
+            // 3) Same-generation Page 2 re-runs and updates Page 3's cursor from cursor_A to cursor_B!
+            assertEquals(listOf("p2_second"), extractor.getPopularRooms(2).getOrThrow().map { it.roomId })
+
+            // 4) Release paused old Page 3 returning hasNextPage=false -> MUST be rejected (entryCursor A != B)!
+            releasePausedPage3.countDown()
+            assertEquals(
+                listOf("stale_p3_a"),
+                withTimeout(3_000L) { pausedPage3Deferred.await().getOrThrow() }.map { it.roomId }
+            )
+
+            // Page 4 must remain supported (NOT poisoned with END_SENTINEL by stale Page 3!)
+            assertTrue(
+                "Stale Page 3 using superseded cursor_A must NOT write END_SENTINEL for Page 4",
+                extractor.supportsPopularPage(4)
+            )
+            assertEquals(listOf("fresh_p3_b"), extractor.getPopularRooms(3).getOrThrow().map { it.roomId })
+            assertEquals(listOf("fresh_p4_b"), extractor.getPopularRooms(4).getOrThrow().map { it.roomId })
+            assertEquals("cur_p4_b", withTimeout(2_000L) { page4CursorSeen.await() })
+        }
+
+    @Test
+    fun evictedOrClearedCategoryCacheTokenCannotOverwriteRecreatedCategoryCacheInstance() =
+        runBlocking {
+            fun categoryPageJson(slug: String, login: String, cursor: String, hasNextPage: Boolean): String = """
+                {
+                  "data": {
+                    "game": {
+                      "id": "g_$slug",
+                      "slug": "$slug",
+                      "name": "$slug",
+                      "displayName": "$slug",
+                      "streams": {
+                        "pageInfo": { "hasNextPage": $hasNextPage },
+                        "edges": [
+                          {
+                            "cursor": "$cursor",
+                            "node": {
+                              "id": "id_$login",
+                              "title": "Stream $login",
+                              "type": "live",
+                              "viewersCount": 1000,
+                              "previewImageURL": "https://static-cdn.jtvnw.net/$login.jpg",
+                              "broadcaster": { "id": "b_$login", "login": "$login", "displayName": "$login", "profileImageURL": "" },
+                              "game": { "id": "g_$slug", "slug": "$slug", "name": "$slug", "displayName": "$slug" }
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  }
+                }
+            """.trimIndent()
+
+            for (evictionMode in listOf("clearMemoryCaches", "lruEviction")) {
+                val lolPage1Calls = AtomicInteger(0)
+                val oldLolPage1Entered = CountDownLatch(1)
+                val releaseOldLolPage1 = CountDownLatch(1)
+                val lolPage2CursorSeen = CompletableDeferred<String>()
+
+                val client = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val req = chain.request()
+                        val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                        val slug = (vars["slug"] as JsonPrimitive).content
+                        val afterElem = vars["after"]
+                        val afterCursor =
+                            if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+
+                        if (slug == "lol") {
+                            when (afterCursor) {
+                                null -> {
+                                    val callNo = lolPage1Calls.incrementAndGet()
+                                    if (callNo == 1) {
+                                        // Pause old Page 1 from original cache instance!
+                                        oldLolPage1Entered.countDown()
+                                        assertTrue(
+                                            "Timed out waiting to release old lol Page 1 ($evictionMode)",
+                                            releaseOldLolPage1.await(5, TimeUnit.SECONDS)
+                                        )
+                                        jsonResponse(
+                                            req,
+                                            categoryPageJson("lol", "stale_lol_p1", "cur_stale_end", hasNextPage = false)
+                                        )
+                                    } else {
+                                        // Fresh Page 1 on recreated cache instance!
+                                        jsonResponse(
+                                            req,
+                                            categoryPageJson("lol", "fresh_lol_p1", "cur_lol_p2_fresh", hasNextPage = true)
+                                        )
+                                    }
+                                }
+                                "cur_lol_p2_fresh" -> {
+                                    lolPage2CursorSeen.complete(afterCursor)
+                                    jsonResponse(
+                                        req,
+                                        categoryPageJson("lol", "fresh_lol_p2", "cur_lol_p3_fresh", hasNextPage = true)
+                                    )
+                                }
+                                else -> error("Unexpected lol cursor: $afterCursor ($evictionMode)")
+                            }
+                        } else {
+                            // Other categories used to trigger removeEldestEntry LRU eviction (> 8 slugs)
+                            jsonResponse(
+                                req,
+                                categoryPageJson(slug, "${slug}_p1", "cur_${slug}_p2", hasNextPage = true)
+                            )
+                        }
+                    })
+                    .build()
+
+                val extractor = TwitchExtractor(httpClient = client)
+                val lolCategory = LiveCategory(
+                    platform = Platform.TWITCH,
+                    id = "lol",
+                    parentId = "twitch_top",
+                    name = "League of Legends",
+                    parentName = "热门品类"
+                )
+
+                // 1) Start old Page 1 for "lol" and pause mid-flight
+                val oldLolDeferred = async(Dispatchers.IO) { extractor.getCategoryRooms(lolCategory, page = 1) }
+                assertTrue("Old lol Page 1 never reached network ($evictionMode)", oldLolPage1Entered.await(3, TimeUnit.SECONDS))
+
+                // 2) Evict or clear "lol"'s BoundedPageCursorCache
+                if (evictionMode == "clearMemoryCaches") {
+                    extractor.clearMemoryCaches()
+                } else {
+                    for (idx in 1..10) {
+                        val otherCat = LiveCategory(
+                            platform = Platform.TWITCH,
+                            id = "other_cat_$idx",
+                            parentId = "twitch_top",
+                            name = "Other $idx",
+                            parentName = "热门品类"
+                        )
+                        assertEquals(
+                            listOf("other_cat_${idx}_p1"),
+                            extractor.getCategoryRooms(otherCat, page = 1).getOrThrow().map { it.roomId }
+                        )
+                    }
+                }
+
+                // 3) Recreate "lol"'s cache instance with fresh Page 1 -> caches cur_lol_p2_fresh
+                assertEquals(
+                    listOf("fresh_lol_p1"),
+                    extractor.getCategoryRooms(lolCategory, page = 1).getOrThrow().map { it.roomId }
+                )
+
+                // 4) Release old paused "lol" Page 1 returning hasNextPage=false -> MUST be rejected by cacheInstanceId!
+                releaseOldLolPage1.countDown()
+                assertEquals(
+                    listOf("stale_lol_p1"),
+                    withTimeout(3_000L) { oldLolDeferred.await().getOrThrow() }.map { it.roomId }
+                )
+
+                // 5) "lol" Page 2 must STILL use cur_lol_p2_fresh (NOT poisoned with END_SENTINEL!)
+                val lolPage2 = extractor.getCategoryRooms(lolCategory, page = 2).getOrThrow()
+                assertEquals(
+                    "Stale token from evicted/cleared cache must not poison recreated cache ($evictionMode)",
+                    listOf("fresh_lol_p2"),
+                    lolPage2.map { it.roomId }
+                )
+                assertEquals("cur_lol_p2_fresh", withTimeout(2_000L) { lolPage2CursorSeen.await() })
+            }
+        }
+
     // -------------------------------------------------------------------------
     // Local HTTP & RFC 6455 WebSocket Test Helpers
     // -------------------------------------------------------------------------
