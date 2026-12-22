@@ -23,6 +23,7 @@ import io.github.kasuganobot.stream.core.network.runCatchingCancellable
 import io.github.kasuganobot.stream.core.network.useCancellable
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
 import io.github.kasuganobot.stream.core.platform.LivePlatformExtractor
+import io.github.kasuganobot.stream.core.platform.RoomPageResult
 import io.github.kasuganobot.stream.core.platform.RoomUnavailableException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -157,11 +158,11 @@ class TwitchExtractor(
         }
     }
 
-    override suspend fun getPopularRooms(page: Int): Result<List<LiveRoom>> = runCatchingCancellable {
+    override suspend fun getPopularRoomPage(page: Int): Result<RoomPageResult> = runCatchingCancellable {
         withContext(Dispatchers.IO) {
             checkTransportCircuitBreaker()
             val safePage = page.coerceAtLeast(1)
-            fetchPaginatedStreams(
+            val outcome = fetchPaginatedStreams(
                 targetPage = safePage,
                 cursorCacheKeySlug = null
             ) { afterCursor ->
@@ -189,8 +190,12 @@ class TwitchExtractor(
                     pageInfoPaths = POPULAR_PAGE_INFO_ERROR_PATHS
                 )
             }
+            RoomPageResult(rooms = outcome.rooms, hasMore = outcome.hasMore)
         }
     }
+
+    override suspend fun getPopularRooms(page: Int): Result<List<LiveRoom>> =
+        getPopularRoomPage(page).map { it.rooms }
 
     override suspend fun getCategories(): Result<List<LiveCategoryGroup>> = runCatchingCancellable {
         withContext(Dispatchers.IO) {
@@ -298,17 +303,17 @@ class TwitchExtractor(
         }
     }
 
-    override suspend fun getCategoryRooms(
+    override suspend fun getCategoryRoomPage(
         category: LiveCategory,
         page: Int
-    ): Result<List<LiveRoom>> = runCatchingCancellable {
+    ): Result<RoomPageResult> = runCatchingCancellable {
         withContext(Dispatchers.IO) {
             val slug = category.id.trim()
-            if (slug.isEmpty()) return@withContext emptyList()
+            if (slug.isEmpty()) return@withContext RoomPageResult(emptyList(), hasMore = false)
             checkTransportCircuitBreaker()
             val safePage = page.coerceAtLeast(1)
 
-            fetchPaginatedStreams(
+            val outcome = fetchPaginatedStreams(
                 targetPage = safePage,
                 cursorCacheKeySlug = slug.lowercase(Locale.ROOT)
             ) { afterCursor ->
@@ -371,8 +376,14 @@ class TwitchExtractor(
                     pageInfoPaths = CATEGORY_PAGE_INFO_ERROR_PATHS
                 )
             }
+            RoomPageResult(rooms = outcome.rooms, hasMore = outcome.hasMore)
         }
     }
+
+    override suspend fun getCategoryRooms(
+        category: LiveCategory,
+        page: Int
+    ): Result<List<LiveRoom>> = getCategoryRoomPage(category, page).map { it.rooms }
 
     override suspend fun searchRooms(keyword: String, page: Int): Result<List<LiveRoom>> = runCatchingCancellable {
         withContext(Dispatchers.IO) {
@@ -697,11 +708,30 @@ class TwitchExtractor(
         data object Unavailable : WalkFallbackCursor
     }
 
+    private data class StreamPageOutcome(
+        val rooms: List<LiveRoom>,
+        val hasMore: Boolean?
+    )
+
+    private fun toStreamPageOutcome(
+        page: Int,
+        result: StreamPageFetchResult
+    ): StreamPageOutcome {
+        val hasMore: Boolean? = when {
+            page >= MAX_SUPPORTED_PAGINATION_PAGE -> false
+            result.nextCursor != null && !result.reachedExplicitEnd -> true
+            result.reachedExplicitEnd -> false
+            result.rooms.isEmpty() && result.nextCursor == null -> false
+            else -> null
+        }
+        return StreamPageOutcome(rooms = result.rooms, hasMore = hasMore)
+    }
+
     private suspend fun fetchPaginatedStreams(
         targetPage: Int,
         cursorCacheKeySlug: String?,
         fetchConnection: suspend (afterCursor: String?) -> StreamConnectionResponse
-    ): List<LiveRoom> {
+    ): StreamPageOutcome {
         for (attempt in 0..MAX_CURSOR_DRIFT_RETRIES) {
             coroutineContext.ensureActive()
             val context = synchronized(cacheLock) {
@@ -709,7 +739,7 @@ class TwitchExtractor(
             }
             when (context) {
                 is PageFetchContext.ReachedEnd,
-                is PageFetchContext.Unreachable -> return emptyList()
+                is PageFetchContext.Unreachable -> return StreamPageOutcome(emptyList(), hasMore = false)
                 is PageFetchContext.FirstPage -> {
                     val result = executeStreamPageFetch(
                         page = 1,
@@ -723,7 +753,7 @@ class TwitchExtractor(
                         if (attempt < MAX_CURSOR_DRIFT_RETRIES) continue
                         throw IOException("Twitch 分页游标已变更，请重试")
                     }
-                    return result.rooms
+                    return toStreamPageOutcome(page = 1, result = result)
                 }
                 is PageFetchContext.CachedPage -> {
                     val result = executeStreamPageFetch(
@@ -739,7 +769,7 @@ class TwitchExtractor(
                         if (attempt < MAX_CURSOR_DRIFT_RETRIES) continue
                         throw IOException("Twitch 分页游标已变更，请重试")
                     }
-                    return result.rooms
+                    return toStreamPageOutcome(page = targetPage, result = result)
                 }
                 is PageFetchContext.ColdWalk -> {
                     val walkCacheInstanceId = context.startToken.cacheInstanceId
@@ -777,7 +807,7 @@ class TwitchExtractor(
                         }
                         // Case 1: Genuine explicit end of feed (`hasNextPage === false` without errors).
                         if (stepResult.reachedExplicitEnd) {
-                            return emptyList()
+                            return StreamPageOutcome(emptyList(), hasMore = false)
                         }
 
                         var nextCursor = stepResult.nextCursor
@@ -815,7 +845,7 @@ class TwitchExtractor(
                                 }
                             }
                             when (fallback) {
-                                is WalkFallbackCursor.ReachedEnd -> return emptyList()
+                                is WalkFallbackCursor.ReachedEnd -> return StreamPageOutcome(emptyList(), hasMore = false)
                                 is WalkFallbackCursor.GenerationDrifted -> {
                                     driftedDuringWalk = true
                                     break
@@ -850,7 +880,7 @@ class TwitchExtractor(
                                 driftedDuringWalk = true
                                 break
                             }
-                            return emptyList()
+                            return StreamPageOutcome(emptyList(), hasMore = false)
                         }
                         if (!visitedWalkCursors.add(nextCursor)) {
                             throw IOException("Twitch 分页游标出现循环回指，无法继续加载下一页")
@@ -915,7 +945,7 @@ class TwitchExtractor(
                         if (attempt < MAX_CURSOR_DRIFT_RETRIES) continue
                         throw IOException("Twitch 分页游标已变更，请重试")
                     }
-                    return finalResult.rooms
+                    return toStreamPageOutcome(page = targetPage, result = finalResult)
                 }
             }
         }

@@ -1365,4 +1365,152 @@ class LivePlatformRegistryTest {
             assertEquals("Bilibili must skip optional fallback when remaining budget is below safety margin", 0, skippedBiliHits.get())
             assertEquals("Douyin must skip optional fallback when remaining budget is below safety margin", 0, skippedDouyinHits.get())
         }
+
+    @Test
+    fun `getAggregatedPopularRoomPage and getCategoryRoomPage propagate atomic hasMore across dedup-empty pages and explicit ends`() =
+        runBlocking {
+            fun twitchEdge(login: String, cursor: String): String = """
+                {
+                  "cursor": "$cursor",
+                  "node": {
+                    "id": "id_$login",
+                    "title": "Live $login",
+                    "type": "live",
+                    "viewersCount": 5000,
+                    "previewImageURL": "https://static-cdn.jtvnw.net/$login.jpg",
+                    "broadcaster": { "id": "b_$login", "login": "$login", "displayName": "$login", "profileImageURL": "" },
+                    "game": { "id": "1", "slug": "valorant", "name": "VALORANT", "displayName": "VALORANT" }
+                  }
+                }
+            """.trimIndent()
+
+            fun twitchClient(isCategory: Boolean): OkHttpClient = jsonHttpClient { req ->
+                val buf = okio.Buffer()
+                req.body?.writeTo(buf)
+                val body = buf.readUtf8()
+                val streams = when {
+                    body.contains("\"after\":\"A\"") ->
+                        """{"pageInfo":{"hasNextPage":true},"edges":[${twitchEdge("repeated", "B")}]}"""
+                    body.contains("\"after\":\"B\"") ->
+                        """{"pageInfo":{"hasNextPage":false},"edges":[${twitchEdge("unique_p3", "C")}]}"""
+                    else ->
+                        """{"pageInfo":{"hasNextPage":true},"edges":[${twitchEdge("repeated", "A")}]}"""
+                }
+                if (isCategory) {
+                    """{"data":{"game":{"id":"1","slug":"valorant","displayName":"VALORANT","streams":$streams}}}"""
+                } else {
+                    """{"data":{"streams":$streams}}"""
+                }
+            }
+
+            // 1) Single-platform Twitch popular & category pages preserve exact RoomPageResult(rooms, hasMore)
+            val singleTwitch = TwitchExtractor(httpClient = twitchClient(isCategory = false))
+            val singleRegistry = LivePlatformRegistry(listOf(singleTwitch))
+
+            val sp1 = singleRegistry.getAggregatedPopularRoomPage(Platform.TWITCH, 1).getOrThrow()
+            assertEquals(listOf("repeated"), sp1.rooms.map { it.roomId })
+            assertEquals(true, sp1.hasMore)
+
+            val sp2 = singleRegistry.getAggregatedPopularRoomPage(Platform.TWITCH, 2).getOrThrow()
+            assertTrue(sp2.rooms.isEmpty())
+            assertEquals(true, sp2.hasMore)
+
+            val sp3 = singleRegistry.getAggregatedPopularRoomPage(Platform.TWITCH, 3).getOrThrow()
+            assertEquals(listOf("unique_p3"), sp3.rooms.map { it.roomId })
+            assertEquals(false, sp3.hasMore)
+
+            val catTwitch = TwitchExtractor(httpClient = twitchClient(isCategory = true))
+            val catRegistry = LivePlatformRegistry(listOf(catTwitch))
+            val valorant = LiveCategory(Platform.TWITCH, id = "valorant", parentId = "twitch_top", name = "VALORANT")
+
+            val cp1 = catRegistry.getCategoryRoomPage(valorant, 1).getOrThrow()
+            assertEquals(listOf("repeated"), cp1.rooms.map { it.roomId })
+            assertEquals(true, cp1.hasMore)
+            val cp2 = catRegistry.getCategoryRoomPage(valorant, 2).getOrThrow()
+            assertTrue(cp2.rooms.isEmpty())
+            assertEquals(true, cp2.hasMore)
+            val cp3 = catRegistry.getCategoryRoomPage(valorant, 3).getOrThrow()
+            assertEquals(listOf("unique_p3"), cp3.rooms.map { it.roomId })
+            assertEquals(false, cp3.hasMore)
+
+            // 2) Aggregated "All" (platform == null): Twitch dedup-empty Page 2 + empty Bilibili + failing Huya
+            //    MUST still report hasMore = true so Page 3 reaches [unique_p3]!
+            val aggTwitch = TwitchExtractor(httpClient = twitchClient(isCategory = false))
+            val aggRegistry = LivePlatformRegistry(
+                listOf(
+                    aggTwitch,
+                    FakePlatformExtractor(
+                        platform = Platform.BILIBILI,
+                        onGetPopularRooms = { page ->
+                            if (page == 1) Result.success(listOf(sampleRoom(Platform.BILIBILI, "b1")))
+                            else Result.success(emptyList())
+                        }
+                    ),
+                    FakePlatformExtractor(
+                        platform = Platform.HUYA,
+                        onGetPopularRooms = { Result.failure(IOException("Huya down")) }
+                    )
+                )
+            )
+
+            val allP1 = aggRegistry.getAggregatedPopularRoomPage(platform = null, page = 1).getOrThrow()
+            assertEquals(listOf("bilibili:b1", "twitch:repeated"), allP1.rooms.map { it.uniqueKey })
+            assertEquals(true, allP1.hasMore)
+
+            val allP2 = aggRegistry.getAggregatedPopularRoomPage(platform = null, page = 2).getOrThrow()
+            assertTrue("Aggregated Page 2 should have empty rooms when Bilibili is empty and Twitch deduped", allP2.rooms.isEmpty())
+            assertEquals("Aggregated Page 2 MUST report hasMore = true because Twitch confirmed cursor B", true, allP2.hasMore)
+
+            val allP3 = aggRegistry.getAggregatedPopularRoomPage(platform = null, page = 3).getOrThrow()
+            assertEquals(listOf("twitch:unique_p3"), allP3.rooms.map { it.uniqueKey })
+
+            // 3) Aggregated "All": Twitch reaches explicit end (hasMore=false), Bilibili returns rooms -> overall hasMore=true!
+            val endedTwitch = TwitchExtractor(
+                httpClient = jsonHttpClient {
+                    """{"data":{"streams":{"pageInfo":{"hasNextPage":false},"edges":[]}}}"""
+                }
+            )
+            val mixedRegistry = LivePlatformRegistry(
+                listOf(
+                    endedTwitch,
+                    FakePlatformExtractor(
+                        platform = Platform.BILIBILI,
+                        onGetPopularRooms = { Result.success(listOf(sampleRoom(Platform.BILIBILI, "b_active"))) }
+                    )
+                )
+            )
+            val mixedP1 = mixedRegistry.getAggregatedPopularRoomPage(platform = null, page = 1).getOrThrow()
+            assertEquals(listOf("bilibili:b_active"), mixedP1.rooms.map { it.uniqueKey })
+            assertEquals(true, mixedP1.hasMore)
+
+            // 4) Aggregated "All": All platforms reach explicit end (no extractor supports page 2) -> hasMore = false!
+            val endedOnlyRegistry = LivePlatformRegistry(
+                listOf(
+                    TwitchExtractor(
+                        httpClient = jsonHttpClient {
+                            """{"data":{"streams":{"pageInfo":{"hasNextPage":false},"edges":[${twitchEdge("last_twitch", "Z")}]}}}"""
+                        }
+                    ),
+                    KuaishouExtractor(
+                        httpClient = jsonHttpClient { """{"data":{"result":1,"list":[]}}""" }
+                    )
+                )
+            )
+            val endedP1 = endedOnlyRegistry.getAggregatedPopularRoomPage(platform = null, page = 1).getOrThrow()
+            assertEquals(listOf("twitch:last_twitch"), endedP1.rooms.map { it.uniqueKey })
+            assertEquals("When every platform ends at page 1 (none supports page 2), hasMore must be false", false, endedP1.hasMore)
+
+            // 5) All active platforms fail -> Result.failure(IOException)
+            val failRegistry = LivePlatformRegistry(
+                listOf(
+                    FakePlatformExtractor(
+                        platform = Platform.BILIBILI,
+                        onGetPopularRooms = { Result.failure(IOException("Bilibili offline")) }
+                    )
+                )
+            )
+            assertTrue(
+                failRegistry.getAggregatedPopularRoomPage(platform = null, page = 1).exceptionOrNull() is IOException
+            )
+        }
 }

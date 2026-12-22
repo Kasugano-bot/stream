@@ -7,6 +7,8 @@ import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.LiveStatus
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.StreamFormat
+import io.github.kasuganobot.stream.ui.screens.PagedRoomFeedReducer
+import io.github.kasuganobot.stream.ui.screens.PagedRoomFeedState
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -7285,6 +7287,271 @@ class TwitchUnitTest {
                     exhaustResult.exceptionOrNull() is IOException
                 )
                 assertEquals("Expected exactly 3 Page 2 attempts (initial + 2 retries) ($staleMode)", 3, p2Calls.get())
+            }
+        }
+
+    @Test
+    fun deduplicatedEmptyIntermediatePage_preservesHasMoreAndAdvancesPagedRoomFeedToPage3_forPopularAndCategory() =
+        runBlocking {
+            val category = LiveCategory(
+                platform = Platform.TWITCH,
+                id = "valorant",
+                parentId = "twitch_top",
+                name = "VALORANT"
+            )
+
+            fun edgeJson(login: String, cursor: String): String = """
+                {
+                  "cursor": "$cursor",
+                  "node": {
+                    "id": "id_$login",
+                    "title": "Stream $login",
+                    "type": "live",
+                    "viewersCount": 4200,
+                    "previewImageURL": "https://static-cdn.jtvnw.net/$login.jpg",
+                    "broadcaster": { "id": "b_$login", "login": "$login", "displayName": "$login", "profileImageURL": "" },
+                    "game": { "id": "516575", "slug": "valorant", "name": "VALORANT", "displayName": "VALORANT" }
+                  }
+                }
+            """.trimIndent()
+
+            fun pageJson(
+                isCategory: Boolean,
+                edgesBody: String,
+                hasNextPage: Boolean,
+                errorsJson: String? = null
+            ): String {
+                val errPart = if (errorsJson != null) ""","errors":$errorsJson""" else ""
+                val streamsObj = """{"pageInfo":{"hasNextPage":$hasNextPage},"edges":[$edgesBody]}"""
+                return if (isCategory) {
+                    """{"data":{"game":{"id":"516575","slug":"valorant","displayName":"VALORANT","streams":$streamsObj}}$errPart}"""
+                } else {
+                    """{"data":{"streams":$streamsObj}$errPart}"""
+                }
+            }
+
+            // 1) Exact Codex Round 17 #17 P2-6 repro for BOTH Popular and Category:
+            //    Page 1: [repeated], cursor=A, hasNextPage=true
+            //    Page 2: [repeated], cursor=B, hasNextPage=true -> dedups to [], MUST keep hasMore=true!
+            //    Page 3: [unique_p3], cursor=C, hasNextPage=false -> reducer reaches [repeated, unique_p3], hasMore=false!
+            for (isCategory in listOf(false, true)) {
+                val observedCursors = CopyOnWriteArrayList<String>()
+                val client = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val req = chain.request()
+                        val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                        val afterElem = vars["after"]
+                        val afterCursor =
+                            if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                        observedCursors.add(afterCursor ?: "NULL")
+                        when (afterCursor) {
+                            null -> jsonResponse(req, pageJson(isCategory, edgeJson("repeated", "A"), hasNextPage = true))
+                            "A" -> jsonResponse(req, pageJson(isCategory, edgeJson("repeated", "B"), hasNextPage = true))
+                            "B" -> jsonResponse(req, pageJson(isCategory, edgeJson("unique_p3", "C"), hasNextPage = false))
+                            else -> error("Unexpected cursor: $afterCursor")
+                        }
+                    })
+                    .build()
+
+                val extractor = TwitchExtractor(httpClient = client)
+                suspend fun fetchPage(page: Int) =
+                    if (isCategory) extractor.getCategoryRoomPage(category, page)
+                    else extractor.getPopularRoomPage(page)
+
+                // Step 1: Page 1 via actual PagedRoomFeedReducer
+                val r1 = PagedRoomFeedReducer.startRefresh(PagedRoomFeedState())!!
+                val p1Res = fetchPage(1)
+                val p1Page = p1Res.getOrThrow()
+                assertEquals(listOf("repeated"), p1Page.rooms.map { it.roomId })
+                assertEquals(true, p1Page.hasMore)
+
+                var feedState = PagedRoomFeedReducer.completeRefreshPage(r1.state, r1.token, p1Res)
+                assertEquals(listOf("repeated"), feedState.rooms.map { it.roomId })
+                assertEquals(1, feedState.currentPage)
+                assertTrue(feedState.hasMore)
+                assertTrue(feedState.canAutoLoadMore)
+                assertEquals(0, feedState.consecutiveEmptyAppends)
+
+                // Step 2: Page 2 dedups [repeated] to emptyList(), commits cursor B, and preserves hasMore = true!
+                val a2 = PagedRoomFeedReducer.startAppend(feedState, page = feedState.nextAppendPage)!!
+                assertEquals(2, a2.page)
+                val p2Res = fetchPage(2)
+                val p2Page = p2Res.getOrThrow()
+                assertTrue("Page 2 must deduplicate repeated channel to emptyList()", p2Page.rooms.isEmpty())
+                assertEquals("Page 2 with cursor B must report hasMore = true (isCategory=$isCategory)", true, p2Page.hasMore)
+                if (!isCategory) {
+                    assertTrue("supportsPopularPage(3) must be true after committing cursor B", extractor.supportsPopularPage(3))
+                }
+
+                feedState = PagedRoomFeedReducer.completeAppendPage(a2.state, a2.generation, a2.token, a2.page, p2Res)
+                assertEquals(listOf("repeated"), feedState.rooms.map { it.roomId })
+                assertEquals(2, feedState.currentPage)
+                assertTrue("Reducer must preserve hasMore = true on dedup-empty intermediate page", feedState.hasMore)
+                assertEquals(1, feedState.consecutiveEmptyAppends)
+                assertTrue("UI must remain eligible to auto-advance to Page 3", feedState.canAutoLoadMore)
+                assertFalse(feedState.needsManualLoadMore)
+
+                // Step 3: Page 3 uses committed cursor B and delivers [unique_p3] with hasMore = false!
+                val a3 = PagedRoomFeedReducer.startAppend(feedState, page = feedState.nextAppendPage)!!
+                assertEquals(3, a3.page)
+                val p3Res = fetchPage(3)
+                val p3Page = p3Res.getOrThrow()
+                assertEquals(listOf("unique_p3"), p3Page.rooms.map { it.roomId })
+                assertEquals(false, p3Page.hasMore)
+                if (!isCategory) {
+                    assertFalse("supportsPopularPage(4) must be false after explicit end on Page 3", extractor.supportsPopularPage(4))
+                }
+
+                feedState = PagedRoomFeedReducer.completeAppendPage(a3.state, a3.generation, a3.token, a3.page, p3Res)
+                assertEquals(listOf("repeated", "unique_p3"), feedState.rooms.map { it.roomId })
+                assertEquals(3, feedState.currentPage)
+                assertFalse("Reducer must stop pagination at explicit end on Page 3", feedState.hasMore)
+                assertEquals(0, feedState.consecutiveEmptyAppends)
+                assertFalse(feedState.canAutoLoadMore)
+                assertEquals(listOf("NULL", "A", "B"), observedCursors.toList())
+
+                // Step 4: ColdWalk directly to Page 2 on a fresh extractor also preserves hasMore = true and commits cursor B!
+                observedCursors.clear()
+                val coldExtractor = TwitchExtractor(httpClient = client)
+                val coldP2 = if (isCategory) coldExtractor.getCategoryRoomPage(category, 2).getOrThrow()
+                else coldExtractor.getPopularRoomPage(2).getOrThrow()
+                assertTrue(coldP2.rooms.isEmpty())
+                assertEquals(true, coldP2.hasMore)
+                val coldP3 = if (isCategory) coldExtractor.getCategoryRoomPage(category, 3).getOrThrow()
+                else coldExtractor.getPopularRoomPage(3).getOrThrow()
+                assertEquals(listOf("unique_p3"), coldP3.rooms.map { it.roomId })
+                assertEquals(false, coldP3.hasMore)
+                assertEquals(listOf("NULL", "A", "B"), observedCursors.toList())
+            }
+
+            // 2) Negative controls (for BOTH Popular & Category):
+            for (isCategory in listOf(false, true)) {
+                // Control A: Page 2 returns [repeated] with hasNextPage=false -> rooms=[], hasMore=false -> reducer stops!
+                run {
+                    val client = OkHttpClient.Builder()
+                        .addInterceptor(Interceptor { chain ->
+                            val req = chain.request()
+                            val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                            val afterElem = vars["after"]
+                            val afterCursor =
+                                if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                            when (afterCursor) {
+                                null -> jsonResponse(req, pageJson(isCategory, edgeJson("repeated", "A"), hasNextPage = true))
+                                "A" -> jsonResponse(req, pageJson(isCategory, edgeJson("repeated", "B"), hasNextPage = false))
+                                else -> error("Unexpected cursor: $afterCursor")
+                            }
+                        })
+                        .build()
+                    val extractor = TwitchExtractor(httpClient = client)
+                    val r1 = PagedRoomFeedReducer.startRefresh(PagedRoomFeedState())!!
+                    val p1 = if (isCategory) extractor.getCategoryRoomPage(category, 1) else extractor.getPopularRoomPage(1)
+                    var state = PagedRoomFeedReducer.completeRefreshPage(r1.state, r1.token, p1)
+                    val a2 = PagedRoomFeedReducer.startAppend(state)!!
+                    val p2 = if (isCategory) extractor.getCategoryRoomPage(category, 2) else extractor.getPopularRoomPage(2)
+                    assertTrue(p2.getOrThrow().rooms.isEmpty())
+                    assertEquals(false, p2.getOrThrow().hasMore)
+                    state = PagedRoomFeedReducer.completeAppendPage(a2.state, a2.generation, a2.token, a2.page, p2)
+                    assertFalse("Dedup-empty final page (hasNextPage=false) must set reducer hasMore=false", state.hasMore)
+                    assertEquals(0, state.consecutiveEmptyAppends)
+                }
+
+                // Control B: Page 2 returns [unique_p2] with hasNextPage=false -> rooms=[unique_p2], hasMore=false!
+                run {
+                    val client = OkHttpClient.Builder()
+                        .addInterceptor(Interceptor { chain ->
+                            val req = chain.request()
+                            val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                            val afterElem = vars["after"]
+                            val afterCursor =
+                                if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                            when (afterCursor) {
+                                null -> jsonResponse(req, pageJson(isCategory, edgeJson("p1_room", "A"), hasNextPage = true))
+                                "A" -> jsonResponse(req, pageJson(isCategory, edgeJson("unique_p2", "B"), hasNextPage = false))
+                                else -> error("Unexpected cursor: $afterCursor")
+                            }
+                        })
+                        .build()
+                    val extractor = TwitchExtractor(httpClient = client)
+                    val r1 = PagedRoomFeedReducer.startRefresh(PagedRoomFeedState())!!
+                    val p1 = if (isCategory) extractor.getCategoryRoomPage(category, 1) else extractor.getPopularRoomPage(1)
+                    var state = PagedRoomFeedReducer.completeRefreshPage(r1.state, r1.token, p1)
+                    val a2 = PagedRoomFeedReducer.startAppend(state)!!
+                    val p2 = if (isCategory) extractor.getCategoryRoomPage(category, 2) else extractor.getPopularRoomPage(2)
+                    assertEquals(listOf("unique_p2"), p2.getOrThrow().rooms.map { it.roomId })
+                    assertEquals(false, p2.getOrThrow().hasMore)
+                    state = PagedRoomFeedReducer.completeAppendPage(a2.state, a2.generation, a2.token, a2.page, p2)
+                    assertEquals(listOf("p1_room", "unique_p2"), state.rooms.map { it.roomId })
+                    assertFalse("Non-empty final page (hasNextPage=false) must set reducer hasMore=false", state.hasMore)
+                }
+
+                // Control C: Page 2 returns edges=[] with hasNextPage=true and NO cursor -> rooms=[], hasMore=false (no loop)!
+                run {
+                    val client = OkHttpClient.Builder()
+                        .addInterceptor(Interceptor { chain ->
+                            val req = chain.request()
+                            val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                            val afterElem = vars["after"]
+                            val afterCursor =
+                                if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                            when (afterCursor) {
+                                null -> jsonResponse(req, pageJson(isCategory, edgeJson("p1_room", "A"), hasNextPage = true))
+                                "A" -> jsonResponse(req, pageJson(isCategory, edgesBody = "", hasNextPage = true))
+                                else -> error("Unexpected cursor: $afterCursor")
+                            }
+                        })
+                        .build()
+                    val extractor = TwitchExtractor(httpClient = client)
+                    val r1 = PagedRoomFeedReducer.startRefresh(PagedRoomFeedState())!!
+                    val p1 = if (isCategory) extractor.getCategoryRoomPage(category, 1) else extractor.getPopularRoomPage(1)
+                    var state = PagedRoomFeedReducer.completeRefreshPage(r1.state, r1.token, p1)
+                    val a2 = PagedRoomFeedReducer.startAppend(state)!!
+                    val p2 = if (isCategory) extractor.getCategoryRoomPage(category, 2) else extractor.getPopularRoomPage(2)
+                    assertTrue(p2.getOrThrow().rooms.isEmpty())
+                    assertEquals(
+                        "Empty edges=[] with hasNextPage=true and NO cursor must return hasMore=false to prevent infinite loop",
+                        false,
+                        p2.getOrThrow().hasMore
+                    )
+                    state = PagedRoomFeedReducer.completeAppendPage(a2.state, a2.generation, a2.token, a2.page, p2)
+                    assertFalse(state.hasMore)
+                }
+
+                // Control D: Page 2 returns [unique_p2] with errored pageInfo -> rooms=[unique_p2], hasMore=null -> fallback true!
+                run {
+                    val pageInfoErrPath = if (isCategory) """["game","streams","pageInfo"]""" else """["streams","pageInfo"]"""
+                    val client = OkHttpClient.Builder()
+                        .addInterceptor(Interceptor { chain ->
+                            val req = chain.request()
+                            val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                            val afterElem = vars["after"]
+                            val afterCursor =
+                                if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                            when (afterCursor) {
+                                null -> jsonResponse(req, pageJson(isCategory, edgeJson("p1_room", "A"), hasNextPage = true))
+                                "A" -> jsonResponse(
+                                    req,
+                                    pageJson(
+                                        isCategory = isCategory,
+                                        edgesBody = edgeJson("unique_p2", "B"),
+                                        hasNextPage = false,
+                                        errorsJson = """[{"message":"pageInfo unavailable","path":$pageInfoErrPath}]"""
+                                    )
+                                )
+                                else -> error("Unexpected cursor: $afterCursor")
+                            }
+                        })
+                        .build()
+                    val extractor = TwitchExtractor(httpClient = client)
+                    val r1 = PagedRoomFeedReducer.startRefresh(PagedRoomFeedState())!!
+                    val p1 = if (isCategory) extractor.getCategoryRoomPage(category, 1) else extractor.getPopularRoomPage(1)
+                    var state = PagedRoomFeedReducer.completeRefreshPage(r1.state, r1.token, p1)
+                    val a2 = PagedRoomFeedReducer.startAppend(state)!!
+                    val p2 = if (isCategory) extractor.getCategoryRoomPage(category, 2) else extractor.getPopularRoomPage(2)
+                    assertEquals(listOf("unique_p2"), p2.getOrThrow().rooms.map { it.roomId })
+                    assertNull("Errored pageInfo on non-empty target page must report hasMore=null", p2.getOrThrow().hasMore)
+                    state = PagedRoomFeedReducer.completeAppendPage(a2.state, a2.generation, a2.token, a2.page, p2)
+                    assertTrue("hasMore=null with non-empty rooms must fall back to hasMore=true", state.hasMore)
+                }
             }
         }
 
