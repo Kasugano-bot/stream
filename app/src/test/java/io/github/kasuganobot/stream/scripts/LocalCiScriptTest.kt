@@ -263,14 +263,55 @@ class LocalCiScriptTest {
                   local rel_id="${'$'}{STUB_GH_RELEASE_ID:-REL_100}"
                   local rel_db_id="${'$'}{STUB_GH_RELEASE_DB_ID:-100}"
                   local rel_is_draft="${'$'}{STUB_GH_RELEASE_IS_DRAFT:-false}"
+                  local meta_src=""
                   if [[ -n "${'$'}{STUB_GH_RELEASE_META_FILE:-}" && -f "${'$'}{STUB_GH_RELEASE_META_FILE}" ]]; then
+                    meta_src="${'$'}{STUB_GH_RELEASE_META_FILE}"
+                  elif [[ -f "${ghLog.absolutePath}.live_release_meta" ]]; then
+                    meta_src="${ghLog.absolutePath}.live_release_meta"
+                  fi
+                  if [[ -n "${'$'}meta_src" ]]; then
                     local file_id="" file_db_id="" file_draft=""
-                    IFS='|' read -r file_id file_db_id file_draft < "${'$'}{STUB_GH_RELEASE_META_FILE}"
+                    IFS='|' read -r file_id file_db_id file_draft < "${'$'}meta_src"
                     [[ -n "${'$'}file_id" ]] && rel_id="${'$'}file_id"
                     [[ -n "${'$'}file_db_id" ]] && rel_db_id="${'$'}file_db_id"
                     [[ -n "${'$'}file_draft" ]] && rel_is_draft="${'$'}file_draft"
                   fi
                   printf '%s|%s|%s\n' "${'$'}rel_id" "${'$'}rel_db_id" "${'$'}rel_is_draft"
+                }
+
+                stub_write_release_meta() {
+                  local w_id="$1"
+                  local w_db_id="$2"
+                  local w_draft="$3"
+                  printf '%s|%s|%s\n' "${'$'}w_id" "${'$'}w_db_id" "${'$'}w_draft" > "${ghLog.absolutePath}.live_release_meta"
+                  if [[ -n "${'$'}{STUB_GH_RELEASE_META_FILE:-}" ]]; then
+                    printf '%s|%s|%s\n' "${'$'}w_id" "${'$'}w_db_id" "${'$'}w_draft" > "${'$'}{STUB_GH_RELEASE_META_FILE}"
+                  fi
+                }
+
+                stub_current_release_state() {
+                  local st="${'$'}{STUB_GH_RELEASE_STATE:-missing}"
+                  if [[ -n "${'$'}{STUB_GH_RELEASE_STATE_FILE:-}" && -f "${'$'}{STUB_GH_RELEASE_STATE_FILE}" ]]; then
+                    st="$(tr -d '\r\n' < "${'$'}{STUB_GH_RELEASE_STATE_FILE}")"
+                  elif [[ -f "${ghLog.absolutePath}.live_release_state" ]]; then
+                    st="$(tr -d '\r\n' < "${ghLog.absolutePath}.live_release_state")"
+                  fi
+                  printf '%s\n' "${'$'}st"
+                }
+
+                stub_write_release_state() {
+                  printf '%s\n' "$1" > "${ghLog.absolutePath}.live_release_state"
+                  if [[ -n "${'$'}{STUB_GH_RELEASE_STATE_FILE:-}" ]]; then
+                    printf '%s\n' "$1" > "${'$'}{STUB_GH_RELEASE_STATE_FILE}"
+                  fi
+                }
+
+                stub_current_release_tag() {
+                  if [[ -f "${ghLog.absolutePath}.live_release_tag" ]]; then
+                    tr -d '\r\n' < "${ghLog.absolutePath}.live_release_tag"
+                  else
+                    printf 'v1.0.0\n'
+                  fi
                 }
 
                 stub_format_asset_json() {
@@ -416,6 +457,8 @@ class LocalCiScriptTest {
                   gql_name=""
                   gql_tag=""
                   gql_qualified_tag=""
+                  gql_apk_name=""
+                  gql_sha_name=""
                   shift
                   while [[ ${'$'}# -gt 0 ]]; do
                     case "${'$'}1" in
@@ -444,6 +487,8 @@ class LocalCiScriptTest {
                           name=*) gql_name="${'$'}{kv#name=}" ;;
                           tag=*) gql_tag="${'$'}{kv#tag=}" ;;
                           qualifiedTag=*) gql_qualified_tag="${'$'}{kv#qualifiedTag=}" ;;
+                          apkName=*) gql_apk_name="${'$'}{kv#apkName=}" ;;
+                          shaName=*) gql_sha_name="${'$'}{kv#shaName=}" ;;
                         esac
                         shift 2
                         ;;
@@ -482,25 +527,39 @@ class LocalCiScriptTest {
                     fi
 
                     bare_origin="${bareOrigin.absolutePath}"
-                    ref_raw_oid="$(git --git-dir="${'$'}bare_origin" rev-parse --verify -q "${'$'}gql_qualified_tag" 2>/dev/null || true)"
                     ref_peeled_oid="$(git --git-dir="${'$'}bare_origin" rev-parse --verify -q "${'$'}{gql_qualified_tag}^{commit}" 2>/dev/null || true)"
-                    if [[ -n "${'$'}ref_raw_oid" && -n "${'$'}ref_peeled_oid" ]]; then
-                      if [[ "${'$'}ref_raw_oid" != "${'$'}ref_peeled_oid" ]]; then
-                        ref_json='{"target":{"oid":"'"${'$'}ref_raw_oid"'","target":{"oid":"'"${'$'}ref_peeled_oid"'"}}}'
-                      else
-                        ref_json='{"target":{"oid":"'"${'$'}ref_peeled_oid"'"}}'
-                      fi
-                    else
-                      ref_json='null'
-                    fi
+                    ref_json="$(python3 -c '
+                import json, subprocess, sys
 
-                    gql_state="${'$'}{STUB_GH_RELEASE_STATE:-missing}"
-                    if [[ -n "${'$'}{STUB_GH_RELEASE_STATE_FILE:-}" && -f "${'$'}{STUB_GH_RELEASE_STATE_FILE}" ]]; then
-                      gql_state="$(tr -d '\r\n' < "${'$'}{STUB_GH_RELEASE_STATE_FILE}")"
-                    elif [[ -f "${ghLog.absolutePath}.live_release_state" ]]; then
-                      gql_state="$(tr -d '\r\n' < "${ghLog.absolutePath}.live_release_state")"
-                    fi
+                git_dir, qref = sys.argv[1:3]
+                p = subprocess.run(["git", f"--git-dir={git_dir}", "rev-parse", "--verify", "-q", qref], capture_output=True, text=True)
+                if p.returncode != 0 or not p.stdout.strip():
+                    print("null")
+                    sys.exit(0)
 
+                def build_target(oid, depth_rem):
+                    t = subprocess.run(["git", f"--git-dir={git_dir}", "cat-file", "-t", oid], capture_output=True, text=True)
+                    otype = t.stdout.strip()
+                    if otype == "commit":
+                        return {"__typename": "Commit", "oid": oid}
+                    if otype == "tag":
+                        node = {"__typename": "Tag", "oid": oid}
+                        if depth_rem > 0:
+                            body = subprocess.run(["git", f"--git-dir={git_dir}", "cat-file", "tag", oid], capture_output=True, text=True).stdout
+                            next_oid = ""
+                            for line in body.splitlines():
+                                if line.startswith("object "):
+                                    next_oid = line.split(" ", 1)[1].strip()
+                                    break
+                            if next_oid:
+                                node["target"] = build_target(next_oid, depth_rem - 1)
+                        return node
+                    return {"__typename": otype.capitalize() or "GitObject", "oid": oid}
+
+                print(json.dumps({"target": build_target(p.stdout.strip(), 5)}))
+                ' "${'$'}bare_origin" "${'$'}gql_qualified_tag")"
+
+                    gql_state="$(stub_current_release_state)"
                     if [[ "${'$'}gql_state" != "exists" ]]; then
                       rel_json='null'
                     else
@@ -516,26 +575,41 @@ class LocalCiScriptTest {
                       else
                         gql_url="https://${'$'}api_host/${'$'}gql_owner/${'$'}gql_name/releases/tag/${'$'}gql_tag"
                       fi
-                      nodes_json=""
-                      idx=1
-                      if [[ -f "${'$'}active_state_file" ]]; then
-                        while IFS= read -r aline; do
-                          [[ -z "${'$'}aline" ]] && continue
-                          IFS='|' read -r aname aid asize aupd adigest <<< "${'$'}aline"
-                          [[ -z "${'$'}aid" ]] && aid="$((100 + idx))"
-                          [[ -z "${'$'}asize" ]] && asize="$((1000 + idx))"
-                          local_digest_json="null"
-                          if [[ -n "${'$'}adigest" && "${'$'}{STUB_GH_OMIT_ASSET_DIGEST:-false}" != "true" ]]; then
-                            local_digest_json='"sha256:'"${'$'}adigest"'"'
-                          fi
-                          if [[ -n "${'$'}nodes_json" ]]; then
-                            nodes_json="${'$'}nodes_json,"
-                          fi
-                          nodes_json="${'$'}nodes_json"'{"id":"RA_'"${'$'}aid"'","name":"'"${'$'}aname"'","size":'"${'$'}asize"',"digest":'"${'$'}local_digest_json"'}'
-                          idx=$((idx + 1))
-                        done < "${'$'}active_state_file"
-                      fi
-                      rel_json='{"id":"'"${'$'}rel_id"'","databaseId":'"${'$'}rel_db_id"',"isDraft":'"${'$'}rel_is_draft"',"tagName":"'"${'$'}gql_tag"'","tagCommit":'"${'$'}tag_commit_json"',"url":"'"${'$'}gql_url"'","releaseAssets":{"nodes":['"${'$'}nodes_json"'],"pageInfo":{"hasNextPage":false}}}'
+
+                      stub_build_filtered_assets_conn() {
+                        local filter_name="$1"
+                        python3 -c '
+                import json, os, sys
+
+                state_file, filter_name, omit_digest = sys.argv[1:4]
+                matches = []
+                idx = 1
+                if os.path.isfile(state_file):
+                    with open(state_file, "r", encoding="utf-8") as fh:
+                        for raw in fh:
+                            line = raw.rstrip("\r\n")
+                            if not line:
+                                continue
+                            parts = line.split("|")
+                            aname = parts[0] if len(parts) > 0 else ""
+                            aid = parts[1] if len(parts) > 1 and parts[1] else str(100 + idx)
+                            asize = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else (1000 + idx)
+                            adigest = parts[4] if len(parts) > 4 else ""
+                            idx += 1
+                            if aname == filter_name:
+                                digest_val = f"sha256:{adigest}" if (adigest and omit_digest != "true") else None
+                                matches.append({"id": f"RA_{aid}", "name": aname, "size": asize, "digest": digest_val})
+                print(json.dumps({
+                    "totalCount": len(matches),
+                    "pageInfo": {"hasNextPage": len(matches) > 10},
+                    "nodes": matches[:10],
+                }))
+                ' "${'$'}active_state_file" "${'$'}filter_name" "${'$'}{STUB_GH_OMIT_ASSET_DIGEST:-false}"
+                      }
+
+                      apk_conn_json="$(stub_build_filtered_assets_conn "${'$'}gql_apk_name")"
+                      sha_conn_json="$(stub_build_filtered_assets_conn "${'$'}gql_sha_name")"
+                      rel_json='{"id":"'"${'$'}rel_id"'","databaseId":'"${'$'}rel_db_id"',"isDraft":'"${'$'}rel_is_draft"',"tagName":"'"${'$'}gql_tag"'","tagCommit":'"${'$'}tag_commit_json"',"url":"'"${'$'}gql_url"'","apkAssets":'"${'$'}apk_conn_json"',"shaAssets":'"${'$'}sha_conn_json"'}'
                     fi
                     echo '{"data":{"repository":{"ref":'"${'$'}ref_json"',"release":'"${'$'}rel_json"'}}}'
                     exit 0
@@ -549,15 +623,15 @@ class LocalCiScriptTest {
                     if [[ -n "${'$'}input_file" && -f "${'$'}input_file" ]]; then
                       cp -f "${'$'}input_file" "${ghLog.absolutePath}.created_release_payload.json"
                     fi
-                    IFS='|' read -r create_tag create_tc create_name create_pre <<< "$(python3 -c 'import json, sys; d = json.load(open(sys.argv[1], "r", encoding="utf-8")); print("|".join([str(d.get("tag_name", "")), str(d.get("target_commitish", "")), str(d.get("name", "")), "true" if d.get("prerelease") else "false"]))' "${'$'}input_file")"
-                    IFS='|' read -r rel_id rel_db_id rel_is_draft <<< "$(stub_current_release_meta)"
+                    IFS='|' read -r create_tag create_tc create_name create_draft create_pre <<< "$(python3 -c 'import json, sys; d = json.load(open(sys.argv[1], "r", encoding="utf-8")); print("|".join([str(d.get("tag_name", "")), str(d.get("target_commitish", "")), str(d.get("name", "")), "true" if d.get("draft") else "false", "true" if d.get("prerelease") else "false"]))' "${'$'}input_file")"
+                    IFS='|' read -r rel_id rel_db_id _ <<< "$(stub_current_release_meta)"
+                    rel_is_draft="${'$'}create_draft"
                     if [[ -n "${'$'}{STUB_GH_CREATE_RETURN_DRAFT:-}" ]]; then
                       rel_is_draft="${'$'}{STUB_GH_CREATE_RETURN_DRAFT}"
                     fi
-                    printf 'exists\n' > "${ghLog.absolutePath}.live_release_state"
-                    if [[ -n "${'$'}{STUB_GH_RELEASE_STATE_FILE:-}" ]]; then
-                      printf 'exists\n' > "${'$'}{STUB_GH_RELEASE_STATE_FILE}"
-                    fi
+                    printf '%s\n' "${'$'}create_tag" > "${ghLog.absolutePath}.live_release_tag"
+                    stub_write_release_meta "${'$'}rel_id" "${'$'}rel_db_id" "${'$'}rel_is_draft"
+                    stub_write_release_state "exists"
                     if [[ -n "${'$'}{STUB_GH_ON_CREATE_SCRIPT:-}" && -x "${'$'}{STUB_GH_ON_CREATE_SCRIPT}" ]]; then
                       "${'$'}{STUB_GH_ON_CREATE_SCRIPT}" "${'$'}create_tag" "${'$'}create_state_file"
                     fi
@@ -569,16 +643,150 @@ class LocalCiScriptTest {
                     exit 0
                   fi
 
+                  # 0C. GET repos/<owner>/<repo>/releases/<release_id> (pre-publish draft verification)
+                  if [[ "${'$'}method" == "GET" && "${'$'}endpoint" =~ ^repos/([^/]+/[^/]+)/releases/([0-9]+)$ ]]; then
+                    get_repo="${'$'}{BASH_REMATCH[1]}"
+                    req_rel_id="${'$'}{BASH_REMATCH[2]}"
+                    active_state_file="$(stub_active_state_file "$(stub_current_release_tag)")"
+                    if [[ -n "${'$'}{STUB_GH_ON_DRAFT_GET_SCRIPT:-}" && -x "${'$'}{STUB_GH_ON_DRAFT_GET_SCRIPT}" ]]; then
+                      "${'$'}{STUB_GH_ON_DRAFT_GET_SCRIPT}" "${'$'}req_rel_id" "${'$'}active_state_file"
+                    fi
+                    if [[ -n "${'$'}{STUB_GH_FAIL_DRAFT_GET_CODE:-}" ]]; then
+                      echo "HTTP ${'$'}{STUB_GH_FAIL_DRAFT_GET_CODE}: simulated GET /releases/${'$'}req_rel_id failure" >&2
+                      exit 1
+                    fi
+                    if [[ "$(stub_current_release_state)" != "exists" ]]; then
+                      echo "HTTP 404: Release ${'$'}req_rel_id not found" >&2
+                      exit 1
+                    fi
+                    IFS='|' read -r rel_id rel_db_id rel_is_draft <<< "$(stub_current_release_meta)"
+                    if [[ "${'$'}req_rel_id" != "${'$'}rel_db_id" ]]; then
+                      echo "HTTP 404: Release ${'$'}req_rel_id not found (current live release is ${'$'}rel_db_id)" >&2
+                      exit 1
+                    fi
+                    live_tag="$(stub_current_release_tag)"
+                    rest_assets_json="$(python3 -c '
+                import json, os, sys
+
+                state_file, omit_digest = sys.argv[1:3]
+                items = []
+                idx = 1
+                if os.path.isfile(state_file):
+                    with open(state_file, "r", encoding="utf-8") as fh:
+                        for raw in fh:
+                            line = raw.rstrip("\r\n")
+                            if not line:
+                                continue
+                            parts = line.split("|")
+                            aname = parts[0] if len(parts) > 0 else ""
+                            aid = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else (100 + idx)
+                            asize = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else (1000 + idx)
+                            adigest = parts[4] if len(parts) > 4 else ""
+                            idx += 1
+                            entry = {"id": aid, "node_id": f"RA_{aid}", "name": aname, "size": asize}
+                            if adigest and omit_digest != "true":
+                                entry["digest"] = f"sha256:{adigest}"
+                            items.append(entry)
+                print(json.dumps(items))
+                ' "${'$'}active_state_file" "${'$'}{STUB_GH_OMIT_ASSET_DIGEST:-false}")"
+                    printf '{"id":%s,"node_id":"%s","draft":%s,"tag_name":"%s","html_url":"https://%s/%s/releases/tag/%s","url":"https://api.%s/repos/%s/releases/%s","upload_url":"https://uploads.%s/repos/%s/releases/%s/assets{?name,label}","assets":%s}\n' \
+                      "${'$'}rel_db_id" "${'$'}rel_id" "${'$'}rel_is_draft" "${'$'}live_tag" \
+                      "${'$'}api_host" "${'$'}get_repo" "${'$'}live_tag" \
+                      "${'$'}api_host" "${'$'}get_repo" "${'$'}rel_db_id" \
+                      "${'$'}api_host" "${'$'}get_repo" "${'$'}rel_db_id" \
+                      "${'$'}rest_assets_json"
+                    exit 0
+                  fi
+
+                  # 0D. PATCH repos/<owner>/<repo>/releases/<release_id> (publish draft Release)
+                  if [[ "${'$'}method" == "PATCH" && "${'$'}endpoint" =~ ^repos/([^/]+/[^/]+)/releases/([0-9]+)$ ]]; then
+                    patch_repo="${'$'}{BASH_REMATCH[1]}"
+                    req_rel_id="${'$'}{BASH_REMATCH[2]}"
+                    if [[ -n "${'$'}input_file" && -f "${'$'}input_file" ]]; then
+                      cp -f "${'$'}input_file" "${ghLog.absolutePath}.publish_release_payload.json"
+                    fi
+                    if [[ -n "${'$'}{STUB_GH_ON_PATCH_SCRIPT:-}" && -x "${'$'}{STUB_GH_ON_PATCH_SCRIPT}" ]]; then
+                      "${'$'}{STUB_GH_ON_PATCH_SCRIPT}" "${'$'}req_rel_id"
+                    fi
+                    if [[ -n "${'$'}{STUB_GH_FAIL_PATCH_CODE:-}" ]]; then
+                      echo "HTTP ${'$'}{STUB_GH_FAIL_PATCH_CODE}: simulated PATCH /releases/${'$'}req_rel_id failure" >&2
+                      exit 1
+                    fi
+                    if [[ "$(stub_current_release_state)" != "exists" ]]; then
+                      echo "HTTP 404: Release ${'$'}req_rel_id not found" >&2
+                      exit 1
+                    fi
+                    IFS='|' read -r rel_id rel_db_id rel_is_draft <<< "$(stub_current_release_meta)"
+                    if [[ "${'$'}req_rel_id" != "${'$'}rel_db_id" ]]; then
+                      echo "HTTP 404: Release ${'$'}req_rel_id not found (current live release is ${'$'}rel_db_id)" >&2
+                      exit 1
+                    fi
+                    patch_draft="$(python3 -c 'import json, sys; d = json.load(open(sys.argv[1], "r", encoding="utf-8")); print("true" if d.get("draft") else "false")' "${'$'}input_file")"
+                    if [[ -n "${'$'}{STUB_GH_PATCH_RETURN_DRAFT:-}" ]]; then
+                      patch_draft="${'$'}{STUB_GH_PATCH_RETURN_DRAFT}"
+                    fi
+                    stub_write_release_meta "${'$'}rel_id" "${'$'}rel_db_id" "${'$'}patch_draft"
+                    live_tag="$(stub_current_release_tag)"
+                    patch_html_url="https://${'$'}api_host/${'$'}patch_repo/releases/tag/${'$'}live_tag"
+                    if [[ "${'$'}{STUB_GH_OMIT_PATCH_URL:-false}" == "true" ]]; then
+                      patch_html_url=""
+                    fi
+                    printf '{"id":%s,"node_id":"%s","draft":%s,"tag_name":"%s","html_url":"%s","url":"https://api.%s/repos/%s/releases/%s","upload_url":"https://uploads.%s/repos/%s/releases/%s/assets{?name,label}"}\n' \
+                      "${'$'}rel_db_id" "${'$'}rel_id" "${'$'}patch_draft" "${'$'}live_tag" "${'$'}patch_html_url" \
+                      "${'$'}api_host" "${'$'}patch_repo" "${'$'}rel_db_id" \
+                      "${'$'}api_host" "${'$'}patch_repo" "${'$'}rel_db_id"
+                    exit 0
+                  fi
+
+                  # 0E. DELETE repos/<owner>/<repo>/releases/<release_id> (cleanup unpublished draft Release)
+                  if [[ "${'$'}method" == "DELETE" && "${'$'}endpoint" =~ ^repos/([^/]+/[^/]+)/releases/([0-9]+)$ ]]; then
+                    del_rel_id="${'$'}{BASH_REMATCH[2]}"
+                    if [[ "${'$'}{STUB_GH_FAIL_DELETE_RELEASE:-false}" == "true" ]]; then
+                      echo "HTTP 500: simulated DELETE /releases/${'$'}del_rel_id failure" >&2
+                      exit 1
+                    fi
+                    if [[ "$(stub_current_release_state)" != "exists" ]]; then
+                      echo "HTTP 404: Release ${'$'}del_rel_id not found" >&2
+                      exit 1
+                    fi
+                    IFS='|' read -r _ rel_db_id _ <<< "$(stub_current_release_meta)"
+                    if [[ "${'$'}del_rel_id" != "${'$'}rel_db_id" ]]; then
+                      echo "HTTP 404: Release ${'$'}del_rel_id not found (current live release is ${'$'}rel_db_id)" >&2
+                      exit 1
+                    fi
+                    stub_write_release_state "missing"
+                    active_state_file="$(stub_active_state_file "$(stub_current_release_tag)")"
+                    : > "${'$'}active_state_file"
+                    exit 0
+                  fi
+
                   active_state_file="$(stub_active_state_file "v1.0.0")"
 
-                  # 1. GET repos/<owner>/<repo>/releases/assets/<asset_id> (ID-bound backup/verification download)
+                  # 1. GET repos/<owner>/<repo>/releases/assets/<asset_id> (JSON metadata backfill OR octet-stream download)
                   if [[ "${'$'}method" == "GET" && "${'$'}endpoint" =~ /releases/assets/([0-9]+)$ ]]; then
                     dl_id="${'$'}{BASH_REMATCH[1]}"
+                    matched_line="$(awk -F'|' -v id="${'$'}dl_id" '$2 == id {print; exit}' "${'$'}active_state_file" || true)"
+                    if [[ "${'$'}accept_header" != *"application/octet-stream"* ]]; then
+                      if [[ "${'$'}{STUB_GH_FAIL_ASSET_META_GET:-false}" == "true" ]]; then
+                        echo "HTTP 500: simulated asset metadata GET failure for asset ${'$'}dl_id" >&2
+                        exit 1
+                      fi
+                      if [[ -z "${'$'}matched_line" ]]; then
+                        echo "HTTP 404: asset id ${'$'}dl_id not found" >&2
+                        exit 1
+                      fi
+                      IFS='|' read -r meta_name _ _ _ _ <<< "${'$'}matched_line"
+                      if [[ "${'$'}{STUB_GH_OMIT_ASSET_META_NODE_ID:-false}" == "true" ]]; then
+                        printf '{"id":%s,"name":"%s"}\n' "${'$'}dl_id" "${'$'}meta_name"
+                      else
+                        printf '{"id":%s,"node_id":"RA_%s","name":"%s"}\n' "${'$'}dl_id" "${'$'}dl_id" "${'$'}meta_name"
+                      fi
+                      exit 0
+                    fi
                     if [[ -n "${'$'}{STUB_GH_FAIL_DOWNLOAD_ASSET_ID:-}" && "${'$'}dl_id" == "${'$'}{STUB_GH_FAIL_DOWNLOAD_ASSET_ID}" ]]; then
                       echo "HTTP 502: Bad Gateway downloading asset ${'$'}dl_id" >&2
                       exit 1
                     fi
-                    matched_line="$(awk -F'|' -v id="${'$'}dl_id" '$2 == id {print; exit}' "${'$'}active_state_file" || true)"
                     if [[ -z "${'$'}matched_line" ]]; then
                       echo "HTTP 404: asset id ${'$'}dl_id not found" >&2
                       exit 1
@@ -634,9 +842,13 @@ class LocalCiScriptTest {
                       "${'$'}{STUB_GH_ON_UPLOAD_ATTEMPT_SCRIPT}" "${'$'}target_rel_id" "${'$'}asset_name" "${'$'}input_file"
                     fi
 
-                    IFS='|' read -r _ live_rel_db_id _ <<< "$(stub_current_release_meta)"
+                    IFS='|' read -r _ live_rel_db_id live_rel_is_draft <<< "$(stub_current_release_meta)"
                     if [[ "${'$'}target_rel_id" != "${'$'}live_rel_db_id" ]]; then
                       echo "HTTP 404: Release ${'$'}target_rel_id not found (current live release is ${'$'}live_rel_db_id)" >&2
+                      exit 1
+                    fi
+                    if [[ "${'$'}{STUB_GH_IMMUTABLE_RELEASES:-false}" == "true" && "${'$'}live_rel_is_draft" != "true" ]]; then
+                      echo "HTTP 422: Release ${'$'}target_rel_id is immutable and cannot accept uploads after publishing" >&2
                       exit 1
                     fi
 
@@ -952,8 +1164,30 @@ class LocalCiScriptTest {
         val payloadFile = File("${env.ghLog.absolutePath}.created_release_payload.json")
         assertTrue("Expected REST create payload file to be captured", payloadFile.isFile)
         val payloadText = payloadFile.readText()
-        assertTrue("Payload must pin draft=false and target_commitish=commitA:\n$payloadText", payloadText.contains("\"draft\": false") || payloadText.contains("\"draft\":false"))
+        assertTrue("Initial POST payload must pin draft=true:\n$payloadText", payloadText.contains("\"draft\": true") || payloadText.contains("\"draft\":true"))
         assertTrue("Payload must include commitA:\n$payloadText", payloadText.contains(env.commitA))
+
+        val publishPayloadFile = File("${env.ghLog.absolutePath}.publish_release_payload.json")
+        assertTrue("Expected PATCH publish payload file to be captured", publishPayloadFile.isFile)
+        val publishPayloadText = publishPayloadFile.readText()
+        assertTrue("PATCH payload must flip draft=false:\n$publishPayloadText", publishPayloadText.contains("\"draft\":false") || publishPayloadText.contains("\"draft\": false"))
+
+        val ghLines = env.ghLog.readLines().filter { it.isNotBlank() }
+        val createDraftIdx = ghLines.indexOfFirst { it.contains("api -X POST") && it.contains("repos/test/stream/releases") }
+        val apkUploadIdx = ghLines.indexOfFirst { it.contains("api -X POST") && it.contains("/releases/100/assets?name=PureStream-v1.0.0-universal-release.apk") && !it.contains(".sha256") }
+        val shaUploadIdx = ghLines.indexOfFirst { it.contains("api -X POST") && it.contains("/releases/100/assets?name=PureStream-v1.0.0-universal-release.apk.sha256") }
+        val draftVerifyIdx = ghLines.indexOfFirst { it.contains("api --hostname github.com -H Accept: application/vnd.github+json repos/test/stream/releases/100") }
+        val publishPatchIdx = ghLines.indexOfFirst { it.contains("api -X PATCH --hostname github.com -H Accept: application/vnd.github+json repos/test/stream/releases/100") }
+        val postPublishGraphqlIdx = ghLines.indexOfFirst { it.startsWith("api graphql ") }
+        assertTrue(
+            "Expected strict Draft -> Upload APK -> Upload SHA -> Verify Draft -> Publish PATCH -> Post-Publish GraphQL order:\n${ghLines.joinToString("\n")}",
+            createDraftIdx >= 0 &&
+                apkUploadIdx > createDraftIdx &&
+                shaUploadIdx > apkUploadIdx &&
+                draftVerifyIdx > shaUploadIdx &&
+                publishPatchIdx > draftVerifyIdx &&
+                postPublishGraphqlIdx > publishPatchIdx
+        )
     }
 
     @Test
@@ -3673,6 +3907,7 @@ class LocalCiScriptTest {
                 writeText("REL_100|100\n")
             }
             val assetsStateFile = File(env.repoDir.parentFile, "r10_4b_dl_swap_assets.txt")
+            val dl502CountFile = File(env.repoDir.parentFile, "r10_4b_dl_502_count.txt")
             val swapDuring502DownloadHook = File(env.binDir, "swap_100_to_333_during_502_dl.sh").apply {
                 writeText(
                     """
@@ -3680,8 +3915,15 @@ class LocalCiScriptTest {
                     set -euo pipefail
                     # args: <dl_name> <dl_id>
                     if [[ "${'$'}2" == "502" ]]; then
-                      printf 'REL_333|333\n' > "${metaFile.absolutePath}"
-                      : > "${assetsStateFile.absolutePath}"
+                      cnt=0
+                      [[ -f "${dl502CountFile.absolutePath}" ]] && cnt="$(cat "${dl502CountFile.absolutePath}")"
+                      cnt=$((cnt + 1))
+                      echo "${'$'}cnt" > "${dl502CountFile.absolutePath}"
+                      # 1st download of 502 is pre-publish draft check; swap on 2nd download (post-publish GraphQL fallback)
+                      if [[ "${'$'}cnt" -eq 2 ]]; then
+                        printf 'REL_333|333|false\n' > "${metaFile.absolutePath}"
+                        : > "${assetsStateFile.absolutePath}"
+                      fi
                     fi
                     """.trimIndent()
                 )
@@ -3960,7 +4202,7 @@ class LocalCiScriptTest {
             )
         }
 
-        // Subcase 4: POST repos/.../releases unexpectedly returns draft=true -> rejected BEFORE uploading any assets!
+        // Subcase 4: POST repos/.../releases unexpectedly returns draft=false (non-draft!) -> rejected BEFORE uploading any assets!
         run {
             val env = createIsolatedRepo()
             val res = runLocalCiRelease(
@@ -3969,14 +4211,14 @@ class LocalCiScriptTest {
                 "v1.0.0",
                 "--skip-tests",
                 "--allow-debug-sign",
-                extraEnv = mapOf("STUB_GH_CREATE_RETURN_DRAFT" to "true")
+                extraEnv = mapOf("STUB_GH_CREATE_RETURN_DRAFT" to "false")
             )
 
-            assertNotEquals("Expected draft=true on POST /releases to abort before asset uploads", 0, res.exitCode)
-            assertFalse("Must NEVER print 本机发版完成 when POST /releases returns draft=true:\n${res.output}", res.output.contains("本机发版完成"))
+            assertNotEquals("Expected draft=false on POST /releases to abort before asset uploads", 0, res.exitCode)
+            assertFalse("Must NEVER print 本机发版完成 when POST /releases returns draft=false:\n${res.output}", res.output.contains("本机发版完成"))
             val ghCalls = env.ghLog.readText()
             assertFalse(
-                "Must NOT upload assets after POST /releases returns draft=true:\n$ghCalls",
+                "Must NOT upload assets after POST /releases returns non-draft (draft=false):\n$ghCalls",
                 ghCalls.contains("/releases/100/assets?name=")
             )
         }
@@ -4054,7 +4296,7 @@ class LocalCiScriptTest {
             assertTrue("Output must report draft Release rejection:\n${res.output}", res.output.contains("isDraft=true"))
         }
 
-        // Subcase 4: Neither digest nor upload node_id is available -> fail closed instead of guessing!
+        // Subcase 4: Neither upload response nor asset metadata backfill provides node_id -> fail closed, rollback, preserve backups!
         run {
             val env = createIsolatedRepo()
             git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
@@ -4071,13 +4313,478 @@ class LocalCiScriptTest {
                     "STUB_GH_RELEASE_ID" to "REL_201",
                     "STUB_GH_RELEASE_DB_ID" to "201",
                     "STUB_GH_OMIT_ASSET_DIGEST" to "true",
-                    "STUB_GH_OMIT_UPLOAD_NODE_ID" to "true"
+                    "STUB_GH_OMIT_UPLOAD_NODE_ID" to "true",
+                    "STUB_GH_OMIT_ASSET_META_NODE_ID" to "true"
                 )
             )
-            assertNotEquals("Expected fail-closed exit when BOTH digest and upload node_id are missing", 0, res.exitCode)
-            assertFalse("Must NEVER print 本机发版完成 when neither digest nor node_id ties asset:\n${res.output}", res.output.contains("本机发版完成"))
-            assertTrue("Output must report missing digest & node_id:\n${res.output}", res.output.contains("node_id"))
+            assertNotEquals("Expected fail-closed exit when BOTH upload and metadata backfill omit node_id", 0, res.exitCode)
+            assertFalse("Must NEVER print 本机发版完成 when node_id cannot be bound:\n${res.output}", res.output.contains("本机发版完成"))
+            assertTrue("Output must report missing node_id:\n${res.output}", res.output.contains("node_id"))
             assertTrue("Backup dir must be preserved on fail-closed exit", File(env.repoDir, "dist/.release-backup").isDirectory)
         }
+    }
+
+    @Test
+    fun `release fresh create uses draft-first lifecycle cleans up unpublished draft on 2nd upload failure and supports immutable releases`() {
+        // Round 12 Finding #4A — Subcase 1:
+        // 2nd asset upload (.sha256) fails -> draft Release 100 MUST be auto-deleted and NEVER published (no PATCH)!
+        run {
+            val env = createIsolatedRepo()
+            val releaseStateFile = File(env.repoDir.parentFile, "r12_4a_fail_second_state.txt").apply {
+                writeText("missing\n")
+            }
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "missing",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                extraEnv = mapOf(
+                    "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
+                    "STUB_GH_FAIL_SECOND_UPLOAD" to "true"
+                )
+            )
+
+            assertNotEquals("Expected non-zero exit when 2nd asset upload fails during draft creation", 0, res.exitCode)
+            assertFalse("Must NEVER print 本机发版完成 when 2nd upload fails:\n${res.output}", res.output.contains("本机发版完成"))
+            val ghCalls = env.ghLog.readText()
+            assertTrue(
+                "Expected draft Release cleanup via DELETE repos/test/stream/releases/100:\n$ghCalls",
+                ghCalls.contains("api -X DELETE --hostname github.com repos/test/stream/releases/100")
+            )
+            assertFalse(
+                "PATCH publish MUST NEVER run when 2nd asset upload fails:\n$ghCalls",
+                ghCalls.contains("api -X PATCH")
+            )
+            assertEquals(
+                "Remote release state MUST be cleaned up (missing) with zero public half-baked release exposed",
+                "missing",
+                releaseStateFile.readText().trim()
+            )
+        }
+
+        // Round 12 Finding #4A — Subcase 2:
+        // Pre-publish GET /releases/100 detects tampered draft asset digest -> aborts BEFORE PATCH publish and deletes draft!
+        run {
+            val env = createIsolatedRepo()
+            val releaseStateFile = File(env.repoDir.parentFile, "r12_4a_draft_tamper_state.txt").apply {
+                writeText("missing\n")
+            }
+            val tamperDraftAssetHook = File(env.binDir, "tamper_draft_asset_digest.sh").apply {
+                writeText(
+                    """
+                    #!/usr/bin/env bash
+                    set -euo pipefail
+                    # args: <rel_id> <active_state_file>
+                    awk -F'|' 'BEGIN{OFS="|"} { if ($2 == "501") $5 = "0000000000000000000000000000000000000000000000000000000000000000"; print }' "${'$'}2" > "${'$'}2.tmp"
+                    mv "${'$'}2.tmp" "${'$'}2"
+                    """.trimIndent()
+                )
+                setExecutable(true)
+            }
+
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "missing",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                extraEnv = mapOf(
+                    "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
+                    "STUB_GH_ON_DRAFT_GET_SCRIPT" to tamperDraftAssetHook.absolutePath
+                )
+            )
+
+            assertNotEquals("Expected non-zero exit when pre-publish draft verification sees mismatched SHA-256 digest", 0, res.exitCode)
+            assertFalse("Must NEVER print 本机发版完成 when pre-publish draft verification fails:\n${res.output}", res.output.contains("本机发版完成"))
+            val ghCalls = env.ghLog.readText()
+            assertFalse("PATCH publish MUST NEVER run when pre-publish draft verification fails:\n$ghCalls", ghCalls.contains("api -X PATCH"))
+            assertTrue(
+                "Expected unpublished draft to be cleaned up via DELETE repos/test/stream/releases/100:\n$ghCalls",
+                ghCalls.contains("api -X DELETE --hostname github.com repos/test/stream/releases/100")
+            )
+            assertEquals("missing", releaseStateFile.readText().trim())
+        }
+
+        // Round 12 Finding #4A — Subcase 3:
+        // GitHub Immutable Releases simulation (uploading to any published draft=false Release returns HTTP 422!):
+        // Fresh create uploads to draft=true -> verifies draft -> PATCH draft=false -> atomic GraphQL -> SUCCEEDS!
+        run {
+            val env = createIsolatedRepo()
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "missing",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                extraEnv = mapOf("STUB_GH_IMMUTABLE_RELEASES" to "true")
+            )
+
+            assertEquals("Expected draft-first fresh create to succeed seamlessly under Immutable Releases:\n${res.output}", 0, res.exitCode)
+            assertTrue(
+                "Expected verified completion URL under Immutable Releases:\n${res.output}",
+                res.output.contains("==> 本机发版完成：https://github.com/test/stream/releases/tag/v1.0.0")
+            )
+            val ghCalls = env.ghLog.readText()
+            assertTrue("Expected PATCH publish under Immutable Releases:\n$ghCalls", ghCalls.contains("api -X PATCH"))
+        }
+    }
+
+    @Test
+    fun `release enforces mandatory asset node_id backfill and rejects mismatched node_id or missing backfill on replace-assets and fresh create`() {
+        // Round 12 Finding #4B — Subcase 1:
+        // Upload response omits node_id -> backfill via GET repos/.../releases/assets/<id> SUCCEEDS and binds RA_501/RA_502,
+        // THEN GraphQL returns a different node_id (RA_701) with identical name & matching SHA-256 digest -> MUST FAIL!
+        run {
+            val env = createIsolatedRepo()
+            git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
+            git(env.repoDir, "push", "origin", "v1.0.0")
+
+            val assetsStateFile = File(env.repoDir.parentFile, "r12_4b_backfill_swap_assets.txt").apply {
+                writeText(
+                    """
+                    PureStream-v1.0.0-universal-release.apk|101|1001|2026-12-22T00:00:00Z|
+                    PureStream-v1.0.0-universal-release.apk.sha256|102|1002|2026-12-22T00:00:00Z|
+                    """.trimIndent() + "\n"
+                )
+            }
+            val swapNodeIdKeepDigestHook = File(env.binDir, "r12_4b_swap_501_to_701_keep_digest.sh").apply {
+                writeText(
+                    """
+                    #!/usr/bin/env bash
+                    set -euo pipefail
+                    awk -F'|' 'BEGIN{OFS="|"} { if ($2 == "501") $2 = "701"; print }' "${'$'}2" > "${'$'}2.tmp"
+                    mv "${'$'}2.tmp" "${'$'}2"
+                    """.trimIndent()
+                )
+                setExecutable(true)
+            }
+
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "exists",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                "--replace-assets",
+                extraEnv = mapOf(
+                    "STUB_GH_RELEASE_ID" to "REL_201",
+                    "STUB_GH_RELEASE_DB_ID" to "201",
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_OMIT_UPLOAD_NODE_ID" to "true",
+                    "STUB_GH_ON_GRAPHQL_SCRIPT" to swapNodeIdKeepDigestHook.absolutePath
+                )
+            )
+
+            assertNotEquals("Expected GraphQL to reject mismatched backfilled node_id (RA_701 vs RA_501) even with matching digest", 0, res.exitCode)
+            assertFalse("Must NEVER print 本机发版完成 on mismatched node_id:\n${res.output}", res.output.contains("本机发版完成"))
+            assertTrue(
+                "Output MUST report node ID mismatch RA_701 vs RA_501:\n${res.output}",
+                res.output.contains("RA_701") && res.output.contains("RA_501")
+            )
+            val ghCalls = env.ghLog.readText()
+            assertTrue(
+                "Expected REST metadata backfill GET for asset 501:\n$ghCalls",
+                ghCalls.contains("api --hostname github.com -H Accept: application/vnd.github+json repos/test/stream/releases/assets/501")
+            )
+            assertTrue("Backup directory MUST be preserved when node_id verification fails", File(env.repoDir, "dist/.release-backup").isDirectory)
+        }
+
+        // Round 12 Finding #4B — Subcase 2:
+        // Upload omits node_id, backfill succeeds, no tampering -> BOTH --replace-assets and fresh create succeed cleanly!
+        run {
+            val env = createIsolatedRepo()
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "missing",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                extraEnv = mapOf("STUB_GH_OMIT_UPLOAD_NODE_ID" to "true")
+            )
+            assertEquals("Expected fresh create with backfilled node_id to succeed:\n${res.output}", 0, res.exitCode)
+            val ghCalls = env.ghLog.readText()
+            assertTrue(
+                "Expected metadata backfill GET for both 501 and 502:\n$ghCalls",
+                ghCalls.contains("api --hostname github.com -H Accept: application/vnd.github+json repos/test/stream/releases/assets/501") &&
+                    ghCalls.contains("api --hostname github.com -H Accept: application/vnd.github+json repos/test/stream/releases/assets/502")
+            )
+        }
+
+        // Round 12 Finding #4B — Subcase 3:
+        // On --replace-assets, upload omits node_id AND backfill ALSO omits node_id -> triggers safe rollback (deletes orphan 501 & restores backups)!
+        run {
+            val env = createIsolatedRepo()
+            git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
+            git(env.repoDir, "push", "origin", "v1.0.0")
+
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "exists",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                "--replace-assets",
+                extraEnv = mapOf(
+                    "STUB_GH_RELEASE_ID" to "REL_201",
+                    "STUB_GH_RELEASE_DB_ID" to "201",
+                    "STUB_GH_OMIT_UPLOAD_NODE_ID" to "true",
+                    "STUB_GH_OMIT_ASSET_META_NODE_ID" to "true"
+                )
+            )
+            assertNotEquals("Expected non-zero exit when backfill lacks node_id on --replace-assets", 0, res.exitCode)
+            assertFalse("Must NEVER print 本机发版完成 when node_id backfill fails:\n${res.output}", res.output.contains("本机发版完成"))
+            val ghCalls = env.ghLog.readText()
+            assertTrue(
+                "Rollback MUST delete orphan created asset 501 when node_id backfill failed:\n$ghCalls",
+                ghCalls.contains("api -X DELETE --hostname github.com repos/test/stream/releases/assets/501")
+            )
+            assertTrue("Backup directory MUST be preserved after rollback", File(env.repoDir, "dist/.release-backup").isDirectory)
+        }
+
+        // Round 12 Finding #4B — Subcase 4:
+        // On fresh create, upload omits node_id AND backfill ALSO omits node_id -> aborts BEFORE publishing draft and deletes draft!
+        run {
+            val env = createIsolatedRepo()
+            val releaseStateFile = File(env.repoDir.parentFile, "r12_4b_create_missing_nid_state.txt").apply {
+                writeText("missing\n")
+            }
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "missing",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                extraEnv = mapOf(
+                    "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
+                    "STUB_GH_OMIT_UPLOAD_NODE_ID" to "true",
+                    "STUB_GH_OMIT_ASSET_META_NODE_ID" to "true"
+                )
+            )
+            assertNotEquals("Expected non-zero exit when backfill lacks node_id on fresh create", 0, res.exitCode)
+            assertFalse("Must NEVER print 本机发版完成 when node_id backfill fails:\n${res.output}", res.output.contains("本机发版完成"))
+            val ghCalls = env.ghLog.readText()
+            assertFalse("PATCH publish MUST NEVER run when node_id backfill fails:\n$ghCalls", ghCalls.contains("api -X PATCH"))
+            assertTrue(
+                "Unpublished draft MUST be deleted via DELETE /releases/100:\n$ghCalls",
+                ghCalls.contains("api -X DELETE --hostname github.com repos/test/stream/releases/100")
+            )
+            assertEquals("missing", releaseStateFile.readText().trim())
+        }
+    }
+
+    @Test
+    fun `release replace-assets succeeds cleanly when Release already contains 101 unrelated assets via aliased GraphQL queries`() {
+        // Round 12 Finding #4C:
+        // Release has 101 unrelated assets + our 2 target assets (103 total > GraphQL page size 100!).
+        // Name-filtered aliased `apkAssets` & `shaAssets` queries MUST verify both target assets cleanly!
+        val env = createIsolatedRepo()
+        git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
+        git(env.repoDir, "push", "origin", "v1.0.0")
+
+        val assetsStateFile = File(env.repoDir.parentFile, "r12_4c_103_assets.txt").apply {
+            val sb = StringBuilder()
+            for (i in 1..101) {
+                val id = 1000 + i
+                val name = "unrelated-asset-%03d.bin".format(i)
+                sb.append("$name|$id|2048|2026-12-22T00:00:00Z|\n")
+            }
+            sb.append("PureStream-v1.0.0-universal-release.apk|101|1001|2026-12-22T00:00:00Z|\n")
+            sb.append("PureStream-v1.0.0-universal-release.apk.sha256|102|1002|2026-12-22T00:00:00Z|\n")
+            writeText(sb.toString())
+        }
+
+        val res = runLocalCiRelease(
+            env,
+            ghReleaseState = "exists",
+            "v1.0.0",
+            "--skip-tests",
+            "--allow-debug-sign",
+            "--replace-assets",
+            extraEnv = mapOf(
+                "STUB_GH_RELEASE_ID" to "REL_201",
+                "STUB_GH_RELEASE_DB_ID" to "201",
+                "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath
+            )
+        )
+
+        assertEquals("Expected --replace-assets to succeed cleanly on Release with 101 unrelated assets:\n${res.output}", 0, res.exitCode)
+        assertTrue(
+            "Expected verified completion line:\n${res.output}",
+            res.output.contains("==> 本机发版完成：https://github.com/test/stream/releases/tag/v1.0.0")
+        )
+        val ghCalls = env.ghLog.readText()
+        assertTrue(
+            "Expected GraphQL query to pass apkName & shaName variables:\n$ghCalls",
+            ghCalls.contains("-f apkName=PureStream-v1.0.0-universal-release.apk") &&
+                ghCalls.contains("-f shaName=PureStream-v1.0.0-universal-release.apk.sha256")
+        )
+        val remainingLines = assetsStateFile.readLines().filter { it.isNotBlank() }
+        assertEquals("All 101 unrelated assets + 2 replaced target assets must remain intact", 103, remainingLines.size)
+        assertTrue("Unrelated asset #101 must remain untouched", remainingLines.any { it.startsWith("unrelated-asset-101.bin|1101|") })
+    }
+
+    @Test
+    fun `release peels nested annotated tags up to depth 5 on both replace-assets and fresh create and rejects tags nested deeper than 5`() {
+        fun createNestedAnnotatedTag(repoDir: File, finalTagName: String, commitSha: String, depth: Int) {
+            var targetOid = commitSha
+            for (level in 1..depth) {
+                val tmpTag = "tmp-nested-lvl-$level"
+                git(repoDir, "tag", "-a", tmpTag, "-m", "Nested tag level $level", targetOid)
+                targetOid = git(repoDir, "rev-parse", "refs/tags/$tmpTag")
+                git(repoDir, "tag", "-d", tmpTag)
+            }
+            git(repoDir, "update-ref", "refs/tags/$finalTagName", targetOid)
+        }
+
+        // Round 12 Finding #4D — Subcase 1: 2-level nested annotated tag (tag -> tag -> commit) on --replace-assets -> SUCCEEDS!
+        run {
+            val env = createIsolatedRepo()
+            createNestedAnnotatedTag(env.repoDir, "v1.0.0", env.commitA, depth = 2)
+            assertEquals("tag", git(env.repoDir, "cat-file", "-t", "refs/tags/v1.0.0"))
+            val innerObj = git(env.repoDir, "cat-file", "tag", "refs/tags/v1.0.0")
+                .lineSequence()
+                .first { it.startsWith("object ") }
+                .removePrefix("object ")
+                .trim()
+            assertEquals("Expected 2-level nested tag pointing to another tag object", "tag", git(env.repoDir, "cat-file", "-t", innerObj))
+            git(env.repoDir, "push", "origin", "refs/tags/v1.0.0")
+
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "exists",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                "--replace-assets",
+                extraEnv = mapOf(
+                    "STUB_GH_RELEASE_ID" to "REL_201",
+                    "STUB_GH_RELEASE_DB_ID" to "201"
+                )
+            )
+            assertEquals("Expected 2-level nested annotated tag on --replace-assets to succeed:\n${res.output}", 0, res.exitCode)
+            assertTrue(res.output.contains("==> 本机发版完成：https://github.com/test/stream/releases/tag/v1.0.0"))
+        }
+
+        // Round 12 Finding #4D — Subcase 2: 5-level nested annotated tag (max depth 5) on fresh create -> SUCCEEDS!
+        run {
+            val env = createIsolatedRepo()
+            createNestedAnnotatedTag(env.repoDir, "v1.0.0", env.commitA, depth = 5)
+            git(env.repoDir, "push", "origin", "refs/tags/v1.0.0")
+
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "missing",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign"
+            )
+            assertEquals("Expected 5-level nested annotated tag on fresh create to succeed:\n${res.output}", 0, res.exitCode)
+            assertTrue(res.output.contains("==> 本机发版完成：https://github.com/test/stream/releases/tag/v1.0.0"))
+        }
+
+        // Round 12 Finding #4D — Subcase 3: 6-level nested annotated tag (> MAX_TAG_PEEL_DEPTH=5) -> REJECTED BEFORE build/remote modification!
+        run {
+            val env = createIsolatedRepo()
+            createNestedAnnotatedTag(env.repoDir, "v1.0.0", env.commitA, depth = 6)
+
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "missing",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign"
+            )
+            assertNotEquals("Expected 6-level nested annotated tag to be rejected before build or remote push", 0, res.exitCode)
+            assertTrue(
+                "Output MUST report tag nesting depth exceeded:\n${res.output}",
+                res.output.contains("嵌套层数超出支持上限")
+            )
+            assertFalse("gradlew must NOT run for >5-deep nested tag", env.gradlewLog.exists())
+            assertFalse("gh must NOT run for >5-deep nested tag", env.ghLog.exists())
+            assertEquals("Remote must NOT receive >5-deep tag", "", git(env.bareOriginDir, "ls-remote", "--tags", ".", "refs/tags/v1.0.0"))
+        }
+    }
+
+    @Test
+    fun `jq fallback path validates aliased apkAssets shaAssets mandatory node_id and nested Tag peeling when python3 is hidden`() {
+        val jqPath = runExec(tempFolder.root, listOf("which", "jq")).output.trim()
+        assertTrue("Expected jq to be installed on local CI host, got: $jqPath", jqPath.isNotEmpty() && File(jqPath).canExecute())
+
+        // Create an isolated PATH directory containing jq + essential POSIX utilities, explicitly EXCLUDING python3!
+        val jqOnlyBin = tempFolder.newFolder("jq_only_bin_${System.nanoTime()}")
+        for (tool in listOf("bash", "jq", "sed", "awk", "grep", "cat", "tr", "mktemp", "rm", "mv", "cp", "cut", "head", "tail", "wc", "sort", "dirname", "basename", "chmod", "env", "git")) {
+            val resolved = runExec(tempFolder.root, listOf("which", tool)).output.trim()
+            if (resolved.isNotEmpty() && File(resolved).exists()) {
+                java.nio.file.Files.createSymbolicLink(
+                    File(jqOnlyBin, tool).toPath(),
+                    File(resolved).toPath()
+                )
+            }
+        }
+
+        val scriptFile = locateLocalCiScript()
+        val helperScript = File(tempFolder.root, "local_ci_helpers_${System.nanoTime()}.sh")
+        val helperLines = scriptFile.readLines().takeWhile { !it.startsWith("CMD=") }
+        helperScript.writeText(helperLines.joinToString("\n") + "\n")
+
+        val commitSha = "1234567890abcdef1234567890abcdef12345678"
+        val apkSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        val shaSha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        val payloadOut = File(tempFolder.root, "jq_create_payload_${System.nanoTime()}.json")
+
+        val testDriver = """
+            set -euo pipefail
+            if command -v python3 >/dev/null 2>&1; then
+              echo "FAIL: python3 must be hidden in jq fallback test" >&2
+              exit 99
+            fi
+            source "${helperScript.absolutePath}"
+
+            # 1. build_create_release_payload_json with draft=true via jq
+            build_create_release_payload_json "${payloadOut.absolutePath}" "v1.0.0" "$commitSha" "PureStream v1.0.0" "false" "" "true"
+            jq -e '.draft == true and .tag_name == "v1.0.0" and .target_commitish == "$commitSha"' "${payloadOut.absolutePath}" >/dev/null
+
+            # 2. parse_asset_metadata_node_id via jq
+            nid="${'$'}(parse_asset_metadata_node_id '{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk"}' "501" "PureStream-v1.0.0-universal-release.apk")"
+            [[ "${'$'}nid" == "RA_501" ]]
+            if parse_asset_metadata_node_id '{"id":501,"name":"PureStream-v1.0.0-universal-release.apk"}' "501" "PureStream-v1.0.0-universal-release.apk" >/dev/null 2>&1; then
+              echo "FAIL: expected missing node_id to fail in jq parse_asset_metadata_node_id" >&2
+              exit 91
+            fi
+
+            # 3. verify_draft_release_rest_json via jq
+            draft_json='{"id":100,"node_id":"REL_100","draft":true,"tag_name":"v1.0.0","assets":[{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","digest":"sha256:$apkSha"},{"id":502,"node_id":"RA_502","name":"PureStream-v1.0.0-universal-release.apk.sha256","digest":"sha256:$shaSha"}]}'
+            draft_out="${'$'}(verify_draft_release_rest_json "${'$'}draft_json" "jq草稿测试" "v1.0.0" "100" "REL_100" "PureStream-v1.0.0-universal-release.apk" "501" "RA_501" "$apkSha" "false" "PureStream-v1.0.0-universal-release.apk.sha256" "502" "RA_502" "$shaSha" "false")"
+            [[ "${'$'}draft_out" == ${'$'}'VERIFIED\tVERIFIED' ]]
+
+            # 4. parse_joint_graphql_verification via jq: happy path with 3-level nested Tag -> Tag -> Tag -> Commit + aliased apkAssets/shaAssets
+            ok_gql='{"data":{"repository":{"ref":{"target":{"__typename":"Tag","oid":"1111111111111111111111111111111111111111","target":{"__typename":"Tag","oid":"2222222222222222222222222222222222222222","target":{"__typename":"Tag","oid":"3333333333333333333333333333333333333333","target":{"__typename":"Commit","oid":"$commitSha"}}}}},"release":{"id":"REL_100","databaseId":100,"isDraft":false,"tagName":"v1.0.0","tagCommit":{"oid":"$commitSha"},"url":"https://github.com/test/stream/releases/tag/v1.0.0","apkAssets":{"totalCount":1,"pageInfo":{"hasNextPage":false},"nodes":[{"id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":1234,"digest":"sha256:$apkSha"}]},"shaAssets":{"totalCount":1,"pageInfo":{"hasNextPage":false},"nodes":[{"id":"RA_502","name":"PureStream-v1.0.0-universal-release.apk.sha256","size":96,"digest":"sha256:$shaSha"}]}}}}}'
+            gql_out="${'$'}(parse_joint_graphql_verification "${'$'}ok_gql" "jq联合测试" "v1.0.0" "$commitSha" "100" "REL_100" "PureStream-v1.0.0-universal-release.apk" "$apkSha" "RA_501" "false" "PureStream-v1.0.0-universal-release.apk.sha256" "$shaSha" "RA_502" "false")"
+            [[ "${'$'}gql_out" == ${'$'}'VERIFIED\tVERIFIED\thttps://github.com/test/stream/releases/tag/v1.0.0' ]]
+
+            # 5. parse_joint_graphql_verification via jq: MUST reject unpeeled Tag leaf (__typename="Tag")
+            unpeeled_gql='{"data":{"repository":{"ref":{"target":{"__typename":"Tag","oid":"1111111111111111111111111111111111111111","target":{"__typename":"Tag","oid":"$commitSha"}}},"release":{"id":"REL_100","databaseId":100,"isDraft":false,"tagName":"v1.0.0","tagCommit":{"oid":"$commitSha"},"url":"https://github.com/test/stream/releases/tag/v1.0.0","apkAssets":{"totalCount":1,"pageInfo":{"hasNextPage":false},"nodes":[{"id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":1234,"digest":"sha256:$apkSha"}]},"shaAssets":{"totalCount":1,"pageInfo":{"hasNextPage":false},"nodes":[{"id":"RA_502","name":"PureStream-v1.0.0-universal-release.apk.sha256","size":96,"digest":"sha256:$shaSha"}]}}}}}'
+            unpeeled_err="${'$'}(parse_joint_graphql_verification "${'$'}unpeeled_gql" "jq深层标签测试" "v1.0.0" "$commitSha" "100" "REL_100" "PureStream-v1.0.0-universal-release.apk" "$apkSha" "RA_501" "false" "PureStream-v1.0.0-universal-release.apk.sha256" "$shaSha" "RA_502" "false" 2>&1 || true)"
+            grep -Fq "远端标签嵌套层数超出支持范围，未能剥离至 Commit 对象" <<<"${'$'}unpeeled_err"
+
+            # 6. parse_joint_graphql_verification via jq: MUST reject empty expected_apk_node_id EVEN when digest matches!
+            empty_nid_err="${'$'}(parse_joint_graphql_verification "${'$'}ok_gql" "jq空节点ID测试" "v1.0.0" "$commitSha" "100" "REL_100" "PureStream-v1.0.0-universal-release.apk" "$apkSha" "" "false" "PureStream-v1.0.0-universal-release.apk.sha256" "$shaSha" "RA_502" "false" 2>&1 || true)"
+            grep -Fq "缺少期望的 GraphQL node_id" <<<"${'$'}empty_nid_err"
+
+            # 7. parse_joint_graphql_verification via jq: MUST reject mismatched node_id EVEN when digest matches!
+            mismatch_nid_err="${'$'}(parse_joint_graphql_verification "${'$'}ok_gql" "jq错节点ID测试" "v1.0.0" "$commitSha" "100" "REL_100" "PureStream-v1.0.0-universal-release.apk" "$apkSha" "RA_999" "false" "PureStream-v1.0.0-universal-release.apk.sha256" "$shaSha" "RA_502" "false" 2>&1 || true)"
+            grep -Fq "节点 ID 不匹配" <<<"${'$'}mismatch_nid_err"
+
+            echo "JQ_FALLBACK_ALL_OK"
+        """.trimIndent()
+
+        val res = runExec(
+            workDir = tempFolder.root,
+            command = listOf(File(jqOnlyBin, "bash").absolutePath, "-c", testDriver),
+            extraEnv = mapOf("PATH" to jqOnlyBin.absolutePath)
+        )
+        assertEquals("Expected jq fallback path tests to pass cleanly:\n${res.output}", 0, res.exitCode)
+        assertTrue("Expected JQ_FALLBACK_ALL_OK marker:\n${res.output}", res.output.contains("JQ_FALLBACK_ALL_OK"))
     }
 }
