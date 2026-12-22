@@ -26,10 +26,13 @@ import io.github.kasuganobot.stream.core.platform.QrPollStatus
 import io.github.kasuganobot.stream.core.platform.RoomUnavailableException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -56,6 +59,7 @@ class BilibiliExtractor(
 
     internal var correspondPublicKeyBase64: String = BilibiliSigner.BILIBILI_CORRESPOND_PUBLIC_KEY_B64
     internal var sendDanmakuUrl: String = URL_SEND_DANMAKU
+    internal var optionalFallbackTimeoutMs: Long = OPTIONAL_FALLBACK_TIMEOUT_MS
 
     private val sessionMaintainer = BilibiliSessionMaintainer(
         authStore = authStore,
@@ -292,12 +296,19 @@ class BilibiliExtractor(
         }
 
         // Graceful fallback to room/v3/area/getRoomList
-        try {
+        if (primaryValidEmpty) {
+            withTimeoutOrNull(optionalFallbackTimeoutMs) {
+                try {
+                    fetchAreaRoomListFallback(parentId = "0", areaId = "0", page = safePage)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    currentCoroutineContext().ensureActive()
+                    emptyList()
+                }
+            } ?: emptyList()
+        } else {
             fetchAreaRoomListFallback(parentId = "0", areaId = "0", page = safePage)
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (fallbackErr: Throwable) {
-            if (primaryValidEmpty) emptyList() else throw fallbackErr
         }
     }
 
@@ -1527,6 +1538,7 @@ class BilibiliExtractor(
 
         private const val BUVID_CACHE_TTL_MS = 30 * 60 * 1000L
         private const val CATEGORY_CACHE_TTL_MS = 30 * 60 * 1000L
+        internal const val OPTIONAL_FALLBACK_TIMEOUT_MS = 1_500L
         private const val STATUS_BATCH_CHUNK_SIZE = 50
         private const val MAX_ID_CACHE_ENTRIES = 256
         private const val MAX_API_JSON_BYTES = 2 * 1024 * 1024

@@ -15,9 +15,15 @@ import io.github.kasuganobot.stream.platform.kick.KickExtractor
 import io.github.kasuganobot.stream.platform.kuaishou.KuaishouExtractor
 import io.github.kasuganobot.stream.platform.twitch.TwitchExtractor
 import java.io.IOException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -988,5 +994,150 @@ class LivePlatformRegistryTest {
             }
             assertTrue("Expected IOException when Douyin direct-ID query skips page 2 and Bilibili fails, got $dyErr", dyErr is IOException)
             assertEquals("Douyin direct-ID page 2 must make 0 HTTP requests", 0, douyinHits.get())
+        }
+
+    @Test
+    fun `getAggregatedPopularRooms preserves valid empty primary page when Kick Bilibili or Douyin optional fallback hangs past 6s budget`() =
+        runBlocking {
+            fun hangUntilCanceledOr10s(chain: Interceptor.Chain, canceledFlag: AtomicBoolean): Response {
+                val deadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+                while (!chain.call().isCanceled() && System.nanoTime() < deadlineNs) {
+                    Thread.sleep(20L)
+                }
+                if (chain.call().isCanceled()) {
+                    canceledFlag.set(true)
+                    throw IOException("Canceled")
+                }
+                return Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body("{}".toResponseBody("application/json; charset=utf-8".toMediaType()))
+                    .build()
+            }
+
+            fun okJson(chain: Interceptor.Chain, body: String): Response =
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(body.toResponseBody("application/json; charset=utf-8".toMediaType()))
+                    .build()
+
+            val kickFallbackCanceled = AtomicBoolean(false)
+            val biliFallbackCanceled = AtomicBoolean(false)
+            val douyinFallbackCanceled = AtomicBoolean(false)
+
+            // 1) Real KickExtractor: primary returns valid empty [], optional fallback hangs 10s
+            val realKick = KickExtractor(
+                httpClient = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val req = chain.request()
+                        when {
+                            req.url.host == "web.kick.com" && req.url.encodedPath == "/api/v1/livestreams" ->
+                                okJson(chain, """{"data":{"livestreams":[]}}""")
+                            req.url.encodedPath == "/stream/livestreams/all" ->
+                                hangUntilCanceledOr10s(chain, kickFallbackCanceled)
+                            else -> error("Unexpected Kick URL: ${req.url}")
+                        }
+                    })
+                    .build()
+            )
+
+            // 2) Real BilibiliExtractor: primary getListByArea returns valid empty list=[], optional getRoomList hangs 10s
+            val emptyAuthStore = object : PlatformAuthStore {
+                override val cookiesFlow: StateFlow<Map<Platform, String>> = MutableStateFlow(emptyMap())
+                override fun getCookie(platform: Platform): String = ""
+                override suspend fun setCookie(platform: Platform, cookie: String) {}
+                override suspend fun clearCookie(platform: Platform) {}
+            }
+            val realBilibili = BilibiliExtractor(
+                authStore = emptyAuthStore,
+                httpClient = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val url = chain.request().url.toString()
+                        when {
+                            url.contains("/x/web-interface/nav") -> okJson(
+                                chain,
+                                """{"code":0,"data":{"wbi_img":{"img_url":"https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png","sub_url":"https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"}}}"""
+                            )
+                            url.contains("/x/frontend/finger/spi") -> okJson(
+                                chain,
+                                """{"code":0,"data":{"b_3":"test_b3","b_4":"test_b4"}}"""
+                            )
+                            url.contains("getListByArea") -> okJson(
+                                chain,
+                                """{"code":0,"data":{"list":[]}}"""
+                            )
+                            url.contains("getRoomList") -> hangUntilCanceledOr10s(chain, biliFallbackCanceled)
+                            else -> error("Unexpected Bilibili URL: $url")
+                        }
+                    })
+                    .build()
+            )
+
+            // 3) Real DouyinExtractor: primary partition rooms returns valid empty data.data=[], optional /webcast/feed/ hangs 10s
+            val realDouyin = DouyinExtractor(
+                httpClient = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val url = chain.request().url.toString()
+                        when {
+                            chain.request().url.host == "ttwid.bytedance.com" ->
+                                Response.Builder()
+                                    .request(chain.request())
+                                    .protocol(Protocol.HTTP_1_1)
+                                    .code(200)
+                                    .message("OK")
+                                    .header("Set-Cookie", "ttwid=test_ttwid_12345; Path=/")
+                                    .body("""{"status_code":0}""".toResponseBody("application/json; charset=utf-8".toMediaType()))
+                                    .build()
+                            url.contains("/webcast/web/partition/detail/room/v2/") -> okJson(
+                                chain,
+                                """{"status_code":0,"data":{"status_code":0,"data":[]}}"""
+                            )
+                            url.contains("/webcast/feed/") -> hangUntilCanceledOr10s(chain, douyinFallbackCanceled)
+                            else -> error("Unexpected Douyin URL: $url")
+                        }
+                    })
+                    .build()
+            )
+
+            // Run all 3 registries in parallel with their real default 1_500ms optional fallback timeout
+            // (wall-clock ~1.5s total, well below the 6_000ms CROSS_PLATFORM_QUERY_TIMEOUT_MS budget!)
+            val failingPeer = FakePlatformExtractor(
+                platform = Platform.HUYA,
+                onGetPopularRooms = { Result.failure(IOException("Peer platform offline")) }
+            )
+
+            val startNs = System.nanoTime()
+            val results = coroutineScope {
+                listOf(
+                    async(Dispatchers.IO) { LivePlatformRegistry(listOf(realKick, failingPeer)).getAggregatedPopularRooms(1) },
+                    async(Dispatchers.IO) { LivePlatformRegistry(listOf(realBilibili, failingPeer)).getAggregatedPopularRooms(1) },
+                    async(Dispatchers.IO) { LivePlatformRegistry(listOf(realDouyin, failingPeer)).getAggregatedPopularRooms(1) }
+                ).awaitAll()
+            }
+            val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs)
+
+            assertTrue(
+                "All 3 valid-empty primary extractors with hanging optional fallbacks must finish well under 6s (took ${elapsedMs}ms)",
+                elapsedMs < 4_500L
+            )
+            assertTrue("Kick valid empty primary must succeed as emptyList()", results[0].isEmpty())
+            assertTrue("Bilibili valid empty primary must succeed as emptyList()", results[1].isEmpty())
+            assertTrue("Douyin valid empty primary must succeed as emptyList()", results[2].isEmpty())
+
+            // Allow brief moment for interceptor threads to observe cancellation
+            val waitDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(1)
+            while ((!kickFallbackCanceled.get() || !biliFallbackCanceled.get() || !douyinFallbackCanceled.get()) &&
+                System.nanoTime() < waitDeadline
+            ) {
+                delay(20L)
+            }
+            assertTrue("Kick optional fallback call should be canceled on short timeout", kickFallbackCanceled.get())
+            assertTrue("Bilibili optional fallback call should be canceled on short timeout", biliFallbackCanceled.get())
+            assertTrue("Douyin optional fallback call should be canceled on short timeout", douyinFallbackCanceled.get())
         }
 }

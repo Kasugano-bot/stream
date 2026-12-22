@@ -21,11 +21,15 @@ import io.github.kasuganobot.stream.platform.twitch.TwitchExtractor
 import io.github.kasuganobot.stream.player.FlvDemuxer
 import io.github.kasuganobot.stream.player.SeamlessFlvRenewalDataSource
 import io.github.kasuganobot.stream.ui.screens.isPlatformReadyForDanmakuSend
+import java.io.BufferedInputStream
 import java.io.EOFException
 import java.io.IOException
 import java.net.ConnectException
+import java.net.InetAddress
+import java.net.ServerSocket
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -272,16 +276,21 @@ class DanmakuSendProtocolTest {
             r.writeInt(0, 0)
             r.writeString(1, "")
         }
-        val rspPacket = HuyaTarsCodec.encodeTup3Request(
-            servantName = "liveui",
-            funcName = "sendMessage",
-            attributes = mapOf("tRsp" to rspStruct),
-            requestId = 1
-        )
         val client = OkHttpClient.Builder()
             .addInterceptor(Interceptor { chain ->
+                val req = chain.request()
+                assertTrue("Huya HTTP send body must be one-shot", req.body?.isOneShot() == true)
+                val reqBuf = Buffer()
+                req.body?.writeTo(reqBuf)
+                val decodedReq = HuyaTarsCodec.decodeTupPacket(reqBuf.readByteArray())
+                val rspPacket = HuyaTarsCodec.encodeTup3Request(
+                    servantName = "liveui",
+                    funcName = "sendMessage",
+                    attributes = mapOf("tRsp" to rspStruct),
+                    requestId = decodedReq.requestId
+                )
                 Response.Builder()
-                    .request(chain.request())
+                    .request(req)
                     .protocol(Protocol.HTTP_1_1)
                     .code(200)
                     .message("OK")
@@ -1082,12 +1091,17 @@ class DanmakuSendProtocolTest {
                 r.writeInt(0, 0)
                 r.writeString(1, "")
             }
-            val okRspPacket = HuyaTarsCodec.encodeTup3Request(
-                servantName = "liveui",
-                funcName = "sendMessage",
-                attributes = mapOf("tRsp" to okRspStruct),
-                requestId = 1
-            )
+            fun buildMatchedOkRsp(req: Request): ByteArray {
+                val buf = Buffer()
+                req.body?.writeTo(buf)
+                val reqId = HuyaTarsCodec.decodeTupPacket(buf.readByteArray()).requestId
+                return HuyaTarsCodec.encodeTup3Request(
+                    servantName = "liveui",
+                    funcName = "sendMessage",
+                    attributes = mapOf("tRsp" to okRspStruct),
+                    requestId = reqId
+                )
+            }
 
             // 1) Post-send failures on endpoint 1 (SocketTimeoutException, EOFException, corrupt response decode)
             //    must return DeliveryUncertain and MUST NOT send any request to backup endpoint 2!
@@ -1118,7 +1132,7 @@ class DanmakuSendProtocolTest {
                                 .protocol(Protocol.HTTP_1_1)
                                 .code(200)
                                 .message("OK")
-                                .body(okRspPacket.toResponseBody("application/octet-stream".toMediaType()))
+                                .body(buildMatchedOkRsp(req).toResponseBody("application/octet-stream".toMediaType()))
                                 .build()
                         }
                     })
@@ -1154,7 +1168,7 @@ class DanmakuSendProtocolTest {
                                 .protocol(Protocol.HTTP_1_1)
                                 .code(200)
                                 .message("OK")
-                                .body(okRspPacket.toResponseBody("application/octet-stream".toMediaType()))
+                                .body(buildMatchedOkRsp(req).toResponseBody("application/octet-stream".toMediaType()))
                                 .build()
                         }
                     })
@@ -1166,6 +1180,190 @@ class DanmakuSendProtocolTest {
                 assertEquals(1, primaryHits.get())
                 assertEquals(1, backupHits.get())
             }
+        }
+
+    @Test
+    fun huyaHttpSendNeverReplaysOn503RetryAfterZeroOr307RedirectAndRejectsTruncatedOrMismatchedAck() =
+        runBlocking {
+            val authStore = FakeAuthStore(
+                mapOf(Platform.HUYA to "yyuid=88888; guid=0123456789abcdef; udb_biztoken=valid_tok")
+            )
+            val readyAuth = HuyaDanmakuClient.prepareSendMessageAuth("防重放严格确认测试", authStore)
+                as HuyaDanmakuClient.PreparedSendMessageAuth.Ready
+
+            // Real OkHttpClient with redirects & retries enabled by default so RetryAndFollowUpInterceptor
+            // is genuinely exercised over a local loopback HTTP/1.1 ServerSocket!
+            val baseClient = OkHttpClient.Builder()
+                .followRedirects(true)
+                .followSslRedirects(true)
+                .retryOnConnectionFailure(true)
+                .build()
+
+            fun runAgainstLoopbackServer(
+                responseProvider: (port: Int) -> Pair<String, ByteArray>
+            ): Pair<DanmakuSendResult, Int> {
+                val requestHits = AtomicInteger(0)
+                ServerSocket(0, 16, InetAddress.getByName("127.0.0.1")).use { server ->
+                    val port = server.localPort
+                    val serverThread = Thread {
+                        try {
+                            while (!server.isClosed) {
+                                val socket = server.accept()
+                                socket.use { s ->
+                                    s.soTimeout = 3_000
+                                    val input = BufferedInputStream(s.getInputStream())
+                                    val headerBytes = ArrayList<Byte>(256)
+                                    var contentLength = 0
+                                    // Read HTTP headers up to \r\n\r\n
+                                    while (true) {
+                                        val b = input.read()
+                                        if (b < 0) break
+                                        headerBytes.add(b.toByte())
+                                        val n = headerBytes.size
+                                        if (n >= 4 &&
+                                            headerBytes[n - 4] == '\r'.code.toByte() &&
+                                            headerBytes[n - 3] == '\n'.code.toByte() &&
+                                            headerBytes[n - 2] == '\r'.code.toByte() &&
+                                            headerBytes[n - 1] == '\n'.code.toByte()
+                                        ) {
+                                            break
+                                        }
+                                    }
+                                    val headerText = String(headerBytes.toByteArray(), StandardCharsets.US_ASCII)
+                                    for (line in headerText.lineSequence()) {
+                                        if (line.startsWith("Content-Length:", ignoreCase = true)) {
+                                            contentLength = line.substringAfter(':').trim().toIntOrNull() ?: 0
+                                        }
+                                    }
+                                    var remaining = contentLength
+                                    val drainBuf = ByteArray(1024)
+                                    while (remaining > 0) {
+                                        val read = input.read(drainBuf, 0, minOf(drainBuf.size, remaining))
+                                        if (read < 0) break
+                                        remaining -= read
+                                    }
+                                    requestHits.incrementAndGet()
+                                    val (statusAndHeaders, body) = responseProvider(port)
+                                    val out = s.getOutputStream()
+                                    val head = "$statusAndHeaders\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n"
+                                    out.write(head.toByteArray(StandardCharsets.US_ASCII))
+                                    if (body.isNotEmpty()) out.write(body)
+                                    out.flush()
+                                }
+                            }
+                        } catch (_: IOException) {
+                            // Server socket closed after test case
+                        }
+                    }.apply { isDaemon = true; start() }
+
+                    val result = runBlocking {
+                        HuyaDanmakuClient.executeHttpSendMessage(
+                            httpClient = baseClient,
+                            auth = readyAuth,
+                            lChannelId = 23456789L,
+                            lSubChannelId = 23456789L,
+                            requestId = 1234,
+                            authStore = authStore,
+                            endpoints = listOf(
+                                "http://127.0.0.1:$port/primary",
+                                "http://127.0.0.1:$port/backup"
+                            )
+                        )
+                    }
+                    server.close()
+                    serverThread.join(1_500L)
+                    return result to requestHits.get()
+                }
+            }
+
+            // Repro A1: HTTP 503 with Retry-After: 0 -> OkHttp MUST send ONLY 1 request (one-shot body prevents replay)
+            val (res503, hits503) = runAgainstLoopbackServer {
+                "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0" to ByteArray(0)
+            }
+            assertEquals("503 Retry-After: 0 must NEVER replay POST", 1, hits503)
+            assertTrue("Expected DeliveryUncertain on 503 Retry-After: 0, got $res503", res503 is DanmakuSendResult.DeliveryUncertain)
+
+            // Repro A2: HTTP 307 Temporary Redirect & 308 Permanent Redirect -> MUST send ONLY 1 request (redirects disabled)
+            for (redirectStatus in listOf("307 Temporary Redirect", "308 Permanent Redirect")) {
+                val (resRedirect, hitsRedirect) = runAgainstLoopbackServer { port ->
+                    "HTTP/1.1 $redirectStatus\r\nLocation: http://127.0.0.1:$port/redirected" to ByteArray(0)
+                }
+                assertEquals("$redirectStatus must NEVER follow redirect and replay POST", 1, hitsRedirect)
+                assertTrue("Expected DeliveryUncertain on $redirectStatus, got $resRedirect", resRedirect is DanmakuSendResult.DeliveryUncertain)
+            }
+
+            // Repro B1: HTTP 200 with ONLY 4-byte TUP length header (declaredSize=4 and declaredSize=32 truncated)
+            for (truncatedHeader in listOf(
+                byteArrayOf(0x00, 0x00, 0x00, 0x04),
+                byteArrayOf(0x00, 0x00, 0x00, 0x20)
+            )) {
+                val (resTrunc, hitsTrunc) = runAgainstLoopbackServer {
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream" to truncatedHeader
+                }
+                assertEquals(1, hitsTrunc)
+                assertTrue(
+                    "4-byte TUP header only must return DeliveryUncertain (NEVER Success), got $resTrunc",
+                    resTrunc is DanmakuSendResult.DeliveryUncertain
+                )
+            }
+
+            // Repro B2: HTTP 200 with valid tRsp(status=0) BUT wrong requestId (9999 != 1234) -> DeliveryUncertain!
+            val validTRsp = HuyaTarsCodec.buildStructPayload(0) { r ->
+                r.writeInt(0, 0)
+                r.writeString(1, "")
+            }
+            val wrongReqIdPacket = HuyaTarsCodec.encodeTup3Request(
+                servantName = "liveui",
+                funcName = "sendMessage",
+                attributes = mapOf("tRsp" to validTRsp),
+                requestId = 9999
+            )
+            val (resWrongId, hitsWrongId) = runAgainstLoopbackServer {
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream" to wrongReqIdPacket
+            }
+            assertEquals(1, hitsWrongId)
+            assertTrue("Wrong requestId must return DeliveryUncertain, got $resWrongId", resWrongId is DanmakuSendResult.DeliveryUncertain)
+
+            // Repro B3: HTTP 200 with matching requestId=1234 BUT missing tRsp attribute -> DeliveryUncertain!
+            val missingTRspPacket = HuyaTarsCodec.encodeTup3Request(
+                servantName = "liveui",
+                funcName = "sendMessage",
+                attributes = emptyMap(),
+                requestId = 1234
+            )
+            val (resMissingTRsp, hitsMissingTRsp) = runAgainstLoopbackServer {
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream" to missingTRspPacket
+            }
+            assertEquals(1, hitsMissingTRsp)
+            assertTrue("Missing tRsp must return DeliveryUncertain, got $resMissingTRsp", resMissingTRsp is DanmakuSendResult.DeliveryUncertain)
+
+            // Repro B4: HTTP 200 with matching requestId=1234 BUT empty or truncated tRsp payload -> DeliveryUncertain!
+            for (badTRsp in listOf(ByteArray(0), byteArrayOf(0x0A, 0x0C))) {
+                val badTRspPacket = HuyaTarsCodec.encodeTup3Request(
+                    servantName = "liveui",
+                    funcName = "sendMessage",
+                    attributes = mapOf("tRsp" to badTRsp),
+                    requestId = 1234
+                )
+                val (resBadTRsp, hitsBadTRsp) = runAgainstLoopbackServer {
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream" to badTRspPacket
+                }
+                assertEquals(1, hitsBadTRsp)
+                assertTrue("Empty/truncated tRsp must return DeliveryUncertain, got $resBadTRsp", resBadTRsp is DanmakuSendResult.DeliveryUncertain)
+            }
+
+            // Control: HTTP 200 with matching requestId=1234 and valid tRsp(status=0) -> Success!
+            val validMatchedPacket = HuyaTarsCodec.encodeTup3Request(
+                servantName = "liveui",
+                funcName = "sendMessage",
+                attributes = mapOf("tRsp" to validTRsp),
+                requestId = 1234
+            )
+            val (resOk, hitsOk) = runAgainstLoopbackServer {
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream" to validMatchedPacket
+            }
+            assertEquals(1, hitsOk)
+            assertTrue("Matched valid ACK must return Success, got $resOk", resOk is DanmakuSendResult.Success)
         }
 
     @Test

@@ -674,88 +674,97 @@ class TwitchExtractor(
         return root to root.objectField("data")?.objectField("games")
     }
 
+    private data class StreamPageFetchResult(
+        val rooms: List<LiveRoom>,
+        val pageLogins: Set<String>,
+        val nextCursor: String?,
+        val committedGeneration: Long?
+    )
+
     private suspend fun fetchPaginatedStreams(
         targetPage: Int,
         cursorCacheKeySlug: String?,
         fetchConnection: suspend (afterCursor: String?) -> StreamConnectionResponse
     ): List<LiveRoom> {
-        // Check cached cursor for targetPage (page 1 always uses null)
-        if (targetPage > 1) {
-            val cachedState = synchronized(cacheLock) {
-                cursorCacheFor(cursorCacheKeySlug).lookupCursor(targetPage)
+        val context = synchronized(cacheLock) {
+            cursorCacheFor(cursorCacheKeySlug).acquirePageFetchContext(targetPage)
+        }
+        return when (context) {
+            is PageFetchContext.ReachedEnd,
+            is PageFetchContext.Unreachable -> emptyList()
+            is PageFetchContext.FirstPage -> {
+                executeStreamPageFetch(
+                    page = 1,
+                    token = context.token,
+                    afterCursor = null,
+                    previousPageLogins = emptySet(),
+                    cursorCacheKeySlug = cursorCacheKeySlug,
+                    fetchConnection = fetchConnection
+                ).rooms
             }
-            when (cachedState) {
-                is CursorLookup.ReachedEnd -> return emptyList()
-                is CursorLookup.Found -> {
-                    return executeStreamPageFetch(
-                        page = targetPage,
-                        afterCursor = cachedState.cursor,
+            is PageFetchContext.CachedPage -> {
+                executeStreamPageFetch(
+                    page = targetPage,
+                    token = context.token,
+                    afterCursor = context.afterCursor,
+                    previousPageLogins = context.previousPageLogins,
+                    cursorCacheKeySlug = cursorCacheKeySlug,
+                    fetchConnection = fetchConnection
+                ).rooms
+            }
+            is PageFetchContext.ColdWalk -> {
+                var walkGeneration = context.generation
+                var curPage = context.startWalkPage
+                var curAfterCursor = context.startAfterCursor
+                var curPrevLogins = context.startPreviousLogins
+                var curToken = context.startToken
+
+                while (curPage < targetPage) {
+                    val stepResult = executeStreamPageFetch(
+                        page = curPage,
+                        token = curToken,
+                        afterCursor = curAfterCursor,
+                        previousPageLogins = curPrevLogins,
                         cursorCacheKeySlug = cursorCacheKeySlug,
                         fetchConnection = fetchConnection
                     )
-                }
-                is CursorLookup.Missing -> {
-                    // Cold random-page jump: walk forward from highest cached predecessor (bounded)
-                    val startWalkPage = synchronized(cacheLock) {
-                        cursorCacheFor(cursorCacheKeySlug).highestKnownPageBelow(targetPage)
+                    if (curPage == 1 && stepResult.committedGeneration != null) {
+                        walkGeneration = stepResult.committedGeneration
                     }
-                    if (targetPage - startWalkPage <= MAX_COLD_PAGE_WALK) {
-                        for (walkPage in startWalkPage until targetPage) {
-                            val walkCursor = if (walkPage == 1) {
-                                null
-                            } else {
-                                val st = synchronized(cacheLock) {
-                                    cursorCacheFor(cursorCacheKeySlug).lookupCursor(walkPage)
-                                }
-                                when (st) {
-                                    is CursorLookup.Found -> st.cursor
-                                    else -> return emptyList()
-                                }
-                            }
-                            val walkedRooms = executeStreamPageFetch(
-                                page = walkPage,
-                                afterCursor = walkCursor,
-                                cursorCacheKeySlug = cursorCacheKeySlug,
-                                fetchConnection = fetchConnection
-                            )
-                            if (walkedRooms.isEmpty()) return emptyList()
-                        }
-                        val resolvedAfter = synchronized(cacheLock) {
-                            cursorCacheFor(cursorCacheKeySlug).lookupCursor(targetPage)
-                        }
-                        return when (resolvedAfter) {
-                            is CursorLookup.Found -> executeStreamPageFetch(
-                                page = targetPage,
-                                afterCursor = resolvedAfter.cursor,
-                                cursorCacheKeySlug = cursorCacheKeySlug,
-                                fetchConnection = fetchConnection
-                            )
-                            else -> emptyList()
-                        }
-                    } else {
+                    if (stepResult.rooms.isEmpty() || stepResult.nextCursor == null) {
                         return emptyList()
                     }
+                    curPage++
+                    curAfterCursor = stepResult.nextCursor
+                    curPrevLogins = stepResult.pageLogins
+                    curToken = synchronized(cacheLock) {
+                        cursorCacheFor(cursorCacheKeySlug).acquireWalkStepToken(
+                            page = curPage,
+                            expectedGeneration = walkGeneration
+                        )
+                    }
                 }
+
+                executeStreamPageFetch(
+                    page = targetPage,
+                    token = curToken,
+                    afterCursor = curAfterCursor,
+                    previousPageLogins = curPrevLogins,
+                    cursorCacheKeySlug = cursorCacheKeySlug,
+                    fetchConnection = fetchConnection
+                ).rooms
             }
         }
-
-        return executeStreamPageFetch(
-            page = 1,
-            afterCursor = null,
-            cursorCacheKeySlug = cursorCacheKeySlug,
-            fetchConnection = fetchConnection
-        )
     }
 
     private suspend fun executeStreamPageFetch(
         page: Int,
+        token: PageFetchToken,
         afterCursor: String?,
+        previousPageLogins: Set<String>,
         cursorCacheKeySlug: String?,
         fetchConnection: suspend (afterCursor: String?) -> StreamConnectionResponse
-    ): List<LiveRoom> {
-        val fetchToken = synchronized(cacheLock) {
-            cursorCacheFor(cursorCacheKeySlug).beginPageFetch(page)
-        }
+    ): StreamPageFetchResult {
         val response = fetchConnection(afterCursor)
         val streamsConn = response.connection
         if (streamsConn == null) {
@@ -764,7 +773,12 @@ class TwitchExtractor(
                 targetPathPrefixes = response.targetPathPrefixes,
                 hasUsableResults = false
             )
-            return emptyList()
+            return StreamPageFetchResult(
+                rooms = emptyList(),
+                pageLogins = emptySet(),
+                nextCursor = null,
+                committedGeneration = null
+            )
         }
         val edges = streamsConn.arrayField("edges")
         if (edges == null) {
@@ -778,14 +792,6 @@ class TwitchExtractor(
         val pageInfoObj = streamsConn.objectField("pageInfo")
         val explicitHasNextPage: Boolean? = (pageInfoObj?.get("hasNextPage") as? JsonPrimitive)?.booleanOrNull
         val hasNextPage = explicitHasNextPage == true
-
-        val previousPageLogins: Set<String> = if (page > 1) {
-            synchronized(cacheLock) {
-                cursorCacheFor(cursorCacheKeySlug).loginsOnPage(page - 1)
-            }
-        } else {
-            emptySet()
-        }
 
         val currentPageLogins = LinkedHashSet<String>(edges.size)
         val rooms = ArrayList<LiveRoom>(edges.size)
@@ -811,19 +817,25 @@ class TwitchExtractor(
         )
         val reachedExplicitEnd = explicitHasNextPage == false &&
             !hasGraphQlErrorAt(response.root, response.pageInfoPaths)
+        val nextCursor = if (hasNextPage && lastCursor.isNotEmpty()) lastCursor else null
 
-        synchronized(cacheLock) {
+        val committedGen = synchronized(cacheLock) {
             val tracker = cursorCacheFor(cursorCacheKeySlug)
             tracker.recordPageResult(
                 page = page,
-                token = fetchToken,
+                token = token,
                 logins = currentPageLogins,
-                nextCursor = if (hasNextPage && lastCursor.isNotEmpty()) lastCursor else null,
+                nextCursor = nextCursor,
                 reachedExplicitEnd = reachedExplicitEnd
             )
         }
 
-        return rooms
+        return StreamPageFetchResult(
+            rooms = rooms,
+            pageLogins = currentPageLogins,
+            nextCursor = nextCursor,
+            committedGeneration = committedGen
+        )
     }
 
     private fun cursorCacheFor(slug: String?): BoundedPageCursorCache {
@@ -1338,12 +1350,32 @@ class TwitchExtractor(
 
     private data class PageFetchToken(
         val generation: Long,
+        val page: Int,
         val requestSeq: Long
     )
 
+    private sealed interface PageFetchContext {
+        data class FirstPage(val token: PageFetchToken) : PageFetchContext
+        data class CachedPage(
+            val afterCursor: String,
+            val previousPageLogins: Set<String>,
+            val token: PageFetchToken
+        ) : PageFetchContext
+        data class ColdWalk(
+            val generation: Long,
+            val startWalkPage: Int,
+            val startAfterCursor: String?,
+            val startPreviousLogins: Set<String>,
+            val startToken: PageFetchToken
+        ) : PageFetchContext
+        data object ReachedEnd : PageFetchContext
+        data object Unreachable : PageFetchContext
+    }
+
     private class BoundedPageCursorCache(private val maxPages: Int) {
-        private var refreshGeneration: Long = 0L
+        private var committedGeneration: Long = 0L
         private var nextRequestSeq: Long = 0L
+        private var latestPage1Seq: Long = 0L
         private val latestPageRequestSeq = object : LinkedHashMap<Int, Long>(16, 0.75f, true) {
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, Long>?): Boolean =
                 size > maxPages * 2
@@ -1357,14 +1389,85 @@ class TwitchExtractor(
                 size > maxPages
         }
 
-        fun beginPageFetch(page: Int): PageFetchToken {
-            if (page == 1) {
-                refreshGeneration++
-                latestPageRequestSeq.clear()
+        fun acquirePageFetchContext(targetPage: Int): PageFetchContext {
+            if (targetPage <= 1) {
+                val seq = ++nextRequestSeq
+                latestPage1Seq = seq
+                return PageFetchContext.FirstPage(
+                    token = PageFetchToken(
+                        generation = committedGeneration,
+                        page = 1,
+                        requestSeq = seq
+                    )
+                )
+            }
+            if (isAtOrPastEnd(targetPage)) {
+                return PageFetchContext.ReachedEnd
+            }
+            return when (val lookup = lookupCursor(targetPage)) {
+                is CursorLookup.ReachedEnd -> PageFetchContext.ReachedEnd
+                is CursorLookup.Found -> {
+                    val seq = ++nextRequestSeq
+                    latestPageRequestSeq[targetPage] = seq
+                    PageFetchContext.CachedPage(
+                        afterCursor = lookup.cursor,
+                        previousPageLogins = loginsOnPage(targetPage - 1),
+                        token = PageFetchToken(
+                            generation = committedGeneration,
+                            page = targetPage,
+                            requestSeq = seq
+                        )
+                    )
+                }
+                is CursorLookup.Missing -> {
+                    val startWalkPage = highestKnownPageBelow(targetPage)
+                    if (targetPage - startWalkPage > MAX_COLD_PAGE_WALK) {
+                        return PageFetchContext.Unreachable
+                    }
+                    val startCursor = if (startWalkPage == 1) {
+                        null
+                    } else {
+                        when (val st = lookupCursor(startWalkPage)) {
+                            is CursorLookup.Found -> st.cursor
+                            else -> return PageFetchContext.ReachedEnd
+                        }
+                    }
+                    val seq = ++nextRequestSeq
+                    if (startWalkPage == 1) {
+                        latestPage1Seq = seq
+                    } else {
+                        latestPageRequestSeq[startWalkPage] = seq
+                    }
+                    PageFetchContext.ColdWalk(
+                        generation = committedGeneration,
+                        startWalkPage = startWalkPage,
+                        startAfterCursor = startCursor,
+                        startPreviousLogins = if (startWalkPage > 1) loginsOnPage(startWalkPage - 1) else emptySet(),
+                        startToken = PageFetchToken(
+                            generation = committedGeneration,
+                            page = startWalkPage,
+                            requestSeq = seq
+                        )
+                    )
+                }
+            }
+        }
+
+        fun acquireWalkStepToken(page: Int, expectedGeneration: Long): PageFetchToken {
+            if (committedGeneration != expectedGeneration) {
+                return PageFetchToken(
+                    generation = expectedGeneration,
+                    page = page,
+                    requestSeq = -1L
+                )
             }
             val seq = ++nextRequestSeq
             latestPageRequestSeq[page] = seq
-            return PageFetchToken(generation = refreshGeneration, requestSeq = seq)
+            return PageFetchToken(
+                generation = expectedGeneration,
+                page = page,
+                requestSeq = seq
+            )
         }
 
         fun lookupCursor(targetPage: Int): CursorLookup {
@@ -1395,24 +1498,36 @@ class TwitchExtractor(
             logins: Set<String>,
             nextCursor: String?,
             reachedExplicitEnd: Boolean
-        ): Boolean {
-            if (token.generation != refreshGeneration) return false
-            if (latestPageRequestSeq[page] != token.requestSeq) return false
+        ): Long? {
             if (page == 1) {
+                if (token.requestSeq != latestPage1Seq) return null
+                committedGeneration++
+                latestPageRequestSeq.clear()
                 nextCursorByTargetPage.clear()
                 loginsByPage.clear()
+                loginsByPage[1] = logins
+                when {
+                    nextCursor != null -> nextCursorByTargetPage[2] = nextCursor
+                    reachedExplicitEnd -> nextCursorByTargetPage[2] = END_SENTINEL
+                    else -> nextCursorByTargetPage.remove(2)
+                }
+                return committedGeneration
             }
+
+            if (token.generation != committedGeneration) return null
+            if (latestPageRequestSeq[page] != token.requestSeq) return null
             loginsByPage[page] = logins
             when {
                 nextCursor != null -> nextCursorByTargetPage[page + 1] = nextCursor
                 reachedExplicitEnd -> nextCursorByTargetPage[page + 1] = END_SENTINEL
                 else -> nextCursorByTargetPage.remove(page + 1)
             }
-            return true
+            return committedGeneration
         }
 
         fun clear() {
-            refreshGeneration++
+            committedGeneration++
+            latestPage1Seq = ++nextRequestSeq
             latestPageRequestSeq.clear()
             nextCursorByTargetPage.clear()
             loginsByPage.clear()
