@@ -814,4 +814,110 @@ class LivePlatformRegistryTest {
             )
             assertTrue(biliValidEmpty.getPopularRooms(2).getOrThrow().isEmpty())
         }
+
+    @Test
+    fun `getAggregatedPopularRooms fails on Kick inner data status 503 and Twitch GraphQL errors on streams edges while keeping valid leaf-error control`() =
+        runBlocking {
+            // Exact Codex Repro A: Kick top-level status=200 with inner data.status=503 & empty livestreams
+            val kickInner503 = KickExtractor(
+                httpClient = jsonHttpClient { """{"status": 200, "data": {"status": 503, "livestreams": []}}""" }
+            )
+            val kickRegistry = LivePlatformRegistry(
+                listOf(
+                    kickInner503,
+                    FakePlatformExtractor(
+                        platform = Platform.BILIBILI,
+                        onGetPopularRooms = { Result.failure(IOException("Bilibili offline")) }
+                    )
+                )
+            )
+            for (page in listOf(1, 2)) {
+                var kickErr: Throwable? = null
+                try {
+                    kickRegistry.getAggregatedPopularRooms(page = page)
+                } catch (t: Throwable) {
+                    kickErr = t
+                }
+                assertTrue(
+                    "Expected IOException on Kick inner data.status=503 (page $page), got $kickErr",
+                    kickErr is IOException
+                )
+            }
+
+            // Exact Codex Repro B: Twitch HTTP 200 with empty edges, hasNextPage=false, and errors.path=["streams","edges"]
+            val twitchEdgesError = TwitchExtractor(
+                httpClient = jsonHttpClient {
+                    """{"data": {"streams": {"edges": [], "pageInfo": {"hasNextPage": false}}}, "errors": [{"message": "backend error", "path": ["streams", "edges"]}]}"""
+                }
+            )
+            val twitchRegistry = LivePlatformRegistry(
+                listOf(
+                    twitchEdgesError,
+                    FakePlatformExtractor(
+                        platform = Platform.HUYA,
+                        onGetPopularRooms = { Result.failure(IOException("Huya offline")) }
+                    )
+                )
+            )
+            var twitchErr: Throwable? = null
+            try {
+                twitchRegistry.getAggregatedPopularRooms(page = 1)
+            } catch (t: Throwable) {
+                twitchErr = t
+            }
+            assertTrue(
+                "Expected IOException when Twitch returns GraphQL error on ['streams','edges'], got $twitchErr",
+                twitchErr is IOException
+            )
+            assertTrue(
+                "Twitch GraphQL error must NOT poison pagination cache with END_SENTINEL",
+                twitchEdgesError.supportsPopularPage(2)
+            )
+
+            // Control test: Twitch response with valid edges and an unrelated leaf-field error still succeeds normally
+            val twitchLeafError = TwitchExtractor(
+                httpClient = jsonHttpClient {
+                    """
+                    {
+                      "data": {
+                        "streams": {
+                          "pageInfo": { "hasNextPage": true },
+                          "edges": [
+                            {
+                              "cursor": "cur_ok",
+                              "node": {
+                                "id": "1",
+                                "title": "Healthy Stream",
+                                "type": "live",
+                                "viewersCount": 9100,
+                                "previewImageURL": "",
+                                "broadcaster": { "id": "77", "login": "healthy_channel", "displayName": "HealthyChannel", "profileImageURL": "" },
+                                "game": { "id": "1", "slug": "just-chatting", "name": "Just Chatting", "displayName": "Just Chatting" }
+                              }
+                            }
+                          ]
+                        }
+                      },
+                      "errors": [
+                        {
+                          "message": "preview unavailable",
+                          "path": ["streams", "edges", 0, "node", "previewImageURL"]
+                        }
+                      ]
+                    }
+                    """.trimIndent()
+                }
+            )
+            val controlRegistry = LivePlatformRegistry(
+                listOf(
+                    twitchLeafError,
+                    FakePlatformExtractor(
+                        platform = Platform.HUYA,
+                        onGetPopularRooms = { Result.failure(IOException("Huya offline")) }
+                    )
+                )
+            )
+            val rooms = controlRegistry.getAggregatedPopularRooms(page = 1)
+            assertEquals(listOf("healthy_channel"), rooms.map { it.roomId })
+        }
 }

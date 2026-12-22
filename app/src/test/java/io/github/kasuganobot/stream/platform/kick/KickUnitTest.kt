@@ -789,10 +789,93 @@ class KickUnitTest {
         }
 
     @Test
+    fun `resolvePlayableStream preserves RFC 3986 case sensitivity for variant paths and AUDIO group IDs`() =
+        runBlocking {
+            val signedMasterUrl =
+                "https://fa723fc1b171.us-west-2.playback.live-video.net/api/video/v1/us-west-2.196.channel.CASE.m3u8?token=sig"
+
+            // Exact Codex repro: /Video.m3u8 (muxed, 1 Mbps) appears FIRST; /video.m3u8 (external audio, 6 Mbps) appears SECOND
+            val caseSensitivePathMasterM3u8 = """
+                #EXTM3U
+                #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="English",DEFAULT=YES,AUTOSELECT=YES,URI="audio.m3u8"
+                #EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=1280x720,CODECS="avc1.4D401F,mp4a.40.2"
+                /Video.m3u8
+                #EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS="avc1.64002A",AUDIO="aud"
+                /video.m3u8
+            """.trimIndent()
+
+            // Case-sensitive GROUP-ID: "Aud" is muxed (no URI), while "aud" requires external audio.m3u8
+            val caseSensitiveGroupIdMasterM3u8 = """
+                #EXTM3U
+                #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="Aud",NAME="Muxed Upper",DEFAULT=YES,AUTOSELECT=YES
+                #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="External Lower",DEFAULT=YES,AUTOSELECT=YES,URI="audio.m3u8"
+                #EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS="avc1.64002A",AUDIO="aud"
+                /video.m3u8
+            """.trimIndent()
+
+            var activeMasterM3u8 = caseSensitivePathMasterM3u8
+            val mockClient = OkHttpClient.Builder()
+                .addInterceptor(Interceptor { chain ->
+                    val req = chain.request()
+                    when {
+                        req.url.encodedPath == "/api/v2/channels/casekick" -> {
+                            jsonResponse(
+                                req,
+                                """
+                                {
+                                  "id": 1001,
+                                  "slug": "casekick",
+                                  "playback_url": "$signedMasterUrl",
+                                  "livestream": { "id": 9003, "is_live": true, "session_title": "Case Sensitivity Test" }
+                                }
+                                """.trimIndent()
+                            )
+                        }
+                        req.url.host.endsWith("live-video.net") -> {
+                            Response.Builder()
+                                .request(req)
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(200)
+                                .message("OK")
+                                .body(activeMasterM3u8.toResponseBody("application/vnd.apple.mpegurl".toMediaType()))
+                                .build()
+                        }
+                        else -> jsonResponse(req, "{}", code = 404)
+                    }
+                })
+                .build()
+
+            val extractor = KickExtractor(httpClient = mockClient)
+
+            val resolved = extractor.resolvePlayableStream("casekick").getOrThrow()
+            assertEquals(
+                "https://fa723fc1b171.us-west-2.playback.live-video.net/video.m3u8",
+                resolved.url
+            )
+            assertTrue(
+                "Must match /video.m3u8 case-sensitively instead of /Video.m3u8",
+                resolved.hasExternalDemuxedAudio
+            )
+            assertTrue(resolved.candidateUrls.single().hasExternalDemuxedAudio)
+
+            activeMasterM3u8 = caseSensitiveGroupIdMasterM3u8
+            val groupResolved = extractor.resolvePlayableStream("casekick").getOrThrow()
+            assertTrue(
+                "GROUP-ID matching must preserve exact case ('aud' != 'Aud')",
+                groupResolved.hasExternalDemuxedAudio
+            )
+            assertTrue(groupResolved.candidateUrls.single().hasExternalDemuxedAudio)
+        }
+
+    @Test
     fun `getPopularRooms and searchRooms reject HTTP 200 status 503 or error envelopes even when arrays are empty`() =
         runBlocking {
             for (badBody in listOf(
                 """{"status": 503, "data": {"livestreams": [], "channels": []}}""",
+                """{"status": 200, "data": {"status": 503, "livestreams": [], "channels": []}}""",
+                """{"status": 200, "data": {"statusCode": 503, "livestreams": [], "channels": []}}""",
+                """{"status": 200, "data": {"error": "upstream_down", "livestreams": [], "channels": []}}""",
+                """{"status": 200, "data": {"livestreams": {"status": 503}, "channels": {"status": 503}}}""",
                 """{"statusCode": 503, "data": {"livestreams": [], "channels": []}}""",
                 """{"error": "service_unavailable", "data": {"livestreams": [], "channels": []}}""",
                 """{"status": {"error": true, "code": 503}, "data": {"livestreams": [], "channels": []}}"""
@@ -811,10 +894,21 @@ class KickUnitTest {
                 )
             }
 
-            // Control: HTTP 200 with status=200 and empty livestreams array on page 2 succeeds as emptyList()
+            // Inner data.status=503 on categories must also throw IOException
+            val badCatClient = OkHttpClient.Builder()
+                .addInterceptor(Interceptor { chain ->
+                    jsonResponse(chain.request(), """{"status": 200, "data": {"status": 503, "categories": []}}""", code = 200)
+                })
+                .build()
+            assertTrue(
+                "Kick getCategories() must fail on inner data.status=503",
+                KickExtractor(httpClient = badCatClient).getCategories().exceptionOrNull() is IOException
+            )
+
+            // Control: HTTP 200 with status=200 and inner data.status=200 empty livestreams array on page 2 succeeds as emptyList()
             val okClient = OkHttpClient.Builder()
                 .addInterceptor(Interceptor { chain ->
-                    jsonResponse(chain.request(), """{"status": 200, "data": {"livestreams": []}}""", code = 200)
+                    jsonResponse(chain.request(), """{"status": 200, "data": {"status": 200, "livestreams": []}}""", code = 200)
                 })
                 .build()
             val okExtractor = KickExtractor(httpClient = okClient)

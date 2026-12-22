@@ -38,7 +38,9 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.longOrNull
 import okhttp3.Call
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -259,9 +261,17 @@ class KickExtractor(
     ): List<LiveCategoryGroup> {
         val parentsElem = KickJson.parseElement(parentsRaw)
         validateKickEnvelope(parentsElem, "Kick 分类")
+        parentsElem.asObj()?.let { rootObj ->
+            rootObj.obj("data")?.let { dataObj ->
+                validateKickEnvelope(dataObj, "Kick 分类")
+                dataObj.obj("categories")?.let { validateKickEnvelope(it, "Kick 分类") }
+            }
+            rootObj.obj("categories")?.let { validateKickEnvelope(it, "Kick 分类") }
+        }
         val parentsArr = parentsElem.asArr()
             ?: parentsElem.asObj()?.arr("data")
             ?: parentsElem.asObj()?.arr("categories")
+            ?: parentsElem.asObj()?.obj("data")?.arr("categories")
             ?: JsonArray(emptyList())
 
         val parents = ArrayList<ParentCategoryMeta>(parentsArr.size)
@@ -279,9 +289,13 @@ class KickExtractor(
         val parentBySlug = parents.associateBy { it.slug }
 
         val rawSubItems = ArrayList<JsonObject>(64)
-        collectSubcategoryObjects(subPage1Raw, rawSubItems)
+        collectSubcategoryObjects(subPage1Raw, rawSubItems, validateEnvelope = true)
         if (!subPage2Raw.isNullOrBlank()) {
-            collectSubcategoryObjects(subPage2Raw, rawSubItems)
+            try {
+                collectSubcategoryObjects(subPage2Raw, rawSubItems, validateEnvelope = true)
+            } catch (_: Exception) {
+                // Optional page 2 failure does not discard valid page 1 subcategories
+            }
         }
 
         val seenSubSlugs = HashSet<String>()
@@ -342,11 +356,26 @@ class KickExtractor(
         }
     }
 
-    private fun collectSubcategoryObjects(rawJson: String, target: MutableList<JsonObject>) {
+    private fun collectSubcategoryObjects(
+        rawJson: String,
+        target: MutableList<JsonObject>,
+        validateEnvelope: Boolean = false
+    ) {
         val elem = runCatching { KickJson.parseElement(rawJson) }.getOrNull() ?: return
+        if (validateEnvelope) {
+            validateKickEnvelope(elem, "Kick 子分类")
+            elem.asObj()?.let { rootObj ->
+                rootObj.obj("data")?.let { dataObj ->
+                    validateKickEnvelope(dataObj, "Kick 子分类")
+                    dataObj.obj("subcategories")?.let { validateKickEnvelope(it, "Kick 子分类") }
+                }
+                rootObj.obj("subcategories")?.let { validateKickEnvelope(it, "Kick 子分类") }
+            }
+        }
         val arr = elem.asArr()
             ?: elem.asObj()?.arr("data")
             ?: elem.asObj()?.obj("data")?.arr("subcategories")
+            ?: elem.asObj()?.arr("subcategories")
             ?: return
         for (entry in arr) {
             entry.asObj()?.let { target.add(it) }
@@ -425,7 +454,13 @@ class KickExtractor(
         }
         val obj = element.asObj() ?: throw IOException("Kick 搜索响应格式无效")
         validateKickEnvelope(obj, "Kick 搜索")
-        val container = obj.obj("data") ?: obj
+        val dataObj = obj.obj("data")
+        if (dataObj != null) {
+            validateKickEnvelope(dataObj, "Kick 搜索")
+        }
+        val container = dataObj ?: obj
+        container.obj("livestreams")?.let { validateKickEnvelope(it, "Kick 搜索") }
+        container.obj("channels")?.let { validateKickEnvelope(it, "Kick 搜索") }
 
         val livestreamsArr = container.arr("livestreams")
         val channelsArr = container.arr("channels")
@@ -748,17 +783,14 @@ class KickExtractor(
             val selectedAudio = audioQuality?.takeIf { it.id.equals(preferredQualityId, ignoreCase = true) }
             val selectedUrl = if (selectedAudio != null) requireNotNull(renditions.audioUrl) else selectedVariant.url
 
-            val hlsMaster = HlsPlaylistParser.parse(masterPlaylist, playbackUrl) as? HlsPlaylistParser.HlsParsedPlaylist.Master
             val selectedHasExternalAudio = if (selectedAudio != null) {
                 false
             } else {
-                hlsMaster?.let { master ->
-                    val matched = master.variants.firstOrNull { variant ->
-                        variant.url.equals(selectedUrl, ignoreCase = true) ||
-                            KickJson.enforceHttpsIfRemote(variant.url).equals(selectedUrl, ignoreCase = true)
-                    }
-                    matched != null && master.hasExternalDemuxedAudioFor(matched)
-                } ?: false
+                hasExternalDemuxedAudioForSelectedVariant(
+                    masterPlaylist = masterPlaylist,
+                    baseUrl = playbackUrl,
+                    selectedUrl = selectedUrl
+                )
             }
 
             val awsIvsLine = StreamLine(
@@ -959,15 +991,17 @@ class KickExtractor(
                             if (detail.isNotEmpty()) "$context 返回错误: $detail" else "$context 返回错误"
                         )
                     }
-                    val nestedCode = (statusElem["code"] as? JsonPrimitive)?.let {
-                        it.longOrNull ?: it.content.trim().toLongOrNull()
-                    }
-                    if (nestedCode != null && nestedCode != 0L && nestedCode !in 200L..299L) {
-                        val detail = KickJson.firstNonBlank(statusElem.str("message"), obj.str("message"))
-                        throw IOException(
-                            if (detail.isNotEmpty()) "$context 返回异常状态 status.code=$nestedCode ($detail)"
-                            else "$context 返回异常状态 status.code=$nestedCode"
-                        )
+                    for (nestedKey in listOf("code", "status", "statusCode", "status_code")) {
+                        val nestedCode = (statusElem[nestedKey] as? JsonPrimitive)?.let {
+                            it.longOrNull ?: it.content.trim().toLongOrNull()
+                        } ?: continue
+                        if (nestedCode != 0L && nestedCode !in 200L..299L) {
+                            val detail = KickJson.firstNonBlank(statusElem.str("message"), obj.str("message"))
+                            throw IOException(
+                                if (detail.isNotEmpty()) "$context 返回异常状态 status.$nestedKey=$nestedCode ($detail)"
+                                else "$context 返回异常状态 status.$nestedKey=$nestedCode"
+                            )
+                        }
                     }
                 }
                 else -> Unit
@@ -991,10 +1025,18 @@ class KickExtractor(
         validateKickEnvelope(element, "Kick 直播列表")
         val arr: JsonArray = when (element) {
             is JsonArray -> element
-            is JsonObject -> element.obj("data")?.arr("livestreams")
-                ?: element.arr("data")
-                ?: element.arr("livestreams")
-                ?: throw IOException("Kick 直播列表响应缺少 livestreams/data 数组")
+            is JsonObject -> {
+                val dataObj = element.obj("data")
+                if (dataObj != null) {
+                    validateKickEnvelope(dataObj, "Kick 直播列表")
+                    dataObj.obj("livestreams")?.let { validateKickEnvelope(it, "Kick 直播列表") }
+                }
+                element.obj("livestreams")?.let { validateKickEnvelope(it, "Kick 直播列表") }
+                dataObj?.arr("livestreams")
+                    ?: element.arr("data")
+                    ?: element.arr("livestreams")
+                    ?: throw IOException("Kick 直播列表响应缺少 livestreams/data 数组")
+            }
             else -> throw IOException("Kick 直播列表响应格式无效")
         }
 
@@ -1144,6 +1186,106 @@ class KickExtractor(
 
         internal fun invalidateCachedPusherCredentials() {
             cachedPusherCredentials = null
+        }
+
+        internal fun hasExternalDemuxedAudioForSelectedVariant(
+            masterPlaylist: String,
+            baseUrl: String,
+            selectedUrl: String
+        ): Boolean {
+            val lines = masterPlaylist
+                .lineSequence()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .toList()
+            if (lines.isEmpty()) return false
+
+            val audioGroupExternalUrls = LinkedHashMap<String, MutableSet<String>>()
+            val audioGroupHasMuxed = LinkedHashMap<String, Boolean>()
+            var matchedVariantAudioGroup: String? = null
+            var matchedVariantUrl: String? = null
+            var pendingAttrs: Map<String, String>? = null
+
+            for (line in lines) {
+                when {
+                    line.startsWith("#EXT-X-MEDIA:", ignoreCase = true) -> {
+                        val mediaAttrs = HlsPlaylistParser.parseAttributeList(line.substringAfter(':'))
+                        val type = mediaAttrs["TYPE"]?.trim()
+                        val groupId = mediaAttrs["GROUP-ID"]?.trim()
+                        val rawUri = mediaAttrs["URI"]?.trim()
+                        if (type.equals("AUDIO", ignoreCase = true) && !groupId.isNullOrEmpty()) {
+                            if (!rawUri.isNullOrEmpty()) {
+                                audioGroupExternalUrls.getOrPut(groupId) { LinkedHashSet() }
+                                    .add(HlsPlaylistParser.resolveUrl(baseUrl, rawUri))
+                            } else {
+                                // RFC 8216 §4.3.4.2.1: omitting URI declares audio muxed inside variant segments.
+                                audioGroupHasMuxed[groupId] = true
+                            }
+                        }
+                    }
+                    line.startsWith("#EXT-X-STREAM-INF:", ignoreCase = true) -> {
+                        pendingAttrs = HlsPlaylistParser.parseAttributeList(line.substringAfter(':'))
+                    }
+                    !line.startsWith("#") -> {
+                        val attrs = pendingAttrs
+                        pendingAttrs = null
+                        if (attrs != null && matchedVariantUrl == null) {
+                            val resolvedVariantUrl = HlsPlaylistParser.resolveUrl(baseUrl, line)
+                            val upgradedVariantUrl = KickJson.enforceHttpsIfRemote(resolvedVariantUrl)
+                            if (urlsMatchRfc3986(resolvedVariantUrl, selectedUrl) ||
+                                urlsMatchRfc3986(upgradedVariantUrl, selectedUrl)
+                            ) {
+                                matchedVariantUrl = resolvedVariantUrl
+                                matchedVariantAudioGroup = attrs["AUDIO"]?.trim()?.takeIf { it.isNotEmpty() }
+                            }
+                        }
+                    }
+                }
+            }
+
+            val variantUrl = matchedVariantUrl ?: return false
+            val audioGroup = matchedVariantAudioGroup ?: return false
+            if (audioGroupHasMuxed[audioGroup] == true) return false
+            val externalUrls = audioGroupExternalUrls[audioGroup] ?: return false
+            return externalUrls.any { audioUrl -> !urlsMatchRfc3986(audioUrl, variantUrl) }
+        }
+
+        private fun urlsMatchRfc3986(a: String, b: String): Boolean {
+            if (a == b) return true
+            val urlA = a.toHttpUrlOrNull()
+            val urlB = b.toHttpUrlOrNull()
+            if (urlA != null && urlB != null) {
+                val schemeMatches = urlA.scheme == urlB.scheme ||
+                    ((urlA.scheme == "http" || urlA.scheme == "https") &&
+                        (urlB.scheme == "http" || urlB.scheme == "https"))
+                if (!schemeMatches) return false
+                val portMatches = urlA.port == urlB.port ||
+                    (urlA.scheme != urlB.scheme &&
+                        urlA.port == HttpUrl.defaultPort(urlA.scheme) &&
+                        urlB.port == HttpUrl.defaultPort(urlB.scheme))
+                return portMatches &&
+                    urlA.host == urlB.host &&
+                    urlA.encodedPath == urlB.encodedPath &&
+                    urlA.encodedQuery == urlB.encodedQuery &&
+                    urlA.encodedFragment == urlB.encodedFragment
+            }
+            val schemeEndA = a.indexOf("://")
+            val schemeEndB = b.indexOf("://")
+            if (schemeEndA <= 0 || schemeEndB <= 0) return false
+            val schemeA = a.substring(0, schemeEndA).lowercase(Locale.ROOT)
+            val schemeB = b.substring(0, schemeEndB).lowercase(Locale.ROOT)
+            val schemeMatches = schemeA == schemeB ||
+                ((schemeA == "http" || schemeA == "https") &&
+                    (schemeB == "http" || schemeB == "https"))
+            if (!schemeMatches) return false
+            val afterA = a.substring(schemeEndA + 3)
+            val afterB = b.substring(schemeEndB + 3)
+            val authEndA = afterA.indexOfAny(charArrayOf('/', '?', '#')).let { if (it < 0) afterA.length else it }
+            val authEndB = afterB.indexOfAny(charArrayOf('/', '?', '#')).let { if (it < 0) afterB.length else it }
+            if (!afterA.substring(0, authEndA).equals(afterB.substring(0, authEndB), ignoreCase = true)) {
+                return false
+            }
+            return afterA.substring(authEndA) == afterB.substring(authEndB)
         }
 
         internal fun buildStandardStreamHeaders(): Map<String, String> = mapOf(
