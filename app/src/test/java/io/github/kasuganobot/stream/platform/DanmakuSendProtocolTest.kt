@@ -1589,6 +1589,335 @@ class DanmakuSendProtocolTest {
         }
 
     @Test
+    fun huyaStrictTupAndTRspRejectDuplicateTagsAndDuplicateMapKeysAsDeliveryUncertain() =
+        runBlocking {
+            val authStore = FakeAuthStore(
+                mapOf(Platform.HUYA to "yyuid=88888; guid=0123456789abcdef; udb_biztoken=valid_tok")
+            )
+            val readyAuth = HuyaDanmakuClient.prepareSendMessageAuth("防重复Tag严格校验测试", authStore)
+                as HuyaDanmakuClient.PreparedSendMessageAuth.Ready
+            val baseClient = OkHttpClient.Builder().build()
+
+            fun frameTupBody(body: ByteArray): ByteArray {
+                val totalSize = body.size + 4
+                return ByteArray(totalSize).also { out ->
+                    out[0] = ((totalSize ushr 24) and 0xFF).toByte()
+                    out[1] = ((totalSize ushr 16) and 0xFF).toByte()
+                    out[2] = ((totalSize ushr 8) and 0xFF).toByte()
+                    out[3] = (totalSize and 0xFF).toByte()
+                    System.arraycopy(body, 0, out, 4, body.size)
+                }
+            }
+
+            fun runHttpAckTest(responseBody: ByteArray): Pair<DanmakuSendResult, Int> {
+                val hits = AtomicInteger(0)
+                ServerSocket(0, 16, InetAddress.getByName("127.0.0.1")).use { server ->
+                    val port = server.localPort
+                    val serverThread = Thread {
+                        try {
+                            while (!server.isClosed) {
+                                val socket = server.accept()
+                                socket.use { s ->
+                                    s.soTimeout = 3_000
+                                    val input = BufferedInputStream(s.getInputStream())
+                                    val headerBytes = ArrayList<Byte>(256)
+                                    var contentLength = 0
+                                    while (true) {
+                                        val b = input.read()
+                                        if (b < 0) break
+                                        headerBytes.add(b.toByte())
+                                        val n = headerBytes.size
+                                        if (n >= 4 &&
+                                            headerBytes[n - 4] == '\r'.code.toByte() &&
+                                            headerBytes[n - 3] == '\n'.code.toByte() &&
+                                            headerBytes[n - 2] == '\r'.code.toByte() &&
+                                            headerBytes[n - 1] == '\n'.code.toByte()
+                                        ) {
+                                            break
+                                        }
+                                    }
+                                    val headerText = String(headerBytes.toByteArray(), StandardCharsets.US_ASCII)
+                                    for (line in headerText.lineSequence()) {
+                                        if (line.startsWith("Content-Length:", ignoreCase = true)) {
+                                            contentLength = line.substringAfter(':').trim().toIntOrNull() ?: 0
+                                        }
+                                    }
+                                    var remaining = contentLength
+                                    val drainBuf = ByteArray(1024)
+                                    while (remaining > 0) {
+                                        val read = input.read(drainBuf, 0, minOf(drainBuf.size, remaining))
+                                        if (read < 0) break
+                                        remaining -= read
+                                    }
+                                    hits.incrementAndGet()
+                                    val out = s.getOutputStream()
+                                    val head =
+                                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n" +
+                                            "Content-Length: ${responseBody.size}\r\nConnection: close\r\n\r\n"
+                                    out.write(head.toByteArray(StandardCharsets.US_ASCII))
+                                    if (responseBody.isNotEmpty()) out.write(responseBody)
+                                    out.flush()
+                                }
+                            }
+                        } catch (_: IOException) {
+                            // Server closed after test case
+                        }
+                    }.apply { isDaemon = true; start() }
+
+                    val result = runBlocking {
+                        HuyaDanmakuClient.executeHttpSendMessage(
+                            httpClient = baseClient,
+                            auth = readyAuth,
+                            lChannelId = 23456789L,
+                            lSubChannelId = 23456789L,
+                            requestId = 1234,
+                            authStore = authStore,
+                            endpoints = listOf(
+                                "http://127.0.0.1:$port/primary",
+                                "http://127.0.0.1:$port/backup"
+                            )
+                        )
+                    }
+                    server.close()
+                    serverThread.join(1_500L)
+                    return result to hits.get()
+                }
+            }
+
+            val okTRsp = HuyaTarsCodec.buildStructPayload(0) { r ->
+                r.writeInt(0, 0)
+                r.writeString(1, "")
+            }
+            val failTRsp = HuyaTarsCodec.buildStructPayload(0) { r ->
+                r.writeInt(0, -1)
+                r.writeString(1, "rejected")
+            }
+            val okSBuffer = HuyaTarsCodec.buildBytes { w ->
+                w.writeBytesMap(0, mapOf("tRsp" to okTRsp))
+            }
+            val failSBuffer = HuyaTarsCodec.buildBytes { w ->
+                w.writeBytesMap(0, mapOf("tRsp" to failTRsp))
+            }
+
+            // 1. Exact Codex Round 7 Repro: RequestPacket has duplicate tag 4 (iRequestId: 999 then 1234)!
+            val duplicateReqIdPacket = frameTupBody(
+                HuyaTarsCodec.buildBytes { w ->
+                    w.writeShort(1, HuyaTarsCodec.TUP_VERSION_3)
+                    w.writeByte(2, 0)
+                    w.writeInt(3, 0)
+                    w.writeInt(4, 999)
+                    w.writeInt(4, 1234)
+                    w.writeString(5, "liveui")
+                    w.writeString(6, "sendMessage")
+                    w.writeBytes(7, okSBuffer)
+                    w.writeInt(8, 0)
+                    w.writeStringMap(9, emptyMap())
+                    w.writeStringMap(10, emptyMap())
+                }
+            )
+            val (resDupReqId, hitsDupReqId) = runHttpAckTest(duplicateReqIdPacket)
+            assertEquals("Must not replay on malformed duplicate-tag ACK", 1, hitsDupReqId)
+            assertTrue(
+                "Duplicate iRequestId (999 then 1234) must return DeliveryUncertain (NEVER Success), got $resDupReqId",
+                resDupReqId is DanmakuSendResult.DeliveryUncertain
+            )
+
+            // Also verify WebSocket decodeWupResponseFrame rejects duplicate tag 4 packet
+            val wsDupReqIdFrame = HuyaTarsCodec.buildBytes { cmd ->
+                cmd.writeInt(0, HuyaDanmakuClient.CMD_WUP_RSP)
+                cmd.writeBytes(1, duplicateReqIdPacket)
+            }
+            assertEquals(
+                "decodeWupResponseFrame must reject duplicate iRequestId in TUP packet",
+                null,
+                HuyaDanmakuClient.decodeWupResponseFrame(wsDupReqIdFrame)
+            )
+
+            // 2. Duplicate tag 7 (sBuffer) in RequestPacket: failSBuffer then okSBuffer -> DeliveryUncertain
+            val duplicateSBufferPacket = frameTupBody(
+                HuyaTarsCodec.buildBytes { w ->
+                    w.writeShort(1, HuyaTarsCodec.TUP_VERSION_3)
+                    w.writeByte(2, 0)
+                    w.writeInt(3, 0)
+                    w.writeInt(4, 1234)
+                    w.writeString(5, "liveui")
+                    w.writeString(6, "sendMessage")
+                    w.writeBytes(7, failSBuffer)
+                    w.writeBytes(7, okSBuffer)
+                    w.writeInt(8, 0)
+                    w.writeStringMap(9, emptyMap())
+                    w.writeStringMap(10, emptyMap())
+                }
+            )
+            val (resDupSBuffer, hitsDupSBuffer) = runHttpAckTest(duplicateSBufferPacket)
+            assertEquals(1, hitsDupSBuffer)
+            assertTrue(
+                "Duplicate sBuffer (tag 7) must return DeliveryUncertain, got $resDupSBuffer",
+                resDupSBuffer is DanmakuSendResult.DeliveryUncertain
+            )
+
+            // 3. Duplicate unknown tag (tag 15) in RequestPacket -> DeliveryUncertain
+            val duplicateUnknownTagPacket = frameTupBody(
+                HuyaTarsCodec.buildBytes { w ->
+                    w.writeShort(1, HuyaTarsCodec.TUP_VERSION_3)
+                    w.writeByte(2, 0)
+                    w.writeInt(3, 0)
+                    w.writeInt(4, 1234)
+                    w.writeString(5, "liveui")
+                    w.writeString(6, "sendMessage")
+                    w.writeBytes(7, okSBuffer)
+                    w.writeInt(15, 1)
+                    w.writeInt(15, 2)
+                }
+            )
+            val (resDupUnknown, _) = runHttpAckTest(duplicateUnknownTagPacket)
+            assertTrue(
+                "Duplicate unknown tag in RequestPacket must return DeliveryUncertain, got $resDupUnknown",
+                resDupUnknown is DanmakuSendResult.DeliveryUncertain
+            )
+
+            // 4. Duplicate "tRsp" key inside TUP3 sBuffer bytes map (fail then ok) -> DeliveryUncertain
+            val dupTRspKeyTup3SBuffer = HuyaTarsCodec.buildBytes { w ->
+                w.writeHead(0, HuyaTarsCodec.TYPE_MAP)
+                w.writeInt(0, 2)
+                w.writeString(0, "tRsp")
+                w.writeBytes(1, failTRsp)
+                w.writeString(0, "tRsp")
+                w.writeBytes(1, okTRsp)
+            }
+            val dupTRspKeyTup3Packet = frameTupBody(
+                HuyaTarsCodec.buildBytes { w ->
+                    w.writeShort(1, HuyaTarsCodec.TUP_VERSION_3)
+                    w.writeByte(2, 0)
+                    w.writeInt(3, 0)
+                    w.writeInt(4, 1234)
+                    w.writeString(5, "liveui")
+                    w.writeString(6, "sendMessage")
+                    w.writeBytes(7, dupTRspKeyTup3SBuffer)
+                }
+            )
+            val (resDupTup3Key, _) = runHttpAckTest(dupTRspKeyTup3Packet)
+            assertTrue(
+                "Duplicate 'tRsp' key in TUP3 sBuffer map must return DeliveryUncertain, got $resDupTup3Key",
+                resDupTup3Key is DanmakuSendResult.DeliveryUncertain
+            )
+
+            // 5. Duplicate outer key in TUP2 sBuffer map -> DeliveryUncertain
+            val dupOuterTup2SBuffer = HuyaTarsCodec.buildBytes { w ->
+                w.writeHead(0, HuyaTarsCodec.TYPE_MAP)
+                w.writeInt(0, 2)
+                w.writeString(0, "tRsp")
+                w.writeBytesMap(1, mapOf("SendMessageRsp" to failTRsp))
+                w.writeString(0, "tRsp")
+                w.writeBytesMap(1, mapOf("SendMessageRsp" to okTRsp))
+            }
+            val dupOuterTup2Packet = frameTupBody(
+                HuyaTarsCodec.buildBytes { w ->
+                    w.writeShort(1, HuyaTarsCodec.TUP_VERSION_2)
+                    w.writeByte(2, 0)
+                    w.writeInt(3, 0)
+                    w.writeInt(4, 1234)
+                    w.writeString(5, "liveui")
+                    w.writeString(6, "sendMessage")
+                    w.writeBytes(7, dupOuterTup2SBuffer)
+                }
+            )
+            val (resDupTup2Outer, _) = runHttpAckTest(dupOuterTup2Packet)
+            assertTrue(
+                "Duplicate outer 'tRsp' key in TUP2 sBuffer must return DeliveryUncertain, got $resDupTup2Outer",
+                resDupTup2Outer is DanmakuSendResult.DeliveryUncertain
+            )
+
+            // 6. Duplicate STATUS_RESULT_CODE key in status map (tag 10) -> DeliveryUncertain
+            val dupStatusMapPacket = frameTupBody(
+                HuyaTarsCodec.buildBytes { w ->
+                    w.writeShort(1, HuyaTarsCodec.TUP_VERSION_3)
+                    w.writeByte(2, 0)
+                    w.writeInt(3, 0)
+                    w.writeInt(4, 1234)
+                    w.writeString(5, "liveui")
+                    w.writeString(6, "sendMessage")
+                    w.writeBytes(7, okSBuffer)
+                    w.writeHead(10, HuyaTarsCodec.TYPE_MAP)
+                    w.writeInt(0, 2)
+                    w.writeString(0, "STATUS_RESULT_CODE")
+                    w.writeString(1, "-1")
+                    w.writeString(0, "STATUS_RESULT_CODE")
+                    w.writeString(1, "0")
+                }
+            )
+            val (resDupStatusKey, _) = runHttpAckTest(dupStatusMapPacket)
+            assertTrue(
+                "Duplicate key in RequestPacket status map must return DeliveryUncertain, got $resDupStatusKey",
+                resDupStatusKey is DanmakuSendResult.DeliveryUncertain
+            )
+
+            // 7. Duplicate iStatus (tag 0), duplicate sMsg (tag 1), duplicate unknown tag (tag 5),
+            //    and duplicate tag inside nested struct (tag 3) in SendMessageRsp (tRsp) -> all DeliveryUncertain!
+            val duplicateTRspPayloads = listOf(
+                "duplicate iStatus tag 0" to HuyaTarsCodec.buildStructPayload(0) { r ->
+                    r.writeInt(0, -1)
+                    r.writeInt(0, 0)
+                    r.writeString(1, "")
+                },
+                "duplicate sMsg tag 1" to HuyaTarsCodec.buildStructPayload(0) { r ->
+                    r.writeInt(0, 0)
+                    r.writeString(1, "first")
+                    r.writeString(1, "second")
+                },
+                "duplicate unknown tag 5" to HuyaTarsCodec.buildStructPayload(0) { r ->
+                    r.writeInt(0, 0)
+                    r.writeInt(5, 1)
+                    r.writeInt(5, 2)
+                },
+                "duplicate tag inside nested struct tag 3" to HuyaTarsCodec.buildStructPayload(0) { r ->
+                    r.writeInt(0, 0)
+                    r.writeStruct(3) { nested ->
+                        nested.writeInt(0, 1)
+                        nested.writeInt(0, 2)
+                    }
+                }
+            )
+            for ((label, badTRsp) in duplicateTRspPayloads) {
+                val pkt = HuyaTarsCodec.encodeTup3Request(
+                    servantName = "liveui",
+                    funcName = "sendMessage",
+                    attributes = mapOf("tRsp" to badTRsp),
+                    requestId = 1234
+                )
+                val (res, hits) = runHttpAckTest(pkt)
+                assertEquals(1, hits)
+                assertTrue(
+                    "tRsp with $label must return DeliveryUncertain, got $res",
+                    res is DanmakuSendResult.DeliveryUncertain
+                )
+            }
+
+            // 8. Outer WS WebSocketCommand with duplicate tag 0 or tag 1 -> decodeWupResponseFrame returns null
+            val validPacket = HuyaTarsCodec.encodeTup3Request(
+                servantName = "liveui",
+                funcName = "sendMessage",
+                attributes = mapOf("tRsp" to okTRsp),
+                requestId = 1234
+            )
+            val wsDupOuterTag = HuyaTarsCodec.buildBytes { cmd ->
+                cmd.writeInt(0, HuyaDanmakuClient.CMD_WUP_RSP)
+                cmd.writeBytes(1, duplicateReqIdPacket)
+                cmd.writeBytes(1, validPacket)
+            }
+            assertEquals(
+                "Outer WebSocketCommand with duplicate tag 1 must be rejected",
+                null,
+                HuyaDanmakuClient.decodeWupResponseFrame(wsDupOuterTag)
+            )
+
+            // 9. Control: clean unique-tag TUP3 packet with requestId=1234 and valid tRsp(iStatus=0) -> Success!
+            val (resOk, hitsOk) = runHttpAckTest(validPacket)
+            assertEquals(1, hitsOk)
+            assertTrue("Valid unique-tag TUP3 ACK must return Success, got $resOk", resOk is DanmakuSendResult.Success)
+        }
+
+    @Test
     fun douyuDanmakuSenderClosesOpenedWsSessionCleanlyWhenCancelledWhileAwaitingLoginRes() =
         runBlocking {
             val validCookie =

@@ -1622,6 +1622,114 @@ class KickUnitTest {
             assertEquals(0L, validOffline.viewerCount)
         }
 
+    @Test
+    fun `validateLivestreamObject rejects overflow negative non-numeric and non-positive livestream id strings without caching`() =
+        runBlocking {
+            val fixedClockMs = 1_800_000_000_000L
+            val channelHits = AtomicInteger(0)
+            var currentBody = """{"id": 123, "slug": "xqc", "livestream": {"id": "-9223372036854775809"}}"""
+
+            val client = OkHttpClient.Builder()
+                .addInterceptor(Interceptor { chain ->
+                    val req = chain.request()
+                    if (req.url.encodedPath.startsWith("/api/v2/channels/")) {
+                        channelHits.incrementAndGet()
+                        jsonResponse(req, currentBody, code = 200)
+                    } else {
+                        error("Unexpected URL: ${req.url}")
+                    }
+                })
+                .build()
+
+            val extractor = KickExtractor(httpClient = client, clockMs = { fixedClockMs })
+
+            // 1. Exact Codex Round 7 Repro:
+            // HTTP 200 {"id": 123, "slug": "xqc", "livestream": {"id": "-9223372036854775809"}} (no is_live)
+            // Must fail with transient IOException and MUST NOT be cached as LIVE!
+            val overflowDetail = extractor.getRoomDetail("xqc")
+            assertTrue("Negative overflow livestream.id must fail, got $overflowDetail", overflowDetail.isFailure)
+            assertTrue(
+                "Expected transient IOException, got ${overflowDetail.exceptionOrNull()}",
+                overflowDetail.exceptionOrNull() is IOException
+            )
+            assertFalse(
+                "Invalid livestream.id must not be misclassified as RoomUnavailableException",
+                overflowDetail.exceptionOrNull() is RoomUnavailableException
+            )
+            assertEquals(1, channelHits.get())
+
+            val overflowStream = extractor.resolvePlayableStream("xqc")
+            assertTrue(overflowStream.isFailure)
+            assertTrue(overflowStream.exceptionOrNull() is IOException)
+            assertEquals("Invalid livestream.id must NOT be cached across calls", 2, channelHits.get())
+
+            // Next response at the exact same clock timestamp returning livestream: null immediately yields OFFLINE
+            currentBody = """{"id": 123, "slug": "xqc", "livestream": null}"""
+            val immediateOffline = extractor.getRoomDetail("xqc").getOrThrow()
+            assertEquals(LiveStatus.OFFLINE, immediateOffline.status)
+            assertEquals(3, channelHits.get())
+
+            // Clear cache and test all invalid livestream.id string & numeric formats (all rejected, never cached)
+            val invalidIds = listOf(
+                """"-9223372036854775809"""",
+                """"0"""",
+                """0""",
+                """"-5"""",
+                """-5""",
+                """"-1"""",
+                """"+123"""",
+                """"0123"""",
+                """"not_a_number"""",
+                """"abc"""",
+                """"null"""",
+                """""""",
+                """"   """",
+                """"99999999999999999999999"""",
+                """"9223372036854775808"""",
+                """9223372036854775808""",
+                """"12.3"""",
+                """12.3""",
+                """12.0""",
+                """1e5""",
+                """true""",
+                """false"""
+            )
+            for ((idx, badIdJson) in invalidIds.withIndex()) {
+                val slug = "badid_$idx"
+                currentBody = """{"id": 123, "slug": "$slug", "livestream": {"id": $badIdJson}}"""
+                val before = channelHits.get()
+                val res = extractor.getRoomDetail(slug)
+                assertTrue("Expected failure for id=$badIdJson, got $res", res.isFailure)
+                assertTrue(
+                    "Expected IOException for id=$badIdJson, got ${res.exceptionOrNull()}",
+                    res.exceptionOrNull() is IOException
+                )
+                assertEquals("First attempt for $badIdJson must hit network", before + 1, channelHits.get())
+
+                // Immediately confirm it was NOT cached by following with livestream: null
+                currentBody = """{"id": 123, "slug": "$slug", "livestream": null}"""
+                val nextRes = extractor.getRoomDetail(slug).getOrThrow()
+                assertEquals(LiveStatus.OFFLINE, nextRes.status)
+                assertEquals("Uncached invalid id=$badIdJson must allow immediate fresh fetch", before + 2, channelHits.get())
+            }
+
+            // 2. Controls: valid positive 64-bit integer string ("123456"), number (123456), and Long.MAX_VALUE -> accepted as LIVE!
+            currentBody = """{"id": 123, "slug": "valid_str_id", "livestream": {"id": "123456"}}"""
+            val validStrRoom = extractor.getRoomDetail("valid_str_id").getOrThrow()
+            assertEquals(LiveStatus.LIVE, validStrRoom.status)
+            assertEquals("123456", validStrRoom.extraData["livestreamId"])
+
+            currentBody = """{"id": 124, "slug": "valid_num_id", "livestream": {"id": 123456}}"""
+            val validNumRoom = extractor.getRoomDetail("valid_num_id").getOrThrow()
+            assertEquals(LiveStatus.LIVE, validNumRoom.status)
+            assertEquals("123456", validNumRoom.extraData["livestreamId"])
+
+            currentBody = """{"id": 125, "slug": "valid_max_id", "livestream": {"id": "9223372036854775807"}}"""
+            val validMaxRoom = extractor.getRoomDetail("valid_max_id").getOrThrow()
+            assertEquals(LiveStatus.LIVE, validMaxRoom.status)
+            assertEquals("9223372036854775807", validMaxRoom.extraData["livestreamId"])
+        }
+
     private fun jsonResponse(
         request: Request,
         body: String,
