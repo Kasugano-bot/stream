@@ -407,7 +407,13 @@ class RealStreamUiBridge(
     init {
         // Reconcile any interrupted two-phase backup restore transaction on startup
         appScope.launch(Dispatchers.IO) {
-            val _ = runCatching { backupManager.reconcilePendingRestore() }
+            try {
+                backupManager.reconcilePendingRestore()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                AppLog.w("Backup", "Deferred startup pending backup reconciliation: ${t.message}", t)
+            }
         }
 
         // Sync initial decode mode & stall auto-refresh setting from persisted user preferences
@@ -677,7 +683,16 @@ class RealStreamUiBridge(
             didCompleteColdStartAuthInspect.set(true)
             if (Platform.loginSupportedEntries.any { !prefsRepo.cookiesFlow.value[it].isNullOrBlank() }) {
                 withContext(Dispatchers.IO) {
-                    sessionCoordinator.verifyAllPlatformSessions(force = false)
+                    try {
+                        if (backupManager.hasPendingRestore()) {
+                            backupManager.reconcilePendingRestore()
+                        }
+                        sessionCoordinator.verifyAllPlatformSessions(force = false)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        AppLog.w("Auth", "Deferred cold-start auth inspection: ${t.message}", t)
+                    }
                 }
             }
         }
@@ -687,7 +702,17 @@ class RealStreamUiBridge(
             prefsRepo.awaitLoaded()
             prefsRepo.authAnomalyEvents.collect { anomaly ->
                 launch(Dispatchers.IO) {
-                    val updated = sessionCoordinator.handleAuthAnomaly(anomaly) ?: return@launch
+                    val updated = try {
+                        if (backupManager.hasPendingRestore()) {
+                            backupManager.reconcilePendingRestore()
+                        }
+                        sessionCoordinator.handleAuthAnomaly(anomaly)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        AppLog.w("Auth", "Deferred passive auth inspection for ${anomaly.platform.id}: ${t.message}", t)
+                        null
+                    } ?: return@launch
                     if (updated.status == PlatformAuthStatus.VALID && updated.lastAutoRenewedAtEpochMs > 0L) {
                         val watchingSamePlatform = _liveRoomState.value.room?.platform == anomaly.platform
                         if (watchingSamePlatform && !streamRecorder.isRecording) {
@@ -846,7 +871,16 @@ class RealStreamUiBridge(
         if (didCompleteColdStartAuthInspect.get() && sessionCoordinator.shouldRunForegroundRecheck()) {
             foregroundAuthRecheckJob?.cancel()
             foregroundAuthRecheckJob = appScope.launch(Dispatchers.IO) {
-                sessionCoordinator.verifyAllPlatformSessions(force = false)
+                try {
+                    if (backupManager.hasPendingRestore()) {
+                        backupManager.reconcilePendingRestore()
+                    }
+                    sessionCoordinator.verifyAllPlatformSessions(force = false)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    AppLog.w("Auth", "Deferred foreground auth re-check: ${t.message}", t)
+                }
             }
         }
     }
@@ -2115,7 +2149,7 @@ class RealStreamUiBridge(
 
     override fun updateDanmakuConfig(transform: (DanmakuConfig) -> DanmakuConfig) {
         appScope.launch {
-            executeBridgePreferenceMutation(
+            val _ = executeBridgePreferenceMutation(
                 onError = { err -> notifyPreferenceSaveError("保存弹幕设置失败", err) }
             ) {
                 prefsRepo.updateDanmakuConfig(transform)
@@ -2230,30 +2264,42 @@ class RealStreamUiBridge(
                     val qrSummary = status.userSummary.trim()
                     if (qrSummary.isNotEmpty() && verified.accountName.isBlank()) {
                         val latestCookie = prefsRepo.getCookie(platform)
-                        prefsRepo.updateAuthHealth(platform, expectedCookie = latestCookie) { prev ->
-                            prev.copy(
-                                platform = platform,
-                                status = if (prev.status == PlatformAuthStatus.UNVERIFIED) {
-                                    PlatformAuthStatus.VALID
-                                } else {
-                                    prev.status
-                                },
-                                accountName = qrSummary
-                            )
+                        try {
+                            prefsRepo.updateAuthHealth(platform, expectedCookie = latestCookie) { prev ->
+                                prev.copy(
+                                    platform = platform,
+                                    status = if (prev.status == PlatformAuthStatus.UNVERIFIED) {
+                                        PlatformAuthStatus.VALID
+                                    } else {
+                                        prev.status
+                                    },
+                                    accountName = qrSummary
+                                )
+                            }
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (t: Throwable) {
+                            AppLog.w("Auth", "Failed to persist QR summary health for ${platform.id}: ${t.message}", t)
                         }
                     } else if (verified.status == PlatformAuthStatus.UNVERIFIED) {
                         // Transient network hiccup right after confirmed QR scan: honor confirmed QR session
                         val now = System.currentTimeMillis()
                         val latestCookie = prefsRepo.getCookie(platform)
-                        prefsRepo.updateAuthHealth(platform, expectedCookie = latestCookie) { prev ->
-                            prev.copy(
-                                platform = platform,
-                                status = PlatformAuthStatus.VALID,
-                                accountName = qrSummary.ifBlank { prev.accountName },
-                                statusMessage = "",
-                                lastCheckedAtEpochMs = now,
-                                lastVerifiedValidAtEpochMs = now
-                            )
+                        try {
+                            prefsRepo.updateAuthHealth(platform, expectedCookie = latestCookie) { prev ->
+                                prev.copy(
+                                    platform = platform,
+                                    status = PlatformAuthStatus.VALID,
+                                    accountName = qrSummary.ifBlank { prev.accountName },
+                                    statusMessage = "",
+                                    lastCheckedAtEpochMs = now,
+                                    lastVerifiedValidAtEpochMs = now
+                                )
+                            }
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (t: Throwable) {
+                            AppLog.w("Auth", "Failed to persist confirmed QR health for ${platform.id}: ${t.message}", t)
                         }
                     }
                     hotUpgradeActiveRoomForPlatform(platform)
@@ -2280,7 +2326,11 @@ class RealStreamUiBridge(
             val prefs = preferences.value
             val token = githubToken.ifBlank { prefs.githubToken }
             if (githubToken.isNotBlank() && githubToken != prefs.githubToken) {
-                prefsRepo.updatePreferences { it.copy(githubToken = githubToken.trim()) }
+                val _ = executeBridgePreferenceMutation(
+                    onError = { err -> notifyPreferenceSaveError("保存更新令牌失败", err) }
+                ) {
+                    prefsRepo.updatePreferences { it.copy(githubToken = githubToken.trim()) }
+                }
             }
             val owner = prefs.githubOwner.ifBlank { BuildConfig.GITHUB_OWNER }
             val repo = prefs.githubRepo.ifBlank { BuildConfig.GITHUB_REPO }
