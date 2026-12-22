@@ -6675,6 +6675,619 @@ class TwitchUnitTest {
             }
         }
 
+    @Test
+    fun targetPageCachedAndColdWalkRetrySupersededStaleEmptyResponsesAcrossSameCursorGenerationRefresh() =
+        runBlocking {
+            fun edgeJson(login: String, cursor: String): String = """
+                {
+                  "cursor": "$cursor",
+                  "node": {
+                    "id": "id_$login",
+                    "title": "Stream $login",
+                    "type": "live",
+                    "viewersCount": 3500,
+                    "previewImageURL": "https://static-cdn.jtvnw.net/$login.jpg",
+                    "broadcaster": { "id": "b_$login", "login": "$login", "displayName": "$login", "profileImageURL": "" },
+                    "game": { "id": "g_valorant", "slug": "valorant", "name": "VALORANT", "displayName": "VALORANT" }
+                  }
+                }
+            """.trimIndent()
+
+            fun popularJson(edgesBody: String, hasNextPage: Boolean): String =
+                """{"data":{"streams":{"pageInfo":{"hasNextPage":$hasNextPage},"edges":[$edgesBody]}}}"""
+
+            fun categoryJson(slug: String, edgesBody: String, hasNextPage: Boolean): String =
+                """{"data":{"game":{"id":"g_$slug","slug":"$slug","displayName":"$slug","streams":{"pageInfo":{"hasNextPage":$hasNextPage},"edges":[$edgesBody]}}}}"""
+
+            val category = LiveCategory(
+                platform = Platform.TWITCH,
+                id = "valorant",
+                parentId = "twitch_top",
+                name = "VALORANT"
+            )
+
+            // 1) Exact Codex Round 16 #17 P2-8 Repro — CachedPage returning error-free {"data":{"game":null}}
+            //    after Page 1 refreshes gen 1 -> gen 2 committing literally identical cursor "A":
+            //    entryCursorDrifted == false, supersededByNewerRequest == true, committedGeneration == null ->
+            //    MUST retry Page 2 under gen 2 and return live Page 2 rooms!
+            run {
+                val p1Calls = AtomicInteger(0)
+                val p2Calls = AtomicInteger(0)
+                val pausedP2Entered = CountDownLatch(1)
+                val releasePausedP2 = CountDownLatch(1)
+
+                val client = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val req = chain.request()
+                        val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                        val slug = (vars["slug"] as JsonPrimitive).content
+                        val afterElem = vars["after"]
+                        val afterCursor =
+                            if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                        when (afterCursor) {
+                            null -> {
+                                val gen = p1Calls.incrementAndGet()
+                                jsonResponse(
+                                    req,
+                                    categoryJson(slug, edgeJson("cat_p1_gen$gen", "A"), hasNextPage = true)
+                                )
+                            }
+                            "A" -> {
+                                val callNo = p2Calls.incrementAndGet()
+                                if (callNo == 1) {
+                                    pausedP2Entered.countDown()
+                                    assertTrue(releasePausedP2.await(5, TimeUnit.SECONDS))
+                                    jsonResponse(req, """{"data":{"game":null}}""")
+                                } else {
+                                    jsonResponse(
+                                        req,
+                                        categoryJson(
+                                            slug,
+                                            "${edgeJson("cat_p1_gen2", "A_dup")},${edgeJson("cat_p2_live", "B")}",
+                                            hasNextPage = true
+                                        )
+                                    )
+                                }
+                            }
+                            else -> error("Unexpected cursor in P2-8 CachedPage null-game repro: $afterCursor")
+                        }
+                    })
+                    .build()
+
+                val extractor = TwitchExtractor(httpClient = client)
+                assertEquals(listOf("cat_p1_gen1"), extractor.getCategoryRooms(category, 1).getOrThrow().map { it.roomId })
+
+                val pausedP2Job = async(Dispatchers.IO) { extractor.getCategoryRooms(category, 2) }
+                assertTrue("CachedPage Page 2 did not enter network", pausedP2Entered.await(5, TimeUnit.SECONDS))
+
+                // Refresh Page 1 -> gen 2 committing the EXACT SAME literal cursor "A"
+                assertEquals(listOf("cat_p1_gen2"), extractor.getCategoryRooms(category, 1).getOrThrow().map { it.roomId })
+                releasePausedP2.countDown()
+
+                assertEquals(
+                    "Superseded CachedPage data.game==null across same-cursor gen 1->2 refresh must retry and return live Page 2 rooms",
+                    listOf("cat_p2_live"),
+                    withTimeout(5_000L) { pausedP2Job.await().getOrThrow() }.map { it.roomId }
+                )
+                assertEquals("Expected initial paused call + 1 gen-2 retry for Page 2", 2, p2Calls.get())
+            }
+
+            // 2) Same repro for CachedPage returning stale edges=[] (both hasNextPage=false and hasNextPage=true)
+            //    for BOTH Popular and Category streams across same-cursor gen 1 -> gen 2 refresh!
+            for (isCategory in listOf(false, true)) {
+                for (staleHasNextPage in listOf(false, true)) {
+                    val p1Calls = AtomicInteger(0)
+                    val p2Calls = AtomicInteger(0)
+                    val pausedP2Entered = CountDownLatch(1)
+                    val releasePausedP2 = CountDownLatch(1)
+                    val prefix = if (isCategory) "cat" else "pop"
+
+                    val client = OkHttpClient.Builder()
+                        .addInterceptor(Interceptor { chain ->
+                            val req = chain.request()
+                            val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                            val slug = if (isCategory) (vars["slug"] as JsonPrimitive).content else "valorant"
+                            val afterElem = vars["after"]
+                            val afterCursor =
+                                if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+
+                            fun pageResp(edgesBody: String, hasNextPage: Boolean): Response =
+                                jsonResponse(
+                                    req,
+                                    if (isCategory) categoryJson(slug, edgesBody, hasNextPage)
+                                    else popularJson(edgesBody, hasNextPage)
+                                )
+
+                            when (afterCursor) {
+                                null -> {
+                                    val gen = p1Calls.incrementAndGet()
+                                    pageResp(edgeJson("${prefix}_p1_gen$gen", "A"), hasNextPage = true)
+                                }
+                                "A" -> {
+                                    val callNo = p2Calls.incrementAndGet()
+                                    if (callNo == 1) {
+                                        pausedP2Entered.countDown()
+                                        assertTrue(releasePausedP2.await(5, TimeUnit.SECONDS))
+                                        pageResp(edgesBody = "", hasNextPage = staleHasNextPage)
+                                    } else {
+                                        pageResp(
+                                            "${edgeJson("${prefix}_p1_gen2", "A_dup")},${edgeJson("${prefix}_p2_live", "B")}",
+                                            hasNextPage = true
+                                        )
+                                    }
+                                }
+                                "B" -> pageResp(edgeJson("${prefix}_p3_live", "C"), hasNextPage = true)
+                                else -> error("Unexpected cursor in P2-8 CachedPage empty-edges test (isCategory=$isCategory): $afterCursor")
+                            }
+                        })
+                        .build()
+
+                    val extractor = TwitchExtractor(httpClient = client)
+                    val p1Gen1 = if (isCategory) extractor.getCategoryRooms(category, 1) else extractor.getPopularRooms(1)
+                    assertEquals(listOf("${prefix}_p1_gen1"), p1Gen1.getOrThrow().map { it.roomId })
+
+                    val pausedP2Job = async(Dispatchers.IO) {
+                        if (isCategory) extractor.getCategoryRooms(category, 2) else extractor.getPopularRooms(2)
+                    }
+                    assertTrue(
+                        "CachedPage Page 2 did not enter network (isCategory=$isCategory, staleHasNextPage=$staleHasNextPage)",
+                        pausedP2Entered.await(5, TimeUnit.SECONDS)
+                    )
+
+                    val p1Gen2 = if (isCategory) extractor.getCategoryRooms(category, 1) else extractor.getPopularRooms(1)
+                    assertEquals(listOf("${prefix}_p1_gen2"), p1Gen2.getOrThrow().map { it.roomId })
+                    releasePausedP2.countDown()
+
+                    assertEquals(
+                        "Superseded CachedPage empty edges must retry under gen 2 (isCategory=$isCategory, staleHasNextPage=$staleHasNextPage)",
+                        listOf("${prefix}_p2_live"),
+                        withTimeout(5_000L) { pausedP2Job.await().getOrThrow() }.map { it.roomId }
+                    )
+                    assertEquals(2, p2Calls.get())
+
+                    // Page 3 remains navigable via committed gen-2 cursor B
+                    val p3 = if (isCategory) extractor.getCategoryRooms(category, 3) else extractor.getPopularRooms(3)
+                    assertEquals(listOf("${prefix}_p3_live"), p3.getOrThrow().map { it.roomId })
+                }
+            }
+
+            // 3) ColdWalk finalResult target-page exit across same-cursor gen 1 -> gen 2 refresh (cursors A, B unchanged):
+            //    ColdWalk walks Page 1 (A) -> Page 2 (B) -> pauses on target Page 3 -> Page 1 & Page 2 refresh to gen 2
+            //    committing literally identical cursors A and B -> paused Page 3 returns stale {"data":{"game":null}}
+            //    or stale edges=[], hasNextPage=false -> MUST retry cleanly and return live Page 3 rooms!
+            for (mode in listOf("category_null_game", "category_empty_end", "popular_empty_end")) {
+                val isCategory = mode != "popular_empty_end"
+                val p1Calls = AtomicInteger(0)
+                val p2Calls = AtomicInteger(0)
+                val p3Calls = AtomicInteger(0)
+                val pausedP3Entered = CountDownLatch(1)
+                val releasePausedP3 = CountDownLatch(1)
+                val prefix = if (isCategory) "cat" else "pop"
+
+                val client = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val req = chain.request()
+                        val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                        val slug = if (isCategory) (vars["slug"] as JsonPrimitive).content else "valorant"
+                        val afterElem = vars["after"]
+                        val afterCursor =
+                            if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+
+                        fun pageResp(edgesBody: String, hasNextPage: Boolean): Response =
+                            jsonResponse(
+                                req,
+                                if (isCategory) categoryJson(slug, edgesBody, hasNextPage)
+                                else popularJson(edgesBody, hasNextPage)
+                            )
+
+                        when (afterCursor) {
+                            null -> {
+                                val gen = p1Calls.incrementAndGet()
+                                pageResp(edgeJson("${prefix}_p1_gen$gen", "A"), hasNextPage = true)
+                            }
+                            "A" -> {
+                                val gen = p2Calls.incrementAndGet()
+                                pageResp(edgeJson("${prefix}_p2_gen$gen", "B"), hasNextPage = true)
+                            }
+                            "B" -> {
+                                val callNo = p3Calls.incrementAndGet()
+                                if (callNo == 1) {
+                                    pausedP3Entered.countDown()
+                                    assertTrue(releasePausedP3.await(5, TimeUnit.SECONDS))
+                                    if (mode == "category_null_game") {
+                                        jsonResponse(req, """{"data":{"game":null}}""")
+                                    } else {
+                                        pageResp(edgesBody = "", hasNextPage = false)
+                                    }
+                                } else {
+                                    pageResp(
+                                        "${edgeJson("${prefix}_p2_gen2", "B_dup")},${edgeJson("${prefix}_p3_live", "C")}",
+                                        hasNextPage = true
+                                    )
+                                }
+                            }
+                            else -> error("Unexpected cursor in P2-8 ColdWalk finalResult test ($mode): $afterCursor")
+                        }
+                    })
+                    .build()
+
+                val extractor = TwitchExtractor(httpClient = client)
+                val coldWalkP3Job = async(Dispatchers.IO) {
+                    if (isCategory) extractor.getCategoryRooms(category, 3) else extractor.getPopularRooms(3)
+                }
+                assertTrue("ColdWalk target Page 3 did not enter network ($mode)", pausedP3Entered.await(5, TimeUnit.SECONDS))
+
+                // Refresh Page 1 -> gen 2 (same cursor A) and Page 2 -> gen 2 (same cursor B)
+                val p1Gen2 = if (isCategory) extractor.getCategoryRooms(category, 1) else extractor.getPopularRooms(1)
+                assertEquals(listOf("${prefix}_p1_gen2"), p1Gen2.getOrThrow().map { it.roomId })
+                val p2Gen2 = if (isCategory) extractor.getCategoryRooms(category, 2) else extractor.getPopularRooms(2)
+                assertEquals(listOf("${prefix}_p2_gen2"), p2Gen2.getOrThrow().map { it.roomId })
+
+                releasePausedP3.countDown()
+                assertEquals(
+                    "Superseded ColdWalk finalResult empty response across same-cursor gen 1->2 refresh must retry and return live Page 3 ($mode)",
+                    listOf("${prefix}_p3_live"),
+                    withTimeout(5_000L) { coldWalkP3Job.await().getOrThrow() }.map { it.roomId }
+                )
+                assertEquals("Expected 2 Page 3 calls (paused ColdWalk + retry under gen 2) ($mode)", 2, p3Calls.get())
+            }
+
+            // 4) CachedPage superseded by same-generation concurrent Page 2 AND by cache clear (eviction):
+            //    Both stale {"data":{"game":null}} and stale edges=[], hasNextPage=false retry cleanly!
+            run {
+                // 4a: Same-generation concurrent Page 2
+                for (isCategory in listOf(false, true)) {
+                    val p2Calls = AtomicInteger(0)
+                    val pausedP2Entered = CountDownLatch(1)
+                    val releasePausedP2 = CountDownLatch(1)
+                    val prefix = if (isCategory) "cat" else "pop"
+
+                    val client = OkHttpClient.Builder()
+                        .addInterceptor(Interceptor { chain ->
+                            val req = chain.request()
+                            val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                            val slug = if (isCategory) (vars["slug"] as JsonPrimitive).content else "valorant"
+                            val afterElem = vars["after"]
+                            val afterCursor =
+                                if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                            fun pageResp(edgesBody: String, hasNextPage: Boolean): Response =
+                                jsonResponse(
+                                    req,
+                                    if (isCategory) categoryJson(slug, edgesBody, hasNextPage)
+                                    else popularJson(edgesBody, hasNextPage)
+                                )
+                            when (afterCursor) {
+                                null -> pageResp(edgeJson("${prefix}_p1", "A"), hasNextPage = true)
+                                "A" -> {
+                                    when (p2Calls.incrementAndGet()) {
+                                        1 -> {
+                                            pausedP2Entered.countDown()
+                                            assertTrue(releasePausedP2.await(5, TimeUnit.SECONDS))
+                                            if (isCategory) jsonResponse(req, """{"data":{"game":null}}""")
+                                            else pageResp(edgesBody = "", hasNextPage = false)
+                                        }
+                                        else -> pageResp(edgeJson("${prefix}_p2_same_gen_live", "B"), hasNextPage = true)
+                                    }
+                                }
+                                else -> error("Unexpected cursor in same-gen concurrent Page 2 test: $afterCursor")
+                            }
+                        })
+                        .build()
+
+                    val extractor = TwitchExtractor(httpClient = client)
+                    val p1 = if (isCategory) extractor.getCategoryRooms(category, 1) else extractor.getPopularRooms(1)
+                    assertEquals(listOf("${prefix}_p1"), p1.getOrThrow().map { it.roomId })
+
+                    val oldP2Job = async(Dispatchers.IO) {
+                        if (isCategory) extractor.getCategoryRooms(category, 2) else extractor.getPopularRooms(2)
+                    }
+                    assertTrue(pausedP2Entered.await(5, TimeUnit.SECONDS))
+
+                    // Concurrent Page 2 in same generation supersedes oldP2Job's requestSeq
+                    val peerP2 = if (isCategory) extractor.getCategoryRooms(category, 2) else extractor.getPopularRooms(2)
+                    assertEquals(listOf("${prefix}_p2_same_gen_live"), peerP2.getOrThrow().map { it.roomId })
+                    releasePausedP2.countDown()
+
+                    assertEquals(
+                        "Same-generation superseded CachedPage empty response must retry (isCategory=$isCategory)",
+                        listOf("${prefix}_p2_same_gen_live"),
+                        withTimeout(5_000L) { oldP2Job.await().getOrThrow() }.map { it.roomId }
+                    )
+                    assertEquals(3, p2Calls.get())
+                }
+
+                // 4b: Cache eviction via clearMemoryCaches() while Category CachedPage Page 2 is paused
+                val p1Calls = AtomicInteger(0)
+                val p2Calls = AtomicInteger(0)
+                val pausedP2Entered = CountDownLatch(1)
+                val releasePausedP2 = CountDownLatch(1)
+
+                val evictionClient = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val req = chain.request()
+                        val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                        val slug = (vars["slug"] as JsonPrimitive).content
+                        val afterElem = vars["after"]
+                        val afterCursor =
+                            if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                        when (afterCursor) {
+                            null -> {
+                                val n = p1Calls.incrementAndGet()
+                                jsonResponse(req, categoryJson(slug, edgeJson("cat_p1_$n", "A"), hasNextPage = true))
+                            }
+                            "A" -> {
+                                if (p2Calls.incrementAndGet() == 1) {
+                                    pausedP2Entered.countDown()
+                                    assertTrue(releasePausedP2.await(5, TimeUnit.SECONDS))
+                                    jsonResponse(req, """{"data":{"game":null}}""")
+                                } else {
+                                    jsonResponse(req, categoryJson(slug, edgeJson("cat_p2_reborn", "B"), hasNextPage = true))
+                                }
+                            }
+                            else -> error("Unexpected cursor in CachedPage eviction test: $afterCursor")
+                        }
+                    })
+                    .build()
+
+                val evictionExtractor = TwitchExtractor(httpClient = evictionClient)
+                assertEquals(listOf("cat_p1_1"), evictionExtractor.getCategoryRooms(category, 1).getOrThrow().map { it.roomId })
+
+                val pausedP2Job = async(Dispatchers.IO) { evictionExtractor.getCategoryRooms(category, 2) }
+                assertTrue(pausedP2Entered.await(5, TimeUnit.SECONDS))
+
+                evictionExtractor.clearMemoryCaches()
+                releasePausedP2.countDown()
+
+                assertEquals(
+                    "Cleared cache CachedPage returning data.game==null must retry cleanly and return reborn Page 2",
+                    listOf("cat_p2_reborn"),
+                    withTimeout(5_000L) { pausedP2Job.await().getOrThrow() }.map { it.roomId }
+                )
+                assertEquals(2, p1Calls.get())
+                assertEquals(2, p2Calls.get())
+            }
+
+            // 5) FirstPage superseded by concurrent Page 1 commit returning stale {"data":{"game":null}}
+            //    or stale edges=[], hasNextPage=false retries cleanly and returns live Page 1 rooms!
+            for (isCategory in listOf(false, true)) {
+                val p1Calls = AtomicInteger(0)
+                val pausedP1Entered = CountDownLatch(1)
+                val releasePausedP1 = CountDownLatch(1)
+                val prefix = if (isCategory) "cat" else "pop"
+
+                val client = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val req = chain.request()
+                        val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                        val slug = if (isCategory) (vars["slug"] as JsonPrimitive).content else "valorant"
+                        when (p1Calls.incrementAndGet()) {
+                            1 -> {
+                                pausedP1Entered.countDown()
+                                assertTrue(releasePausedP1.await(5, TimeUnit.SECONDS))
+                                if (isCategory) jsonResponse(req, """{"data":{"game":null}}""")
+                                else jsonResponse(req, popularJson(edgesBody = "", hasNextPage = false))
+                            }
+                            else -> jsonResponse(
+                                req,
+                                if (isCategory) categoryJson(slug, edgeJson("${prefix}_p1_live", "A"), hasNextPage = true)
+                                else popularJson(edgeJson("${prefix}_p1_live", "A"), hasNextPage = true)
+                            )
+                        }
+                    })
+                    .build()
+
+                val extractor = TwitchExtractor(httpClient = client)
+                val oldP1Job = async(Dispatchers.IO) {
+                    if (isCategory) extractor.getCategoryRooms(category, 1) else extractor.getPopularRooms(1)
+                }
+                assertTrue(pausedP1Entered.await(5, TimeUnit.SECONDS))
+
+                val peerP1 = if (isCategory) extractor.getCategoryRooms(category, 1) else extractor.getPopularRooms(1)
+                assertEquals(listOf("${prefix}_p1_live"), peerP1.getOrThrow().map { it.roomId })
+                releasePausedP1.countDown()
+
+                assertEquals(
+                    "Superseded FirstPage returning stale empty response must retry and return live Page 1 (isCategory=$isCategory)",
+                    listOf("${prefix}_p1_live"),
+                    withTimeout(5_000L) { oldP1Job.await().getOrThrow() }.map { it.roomId }
+                )
+                assertEquals(3, p1Calls.get())
+            }
+
+            // 6) Controls:
+            //    6a) Legitimate empty {"data":{"game":null}} and legitimate edges=[], hasNextPage=false on Page 2
+            //        in CURRENT generation (supersededByNewerRequest == false) -> Success(emptyList()) in 1 call!
+            //    6b) Non-empty Page 2 response with same literal cursor A across gen 1 -> gen 2 -> returns rooms in 1 call!
+            run {
+                val catNullP2Calls = AtomicInteger(0)
+                val catEndP2Calls = AtomicInteger(0)
+                val popEndP2Calls = AtomicInteger(0)
+
+                val controlClient = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val req = chain.request()
+                        val root = json.parseToJsonElement(readBody(req)).jsonObject
+                        val query = (root["query"] as JsonPrimitive).content
+                        val vars = root["variables"]!!.jsonObject
+                        val afterElem = vars["after"]
+                        val afterCursor =
+                            if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                        if (query.contains("CategoryStreams")) {
+                            val slug = (vars["slug"] as JsonPrimitive).content
+                            val loginSlug = slug.replace('-', '_')
+                            when (afterCursor) {
+                                null -> jsonResponse(req, categoryJson(slug, edgeJson("p1_$loginSlug", "A"), hasNextPage = true))
+                                "A" -> if (slug == "null-p2-cat") {
+                                    catNullP2Calls.incrementAndGet()
+                                    jsonResponse(req, """{"data":{"game":null}}""")
+                                } else {
+                                    catEndP2Calls.incrementAndGet()
+                                    jsonResponse(req, categoryJson(slug, edgesBody = "", hasNextPage = false))
+                                }
+                                else -> error("Unexpected category control cursor: $afterCursor")
+                            }
+                        } else {
+                            when (afterCursor) {
+                                null -> jsonResponse(req, popularJson(edgeJson("pop_p1", "A"), hasNextPage = true))
+                                "A" -> {
+                                    popEndP2Calls.incrementAndGet()
+                                    jsonResponse(req, popularJson(edgesBody = "", hasNextPage = false))
+                                }
+                                else -> error("Unexpected popular control cursor: $afterCursor")
+                            }
+                        }
+                    })
+                    .build()
+
+                val controlExtractor = TwitchExtractor(httpClient = controlClient)
+                val nullP2Cat = category.copy(id = "null-p2-cat", name = "NullP2")
+                assertEquals(listOf("p1_null_p2_cat"), controlExtractor.getCategoryRooms(nullP2Cat, 1).getOrThrow().map { it.roomId })
+                assertEquals(emptyList<String>(), controlExtractor.getCategoryRooms(nullP2Cat, 2).getOrThrow().map { it.roomId })
+                assertEquals("Genuine current-gen Page 2 data.game==null must issue exactly 1 Page 2 call", 1, catNullP2Calls.get())
+
+                val endP2Cat = category.copy(id = "end-p2-cat", name = "EndP2")
+                assertEquals(listOf("p1_end_p2_cat"), controlExtractor.getCategoryRooms(endP2Cat, 1).getOrThrow().map { it.roomId })
+                assertEquals(emptyList<String>(), controlExtractor.getCategoryRooms(endP2Cat, 2).getOrThrow().map { it.roomId })
+                assertEquals("Genuine current-gen Page 2 edges=[] hasNextPage=false must issue exactly 1 Page 2 call", 1, catEndP2Calls.get())
+
+                assertEquals(listOf("pop_p1"), controlExtractor.getPopularRooms(1).getOrThrow().map { it.roomId })
+                assertEquals(emptyList<String>(), controlExtractor.getPopularRooms(2).getOrThrow().map { it.roomId })
+                assertEquals("Genuine current-gen popular Page 2 edges=[] hasNextPage=false must issue exactly 1 Page 2 call", 1, popEndP2Calls.get())
+                assertFalse("Genuine current-gen Page 2 hasNextPage=false must mark supportsPopularPage(3) false", controlExtractor.supportsPopularPage(3))
+
+                // 6a-bis: Genuine non-superseded FirstPage returning data.game==null or edges=[], hasNextPage=false -> 1 call each
+                val p1NullCalls = AtomicInteger(0)
+                val p1EmptyCalls = AtomicInteger(0)
+                val p1ControlClient = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val req = chain.request()
+                        val root = json.parseToJsonElement(readBody(req)).jsonObject
+                        val query = (root["query"] as JsonPrimitive).content
+                        if (query.contains("CategoryStreams")) {
+                            p1NullCalls.incrementAndGet()
+                            jsonResponse(req, """{"data":{"game":null}}""")
+                        } else {
+                            p1EmptyCalls.incrementAndGet()
+                            jsonResponse(req, popularJson(edgesBody = "", hasNextPage = false))
+                        }
+                    })
+                    .build()
+                val p1ControlExtractor = TwitchExtractor(httpClient = p1ControlClient)
+                assertEquals(emptyList<String>(), p1ControlExtractor.getCategoryRooms(category, 1).getOrThrow().map { it.roomId })
+                assertEquals("Genuine non-superseded FirstPage data.game==null must issue exactly 1 call", 1, p1NullCalls.get())
+                assertEquals(emptyList<String>(), p1ControlExtractor.getPopularRooms(1).getOrThrow().map { it.roomId })
+                assertEquals("Genuine non-superseded FirstPage edges=[] hasNextPage=false must issue exactly 1 call", 1, p1EmptyCalls.get())
+
+                // 6b: Non-empty Page 2 with same literal cursor A across gen 1 -> gen 2 returns without extra retry
+                val nonEmptyP1Calls = AtomicInteger(0)
+                val nonEmptyP2Calls = AtomicInteger(0)
+                val nonEmptyP2Entered = CountDownLatch(1)
+                val releaseNonEmptyP2 = CountDownLatch(1)
+
+                val nonEmptyClient = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val req = chain.request()
+                        val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                        val slug = (vars["slug"] as JsonPrimitive).content
+                        val afterElem = vars["after"]
+                        val afterCursor =
+                            if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                        when (afterCursor) {
+                            null -> {
+                                val g = nonEmptyP1Calls.incrementAndGet()
+                                jsonResponse(req, categoryJson(slug, edgeJson("p1_gen$g", "A"), hasNextPage = true))
+                            }
+                            "A" -> {
+                                nonEmptyP2Calls.incrementAndGet()
+                                nonEmptyP2Entered.countDown()
+                                assertTrue(releaseNonEmptyP2.await(5, TimeUnit.SECONDS))
+                                jsonResponse(req, categoryJson(slug, edgeJson("p2_non_empty", "B"), hasNextPage = true))
+                            }
+                            else -> error("Unexpected cursor in non-empty control: $afterCursor")
+                        }
+                    })
+                    .build()
+
+                val nonEmptyExtractor = TwitchExtractor(httpClient = nonEmptyClient)
+                assertEquals(listOf("p1_gen1"), nonEmptyExtractor.getCategoryRooms(category, 1).getOrThrow().map { it.roomId })
+                val nonEmptyP2Job = async(Dispatchers.IO) { nonEmptyExtractor.getCategoryRooms(category, 2) }
+                assertTrue(nonEmptyP2Entered.await(5, TimeUnit.SECONDS))
+                assertEquals(listOf("p1_gen2"), nonEmptyExtractor.getCategoryRooms(category, 1).getOrThrow().map { it.roomId })
+                releaseNonEmptyP2.countDown()
+
+                assertEquals(
+                    "Non-empty superseded Page 2 with unchanged cursor A must return rooms without unnecessary retry",
+                    listOf("p2_non_empty"),
+                    withTimeout(5_000L) { nonEmptyP2Job.await().getOrThrow() }.map { it.roomId }
+                )
+                assertEquals(1, nonEmptyP2Calls.get())
+            }
+
+            // 7) Bounded retry exhaustion: continuous same-cursor generation superseding with stale empty response
+            //    across all 3 attempts (initial + MAX_CURSOR_DRIFT_RETRIES = 2) MUST fail with IOException!
+            for (staleMode in listOf("null_game", "empty_end")) {
+                val p1Calls = AtomicInteger(0)
+                val p2Calls = AtomicInteger(0)
+                val attemptEntered = Array(3) { CountDownLatch(1) }
+                val attemptRelease = Array(3) { CountDownLatch(1) }
+
+                val exhaustClient = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val req = chain.request()
+                        val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                        val slug = (vars["slug"] as JsonPrimitive).content
+                        val afterElem = vars["after"]
+                        val afterCursor =
+                            if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                        when (afterCursor) {
+                            null -> {
+                                val g = p1Calls.incrementAndGet()
+                                jsonResponse(req, categoryJson(slug, edgeJson("p1_gen$g", "A"), hasNextPage = true))
+                            }
+                            "A" -> {
+                                val idx = p2Calls.getAndIncrement()
+                                attemptEntered[idx].countDown()
+                                assertTrue(
+                                    "Timed out releasing exhaustion attempt $idx ($staleMode)",
+                                    attemptRelease[idx].await(5, TimeUnit.SECONDS)
+                                )
+                                if (staleMode == "null_game") {
+                                    jsonResponse(req, """{"data":{"game":null}}""")
+                                } else {
+                                    jsonResponse(req, categoryJson(slug, edgesBody = "", hasNextPage = false))
+                                }
+                            }
+                            else -> error("Unexpected cursor in exhaustion test ($staleMode): $afterCursor")
+                        }
+                    })
+                    .build()
+
+                val exhaustExtractor = TwitchExtractor(httpClient = exhaustClient)
+                assertEquals(listOf("p1_gen1"), exhaustExtractor.getCategoryRooms(category, 1).getOrThrow().map { it.roomId })
+
+                val exhaustJob = async(Dispatchers.IO) { exhaustExtractor.getCategoryRooms(category, 2) }
+                for (attemptIdx in 0..2) {
+                    assertTrue(
+                        "Exhaustion attempt $attemptIdx did not enter network ($staleMode)",
+                        attemptEntered[attemptIdx].await(5, TimeUnit.SECONDS)
+                    )
+                    // Refresh Page 1 with literally identical cursor "A" to supersede each in-flight attempt!
+                    assertEquals(
+                        listOf("p1_gen${attemptIdx + 2}"),
+                        exhaustExtractor.getCategoryRooms(category, 1).getOrThrow().map { it.roomId }
+                    )
+                    attemptRelease[attemptIdx].countDown()
+                }
+
+                val exhaustResult = withTimeout(5_000L) { exhaustJob.await() }
+                assertTrue(
+                    "Continuous superseded stale empty responses past retry budget must fail with IOException ($staleMode)",
+                    exhaustResult.exceptionOrNull() is IOException
+                )
+                assertEquals("Expected exactly 3 Page 2 attempts (initial + 2 retries) ($staleMode)", 3, p2Calls.get())
+            }
+        }
+
     // -------------------------------------------------------------------------
     // Local HTTP & RFC 6455 WebSocket Test Helpers
     // -------------------------------------------------------------------------
