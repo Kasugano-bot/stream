@@ -1155,6 +1155,12 @@ class GithubReleaseUpdater internal constructor(
                                         }
                                     }
 
+                                    attrName == "isSplitRequired" || attrResId == ATTR_RES_ID_IS_SPLIT_REQUIRED -> {
+                                        if (extractAttrBoolean(pool, rawValueIdx, valueType, valueData)) {
+                                            return "下载文件校验失败：安装包为非独立基础包 APK（manifest isSplitRequired=true），无法独立安装"
+                                        }
+                                    }
+
                                     attrName == "requiredSplitTypes" || attrResId == ATTR_RES_ID_REQUIRED_SPLIT_TYPES -> {
                                         val reqTypes = extractAttrString(pool, rawValueIdx, valueType, valueData)
                                         val hasNonEmptyValue = !reqTypes.isNullOrBlank() ||

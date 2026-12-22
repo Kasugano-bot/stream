@@ -59,7 +59,8 @@ class BackupManager(
      *
      * Deterministically reconciles any pending two-phase restore journal first and reads both stores
      * under the fixed lock order (`restoreMutex -> prefsRepo.writeMutex -> libraryRepo.writeMutex`)
-     * so an export can never observe a mixed old-preferences + new-library snapshot.
+     * behind actor-fenced snapshots (with every repo write guarded by `NonCancellable` under its
+     * `writeMutex`), guaranteeing a real linearizable point-in-time snapshot across both stores.
      */
     suspend fun exportBackupJson(): String = restoreMutex.withLock {
         prefsRepo.awaitLoaded()

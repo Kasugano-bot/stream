@@ -76,6 +76,7 @@ class GithubReleaseUpdaterTest {
         split: String? = null,
         configForSplit: String? = null,
         isFeatureSplit: Boolean? = null,
+        manifestIsSplitRequired: Boolean? = null,
         requiredSplitTypes: String? = null,
         includeApplication: Boolean = true,
         isSplitRequired: Boolean? = null,
@@ -98,6 +99,17 @@ class GithubReleaseUpdaterTest {
                         name = "isFeatureSplit",
                         resId = 0x0101055b,
                         boolValue = isFeatureSplit,
+                        stripName = stripAttrNamesWithResId
+                    )
+                )
+            }
+            if (manifestIsSplitRequired != null) {
+                add(
+                    AxmlAttrSpec(
+                        namespace = androidNs,
+                        name = "isSplitRequired",
+                        resId = 0x01010591,
+                        boolValue = manifestIsSplitRequired,
                         stripName = stripAttrNamesWithResId
                     )
                 )
@@ -1827,5 +1839,245 @@ class GithubReleaseUpdaterTest {
         assertTrue("Expected Error state, got $splitErr", splitErr is UpdateDownloadState.Error)
         assertTrue((splitErr as UpdateDownloadState.Error).message.contains("config.arm64_v8a"))
         assertFalse(File(splitCacheDir, "updates/split_config.arm64_v8a.apk").exists())
+    }
+
+    private fun findHostAapt2AndAndroidJar(): Pair<File, File>? {
+        val sdkCandidates = listOfNotNull(
+            System.getenv("ANDROID_HOME"),
+            System.getenv("ANDROID_SDK_ROOT"),
+            File(System.getProperty("user.home"), "Library/Android/sdk").absolutePath,
+            File(System.getProperty("user.home"), "Android/Sdk").absolutePath
+        ).map(::File).filter { it.isDirectory }
+
+        for (sdkDir in sdkCandidates) {
+            val aapt2 = File(sdkDir, "build-tools")
+                .listFiles()
+                ?.filter { it.isDirectory }
+                ?.sortedByDescending { it.name }
+                ?.map { File(it, "aapt2") }
+                ?.firstOrNull { it.isFile && it.canExecute() }
+                ?: continue
+            val androidJar = File(sdkDir, "platforms")
+                .listFiles()
+                ?.filter { it.isDirectory }
+                ?.sortedByDescending { it.name }
+                ?.map { File(it, "android.jar") }
+                ?.firstOrNull { it.isFile }
+                ?: continue
+            return aapt2 to androidJar
+        }
+        return null
+    }
+
+    private fun compileRealApkWithAapt2(
+        aapt2: File,
+        androidJar: File,
+        manifestXml: String,
+        outputApk: File
+    ) {
+        val manifestFile = File(outputApk.parentFile, "${outputApk.nameWithoutExtension}_AndroidManifest.xml")
+        manifestFile.writeText(manifestXml)
+        val process = ProcessBuilder(
+            aapt2.absolutePath,
+            "link",
+            "-I", androidJar.absolutePath,
+            "--manifest", manifestFile.absolutePath,
+            "-o", outputApk.absolutePath,
+            "--min-sdk-version", "26",
+            "--target-sdk-version", "35"
+        ).redirectErrorStream(true).start()
+        val output = process.inputStream.bufferedReader(Charsets.UTF_8).readText()
+        val finished = process.waitFor(30, TimeUnit.SECONDS)
+        assertTrue("aapt2 link timed out:\n$output", finished)
+        assertEquals("aapt2 link failed:\n$output", 0, process.exitValue())
+        assertTrue("Expected compiled APK at ${outputApk.absolutePath}", outputApk.isFile)
+    }
+
+    @Test
+    fun `validateApkArchive and downloadUpdate reject root manifest android isSplitRequired true and fall back to universal APK`() = runBlocking {
+        // Exact Codex Round 4 Finding #18 repro:
+        // 1. Synthetic binary AXML with android:isSplitRequired="true" on root <manifest> (UTF-16LE, UTF-8, and stripped resId-only)
+        for (utf8 in listOf(false, true)) {
+            val label = if (utf8) "UTF-8" else "UTF-16LE"
+            val rootSplitRequiredNamed = buildBinaryAndroidManifest(
+                manifestIsSplitRequired = true,
+                utf8StringPool = utf8,
+                stripAttrNamesWithResId = false
+            )
+            val errNamed = GithubReleaseUpdater.validateBinaryAndroidManifest(rootSplitRequiredNamed)
+            assertNotNull("Root <manifest android:isSplitRequired=\"true\"> ($label) must be rejected", errNamed)
+            assertTrue("Expected isSplitRequired error, got: $errNamed", errNamed!!.contains("isSplitRequired"))
+
+            val rootSplitRequiredStripped = buildBinaryAndroidManifest(
+                manifestIsSplitRequired = true,
+                utf8StringPool = utf8,
+                stripAttrNamesWithResId = true
+            )
+            val errStripped = GithubReleaseUpdater.validateBinaryAndroidManifest(rootSplitRequiredStripped)
+            assertNotNull("Stripped-name root <manifest isSplitRequired=\"true\"> ($label) must be rejected", errStripped)
+            assertTrue("Expected isSplitRequired error, got: $errStripped", errStripped!!.contains("isSplitRequired"))
+
+            val rootSplitRequiredFalse = buildBinaryAndroidManifest(
+                manifestIsSplitRequired = false,
+                utf8StringPool = utf8
+            )
+            assertNull(
+                "Root <manifest android:isSplitRequired=\"false\"> ($label) must pass",
+                GithubReleaseUpdater.validateBinaryAndroidManifest(rootSplitRequiredFalse)
+            )
+        }
+
+        // 2. Compile REAL APKs with host aapt2 when Android SDK build-tools is present, otherwise use synthetic AXML
+        val aapt2Tools = findHostAapt2AndAndroidJar()
+        val splitRequiredArm64Bytes: ByteArray
+        val standaloneUniversalBytes: ByteArray
+        if (aapt2Tools != null) {
+            val (aapt2, androidJar) = aapt2Tools
+            val aaptDir = tempFolder.newFolder("codex_r4_18_aapt2")
+            val splitRequiredApk = File(aaptDir, "root_split_required.apk")
+            val standaloneApk = File(aaptDir, "standalone.apk")
+
+            compileRealApkWithAapt2(
+                aapt2 = aapt2,
+                androidJar = androidJar,
+                manifestXml = """
+                    <?xml version="1.0" encoding="utf-8"?>
+                    <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                        package="io.github.kasuganobot.stream"
+                        android:versionCode="200"
+                        android:versionName="2.0.0"
+                        android:isSplitRequired="true">
+                        <application android:label="PureStream" />
+                    </manifest>
+                """.trimIndent(),
+                outputApk = splitRequiredApk
+            )
+            compileRealApkWithAapt2(
+                aapt2 = aapt2,
+                androidJar = androidJar,
+                manifestXml = """
+                    <?xml version="1.0" encoding="utf-8"?>
+                    <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                        package="io.github.kasuganobot.stream"
+                        android:versionCode="200"
+                        android:versionName="2.0.0">
+                        <application android:label="PureStream" />
+                    </manifest>
+                """.trimIndent(),
+                outputApk = standaloneApk
+            )
+
+            val realErr = GithubReleaseUpdater.validateApkArchive(
+                splitRequiredApk,
+                supportedAbis = listOf("arm64-v8a")
+            )
+            assertNotNull("Real aapt2-compiled <manifest android:isSplitRequired=\"true\"> APK must be rejected", realErr)
+            assertTrue("Expected isSplitRequired error, got: $realErr", realErr!!.contains("isSplitRequired"))
+            assertNull(
+                "Real aapt2-compiled standalone APK must pass validation",
+                GithubReleaseUpdater.validateApkArchive(standaloneApk, supportedAbis = listOf("arm64-v8a"))
+            )
+
+            splitRequiredArm64Bytes = splitRequiredApk.readBytes()
+            standaloneUniversalBytes = standaloneApk.readBytes()
+        } else {
+            splitRequiredArm64Bytes = buildMinimalApkZipBytes(
+                includeManifest = true,
+                nativeAbis = listOf("arm64-v8a"),
+                manifestBytes = buildBinaryAndroidManifest(
+                    manifestIsSplitRequired = true,
+                    utf8StringPool = true
+                )
+            )
+            standaloneUniversalBytes = buildMinimalApkZipBytes(
+                includeManifest = true,
+                nativeAbis = listOf("arm64-v8a", "armeabi-v7a"),
+                manifestBytes = buildBinaryAndroidManifest(utf8StringPool = true)
+            )
+        }
+
+        // 3. End-to-end downloadUpdate rejects arm64-v8a base split APK and automatically falls back to universal APK
+        val releaseJson = """
+            {
+              "tag_name": "v2.0.0",
+              "name": "PureStream v2.0.0",
+              "draft": false,
+              "prerelease": false,
+              "assets": [
+                {
+                  "id": 201,
+                  "name": "PureStream-v2.0.0-arm64-v8a.apk",
+                  "size": ${splitRequiredArm64Bytes.size},
+                  "browser_download_url": "https://cdn.example.com/PureStream-v2.0.0-arm64-v8a.apk"
+                },
+                {
+                  "id": 202,
+                  "name": "PureStream-v2.0.0-universal.apk",
+                  "size": ${standaloneUniversalBytes.size},
+                  "browser_download_url": "https://cdn.example.com/PureStream-v2.0.0-universal.apk"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val requestedDownloads = ArrayList<String>()
+        val client = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val url = chain.request().url.toString()
+                when {
+                    url.endsWith("/releases/latest") -> Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(releaseJson.toResponseBody("application/json".toMediaType()))
+                        .build()
+
+                    url.endsWith("PureStream-v2.0.0-arm64-v8a.apk") -> {
+                        requestedDownloads.add("arm64-v8a")
+                        Response.Builder()
+                            .request(chain.request())
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .body(splitRequiredArm64Bytes.toResponseBody("application/vnd.android.package-archive".toMediaType()))
+                            .build()
+                    }
+
+                    url.endsWith("PureStream-v2.0.0-universal.apk") -> {
+                        requestedDownloads.add("universal")
+                        Response.Builder()
+                            .request(chain.request())
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .body(standaloneUniversalBytes.toResponseBody("application/vnd.android.package-archive".toMediaType()))
+                            .build()
+                    }
+
+                    else -> error("Unexpected URL: $url")
+                }
+            }
+            .build()
+
+        val cacheDir = tempFolder.newFolder("codex_r4_18_fallback_cache")
+        val updater = GithubReleaseUpdater(
+            context = TestCacheContext(cacheDir),
+            httpClient = client,
+            currentVersionName = "1.0.0",
+            apiBaseUrl = "https://api.github.com",
+            supportedAbisProvider = { listOf("arm64-v8a") }
+        )
+
+        val info = updater.checkForUpdate(owner = "o", repo = "r").getOrThrow()
+        assertEquals("PureStream-v2.0.0-arm64-v8a.apk", info.apkAssetName)
+        val dlRes = updater.downloadUpdate(info)
+        assertTrue("Expected fallback to PureStream-v2.0.0-universal.apk to succeed: ${dlRes.exceptionOrNull()}", dlRes.isSuccess)
+        assertEquals(listOf("arm64-v8a", "universal"), requestedDownloads)
+
+        val ready = updater.state.value as UpdateDownloadState.ReadyToInstall
+        assertEquals("PureStream-v2.0.0-universal.apk", ready.info.apkAssetName)
+        assertEquals(File(cacheDir, "updates/PureStream-v2.0.0-universal.apk"), ready.apkFile)
+        assertFalse(File(cacheDir, "updates/PureStream-v2.0.0-arm64-v8a.apk").exists())
     }
 }

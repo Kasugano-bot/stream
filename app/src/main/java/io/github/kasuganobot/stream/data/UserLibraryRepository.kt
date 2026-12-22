@@ -38,6 +38,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -145,6 +146,35 @@ class UserLibraryRepository(
         initialLoadComplete.await()
     }
 
+    /**
+     * Executes a DataStore mutation inside [NonCancellable] while [writeMutex] is held so
+     * caller cancellation can never release [writeMutex] while DataStore's internal actor still
+     * has the submitted write in flight.
+     */
+    private suspend fun editDataStoreAtomic(
+        transform: suspend (MutablePreferences) -> Unit
+    ): Preferences {
+        currentCoroutineContext().ensureActive()
+        return withContext(NonCancellable) {
+            dataStore.edit(transform)
+        }
+    }
+
+    /**
+     * Fences behind any queued DataStore actor update (without writing to disk when unchanged)
+     * before returning the settled [Preferences] snapshot.
+     */
+    private suspend fun readSettledSnapshot(): Preferences {
+        val fenced = try {
+            dataStore.edit { }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            null
+        }
+        return fenced ?: dataStore.data.first()
+    }
+
     fun findFollowed(room: LiveRoom): LiveRoom? {
         return _followedRooms.value.firstOrNull { it.matchesSameRoom(room) }
     }
@@ -167,25 +197,25 @@ class UserLibraryRepository(
 
     suspend fun editFollowGroups(edit: FollowGroupEdit) {
         writeMutex.withLock {
-            val snapshot = dataStore.edit { prefs ->
+            val snapshot = editDataStoreAtomic { prefs ->
                 val groups = decodeList(prefs, KEY_FOLLOW_GROUPS, groupListSerializer)
                 val rooms = decodeList(prefs, KEY_FOLLOWED_ROOMS, roomListSerializer)
                 prefs[KEY_FOLLOW_GROUPS] = encodeList(FollowGroups.applyEdit(groups, rooms, edit), groupListSerializer)
             }
             _followGroups.value = decodeList(snapshot, KEY_FOLLOW_GROUPS, groupListSerializer)
+            currentCoroutineContext().ensureActive()
         }
     }
 
     suspend fun setFollow(room: LiveRoom, follow: Boolean): Boolean {
         return writeMutex.withLock {
             var nowFollowed = follow
-            val snapshot = dataStore.edit { prefs ->
+            val snapshot = editDataStoreAtomic { prefs ->
                 nowFollowed = mutateFollowInPrefs(prefs, room, targetFollow = follow)
             }
             _followedRooms.value = sortFollowedRooms(decodeList(snapshot, KEY_FOLLOWED_ROOMS, roomListSerializer))
-            if (!nowFollowed) {
-                _followGroups.value = decodeList(snapshot, KEY_FOLLOW_GROUPS, groupListSerializer)
-            }
+            _followGroups.value = decodeList(snapshot, KEY_FOLLOW_GROUPS, groupListSerializer)
+            currentCoroutineContext().ensureActive()
             nowFollowed
         }
     }
@@ -193,13 +223,12 @@ class UserLibraryRepository(
     suspend fun toggleFollow(room: LiveRoom): Boolean {
         return writeMutex.withLock {
             var nowFollowed = false
-            val snapshot = dataStore.edit { prefs ->
+            val snapshot = editDataStoreAtomic { prefs ->
                 nowFollowed = mutateFollowInPrefs(prefs, room, targetFollow = null)
             }
             _followedRooms.value = sortFollowedRooms(decodeList(snapshot, KEY_FOLLOWED_ROOMS, roomListSerializer))
-            if (!nowFollowed) {
-                _followGroups.value = decodeList(snapshot, KEY_FOLLOW_GROUPS, groupListSerializer)
-            }
+            _followGroups.value = decodeList(snapshot, KEY_FOLLOW_GROUPS, groupListSerializer)
+            currentCoroutineContext().ensureActive()
             nowFollowed
         }
     }
@@ -210,7 +239,29 @@ class UserLibraryRepository(
         targetFollow: Boolean?
     ): Boolean {
         val current = decodeList(prefs, KEY_FOLLOWED_ROOMS, roomListSerializer)
-        val matchingIndices = current.indices.filter { current[it].matchesSameRoom(room) }
+        // Transitively collect every pre-existing entry bridged by `room`'s identity keys so
+        // pre-existing duplicate alias rows (e.g. roomId="123" + roomId="456") merge or unfollow cleanly.
+        val activeKeys = HashSet<String>().apply {
+            addAll(room.identityKeys())
+            add(room.followKey)
+        }
+        val matchedSet = LinkedHashSet<Int>()
+        var expanded = true
+        while (expanded) {
+            expanded = false
+            for (idx in current.indices) {
+                if (idx in matchedSet) continue
+                val candidate = current[idx]
+                if (candidate.platform != room.platform) continue
+                val candidateKeys = candidate.identityKeys()
+                if (candidate.followKey in activeKeys || candidateKeys.any { it in activeKeys }) {
+                    matchedSet.add(idx)
+                    if (activeKeys.add(candidate.followKey)) expanded = true
+                    if (activeKeys.addAll(candidateKeys)) expanded = true
+                }
+            }
+        }
+        val matchingIndices = matchedSet.sorted()
         val shouldFollow = targetFollow ?: matchingIndices.isEmpty()
 
         if (!shouldFollow) {
@@ -221,25 +272,60 @@ class UserLibraryRepository(
                     val cleaned = groups.map { it.copy(roomKeys = it.roomKeys - removedKeys) }
                     prefs[KEY_FOLLOW_GROUPS] = encodeList(cleaned, groupListSerializer)
                 }
-                val next = current.filterNot { it.matchesSameRoom(room) }
+                val next = current.filterIndexed { idx, _ -> idx !in matchedSet }
                 prefs[KEY_FOLLOWED_ROOMS] = encodeList(next, roomListSerializer)
             }
             return false
         }
 
         if (matchingIndices.isNotEmpty()) {
-            val existingIndex = matchingIndices.first()
-            val saved = current[existingIndex]
-            val merged = mergeRoomAliases(saved, room).copy(
-                roomId = saved.roomId,
+            val survivingIndex = matchingIndices.firstOrNull { current[it].isPinned }
+                ?: matchingIndices.first()
+            val surviving = current[survivingIndex]
+            var merged = surviving
+            for (idx in matchingIndices) {
+                if (idx != survivingIndex) {
+                    merged = mergeRoomAliases(merged, current[idx])
+                }
+            }
+            merged = mergeRoomAliases(merged, room).copy(
+                roomId = surviving.roomId,
                 isFollowed = true,
-                isPinned = saved.isPinned
+                isPinned = matchingIndices.any { current[it].isPinned }
             )
-            if (merged != saved) {
-                val mutated = current.toMutableList().apply {
-                    this[existingIndex] = merged
+
+            val survivingKey = merged.followKey
+            val removedKeys = matchingIndices
+                .asSequence()
+                .filter { it != survivingIndex }
+                .map { current[it].followKey }
+                .filter { it != survivingKey }
+                .toSet()
+
+            if (matchingIndices.size > 1 || merged != surviving) {
+                val mutated = ArrayList<LiveRoom>(current.size - (matchingIndices.size - 1))
+                for (idx in current.indices) {
+                    when {
+                        idx == survivingIndex -> mutated.add(merged)
+                        idx in matchedSet -> Unit
+                        else -> mutated.add(current[idx])
+                    }
                 }
                 prefs[KEY_FOLLOWED_ROOMS] = encodeList(sortFollowedRooms(mutated), roomListSerializer)
+            }
+
+            if (removedKeys.isNotEmpty()) {
+                val groups = decodeList(prefs, KEY_FOLLOW_GROUPS, groupListSerializer)
+                if (groups.any { g -> removedKeys.any { it in g.roomKeys } }) {
+                    val remapped = groups.map { group ->
+                        if (removedKeys.any { it in group.roomKeys }) {
+                            group.copy(roomKeys = (group.roomKeys - removedKeys) + survivingKey)
+                        } else {
+                            group
+                        }
+                    }
+                    prefs[KEY_FOLLOW_GROUPS] = encodeList(remapped, groupListSerializer)
+                }
             }
             return true
         }
@@ -252,7 +338,7 @@ class UserLibraryRepository(
     suspend fun togglePin(platform: Platform, roomId: String): Boolean {
         return writeMutex.withLock {
             var nowPinned = false
-            val snapshot = dataStore.edit { prefs ->
+            val snapshot = editDataStoreAtomic { prefs ->
                 nowPinned = false
                 val current = decodeList(prefs, KEY_FOLLOWED_ROOMS, roomListSerializer)
                 val targetIndex = current.indexOfFirst { it.matchesRoomId(platform, roomId) }
@@ -269,6 +355,7 @@ class UserLibraryRepository(
                 }
             }
             _followedRooms.value = sortFollowedRooms(decodeList(snapshot, KEY_FOLLOWED_ROOMS, roomListSerializer))
+            currentCoroutineContext().ensureActive()
             nowPinned
         }
     }
@@ -279,10 +366,10 @@ class UserLibraryRepository(
      */
     suspend fun updateRefreshedRooms(freshList: List<LiveRoom>) {
         writeMutex.withLock {
-            val snapshot = dataStore.edit { prefs ->
+            val snapshot = editDataStoreAtomic { prefs ->
                 val current = decodeList(prefs, KEY_FOLLOWED_ROOMS, roomListSerializer)
                 // A request in flight must not resurrect the last room after an unfollow.
-                val merged = current.map { saved ->
+                val refreshed = current.map { saved ->
                     val fresh = freshList.firstOrNull { candidate -> saved.matchesSameRoom(candidate) }
                     if (fresh != null) {
                         mergeRoomAliases(fresh, saved).copy(
@@ -294,10 +381,25 @@ class UserLibraryRepository(
                         saved.copy(roomId = saved.roomId, isFollowed = true, isPinned = saved.isPinned)
                     }
                 }
-                val sorted = sortFollowedRooms(merged)
+                val consolidated = deduplicateRoomsWithKeyMap(refreshed, keepPins = true)
+                val sorted = sortFollowedRooms(consolidated.rooms)
                 prefs[KEY_FOLLOWED_ROOMS] = encodeList(sorted, roomListSerializer)
+                if (consolidated.remappedKeys.isNotEmpty()) {
+                    val groups = decodeList(prefs, KEY_FOLLOW_GROUPS, groupListSerializer)
+                    if (groups.any { g -> g.roomKeys.any { it in consolidated.remappedKeys } }) {
+                        val remapped = groups.map { group ->
+                            val updatedKeys = group.roomKeys.mapTo(linkedSetOf()) { key ->
+                                consolidated.remappedKeys[key] ?: key
+                            }
+                            if (updatedKeys == group.roomKeys) group else group.copy(roomKeys = updatedKeys)
+                        }
+                        prefs[KEY_FOLLOW_GROUPS] = encodeList(remapped, groupListSerializer)
+                    }
+                }
             }
             _followedRooms.value = sortFollowedRooms(decodeList(snapshot, KEY_FOLLOWED_ROOMS, roomListSerializer))
+            _followGroups.value = decodeList(snapshot, KEY_FOLLOW_GROUPS, groupListSerializer)
+            currentCoroutineContext().ensureActive()
         }
     }
 
@@ -308,7 +410,7 @@ class UserLibraryRepository(
     suspend fun toggleFavoriteCategory(category: LiveCategory): Boolean {
         return writeMutex.withLock {
             var nowFavorite = false
-            val snapshot = dataStore.edit { prefs ->
+            val snapshot = editDataStoreAtomic { prefs ->
                 val current = decodeList(prefs, KEY_FAVORITE_CATEGORIES, categoryListSerializer)
                 val exists = current.any { it.uniqueKey == category.uniqueKey }
                 val next = if (exists) {
@@ -321,13 +423,14 @@ class UserLibraryRepository(
                 prefs[KEY_FAVORITE_CATEGORIES] = encodeList(next, categoryListSerializer)
             }
             _favoriteCategories.value = decodeList(snapshot, KEY_FAVORITE_CATEGORIES, categoryListSerializer)
+            currentCoroutineContext().ensureActive()
             nowFavorite
         }
     }
 
     suspend fun recordWatch(room: LiveRoom) {
         writeMutex.withLock {
-            val snapshot = dataStore.edit { prefs ->
+            val snapshot = editDataStoreAtomic { prefs ->
                 val current = decodeList(prefs, KEY_WATCH_HISTORY, roomListSerializer)
                 val filtered = current.filterNot { it.matchesSameRoom(room) }
                 val isCurrentlyFollowed = decodeList(prefs, KEY_FOLLOWED_ROOMS, roomListSerializer)
@@ -341,16 +444,18 @@ class UserLibraryRepository(
             }
             _watchHistory.value = decodeList(snapshot, KEY_WATCH_HISTORY, roomListSerializer)
                 .take(MAX_WATCH_HISTORY)
+            currentCoroutineContext().ensureActive()
         }
     }
 
     suspend fun clearHistory() {
         writeMutex.withLock {
-            val snapshot = dataStore.edit { prefs ->
+            val snapshot = editDataStoreAtomic { prefs ->
                 prefs.remove(KEY_WATCH_HISTORY)
             }
             _watchHistory.value = decodeList(snapshot, KEY_WATCH_HISTORY, roomListSerializer)
                 .take(MAX_WATCH_HISTORY)
+            currentCoroutineContext().ensureActive()
         }
     }
 
@@ -358,7 +463,7 @@ class UserLibraryRepository(
         val trimmed = q.trim()
         if (trimmed.isEmpty()) return
         writeMutex.withLock {
-            val snapshot = dataStore.edit { prefs ->
+            val snapshot = editDataStoreAtomic { prefs ->
                 val current = decodeList(prefs, KEY_SEARCH_HISTORY, stringListSerializer)
                 val next = (listOf(trimmed) + current.filterNot { it == trimmed })
                     .take(MAX_SEARCH_HISTORY)
@@ -366,40 +471,44 @@ class UserLibraryRepository(
             }
             _searchHistory.value = decodeList(snapshot, KEY_SEARCH_HISTORY, stringListSerializer)
                 .take(MAX_SEARCH_HISTORY)
+            currentCoroutineContext().ensureActive()
         }
     }
 
     suspend fun removeSearchQuery(q: String) {
         val trimmed = q.trim()
         writeMutex.withLock {
-            val snapshot = dataStore.edit { prefs ->
+            val snapshot = editDataStoreAtomic { prefs ->
                 val current = decodeList(prefs, KEY_SEARCH_HISTORY, stringListSerializer)
                 val next = current.filterNot { it == q || it == trimmed }
                 prefs[KEY_SEARCH_HISTORY] = encodeList(next, stringListSerializer)
             }
             _searchHistory.value = decodeList(snapshot, KEY_SEARCH_HISTORY, stringListSerializer)
                 .take(MAX_SEARCH_HISTORY)
+            currentCoroutineContext().ensureActive()
         }
     }
 
     suspend fun clearSearchHistory() {
         writeMutex.withLock {
-            val snapshot = dataStore.edit { prefs ->
+            val snapshot = editDataStoreAtomic { prefs ->
                 prefs.remove(KEY_SEARCH_HISTORY)
             }
             _searchHistory.value = decodeList(snapshot, KEY_SEARCH_HISTORY, stringListSerializer)
                 .take(MAX_SEARCH_HISTORY)
+            currentCoroutineContext().ensureActive()
         }
     }
 
     suspend fun addRecording(item: RecordedVideoItem) {
         writeMutex.withLock {
-            val snapshot = dataStore.edit { prefs ->
+            val snapshot = editDataStoreAtomic { prefs ->
                 val current = decodeList(prefs, KEY_RECORDINGS, recordingListSerializer)
                 val next = listOf(item) + current.filterNot { it.id == item.id }
                 prefs[KEY_RECORDINGS] = encodeList(next, recordingListSerializer)
             }
             _recordings.value = decodeList(snapshot, KEY_RECORDINGS, recordingListSerializer)
+            currentCoroutineContext().ensureActive()
         }
     }
 
@@ -407,6 +516,12 @@ class UserLibraryRepository(
         EXISTS,
         ABSENT,
         UNKNOWN
+    }
+
+    internal enum class DirectoryProbeState {
+        ACCESSIBLE,
+        MISSING,
+        INACCESSIBLE
     }
 
     internal interface RecordingStorageAccess {
@@ -439,9 +554,10 @@ class UserLibraryRepository(
                 isExternalStoragePath = { isExternalStorageFile(context, file) },
                 parentDirReadable = {
                     val parent = file.parentFile
-                    parent != null && parent.exists() && parent.isDirectory && parent.canRead()
+                    parent != null && probeDirectoryAccess(parent) == DirectoryProbeState.ACCESSIBLE
                 },
-                storageRootAvailable = { isStorageRootAvailable(context, file) }
+                storageRootAvailable = { isStorageRootAvailable(context, file) },
+                parentOrAncestorState = { probeNearestExistingAncestorAccess(file) }
             )
         }
     }
@@ -495,7 +611,7 @@ class UserLibraryRepository(
                 when (storage.probeFile(file)) {
                     StoragePresence.ABSENT -> continue
                     StoragePresence.UNKNOWN ->
-                        throw IOException("外部存储卷当前不可访问，已保留录像记录，请挂载后重试")
+                        throw IOException("存储目录或外部存储卷当前不可访问，已保留录像记录，请检查权限或挂载状态后重试")
                     StoragePresence.EXISTS -> {
                         val deleted = storage.deleteFile(file)
                         if (!deleted) {
@@ -504,7 +620,7 @@ class UserLibraryRepository(
                                 StoragePresence.EXISTS ->
                                     throw IOException("无法删除录像文件：${file.name}")
                                 StoragePresence.UNKNOWN ->
-                                    throw IOException("外部存储卷当前不可访问，已保留录像记录，请挂载后重试")
+                                    throw IOException("存储目录或外部存储卷当前不可访问，已保留录像记录，请检查权限或挂载状态后重试")
                             }
                         } else if (storage.fileExists(file)) {
                             throw IOException("无法删除录像文件：${file.name}")
@@ -515,7 +631,7 @@ class UserLibraryRepository(
         }
 
         writeMutex.withLock {
-            val snapshot = dataStore.edit { prefs ->
+            val snapshot = editDataStoreAtomic { prefs ->
                 val current = decodeList(prefs, KEY_RECORDINGS, recordingListSerializer)
                 val next = current.filterNot { existing ->
                     existing.id == item.id ||
@@ -524,6 +640,7 @@ class UserLibraryRepository(
                 prefs[KEY_RECORDINGS] = encodeList(next, recordingListSerializer)
             }
             _recordings.value = decodeList(snapshot, KEY_RECORDINGS, recordingListSerializer)
+            currentCoroutineContext().ensureActive()
         }
     }
 
@@ -649,7 +766,7 @@ class UserLibraryRepository(
         }
 
         suspend fun commitRestore(prepared: PreparedLibraryRestore, txId: String? = null): Int {
-            val snapshot = dataStore.edit { prefs ->
+            val snapshot = editDataStoreAtomic { prefs ->
                 prefs[KEY_FOLLOW_GROUPS] = encodeList(prepared.groups, groupListSerializer)
                 prefs[KEY_FOLLOWED_ROOMS] = encodeList(prepared.followed, roomListSerializer)
                 prefs[KEY_FAVORITE_CATEGORIES] = encodeList(prepared.categories, categoryListSerializer)
@@ -662,6 +779,7 @@ class UserLibraryRepository(
                 }
             }
             applyPreferencesSnapshot(snapshot)
+            currentCoroutineContext().ensureActive()
             return prepared.restoredCount
         }
     }
@@ -678,7 +796,7 @@ class UserLibraryRepository(
         block: suspend (LibraryBackupSnapshot) -> T
     ): T {
         return writeMutex.withLock {
-            val prefs = dataStore.data.first()
+            val prefs = readSettledSnapshot()
             val snapshot = LibraryBackupSnapshot(
                 followedRooms = sortFollowedRooms(
                     decodeList(prefs, KEY_FOLLOWED_ROOMS, roomListSerializer)
@@ -834,12 +952,52 @@ class UserLibraryRepository(
             "/mnt/runtime"
         )
 
+        internal fun probeDirectoryAccess(dir: File): DirectoryProbeState {
+            return try {
+                if (!dir.exists()) {
+                    DirectoryProbeState.MISSING
+                } else if (!dir.isDirectory || !dir.canRead() || !dir.canExecute() || dir.list() == null) {
+                    DirectoryProbeState.INACCESSIBLE
+                } else {
+                    DirectoryProbeState.ACCESSIBLE
+                }
+            } catch (_: Exception) {
+                DirectoryProbeState.INACCESSIBLE
+            }
+        }
+
+        internal fun probeNearestExistingAncestorAccess(file: File): DirectoryProbeState {
+            val parent = file.parentFile ?: return DirectoryProbeState.INACCESSIBLE
+            return when (probeDirectoryAccess(parent)) {
+                DirectoryProbeState.ACCESSIBLE -> DirectoryProbeState.ACCESSIBLE
+                DirectoryProbeState.INACCESSIBLE -> DirectoryProbeState.INACCESSIBLE
+                DirectoryProbeState.MISSING -> {
+                    var cursor = parent.parentFile
+                    while (cursor != null && !cursor.exists()) {
+                        cursor = cursor.parentFile
+                    }
+                    if (cursor == null || cursor.parentFile == null) {
+                        return DirectoryProbeState.INACCESSIBLE
+                    }
+                    if (normalizedPath(cursor) in GENERIC_MOUNT_CONTAINERS) {
+                        return DirectoryProbeState.INACCESSIBLE
+                    }
+                    when (probeDirectoryAccess(cursor)) {
+                        DirectoryProbeState.ACCESSIBLE -> DirectoryProbeState.MISSING
+                        DirectoryProbeState.INACCESSIBLE,
+                        DirectoryProbeState.MISSING -> DirectoryProbeState.INACCESSIBLE
+                    }
+                }
+            }
+        }
+
         internal fun probeFileWith(
             fileExists: () -> Boolean,
             externalStorageStateProvider: () -> String?,
             isExternalStoragePath: () -> Boolean,
             parentDirReadable: () -> Boolean,
-            storageRootAvailable: () -> Boolean
+            storageRootAvailable: () -> Boolean,
+            parentOrAncestorState: (() -> DirectoryProbeState)? = null
         ): StoragePresence {
             val exists = try {
                 fileExists()
@@ -861,6 +1019,26 @@ class UserLibraryRepository(
                 }
                 if (state != Environment.MEDIA_MOUNTED && state != Environment.MEDIA_MOUNTED_READ_ONLY) {
                     return StoragePresence.UNKNOWN
+                }
+            }
+
+            if (parentOrAncestorState != null) {
+                val ancestorState = try {
+                    parentOrAncestorState()
+                } catch (_: Exception) {
+                    return StoragePresence.UNKNOWN
+                }
+                return when (ancestorState) {
+                    DirectoryProbeState.ACCESSIBLE -> StoragePresence.ABSENT
+                    DirectoryProbeState.INACCESSIBLE -> StoragePresence.UNKNOWN
+                    DirectoryProbeState.MISSING -> {
+                        val rootAvailable = try {
+                            storageRootAvailable()
+                        } catch (_: Exception) {
+                            return StoragePresence.UNKNOWN
+                        }
+                        if (rootAvailable) StoragePresence.ABSENT else StoragePresence.UNKNOWN
+                    }
                 }
             }
 
@@ -966,10 +1144,7 @@ class UserLibraryRepository(
                 val state = resolveExternalStorageState(matchedExtRoot)
                 val mounted = state == Environment.MEDIA_MOUNTED ||
                     state == Environment.MEDIA_MOUNTED_READ_ONLY
-                return mounted &&
-                    matchedExtRoot.exists() &&
-                    matchedExtRoot.isDirectory &&
-                    matchedExtRoot.canRead()
+                return mounted && probeDirectoryAccess(matchedExtRoot) == DirectoryProbeState.ACCESSIBLE
             }
 
             val internalRoots = listOfNotNull(
@@ -979,9 +1154,7 @@ class UserLibraryRepository(
             )
             val matchedInternalRoot = internalRoots.firstOrNull { isWithinDir(filePath, it) }
             if (matchedInternalRoot != null) {
-                return matchedInternalRoot.exists() &&
-                    matchedInternalRoot.isDirectory &&
-                    matchedInternalRoot.canRead()
+                return probeDirectoryAccess(matchedInternalRoot) == DirectoryProbeState.ACCESSIBLE
             }
 
             if (isExternalStorageFile(context, file)) {
@@ -989,10 +1162,7 @@ class UserLibraryRepository(
                 val state = resolveExternalStorageState(volumeRoot)
                 val mounted = state == Environment.MEDIA_MOUNTED ||
                     state == Environment.MEDIA_MOUNTED_READ_ONLY
-                return mounted &&
-                    volumeRoot.exists() &&
-                    volumeRoot.isDirectory &&
-                    volumeRoot.canRead()
+                return mounted && probeDirectoryAccess(volumeRoot) == DirectoryProbeState.ACCESSIBLE
             }
 
             var cursor = file.parentFile
@@ -1002,7 +1172,7 @@ class UserLibraryRepository(
             if (cursor == null || cursor.parentFile == null) return false
             val cursorPath = normalizedPath(cursor)
             if (cursorPath in GENERIC_MOUNT_CONTAINERS) return false
-            return cursor.isDirectory && cursor.canRead()
+            return probeDirectoryAccess(cursor) == DirectoryProbeState.ACCESSIBLE
         }
 
         private fun resolveFileFromFileUri(rawUri: String): File? {
@@ -1041,17 +1211,33 @@ class UserLibraryRepository(
 
             var extraData = primary.extraData
             val donorShortId = donor.extraData["short_id"]
-            if (!isMeaningfulRoomAlias(extraData["short_id"])) {
-                val preservedAlias = when {
-                    isMeaningfulRoomAlias(donorShortId) -> donorShortId!!.trim()
-                    isMeaningfulRoomAlias(donor.roomId) &&
-                        !donor.roomId.trim().equals(primary.roomId.trim(), ignoreCase = true) &&
-                        !donor.roomId.trim().equals(realRoomId.trim(), ignoreCase = true) ->
-                        donor.roomId.trim()
-                    else -> null
-                }
-                if (preservedAlias != null) {
-                    extraData = extraData + ("short_id" to preservedAlias)
+            if (!isMeaningfulRoomAlias(extraData["short_id"]) && isMeaningfulRoomAlias(donorShortId)) {
+                extraData = extraData + ("short_id" to donorShortId!!.trim())
+            }
+            val knownAliases = HashSet<String>(6).apply {
+                val pRoom = primary.roomId.trim()
+                if (pRoom.isNotEmpty()) add(pRoom.lowercase(Locale.ROOT))
+                if (isMeaningfulRoomAlias(realRoomId)) add(realRoomId.trim().lowercase(Locale.ROOT))
+                extraData["short_id"]?.takeIf(::isMeaningfulRoomAlias)
+                    ?.let { add(it.trim().lowercase(Locale.ROOT)) }
+                extraData["requestedRoomId"]?.takeIf(::isMeaningfulRoomAlias)
+                    ?.let { add(it.trim().lowercase(Locale.ROOT)) }
+            }
+            val donorAliases = listOfNotNull(
+                donorShortId?.takeIf(::isMeaningfulRoomAlias)?.trim(),
+                donor.roomId.takeIf(::isMeaningfulRoomAlias)?.trim(),
+                donor.realRoomId.takeIf(::isMeaningfulRoomAlias)?.trim(),
+                donor.extraData["requestedRoomId"]?.takeIf(::isMeaningfulRoomAlias)?.trim()
+            )
+            for (alias in donorAliases) {
+                val normalized = alias.lowercase(Locale.ROOT)
+                if (normalized in knownAliases) continue
+                if (!isMeaningfulRoomAlias(extraData["short_id"])) {
+                    extraData = extraData + ("short_id" to alias)
+                    knownAliases.add(normalized)
+                } else if (!isMeaningfulRoomAlias(extraData["requestedRoomId"])) {
+                    extraData = extraData + ("requestedRoomId" to alias)
+                    knownAliases.add(normalized)
                 }
             }
 
@@ -1062,36 +1248,91 @@ class UserLibraryRepository(
             }
         }
 
-        private fun deduplicateRooms(rooms: List<LiveRoom>, keepPins: Boolean = false): List<LiveRoom> {
-            // Backups may contain thousands of follows. Index all canonical identity keys instead of
-            // rescanning the list for each alias during import.
-            val index = HashMap<String, Int>(rooms.size * 2)
-            val result = ArrayList<LiveRoom>(rooms.size)
-            for (candidate in rooms) {
-                val keys = candidate.identityKeys().ifEmpty { setOf(candidate.followKey) }
-                val savedIdx = keys.firstNotNullOfOrNull { index[it] }
-                if (savedIdx == null) {
-                    val newIdx = result.size
-                    result.add(candidate)
-                    for (key in keys) {
-                        index.putIfAbsent(key, newIdx)
-                    }
+        private data class DeduplicatedRoomsResult(
+            val rooms: List<LiveRoom>,
+            val remappedKeys: Map<String, String>
+        )
+
+        private fun deduplicateRoomsWithKeyMap(
+            rooms: List<LiveRoom>,
+            keepPins: Boolean = false
+        ): DeduplicatedRoomsResult {
+            if (rooms.size <= 1) {
+                return DeduplicatedRoomsResult(rooms, emptyMap())
+            }
+            // Transitive connected-component merging via Union-Find: if roomA("123"), roomB("456"),
+            // and roomC("123" -> "456") all appear in any order, all three collapse into a single
+            // surviving entry (earliest occurrence as canonical root) while remapping every merged followKey.
+            val parent = IntArray(rooms.size) { it }
+            fun find(x: Int): Int {
+                var r = x
+                while (parent[r] != r) {
+                    r = parent[r]
+                }
+                var cur = x
+                while (cur != r) {
+                    val next = parent[cur]
+                    parent[cur] = r
+                    cur = next
+                }
+                return r
+            }
+            fun union(a: Int, b: Int) {
+                val ra = find(a)
+                val rb = find(b)
+                if (ra == rb) return
+                if (ra < rb) {
+                    parent[rb] = ra
                 } else {
-                    var merged = mergeRoomAliases(result[savedIdx], candidate)
-                    if (keepPins && candidate.isPinned && !merged.isPinned) {
-                        merged = merged.copy(isPinned = true)
-                    }
-                    result[savedIdx] = merged
-                    for (key in keys) {
-                        index.putIfAbsent(key, savedIdx)
-                    }
-                    for (key in merged.identityKeys().ifEmpty { setOf(merged.followKey) }) {
-                        index.putIfAbsent(key, savedIdx)
-                    }
+                    parent[ra] = rb
                 }
             }
-            return result
+
+            val keyOwner = HashMap<String, Int>(rooms.size * 2)
+            for (i in rooms.indices) {
+                val candidate = rooms[i]
+                val keys = candidate.identityKeys().ifEmpty { setOf(candidate.followKey) }
+                for (key in keys) {
+                    val existing = keyOwner.putIfAbsent(key, i)
+                    if (existing != null) {
+                        union(existing, i)
+                    }
+                }
+                val fKey = candidate.followKey
+                val existingFollow = keyOwner.putIfAbsent(fKey, i)
+                if (existingFollow != null) {
+                    union(existingFollow, i)
+                }
+            }
+
+            val components = LinkedHashMap<Int, MutableList<Int>>(rooms.size)
+            for (i in rooms.indices) {
+                val root = find(i)
+                components.getOrPut(root) { ArrayList(2) }.add(i)
+            }
+
+            val result = ArrayList<LiveRoom>(components.size)
+            val remappedKeys = HashMap<String, String>()
+            for (members in components.values) {
+                var merged = rooms[members[0]]
+                val survivingKey = merged.followKey
+                for (m in 1 until members.size) {
+                    val donor = rooms[members[m]]
+                    merged = mergeRoomAliases(merged, donor)
+                    if (keepPins && donor.isPinned && !merged.isPinned) {
+                        merged = merged.copy(isPinned = true)
+                    }
+                    if (donor.followKey != survivingKey) {
+                        remappedKeys[donor.followKey] = survivingKey
+                    }
+                }
+                result.add(merged)
+            }
+            return DeduplicatedRoomsResult(result, remappedKeys)
         }
+
+        internal fun deduplicateRooms(rooms: List<LiveRoom>, keepPins: Boolean = false): List<LiveRoom> =
+            deduplicateRoomsWithKeyMap(rooms, keepPins).rooms
 
         private fun deduplicateCategories(categories: List<LiveCategory>): List<LiveCategory> {
             val seen = HashSet<String>(categories.size)

@@ -2,6 +2,7 @@ package io.github.kasuganobot.stream.data
 
 import android.content.Context
 import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
@@ -15,12 +16,16 @@ import io.github.kasuganobot.stream.core.model.PlatformAuthStatus
 import io.github.kasuganobot.stream.core.platform.PlatformAuthAnomaly
 import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
 import java.io.IOException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -33,6 +38,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.MapSerializer
@@ -178,6 +184,35 @@ class AppPreferencesRepository(
     }
 
     /**
+     * Executes a DataStore write inside [NonCancellable] while [writeMutex] is held so cancelling a
+     * caller coroutine can never release [writeMutex] while DataStore's internal actor still has
+     * the submitted write in flight.
+     */
+    private suspend fun editDataStoreAtomic(
+        transform: suspend (MutablePreferences) -> Unit
+    ): Preferences {
+        currentCoroutineContext().ensureActive()
+        return withContext(NonCancellable) {
+            dataStore.edit(transform)
+        }
+    }
+
+    /**
+     * Fences behind any queued DataStore actor update (without writing to disk when unchanged)
+     * before returning the settled [Preferences] snapshot.
+     */
+    private suspend fun readSettledSnapshot(): Preferences {
+        val fenced = try {
+            dataStore.edit { }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            null
+        }
+        return fenced ?: dataStore.data.first()
+    }
+
+    /**
      * Ensures any persisted two-phase backup restore journal is deterministically reconciled
      * BEFORE executing any normal mutation on `pure_stream_preferences`.
      *
@@ -187,6 +222,7 @@ class AppPreferencesRepository(
     private suspend fun <T> withReconciledWriteLock(block: suspend () -> T): T {
         var lastReconciledTxId: String? = null
         while (true) {
+            currentCoroutineContext().ensureActive()
             var hasResult = false
             var result: Any? = null
             var pendingTxId: String? = null
@@ -221,12 +257,13 @@ class AppPreferencesRepository(
 
     suspend fun updatePreferences(transform: (AppPreferences) -> AppPreferences) {
         withReconciledWriteLock {
-            val snapshot = dataStore.edit { prefs ->
+            val snapshot = editDataStoreAtomic { prefs ->
                 val current = decodeEffectivePreferences(prefs)
                 val next = transform(current)
                 prefs[KEY_APP_PREFERENCES] = json.encodeToString(AppPreferences.serializer(), next)
             }
             _preferencesFlow.value = decodeEffectivePreferences(snapshot)
+            currentCoroutineContext().ensureActive()
         }
     }
 
@@ -239,7 +276,7 @@ class AppPreferencesRepository(
             decodePendingBackupRestore(prefs)
 
         suspend fun applySingleStoreRestore(nextPreferences: AppPreferences) {
-            val snapshot = dataStore.edit { prefs ->
+            val snapshot = editDataStoreAtomic { prefs ->
                 prefs[KEY_APP_PREFERENCES] = json.encodeToString(
                     AppPreferences.serializer(),
                     nextPreferences
@@ -247,6 +284,7 @@ class AppPreferencesRepository(
             }
             committedPendingTxId = null
             _preferencesFlow.value = decodeEffectivePreferences(snapshot)
+            currentCoroutineContext().ensureActive()
         }
 
         suspend fun prepareTwoPhaseRestore(
@@ -258,7 +296,7 @@ class AppPreferencesRepository(
                 txId = txId,
                 previousPreferences = previousPreferences
             )
-            dataStore.edit { prefs ->
+            editDataStoreAtomic { prefs ->
                 prefs[KEY_APP_PREFERENCES] = json.encodeToString(
                     AppPreferences.serializer(),
                     nextPreferences
@@ -277,10 +315,12 @@ class AppPreferencesRepository(
         }
 
         suspend fun clearPendingJournal(txId: String) {
-            val snapshot = dataStore.edit { prefs ->
-                val pending = decodePendingBackupRestore(prefs)
-                if (pending != null && pending.txId == txId) {
-                    prefs.remove(KEY_PENDING_BACKUP_RESTORE)
+            val snapshot = withContext(NonCancellable) {
+                dataStore.edit { prefs ->
+                    val pending = decodePendingBackupRestore(prefs)
+                    if (pending != null && pending.txId == txId) {
+                        prefs.remove(KEY_PENDING_BACKUP_RESTORE)
+                    }
                 }
             }
             if (committedPendingTxId == txId) {
@@ -290,14 +330,16 @@ class AppPreferencesRepository(
         }
 
         suspend fun rollbackPreparedRestore(txId: String, previousPreferences: AppPreferences) {
-            val snapshot = dataStore.edit { prefs ->
-                val pending = decodePendingBackupRestore(prefs)
-                if (pending == null || pending.txId == txId) {
-                    prefs[KEY_APP_PREFERENCES] = json.encodeToString(
-                        AppPreferences.serializer(),
-                        previousPreferences
-                    )
-                    prefs.remove(KEY_PENDING_BACKUP_RESTORE)
+            val snapshot = withContext(NonCancellable) {
+                dataStore.edit { prefs ->
+                    val pending = decodePendingBackupRestore(prefs)
+                    if (pending == null || pending.txId == txId) {
+                        prefs[KEY_APP_PREFERENCES] = json.encodeToString(
+                            AppPreferences.serializer(),
+                            previousPreferences
+                        )
+                        prefs.remove(KEY_PENDING_BACKUP_RESTORE)
+                    }
                 }
             }
             if (committedPendingTxId == txId) {
@@ -315,7 +357,7 @@ class AppPreferencesRepository(
 
     internal suspend fun <T> withLockedSnapshot(block: suspend (AppPreferences) -> T): T {
         return writeMutex.withLock {
-            val snapshot = dataStore.data.first()
+            val snapshot = readSettledSnapshot()
             block(decodeEffectivePreferences(snapshot))
         }
     }
@@ -354,7 +396,7 @@ class AppPreferencesRepository(
         if (!platform.supportsAccountLogin) return
         val cleaned = cookie.trim()
         withReconciledWriteLock {
-            val snapshot = dataStore.edit { prefs ->
+            val snapshot = editDataStoreAtomic { prefs ->
                 val currentCookies = decodeCookies(prefs).toMutableMap()
                 val prevDurableHealth = decodeAuthHealth(prefs)
                 val currentHealth = prevDurableHealth.toMutableMap()
@@ -388,6 +430,7 @@ class AppPreferencesRepository(
                 cookies = decodeCookies(snapshot),
                 durableHealth = decodeAuthHealth(snapshot)
             )
+            currentCoroutineContext().ensureActive()
         }
     }
 
@@ -401,7 +444,7 @@ class AppPreferencesRepository(
         val replacement = newCookie.trim()
         return withReconciledWriteLock {
             var matched = false
-            val snapshot = dataStore.edit { prefs ->
+            val snapshot = editDataStoreAtomic { prefs ->
                 matched = false
                 val currentCookies = decodeCookies(prefs).toMutableMap()
                 val prevDurableHealth = decodeAuthHealth(prefs)
@@ -429,6 +472,7 @@ class AppPreferencesRepository(
                     durableHealth = decodeAuthHealth(snapshot)
                 )
             }
+            currentCoroutineContext().ensureActive()
             matched
         }
     }
@@ -436,7 +480,7 @@ class AppPreferencesRepository(
     override suspend fun clearCookie(platform: Platform) {
         if (!platform.supportsAccountLogin) return
         withReconciledWriteLock {
-            val snapshot = dataStore.edit { prefs ->
+            val snapshot = editDataStoreAtomic { prefs ->
                 val currentCookies = decodeCookies(prefs).toMutableMap()
                 val prevDurableHealth = decodeAuthHealth(prefs)
                 val currentHealth = prevDurableHealth.toMutableMap()
@@ -452,6 +496,7 @@ class AppPreferencesRepository(
                 cookies = decodeCookies(snapshot),
                 durableHealth = decodeAuthHealth(snapshot)
             )
+            currentCoroutineContext().ensureActive()
         }
     }
 
@@ -471,7 +516,7 @@ class AppPreferencesRepository(
         if (!platform.supportsAccountLogin) return
         withReconciledWriteLock {
             var applied = true
-            val snapshot = dataStore.edit { prefs ->
+            val snapshot = editDataStoreAtomic { prefs ->
                 applied = true
                 val currentCookies = decodeCookies(prefs)
                 val prevDurableHealth = decodeAuthHealth(prefs)
@@ -481,7 +526,7 @@ class AppPreferencesRepository(
 
                 if (expectedCookie != null && storedCookie != expectedCookie.trim()) {
                     applied = false
-                    return@edit
+                    return@editDataStoreAtomic
                 }
 
                 if (!hasCookie) {
@@ -526,6 +571,7 @@ class AppPreferencesRepository(
                     durableHealth = decodeAuthHealth(snapshot)
                 )
             }
+            currentCoroutineContext().ensureActive()
         }
     }
 

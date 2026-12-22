@@ -18,9 +18,11 @@ import io.github.kasuganobot.stream.core.model.DanmakuConfig
 import io.github.kasuganobot.stream.core.model.DanmakuFilters
 import io.github.kasuganobot.stream.core.model.DecodeMode
 import io.github.kasuganobot.stream.core.model.MutedNickname
+import io.github.kasuganobot.stream.core.model.FollowGroup
 import io.github.kasuganobot.stream.core.model.FollowGroupEdit
 import io.github.kasuganobot.stream.core.model.FollowGroups
 import io.github.kasuganobot.stream.core.model.followKey
+import io.github.kasuganobot.stream.core.model.matchesRoomId
 import io.github.kasuganobot.stream.core.model.LiveCategory
 import io.github.kasuganobot.stream.core.model.LiveCategoryGroup
 import io.github.kasuganobot.stream.core.model.LiveRoom
@@ -2735,6 +2737,355 @@ class DataPersistenceAndBackupTest {
             assertTrue(reopened.recordings.value.isEmpty())
         } finally {
             closeDataStoreScope(reopenScope)
+        }
+    }
+
+    @Test
+    fun `BackupManager exportBackupJson never exports impossible mixed snapshot when concurrent updatePreferences is cancelled mid-write`() = runBlocking {
+        // Exact Codex Round 4 Finding #3 repro:
+        // Pause prefsRepo.updatePreferences(DOUYU) AND libraryRepo.addSearchQuery("new-search")
+        // inside real AndroidX DataStore, cancel updatePreferences caller, start exportBackupJson(),
+        // then release DOUYU before releasing new-search -> exported snapshot must NEVER be HUYA + [new-search]!
+        val prefsFile = File(tempFolder.root, "codex_r4_3_export_atomic_prefs.preferences_pb")
+        val libFile = File(tempFolder.root, "codex_r4_3_export_atomic_lib.preferences_pb")
+
+        // 1. Seed initial simultaneous state: (HUYA, [])
+        val seedScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val seedPrefs = AppPreferencesRepository(
+            dataStore = PreferenceDataStoreFactory.create(scope = seedScope) { prefsFile },
+            scope = seedScope
+        )
+        val seedLib = UserLibraryRepository(
+            dataStore = PreferenceDataStoreFactory.create(scope = seedScope) { libFile },
+            scope = seedScope
+        )
+        seedPrefs.awaitLoaded()
+        seedLib.awaitLoaded()
+        seedPrefs.updatePreferences { it.copy(defaultPlatform = Platform.HUYA) }
+        closeDataStoreScope(seedScope)
+
+        // 2. Reopen BOTH stores backed by real AndroidX DataStore + PausablePreferencesStorage
+        val prefsWritePaused = CompletableDeferred<Unit>()
+        val prefsWriteRelease = CompletableDeferred<Unit>()
+        val libWritePaused = CompletableDeferred<Unit>()
+        val libWriteRelease = CompletableDeferred<Unit>()
+
+        val runScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val pausablePrefsStore = PreferenceDataStoreFactory.create(
+                storage = PausablePreferencesStorage(
+                    file = prefsFile,
+                    pauseOnWriteAttempt = 1,
+                    onWritePaused = prefsWritePaused,
+                    allowWriteToFinish = prefsWriteRelease
+                ),
+                scope = runScope
+            )
+            val pausableLibStore = PreferenceDataStoreFactory.create(
+                storage = PausablePreferencesStorage(
+                    file = libFile,
+                    pauseOnWriteAttempt = 1,
+                    onWritePaused = libWritePaused,
+                    allowWriteToFinish = libWriteRelease
+                ),
+                scope = runScope
+            )
+
+            val prefsRepo = AppPreferencesRepository(dataStore = pausablePrefsStore, scope = runScope)
+            val libRepo = UserLibraryRepository(dataStore = pausableLibStore, scope = runScope)
+            prefsRepo.awaitLoaded()
+            libRepo.awaitLoaded()
+
+            val manager = BackupManager(prefsRepo, libRepo)
+
+            val prefsJob = launch(Dispatchers.Default) {
+                prefsRepo.updatePreferences { it.copy(defaultPlatform = Platform.DOUYU) }
+            }
+            val libJob = launch(Dispatchers.Default) {
+                libRepo.addSearchQuery("new-search")
+            }
+
+            // Wait until BOTH real DataStore actors are paused mid-writeData
+            withTimeout(5_000L) { prefsWritePaused.await() }
+            withTimeout(5_000L) { libWritePaused.await() }
+
+            // Cancel the updatePreferences caller while DOUYU is still in flight inside DataStore's actor!
+            prefsJob.cancel()
+            delay(80L)
+
+            // prefsRepo.writeMutex MUST stay locked via NonCancellable until DataStore finishes writing DOUYU
+            assertFalse(
+                "updatePreferences must not detach and release writeMutex while DataStore write is still in flight",
+                prefsJob.isCompleted
+            )
+
+            // Start exportBackupJson() concurrently while DOUYU is still paused
+            val exportDeferred = async(Dispatchers.Default) {
+                manager.exportBackupJson()
+            }
+            delay(80L)
+            assertFalse(
+                "exportBackupJson must wait behind in-flight prefs write instead of reading stale HUYA",
+                exportDeferred.isCompleted
+            )
+
+            // Release DOUYU first (commits at t1 -> (DOUYU, [])), then release new-search (commits at t2 -> (DOUYU, [new-search]))
+            prefsWriteRelease.complete(Unit)
+            withTimeout(5_000L) { prefsJob.join() }
+            assertTrue("Caller cancellation must still propagate after DOUYU commits", prefsJob.isCancelled)
+            assertEquals(Platform.DOUYU, prefsRepo.preferencesFlow.value.defaultPlatform)
+
+            libWriteRelease.complete(Unit)
+            withTimeout(5_000L) { libJob.join() }
+
+            val exportedJson = withTimeout(5_000L) { exportDeferred.await() }
+            val payload = BackupManager.backupJson.decodeFromString(
+                PureStreamBackupPayload.serializer(),
+                exportedJson
+            )
+
+            // State (HUYA, ["new-search"]) NEVER existed simultaneously at any point in history!
+            assertFalse(
+                "Exported impossible mixed snapshot (HUYA + [new-search]) that never existed simultaneously!",
+                payload.preferences.defaultPlatform == Platform.HUYA && payload.searchHistory.contains("new-search")
+            )
+            assertEquals(Platform.DOUYU, payload.preferences.defaultPlatform)
+            assertEquals(listOf("new-search"), payload.searchHistory)
+        } finally {
+            prefsWriteRelease.complete(Unit)
+            libWriteRelease.complete(Unit)
+            closeDataStoreScope(runScope)
+        }
+    }
+
+    @Test
+    fun `UserLibraryRepository probeFile and deleteRecording classify chmod 000 parent or ancestor dir as UNKNOWN and retain recording`() = runBlocking {
+        // Exact Codex Round 4 Finding #9 repro on a real mounted local filesystem
+        val mountedBase = tempFolder.newFolder("codex_r4_9_mounted")
+        val lockedDir = File(mountedBase, "locked_parent").apply { mkdirs() }
+        val realRecording = File(lockedDir, "live_clip.flv").apply {
+            writeBytes(byteArrayOf(0x46, 0x4C, 0x56, 0x01, 0x05))
+        }
+
+        val lockedGrandparent = File(mountedBase, "locked_grandparent")
+        val nestedDir = File(lockedGrandparent, "nested").apply { mkdirs() }
+        val nestedRecording = File(nestedDir, "nested_clip.flv").apply {
+            writeBytes(byteArrayOf(0x46, 0x4C, 0x56, 0x01, 0x05))
+        }
+
+        val readOnlyNoExecDir = File(mountedBase, "read_only_no_exec").apply { mkdirs() }
+        val noExecRecording = File(readOnlyNoExecDir, "no_exec_clip.flv").apply {
+            writeBytes(byteArrayOf(0x46, 0x4C, 0x56, 0x01, 0x05))
+        }
+
+        val genuinelyMissingFile = File(mountedBase, "deleted_subdir/gone_clip.flv")
+
+        val storageAccess = UserLibraryRepository.AndroidRecordingStorageAccess(ContextWrapper(null))
+        val libFile = File(tempFolder.root, "codex_r4_9_chmod000.preferences_pb")
+        val localScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        try {
+            // Apply chmod 000 on lockedDir and lockedGrandparent, chmod 444 (no search bit) on readOnlyNoExecDir
+            assertTrue(lockedDir.setReadable(false, false))
+            assertTrue(lockedDir.setExecutable(false, false))
+            assertTrue(lockedGrandparent.setReadable(false, false))
+            assertTrue(lockedGrandparent.setExecutable(false, false))
+            assertTrue(readOnlyNoExecDir.setReadable(true, false))
+            assertTrue(readOnlyNoExecDir.setExecutable(false, false))
+
+            // Confirm the OS enforces chmod 000 for this non-root process
+            assertTrue("Parent dir itself should still exist", lockedDir.exists())
+            assertFalse("file.exists() returns false under chmod 000 parent", realRecording.exists())
+            assertFalse("parent.canRead() returns false under chmod 000", lockedDir.canRead())
+            assertFalse("parent.canExecute() returns false under chmod 000", lockedDir.canExecute())
+
+            // 1. Direct probeFile assertions
+            assertEquals(
+                "chmod 000 parent directory must be classified as UNKNOWN, NEVER ABSENT",
+                UserLibraryRepository.StoragePresence.UNKNOWN,
+                storageAccess.probeFile(realRecording)
+            )
+            assertEquals(
+                "chmod 000 grandparent directory must be classified as UNKNOWN, NEVER ABSENT",
+                UserLibraryRepository.StoragePresence.UNKNOWN,
+                storageAccess.probeFile(nestedRecording)
+            )
+            assertEquals(
+                "Directory missing execute/search bit (chmod 444) must be classified as UNKNOWN",
+                UserLibraryRepository.StoragePresence.UNKNOWN,
+                storageAccess.probeFile(noExecRecording)
+            )
+            assertEquals(
+                "Genuinely missing subdir under readable/searchable mounted dir should still be ABSENT",
+                UserLibraryRepository.StoragePresence.ABSENT,
+                storageAccess.probeFile(genuinelyMissingFile)
+            )
+
+            // 2. End-to-end deleteRecording must fail and preserve KEY_RECORDINGS on disk
+            val library = UserLibraryRepository(
+                dataStore = PreferenceDataStoreFactory.create(scope = localScope) { libFile },
+                scope = localScope
+            )
+            library.awaitLoaded()
+
+            val lockedItem = RecordedVideoItem(
+                id = "rec-chmod-000",
+                platform = Platform.BILIBILI,
+                roomId = "6",
+                streamerName = "Anchor",
+                title = "Locked Dir Recording",
+                fileName = realRecording.name,
+                uriString = realRecording.toURI().toString(),
+                filePath = realRecording.absolutePath,
+                sizeBytes = 5L,
+                durationSec = 12L,
+                createdAtMs = 1_760_000_000_000L
+            )
+            library.addRecording(lockedItem)
+
+            val deleteRes = library.deleteRecording(lockedItem, storageAccess)
+            assertTrue("deleteRecording must fail on chmod 000 parent dir", deleteRes.isFailure)
+            assertEquals(listOf("rec-chmod-000"), library.recordings.value.map { it.id })
+            closeDataStoreScope(localScope)
+
+            // Reopen DataStore to verify KEY_RECORDINGS persisted intact
+            val reopenScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            try {
+                val reopened = UserLibraryRepository(
+                    dataStore = PreferenceDataStoreFactory.create(scope = reopenScope) { libFile },
+                    scope = reopenScope
+                )
+                reopened.awaitLoaded()
+                assertEquals(listOf("rec-chmod-000"), reopened.recordings.value.map { it.id })
+            } finally {
+                closeDataStoreScope(reopenScope)
+            }
+        } finally {
+            // Always restore permissions so TemporaryFolder cleanup succeeds cleanly
+            lockedDir.setReadable(true, false)
+            lockedDir.setExecutable(true, false)
+            lockedGrandparent.setReadable(true, false)
+            lockedGrandparent.setExecutable(true, false)
+            readOnlyNoExecDir.setReadable(true, false)
+            readOnlyNoExecDir.setExecutable(true, false)
+            closeDataStoreScope(localScope)
+        }
+
+        // Verify the real file was never deleted while inaccessible
+        assertTrue("Underlying recording file must still exist after restoring permissions", realRecording.exists())
+    }
+
+    @Test
+    fun `UserLibraryRepository setFollow and deduplicateRooms transitively merge pre-existing duplicate alias rooms and remap all groups`() = runBlocking {
+        // Exact Codex Round 4 Finding #10 repro:
+        // 1. Pre-populate real DataStore with BOTH room("123") in Group A AND room("456", isPinned=true) in Group B
+        val libFile = File(tempFolder.root, "codex_r4_10_merge_aliases.preferences_pb")
+        val localScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val library = UserLibraryRepository(
+            dataStore = PreferenceDataStoreFactory.create(scope = localScope) { libFile },
+            scope = localScope
+        )
+        library.awaitLoaded()
+
+        val room123 = LiveRoom(
+            platform = Platform.BILIBILI,
+            roomId = "123",
+            realRoomId = "123",
+            title = "Short ID Room",
+            streamerName = "Streamer"
+        )
+        val room456 = LiveRoom(
+            platform = Platform.BILIBILI,
+            roomId = "456",
+            realRoomId = "456",
+            title = "Real ID Room",
+            streamerName = "Streamer"
+        )
+        library.setFollow(room123, true)
+        library.setFollow(room456, true)
+        library.togglePin(Platform.BILIBILI, "456")
+        library.editFollowGroups(FollowGroupEdit.Save(null, "Group A", setOf(room123.followKey)))
+        library.editFollowGroups(FollowGroupEdit.Save(null, "Group B", setOf(room456.followKey)))
+        assertEquals(2, library.followedRooms.value.size)
+
+        // Call setFollow(true) with a room bridging 123 <-> 456
+        val bridgingRoom = LiveRoom(
+            platform = Platform.BILIBILI,
+            roomId = "123",
+            realRoomId = "456",
+            title = "Bridged Room",
+            streamerName = "Streamer"
+        )
+        assertTrue(library.setFollow(bridgingRoom, true))
+
+        // Must collapse into 1 surviving room preserving isPinned=true and BOTH aliases!
+        assertEquals(1, library.followedRooms.value.size)
+        val surviving = library.followedRooms.value.single()
+        assertTrue("Merged room must preserve isPinned if any duplicate was pinned", surviving.isPinned)
+        assertTrue(surviving.matchesRoomId(Platform.BILIBILI, "123"))
+        assertTrue(surviving.matchesRoomId(Platform.BILIBILI, "456"))
+
+        // BOTH Group A and Group B must now reference surviving.followKey (zero dangling removed keys!)
+        val groupA = library.followGroups.value.first { it.name == "Group A" }
+        val groupB = library.followGroups.value.first { it.name == "Group B" }
+        assertEquals(setOf(surviving.followKey), groupA.roomKeys)
+        assertEquals(setOf(surviving.followKey), groupB.roomKeys)
+        closeDataStoreScope(localScope)
+
+        // Verify persisted DataStore state after reopen
+        val reopenScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val reopened = UserLibraryRepository(
+                dataStore = PreferenceDataStoreFactory.create(scope = reopenScope) { libFile },
+                scope = reopenScope
+            )
+            reopened.awaitLoaded()
+            assertEquals(1, reopened.followedRooms.value.size)
+            val reopenedSurviving = reopened.followedRooms.value.single()
+            assertEquals(surviving.followKey, reopenedSurviving.followKey)
+            assertTrue(reopenedSurviving.isPinned)
+            assertEquals(setOf(surviving.followKey), reopened.followGroups.value.first { it.name == "Group A" }.roomKeys)
+            assertEquals(setOf(surviving.followKey), reopened.followGroups.value.first { it.name == "Group B" }.roomKeys)
+        } finally {
+            closeDataStoreScope(reopenScope)
+        }
+
+        // 2. Transitive connected-component merging in deduplicateRooms + BackupManager restore
+        val transitiveInput = listOf(
+            LiveRoom(Platform.BILIBILI, roomId = "123", realRoomId = "123", title = "A", streamerName = "S"),
+            LiveRoom(Platform.BILIBILI, roomId = "456", realRoomId = "456", title = "B", streamerName = "S", isPinned = true),
+            LiveRoom(Platform.BILIBILI, roomId = "123", realRoomId = "456", title = "Bridge", streamerName = "S")
+        )
+        val deduped = UserLibraryRepository.deduplicateRooms(transitiveInput, keepPins = true)
+        assertEquals("Transitive bridge must collapse all 3 entries into 1 room", 1, deduped.size)
+        assertTrue(deduped.single().isPinned)
+        assertTrue(deduped.single().matchesRoomId(Platform.BILIBILI, "123"))
+        assertTrue(deduped.single().matchesRoomId(Platform.BILIBILI, "456"))
+
+        val backupLibFile = File(tempFolder.root, "codex_r4_10_transitive_restore.preferences_pb")
+        val backupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val restoreLib = UserLibraryRepository(
+                dataStore = PreferenceDataStoreFactory.create(scope = backupScope) { backupLibFile },
+                scope = backupScope
+            )
+            restoreLib.awaitLoaded()
+            restoreLib.restoreLibrarySnapshot(
+                followed = transitiveInput,
+                categories = null,
+                history = null,
+                merge = false,
+                groups = listOf(
+                    FollowGroup(id = "ga", name = "Group A", roomKeys = setOf("bilibili:123")),
+                    FollowGroup(id = "gb", name = "Group B", roomKeys = setOf("bilibili:456"))
+                )
+            )
+            assertEquals(1, restoreLib.followedRooms.value.size)
+            val restoredKey = restoreLib.followedRooms.value.single().followKey
+            assertEquals(setOf(restoredKey), restoreLib.followGroups.value.first { it.name == "Group A" }.roomKeys)
+            assertEquals(setOf(restoredKey), restoreLib.followGroups.value.first { it.name == "Group B" }.roomKeys)
+        } finally {
+            closeDataStoreScope(backupScope)
         }
     }
 }
