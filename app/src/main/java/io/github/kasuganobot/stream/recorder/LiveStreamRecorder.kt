@@ -1348,6 +1348,7 @@ class LiveStreamRecorder private constructor(
         var resolvedIsFmp4: Boolean? = null
         var pendingFirstTapSegment: HlsTappedSegment? = null
         var prefetchedInitialMedia: HlsPlaylistParser.HlsParsedPlaylist.Media? = null
+        var standaloneMasterDefinedVariables: Map<String, String> = emptyMap()
 
         val boot = tapAttachment?.initialBootstrap
         val initialTapQueue = tapQueue
@@ -1453,11 +1454,13 @@ class LiveStreamRecorder private constructor(
                 session = session,
                 playlistUrl = mediaPlaylistUrl,
                 headers = activeHeaders,
-                requireMasterWithMuxedVariant = requireMasterMuxedProof
+                requireMasterWithMuxedVariant = requireMasterMuxedProof,
+                inheritedVariables = standaloneMasterDefinedVariables
             )
             if (initialResolved.resolvedFromMuxedMaster) {
                 requireMasterMuxedProof = false
             }
+            standaloneMasterDefinedVariables = initialResolved.masterDefinedVariables
             mediaPlaylistUrl = initialResolved.media.baseUrl
             resolvedIsFmp4 = initialResolved.media.hasInitMap
             prefetchedInitialMedia = initialResolved.media
@@ -1801,7 +1804,14 @@ class LiveStreamRecorder private constructor(
                         dedupKey = dedupKey,
                         enforceMonotonicSequence = true
                     )
-                ) return
+                ) {
+                    if (!tracker.isPartSegmentAlreadyCovered(seqNum, partIdx, dedupKey)) {
+                        session.recordUnrecoverableGap(
+                            "共享 LL-HLS 部分分片 #${seqNum}.$partIdx 晚于更新序号抵达，未能按序写入录像"
+                        )
+                    }
+                    return
+                }
                 val needsInit = !initKey.isNullOrEmpty() && initKey != tracker.writtenInitMapKey
                 if (needsInit) {
                     val cached = ensureInitMapCached(
@@ -1855,6 +1865,11 @@ class LiveStreamRecorder private constructor(
                 session.clearRecoverableGapBySegmentKey(dedupKey)
             } else {
                 if (!tracker.shouldWriteFullSegment(seqNum, dedupKey, enforceMonotonicSequence = true)) {
+                    if (!tracker.isFullSegmentAlreadyCovered(seqNum, dedupKey)) {
+                        session.recordUnrecoverableGap(
+                            "共享 HLS 分片 #${seqNum ?: "?"} 晚于更新序号抵达，未能按序写入录像"
+                        )
+                    }
                     if (seqNum != null) {
                         tracker.discardStagedParts(seqNum)
                     }
@@ -1893,6 +1908,7 @@ class LiveStreamRecorder private constructor(
                         tapIncompatibleExternalAudio = true
                         requireMasterMuxedProof = true
                         mediaPlaylistUrl = currentStream.url
+                        standaloneMasterDefinedVariables = emptyMap()
                         quietly { tapAttachment?.subscription?.close() }
                         tapAttachment = null
                         session.activeTapSubscription = null
@@ -2075,6 +2091,7 @@ class LiveStreamRecorder private constructor(
                                 tapIncompatibleExternalAudio = true
                                 requireMasterMuxedProof = true
                                 mediaPlaylistUrl = currentStream.url
+                                standaloneMasterDefinedVariables = emptyMap()
                                 quietly { reattached.subscription.close() }
                                 tapAttachment = null
                                 session.activeTapSubscription = null
@@ -2170,6 +2187,7 @@ class LiveStreamRecorder private constructor(
                         currentStream = renewed
                         activeHeaders = mergeStreamHeaders(renewed, emptyMap())
                         mediaPlaylistUrl = renewed.url
+                        standaloneMasterDefinedVariables = emptyMap()
                         if (renewed.hasExternalDemuxedAudio) {
                             tapIncompatibleExternalAudio = true
                             quietly { tapAttachment?.subscription?.close() }
@@ -2191,11 +2209,13 @@ class LiveStreamRecorder private constructor(
                             session = session,
                             playlistUrl = mediaPlaylistUrl,
                             headers = activeHeaders,
-                            requireMasterWithMuxedVariant = requireMasterMuxedProof
+                            requireMasterWithMuxedVariant = requireMasterMuxedProof,
+                            inheritedVariables = standaloneMasterDefinedVariables
                         )
                         if (resolved.resolvedFromMuxedMaster) {
                             requireMasterMuxedProof = false
                         }
+                        standaloneMasterDefinedVariables = resolved.masterDefinedVariables
                         mediaPlaylistUrl = resolved.media.baseUrl
                         consecutiveErrors = 0
                         resolved.media
@@ -2212,6 +2232,7 @@ class LiveStreamRecorder private constructor(
                                 currentStream = renewed
                                 activeHeaders = mergeStreamHeaders(renewed, emptyMap())
                                 mediaPlaylistUrl = renewed.url
+                                standaloneMasterDefinedVariables = emptyMap()
                                 if (renewed.hasExternalDemuxedAudio) {
                                     tapIncompatibleExternalAudio = true
                                     quietly { tapAttachment?.subscription?.close() }
@@ -2575,7 +2596,8 @@ class LiveStreamRecorder private constructor(
 
     private data class ResolvedMediaPlaylist(
         val media: HlsPlaylistParser.HlsParsedPlaylist.Media,
-        val resolvedFromMuxedMaster: Boolean
+        val resolvedFromMuxedMaster: Boolean,
+        val masterDefinedVariables: Map<String, String> = emptyMap()
     )
 
     @Throws(IOException::class)
@@ -2583,15 +2605,20 @@ class LiveStreamRecorder private constructor(
         session: ActiveRecordingSession,
         playlistUrl: String,
         headers: Map<String, String>,
-        requireMasterWithMuxedVariant: Boolean = false
+        requireMasterWithMuxedVariant: Boolean = false,
+        inheritedVariables: Map<String, String> = emptyMap()
     ): ResolvedMediaPlaylist {
         val fetched = fetchPlaylistText(session, playlistUrl, headers)
-        return when (val parsed = HlsPlaylistParser.parse(fetched.text, fetched.finalUrl)) {
+        return when (val parsed = HlsPlaylistParser.parse(fetched.text, fetched.finalUrl, inheritedVariables)) {
             is HlsPlaylistParser.HlsParsedPlaylist.Media -> {
                 if (requireMasterWithMuxedVariant) {
                     throw UnsupportedExternalAudioException()
                 }
-                ResolvedMediaPlaylist(media = parsed, resolvedFromMuxedMaster = false)
+                ResolvedMediaPlaylist(
+                    media = parsed,
+                    resolvedFromMuxedMaster = false,
+                    masterDefinedVariables = inheritedVariables
+                )
             }
             is HlsPlaylistParser.HlsParsedPlaylist.Master -> {
                 if (parsed.variants.isEmpty()) {
@@ -2600,9 +2627,13 @@ class LiveStreamRecorder private constructor(
                 val best = parsed.bestMuxedVariant()
                     ?: throw UnsupportedExternalAudioException()
                 val subFetched = fetchPlaylistText(session, best.url, headers)
-                when (val subParsed = HlsPlaylistParser.parse(subFetched.text, subFetched.finalUrl)) {
+                when (val subParsed = HlsPlaylistParser.parse(subFetched.text, subFetched.finalUrl, parsed.definedVariables)) {
                     is HlsPlaylistParser.HlsParsedPlaylist.Media ->
-                        ResolvedMediaPlaylist(media = subParsed, resolvedFromMuxedMaster = true)
+                        ResolvedMediaPlaylist(
+                            media = subParsed,
+                            resolvedFromMuxedMaster = true,
+                            masterDefinedVariables = parsed.definedVariables
+                        )
                     is HlsPlaylistParser.HlsParsedPlaylist.Master ->
                         throw IOException("Nested HLS Master playlist is invalid")
                 }

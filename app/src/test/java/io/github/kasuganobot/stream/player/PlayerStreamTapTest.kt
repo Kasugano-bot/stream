@@ -37,6 +37,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
@@ -6699,6 +6700,511 @@ class PlayerStreamTapTest {
             resolvedUrl = initBUrl
         )
         assertEquals("Stopping playback MUST NOT emit additional drops", 2, drops.size)
+    }
+
+    @Test
+    fun `Round15 Finding2_7 P1-2 open-time refresh role blocks stale A refresh from reverting committed switch to B`() {
+        val baseUrl = "https://cdn-r15-p12.example.com/live"
+        val master = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="grp_b",NAME="MuxedDefault",DEFAULT=YES
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="grp_b",NAME="ExtAudioB",DEFAULT=NO,URI="audio-b.m3u8"
+            #EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720,CODECS="avc1.4d401f,mp4a.40.2"
+            muxed-a.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS="avc1.64002a,mp4a.40.2",AUDIO="grp_b"
+            mixed-b.m3u8
+        """.trimIndent()
+        val muxedA1 = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:10\n#EXTINF:1.0,\nseg-a-10.ts"
+        val muxedA2 = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:11\n#EXTINF:1.0,\nseg-a-11.ts"
+        val mixedB = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:20\n#EXTINF:1.0,\nseg-b-20.ts"
+        val audioB = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:20\n#EXTINF:1.0,\naud-b-20.aac"
+
+        var currentA = muxedA1
+        val factory = DataSource.Factory {
+            object : DataSource, ResolvedUrlProvider {
+                private var url: String = ""
+                private var data: ByteArray = ByteArray(0)
+                private var pos: Int = 0
+                override val resolvedUrl: String get() = url
+                override fun addTransferListener(transferListener: TransferListener) = Unit
+                override fun getUri(): Uri? = null
+                override fun open(dataSpec: DataSpec): Long {
+                    url = TeeingHlsDataSource.extractDataSpecUrl(dataSpec)
+                    data = when (url) {
+                        "$baseUrl/master.m3u8" -> master.toByteArray()
+                        "$baseUrl/muxed-a.m3u8" -> currentA.toByteArray()
+                        "$baseUrl/mixed-b.m3u8" -> mixedB.toByteArray()
+                        "$baseUrl/audio-b.m3u8" -> audioB.toByteArray()
+                        "$baseUrl/seg-a-10.ts" -> "SEG_A10".toByteArray()
+                        "$baseUrl/seg-a-11.ts" -> "SEG_A11".toByteArray()
+                        "$baseUrl/seg-b-20.ts" -> "SEG_B20".toByteArray()
+                        else -> throw IOException("404: $url")
+                    }
+                    pos = 0
+                    return data.size.toLong()
+                }
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    val rem = data.size - pos
+                    if (rem <= 0) return C.RESULT_END_OF_INPUT
+                    val n = minOf(length, rem)
+                    System.arraycopy(data, pos, buffer, offset, n)
+                    pos += n
+                    return n
+                }
+                override fun close() {
+                    data = ByteArray(0)
+                    pos = 0
+                }
+            }
+        }
+
+        // Subcase 1 (Exact Codex P1-2 Repro): A active -> open B -> open A refresh -> complete audio-b ->
+        // B finishes EOF first (scope=B, incompatible=true) -> A refresh finishes EOF -> MUST be rejected!
+        val hub = HlsStreamTapHub()
+        val tee = TeeingHlsDataSource.Factory(factory, hub, sourceGeneration = 1L)
+        val emitted = ArrayList<HlsTappedSegment>()
+        hub.attachListener(
+            object : HlsStreamTapListener by NoopHlsTapListener {
+                override fun onMediaSegment(segment: HlsTappedSegment) {
+                    emitted.add(segment)
+                }
+            },
+            fallbackSourceGeneration = 1L
+        )
+
+        readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/master.m3u8"))
+        readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/muxed-a.m3u8"))
+        assertEquals("gen:1:$baseUrl/muxed-a.m3u8", hub.currentSourceScopeKey)
+        assertFalse(hub.hasIncompatibleExternalAudio)
+
+        // Open B (new variant switch) and pause mid-read
+        val scratch = ByteArray(64)
+        val inFlightB = tee.createDataSource()
+        inFlightB.open(buildTestDataSpec("$baseUrl/mixed-b.m3u8"))
+        assertTrue(inFlightB.read(scratch, 0, 10) > 0)
+
+        // Open A's routine refresh (higher openOrder than B!) and pause mid-read
+        currentA = muxedA2
+        val inFlightRefreshA = tee.createDataSource()
+        inFlightRefreshA.open(buildTestDataSpec("$baseUrl/muxed-a.m3u8"))
+        assertTrue(inFlightRefreshA.read(scratch, 0, 10) > 0)
+
+        // Complete B's external audio
+        readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/audio-b.m3u8"))
+
+        // B finishes EOF FIRST -> scope switches to B, incompatible = true
+        while (inFlightB.read(scratch, 0, scratch.size) != C.RESULT_END_OF_INPUT) {}
+        inFlightB.close()
+        assertEquals("gen:1:$baseUrl/mixed-b.m3u8", hub.currentSourceScopeKey)
+        assertTrue(hub.hasIncompatibleExternalAudio)
+
+        // Now A's routine refresh finishes EOF -> MUST be rejected (NOT treated as a brand-new switch to A!)
+        while (inFlightRefreshA.read(scratch, 0, scratch.size) != C.RESULT_END_OF_INPUT) {}
+        inFlightRefreshA.close()
+        assertEquals(
+            "Stale A routine refresh MUST NOT revert scope from B back to A",
+            "gen:1:$baseUrl/mixed-b.m3u8",
+            hub.currentSourceScopeKey
+        )
+        assertTrue(
+            "Stale A routine refresh MUST NOT clear hasIncompatibleExternalAudio",
+            hub.hasIncompatibleExternalAudio
+        )
+        readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/seg-a-11.ts"))
+        assertTrue("0 segments from stale A refresh may be delivered", emitted.isEmpty())
+
+        // Subcase 2 (Control: inverse finish order): A refresh finishes BEFORE B -> both accepted cleanly!
+        val hub2 = HlsStreamTapHub()
+        val tee2 = TeeingHlsDataSource.Factory(factory, hub2, sourceGeneration = 1L)
+        currentA = muxedA1
+        readFully(tee2.createDataSource(), buildTestDataSpec("$baseUrl/master.m3u8"))
+        readFully(tee2.createDataSource(), buildTestDataSpec("$baseUrl/muxed-a.m3u8"))
+
+        val inFlightB2 = tee2.createDataSource()
+        inFlightB2.open(buildTestDataSpec("$baseUrl/mixed-b.m3u8"))
+        assertTrue(inFlightB2.read(scratch, 0, 10) > 0)
+
+        currentA = muxedA2
+        val inFlightRefreshA2 = tee2.createDataSource()
+        inFlightRefreshA2.open(buildTestDataSpec("$baseUrl/muxed-a.m3u8"))
+        assertTrue(inFlightRefreshA2.read(scratch, 0, 10) > 0)
+
+        readFully(tee2.createDataSource(), buildTestDataSpec("$baseUrl/audio-b.m3u8"))
+
+        while (inFlightRefreshA2.read(scratch, 0, scratch.size) != C.RESULT_END_OF_INPUT) {}
+        inFlightRefreshA2.close()
+        assertEquals("gen:1:$baseUrl/muxed-a.m3u8", hub2.currentSourceScopeKey)
+        assertFalse(hub2.hasIncompatibleExternalAudio)
+
+        while (inFlightB2.read(scratch, 0, scratch.size) != C.RESULT_END_OF_INPUT) {}
+        inFlightB2.close()
+        assertEquals("gen:1:$baseUrl/mixed-b.m3u8", hub2.currentSourceScopeKey)
+        assertTrue(hub2.hasIncompatibleExternalAudio)
+    }
+
+    @Test
+    fun `Round15 Finding2 P2-3 same-variant refresh watermark uses stable pre-redirect request URL across CDN edges`() {
+        val stableReqUrl = "https://cdn-r15-p23.example.com/live/v.m3u8"
+        val edgeAUrl = "https://edge-a.example.com/live/v.m3u8"
+        val edgeBUrl = "https://edge-b.example.com/live/v.m3u8"
+        val edgeAPlaylist1 = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:10\n#EXTINF:1.0,\nseg10.ts"
+        val edgeAPlaylist2 = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:11\n#EXTINF:1.0,\nseg11_old.ts"
+        val edgeBPlaylist = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:12\n#EXTINF:1.0,\nseg12_new.ts"
+        val edgeAPlaylistNewer = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:13\n#EXTINF:1.0,\nseg13_newer.ts"
+
+        val nextRedirectUrl = AtomicReference(edgeAUrl)
+        val nextPlaylistBody = AtomicReference(edgeAPlaylist1)
+        val factory = DataSource.Factory {
+            object : DataSource, ResolvedUrlProvider {
+                private var finalUrl: String = ""
+                private var data: ByteArray = ByteArray(0)
+                private var pos: Int = 0
+                override val resolvedUrl: String get() = finalUrl
+                override fun addTransferListener(transferListener: TransferListener) = Unit
+                override fun getUri(): Uri? = null
+                override fun open(dataSpec: DataSpec): Long {
+                    val req = TeeingHlsDataSource.extractDataSpecUrl(dataSpec)
+                    if (req == stableReqUrl) {
+                        finalUrl = nextRedirectUrl.get()
+                        data = nextPlaylistBody.get().toByteArray()
+                    } else {
+                        finalUrl = req
+                        data = when (req) {
+                            "https://edge-a.example.com/live/seg11_old.ts" -> "OLD_A11".toByteArray()
+                            "https://edge-b.example.com/live/seg12_new.ts" -> "NEW_B12".toByteArray()
+                            "https://edge-a.example.com/live/seg13_newer.ts" -> "NEWER_A13".toByteArray()
+                            else -> throw IOException("404: $req")
+                        }
+                    }
+                    pos = 0
+                    return data.size.toLong()
+                }
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    val rem = data.size - pos
+                    if (rem <= 0) return C.RESULT_END_OF_INPUT
+                    val n = minOf(length, rem)
+                    System.arraycopy(data, pos, buffer, offset, n)
+                    pos += n
+                    return n
+                }
+                override fun close() {
+                    data = ByteArray(0)
+                    pos = 0
+                }
+            }
+        }
+
+        val hub = HlsStreamTapHub()
+        val tee = TeeingHlsDataSource.Factory(factory, hub, sourceGeneration = 1L)
+        val emitted = ArrayList<HlsTappedSegment>()
+        hub.attachListener(
+            object : HlsStreamTapListener by NoopHlsTapListener {
+                override fun onMediaSegment(segment: HlsTappedSegment) {
+                    emitted.add(segment)
+                }
+            },
+            fallbackSourceGeneration = 1L
+        )
+
+        // Initial load -> edge-a
+        readFully(tee.createDataSource(), buildTestDataSpec(stableReqUrl))
+        assertEquals("gen:1:$edgeAUrl", hub.currentSourceScopeKey)
+
+        // Delayed refresh (order = 2) -> edge-a, paused mid-read
+        nextRedirectUrl.set(edgeAUrl)
+        nextPlaylistBody.set(edgeAPlaylist2)
+        val delayedEdgeA = tee.createDataSource()
+        delayedEdgeA.open(buildTestDataSpec(stableReqUrl))
+        val scratch = ByteArray(64)
+        assertTrue(delayedEdgeA.read(scratch, 0, 10) > 0)
+
+        // Newer refresh (order = 3) -> edge-b, commits scope edge-b
+        nextRedirectUrl.set(edgeBUrl)
+        nextPlaylistBody.set(edgeBPlaylist)
+        readFully(tee.createDataSource(), buildTestDataSpec(stableReqUrl))
+        assertEquals("gen:1:$edgeBUrl", hub.currentSourceScopeKey)
+        val revAtEdgeB = hub.currentSourceScopeRevision
+
+        // Delayed older refresh (order = 2 -> edge-a) finishes EOF -> MUST be rejected!
+        while (delayedEdgeA.read(scratch, 0, scratch.size) != C.RESULT_END_OF_INPUT) {}
+        delayedEdgeA.close()
+        assertEquals(
+            "Stale same-variant refresh on edge-a MUST NOT revert scope from edge-b",
+            "gen:1:$edgeBUrl",
+            hub.currentSourceScopeKey
+        )
+        assertEquals(revAtEdgeB, hub.currentSourceScopeRevision)
+
+        // edge-b seg12 delivers cleanly, while stale edge-a seg11_old is NOT delivered
+        readFully(tee.createDataSource(), buildTestDataSpec("https://edge-a.example.com/live/seg11_old.ts"))
+        assertTrue(emitted.isEmpty())
+        readFully(tee.createDataSource(), buildTestDataSpec("https://edge-b.example.com/live/seg12_new.ts"))
+        assertEquals(1, emitted.size)
+        assertEquals(12L, emitted[0].sequenceNumber)
+
+        // Control: a genuinely NEWER refresh (order = 4) redirecting back to edge-a IS accepted!
+        nextRedirectUrl.set(edgeAUrl)
+        nextPlaylistBody.set(edgeAPlaylistNewer)
+        readFully(tee.createDataSource(), buildTestDataSpec(stableReqUrl))
+        assertEquals("gen:1:$edgeAUrl", hub.currentSourceScopeKey)
+        readFully(tee.createDataSource(), buildTestDataSpec("https://edge-a.example.com/live/seg13_newer.ts"))
+        assertEquals(2, emitted.size)
+        assertEquals(13L, emitted[1].sequenceNumber)
+    }
+
+    @Test
+    fun `Round15 Finding2_7 P2-4 same-URL Master removing unrelated D allows unaffected in-flight B while invalidating mutated variants`() {
+        val baseUrl = "https://cdn-r15-p24.example.com/live"
+        val masterV1 = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720,CODECS="avc1.4d401f,mp4a.40.2"
+            var-a.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080,CODECS="avc1.64002a,mp4a.40.2"
+            var-b.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=854x480,CODECS="avc1.4d401e,mp4a.40.2"
+            var-d.m3u8
+        """.trimIndent()
+        val masterV2RemoveDOnly = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720,CODECS="avc1.4d401f,mp4a.40.2"
+            var-a.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080,CODECS="avc1.64002a,mp4a.40.2"
+            var-b.m3u8
+        """.trimIndent()
+        val masterV3MutateBToDemuxed = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="grp_b",NAME="AudioB",DEFAULT=YES,URI="audio-b.m3u8"
+            #EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720,CODECS="avc1.4d401f,mp4a.40.2"
+            var-a.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080,CODECS="avc1.64002a,mp4a.40.2",AUDIO="grp_b"
+            var-b.m3u8
+        """.trimIndent()
+        val varA = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:10\n#EXTINF:1.0,\nseg-a-10.ts"
+        val varB = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:20\n#EXTINF:1.0,\nseg-b-20.ts"
+        val varD = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:30\n#EXTINF:1.0,\nseg-d-30.ts"
+
+        var currentMaster = masterV1
+        val factory = DataSource.Factory {
+            object : DataSource, ResolvedUrlProvider {
+                private var url: String = ""
+                private var data: ByteArray = ByteArray(0)
+                private var pos: Int = 0
+                override val resolvedUrl: String get() = url
+                override fun addTransferListener(transferListener: TransferListener) = Unit
+                override fun getUri(): Uri? = null
+                override fun open(dataSpec: DataSpec): Long {
+                    url = TeeingHlsDataSource.extractDataSpecUrl(dataSpec)
+                    data = when (url) {
+                        "$baseUrl/master.m3u8" -> currentMaster.toByteArray()
+                        "$baseUrl/var-a.m3u8" -> varA.toByteArray()
+                        "$baseUrl/var-b.m3u8" -> varB.toByteArray()
+                        "$baseUrl/var-d.m3u8" -> varD.toByteArray()
+                        "$baseUrl/seg-b-20.ts" -> "SEG_B20".toByteArray()
+                        "$baseUrl/seg-d-30.ts" -> "SEG_D30".toByteArray()
+                        else -> throw IOException("404: $url")
+                    }
+                    pos = 0
+                    return data.size.toLong()
+                }
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    val rem = data.size - pos
+                    if (rem <= 0) return C.RESULT_END_OF_INPUT
+                    val n = minOf(length, rem)
+                    System.arraycopy(data, pos, buffer, offset, n)
+                    pos += n
+                    return n
+                }
+                override fun close() {
+                    data = ByteArray(0)
+                    pos = 0
+                }
+            }
+        }
+
+        // Subcase 1 (Exact Codex P2-4 Repro): Master [A, B, D] -> A active -> open B (delayed) & D (delayed) ->
+        // same-URL Master [A, B] removes only unrelated D -> release B -> B MUST commit & deliver seg-b-20.ts;
+        // removed D MUST be rejected!
+        val hub = HlsStreamTapHub()
+        val tee = TeeingHlsDataSource.Factory(factory, hub, sourceGeneration = 1L)
+        val emitted = ArrayList<HlsTappedSegment>()
+        hub.attachListener(
+            object : HlsStreamTapListener by NoopHlsTapListener {
+                override fun onMediaSegment(segment: HlsTappedSegment) {
+                    emitted.add(segment)
+                }
+            },
+            fallbackSourceGeneration = 1L
+        )
+        val scratch = ByteArray(64)
+        readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/master.m3u8"))
+        readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/var-a.m3u8"))
+        assertEquals("gen:1:$baseUrl/var-a.m3u8", hub.currentSourceScopeKey)
+
+        val delayedB = tee.createDataSource()
+        delayedB.open(buildTestDataSpec("$baseUrl/var-b.m3u8"))
+        assertTrue(delayedB.read(scratch, 0, 10) > 0)
+
+        val delayedD = tee.createDataSource()
+        delayedD.open(buildTestDataSpec("$baseUrl/var-d.m3u8"))
+        assertTrue(delayedD.read(scratch, 0, 10) > 0)
+
+        currentMaster = masterV2RemoveDOnly
+        readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/master.m3u8"))
+
+        while (delayedB.read(scratch, 0, scratch.size) != C.RESULT_END_OF_INPUT) {}
+        delayedB.close()
+        assertEquals(
+            "Unaffected in-flight switch to B MUST commit after same-URL Master removed unrelated D",
+            "gen:1:$baseUrl/var-b.m3u8",
+            hub.currentSourceScopeKey
+        )
+        readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/seg-b-20.ts"))
+        assertEquals(1, emitted.size)
+        assertEquals(20L, emitted[0].sequenceNumber)
+
+        // Removed variant D opened before Master v2 MUST be rejected
+        while (delayedD.read(scratch, 0, scratch.size) != C.RESULT_END_OF_INPUT) {}
+        delayedD.close()
+        assertEquals("gen:1:$baseUrl/var-b.m3u8", hub.currentSourceScopeKey)
+        readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/seg-d-30.ts"))
+        assertEquals(1, emitted.size)
+
+        // Subcase 2 (Control): Same-URL Master mutating B's own role (muxed -> demuxed) MUST invalidate in-flight B!
+        val hub2 = HlsStreamTapHub()
+        val tee2 = TeeingHlsDataSource.Factory(factory, hub2, sourceGeneration = 1L)
+        currentMaster = masterV2RemoveDOnly
+        readFully(tee2.createDataSource(), buildTestDataSpec("$baseUrl/master.m3u8"))
+        readFully(tee2.createDataSource(), buildTestDataSpec("$baseUrl/var-a.m3u8"))
+
+        val staleMuxedB = tee2.createDataSource()
+        staleMuxedB.open(buildTestDataSpec("$baseUrl/var-b.m3u8"))
+        assertTrue(staleMuxedB.read(scratch, 0, 10) > 0)
+
+        currentMaster = masterV3MutateBToDemuxed
+        readFully(tee2.createDataSource(), buildTestDataSpec("$baseUrl/master.m3u8"))
+
+        while (staleMuxedB.read(scratch, 0, scratch.size) != C.RESULT_END_OF_INPUT) {}
+        staleMuxedB.close()
+        assertEquals(
+            "In-flight B opened before Master mutated B's role MUST be rejected",
+            "gen:1:$baseUrl/var-a.m3u8",
+            hub2.currentSourceScopeKey
+        )
+        assertFalse(hub2.hasIncompatibleExternalAudio)
+    }
+
+    @Test
+    fun `Round15 Finding2_6_1 P2-5 Hub expands EXT-X-DEFINE variables and flags unresolved variable drops`() {
+        val baseUrl = "https://cdn-r15-p25.example.com/live"
+        val masterWithDefine = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-DEFINE:NAME="clip",VALUE="segment40"
+            #EXT-X-DEFINE:QUERYPARAM="dir"
+            #EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080,CODECS="avc1.64002a,mp4a.40.2"
+            {${'$'}dir}/media.m3u8?suffix=ok
+        """.trimIndent()
+        val mediaWithDefine = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:40
+            #EXT-X-DEFINE:IMPORT="clip"
+            #EXT-X-DEFINE:QUERYPARAM="suffix"
+            #EXT-X-DEFINE:NAME="localClip",VALUE="segment41"
+            #EXTINF:2.0,
+            {${'$'}clip}_{${'$'}suffix}.ts
+            #EXTINF:2.0,
+            {${'$'}localClip}.ts
+        """.trimIndent()
+        val mediaUnresolved = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:50
+            #EXTINF:2.0,
+            {${'$'}missing}.ts
+        """.trimIndent()
+
+        val resources = mapOf(
+            "$baseUrl/master.m3u8?dir=v2" to masterWithDefine.toByteArray(),
+            "$baseUrl/v2/media.m3u8?suffix=ok" to mediaWithDefine.toByteArray(),
+            "$baseUrl/v2/segment40_ok.ts" to "SEG40_OK".toByteArray(),
+            "$baseUrl/v2/segment41.ts" to "SEG41_LOCAL".toByteArray(),
+            "$baseUrl/unresolved.m3u8" to mediaUnresolved.toByteArray(),
+            "$baseUrl/actual50.ts" to "ACTUAL50".toByteArray()
+        )
+        val factory = DataSource.Factory {
+            object : DataSource, ResolvedUrlProvider {
+                private var url: String = ""
+                private var data: ByteArray = ByteArray(0)
+                private var pos: Int = 0
+                override val resolvedUrl: String get() = url
+                override fun addTransferListener(transferListener: TransferListener) = Unit
+                override fun getUri(): Uri? = null
+                override fun open(dataSpec: DataSpec): Long {
+                    url = TeeingHlsDataSource.extractDataSpecUrl(dataSpec)
+                    data = resources[url] ?: throw IOException("404: $url")
+                    pos = 0
+                    return data.size.toLong()
+                }
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    val rem = data.size - pos
+                    if (rem <= 0) return C.RESULT_END_OF_INPUT
+                    val n = minOf(length, rem)
+                    System.arraycopy(data, pos, buffer, offset, n)
+                    pos += n
+                    return n
+                }
+                override fun close() {
+                    data = ByteArray(0)
+                    pos = 0
+                }
+            }
+        }
+
+        val hub = HlsStreamTapHub()
+        val tee = TeeingHlsDataSource.Factory(factory, hub, sourceGeneration = 1L)
+        val emitted = ArrayList<HlsTappedSegment>()
+        val drops = ArrayList<String>()
+        hub.attachListener(
+            object : HlsStreamTapListener by NoopHlsTapListener {
+                override fun onMediaSegment(segment: HlsTappedSegment) {
+                    emitted.add(segment)
+                }
+                override fun onMediaSegmentDropped(
+                    sourceGeneration: Long,
+                    reason: String,
+                    sourceScopeRevision: Long
+                ) {
+                    drops.add(reason)
+                }
+            },
+            fallbackSourceGeneration = 1L
+        )
+
+        // 1. Valid EXT-X-DEFINE (IMPORT + QUERYPARAM + NAME/VALUE) registers and delivers cleanly
+        readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/master.m3u8?dir=v2"))
+        readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/v2/media.m3u8?suffix=ok"))
+        assertFalse(hub.currentScopeHasUnresolvedPlaylistVariables)
+        readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/v2/segment40_ok.ts"))
+        readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/v2/segment41.ts"))
+        assertEquals(2, emitted.size)
+        assertEquals(40L, emitted[0].sequenceNumber)
+        assertEquals(41L, emitted[1].sequenceNumber)
+        assertTrue(drops.isEmpty())
+
+        // 2. Unresolved {$missing}.ts emits a drop alert when an unrecognized segment arrives
+        readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/unresolved.m3u8"))
+        assertTrue(hub.currentScopeHasUnresolvedPlaylistVariables)
+        readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/actual50.ts"))
+        assertEquals(2, emitted.size)
+        assertEquals("Unresolved EXT-X-DEFINE MUST emit drop alert instead of silent loss", 1, drops.size)
+        assertTrue(drops[0].contains("#EXT-X-DEFINE"))
     }
 
     private object NoopFlvTapListener : FlvStreamTapListener {

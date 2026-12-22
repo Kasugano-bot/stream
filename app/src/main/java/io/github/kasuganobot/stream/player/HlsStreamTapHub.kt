@@ -68,6 +68,12 @@ internal class HlsStreamTapHub {
         val masterGeneration: Long = 0L
     )
 
+    internal data class PlaylistOpenContext(
+        val openOrder: Long,
+        val openedAsSameActiveVariantRefresh: Boolean,
+        val openedAtVideoSelectionOrder: Long
+    )
+
     internal data class RegisteredMediaSegment(
         val url: String,
         val byteRange: HlsTapByteRange?,
@@ -194,6 +200,10 @@ internal class HlsStreamTapHub {
         private set
 
     @Volatile
+    var currentScopeHasUnresolvedPlaylistVariables: Boolean = false
+        private set
+
+    @Volatile
     var usesFmp4InitMap: Boolean = false
         private set
 
@@ -202,6 +212,15 @@ internal class HlsStreamTapHub {
         private set
 
     private var latestInitMap: RegisteredInitSegment? = null
+
+    private var masterDefinedVariablesVersion: Long = 0L
+    private val masterDefinedVariables = LinkedHashMap<String, String>()
+
+    private val variantInvalidatedAtOrderByScopeUrl =
+        object : LinkedHashMap<String, Long>(16, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean =
+                size > MAX_EXTERNAL_AUDIO_URLS
+        }
 
     private val lastAcceptedSameVariantRefreshOrderByScope =
         object : LinkedHashMap<String, Long>(16, 0.75f, true) {
@@ -324,12 +343,37 @@ internal class HlsStreamTapHub {
         return false
     }
 
-    internal fun nextPlaylistOpenOrder(sourceGeneration: Long): Long {
-        if (sourceGeneration <= 0L || sourceGeneration != currentSourceGeneration) return 0L
+    internal fun nextPlaylistOpenOrder(sourceGeneration: Long): Long =
+        capturePlaylistOpenContext(sourceGeneration, "").openOrder
+
+    internal fun capturePlaylistOpenContext(
+        sourceGeneration: Long,
+        requestUrl: String
+    ): PlaylistOpenContext {
+        if (sourceGeneration <= 0L || sourceGeneration != currentSourceGeneration) {
+            return PlaylistOpenContext(
+                openOrder = 0L,
+                openedAsSameActiveVariantRefresh = false,
+                openedAtVideoSelectionOrder = 0L
+            )
+        }
         synchronized(lock) {
-            if (sourceGeneration != currentSourceGeneration) return 0L
+            if (sourceGeneration != currentSourceGeneration) {
+                return PlaylistOpenContext(
+                    openOrder = 0L,
+                    openedAsSameActiveVariantRefresh = false,
+                    openedAtVideoSelectionOrder = 0L
+                )
+            }
             playlistOpenOrderSeq += 1L
-            return playlistOpenOrderSeq
+            val openedAsRefresh = requestUrl.isNotEmpty() &&
+                activeVideoVariantUrls.isNotEmpty() &&
+                matchesActiveVideoVariantLocked(requestUrl)
+            return PlaylistOpenContext(
+                openOrder = playlistOpenOrderSeq,
+                openedAsSameActiveVariantRefresh = openedAsRefresh,
+                openedAtVideoSelectionOrder = lastAcceptedVideoSelectionOpenOrder
+            )
         }
     }
 
@@ -357,10 +401,14 @@ internal class HlsStreamTapHub {
             lastAcceptedVideoSelectionOpenOrder = 0L
             unchangedActiveAudioSinceMasterGen = 0L
             lastAcceptedSameVariantRefreshOrderByScope.clear()
+            variantInvalidatedAtOrderByScopeUrl.clear()
+            masterDefinedVariables.clear()
+            masterDefinedVariablesVersion += 1L
             masterHasNoMuxedVariants = false
             currentSourceScopeKey = ""
             playlistKnown = false
             currentScopeHasRegisteredMedia = false
+            currentScopeHasUnresolvedPlaylistVariables = false
             usesFmp4InitMap = false
             hasIncompatibleExternalAudio = initialIncompatibleExternalAudio
             latestInitMap = null
@@ -556,10 +604,14 @@ internal class HlsStreamTapHub {
             lastAcceptedVideoSelectionOpenOrder = 0L
             unchangedActiveAudioSinceMasterGen = 0L
             lastAcceptedSameVariantRefreshOrderByScope.clear()
+            variantInvalidatedAtOrderByScopeUrl.clear()
+            masterDefinedVariables.clear()
+            masterDefinedVariablesVersion += 1L
             masterHasNoMuxedVariants = false
             stoppingOrSwitchingGeneration = 0L
             playlistKnown = false
             currentScopeHasRegisteredMedia = false
+            currentScopeHasUnresolvedPlaylistVariables = false
             usesFmp4InitMap = false
             hasIncompatibleExternalAudio = false
             latestInitMap = null
@@ -1225,14 +1277,30 @@ internal class HlsStreamTapHub {
         rawText: String,
         openedAtScopeRevision: Long = 0L,
         playlistOpenOrder: Long = 0L,
-        openedAtMasterGeneration: Long = 0L
+        openedAtMasterGeneration: Long = 0L,
+        openedAsRefreshForActiveVariant: Boolean = false,
+        openedAtVideoSelectionOrder: Long = 0L
     ) {
         if (sourceGeneration != currentSourceGeneration) return
         val cleanedText = rawText.removePrefix("\uFEFF").trim()
         if (cleanedText.isEmpty()) return
 
+        val inheritedVariablesSnapshot: Map<String, String>
+        val capturedVarsVersion: Long
+        synchronized(lock) {
+            if (sourceGeneration != currentSourceGeneration) return
+            capturedVarsVersion = masterDefinedVariablesVersion
+            inheritedVariablesSnapshot = if (masterDefinedVariables.isEmpty()) {
+                emptyMap()
+            } else {
+                HashMap(masterDefinedVariables)
+            }
+        }
+
         val baseUrl = resolvedUrl.ifEmpty { requestUrl }
-        val parsed = runCatching { HlsPlaylistParser.parse(cleanedText, baseUrl) }.getOrNull() ?: return
+        var parsedPlaylist = runCatching {
+            HlsPlaylistParser.parse(cleanedText, baseUrl, inheritedVariablesSnapshot)
+        }.getOrNull() ?: return
 
         var notifyReg: ListenerRegistration? = null
         var notifyUsesInitMap = false
@@ -1245,7 +1313,15 @@ internal class HlsStreamTapHub {
 
         synchronized(lock) {
             if (sourceGeneration != currentSourceGeneration) return
-            when (parsed) {
+            if (parsedPlaylist is HlsPlaylistParser.HlsParsedPlaylist.Media &&
+                capturedVarsVersion != masterDefinedVariablesVersion &&
+                cleanedText.contains("IMPORT", ignoreCase = true)
+            ) {
+                parsedPlaylist = runCatching {
+                    HlsPlaylistParser.parse(cleanedText, baseUrl, masterDefinedVariables)
+                }.getOrNull() ?: return
+            }
+            when (val parsed = parsedPlaylist) {
                 is HlsPlaylistParser.HlsParsedPlaylist.Master -> {
                     // Master playlists NEVER advance lastAcceptedVideoSelectionOpenOrder or
                     // lastAcceptedSameVariantRefreshOrderByScope.
@@ -1326,10 +1402,21 @@ internal class HlsStreamTapHub {
 
                     val advanceMasterGen = isDifferentMaster || existingTopologyMutated
                     lastAcceptedMasterTopology = newTopology
+                    masterDefinedVariables.clear()
+                    if (parsed.definedVariables.isNotEmpty()) {
+                        masterDefinedVariables.putAll(parsed.definedVariables)
+                    }
+                    masterDefinedVariablesVersion += 1L
                     if (playlistOpenOrder > 0L) {
                         lastAcceptedMasterPlaylistOpenOrder = playlistOpenOrder
-                        if (advanceMasterGen) {
+                        if (isDifferentMaster) {
                             lastMasterSwitchOpenOrder = playlistOpenOrder
+                        } else if (topologyChanged) {
+                            recordChangedVariantInvalidationsLocked(
+                                oldTopology = oldTopology,
+                                newTopology = newTopology,
+                                invalidationOrder = playlistOpenOrder
+                            )
                         }
                     }
                     if (masterScopeUrl.isNotEmpty()) {
@@ -1346,6 +1433,7 @@ internal class HlsStreamTapHub {
                         variantAssociatedAudioUrls.clear()
                         demuxedVariantUrls.clear()
                         observedExternalAudioPlaylists.clear()
+                        variantInvalidatedAtOrderByScopeUrl.clear()
                         lastVideoVariantSwitchOpenOrder = 0L
                         videoVariantCommitEpoch = 0L
                         lastAcceptedSameVariantRefreshOrderByScope.clear()
@@ -1358,6 +1446,7 @@ internal class HlsStreamTapHub {
                             publishedSegmentPartSpecs.clear()
                             latestInitMap = null
                             currentScopeHasRegisteredMedia = false
+                            currentScopeHasUnresolvedPlaylistVariables = false
                         }
                     } else if (topologyChanged) {
                         variantAssociatedAudioUrls.clear()
@@ -1375,6 +1464,7 @@ internal class HlsStreamTapHub {
                             publishedSegmentPartSpecs.clear()
                             latestInitMap = null
                             currentScopeHasRegisteredMedia = false
+                            currentScopeHasUnresolvedPlaylistVariables = false
                         } else if (activeVariantAudioUnchanged || !existingTopologyMutated) {
                             val updatedEntries = LinkedHashMap<String, ObservedExternalAudio>(
                                 observedExternalAudioPlaylists.size
@@ -1579,31 +1669,23 @@ internal class HlsStreamTapHub {
                             }
                         }
                     } else if (isCurrentMasterDemuxedVideo) {
-                        // Video media playlist (demuxed variant): separate variant selection order
-                        // from same-variant routine self-refresh order so routine refreshes of active
-                        // variant A never reject pending Master updates or newly opening variant B!
+                        // Video media playlist (demuxed variant): enforce open-time refresh role,
+                        // per-variant invalidation watermarks, and stable pre-redirect refresh watermarks!
                         val videoVariantForms = collectPlaylistUrlForms(requestUrl, resolvedUrl)
                         val isSameActiveVariant = activeVideoVariantUrls.isNotEmpty() &&
                             activeVideoVariantUrls.any { it in videoVariantForms }
                         val scopeKey = buildTapSourceScopeKey(sourceGeneration, baseUrl)
-                        if (playlistOpenOrder > 0L) {
-                            if (playlistOpenOrder < lastMasterSwitchOpenOrder) {
-                                return
-                            }
-                            if (isSameActiveVariant) {
-                                val lastRefreshOrder = lastAcceptedSameVariantRefreshOrderByScope[scopeKey] ?: 0L
-                                if (playlistOpenOrder < lastRefreshOrder) {
-                                    return
-                                }
-                                lastAcceptedSameVariantRefreshOrderByScope[scopeKey] = playlistOpenOrder
-                            } else {
-                                if (playlistOpenOrder < lastAcceptedVideoSelectionOpenOrder) {
-                                    return
-                                }
-                                lastAcceptedVideoSelectionOpenOrder = playlistOpenOrder
-                                lastAcceptedSameVariantRefreshOrderByScope[scopeKey] = playlistOpenOrder
-                            }
-                        } else if (openedAtScopeRevision > 0L && openedAtScopeRevision < currentSourceScopeRevision) {
+                        if (!acceptVideoPlaylistOrderLocked(
+                                requestUrl = requestUrl,
+                                resolvedUrl = resolvedUrl,
+                                scopeKey = scopeKey,
+                                openedAtScopeRevision = openedAtScopeRevision,
+                                playlistOpenOrder = playlistOpenOrder,
+                                isSameActiveVariant = isSameActiveVariant,
+                                openedAsRefreshForActiveVariant = openedAsRefreshForActiveVariant,
+                                openedAtVideoSelectionOrder = openedAtVideoSelectionOrder
+                            )
+                        ) {
                             return
                         }
                         if (associatedAudio != null) {
@@ -1631,30 +1713,24 @@ internal class HlsStreamTapHub {
                         dispatchMinScopeRevision = currentSourceScopeRevision
                         notifyReg = acquireActiveRegistrationLocked()
                     } else {
-                        // Video media playlist (muxed or mixed audio-group variant): separate variant
-                        // selection order from same-variant routine self-refresh order BEFORE any state mutation.
+                        // Video media playlist (muxed or mixed audio-group variant): enforce open-time
+                        // refresh role, per-variant invalidation watermarks, and stable pre-redirect
+                        // refresh watermarks BEFORE any state mutation.
                         val videoVariantForms = collectPlaylistUrlForms(requestUrl, resolvedUrl)
                         val isSameActiveVariant = activeVideoVariantUrls.isNotEmpty() &&
                             activeVideoVariantUrls.any { it in videoVariantForms }
                         val scopeKey = buildTapSourceScopeKey(sourceGeneration, baseUrl)
-                        if (playlistOpenOrder > 0L) {
-                            if (playlistOpenOrder < lastMasterSwitchOpenOrder) {
-                                return
-                            }
-                            if (isSameActiveVariant) {
-                                val lastRefreshOrder = lastAcceptedSameVariantRefreshOrderByScope[scopeKey] ?: 0L
-                                if (playlistOpenOrder < lastRefreshOrder) {
-                                    return
-                                }
-                                lastAcceptedSameVariantRefreshOrderByScope[scopeKey] = playlistOpenOrder
-                            } else {
-                                if (playlistOpenOrder < lastAcceptedVideoSelectionOpenOrder) {
-                                    return
-                                }
-                                lastAcceptedVideoSelectionOpenOrder = playlistOpenOrder
-                                lastAcceptedSameVariantRefreshOrderByScope[scopeKey] = playlistOpenOrder
-                            }
-                        } else if (openedAtScopeRevision > 0L && openedAtScopeRevision < currentSourceScopeRevision) {
+                        if (!acceptVideoPlaylistOrderLocked(
+                                requestUrl = requestUrl,
+                                resolvedUrl = resolvedUrl,
+                                scopeKey = scopeKey,
+                                openedAtScopeRevision = openedAtScopeRevision,
+                                playlistOpenOrder = playlistOpenOrder,
+                                isSameActiveVariant = isSameActiveVariant,
+                                openedAsRefreshForActiveVariant = openedAsRefreshForActiveVariant,
+                                openedAtVideoSelectionOrder = openedAtVideoSelectionOrder
+                            )
+                        ) {
                             return
                         }
                         val matchedAudioForms = ArrayList<String>(4)
@@ -1697,6 +1773,7 @@ internal class HlsStreamTapHub {
                             publishedSegmentPartSpecs.clear()
                             latestInitMap = null
                             currentScopeHasRegisteredMedia = false
+                            currentScopeHasUnresolvedPlaylistVariables = false
                             usesFmp4InitMap = parsed.segments.any { it.initMap != null } ||
                                 parsed.partSegments.any { it.initMap != null }
                             currentSourceScopeKey = scopeKey
@@ -1707,6 +1784,7 @@ internal class HlsStreamTapHub {
                             nextSourceScopeRevision += 1L
                             currentSourceScopeRevision = nextSourceScopeRevision
                         }
+                        currentScopeHasUnresolvedPlaylistVariables = parsed.hasUnresolvedVariables
                         val activeScopeRevision = currentSourceScopeRevision
                         dispatchMinScopeRevision = activeScopeRevision
 
@@ -1989,6 +2067,7 @@ internal class HlsStreamTapHub {
                     if (matchedAtOpen == null &&
                         playlistKnown &&
                         currentScopeHasRegisteredMedia &&
+                        !currentScopeHasUnresolvedPlaylistVariables &&
                         findMediaSegmentLocked(
                             requestUrl = requestUrl,
                             resolvedUrl = resolvedUrl,
@@ -2130,57 +2209,66 @@ internal class HlsStreamTapHub {
                 if (meta == null && effectiveOpenRevision == 0L && currentSourceScopeRevision > 0L) {
                     return
                 }
-                if (meta == null && playlistKnown && currentScopeHasRegisteredMedia) {
-                    // Active scope already has a known media playlist with registered segments/parts;
-                    // drop unregistered segments silently so an uncommitted variant's segments can never
-                    // leak under the active scope with sequenceNumber == null.
-                    return
-                }
                 val effectiveScopeRevision = if (effectiveOpenRevision > 0L) {
                     effectiveOpenRevision
                 } else {
                     currentSourceScopeRevision
                 }
-                val initMap = if (meta != null) meta.initMap else latestInitMap
-                if (meta?.hasInvalidByteRange == true || meta?.initMap?.hasInvalidByteRange == true) {
-                    dropReason = "Invalid #EXT-X-BYTERANGE declaration in HLS playlist"
-                    dropScopeRevision = effectiveScopeRevision
-                    reg = acquireActiveRegistrationLocked() ?: return
-                } else if (initMap?.hasInvalidByteRange == true) {
-                    dropReason = "Invalid #EXT-X-MAP BYTERANGE declaration in HLS playlist"
-                    dropScopeRevision = effectiveScopeRevision
-                    reg = acquireActiveRegistrationLocked() ?: return
-                } else {
-                    val effectiveUsesInitMap = if (meta != null) {
-                        meta.initMap != null
+                if (meta == null && playlistKnown && currentScopeHasRegisteredMedia) {
+                    if (currentScopeHasUnresolvedPlaylistVariables &&
+                        !isPlaybackStoppingOrSwitchingLocked(sourceGeneration, effectiveScopeRevision)
+                    ) {
+                        dropReason = UNRESOLVED_PLAYLIST_VARIABLE_DROP_REASON
+                        dropScopeRevision = effectiveScopeRevision
+                        reg = acquireActiveRegistrationLocked() ?: return
                     } else {
-                        initMap != null || usesFmp4InitMap
+                        // Active scope already has a known media playlist with registered segments/parts;
+                        // drop unregistered segments silently so an uncommitted variant's segments can never
+                        // leak under the active scope with sequenceNumber == null.
+                        return
                     }
-                    val effectiveUrl = meta?.url ?: requestUrl.ifEmpty { resolvedUrl }
-                    val effectiveRange = meta?.byteRange ?: requestByteRange
-                    val effectiveScopeKey = meta?.sourceScopeKey?.ifEmpty { currentSourceScopeKey }
-                        ?.ifEmpty { "gen:$sourceGeneration" }
-                        ?: currentSourceScopeKey.ifEmpty { "gen:$sourceGeneration" }
+                } else {
+                    val initMap = if (meta != null) meta.initMap else latestInitMap
+                    if (meta?.hasInvalidByteRange == true || meta?.initMap?.hasInvalidByteRange == true) {
+                        dropReason = "Invalid #EXT-X-BYTERANGE declaration in HLS playlist"
+                        dropScopeRevision = effectiveScopeRevision
+                        reg = acquireActiveRegistrationLocked() ?: return
+                    } else if (initMap?.hasInvalidByteRange == true) {
+                        dropReason = "Invalid #EXT-X-MAP BYTERANGE declaration in HLS playlist"
+                        dropScopeRevision = effectiveScopeRevision
+                        reg = acquireActiveRegistrationLocked() ?: return
+                    } else {
+                        val effectiveUsesInitMap = if (meta != null) {
+                            meta.initMap != null
+                        } else {
+                            initMap != null || usesFmp4InitMap
+                        }
+                        val effectiveUrl = meta?.url ?: requestUrl.ifEmpty { resolvedUrl }
+                        val effectiveRange = meta?.byteRange ?: requestByteRange
+                        val effectiveScopeKey = meta?.sourceScopeKey?.ifEmpty { currentSourceScopeKey }
+                            ?.ifEmpty { "gen:$sourceGeneration" }
+                            ?: currentSourceScopeKey.ifEmpty { "gen:$sourceGeneration" }
 
-                    tappedSegment = HlsTappedSegment(
-                        sourceGeneration = sourceGeneration,
-                        url = effectiveUrl,
-                        byteRange = effectiveRange,
-                        sequenceNumber = meta?.sequenceNumber,
-                        partIndex = meta?.partIndex,
-                        usesFmp4InitMap = effectiveUsesInitMap,
-                        initMapCacheKey = initMap?.cacheKey,
-                        initMapUrl = initMap?.url,
-                        initMapByteRange = initMap?.byteRange,
-                        chunks = chunks,
-                        chunkLengths = chunkLengths,
-                        totalBytes = totalBytes,
-                        durationSec = meta?.durationSec ?: 0.0,
-                        targetDurationSec = meta?.targetDurationSec ?: 0.0,
-                        sourceScopeKey = effectiveScopeKey,
-                        sourceScopeRevision = effectiveScopeRevision
-                    )
-                    reg = acquireActiveRegistrationLocked() ?: return
+                        tappedSegment = HlsTappedSegment(
+                            sourceGeneration = sourceGeneration,
+                            url = effectiveUrl,
+                            byteRange = effectiveRange,
+                            sequenceNumber = meta?.sequenceNumber,
+                            partIndex = meta?.partIndex,
+                            usesFmp4InitMap = effectiveUsesInitMap,
+                            initMapCacheKey = initMap?.cacheKey,
+                            initMapUrl = initMap?.url,
+                            initMapByteRange = initMap?.byteRange,
+                            chunks = chunks,
+                            chunkLengths = chunkLengths,
+                            totalBytes = totalBytes,
+                            durationSec = meta?.durationSec ?: 0.0,
+                            targetDurationSec = meta?.targetDurationSec ?: 0.0,
+                            sourceScopeKey = effectiveScopeKey,
+                            sourceScopeRevision = effectiveScopeRevision
+                        )
+                        reg = acquireActiveRegistrationLocked() ?: return
+                    }
                 }
             }
         }
@@ -2440,6 +2528,154 @@ internal class HlsStreamTapHub {
             if (urlMap.containsKey(form)) return true
         }
         return false
+    }
+
+    private fun matchesActiveVideoVariantLocked(
+        requestUrl: String,
+        resolvedUrl: String = ""
+    ): Boolean {
+        if (activeVideoVariantUrls.isEmpty()) return false
+        for (form in collectPlaylistUrlForms(requestUrl, resolvedUrl)) {
+            if (form in activeVideoVariantUrls) return true
+        }
+        return false
+    }
+
+    private fun maxSameVariantRefreshOrderLocked(
+        refreshWatermarkKey: String,
+        resolvedWatermarkKey: String
+    ): Long {
+        val reqOrder = lastAcceptedSameVariantRefreshOrderByScope[refreshWatermarkKey] ?: 0L
+        if (resolvedWatermarkKey.isEmpty() || resolvedWatermarkKey == refreshWatermarkKey) {
+            return reqOrder
+        }
+        val resOrder = lastAcceptedSameVariantRefreshOrderByScope[resolvedWatermarkKey] ?: 0L
+        return maxOf(reqOrder, resOrder)
+    }
+
+    private fun recordSameVariantRefreshOrderLocked(
+        refreshWatermarkKey: String,
+        resolvedWatermarkKey: String,
+        order: Long
+    ) {
+        lastAcceptedSameVariantRefreshOrderByScope[refreshWatermarkKey] = order
+        if (resolvedWatermarkKey.isNotEmpty() && resolvedWatermarkKey != refreshWatermarkKey) {
+            lastAcceptedSameVariantRefreshOrderByScope[resolvedWatermarkKey] = order
+        }
+    }
+
+    private fun maxVariantInvalidationOrderForLocked(
+        requestUrl: String,
+        resolvedUrl: String
+    ): Long {
+        if (variantInvalidatedAtOrderByScopeUrl.isEmpty()) return 0L
+        var maxOrder = 0L
+        for (form in collectPlaylistUrlForms(requestUrl, resolvedUrl)) {
+            val scope = normalizeMasterTopologyUrl(form)
+            val order = variantInvalidatedAtOrderByScopeUrl[scope]
+                ?: variantInvalidatedAtOrderByScopeUrl[form]
+                ?: 0L
+            if (order > maxOrder) maxOrder = order
+        }
+        return maxOrder
+    }
+
+    private fun recordChangedVariantInvalidationsLocked(
+        oldTopology: MasterTopologySnapshot,
+        newTopology: MasterTopologySnapshot,
+        invalidationOrder: Long
+    ) {
+        for ((variantScopeUrl, oldAudios) in oldTopology.variantAssociatedAudioScopeUrls) {
+            val newAudios = newTopology.variantAssociatedAudioScopeUrls[variantScopeUrl]
+            val oldDemuxed = variantScopeUrl in oldTopology.demuxedVariantScopeUrls
+            val newDemuxed = variantScopeUrl in newTopology.demuxedVariantScopeUrls
+            val demotedToExternalAudio = variantScopeUrl in newTopology.externalAudioScopeUrls
+            if (newAudios == null ||
+                newAudios != oldAudios ||
+                oldDemuxed != newDemuxed ||
+                demotedToExternalAudio
+            ) {
+                val prev = variantInvalidatedAtOrderByScopeUrl[variantScopeUrl] ?: 0L
+                if (invalidationOrder > prev) {
+                    variantInvalidatedAtOrderByScopeUrl[variantScopeUrl] = invalidationOrder
+                }
+            }
+        }
+        for (oldAudioScopeUrl in oldTopology.externalAudioScopeUrls) {
+            if (oldAudioScopeUrl in newTopology.variantAssociatedAudioScopeUrls) {
+                val prev = variantInvalidatedAtOrderByScopeUrl[oldAudioScopeUrl] ?: 0L
+                if (invalidationOrder > prev) {
+                    variantInvalidatedAtOrderByScopeUrl[oldAudioScopeUrl] = invalidationOrder
+                }
+            }
+        }
+    }
+
+    private fun acceptVideoPlaylistOrderLocked(
+        requestUrl: String,
+        resolvedUrl: String,
+        scopeKey: String,
+        openedAtScopeRevision: Long,
+        playlistOpenOrder: Long,
+        isSameActiveVariant: Boolean,
+        openedAsRefreshForActiveVariant: Boolean,
+        openedAtVideoSelectionOrder: Long
+    ): Boolean {
+        val refreshWatermarkKey = HlsPlaylistParser.normalizePlaylistScopeUrl(requestUrl)
+            .ifEmpty { scopeKey }
+        val resolvedWatermarkKey = HlsPlaylistParser.normalizePlaylistScopeUrl(resolvedUrl)
+        if (playlistOpenOrder > 0L) {
+            if (playlistOpenOrder < lastMasterSwitchOpenOrder ||
+                playlistOpenOrder < maxVariantInvalidationOrderForLocked(requestUrl, resolvedUrl)
+            ) {
+                return false
+            }
+            if (openedAsRefreshForActiveVariant) {
+                if (!isSameActiveVariant ||
+                    (openedAtVideoSelectionOrder > 0L &&
+                        lastAcceptedVideoSelectionOpenOrder > openedAtVideoSelectionOrder)
+                ) {
+                    return false
+                }
+                val lastRefreshOrder = maxSameVariantRefreshOrderLocked(
+                    refreshWatermarkKey,
+                    resolvedWatermarkKey
+                )
+                if (playlistOpenOrder < lastRefreshOrder) {
+                    return false
+                }
+                recordSameVariantRefreshOrderLocked(
+                    refreshWatermarkKey,
+                    resolvedWatermarkKey,
+                    playlistOpenOrder
+                )
+            } else if (isSameActiveVariant) {
+                val lastRefreshOrder = maxSameVariantRefreshOrderLocked(
+                    refreshWatermarkKey,
+                    resolvedWatermarkKey
+                )
+                if (playlistOpenOrder < lastRefreshOrder) {
+                    return false
+                }
+                recordSameVariantRefreshOrderLocked(
+                    refreshWatermarkKey,
+                    resolvedWatermarkKey,
+                    playlistOpenOrder
+                )
+            } else {
+                if (playlistOpenOrder < lastAcceptedVideoSelectionOpenOrder) {
+                    return false
+                }
+                lastAcceptedVideoSelectionOpenOrder = playlistOpenOrder
+                recordSameVariantRefreshOrderLocked(
+                    refreshWatermarkKey,
+                    resolvedWatermarkKey,
+                    playlistOpenOrder
+                )
+            }
+            return true
+        }
+        return !(openedAtScopeRevision > 0L && openedAtScopeRevision < currentSourceScopeRevision)
     }
 
     private fun rememberUrlFormsInMapLocked(target: MutableMap<String, Boolean>, forms: Set<String>) {
@@ -2794,6 +3030,8 @@ internal class HlsStreamTapHub {
         private const val MAX_SAME_VARIANT_REFRESH_SCOPES: Int = 16
         private const val PUBLISHED_PART_DURATION_EPSILON_SEC: Double = 0.05
         internal const val DROP_RECOVERY_KEY_DELIMITER: String = "\u001Fkey="
+        internal const val UNRESOLVED_PLAYLIST_VARIABLE_DROP_REASON: String =
+            "HLS 播放列表包含未解析的 #EXT-X-DEFINE 变量，无法匹配共享分片"
 
         private val callbackDepth = ThreadLocal<Int>()
 
@@ -3009,6 +3247,9 @@ internal class TeeingHlsDataSource(
     private var activeScopeRevision: Long = 0L
     private var openedPlaylistOrder: Long = 0L
     private var openedAtMasterGeneration: Long = 0L
+    private var openedAsRefreshForActiveVariant: Boolean = false
+    private var openedAtVideoSelectionOrder: Long = 0L
+    private var probeUnregisteredInUnresolvedScope: Boolean = false
     private var checkMediaForExtM3uPrefix: Boolean = false
     private var captureOverflowed: Boolean = false
     private var captureInvalidRange: Boolean = false
@@ -3057,13 +3298,18 @@ internal class TeeingHlsDataSource(
             specLength == C.LENGTH_UNSET.toLong() &&
             !hasKnownMediaSegmentExtension(reqUrl, reqUrl) &&
             !hasSubtitleOrKeyExtension(reqUrl)
-        val playlistOrderAtOpenStart = if ((isPlaylistOrSniffCandidate || preOpen?.isExternalAudio == true) &&
+        val playlistOpenContext = if ((isPlaylistOrSniffCandidate || preOpen?.isExternalAudio == true) &&
             sourceGeneration == hub.currentSourceGeneration
         ) {
-            hub.nextPlaylistOpenOrder(sourceGeneration)
+            hub.capturePlaylistOpenContext(sourceGeneration, reqUrl)
         } else {
-            0L
+            HlsStreamTapHub.PlaylistOpenContext(
+                openOrder = 0L,
+                openedAsSameActiveVariantRefresh = false,
+                openedAtVideoSelectionOrder = 0L
+            )
         }
+        val playlistOrderAtOpenStart = playlistOpenContext.openOrder
         val openStartScopeRevision = preOpen?.sourceScopeRevision?.takeIf { it > 0L } ?: scopeRevisionAtOpenStart
         val openStartMasterGeneration = preOpen?.masterGeneration ?: masterGenAtOpenStart
 
@@ -3139,6 +3385,8 @@ internal class TeeingHlsDataSource(
         activeScopeRevision = openStartScopeRevision
         openedPlaylistOrder = playlistOrderAtOpenStart
         openedAtMasterGeneration = openStartMasterGeneration
+        openedAsRefreshForActiveVariant = playlistOpenContext.openedAsSameActiveVariantRefresh
+        openedAtVideoSelectionOrder = playlistOpenContext.openedAtVideoSelectionOrder
 
         if (hub.hasRedirectRoleConflict(
                 requestUrl = reqUrl,
@@ -3368,9 +3616,23 @@ internal class TeeingHlsDataSource(
                         if (rangelessCheck.expectedLength != C.LENGTH_UNSET.toLong()) {
                             expectedLength = rangelessCheck.expectedLength
                         }
+                        probeUnregisteredInUnresolvedScope = isUnregisteredInKnownScope &&
+                            !isSupersededScope &&
+                            hub.currentScopeHasUnresolvedPlaylistVariables
                         mode = CaptureMode.PROBE_EXTM3U_PREFIX
                     }
                 } else {
+                    if (isUnregisteredInKnownScope &&
+                        !isSupersededScope &&
+                        hub.currentScopeHasUnresolvedPlaylistVariables &&
+                        !hub.isPlaybackStoppingOrSwitching(sourceGeneration, activeScopeRevision)
+                    ) {
+                        hub.onMediaSegmentDropped(
+                            sourceGeneration = sourceGeneration,
+                            reason = HlsStreamTapHub.UNRESOLVED_PLAYLIST_VARIABLE_DROP_REASON,
+                            sourceScopeRevision = activeScopeRevision
+                        )
+                    }
                     mode = CaptureMode.PASS_THROUGH
                 }
                 return openedLength
@@ -3690,6 +3952,16 @@ internal class TeeingHlsDataSource(
             val inspectLen = minOf(bytesRead, MAX_EXTM3U_PROBE_BYTES)
             when (classifyExtM3uPrefix(buffer, inspectLen, startOffset = offset)) {
                 PrefixMatch.MISMATCH -> {
+                    if (probeUnregisteredInUnresolvedScope &&
+                        !hub.isPlaybackStoppingOrSwitching(sourceGeneration, activeScopeRevision)
+                    ) {
+                        hub.onMediaSegmentDropped(
+                            sourceGeneration = sourceGeneration,
+                            reason = HlsStreamTapHub.UNRESOLVED_PLAYLIST_VARIABLE_DROP_REASON,
+                            sourceScopeRevision = activeScopeRevision
+                        )
+                    }
+                    probeUnregisteredInUnresolvedScope = false
                     mode = CaptureMode.PASS_THROUGH
                     return
                 }
@@ -3727,6 +3999,16 @@ internal class TeeingHlsDataSource(
 
             PrefixMatch.MISMATCH -> {
                 prefixLen = 0
+                if (probeUnregisteredInUnresolvedScope &&
+                    !hub.isPlaybackStoppingOrSwitching(sourceGeneration, activeScopeRevision)
+                ) {
+                    hub.onMediaSegmentDropped(
+                        sourceGeneration = sourceGeneration,
+                        reason = HlsStreamTapHub.UNRESOLVED_PLAYLIST_VARIABLE_DROP_REASON,
+                        sourceScopeRevision = activeScopeRevision
+                    )
+                }
+                probeUnregisteredInUnresolvedScope = false
                 mode = CaptureMode.PASS_THROUGH
             }
 
@@ -3845,7 +4127,9 @@ internal class TeeingHlsDataSource(
                         rawText = text,
                         openedAtScopeRevision = activeScopeRevision,
                         playlistOpenOrder = openedPlaylistOrder,
-                        openedAtMasterGeneration = openedAtMasterGeneration
+                        openedAtMasterGeneration = openedAtMasterGeneration,
+                        openedAsRefreshForActiveVariant = openedAsRefreshForActiveVariant,
+                        openedAtVideoSelectionOrder = openedAtVideoSelectionOrder
                     )
                 }
 
@@ -3879,7 +4163,9 @@ internal class TeeingHlsDataSource(
                                 rawText = text,
                                 openedAtScopeRevision = activeScopeRevision,
                                 playlistOpenOrder = openedPlaylistOrder,
-                                openedAtMasterGeneration = openedAtMasterGeneration
+                                openedAtMasterGeneration = openedAtMasterGeneration,
+                                openedAsRefreshForActiveVariant = openedAsRefreshForActiveVariant,
+                                openedAtVideoSelectionOrder = openedAtVideoSelectionOrder
                             )
                             return
                         }
@@ -3947,6 +4233,9 @@ internal class TeeingHlsDataSource(
         activeScopeRevision = 0L
         openedPlaylistOrder = 0L
         openedAtMasterGeneration = 0L
+        openedAsRefreshForActiveVariant = false
+        openedAtVideoSelectionOrder = 0L
+        probeUnregisteredInUnresolvedScope = false
         checkMediaForExtM3uPrefix = false
         captureOverflowed = false
         captureInvalidRange = false

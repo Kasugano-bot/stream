@@ -26,6 +26,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -688,6 +689,200 @@ class HlsPlaylistParserAndRecorderTest {
         )
         recorder.resetState(expectedSessionId = saved.id)
         assertEquals(RecordingState.Idle, recorder.state.value)
+    }
+
+    @Test
+    fun round15ExtXDefineSupportsNameValueQueryParamImportAndMarksUnresolvedVariables() {
+        // 1. Master with NAME/VALUE + QUERYPARAM, plus EXT-X-MEDIA & EXT-X-STREAM-INF substitution
+        val masterText = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-DEFINE:NAME="clip",VALUE="segment40"
+            #EXT-X-DEFINE:NAME="grp",VALUE="aud_main"
+            #EXT-X-DEFINE:QUERYPARAM="dir"
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="${'$'}grp",NAME="Muxed",DEFAULT=YES
+            #EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080,CODECS="avc1.64002a,mp4a.40.2",AUDIO="${'$'}grp"
+            ${'$'}dir/media.m3u8?tok=abc99
+        """.trimIndent()
+            .replace("\$grp", "{\$grp}")
+            .replace("\$dir", "{\$dir}")
+
+        val masterParsed = HlsPlaylistParser.parse(
+            playlistText = masterText,
+            baseUrl = "https://cdn.example.com/hls/master.m3u8?dir=v7"
+        ) as HlsPlaylistParser.HlsParsedPlaylist.Master
+
+        assertFalse(masterParsed.hasUnresolvedVariables)
+        assertEquals("segment40", masterParsed.definedVariables["clip"])
+        assertEquals("aud_main", masterParsed.definedVariables["grp"])
+        assertEquals("v7", masterParsed.definedVariables["dir"])
+        assertEquals(1, masterParsed.variants.size)
+        assertEquals(
+            "https://cdn.example.com/hls/v7/media.m3u8?tok=abc99",
+            masterParsed.variants[0].url
+        )
+        assertEquals("aud_main", masterParsed.variants[0].audioGroupId)
+        assertFalse(masterParsed.hasExternalDemuxedAudio)
+
+        // 2. Media with IMPORT + QUERYPARAM + NAME/VALUE across URI, EXT-X-MAP, EXT-X-PART,
+        //    EXT-X-PRELOAD-HINT, and EXT-X-BYTERANGE
+        val mediaText = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:40
+            #EXT-X-DEFINE:IMPORT="clip"
+            #EXT-X-DEFINE:QUERYPARAM="tok"
+            #EXT-X-DEFINE:NAME="initRange",VALUE="512@0"
+            #EXT-X-DEFINE:NAME="segRange",VALUE="1024@512"
+            #EXT-X-DEFINE:NAME="partName",VALUE="part41_0"
+            #EXT-X-MAP:URI="init_${'$'}tok.mp4",BYTERANGE="${'$'}initRange"
+            #EXT-X-BYTERANGE:${'$'}segRange
+            #EXTINF:2.0,
+            ${'$'}clip.m4s?t=${'$'}tok
+            #EXT-X-PART:DURATION=0.5,URI="${'$'}partName.m4s",INDEPENDENT=YES
+            #EXT-X-PRELOAD-HINT:TYPE=PART,URI="hint_${'$'}tok.m4s"
+        """.trimIndent()
+            .replace("\$tok", "{\$tok}")
+            .replace("\$initRange", "{\$initRange}")
+            .replace("\$segRange", "{\$segRange}")
+            .replace("\$clip", "{\$clip}")
+            .replace("\$partName", "{\$partName}")
+
+        val mediaParsed = HlsPlaylistParser.parse(
+            playlistText = mediaText,
+            baseUrl = "https://cdn.example.com/hls/v7/media.m3u8?tok=abc99",
+            inheritedVariables = masterParsed.definedVariables
+        ) as HlsPlaylistParser.HlsParsedPlaylist.Media
+
+        assertFalse(mediaParsed.hasUnresolvedVariables)
+        assertEquals(
+            "https://cdn.example.com/hls/v7/init_abc99.mp4",
+            mediaParsed.latestInitMap?.url
+        )
+        assertEquals(
+            HlsPlaylistParser.HlsByteRange(length = 512L, offset = 0L),
+            mediaParsed.latestInitMap?.byteRange
+        )
+        assertEquals(1, mediaParsed.segments.size)
+        assertEquals(
+            "https://cdn.example.com/hls/v7/segment40.m4s?t=abc99",
+            mediaParsed.segments[0].url
+        )
+        assertEquals(
+            HlsPlaylistParser.HlsByteRange(length = 1024L, offset = 512L),
+            mediaParsed.segments[0].byteRange
+        )
+        assertEquals(2, mediaParsed.partSegments.size)
+        assertEquals(
+            "https://cdn.example.com/hls/v7/part41_0.m4s",
+            mediaParsed.partSegments[0].url
+        )
+        assertEquals(
+            "https://cdn.example.com/hls/v7/hint_abc99.m4s",
+            mediaParsed.partSegments[1].url
+        )
+
+        // 3. Unresolved variable reference marks hasUnresolvedVariables = true
+        val unresolvedMedia = HlsPlaylistParser.parse(
+            playlistText = """
+                #EXTM3U
+                #EXT-X-TARGETDURATION:2
+                #EXT-X-MEDIA-SEQUENCE:40
+                #EXT-X-DEFINE:IMPORT="missing_var"
+                #EXTINF:2.0,
+                {${'$'}missing_var}.ts
+            """.trimIndent(),
+            baseUrl = "https://cdn.example.com/hls/v7/media.m3u8",
+            inheritedVariables = emptyMap()
+        ) as HlsPlaylistParser.HlsParsedPlaylist.Media
+        assertTrue(unresolvedMedia.hasUnresolvedVariables)
+    }
+
+    @Test
+    fun round15StandaloneHlsRecorderInheritsMasterExtXDefineAcrossPolls() {
+        val masterPlaylist = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-DEFINE:NAME="prefix",VALUE="clip"
+            #EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720,CODECS="avc1.4d401f,mp4a.40.2"
+            media.m3u8?tok=s1
+        """.trimIndent()
+        val mediaPoll1 = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-TARGETDURATION:1
+            #EXT-X-MEDIA-SEQUENCE:40
+            #EXT-X-DEFINE:IMPORT="prefix"
+            #EXT-X-DEFINE:QUERYPARAM="tok"
+            #EXTINF:1.0,
+            {${'$'}prefix}_40_{${'$'}tok}.ts
+        """.trimIndent()
+        val mediaPoll2 = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-TARGETDURATION:1
+            #EXT-X-MEDIA-SEQUENCE:40
+            #EXT-X-DEFINE:IMPORT="prefix"
+            #EXT-X-DEFINE:QUERYPARAM="tok"
+            #EXTINF:1.0,
+            {${'$'}prefix}_40_{${'$'}tok}.ts
+            #EXTINF:1.0,
+            {${'$'}prefix}_41_{${'$'}tok}.ts
+            #EXT-X-ENDLIST
+        """.trimIndent()
+
+        val mediaFetches = java.util.concurrent.atomic.AtomicInteger(0)
+        val callFactory = fakeCallFactory { req ->
+            when (req.url.encodedPath) {
+                "/live/master.m3u8" -> textResponse(req, masterPlaylist)
+                "/live/media.m3u8" -> {
+                    val text = if (mediaFetches.incrementAndGet() == 1) mediaPoll1 else mediaPoll2
+                    textResponse(req, text)
+                }
+                "/live/clip_40_s1.ts" -> binaryResponse(req, "SEG40|".toByteArray())
+                "/live/clip_41_s1.ts" -> binaryResponse(req, "SEG41|".toByteArray())
+                else -> errorResponse(req, 404)
+            }
+        }
+
+        var writtenFile: File? = null
+        val recorder = LiveStreamRecorder(
+            callFactory = callFactory,
+            sinkFactory = createTempSinkFactory { writtenFile = it }
+        )
+        val room = LiveRoom(
+            platform = Platform.TWITCH,
+            roomId = "define_standalone",
+            title = "EXT-X-DEFINE Standalone",
+            streamerName = "Tester",
+            status = LiveStatus.LIVE
+        )
+        val q = StreamQuality("720p", "720p")
+        val l = StreamLine("primary", "Primary")
+        val stream = PlayableStream(
+            platform = Platform.TWITCH,
+            roomId = "define_standalone",
+            realRoomId = "define_standalone",
+            qualities = listOf(q),
+            lines = listOf(l),
+            currentQuality = q,
+            currentLine = l,
+            url = "https://cdn.example.com/live/master.m3u8",
+            format = StreamFormat.HLS
+        )
+
+        recorder.startRecording(room = room, stream = stream)
+        val deadline = System.currentTimeMillis() + 5_000L
+        while (recorder.isRecording && System.currentTimeMillis() < deadline) {
+            Thread.sleep(20L)
+        }
+        val state = recorder.state.value
+        assertTrue("Expected Saved, got $state", state is RecordingState.Saved)
+        val saved = state as RecordingState.Saved
+        assertFalse("Standalone EXT-X-DEFINE IMPORT across polls MUST NOT be partial", saved.isPartial)
+        assertNull(saved.warning)
+        assertEquals("SEG40|SEG41|", writtenFile!!.readText())
     }
 
     private fun createTempSinkFactory(onCreated: (File) -> Unit): RecordingOutputSinkFactory {
