@@ -998,6 +998,241 @@ class HlsPlaylistParserAndRecorderTest {
         assertEquals("PLUS_SEG|", writtenFile!!.readText())
     }
 
+    @Test
+    fun round17ExtXDefineQueryParamRejectsIllegalControlQuoteAndInvalidUtf8WithoutFabricatingUri() {
+        val playlistText = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:40
+            #EXT-X-DEFINE:QUERYPARAM="clip"
+            #EXTINF:2.0,
+            {${'$'}clip}.ts
+        """.trimIndent()
+
+        // 1. Exact Codex P2-5 Repro: %0A (\n), %0D (\r), %22 ("), %00 (NUL), %09 (\t), %7F (DEL),
+        //    invalid UTF-8 (%FF, %E4%B8), and malformed %ZZ MUST all be rejected without fabricating ab.ts!
+        val illegalQueryValues = listOf(
+            "a%0Ab",
+            "a%0Db",
+            "a%22b",
+            "a%00b",
+            "a%09b",
+            "a%7Fb",
+            "a%FFb",
+            "a%E4%B8b",
+            "a%ZZb"
+        )
+        for (badValue in illegalQueryValues) {
+            val parsed = HlsPlaylistParser.parse(
+                playlistText = playlistText,
+                baseUrl = "https://cdn.example/live.m3u8?clip=$badValue"
+            ) as HlsPlaylistParser.HlsParsedPlaylist.Media
+            assertTrue(
+                "Illegal QUERYPARAM clip=$badValue MUST set hasUnresolvedVariables == true",
+                parsed.hasUnresolvedVariables
+            )
+            assertTrue(
+                "Illegal QUERYPARAM clip=$badValue MUST NOT register fabricated segment (got ${parsed.segments})",
+                parsed.segments.isEmpty()
+            )
+        }
+
+        // 2. Valid queryparam values (a+b, a%2Bb, a%20b) continue to resolve cleanly
+        val validPlus = HlsPlaylistParser.parse(
+            playlistText = playlistText,
+            baseUrl = "https://cdn.example/live.m3u8?clip=a+b"
+        ) as HlsPlaylistParser.HlsParsedPlaylist.Media
+        assertFalse(validPlus.hasUnresolvedVariables)
+        assertEquals("https://cdn.example/a+b.ts", validPlus.segments.single().url)
+
+        val validEncodedPlus = HlsPlaylistParser.parse(
+            playlistText = playlistText,
+            baseUrl = "https://cdn.example/live.m3u8?clip=a%2Bb"
+        ) as HlsPlaylistParser.HlsParsedPlaylist.Media
+        assertFalse(validEncodedPlus.hasUnresolvedVariables)
+        assertEquals("https://cdn.example/a+b.ts", validEncodedPlus.segments.single().url)
+
+        val validEncodedSpace = HlsPlaylistParser.parse(
+            playlistText = playlistText,
+            baseUrl = "https://cdn.example/live.m3u8?clip=a%20b"
+        ) as HlsPlaylistParser.HlsParsedPlaylist.Media
+        assertFalse(validEncodedSpace.hasUnresolvedVariables)
+        assertEquals("https://cdn.example/a%20b.ts", validEncodedSpace.segments.single().url)
+
+        // 3. NAME/VALUE & IMPORT also reject illegal control/quote characters, and sequence numbers
+        //    of subsequent valid segments stay strictly accurate when an earlier segment is skipped!
+        val mixedPlaylist = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:39
+            #EXT-X-DEFINE:QUERYPARAM="clip"
+            #EXT-X-DEFINE:NAME="tabVal",VALUE="bad	val"
+            #EXT-X-DEFINE:IMPORT="impBad"
+            #EXTINF:2.0,
+            seg39.ts
+            #EXTINF:2.0,
+            {${'$'}clip}.ts
+            #EXTINF:2.0,
+            seg41.ts
+        """.trimIndent()
+        val mixedParsed = HlsPlaylistParser.parse(
+            playlistText = mixedPlaylist,
+            baseUrl = "https://cdn.example/live.m3u8?clip=a%0Ab",
+            inheritedVariables = mapOf("impBad" to "bad\"quote")
+        ) as HlsPlaylistParser.HlsParsedPlaylist.Media
+        assertTrue(mixedParsed.hasUnresolvedVariables)
+        assertEquals(listOf(39L, 41L), mixedParsed.segments.map { it.sequenceNumber })
+        assertEquals(
+            listOf("https://cdn.example/seg39.ts", "https://cdn.example/seg41.ts"),
+            mixedParsed.segments.map { it.url }
+        )
+
+        // 4. HlsStreamTapHub: does NOT register fabricated ab.ts and flags unresolved variable drop!
+        val hub = io.github.kasuganobot.stream.player.HlsStreamTapHub()
+        val drops = ArrayList<String>()
+        val emitted = ArrayList<io.github.kasuganobot.stream.core.platform.HlsTappedSegment>()
+        hub.ensureInitialSourceGeneration(1L)
+        hub.attachListener(
+            object : io.github.kasuganobot.stream.core.platform.HlsStreamTapListener {
+                override fun onPlaylistFormatResolved(
+                    sourceGeneration: Long,
+                    usesFmp4InitMap: Boolean,
+                    hasIncompatibleExternalAudio: Boolean,
+                    sourceScopeRevision: Long
+                ) = Unit
+                override fun onInitSegment(
+                    sourceGeneration: Long,
+                    cacheKey: String,
+                    url: String,
+                    byteRange: io.github.kasuganobot.stream.core.platform.HlsTapByteRange?,
+                    bytes: ByteArray
+                ) = Unit
+                override fun onMediaSegment(segment: io.github.kasuganobot.stream.core.platform.HlsTappedSegment) {
+                    emitted.add(segment)
+                }
+                override fun onMediaSegmentDropped(
+                    sourceGeneration: Long,
+                    reason: String,
+                    sourceScopeRevision: Long
+                ) {
+                    drops.add(reason)
+                }
+                override fun onTapDetached(reason: String) = Unit
+            },
+            fallbackSourceGeneration = 1L
+        )
+        hub.onPlaylistLoaded(
+            sourceGeneration = 1L,
+            requestUrl = "https://cdn.example/live.m3u8?clip=a%0Ab",
+            resolvedUrl = "https://cdn.example/live.m3u8?clip=a%0Ab",
+            rawText = playlistText
+        )
+        assertTrue(hub.currentScopeHasUnresolvedPlaylistVariables)
+        assertNull(
+            "HlsStreamTapHub MUST NOT register fabricated ab.ts for clip=a%0Ab",
+            hub.findMediaSegment("https://cdn.example/ab.ts", "https://cdn.example/ab.ts", null)
+        )
+        val rawAb = "FABRICATED_AB".toByteArray()
+        hub.onMediaSegmentLoaded(
+            sourceGeneration = 1L,
+            requestUrl = "https://cdn.example/ab.ts",
+            resolvedUrl = "https://cdn.example/ab.ts",
+            requestByteRange = null,
+            matchedAtOpen = null,
+            chunks = listOf(rawAb),
+            chunkLengths = intArrayOf(rawAb.size),
+            totalBytes = rawAb.size,
+            openedScopeRevision = hub.currentSourceScopeRevision
+        )
+        assertTrue("Fabricated ab.ts MUST NOT be emitted", emitted.isEmpty())
+        assertEquals("Unresolved/illegal QUERYPARAM MUST emit explicit drop alert", 1, drops.size)
+        assertTrue(drops.single().contains("#EXT-X-DEFINE"))
+
+        // 5. Standalone LiveStreamRecorder: NEVER downloads fabricated ab.ts, fails when only
+        //    unresolved segment exists and marks partial when mixed with valid segments!
+        val abRequests = java.util.concurrent.atomic.AtomicInteger(0)
+        val onlyBadEndList = "$playlistText\n#EXT-X-ENDLIST"
+        val callFactoryOnlyBad = fakeCallFactory { req ->
+            when (req.url.encodedPath) {
+                "/live.m3u8" -> textResponse(req, onlyBadEndList)
+                "/ab.ts" -> {
+                    abRequests.incrementAndGet()
+                    binaryResponse(req, "FABRICATED_AB".toByteArray())
+                }
+                else -> errorResponse(req, 404)
+            }
+        }
+        val room = LiveRoom(
+            platform = Platform.TWITCH,
+            roomId = "queryparam_illegal_lf",
+            title = "Illegal QUERYPARAM LF",
+            streamerName = "Tester",
+            status = LiveStatus.LIVE
+        )
+        val q = StreamQuality("720p", "720p")
+        val l = StreamLine("primary", "Primary")
+        val stream = PlayableStream(
+            platform = Platform.TWITCH,
+            roomId = "queryparam_illegal_lf",
+            realRoomId = "queryparam_illegal_lf",
+            qualities = listOf(q),
+            lines = listOf(l),
+            currentQuality = q,
+            currentLine = l,
+            url = "https://cdn.example/live.m3u8?clip=a%0Ab",
+            format = StreamFormat.HLS
+        )
+        val recOnlyBad = LiveStreamRecorder(callFactoryOnlyBad, createTempSinkFactory {})
+        recOnlyBad.startRecording(room = room, stream = stream)
+        val dl1 = System.currentTimeMillis() + 5_000L
+        while (recOnlyBad.isRecording && System.currentTimeMillis() < dl1) {
+            Thread.sleep(20L)
+        }
+        assertEquals("Standalone recorder MUST NEVER request fabricated /ab.ts", 0, abRequests.get())
+        val onlyBadState = recOnlyBad.state.value
+        assertTrue("Expected Failed state when no valid segment can resolve, got $onlyBadState", onlyBadState is RecordingState.Failed)
+        assertTrue((onlyBadState as RecordingState.Failed).reason.contains("#EXT-X-DEFINE"))
+
+        val mixedEndList = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:39
+            #EXT-X-DEFINE:QUERYPARAM="clip"
+            #EXTINF:2.0,
+            seg39.ts
+            #EXTINF:2.0,
+            {${'$'}clip}.ts
+            #EXT-X-ENDLIST
+        """.trimIndent()
+        val callFactoryMixed = fakeCallFactory { req ->
+            when (req.url.encodedPath) {
+                "/live.m3u8" -> textResponse(req, mixedEndList)
+                "/seg39.ts" -> binaryResponse(req, "SEG39|".toByteArray())
+                "/ab.ts" -> {
+                    abRequests.incrementAndGet()
+                    binaryResponse(req, "FABRICATED_AB".toByteArray())
+                }
+                else -> errorResponse(req, 404)
+            }
+        }
+        var mixedFile: File? = null
+        val recMixed = LiveStreamRecorder(callFactoryMixed, createTempSinkFactory { mixedFile = it })
+        recMixed.startRecording(room = room, stream = stream)
+        val dl2 = System.currentTimeMillis() + 5_000L
+        while (recMixed.isRecording && System.currentTimeMillis() < dl2) {
+            Thread.sleep(20L)
+        }
+        assertEquals("Standalone recorder MUST NEVER request fabricated /ab.ts", 0, abRequests.get())
+        val mixedState = recMixed.state.value as? RecordingState.Saved
+        assertNotNull("Mixed playlist should save valid seg39 with partial warning, got ${recMixed.state.value}", mixedState)
+        assertEquals("SEG39|", mixedFile!!.readText())
+        assertTrue("Mixed playlist with illegal QUERYPARAM MUST set isPartial == true", mixedState!!.isPartial)
+        assertTrue(mixedState.warning.orEmpty().contains("#EXT-X-DEFINE"))
+    }
+
     private fun createTempSinkFactory(onCreated: (File) -> Unit): RecordingOutputSinkFactory {
         return RecordingOutputSinkFactory { fileName, _ ->
             val file = File(tempFolder.root, fileName)
