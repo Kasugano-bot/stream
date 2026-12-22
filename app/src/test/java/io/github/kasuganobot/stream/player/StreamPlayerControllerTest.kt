@@ -4256,14 +4256,7 @@ class StreamPlayerControllerTest {
                 LivePlaybackService.computeNotificationPlaybackActive(controller)
             )
 
-            // Foreground OR backgroundPlay=false MUST NOT keep FGS alive while errored/awaiting network restore!
-            controller.setHostForegroundState(true)
-            runCurrent()
-            assertFalse(
-                "Foreground host MUST NOT keep FGS alive while awaiting network restore with error",
-                serviceController.shouldKeepServiceRunning()
-            )
-            controller.setHostForegroundState(false)
+            // backgroundPlay=false MUST NOT keep FGS alive while errored/awaiting network restore!
             serviceController.setBackgroundPlayEnabled(false)
             runCurrent()
             assertFalse(
@@ -4271,6 +4264,24 @@ class StreamPlayerControllerTest {
                 serviceController.shouldKeepServiceRunning()
             )
             serviceController.setBackgroundPlayEnabled(true)
+            runCurrent()
+            assertTrue(serviceController.shouldKeepServiceRunning())
+
+            // Foregrounding opens a bounded recovery cycle; if still offline and that foreground cycle
+            // terminates with error + awaiting network restore, foreground host MUST NOT keep FGS alive!
+            controller.setHostForegroundState(true)
+            runCurrent()
+            assertTrue("Foregrounding while awaiting network restore must start bounded recovery", controller.wantsActivePlayback.value)
+            player.emitIsPlaying(false)
+            player.emitPlaybackState(Player.STATE_ENDED)
+            advanceUntilIdle()
+            assertTrue(controller.isAwaitingNetworkRestore.value)
+            assertNotNull(controller.playerError.value)
+            assertFalse(
+                "Foreground host MUST NOT keep FGS alive while awaiting network restore with error",
+                serviceController.shouldKeepServiceRunning()
+            )
+            controller.setHostForegroundState(false)
             runCurrent()
             assertTrue(serviceController.shouldKeepServiceRunning())
 
@@ -4591,6 +4602,129 @@ class StreamPlayerControllerTest {
             player.emitPlaybackState(Player.STATE_ENDED)
             runCurrent()
             assertEquals("Explicit user reload() must reset retry budget", 5, renewCount)
+        } finally {
+            controller.release()
+        }
+    }
+
+    @Test
+    fun `Round8 Finding8 onHostForegrounded resumes pendingResyncAfterNetworkRestore without onNetworkRestored while pause and stopPlayback stay stopped`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val createdPlayers = ArrayList<FakeExoPlayerHandle>()
+        val preparedUrls = ArrayList<String>()
+        val controller = StreamPlayerController(
+            context = ContextWrapper(null),
+            callFactory = dummyCallFactory,
+            mainDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            exoPlayerFactory = { mode ->
+                FakeExoPlayerHandle(mode).also { createdPlayers.add(it) }.proxy
+            },
+            mediaSourceBuilder = { _, candidate ->
+                preparedUrls.add(candidate.url)
+                fakeMediaSource()
+            },
+            clockMs = { testScheduler.currentTime }
+        )
+
+        try {
+            var renewCount = 0
+            val stream = sampleStream(
+                roomId = "r8_f8_fg",
+                url = "https://example.com/live/r8_f8_initial.m3u8",
+                format = StreamFormat.HLS
+            )
+            var nextRenewResult: StreamRenewResult = StreamRenewResult.TransientError(
+                message = "网络断开",
+                isNetworkError = true
+            )
+            controller.playStream(
+                stream = stream,
+                onRenewStreamResult = {
+                    renewCount += 1
+                    nextRenewResult
+                }
+            )
+            val player = createdPlayers.single()
+            player.emitPlaybackState(Player.STATE_READY)
+            player.emitIsPlaying(true)
+            runCurrent()
+
+            // Background the host, then exhaust immediate EOF retries due to transient network error
+            controller.setHostForegroundState(false)
+            player.emitIsPlaying(false)
+            player.emitPlaybackState(Player.STATE_ENDED)
+            advanceUntilIdle()
+
+            assertEquals(2, renewCount)
+            assertFalse("Exhausted transient EOF clears wantsActivePlayback", controller.wantsActivePlayback.value)
+            assertTrue("Exhausted transient EOF keeps isAwaitingNetworkRestore == true", controller.isAwaitingNetworkRestore.value)
+            assertEquals("网络断开", controller.playerError.value)
+            assertEquals(Player.STATE_IDLE, player.playbackState)
+
+            // 1. User brings app back to foreground WITHOUT onNetworkRestored():
+            //    controller MUST open a bounded foreground recovery cycle, resolve & prepare fresh URL!
+            val recoveredUrl = "https://example.com/live/r8_f8_foreground_recovered.m3u8"
+            nextRenewResult = StreamRenewResult.Success(stream.copy(url = recoveredUrl))
+            controller.onHostForegrounded()
+            runCurrent()
+
+            assertEquals(3, renewCount)
+            assertTrue("onHostForegrounded MUST restore wantsActivePlayback", controller.wantsActivePlayback.value)
+            assertFalse("onHostForegrounded MUST clear isAwaitingNetworkRestore", controller.isAwaitingNetworkRestore.value)
+            assertNull("onHostForegrounded MUST clear playerError", controller.playerError.value)
+            assertEquals(recoveredUrl, preparedUrls.last())
+            assertTrue(player.playWhenReady)
+
+            // Verify foreground recovery cycle remains strictly bounded (2 retries on rapid EOF without new foreground/network event)
+            player.emitPlaybackState(Player.STATE_READY)
+            player.emitIsPlaying(true)
+            advanceTimeBy(1_000L)
+            nextRenewResult = StreamRenewResult.TransientError(message = "二次断网", isNetworkError = true)
+            player.emitIsPlaying(false)
+            player.emitPlaybackState(Player.STATE_ENDED)
+            advanceUntilIdle()
+            assertEquals("Foreground recovery retry budget MUST remain bounded at 2 attempts", 5, renewCount)
+            assertFalse(controller.wantsActivePlayback.value)
+            assertTrue(controller.isAwaitingNetworkRestore.value)
+
+            // 2. Control A: User explicitly calls pause() while awaiting network restore ->
+            //    subsequent onHostForegrounded() MUST stay paused (never auto-play)!
+            controller.pause()
+            assertFalse(controller.wantsActivePlayback.value)
+            assertFalse(controller.isAwaitingNetworkRestore.value)
+            val renewsBeforePausedFg = renewCount
+            val urlsBeforePausedFg = preparedUrls.size
+            controller.setHostForegroundState(false)
+            nextRenewResult = StreamRenewResult.Success(stream.copy(url = "https://example.com/live/must_not_prepare_after_pause.m3u8"))
+            controller.onHostForegrounded()
+            runCurrent()
+
+            assertEquals("pause() + onHostForegrounded() must NOT invoke renewer", renewsBeforePausedFg, renewCount)
+            assertEquals("pause() + onHostForegrounded() must NOT prepare any URL", urlsBeforePausedFg, preparedUrls.size)
+            assertFalse(controller.wantsActivePlayback.value)
+            assertFalse(player.playWhenReady)
+
+            // 3. Control B: Active playback -> user calls stopPlayback() -> onHostForegrounded() MUST stay stopped!
+            controller.play()
+            runCurrent()
+            assertTrue(controller.wantsActivePlayback.value)
+            controller.stopPlayback("user_stop")
+            assertFalse(controller.wantsActivePlayback.value)
+            assertFalse(controller.isAwaitingNetworkRestore.value)
+            assertNull(controller.exoPlayer.value)
+
+            val renewsBeforeStoppedFg = renewCount
+            val urlsBeforeStoppedFg = preparedUrls.size
+            controller.setHostForegroundState(false)
+            nextRenewResult = StreamRenewResult.Success(stream.copy(url = "https://example.com/live/must_not_prepare_after_stop.m3u8"))
+            controller.onHostForegrounded()
+            runCurrent()
+
+            assertEquals("stopPlayback() + onHostForegrounded() must NOT invoke renewer", renewsBeforeStoppedFg, renewCount)
+            assertEquals("stopPlayback() + onHostForegrounded() must NOT prepare any URL", urlsBeforeStoppedFg, preparedUrls.size)
+            assertFalse(controller.wantsActivePlayback.value)
+            assertNull(controller.exoPlayer.value)
         } finally {
             controller.release()
         }

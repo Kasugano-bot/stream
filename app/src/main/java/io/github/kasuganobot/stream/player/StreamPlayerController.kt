@@ -812,25 +812,29 @@ class StreamPlayerController internal constructor(
         if (wasBackgrounded) {
             lastVideoFrameAtMs = clockMs()
         }
+        val awaitingRestore = pendingResyncAfterNetworkRestore
+        if (!userWantsPlay && !awaitingRestore) return
         val stream = _currentStream.value
-        if (userWantsPlay &&
-            stream != null &&
+        if (stream != null &&
             !isAudioFocusSuppressed() &&
             !liveEdgeResyncInFlight &&
             !stallRefreshInFlight
         ) {
             val exo = _exoPlayer.value
             val exoState = exo?.playbackState ?: currentPlaybackState
-            val fellIntoDeadState = pendingResyncAfterNetworkRestore ||
+            val fellIntoDeadState = awaitingRestore ||
                 stallWatchdogExhausted ||
                 _playerError.value != null ||
                 exo == null ||
                 (pendingAsyncPlayJob == null && (exoState == Player.STATE_IDLE || exoState == Player.STATE_ENDED))
             if (fellIntoDeadState) {
+                if (!userWantsPlay) {
+                    userWantsPlay = true
+                }
                 consecutiveStallRecoveries = 0
                 stallWatchdogExhausted = false
                 networkRenewAttempts = 0
-                resyncLiveEdgePreservingSelection("host_foregrounded_recovery")
+                resyncLiveEdgePreservingSelection(REASON_HOST_FOREGROUNDED)
                 return
             }
         }
@@ -1313,7 +1317,7 @@ class StreamPlayerController internal constructor(
         lastErrorWasNetworkRelated = false
         if (wasAwaitingNetworkRestore ||
             reason == REASON_NETWORK_RESTORED ||
-            reason == "host_foregrounded_recovery" ||
+            reason == REASON_HOST_FOREGROUNDED ||
             reason.startsWith("resume_")
         ) {
             networkRenewAttempts = 0
@@ -4025,6 +4029,7 @@ class StreamPlayerController internal constructor(
         internal const val STALL_RECOVERY_NOTICE_TEXT = "检测到直播卡顿，正在自动刷新恢复..."
         internal const val REASON_OS_CGROUP_UNFREEZE = "os_cgroup_unfreeze"
         internal const val REASON_NETWORK_RESTORED = "network_restored"
+        internal const val REASON_HOST_FOREGROUNDED = "host_foregrounded_recovery"
         internal const val REASON_TAP_DETACHED_STOPPED = "player_stopped"
         internal const val REASON_TAP_DETACHED_RELEASED = "player_released"
         internal const val REASON_TAP_DETACHED_ROOM_CHANGED = "room_changed"
