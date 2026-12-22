@@ -18,26 +18,44 @@ internal data class PagedRoomFeedState(
     val appendError: String? = null,
     val consecutiveEmptyAppends: Int = 0
 ) {
-    val canAutoLoadMore: Boolean
-        get() = currentPage >= 1 &&
+    val hasCompletedInitialLoad: Boolean
+        get() = currentPage > 0 && !isInitialLoading
+
+    val canTriggerManualLoadMore: Boolean
+        get() = hasCompletedInitialLoad &&
             hasMore &&
-            !isInitialLoading &&
             !isRefreshing &&
             !isLoadingMore &&
-            appendError == null &&
+            appendError == null
+
+    val canAutoLoadMore: Boolean
+        get() = canTriggerManualLoadMore &&
             consecutiveEmptyAppends < PagedRoomFeedReducer.MAX_AUTO_SKIP_EMPTY_PAGES
 
     val needsManualLoadMore: Boolean
-        get() = currentPage >= 1 &&
-            hasMore &&
-            !isInitialLoading &&
-            !isRefreshing &&
-            !isLoadingMore &&
-            appendError == null &&
+        get() = canTriggerManualLoadMore &&
             consecutiveEmptyAppends >= PagedRoomFeedReducer.MAX_AUTO_SKIP_EMPTY_PAGES
+
+    val shouldShowManualLoadMoreAction: Boolean
+        get() = canTriggerManualLoadMore &&
+            (needsManualLoadMore || rooms.size < PagedRoomFeedReducer.SHORT_LIST_PREFETCH_THRESHOLD)
 
     val nextAppendPage: Int
         get() = (currentPage + 1).coerceAtLeast(2)
+
+    fun shouldAutoAppendForGrid(
+        totalGridItems: Int,
+        lastVisibleIndex: Int
+    ): Boolean {
+        if (!canAutoLoadMore || !hasCompletedInitialLoad) return false
+        if (rooms.isEmpty()) return true
+        if (totalGridItems <= 0) return false
+        return if (totalGridItems < PagedRoomFeedReducer.SHORT_LIST_PREFETCH_THRESHOLD) {
+            lastVisibleIndex >= totalGridItems - 1
+        } else {
+            lastVisibleIndex >= totalGridItems - PagedRoomFeedReducer.NORMAL_LIST_PREFETCH_TAIL
+        }
+    }
 }
 
 internal data class RefreshStartResult(
@@ -56,6 +74,8 @@ internal object PagedRoomFeedReducer {
     const val DEFAULT_REFRESH_ERROR = "加载失败，请检查网络连接"
     const val DEFAULT_APPEND_ERROR = "加载更多失败"
     const val MAX_AUTO_SKIP_EMPTY_PAGES = 3
+    const val SHORT_LIST_PREFETCH_THRESHOLD = 6
+    const val NORMAL_LIST_PREFETCH_TAIL = 4
 
     fun startRefresh(state: PagedRoomFeedState): RefreshStartResult? {
         if (state.isInitialLoading || state.isRefreshing) return null
@@ -86,6 +106,7 @@ internal object PagedRoomFeedReducer {
             onSuccess = { fetched ->
                 val deduped = fetched.distinctBy { it.uniqueKey.lowercase(Locale.ROOT) }
                 val resolvedHasMore = hasMoreHint ?: fetched.isNotEmpty()
+                val initialEmptyAppends = if (deduped.isEmpty() && resolvedHasMore) 1 else 0
                 state.copy(
                     rooms = deduped,
                     currentPage = 1,
@@ -94,7 +115,7 @@ internal object PagedRoomFeedReducer {
                     isRefreshing = false,
                     refreshError = null,
                     appendError = null,
-                    consecutiveEmptyAppends = 0
+                    consecutiveEmptyAppends = initialEmptyAppends
                 )
             },
             onFailure = { err ->

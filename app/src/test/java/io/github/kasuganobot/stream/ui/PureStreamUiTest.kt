@@ -2525,4 +2525,164 @@ class PureStreamUiTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun pagedRoomFeedShortListsAndEmptyFirstScreensSupportBoundedAutoAdvanceAndManualLoadMore() {
+        fun room(id: String) = LiveRoom(Platform.TWITCH, id, title = "Stream $id", streamerName = id)
+
+        // 1) Initial unfinished state (currentPage == 0): neither auto-append nor manual load-more is active
+        val idle = PagedRoomFeedState()
+        assertFalse(idle.hasCompletedInitialLoad)
+        assertFalse(idle.canTriggerManualLoadMore)
+        assertFalse(idle.shouldAutoAppendForGrid(totalGridItems = 0, lastVisibleIndex = -1))
+        assertFalse(idle.shouldAutoAppendForGrid(totalGridItems = 1, lastVisibleIndex = 0))
+        assertFalse(idle.shouldShowManualLoadMoreAction)
+
+        val initialLoading = PagedRoomFeedReducer.startRefresh(idle)!!.state
+        assertFalse(initialLoading.hasCompletedInitialLoad)
+        assertFalse(initialLoading.shouldAutoAppendForGrid(totalGridItems = 0, lastVisibleIndex = -1))
+        assertFalse(initialLoading.shouldShowManualLoadMoreAction)
+
+        val initialFailed = PagedRoomFeedReducer.completeRefreshPage(
+            state = initialLoading,
+            token = initialLoading.activeRefreshToken,
+            result = Result.failure(IOException("network down"))
+        )
+        assertFalse(initialFailed.hasCompletedInitialLoad)
+        assertFalse(initialFailed.shouldAutoAppendForGrid(totalGridItems = 0, lastVisibleIndex = -1))
+        assertFalse(initialFailed.shouldShowManualLoadMoreAction)
+
+        // 2) Short list threshold checks (1..5 items vs 6+ items)
+        val rShort1 = PagedRoomFeedReducer.startRefresh(PagedRoomFeedState())!!
+        val short1State = PagedRoomFeedReducer.completeRefreshPage(
+            state = rShort1.state,
+            token = rShort1.token,
+            result = Result.success(RoomPageResult(rooms = listOf(room("repeated")), hasMore = true))
+        )
+        assertTrue(short1State.hasCompletedInitialLoad)
+        assertTrue("1-item short list rendered at index 0 MUST auto-append Page 2", short1State.shouldAutoAppendForGrid(totalGridItems = 1, lastVisibleIndex = 0))
+        assertFalse("1-item short list before first layout pass must wait", short1State.shouldAutoAppendForGrid(totalGridItems = 1, lastVisibleIndex = -1))
+        assertFalse("1-item short list with 0 laid-out grid items must wait", short1State.shouldAutoAppendForGrid(totalGridItems = 0, lastVisibleIndex = -1))
+        assertTrue("Short list (1..5 items) MUST expose manual load-more action", short1State.shouldShowManualLoadMoreAction)
+
+        val rShort5 = PagedRoomFeedReducer.startRefresh(PagedRoomFeedState())!!
+        val short5State = PagedRoomFeedReducer.completeRefreshPage(
+            state = rShort5.state,
+            token = rShort5.token,
+            result = Result.success(RoomPageResult(rooms = (1..5).map { room("r$it") }, hasMore = true))
+        )
+        assertTrue("5-item list scrolled to last item (4) MUST auto-append", short5State.shouldAutoAppendForGrid(totalGridItems = 5, lastVisibleIndex = 4))
+        assertFalse("5-item list not yet scrolled to bottom (index 2) must wait", short5State.shouldAutoAppendForGrid(totalGridItems = 5, lastVisibleIndex = 2))
+        assertTrue("5-item short list MUST expose manual load-more action", short5State.shouldShowManualLoadMoreAction)
+
+        val rNormal6 = PagedRoomFeedReducer.startRefresh(PagedRoomFeedState())!!
+        val normal6State = PagedRoomFeedReducer.completeRefreshPage(
+            state = rNormal6.state,
+            token = rNormal6.token,
+            result = Result.success(RoomPageResult(rooms = (1..6).map { room("r$it") }, hasMore = true))
+        )
+        assertFalse("6-item list at index 1 (< 6 - 4) must not auto-append yet", normal6State.shouldAutoAppendForGrid(totalGridItems = 6, lastVisibleIndex = 1))
+        assertTrue("6-item list at index 2 (>= 6 - 4) MUST auto-append", normal6State.shouldAutoAppendForGrid(totalGridItems = 6, lastVisibleIndex = 2))
+        assertFalse("Normal 6-item list with 0 empty appends does not force manual load-more button", normal6State.shouldShowManualLoadMoreAction)
+
+        // 3) End-to-end short-list dedup-empty flow:
+        //    Page 1: [repeated], hasMore=true -> auto-append triggers Page 2
+        //    Page 2: [], hasMore=true -> shouldAutoAppendForGrid(1, 0) STILL true -> auto-append triggers Page 3
+        //    Page 3: [unique_p3], hasMore=false -> rooms == [repeated, unique_p3], hasMore == false
+        var flow = short1State
+        assertTrue(flow.shouldAutoAppendForGrid(totalGridItems = 1, lastVisibleIndex = 0))
+        val p2Start = PagedRoomFeedReducer.startAppend(flow, page = flow.nextAppendPage, expectedGeneration = flow.refreshGeneration)!!
+        assertEquals(2, p2Start.page)
+        assertFalse("While loading more, auto-append and manual action pause", p2Start.state.shouldAutoAppendForGrid(1, 0))
+        assertFalse(p2Start.state.shouldShowManualLoadMoreAction)
+        flow = PagedRoomFeedReducer.completeAppendPage(
+            state = p2Start.state,
+            generation = p2Start.generation,
+            token = p2Start.token,
+            page = p2Start.page,
+            result = Result.success(RoomPageResult(rooms = emptyList(), hasMore = true))
+        )
+        assertEquals(2, flow.currentPage)
+        assertEquals(1, flow.consecutiveEmptyAppends)
+        assertTrue(flow.hasMore)
+        assertTrue("After dedup-empty Page 2 on 1-item list, auto-append MUST still trigger Page 3", flow.shouldAutoAppendForGrid(totalGridItems = 1, lastVisibleIndex = 0))
+        assertTrue(flow.shouldShowManualLoadMoreAction)
+
+        val p3Start = PagedRoomFeedReducer.startAppend(flow, page = flow.nextAppendPage, expectedGeneration = flow.refreshGeneration)!!
+        assertEquals(3, p3Start.page)
+        flow = PagedRoomFeedReducer.completeAppendPage(
+            state = p3Start.state,
+            generation = p3Start.generation,
+            token = p3Start.token,
+            page = p3Start.page,
+            result = Result.success(RoomPageResult(rooms = listOf(room("unique_p3")), hasMore = false))
+        )
+        assertEquals(listOf("repeated", "unique_p3"), flow.rooms.map { it.roomId })
+        assertFalse(flow.hasMore)
+        assertFalse(flow.shouldAutoAppendForGrid(totalGridItems = 2, lastVisibleIndex = 1))
+        assertFalse(flow.shouldShowManualLoadMoreAction)
+
+        // 4) Empty first screen (0 rooms on Page 1, hasMore = true):
+        //    Bounded auto-advance up to MAX_AUTO_SKIP_EMPTY_PAGES, then pauses auto-append while keeping manual button!
+        val rEmptyMore = PagedRoomFeedReducer.startRefresh(PagedRoomFeedState())!!
+        var emptyFlow = PagedRoomFeedReducer.completeRefreshPage(
+            state = rEmptyMore.state,
+            token = rEmptyMore.token,
+            result = Result.success(RoomPageResult(rooms = emptyList(), hasMore = true))
+        )
+        assertTrue(emptyFlow.hasCompletedInitialLoad)
+        assertTrue(emptyFlow.rooms.isEmpty())
+        assertTrue(emptyFlow.hasMore)
+        assertEquals("Empty Page 1 with hasMore=true starts empty streak at 1", 1, emptyFlow.consecutiveEmptyAppends)
+        assertTrue("Empty first screen with hasMore=true MUST auto-advance", emptyFlow.shouldAutoAppendForGrid(totalGridItems = 0, lastVisibleIndex = -1))
+        assertTrue("Empty first screen with hasMore=true MUST expose manual load-more action", emptyFlow.shouldShowManualLoadMoreAction)
+
+        // Auto-advance empty Page 2 (streak=2) and empty Page 3 (streak=3 == MAX_AUTO_SKIP_EMPTY_PAGES)
+        var autoSteps = 0
+        while (emptyFlow.shouldAutoAppendForGrid(totalGridItems = 0, lastVisibleIndex = -1)) {
+            val step = PagedRoomFeedReducer.startAppend(emptyFlow, page = emptyFlow.nextAppendPage, expectedGeneration = emptyFlow.refreshGeneration)!!
+            emptyFlow = PagedRoomFeedReducer.completeAppendPage(
+                state = step.state,
+                generation = step.generation,
+                token = step.token,
+                page = step.page,
+                result = Result.success(RoomPageResult(rooms = emptyList(), hasMore = true))
+            )
+            autoSteps++
+            assertTrue("Auto-advance on empty first screen must stay strictly bounded", autoSteps <= PagedRoomFeedReducer.MAX_AUTO_SKIP_EMPTY_PAGES)
+        }
+        assertEquals(PagedRoomFeedReducer.MAX_AUTO_SKIP_EMPTY_PAGES - 1, autoSteps)
+        assertEquals(PagedRoomFeedReducer.MAX_AUTO_SKIP_EMPTY_PAGES, emptyFlow.consecutiveEmptyAppends)
+        assertFalse("Once auto-skip cap is hit on empty screen, auto-append stops", emptyFlow.shouldAutoAppendForGrid(totalGridItems = 0, lastVisibleIndex = -1))
+        assertTrue("Once auto-skip cap is hit on empty screen, manual load-more button MUST remain available", emptyFlow.shouldShowManualLoadMoreAction)
+        assertTrue(emptyFlow.needsManualLoadMore)
+
+        // Manual click advances to Page 4 and recovers visible rooms
+        val manualP4 = PagedRoomFeedReducer.startAppend(emptyFlow, page = emptyFlow.nextAppendPage, expectedGeneration = emptyFlow.refreshGeneration)!!
+        assertEquals(4, manualP4.page)
+        emptyFlow = PagedRoomFeedReducer.completeAppendPage(
+            state = manualP4.state,
+            generation = manualP4.generation,
+            token = manualP4.token,
+            page = manualP4.page,
+            result = Result.success(RoomPageResult(rooms = listOf(room("recovered_p4")), hasMore = false))
+        )
+        assertEquals(listOf("recovered_p4"), emptyFlow.rooms.map { it.roomId })
+        assertEquals(0, emptyFlow.consecutiveEmptyAppends)
+        assertFalse(emptyFlow.hasMore)
+        assertFalse(emptyFlow.shouldShowManualLoadMoreAction)
+
+        // 5) Truly empty first screen (0 rooms, hasMore = false): terminal empty, zero auto/manual triggers
+        val rEmptyEnd = PagedRoomFeedReducer.startRefresh(PagedRoomFeedState())!!
+        val emptyEnd = PagedRoomFeedReducer.completeRefreshPage(
+            state = rEmptyEnd.state,
+            token = rEmptyEnd.token,
+            result = Result.success(RoomPageResult(rooms = emptyList(), hasMore = false))
+        )
+        assertTrue(emptyEnd.hasCompletedInitialLoad)
+        assertEquals(0, emptyEnd.consecutiveEmptyAppends)
+        assertFalse(emptyEnd.hasMore)
+        assertFalse(emptyEnd.shouldAutoAppendForGrid(totalGridItems = 0, lastVisibleIndex = -1))
+        assertFalse(emptyEnd.shouldShowManualLoadMoreAction)
+    }
 }

@@ -197,17 +197,18 @@ fun ExploreScreen(
 
     LaunchedEffect(currentKey) {
         val b = buckets[currentKey]
-        if (b == null || (b.rooms.isEmpty() && !b.isInitialLoading && !b.isRefreshing && !b.isLoadingMore && b.refreshError == null)) {
+        if (b == null || (b.currentPage == 0 && b.rooms.isEmpty() && !b.isInitialLoading && !b.isRefreshing && !b.isLoadingMore && b.refreshError == null)) {
             loadRefresh(key = currentKey, platform = selectedPlatform, forceRefresh = false)
         }
     }
 
     val shouldLoadMore by remember(gridState, currentKey) {
         derivedStateOf {
+            val currentBucket = buckets[currentKey] ?: PagedRoomFeedState()
             val layoutInfo = gridState.layoutInfo
             val total = layoutInfo.totalItemsCount
-            val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-            total >= 6 && lastVisible >= total - 4
+            val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+            currentBucket.shouldAutoAppendForGrid(total, lastVisible)
         }
     }
 
@@ -285,6 +286,132 @@ fun ExploreScreen(
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                        }
+                    }
+                }
+
+                bucket.rooms.isEmpty() && bucket.hasCompletedInitialLoad && bucket.hasMore -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(32.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            if (bucket.refreshError != null) {
+                                FeedRefreshErrorBanner(
+                                    message = bucket.refreshError,
+                                    onRetry = {
+                                        loadRefresh(
+                                            key = currentKey,
+                                            platform = selectedPlatform,
+                                            forceRefresh = true
+                                        )
+                                    }
+                                )
+                            }
+                            when {
+                                bucket.isLoadingMore -> {
+                                    LoadingIndicator()
+                                    Text(
+                                        text = "正在加载更多直播间...",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+
+                                bucket.appendError != null -> {
+                                    Text(
+                                        text = bucket.appendError,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    val retryPage = bucket.nextAppendPage
+                                    val retryGeneration = bucket.refreshGeneration
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                loadAppend(
+                                                    key = currentKey,
+                                                    platform = selectedPlatform,
+                                                    page = retryPage,
+                                                    expectedGeneration = retryGeneration
+                                                )
+                                            }
+                                        ) {
+                                            Text("加载更多失败 · 点击重试")
+                                        }
+                                        FilledTonalButton(
+                                            onClick = {
+                                                loadRefresh(
+                                                    key = currentKey,
+                                                    platform = selectedPlatform,
+                                                    forceRefresh = true
+                                                )
+                                            }
+                                        ) {
+                                            Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("重新加载")
+                                        }
+                                    }
+                                }
+
+                                bucket.shouldShowManualLoadMoreAction -> {
+                                    Text(
+                                        text = "当前页暂无可展示的直播间",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Text(
+                                        text = "可继续加载下一页或下拉刷新重试",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    val nextPage = bucket.nextAppendPage
+                                    val nextGeneration = bucket.refreshGeneration
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                loadAppend(
+                                                    key = currentKey,
+                                                    platform = selectedPlatform,
+                                                    page = nextPage,
+                                                    expectedGeneration = nextGeneration
+                                                )
+                                            }
+                                        ) {
+                                            Text("加载更多")
+                                        }
+                                        FilledTonalButton(
+                                            onClick = {
+                                                loadRefresh(
+                                                    key = currentKey,
+                                                    platform = selectedPlatform,
+                                                    forceRefresh = true
+                                                )
+                                            }
+                                        ) {
+                                            Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("重新加载")
+                                        }
+                                    }
+                                }
+
+                                else -> {
+                                    LoadingIndicator()
+                                }
+                            }
                         }
                     }
                 }
@@ -434,7 +561,7 @@ fun ExploreScreen(
                                         }
                                     }
                                 }
-                            } else if (bucket.needsManualLoadMore) {
+                            } else if (bucket.shouldShowManualLoadMoreAction) {
                                 item(key = "explore_manual_load_more", span = { GridItemSpan(maxLineSpan) }) {
                                     Box(
                                         modifier = Modifier
