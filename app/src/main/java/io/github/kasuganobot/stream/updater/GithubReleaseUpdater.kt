@@ -987,6 +987,30 @@ class GithubReleaseUpdater internal constructor(
         }
 
         /**
+         * Validates an Android package name using AOSP `FrameworkParsingPackageUtils.validateName`
+         * (`requireSeparator = true, requireFilename = false`).
+         */
+        internal fun isValidAndroidPackageName(name: String?): Boolean {
+            if (name.isNullOrEmpty()) return false
+            var hasSep = false
+            var front = true
+            for (i in 0 until name.length) {
+                val c = name[i]
+                if (c in 'a'..'z' || c in 'A'..'Z') {
+                    front = false
+                } else if (!front && (c in '0'..'9' || c == '_')) {
+                    continue
+                } else if (!front && c == '.') {
+                    hasSep = true
+                    front = true
+                } else {
+                    return false
+                }
+            }
+            return hasSep && !front
+        }
+
+        /**
          * Parses Android Binary XML (`AXML`) `AndroidManifest.xml` to verify that the APK is a valid
          * standalone package (not a configuration/ABI/feature split APK or split-requiring base APK).
          * Returns `null` when valid, or a descriptive error message when rejected.
@@ -1013,6 +1037,8 @@ class GithubReleaseUpdater internal constructor(
             var resourceIds = IntArray(0)
             var elementDepth = 0
             var sawManifest = false
+            var sawManifestPackageAttr = false
+            var manifestPackageName: String? = null
             var sawApplication = false
 
             fun extractAttrString(
@@ -1145,6 +1171,19 @@ class GithubReleaseUpdater internal constructor(
                                 val isUnnamespaced = attrNamespaceUri.isEmpty()
 
                                 when {
+                                    isUnnamespaced && attrName == "package" -> {
+                                        val pkgVal = if (valueType == AXML_TYPE_STRING || (valueType == 0 && rawValueIdx >= 0)) {
+                                            extractAttrString(pool, rawValueIdx, valueType, valueData)
+                                        } else {
+                                            null
+                                        }
+                                        if (!isValidAndroidPackageName(pkgVal)) {
+                                            return "下载文件校验失败：AndroidManifest.xml 的 package 属性缺失或无效，无法安装"
+                                        }
+                                        sawManifestPackageAttr = true
+                                        manifestPackageName = pkgVal
+                                    }
+
                                     isUnnamespaced && attrName == "split" -> {
                                         val splitVal = extractAttrString(pool, rawValueIdx, valueType, valueData)
                                         val hasNonEmptyValue = !splitVal.isNullOrBlank() ||
@@ -1233,6 +1272,9 @@ class GithubReleaseUpdater internal constructor(
 
             if (!sawManifest) {
                 return "下载文件校验失败：AndroidManifest.xml 缺少 <manifest> 根节点，无法安装"
+            }
+            if (!sawManifestPackageAttr || !isValidAndroidPackageName(manifestPackageName)) {
+                return "下载文件校验失败：AndroidManifest.xml 缺少有效的 package 属性，无法安装"
             }
             if (!sawApplication) {
                 return "下载文件校验失败：AndroidManifest.xml 缺少 <application> 节点（可能为配置分包 APK），无法独立安装"

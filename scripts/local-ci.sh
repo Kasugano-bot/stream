@@ -1462,6 +1462,25 @@ case "$CMD" in
         fi
       fi
 
+      query_verified_release_json() {
+        local phase_label="$1"
+        local out_var_name="$2"
+        local view_out=""
+        if ! view_out="$(run_gh release view "$TAG_NAME" --json id,databaseId,tagName,targetCommitish,assets,apiUrl,uploadUrl ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"} 2>&1)"; then
+          echo "警告（${phase_label}）：查询 Release ${TAG_NAME} (releaseId=${PRE_RELEASE_DATABASE_ID}) 状态失败，无法确认远端资产状态：${view_out}" >&2
+          return 1
+        fi
+        local cur_identity cur_db_id
+        cur_identity="$(parse_release_json "releaseIdentity" "$view_out" 2>/dev/null || true)"
+        cur_db_id="$(parse_release_json "releaseDatabaseId" "$view_out" 2>/dev/null || true)"
+        if [[ -z "$cur_identity" || "$cur_identity" != "$PRE_RELEASE_IDENTITY" || "$cur_db_id" != "$PRE_RELEASE_DATABASE_ID" ]]; then
+          echo "警告（${phase_label}）：Release ${TAG_NAME} 对象身份已变更（${PRE_RELEASE_IDENTITY} -> ${cur_identity:-unknown}），禁止触碰非原始 Release 对象，请手动核查恢复！" >&2
+          return 1
+        fi
+        printf -v "$out_var_name" '%s' "$view_out"
+        return 0
+      }
+
       if [[ "$UPLOAD_FAILED" == "true" ]]; then
         echo "错误：替换上传 Release ${TAG_NAME} (releaseId=${PRE_RELEASE_DATABASE_ID}) 资产失败！正在严格按已记录的 Release ID 与自建 Asset ID 执行状态核查与安全回滚..." >&2
 
@@ -1482,25 +1501,6 @@ case "$CMD" in
             echo "==> 本次运行尚未尝试修改远端 Release ${PRE_RELEASE_DATABASE_ID} 任何资产，无需远端回滚。" >&2
             return 0
           fi
-
-          query_verified_release_json() {
-            local phase_label="$1"
-            local out_var_name="$2"
-            local view_out=""
-            if ! view_out="$(run_gh release view "$TAG_NAME" --json id,databaseId,tagName,targetCommitish,assets,apiUrl,uploadUrl ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"} 2>&1)"; then
-              echo "警告（${phase_label}）：查询 Release ${TAG_NAME} (releaseId=${PRE_RELEASE_DATABASE_ID}) 状态失败，无法确认远端资产状态：${view_out}" >&2
-              return 1
-            fi
-            local cur_identity cur_db_id
-            cur_identity="$(parse_release_json "releaseIdentity" "$view_out" 2>/dev/null || true)"
-            cur_db_id="$(parse_release_json "releaseDatabaseId" "$view_out" 2>/dev/null || true)"
-            if [[ -z "$cur_identity" || "$cur_identity" != "$PRE_RELEASE_IDENTITY" || "$cur_db_id" != "$PRE_RELEASE_DATABASE_ID" ]]; then
-              echo "警告（${phase_label}）：Release ${TAG_NAME} 对象身份已变更（${PRE_RELEASE_IDENTITY} -> ${cur_identity:-unknown}），禁止触碰非原始 Release 对象，请手动核查恢复！" >&2
-              return 1
-            fi
-            printf -v "$out_var_name" '%s' "$view_out"
-            return 0
-          }
 
           reconcile_unknown_delete_state() {
             local asset_name="$1"
@@ -1734,6 +1734,8 @@ case "$CMD" in
             return 0
           fi
 
+          local FINAL_VERIFY_DID_DOWNLOAD=false
+
           verify_final_asset_slot() {
             local asset_name="$1"
             local existed_before="$2"
@@ -1771,6 +1773,7 @@ case "$CMD" in
                   return 1
                 fi
               else
+                FINAL_VERIFY_DID_DOWNLOAD=true
                 echo "==> 回滚后最终状态复核：Release 元数据未提供资产 ${asset_name} (assetId=${final_id}) 的有效 sha256 digest，正在按资产 ID 下载复核内容哈希..." >&2
                 local verify_tmp_file=""
                 local verify_err_log="${RELEASE_STAGE_DIR}/verify_asset_${final_id}.err"
@@ -1821,6 +1824,73 @@ case "$CMD" in
             return 0
           fi
 
+          if [[ "$FINAL_VERIFY_DID_DOWNLOAD" == "true" ]]; then
+            local post_dl_gh_view_output=""
+            if ! query_verified_release_json "回滚后终态槽位复核" post_dl_gh_view_output; then
+              ROLLBACK_HAD_ERROR=true
+              return 0
+            fi
+            if [[ "$CREATED_APK_ASSET_DB_ID" =~ ^[0-9]+$ ]] && \
+               parse_release_json "hasAssetByDatabaseId" "$post_dl_gh_view_output" "$CREATED_APK_ASSET_DB_ID" >/dev/null 2>&1; then
+              ROLLBACK_HAD_ERROR=true
+              echo "警告（回滚后终态槽位复核）：自建孤儿资产 ${OUT_APK_NAME} (assetId=${CREATED_APK_ASSET_DB_ID}) 仍残留在 Release ${PRE_RELEASE_DATABASE_ID} 上！" >&2
+              return 0
+            fi
+            if [[ "$CREATED_SHA_ASSET_DB_ID" =~ ^[0-9]+$ ]] && \
+               parse_release_json "hasAssetByDatabaseId" "$post_dl_gh_view_output" "$CREATED_SHA_ASSET_DB_ID" >/dev/null 2>&1; then
+              ROLLBACK_HAD_ERROR=true
+              echo "警告（回滚后终态槽位复核）：自建孤儿资产 ${OUT_SHA_NAME} (assetId=${CREATED_SHA_ASSET_DB_ID}) 仍残留在 Release ${PRE_RELEASE_DATABASE_ID} 上！" >&2
+              return 0
+            fi
+
+            verify_post_download_rollback_slot() {
+              local asset_name="$1"
+              local existed_before="$2"
+              local delete_state="$3"
+              local pre_asset_id="$4"
+              local restored_asset_id="$5"
+              local expected_backup_sha="$6"
+
+              if [[ "$existed_before" == "true" ]]; then
+                local expected_id=""
+                if [[ "$delete_state" == "CONFIRMED_DELETED" ]]; then
+                  expected_id="$restored_asset_id"
+                else
+                  expected_id="$pre_asset_id"
+                fi
+                local post_count post_id post_digest
+                post_count="$(parse_release_json "assetCountByName" "$post_dl_gh_view_output" "$asset_name" 2>/dev/null || echo 0)"
+                post_id="$(parse_release_json "assetDatabaseId" "$post_dl_gh_view_output" "$asset_name" 2>/dev/null || true)"
+                post_digest="$(parse_release_json "assetDigestByDatabaseId" "$post_dl_gh_view_output" "$expected_id" 2>/dev/null || true)"
+                if [[ "$post_count" != "1" || "$post_id" != "$expected_id" ]]; then
+                  echo "警告（回滚后终态槽位复核）：资产 ${asset_name} 在下载复核后槽位发生漂移或丢失（count=${post_count}, actualId=${post_id:-missing}, expectedId=${expected_id}）！" >&2
+                  return 1
+                fi
+                if [[ "$post_digest" =~ ^[0-9a-f]{64}$ && "$post_digest" != "$expected_backup_sha" ]]; then
+                  echo "警告（回滚后终态槽位复核）：资产 ${asset_name} (assetId=${post_id}) 远端 sha256 digest (${post_digest}) 与备份 SHA-256 (${expected_backup_sha}) 不一致！" >&2
+                  return 1
+                fi
+              else
+                if release_json_has_asset "$post_dl_gh_view_output" "$asset_name"; then
+                  echo "警告（回滚后终态槽位复核）：上传前不存在的资产 ${asset_name} 在下载复核后仍出现在 Release ${PRE_RELEASE_DATABASE_ID} 上！" >&2
+                  return 1
+                fi
+              fi
+              return 0
+            }
+
+            if ! verify_post_download_rollback_slot "$OUT_APK_NAME" "$APK_EXISTED_BEFORE" "$APK_DELETE_STATE" \
+                  "$PRE_APK_ASSET_DB_ID" "$RESTORED_APK_ASSET_DB_ID" "$BACKUP_APK_SHA256"; then
+              ROLLBACK_HAD_ERROR=true
+              return 0
+            fi
+            if ! verify_post_download_rollback_slot "$OUT_SHA_NAME" "$SHA_EXISTED_BEFORE" "$SHA_DELETE_STATE" \
+                  "$PRE_SHA_ASSET_DB_ID" "$RESTORED_SHA_ASSET_DB_ID" "$BACKUP_SHA_SHA256"; then
+              ROLLBACK_HAD_ERROR=true
+              return 0
+            fi
+          fi
+
           ROLLBACK_VERIFIED=true
         }
 
@@ -1841,6 +1911,128 @@ case "$CMD" in
         else
           echo "警告：回滚状态待人工核查！部分或全部回滚/复核步骤跳过或失败，请按上述命令核查并手动恢复（备份路径：${BACKUP_DIR:-无}）。" >&2
         fi
+        exit 1
+      fi
+
+      # ---- 上传成功后、删除本地备份与宣告完成前的最终远端状态与密码学摘要核查 ----
+      EXPECTED_NEW_APK_SHA256="$(compute_sha256_hex "$STAGED_APK")"
+      EXPECTED_NEW_SHA_SHA256="$(compute_sha256_hex "$STAGED_SHA")"
+
+      verify_replace_assets_final_state() {
+        local final_release_json=""
+        if ! query_verified_release_json "发版终态核查" final_release_json; then
+          return 1
+        fi
+
+        local did_download=false
+
+        verify_new_asset_slot() {
+          local asset_name="$1"
+          local expected_id="$2"
+          local expected_sha="$3"
+
+          if [[ ! "$expected_id" =~ ^[0-9]+$ ]]; then
+            echo "警告（发版终态核查）：新资产 ${asset_name} 缺少有效的数字资产 ID，无法确认发版完成！" >&2
+            return 1
+          fi
+          if [[ ! "$expected_sha" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "警告（发版终态核查）：新资产 ${asset_name} 缺少有效的本地 SHA-256 摘要，无法确认发版完成！" >&2
+            return 1
+          fi
+
+          local actual_count actual_id actual_digest
+          actual_count="$(parse_release_json "assetCountByName" "$final_release_json" "$asset_name" 2>/dev/null || echo 0)"
+          actual_id="$(parse_release_json "assetDatabaseId" "$final_release_json" "$asset_name" 2>/dev/null || true)"
+          actual_digest="$(parse_release_json "assetDigestByDatabaseId" "$final_release_json" "$expected_id" 2>/dev/null || true)"
+          if [[ "$actual_count" != "1" || "$actual_id" != "$expected_id" ]]; then
+            echo "警告（发版终态核查）：资产 ${asset_name} 终态槽位不匹配（count=${actual_count}, actualId=${actual_id:-missing}, expectedId=${expected_id}）！" >&2
+            return 1
+          fi
+          if [[ "$actual_digest" =~ ^[0-9a-f]{64}$ ]]; then
+            if [[ "$actual_digest" != "$expected_sha" ]]; then
+              echo "警告（发版终态核查）：资产 ${asset_name} (assetId=${actual_id}) 远端 sha256 digest (${actual_digest}) 与上传产物 SHA-256 (${expected_sha}) 不一致！" >&2
+              return 1
+            fi
+          else
+            did_download=true
+            echo "==> 发版终态核查：Release 元数据未提供资产 ${asset_name} (assetId=${actual_id}) 的有效 sha256 digest，正在按资产 ID 下载复核内容哈希..." >&2
+            local verify_tmp_file=""
+            local verify_err_log="${RELEASE_STAGE_DIR}/verify_new_asset_${actual_id}.err"
+            verify_tmp_file="$(mktemp "${RELEASE_STAGE_DIR}/verify-new-asset-${actual_id}.XXXXXX")"
+            : > "$verify_err_log"
+            if ! run_gh api --hostname "$TARGET_GH_HOST" \
+                -H "Accept: application/octet-stream" \
+                "repos/${TARGET_GH_OWNER_REPO}/releases/assets/${actual_id}" \
+                > "$verify_tmp_file" 2>"$verify_err_log"; then
+              local verify_err_msg=""
+              verify_err_msg="$(cat "$verify_err_log" 2>/dev/null || true)"
+              rm -f "$verify_tmp_file" "$verify_err_log"
+              echo "警告（发版终态核查）：按资产 ID (${actual_id}) 下载复核 ${asset_name} 失败：${verify_err_msg}" >&2
+              return 1
+            fi
+            rm -f "$verify_err_log"
+            if [[ ! -f "$verify_tmp_file" || ! -s "$verify_tmp_file" ]]; then
+              rm -f "$verify_tmp_file"
+              echo "警告（发版终态核查）：按资产 ID (${actual_id}) 下载复核 ${asset_name} 为空，无法确认内容完整性！" >&2
+              return 1
+            fi
+            local downloaded_sha=""
+            downloaded_sha="$(compute_sha256_hex "$verify_tmp_file")"
+            rm -f "$verify_tmp_file"
+            if [[ "$downloaded_sha" != "$expected_sha" ]]; then
+              echo "警告（发版终态核查）：按资产 ID (${actual_id}) 下载复核 ${asset_name} 内容 SHA-256 (${downloaded_sha}) 与上传产物 SHA-256 (${expected_sha}) 不一致！" >&2
+              return 1
+            fi
+            echo "==> 发版终态核查：按资产 ID (${actual_id}) 下载复核 ${asset_name} SHA-256 一致 (${downloaded_sha})。" >&2
+          fi
+          return 0
+        }
+
+        verify_new_asset_slot "$OUT_APK_NAME" "$CREATED_APK_ASSET_DB_ID" "$EXPECTED_NEW_APK_SHA256" || return 1
+        verify_new_asset_slot "$OUT_SHA_NAME" "$CREATED_SHA_ASSET_DB_ID" "$EXPECTED_NEW_SHA_SHA256" || return 1
+
+        if [[ "$did_download" == "true" ]]; then
+          local post_dl_release_json=""
+          if ! query_verified_release_json "发版终态槽位复核" post_dl_release_json; then
+            return 1
+          fi
+
+          verify_post_dl_new_slot() {
+            local asset_name="$1"
+            local expected_id="$2"
+            local expected_sha="$3"
+            local post_count post_id post_digest
+            post_count="$(parse_release_json "assetCountByName" "$post_dl_release_json" "$asset_name" 2>/dev/null || echo 0)"
+            post_id="$(parse_release_json "assetDatabaseId" "$post_dl_release_json" "$asset_name" 2>/dev/null || true)"
+            post_digest="$(parse_release_json "assetDigestByDatabaseId" "$post_dl_release_json" "$expected_id" 2>/dev/null || true)"
+            if [[ "$post_count" != "1" || "$post_id" != "$expected_id" ]]; then
+              echo "警告（发版终态槽位复核）：资产 ${asset_name} 在下载复核后槽位发生漂移或丢失（count=${post_count}, actualId=${post_id:-missing}, expectedId=${expected_id}）！" >&2
+              return 1
+            fi
+            if [[ "$post_digest" =~ ^[0-9a-f]{64}$ && "$post_digest" != "$expected_sha" ]]; then
+              echo "警告（发版终态槽位复核）：资产 ${asset_name} (assetId=${post_id}) 远端 sha256 digest (${post_digest}) 与上传产物 SHA-256 (${expected_sha}) 不一致！" >&2
+              return 1
+            fi
+            return 0
+          }
+
+          verify_post_dl_new_slot "$OUT_APK_NAME" "$CREATED_APK_ASSET_DB_ID" "$EXPECTED_NEW_APK_SHA256" || return 1
+          verify_post_dl_new_slot "$OUT_SHA_NAME" "$CREATED_SHA_ASSET_DB_ID" "$EXPECTED_NEW_SHA_SHA256" || return 1
+        fi
+
+        return 0
+      }
+
+      if ! verify_replace_assets_final_state; then
+        if [[ ${#BACKUP_FILES[@]} -gt 0 ]]; then
+          echo "手动核查与恢复指引（请先核实 Release ${TAG_NAME} 仍对应 Release ID ${PRE_RELEASE_DATABASE_ID}，本地备份完整保留于 ${BACKUP_DIR}）：" >&2
+          for bf in "${BACKUP_FILES[@]}"; do
+            local_bf_name="$(basename "$bf")"
+            local_bf_encoded="$(url_encode_query_value "$local_bf_name")"
+            echo "  gh api -X POST --hostname ${TARGET_GH_HOST} -H 'Content-Type: application/octet-stream' --input '${bf}' '${RELEASE_UPLOAD_BASE_URL}?name=${local_bf_encoded}'" >&2
+          done
+        fi
+        echo "警告：发版终态核查失败，待人工核查！Release ${TAG_NAME} (releaseId=${PRE_RELEASE_DATABASE_ID}) 终态资产状态异常或未通过完整性复核（本地备份保留于：${BACKUP_DIR:-无}）。" >&2
         exit 1
       fi
 

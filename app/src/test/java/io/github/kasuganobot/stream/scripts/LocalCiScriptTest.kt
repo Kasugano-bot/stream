@@ -2506,4 +2506,291 @@ class LocalCiScriptTest {
         assertTrue("Verified by-ID download rollback MUST report 回滚完成:\n${res.output}", res.output.contains("回滚完成"))
         assertFalse("Verified rollback must NOT print 待人工核查:\n${res.output}", res.output.contains("待人工核查"))
     }
+
+    @Test
+    fun `release replace-assets fails final verification and preserves backups when APK is concurrently deleted before sha256 upload finishes`() {
+        // Exact Codex Round 8 Finding #4A Repro:
+        // Both pre-existing assets (101, 102) delete cleanly, new APK uploads cleanly (501), then a
+        // concurrent actor deletes 501 BEFORE .sha256 finishes uploading (502). Both POSTs succeed
+        // with HTTP 201 + numeric IDs, yet the Release is missing the APK!
+        // Script MUST run post-upload final verification, detect missing APK, preserve BOTH local
+        // backups, print 发版终态核查失败 / 待人工核查, NEVER print 本机发版完成, and exit non-zero!
+        val env = createIsolatedRepo()
+        git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
+        git(env.repoDir, "push", "origin", "v1.0.0")
+
+        val assetsStateFile = File(env.repoDir.parentFile, "r8_4a_concurrent_apk_delete_before_sha.txt").apply {
+            writeText(
+                """
+                PureStream-v1.0.0-universal-release.apk|101|1001|2026-12-22T00:00:00Z|
+                PureStream-v1.0.0-universal-release.apk.sha256|102|1002|2026-12-22T00:00:00Z|
+                """.trimIndent() + "\n"
+            )
+        }
+        val deleteApkBeforeShaUploadHook = File(env.binDir, "delete_apk_501_before_sha_upload.sh").apply {
+            writeText(
+                """
+                #!/usr/bin/env bash
+                set -euo pipefail
+                # args: <target_rel_id> <asset_name> <input_file>
+                if [[ "${'$'}2" == *.sha256 ]]; then
+                  awk -F'|' '$2 != "501"' "${assetsStateFile.absolutePath}" > "${assetsStateFile.absolutePath}.tmp" || true
+                  mv "${assetsStateFile.absolutePath}.tmp" "${assetsStateFile.absolutePath}"
+                fi
+                """.trimIndent()
+            )
+            setExecutable(true)
+        }
+
+        val res = runLocalCiRelease(
+            env,
+            ghReleaseState = "exists",
+            "v1.0.0",
+            "--skip-tests",
+            "--allow-debug-sign",
+            "--replace-assets",
+            extraEnv = mapOf(
+                "STUB_GH_RELEASE_ID" to "REL_201",
+                "STUB_GH_RELEASE_DB_ID" to "201",
+                "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                "STUB_GH_ON_UPLOAD_ATTEMPT_SCRIPT" to deleteApkBeforeShaUploadHook.absolutePath
+            )
+        )
+
+        assertNotEquals("Expected non-zero exit when APK is missing after replace-assets upload", 0, res.exitCode)
+        assertFalse(
+            "Script MUST NEVER print 本机发版完成 when APK was deleted before final verification:\n${res.output}",
+            res.output.contains("本机发版完成")
+        )
+        assertTrue(
+            "Script MUST report 发版终态核查失败 / 待人工核查:\n${res.output}",
+            res.output.contains("发版终态核查失败") && res.output.contains("待人工核查")
+        )
+        assertTrue(
+            "Output MUST reference bound Release ID 201 for manual inspection:\n${res.output}",
+            res.output.contains("201")
+        )
+        val backupRoot = File(env.repoDir, "dist/.release-backup")
+        assertTrue("Backup directory MUST be preserved when final verification fails", backupRoot.isDirectory)
+        val preservedBackups = backupRoot.walkTopDown().filter { it.isFile }.map { it.name }.toSet()
+        assertTrue(
+            "BOTH local backup files must be preserved on disk: $preservedBackups",
+            preservedBackups.containsAll(
+                listOf(
+                    "PureStream-v1.0.0-universal-release.apk",
+                    "PureStream-v1.0.0-universal-release.apk.sha256"
+                )
+            )
+        )
+    }
+
+    @Test
+    fun `release replace-assets verifies omitted digest via by-ID download plus post-download re-query and fails if APK disappears during verification`() {
+        // Subcase A: Happy path when Release JSON omits digest on uploaded assets ->
+        // downloads 501 & 502 by ID, hashes both, re-queries Release to confirm both slots still
+        // hold 501 & 502, cleans up backups, prints 本机发版完成, and exits 0!
+        run {
+            val env = createIsolatedRepo()
+            git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
+            git(env.repoDir, "push", "origin", "v1.0.0")
+
+            val assetsStateFile = File(env.repoDir.parentFile, "r8_4a_omit_digest_happy.txt").apply {
+                writeText(
+                    """
+                    PureStream-v1.0.0-universal-release.apk|101|1001|2026-12-22T00:00:00Z|
+                    PureStream-v1.0.0-universal-release.apk.sha256|102|1002|2026-12-22T00:00:00Z|
+                    """.trimIndent() + "\n"
+                )
+            }
+
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "exists",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                "--replace-assets",
+                extraEnv = mapOf(
+                    "STUB_GH_RELEASE_ID" to "REL_201",
+                    "STUB_GH_RELEASE_DB_ID" to "201",
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_OMIT_ASSET_DIGEST" to "true"
+                )
+            )
+
+            assertEquals("Expected omitted-digest replace-assets to succeed after by-ID download + re-query:\n${res.output}", 0, res.exitCode)
+            assertTrue("Expected 本机发版完成 on verified replace-assets:\n${res.output}", res.output.contains("本机发版完成"))
+            val ghLines = env.ghLog.readLines().filter { it.isNotBlank() }
+            val dl501Idx = ghLines.indexOfFirst {
+                it.contains("api --hostname github.com -H Accept: application/octet-stream repos/test/stream/releases/assets/501")
+            }
+            val dl502Idx = ghLines.indexOfFirst {
+                it.contains("api --hostname github.com -H Accept: application/octet-stream repos/test/stream/releases/assets/502")
+            }
+            assertTrue("Expected by-ID verification download of uploaded APK 501:\n${ghLines.joinToString("\n")}", dl501Idx >= 0)
+            assertTrue("Expected by-ID verification download of uploaded SHA 502:\n${ghLines.joinToString("\n")}", dl502Idx > dl501Idx)
+            val postDlViewIdx = ghLines.indexOfLast { it.startsWith("release view ") && !it.contains("--json url") }
+            assertTrue(
+                "Expected post-download Release re-query AFTER downloading 502:\n${ghLines.joinToString("\n")}",
+                postDlViewIdx > dl502Idx
+            )
+            assertFalse("Backup dir should be removed only after final verification passes", File(env.repoDir, "dist/.release-backup").exists())
+        }
+
+        // Subcase B: Omitted digest on replace-success path, APK 501 passes by-ID download, then
+        // concurrent actor deletes 501 WHILE SHA 502 is being downloaded -> post-download re-query
+        // MUST fail, preserve backups, NEVER print 本机发版完成, and exit non-zero!
+        run {
+            val env = createIsolatedRepo()
+            git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
+            git(env.repoDir, "push", "origin", "v1.0.0")
+
+            val assetsStateFile = File(env.repoDir.parentFile, "r8_4a_delete_apk_during_sha_verify.txt").apply {
+                writeText(
+                    """
+                    PureStream-v1.0.0-universal-release.apk|101|1001|2026-12-22T00:00:00Z|
+                    PureStream-v1.0.0-universal-release.apk.sha256|102|1002|2026-12-22T00:00:00Z|
+                    """.trimIndent() + "\n"
+                )
+            }
+            val delete501During502DownloadHook = File(env.binDir, "delete_501_during_502_dl.sh").apply {
+                writeText(
+                    """
+                    #!/usr/bin/env bash
+                    set -euo pipefail
+                    # args: <dl_name> <dl_id>
+                    if [[ "${'$'}2" == "502" ]]; then
+                      awk -F'|' '$2 != "501"' "${assetsStateFile.absolutePath}" > "${assetsStateFile.absolutePath}.tmp" || true
+                      mv "${assetsStateFile.absolutePath}.tmp" "${assetsStateFile.absolutePath}"
+                    fi
+                    """.trimIndent()
+                )
+                setExecutable(true)
+            }
+
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "exists",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                "--replace-assets",
+                extraEnv = mapOf(
+                    "STUB_GH_RELEASE_ID" to "REL_201",
+                    "STUB_GH_RELEASE_DB_ID" to "201",
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_OMIT_ASSET_DIGEST" to "true",
+                    "STUB_GH_ON_DOWNLOAD_SCRIPT" to delete501During502DownloadHook.absolutePath
+                )
+            )
+
+            assertNotEquals("Expected failure when APK is deleted during by-ID verification download", 0, res.exitCode)
+            assertFalse("Must NEVER print 本机发版完成 when APK disappeared during verification:\n${res.output}", res.output.contains("本机发版完成"))
+            assertTrue(
+                "Must report 发版终态核查失败 / 待人工核查:\n${res.output}",
+                res.output.contains("发版终态核查失败") && res.output.contains("待人工核查")
+            )
+            val backupRoot = File(env.repoDir, "dist/.release-backup")
+            assertTrue("Backup directory MUST be preserved when post-download verification fails", backupRoot.isDirectory)
+            val preservedBackups = backupRoot.walkTopDown().filter { it.isFile }.map { it.name }.toSet()
+            assertTrue(
+                "Both backup files must remain preserved on disk: $preservedBackups",
+                preservedBackups.containsAll(
+                    listOf(
+                        "PureStream-v1.0.0-universal-release.apk",
+                        "PureStream-v1.0.0-universal-release.apk.sha256"
+                    )
+                )
+            )
+        }
+    }
+
+    @Test
+    fun `release replace-assets rollback fails post-download re-query when restored APK is deleted while sha256 is being verified by ID`() {
+        // Exact Codex Round 8 Finding #4B Repro:
+        // Both backups are restored (501 for APK, 502 for SHA) with omitted digest.
+        // verify_final_asset_slot downloads & hashes APK 501 (passes), then downloads & hashes SHA 502.
+        // WHILE SHA 502 is being downloaded, a concurrent actor deletes APK 501!
+        // Post-download re-query MUST detect missing APK 501, NEVER print 回滚完成, print
+        // 警告：回滚状态待人工核查！, and preserve local backups!
+        val env = createIsolatedRepo()
+        git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
+        git(env.repoDir, "push", "origin", "v1.0.0")
+
+        val assetsStateFile = File(env.repoDir.parentFile, "r8_4b_rollback_apk_deleted_during_sha_dl.txt").apply {
+            writeText(
+                """
+                PureStream-v1.0.0-universal-release.apk|101|1001|2026-12-22T00:00:00Z|
+                PureStream-v1.0.0-universal-release.apk.sha256|102|1002|2026-12-22T00:00:00Z|
+                """.trimIndent() + "\n"
+            )
+        }
+        val delete501During502DownloadHook = File(env.binDir, "rollback_delete_501_during_502_dl.sh").apply {
+            writeText(
+                """
+                #!/usr/bin/env bash
+                set -euo pipefail
+                # args: <dl_name> <dl_id>
+                if [[ "${'$'}2" == "502" ]]; then
+                  awk -F'|' '$2 != "501"' "${assetsStateFile.absolutePath}" > "${assetsStateFile.absolutePath}.tmp" || true
+                  mv "${assetsStateFile.absolutePath}.tmp" "${assetsStateFile.absolutePath}"
+                fi
+                """.trimIndent()
+            )
+            setExecutable(true)
+        }
+
+        val res = runLocalCiRelease(
+            env,
+            ghReleaseState = "exists",
+            "v1.0.0",
+            "--skip-tests",
+            "--allow-debug-sign",
+            "--replace-assets",
+            extraEnv = mapOf(
+                "STUB_GH_RELEASE_ID" to "REL_201",
+                "STUB_GH_RELEASE_DB_ID" to "201",
+                "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                "STUB_GH_FAIL_FIRST_UPLOAD" to "true",
+                "STUB_GH_OMIT_ASSET_DIGEST" to "true",
+                "STUB_GH_ON_DOWNLOAD_SCRIPT" to delete501During502DownloadHook.absolutePath
+            )
+        )
+
+        assertNotEquals(0, res.exitCode)
+        val ghLines = env.ghLog.readLines().filter { it.isNotBlank() }
+        val dl501Idx = ghLines.indexOfFirst {
+            it.contains("api --hostname github.com -H Accept: application/octet-stream repos/test/stream/releases/assets/501")
+        }
+        val dl502Idx = ghLines.indexOfFirst {
+            it.contains("api --hostname github.com -H Accept: application/octet-stream repos/test/stream/releases/assets/502")
+        }
+        val postDlViewIdx = ghLines.indexOfLast { it.startsWith("release view ") && !it.contains("--json url") }
+        assertTrue("Expected by-ID download of restored APK 501:\n${ghLines.joinToString("\n")}", dl501Idx >= 0)
+        assertTrue("Expected by-ID download of restored SHA 502:\n${ghLines.joinToString("\n")}", dl502Idx > dl501Idx)
+        assertTrue(
+            "Expected post-download rollback Release re-query AFTER downloading 502:\n${ghLines.joinToString("\n")}",
+            postDlViewIdx > dl502Idx
+        )
+        assertFalse(
+            "Rollback MUST NEVER claim 回滚完成 when APK 501 disappeared during SHA 502 verification:\n${res.output}",
+            res.output.contains("回滚完成")
+        )
+        assertTrue(
+            "Rollback MUST print 警告：回滚状态待人工核查！:\n${res.output}",
+            res.output.contains("警告：回滚状态待人工核查！")
+        )
+        val backupRoot = File(env.repoDir, "dist/.release-backup")
+        assertTrue("Backup directory MUST be preserved on disk", backupRoot.isDirectory)
+        val preservedBackups = backupRoot.walkTopDown().filter { it.isFile }.map { it.name }.toSet()
+        assertTrue(
+            "Both backup files must remain preserved on disk: $preservedBackups",
+            preservedBackups.containsAll(
+                listOf(
+                    "PureStream-v1.0.0-universal-release.apk",
+                    "PureStream-v1.0.0-universal-release.apk.sha256"
+                )
+            )
+        )
+    }
 }

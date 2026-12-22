@@ -51,6 +51,8 @@ class GithubReleaseUpdaterTest {
         val resId: Int = 0,
         val stringValue: String? = null,
         val boolValue: Boolean? = null,
+        val intValue: Int? = null,
+        val rawValueWithNonStringType: String? = null,
         val stripName: Boolean = false
     )
 
@@ -72,7 +74,7 @@ class GithubReleaseUpdaterTest {
      * optional `RES_XML_RESOURCE_MAP_TYPE` + `<manifest>` + optional `<application>`).
      */
     private fun buildBinaryAndroidManifest(
-        packageName: String = "io.github.kasuganobot.stream",
+        packageName: String? = "io.github.kasuganobot.stream",
         split: String? = null,
         configForSplit: String? = null,
         isFeatureSplit: Boolean? = null,
@@ -89,7 +91,9 @@ class GithubReleaseUpdaterTest {
     ): ByteArray {
         val androidNs = "http://schemas.android.com/apk/res/android"
         val manifestAttrs = buildList {
-            add(AxmlAttrSpec(name = "package", stringValue = packageName))
+            if (packageName != null) {
+                add(AxmlAttrSpec(name = "package", stringValue = packageName))
+            }
             if (split != null) {
                 add(AxmlAttrSpec(name = "split", stringValue = split))
             }
@@ -173,6 +177,7 @@ class GithubReleaseUpdaterTest {
             }
             spec.namespace?.let { intern(it) }
             spec.stringValue?.let { intern(it) }
+            spec.rawValueWithNonStringType?.let { intern(it) }
         }
         val manifestTagIdx = intern("manifest")
         val applicationTagIdx = if (includeApplication) intern("application") else -1
@@ -273,9 +278,17 @@ class GithubReleaseUpdaterTest {
                         write(0) // res0
                         write(0x03) // TYPE_STRING
                         writeI32Le(valIdx)
+                    } else if (attr.intValue != null) {
+                        val rawIdx = attr.rawValueWithNonStringType?.let { intern(it) } ?: -1
+                        writeI32Le(rawIdx) // rawValue
+                        writeU16Le(8) // typedValue.size
+                        write(0) // res0
+                        write(0x10) // TYPE_INT_DEC
+                        writeI32Le(attr.intValue)
                     } else {
+                        val rawIdx = attr.rawValueWithNonStringType?.let { intern(it) } ?: -1
                         val boolInt = if (attr.boolValue == true) -1 else 0
-                        writeI32Le(-1) // rawValue
+                        writeI32Le(rawIdx) // rawValue
                         writeU16Le(8) // typedValue.size
                         write(0) // res0
                         write(0x12) // TYPE_INT_BOOLEAN
@@ -2450,5 +2463,218 @@ class GithubReleaseUpdaterTest {
                 GithubReleaseUpdater.validateApkArchive(prefixedAppCustomSplitReqApk, supportedAbis = listOf("arm64-v8a"))
             )
         }
+    }
+
+    @Test
+    fun `validateBinaryAndroidManifest rejects empty missing namespaced non-string and invalid package names in UTF16 and UTF8`() {
+        // 1. Direct isValidAndroidPackageName boundary checks (AOSP FrameworkParsingPackageUtils rules)
+        for (validPkg in listOf("io.github.kasuganobot.stream", "com.a_1.b2", "a.B")) {
+            assertTrue("Expected valid package name: $validPkg", GithubReleaseUpdater.isValidAndroidPackageName(validPkg))
+        }
+        val invalidPackages = listOf(
+            "",
+            "   ",
+            "nodot",
+            ".com.app",
+            "com.app.",
+            "com..app",
+            "com.1bad.app",
+            "com._bad.app",
+            "com.bad-dash.app",
+            "com.trailing.",
+            "com.示例.app",
+            "com.app\u0000.x"
+        )
+        assertFalse(GithubReleaseUpdater.isValidAndroidPackageName(null))
+        for (badPkg in invalidPackages) {
+            assertFalse("Expected invalid package name: '$badPkg'", GithubReleaseUpdater.isValidAndroidPackageName(badPkg))
+        }
+
+        val androidNs = "http://schemas.android.com/apk/res/android"
+        for (utf8 in listOf(false, true)) {
+            val label = if (utf8) "UTF-8" else "UTF-16LE"
+
+            // Valid package passes
+            assertNull(
+                "Valid package ($label) must pass",
+                GithubReleaseUpdater.validateBinaryAndroidManifest(
+                    buildBinaryAndroidManifest(packageName = "com.a_1.b2", utf8StringPool = utf8)
+                )
+            )
+
+            // Every invalid syntax (including empty string "") is rejected
+            for (badPkg in invalidPackages) {
+                val err = GithubReleaseUpdater.validateBinaryAndroidManifest(
+                    buildBinaryAndroidManifest(packageName = badPkg, utf8StringPool = utf8)
+                )
+                assertNotNull("Invalid manifest package='$badPkg' ($label) MUST be rejected", err)
+                assertTrue("Error should mention package, got: $err", err!!.contains("package"))
+            }
+
+            // Missing package attribute is rejected
+            val missingErr = GithubReleaseUpdater.validateBinaryAndroidManifest(
+                buildBinaryAndroidManifest(packageName = null, utf8StringPool = utf8)
+            )
+            assertNotNull("Missing manifest package ($label) MUST be rejected", missingErr)
+            assertTrue("Error should mention package, got: $missingErr", missingErr!!.contains("package"))
+
+            // Namespaced android:package="io.github.kasuganobot.stream" (not unnamespaced) is rejected
+            val namespacedErr = GithubReleaseUpdater.validateBinaryAndroidManifest(
+                buildBinaryAndroidManifest(
+                    packageName = null,
+                    utf8StringPool = utf8,
+                    extraManifestAttrs = listOf(
+                        AxmlAttrSpec(
+                            namespace = androidNs,
+                            name = "package",
+                            stringValue = "io.github.kasuganobot.stream"
+                        )
+                    )
+                )
+            )
+            assertNotNull("Namespaced android:package ($label) MUST be rejected", namespacedErr)
+            assertTrue("Error should mention package, got: $namespacedErr", namespacedErr!!.contains("package"))
+
+            // Non-string typed package (boolean, integer without raw string, and integer with raw string) -> rejected
+            for (nonStringAttr in listOf(
+                AxmlAttrSpec(name = "package", boolValue = true),
+                AxmlAttrSpec(name = "package", intValue = 42),
+                AxmlAttrSpec(
+                    name = "package",
+                    intValue = 42,
+                    rawValueWithNonStringType = "io.github.kasuganobot.stream"
+                )
+            )) {
+                val typedErr = GithubReleaseUpdater.validateBinaryAndroidManifest(
+                    buildBinaryAndroidManifest(
+                        packageName = null,
+                        utf8StringPool = utf8,
+                        extraManifestAttrs = listOf(nonStringAttr)
+                    )
+                )
+                assertNotNull("Non-string typed package=$nonStringAttr ($label) MUST be rejected", typedErr)
+                assertTrue("Error should mention package, got: $typedErr", typedErr!!.contains("package"))
+            }
+        }
+    }
+
+    @Test
+    fun `validateApkArchive and downloadUpdate reject preferred ABI APK with empty package and fall back to universal APK`() = runBlocking {
+        // Exact Codex Round 8 Finding #18 repro:
+        // Preferred arm64-v8a APK has <manifest package=""> + <application>;
+        // validateApkArchive() must reject it and downloadUpdate() must fall back to the valid
+        // universal APK instead of emitting ReadyToInstall on the broken arm64-v8a APK!
+        val emptyPkgArm64Bytes = buildMinimalApkZipBytes(
+            includeManifest = true,
+            nativeAbis = listOf("arm64-v8a"),
+            manifestBytes = buildBinaryAndroidManifest(
+                packageName = "",
+                includeApplication = true,
+                utf8StringPool = true
+            )
+        )
+        val validUniversalBytes = buildMinimalApkZipBytes(
+            includeManifest = true,
+            nativeAbis = listOf("arm64-v8a", "armeabi-v7a"),
+            manifestBytes = buildBinaryAndroidManifest(
+                packageName = "io.github.kasuganobot.stream",
+                includeApplication = true,
+                utf8StringPool = false
+            )
+        )
+
+        val brokenApkFile = tempFolder.newFile("codex_r8_18_empty_pkg.apk").apply {
+            writeBytes(emptyPkgArm64Bytes)
+        }
+        val archiveErr = GithubReleaseUpdater.validateApkArchive(
+            brokenApkFile,
+            supportedAbis = listOf("arm64-v8a")
+        )
+        assertNotNull("APK with <manifest package=\"\"> MUST fail validateApkArchive", archiveErr)
+        assertTrue("Expected package error, got: $archiveErr", archiveErr!!.contains("package"))
+
+        val releaseJson = """
+            {
+              "tag_name": "v2.2.0",
+              "name": "PureStream v2.2.0",
+              "draft": false,
+              "prerelease": false,
+              "assets": [
+                {
+                  "id": 301,
+                  "name": "PureStream-v2.2.0-arm64-v8a.apk",
+                  "size": ${emptyPkgArm64Bytes.size},
+                  "browser_download_url": "https://cdn.example.com/PureStream-v2.2.0-arm64-v8a.apk"
+                },
+                {
+                  "id": 302,
+                  "name": "PureStream-v2.2.0-universal.apk",
+                  "size": ${validUniversalBytes.size},
+                  "browser_download_url": "https://cdn.example.com/PureStream-v2.2.0-universal.apk"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val requestedDownloads = ArrayList<String>()
+        val client = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val url = chain.request().url.toString()
+                when {
+                    url.endsWith("/releases/latest") -> Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(releaseJson.toResponseBody("application/json".toMediaType()))
+                        .build()
+
+                    url.endsWith("PureStream-v2.2.0-arm64-v8a.apk") -> {
+                        requestedDownloads.add("arm64-v8a")
+                        Response.Builder()
+                            .request(chain.request())
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .body(emptyPkgArm64Bytes.toResponseBody("application/vnd.android.package-archive".toMediaType()))
+                            .build()
+                    }
+
+                    url.endsWith("PureStream-v2.2.0-universal.apk") -> {
+                        requestedDownloads.add("universal")
+                        Response.Builder()
+                            .request(chain.request())
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .body(validUniversalBytes.toResponseBody("application/vnd.android.package-archive".toMediaType()))
+                            .build()
+                    }
+
+                    else -> error("Unexpected URL: $url")
+                }
+            }
+            .build()
+
+        val cacheDir = tempFolder.newFolder("codex_r8_18_fallback_cache")
+        val updater = GithubReleaseUpdater(
+            context = TestCacheContext(cacheDir),
+            httpClient = client,
+            currentVersionName = "1.0.0",
+            apiBaseUrl = "https://api.github.com",
+            supportedAbisProvider = { listOf("arm64-v8a") }
+        )
+
+        val info = updater.checkForUpdate(owner = "o", repo = "r").getOrThrow()
+        assertEquals("PureStream-v2.2.0-arm64-v8a.apk", info.apkAssetName)
+        val dlRes = updater.downloadUpdate(info)
+        assertTrue("Expected automatic fallback to universal APK to succeed: ${dlRes.exceptionOrNull()}", dlRes.isSuccess)
+        assertEquals(listOf("arm64-v8a", "universal"), requestedDownloads)
+
+        val ready = updater.state.value as UpdateDownloadState.ReadyToInstall
+        assertEquals("PureStream-v2.2.0-universal.apk", ready.info.apkAssetName)
+        assertEquals(File(cacheDir, "updates/PureStream-v2.2.0-universal.apk"), ready.apkFile)
+        assertTrue(ready.apkFile.isFile)
+        assertFalse(File(cacheDir, "updates/PureStream-v2.2.0-arm64-v8a.apk").exists())
     }
 }
