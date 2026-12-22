@@ -255,16 +255,42 @@ class AppPreferencesRepository(
         }
     }
 
-    suspend fun updatePreferences(transform: (AppPreferences) -> AppPreferences) {
-        withReconciledWriteLock {
+    /**
+     * Waits for any pending two-phase backup restore reconciliation barrier and fences behind any
+     * queued DataStore actor update before returning the authoritative persisted [AppPreferences].
+     */
+    internal suspend fun readReconciledPreferences(): AppPreferences {
+        return withReconciledWriteLock {
+            val snapshot = readSettledSnapshot()
+            val effective = decodeEffectivePreferences(snapshot)
+            _preferencesFlow.value = effective
+            currentCoroutineContext().ensureActive()
+            effective
+        }
+    }
+
+    /**
+     * Atomically updates preferences behind the reconciliation barrier and returns the exact
+     * committed [AppPreferences] snapshot.
+     */
+    internal suspend fun updatePreferencesReturning(
+        transform: (AppPreferences) -> AppPreferences
+    ): AppPreferences {
+        return withReconciledWriteLock {
             val snapshot = editDataStoreAtomic { prefs ->
                 val current = decodeEffectivePreferences(prefs)
                 val next = transform(current)
                 prefs[KEY_APP_PREFERENCES] = json.encodeToString(AppPreferences.serializer(), next)
             }
-            _preferencesFlow.value = decodeEffectivePreferences(snapshot)
+            val effective = decodeEffectivePreferences(snapshot)
+            _preferencesFlow.value = effective
             currentCoroutineContext().ensureActive()
+            effective
         }
+    }
+
+    suspend fun updatePreferences(transform: (AppPreferences) -> AppPreferences) {
+        updatePreferencesReturning(transform)
     }
 
     internal inner class RestoreTransaction {
