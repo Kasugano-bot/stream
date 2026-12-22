@@ -6892,6 +6892,564 @@ class RecorderIssue1RegressionTest {
         assertEquals(0, fallbackRequests.get())
     }
 
+    @Test
+    fun round11_finding7C_2_crossHostRedirectToExternalAudioNeverStealsVideoSeqIdentityEndToEnd() {
+        val masterUrl = "https://master.example/master.m3u8"
+        val audioPlaylistUrl = "https://audio.example/audio-a.m3u8"
+        val videoPlaylistUrl = "https://video.example/muxed-b.m3u8"
+        val audioChunkUrl = "https://audio.example/chunk.m4s"
+        val videoChunkUrl = "https://video.example/chunk.m4s"
+        val redirStartUrl = "https://redir.example/start"
+        val redirSamePathUrl = "https://redir.example/chunk.m4s"
+
+        val master = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud_a",NAME="DemuxedA",DEFAULT=YES,URI="$audioPlaylistUrl"
+            #EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS="avc1.64002a,mp4a.40.2",AUDIO="aud_a"
+            https://video.example/video-a.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720,CODECS="avc1.4d401f,mp4a.40.2"
+            $videoPlaylistUrl
+        """.trimIndent()
+        val audioA = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-TARGETDURATION:1
+            #EXT-X-MEDIA-SEQUENCE:10
+            #EXTINF:1.0,
+            #EXT-X-BYTERANGE:64@0
+            chunk.m4s
+        """.trimIndent()
+        val muxedB = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-TARGETDURATION:1
+            #EXT-X-MEDIA-SEQUENCE:20
+            #EXTINF:1.0,
+            #EXT-X-BYTERANGE:64@0
+            chunk.m4s
+        """.trimIndent()
+
+        val audioBytes = "A".repeat(64).toByteArray()
+        val videoBytes = "V".repeat(64).toByteArray()
+        val redirects = mapOf(
+            redirStartUrl to audioChunkUrl,
+            redirSamePathUrl to audioChunkUrl
+        )
+        val resources = mapOf(
+            masterUrl to master.toByteArray(),
+            audioPlaylistUrl to audioA.toByteArray(),
+            videoPlaylistUrl to muxedB.toByteArray(),
+            audioChunkUrl to audioBytes,
+            videoChunkUrl to videoBytes
+        )
+        val factory = DataSource.Factory {
+            object : DataSource, ResolvedUrlProvider {
+                private var finalUrl: String = ""
+                private var data: ByteArray = ByteArray(0)
+                private var pos: Int = 0
+                override val resolvedUrl: String get() = finalUrl
+                override fun addTransferListener(transferListener: TransferListener) = Unit
+                override fun getUri(): Uri? = null
+                override fun open(dataSpec: DataSpec): Long {
+                    val reqUrl = TeeingHlsDataSource.extractDataSpecUrl(dataSpec)
+                    finalUrl = redirects[reqUrl] ?: reqUrl
+                    val full = resources[finalUrl] ?: throw IOException("404: $finalUrl")
+                    val start = dataSpec.position.toInt().coerceIn(0, full.size)
+                    val end = if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
+                        (start + dataSpec.length.toInt()).coerceIn(start, full.size)
+                    } else {
+                        full.size
+                    }
+                    data = full.copyOfRange(start, end)
+                    pos = 0
+                    return data.size.toLong()
+                }
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    val rem = data.size - pos
+                    if (rem <= 0) return C.RESULT_END_OF_INPUT
+                    val n = minOf(length, rem)
+                    System.arraycopy(data, pos, buffer, offset, n)
+                    pos += n
+                    return n
+                }
+                override fun close() {
+                    data = ByteArray(0)
+                    pos = 0
+                }
+            }
+        }
+
+        val hub = HlsStreamTapHub()
+        val tee = TeeingHlsDataSource.Factory(factory, hub, sourceGeneration = 1L)
+        simulatePlayerReadToEof(tee.createDataSource(), masterUrl)
+        simulatePlayerReadToEof(tee.createDataSource(), audioPlaylistUrl)
+        simulatePlayerReadToEof(tee.createDataSource(), videoPlaylistUrl)
+
+        val fallbackRequests = AtomicInteger(0)
+        val provider = object : LiveStreamTapProvider {
+            override fun isActivelyStreamingForTap(room: LiveRoom, stream: PlayableStream): Boolean = true
+            override fun attachFlvTap(room: LiveRoom, stream: PlayableStream, listener: FlvStreamTapListener): FlvTapAttachment? = null
+            override fun attachHlsTap(room: LiveRoom, stream: PlayableStream, listener: HlsStreamTapListener): HlsTapAttachment {
+                val boot = hub.attachListener(listener, fallbackSourceGeneration = 1L)
+                return HlsTapAttachment(SimpleSubscription { hub.detachListener(listener) }, boot)
+            }
+        }
+        var writtenFile: File? = null
+        val recorder = LiveStreamRecorder(
+            callFactory = fakeCallFactory { req ->
+                fallbackRequests.incrementAndGet()
+                errorResponse(req, 500)
+            },
+            sinkFactory = createTempSinkFactory { writtenFile = it },
+            tapProvider = provider
+        )
+        val (room, stream) = sampleHlsRoomAndStream(videoPlaylistUrl)
+        recorder.startRecording(room, stream)
+
+        fun readRangeToEof(url: String, offset: Long, length: Long) {
+            val ds = tee.createDataSource()
+            ds.open(buildPureJvmDataSpec(url, position = offset, length = length))
+            val buf = ByteArray(128)
+            try {
+                while (ds.read(buf, 0, buf.size) != C.RESULT_END_OF_INPUT) {}
+            } finally {
+                ds.close()
+            }
+        }
+
+        // 1. Open unregistered redir.example/start AND redir.example/chunk.m4s (64@0) -> redirect to audio.example/chunk.m4s
+        //    MUST be ignored as external audio pass-through (NEVER written AND NEVER steals seq=20!)
+        readRangeToEof(redirStartUrl, offset = 0L, length = 64L)
+        readRangeToEof(redirSamePathUrl, offset = 0L, length = 64L)
+        // 2. Open real video.example/chunk.m4s (64@0, seq=20) -> MUST be written cleanly!
+        readRangeToEof(videoChunkUrl, offset = 0L, length = 64L)
+
+        awaitCondition(timeoutMs = 2_500L) { recorder.activeBytesWritten >= 64L }
+        val saved = recorder.stopRecording(recorder.prepareStop())
+        assertNotNull(saved)
+        assertEquals(
+            "Output MUST contain ONLY B's 64 video bytes (never A's audio bytes, never dedup-dropped)",
+            "V".repeat(64),
+            writtenFile!!.readText()
+        )
+        assertFalse(saved!!.isPartial)
+        assertNull(saved.warning)
+        assertEquals(0, fallbackRequests.get())
+    }
+
+    @Test
+    fun round11_finding6_duplicateInitFailureWhileAttachedDoesNotMarkAlreadySatisfiedInitPartial() {
+        val baseUrl = "https://cdn-r11-rec-f6.example.com/live"
+        val playlistOld = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-TARGETDURATION:1
+            #EXT-X-MEDIA-SEQUENCE:10
+            #EXT-X-MAP:URI="init_old.mp4"
+            #EXTINF:1.0,
+            old_seg_1.m4s
+            #EXTINF:1.0,
+            old_seg_2.m4s
+        """.trimIndent()
+        val playlistNew = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-TARGETDURATION:1
+            #EXT-X-MEDIA-SEQUENCE:12
+            #EXT-X-MAP:URI="init_new.mp4"
+            #EXTINF:1.0,
+            new_seg.m4s
+        """.trimIndent()
+
+        var activePlaylist = playlistOld
+        var failInitOld = false
+        var failInitNew = true
+        val factory = DataSource.Factory {
+            object : DataSource, ResolvedUrlProvider {
+                private var url: String = ""
+                private var data: ByteArray = ByteArray(0)
+                private var pos: Int = 0
+                override val resolvedUrl: String get() = url
+                override fun addTransferListener(transferListener: TransferListener) = Unit
+                override fun getUri(): Uri? = null
+                override fun open(dataSpec: DataSpec): Long {
+                    url = TeeingHlsDataSource.extractDataSpecUrl(dataSpec)
+                    pos = 0
+                    data = when (url) {
+                        "$baseUrl/a.m3u8" -> activePlaylist.toByteArray()
+                        "$baseUrl/init_old.mp4" -> {
+                            if (failInitOld) throw IOException("Transient duplicate init_old.mp4 HTTP 503")
+                            "INIT_OLD|".toByteArray()
+                        }
+                        "$baseUrl/old_seg_1.m4s" -> "OLD_SEG|".toByteArray()
+                        "$baseUrl/old_seg_2.m4s" -> "OLD_SEG_2|".toByteArray()
+                        "$baseUrl/init_new.mp4" -> {
+                            if (failInitNew) throw IOException("HTTP 503 fetching init_new.mp4")
+                            "INIT_NEW|".toByteArray()
+                        }
+                        else -> throw IOException("404: $url")
+                    }
+                    return data.size.toLong()
+                }
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    val rem = data.size - pos
+                    if (rem <= 0) return C.RESULT_END_OF_INPUT
+                    val n = minOf(length, rem)
+                    System.arraycopy(data, pos, buffer, offset, n)
+                    pos += n
+                    return n
+                }
+                override fun close() {
+                    data = ByteArray(0)
+                    pos = 0
+                }
+            }
+        }
+
+        // Unit check: HlsSegmentTracker.isInitMapSatisfied remains true after written even if LRU cache evicts bytes
+        val unitTracker = HlsSegmentTracker()
+        unitTracker.cacheInitMap("k0", "INIT0".toByteArray())
+        unitTracker.markInitMapWritten("k0")
+        for (i in 1..6) {
+            unitTracker.cacheInitMap("k$i", "INIT$i".toByteArray())
+        }
+        assertFalse("k0 bytes should be LRU-evicted from cachedInitMaps", unitTracker.hasCachedInitMap("k0"))
+        assertTrue("k0 MUST still be satisfied because it was written", unitTracker.isInitMapSatisfied("k0"))
+        assertFalse("Unseen k_missing MUST NOT be satisfied", unitTracker.isInitMapSatisfied("k_missing"))
+
+        // --- Subcase 1: Exact Codex #6 repro (tap stays attached, duplicate init_old failure ignored!) ---
+        val hub1 = HlsStreamTapHub()
+        val tee1 = TeeingHlsDataSource.Factory(factory, hub1, sourceGeneration = 1L)
+        simulatePlayerReadToEof(tee1.createDataSource(), "$baseUrl/a.m3u8")
+        simulatePlayerReadToEof(tee1.createDataSource(), "$baseUrl/init_old.mp4")
+        val boot1 = hub1.snapshotBootstrap()
+        val initOldKey = boot1.initMapCacheKey!!
+
+        val provider1 = object : LiveStreamTapProvider {
+            override fun isActivelyStreamingForTap(room: LiveRoom, stream: PlayableStream): Boolean = true
+            override fun attachFlvTap(room: LiveRoom, stream: PlayableStream, listener: FlvStreamTapListener): FlvTapAttachment? = null
+            override fun attachHlsTap(room: LiveRoom, stream: PlayableStream, listener: HlsStreamTapListener): HlsTapAttachment {
+                val boot = hub1.attachListener(listener, fallbackSourceGeneration = 1L)
+                return HlsTapAttachment(SimpleSubscription { hub1.detachListener(listener) }, boot)
+            }
+        }
+        var file1: File? = null
+        val rec1 = LiveStreamRecorder(
+            callFactory = fakeCallFactory { req -> errorResponse(req, 500) },
+            sinkFactory = createTempSinkFactory { file1 = it },
+            tapProvider = provider1
+        )
+        val (room1, stream1) = sampleHlsRoomAndStream("$baseUrl/a.m3u8")
+        rec1.startRecording(room1, stream1)
+
+        simulatePlayerReadToEof(tee1.createDataSource(), "$baseUrl/old_seg_1.m4s")
+        awaitCondition(timeoutMs = 2_000L) { rec1.activeBytesWritten >= "INIT_OLD|OLD_SEG|".length.toLong() }
+
+        // Keep shared tap attached! Trigger BOTH a duplicate open failure AND direct drop for initOldKey
+        failInitOld = true
+        try {
+            tee1.createDataSource().open(buildPureJvmDataSpec("$baseUrl/init_old.mp4"))
+            fail("Expected IOException on duplicate init_old.mp4 fetch")
+        } catch (_: IOException) {
+            // expected
+        }
+        hub1.onMediaSegmentDropped(
+            sourceGeneration = 1L,
+            reason = HlsStreamTapHub.encodeDropReason("重复初始化分片获取失败", "init:$initOldKey"),
+            sourceScopeRevision = boot1.sourceScopeRevision
+        )
+
+        // Subsequent segment reuses already-written initOldKey (no new InitSegment callback!)
+        simulatePlayerReadToEof(tee1.createDataSource(), "$baseUrl/old_seg_2.m4s")
+        val expected1 = "INIT_OLD|OLD_SEG|OLD_SEG_2|"
+        awaitCondition(timeoutMs = 2_000L) { rec1.activeBytesWritten >= expected1.length.toLong() }
+
+        val saved1 = rec1.stopRecording(rec1.prepareStop())
+        assertNotNull(saved1)
+        assertEquals(expected1, file1!!.readText())
+        assertFalse(
+            "Duplicate init failure for already-cached/written initKey MUST NOT mark recording partial",
+            saved1!!.isPartial
+        )
+        assertNull(saved1.warning)
+
+        // --- Subcase 2 (Control): failing a DIFFERENT newly declared scoped init key MUST still mark partial! ---
+        activePlaylist = playlistOld
+        failInitOld = false
+        failInitNew = true
+        val hub2 = HlsStreamTapHub()
+        val tee2 = TeeingHlsDataSource.Factory(factory, hub2, sourceGeneration = 1L)
+        simulatePlayerReadToEof(tee2.createDataSource(), "$baseUrl/a.m3u8")
+        simulatePlayerReadToEof(tee2.createDataSource(), "$baseUrl/init_old.mp4")
+
+        val provider2 = object : LiveStreamTapProvider {
+            override fun isActivelyStreamingForTap(room: LiveRoom, stream: PlayableStream): Boolean = true
+            override fun attachFlvTap(room: LiveRoom, stream: PlayableStream, listener: FlvStreamTapListener): FlvTapAttachment? = null
+            override fun attachHlsTap(room: LiveRoom, stream: PlayableStream, listener: HlsStreamTapListener): HlsTapAttachment {
+                val boot = hub2.attachListener(listener, fallbackSourceGeneration = 1L)
+                return HlsTapAttachment(SimpleSubscription { hub2.detachListener(listener) }, boot)
+            }
+        }
+        var file2: File? = null
+        val rec2 = LiveStreamRecorder(
+            callFactory = fakeCallFactory { req -> errorResponse(req, 500) },
+            sinkFactory = createTempSinkFactory { file2 = it },
+            tapProvider = provider2
+        )
+        val (room2, stream2) = sampleHlsRoomAndStream("$baseUrl/a.m3u8")
+        rec2.startRecording(room2, stream2)
+
+        simulatePlayerReadToEof(tee2.createDataSource(), "$baseUrl/old_seg_1.m4s")
+        awaitCondition(timeoutMs = 2_000L) { rec2.activeBytesWritten >= "INIT_OLD|OLD_SEG|".length.toLong() }
+
+        activePlaylist = playlistNew
+        simulatePlayerReadToEof(tee2.createDataSource(), "$baseUrl/a.m3u8")
+        try {
+            tee2.createDataSource().open(buildPureJvmDataSpec("$baseUrl/init_new.mp4"))
+            fail("Expected IOException on init_new.mp4 fetch")
+        } catch (_: IOException) {
+            // expected
+        }
+        val saved2 = rec2.stopRecording(rec2.prepareStop())
+        assertNotNull(saved2)
+        assertEquals("INIT_OLD|OLD_SEG|", file2!!.readText())
+        assertTrue("Failing a newly declared init_new.mp4 MUST still produce isPartial = true", saved2!!.isPartial)
+        assertNotNull(saved2.warning)
+    }
+
+    @Test
+    fun round11_finding7A_mixedVariantBRecordsCleanlyAfterDemuxedASharingSameAudioUriAndFailsIfBSelectsExternalAudio() {
+        val baseUrl = "https://cdn-r11-rec-f7a.example.com/live"
+        val master = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="demux",NAME="DemuxAudio",DEFAULT=YES,URI="shared-audio.m3u8"
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="mixed",NAME="MuxedDefault",DEFAULT=YES
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="mixed",NAME="OptionalExt",DEFAULT=NO,URI="shared-audio.m3u8"
+            #EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS="avc1.64002a,mp4a.40.2",AUDIO="demux"
+            video-a.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=3500000,RESOLUTION=1280x720,CODECS="avc1.4d401f,mp4a.40.2",AUDIO="mixed"
+            mixed-b.m3u8
+        """.trimIndent()
+        val videoA = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:1.0,\nseg-a-1.ts"
+        val sharedAudio = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:1.0,\naud-1.aac"
+        val mixedB = """
+            #EXTM3U
+            #EXT-X-TARGETDURATION:1
+            #EXT-X-MEDIA-SEQUENCE:10
+            #EXTINF:1.0,
+            seg-b-10.ts
+            #EXTINF:1.0,
+            seg-b-11.ts
+        """.trimIndent()
+        val resources = mapOf(
+            "$baseUrl/master.m3u8" to master.toByteArray(),
+            "$baseUrl/video-a.m3u8" to videoA.toByteArray(),
+            "$baseUrl/shared-audio.m3u8" to sharedAudio.toByteArray(),
+            "$baseUrl/mixed-b.m3u8" to mixedB.toByteArray(),
+            "$baseUrl/seg-b-10.ts" to "MIXED_REC_10|".toByteArray(),
+            "$baseUrl/seg-b-11.ts" to "MIXED_REC_11".toByteArray()
+        )
+
+        // --- Subcase 1: Switch from demuxed A (+ shared-audio) to mixed B (muxed default) -> records cleanly! ---
+        val hub1 = HlsStreamTapHub()
+        val tee1 = TeeingHlsDataSource.Factory(InMemoryHlsDataSourceFactory(resources), hub1, sourceGeneration = 1L)
+        simulatePlayerReadToEof(tee1.createDataSource(), "$baseUrl/master.m3u8")
+        simulatePlayerReadToEof(tee1.createDataSource(), "$baseUrl/video-a.m3u8")
+        simulatePlayerReadToEof(tee1.createDataSource(), "$baseUrl/shared-audio.m3u8")
+        assertTrue(hub1.hasIncompatibleExternalAudio)
+
+        simulatePlayerReadToEof(tee1.createDataSource(), "$baseUrl/mixed-b.m3u8")
+        assertFalse(hub1.hasIncompatibleExternalAudio)
+
+        val fallbackRequests1 = AtomicInteger(0)
+        val provider1 = object : LiveStreamTapProvider {
+            override fun isActivelyStreamingForTap(room: LiveRoom, stream: PlayableStream): Boolean = true
+            override fun attachFlvTap(room: LiveRoom, stream: PlayableStream, listener: FlvStreamTapListener): FlvTapAttachment? = null
+            override fun attachHlsTap(room: LiveRoom, stream: PlayableStream, listener: HlsStreamTapListener): HlsTapAttachment {
+                val boot = hub1.attachListener(listener, fallbackSourceGeneration = 1L)
+                return HlsTapAttachment(SimpleSubscription { hub1.detachListener(listener) }, boot)
+            }
+        }
+        var file1: File? = null
+        val rec1 = LiveStreamRecorder(
+            callFactory = fakeCallFactory { req ->
+                fallbackRequests1.incrementAndGet()
+                errorResponse(req, 500)
+            },
+            sinkFactory = createTempSinkFactory { file1 = it },
+            tapProvider = provider1
+        )
+        val (room1, stream1) = sampleHlsRoomAndStream("$baseUrl/mixed-b.m3u8")
+        rec1.startRecording(room1, stream1)
+
+        simulatePlayerReadToEof(tee1.createDataSource(), "$baseUrl/seg-b-10.ts")
+        simulatePlayerReadToEof(tee1.createDataSource(), "$baseUrl/seg-b-11.ts")
+
+        val expected1 = "MIXED_REC_10|MIXED_REC_11"
+        awaitCondition(timeoutMs = 2_500L) { rec1.activeBytesWritten >= expected1.length.toLong() }
+        val saved1 = rec1.stopRecording(rec1.prepareStop())
+        assertNotNull(saved1)
+        assertEquals(expected1, file1!!.readText())
+        assertFalse(saved1!!.isPartial)
+        assertNull(saved1.warning)
+        assertEquals(0, fallbackRequests1.get())
+
+        // --- Subcase 2 (Control): After switching to mixed B, player explicitly opens shared-audio.m3u8 -> fails cleanly! ---
+        val hub2 = HlsStreamTapHub()
+        val tee2 = TeeingHlsDataSource.Factory(InMemoryHlsDataSourceFactory(resources), hub2, sourceGeneration = 1L)
+        simulatePlayerReadToEof(tee2.createDataSource(), "$baseUrl/master.m3u8")
+        simulatePlayerReadToEof(tee2.createDataSource(), "$baseUrl/video-a.m3u8")
+        simulatePlayerReadToEof(tee2.createDataSource(), "$baseUrl/shared-audio.m3u8")
+        simulatePlayerReadToEof(tee2.createDataSource(), "$baseUrl/mixed-b.m3u8")
+        assertFalse(hub2.hasIncompatibleExternalAudio)
+
+        val listenerRef2 = AtomicReference<HlsStreamTapListener?>(null)
+        val provider2 = object : LiveStreamTapProvider {
+            override fun isActivelyStreamingForTap(room: LiveRoom, stream: PlayableStream): Boolean = true
+            override fun attachFlvTap(room: LiveRoom, stream: PlayableStream, listener: FlvStreamTapListener): FlvTapAttachment? = null
+            override fun attachHlsTap(room: LiveRoom, stream: PlayableStream, listener: HlsStreamTapListener): HlsTapAttachment {
+                listenerRef2.set(listener)
+                val boot = hub2.attachListener(listener, fallbackSourceGeneration = 1L)
+                return HlsTapAttachment(SimpleSubscription { hub2.detachListener(listener) }, boot)
+            }
+        }
+        val rec2 = LiveStreamRecorder(
+            callFactory = fakeCallFactory { req ->
+                if (req.url.encodedPath.endsWith("/mixed-b.m3u8")) textResponse(req, mixedB) else errorResponse(req, 404)
+            },
+            sinkFactory = createTempSinkFactory {},
+            tapProvider = provider2
+        )
+        val (room2, stream2) = sampleHlsRoomAndStream("$baseUrl/mixed-b.m3u8")
+        rec2.startRecording(room2, stream2)
+        awaitCondition(timeoutMs = 2_000L) { listenerRef2.get() != null }
+
+        simulatePlayerReadToEof(tee2.createDataSource(), "$baseUrl/shared-audio.m3u8")
+        awaitFinished(rec2, timeoutMs = 4_000L)
+        val state2 = rec2.state.value
+        assertTrue("Expected Failed when mixed B explicitly opens external audio, got $state2", state2 is RecordingState.Failed)
+        assertTrue((state2 as RecordingState.Failed).reason.contains("分离音轨"))
+    }
+
+    @Test
+    fun round11_finding7B_masterBPromotingSharedM3u8FromExternalAudioToMuxedVideoDeliversSegmentsToRecorder() {
+        val baseUrl = "https://cdn-r11-rec-f7b.example.com/live"
+        val masterA = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud_a",NAME="ExtAudio",DEFAULT=YES,URI="shared.m3u8"
+            #EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS="avc1.64002a,mp4a.40.2",AUDIO="aud_a"
+            video-a.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720,CODECS="avc1.4d401f,mp4a.40.2"
+            muxed-a.m3u8
+        """.trimIndent()
+        val masterB = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080,CODECS="avc1.64002a,mp4a.40.2"
+            shared.m3u8
+        """.trimIndent()
+        val sharedAsAudio = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:1.0,\naud-a-1.aac"
+        val sharedAsVideo = """
+            #EXTM3U
+            #EXT-X-TARGETDURATION:1
+            #EXT-X-MEDIA-SEQUENCE:40
+            #EXTINF:1.0,
+            seg-b-40.ts
+            #EXTINF:1.0,
+            seg-b-41.ts
+        """.trimIndent()
+
+        var sharedText = sharedAsAudio
+        val factory = DataSource.Factory {
+            object : DataSource, ResolvedUrlProvider {
+                private var url: String = ""
+                private var data: ByteArray = ByteArray(0)
+                private var pos: Int = 0
+                override val resolvedUrl: String get() = url
+                override fun addTransferListener(transferListener: TransferListener) = Unit
+                override fun getUri(): Uri? = null
+                override fun open(dataSpec: DataSpec): Long {
+                    url = TeeingHlsDataSource.extractDataSpecUrl(dataSpec)
+                    data = when (url) {
+                        "$baseUrl/master-a.m3u8" -> masterA.toByteArray()
+                        "$baseUrl/master-b.m3u8" -> masterB.toByteArray()
+                        "$baseUrl/shared.m3u8" -> sharedText.toByteArray()
+                        "$baseUrl/seg-b-40.ts" -> "PROMO_B_40|".toByteArray()
+                        "$baseUrl/seg-b-41.ts" -> "PROMO_B_41".toByteArray()
+                        else -> throw IOException("404: $url")
+                    }
+                    pos = 0
+                    return data.size.toLong()
+                }
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    val rem = data.size - pos
+                    if (rem <= 0) return C.RESULT_END_OF_INPUT
+                    val n = minOf(length, rem)
+                    System.arraycopy(data, pos, buffer, offset, n)
+                    pos += n
+                    return n
+                }
+                override fun close() {
+                    data = ByteArray(0)
+                    pos = 0
+                }
+            }
+        }
+
+        val hub = HlsStreamTapHub()
+        val tee = TeeingHlsDataSource.Factory(factory, hub, sourceGeneration = 1L)
+        val fallbackRequests = AtomicInteger(0)
+        val listenerRef = AtomicReference<HlsStreamTapListener?>(null)
+        val provider = object : LiveStreamTapProvider {
+            override fun isActivelyStreamingForTap(room: LiveRoom, stream: PlayableStream): Boolean = true
+            override fun attachFlvTap(room: LiveRoom, stream: PlayableStream, listener: FlvStreamTapListener): FlvTapAttachment? = null
+            override fun attachHlsTap(room: LiveRoom, stream: PlayableStream, listener: HlsStreamTapListener): HlsTapAttachment {
+                listenerRef.set(listener)
+                val boot = hub.attachListener(listener, fallbackSourceGeneration = 1L)
+                return HlsTapAttachment(SimpleSubscription { hub.detachListener(listener) }, boot)
+            }
+        }
+        var writtenFile: File? = null
+        val recorder = LiveStreamRecorder(
+            callFactory = fakeCallFactory { req ->
+                fallbackRequests.incrementAndGet()
+                errorResponse(req, 500)
+            },
+            sinkFactory = createTempSinkFactory { writtenFile = it },
+            tapProvider = provider
+        )
+        val (room, stream) = sampleHlsRoomAndStream("$baseUrl/shared.m3u8")
+        recorder.startRecording(room, stream)
+        awaitCondition(timeoutMs = 2_000L) { listenerRef.get() != null }
+
+        // 1. Master A declares shared.m3u8 as external audio and loads it as audio
+        sharedText = sharedAsAudio
+        simulatePlayerReadToEof(tee.createDataSource(), "$baseUrl/master-a.m3u8")
+        simulatePlayerReadToEof(tee.createDataSource(), "$baseUrl/shared.m3u8")
+
+        // 2. Replacement Master B promotes shared.m3u8 to a muxed video variant!
+        sharedText = sharedAsVideo
+        simulatePlayerReadToEof(tee.createDataSource(), "$baseUrl/master-b.m3u8")
+        simulatePlayerReadToEof(tee.createDataSource(), "$baseUrl/shared.m3u8")
+        assertFalse(hub.hasIncompatibleExternalAudio)
+
+        // 3. Read B's segments -> MUST record cleanly over shared tap with 0 fallback requests!
+        simulatePlayerReadToEof(tee.createDataSource(), "$baseUrl/seg-b-40.ts")
+        simulatePlayerReadToEof(tee.createDataSource(), "$baseUrl/seg-b-41.ts")
+
+        val expected = "PROMO_B_40|PROMO_B_41"
+        awaitCondition(timeoutMs = 2_500L) { recorder.activeBytesWritten >= expected.length.toLong() }
+        val saved = recorder.stopRecording(recorder.prepareStop())
+        assertNotNull(saved)
+        assertEquals(expected, writtenFile!!.readText())
+        assertFalse(saved!!.isPartial)
+        assertNull(saved.warning)
+        assertEquals(0, fallbackRequests.get())
+    }
+
     // =========================================================================
     // Test Helpers
     // =========================================================================
