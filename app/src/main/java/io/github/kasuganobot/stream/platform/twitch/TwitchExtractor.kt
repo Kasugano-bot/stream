@@ -711,14 +711,19 @@ class TwitchExtractor(
                 is PageFetchContext.ReachedEnd,
                 is PageFetchContext.Unreachable -> return emptyList()
                 is PageFetchContext.FirstPage -> {
-                    return executeStreamPageFetch(
+                    val result = executeStreamPageFetch(
                         page = 1,
                         token = context.token,
                         afterCursor = null,
                         previousPageLogins = emptySet(),
                         cursorCacheKeySlug = cursorCacheKeySlug,
                         fetchConnection = fetchConnection
-                    ).rooms
+                    )
+                    if (shouldRetrySupersededEmptyTargetPage(result)) {
+                        if (attempt < MAX_CURSOR_DRIFT_RETRIES) continue
+                        throw IOException("Twitch 分页游标已变更，请重试")
+                    }
+                    return result.rooms
                 }
                 is PageFetchContext.CachedPage -> {
                     val result = executeStreamPageFetch(
@@ -730,7 +735,7 @@ class TwitchExtractor(
                         cursorCacheKeySlug = cursorCacheKeySlug,
                         fetchConnection = fetchConnection
                     )
-                    if (result.entryCursorDrifted) {
+                    if (result.entryCursorDrifted || shouldRetrySupersededEmptyTargetPage(result)) {
                         if (attempt < MAX_CURSOR_DRIFT_RETRIES) continue
                         throw IOException("Twitch 分页游标已变更，请重试")
                     }
@@ -906,7 +911,7 @@ class TwitchExtractor(
                         cursorCacheKeySlug = cursorCacheKeySlug,
                         fetchConnection = fetchConnection
                     )
-                    if (finalResult.entryCursorDrifted) {
+                    if (finalResult.entryCursorDrifted || shouldRetrySupersededEmptyTargetPage(finalResult)) {
                         if (attempt < MAX_CURSOR_DRIFT_RETRIES) continue
                         throw IOException("Twitch 分页游标已变更，请重试")
                     }
@@ -916,6 +921,11 @@ class TwitchExtractor(
         }
         throw IOException("Twitch 分页游标已变更，请重试")
     }
+
+    private fun shouldRetrySupersededEmptyTargetPage(result: StreamPageFetchResult): Boolean =
+        result.rooms.isEmpty() &&
+            result.supersededByNewerRequest &&
+            result.committedGeneration == null
 
     private fun hasTokenEntryCursorDrifted(
         cursorCacheKeySlug: String?,
