@@ -864,6 +864,7 @@ class TwitchExtractor(
         val response: StreamConnectionResponse
         val edges: JsonArray
         val explicitHasNextPage: Boolean?
+        val paginationMetadataValid: Boolean
         val hasNextPage: Boolean
         val currentPageLogins: LinkedHashSet<String>
         val rawRooms: ArrayList<LiveRoom>
@@ -900,8 +901,15 @@ class TwitchExtractor(
                 throw IOException("Twitch streams 响应缺少 edges 数组")
             }
             val pageInfoObj = streamsConn.objectField("pageInfo")
-            explicitHasNextPage = (pageInfoObj?.get("hasNextPage") as? JsonPrimitive)?.booleanOrNull
-            hasNextPage = explicitHasNextPage == true
+            val hasNextPagePrimitive = pageInfoObj?.get("hasNextPage") as? JsonPrimitive
+            explicitHasNextPage = if (hasNextPagePrimitive != null && !hasNextPagePrimitive.isString) {
+                hasNextPagePrimitive.booleanOrNull
+            } else {
+                null
+            }
+            val pageInfoErrored = hasGraphQlErrorAt(response.root, response.pageInfoPaths)
+            paginationMetadataValid = explicitHasNextPage != null && !pageInfoErrored
+            hasNextPage = paginationMetadataValid && explicitHasNextPage == true
 
             currentPageLogins = LinkedHashSet(edges.size)
             rawRooms = ArrayList(edges.size)
@@ -955,8 +963,7 @@ class TwitchExtractor(
             }
         }
 
-        val reachedExplicitEnd = explicitHasNextPage == false &&
-            !hasGraphQlErrorAt(response.root, response.pageInfoPaths)
+        val reachedExplicitEnd = paginationMetadataValid && explicitHasNextPage == false
         val nextCursor = if (hasNextPage && lastCursor.isNotEmpty()) lastCursor else null
 
         coroutineContext.ensureActive()
@@ -990,7 +997,8 @@ class TwitchExtractor(
                     token = token,
                     logins = currentPageLogins,
                     nextCursor = nextCursor,
-                    reachedExplicitEnd = reachedExplicitEnd
+                    reachedExplicitEnd = reachedExplicitEnd,
+                    paginationMetadataValid = paginationMetadataValid
                 )
                 freshPrevLogins to committed
             }
@@ -1768,16 +1776,20 @@ class TwitchExtractor(
             token: PageFetchToken,
             logins: Set<String>,
             nextCursor: String?,
-            reachedExplicitEnd: Boolean
+            reachedExplicitEnd: Boolean,
+            paginationMetadataValid: Boolean = true
         ): Long? {
             if (token.cacheInstanceId != instanceId || token.requestSeq == INVALID_REQUEST_SEQ) {
                 return null
             }
+            if (!paginationMetadataValid || (nextCursor == null && !reachedExplicitEnd)) {
+                // Neither a valid continuation cursor nor a valid explicit end signal was present:
+                // preserve any previously verified generation, cursors, members, and request seqs
+                // (and avoid committing incomplete pagination state or fake END_SENTINEL on cold start).
+                return null
+            }
             if (page == 1) {
                 if (token.page != 1 || token.requestSeq != latestPage1Seq) return null
-                if (logins.isEmpty() && nextCursor == null && !reachedExplicitEnd && committedGeneration > 0L) {
-                    return null
-                }
                 committedGeneration++
                 latestPageRequestSeq.clear()
                 nextCursorByTargetPage.clear()
@@ -1787,15 +1799,13 @@ class TwitchExtractor(
                     logins = logins,
                     revision = globalMembersRevisionSeq.incrementAndGet()
                 )
-                when {
-                    nextCursor != null -> {
-                        nextCursorByTargetPage[2] = nextCursor
-                        if (nextCursor != END_SENTINEL) {
-                            visitedCursorTargetPageByCursor[nextCursor] = 2
-                        }
+                if (nextCursor != null) {
+                    nextCursorByTargetPage[2] = nextCursor
+                    if (nextCursor != END_SENTINEL) {
+                        visitedCursorTargetPageByCursor[nextCursor] = 2
                     }
-                    reachedExplicitEnd -> nextCursorByTargetPage[2] = END_SENTINEL
-                    else -> nextCursorByTargetPage.remove(2)
+                } else {
+                    nextCursorByTargetPage[2] = END_SENTINEL
                 }
                 return committedGeneration
             }
@@ -1811,14 +1821,7 @@ class TwitchExtractor(
             }
 
             val targetNextPage = page + 1
-            val newNextValue: String? = when {
-                nextCursor != null -> nextCursor
-                reachedExplicitEnd -> END_SENTINEL
-                else -> null
-            }
-            if (newNextValue == null && logins.isEmpty()) {
-                return null
-            }
+            val newNextValue: String = nextCursor ?: END_SENTINEL
 
             val previousSnapshot = membersByPage[page]
             val membersChanged = previousSnapshot == null || previousSnapshot.logins != logins
@@ -1828,12 +1831,6 @@ class TwitchExtractor(
                 previousSnapshot.revision
             }
             membersByPage[page] = PageMembersSnapshot(logins = logins, revision = effectiveRevision)
-
-            if (newNextValue == null) {
-                // Neither a continuation cursor nor an explicit end signal was present:
-                // preserve any previously verified downstream cursors, members, and request seqs.
-                return committedGeneration
-            }
 
             val previousNextValue = nextCursorByTargetPage[targetNextPage]
             val nextCursorChanged = previousNextValue != newNextValue
