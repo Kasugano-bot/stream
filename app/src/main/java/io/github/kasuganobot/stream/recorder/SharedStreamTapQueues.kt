@@ -36,7 +36,8 @@ internal sealed interface FlvTapEvent {
         val ptsMs: Long,
         val isKeyframe: Boolean,
         val isSequenceHeader: Boolean,
-        val accountedBytes: Int
+        val accountedBytes: Int,
+        val attemptCommittedMediaBytes: AtomicLong? = null
     ) : FlvTapEvent {
         private val bytesReleased = AtomicBoolean(false)
 
@@ -477,13 +478,23 @@ internal class HlsTapEventQueue(
         }
     }
 
-    override fun onMediaSegmentDropped(sourceGeneration: Long, reason: String) {
+    override fun onMediaSegmentDropped(
+        sourceGeneration: Long,
+        reason: String,
+        sourceScopeRevision: Long
+    ) {
         var lateAfterClose = false
         synchronized(closeLock) {
             if (closed.get()) {
                 lateAfterClose = true
             } else {
-                channel.trySend(HlsTapEvent.MediaSegmentDropped(sourceGeneration = sourceGeneration, reason = reason))
+                channel.trySend(
+                    HlsTapEvent.MediaSegmentDropped(
+                        sourceGeneration = sourceGeneration,
+                        reason = reason,
+                        sourceScopeRevision = sourceScopeRevision
+                    )
+                )
             }
         }
         if (lateAfterClose) {

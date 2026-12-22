@@ -1734,7 +1734,11 @@ class PlayerStreamTapTest {
                     committed.add(segment)
                 }
 
-                override fun onMediaSegmentDropped(sourceGeneration: Long, reason: String) {
+                override fun onMediaSegmentDropped(
+                    sourceGeneration: Long,
+                    reason: String,
+                    sourceScopeRevision: Long
+                ) {
                     dropped.add(reason)
                 }
             },
@@ -2249,7 +2253,11 @@ class PlayerStreamTapTest {
                     committed.add(segment)
                 }
 
-                override fun onMediaSegmentDropped(sourceGeneration: Long, reason: String) {
+                override fun onMediaSegmentDropped(
+                    sourceGeneration: Long,
+                    reason: String,
+                    sourceScopeRevision: Long
+                ) {
                     dropped.add(reason)
                 }
             },
@@ -2400,7 +2408,11 @@ class PlayerStreamTapTest {
                     committed.add(segment)
                 }
 
-                override fun onMediaSegmentDropped(sourceGeneration: Long, reason: String) {
+                override fun onMediaSegmentDropped(
+                    sourceGeneration: Long,
+                    reason: String,
+                    sourceScopeRevision: Long
+                ) {
                     dropped.add(reason)
                 }
             },
@@ -2643,7 +2655,11 @@ class PlayerStreamTapTest {
         val droppedRaw = ArrayList<String>()
         hub.attachListener(
             object : HlsStreamTapListener by NoopHlsTapListener {
-                override fun onMediaSegmentDropped(sourceGeneration: Long, reason: String) {
+                override fun onMediaSegmentDropped(
+                    sourceGeneration: Long,
+                    reason: String,
+                    sourceScopeRevision: Long
+                ) {
                     droppedRaw.add(reason)
                 }
             },
@@ -2693,6 +2709,371 @@ class PlayerStreamTapTest {
         hub.markPlaybackStoppingOrSwitching(1L)
         stoppingDs.close()
         assertEquals("Intentional stopping early close() must NOT emit spurious drop", 3, droppedRaw.size)
+    }
+
+    @Test
+    fun `Round7 Finding2 stale rendition A playlist refresh opened before rendition B cannot overwrite scope or bump revision`() {
+        val hub = HlsStreamTapHub()
+        val baseUrl = "https://cdn-r7-f2.example.com/live"
+        val playlistA = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:100
+            #EXTINF:2.0,
+            seg_a_100.ts
+        """.trimIndent()
+        val playlistB = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:200
+            #EXTINF:2.0,
+            seg_b_200.ts
+            #EXTINF:2.0,
+            seg_b_201.ts
+        """.trimIndent()
+        val playlistARefresh = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:101
+            #EXTINF:2.0,
+            seg_a_101.ts
+        """.trimIndent()
+
+        var playlistABody = playlistA
+        val resources = HashMap<String, ByteArray>().apply {
+            put("$baseUrl/rendition_b.m3u8", playlistB.toByteArray())
+            put("$baseUrl/seg_b_200.ts", "B200".toByteArray())
+            put("$baseUrl/seg_b_201.ts", "B201".toByteArray())
+        }
+        val factory = DataSource.Factory {
+            object : DataSource, ResolvedUrlProvider {
+                private var url: String = ""
+                private var data: ByteArray = ByteArray(0)
+                private var pos: Int = 0
+                override val resolvedUrl: String get() = url
+                override fun addTransferListener(transferListener: TransferListener) = Unit
+                override fun getUri(): Uri? = null
+                override fun open(dataSpec: DataSpec): Long {
+                    url = TeeingHlsDataSource.extractDataSpecUrl(dataSpec)
+                    pos = 0
+                    data = if (url == "$baseUrl/rendition_a.m3u8") {
+                        playlistABody.toByteArray()
+                    } else {
+                        resources[url] ?: throw IOException("404: $url")
+                    }
+                    return data.size.toLong()
+                }
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    val rem = data.size - pos
+                    if (rem <= 0) return C.RESULT_END_OF_INPUT
+                    val n = minOf(length, rem)
+                    System.arraycopy(data, pos, buffer, offset, n)
+                    pos += n
+                    return n
+                }
+                override fun close() {
+                    data = ByteArray(0)
+                    pos = 0
+                }
+            }
+        }
+
+        val teeFactory = TeeingHlsDataSource.Factory(factory, hub, sourceGeneration = 1L)
+        val scopeEvents = ArrayList<Pair<String, Long>>()
+        val emitted = ArrayList<HlsTappedSegment>()
+        hub.attachListener(
+            object : HlsStreamTapListener by NoopHlsTapListener {
+                override fun onSourceScopeChanged(
+                    sourceGeneration: Long,
+                    sourceScopeKey: String,
+                    sourceScopeRevision: Long
+                ) {
+                    scopeEvents.add(sourceScopeKey to sourceScopeRevision)
+                }
+
+                override fun onMediaSegment(segment: HlsTappedSegment) {
+                    emitted.add(segment)
+                }
+            },
+            fallbackSourceGeneration = 1L
+        )
+
+        // 1. Rendition A becomes active
+        readFully(teeFactory.createDataSource(), buildTestDataSpec("$baseUrl/rendition_a.m3u8"))
+        val revA = hub.currentSourceScopeRevision
+        val scopeA = hub.currentSourceScopeKey
+        assertTrue(scopeA.endsWith("rendition_a.m3u8"))
+
+        // 2. Rendition A opens a playlist refresh (capturing openedAtScopeRevision == revA) and pauses mid-read
+        playlistABody = playlistARefresh
+        val staleRefreshA = teeFactory.createDataSource()
+        staleRefreshA.open(buildTestDataSpec("$baseUrl/rendition_a.m3u8"))
+        val scratch = ByteArray(64)
+        assertTrue(staleRefreshA.read(scratch, 0, 8) > 0)
+
+        // 3. Before A's refresh completes, Rendition B loads and completes -> revB = revA + 1
+        readFully(teeFactory.createDataSource(), buildTestDataSpec("$baseUrl/rendition_b.m3u8"))
+        val revB = hub.currentSourceScopeRevision
+        val scopeB = hub.currentSourceScopeKey
+        assertTrue(scopeB.endsWith("rendition_b.m3u8"))
+        assertEquals(revA + 1L, revB)
+
+        // 4. Stale Rendition A refresh now finishes reading to clean EOF -> MUST BE IGNORED!
+        while (staleRefreshA.read(scratch, 0, scratch.size) != C.RESULT_END_OF_INPUT) {
+            // drain stale refresh
+        }
+        staleRefreshA.close()
+
+        assertEquals(
+            "Stale Rendition A refresh MUST NOT overwrite active Rendition B scope",
+            scopeB,
+            hub.currentSourceScopeKey
+        )
+        assertEquals(
+            "Stale Rendition A refresh MUST NOT bump revision past Rendition B",
+            revB,
+            hub.currentSourceScopeRevision
+        )
+        assertEquals("Only A and B scope transitions should have fired", 2, scopeEvents.size)
+        assertNull(
+            "Stale Rendition A segments must NOT be registered after rejection",
+            hub.findMediaSegment("$baseUrl/seg_a_101.ts", "$baseUrl/seg_a_101.ts", null)
+        )
+
+        // 5. Rendition B's real media segments MUST still emit cleanly (NOT dropped!)
+        readFully(teeFactory.createDataSource(), buildTestDataSpec("$baseUrl/seg_b_200.ts"))
+        readFully(teeFactory.createDataSource(), buildTestDataSpec("$baseUrl/seg_b_201.ts"))
+        assertEquals(2, emitted.size)
+        assertEquals(listOf("B200", "B201"), emitted.map { String(flattenTappedSegment(it)) })
+        assertTrue(emitted.all { it.sourceScopeRevision == revB })
+
+        // 6. Race where Rendition B's playlist open() blocks in network I/O while Rendition A's switch completes:
+        //    capturing scopeRevisionAtOpenStart BEFORE delegate.open() ensures the stale in-flight open() is ALSO rejected!
+        val blockingOpenEntered = java.util.concurrent.CountDownLatch(1)
+        val allowBlockingOpenToFinish = java.util.concurrent.CountDownLatch(1)
+        val blockingFactory = DataSource.Factory {
+            object : DataSource, ResolvedUrlProvider {
+                private var url: String = ""
+                private var data: ByteArray = ByteArray(0)
+                private var pos: Int = 0
+                override val resolvedUrl: String get() = url
+                override fun addTransferListener(transferListener: TransferListener) = Unit
+                override fun getUri(): Uri? = null
+                override fun open(dataSpec: DataSpec): Long {
+                    url = TeeingHlsDataSource.extractDataSpecUrl(dataSpec)
+                    pos = 0
+                    blockingOpenEntered.countDown()
+                    allowBlockingOpenToFinish.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                    data = playlistB.toByteArray()
+                    return data.size.toLong()
+                }
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    val rem = data.size - pos
+                    if (rem <= 0) return C.RESULT_END_OF_INPUT
+                    val n = minOf(length, rem)
+                    System.arraycopy(data, pos, buffer, offset, n)
+                    pos += n
+                    return n
+                }
+                override fun close() {
+                    data = ByteArray(0)
+                    pos = 0
+                }
+            }
+        }
+        val blockingTeeFactory = TeeingHlsDataSource.Factory(blockingFactory, hub, sourceGeneration = 1L)
+        val staleInFlightThread = Thread {
+            readFully(blockingTeeFactory.createDataSource(), buildTestDataSpec("$baseUrl/rendition_b.m3u8"))
+        }
+        staleInFlightThread.start()
+        assertTrue(blockingOpenEntered.await(3, java.util.concurrent.TimeUnit.SECONDS))
+
+        // 7. Positive control: a legitimate ABR switch BACK to Rendition A opened AFTER B became active
+        //    (openedAtScopeRevision == revB) MUST succeed and advance revision to revB + 1!
+        readFully(teeFactory.createDataSource(), buildTestDataSpec("$baseUrl/rendition_a.m3u8"))
+        assertEquals(scopeA, hub.currentSourceScopeKey)
+        assertEquals(revB + 1L, hub.currentSourceScopeRevision)
+        assertEquals(3, scopeEvents.size)
+
+        // Now release the stale Rendition B refresh whose delegate.open() started back at revB -> MUST BE IGNORED!
+        allowBlockingOpenToFinish.countDown()
+        staleInFlightThread.join(3_000L)
+        assertFalse(staleInFlightThread.isAlive)
+        assertEquals(
+            "Stale playlist whose delegate.open() started before scope switch MUST NOT revert scope",
+            scopeA,
+            hub.currentSourceScopeKey
+        )
+        assertEquals(
+            "Stale playlist whose delegate.open() started before scope switch MUST NOT bump revision",
+            revB + 1L,
+            hub.currentSourceScopeRevision
+        )
+        assertEquals(3, scopeEvents.size)
+    }
+
+    @Test
+    fun `Round7 Finding6 onMediaSegmentDropped preserves sourceScopeRevision end-to-end and delegate open IOException emits keyed drops`() {
+        val hub = HlsStreamTapHub()
+        val baseUrl = "https://cdn-r7-f6.example.com/live"
+        val playlistA = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:100
+            #EXT-X-MAP:URI="init_a.mp4"
+            #EXTINF:2.0,
+            seg_a_100.m4s
+            #EXTINF:2.0,
+            seg_a_101.m4s
+        """.trimIndent()
+        val playlistB = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:200
+            #EXT-X-MAP:URI="init_b.mp4"
+            #EXTINF:2.0,
+            seg_b_200.m4s
+        """.trimIndent()
+
+        val failingOpenUrls = HashSet<String>()
+        val factory = DataSource.Factory {
+            object : HttpDataSource, ResolvedUrlProvider {
+                private var url: String = ""
+                private var data: ByteArray = ByteArray(0)
+                private var pos: Int = 0
+                private var headers: Map<String, List<String>> = emptyMap()
+                override val resolvedUrl: String get() = url
+                override fun addTransferListener(transferListener: TransferListener) = Unit
+                override fun getUri(): Uri? = null
+                override fun getResponseCode(): Int = 200
+                override fun getResponseHeaders(): Map<String, List<String>> = headers
+                override fun setRequestProperty(name: String, value: String) = Unit
+                override fun clearRequestProperty(name: String) = Unit
+                override fun clearAllRequestProperties() = Unit
+
+                override fun open(dataSpec: DataSpec): Long {
+                    url = TeeingHlsDataSource.extractDataSpecUrl(dataSpec)
+                    pos = 0
+                    if (failingOpenUrls.contains(url)) {
+                        throw IOException("HTTP 503 Service Unavailable for $url")
+                    }
+                    when (url) {
+                        "$baseUrl/a.m3u8" -> {
+                            data = playlistA.toByteArray()
+                            headers = mapOf("Content-Type" to listOf("application/vnd.apple.mpegurl"))
+                        }
+                        "$baseUrl/b.m3u8" -> {
+                            data = playlistB.toByteArray()
+                            headers = mapOf("Content-Type" to listOf("application/vnd.apple.mpegurl"))
+                        }
+                        else -> {
+                            data = "OK".toByteArray()
+                            headers = mapOf("Content-Length" to listOf("2"))
+                        }
+                    }
+                    return data.size.toLong()
+                }
+
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    val rem = data.size - pos
+                    if (rem <= 0) return C.RESULT_END_OF_INPUT
+                    val n = minOf(length, rem)
+                    System.arraycopy(data, pos, buffer, offset, n)
+                    pos += n
+                    return n
+                }
+
+                override fun close() {
+                    data = ByteArray(0)
+                    pos = 0
+                }
+            }
+        }
+
+        val teeFactory = TeeingHlsDataSource.Factory(factory, hub, sourceGeneration = 1L)
+        readFully(teeFactory.createDataSource(), buildTestDataSpec("$baseUrl/a.m3u8"))
+        val revA = hub.currentSourceScopeRevision
+
+        data class DropRecord(val gen: Long, val reason: String, val rev: Long)
+        val drops = ArrayList<DropRecord>()
+        hub.attachListener(
+            object : HlsStreamTapListener by NoopHlsTapListener {
+                override fun onMediaSegmentDropped(
+                    sourceGeneration: Long,
+                    reason: String,
+                    sourceScopeRevision: Long
+                ) {
+                    drops.add(DropRecord(sourceGeneration, reason, sourceScopeRevision))
+                }
+            },
+            fallbackSourceGeneration = 1L
+        )
+
+        // 1. Registered media segment fails inside delegate.open() with IOException -> keyed seg drop with revA!
+        failingOpenUrls.add("$baseUrl/seg_a_100.m4s")
+        try {
+            teeFactory.createDataSource().open(buildTestDataSpec("$baseUrl/seg_a_100.m4s"))
+            fail("Expected IOException from delegate.open()")
+        } catch (_: IOException) {
+            // expected
+        }
+        assertEquals(1, drops.size)
+        assertEquals(revA, drops[0].rev)
+        val segKey = HlsStreamTapHub.parseDropReason(drops[0].reason).second
+        assertNotNull("delegate.open() IOException on registered media segment MUST emit keyed drop", segKey)
+        assertTrue(segKey!!.startsWith("seg:"))
+
+        // 2. Registered init map fails inside delegate.open() with IOException -> keyed init drop with revA!
+        failingOpenUrls.add("$baseUrl/init_a.mp4")
+        try {
+            teeFactory.createDataSource().open(buildTestDataSpec("$baseUrl/init_a.mp4"))
+            fail("Expected IOException from delegate.open()")
+        } catch (_: IOException) {
+            // expected
+        }
+        assertEquals(2, drops.size)
+        assertEquals(revA, drops[1].rev)
+        val initKey = HlsStreamTapHub.parseDropReason(drops[1].reason).second
+        assertNotNull("delegate.open() IOException on registered init map MUST emit keyed drop", initKey)
+        assertTrue(initKey!!.startsWith("init:"))
+
+        // 3. Playlist .m3u8 open failure -> NOT a registered media/init resource -> NO spurious drop!
+        failingOpenUrls.add("$baseUrl/a.m3u8")
+        try {
+            teeFactory.createDataSource().open(buildTestDataSpec("$baseUrl/a.m3u8"))
+            fail("Expected IOException from playlist delegate.open()")
+        } catch (_: IOException) {
+            // expected
+        }
+        assertEquals("Playlist open failure must NOT emit media drop", 2, drops.size)
+
+        // 4. Switch to Rendition B -> stale Rendition A segment open failure MUST be suppressed (revA < revB)!
+        readFully(teeFactory.createDataSource(), buildTestDataSpec("$baseUrl/b.m3u8"))
+        val revB = hub.currentSourceScopeRevision
+        assertTrue(revB > revA)
+        try {
+            teeFactory.createDataSource().open(buildTestDataSpec("$baseUrl/seg_a_100.m4s"))
+            fail("Expected IOException from stale seg_a_100 open")
+        } catch (_: IOException) {
+            // expected
+        }
+        assertEquals("Stale Rendition A open failure after Rendition B took over must NOT emit drop", 2, drops.size)
+
+        // 5. Intentional stop/switch before open failure on active Rendition B -> NO spurious drop!
+        failingOpenUrls.add("$baseUrl/seg_b_200.m4s")
+        hub.markPlaybackStoppingOrSwitching(1L)
+        try {
+            teeFactory.createDataSource().open(buildTestDataSpec("$baseUrl/seg_b_200.m4s"))
+            fail("Expected IOException")
+        } catch (_: IOException) {
+            // expected
+        }
+        assertEquals("Stopping/switching open failure must NOT emit spurious drop", 2, drops.size)
     }
 
     private object NoopFlvTapListener : FlvStreamTapListener {

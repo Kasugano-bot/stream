@@ -161,7 +161,11 @@ interface HlsStreamTapListener {
      * (e.g. exceeded the single-segment in-memory cap) so recording can flag a partial gap
      * instead of silently claiming a clean save.
      */
-    fun onMediaSegmentDropped(sourceGeneration: Long, reason: String) {}
+    fun onMediaSegmentDropped(
+        sourceGeneration: Long,
+        reason: String,
+        sourceScopeRevision: Long = 0L
+    ) {}
 
     fun onTapDetached(reason: String)
 }

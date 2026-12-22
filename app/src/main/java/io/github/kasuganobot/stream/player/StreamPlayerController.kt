@@ -829,6 +829,7 @@ class StreamPlayerController internal constructor(
             if (fellIntoDeadState) {
                 consecutiveStallRecoveries = 0
                 stallWatchdogExhausted = false
+                networkRenewAttempts = 0
                 resyncLiveEdgePreservingSelection("host_foregrounded_recovery")
                 return
             }
@@ -880,6 +881,7 @@ class StreamPlayerController internal constructor(
             }
             consecutiveStallRecoveries = 0
             stallWatchdogExhausted = false
+            networkRenewAttempts = 0
             resyncLiveEdgePreservingSelection(REASON_NETWORK_RESTORED)
         }
     }
@@ -1306,8 +1308,16 @@ class StreamPlayerController internal constructor(
 
         stallRefresh = null
         stallWatchdogExhausted = false
+        val wasAwaitingNetworkRestore = pendingResyncAfterNetworkRestore
         pendingResyncAfterNetworkRestore = false
         lastErrorWasNetworkRelated = false
+        if (wasAwaitingNetworkRestore ||
+            reason == REASON_NETWORK_RESTORED ||
+            reason == "host_foregrounded_recovery" ||
+            reason.startsWith("resume_")
+        ) {
+            networkRenewAttempts = 0
+        }
         pausedOrInterruptedSinceMs = -1L
         hasEnteredReadyForAttempt = false
         readyEnteredAtMs = -1L
@@ -3783,10 +3793,12 @@ class StreamPlayerController internal constructor(
         cancelStablePlaybackResetTimer()
         val renewer = onRenewResultCallback
         if (renewer == null || networkRenewAttempts >= MAX_CONTROLLER_RENEW_ATTEMPTS) {
+            val preserveNetworkRestore = renewer != null &&
+                (lastErrorWasNetworkRelated || pendingResyncAfterNetworkRestore)
             terminateAfterEof(
                 errorMessage = DEFAULT_EOF_ERROR_MESSAGE,
-                isNetworkError = false,
-                awaitNetworkRestore = false
+                isNetworkError = preserveNetworkRestore,
+                awaitNetworkRestore = preserveNetworkRestore
             )
             return
         }

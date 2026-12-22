@@ -443,7 +443,6 @@ class LiveStreamRecorder private constructor(
 
         val standaloneEvents = Channel<FlvTapEvent>(capacity = 128)
         val standaloneSeedGen = AtomicLong(0L)
-        val standaloneCommittedMediaBytes = AtomicLong(0L)
         var standaloneBridge: StandaloneFlvBridgeHandle? = null
         var standaloneBridgeCompletedAtMs = 0L
         var lastTapMediaAtMs = recorderMonotonicMs()
@@ -487,7 +486,7 @@ class LiveStreamRecorder private constructor(
             }
         }
 
-        fun applyTapEventToMuxer(ev: FlvTapEvent, fromStandalone: Boolean = false) {
+        fun applyTapEventToMuxer(ev: FlvTapEvent) {
             when (ev) {
                 is FlvTapEvent.SourceReset -> {
                     muxer.onBootstrap(ev.bootstrap)
@@ -511,8 +510,8 @@ class LiveStreamRecorder private constructor(
                     )
                     val after = muxer.emittedMediaBytes
                     session.committedMediaBytes.set(after)
-                    if (fromStandalone && after > before) {
-                        standaloneCommittedMediaBytes.addAndGet(after - before)
+                    if (after > before) {
+                        ev.attemptCommittedMediaBytes?.addAndGet(after - before)
                     }
                     countingWriter.maybePeriodicFlush()
                 }
@@ -688,7 +687,6 @@ class LiveStreamRecorder private constructor(
                         session = session,
                         initialStream = currentStream,
                         generationAllocator = standaloneSeedGen,
-                        standaloneCommittedMediaBytes = standaloneCommittedMediaBytes,
                         outEvents = standaloneEvents,
                         onStreamUpdated = { updated -> currentStream = updated }
                     )
@@ -709,7 +707,7 @@ class LiveStreamRecorder private constructor(
                         }
                         val stEv = standaloneEvents.tryReceive().getOrNull() ?: break
                         processedStandalone = true
-                        applyTapEventToMuxer(stEv, fromStandalone = true)
+                        applyTapEventToMuxer(stEv)
                     }
                     if (!session.stopRequested.get() && !processedStandalone) {
                         val bridge = standaloneBridge
@@ -717,7 +715,7 @@ class LiveStreamRecorder private constructor(
                             // Drain any trailing events emitted right before bridge completion
                             while (true) {
                                 val rem = standaloneEvents.tryReceive().getOrNull() ?: break
-                                applyTapEventToMuxer(rem, fromStandalone = true)
+                                applyTapEventToMuxer(rem)
                             }
                             val tapDeliveringLiveNow = isCurrentlyAttached &&
                                 (provider.isActivelyStreamingForTap(session.room, currentStream) ||
@@ -763,7 +761,7 @@ class LiveStreamRecorder private constructor(
                                 onTimeout(40L) { null }
                             }
                             if (awaitedEv != null && !session.stopRequested.get()) {
-                                applyTapEventToMuxer(awaitedEv, fromStandalone = true)
+                                applyTapEventToMuxer(awaitedEv)
                             }
                         }
                     }
@@ -855,13 +853,13 @@ class LiveStreamRecorder private constructor(
         session: ActiveRecordingSession,
         initialStream: PlayableStream,
         generationAllocator: AtomicLong,
-        standaloneCommittedMediaBytes: AtomicLong,
         outEvents: Channel<FlvTapEvent>,
         onStreamUpdated: (PlayableStream) -> Unit
     ): StandaloneFlvBridgeHandle {
         val handle = StandaloneFlvBridgeHandle(session)
         handle.job = recorderScope.launch {
             var currentGen = generationAllocator.decrementAndGet()
+            var currentAttemptCommittedMediaBytes = AtomicLong(0L)
             var demuxer = FlvDemuxer()
             var headerSent = false
             var sentMediaTagInAttempt = false
@@ -872,7 +870,7 @@ class LiveStreamRecorder private constructor(
                     isAborted = { handle.aborted.get() },
                     onConnectionChanged = { handle.setConnection(it) },
                     onStreamUpdated = onStreamUpdated,
-                    committedMediaBytes = { standaloneCommittedMediaBytes.get() },
+                    committedMediaBytes = { currentAttemptCommittedMediaBytes.get() },
                     onAttemptEnded = {
                         if (sentMediaTagInAttempt && !handle.aborted.get() && !session.stopRequested.get()) {
                             val barrier = FlvTapEvent.SyncBarrier()
@@ -887,6 +885,7 @@ class LiveStreamRecorder private constructor(
                     },
                     onContinuationSegment = {
                         currentGen = generationAllocator.decrementAndGet()
+                        currentAttemptCommittedMediaBytes = AtomicLong(0L)
                         demuxer = FlvDemuxer()
                         headerSent = false
                         sentMediaTagInAttempt = false
@@ -915,7 +914,8 @@ class LiveStreamRecorder private constructor(
                                     ptsMs = tag.ptsMs,
                                     isKeyframe = tag.isKeyframe,
                                     isSequenceHeader = tag.isSequenceHeader,
-                                    accountedBytes = 0
+                                    accountedBytes = 0,
+                                    attemptCommittedMediaBytes = currentAttemptCommittedMediaBytes
                                 )
                             )
                         }
