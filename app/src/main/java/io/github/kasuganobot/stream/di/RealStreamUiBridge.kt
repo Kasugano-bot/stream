@@ -668,10 +668,10 @@ class RealStreamUiBridge(
                 }
         }
 
-        // Optional silent startup GitHub update check when enabled (at-most-once + 60s (repo, token) dedup)
+        // Optional silent startup GitHub update check when enabled (at-most-once + 60s (repo, token) dedup).
+        // Defer checking autoCheckUpdate until triggerSilentStartupUpdateCheck() reconciles any pending backup restore.
         appScope.launch {
             prefsRepo.awaitLoaded()
-            if (!prefsRepo.preferencesFlow.value.autoCheckUpdate) return@launch
             if (!didRunStartupUpdateCheck.compareAndSet(false, true)) return@launch
             delay(2000L)
             triggerSilentStartupUpdateCheck()
@@ -734,11 +734,9 @@ class RealStreamUiBridge(
     }
 
     private suspend fun triggerSilentStartupUpdateCheck() {
-        try {
-            if (backupManager.hasPendingRestore()) {
-                withContext(Dispatchers.IO) {
-                    backupManager.reconcilePendingRestore()
-                }
+        val prefs = try {
+            withContext(Dispatchers.IO) {
+                prefsRepo.readReconciledPreferences()
             }
         } catch (ce: CancellationException) {
             throw ce
@@ -746,7 +744,6 @@ class RealStreamUiBridge(
             AppLog.w("Update", "Deferred silent startup update check until backup restore reconciles: ${t.message}", t)
             return
         }
-        val prefs = prefsRepo.preferencesFlow.value
         if (!prefs.autoCheckUpdate) return
         if (_updateState.value !is UiUpdateState.Idle) return
 
@@ -2336,32 +2333,36 @@ class RealStreamUiBridge(
     override fun checkForUpdate(githubToken: String) {
         silentStartupUpdateCheckActive = false
         appScope.launch {
+            var effectivePrefs: AppPreferences? = null
             val reconciled = executeBridgePreferenceMutation(
                 onError = { err -> notifyPreferenceSaveError("检查更新失败", err) }
             ) {
-                if (backupManager.hasPendingRestore()) {
-                    withContext(Dispatchers.IO) {
-                        backupManager.reconcilePendingRestore()
-                    }
+                effectivePrefs = withContext(Dispatchers.IO) {
+                    prefsRepo.readReconciledPreferences()
                 }
             }
             if (!reconciled) return@launch
+            val currentPrefs = effectivePrefs ?: return@launch
 
             val trimmedInputToken = githubToken.trim()
-            val currentPrefs = prefsRepo.preferencesFlow.value
-            if (trimmedInputToken.isNotEmpty() && trimmedInputToken != currentPrefs.githubToken) {
+            val committedPrefs = if (trimmedInputToken.isNotEmpty() && trimmedInputToken != currentPrefs.githubToken) {
+                var updatedSnapshot: AppPreferences? = null
                 val saved = executeBridgePreferenceMutation(
                     onError = { err -> notifyPreferenceSaveError("保存更新令牌失败", err) }
                 ) {
-                    prefsRepo.updatePreferences { it.copy(githubToken = trimmedInputToken) }
+                    updatedSnapshot = withContext(Dispatchers.IO) {
+                        prefsRepo.updatePreferencesReturning { it.copy(githubToken = trimmedInputToken) }
+                    }
                 }
                 if (!saved) return@launch
+                updatedSnapshot ?: return@launch
+            } else {
+                currentPrefs
             }
 
-            val effectivePrefs = prefsRepo.preferencesFlow.value
-            val token = trimmedInputToken.ifEmpty { effectivePrefs.githubToken }
-            val owner = effectivePrefs.githubOwner.ifBlank { BuildConfig.GITHUB_OWNER }
-            val repo = effectivePrefs.githubRepo.ifBlank { BuildConfig.GITHUB_REPO }
+            val token = trimmedInputToken.ifEmpty { committedPrefs.githubToken }
+            val owner = committedPrefs.githubOwner.ifBlank { BuildConfig.GITHUB_OWNER }
+            val repo = committedPrefs.githubRepo.ifBlank { BuildConfig.GITHUB_REPO }
             updater.checkForUpdate(owner = owner, repo = repo, githubToken = token, force = true)
         }
     }
