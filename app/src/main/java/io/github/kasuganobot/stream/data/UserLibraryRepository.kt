@@ -27,11 +27,18 @@ import io.github.kasuganobot.stream.core.model.matchesRoomId
 import io.github.kasuganobot.stream.core.model.matchesSameRoom
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.RecordedVideoItem
+import io.github.kasuganobot.stream.core.model.ROOM_ALIASES_EXTRA_KEY
+import io.github.kasuganobot.stream.core.model.parsePersistedRoomAliases
 import io.github.kasuganobot.stream.core.network.runCatchingCancellable
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.net.URI
+import java.nio.file.AccessDeniedException
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.NoSuchFileException
+import java.nio.file.attribute.BasicFileAttributes
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -288,8 +295,7 @@ class UserLibraryRepository(
                     merged = mergeRoomAliases(merged, current[idx])
                 }
             }
-            merged = mergeRoomAliases(merged, room).copy(
-                roomId = surviving.roomId,
+            merged = mergeRoomAliases(merged, room, preservedRoomId = surviving.roomId).copy(
                 isFollowed = true,
                 isPinned = matchingIndices.any { current[it].isPinned }
             )
@@ -372,8 +378,7 @@ class UserLibraryRepository(
                 val refreshed = current.map { saved ->
                     val fresh = freshList.firstOrNull { candidate -> saved.matchesSameRoom(candidate) }
                     if (fresh != null) {
-                        mergeRoomAliases(fresh, saved).copy(
-                            roomId = saved.roomId,
+                        mergeRoomAliases(fresh, saved, preservedRoomId = saved.roomId).copy(
                             isFollowed = true,
                             isPinned = saved.isPinned
                         )
@@ -557,7 +562,12 @@ class UserLibraryRepository(
                     parent != null && probeDirectoryAccess(parent) == DirectoryProbeState.ACCESSIBLE
                 },
                 storageRootAvailable = { isStorageRootAvailable(context, file) },
-                parentOrAncestorState = { probeNearestExistingAncestorAccess(file) }
+                parentOrAncestorState = { probeNearestExistingAncestorAccess(file) },
+                targetProbe = { probeFileAttributes(file) },
+                parentDirContainsTarget = {
+                    val entries = file.parentFile?.list()
+                    entries?.contains(file.name)
+                }
             )
         }
     }
@@ -720,7 +730,7 @@ class UserLibraryRepository(
             val nextFollowed = sortFollowedRooms(
                 deduplicateRooms(
                     rawFollowed,
-                    keepPins = merge
+                    keepPins = true
                 )
             )
             // Old backups have no group field. Retain local assignments for surviving rooms.
@@ -952,11 +962,52 @@ class UserLibraryRepository(
             "/mnt/runtime"
         )
 
-        internal fun probeDirectoryAccess(dir: File): DirectoryProbeState {
+        internal fun probeFileAttributes(file: File): StoragePresence {
             return try {
-                if (!dir.exists()) {
-                    DirectoryProbeState.MISSING
-                } else if (!dir.isDirectory || !dir.canRead() || !dir.canExecute() || dir.list() == null) {
+                Files.readAttributes(
+                    file.toPath(),
+                    BasicFileAttributes::class.java,
+                    LinkOption.NOFOLLOW_LINKS
+                )
+                StoragePresence.EXISTS
+            } catch (_: NoSuchFileException) {
+                StoragePresence.ABSENT
+            } catch (_: AccessDeniedException) {
+                StoragePresence.UNKNOWN
+            } catch (_: SecurityException) {
+                StoragePresence.UNKNOWN
+            } catch (_: IOException) {
+                StoragePresence.UNKNOWN
+            } catch (_: Exception) {
+                StoragePresence.UNKNOWN
+            }
+        }
+
+        internal fun probeDirectoryAccess(dir: File): DirectoryProbeState {
+            val attrs = try {
+                Files.readAttributes(
+                    dir.toPath(),
+                    BasicFileAttributes::class.java,
+                    LinkOption.NOFOLLOW_LINKS
+                )
+            } catch (_: NoSuchFileException) {
+                return DirectoryProbeState.MISSING
+            } catch (_: Exception) {
+                return DirectoryProbeState.INACCESSIBLE
+            }
+            return try {
+                if (attrs.isSymbolicLink) {
+                    val targetAttrs = Files.readAttributes(
+                        dir.toPath(),
+                        BasicFileAttributes::class.java
+                    )
+                    if (!targetAttrs.isDirectory) {
+                        return DirectoryProbeState.INACCESSIBLE
+                    }
+                } else if (!attrs.isDirectory) {
+                    return DirectoryProbeState.INACCESSIBLE
+                }
+                if (!dir.isDirectory || !dir.canRead() || !dir.canExecute() || dir.list() == null) {
                     DirectoryProbeState.INACCESSIBLE
                 } else {
                     DirectoryProbeState.ACCESSIBLE
@@ -972,8 +1023,10 @@ class UserLibraryRepository(
                 DirectoryProbeState.ACCESSIBLE -> DirectoryProbeState.ACCESSIBLE
                 DirectoryProbeState.INACCESSIBLE -> DirectoryProbeState.INACCESSIBLE
                 DirectoryProbeState.MISSING -> {
+                    var missingChild = parent
                     var cursor = parent.parentFile
-                    while (cursor != null && !cursor.exists()) {
+                    while (cursor != null && probeDirectoryAccess(cursor) == DirectoryProbeState.MISSING) {
+                        missingChild = cursor
                         cursor = cursor.parentFile
                     }
                     if (cursor == null || cursor.parentFile == null) {
@@ -983,7 +1036,14 @@ class UserLibraryRepository(
                         return DirectoryProbeState.INACCESSIBLE
                     }
                     when (probeDirectoryAccess(cursor)) {
-                        DirectoryProbeState.ACCESSIBLE -> DirectoryProbeState.MISSING
+                        DirectoryProbeState.ACCESSIBLE -> {
+                            val entries = runCatching { cursor.list() }.getOrNull()
+                            if (entries == null || entries.contains(missingChild.name)) {
+                                DirectoryProbeState.INACCESSIBLE
+                            } else {
+                                DirectoryProbeState.MISSING
+                            }
+                        }
                         DirectoryProbeState.INACCESSIBLE,
                         DirectoryProbeState.MISSING -> DirectoryProbeState.INACCESSIBLE
                     }
@@ -997,8 +1057,25 @@ class UserLibraryRepository(
             isExternalStoragePath: () -> Boolean,
             parentDirReadable: () -> Boolean,
             storageRootAvailable: () -> Boolean,
-            parentOrAncestorState: (() -> DirectoryProbeState)? = null
+            parentOrAncestorState: (() -> DirectoryProbeState)? = null,
+            targetProbe: (() -> StoragePresence)? = null,
+            parentDirContainsTarget: (() -> Boolean?)? = null
         ): StoragePresence {
+            if (targetProbe != null) {
+                val targetState = try {
+                    targetProbe()
+                } catch (_: NoSuchFileException) {
+                    StoragePresence.ABSENT
+                } catch (_: Exception) {
+                    return StoragePresence.UNKNOWN
+                }
+                when (targetState) {
+                    StoragePresence.EXISTS -> return StoragePresence.EXISTS
+                    StoragePresence.UNKNOWN -> return StoragePresence.UNKNOWN
+                    StoragePresence.ABSENT -> Unit
+                }
+            }
+
             val exists = try {
                 fileExists()
             } catch (_: Exception) {
@@ -1029,7 +1106,19 @@ class UserLibraryRepository(
                     return StoragePresence.UNKNOWN
                 }
                 return when (ancestorState) {
-                    DirectoryProbeState.ACCESSIBLE -> StoragePresence.ABSENT
+                    DirectoryProbeState.ACCESSIBLE -> {
+                        if (parentDirContainsTarget != null) {
+                            val listedInParent = try {
+                                parentDirContainsTarget()
+                            } catch (_: Exception) {
+                                return StoragePresence.UNKNOWN
+                            }
+                            if (listedInParent == null || listedInParent) {
+                                return StoragePresence.UNKNOWN
+                            }
+                        }
+                        StoragePresence.ABSENT
+                    }
                     DirectoryProbeState.INACCESSIBLE -> StoragePresence.UNKNOWN
                     DirectoryProbeState.MISSING -> {
                         val rootAvailable = try {
@@ -1047,7 +1136,19 @@ class UserLibraryRepository(
             } catch (_: Exception) {
                 return StoragePresence.UNKNOWN
             }
-            if (parentReadable) return StoragePresence.ABSENT
+            if (parentReadable) {
+                if (parentDirContainsTarget != null) {
+                    val listedInParent = try {
+                        parentDirContainsTarget()
+                    } catch (_: Exception) {
+                        return StoragePresence.UNKNOWN
+                    }
+                    if (listedInParent == null || listedInParent) {
+                        return StoragePresence.UNKNOWN
+                    }
+                }
+                return StoragePresence.ABSENT
+            }
 
             val rootAvailable = try {
                 storageRootAvailable()
@@ -1198,53 +1299,88 @@ class UserLibraryRepository(
             return null
         }
 
-        internal fun mergeRoomAliases(primary: LiveRoom, donor: LiveRoom): LiveRoom {
+        internal fun mergeRoomAliases(
+            primary: LiveRoom,
+            donor: LiveRoom,
+            preservedRoomId: String = primary.roomId
+        ): LiveRoom {
+            val finalRoomId = preservedRoomId
             var realRoomId = primary.realRoomId
             val primaryNeedsBetterRealId = !isMeaningfulRoomAlias(primary.realRoomId) ||
-                primary.realRoomId.trim().equals(primary.roomId.trim(), ignoreCase = true)
+                primary.realRoomId.trim().equals(finalRoomId.trim(), ignoreCase = true)
             if (primaryNeedsBetterRealId &&
                 isMeaningfulRoomAlias(donor.realRoomId) &&
-                !donor.realRoomId.trim().equals(primary.roomId.trim(), ignoreCase = true)
+                !donor.realRoomId.trim().equals(finalRoomId.trim(), ignoreCase = true)
             ) {
                 realRoomId = donor.realRoomId.trim()
             }
 
-            var extraData = primary.extraData
+            val allAliases = LinkedHashMap<String, String>()
+            fun collectAlias(raw: String?) {
+                if (!isMeaningfulRoomAlias(raw)) return
+                val trimmed = raw!!.trim()
+                val key = trimmed.lowercase(Locale.ROOT)
+                allAliases.putIfAbsent(key, trimmed)
+            }
+
+            collectAlias(finalRoomId)
+            collectAlias(primary.roomId)
+            collectAlias(primary.realRoomId)
+            collectAlias(realRoomId)
+            collectAlias(primary.extraData["short_id"])
+            collectAlias(primary.extraData["requestedRoomId"])
+            parsePersistedRoomAliases(primary.extraData[ROOM_ALIASES_EXTRA_KEY]).forEach(::collectAlias)
+
             val donorShortId = donor.extraData["short_id"]
-            if (!isMeaningfulRoomAlias(extraData["short_id"]) && isMeaningfulRoomAlias(donorShortId)) {
-                extraData = extraData + ("short_id" to donorShortId!!.trim())
-            }
-            val knownAliases = HashSet<String>(6).apply {
-                val pRoom = primary.roomId.trim()
-                if (pRoom.isNotEmpty()) add(pRoom.lowercase(Locale.ROOT))
+            collectAlias(donorShortId)
+            collectAlias(donor.roomId)
+            collectAlias(donor.realRoomId)
+            collectAlias(donor.extraData["requestedRoomId"])
+            parsePersistedRoomAliases(donor.extraData[ROOM_ALIASES_EXTRA_KEY]).forEach(::collectAlias)
+
+            val primaryKeys = HashSet<String>(4).apply {
+                val trimmedRoom = finalRoomId.trim()
+                if (trimmedRoom.isNotEmpty()) add(trimmedRoom.lowercase(Locale.ROOT))
                 if (isMeaningfulRoomAlias(realRoomId)) add(realRoomId.trim().lowercase(Locale.ROOT))
-                extraData["short_id"]?.takeIf(::isMeaningfulRoomAlias)
-                    ?.let { add(it.trim().lowercase(Locale.ROOT)) }
-                extraData["requestedRoomId"]?.takeIf(::isMeaningfulRoomAlias)
-                    ?.let { add(it.trim().lowercase(Locale.ROOT)) }
             }
-            val donorAliases = listOfNotNull(
-                donorShortId?.takeIf(::isMeaningfulRoomAlias)?.trim(),
-                donor.roomId.takeIf(::isMeaningfulRoomAlias)?.trim(),
-                donor.realRoomId.takeIf(::isMeaningfulRoomAlias)?.trim(),
-                donor.extraData["requestedRoomId"]?.takeIf(::isMeaningfulRoomAlias)?.trim()
-            )
-            for (alias in donorAliases) {
-                val normalized = alias.lowercase(Locale.ROOT)
-                if (normalized in knownAliases) continue
-                if (!isMeaningfulRoomAlias(extraData["short_id"])) {
-                    extraData = extraData + ("short_id" to alias)
-                    knownAliases.add(normalized)
-                } else if (!isMeaningfulRoomAlias(extraData["requestedRoomId"])) {
-                    extraData = extraData + ("requestedRoomId" to alias)
-                    knownAliases.add(normalized)
+
+            var extraData = primary.extraData
+            if (!isMeaningfulRoomAlias(extraData["short_id"])) {
+                val shortCandidate = donorShortId?.takeIf(::isMeaningfulRoomAlias)?.trim()
+                    ?: allAliases.entries.firstOrNull { (k, _) -> k !in primaryKeys }?.value
+                if (shortCandidate != null) {
+                    extraData = extraData + ("short_id" to shortCandidate)
                 }
             }
 
-            return if (realRoomId == primary.realRoomId && extraData === primary.extraData) {
+            val secondaryAliases = allAliases.entries
+                .filter { (k, _) -> k !in primaryKeys }
+                .map { it.value }
+
+            extraData = if (secondaryAliases.isNotEmpty()) {
+                val joined = secondaryAliases.joinToString(",")
+                if (extraData[ROOM_ALIASES_EXTRA_KEY] == joined) {
+                    extraData
+                } else {
+                    extraData + (ROOM_ALIASES_EXTRA_KEY to joined)
+                }
+            } else if (ROOM_ALIASES_EXTRA_KEY in extraData) {
+                extraData - ROOM_ALIASES_EXTRA_KEY
+            } else {
+                extraData
+            }
+
+            return if (finalRoomId == primary.roomId &&
+                realRoomId == primary.realRoomId &&
+                extraData == primary.extraData
+            ) {
                 primary
             } else {
-                primary.copy(realRoomId = realRoomId, extraData = extraData)
+                primary.copy(
+                    roomId = finalRoomId,
+                    realRoomId = realRoomId,
+                    extraData = extraData
+                )
             }
         }
 
@@ -1255,7 +1391,7 @@ class UserLibraryRepository(
 
         private fun deduplicateRoomsWithKeyMap(
             rooms: List<LiveRoom>,
-            keepPins: Boolean = false
+            keepPins: Boolean = true
         ): DeduplicatedRoomsResult {
             if (rooms.size <= 1) {
                 return DeduplicatedRoomsResult(rooms, emptyMap())
@@ -1331,7 +1467,7 @@ class UserLibraryRepository(
             return DeduplicatedRoomsResult(result, remappedKeys)
         }
 
-        internal fun deduplicateRooms(rooms: List<LiveRoom>, keepPins: Boolean = false): List<LiveRoom> =
+        internal fun deduplicateRooms(rooms: List<LiveRoom>, keepPins: Boolean = true): List<LiveRoom> =
             deduplicateRoomsWithKeyMap(rooms, keepPins).rooms
 
         private fun deduplicateCategories(categories: List<LiveCategory>): List<LiveCategory> {

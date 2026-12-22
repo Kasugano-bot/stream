@@ -3088,4 +3088,431 @@ class DataPersistenceAndBackupTest {
             closeDataStoreScope(backupScope)
         }
     }
+
+    @Test
+    fun `AppPreferencesRepository readReconciledPreferences and updatePreferencesReturning return authoritative reconciled snapshots`() = runBlocking {
+        val prefsFile = File(tempFolder.root, "codex_r5_3_reconciled_prefs.preferences_pb")
+        val libFile = File(tempFolder.root, "codex_r5_3_reconciled_lib.preferences_pb")
+
+        // 1. Seed initial state & verify updatePreferencesReturning returns exact committed AppPreferences
+        val seedScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val seedPrefs = AppPreferencesRepository(
+            dataStore = PreferenceDataStoreFactory.create(scope = seedScope) { prefsFile },
+            scope = seedScope
+        )
+        val seedLib = UserLibraryRepository(
+            dataStore = PreferenceDataStoreFactory.create(scope = seedScope) { libFile },
+            scope = seedScope
+        )
+        seedPrefs.awaitLoaded()
+        seedLib.awaitLoaded()
+
+        val committed = seedPrefs.updatePreferencesReturning {
+            it.copy(
+                defaultPlatform = Platform.HUYA,
+                githubOwner = "owner-before",
+                githubRepo = "repo-before",
+                autoCheckUpdate = false
+            )
+        }
+        assertEquals(Platform.HUYA, committed.defaultPlatform)
+        assertEquals("owner-before", committed.githubOwner)
+        assertEquals("repo-before", committed.githubRepo)
+        assertFalse(committed.autoCheckUpdate)
+        assertEquals(committed, seedPrefs.readReconciledPreferences())
+        closeDataStoreScope(seedScope)
+
+        // 2. Leave a committed two-phase restore journal on disk (Phase 2 committed DOUYU + new repo, Phase 3 cleanup failed)
+        val faultScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val rawPrefsStore = PreferenceDataStoreFactory.create(scope = faultScope) { prefsFile }
+        val rawLibStore = PreferenceDataStoreFactory.create(scope = faultScope) { libFile }
+        val failPhase3Prefs = AppPreferencesRepository(
+            dataStore = FaultInjectingDataStore(rawPrefsStore) { attempt -> attempt == 2 },
+            scope = faultScope
+        )
+        val healthyLib = UserLibraryRepository(dataStore = rawLibStore, scope = faultScope)
+        failPhase3Prefs.awaitLoaded()
+        healthyLib.awaitLoaded()
+
+        val faultManager = BackupManager(failPhase3Prefs, healthyLib)
+        val newBackup = """
+            {
+              "schemaVersion": 2,
+              "appName": "PureStream",
+              "preferences": {
+                "defaultPlatform": "DOUYU",
+                "githubOwner": "owner-after",
+                "githubRepo": "repo-after",
+                "autoCheckUpdate": true
+              },
+              "followedRooms": []
+            }
+        """.trimIndent()
+        assertTrue(faultManager.importBackupJson(newBackup, merge = false).isSuccess)
+        assertNotNull(rawPrefsStore.data.first()[AppPreferencesRepository.KEY_PENDING_BACKUP_RESTORE])
+        closeDataStoreScope(faultScope)
+
+        // 3. Reopen fresh repos: before reconciliation preferencesFlow shows masked previousPreferences (HUYA / owner-before),
+        //    whereas readReconciledPreferences() reconciles the journal and returns exact committed (DOUYU / owner-after)!
+        val reopenScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val reopenPrefsStore = PreferenceDataStoreFactory.create(scope = reopenScope) { prefsFile }
+            val reopenLibStore = PreferenceDataStoreFactory.create(scope = reopenScope) { libFile }
+            val reopenedPrefs = AppPreferencesRepository(dataStore = reopenPrefsStore, scope = reopenScope)
+            val reopenedLib = UserLibraryRepository(dataStore = reopenLibStore, scope = reopenScope)
+            // Wire reconciler just like AppContainer does
+            val reopenedManager = BackupManager(reopenedPrefs, reopenedLib)
+            reopenedPrefs.awaitLoaded()
+            reopenedLib.awaitLoaded()
+
+            assertEquals("owner-before", reopenedPrefs.preferencesFlow.value.githubOwner)
+
+            val reconciled = reopenedPrefs.readReconciledPreferences()
+            assertEquals(Platform.DOUYU, reconciled.defaultPlatform)
+            assertEquals("owner-after", reconciled.githubOwner)
+            assertEquals("repo-after", reconciled.githubRepo)
+            assertTrue(reconciled.autoCheckUpdate)
+            assertEquals(reconciled, reopenedPrefs.preferencesFlow.value)
+            assertFalse(reopenedManager.hasPendingRestore())
+        } finally {
+            closeDataStoreScope(reopenScope)
+        }
+    }
+
+    @Test
+    fun `UserLibraryRepository probeFileWith and deleteRecording classify target file-level ACL or listed entry as UNKNOWN and retain recording`() = runBlocking {
+        // Exact Codex Round 5 Finding #9 repro:
+        // 1. Parent dir is readable & searchable, parent.list() STILL contains target.name, yet File.exists() == false!
+        assertEquals(
+            "Target listed in readable parent dir while File.exists()==false must be UNKNOWN, NEVER ABSENT",
+            UserLibraryRepository.StoragePresence.UNKNOWN,
+            UserLibraryRepository.probeFileWith(
+                fileExists = { false },
+                externalStorageStateProvider = { Environment.MEDIA_MOUNTED },
+                isExternalStoragePath = { false },
+                parentDirReadable = { true },
+                storageRootAvailable = { true },
+                parentOrAncestorState = { UserLibraryRepository.DirectoryProbeState.ACCESSIBLE },
+                targetProbe = { UserLibraryRepository.StoragePresence.ABSENT },
+                parentDirContainsTarget = { true }
+            )
+        )
+
+        // 2. Target NIO readAttributes throws AccessDeniedException / IOException / SecurityException -> UNKNOWN!
+        assertEquals(
+            "Target AccessDeniedException must be classified as UNKNOWN",
+            UserLibraryRepository.StoragePresence.UNKNOWN,
+            UserLibraryRepository.probeFileWith(
+                fileExists = { false },
+                externalStorageStateProvider = { Environment.MEDIA_MOUNTED },
+                isExternalStoragePath = { false },
+                parentDirReadable = { true },
+                storageRootAvailable = { true },
+                parentOrAncestorState = { UserLibraryRepository.DirectoryProbeState.ACCESSIBLE },
+                targetProbe = { throw java.nio.file.AccessDeniedException("/tmp/acl_denied.flv") },
+                parentDirContainsTarget = { false }
+            )
+        )
+        assertEquals(
+            "Target IOException must be classified as UNKNOWN",
+            UserLibraryRepository.StoragePresence.UNKNOWN,
+            UserLibraryRepository.probeFileWith(
+                fileExists = { false },
+                externalStorageStateProvider = { Environment.MEDIA_MOUNTED },
+                isExternalStoragePath = { false },
+                parentDirReadable = { true },
+                storageRootAvailable = { true },
+                parentOrAncestorState = { UserLibraryRepository.DirectoryProbeState.ACCESSIBLE },
+                targetProbe = { throw IOException("Simulated EIO on stat") },
+                parentDirContainsTarget = { false }
+            )
+        )
+
+        // 3. Parent directory list() returns null (I/O error) -> UNKNOWN!
+        assertEquals(
+            "Null parent listing must be classified as UNKNOWN",
+            UserLibraryRepository.StoragePresence.UNKNOWN,
+            UserLibraryRepository.probeFileWith(
+                fileExists = { false },
+                externalStorageStateProvider = { Environment.MEDIA_MOUNTED },
+                isExternalStoragePath = { false },
+                parentDirReadable = { true },
+                storageRootAvailable = { true },
+                parentOrAncestorState = { UserLibraryRepository.DirectoryProbeState.ACCESSIBLE },
+                targetProbe = { UserLibraryRepository.StoragePresence.ABSENT },
+                parentDirContainsTarget = { null }
+            )
+        )
+
+        // 4. Normal confirmed absent: NoSuchFileException + parent accessible + !parentEntries.contains(name) -> ABSENT!
+        assertEquals(
+            "Confirmed NoSuchFileException with readable parent excluding file name must be ABSENT",
+            UserLibraryRepository.StoragePresence.ABSENT,
+            UserLibraryRepository.probeFileWith(
+                fileExists = { false },
+                externalStorageStateProvider = { Environment.MEDIA_MOUNTED },
+                isExternalStoragePath = { false },
+                parentDirReadable = { true },
+                storageRootAvailable = { true },
+                parentOrAncestorState = { UserLibraryRepository.DirectoryProbeState.ACCESSIBLE },
+                targetProbe = { throw java.nio.file.NoSuchFileException("/tmp/really_gone.flv") },
+                parentDirContainsTarget = { false }
+            )
+        )
+
+        // 5. Real filesystem: broken symlink has File.exists()==false yet entry exists in parent -> NOT ABSENT!
+        val dir = tempFolder.newFolder("codex_r5_9_acl_dir")
+        val brokenLink = File(dir, "dangling_rec.flv")
+        java.nio.file.Files.createSymbolicLink(
+            brokenLink.toPath(),
+            File(dir, "nonexistent_target.flv").toPath()
+        )
+        assertFalse("Broken symlink reports File.exists()==false", brokenLink.exists())
+        val realStorage = UserLibraryRepository.AndroidRecordingStorageAccess(ContextWrapper(null))
+        assertEquals(
+            "Broken symlink still has directory entry (NOFOLLOW_LINKS stat succeeds -> EXISTS)",
+            UserLibraryRepository.StoragePresence.EXISTS,
+            realStorage.probeFile(brokenLink)
+        )
+
+        // 6. End-to-end deleteRecording: ACL-denied file retains KEY_RECORDINGS; confirmed absent prunes index!
+        val libFile = File(tempFolder.root, "codex_r5_9_acl_delete.preferences_pb")
+        val localScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val library = UserLibraryRepository(
+            dataStore = PreferenceDataStoreFactory.create(scope = localScope) { libFile },
+            scope = localScope
+        )
+        library.awaitLoaded()
+
+        val aclFile = File(dir, "acl_protected.flv")
+        val aclItem = RecordedVideoItem(
+            id = "rec-acl-denied",
+            platform = Platform.BILIBILI,
+            roomId = "6",
+            streamerName = "Anchor",
+            title = "ACL Protected Recording",
+            fileName = aclFile.name,
+            uriString = aclFile.toURI().toString(),
+            filePath = aclFile.absolutePath,
+            sizeBytes = 4096L,
+            durationSec = 20L,
+            createdAtMs = 1_760_000_000_000L
+        )
+        library.addRecording(aclItem)
+
+        val aclRes = library.deleteRecording(
+            item = aclItem,
+            storage = object : UserLibraryRepository.RecordingStorageAccess {
+                override fun deleteContentUri(uriString: String): Int = 0
+                override fun probeContentUri(uriString: String): UserLibraryRepository.StoragePresence =
+                    UserLibraryRepository.StoragePresence.ABSENT
+                override fun probeFile(file: File): UserLibraryRepository.StoragePresence =
+                    UserLibraryRepository.probeFileWith(
+                        fileExists = { false },
+                        externalStorageStateProvider = { Environment.MEDIA_MOUNTED },
+                        isExternalStoragePath = { false },
+                        parentDirReadable = { true },
+                        storageRootAvailable = { true },
+                        parentOrAncestorState = { UserLibraryRepository.DirectoryProbeState.ACCESSIBLE },
+                        targetProbe = { throw java.nio.file.AccessDeniedException(file.path) },
+                        parentDirContainsTarget = { true }
+                    )
+            }
+        )
+        assertTrue("ACL-denied target must fail deletion and preserve recording index", aclRes.isFailure)
+        assertEquals(listOf("rec-acl-denied"), library.recordings.value.map { it.id })
+        closeDataStoreScope(localScope)
+
+        // Reopen from disk to verify KEY_RECORDINGS was preserved, then confirm genuine ABSENT prunes cleanly
+        val reopenScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val reopened = UserLibraryRepository(
+                dataStore = PreferenceDataStoreFactory.create(scope = reopenScope) { libFile },
+                scope = reopenScope
+            )
+            reopened.awaitLoaded()
+            assertEquals(listOf("rec-acl-denied"), reopened.recordings.value.map { it.id })
+
+            val confirmedAbsentRes = reopened.deleteRecording(
+                item = aclItem,
+                storage = object : UserLibraryRepository.RecordingStorageAccess {
+                    override fun deleteContentUri(uriString: String): Int = 0
+                    override fun probeContentUri(uriString: String): UserLibraryRepository.StoragePresence =
+                        UserLibraryRepository.StoragePresence.ABSENT
+                    override fun probeFile(file: File): UserLibraryRepository.StoragePresence =
+                        UserLibraryRepository.probeFileWith(
+                            fileExists = { false },
+                            externalStorageStateProvider = { Environment.MEDIA_MOUNTED },
+                            isExternalStoragePath = { false },
+                            parentDirReadable = { true },
+                            storageRootAvailable = { true },
+                            parentOrAncestorState = { UserLibraryRepository.DirectoryProbeState.ACCESSIBLE },
+                            targetProbe = { throw java.nio.file.NoSuchFileException(file.path) },
+                            parentDirContainsTarget = { false }
+                        )
+                }
+            )
+            assertTrue("Confirmed absent recording should prune stale index", confirmedAbsentRes.isSuccess)
+            assertTrue(reopened.recordings.value.isEmpty())
+        } finally {
+            closeDataStoreScope(reopenScope)
+        }
+    }
+
+    @Test
+    fun `UserLibraryRepository overwrite restore persists all merged component aliases in room_aliases and preserves isPinned`() = runBlocking {
+        // Exact Codex Round 5 Finding #10 repro:
+        // Overwrite restore (merge = false) of 5 short rooms 100..104 all mapped to realRoomId = "900",
+        // where 104 has isPinned = true and belongs to Group X.
+        val libFile = File(tempFolder.root, "codex_r5_10_five_aliases_overwrite.preferences_pb")
+        val seedScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val library = UserLibraryRepository(
+            dataStore = PreferenceDataStoreFactory.create(scope = seedScope) { libFile },
+            scope = seedScope
+        )
+        library.awaitLoaded()
+
+        // Seed an unrelated on-device pinned room to ensure overwrite restore still replaces pre-restore rooms
+        library.setFollow(
+            LiveRoom(
+                platform = Platform.HUYA,
+                roomId = "old-device-room",
+                realRoomId = "old-device-room",
+                title = "Old Device Room",
+                streamerName = "Old",
+                isPinned = true
+            ),
+            follow = true
+        )
+        library.togglePin(Platform.HUYA, "old-device-room")
+
+        val importedFiveShortRooms = listOf("100", "101", "102", "103", "104").map { shortId ->
+            LiveRoom(
+                platform = Platform.BILIBILI,
+                roomId = shortId,
+                realRoomId = "900",
+                title = "Short Room $shortId",
+                streamerName = "Anchor 900",
+                isPinned = shortId == "104"
+            )
+        }
+        val importedGroups = listOf(
+            FollowGroup(id = "group-x", name = "Group X", roomKeys = setOf("bilibili:104"))
+        )
+
+        library.restoreLibrarySnapshot(
+            followed = importedFiveShortRooms,
+            categories = null,
+            history = null,
+            merge = false,
+            groups = importedGroups
+        )
+
+        // 1. Collapsed into 1 surviving room with isPinned == true (and old-device-room replaced!)
+        assertEquals(1, library.followedRooms.value.size)
+        val surviving = library.followedRooms.value.single()
+        assertEquals(Platform.BILIBILI, surviving.platform)
+        assertTrue("Merged room MUST preserve isPinned=true from member 104 on overwrite restore", surviving.isPinned)
+        assertEquals("900", surviving.realRoomId)
+        assertTrue(
+            "Persisted room_aliases must retain all secondary short aliases",
+            io.github.kasuganobot.stream.core.model.parsePersistedRoomAliases(
+                surviving.extraData[io.github.kasuganobot.stream.core.model.ROOM_ALIASES_EXTRA_KEY]
+            ).containsAll(listOf("101", "102", "103", "104"))
+        )
+
+        // 2. Group X points to the surviving room's followKey
+        val groupX = library.followGroups.value.single { it.name == "Group X" }
+        assertEquals(setOf(surviving.followKey), groupX.roomKeys)
+        closeDataStoreScope(seedScope)
+
+        // 3. Reopen fresh UserLibraryRepository from disk and verify ALL aliases survive persistence!
+        val reopenScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val reopened = UserLibraryRepository(
+                dataStore = PreferenceDataStoreFactory.create(scope = reopenScope) { libFile },
+                scope = reopenScope
+            )
+            reopened.awaitLoaded()
+
+            assertEquals(1, reopened.followedRooms.value.size)
+            assertTrue(reopened.followedRooms.value.single().isPinned)
+            for (aliasId in listOf("100", "101", "102", "103", "104", "900")) {
+                assertTrue(
+                    "Reopened repo must recognize merged alias $aliasId",
+                    reopened.isFollowed(Platform.BILIBILI, aliasId)
+                )
+            }
+
+            // Following short-id-only "104" MUST NOT create a duplicate!
+            val short104Only = LiveRoom(
+                platform = Platform.BILIBILI,
+                roomId = "104",
+                realRoomId = "104",
+                title = "Short 104 Entry",
+                streamerName = "Anchor 900"
+            )
+            assertTrue(reopened.setFollow(short104Only, follow = true))
+            assertEquals("Following merged alias 104 must NOT create a duplicate", 1, reopened.followedRooms.value.size)
+            val afterSetFollow = reopened.followedRooms.value.single()
+            assertTrue("Room must remain pinned after setFollow(104, true)", afterSetFollow.isPinned)
+            assertEquals(setOf(afterSetFollow.followKey), reopened.followGroups.value.single { it.name == "Group X" }.roomKeys)
+            assertTrue(reopened.isFollowed(Platform.BILIBILI, "103"))
+            assertTrue(reopened.isFollowed(Platform.BILIBILI, "104"))
+
+            // Refreshing with a 6th alias "105" mapped to "900" preserves ALL aliases 100..105 + 900!
+            reopened.updateRefreshedRooms(
+                listOf(
+                    LiveRoom(
+                        platform = Platform.BILIBILI,
+                        roomId = "105",
+                        realRoomId = "900",
+                        title = "Refreshed via 105",
+                        streamerName = "Anchor 900"
+                    )
+                )
+            )
+            assertEquals(1, reopened.followedRooms.value.size)
+            assertTrue(reopened.followedRooms.value.single().isPinned)
+            for (aliasId in listOf("100", "101", "102", "103", "104", "105", "900")) {
+                assertTrue(
+                    "Refreshed room must retain alias $aliasId",
+                    reopened.isFollowed(Platform.BILIBILI, aliasId)
+                )
+            }
+
+            // 4. End-to-end BackupManager.importBackupJson(merge = false) verification on fresh stores
+            val e2ePrefsFile = File(tempFolder.root, "codex_r5_10_e2e_prefs.preferences_pb")
+            val e2eLibFile = File(tempFolder.root, "codex_r5_10_e2e_lib.preferences_pb")
+            val e2ePrefs = AppPreferencesRepository(
+                dataStore = PreferenceDataStoreFactory.create(scope = reopenScope) { e2ePrefsFile },
+                scope = reopenScope
+            )
+            val e2eLib = UserLibraryRepository(
+                dataStore = PreferenceDataStoreFactory.create(scope = reopenScope) { e2eLibFile },
+                scope = reopenScope
+            )
+            e2ePrefs.awaitLoaded()
+            e2eLib.awaitLoaded()
+            val backupManager = BackupManager(e2ePrefs, e2eLib)
+            val payloadJson = BackupManager.backupJson.encodeToString(
+                PureStreamBackupPayload.serializer(),
+                PureStreamBackupPayload(
+                    followedRooms = importedFiveShortRooms,
+                    followGroups = importedGroups
+                )
+            )
+            assertTrue(backupManager.importBackupJson(payloadJson, merge = false).isSuccess)
+            assertEquals(1, e2eLib.followedRooms.value.size)
+            assertTrue(e2eLib.followedRooms.value.single().isPinned)
+            assertTrue(e2eLib.isFollowed(Platform.BILIBILI, "103"))
+            assertTrue(e2eLib.isFollowed(Platform.BILIBILI, "104"))
+            assertEquals(
+                setOf(e2eLib.followedRooms.value.single().followKey),
+                e2eLib.followGroups.value.single { it.name == "Group X" }.roomKeys
+            )
+        } finally {
+            closeDataStoreScope(reopenScope)
+        }
+    }
 }

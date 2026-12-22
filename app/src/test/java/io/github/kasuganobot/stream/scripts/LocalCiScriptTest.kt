@@ -168,14 +168,20 @@ class LocalCiScriptTest {
         // - STUB_GH_RELEASE_ID (optional release node id, default REL_100)
         // - STUB_GH_RELEASE_DB_ID (optional numeric release databaseId, default 100)
         // - STUB_GH_RELEASE_META_FILE (optional file containing "id|databaseId" to allow mid-run release swap)
+        // - STUB_GH_OMIT_RELEASE_DB_ID (true | false; simulates missing numeric release databaseId)
+        // - STUB_GH_OMIT_ASSET_DB_ID (true | false; simulates missing numeric asset databaseId)
         // - STUB_GH_RELEASE_ASSETS (optional comma-separated asset names; defaults to APK + SHA256)
-        // - STUB_GH_ASSETS_STATE_FILE (optional file tracking live assets across view/upload/delete-asset;
+        // - STUB_GH_ASSETS_STATE_FILE (optional file tracking live assets across view/api download/delete/upload;
         //   each line is "name" OR "name|id|size|updatedAt|digest")
-        // - STUB_GH_ON_DOWNLOAD_SCRIPT (optional path to script executed during gh release download)
+        // - STUB_GH_ON_DOWNLOAD_SCRIPT (optional path to script executed during asset download backup)
+        // - STUB_GH_ON_DELETE_SCRIPT (optional path to script executed before DELETE asset)
+        // - STUB_GH_ON_UPLOAD_ATTEMPT_SCRIPT (optional path to script executed on POST release asset upload;
+        //   receives <target_rel_id> <asset_name> <input_file>)
         // - STUB_GH_ON_UPLOAD_FAIL_SCRIPT (optional path to script executed right before simulated upload failure)
         // - STUB_GH_UPLOAD_CAPTURE_DIR (optional dir where uploaded files are copied for inspection)
-        // - STUB_GH_FAIL_FIRST_UPLOAD (true | false; simulates clobbering existing assets then failing once)
-        // - STUB_GH_FAIL_APK_AFTER_SHA (true | false; uploads .sha256 & clobbers .apk then fails once)
+        // - STUB_GH_FAIL_FIRST_UPLOAD (true | false; fails first POST upload)
+        // - STUB_GH_FAIL_SECOND_UPLOAD (true | false; lets first POST upload succeed with ID 501 then fails second POST upload)
+        // - STUB_GH_FAIL_UPLOAD_NAME_SUFFIX (optional suffix, e.g. ".sha256", that fails on first POST attempt)
         // - STUB_GH_TARGET_COMMITISH (optional SHA)
         File(binDir, "gh").apply {
             writeText(
@@ -195,10 +201,76 @@ class LocalCiScriptTest {
                   fi
                 }
 
+                stub_extract_repo_and_host() {
+                  local host="${'$'}{GH_HOST:-github.com}"
+                  local repo="test/stream"
+                  local args=("$@")
+                  local i=0
+                  while [[ ${'$'}i -lt ${'$'}{#args[@]} ]]; do
+                    if [[ "${'$'}{args[${'$'}i]}" == "-R" || "${'$'}{args[${'$'}i]}" == "--repo" ]]; then
+                      local spec="${'$'}{args[$((i + 1))]:-}"
+                      if [[ "${'$'}spec" =~ ^([^/]+\.[^/]+)/([^/]+/[^/]+)$ ]]; then
+                        host="${'$'}{BASH_REMATCH[1]}"
+                        repo="${'$'}{BASH_REMATCH[2]}"
+                      elif [[ "${'$'}spec" =~ ^[^/]+/[^/]+$ ]]; then
+                        repo="${'$'}spec"
+                      fi
+                    elif [[ "${'$'}{args[${'$'}i]}" == "--hostname" ]]; then
+                      host="${'$'}{args[$((i + 1))]:-${'$'}host}"
+                    fi
+                    i=$((i + 1))
+                  done
+                  printf '%s|%s\n' "${'$'}host" "${'$'}repo"
+                }
+
+                stub_init_default_state() {
+                  local state_file="$1"
+                  local tag="$2"
+                  if [[ ! -f "${'$'}state_file" ]]; then
+                    if [[ -n "${'$'}{STUB_GH_RELEASE_ASSETS:-}" ]]; then
+                      : > "${'$'}state_file"
+                      local idx=1
+                      IFS=',' read -r -a asset_arr <<< "${'$'}{STUB_GH_RELEASE_ASSETS}"
+                      for aname in "${'$'}{asset_arr[@]}"; do
+                        [[ -z "${'$'}aname" ]] && continue
+                        printf '%s|%s|%s|2026-12-22T00:00:00Z|\n' "${'$'}aname" "$((100 + idx))" "$((1000 + idx))" >> "${'$'}state_file"
+                        idx=$((idx + 1))
+                      done
+                    else
+                      cat > "${'$'}state_file" <<EOF
+                PureStream-${'$'}tag-universal-release.apk|101|1001|2026-12-22T00:00:00Z|
+                PureStream-${'$'}tag-universal-release.apk.sha256|102|1002|2026-12-22T00:00:00Z|
+                EOF
+                    fi
+                  fi
+                }
+
+                stub_active_state_file() {
+                  local tag="${'$'}{1:-v1.0.0}"
+                  local default_state_file="${ghLog.absolutePath}.default_assets_state"
+                  if [[ -n "${'$'}{STUB_GH_ASSETS_STATE_FILE:-}" ]]; then
+                    printf '%s\n' "${'$'}{STUB_GH_ASSETS_STATE_FILE}"
+                  else
+                    stub_init_default_state "${'$'}default_state_file" "${'$'}tag"
+                    printf '%s\n' "${'$'}default_state_file"
+                  fi
+                }
+
+                stub_current_release_meta() {
+                  local rel_id="${'$'}{STUB_GH_RELEASE_ID:-REL_100}"
+                  local rel_db_id="${'$'}{STUB_GH_RELEASE_DB_ID:-100}"
+                  if [[ -n "${'$'}{STUB_GH_RELEASE_META_FILE:-}" && -f "${'$'}{STUB_GH_RELEASE_META_FILE}" ]]; then
+                    IFS='|' read -r rel_id rel_db_id < "${'$'}{STUB_GH_RELEASE_META_FILE}"
+                  fi
+                  printf '%s|%s\n' "${'$'}rel_id" "${'$'}rel_db_id"
+                }
+
                 stub_format_asset_json() {
                   local line="$1"
                   local tag="$2"
                   local idx="$3"
+                  local host="$4"
+                  local repo="$5"
                   local aname aid asize aupd adigest
                   IFS='|' read -r aname aid asize aupd adigest <<< "${'$'}line"
                   [[ -z "${'$'}aid" ]] && aid="$((100 + idx))"
@@ -208,32 +280,38 @@ class LocalCiScriptTest {
                   if [[ -n "${'$'}adigest" ]]; then
                     digest_part=',"digest":"sha256:'"${'$'}adigest"'"'
                   fi
-                  printf '{"name":"%s","id":"RA_%s","databaseId":%s,"apiUrl":"https://api.github.com/repos/test/stream/releases/assets/%s","url":"https://github.com/test/stream/releases/download/%s/%s","size":%s,"updatedAt":"%s"%s}' \
-                    "${'$'}aname" "${'$'}aid" "${'$'}aid" "${'$'}aid" "${'$'}tag" "${'$'}aname" "${'$'}asize" "${'$'}aupd" "${'$'}digest_part"
+                  if [[ "${'$'}{STUB_GH_OMIT_ASSET_DB_ID:-false}" == "true" ]]; then
+                    printf '{"name":"%s","id":"RA_%s","url":"https://%s/%s/releases/download/%s/%s","size":%s,"updatedAt":"%s"%s}' \
+                      "${'$'}aname" "${'$'}aid" "${'$'}host" "${'$'}repo" "${'$'}tag" "${'$'}aname" "${'$'}asize" "${'$'}aupd" "${'$'}digest_part"
+                  else
+                    printf '{"name":"%s","id":"RA_%s","databaseId":%s,"apiUrl":"https://api.%s/repos/%s/releases/assets/%s","url":"https://%s/%s/releases/download/%s/%s","size":%s,"updatedAt":"%s"%s}' \
+                      "${'$'}aname" "${'$'}aid" "${'$'}aid" "${'$'}host" "${'$'}repo" "${'$'}aid" "${'$'}host" "${'$'}repo" "${'$'}tag" "${'$'}aname" "${'$'}asize" "${'$'}aupd" "${'$'}digest_part"
+                  fi
                 }
 
                 stub_upsert_asset() {
                   local state_file="$1"
-                  local file_path="$2"
-                  local new_id="$3"
-                  local bn fsize fsha
-                  bn="$(basename "${'$'}file_path")"
+                  local asset_name="$2"
+                  local file_path="$3"
+                  local new_id="$4"
+                  local fsize fsha
                   fsize="$(wc -c < "${'$'}file_path" | tr -d ' ')"
                   fsha="$(stub_sha256 "${'$'}file_path")"
                   if [[ -f "${'$'}state_file" ]]; then
-                    awk -F'|' -v n="${'$'}bn" '$1 != n' "${'$'}state_file" > "${'$'}{state_file}.tmp" || true
+                    awk -F'|' -v n="${'$'}asset_name" '$1 != n' "${'$'}state_file" > "${'$'}{state_file}.tmp" || true
                     mv "${'$'}{state_file}.tmp" "${'$'}state_file"
                   fi
-                  printf '%s|%s|%s|2026-12-22T00:05:00Z|%s\n' "${'$'}bn" "${'$'}new_id" "${'$'}fsize" "${'$'}fsha" >> "${'$'}state_file"
+                  printf '%s|%s|%s|2026-12-22T00:05:00Z|%s\n' "${'$'}asset_name" "${'$'}new_id" "${'$'}fsize" "${'$'}fsha" >> "${'$'}state_file"
                 }
 
-                stub_delete_asset_line() {
-                  local state_file="$1"
-                  local bn="$2"
-                  if [[ -f "${'$'}state_file" ]]; then
-                    awk -F'|' -v n="${'$'}bn" '$1 != n' "${'$'}state_file" > "${'$'}{state_file}.tmp" || true
-                    mv "${'$'}{state_file}.tmp" "${'$'}state_file"
+                stub_next_asset_id() {
+                  local counter_file="${ghLog.absolutePath}.next_asset_id"
+                  local next_id=501
+                  if [[ -f "${'$'}counter_file" ]]; then
+                    next_id="$(cat "${'$'}counter_file")"
                   fi
+                  echo $((next_id + 1)) > "${'$'}counter_file"
+                  printf '%s\n' "${'$'}next_id"
                 }
 
                 if [[ "${'$'}1" == "release" && "${'$'}2" == "view" ]]; then
@@ -244,45 +322,30 @@ class LocalCiScriptTest {
                   fi
                   case "${'$'}state" in
                     exists)
-                      rel_id="${'$'}{STUB_GH_RELEASE_ID:-REL_100}"
-                      rel_db_id="${'$'}{STUB_GH_RELEASE_DB_ID:-100}"
-                      if [[ -n "${'$'}{STUB_GH_RELEASE_META_FILE:-}" && -f "${'$'}{STUB_GH_RELEASE_META_FILE}" ]]; then
-                        IFS='|' read -r rel_id rel_db_id < "${'$'}{STUB_GH_RELEASE_META_FILE}"
-                      fi
+                      IFS='|' read -r rel_host rel_repo <<< "$(stub_extract_repo_and_host "$@")"
+                      IFS='|' read -r rel_id rel_db_id <<< "$(stub_current_release_meta)"
                       tc_part=""
                       if [[ -n "${'$'}{STUB_GH_TARGET_COMMITISH:-}" ]]; then
                         tc_part=',"targetCommitish":"'"${'$'}{STUB_GH_TARGET_COMMITISH}"'"'
                       fi
-                      default_state_file="${ghLog.absolutePath}.default_assets_state"
-                      active_state_file="${'$'}{STUB_GH_ASSETS_STATE_FILE:-}"
-                      if [[ -z "${'$'}active_state_file" && -f "${'$'}default_state_file" ]]; then
-                        active_state_file="${'$'}default_state_file"
-                      fi
+                      active_state_file="$(stub_active_state_file "${'$'}3")"
                       assets_json=""
                       idx=1
-                      if [[ -n "${'$'}active_state_file" && -f "${'$'}active_state_file" ]]; then
+                      if [[ -f "${'$'}active_state_file" ]]; then
                         while IFS= read -r aline; do
                           [[ -z "${'$'}aline" ]] && continue
                           if [[ -n "${'$'}assets_json" ]]; then
                             assets_json="${'$'}assets_json,"
                           fi
-                          assets_json="${'$'}assets_json$(stub_format_asset_json "${'$'}aline" "${'$'}3" "${'$'}idx")"
+                          assets_json="${'$'}assets_json$(stub_format_asset_json "${'$'}aline" "${'$'}3" "${'$'}idx" "${'$'}rel_host" "${'$'}rel_repo")"
                           idx=$((idx + 1))
                         done < "${'$'}active_state_file"
-                      elif [[ -n "${'$'}{STUB_GH_RELEASE_ASSETS:-}" ]]; then
-                        IFS=',' read -r -a asset_arr <<< "${'$'}{STUB_GH_RELEASE_ASSETS}"
-                        for aname in "${'$'}{asset_arr[@]}"; do
-                          [[ -z "${'$'}aname" ]] && continue
-                          if [[ -n "${'$'}assets_json" ]]; then
-                            assets_json="${'$'}assets_json,"
-                          fi
-                          assets_json="${'$'}assets_json$(stub_format_asset_json "${'$'}aname" "${'$'}3" "${'$'}idx")"
-                          idx=$((idx + 1))
-                        done
-                      else
-                        assets_json="$(stub_format_asset_json "PureStream-${'$'}3-universal-release.apk|101|1001|2026-12-22T00:00:00Z|" "${'$'}3" 1),$(stub_format_asset_json "PureStream-${'$'}3-universal-release.apk.sha256|102|1002|2026-12-22T00:00:00Z|" "${'$'}3" 2)"
                       fi
-                      echo '{"id":"'"${'$'}rel_id"'","databaseId":'"${'$'}rel_db_id"',"tagName":"'"${'$'}3"'","assets":['"${'$'}assets_json"']'"${'$'}tc_part"'}'
+                      if [[ "${'$'}{STUB_GH_OMIT_RELEASE_DB_ID:-false}" == "true" ]]; then
+                        echo '{"id":"'"${'$'}rel_id"'","tagName":"'"${'$'}3"'","assets":['"${'$'}assets_json"']'"${'$'}tc_part"'}'
+                      else
+                        echo '{"id":"'"${'$'}rel_id"'","databaseId":'"${'$'}rel_db_id"',"tagName":"'"${'$'}3"'","apiUrl":"https://api.'"${'$'}rel_host"'/repos/'"${'$'}rel_repo"'/releases/'"${'$'}rel_db_id"'","uploadUrl":"https://uploads.'"${'$'}rel_host"'/repos/'"${'$'}rel_repo"'/releases/'"${'$'}rel_db_id"'/assets{?name,label}","assets":['"${'$'}assets_json"']'"${'$'}tc_part"'}'
+                      fi
                       exit 0
                       ;;
                     missing)
@@ -295,120 +358,11 @@ class LocalCiScriptTest {
                       ;;
                   esac
                 fi
-                if [[ "${'$'}1" == "release" && "${'$'}2" == "download" ]]; then
-                  pattern=""
-                  out_dir="."
-                  shift 3
-                  while [[ ${'$'}# -gt 0 ]]; do
-                    case "${'$'}1" in
-                      --pattern|-p)
-                        pattern="${'$'}2"
-                        shift 2
-                        ;;
-                      --dir|-D)
-                        out_dir="${'$'}2"
-                        shift 2
-                        ;;
-                      -R|--repo)
-                        shift 2
-                        ;;
-                      *)
-                        shift
-                        ;;
-                    esac
-                  done
-                  mkdir -p "${'$'}out_dir"
-                  printf 'OLD_BACKUP_%s\n' "${'$'}pattern" > "${'$'}out_dir/${'$'}pattern"
-                  if [[ -n "${'$'}{STUB_GH_ON_DOWNLOAD_SCRIPT:-}" && -x "${'$'}{STUB_GH_ON_DOWNLOAD_SCRIPT}" ]]; then
-                    "${'$'}{STUB_GH_ON_DOWNLOAD_SCRIPT}" "${'$'}pattern" "${'$'}out_dir"
-                  fi
-                  exit 0
-                fi
-                if [[ "${'$'}1" == "release" && "${'$'}2" == "upload" ]]; then
-                  shift 3
-                  upload_files=()
-                  while [[ ${'$'}# -gt 0 ]]; do
-                    case "${'$'}1" in
-                      --clobber)
-                        shift
-                        ;;
-                      -R|--repo)
-                        shift 2
-                        ;;
-                      *)
-                        upload_files+=("${'$'}1")
-                        shift
-                        ;;
-                    esac
-                  done
-                  if [[ -n "${'$'}{STUB_GH_UPLOAD_CAPTURE_DIR:-}" ]]; then
-                    mkdir -p "${'$'}{STUB_GH_UPLOAD_CAPTURE_DIR}"
-                    for f in "${'$'}{upload_files[@]}"; do
-                      cp -f "${'$'}f" "${'$'}{STUB_GH_UPLOAD_CAPTURE_DIR}/$(basename "${'$'}f")"
-                    done
-                  fi
-                  default_state_file="${ghLog.absolutePath}.default_assets_state"
-                  active_state_file="${'$'}{STUB_GH_ASSETS_STATE_FILE:-${'$'}default_state_file}"
-                  if [[ "${'$'}{STUB_GH_FAIL_APK_AFTER_SHA:-false}" == "true" ]]; then
-                    marker="${'$'}{STUB_GH_UPLOAD_MARKER:-${ghLog.absolutePath}.partial_failed_once}"
-                    if [[ ! -f "${'$'}marker" ]]; then
-                      touch "${'$'}marker"
-                      if [[ -n "${'$'}{STUB_GH_ON_UPLOAD_FAIL_SCRIPT:-}" && -x "${'$'}{STUB_GH_ON_UPLOAD_FAIL_SCRIPT}" ]]; then
-                        "${'$'}{STUB_GH_ON_UPLOAD_FAIL_SCRIPT}" "${'$'}{upload_files[@]}"
-                      else
-                        for f in "${'$'}{upload_files[@]}"; do
-                          bn="$(basename "${'$'}f")"
-                          if [[ "${'$'}bn" == *.sha256 ]]; then
-                            stub_upsert_asset "${'$'}active_state_file" "${'$'}f" 502
-                          elif [[ "${'$'}bn" == *.apk ]]; then
-                            # --clobber deleted old .apk before upload failed
-                            stub_delete_asset_line "${'$'}active_state_file" "${'$'}bn"
-                          fi
-                        done
-                      fi
-                      echo "Simulated partial upload failure: .sha256 uploaded, .apk failed after clobber!" >&2
-                      exit 1
-                    fi
-                  fi
-                  if [[ "${'$'}{STUB_GH_FAIL_FIRST_UPLOAD:-false}" == "true" ]]; then
-                    marker="${'$'}{STUB_GH_UPLOAD_MARKER:-${ghLog.absolutePath}.upload_failed_once}"
-                    if [[ ! -f "${'$'}marker" ]]; then
-                      touch "${'$'}marker"
-                      if [[ -n "${'$'}{STUB_GH_ON_UPLOAD_FAIL_SCRIPT:-}" && -x "${'$'}{STUB_GH_ON_UPLOAD_FAIL_SCRIPT}" ]]; then
-                        "${'$'}{STUB_GH_ON_UPLOAD_FAIL_SCRIPT}" "${'$'}{upload_files[@]}"
-                      else
-                        # Simulate --clobber removing/replacing existing assets before failing
-                        : > "${'$'}active_state_file"
-                      fi
-                      echo "Simulated upload failure after clobber!" >&2
-                      exit 1
-                    fi
-                  fi
-                  if [[ -n "${'$'}{STUB_GH_ASSETS_STATE_FILE:-}" || -f "${'$'}default_state_file" ]]; then
-                    uid=600
-                    for f in "${'$'}{upload_files[@]}"; do
-                      uid=$((uid + 1))
-                      stub_upsert_asset "${'$'}active_state_file" "${'$'}f" "${'$'}uid"
-                    done
-                  fi
-                  exit 0
-                fi
-                if [[ "${'$'}1" == "release" && "${'$'}2" == "delete-asset" ]]; then
-                  asset_to_delete="${'$'}4"
-                  if [[ -n "${'$'}{STUB_GH_ASSETS_STATE_FILE:-}" && -f "${'$'}{STUB_GH_ASSETS_STATE_FILE}" ]]; then
-                    if awk -F'|' -v n="${'$'}asset_to_delete" '$1 == n {found=1} END{exit (found?0:1)}' "${'$'}{STUB_GH_ASSETS_STATE_FILE}"; then
-                      stub_delete_asset_line "${'$'}{STUB_GH_ASSETS_STATE_FILE}" "${'$'}asset_to_delete"
-                      exit 0
-                    else
-                      echo "asset not found: ${'$'}asset_to_delete" >&2
-                      exit 1
-                    fi
-                  fi
-                  exit 0
-                fi
                 if [[ "${'$'}1" == "api" ]]; then
                   method="GET"
                   endpoint=""
+                  input_file=""
+                  accept_header=""
                   shift
                   while [[ ${'$'}# -gt 0 ]]; do
                     case "${'$'}1" in
@@ -419,26 +373,121 @@ class LocalCiScriptTest {
                       --hostname)
                         shift 2
                         ;;
+                      -H|--header)
+                        if [[ "${'$'}2" == Accept:* ]]; then
+                          accept_header="${'$'}2"
+                        fi
+                        shift 2
+                        ;;
+                      --input)
+                        input_file="${'$'}2"
+                        shift 2
+                        ;;
                       *)
                         endpoint="${'$'}1"
                         shift
                         ;;
                     esac
                   done
-                  if [[ "${'$'}method" == "DELETE" && "${'$'}endpoint" =~ /releases/assets/([0-9]+)$ ]]; then
-                    del_id="${'$'}{BASH_REMATCH[1]}"
-                    if [[ -n "${'$'}{STUB_GH_ASSETS_STATE_FILE:-}" && -f "${'$'}{STUB_GH_ASSETS_STATE_FILE}" ]]; then
-                      if awk -F'|' -v id="${'$'}del_id" '$2 == id {found=1} END{exit (found?0:1)}' "${'$'}{STUB_GH_ASSETS_STATE_FILE}"; then
-                        awk -F'|' -v id="${'$'}del_id" '$2 != id' "${'$'}{STUB_GH_ASSETS_STATE_FILE}" > "${'$'}{STUB_GH_ASSETS_STATE_FILE}.tmp" || true
-                        mv "${'$'}{STUB_GH_ASSETS_STATE_FILE}.tmp" "${'$'}{STUB_GH_ASSETS_STATE_FILE}"
-                        exit 0
-                      else
-                        echo "HTTP 404: asset id ${'$'}del_id not found" >&2
-                        exit 1
-                      fi
+
+                  active_state_file="$(stub_active_state_file "v1.0.0")"
+
+                  # 1. GET repos/<owner>/<repo>/releases/assets/<asset_id> (ID-bound backup download)
+                  if [[ "${'$'}method" == "GET" && "${'$'}endpoint" =~ /releases/assets/([0-9]+)$ ]]; then
+                    dl_id="${'$'}{BASH_REMATCH[1]}"
+                    matched_line="$(awk -F'|' -v id="${'$'}dl_id" '$2 == id {print; exit}' "${'$'}active_state_file" || true)"
+                    if [[ -z "${'$'}matched_line" ]]; then
+                      echo "HTTP 404: asset id ${'$'}dl_id not found" >&2
+                      exit 1
+                    fi
+                    IFS='|' read -r dl_name _ _ _ _ <<< "${'$'}matched_line"
+                    printf 'OLD_BACKUP_%s_ID_%s\n' "${'$'}dl_name" "${'$'}dl_id"
+                    if [[ -n "${'$'}{STUB_GH_ON_DOWNLOAD_SCRIPT:-}" && -x "${'$'}{STUB_GH_ON_DOWNLOAD_SCRIPT}" ]]; then
+                      "${'$'}{STUB_GH_ON_DOWNLOAD_SCRIPT}" "${'$'}dl_name" "${'$'}dl_id"
                     fi
                     exit 0
                   fi
+
+                  # 2. DELETE repos/<owner>/<repo>/releases/assets/<asset_id>
+                  if [[ "${'$'}method" == "DELETE" && "${'$'}endpoint" =~ /releases/assets/([0-9]+)$ ]]; then
+                    del_id="${'$'}{BASH_REMATCH[1]}"
+                    if [[ -n "${'$'}{STUB_GH_ON_DELETE_SCRIPT:-}" && -x "${'$'}{STUB_GH_ON_DELETE_SCRIPT}" ]]; then
+                      "${'$'}{STUB_GH_ON_DELETE_SCRIPT}" "${'$'}del_id"
+                    fi
+                    if [[ -f "${'$'}active_state_file" ]] && awk -F'|' -v id="${'$'}del_id" '$2 == id {found=1} END{exit (found?0:1)}' "${'$'}active_state_file"; then
+                      awk -F'|' -v id="${'$'}del_id" '$2 != id' "${'$'}active_state_file" > "${'$'}{active_state_file}.tmp" || true
+                      mv "${'$'}{active_state_file}.tmp" "${'$'}active_state_file"
+                      exit 0
+                    else
+                      echo "HTTP 404: asset id ${'$'}del_id not found" >&2
+                      exit 1
+                    fi
+                  fi
+
+                  # 3. POST https://uploads.../repos/.../releases/<rel_id>/assets?name=<name>
+                  if [[ "${'$'}method" == "POST" && "${'$'}endpoint" =~ /releases/([0-9]+)/assets\?name=(.+)$ ]]; then
+                    target_rel_id="${'$'}{BASH_REMATCH[1]}"
+                    raw_asset_name="${'$'}{BASH_REMATCH[2]}"
+                    asset_name="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.unquote(sys.argv[1]))' "${'$'}raw_asset_name")"
+
+                    if [[ -n "${'$'}{STUB_GH_ON_UPLOAD_ATTEMPT_SCRIPT:-}" && -x "${'$'}{STUB_GH_ON_UPLOAD_ATTEMPT_SCRIPT}" ]]; then
+                      "${'$'}{STUB_GH_ON_UPLOAD_ATTEMPT_SCRIPT}" "${'$'}target_rel_id" "${'$'}asset_name" "${'$'}input_file"
+                    fi
+
+                    IFS='|' read -r _ live_rel_db_id <<< "$(stub_current_release_meta)"
+                    if [[ "${'$'}target_rel_id" != "${'$'}live_rel_db_id" ]]; then
+                      echo "HTTP 404: Release ${'$'}target_rel_id not found (current live release is ${'$'}live_rel_db_id)" >&2
+                      exit 1
+                    fi
+
+                    upload_count_file="${ghLog.absolutePath}.post_upload_count"
+                    upload_count=0
+                    if [[ -f "${'$'}upload_count_file" ]]; then
+                      upload_count="$(cat "${'$'}upload_count_file")"
+                    fi
+                    upload_count=$((upload_count + 1))
+                    echo "${'$'}upload_count" > "${'$'}upload_count_file"
+
+                    should_fail=false
+                    if [[ "${'$'}{STUB_GH_FAIL_FIRST_UPLOAD:-false}" == "true" && "${'$'}upload_count" -eq 1 ]]; then
+                      should_fail=true
+                    fi
+                    if [[ "${'$'}{STUB_GH_FAIL_SECOND_UPLOAD:-false}" == "true" && "${'$'}upload_count" -eq 2 ]]; then
+                      should_fail=true
+                    fi
+                    if [[ -n "${'$'}{STUB_GH_FAIL_UPLOAD_NAME_SUFFIX:-}" && "${'$'}asset_name" == *"${'$'}{STUB_GH_FAIL_UPLOAD_NAME_SUFFIX}" ]]; then
+                      suffix_marker="${ghLog.absolutePath}.failed_suffix_once"
+                      if [[ ! -f "${'$'}suffix_marker" ]]; then
+                        touch "${'$'}suffix_marker"
+                        should_fail=true
+                      fi
+                    fi
+
+                    if [[ "${'$'}should_fail" == "true" ]]; then
+                      if [[ -n "${'$'}{STUB_GH_ON_UPLOAD_FAIL_SCRIPT:-}" && -x "${'$'}{STUB_GH_ON_UPLOAD_FAIL_SCRIPT}" ]]; then
+                        "${'$'}{STUB_GH_ON_UPLOAD_FAIL_SCRIPT}" "${'$'}target_rel_id" "${'$'}asset_name" "${'$'}input_file"
+                      fi
+                      echo "Simulated HTTP 500 upload failure for ${'$'}asset_name on release ${'$'}target_rel_id!" >&2
+                      exit 1
+                    fi
+
+                    # Real GitHub POST /releases/<id>/assets refuses overwriting an existing asset with the same name (HTTP 422)
+                    if [[ -f "${'$'}active_state_file" ]] && awk -F'|' -v n="${'$'}asset_name" '$1 == n {found=1} END{exit (found?0:1)}' "${'$'}active_state_file"; then
+                      echo "HTTP 422: Validation Failed (already_exists: ${'$'}asset_name)" >&2
+                      exit 1
+                    fi
+
+                    if [[ -n "${'$'}{STUB_GH_UPLOAD_CAPTURE_DIR:-}" && -n "${'$'}input_file" && -f "${'$'}input_file" ]]; then
+                      mkdir -p "${'$'}{STUB_GH_UPLOAD_CAPTURE_DIR}"
+                      cp -f "${'$'}input_file" "${'$'}{STUB_GH_UPLOAD_CAPTURE_DIR}/${'$'}asset_name"
+                    fi
+
+                    new_id="$(stub_next_asset_id)"
+                    stub_upsert_asset "${'$'}active_state_file" "${'$'}asset_name" "${'$'}input_file" "${'$'}new_id"
+                    printf '{"id":%s,"name":"%s"}\n' "${'$'}new_id" "${'$'}asset_name"
+                    exit 0
+                  fi
+
                   echo "Unexpected gh api call: method=${'$'}method endpoint=${'$'}endpoint" >&2
                   exit 1
                 fi
@@ -523,7 +572,9 @@ class LocalCiScriptTest {
         assertTrue(res.output.contains("v1.0.0"))
         assertFalse("gradlew must NOT run when tag mismatches HEAD", env.gradlewLog.exists())
         val ghCalls = if (env.ghLog.exists()) env.ghLog.readText() else ""
-        assertFalse("gh release upload must NOT run", ghCalls.contains("upload"))
+        assertFalse("gh release upload must NOT run", ghCalls.contains("release upload"))
+        assertFalse("gh api POST upload must NOT run", ghCalls.contains("api -X POST"))
+        assertFalse("gh api DELETE must NOT run", ghCalls.contains("api -X DELETE"))
     }
 
     @Test
@@ -544,7 +595,9 @@ class LocalCiScriptTest {
         assertTrue(res.output.contains("origin") || res.output.contains("远端"))
         assertFalse("gradlew must NOT run when remote tag mismatches HEAD", env.gradlewLog.exists())
         val ghCalls = if (env.ghLog.exists()) env.ghLog.readText() else ""
-        assertFalse("gh release upload must NOT run", ghCalls.contains("upload"))
+        assertFalse("gh release upload must NOT run", ghCalls.contains("release upload"))
+        assertFalse("gh api POST upload must NOT run", ghCalls.contains("api -X POST"))
+        assertFalse("gh api DELETE must NOT run", ghCalls.contains("api -X DELETE"))
     }
 
     @Test
@@ -560,13 +613,15 @@ class LocalCiScriptTest {
         val ghCalls = if (env.ghLog.exists()) env.ghLog.readText() else ""
         assertTrue(
             "Preflight should inspect release via gh release view",
-            ghCalls.contains("release view v1.0.0 --json id,databaseId,tagName,targetCommitish,assets")
+            ghCalls.contains("release view v1.0.0 --json id,databaseId,tagName,targetCommitish,assets,apiUrl,uploadUrl")
         )
-        assertFalse("gh release upload must NOT run without --replace-assets", ghCalls.contains("upload"))
+        assertFalse("gh release upload must NOT run without --replace-assets", ghCalls.contains("release upload"))
+        assertFalse("gh api POST upload must NOT run without --replace-assets", ghCalls.contains("api -X POST"))
+        assertFalse("gh api DELETE must NOT run without --replace-assets", ghCalls.contains("api -X DELETE"))
     }
 
     @Test
-    fun `release succeeds on detached HEAD at matching tag with explicit replace-assets and passes clobber`() {
+    fun `release succeeds on detached HEAD at matching tag with explicit replace-assets using strictly ID-bound APIs`() {
         val env = createIsolatedRepo()
         git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
         git(env.repoDir, "push", "origin", "v1.0.0")
@@ -590,7 +645,11 @@ class LocalCiScriptTest {
         assertTrue("gradlew should have built APK", env.gradlewLog.exists())
         assertTrue(env.gradlewLog.readText().contains("assembleRelease"))
         val ghCalls = env.ghLog.readText()
-        assertTrue("Expected gh release upload with --clobber:\n$ghCalls", ghCalls.contains("release upload v1.0.0") && ghCalls.contains("--clobber"))
+        assertFalse("replace-assets must NEVER call tag-based gh release upload --clobber:\n$ghCalls", ghCalls.contains("release upload"))
+        assertFalse("replace-assets must NEVER call tag-based gh release download:\n$ghCalls", ghCalls.contains("release download"))
+        assertTrue("Expected ID-bound backup download of asset 101:\n$ghCalls", ghCalls.contains("repos/test/stream/releases/assets/101"))
+        assertTrue("Expected ID-bound delete of pre-existing asset 101:\n$ghCalls", ghCalls.contains("api -X DELETE --hostname github.com repos/test/stream/releases/assets/101"))
+        assertTrue("Expected ID-bound POST upload directly to Release 100:\n$ghCalls", ghCalls.contains("https://uploads.github.com/repos/test/stream/releases/100/assets?name=PureStream-v1.0.0-universal-release.apk"))
     }
 
     @Test
@@ -695,8 +754,9 @@ class LocalCiScriptTest {
         assertNotEquals("Expected TOCTOU tag drift during build to abort release", 0, res.exitCode)
         assertTrue("gradlew should have executed before TOCTOU check caught drift", env.gradlewLog.exists())
         val ghCalls = if (env.ghLog.exists()) env.ghLog.readText() else ""
-        assertFalse("gh release upload must NOT run after remote tag drifted during build:\n$ghCalls", ghCalls.contains("release upload"))
-        assertFalse("gh release download must NOT run after remote tag drifted during build:\n$ghCalls", ghCalls.contains("release download"))
+        assertFalse("gh api DELETE must NOT run after remote tag drifted during build:\n$ghCalls", ghCalls.contains("api -X DELETE"))
+        assertFalse("gh api POST upload must NOT run after remote tag drifted during build:\n$ghCalls", ghCalls.contains("api -X POST"))
+        assertFalse("asset backup download must NOT run after remote tag drifted during build:\n$ghCalls", ghCalls.contains("releases/assets/"))
     }
 
     private fun createGitOriginTransportShim(env: IsolatedRepoEnv): File {
@@ -776,7 +836,7 @@ class LocalCiScriptTest {
     }
 
     @Test
-    fun `release replace-assets backs up existing assets before clobber and auto-restores them when upload fails`() {
+    fun `release replace-assets backs up existing assets by ID before delete and auto-restores them to verified Release ID on upload failure`() {
         val env = createIsolatedRepo()
         git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
         git(env.repoDir, "push", "origin", "v1.0.0")
@@ -790,38 +850,43 @@ class LocalCiScriptTest {
             "--replace-assets",
             extraEnv = mapOf("STUB_GH_FAIL_FIRST_UPLOAD" to "true")
         )
-        assertNotEquals("Expected release to exit non-zero when clobber upload fails", 0, res.exitCode)
+        assertNotEquals("Expected release to exit non-zero when ID-bound upload fails", 0, res.exitCode)
 
         val ghLines = env.ghLog.readLines().filter { it.isNotBlank() }
         val apkBackupIdx = ghLines.indexOfFirst {
-            it.contains("release download v1.0.0") && it.contains("PureStream-v1.0.0-universal-release.apk") && !it.contains(".sha256")
+            it.contains("api --hostname github.com -H Accept: application/octet-stream repos/test/stream/releases/assets/101")
         }
         val shaBackupIdx = ghLines.indexOfFirst {
-            it.contains("release download v1.0.0") && it.contains("PureStream-v1.0.0-universal-release.apk.sha256")
+            it.contains("api --hostname github.com -H Accept: application/octet-stream repos/test/stream/releases/assets/102")
         }
         val failedUploadIdx = ghLines.indexOfFirst {
-            it.contains("release upload v1.0.0") &&
+            it.contains("api -X POST") &&
                 it.contains("purestream-release-v1.0.0.") &&
-                !it.contains("/dist/.release-backup/")
+                it.contains("/releases/100/assets?name=PureStream-v1.0.0-universal-release.apk")
         }
-        val recoveryUploadIdx = ghLines.indexOfFirst {
-            it.contains("release upload v1.0.0") && it.contains("/dist/.release-backup/")
+        val apkRecoveryIdx = ghLines.indexOfFirst {
+            it.contains("api -X POST") &&
+                it.contains("/dist/.release-backup/") &&
+                it.contains("/releases/100/assets?name=PureStream-v1.0.0-universal-release.apk") &&
+                !it.contains(".sha256")
+        }
+        val shaRecoveryIdx = ghLines.indexOfFirst {
+            it.contains("api -X POST") &&
+                it.contains("/dist/.release-backup/") &&
+                it.contains("/releases/100/assets?name=PureStream-v1.0.0-universal-release.apk.sha256")
         }
 
-        assertTrue("Expected APK backup download before clobber:\n${ghLines.joinToString("\n")}", apkBackupIdx >= 0)
-        assertTrue("Expected SHA256 backup download before clobber:\n${ghLines.joinToString("\n")}", shaBackupIdx >= 0)
-        assertTrue("Expected initial clobber upload attempt from private staging dir:\n${ghLines.joinToString("\n")}", failedUploadIdx > apkBackupIdx && failedUploadIdx > shaBackupIdx)
+        assertTrue("Expected ID-bound APK backup download before delete:\n${ghLines.joinToString("\n")}", apkBackupIdx >= 0)
+        assertTrue("Expected ID-bound SHA256 backup download before delete:\n${ghLines.joinToString("\n")}", shaBackupIdx >= 0)
+        assertTrue("Expected initial ID-bound POST upload from private staging dir:\n${ghLines.joinToString("\n")}", failedUploadIdx > apkBackupIdx && failedUploadIdx > shaBackupIdx)
         assertFalse(
-            "Initial clobber upload must NOT read from shared mutable dist/ path:\n${ghLines[failedUploadIdx]}",
+            "Initial upload must NOT read from shared mutable dist/ path:\n${ghLines[failedUploadIdx]}",
             ghLines[failedUploadIdx].contains("/dist/PureStream-v1.0.0-universal-release.apk")
         )
-        assertTrue("Expected automatic recovery re-upload with backed-up assets:\n${ghLines.joinToString("\n")}", recoveryUploadIdx > failedUploadIdx)
-        assertTrue(
-            "Recovery upload must restore both APK and SHA256 backup files:\n${ghLines[recoveryUploadIdx]}",
-            ghLines[recoveryUploadIdx].contains("PureStream-v1.0.0-universal-release.apk") &&
-                ghLines[recoveryUploadIdx].contains("PureStream-v1.0.0-universal-release.apk.sha256")
-        )
-        assertTrue("Failure output should print manual recovery command", res.output.contains("gh release upload v1.0.0"))
+        assertTrue("Expected automatic ID-bound recovery POST for APK:\n${ghLines.joinToString("\n")}", apkRecoveryIdx > failedUploadIdx)
+        assertTrue("Expected automatic ID-bound recovery POST for SHA256:\n${ghLines.joinToString("\n")}", shaRecoveryIdx > failedUploadIdx)
+        assertFalse("Must NEVER invoke tag-based gh release upload --clobber:\n${ghLines.joinToString("\n")}", ghLines.any { it.contains("release upload") })
+        assertTrue("Failure output should print manual ID-bound recovery command", res.output.contains("gh api -X POST"))
         assertTrue("Backup directory should be preserved on upload failure", File(env.repoDir, "dist/.release-backup").exists())
     }
 
@@ -936,10 +1001,14 @@ class LocalCiScriptTest {
         )
         assertNotEquals("Expected post-backup tag move to abort release before upload", 0, res.exitCode)
         val ghCalls = env.ghLog.readText()
-        assertTrue("Expected backup download to have executed:\n$ghCalls", ghCalls.contains("release download v1.0.0"))
+        assertTrue("Expected ID-bound backup download to have executed:\n$ghCalls", ghCalls.contains("releases/assets/101"))
         assertFalse(
-            "gh release upload must NOT run after remote tag moved during backup download:\n$ghCalls",
-            ghCalls.contains("release upload")
+            "gh api DELETE must NOT run after remote tag moved during backup download:\n$ghCalls",
+            ghCalls.contains("api -X DELETE")
+        )
+        assertFalse(
+            "gh api POST upload must NOT run after remote tag moved during backup download:\n$ghCalls",
+            ghCalls.contains("api -X POST")
         )
     }
 
@@ -1008,14 +1077,16 @@ class LocalCiScriptTest {
     }
 
     @Test
-    fun `release replace-assets rollback restores original APK and deletes newly-added sha256 when partial upload fails`() {
+    fun `release replace-assets rollback deletes our created APK by ID 501 and restores backed-up APK to verified Release ID when sha256 upload fails`() {
+        // Exact Codex Round 5 Finding #4 Repro 3:
+        // Existing release 201 has ONLY .apk (assetId=101); our new .apk POST succeeds returning ID=501,
+        // then .sha256 POST fails -> rollback deletes ONLY 501 by ID and restores backed-up .apk strictly to Release 201!
         val env = createIsolatedRepo()
         git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
         git(env.repoDir, "push", "origin", "v1.0.0")
 
-        // Existing release originally has ONLY .apk (NO .sha256!)
-        val assetsStateFile = File(env.repoDir.parentFile, "release_assets_state.txt").apply {
-            writeText("PureStream-v1.0.0-universal-release.apk\n")
+        val assetsStateFile = File(env.repoDir.parentFile, "release_assets_state_r5_repro3.txt").apply {
+            writeText("PureStream-v1.0.0-universal-release.apk|101|1001|2026-12-22T00:00:00Z|\n")
         }
 
         val res = runLocalCiRelease(
@@ -1026,46 +1097,55 @@ class LocalCiScriptTest {
             "--allow-debug-sign",
             "--replace-assets",
             extraEnv = mapOf(
+                "STUB_GH_RELEASE_ID" to "REL_201",
+                "STUB_GH_RELEASE_DB_ID" to "201",
                 "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
-                "STUB_GH_FAIL_APK_AFTER_SHA" to "true"
+                "STUB_GH_FAIL_SECOND_UPLOAD" to "true"
             )
         )
         assertNotEquals("Expected partial upload failure to exit non-zero", 0, res.exitCode)
 
         val ghLines = env.ghLog.readLines().filter { it.isNotBlank() }
-        // 1. Only existing .apk was backed up (not missing .sha256)
+        // 1. Only existing .apk (ID 101) was backed up via ID-bound API (not missing .sha256)
         assertTrue(
-            "Expected backup download of existing .apk:\n${ghLines.joinToString("\n")}",
-            ghLines.any { it.contains("release download v1.0.0") && it.contains("--pattern PureStream-v1.0.0-universal-release.apk ") }
+            "Expected ID-bound backup download of existing .apk (101):\n${ghLines.joinToString("\n")}",
+            ghLines.any { it.contains("Accept: application/octet-stream repos/test/stream/releases/assets/101") }
         )
         assertFalse(
             "Must NOT attempt to back up absent .sha256:\n${ghLines.joinToString("\n")}",
-            ghLines.any { it.contains("release download v1.0.0") && it.contains(".sha256") }
+            ghLines.any { it.contains("releases/assets/102") }
         )
-        // 2. Rollback re-uploaded original backed-up .apk with --clobber
+        // 2. Rollback deleted ONLY our newly created .apk (ID 501) by exact ID
         assertTrue(
-            "Expected rollback upload of backed-up .apk:\n${ghLines.joinToString("\n")}",
+            "Expected rollback to DELETE our exact created asset ID 501:\n${ghLines.joinToString("\n")}",
+            ghLines.any { it.contains("api -X DELETE --hostname github.com repos/test/stream/releases/assets/501") }
+        )
+        // 3. Rollback restored backed-up .apk strictly to Release 201 (NEVER gh release upload --clobber)
+        assertTrue(
+            "Expected ID-bound restore POST to releases/201/assets:\n${ghLines.joinToString("\n")}",
             ghLines.any {
-                it.contains("release upload v1.0.0") &&
+                it.contains("api -X POST") &&
                     it.contains("/dist/.release-backup/") &&
-                    it.contains("PureStream-v1.0.0-universal-release.apk") &&
-                    it.contains("--clobber")
+                    it.contains("/releases/201/assets?name=PureStream-v1.0.0-universal-release.apk")
             }
         )
-        // 3. Rollback deleted the newly-added orphaned .sha256 via gh release delete-asset
+        assertFalse("Must NEVER call tag-based gh release upload:\n${ghLines.joinToString("\n")}", ghLines.any { it.contains("release upload") })
+        assertFalse("Must NEVER call filename-based gh release delete-asset:\n${ghLines.joinToString("\n")}", ghLines.any { it.contains("delete-asset") })
+        // 4. Final live asset set contains ONLY the restored .apk with exact backed-up digest!
+        val finalLines = assetsStateFile.readLines().filter { it.isNotBlank() }
+        assertEquals(listOf("PureStream-v1.0.0-universal-release.apk"), finalLines.map { it.substringBefore('|') })
+        val expectedBackupBytes = "OLD_BACKUP_PureStream-v1.0.0-universal-release.apk_ID_101\n".toByteArray(Charsets.UTF_8)
+        val expectedBackupSha = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(expectedBackupBytes)
+            .joinToString("") { "%02x".format(it) }
         assertTrue(
-            "Expected rollback to invoke gh release delete-asset for newly-added .sha256:\n${ghLines.joinToString("\n")}",
-            ghLines.any {
-                it.contains("release delete-asset v1.0.0 PureStream-v1.0.0-universal-release.apk.sha256 -y")
-            }
+            "Restored asset digest must equal exact backed-up bytes SHA-256 ($expectedBackupSha): ${finalLines.single()}",
+            finalLines.single().endsWith("|$expectedBackupSha")
         )
-        // 4. Final live asset set on the release matches exact pre-release state (ONLY .apk, zero orphaned .sha256!)
-        val finalAssets = assetsStateFile.readLines().filter { it.isNotBlank() }.map { it.substringBefore('|') }
-        assertEquals(listOf("PureStream-v1.0.0-universal-release.apk"), finalAssets)
     }
 
     @Test
-    fun `release aborts before gh release upload when asset ID changes with same filename during backup download`() {
+    fun `release aborts before gh api delete or upload when asset ID changes with same filename during backup download`() {
         val env = createIsolatedRepo()
         git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
         git(env.repoDir, "push", "origin", "v1.0.0")
@@ -1073,23 +1153,25 @@ class LocalCiScriptTest {
         val assetsStateFile = File(env.repoDir.parentFile, "asset_id_drift_state.txt").apply {
             writeText(
                 """
-                PureStream-v1.0.0-universal-release.apk|101|1001|2026-12-22T00:00:00Z|aaaa
-                PureStream-v1.0.0-universal-release.apk.sha256|102|1002|2026-12-22T00:00:00Z|bbbb
+                PureStream-v1.0.0-universal-release.apk|101|1001|2026-12-22T00:00:00Z|
+                PureStream-v1.0.0-universal-release.apk.sha256|102|1002|2026-12-22T00:00:00Z|
                 """.trimIndent() + "\n"
             )
         }
 
-        // Exact Codex Repro 1: During backup download, another publisher replaces PureStream-v1.0.0-universal-release.apk
+        // During backup download of asset 101, another publisher replaces PureStream-v1.0.0-universal-release.apk
         // (asset ID changes 101 -> 202 while keeping the exact same filename!)
         val replaceAssetIdHook = File(env.binDir, "replace_asset_id_on_download.sh").apply {
             writeText(
                 """
                 #!/usr/bin/env bash
                 set -euo pipefail
-                cat > "${assetsStateFile.absolutePath}" <<'EOF'
-                PureStream-v1.0.0-universal-release.apk|202|1001|2026-12-22T00:01:00Z|cccc
-                PureStream-v1.0.0-universal-release.apk.sha256|102|1002|2026-12-22T00:00:00Z|bbbb
+                if [[ "${'$'}2" == "101" ]]; then
+                  cat > "${assetsStateFile.absolutePath}" <<'EOF'
+                PureStream-v1.0.0-universal-release.apk|202|1001|2026-12-22T00:01:00Z|
+                PureStream-v1.0.0-universal-release.apk.sha256|102|1002|2026-12-22T00:00:00Z|
                 EOF
+                fi
                 """.trimIndent()
             )
             setExecutable(true)
@@ -1110,10 +1192,14 @@ class LocalCiScriptTest {
         assertNotEquals("Expected asset ID drift (101 -> 202) during backup to abort release", 0, res.exitCode)
         assertTrue("Output should report asset drift:\n${res.output}", res.output.contains("漂移"))
         val ghCalls = env.ghLog.readText()
-        assertTrue("Expected backup download to have run:\n$ghCalls", ghCalls.contains("release download v1.0.0"))
+        assertTrue("Expected ID-bound backup download to have run:\n$ghCalls", ghCalls.contains("releases/assets/101"))
         assertFalse(
-            "gh release upload MUST NOT execute after asset ID drifted during backup:\n$ghCalls",
-            ghCalls.contains("release upload")
+            "gh api DELETE MUST NOT execute after asset ID drifted during backup:\n$ghCalls",
+            ghCalls.contains("api -X DELETE")
+        )
+        assertFalse(
+            "gh api POST MUST NOT execute after asset ID drifted during backup:\n$ghCalls",
+            ghCalls.contains("api -X POST")
         )
     }
 
@@ -1203,91 +1289,31 @@ class LocalCiScriptTest {
     }
 
     @Test
-    fun `release replace-assets rollback skips untouched assets and refuses to clobber a drifted release ID`() {
-        // Subcase 1: Pre-existing .apk stays untouched at ID 101 while .sha256 is replaced with our staged .sha256 ->
-        // rollback restores ONLY .sha256 and never unnecessarily clobbers untouched .apk!
+    fun `release replace-assets binds strictly to Release 201 and never touches concurrent Release 202 on upload or rollback`() {
+        // Exact Codex Round 5 Finding #4 Repro 1A:
+        // Concurrent publisher replaces Release 201 with Release 202 right BEFORE our first upload POST!
+        // Script targets strictly /releases/201/assets (gets 404), NEVER calls gh release upload v1.0.0 --clobber,
+        // and NEVER overwrites Release 202!
         run {
             val env = createIsolatedRepo()
             git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
             git(env.repoDir, "push", "origin", "v1.0.0")
 
-            val assetsStateFile = File(env.repoDir.parentFile, "partial_untouched_assets.txt").apply {
-                writeText(
-                    """
-                    PureStream-v1.0.0-universal-release.apk|101|1001|2026-12-22T00:00:00Z|aaaa
-                    PureStream-v1.0.0-universal-release.apk.sha256|102|1002|2026-12-22T00:00:00Z|bbbb
-                    """.trimIndent() + "\n"
-                )
+            val metaFile = File(env.repoDir.parentFile, "r5_repro1a_meta.txt").apply {
+                writeText("REL_201|201\n")
             }
-            val replaceOnlyShaHook = File(env.binDir, "replace_only_sha_on_fail.sh").apply {
+            val assetsStateFile = File(env.repoDir.parentFile, "r5_repro1a_assets.txt").apply {
+                writeText("PureStream-v1.0.0-universal-release.apk|101|1001|2026-12-22T00:00:00Z|\n")
+            }
+            val swapTo202BeforeUploadHook = File(env.binDir, "swap_201_to_202_before_upload.sh").apply {
                 writeText(
                     """
                     #!/usr/bin/env bash
                     set -euo pipefail
-                    for f in "$@"; do
-                      bn="$(basename "${'$'}f")"
-                      if [[ "${'$'}bn" == *.sha256 ]]; then
-                        fsize="$(wc -c < "${'$'}f" | tr -d ' ')"
-                        if command -v sha256sum >/dev/null 2>&1; then
-                          fsha="$(sha256sum "${'$'}f" | awk '{print tolower($1)}')"
-                        else
-                          fsha="$(shasum -a 256 "${'$'}f" | awk '{print tolower($1)}')"
-                        fi
-                        cat > "${assetsStateFile.absolutePath}" <<EOF
-                    PureStream-v1.0.0-universal-release.apk|101|1001|2026-12-22T00:00:00Z|aaaa
-                    ${'$'}bn|502|${'$'}fsize|2026-12-22T00:05:00Z|${'$'}fsha
+                    printf 'REL_202|202\n' > "${metaFile.absolutePath}"
+                    cat > "${assetsStateFile.absolutePath}" <<'EOF'
+                    PureStream-v1.0.0-universal-release.apk|2021|7777|2026-12-22T00:05:00Z|
                     EOF
-                      fi
-                    done
-                    """.trimIndent()
-                )
-                setExecutable(true)
-            }
-
-            val res = runLocalCiRelease(
-                env,
-                ghReleaseState = "exists",
-                "v1.0.0",
-                "--skip-tests",
-                "--allow-debug-sign",
-                "--replace-assets",
-                extraEnv = mapOf(
-                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
-                    "STUB_GH_FAIL_FIRST_UPLOAD" to "true",
-                    "STUB_GH_ON_UPLOAD_FAIL_SCRIPT" to replaceOnlyShaHook.absolutePath
-                )
-            )
-            assertNotEquals(0, res.exitCode)
-            val recoveryUploads = env.ghLog.readLines().filter {
-                it.contains("release upload v1.0.0") && it.contains("/dist/.release-backup/")
-            }
-            assertEquals("Expected one scoped rollback upload:\n${env.ghLog.readText()}", 1, recoveryUploads.size)
-            assertTrue(
-                "Scoped rollback must restore modified .sha256:\n${recoveryUploads.single()}",
-                recoveryUploads.single().contains("PureStream-v1.0.0-universal-release.apk.sha256")
-            )
-            assertFalse(
-                "Scoped rollback must NOT clobber untouched .apk:\n${recoveryUploads.single()}",
-                recoveryUploads.single().contains("PureStream-v1.0.0-universal-release.apk ")
-            )
-        }
-
-        // Subcase 2: During failed upload, Release ID changes (REL_100 -> REL_999) ->
-        // rollback MUST refuse to clobber the different Release object and report manual recovery!
-        run {
-            val env = createIsolatedRepo()
-            git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
-            git(env.repoDir, "push", "origin", "v1.0.0")
-
-            val metaFile = File(env.repoDir.parentFile, "release_meta.txt").apply {
-                writeText("REL_100|100\n")
-            }
-            val swapReleaseIdHook = File(env.binDir, "swap_release_id_on_fail.sh").apply {
-                writeText(
-                    """
-                    #!/usr/bin/env bash
-                    set -euo pipefail
-                    printf 'REL_999|999\n' > "${metaFile.absolutePath}"
                     """.trimIndent()
                 )
                 setExecutable(true)
@@ -1302,44 +1328,264 @@ class LocalCiScriptTest {
                 "--replace-assets",
                 extraEnv = mapOf(
                     "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
-                    "STUB_GH_FAIL_FIRST_UPLOAD" to "true",
-                    "STUB_GH_ON_UPLOAD_FAIL_SCRIPT" to swapReleaseIdHook.absolutePath
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_ON_UPLOAD_ATTEMPT_SCRIPT" to swapTo202BeforeUploadHook.absolutePath
                 )
             )
             assertNotEquals(0, res.exitCode)
-            assertTrue("Expected warning about Release identity change:\n${res.output}", res.output.contains("REL_999"))
-            val recoveryUploads = env.ghLog.readLines().filter {
-                it.contains("release upload v1.0.0") && it.contains("/dist/.release-backup/")
-            }
-            assertTrue(
-                "Rollback MUST NOT overwrite a different Release object:\n${env.ghLog.readText()}",
-                recoveryUploads.isEmpty()
-            )
+            val ghCalls = env.ghLog.readText()
+            assertFalse("Must NEVER invoke tag-based gh release upload --clobber:\n$ghCalls", ghCalls.contains("release upload"))
+            assertFalse("Must NEVER target Release 202:\n$ghCalls", ghCalls.contains("/releases/202/assets"))
+            assertTrue("Upload attempt must strictly target verified Release 201:\n$ghCalls", ghCalls.contains("/releases/201/assets"))
+            assertTrue("Output must report Release identity change (201 -> 202):\n${res.output}", res.output.contains("REL_202"))
+            // Release 202's asset 2021 remains 100% intact!
+            assertTrue(assetsStateFile.readText().contains("PureStream-v1.0.0-universal-release.apk|2021|"))
+            assertTrue("Backup directory must be preserved on disk", File(env.repoDir, "dist/.release-backup").exists())
         }
 
-        // Subcase 3: During failed upload, another publisher concurrently replaces .apk with a third-party file
-        // (different size & digest on the same Release ID) -> rollback MUST refuse to clobber the third-party .apk!
+        // Exact Codex Round 5 Finding #4 Repro 1B:
+        // Concurrent publisher replaces Release 201 with Release 202 right BEFORE rollback restores backup!
+        // Rollback detects 201 -> 202, refuses to restore onto Release 202, preserves backups, exits 1!
         run {
             val env = createIsolatedRepo()
             git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
             git(env.repoDir, "push", "origin", "v1.0.0")
 
-            val assetsStateFile = File(env.repoDir.parentFile, "third_party_replace_assets.txt").apply {
+            val metaFile = File(env.repoDir.parentFile, "r5_repro1b_meta.txt").apply {
+                writeText("REL_201|201\n")
+            }
+            val assetsStateFile = File(env.repoDir.parentFile, "r5_repro1b_assets.txt").apply {
+                writeText("PureStream-v1.0.0-universal-release.apk|101|1001|2026-12-22T00:00:00Z|\n")
+            }
+            val swapTo202OnSecondFailHook = File(env.binDir, "swap_201_to_202_on_sha_fail.sh").apply {
                 writeText(
                     """
-                    PureStream-v1.0.0-universal-release.apk|101|1001|2026-12-22T00:00:00Z|aaaa
-                    PureStream-v1.0.0-universal-release.apk.sha256|102|1002|2026-12-22T00:00:00Z|bbbb
+                    #!/usr/bin/env bash
+                    set -euo pipefail
+                    printf 'REL_202|202\n' > "${metaFile.absolutePath}"
+                    cat > "${assetsStateFile.absolutePath}" <<'EOF'
+                    PureStream-v1.0.0-universal-release.apk|2022|8888|2026-12-22T00:06:00Z|
+                    EOF
+                    """.trimIndent()
+                )
+                setExecutable(true)
+            }
+
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "exists",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                "--replace-assets",
+                extraEnv = mapOf(
+                    "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_FAIL_SECOND_UPLOAD" to "true",
+                    "STUB_GH_ON_UPLOAD_FAIL_SCRIPT" to swapTo202OnSecondFailHook.absolutePath
+                )
+            )
+            assertNotEquals(0, res.exitCode)
+            val ghCalls = env.ghLog.readText()
+            assertFalse("Rollback must NEVER invoke gh release upload --clobber:\n$ghCalls", ghCalls.contains("release upload"))
+            assertFalse("Rollback must NEVER target Release 202:\n$ghCalls", ghCalls.contains("/releases/202/assets"))
+            assertFalse("Rollback must NOT upload backup after Release 201 -> 202 swap:\n$ghCalls", ghCalls.contains("/dist/.release-backup/"))
+            assertTrue("Release 202 asset 2022 must remain completely untouched", assetsStateFile.readText().contains("|2022|"))
+            assertTrue("Backup directory must be preserved on disk", File(env.repoDir, "dist/.release-backup").exists())
+        }
+    }
+
+    @Test
+    fun `release replace-assets rollback never deletes concurrent publisher identical-bytes sha256 asset 999 by digest or filename`() {
+        // Exact Codex Round 5 Finding #4 Repro 2:
+        // Existing Release 201 has ONLY .apk (101). Our .apk upload succeeds (CREATED_APK_ASSET_DB_ID=501),
+        // then our .sha256 upload FAILS (so CREATED_SHA_ASSET_DB_ID is empty!), while a concurrent publisher
+        // uploads an IDENTICAL-BYTES .sha256 with asset ID 999 (matching exact sha256 digest!).
+        // Rollback MUST delete ONLY 501, restore backed-up .apk to Release 201, and NEVER delete ID 999!
+        val env = createIsolatedRepo()
+        git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
+        git(env.repoDir, "push", "origin", "v1.0.0")
+        git(env.repoDir, "remote", "set-url", "origin", "https://github.com/Kasugano-bot/stream.git")
+
+        val assetsStateFile = File(env.repoDir.parentFile, "r5_repro2_identical_sha_999.txt").apply {
+            writeText("PureStream-v1.0.0-universal-release.apk|101|1001|2026-12-22T00:00:00Z|\n")
+        }
+        val concurrentPublisherSha999Hook = File(env.binDir, "concurrent_identical_sha_999.sh").apply {
+            writeText(
+                """
+                #!/usr/bin/env bash
+                set -euo pipefail
+                # args: <target_rel_id> <asset_name> <input_file>
+                asset_name="${'$'}2"
+                input_file="${'$'}3"
+                fsize="$(wc -c < "${'$'}input_file" | tr -d ' ')"
+                if command -v sha256sum >/dev/null 2>&1; then
+                  fsha="$(sha256sum "${'$'}input_file" | awk '{print tolower($1)}')"
+                else
+                  fsha="$(shasum -a 256 "${'$'}input_file" | awk '{print tolower($1)}')"
+                fi
+                printf '%s|999|%s|2026-12-22T00:07:00Z|%s\n' "${'$'}asset_name" "${'$'}fsize" "${'$'}fsha" >> "${assetsStateFile.absolutePath}"
+                """.trimIndent()
+            )
+            setExecutable(true)
+        }
+
+        val gitShimDir = createGitOriginTransportShim(env)
+        val currentPath = System.getenv("PATH").orEmpty()
+        val res = runLocalCiRelease(
+            env,
+            ghReleaseState = "exists",
+            "v1.0.0",
+            "--skip-tests",
+            "--allow-debug-sign",
+            "--replace-assets",
+            extraEnv = mapOf(
+                "PATH" to "${gitShimDir.absolutePath}:${env.binDir.absolutePath}:$currentPath",
+                "STUB_GH_RELEASE_ID" to "REL_201",
+                "STUB_GH_RELEASE_DB_ID" to "201",
+                "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                "STUB_GH_FAIL_SECOND_UPLOAD" to "true",
+                "STUB_GH_ON_UPLOAD_FAIL_SCRIPT" to concurrentPublisherSha999Hook.absolutePath
+            )
+        )
+        assertNotEquals(0, res.exitCode)
+        val ghLines = env.ghLog.readLines().filter { it.isNotBlank() }
+
+        // 1. Deleted ONLY our own created APK (ID 501)
+        assertTrue(
+            "Expected rollback to delete our own created APK ID 501:\n${ghLines.joinToString("\n")}",
+            ghLines.any { it.contains("api -X DELETE --hostname github.com repos/Kasugano-bot/stream/releases/assets/501") }
+        )
+        // 2. NEVER deleted concurrent publisher's identical-bytes .sha256 (ID 999) by ID, digest, or filename!
+        assertFalse(
+            "Rollback MUST NOT delete concurrent publisher's identical-bytes asset 999:\n${ghLines.joinToString("\n")}",
+            ghLines.any { it.contains("releases/assets/999") }
+        )
+        assertFalse(
+            "Rollback MUST NEVER use gh release delete-asset fallback:\n${ghLines.joinToString("\n")}",
+            ghLines.any { it.contains("delete-asset") }
+        )
+        // 3. Restored our backed-up .apk strictly to Release 201
+        assertTrue(
+            "Expected ID-bound restore of backed-up .apk to Release 201:\n${ghLines.joinToString("\n")}",
+            ghLines.any {
+                it.contains("api -X POST --hostname github.com") &&
+                    it.contains("/dist/.release-backup/") &&
+                    it.contains("https://uploads.github.com/repos/Kasugano-bot/stream/releases/201/assets?name=PureStream-v1.0.0-universal-release.apk")
+            }
+        )
+        // 4. Concurrent publisher's asset 999 is STILL intact on Release 201 and backups remain preserved!
+        val finalState = assetsStateFile.readText()
+        assertTrue("Concurrent publisher's identical-bytes .sha256 (ID 999) must stay intact:\n$finalState", finalState.contains("PureStream-v1.0.0-universal-release.apk.sha256|999|"))
+        assertTrue("Backed-up .apk must be restored:\n$finalState", finalState.contains("PureStream-v1.0.0-universal-release.apk|"))
+        assertTrue("Backup directory must be preserved on disk", File(env.repoDir, "dist/.release-backup").exists())
+    }
+
+    @Test
+    fun `release replace-assets aborts before modifying anything when numeric release or asset databaseId is missing or pre-delete returns 404`() {
+        // Case 1: Missing numeric release databaseId -> abort before any download/delete/upload!
+        run {
+            val env = createIsolatedRepo()
+            git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
+            git(env.repoDir, "push", "origin", "v1.0.0")
+
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "exists",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                "--replace-assets",
+                extraEnv = mapOf("STUB_GH_OMIT_RELEASE_DB_ID" to "true")
+            )
+            assertNotEquals("Expected abort when release databaseId is missing", 0, res.exitCode)
+            val ghCalls = env.ghLog.readText()
+            assertFalse("Must not download/delete/upload without numeric release databaseId:\n$ghCalls", ghCalls.contains("api "))
+        }
+
+        // Case 2: Missing numeric asset databaseId -> abort before any download/delete/upload!
+        run {
+            val env = createIsolatedRepo()
+            git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
+            git(env.repoDir, "push", "origin", "v1.0.0")
+
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "exists",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                "--replace-assets",
+                extraEnv = mapOf("STUB_GH_OMIT_ASSET_DB_ID" to "true")
+            )
+            assertNotEquals("Expected abort when asset databaseId is missing", 0, res.exitCode)
+            val ghCalls = env.ghLog.readText()
+            assertFalse("Must not download/delete/upload without numeric asset databaseId:\n$ghCalls", ghCalls.contains("api "))
+        }
+
+        // Case 3: Concurrent publisher deletes/replaces asset 101 right before our DELETE -> DELETE gets 404 -> STOP immediately before uploading!
+        run {
+            val env = createIsolatedRepo()
+            git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
+            git(env.repoDir, "push", "origin", "v1.0.0")
+
+            val assetsStateFile = File(env.repoDir.parentFile, "r5_pre_delete_404.txt").apply {
+                writeText(
+                    """
+                    PureStream-v1.0.0-universal-release.apk|101|1001|2026-12-22T00:00:00Z|
+                    PureStream-v1.0.0-universal-release.apk.sha256|102|1002|2026-12-22T00:00:00Z|
                     """.trimIndent() + "\n"
                 )
             }
-            val thirdPartyReplaceHook = File(env.binDir, "third_party_replace_on_fail.sh").apply {
+            val swap101BeforeDeleteHook = File(env.binDir, "swap_101_before_delete.sh").apply {
                 writeText(
                     """
                     #!/usr/bin/env bash
                     set -euo pipefail
                     cat > "${assetsStateFile.absolutePath}" <<'EOF'
-                    PureStream-v1.0.0-universal-release.apk|888|99999|2026-12-22T00:06:00Z|deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef
-                    PureStream-v1.0.0-universal-release.apk.sha256|102|1002|2026-12-22T00:00:00Z|bbbb
+                    PureStream-v1.0.0-universal-release.apk|888|7777|2026-12-22T00:05:00Z|
+                    PureStream-v1.0.0-universal-release.apk.sha256|102|1002|2026-12-22T00:00:00Z|
+                    EOF
+                    """.trimIndent()
+                )
+                setExecutable(true)
+            }
+
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "exists",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                "--replace-assets",
+                extraEnv = mapOf(
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_ON_DELETE_SCRIPT" to swap101BeforeDeleteHook.absolutePath
+                )
+            )
+            assertNotEquals("Expected 404 on pre-delete of replaced asset 101 to abort immediately", 0, res.exitCode)
+            val ghCalls = env.ghLog.readText()
+            assertFalse("Must NOT delete asset 102 after asset 101 delete failed:\n$ghCalls", ghCalls.contains("releases/assets/102") && ghCalls.contains("DELETE --hostname github.com repos/test/stream/releases/assets/102"))
+            assertFalse("Must NOT execute any POST upload after pre-delete 404:\n$ghCalls", ghCalls.contains("api -X POST"))
+            assertTrue("Concurrent publisher's asset 888 must remain untouched", assetsStateFile.readText().contains("|888|"))
+        }
+
+        // Case 4: Third-party asset occupies deleted filename before rollback restore -> rollback refuses to overwrite!
+        run {
+            val env = createIsolatedRepo()
+            git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
+            git(env.repoDir, "push", "origin", "v1.0.0")
+
+            val assetsStateFile = File(env.repoDir.parentFile, "r5_third_party_occupies_apk.txt").apply {
+                writeText("PureStream-v1.0.0-universal-release.apk|101|1001|2026-12-22T00:00:00Z|\n")
+            }
+            val thirdPartyOccupiesHook = File(env.binDir, "third_party_occupies_apk.sh").apply {
+                writeText(
+                    """
+                    #!/usr/bin/env bash
+                    set -euo pipefail
+                    cat > "${assetsStateFile.absolutePath}" <<'EOF'
+                    PureStream-v1.0.0-universal-release.apk|777|99999|2026-12-22T00:06:00Z|deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef
                     EOF
                     """.trimIndent()
                 )
@@ -1356,21 +1602,13 @@ class LocalCiScriptTest {
                 extraEnv = mapOf(
                     "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
                     "STUB_GH_FAIL_FIRST_UPLOAD" to "true",
-                    "STUB_GH_ON_UPLOAD_FAIL_SCRIPT" to thirdPartyReplaceHook.absolutePath
+                    "STUB_GH_ON_UPLOAD_FAIL_SCRIPT" to thirdPartyOccupiesHook.absolutePath
                 )
             )
             assertNotEquals(0, res.exitCode)
-            assertTrue(
-                "Expected warning that third-party asset replacement was skipped:\n${res.output}",
-                res.output.contains("其他发布者") || res.output.contains("跳过自动覆盖恢复")
-            )
-            val recoveryUploads = env.ghLog.readLines().filter {
-                it.contains("release upload v1.0.0") && it.contains("/dist/.release-backup/")
-            }
-            assertTrue(
-                "Rollback MUST NOT clobber a third-party publisher's asset:\n${env.ghLog.readText()}",
-                recoveryUploads.isEmpty()
-            )
+            val ghCalls = env.ghLog.readText()
+            assertFalse("Rollback must NOT upload backup over third-party asset 777:\n$ghCalls", ghCalls.contains("/dist/.release-backup/"))
+            assertTrue("Third-party asset 777 must stay completely intact", assetsStateFile.readText().contains("|777|"))
         }
     }
 
@@ -1489,161 +1727,22 @@ class LocalCiScriptTest {
     }
 
     @Test
-    fun `release replace-assets rollback refuses size-only match without digest and preserves backups`() {
-        // Exact Codex Round 4 Finding #4 Repro 3A:
-        // Pre-existing .apk replaced with an EQUAL-LENGTH file WITHOUT digest -> must NOT clobber!
-        run {
-            val env = createIsolatedRepo()
-            git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
-            git(env.repoDir, "push", "origin", "v1.0.0")
-
-            val assetsStateFile = File(env.repoDir.parentFile, "no_digest_equal_len_apk.txt").apply {
-                writeText(
-                    """
-                    PureStream-v1.0.0-universal-release.apk|101|1001|2026-12-22T00:00:00Z|
-                    PureStream-v1.0.0-universal-release.apk.sha256|102|1002|2026-12-22T00:00:00Z|
-                    """.trimIndent() + "\n"
-                )
-            }
-            val equalLenNoDigestHook = File(env.binDir, "equal_len_no_digest_apk.sh").apply {
-                writeText(
-                    """
-                    #!/usr/bin/env bash
-                    set -euo pipefail
-                    for f in "$@"; do
-                      bn="$(basename "${'$'}f")"
-                      if [[ "${'$'}bn" == *.apk ]]; then
-                        fsize="$(wc -c < "${'$'}f" | tr -d ' ')"
-                        cat > "${assetsStateFile.absolutePath}" <<EOF
-                    ${'$'}bn|777|${'$'}fsize|2026-12-22T00:08:00Z|
-                    PureStream-v1.0.0-universal-release.apk.sha256|102|1002|2026-12-22T00:00:00Z|
-                    EOF
-                      fi
-                    done
-                    """.trimIndent()
-                )
-                setExecutable(true)
-            }
-
-            val res = runLocalCiRelease(
-                env,
-                ghReleaseState = "exists",
-                "v1.0.0",
-                "--skip-tests",
-                "--allow-debug-sign",
-                "--replace-assets",
-                extraEnv = mapOf(
-                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
-                    "STUB_GH_FAIL_FIRST_UPLOAD" to "true",
-                    "STUB_GH_ON_UPLOAD_FAIL_SCRIPT" to equalLenNoDigestHook.absolutePath
-                )
-            )
-            assertNotEquals(0, res.exitCode)
-            assertTrue(
-                "Expected refusal of size-only match with manual recovery guidance:\n${res.output}",
-                res.output.contains("digest") && res.output.contains("手动恢复")
-            )
-            val recoveryUploads = env.ghLog.readLines().filter {
-                it.contains("release upload v1.0.0") && it.contains("/dist/.release-backup/")
-            }
-            assertTrue(
-                "Rollback MUST NOT overwrite equal-length asset lacking digest:\n${env.ghLog.readText()}",
-                recoveryUploads.isEmpty()
-            )
-            assertTrue("Backup directory must remain intact", File(env.repoDir, "dist/.release-backup").exists())
-        }
-
-        // Exact Codex Round 4 Finding #4 Repro 3B:
-        // Newly-added .sha256 has EQUAL byte length to staged .sha256 but NO digest -> must NOT delete!
-        run {
-            val env = createIsolatedRepo()
-            git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
-            git(env.repoDir, "push", "origin", "v1.0.0")
-
-            val assetsStateFile = File(env.repoDir.parentFile, "no_digest_equal_len_new_sha.txt").apply {
-                writeText("PureStream-v1.0.0-universal-release.apk|101|1001|2026-12-22T00:00:00Z|\n")
-            }
-            val equalLenNewShaHook = File(env.binDir, "equal_len_no_digest_new_sha.sh").apply {
-                writeText(
-                    """
-                    #!/usr/bin/env bash
-                    set -euo pipefail
-                    for f in "$@"; do
-                      bn="$(basename "${'$'}f")"
-                      if [[ "${'$'}bn" == *.sha256 ]]; then
-                        fsize="$(wc -c < "${'$'}f" | tr -d ' ')"
-                        cat > "${assetsStateFile.absolutePath}" <<EOF
-                    PureStream-v1.0.0-universal-release.apk|101|1001|2026-12-22T00:00:00Z|
-                    ${'$'}bn|888|${'$'}fsize|2026-12-22T00:08:00Z|
-                    EOF
-                      fi
-                    done
-                    """.trimIndent()
-                )
-                setExecutable(true)
-            }
-
-            val res = runLocalCiRelease(
-                env,
-                ghReleaseState = "exists",
-                "v1.0.0",
-                "--skip-tests",
-                "--allow-debug-sign",
-                "--replace-assets",
-                extraEnv = mapOf(
-                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
-                    "STUB_GH_FAIL_APK_AFTER_SHA" to "true",
-                    "STUB_GH_ON_UPLOAD_FAIL_SCRIPT" to equalLenNewShaHook.absolutePath
-                )
-            )
-            assertNotEquals(0, res.exitCode)
-            assertTrue(
-                "Expected warning refusing deletion without digest:\n${res.output}",
-                res.output.contains("digest") && res.output.contains("跳过自动删除")
-            )
-            val ghCalls = env.ghLog.readText()
-            assertFalse("Rollback MUST NOT delete newly observed asset without digest:\n$ghCalls", ghCalls.contains("delete-asset"))
-            assertFalse("Rollback MUST NOT call gh api DELETE without digest:\n$ghCalls", ghCalls.contains("api -X DELETE"))
-            assertTrue("Backup directory must remain intact", File(env.repoDir, "dist/.release-backup").exists())
-            assertTrue(
-                "Equal-length asset without digest must stay intact in live state",
-                assetsStateFile.readText().contains("PureStream-v1.0.0-universal-release.apk.sha256|888|")
-            )
-        }
-    }
-
-    @Test
-    fun `release replace-assets rollback restores pre-existing asset and deletes newly added asset by verified asset ID when digests match`() {
-        // Exact Codex Round 4 Finding #4 Repro 4:
-        // GitHub origin + pre-existing .apk replaced with our staged .apk (matching sha256 digest)
-        // + newly added .sha256 (matching sha256 digest, databaseId=502) ->
-        // rollback restores backed-up .apk AND deletes asset 502 via verified gh api -X DELETE!
+    fun `release replace-assets rollback refuses to upload locally tampered backup file`() {
         val env = createIsolatedRepo()
         git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
         git(env.repoDir, "push", "origin", "v1.0.0")
-        git(env.repoDir, "remote", "set-url", "origin", "https://github.com/Kasugano-bot/stream.git")
 
-        val assetsStateFile = File(env.repoDir.parentFile, "verified_digest_rollback.txt").apply {
+        val assetsStateFile = File(env.repoDir.parentFile, "r5_tampered_backup_assets.txt").apply {
             writeText("PureStream-v1.0.0-universal-release.apk|101|1001|2026-12-22T00:00:00Z|\n")
         }
-        val replaceApkAndAddShaHook = File(env.binDir, "replace_apk_and_add_sha_with_digest.sh").apply {
+        val tamperBackupOnFailHook = File(env.binDir, "tamper_backup_on_fail.sh").apply {
             writeText(
                 """
                 #!/usr/bin/env bash
                 set -euo pipefail
-                : > "${assetsStateFile.absolutePath}"
-                for f in "$@"; do
-                  bn="$(basename "${'$'}f")"
-                  fsize="$(wc -c < "${'$'}f" | tr -d ' ')"
-                  if command -v sha256sum >/dev/null 2>&1; then
-                    fsha="$(sha256sum "${'$'}f" | awk '{print tolower($1)}')"
-                  else
-                    fsha="$(shasum -a 256 "${'$'}f" | awk '{print tolower($1)}')"
-                  fi
-                  if [[ "${'$'}bn" == *.sha256 ]]; then
-                    printf '%s|502|%s|2026-12-22T00:09:00Z|%s\n' "${'$'}bn" "${'$'}fsize" "${'$'}fsha" >> "${assetsStateFile.absolutePath}"
-                  else
-                    printf '%s|501|%s|2026-12-22T00:09:00Z|%s\n' "${'$'}bn" "${'$'}fsize" "${'$'}fsha" >> "${assetsStateFile.absolutePath}"
+                for f in "${env.repoDir.absolutePath}"/dist/.release-backup/*/PureStream-v1.0.0-universal-release.apk; do
+                  if [[ -f "${'$'}f" ]]; then
+                    printf 'TAMPERED_LOCAL_BACKUP_BYTES\n' > "${'$'}f"
                   fi
                 done
                 """.trimIndent()
@@ -1651,8 +1750,6 @@ class LocalCiScriptTest {
             setExecutable(true)
         }
 
-        val gitShimDir = createGitOriginTransportShim(env)
-        val currentPath = System.getenv("PATH").orEmpty()
         val res = runLocalCiRelease(
             env,
             ghReleaseState = "exists",
@@ -1661,35 +1758,20 @@ class LocalCiScriptTest {
             "--allow-debug-sign",
             "--replace-assets",
             extraEnv = mapOf(
-                "PATH" to "${gitShimDir.absolutePath}:${env.binDir.absolutePath}:$currentPath",
                 "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
                 "STUB_GH_FAIL_FIRST_UPLOAD" to "true",
-                "STUB_GH_ON_UPLOAD_FAIL_SCRIPT" to replaceApkAndAddShaHook.absolutePath
+                "STUB_GH_ON_UPLOAD_FAIL_SCRIPT" to tamperBackupOnFailHook.absolutePath
             )
         )
         assertNotEquals(0, res.exitCode)
-        val ghLines = env.ghLog.readLines().filter { it.isNotBlank() }
-
-        // 1. Pre-existing .apk (whose digest matched our staged .apk) was restored from backup
         assertTrue(
-            "Expected rollback upload of backed-up .apk with pinned -R github.com/Kasugano-bot/stream:\n${ghLines.joinToString("\n")}",
-            ghLines.any {
-                it.contains("release upload v1.0.0") &&
-                    it.contains("/dist/.release-backup/") &&
-                    it.contains("PureStream-v1.0.0-universal-release.apk") &&
-                    it.contains("--clobber") &&
-                    it.contains("-R github.com/Kasugano-bot/stream")
-            }
+            "Expected rollback to detect local backup SHA-256 mismatch:\n${res.output}",
+            res.output.contains("SHA-256") && res.output.contains("拒绝")
         )
-        // 2. Newly-added .sha256 (whose digest matched our staged .sha256) was deleted by verified asset ID 502 via gh api
-        assertTrue(
-            "Expected asset-ID-verified deletion via gh api -X DELETE --hostname github.com repos/Kasugano-bot/stream/releases/assets/502:\n${ghLines.joinToString("\n")}",
-            ghLines.any {
-                it.contains("api -X DELETE --hostname github.com repos/Kasugano-bot/stream/releases/assets/502")
-            }
+        val ghCalls = env.ghLog.readText()
+        assertFalse(
+            "Rollback MUST NOT upload tampered local backup file:\n$ghCalls",
+            ghCalls.contains("/dist/.release-backup/")
         )
-        // 3. Final live asset state contains ONLY the restored .apk (zero orphaned .sha256!)
-        val finalAssets = assetsStateFile.readLines().filter { it.isNotBlank() }.map { it.substringBefore('|') }
-        assertEquals(listOf("PureStream-v1.0.0-universal-release.apk"), finalAssets)
     }
 }

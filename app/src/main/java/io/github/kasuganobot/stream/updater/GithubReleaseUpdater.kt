@@ -661,6 +661,7 @@ class GithubReleaseUpdater internal constructor(
         private const val AXML_TYPE_INT_HEX = 0x11
         private const val AXML_TYPE_INT_BOOLEAN = 0x12
         private const val MAX_AXML_STRINGS = 1_000_000
+        private const val ANDROID_XML_NAMESPACE = "http://schemas.android.com/apk/res/android"
         private const val ATTR_RES_ID_IS_FEATURE_SPLIT = 0x0101055b
         private const val ATTR_RES_ID_IS_SPLIT_REQUIRED = 0x01010591
         private const val ATTR_RES_ID_REQUIRED_SPLIT_TYPES = 0x0101064e
@@ -1102,6 +1103,12 @@ class GithubReleaseUpdater internal constructor(
                             return invalidManifestErr
                         }
                         val extOffset = offset + chunkHeaderSize
+                        val elemNsIdx = readI32Le(data, extOffset)
+                        val elemNsUri = if (elemNsIdx >= 0) {
+                            pool.getString(elemNsIdx) ?: return invalidManifestErr
+                        } else {
+                            ""
+                        }
                         val nameIdx = readI32Le(data, extOffset + 4)
                         val elemName = pool.getString(nameIdx) ?: return invalidManifestErr
                         val attrStart = readU16Le(data, extOffset + 8)
@@ -1115,10 +1122,16 @@ class GithubReleaseUpdater internal constructor(
                         }
 
                         if (elementDepth == 0) {
-                            if (elemName != "manifest") return invalidManifestErr
+                            if (elemNsUri.isNotEmpty() || elemName != "manifest") return invalidManifestErr
                             sawManifest = true
                             for (i in 0 until attrCount) {
                                 val attrOffset = (attrsBaseLong + i.toLong() * attrSize.toLong()).toInt()
+                                val attrNsIdx = readI32Le(data, attrOffset)
+                                val attrNamespaceUri = if (attrNsIdx >= 0) {
+                                    pool.getString(attrNsIdx) ?: return invalidManifestErr
+                                } else {
+                                    ""
+                                }
                                 val attrNameIdx = readI32Le(data, attrOffset + 4)
                                 val rawValueIdx = readI32Le(data, attrOffset + 8)
                                 val valueType = data[attrOffset + 15].toInt() and 0xFF
@@ -1129,9 +1142,11 @@ class GithubReleaseUpdater internal constructor(
                                 } else {
                                     0
                                 }
+                                val isAndroidNs = attrNamespaceUri == ANDROID_XML_NAMESPACE
+                                val isUnnamespaced = attrNamespaceUri.isEmpty()
 
                                 when {
-                                    attrName == "split" -> {
+                                    isUnnamespaced && attrName == "split" -> {
                                         val splitVal = extractAttrString(pool, rawValueIdx, valueType, valueData)
                                         val hasNonEmptyValue = !splitVal.isNullOrBlank() ||
                                             (valueType != AXML_TYPE_STRING && rawValueIdx < 0 && valueData != 0)
@@ -1140,7 +1155,7 @@ class GithubReleaseUpdater internal constructor(
                                         }
                                     }
 
-                                    attrName == "configForSplit" -> {
+                                    isUnnamespaced && attrName == "configForSplit" -> {
                                         val configVal = extractAttrString(pool, rawValueIdx, valueType, valueData)
                                         val hasNonEmptyValue = !configVal.isNullOrBlank() ||
                                             (valueType != AXML_TYPE_STRING && rawValueIdx < 0 && valueData != 0)
@@ -1149,19 +1164,22 @@ class GithubReleaseUpdater internal constructor(
                                         }
                                     }
 
-                                    attrName == "isFeatureSplit" || attrResId == ATTR_RES_ID_IS_FEATURE_SPLIT -> {
+                                    isAndroidNs &&
+                                        (attrResId == ATTR_RES_ID_IS_FEATURE_SPLIT || attrName == "isFeatureSplit") -> {
                                         if (extractAttrBoolean(pool, rawValueIdx, valueType, valueData)) {
                                             return "下载文件校验失败：安装包为动态功能分包 APK（manifest isFeatureSplit=true），无法直接安装"
                                         }
                                     }
 
-                                    attrName == "isSplitRequired" || attrResId == ATTR_RES_ID_IS_SPLIT_REQUIRED -> {
+                                    isAndroidNs &&
+                                        (attrResId == ATTR_RES_ID_IS_SPLIT_REQUIRED || attrName == "isSplitRequired") -> {
                                         if (extractAttrBoolean(pool, rawValueIdx, valueType, valueData)) {
                                             return "下载文件校验失败：安装包为非独立基础包 APK（manifest isSplitRequired=true），无法独立安装"
                                         }
                                     }
 
-                                    attrName == "requiredSplitTypes" || attrResId == ATTR_RES_ID_REQUIRED_SPLIT_TYPES -> {
+                                    isAndroidNs &&
+                                        (attrResId == ATTR_RES_ID_REQUIRED_SPLIT_TYPES || attrName == "requiredSplitTypes") -> {
                                         val reqTypes = extractAttrString(pool, rawValueIdx, valueType, valueData)
                                         val hasNonEmptyValue = !reqTypes.isNullOrBlank() ||
                                             (valueType != AXML_TYPE_STRING && rawValueIdx < 0 && valueData != 0)
@@ -1171,10 +1189,16 @@ class GithubReleaseUpdater internal constructor(
                                     }
                                 }
                             }
-                        } else if (elementDepth == 1 && sawManifest && elemName == "application") {
+                        } else if (elementDepth == 1 && sawManifest && elemNsUri.isEmpty() && elemName == "application") {
                             sawApplication = true
                             for (i in 0 until attrCount) {
                                 val attrOffset = (attrsBaseLong + i.toLong() * attrSize.toLong()).toInt()
+                                val attrNsIdx = readI32Le(data, attrOffset)
+                                val attrNamespaceUri = if (attrNsIdx >= 0) {
+                                    pool.getString(attrNsIdx) ?: return invalidManifestErr
+                                } else {
+                                    ""
+                                }
                                 val attrNameIdx = readI32Le(data, attrOffset + 4)
                                 val rawValueIdx = readI32Le(data, attrOffset + 8)
                                 val valueType = data[attrOffset + 15].toInt() and 0xFF
@@ -1185,7 +1209,10 @@ class GithubReleaseUpdater internal constructor(
                                 } else {
                                     0
                                 }
-                                if (attrName == "isSplitRequired" || attrResId == ATTR_RES_ID_IS_SPLIT_REQUIRED) {
+                                val isAndroidNs = attrNamespaceUri == ANDROID_XML_NAMESPACE
+                                if (isAndroidNs &&
+                                    (attrResId == ATTR_RES_ID_IS_SPLIT_REQUIRED || attrName == "isSplitRequired")
+                                ) {
                                     if (extractAttrBoolean(pool, rawValueIdx, valueType, valueData)) {
                                         return "下载文件校验失败：安装包为非独立基础包 APK（application isSplitRequired=true），无法独立安装"
                                     }

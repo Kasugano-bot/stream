@@ -81,7 +81,9 @@ class GithubReleaseUpdaterTest {
         includeApplication: Boolean = true,
         isSplitRequired: Boolean? = null,
         utf8StringPool: Boolean = false,
-        stripAttrNamesWithResId: Boolean = false
+        stripAttrNamesWithResId: Boolean = false,
+        extraManifestAttrs: List<AxmlAttrSpec> = emptyList(),
+        extraAppAttrs: List<AxmlAttrSpec> = emptyList()
     ): ByteArray {
         val androidNs = "http://schemas.android.com/apk/res/android"
         val manifestAttrs = buildList {
@@ -125,6 +127,7 @@ class GithubReleaseUpdaterTest {
                     )
                 )
             }
+            addAll(extraManifestAttrs)
         }
         val appAttrs = buildList {
             if (isSplitRequired != null) {
@@ -138,6 +141,7 @@ class GithubReleaseUpdaterTest {
                     )
                 )
             }
+            addAll(extraAppAttrs)
         }
 
         // Build string pool (attributes with resource IDs placed first so RES_XML_RESOURCE_MAP aligns)
@@ -2079,5 +2083,237 @@ class GithubReleaseUpdaterTest {
         assertEquals("PureStream-v2.0.0-universal.apk", ready.info.apkAssetName)
         assertEquals(File(cacheDir, "updates/PureStream-v2.0.0-universal.apk"), ready.apkFile)
         assertFalse(File(cacheDir, "updates/PureStream-v2.0.0-arm64-v8a.apk").exists())
+    }
+
+    @Test
+    fun `validateBinaryAndroidManifest and validateApkArchive strictly enforce Android XML namespace on split attributes`() {
+        val customNs = "http://example.com/ns"
+        val androidNs = "http://schemas.android.com/apk/res/android"
+
+        // 1. Synthetic binary AXML checks in both UTF-16LE and UTF-8
+        for (utf8 in listOf(false, true)) {
+            val label = if (utf8) "UTF-8" else "UTF-16LE"
+
+            // android:isSplitRequired="true" (with Android namespace, even without resId) -> REJECTED!
+            val androidNsNamedOnly = buildBinaryAndroidManifest(
+                utf8StringPool = utf8,
+                extraManifestAttrs = listOf(
+                    AxmlAttrSpec(
+                        namespace = androidNs,
+                        name = "isSplitRequired",
+                        resId = 0,
+                        boolValue = true
+                    )
+                )
+            )
+            assertNotNull(
+                "<manifest android:isSplitRequired=\"true\"> ($label) must be rejected",
+                GithubReleaseUpdater.validateBinaryAndroidManifest(androidNsNamedOnly)
+            )
+
+            // Un-namespaced isSplitRequired="true" on <manifest> -> ACCEPTED!
+            val unnamespacedManifestSplitReq = buildBinaryAndroidManifest(
+                utf8StringPool = utf8,
+                extraManifestAttrs = listOf(
+                    AxmlAttrSpec(
+                        namespace = null,
+                        name = "isSplitRequired",
+                        resId = 0,
+                        boolValue = true
+                    )
+                )
+            )
+            assertNull(
+                "<manifest isSplitRequired=\"true\"> (no namespace, $label) must be accepted",
+                GithubReleaseUpdater.validateBinaryAndroidManifest(unnamespacedManifestSplitReq)
+            )
+
+            // Custom-namespaced custom:isSplitRequired="true", custom:isFeatureSplit="true",
+            // custom:requiredSplitTypes="base__abi", custom:split="foo", custom:configForSplit="base" -> ACCEPTED!
+            val customNsManifest = buildBinaryAndroidManifest(
+                utf8StringPool = utf8,
+                extraManifestAttrs = listOf(
+                    AxmlAttrSpec(namespace = customNs, name = "isSplitRequired", resId = 0, boolValue = true),
+                    AxmlAttrSpec(namespace = customNs, name = "isFeatureSplit", resId = 0, boolValue = true),
+                    AxmlAttrSpec(namespace = customNs, name = "requiredSplitTypes", resId = 0, stringValue = "base__abi"),
+                    AxmlAttrSpec(namespace = customNs, name = "split", resId = 0, stringValue = "foo"),
+                    AxmlAttrSpec(namespace = customNs, name = "configForSplit", resId = 0, stringValue = "base")
+                ),
+                extraAppAttrs = listOf(
+                    AxmlAttrSpec(namespace = null, name = "isSplitRequired", resId = 0, boolValue = true),
+                    AxmlAttrSpec(namespace = customNs, name = "isSplitRequired", resId = 0, boolValue = true)
+                )
+            )
+            assertNull(
+                "Custom-namespaced and un-namespaced non-framework attributes ($label) must be accepted",
+                GithubReleaseUpdater.validateBinaryAndroidManifest(customNsManifest)
+            )
+
+            // Un-namespaced split="foo" on <manifest> -> STILL REJECTED!
+            val unnamespacedSplit = buildBinaryAndroidManifest(
+                split = "foo",
+                utf8StringPool = utf8
+            )
+            assertNotNull(
+                "Un-namespaced <manifest split=\"foo\"> ($label) must still be rejected",
+                GithubReleaseUpdater.validateBinaryAndroidManifest(unnamespacedSplit)
+            )
+
+            // android:split="foo" (wrong namespace for split, which is un-namespaced in AOSP) -> ACCEPTED!
+            val androidNsSplit = buildBinaryAndroidManifest(
+                utf8StringPool = utf8,
+                extraManifestAttrs = listOf(
+                    AxmlAttrSpec(namespace = androidNs, name = "split", resId = 0, stringValue = "foo")
+                )
+            )
+            assertNull(
+                "Namespaced android:split=\"foo\" ($label) must not be misclassified as un-namespaced manifest split",
+                GithubReleaseUpdater.validateBinaryAndroidManifest(androidNsSplit)
+            )
+        }
+
+        // 2. Real host aapt2 link verification (exact Codex Round 5 Finding #18 repro)
+        val aapt2Tools = findHostAapt2AndAndroidJar()
+        if (aapt2Tools != null) {
+            val (aapt2, androidJar) = aapt2Tools
+            val aaptDir = tempFolder.newFolder("codex_r5_18_aapt2_ns")
+
+            val realAndroidSplitReqApk = File(aaptDir, "android_is_split_required.apk")
+            compileRealApkWithAapt2(
+                aapt2 = aapt2,
+                androidJar = androidJar,
+                manifestXml = """
+                    <?xml version="1.0" encoding="utf-8"?>
+                    <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                        package="io.github.kasuganobot.stream"
+                        android:versionCode="201"
+                        android:versionName="2.0.1"
+                        android:isSplitRequired="true">
+                        <application android:label="PureStream" />
+                    </manifest>
+                """.trimIndent(),
+                outputApk = realAndroidSplitReqApk
+            )
+            val rejectedErr = GithubReleaseUpdater.validateApkArchive(
+                realAndroidSplitReqApk,
+                supportedAbis = listOf("arm64-v8a")
+            )
+            assertNotNull("Real aapt2 <manifest android:isSplitRequired=\"true\"> MUST be rejected", rejectedErr)
+            assertTrue("Expected isSplitRequired error, got: $rejectedErr", rejectedErr!!.contains("isSplitRequired"))
+
+            val realUnnamespacedSplitReqApk = File(aaptDir, "unnamespaced_is_split_required.apk")
+            compileRealApkWithAapt2(
+                aapt2 = aapt2,
+                androidJar = androidJar,
+                manifestXml = """
+                    <?xml version="1.0" encoding="utf-8"?>
+                    <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                        package="io.github.kasuganobot.stream"
+                        android:versionCode="201"
+                        android:versionName="2.0.1"
+                        isSplitRequired="true">
+                        <application android:label="PureStream" isSplitRequired="true" />
+                    </manifest>
+                """.trimIndent(),
+                outputApk = realUnnamespacedSplitReqApk
+            )
+            assertNull(
+                "Real aapt2 <manifest isSplitRequired=\"true\"> (no namespace) MUST be accepted",
+                GithubReleaseUpdater.validateApkArchive(realUnnamespacedSplitReqApk, supportedAbis = listOf("arm64-v8a"))
+            )
+
+            val realCustomNsSplitReqApk = File(aaptDir, "custom_ns_is_split_required.apk")
+            compileRealApkWithAapt2(
+                aapt2 = aapt2,
+                androidJar = androidJar,
+                manifestXml = """
+                    <?xml version="1.0" encoding="utf-8"?>
+                    <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                        xmlns:custom="http://example.com/ns"
+                        package="io.github.kasuganobot.stream"
+                        android:versionCode="201"
+                        android:versionName="2.0.1"
+                        custom:isSplitRequired="true">
+                        <application android:label="PureStream" custom:isSplitRequired="true" />
+                    </manifest>
+                """.trimIndent(),
+                outputApk = realCustomNsSplitReqApk
+            )
+            assertNull(
+                "Real aapt2 <manifest custom:isSplitRequired=\"true\"> MUST be accepted",
+                GithubReleaseUpdater.validateApkArchive(realCustomNsSplitReqApk, supportedAbis = listOf("arm64-v8a"))
+            )
+
+            val realCustomNsSplitApk = File(aaptDir, "custom_ns_split.apk")
+            compileRealApkWithAapt2(
+                aapt2 = aapt2,
+                androidJar = androidJar,
+                manifestXml = """
+                    <?xml version="1.0" encoding="utf-8"?>
+                    <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                        xmlns:custom="http://example.com/ns"
+                        package="io.github.kasuganobot.stream"
+                        android:versionCode="201"
+                        android:versionName="2.0.1"
+                        custom:split="foo">
+                        <application android:label="PureStream" />
+                    </manifest>
+                """.trimIndent(),
+                outputApk = realCustomNsSplitApk
+            )
+            assertNull(
+                "Real aapt2 <manifest custom:split=\"foo\"> MUST be accepted",
+                GithubReleaseUpdater.validateApkArchive(realCustomNsSplitApk, supportedAbis = listOf("arm64-v8a"))
+            )
+
+            val realUnnamespacedSplitApk = File(aaptDir, "real_split.apk")
+            compileRealApkWithAapt2(
+                aapt2 = aapt2,
+                androidJar = androidJar,
+                manifestXml = """
+                    <?xml version="1.0" encoding="utf-8"?>
+                    <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                        package="io.github.kasuganobot.stream"
+                        android:versionCode="201"
+                        android:versionName="2.0.1"
+                        split="config.arm64_v8a">
+                        <application android:label="PureStream" />
+                    </manifest>
+                """.trimIndent(),
+                outputApk = realUnnamespacedSplitApk
+            )
+            val realSplitErr = GithubReleaseUpdater.validateApkArchive(
+                realUnnamespacedSplitApk,
+                supportedAbis = listOf("arm64-v8a")
+            )
+            assertNotNull("Real aapt2 un-namespaced <manifest split=\"config.arm64_v8a\"> MUST be rejected", realSplitErr)
+            assertTrue("Expected split error, got: $realSplitErr", realSplitErr!!.contains("config.arm64_v8a"))
+
+            // Shared string-pool edge case: android:isSplitRequired="false" alongside custom:isSplitRequired="true"
+            // and un-namespaced isSplitRequired="true" (aapt2 may share the string pool entry with resId 0x01010591!)
+            val sharedPoolApk = File(aaptDir, "shared_pool_android_false_custom_true.apk")
+            compileRealApkWithAapt2(
+                aapt2 = aapt2,
+                androidJar = androidJar,
+                manifestXml = """
+                    <?xml version="1.0" encoding="utf-8"?>
+                    <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                        xmlns:custom="http://example.com/ns"
+                        package="io.github.kasuganobot.stream"
+                        android:versionCode="201"
+                        android:versionName="2.0.1"
+                        android:isSplitRequired="false"
+                        custom:isSplitRequired="true"
+                        isSplitRequired="true">
+                        <application android:label="PureStream" />
+                    </manifest>
+                """.trimIndent(),
+                outputApk = sharedPoolApk
+            )
+            assertNull(
+                "Real aapt2 manifest with android:isSplitRequired=\"false\" + custom/un-namespaced isSplitRequired=\"true\" MUST be accepted",
+                GithubReleaseUpdater.validateApkArchive(sharedPoolApk, supportedAbis = listOf("arm64-v8a"))
+            )
+        }
     }
 }
