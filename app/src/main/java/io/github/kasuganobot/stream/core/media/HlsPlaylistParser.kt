@@ -256,10 +256,8 @@ object HlsPlaylistParser {
     private fun extractQueryParameter(baseUrl: String, paramName: String): String? {
         val trimmed = baseUrl.trim()
         if (trimmed.isEmpty() || paramName.isEmpty()) return null
-        val parsed = trimmed.toHttpUrlOrNull()
-        if (parsed != null) {
-            return parsed.queryParameter(paramName)
-        }
+        // RFC 8216bis §4.4.2.3 & RFC 3986 §3.4: extract the raw query component without
+        // x-www-form-urlencoded '+' -> ' ' conversion, and percent-decode once per RFC 3986.
         val noFragment = trimmed.substringBefore('#')
         val qIdx = noFragment.indexOf('?')
         if (qIdx < 0 || qIdx >= noFragment.length - 1) return null
@@ -269,51 +267,54 @@ object HlsPlaylistParser {
             val eqIdx = part.indexOf('=')
             if (eqIdx <= 0) continue
             val rawKey = part.substring(0, eqIdx)
-            if (percentDecodeUriComponent(rawKey) == paramName) {
-                return percentDecodeUriComponent(part.substring(eqIdx + 1))
+            if (percentDecodeRfc3986(rawKey) == paramName) {
+                return percentDecodeRfc3986(part.substring(eqIdx + 1))
             }
         }
         return null
     }
 
-    private fun percentDecodeUriComponent(raw: String): String {
-        if ('%' !in raw && '+' !in raw) return raw
-        val out = ByteArray(raw.length)
-        var outLen = 0
-        var i = 0
+    internal fun percentDecodeRfc3986(raw: String): String {
+        if ('%' !in raw) return raw
         val n = raw.length
+        var out = ByteArray(n)
+        var outLen = 0
+        fun ensureCapacity(extra: Int) {
+            if (outLen + extra > out.size) {
+                out = out.copyOf(maxOf(out.size * 2, outLen + extra))
+            }
+        }
+        var i = 0
         while (i < n) {
             val ch = raw[i]
             if (ch == '%' && i + 2 < n) {
                 val hi = Character.digit(raw[i + 1], 16)
                 val lo = Character.digit(raw[i + 2], 16)
                 if (hi >= 0 && lo >= 0) {
+                    ensureCapacity(1)
                     out[outLen++] = ((hi shl 4) or lo).toByte()
                     i += 3
                     continue
                 }
             }
-            if (ch == '+') {
-                out[outLen++] = ' '.code.toByte()
-                i += 1
-            } else if (ch.code < 0x80) {
+            if (ch.code < 0x80) {
+                ensureCapacity(1)
                 out[outLen++] = ch.code.toByte()
                 i += 1
             } else {
-                val utf8 = ch.toString().toByteArray(Charsets.UTF_8)
-                val grown = if (outLen + utf8.size > out.size) {
-                    out.copyOf(maxOf(out.size * 2, outLen + utf8.size))
+                val endIdx = if (Character.isHighSurrogate(ch) &&
+                    i + 1 < n &&
+                    Character.isLowSurrogate(raw[i + 1])
+                ) {
+                    i + 2
                 } else {
-                    out
+                    i + 1
                 }
-                if (grown !== out) {
-                    System.arraycopy(utf8, 0, grown, outLen, utf8.size)
-                    return grown.decodeToString(0, outLen + utf8.size) +
-                        percentDecodeUriComponent(raw.substring(i + 1))
-                }
+                val utf8 = raw.substring(i, endIdx).toByteArray(Charsets.UTF_8)
+                ensureCapacity(utf8.size)
                 System.arraycopy(utf8, 0, out, outLen, utf8.size)
                 outLen += utf8.size
-                i += 1
+                i = endIdx
             }
         }
         return out.decodeToString(0, outLen)

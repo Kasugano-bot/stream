@@ -545,6 +545,267 @@ internal class StagedSequenceFlush(
 )
 
 /**
+ * Compressed closed-interval set (`[start, end]`) tracking committed HLS media sequence numbers
+ * across an entire recording session in `O(1)` memory for contiguous live streams (`1` entry for
+ * millions of sequential segments) while capping pathological disjoint fragments cleanly.
+ */
+internal class SequenceIntervalSet(
+    private val maxDisjointIntervals: Int = DEFAULT_MAX_DISJOINT_INTERVALS
+) {
+    private val intervals = TreeMap<Long, Long>()
+
+    val isEmpty: Boolean
+        get() = intervals.isEmpty()
+
+    val intervalCount: Int
+        get() = intervals.size
+
+    fun contains(seq: Long): Boolean {
+        val floor = intervals.floorEntry(seq) ?: return false
+        return seq <= floor.value
+    }
+
+    fun add(seq: Long) {
+        val floor = intervals.floorEntry(seq)
+        if (floor != null && seq <= floor.value) {
+            return
+        }
+        val mergeLeft = floor != null && floor.value != Long.MAX_VALUE && floor.value + 1L == seq
+        val nextKey = if (seq != Long.MAX_VALUE) seq + 1L else null
+        val rightEnd = if (nextKey != null) intervals[nextKey] else null
+
+        when {
+            mergeLeft && rightEnd != null -> {
+                intervals.remove(nextKey)
+                intervals[floor.key] = rightEnd
+            }
+
+            mergeLeft -> {
+                intervals[floor.key] = seq
+            }
+
+            rightEnd != null -> {
+                intervals.remove(nextKey)
+                intervals[seq] = rightEnd
+            }
+
+            else -> {
+                intervals[seq] = seq
+                while (intervals.size > maxDisjointIntervals) {
+                    val eldestKey = intervals.firstKey()
+                    if (eldestKey == seq) break
+                    intervals.remove(eldestKey)
+                }
+            }
+        }
+    }
+
+    fun clear() {
+        intervals.clear()
+    }
+
+    companion object {
+        const val DEFAULT_MAX_DISJOINT_INTERVALS: Int = 4096
+    }
+}
+
+/**
+ * Compact per-sequence committed LL-HLS `#EXT-X-PART` index set backed by a `Long` bitmask for
+ * indices `0..63` and coalesced closed intervals for rare `>= 64` part indices.
+ */
+internal class PartIndexCoverage {
+    private var lowMask: Long = 0L
+    private var highIntervals: TreeMap<Int, Int>? = null
+    var maxPartIndex: Int = -1
+        private set
+
+    val isEmpty: Boolean
+        get() = lowMask == 0L && (highIntervals == null || highIntervals!!.isEmpty())
+
+    fun add(partIndex: Int) {
+        if (partIndex < 0) return
+        if (partIndex > maxPartIndex) {
+            maxPartIndex = partIndex
+        }
+        if (partIndex < 64) {
+            lowMask = lowMask or (1L shl partIndex)
+            return
+        }
+        val map = highIntervals ?: TreeMap<Int, Int>().also { highIntervals = it }
+        val floor = map.floorEntry(partIndex)
+        if (floor != null && partIndex <= floor.value) return
+        val mergeLeft = floor != null && floor.value != Int.MAX_VALUE && floor.value + 1 == partIndex
+        val nextKey = if (partIndex != Int.MAX_VALUE) partIndex + 1 else null
+        val rightEnd = if (nextKey != null) map[nextKey] else null
+        when {
+            mergeLeft && rightEnd != null -> {
+                map.remove(nextKey)
+                map[floor.key] = rightEnd
+            }
+
+            mergeLeft -> map[floor.key] = partIndex
+
+            rightEnd != null -> {
+                map.remove(nextKey)
+                map[partIndex] = rightEnd
+            }
+
+            else -> {
+                map[partIndex] = partIndex
+                while (map.size > MAX_HIGH_PART_INTERVALS) {
+                    val eldestKey = map.firstKey()
+                    if (eldestKey == partIndex) break
+                    map.remove(eldestKey)
+                }
+            }
+        }
+    }
+
+    fun contains(partIndex: Int): Boolean {
+        if (partIndex < 0) return false
+        if (partIndex < 64) {
+            return (lowMask and (1L shl partIndex)) != 0L
+        }
+        val floor = highIntervals?.floorEntry(partIndex) ?: return false
+        return partIndex <= floor.value
+    }
+
+    fun hasAnyAtOrAbove(partIndex: Int): Boolean =
+        !isEmpty && maxPartIndex >= partIndex
+
+    fun isContiguousPrefixFromZero(): Boolean {
+        if (maxPartIndex < 0 || highIntervals != null) return false
+        val count = maxPartIndex + 1
+        val expectedMask = if (count >= 64) -1L else (1L shl count) - 1L
+        return lowMask == expectedMask
+    }
+
+    companion object {
+        private const val MAX_HIGH_PART_INTERVALS = 64
+    }
+}
+
+/**
+ * Per-scope recording-session committed coverage ledger, kept strictly separate from the bounded
+ * recent-URL dedup ring so long recordings never evict earlier committed sequence proof.
+ */
+internal class ScopeCommittedLedger {
+    private data class ArchivedPartRun(
+        val endSeq: Long,
+        val maxPartIndex: Int
+    )
+
+    val fullSequences = SequenceIntervalSet()
+    val anyPartSequences = SequenceIntervalSet()
+
+    private val archivedContiguousPartRuns = TreeMap<Long, ArchivedPartRun>()
+
+    private val partCoverageBySeq =
+        object : LinkedHashMap<Long, PartIndexCoverage>(64, 0.75f, false) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<Long, PartIndexCoverage>?
+            ): Boolean {
+                val shouldEvict = size > MAX_DETAILED_PART_SEQUENCES
+                if (shouldEvict && eldest != null) {
+                    archiveEvictedPartSequence(eldest.key, eldest.value)
+                }
+                return shouldEvict
+            }
+        }
+
+    val isEmpty: Boolean
+        get() = fullSequences.isEmpty && anyPartSequences.isEmpty
+
+    fun markFullWritten(sequenceNumber: Long) {
+        fullSequences.add(sequenceNumber)
+    }
+
+    fun markPartWritten(parentSequenceNumber: Long, partIndex: Int) {
+        anyPartSequences.add(parentSequenceNumber)
+        partCoverageBySeq.getOrPut(parentSequenceNumber) { PartIndexCoverage() }.add(partIndex)
+    }
+
+    fun hasCommittedFull(sequenceNumber: Long): Boolean =
+        fullSequences.contains(sequenceNumber)
+
+    fun hasCommittedAnyPart(sequenceNumber: Long): Boolean =
+        anyPartSequences.contains(sequenceNumber)
+
+    fun hasCommittedPart(parentSequenceNumber: Long, partIndex: Int): Boolean {
+        if (fullSequences.contains(parentSequenceNumber)) return true
+        partCoverageBySeq[parentSequenceNumber]?.let { return it.contains(partIndex) }
+        val floor = archivedContiguousPartRuns.floorEntry(parentSequenceNumber) ?: return false
+        return parentSequenceNumber <= floor.value.endSeq &&
+            partIndex in 0..floor.value.maxPartIndex
+    }
+
+    fun hasCommittedPartAtOrAbove(parentSequenceNumber: Long, partIndex: Int): Boolean {
+        partCoverageBySeq[parentSequenceNumber]?.let { return it.hasAnyAtOrAbove(partIndex) }
+        val floor = archivedContiguousPartRuns.floorEntry(parentSequenceNumber) ?: return false
+        return parentSequenceNumber <= floor.value.endSeq &&
+            floor.value.maxPartIndex >= partIndex
+    }
+
+    fun maxCommittedPartIndexOrNull(parentSequenceNumber: Long): Int? {
+        partCoverageBySeq[parentSequenceNumber]?.let { cov ->
+            return if (cov.isEmpty) null else cov.maxPartIndex
+        }
+        val floor = archivedContiguousPartRuns.floorEntry(parentSequenceNumber) ?: return null
+        return if (parentSequenceNumber <= floor.value.endSeq) floor.value.maxPartIndex else null
+    }
+
+    fun clear() {
+        fullSequences.clear()
+        anyPartSequences.clear()
+        partCoverageBySeq.clear()
+        archivedContiguousPartRuns.clear()
+    }
+
+    private fun archiveEvictedPartSequence(seq: Long, coverage: PartIndexCoverage) {
+        if (!coverage.isContiguousPrefixFromZero()) return
+        val maxPart = coverage.maxPartIndex
+        val floor = archivedContiguousPartRuns.floorEntry(seq)
+        if (floor != null && seq <= floor.value.endSeq) return
+        val mergeLeft = floor != null &&
+            floor.value.endSeq != Long.MAX_VALUE &&
+            floor.value.endSeq + 1L == seq &&
+            floor.value.maxPartIndex == maxPart
+        val nextKey = if (seq != Long.MAX_VALUE) seq + 1L else null
+        val rightRun = if (nextKey != null) archivedContiguousPartRuns[nextKey] else null
+        val mergeRight = rightRun != null && rightRun.maxPartIndex == maxPart
+        when {
+            mergeLeft && mergeRight -> {
+                archivedContiguousPartRuns.remove(nextKey)
+                archivedContiguousPartRuns[floor.key] = ArchivedPartRun(rightRun.endSeq, maxPart)
+            }
+
+            mergeLeft -> {
+                archivedContiguousPartRuns[floor.key] = ArchivedPartRun(seq, maxPart)
+            }
+
+            mergeRight -> {
+                archivedContiguousPartRuns.remove(nextKey)
+                archivedContiguousPartRuns[seq] = ArchivedPartRun(rightRun.endSeq, maxPart)
+            }
+
+            else -> {
+                archivedContiguousPartRuns[seq] = ArchivedPartRun(seq, maxPart)
+                while (archivedContiguousPartRuns.size > MAX_ARCHIVED_PART_RUNS) {
+                    val eldestKey = archivedContiguousPartRuns.firstKey()
+                    if (eldestKey == seq) break
+                    archivedContiguousPartRuns.remove(eldestKey)
+                }
+            }
+        }
+    }
+
+    companion object {
+        private const val MAX_DETAILED_PART_SEQUENCES = 4096
+        private const val MAX_ARCHIVED_PART_RUNS = 4096
+    }
+}
+
+/**
  * Unified HLS segment & `#EXT-X-MAP` tracker shared across zero-connection tap mode and
  * pause-fallback standalone `.m3u8` polling.
  *
@@ -554,6 +815,8 @@ internal class StagedSequenceFlush(
  * - Allows a full `#EXTINF` segment for `seq` to supersede staged (uncommitted) parts of `seq`.
  * - Never writes full `seq` if any partial segment of `seq` was already committed to disk.
  * - Never writes duplicate partial segments if full `seq` or `(seq, partIndex)` was already staged or committed.
+ * - Maintains a session-long compressed per-scope committed coverage ledger separate from the
+ *   bounded recent-URL dedup ring so long recordings never misclassify replayed duplicates as gaps.
  */
 internal class HlsSegmentTracker {
 
@@ -566,16 +829,13 @@ internal class HlsSegmentTracker {
             size > MAX_CACHED_INIT_MAPS
     }
 
-    private val completedFullSequences = object : LinkedHashMap<Long, Boolean>(64, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, Boolean>?): Boolean =
-            size > MAX_TRACKED_SEQUENCES
-    }
-
-    private val writtenPartsBySequence =
-        object : LinkedHashMap<Long, MutableSet<Int>>(64, 0.75f, true) {
+    private var activeScopeKey: String = ""
+    private var activeScopeLedger = ScopeCommittedLedger()
+    private val archivedScopeLedgers =
+        object : LinkedHashMap<String, ScopeCommittedLedger>(16, 0.75f, true) {
             override fun removeEldestEntry(
-                eldest: MutableMap.MutableEntry<Long, MutableSet<Int>>?
-            ): Boolean = size > MAX_TRACKED_SEQUENCES
+                eldest: MutableMap.MutableEntry<String, ScopeCommittedLedger>?
+            ): Boolean = size > MAX_ARCHIVED_SCOPES
         }
 
     private data class ScopedSequenceKey(
@@ -599,9 +859,41 @@ internal class HlsSegmentTracker {
         private set
 
     val hasCommittedAnySequence: Boolean
-        get() = lastFullSequence != Long.MIN_VALUE ||
-            completedFullSequences.isNotEmpty() ||
-            writtenPartsBySequence.isNotEmpty()
+        get() = lastFullSequence != Long.MIN_VALUE || !activeScopeLedger.isEmpty
+
+    private fun ledgerForQuery(sourceScopeKey: String): ScopeCommittedLedger? {
+        if (sourceScopeKey.isEmpty() || sourceScopeKey == activeScopeKey) {
+            return activeScopeLedger
+        }
+        return archivedScopeLedgers[sourceScopeKey]
+    }
+
+    private fun ledgerForWrite(sourceScopeKey: String): ScopeCommittedLedger {
+        if (sourceScopeKey.isNotEmpty() && activeScopeKey.isEmpty()) {
+            activeScopeKey = sourceScopeKey
+        }
+        return if (sourceScopeKey.isEmpty() || sourceScopeKey == activeScopeKey) {
+            activeScopeLedger
+        } else {
+            archivedScopeLedgers.getOrPut(sourceScopeKey) { ScopeCommittedLedger() }
+        }
+    }
+
+    fun setActiveScopeKeyIfUnset(scopeKey: String) {
+        if (scopeKey.isNotEmpty() && activeScopeKey.isEmpty()) {
+            activeScopeKey = scopeKey
+        }
+    }
+
+    fun updateActiveScopeKey(scopeKey: String) {
+        if (scopeKey.isNotEmpty()) {
+            activeScopeKey = scopeKey
+        }
+    }
+
+    fun clearPublishedSpecs() {
+        publishedSegmentPartSpecs.clear()
+    }
 
     fun cacheInitMap(cacheKey: String?, bytes: ByteArray?) {
         if (!cacheKey.isNullOrEmpty() && bytes != null && bytes.isNotEmpty()) {
@@ -658,8 +950,7 @@ internal class HlsSegmentTracker {
 
     fun resetSequenceTrackingKeepDedupKeys() {
         lastFullSequence = Long.MIN_VALUE
-        completedFullSequences.clear()
-        writtenPartsBySequence.clear()
+        activeScopeLedger.clear()
         stagedPartsBySequence.clear()
         stagedDedupKeys.clear()
         publishedSegmentPartSpecs.clear()
@@ -671,14 +962,24 @@ internal class HlsSegmentTracker {
      * to a distinct media source scope so independent timelines reusing the same sequence numbers
      * (e.g. `seq 100`) or relative segment paths are never swallowed.
      *
+     * Archives the prior scope's compressed committed coverage ledger under its scope key so
+     * cross-scope queries can still verify prior-scope coverage without ever letting Scope A's
+     * committed sequences falsely claim Scope B's sequences were written.
+     *
      * When [preserveRecentDedupKeys] is `true` (explicit standalone `streamRenewer` token refresh
      * of the same broadcast), recently written normalized URL keys are retained to deduplicate
      * overlapping boundary segments across reconnect.
      */
-    fun resetForNewSourceScope(preserveRecentDedupKeys: Boolean = false) {
+    fun resetForNewSourceScope(
+        preserveRecentDedupKeys: Boolean = false,
+        newSourceScopeKey: String = ""
+    ) {
+        if (!activeScopeLedger.isEmpty && activeScopeKey.isNotEmpty()) {
+            archivedScopeLedgers[activeScopeKey] = activeScopeLedger
+        }
+        activeScopeKey = newSourceScopeKey
+        activeScopeLedger = ScopeCommittedLedger()
         lastFullSequence = Long.MIN_VALUE
-        completedFullSequences.clear()
-        writtenPartsBySequence.clear()
         writtenInitMapKey = null
         if (!preserveRecentDedupKeys) {
             recentSegmentKeys.clear()
@@ -723,8 +1024,10 @@ internal class HlsSegmentTracker {
         }
     }
 
-    fun hasAnyWrittenPartForSequence(sequenceNumber: Long): Boolean =
-        writtenPartsBySequence[sequenceNumber]?.isNotEmpty() == true
+    fun hasAnyWrittenPartForSequence(
+        sequenceNumber: Long,
+        sourceScopeKey: String = ""
+    ): Boolean = ledgerForQuery(sourceScopeKey)?.hasCommittedAnyPart(sequenceNumber) == true
 
     fun hasAnyStagedParts(): Boolean = stagedPartsBySequence.isNotEmpty()
 
@@ -737,8 +1040,8 @@ internal class HlsSegmentTracker {
     }
 
     fun stagePartSegment(part: StagedHlsPart): Boolean {
-        if (completedFullSequences.containsKey(part.parentSequenceNumber)) return false
-        if (writtenPartsBySequence[part.parentSequenceNumber]?.contains(part.partIndex) == true) return false
+        if (activeScopeLedger.hasCommittedFull(part.parentSequenceNumber)) return false
+        if (activeScopeLedger.hasCommittedPart(part.parentSequenceNumber, part.partIndex)) return false
         if (part.dedupKey.isNotEmpty() &&
             (recentSegmentKeys.contains(part.dedupKey) || stagedDedupKeys.contains(part.dedupKey))
         ) {
@@ -774,7 +1077,7 @@ internal class HlsSegmentTracker {
             }
         }
 
-        val alreadyWrittenMax = writtenPartsBySequence[sequenceNumber]?.maxOrNull()
+        val alreadyWrittenMax = activeScopeLedger.maxCommittedPartIndexOrNull(sequenceNumber)
         val expectedStart = if (alreadyWrittenMax != null) alreadyWrittenMax + 1 else 0
         val startIndex = if (seqMap.containsKey(expectedStart)) expectedStart else seqMap.firstKey()
         val missingStartFromZero = (expectedStart == 0 && startIndex > 0)
@@ -846,7 +1149,7 @@ internal class HlsSegmentTracker {
     fun isStagedSequenceProvablyComplete(sequenceNumber: Long): Boolean {
         val seqMap = stagedPartsBySequence[sequenceNumber] ?: return false
         if (seqMap.isEmpty()) return false
-        val alreadyWrittenMax = writtenPartsBySequence[sequenceNumber]?.maxOrNull()
+        val alreadyWrittenMax = activeScopeLedger.maxCommittedPartIndexOrNull(sequenceNumber)
         val expectedStart = if (alreadyWrittenMax != null) alreadyWrittenMax + 1 else 0
         val startIndex = if (seqMap.containsKey(expectedStart)) expectedStart else seqMap.firstKey()
         val missingStartFromZero = (expectedStart == 0 && startIndex > 0)
@@ -894,11 +1197,16 @@ internal class HlsSegmentTracker {
         if (stagedPartsBySequence.isEmpty()) emptyList()
         else ArrayList(stagedPartsBySequence.keys)
 
-    fun isFullSegmentAlreadyCovered(sequenceNumber: Long?, dedupKey: String): Boolean {
+    fun isFullSegmentAlreadyCovered(
+        sequenceNumber: Long?,
+        dedupKey: String,
+        sourceScopeKey: String = ""
+    ): Boolean {
         if (dedupKey.isNotEmpty() && recentSegmentKeys.contains(dedupKey)) return true
         if (sequenceNumber != null) {
-            if (completedFullSequences.containsKey(sequenceNumber)) return true
-            if (hasAnyWrittenPartForSequence(sequenceNumber)) return true
+            val ledger = ledgerForQuery(sourceScopeKey) ?: return false
+            if (ledger.hasCommittedFull(sequenceNumber)) return true
+            if (ledger.hasCommittedAnyPart(sequenceNumber)) return true
         }
         return false
     }
@@ -906,7 +1214,8 @@ internal class HlsSegmentTracker {
     fun isPartSegmentAlreadyCovered(
         sequenceNumber: Long?,
         partIndex: Int,
-        dedupKey: String
+        dedupKey: String,
+        sourceScopeKey: String = ""
     ): Boolean {
         if (dedupKey.isNotEmpty() &&
             (recentSegmentKeys.contains(dedupKey) || stagedDedupKeys.contains(dedupKey))
@@ -914,9 +1223,16 @@ internal class HlsSegmentTracker {
             return true
         }
         if (sequenceNumber != null) {
-            if (completedFullSequences.containsKey(sequenceNumber)) return true
-            if (writtenPartsBySequence[sequenceNumber]?.contains(partIndex) == true) return true
-            if (stagedPartsBySequence[sequenceNumber]?.containsKey(partIndex) == true) return true
+            val ledger = ledgerForQuery(sourceScopeKey)
+            if (ledger != null) {
+                if (ledger.hasCommittedFull(sequenceNumber)) return true
+                if (ledger.hasCommittedPart(sequenceNumber, partIndex)) return true
+            }
+            if ((sourceScopeKey.isEmpty() || sourceScopeKey == activeScopeKey) &&
+                stagedPartsBySequence[sequenceNumber]?.containsKey(partIndex) == true
+            ) {
+                return true
+            }
         }
         return false
     }
@@ -924,7 +1240,8 @@ internal class HlsSegmentTracker {
     fun shouldWriteFullSegment(
         sequenceNumber: Long?,
         dedupKey: String,
-        enforceMonotonicSequence: Boolean = false
+        enforceMonotonicSequence: Boolean = false,
+        sourceScopeKey: String = ""
     ): Boolean {
         if (dedupKey.isNotEmpty() && recentSegmentKeys.contains(dedupKey)) {
             if (sequenceNumber != null && sequenceNumber > lastFullSequence) {
@@ -933,12 +1250,15 @@ internal class HlsSegmentTracker {
             return false
         }
         if (sequenceNumber != null) {
-            if (completedFullSequences.containsKey(sequenceNumber)) return false
-            if (hasAnyWrittenPartForSequence(sequenceNumber)) {
-                if (sequenceNumber > lastFullSequence) {
-                    lastFullSequence = sequenceNumber
+            val ledger = ledgerForQuery(sourceScopeKey)
+            if (ledger != null) {
+                if (ledger.hasCommittedFull(sequenceNumber)) return false
+                if (ledger.hasCommittedAnyPart(sequenceNumber)) {
+                    if (sequenceNumber > lastFullSequence) {
+                        lastFullSequence = sequenceNumber
+                    }
+                    return false
                 }
-                return false
             }
             if (enforceMonotonicSequence && sequenceNumber <= lastFullSequence) {
                 return false
@@ -947,14 +1267,20 @@ internal class HlsSegmentTracker {
         return true
     }
 
-    fun markFullSegmentWritten(sequenceNumber: Long?, dedupKey: String) {
+    fun markFullSegmentWritten(
+        sequenceNumber: Long?,
+        dedupKey: String,
+        sourceScopeKey: String = ""
+    ) {
         if (dedupKey.isNotEmpty()) {
             recentSegmentKeys.add(dedupKey)
         }
         if (sequenceNumber != null) {
             discardStagedParts(sequenceNumber)
-            completedFullSequences[sequenceNumber] = true
-            if (sequenceNumber > lastFullSequence) {
+            ledgerForWrite(sourceScopeKey).markFullWritten(sequenceNumber)
+            if ((sourceScopeKey.isEmpty() || sourceScopeKey == activeScopeKey) &&
+                sequenceNumber > lastFullSequence
+            ) {
                 lastFullSequence = sequenceNumber
             }
         }
@@ -964,7 +1290,8 @@ internal class HlsSegmentTracker {
         parentSequenceNumber: Long?,
         partIndex: Int,
         dedupKey: String,
-        enforceMonotonicSequence: Boolean = false
+        enforceMonotonicSequence: Boolean = false,
+        sourceScopeKey: String = ""
     ): Boolean {
         if (dedupKey.isNotEmpty() &&
             (recentSegmentKeys.contains(dedupKey) || stagedDedupKeys.contains(dedupKey))
@@ -972,15 +1299,21 @@ internal class HlsSegmentTracker {
             return false
         }
         if (parentSequenceNumber != null) {
-            if (completedFullSequences.containsKey(parentSequenceNumber)) return false
-            val existingParts = writtenPartsBySequence[parentSequenceNumber]
-            if (existingParts?.contains(partIndex) == true) return false
-            if (stagedPartsBySequence[parentSequenceNumber]?.containsKey(partIndex) == true) return false
+            val ledger = ledgerForQuery(sourceScopeKey)
+            if (ledger != null) {
+                if (ledger.hasCommittedFull(parentSequenceNumber)) return false
+                if (ledger.hasCommittedPart(parentSequenceNumber, partIndex)) return false
+            }
+            if ((sourceScopeKey.isEmpty() || sourceScopeKey == activeScopeKey) &&
+                stagedPartsBySequence[parentSequenceNumber]?.containsKey(partIndex) == true
+            ) {
+                return false
+            }
             if (enforceMonotonicSequence && lastFullSequence != Long.MIN_VALUE) {
                 if (parentSequenceNumber < lastFullSequence) return false
                 if (parentSequenceNumber == lastFullSequence &&
-                    existingParts != null &&
-                    existingParts.any { it >= partIndex }
+                    ledger != null &&
+                    ledger.hasCommittedPartAtOrAbove(parentSequenceNumber, partIndex)
                 ) {
                     return false
                 }
@@ -992,14 +1325,17 @@ internal class HlsSegmentTracker {
     fun markPartSegmentWritten(
         parentSequenceNumber: Long?,
         partIndex: Int,
-        dedupKey: String
+        dedupKey: String,
+        sourceScopeKey: String = ""
     ) {
         if (dedupKey.isNotEmpty()) {
             recentSegmentKeys.add(dedupKey)
         }
         if (parentSequenceNumber != null) {
-            writtenPartsBySequence.getOrPut(parentSequenceNumber) { HashSet() }.add(partIndex)
-            if (parentSequenceNumber > lastFullSequence) {
+            ledgerForWrite(sourceScopeKey).markPartWritten(parentSequenceNumber, partIndex)
+            if ((sourceScopeKey.isEmpty() || sourceScopeKey == activeScopeKey) &&
+                parentSequenceNumber > lastFullSequence
+            ) {
                 lastFullSequence = parentSequenceNumber
             }
         }
@@ -1009,6 +1345,7 @@ internal class HlsSegmentTracker {
         private const val RECENT_KEY_CAPACITY = 64
         private const val MAX_CACHED_INIT_MAPS = 4
         private const val MAX_TRACKED_SEQUENCES = 32
+        private const val MAX_ARCHIVED_SCOPES = 32
         private const val COMPLETE_DURATION_EPSILON_SEC = 0.05
     }
 }

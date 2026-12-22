@@ -9772,6 +9772,376 @@ class RecorderIssue1RegressionTest {
         assertNull(saved3.warning)
     }
 
+    @Test
+    fun `Round16 Finding6_1 P2-4 session committed coverage ledger preserves proof past 64-entry dedup ring while still flagging missing gaps and isolating scopes`() {
+        val baseUrl = "https://cdn-r16-p24.example.com/live"
+        val scopeA = "gen:1:$baseUrl/a.m3u8"
+        val scopeB = "gen:1:$baseUrl/b.m3u8"
+
+        fun makeFull(scope: String, rev: Long, seq: Long, payload: String): HlsTappedSegment {
+            val bytes = payload.toByteArray()
+            val dir = if (scope == scopeA) "a" else "b"
+            return HlsTappedSegment(
+                sourceGeneration = 1L,
+                url = "$baseUrl/$dir/seg$seq.ts",
+                byteRange = null,
+                sequenceNumber = seq,
+                partIndex = null,
+                usesFmp4InitMap = false,
+                initMapCacheKey = null,
+                initMapUrl = null,
+                initMapByteRange = null,
+                chunks = listOf(bytes),
+                chunkLengths = intArrayOf(bytes.size),
+                totalBytes = bytes.size,
+                durationSec = 1.0,
+                targetDurationSec = 1.0,
+                sourceScopeKey = scope,
+                sourceScopeRevision = rev
+            )
+        }
+
+        fun makePart(scope: String, rev: Long, seq: Long, partIdx: Int, payload: String): HlsTappedSegment {
+            val bytes = payload.toByteArray()
+            return HlsTappedSegment(
+                sourceGeneration = 1L,
+                url = "$baseUrl/ll/part${seq}_$partIdx.ts",
+                byteRange = null,
+                sequenceNumber = seq,
+                partIndex = partIdx,
+                usesFmp4InitMap = false,
+                initMapCacheKey = null,
+                initMapUrl = null,
+                initMapByteRange = null,
+                chunks = listOf(bytes),
+                chunkLengths = intArrayOf(bytes.size),
+                totalBytes = bytes.size,
+                durationSec = 1.0,
+                targetDurationSec = 1.0,
+                sourceScopeKey = scope,
+                sourceScopeRevision = rev
+            )
+        }
+
+        fun makeSinglePartSpec(scope: String, rev: Long, seq: Long): HlsPublishedSegmentPartSpec {
+            val partKey = HlsPlaylistParser.normalizeSegmentDedupKey("$baseUrl/ll/part${seq}_0.ts")
+            return HlsPublishedSegmentPartSpec(
+                sequenceNumber = seq,
+                durationSec = 1.0,
+                expectedPartCount = 1,
+                sourceScopeKey = scope,
+                expectedPartKeys = listOf(partKey),
+                sourceScopeRevision = rev
+            )
+        }
+
+        // Subcase 1 (Exact Codex Round 15 P2-4 Repro):
+        // Write FULL10..FULL75 (66 segments, exceeding 64-entry recent key ring) sequentially in Scope A,
+        // then replay identical duplicate FULL10 during stop-drain -> exact 66 segments in order AND
+        // Saved(isPartial = false, warning = null)!
+        val listenerRef1 = AtomicReference<HlsStreamTapListener?>(null)
+        val provider1 = object : LiveStreamTapProvider {
+            override fun isActivelyStreamingForTap(room: LiveRoom, stream: PlayableStream): Boolean = true
+            override fun attachFlvTap(room: LiveRoom, stream: PlayableStream, listener: FlvStreamTapListener): FlvTapAttachment? = null
+            override fun attachHlsTap(room: LiveRoom, stream: PlayableStream, listener: HlsStreamTapListener): HlsTapAttachment {
+                listenerRef1.set(listener)
+                val boot = HlsTapBootstrap(
+                    sourceGeneration = 1L,
+                    playlistKnown = true,
+                    usesFmp4InitMap = false,
+                    hasIncompatibleExternalAudio = false,
+                    initMapCacheKey = null,
+                    initMapUrl = null,
+                    initMapByteRange = null,
+                    initMapBytes = null,
+                    sourceScopeKey = scopeA,
+                    sourceScopeRevision = 1L
+                )
+                return HlsTapAttachment(
+                    SimpleSubscription {
+                        listener.onMediaSegment(makeFull(scopeA, 1L, 10L, "F10|"))
+                    },
+                    boot
+                )
+            }
+        }
+        var file1: File? = null
+        val rec1 = LiveStreamRecorder(
+            callFactory = fakeCallFactory { req -> errorResponse(req, 404) },
+            sinkFactory = createTempSinkFactory { file1 = it },
+            tapProvider = provider1
+        )
+        val (room1, stream1) = sampleHlsRoomAndStream("$baseUrl/a.m3u8")
+        rec1.startRecording(room1, stream1)
+        awaitCondition(timeoutMs = 2_000L) { listenerRef1.get() != null }
+        val expected1 = StringBuilder()
+        for (seq in 10L..75L) {
+            val payload = "F$seq|"
+            expected1.append(payload)
+            listenerRef1.get()!!.onMediaSegment(makeFull(scopeA, 1L, seq, payload))
+        }
+        awaitCondition(timeoutMs = 3_000L) { rec1.activeBytesWritten >= expected1.length.toLong() }
+
+        rec1.prepareStop()
+        val saved1 = rec1.stopRecording()
+        assertNotNull(saved1)
+        assertEquals(expected1.toString(), file1!!.readText())
+        assertFalse(
+            "Replayed duplicate FULL10 after 66 segments MUST NOT trigger false-positive partial warning",
+            saved1!!.isPartial
+        )
+        assertNull(saved1.warning)
+
+        // Subcase 2 (Control: missing FULL11 among FULL10, FULL12..FULL75 -> late first-time FULL11 MUST flag partial!):
+        val listenerRef2 = AtomicReference<HlsStreamTapListener?>(null)
+        val provider2 = object : LiveStreamTapProvider {
+            override fun isActivelyStreamingForTap(room: LiveRoom, stream: PlayableStream): Boolean = true
+            override fun attachFlvTap(room: LiveRoom, stream: PlayableStream, listener: FlvStreamTapListener): FlvTapAttachment? = null
+            override fun attachHlsTap(room: LiveRoom, stream: PlayableStream, listener: HlsStreamTapListener): HlsTapAttachment {
+                listenerRef2.set(listener)
+                val boot = HlsTapBootstrap(
+                    sourceGeneration = 1L,
+                    playlistKnown = true,
+                    usesFmp4InitMap = false,
+                    hasIncompatibleExternalAudio = false,
+                    initMapCacheKey = null,
+                    initMapUrl = null,
+                    initMapByteRange = null,
+                    initMapBytes = null,
+                    sourceScopeKey = scopeA,
+                    sourceScopeRevision = 1L
+                )
+                return HlsTapAttachment(
+                    SimpleSubscription {
+                        listener.onMediaSegment(makeFull(scopeA, 1L, 11L, "F11|"))
+                    },
+                    boot
+                )
+            }
+        }
+        var file2: File? = null
+        val rec2 = LiveStreamRecorder(
+            callFactory = fakeCallFactory { req -> errorResponse(req, 404) },
+            sinkFactory = createTempSinkFactory { file2 = it },
+            tapProvider = provider2
+        )
+        val (room2, stream2) = sampleHlsRoomAndStream("$baseUrl/a.m3u8")
+        rec2.startRecording(room2, stream2)
+        awaitCondition(timeoutMs = 2_000L) { listenerRef2.get() != null }
+        val expected2 = StringBuilder()
+        for (seq in 10L..75L) {
+            if (seq == 11L) continue
+            val payload = "F$seq|"
+            expected2.append(payload)
+            listenerRef2.get()!!.onMediaSegment(makeFull(scopeA, 1L, seq, payload))
+        }
+        awaitCondition(timeoutMs = 3_000L) { rec2.activeBytesWritten >= expected2.length.toLong() }
+
+        rec2.prepareStop()
+        val saved2 = rec2.stopRecording()
+        assertNotNull(saved2)
+        assertEquals(expected2.toString(), file2!!.readText())
+        assertTrue(
+            "Late first-time arrival of truly missing FULL11 MUST still flag Saved(isPartial = true)",
+            saved2!!.isPartial
+        )
+        assertNotNull(saved2.warning)
+
+        // Subcase 3 (LL-HLS partial segments >64 eviction: replay PART(10, 0) stays clean, missing PART(11, 0) flags partial):
+        val listenerRef3 = AtomicReference<HlsStreamTapListener?>(null)
+        val provider3 = object : LiveStreamTapProvider {
+            override fun isActivelyStreamingForTap(room: LiveRoom, stream: PlayableStream): Boolean = true
+            override fun attachFlvTap(room: LiveRoom, stream: PlayableStream, listener: FlvStreamTapListener): FlvTapAttachment? = null
+            override fun attachHlsTap(room: LiveRoom, stream: PlayableStream, listener: HlsStreamTapListener): HlsTapAttachment {
+                listenerRef3.set(listener)
+                val boot = HlsTapBootstrap(
+                    sourceGeneration = 1L,
+                    playlistKnown = true,
+                    usesFmp4InitMap = false,
+                    hasIncompatibleExternalAudio = false,
+                    initMapCacheKey = null,
+                    initMapUrl = null,
+                    initMapByteRange = null,
+                    initMapBytes = null,
+                    sourceScopeKey = scopeA,
+                    sourceScopeRevision = 1L
+                )
+                return HlsTapAttachment(
+                    SimpleSubscription {
+                        listener.onMediaSegment(makePart(scopeA, 1L, 10L, 0, "P10_0|"))
+                    },
+                    boot
+                )
+            }
+        }
+        var file3: File? = null
+        val rec3 = LiveStreamRecorder(
+            callFactory = fakeCallFactory { req -> errorResponse(req, 404) },
+            sinkFactory = createTempSinkFactory { file3 = it },
+            tapProvider = provider3
+        )
+        val (room3, stream3) = sampleHlsRoomAndStream("$baseUrl/a.m3u8")
+        rec3.startRecording(room3, stream3)
+        awaitCondition(timeoutMs = 2_000L) { listenerRef3.get() != null }
+        val expected3 = StringBuilder()
+        for (seq in 10L..75L) {
+            val payload = "P${seq}_0|"
+            expected3.append(payload)
+            listenerRef3.get()!!.onPublishedSegmentPartSpecs(1L, listOf(makeSinglePartSpec(scopeA, 1L, seq)))
+            listenerRef3.get()!!.onMediaSegment(makePart(scopeA, 1L, seq, 0, payload))
+        }
+        awaitCondition(timeoutMs = 3_000L) { rec3.activeBytesWritten >= (expected3.length - "P75_0|".length).toLong() }
+
+        rec3.prepareStop()
+        val saved3 = rec3.stopRecording()
+        assertNotNull(saved3)
+        assertEquals(expected3.toString(), file3!!.readText())
+        assertFalse(
+            "Replayed duplicate PART(10, 0) after 66 LL-HLS sequences MUST stay Saved(isPartial = false)",
+            saved3!!.isPartial
+        )
+        assertNull(saved3.warning)
+
+        val listenerRef3b = AtomicReference<HlsStreamTapListener?>(null)
+        val provider3b = object : LiveStreamTapProvider {
+            override fun isActivelyStreamingForTap(room: LiveRoom, stream: PlayableStream): Boolean = true
+            override fun attachFlvTap(room: LiveRoom, stream: PlayableStream, listener: FlvStreamTapListener): FlvTapAttachment? = null
+            override fun attachHlsTap(room: LiveRoom, stream: PlayableStream, listener: HlsStreamTapListener): HlsTapAttachment {
+                listenerRef3b.set(listener)
+                val boot = HlsTapBootstrap(
+                    sourceGeneration = 1L,
+                    playlistKnown = true,
+                    usesFmp4InitMap = false,
+                    hasIncompatibleExternalAudio = false,
+                    initMapCacheKey = null,
+                    initMapUrl = null,
+                    initMapByteRange = null,
+                    initMapBytes = null,
+                    sourceScopeKey = scopeA,
+                    sourceScopeRevision = 1L
+                )
+                return HlsTapAttachment(
+                    SimpleSubscription {
+                        listener.onMediaSegment(makePart(scopeA, 1L, 11L, 0, "P11_0|"))
+                    },
+                    boot
+                )
+            }
+        }
+        var file3b: File? = null
+        val rec3b = LiveStreamRecorder(
+            callFactory = fakeCallFactory { req -> errorResponse(req, 404) },
+            sinkFactory = createTempSinkFactory { file3b = it },
+            tapProvider = provider3b
+        )
+        val (room3b, stream3b) = sampleHlsRoomAndStream("$baseUrl/a.m3u8")
+        rec3b.startRecording(room3b, stream3b)
+        awaitCondition(timeoutMs = 2_000L) { listenerRef3b.get() != null }
+        val expected3b = StringBuilder()
+        for (seq in 10L..75L) {
+            if (seq == 11L) continue
+            val payload = "P${seq}_0|"
+            expected3b.append(payload)
+            listenerRef3b.get()!!.onPublishedSegmentPartSpecs(1L, listOf(makeSinglePartSpec(scopeA, 1L, seq)))
+            listenerRef3b.get()!!.onMediaSegment(makePart(scopeA, 1L, seq, 0, payload))
+        }
+        awaitCondition(timeoutMs = 3_000L) { rec3b.activeBytesWritten >= (expected3b.length - "P75_0|".length).toLong() }
+
+        rec3b.prepareStop()
+        val saved3b = rec3b.stopRecording()
+        assertNotNull(saved3b)
+        assertEquals(expected3b.toString(), file3b!!.readText())
+        assertTrue(
+            "Late first-time arrival of truly missing PART(11, 0) MUST flag Saved(isPartial = true)",
+            saved3b!!.isPartial
+        )
+        assertNotNull(saved3b.warning)
+
+        // Subcase 4 (Scope Switch Control):
+        // Scope A writes FULL10..FULL75 -> switch to Scope B -> Scope B writes FULL12 then receives
+        // first-time Scope B FULL10 -> Scope A's coverage MUST NOT falsely claim Scope B's FULL10 was covered!
+        val listenerRef4 = AtomicReference<HlsStreamTapListener?>(null)
+        val provider4 = object : LiveStreamTapProvider {
+            override fun isActivelyStreamingForTap(room: LiveRoom, stream: PlayableStream): Boolean = true
+            override fun attachFlvTap(room: LiveRoom, stream: PlayableStream, listener: FlvStreamTapListener): FlvTapAttachment? = null
+            override fun attachHlsTap(room: LiveRoom, stream: PlayableStream, listener: HlsStreamTapListener): HlsTapAttachment {
+                listenerRef4.set(listener)
+                val boot = HlsTapBootstrap(
+                    sourceGeneration = 1L,
+                    playlistKnown = true,
+                    usesFmp4InitMap = false,
+                    hasIncompatibleExternalAudio = false,
+                    initMapCacheKey = null,
+                    initMapUrl = null,
+                    initMapByteRange = null,
+                    initMapBytes = null,
+                    sourceScopeKey = scopeA,
+                    sourceScopeRevision = 1L
+                )
+                return HlsTapAttachment(
+                    SimpleSubscription {
+                        listener.onMediaSegment(makeFull(scopeB, 2L, 10L, "B10|"))
+                    },
+                    boot
+                )
+            }
+        }
+        var file4: File? = null
+        val rec4 = LiveStreamRecorder(
+            callFactory = fakeCallFactory { req -> errorResponse(req, 404) },
+            sinkFactory = createTempSinkFactory { file4 = it },
+            tapProvider = provider4
+        )
+        val (room4, stream4) = sampleHlsRoomAndStream("$baseUrl/a.m3u8")
+        rec4.startRecording(room4, stream4)
+        awaitCondition(timeoutMs = 2_000L) { listenerRef4.get() != null }
+        val expected4 = StringBuilder()
+        for (seq in 10L..75L) {
+            val payload = "A$seq|"
+            expected4.append(payload)
+            listenerRef4.get()!!.onMediaSegment(makeFull(scopeA, 1L, seq, payload))
+        }
+        listenerRef4.get()!!.onSourceScopeChanged(1L, scopeB, 2L)
+        expected4.append("B12|")
+        listenerRef4.get()!!.onMediaSegment(makeFull(scopeB, 2L, 12L, "B12|"))
+        awaitCondition(timeoutMs = 3_000L) { rec4.activeBytesWritten >= expected4.length.toLong() }
+
+        rec4.prepareStop()
+        val saved4 = rec4.stopRecording()
+        assertNotNull(saved4)
+        assertEquals(expected4.toString(), file4!!.readText())
+        assertTrue(
+            "Scope A's committed [10..75] MUST NOT falsely cover Scope B's missing first-time FULL10",
+            saved4!!.isPartial
+        )
+        assertNotNull(saved4.warning)
+
+        // Subcase 5 (Unit verification of SequenceIntervalSet O(1) coalescing & HlsSegmentTracker standalone dedup):
+        val tracker = HlsSegmentTracker()
+        tracker.setActiveScopeKeyIfUnset("scopeA")
+        for (seq in 10L..200L) {
+            assertTrue(tracker.shouldWriteFullSegment(seq, "https://cdn/a/seg$seq.ts", enforceMonotonicSequence = false, sourceScopeKey = "scopeA"))
+            tracker.markFullSegmentWritten(seq, "https://cdn/a/seg$seq.ts", sourceScopeKey = "scopeA")
+        }
+        // Even with enforceMonotonicSequence = false and past 64-entry recent key ring, FULL10 MUST NOT re-write!
+        assertFalse(tracker.shouldWriteFullSegment(10L, "https://cdn/a/seg10.ts", enforceMonotonicSequence = false, sourceScopeKey = "scopeA"))
+        assertTrue(tracker.isFullSegmentAlreadyCovered(10L, "https://cdn/a/seg10.ts", sourceScopeKey = "scopeA"))
+
+        tracker.resetForNewSourceScope(preserveRecentDedupKeys = false, newSourceScopeKey = "scopeB")
+        assertTrue(
+            "Archived Scope A ledger MUST still prove Scope A seq 10 was covered",
+            tracker.isFullSegmentAlreadyCovered(10L, "https://cdn/a/seg10.ts", sourceScopeKey = "scopeA")
+        )
+        assertFalse(
+            "Fresh Scope B ledger MUST NOT claim Scope B seq 10 was covered",
+            tracker.isFullSegmentAlreadyCovered(10L, "https://cdn/b/seg10.ts", sourceScopeKey = "scopeB")
+        )
+        assertTrue(
+            "Fresh Scope B MUST allow writing its own seq 10",
+            tracker.shouldWriteFullSegment(10L, "https://cdn/b/seg10.ts", enforceMonotonicSequence = true, sourceScopeKey = "scopeB")
+        )
+    }
+
     // =========================================================================
     // Test Helpers
     // =========================================================================
