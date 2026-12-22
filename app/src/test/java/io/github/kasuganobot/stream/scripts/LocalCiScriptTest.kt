@@ -280,7 +280,7 @@ class LocalCiScriptTest {
                   [[ -z "${'$'}asize" ]] && asize="$((1000 + idx))"
                   [[ -z "${'$'}aupd" ]] && aupd="2026-12-22T00:00:00Z"
                   local digest_part=""
-                  if [[ -n "${'$'}adigest" ]]; then
+                  if [[ -n "${'$'}adigest" && "${'$'}{STUB_GH_OMIT_ASSET_DIGEST:-false}" != "true" ]]; then
                     digest_part=',"digest":"sha256:'"${'$'}adigest"'"'
                   fi
                   if [[ "${'$'}{STUB_GH_OMIT_ASSET_DB_ID:-false}" == "true" ]]; then
@@ -305,6 +305,7 @@ class LocalCiScriptTest {
                     mv "${'$'}{state_file}.tmp" "${'$'}state_file"
                   fi
                   printf '%s|%s|%s|2026-12-22T00:05:00Z|%s\n' "${'$'}asset_name" "${'$'}new_id" "${'$'}fsize" "${'$'}fsha" >> "${'$'}state_file"
+                  cp -f "${'$'}file_path" "${ghLog.absolutePath}.asset_bytes_${'$'}new_id"
                 }
 
                 stub_next_asset_id() {
@@ -408,16 +409,26 @@ class LocalCiScriptTest {
 
                   active_state_file="$(stub_active_state_file "v1.0.0")"
 
-                  # 1. GET repos/<owner>/<repo>/releases/assets/<asset_id> (ID-bound backup download)
+                  # 1. GET repos/<owner>/<repo>/releases/assets/<asset_id> (ID-bound backup/verification download)
                   if [[ "${'$'}method" == "GET" && "${'$'}endpoint" =~ /releases/assets/([0-9]+)$ ]]; then
                     dl_id="${'$'}{BASH_REMATCH[1]}"
+                    if [[ -n "${'$'}{STUB_GH_FAIL_DOWNLOAD_ASSET_ID:-}" && "${'$'}dl_id" == "${'$'}{STUB_GH_FAIL_DOWNLOAD_ASSET_ID}" ]]; then
+                      echo "HTTP 502: Bad Gateway downloading asset ${'$'}dl_id" >&2
+                      exit 1
+                    fi
                     matched_line="$(awk -F'|' -v id="${'$'}dl_id" '$2 == id {print; exit}' "${'$'}active_state_file" || true)"
                     if [[ -z "${'$'}matched_line" ]]; then
                       echo "HTTP 404: asset id ${'$'}dl_id not found" >&2
                       exit 1
                     fi
                     IFS='|' read -r dl_name _ _ _ _ <<< "${'$'}matched_line"
-                    printf 'OLD_BACKUP_%s_ID_%s\n' "${'$'}dl_name" "${'$'}dl_id"
+                    if [[ -n "${'$'}{STUB_GH_ASSET_BYTES_OVERRIDE_DIR:-}" && -f "${'$'}{STUB_GH_ASSET_BYTES_OVERRIDE_DIR}/${'$'}dl_id" ]]; then
+                      cat "${'$'}{STUB_GH_ASSET_BYTES_OVERRIDE_DIR}/${'$'}dl_id"
+                    elif [[ -f "${ghLog.absolutePath}.asset_bytes_${'$'}dl_id" ]]; then
+                      cat "${ghLog.absolutePath}.asset_bytes_${'$'}dl_id"
+                    else
+                      printf 'OLD_BACKUP_%s_ID_%s\n' "${'$'}dl_name" "${'$'}dl_id"
+                    fi
                     if [[ -n "${'$'}{STUB_GH_ON_DOWNLOAD_SCRIPT:-}" && -x "${'$'}{STUB_GH_ON_DOWNLOAD_SCRIPT}" ]]; then
                       "${'$'}{STUB_GH_ON_DOWNLOAD_SCRIPT}" "${'$'}dl_name" "${'$'}dl_id"
                     fi
@@ -2153,5 +2164,346 @@ class LocalCiScriptTest {
             assertTrue("Asset 102 must remain intact", assetsStateFile.readText().contains("|102|"))
             assertTrue("Reconciled intact state should report verified 回滚完成:\n${res.output}", res.output.contains("回滚完成"))
         }
+    }
+
+    @Test
+    fun `release replace-assets reconciles lost-response self-created asset DELETE and restores both APK and SHA backups`() {
+        // Exact Codex Round 7 Finding #4A Repro:
+        // Existing Release 201 has APK (101) & SHA (102). Both pre-existing assets delete cleanly,
+        // new APK uploads cleanly (CREATED_APK_ASSET_DB_ID=501), then SHA upload fails.
+        // Rollback runs DELETE 501 which succeeds server-side then drops connection (non-zero exit).
+        // Post-cleanup Release query sees 501 is gone and APK slot is free (0 assets) -> script MUST
+        // reconcile removed_our_apk=true, restore BOTH APK and SHA backups to Release 201, verify
+        // final hashes, and report verified 回滚完成!
+        run {
+            val env = createIsolatedRepo()
+            git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
+            git(env.repoDir, "push", "origin", "v1.0.0")
+
+            val assetsStateFile = File(env.repoDir.parentFile, "r7_4a_created_delete_drop.txt").apply {
+                writeText(
+                    """
+                    PureStream-v1.0.0-universal-release.apk|101|1001|2026-12-22T00:00:00Z|
+                    PureStream-v1.0.0-universal-release.apk.sha256|102|1002|2026-12-22T00:00:00Z|
+                    """.trimIndent() + "\n"
+                )
+            }
+
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "exists",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                "--replace-assets",
+                extraEnv = mapOf(
+                    "STUB_GH_RELEASE_ID" to "REL_201",
+                    "STUB_GH_RELEASE_DB_ID" to "201",
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_FAIL_SECOND_UPLOAD" to "true",
+                    "STUB_GH_DELETE_DROP_AFTER_SERVER_DELETE_ID" to "501"
+                )
+            )
+            assertNotEquals("Expected non-zero exit on SHA upload failure", 0, res.exitCode)
+
+            val ghLines = env.ghLog.readLines().filter { it.isNotBlank() }
+            assertTrue(
+                "Rollback must attempt DELETE on self-created APK asset 501:\n${ghLines.joinToString("\n")}",
+                ghLines.any { it.contains("api -X DELETE") && it.contains("releases/assets/501") }
+            )
+            assertTrue(
+                "Rollback MUST reconcile lost-response DELETE 501 and restore APK backup to Release 201:\n${ghLines.joinToString("\n")}",
+                ghLines.any {
+                    it.contains("api -X POST") &&
+                        it.contains("/dist/.release-backup/") &&
+                        it.contains("/releases/201/assets?name=PureStream-v1.0.0-universal-release.apk")
+                }
+            )
+            assertTrue(
+                "Rollback MUST restore SHA backup to Release 201:\n${ghLines.joinToString("\n")}",
+                ghLines.any {
+                    it.contains("api -X POST") &&
+                        it.contains("/dist/.release-backup/") &&
+                        it.contains("/releases/201/assets?name=PureStream-v1.0.0-universal-release.apk.sha256")
+                }
+            )
+
+            val finalLines = assetsStateFile.readLines().filter { it.isNotBlank() }
+            assertEquals(
+                setOf("PureStream-v1.0.0-universal-release.apk", "PureStream-v1.0.0-universal-release.apk.sha256"),
+                finalLines.map { it.substringBefore('|') }.toSet()
+            )
+            assertFalse("Self-created orphan 501 must not remain:\n$finalLines", finalLines.any { it.contains("|501|") })
+            val expectedApkBackupSha = java.security.MessageDigest.getInstance("SHA-256")
+                .digest("OLD_BACKUP_PureStream-v1.0.0-universal-release.apk_ID_101\n".toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+            val expectedShaBackupSha = java.security.MessageDigest.getInstance("SHA-256")
+                .digest("OLD_BACKUP_PureStream-v1.0.0-universal-release.apk.sha256_ID_102\n".toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+            assertTrue(
+                "Restored APK must match original backup SHA-256 ($expectedApkBackupSha):\n$finalLines",
+                finalLines.single { it.startsWith("PureStream-v1.0.0-universal-release.apk|") }.endsWith("|$expectedApkBackupSha")
+            )
+            assertTrue(
+                "Restored SHA must match original backup SHA-256 ($expectedShaBackupSha):\n$finalLines",
+                finalLines.single { it.startsWith("PureStream-v1.0.0-universal-release.apk.sha256|") }.endsWith("|$expectedShaBackupSha")
+            )
+            assertTrue("Reconciled rollback MUST report 回滚完成:\n${res.output}", res.output.contains("回滚完成"))
+            assertFalse("Reconciled rollback must NOT report 待人工核查:\n${res.output}", res.output.contains("待人工核查"))
+        }
+
+        // Guardrail subcase 1: DELETE 501 fails BEFORE reaching server (501 is STILL present on Release 201) ->
+        // MUST keep removed_our_apk=false, skip APK restore, preserve backups, and report 待人工核查!
+        run {
+            val env = createIsolatedRepo()
+            git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
+            git(env.repoDir, "push", "origin", "v1.0.0")
+
+            val assetsStateFile = File(env.repoDir.parentFile, "r7_4a_created_still_present.txt").apply {
+                writeText(
+                    """
+                    PureStream-v1.0.0-universal-release.apk|101|1001|2026-12-22T00:00:00Z|
+                    PureStream-v1.0.0-universal-release.apk.sha256|102|1002|2026-12-22T00:00:00Z|
+                    """.trimIndent() + "\n"
+                )
+            }
+
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "exists",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                "--replace-assets",
+                extraEnv = mapOf(
+                    "STUB_GH_RELEASE_ID" to "REL_201",
+                    "STUB_GH_RELEASE_DB_ID" to "201",
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_FAIL_SECOND_UPLOAD" to "true",
+                    "STUB_GH_DELETE_FAIL_BEFORE_SERVER_DELETE_ID" to "501"
+                )
+            )
+            assertNotEquals(0, res.exitCode)
+            val ghLines = env.ghLog.readLines().filter { it.isNotBlank() }
+            assertFalse(
+                "Must NOT restore APK backup while self-created 501 is still present:\n${ghLines.joinToString("\n")}",
+                ghLines.any {
+                    it.contains("api -X POST") &&
+                        it.contains("/dist/.release-backup/") &&
+                        it.contains("/releases/201/assets?name=PureStream-v1.0.0-universal-release.apk") &&
+                        !it.contains(".sha256")
+                }
+            )
+            assertTrue("Output MUST report 待人工核查:\n${res.output}", res.output.contains("待人工核查"))
+            assertFalse("Output MUST NEVER claim 回滚完成:\n${res.output}", res.output.contains("回滚完成"))
+            assertTrue("Backup directory must be preserved on disk", File(env.repoDir, "dist/.release-backup").isDirectory)
+        }
+
+        // Guardrail subcase 2: DELETE 501 deletes 501 server-side then drops connection, while a concurrent
+        // publisher occupies the APK slot with asset 888 -> MUST NOT overwrite 888 and MUST report 待人工核查!
+        run {
+            val env = createIsolatedRepo()
+            git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
+            git(env.repoDir, "push", "origin", "v1.0.0")
+
+            val assetsStateFile = File(env.repoDir.parentFile, "r7_4a_created_slot_occupied.txt").apply {
+                writeText(
+                    """
+                    PureStream-v1.0.0-universal-release.apk|101|1001|2026-12-22T00:00:00Z|
+                    PureStream-v1.0.0-universal-release.apk.sha256|102|1002|2026-12-22T00:00:00Z|
+                    """.trimIndent() + "\n"
+                )
+            }
+            val occupySlotAfter501DropHook = File(env.binDir, "occupy_apk_888_after_501_drop.sh").apply {
+                writeText(
+                    """
+                    #!/usr/bin/env bash
+                    set -euo pipefail
+                    printf 'PureStream-v1.0.0-universal-release.apk|888|9999|2026-12-22T00:10:00Z|\n' >> "${assetsStateFile.absolutePath}"
+                    """.trimIndent()
+                )
+                setExecutable(true)
+            }
+
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "exists",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                "--replace-assets",
+                extraEnv = mapOf(
+                    "STUB_GH_RELEASE_ID" to "REL_201",
+                    "STUB_GH_RELEASE_DB_ID" to "201",
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_FAIL_SECOND_UPLOAD" to "true",
+                    "STUB_GH_DELETE_DROP_AFTER_SERVER_DELETE_ID" to "501",
+                    "STUB_GH_ON_DELETE_DROP_SCRIPT" to occupySlotAfter501DropHook.absolutePath
+                )
+            )
+            assertNotEquals(0, res.exitCode)
+            val ghLines = env.ghLog.readLines().filter { it.isNotBlank() }
+            assertFalse(
+                "Must NOT restore APK backup over concurrent asset 888:\n${ghLines.joinToString("\n")}",
+                ghLines.any {
+                    it.contains("api -X POST") &&
+                        it.contains("/dist/.release-backup/") &&
+                        it.contains("/releases/201/assets?name=PureStream-v1.0.0-universal-release.apk") &&
+                        !it.contains(".sha256")
+                }
+            )
+            assertTrue("Concurrent asset 888 must stay intact", assetsStateFile.readText().contains("|888|"))
+            assertTrue("Output MUST report 待人工核查:\n${res.output}", res.output.contains("待人工核查"))
+            assertFalse("Output MUST NEVER claim 回滚完成:\n${res.output}", res.output.contains("回滚完成"))
+        }
+    }
+
+    @Test
+    fun `release replace-assets fails post-rollback verification when final digest is missing and by-ID download returns equal-length wrong bytes or fails`() {
+        // Exact Codex Round 7 Finding #4B-bad Repro:
+        // Final Release JSON returns BOTH expected asset IDs (501, 502) with matching sizes, OMITS digest
+        // fields, and downloading expected asset ID 501 returns EQUAL-LENGTH WRONG BYTES.
+        // Post-rollback verification MUST download by databaseId, detect SHA-256 mismatch, preserve backups,
+        // and print 待人工核查 (NEVER 回滚完成)!
+        run {
+            val env = createIsolatedRepo()
+            git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
+            git(env.repoDir, "push", "origin", "v1.0.0")
+
+            val assetsStateFile = File(env.repoDir.parentFile, "r7_4b_bad_missing_digest_wrong_bytes.txt").apply {
+                writeText(
+                    """
+                    PureStream-v1.0.0-universal-release.apk|101|1001|2026-12-22T00:00:00Z|
+                    PureStream-v1.0.0-universal-release.apk.sha256|102|1002|2026-12-22T00:00:00Z|
+                    """.trimIndent() + "\n"
+                )
+            }
+            val overrideBytesDir = tempFolder.newFolder("r7_4b_bad_override_${System.nanoTime()}")
+            val originalApkBackup = "OLD_BACKUP_PureStream-v1.0.0-universal-release.apk_ID_101\n"
+            val corruptedEqualLenBytes = "XLD_BACKUP_PureStream-v1.0.0-universal-release.apk_ID_101\n"
+            assertEquals("Corrupted bytes must have exact same length as original backup", originalApkBackup.length, corruptedEqualLenBytes.length)
+            // Restored APK will be assigned asset ID 501 by the stub; serve equal-length wrong bytes on GET /assets/501!
+            File(overrideBytesDir, "501").writeText(corruptedEqualLenBytes)
+
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "exists",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                "--replace-assets",
+                extraEnv = mapOf(
+                    "STUB_GH_RELEASE_ID" to "REL_201",
+                    "STUB_GH_RELEASE_DB_ID" to "201",
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_FAIL_FIRST_UPLOAD" to "true",
+                    "STUB_GH_OMIT_ASSET_DIGEST" to "true",
+                    "STUB_GH_ASSET_BYTES_OVERRIDE_DIR" to overrideBytesDir.absolutePath
+                )
+            )
+            assertNotEquals(0, res.exitCode)
+            val ghLines = env.ghLog.readLines().filter { it.isNotBlank() }
+            assertTrue(
+                "Post-rollback verification MUST download asset 501 by ID when digest is missing:\n${ghLines.joinToString("\n")}",
+                ghLines.any {
+                    it.contains("api --hostname github.com -H Accept: application/octet-stream repos/test/stream/releases/assets/501")
+                }
+            )
+            assertTrue("Output MUST report SHA-256 mismatch:\n${res.output}", res.output.contains("SHA-256"))
+            assertTrue("Output MUST print 待人工核查:\n${res.output}", res.output.contains("待人工核查"))
+            assertFalse("Output MUST NEVER print false 回滚完成:\n${res.output}", res.output.contains("回滚完成"))
+            assertTrue("Backup directory must be preserved on disk", File(env.repoDir, "dist/.release-backup").isDirectory)
+        }
+
+        // Subcase: Final Release JSON omits digest AND by-ID download fails with HTTP 502 ->
+        // MUST fail verification, preserve backups, and print 待人工核查 (NEVER 回滚完成)!
+        run {
+            val env = createIsolatedRepo()
+            git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
+            git(env.repoDir, "push", "origin", "v1.0.0")
+
+            val assetsStateFile = File(env.repoDir.parentFile, "r7_4b_bad_download_fail.txt").apply {
+                writeText(
+                    """
+                    PureStream-v1.0.0-universal-release.apk|101|1001|2026-12-22T00:00:00Z|
+                    PureStream-v1.0.0-universal-release.apk.sha256|102|1002|2026-12-22T00:00:00Z|
+                    """.trimIndent() + "\n"
+                )
+            }
+
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "exists",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                "--replace-assets",
+                extraEnv = mapOf(
+                    "STUB_GH_RELEASE_ID" to "REL_201",
+                    "STUB_GH_RELEASE_DB_ID" to "201",
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_FAIL_FIRST_UPLOAD" to "true",
+                    "STUB_GH_OMIT_ASSET_DIGEST" to "true",
+                    "STUB_GH_FAIL_DOWNLOAD_ASSET_ID" to "501"
+                )
+            )
+            assertNotEquals(0, res.exitCode)
+            assertTrue("Output MUST print 待人工核查 when verification download fails:\n${res.output}", res.output.contains("待人工核查"))
+            assertFalse("Output MUST NEVER print 回滚完成 when verification download fails:\n${res.output}", res.output.contains("回滚完成"))
+            assertTrue("Backup directory must be preserved on disk", File(env.repoDir, "dist/.release-backup").isDirectory)
+        }
+    }
+
+    @Test
+    fun `release replace-assets completes post-rollback verification via by-ID download when final digest is missing and bytes match backup`() {
+        // Exact Codex Round 7 Finding #4B-good Repro:
+        // Final Release JSON omits digest on BOTH restored assets (501 & 502), and downloading each
+        // expected asset by databaseId returns the EXACT matching backup bytes -> script verifies
+        // SHA-256 of both downloaded assets and reports verified 回滚完成!
+        val env = createIsolatedRepo()
+        git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
+        git(env.repoDir, "push", "origin", "v1.0.0")
+
+        val assetsStateFile = File(env.repoDir.parentFile, "r7_4b_good_missing_digest_matching_bytes.txt").apply {
+            writeText(
+                """
+                PureStream-v1.0.0-universal-release.apk|101|1001|2026-12-22T00:00:00Z|
+                PureStream-v1.0.0-universal-release.apk.sha256|102|1002|2026-12-22T00:00:00Z|
+                """.trimIndent() + "\n"
+            )
+        }
+
+        val res = runLocalCiRelease(
+            env,
+            ghReleaseState = "exists",
+            "v1.0.0",
+            "--skip-tests",
+            "--allow-debug-sign",
+            "--replace-assets",
+            extraEnv = mapOf(
+                "STUB_GH_RELEASE_ID" to "REL_201",
+                "STUB_GH_RELEASE_DB_ID" to "201",
+                "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                "STUB_GH_FAIL_FIRST_UPLOAD" to "true",
+                "STUB_GH_OMIT_ASSET_DIGEST" to "true"
+            )
+        )
+        assertNotEquals(0, res.exitCode)
+
+        val ghLines = env.ghLog.readLines().filter { it.isNotBlank() }
+        assertTrue(
+            "Expected by-ID verification download of restored APK asset 501:\n${ghLines.joinToString("\n")}",
+            ghLines.any {
+                it.contains("api --hostname github.com -H Accept: application/octet-stream repos/test/stream/releases/assets/501")
+            }
+        )
+        assertTrue(
+            "Expected by-ID verification download of restored SHA asset 502:\n${ghLines.joinToString("\n")}",
+            ghLines.any {
+                it.contains("api --hostname github.com -H Accept: application/octet-stream repos/test/stream/releases/assets/502")
+            }
+        )
+        assertTrue("Verified by-ID download rollback MUST report 回滚完成:\n${res.output}", res.output.contains("回滚完成"))
+        assertFalse("Verified rollback must NOT print 待人工核查:\n${res.output}", res.output.contains("待人工核查"))
     }
 }

@@ -469,10 +469,20 @@ elif mode == "assetDigest":
     for a in assets:
         if isinstance(a, dict) and norm_str(a.get("name")) == arg:
             d = norm_str(a.get("digest")).strip().lower()
-            if d.startswith("sha256:"):
-                d = d[len("sha256:"):]
-            print(d)
-            sys.exit(0)
+            if re.fullmatch(r"sha256:[0-9a-f]{64}", d):
+                print(d[len("sha256:"):])
+                sys.exit(0)
+            sys.exit(1)
+    sys.exit(1)
+elif mode == "assetDigestByDatabaseId":
+    assets = data.get("assets") or []
+    for a in assets:
+        if isinstance(a, dict) and extract_asset_db_id(a) == arg:
+            d = norm_str(a.get("digest")).strip().lower()
+            if re.fullmatch(r"sha256:[0-9a-f]{64}", d):
+                print(d[len("sha256:"):])
+                sys.exit(0)
+            sys.exit(1)
     sys.exit(1)
 else:
     sys.exit(2)
@@ -561,7 +571,21 @@ else:
         jq -e -r --arg name "$arg" 'first((.assets // [])[] | select((.name // "") == $name) | (.size // "") | tostring)' <<<"$json_input"
         ;;
       assetDigest)
-        jq -e -r --arg name "$arg" 'first((.assets // [])[] | select((.name // "") == $name) | (.digest // "") | ascii_downcase | sub("^sha256:"; ""))' <<<"$json_input"
+        jq -e -r --arg name "$arg" '
+          first((.assets // [])[] | select((.name // "") == $name)
+            | ((.digest // "") | ascii_downcase | select(test("^sha256:[0-9a-f]{64}$")) | sub("^sha256:"; "")))
+        ' <<<"$json_input"
+        ;;
+      assetDigestByDatabaseId)
+        jq -e -r --arg id "$arg" '
+          first((.assets // [])[] | select(
+            (first(
+              ((.databaseId // "") | tostring | select(test("^[0-9]+$"))),
+              (((.apiUrl // "") | capture("/releases/assets/(?<id>[0-9]+)$") | .id)? // empty),
+              ((.id // "") | tostring | select(test("^[0-9]+$")))
+            ) // "") == $id)
+            | ((.digest // "") | ascii_downcase | select(test("^sha256:[0-9a-f]{64}$")) | sub("^sha256:"; "")))
+        ' <<<"$json_input"
         ;;
       *)
         return 2
@@ -1518,54 +1542,94 @@ case "$CMD" in
           reconcile_unknown_delete_state "$OUT_SHA_NAME" "$PRE_SHA_ASSET_DB_ID" SHA_DELETE_STATE "$cur_gh_view_output"
 
           # 2. 仅按本次上传响应返回的确切自建数字资产 ID 删除我们自己创建的资产（严禁按文件名或 SHA-256 digest 猜测删除）
+          # 自建资产的删除清理状态显式建模为：
+          #   NOT_NEEDED | CONFIRMED_REMOVED | UNKNOWN | STILL_PRESENT | SLOT_OCCUPIED
+          # 任何非 404 的 DELETE 失败（如服务端已删除但连接中断丢响应）先标记为 UNKNOWN，
+          # 由后续针对 PRE_RELEASE_DATABASE_ID 的 Release 状态复检精确裁决！
           local removed_our_apk=true
           local removed_our_sha=true
           local deleted_any_created=false
+          local CREATED_APK_CLEANUP_STATE="NOT_NEEDED"
+          local CREATED_SHA_CLEANUP_STATE="NOT_NEEDED"
 
-          if [[ "$CREATED_APK_ASSET_DB_ID" =~ ^[0-9]+$ ]]; then
-            removed_our_apk=false
+          cleanup_created_asset_by_id() {
+            local asset_name="$1"
+            local created_id="$2"
+            local cleanup_state_var="$3"
+            local removed_var="$4"
+
+            [[ ! "$created_id" =~ ^[0-9]+$ ]] && return 0
+
+            printf -v "$removed_var" '%s' "false"
             deleted_any_created=true
-            echo "==> 按自建资产 ID (${CREATED_APK_ASSET_DB_ID}) 删除本次新创建的资产：${OUT_APK_NAME}" >&2
+            echo "==> 按自建资产 ID (${created_id}) 删除本次新创建的资产：${asset_name}" >&2
             local del_created_out=""
-            if del_created_out="$(run_gh api -X DELETE --hostname "$TARGET_GH_HOST" "repos/${TARGET_GH_OWNER_REPO}/releases/assets/${CREATED_APK_ASSET_DB_ID}" 2>&1)"; then
-              removed_our_apk=true
-              echo "==> 已按资产 ID (${CREATED_APK_ASSET_DB_ID}) 删除自建资产：${OUT_APK_NAME}" >&2
-            elif grep -Eiq 'not found|no asset|HTTP 404' <<<"$del_created_out"; then
-              removed_our_apk=true
-              echo "==> 自建资产 ${OUT_APK_NAME} (assetId=${CREATED_APK_ASSET_DB_ID}) 已不存在，无需删除。" >&2
+            if del_created_out="$(run_gh api -X DELETE --hostname "$TARGET_GH_HOST" "repos/${TARGET_GH_OWNER_REPO}/releases/assets/${created_id}" 2>&1)"; then
+              printf -v "$cleanup_state_var" '%s' "CONFIRMED_REMOVED"
+              printf -v "$removed_var" '%s' "true"
+              echo "==> 已按资产 ID (${created_id}) 删除自建资产：${asset_name}" >&2
+            elif grep -Eiq 'not found|no asset|HTTP 404|"status"[[:space:]]*:[[:space:]]*"?404"?' <<<"$del_created_out"; then
+              printf -v "$cleanup_state_var" '%s' "CONFIRMED_REMOVED"
+              printf -v "$removed_var" '%s' "true"
+              echo "==> 自建资产 ${asset_name} (assetId=${created_id}) 已不存在，无需删除。" >&2
             else
-              ROLLBACK_HAD_ERROR=true
-              echo "警告：按资产 ID (${CREATED_APK_ASSET_DB_ID}) 删除自建资产 ${OUT_APK_NAME} 失败：${del_created_out}" >&2
-              echo "手动删除命令：gh api -X DELETE --hostname ${TARGET_GH_HOST} repos/${TARGET_GH_OWNER_REPO}/releases/assets/${CREATED_APK_ASSET_DB_ID}" >&2
+              printf -v "$cleanup_state_var" '%s' "UNKNOWN"
+              echo "警告：按资产 ID (${created_id}) 删除自建资产 ${asset_name} 结果未知（服务端可能已删除但响应丢失），将在恢复备份前向 Release ${PRE_RELEASE_DATABASE_ID} 重新核查：${del_created_out}" >&2
             fi
-          fi
+          }
 
-          if [[ "$CREATED_SHA_ASSET_DB_ID" =~ ^[0-9]+$ ]]; then
-            removed_our_sha=false
-            deleted_any_created=true
-            echo "==> 按自建资产 ID (${CREATED_SHA_ASSET_DB_ID}) 删除本次新创建的资产：${OUT_SHA_NAME}" >&2
-            local del_created_out=""
-            if del_created_out="$(run_gh api -X DELETE --hostname "$TARGET_GH_HOST" "repos/${TARGET_GH_OWNER_REPO}/releases/assets/${CREATED_SHA_ASSET_DB_ID}" 2>&1)"; then
-              removed_our_sha=true
-              echo "==> 已按资产 ID (${CREATED_SHA_ASSET_DB_ID}) 删除自建资产：${OUT_SHA_NAME}" >&2
-            elif grep -Eiq 'not found|no asset|HTTP 404' <<<"$del_created_out"; then
-              removed_our_sha=true
-              echo "==> 自建资产 ${OUT_SHA_NAME} (assetId=${CREATED_SHA_ASSET_DB_ID}) 已不存在，无需删除。" >&2
-            else
-              ROLLBACK_HAD_ERROR=true
-              echo "警告：按资产 ID (${CREATED_SHA_ASSET_DB_ID}) 删除自建资产 ${OUT_SHA_NAME} 失败：${del_created_out}" >&2
-              echo "手动删除命令：gh api -X DELETE --hostname ${TARGET_GH_HOST} repos/${TARGET_GH_OWNER_REPO}/releases/assets/${CREATED_SHA_ASSET_DB_ID}" >&2
-            fi
-          fi
+          cleanup_created_asset_by_id "$OUT_APK_NAME" "$CREATED_APK_ASSET_DB_ID" CREATED_APK_CLEANUP_STATE removed_our_apk
+          cleanup_created_asset_by_id "$OUT_SHA_NAME" "$CREATED_SHA_ASSET_DB_ID" CREATED_SHA_CLEANUP_STATE removed_our_sha
 
-          # 3. 若刚清理过自建资产，则恢复备份前再次查询确认 PRE_RELEASE_DATABASE_ID 身份及占位情况
+          # 3. 若刚清理过自建资产，则恢复备份前再次查询确认 PRE_RELEASE_DATABASE_ID 身份、核查 UNKNOWN 清理状态及槽位占位情况
           local post_del_gh_view_output="$cur_gh_view_output"
           if [[ "$deleted_any_created" == "true" ]]; then
             if ! query_verified_release_json "恢复备份前复检" post_del_gh_view_output; then
+              if [[ "$CREATED_APK_CLEANUP_STATE" == "UNKNOWN" && "$CREATED_APK_ASSET_DB_ID" =~ ^[0-9]+$ ]]; then
+                echo "手动删除命令：gh api -X DELETE --hostname ${TARGET_GH_HOST} repos/${TARGET_GH_OWNER_REPO}/releases/assets/${CREATED_APK_ASSET_DB_ID}" >&2
+              fi
+              if [[ "$CREATED_SHA_CLEANUP_STATE" == "UNKNOWN" && "$CREATED_SHA_ASSET_DB_ID" =~ ^[0-9]+$ ]]; then
+                echo "手动删除命令：gh api -X DELETE --hostname ${TARGET_GH_HOST} repos/${TARGET_GH_OWNER_REPO}/releases/assets/${CREATED_SHA_ASSET_DB_ID}" >&2
+              fi
               ROLLBACK_HAD_ERROR=true
               return 0
             fi
           fi
+
+          reconcile_created_asset_cleanup_state() {
+            local asset_name="$1"
+            local created_id="$2"
+            local cleanup_state_var="$3"
+            local removed_var="$4"
+            local release_json="$5"
+
+            local cur_state="${!cleanup_state_var}"
+            [[ "$cur_state" != "UNKNOWN" ]] && return 0
+
+            if parse_release_json "hasAssetByDatabaseId" "$release_json" "$created_id" >/dev/null 2>&1; then
+              printf -v "$cleanup_state_var" '%s' "STILL_PRESENT"
+              printf -v "$removed_var" '%s' "false"
+              ROLLBACK_HAD_ERROR=true
+              echo "警告：状态核查确认自建资产 ${asset_name} (assetId=${created_id}) 仍残留在 Release ${PRE_RELEASE_DATABASE_ID} 上，无法自动恢复备份，已标记待人工核查！" >&2
+              echo "手动删除命令：gh api -X DELETE --hostname ${TARGET_GH_HOST} repos/${TARGET_GH_OWNER_REPO}/releases/assets/${created_id}" >&2
+            else
+              local cur_name_count
+              cur_name_count="$(parse_release_json "assetCountByName" "$release_json" "$asset_name" 2>/dev/null || echo -1)"
+              if [[ "$cur_name_count" == "0" ]] && ! release_json_has_asset "$release_json" "$asset_name"; then
+                printf -v "$cleanup_state_var" '%s' "CONFIRMED_REMOVED"
+                printf -v "$removed_var" '%s' "true"
+                echo "==> 状态核查确认：自建资产 ${asset_name} (assetId=${created_id}) 已在服务端被删除且文件名槽位空闲，继续按验证备份定向恢复至 Release ${PRE_RELEASE_DATABASE_ID}。" >&2
+              else
+                printf -v "$cleanup_state_var" '%s' "SLOT_OCCUPIED"
+                printf -v "$removed_var" '%s' "false"
+                ROLLBACK_HAD_ERROR=true
+                echo "警告：状态核查发现自建资产 ${asset_name} (assetId=${created_id}) 已不存在，但同名槽位已被其他资产占用（count=${cur_name_count}），严禁覆盖，已标记待人工核查！" >&2
+              fi
+            fi
+          }
+
+          reconcile_created_asset_cleanup_state "$OUT_APK_NAME" "$CREATED_APK_ASSET_DB_ID" CREATED_APK_CLEANUP_STATE removed_our_apk "$post_del_gh_view_output"
+          reconcile_created_asset_cleanup_state "$OUT_SHA_NAME" "$CREATED_SHA_ASSET_DB_ID" CREATED_SHA_CLEANUP_STATE removed_our_sha "$post_del_gh_view_output"
 
           restore_backup_asset_by_release_id() {
             local asset_name="$1"
@@ -1646,8 +1710,8 @@ case "$CMD" in
             "$CREATED_SHA_ASSET_DB_ID" "$BACKUP_SHA_SHA256" "$PRE_SHA_DIGEST" \
             RESTORED_SHA_ASSET_DB_ID
 
-          # 4. 回滚后最终状态复核：必须再次查询 PRE_RELEASE_DATABASE_ID 并确认全部既有资产齐全、摘要一致且无孤儿资产残留
-          if [[ "$ROLLBACK_HAD_ERROR" == "true" || "$APK_DELETE_STATE" == "UNKNOWN" || "$SHA_DELETE_STATE" == "UNKNOWN" ]]; then
+          # 4. 回滚后最终状态复核：必须再次查询 PRE_RELEASE_DATABASE_ID 并对每个期望资产完成密码学 SHA-256 校验（缺失 sha256 digest 时按资产 ID 下载校验）
+          if [[ "$ROLLBACK_HAD_ERROR" == "true" || "$APK_DELETE_STATE" == "UNKNOWN" || "$SHA_DELETE_STATE" == "UNKNOWN" || "$CREATED_APK_CLEANUP_STATE" == "UNKNOWN" || "$CREATED_SHA_CLEANUP_STATE" == "UNKNOWN" ]]; then
             return 0
           fi
 
@@ -1689,17 +1753,53 @@ case "$CMD" in
                 echo "警告（回滚后最终状态复核）：资产 ${asset_name} 缺少期望的数字资产 ID，无法确认回滚完成！" >&2
                 return 1
               fi
+              if [[ ! "$expected_backup_sha" =~ ^[0-9a-f]{64}$ ]]; then
+                echo "警告（回滚后最终状态复核）：资产 ${asset_name} 缺少有效的本地备份 SHA-256 摘要，无法确认回滚完成！" >&2
+                return 1
+              fi
               local final_count final_id final_digest
               final_count="$(parse_release_json "assetCountByName" "$final_gh_view_output" "$asset_name" 2>/dev/null || echo 0)"
               final_id="$(parse_release_json "assetDatabaseId" "$final_gh_view_output" "$asset_name" 2>/dev/null || true)"
-              final_digest="$(parse_release_json "assetDigest" "$final_gh_view_output" "$asset_name" 2>/dev/null || true)"
+              final_digest="$(parse_release_json "assetDigestByDatabaseId" "$final_gh_view_output" "$expected_id" 2>/dev/null || true)"
               if [[ "$final_count" != "1" || "$final_id" != "$expected_id" ]]; then
                 echo "警告（回滚后最终状态复核）：资产 ${asset_name} 当前状态不匹配（count=${final_count}, actualId=${final_id:-missing}, expectedId=${expected_id}）！" >&2
                 return 1
               fi
-              if [[ "$final_digest" =~ ^[0-9a-f]{64}$ && -n "$expected_backup_sha" && "$final_digest" != "$expected_backup_sha" ]]; then
-                echo "警告（回滚后最终状态复核）：资产 ${asset_name} (assetId=${final_id}) 摘要 (${final_digest}) 与备份 SHA-256 (${expected_backup_sha}) 不一致！" >&2
-                return 1
+              if [[ "$final_digest" =~ ^[0-9a-f]{64}$ ]]; then
+                if [[ "$final_digest" != "$expected_backup_sha" ]]; then
+                  echo "警告（回滚后最终状态复核）：资产 ${asset_name} (assetId=${final_id}) 远端 sha256 digest (${final_digest}) 与备份 SHA-256 (${expected_backup_sha}) 不一致！" >&2
+                  return 1
+                fi
+              else
+                echo "==> 回滚后最终状态复核：Release 元数据未提供资产 ${asset_name} (assetId=${final_id}) 的有效 sha256 digest，正在按资产 ID 下载复核内容哈希..." >&2
+                local verify_tmp_file=""
+                local verify_err_log="${RELEASE_STAGE_DIR}/verify_asset_${final_id}.err"
+                verify_tmp_file="$(mktemp "${RELEASE_STAGE_DIR}/verify-asset-${final_id}.XXXXXX")"
+                : > "$verify_err_log"
+                if ! run_gh api --hostname "$TARGET_GH_HOST" \
+                    -H "Accept: application/octet-stream" \
+                    "repos/${TARGET_GH_OWNER_REPO}/releases/assets/${final_id}" \
+                    > "$verify_tmp_file" 2>"$verify_err_log"; then
+                  local verify_err_msg=""
+                  verify_err_msg="$(cat "$verify_err_log" 2>/dev/null || true)"
+                  rm -f "$verify_tmp_file" "$verify_err_log"
+                  echo "警告（回滚后最终状态复核）：按资产 ID (${final_id}) 下载复核 ${asset_name} 失败：${verify_err_msg}" >&2
+                  return 1
+                fi
+                rm -f "$verify_err_log"
+                if [[ ! -f "$verify_tmp_file" || ! -s "$verify_tmp_file" ]]; then
+                  rm -f "$verify_tmp_file"
+                  echo "警告（回滚后最终状态复核）：按资产 ID (${final_id}) 下载复核 ${asset_name} 为空，无法确认内容完整性！" >&2
+                  return 1
+                fi
+                local downloaded_sha=""
+                downloaded_sha="$(compute_sha256_hex "$verify_tmp_file")"
+                rm -f "$verify_tmp_file"
+                if [[ "$downloaded_sha" != "$expected_backup_sha" ]]; then
+                  echo "警告（回滚后最终状态复核）：按资产 ID (${final_id}) 下载复核 ${asset_name} 内容 SHA-256 (${downloaded_sha}) 与备份 SHA-256 (${expected_backup_sha}) 不一致！" >&2
+                  return 1
+                fi
+                echo "==> 回滚后最终状态复核：按资产 ID (${final_id}) 下载复核 ${asset_name} SHA-256 一致 (${downloaded_sha})。" >&2
               fi
             else
               if release_json_has_asset "$final_gh_view_output" "$asset_name"; then

@@ -74,32 +74,72 @@ object FollowGroups {
         aliasRooms: List<LiveRoom> = emptyList()
     ): List<FollowGroup> {
         require(imported.size <= MAX_GROUPS) { "备份中的关注分组过多" }
-        val keys = mutableMapOf<String, String>()
+        val keys = LinkedHashMap<String, String>(rooms.size * 2)
         for (room in rooms) {
+            val target = room.followKey
             for (aliasKey in room.identityKeys()) {
-                keys[aliasKey] = room.followKey
+                keys[aliasKey] = target
             }
         }
-        rooms.forEach { keys[it.followKey] = it.followKey }
-        val aliasSources = if (aliasRooms.isEmpty()) previousRooms else previousRooms + aliasRooms
-        var changed = true
-        while (changed) {
-            changed = false
-            for (aliasRoom in aliasSources) {
-                val aliasKeys = aliasRoom.identityKeys()
-                val resolved = aliasKeys.firstNotNullOfOrNull { keys[it] }
-                    ?: keys[aliasRoom.followKey]
-                    ?: continue
-                if (keys.putIfAbsent(aliasRoom.followKey, resolved) == null) {
-                    changed = true
+        for (room in rooms) {
+            val target = room.followKey
+            keys[target] = target
+        }
+
+        val allAliasRooms = when {
+            aliasRooms.isEmpty() -> previousRooms
+            previousRooms.isEmpty() -> aliasRooms
+            else -> previousRooms + aliasRooms
+        }
+        val hasUnresolvedGroupMember = existing.any { group ->
+            group.roomKeys.any { it.lowercase(Locale.ROOT) !in keys }
+        } || imported.any { group ->
+            group.roomKeys.any { it.lowercase(Locale.ROOT) !in keys }
+        }
+        if (hasUnresolvedGroupMember && allAliasRooms.isNotEmpty()) {
+            val roomKeySets = ArrayList<Set<String>>(allAliasRooms.size)
+            val keyToRoomIndices = HashMap<String, MutableList<Int>>(allAliasRooms.size * 2)
+            for (roomIdx in allAliasRooms.indices) {
+                val aliasRoom = allAliasRooms[roomIdx]
+                val identityKeys = aliasRoom.identityKeys()
+                val followKey = aliasRoom.followKey
+                val roomKeys = if (followKey in identityKeys) {
+                    identityKeys
+                } else {
+                    LinkedHashSet<String>(identityKeys.size + 1).apply {
+                        addAll(identityKeys)
+                        add(followKey)
+                    }
                 }
-                for (aliasKey in aliasKeys) {
-                    if (keys.putIfAbsent(aliasKey, resolved) == null) {
-                        changed = true
+                roomKeySets.add(roomKeys)
+                for (key in roomKeys) {
+                    keyToRoomIndices.getOrPut(key) { ArrayList(2) }.add(roomIdx)
+                }
+            }
+
+            val queue = ArrayDeque<String>()
+            for (knownKey in keys.keys) {
+                if (knownKey in keyToRoomIndices) {
+                    queue.addLast(knownKey)
+                }
+            }
+            val visited = BooleanArray(allAliasRooms.size)
+            while (queue.isNotEmpty()) {
+                val knownKey = queue.removeFirst()
+                val resolvedTarget = keys[knownKey] ?: continue
+                val roomIndices = keyToRoomIndices[knownKey] ?: continue
+                for (roomIdx in roomIndices) {
+                    if (visited[roomIdx]) continue
+                    visited[roomIdx] = true
+                    for (aliasKey in roomKeySets[roomIdx]) {
+                        if (keys.putIfAbsent(aliasKey, resolvedTarget) == null && aliasKey in keyToRoomIndices) {
+                            queue.addLast(aliasKey)
+                        }
                     }
                 }
             }
         }
+
         val result = mutableListOf<FollowGroup>()
         for (group in existing + imported) {
             val name = group.name.trim()

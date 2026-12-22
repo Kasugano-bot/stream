@@ -3650,4 +3650,84 @@ class DataPersistenceAndBackupTest {
             closeDataStoreScope(scope)
         }
     }
+
+    @Test
+    fun `FollowGroups restore resolves 5000-room reverse-ordered alias chain in linear time via BFS worklist`() {
+        // Exact Codex Round 7 Finding #10 benchmark/repro:
+        // Build a 5,000-room reverse-ordered alias chain (previousRooms from 5000 down to 1 where
+        // room k links k <-> k+1), import only chain head (1), with a FollowGroup referencing
+        // chain tail ("bilibili:5000"): assert FollowGroups.restore resolves "bilibili:5000" ->
+        // "bilibili:1" cleanly AND runs well under 500 ms!
+        val chainLength = 5_000
+        val headRoom = LiveRoom(
+            platform = Platform.BILIBILI,
+            roomId = "1",
+            realRoomId = "1",
+            title = "Chain Head",
+            streamerName = "Anchor 1"
+        )
+        val reversePreviousRooms = (chainLength downTo 1).map { k ->
+            LiveRoom(
+                platform = Platform.BILIBILI,
+                roomId = k.toString(),
+                realRoomId = if (k < chainLength) (k + 1).toString() else k.toString(),
+                title = "Old Room $k",
+                streamerName = "Anchor 1"
+            )
+        }
+        val groupReferencingTail = FollowGroup(
+            id = "tail-group",
+            name = "Chain Tail",
+            roomKeys = setOf("bilibili:$chainLength")
+        )
+
+        val startNs = System.nanoTime()
+        val restored = FollowGroups.restore(
+            imported = listOf(groupReferencingTail),
+            rooms = listOf(headRoom),
+            previousRooms = reversePreviousRooms
+        )
+        val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+
+        assertEquals(1, restored.size)
+        assertEquals(setOf("bilibili:1"), restored.single().roomKeys)
+        assertTrue(
+            "Expected O(N) BFS FollowGroups.restore on $chainLength-room reverse chain < 500 ms, took ${elapsedMs} ms",
+            elapsedMs < 500L
+        )
+
+        // Also verify reverse chain via existing group + aliasRooms AND cyclic alias graph termination
+        val cyclicAliasRooms = listOf(
+            LiveRoom(Platform.BILIBILI, roomId = "5000", realRoomId = "5001", title = "Cycle A", streamerName = "Anchor 1"),
+            LiveRoom(Platform.BILIBILI, roomId = "5001", realRoomId = "1", title = "Cycle B", streamerName = "Anchor 1")
+        )
+        val startCycleNs = System.nanoTime()
+        val restoredCycle = FollowGroups.restore(
+            imported = emptyList(),
+            rooms = listOf(headRoom),
+            existing = listOf(FollowGroup(id = "cycle-group", name = "Cycle", roomKeys = setOf("bilibili:5001", "bilibili:5000"))),
+            previousRooms = reversePreviousRooms,
+            aliasRooms = cyclicAliasRooms
+        )
+        val cycleElapsedMs = (System.nanoTime() - startCycleNs) / 1_000_000L
+        assertEquals(setOf("bilibili:1"), restoredCycle.single().roomKeys)
+        assertTrue(
+            "Expected O(N) BFS with cycle < 500 ms, took ${cycleElapsedMs} ms",
+            cycleElapsedMs < 500L
+        )
+
+        // Fast-path: when all group members are already resolved in surviving rooms, skip alias traversal cleanly
+        val alreadyResolvedStartNs = System.nanoTime()
+        val fastPathRestored = FollowGroups.restore(
+            imported = listOf(FollowGroup(id = "direct", name = "Direct", roomKeys = setOf("BILIBILI:1"))),
+            rooms = listOf(headRoom),
+            previousRooms = reversePreviousRooms
+        )
+        val fastPathElapsedMs = (System.nanoTime() - alreadyResolvedStartNs) / 1_000_000L
+        assertEquals(setOf("bilibili:1"), fastPathRestored.single().roomKeys)
+        assertTrue(
+            "Expected fast-path skip < 100 ms, took ${fastPathElapsedMs} ms",
+            fastPathElapsedMs < 100L
+        )
+    }
 }
