@@ -1262,9 +1262,21 @@ class RealStreamUiBridge(
         }
     }
 
+    private fun stopActiveRecordingAsync() {
+        if (!streamRecorder.isRecording) return
+        streamRecorder.prepareStop()
+        appScope.launch(Dispatchers.IO) {
+            val saved = streamRecorder.stopRecording()
+            if (saved != null && markRecordingPersistedOnce(saved.id)) {
+                libraryRepo.addRecording(saved)
+            }
+        }
+    }
+
     private fun markUnavailable(room: LiveRoom, status: LiveStatus) {
         streamResolveJob = null
         stopDanmakuSession()
+        stopActiveRecordingAsync()
         _liveChatMessages.value = emptyList()
         playerController.endMonitoring(if (status == LiveStatus.REPLAY) "replayUnavailable" else "offline")
         playerController.stop()
@@ -2045,34 +2057,27 @@ class RealStreamUiBridge(
     }
 
     override fun toggleRecording() {
+        if (streamRecorder.isRecording) {
+            stopActiveRecordingAsync()
+            return
+        }
         val room = _liveRoomState.value.room ?: return
         val stream = _liveRoomState.value.stream ?: return
-
-        if (streamRecorder.isRecording) {
-            streamRecorder.prepareStop()
-            appScope.launch(Dispatchers.IO) {
-                val saved = streamRecorder.stopRecording()
-                if (saved != null && markRecordingPersistedOnce(saved.id)) {
-                    libraryRepo.addRecording(saved)
-                }
+        if (stream.currentQuality.isAudioOnly) return
+        val extractor = registry.get(room.platform)
+        val targetId = streamTargetRoomId(room)
+        streamRecorder.startRecording(
+            room = room,
+            stream = stream,
+            streamRenewer = {
+                val active = _liveRoomState.value.stream ?: stream
+                extractor.resolvePlayableStream(
+                    roomId = targetId,
+                    preferredQualityId = active.currentQuality.id,
+                    preferredLineId = active.currentLine.id
+                ).getOrNull()
             }
-        } else {
-            if (stream.currentQuality.isAudioOnly) return
-            val extractor = registry.get(room.platform)
-            val targetId = streamTargetRoomId(room)
-            streamRecorder.startRecording(
-                room = room,
-                stream = stream,
-                streamRenewer = {
-                    val active = _liveRoomState.value.stream ?: stream
-                    extractor.resolvePlayableStream(
-                        roomId = targetId,
-                        preferredQualityId = active.currentQuality.id,
-                        preferredLineId = active.currentLine.id
-                    ).getOrNull()
-                }
-            )
-        }
+        )
     }
 
     override fun enterPictureInPicture() {
