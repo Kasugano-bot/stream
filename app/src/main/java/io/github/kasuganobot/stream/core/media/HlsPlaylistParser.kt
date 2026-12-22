@@ -32,7 +32,12 @@ object HlsPlaylistParser {
         val media3CompatUrl: String? = null
     ) {
         val cacheKey: String
-            get() = if (byteRange != null) "$url#${byteRange.offset}:${byteRange.length}" else url
+            get() = cacheKeyForUrl(url, byteRange)
+
+        companion object {
+            fun cacheKeyForUrl(effectiveUrl: String, byteRange: HlsByteRange?): String =
+                if (byteRange != null) "$effectiveUrl#${byteRange.offset}:${byteRange.length}" else effectiveUrl
+        }
     }
 
     data class HlsMediaSegment(
@@ -115,14 +120,27 @@ object HlsPlaylistParser {
             val audioGroupHasMuxedRendition: Map<String, Boolean> = emptyMap(),
             val definedVariables: Map<String, String> = emptyMap(),
             val hasUnresolvedVariables: Boolean = false,
-            val media3DefinedVariables: Map<String, String> = emptyMap()
+            val media3DefinedVariables: Map<String, String> = emptyMap(),
+            val media3AudioGroupExternalUrls: Map<String, Set<String>> = emptyMap(),
+            val rfcAudioGroupExternalUrls: Map<String, Set<String>> = emptyMap(),
+            val media3ExternalAudioUrls: Set<String> = emptySet(),
+            val rfcExternalAudioUrls: Set<String> = emptySet()
         ) : HlsParsedPlaylist {
+            private val hasSeparatedAudioTables: Boolean
+                get() = media3AudioGroupExternalUrls.isNotEmpty() || rfcAudioGroupExternalUrls.isNotEmpty()
+
             val hasExternalDemuxedAudio: Boolean
                 get() = if (variants.isNotEmpty()) {
                     variants.any { hasExternalDemuxedAudioFor(it) }
                 } else {
                     externalAudioUrls.isNotEmpty()
                 }
+
+            fun effectiveMedia3ExternalAudioUrls(): Set<String> =
+                if (hasSeparatedAudioTables) media3ExternalAudioUrls else externalAudioUrls
+
+            fun effectiveRfcExternalAudioUrls(): Set<String> =
+                if (hasSeparatedAudioTables) rfcExternalAudioUrls else externalAudioUrls
 
             fun externalAudioUrlsFor(variant: HlsVariantStream): Set<String> {
                 if (variant.isAudioOnly) return emptySet()
@@ -139,11 +157,60 @@ object HlsPlaylistParser {
                 return result
             }
 
+            fun media3ExternalAudioUrlsFor(variant: HlsVariantStream): Set<String> {
+                if (variant.isAudioOnly) return emptySet()
+                val audioGroup = variant.audioGroupId?.trim()?.takeIf { it.isNotEmpty() } ?: return emptySet()
+                val groupUrls = if (hasSeparatedAudioTables) {
+                    media3AudioGroupExternalUrls[audioGroup]
+                } else {
+                    audioGroupExternalUrls[audioGroup]
+                } ?: return emptySet()
+                val primaryVariantUrl = variant.media3CompatUrl ?: variant.url
+                val result = LinkedHashSet<String>()
+                for (audioUrl in groupUrls) {
+                    if (!urlsEqualRfc3986(audioUrl, primaryVariantUrl)) {
+                        result.add(audioUrl)
+                    }
+                }
+                return result
+            }
+
+            fun rfcExternalAudioUrlsFor(variant: HlsVariantStream): Set<String> {
+                if (variant.isAudioOnly) return emptySet()
+                val audioGroup = variant.audioGroupId?.trim()?.takeIf { it.isNotEmpty() } ?: return emptySet()
+                val groupUrls = if (hasSeparatedAudioTables) {
+                    rfcAudioGroupExternalUrls[audioGroup]
+                } else {
+                    audioGroupExternalUrls[audioGroup]
+                } ?: return emptySet()
+                val result = LinkedHashSet<String>()
+                for (audioUrl in groupUrls) {
+                    if (!urlsEqualRfc3986(audioUrl, variant.url)) {
+                        result.add(audioUrl)
+                    }
+                }
+                return result
+            }
+
             fun hasExternalDemuxedAudioFor(variant: HlsVariantStream): Boolean {
                 if (variant.isAudioOnly) return false
                 val audioGroup = variant.audioGroupId?.trim()?.takeIf { it.isNotEmpty() } ?: return false
                 if (audioGroupHasMuxedRendition[audioGroup] == true) return false
                 return externalAudioUrlsFor(variant).isNotEmpty()
+            }
+
+            fun hasMedia3ExternalDemuxedAudioFor(variant: HlsVariantStream): Boolean {
+                if (variant.isAudioOnly) return false
+                val audioGroup = variant.audioGroupId?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+                if (audioGroupHasMuxedRendition[audioGroup] == true) return false
+                return media3ExternalAudioUrlsFor(variant).isNotEmpty()
+            }
+
+            fun hasRfcExternalDemuxedAudioFor(variant: HlsVariantStream): Boolean {
+                if (variant.isAudioOnly) return false
+                val audioGroup = variant.audioGroupId?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+                if (audioGroupHasMuxedRendition[audioGroup] == true) return false
+                return rfcExternalAudioUrlsFor(variant).isNotEmpty()
             }
 
             fun bestVariant(): HlsVariantStream? {
@@ -520,6 +587,8 @@ object HlsPlaylistParser {
     private fun parseMaster(lines: List<String>, baseUrl: String): HlsParsedPlaylist.Master {
         val variants = ArrayList<HlsVariantStream>()
         val audioGroupUris = LinkedHashMap<String, MutableSet<String>>()
+        val media3AudioGroupUris = LinkedHashMap<String, MutableSet<String>>()
+        val rfcAudioGroupUris = LinkedHashMap<String, MutableSet<String>>()
         val audioGroupHasMuxed = LinkedHashMap<String, Boolean>()
         val variables = LinkedHashMap<String, String>()
         val media3Variables = LinkedHashMap<String, String>()
@@ -556,17 +625,19 @@ object HlsPlaylistParser {
                     if (!rawUri.isNullOrEmpty()) {
                         if (!uriUnresolved) {
                             val resolvedAudioUrl = resolveUrl(baseUrl, rawUri)
-                            val groupSet = audioGroupUris.getOrPut(groupId) { LinkedHashSet() }
-                            groupSet.add(resolvedAudioUrl)
-                            if (rawUriTemplate != null) {
+                            val m3CompatAudioUrl = rawUriTemplate?.let {
                                 resolveMedia3CompatUrlIfDistinct(
-                                    rawTemplate = rawUriTemplate,
+                                    rawTemplate = it,
                                     baseUrl = baseUrl,
                                     canonicalUrl = resolvedAudioUrl,
                                     media3Variables = media3Variables,
                                     hasDistinctMedia3Vars = hasDistinctMedia3Vars
-                                )?.let { groupSet.add(it) }
+                                )
                             }
+                            audioGroupUris.getOrPut(groupId) { LinkedHashSet() }.add(resolvedAudioUrl)
+                            rfcAudioGroupUris.getOrPut(groupId) { LinkedHashSet() }.add(resolvedAudioUrl)
+                            media3AudioGroupUris.getOrPut(groupId) { LinkedHashSet() }
+                                .add(m3CompatAudioUrl ?: resolvedAudioUrl)
                         }
                     } else if (!rawMediaAttrs.containsKey("URI")) {
                         // RFC 8216 §4.3.4.2.1: omitting URI on EXT-X-MEDIA:TYPE=AUDIO declares
@@ -617,15 +688,33 @@ object HlsPlaylistParser {
         }
 
         val referencedExternalAudioUrls = LinkedHashSet<String>()
+        val referencedMedia3ExternalAudioUrls = LinkedHashSet<String>()
+        val referencedRfcExternalAudioUrls = LinkedHashSet<String>()
         for (variant in variants) {
             if (variant.isAudioOnly) continue
             val audioGroup = variant.audioGroupId?.trim()?.takeIf { it.isNotEmpty() } ?: continue
-            val groupUrls = audioGroupUris[audioGroup] ?: continue
-            for (audioUrl in groupUrls) {
-                if (!urlsEqualRfc3986(audioUrl, variant.url) &&
-                    (variant.media3CompatUrl == null || !urlsEqualRfc3986(audioUrl, variant.media3CompatUrl))
-                ) {
-                    referencedExternalAudioUrls.add(audioUrl)
+            audioGroupUris[audioGroup]?.let { groupUrls ->
+                for (audioUrl in groupUrls) {
+                    if (!urlsEqualRfc3986(audioUrl, variant.url) &&
+                        (variant.media3CompatUrl == null || !urlsEqualRfc3986(audioUrl, variant.media3CompatUrl))
+                    ) {
+                        referencedExternalAudioUrls.add(audioUrl)
+                    }
+                }
+            }
+            val primaryVariantUrl = variant.media3CompatUrl ?: variant.url
+            media3AudioGroupUris[audioGroup]?.let { groupUrls ->
+                for (audioUrl in groupUrls) {
+                    if (!urlsEqualRfc3986(audioUrl, primaryVariantUrl)) {
+                        referencedMedia3ExternalAudioUrls.add(audioUrl)
+                    }
+                }
+            }
+            rfcAudioGroupUris[audioGroup]?.let { groupUrls ->
+                for (audioUrl in groupUrls) {
+                    if (!urlsEqualRfc3986(audioUrl, variant.url)) {
+                        referencedRfcExternalAudioUrls.add(audioUrl)
+                    }
                 }
             }
         }
@@ -638,7 +727,11 @@ object HlsPlaylistParser {
             audioGroupHasMuxedRendition = audioGroupHasMuxed.toMap(),
             definedVariables = variables.toMap(),
             hasUnresolvedVariables = hasUnresolvedVariables,
-            media3DefinedVariables = if (hasDistinctMedia3Vars) media3Variables.toMap() else emptyMap()
+            media3DefinedVariables = if (hasDistinctMedia3Vars) media3Variables.toMap() else emptyMap(),
+            media3AudioGroupExternalUrls = media3AudioGroupUris.mapValues { it.value.toSet() },
+            rfcAudioGroupExternalUrls = rfcAudioGroupUris.mapValues { it.value.toSet() },
+            media3ExternalAudioUrls = referencedMedia3ExternalAudioUrls,
+            rfcExternalAudioUrls = referencedRfcExternalAudioUrls
         )
     }
 
@@ -708,6 +801,7 @@ object HlsPlaylistParser {
                     if (parsedSeq != null) {
                         if (sawSkipTag) {
                             hasUnverifiedDeltaSkip = true
+                            priorSkippedSegments = emptyList()
                         }
                         mediaSequence = parsedSeq
                     }
@@ -731,6 +825,7 @@ object HlsPlaylistParser {
                     sawSkipTag = true
                     if (misplacedOrDuplicate || parsedSkipped == null || unresolved) {
                         hasUnverifiedDeltaSkip = true
+                        priorSkippedSegments = emptyList()
                         if (!misplacedOrDuplicate &&
                             parsedSkipped != null &&
                             parsedSkipped > 0L &&
@@ -744,63 +839,72 @@ object HlsPlaylistParser {
                         if (parsedSkipped > 0L) {
                             if (mediaSequence > Long.MAX_VALUE - parsedSkipped) {
                                 hasUnverifiedDeltaSkip = true
+                                priorSkippedSegments = emptyList()
                             } else {
                                 segmentOrdinal += parsedSkipped
-                                val lastSkippedSeq = mediaSequence + parsedSkipped - 1L
-                                val prev = previousMediaPlaylist
-                                val lastSkippedSeg = if (prev != null && !prev.hasUnverifiedDeltaSkip) {
-                                    prev.findSegmentBySequence(lastSkippedSeq)
-                                } else {
-                                    null
-                                }
-                                if (lastSkippedSeg != null) {
-                                    if (lastSkippedSeg.initMap != null ||
-                                        lastSkippedSeg.hasUnresolvedInitMap ||
-                                        !sawInitMapTag
-                                    ) {
-                                        currentInitMap = lastSkippedSeg.initMap
-                                        currentInitMapUnresolved = lastSkippedSeg.hasUnresolvedInitMap
-                                        if (lastSkippedSeg.hasUnresolvedInitMap) {
-                                            anyUnresolvedInitMap = true
-                                        }
-                                    }
-                                    if (lastSkippedSeg.byteRange != null && !lastSkippedSeg.hasInvalidByteRange) {
-                                        lastSegmentRangeUri = lastSkippedSeg.url
-                                        lastSegmentRangeEnd = if (
-                                            lastSkippedSeg.byteRange.offset <=
-                                            Long.MAX_VALUE - lastSkippedSeg.byteRange.length
-                                        ) {
-                                            lastSkippedSeg.byteRange.offset + lastSkippedSeg.byteRange.length
-                                        } else {
-                                            null
-                                        }
-                                    } else {
-                                        lastSegmentRangeUri = null
-                                        lastSegmentRangeEnd = null
-                                    }
-                                    val history = ArrayList<HlsMediaSegment>()
-                                    val seenSeqs = HashSet<Long>()
-                                    for (s in prev!!.priorSkippedSegments) {
-                                        if (s.sequenceNumber in mediaSequence..lastSkippedSeq &&
-                                            seenSeqs.add(s.sequenceNumber)
-                                        ) {
-                                            history.add(s)
-                                        }
-                                    }
-                                    for (s in prev.segments) {
-                                        if (s.sequenceNumber in mediaSequence..lastSkippedSeq &&
-                                            seenSeqs.add(s.sequenceNumber)
-                                        ) {
-                                            history.add(s)
-                                        }
-                                    }
-                                    priorSkippedSegments = if (history.size > MAX_PRIOR_SKIPPED_HISTORY) {
-                                        history.subList(history.size - MAX_PRIOR_SKIPPED_HISTORY, history.size).toList()
-                                    } else {
-                                        history
-                                    }
-                                } else {
+                                if (parsedSkipped > MAX_PRIOR_SKIPPED_HISTORY.toLong()) {
                                     hasUnverifiedDeltaSkip = true
+                                    priorSkippedSegments = emptyList()
+                                } else {
+                                    val lastSkippedSeq = mediaSequence + parsedSkipped - 1L
+                                    val prev = previousMediaPlaylist
+                                    val skippedMap = if (prev != null && !prev.hasUnverifiedDeltaSkip) {
+                                        LinkedHashMap<Long, HlsMediaSegment>(parsedSkipped.toInt()).also { map ->
+                                            for (s in prev.priorSkippedSegments) {
+                                                if (s.sequenceNumber in mediaSequence..lastSkippedSeq) {
+                                                    map[s.sequenceNumber] = s
+                                                }
+                                            }
+                                            for (s in prev.segments) {
+                                                if (s.sequenceNumber in mediaSequence..lastSkippedSeq) {
+                                                    map[s.sequenceNumber] = s
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        null
+                                    }
+                                    val lastSkippedSeg = skippedMap?.get(lastSkippedSeq)
+                                    if (skippedMap != null &&
+                                        skippedMap.size.toLong() == parsedSkipped &&
+                                        lastSkippedSeg != null
+                                    ) {
+                                        if (lastSkippedSeg.initMap != null ||
+                                            lastSkippedSeg.hasUnresolvedInitMap ||
+                                            !sawInitMapTag
+                                        ) {
+                                            currentInitMap = lastSkippedSeg.initMap
+                                            currentInitMapUnresolved = lastSkippedSeg.hasUnresolvedInitMap
+                                            if (lastSkippedSeg.hasUnresolvedInitMap) {
+                                                anyUnresolvedInitMap = true
+                                            }
+                                        }
+                                        if (lastSkippedSeg.byteRange != null && !lastSkippedSeg.hasInvalidByteRange) {
+                                            lastSegmentRangeUri = lastSkippedSeg.url
+                                            lastSegmentRangeEnd = if (
+                                                lastSkippedSeg.byteRange.offset <=
+                                                Long.MAX_VALUE - lastSkippedSeg.byteRange.length
+                                            ) {
+                                                lastSkippedSeg.byteRange.offset + lastSkippedSeg.byteRange.length
+                                            } else {
+                                                null
+                                            }
+                                        } else {
+                                            lastSegmentRangeUri = null
+                                            lastSegmentRangeEnd = null
+                                        }
+                                        val orderedHistory = ArrayList<HlsMediaSegment>(skippedMap.size)
+                                        var seqCursor = mediaSequence
+                                        while (seqCursor <= lastSkippedSeq) {
+                                            orderedHistory.add(skippedMap.getValue(seqCursor))
+                                            if (seqCursor == lastSkippedSeq) break
+                                            seqCursor += 1L
+                                        }
+                                        priorSkippedSegments = orderedHistory
+                                    } else {
+                                        hasUnverifiedDeltaSkip = true
+                                        priorSkippedSegments = emptyList()
+                                    }
                                 }
                             }
                         }

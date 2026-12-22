@@ -58,7 +58,8 @@ internal class HlsStreamTapHub {
         val cacheKey: String,
         val hasInvalidByteRange: Boolean = false,
         val sourceScopeRevision: Long = 0L,
-        val media3CompatUrl: String? = null
+        val isRfcFallback: Boolean = false,
+        val rfcFallbackInit: RegisteredInitSegment? = null
     )
 
     internal data class PreOpenRegisteredResource(
@@ -66,7 +67,9 @@ internal class HlsStreamTapHub {
         val mediaSegment: RegisteredMediaSegment?,
         val sourceScopeRevision: Long,
         val isExternalAudio: Boolean,
-        val masterGeneration: Long = 0L
+        val masterGeneration: Long = 0L,
+        val blockedDropReason: String? = null,
+        val conflictDropReason: String? = null
     )
 
     internal data class PlaylistOpenContext(
@@ -87,7 +90,7 @@ internal class HlsStreamTapHub {
         val sourceScopeKey: String = "",
         val sourceScopeRevision: Long = 0L,
         val hasInvalidByteRange: Boolean = false,
-        val media3CompatUrl: String? = null
+        val isRfcFallback: Boolean = false
     )
 
     internal data class AttachResult(
@@ -101,6 +104,7 @@ internal class HlsStreamTapHub {
     ) {
         val closed = AtomicBoolean(false)
         val inFlightCount = AtomicInteger(0)
+        val deliveredInitKeys = HashSet<String>(4)
         private val drainLock = ReentrantLock()
         private val drainedCondition: Condition = drainLock.newCondition()
 
@@ -302,6 +306,33 @@ internal class HlsStreamTapHub {
             ): Boolean = size > MAX_EXTERNAL_AUDIO_URLS
         }
 
+    // Secondary RFC-canonical Master role tables (populated ONLY for variants/audio whose
+    // media3CompatUrl differs from canonical RFC url, and strictly excluding any URL declared
+    // in Primary Media3 Master tables so RFC aliases can NEVER shadow Primary entries).
+    private val rfcFallbackExternalAudioUrls = object : LinkedHashMap<String, Boolean>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?): Boolean =
+            size > MAX_EXTERNAL_AUDIO_URLS
+    }
+
+    private val rfcFallbackDemuxedVariantUrls = object : LinkedHashMap<String, Boolean>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?): Boolean =
+            size > MAX_EXTERNAL_AUDIO_URLS
+    }
+
+    private val rfcFallbackVariantAssociatedAudioUrls =
+        object : LinkedHashMap<String, Set<String>>(16, 0.75f, true) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<String, Set<String>>?
+            ): Boolean = size > MAX_EXTERNAL_AUDIO_URLS
+        }
+
+    private val rfcFallbackVariantAudioGroupIds =
+        object : LinkedHashMap<String, String>(16, 0.75f, true) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<String, String>?
+            ): Boolean = size > MAX_EXTERNAL_AUDIO_URLS
+        }
+
     private val observedExternalAudioPlaylists =
         object : LinkedHashMap<String, ObservedExternalAudio>(16, 0.75f, true) {
             override fun removeEldestEntry(
@@ -333,6 +364,27 @@ internal class HlsStreamTapHub {
             ): Boolean = size > MAX_REGISTERED_INIT_SEGMENTS
         }
 
+    private val registeredInitSegmentsRfcFallback =
+        object : LinkedHashMap<TapResourceKey, RegisteredInitSegment>(16, 0.75f, true) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<TapResourceKey, RegisteredInitSegment>?
+            ): Boolean = size > MAX_REGISTERED_INIT_SEGMENTS
+        }
+
+    private val conflictingPrimaryInitKeys =
+        object : LinkedHashMap<TapResourceKey, String>(16, 0.75f, true) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<TapResourceKey, String>?
+            ): Boolean = size > MAX_REGISTERED_INIT_SEGMENTS
+        }
+
+    private val conflictingRfcFallbackInitKeys =
+        object : LinkedHashMap<TapResourceKey, String>(16, 0.75f, true) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<TapResourceKey, String>?
+            ): Boolean = size > MAX_REGISTERED_INIT_SEGMENTS
+        }
+
     private val initSegmentBytesCache =
         object : LinkedHashMap<String, ByteArray>(4, 0.75f, true) {
             override fun removeEldestEntry(
@@ -355,6 +407,69 @@ internal class HlsStreamTapHub {
                 }
                 return shouldEvict
             }
+        }
+
+    private val registeredMediaSegmentsRfcFallback =
+        object : LinkedHashMap<TapResourceKey, RegisteredMediaSegment>(64, 0.75f, true) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<TapResourceKey, RegisteredMediaSegment>?
+            ): Boolean = size > MAX_REGISTERED_MEDIA_SEGMENTS
+        }
+
+    private val conflictingPrimaryMediaKeys =
+        object : LinkedHashMap<TapResourceKey, String>(32, 0.75f, true) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<TapResourceKey, String>?
+            ): Boolean = size > MAX_REGISTERED_MEDIA_SEGMENTS
+        }
+
+    private val conflictingRfcFallbackMediaKeys =
+        object : LinkedHashMap<TapResourceKey, String>(32, 0.75f, true) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<TapResourceKey, String>?
+            ): Boolean = size > MAX_REGISTERED_MEDIA_SEGMENTS
+        }
+
+    private val blockedUnresolvedInitMediaKeys =
+        object : LinkedHashMap<TapResourceKey, String>(64, 0.75f, true) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<TapResourceKey, String>?
+            ): Boolean = size > MAX_REGISTERED_MEDIA_SEGMENTS
+        }
+
+    private val blockedUnresolvedInitPathQueries =
+        object : LinkedHashMap<TapResourceKey, String>(64, 0.75f, true) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<TapResourceKey, String>?
+            ): Boolean = size > MAX_REGISTERED_MEDIA_SEGMENTS
+        }
+
+    private val blockedUnresolvedInitRfcFallbackMediaKeys =
+        object : LinkedHashMap<TapResourceKey, String>(32, 0.75f, true) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<TapResourceKey, String>?
+            ): Boolean = size > MAX_REGISTERED_MEDIA_SEGMENTS
+        }
+
+    private val blockedUnverifiedDeltaMediaKeys =
+        object : LinkedHashMap<TapResourceKey, String>(64, 0.75f, true) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<TapResourceKey, String>?
+            ): Boolean = size > MAX_REGISTERED_MEDIA_SEGMENTS
+        }
+
+    private val blockedUnverifiedDeltaPathQueries =
+        object : LinkedHashMap<TapResourceKey, String>(64, 0.75f, true) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<TapResourceKey, String>?
+            ): Boolean = size > MAX_REGISTERED_MEDIA_SEGMENTS
+        }
+
+    private val blockedUnverifiedDeltaRfcFallbackMediaKeys =
+        object : LinkedHashMap<TapResourceKey, String>(32, 0.75f, true) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<TapResourceKey, String>?
+            ): Boolean = size > MAX_REGISTERED_MEDIA_SEGMENTS
         }
 
     fun ensureInitialSourceGeneration(sourceGeneration: Long) {
@@ -512,10 +627,17 @@ internal class HlsStreamTapHub {
             externalAudioSegmentOwners.clear()
             variantAssociatedAudioUrls.clear()
             variantAudioGroupIds.clear()
+            rfcFallbackExternalAudioUrls.clear()
+            rfcFallbackDemuxedVariantUrls.clear()
+            rfcFallbackVariantAssociatedAudioUrls.clear()
+            rfcFallbackVariantAudioGroupIds.clear()
             observedExternalAudioPlaylists.clear()
             activeVideoVariantUrls.clear()
             publishedSegmentPartSpecs.clear()
             registeredInitSegments.clear()
+            registeredInitSegmentsRfcFallback.clear()
+            conflictingPrimaryInitKeys.clear()
+            conflictingRfcFallbackInitKeys.clear()
             clearMediaSegmentsLocked()
             reg = if (initialIncompatibleExternalAudio) acquireActiveRegistrationLocked() else null
         }
@@ -588,8 +710,12 @@ internal class HlsStreamTapHub {
             }
             activeRegistration = next
             activeListener = listener
+            val boot = snapshotBootstrapLocked(currentSourceGeneration)
+            if (boot.initMapBytes != null && !boot.initMapCacheKey.isNullOrEmpty()) {
+                next.deliveredInitKeys.add(boot.initMapCacheKey)
+            }
             return AttachResult(
-                bootstrap = snapshotBootstrapLocked(currentSourceGeneration),
+                bootstrap = boot,
                 registration = next,
                 replacedRegistrations = replaced
             )
@@ -730,10 +856,17 @@ internal class HlsStreamTapHub {
             externalAudioSegmentOwners.clear()
             variantAssociatedAudioUrls.clear()
             variantAudioGroupIds.clear()
+            rfcFallbackExternalAudioUrls.clear()
+            rfcFallbackDemuxedVariantUrls.clear()
+            rfcFallbackVariantAssociatedAudioUrls.clear()
+            rfcFallbackVariantAudioGroupIds.clear()
             observedExternalAudioPlaylists.clear()
             activeVideoVariantUrls.clear()
             publishedSegmentPartSpecs.clear()
             registeredInitSegments.clear()
+            registeredInitSegmentsRfcFallback.clear()
+            conflictingPrimaryInitKeys.clear()
+            conflictingRfcFallbackInitKeys.clear()
             initSegmentBytesCache.clear()
             clearMediaSegmentsLocked()
             return toAwait
@@ -788,8 +921,32 @@ internal class HlsStreamTapHub {
         }
     }
 
+    private fun resolveEffectiveInitForCacheLocked(
+        candidate: RegisteredInitSegment?
+    ): RegisteredInitSegment? {
+        if (candidate == null) return null
+        if (!candidate.isRfcFallback &&
+            candidate.rfcFallbackInit != null &&
+            !initSegmentBytesCache.containsKey(candidate.cacheKey)
+        ) {
+            val fbInit = candidate.rfcFallbackInit
+            val fbKey = TapResourceKey(fbInit.url, fbInit.byteRange)
+            val fbNormKey = TapResourceKey(normalizeUrl(fbInit.url), fbInit.byteRange)
+            val shadowedByPrimary = registeredInitSegments.containsKey(fbKey) ||
+                registeredInitSegments.containsKey(fbNormKey) ||
+                conflictingPrimaryInitKeys.containsKey(fbKey) ||
+                conflictingPrimaryInitKeys.containsKey(fbNormKey)
+            val fbConflicting = conflictingRfcFallbackInitKeys.containsKey(fbKey) ||
+                conflictingRfcFallbackInitKeys.containsKey(fbNormKey)
+            if (!shadowedByPrimary && !fbConflicting && initSegmentBytesCache.containsKey(fbInit.cacheKey)) {
+                return fbInit
+            }
+        }
+        return candidate
+    }
+
     private fun snapshotBootstrapLocked(sourceGeneration: Long): HlsTapBootstrap {
-        val init = latestInitMap
+        val init = resolveEffectiveInitForCacheLocked(latestInitMap)
         val cachedBytes = init?.takeIf { !it.hasInvalidByteRange }?.let { initSegmentBytesCache[it.cacheKey] }
         val activeScope = currentSourceScopeKey
         val specsSnapshot = if (publishedSegmentPartSpecs.isEmpty()) {
@@ -819,20 +976,85 @@ internal class HlsStreamTapHub {
         synchronized(lock) {
             val scopeRev = currentSourceScopeRevision
             val masterGen = currentMasterGeneration
-            // Check exact URL+byteRange in registeredInitSegments before registeredMediaSegments
+            // Check exact primary Media3 conflict / blocked state FIRST before falling back to RFC aliases.
+            val primaryInitConflict = lookupExactInMapLocked(conflictingPrimaryInitKeys, requestUrl, byteRange)
+            val primaryMediaConflict = lookupExactInMapLocked(conflictingPrimaryMediaKeys, requestUrl, byteRange)
+            if (primaryInitConflict != null || primaryMediaConflict != null) {
+                return PreOpenRegisteredResource(
+                    initSegment = null,
+                    mediaSegment = null,
+                    sourceScopeRevision = scopeRev,
+                    isExternalAudio = false,
+                    masterGeneration = masterGen,
+                    conflictDropReason = primaryInitConflict ?: primaryMediaConflict
+                )
+            }
+            // Check exact URL+byteRange in primary registeredInitSegments before registeredMediaSegments
             // (matching Step 1 vs Step 4 in TeeingHlsDataSource.open(), especially for byte-ranged
-            // init maps sharing the same .mp4 URI as media segments). If an exact match exists in
-            // both, prefer the strictly newer revision (ties go to init).
-            val exactInit = if (registeredInitSegments.isNotEmpty()) {
+            // init maps sharing the same .mp4 URI as media segments). Primary Media3 entries ALWAYS
+            // take precedence over secondary RFC fallback entries.
+            val exactPrimaryInit = if (registeredInitSegments.isNotEmpty()) {
                 lookupExactInMapLocked(registeredInitSegments, requestUrl, byteRange)
             } else {
                 null
             }
-            val exactMedia = if (registeredMediaSegments.isNotEmpty()) {
+            val exactPrimaryMedia = if (registeredMediaSegments.isNotEmpty()) {
                 lookupExactInMapLocked(registeredMediaSegments, requestUrl, byteRange)
             } else {
                 null
             }
+            val primaryBlocked = lookupExactInMapLocked(blockedUnresolvedInitMediaKeys, requestUrl, byteRange)
+                ?: lookupExactInMapLocked(blockedUnverifiedDeltaMediaKeys, requestUrl, byteRange)
+            if (primaryBlocked != null && exactPrimaryInit == null && exactPrimaryMedia == null) {
+                return PreOpenRegisteredResource(
+                    initSegment = null,
+                    mediaSegment = null,
+                    sourceScopeRevision = scopeRev,
+                    isExternalAudio = false,
+                    masterGeneration = masterGen,
+                    blockedDropReason = primaryBlocked
+                )
+            }
+
+            var exactRfcInit: RegisteredInitSegment? = null
+            var exactRfcMedia: RegisteredMediaSegment? = null
+            if (exactPrimaryInit == null && exactPrimaryMedia == null) {
+                val rfcInitConflict = lookupExactInMapLocked(conflictingRfcFallbackInitKeys, requestUrl, byteRange)
+                val rfcMediaConflict = lookupExactInMapLocked(conflictingRfcFallbackMediaKeys, requestUrl, byteRange)
+                val rfcBlocked = lookupExactInMapLocked(blockedUnresolvedInitRfcFallbackMediaKeys, requestUrl, byteRange)
+                    ?: lookupExactInMapLocked(blockedUnverifiedDeltaRfcFallbackMediaKeys, requestUrl, byteRange)
+                if (rfcInitConflict == null && registeredInitSegmentsRfcFallback.isNotEmpty()) {
+                    exactRfcInit = lookupExactInMapLocked(registeredInitSegmentsRfcFallback, requestUrl, byteRange)
+                }
+                if (rfcMediaConflict == null && rfcBlocked == null && registeredMediaSegmentsRfcFallback.isNotEmpty()) {
+                    exactRfcMedia = lookupExactInMapLocked(registeredMediaSegmentsRfcFallback, requestUrl, byteRange)
+                }
+                if (exactRfcInit == null && exactRfcMedia == null) {
+                    if (rfcInitConflict != null || rfcMediaConflict != null) {
+                        return PreOpenRegisteredResource(
+                            initSegment = null,
+                            mediaSegment = null,
+                            sourceScopeRevision = scopeRev,
+                            isExternalAudio = false,
+                            masterGeneration = masterGen,
+                            conflictDropReason = rfcInitConflict ?: rfcMediaConflict
+                        )
+                    }
+                    if (rfcBlocked != null) {
+                        return PreOpenRegisteredResource(
+                            initSegment = null,
+                            mediaSegment = null,
+                            sourceScopeRevision = scopeRev,
+                            isExternalAudio = false,
+                            masterGeneration = masterGen,
+                            blockedDropReason = rfcBlocked
+                        )
+                    }
+                }
+            }
+
+            val exactInit = exactPrimaryInit ?: exactRfcInit
+            val exactMedia = exactPrimaryMedia ?: exactRfcMedia
             // Active current-scope exact video init/media registration takes precedence over
             // external audio entries so shared-URI resources are never misclassified as audio.
             val activeExactInit = exactInit?.takeIf {
@@ -908,34 +1130,84 @@ internal class HlsStreamTapHub {
         maxScopeRevision: Long = Long.MAX_VALUE
     ): RegisteredInitSegment? {
         synchronized(lock) {
-            if (registeredInitSegments.isEmpty()) return null
-            val hasExactInit = lookupExactInMapLocked(registeredInitSegments, requestUrl, byteRange)
+            if (registeredInitSegments.isEmpty() && registeredInitSegmentsRfcFallback.isEmpty()) return null
+            if (findInitConflictDropReasonLocked(requestUrl, resolvedUrl, byteRange, null) != null) {
+                return null
+            }
+            val hasExactPrimaryInit = lookupExactInMapLocked(registeredInitSegments, requestUrl, byteRange)
                 ?.let { it.sourceScopeRevision <= maxScopeRevision } == true ||
                 (resolvedUrl.isNotEmpty() && resolvedUrl != requestUrl &&
                     lookupExactInMapLocked(registeredInitSegments, resolvedUrl, byteRange)
                         ?.let { it.sourceScopeRevision <= maxScopeRevision } == true)
-            // If resolvedUrl has an EXACT match in registeredMediaSegments (within maxScopeRevision)
-            // and neither requestUrl nor resolvedUrl is an EXACT registered init segment, never let
-            // fuzzy path+query init matching swallow the exact post-redirect media segment!
-            if (!hasExactInit && resolvedUrl.isNotEmpty() && registeredMediaSegments.isNotEmpty()) {
-                val exactResMedia = lookupExactInMapLocked(registeredMediaSegments, resolvedUrl, byteRange)
+            val hasExactRfcInit = !hasExactPrimaryInit && (
+                lookupExactInMapLocked(registeredInitSegmentsRfcFallback, requestUrl, byteRange)
+                    ?.let { it.sourceScopeRevision <= maxScopeRevision } == true ||
+                    (resolvedUrl.isNotEmpty() && resolvedUrl != requestUrl &&
+                        lookupExactInMapLocked(registeredInitSegmentsRfcFallback, resolvedUrl, byteRange)
+                            ?.let { it.sourceScopeRevision <= maxScopeRevision } == true)
+                )
+            val hasExactInit = hasExactPrimaryInit || hasExactRfcInit
+            // If resolvedUrl has an EXACT match in registeredMediaSegments (or RFC fallback media)
+            // within maxScopeRevision and neither requestUrl nor resolvedUrl is an EXACT registered
+            // init segment, never let fuzzy path+query init matching swallow the exact media segment!
+            if (!hasExactInit && resolvedUrl.isNotEmpty() &&
+                (registeredMediaSegments.isNotEmpty() || registeredMediaSegmentsRfcFallback.isNotEmpty())
+            ) {
+                val exactResMedia = (lookupExactInMapLocked(registeredMediaSegments, resolvedUrl, byteRange)
+                    ?: lookupExactInMapLocked(registeredMediaSegmentsRfcFallback, resolvedUrl, byteRange))
                     ?.takeIf { it.sourceScopeRevision <= maxScopeRevision }
                 if (exactResMedia != null) {
                     return null
                 }
             }
-            val initMatch = lookupInBoundedMapLocked(
-                map = registeredInitSegments,
-                requestUrl = requestUrl,
-                resolvedUrl = resolvedUrl,
-                byteRange = byteRange,
-                maxScopeRevision = maxScopeRevision,
-                scopeRevisionOf = { it.sourceScopeRevision }
-            ) ?: return null
+            // 1. Primary Media3 init map FIRST (exact requestUrl/resolvedUrl, then bounded fallback)
+            val primaryExactInit = lookupExactInMapLocked(registeredInitSegments, requestUrl, byteRange)
+                ?.takeIf { it.sourceScopeRevision <= maxScopeRevision }
+                ?: if (resolvedUrl.isNotEmpty() && resolvedUrl != requestUrl) {
+                    lookupExactInMapLocked(registeredInitSegments, resolvedUrl, byteRange)
+                        ?.takeIf { it.sourceScopeRevision <= maxScopeRevision }
+                } else {
+                    null
+                }
+            val rfcExactInit = if (primaryExactInit == null && registeredInitSegmentsRfcFallback.isNotEmpty()) {
+                lookupExactInMapLocked(registeredInitSegmentsRfcFallback, requestUrl, byteRange)
+                    ?.takeIf { it.sourceScopeRevision <= maxScopeRevision }
+                    ?: if (resolvedUrl.isNotEmpty() && resolvedUrl != requestUrl) {
+                        lookupExactInMapLocked(registeredInitSegmentsRfcFallback, resolvedUrl, byteRange)
+                            ?.takeIf { it.sourceScopeRevision <= maxScopeRevision }
+                    } else {
+                        null
+                    }
+            } else {
+                null
+            }
+            val initMatch = primaryExactInit
+                ?: rfcExactInit
+                ?: lookupInBoundedMapLocked(
+                    map = registeredInitSegments,
+                    requestUrl = requestUrl,
+                    resolvedUrl = resolvedUrl,
+                    byteRange = byteRange,
+                    maxScopeRevision = maxScopeRevision,
+                    scopeRevisionOf = { it.sourceScopeRevision }
+                )
+                ?: if (registeredInitSegmentsRfcFallback.isNotEmpty()) {
+                    lookupInBoundedMapLocked(
+                        map = registeredInitSegmentsRfcFallback,
+                        requestUrl = requestUrl,
+                        resolvedUrl = resolvedUrl,
+                        byteRange = byteRange,
+                        maxScopeRevision = maxScopeRevision,
+                        scopeRevisionOf = { it.sourceScopeRevision }
+                    )
+                } else {
+                    null
+                }
+                ?: return null
             // If requestUrl/resolvedUrl matches a registered media segment (exact or path+query),
             // never allow fuzzy path-only init matching to misclassify query-distinguished media
             // fragments (e.g. `fragment.mp4?part=101` vs `fragment.mp4?part=init`) as init maps!
-            if (registeredMediaSegments.isNotEmpty()) {
+            if (registeredMediaSegments.isNotEmpty() || registeredMediaSegmentsRfcFallback.isNotEmpty()) {
                 val mediaMatch = findMediaSegmentLocked(
                     requestUrl = requestUrl,
                     resolvedUrl = resolvedUrl,
@@ -976,30 +1248,46 @@ internal class HlsStreamTapHub {
         enableCrossHostPathFallback: Boolean = true,
         maxScopeRevision: Long = Long.MAX_VALUE
     ): RegisteredMediaSegment? {
-        if (registeredMediaSegments.isEmpty()) return null
+        if (registeredMediaSegments.isEmpty() && registeredMediaSegmentsRfcFallback.isEmpty()) return null
+        // 1. Primary Media3 exact match FIRST (never shadowed by RFC fallback!)
         if (requestUrl.isNotEmpty()) {
-            registeredMediaSegments[TapResourceKey(requestUrl, byteRange)]?.let { entry ->
-                return if (entry.sourceScopeRevision <= maxScopeRevision) entry else null
+            if (lookupExactInMapLocked(conflictingPrimaryMediaKeys, requestUrl, byteRange) != null) {
+                return null
             }
-            val normReq = normalizeUrl(requestUrl)
-            if (normReq != requestUrl) {
-                registeredMediaSegments[TapResourceKey(normReq, byteRange)]?.let { entry ->
-                    return if (entry.sourceScopeRevision <= maxScopeRevision) entry else null
-                }
+            lookupExactInMapLocked(registeredMediaSegments, requestUrl, byteRange)?.let { entry ->
+                return if (entry.sourceScopeRevision <= maxScopeRevision) entry else null
             }
         }
         if (resolvedUrl.isNotEmpty() && resolvedUrl != requestUrl) {
-            registeredMediaSegments[TapResourceKey(resolvedUrl, byteRange)]?.let { entry ->
+            if (lookupExactInMapLocked(conflictingPrimaryMediaKeys, resolvedUrl, byteRange) != null) {
+                return null
+            }
+            lookupExactInMapLocked(registeredMediaSegments, resolvedUrl, byteRange)?.let { entry ->
                 return if (entry.sourceScopeRevision <= maxScopeRevision) entry else null
             }
-            val normRes = normalizeUrl(resolvedUrl)
-            if (normRes != resolvedUrl) {
-                registeredMediaSegments[TapResourceKey(normRes, byteRange)]?.let { entry ->
+        }
+
+        // 2. Secondary RFC fallback exact match ONLY when NOT found in Primary Media3 map
+        if (registeredMediaSegmentsRfcFallback.isNotEmpty() || conflictingRfcFallbackMediaKeys.isNotEmpty()) {
+            if (requestUrl.isNotEmpty()) {
+                if (lookupExactInMapLocked(conflictingRfcFallbackMediaKeys, requestUrl, byteRange) != null) {
+                    return null
+                }
+                lookupExactInMapLocked(registeredMediaSegmentsRfcFallback, requestUrl, byteRange)?.let { entry ->
+                    return if (entry.sourceScopeRevision <= maxScopeRevision) entry else null
+                }
+            }
+            if (resolvedUrl.isNotEmpty() && resolvedUrl != requestUrl) {
+                if (lookupExactInMapLocked(conflictingRfcFallbackMediaKeys, resolvedUrl, byteRange) != null) {
+                    return null
+                }
+                lookupExactInMapLocked(registeredMediaSegmentsRfcFallback, resolvedUrl, byteRange)?.let { entry ->
                     return if (entry.sourceScopeRevision <= maxScopeRevision) entry else null
                 }
             }
         }
 
+        // 3. Primary path+query fallback across CDN host redirects
         val probeUrl = requestUrl.ifEmpty { resolvedUrl }
         if (probeUrl.isEmpty()) return null
         val reqPathAndQuery = extractPathAndQuery(probeUrl)
@@ -1022,6 +1310,7 @@ internal class HlsStreamTapHub {
             }
         }
 
+        // 4. Primary cross-host path-only fallback
         if (enableCrossHostPathFallback &&
             requestUrl.isNotEmpty() &&
             resolvedUrl.isNotEmpty() &&
@@ -1035,6 +1324,19 @@ internal class HlsStreamTapHub {
                     ?.takeIf { it.sourceScopeRevision <= maxScopeRevision }
                     ?.let { return it }
             }
+        }
+
+        // 5. Secondary RFC fallback path+query / cross-host path-only lookup
+        if (registeredMediaSegmentsRfcFallback.isNotEmpty()) {
+            return lookupInBoundedMapLocked(
+                map = registeredMediaSegmentsRfcFallback,
+                requestUrl = requestUrl,
+                resolvedUrl = resolvedUrl,
+                byteRange = byteRange,
+                enableCrossHostPathFallback = enableCrossHostPathFallback,
+                maxScopeRevision = maxScopeRevision,
+                scopeRevisionOf = { it.sourceScopeRevision }
+            )
         }
         return null
     }
@@ -1166,14 +1468,14 @@ internal class HlsStreamTapHub {
                 null
             }
         if (effectivePinnedMedia != null) {
-            val resMedia = lookupExactInMapLocked(registeredMediaSegments, resolvedUrl, byteRange)
+            val resMedia = lookupExactMediaPreferPrimaryLocked(resolvedUrl, byteRange)
                 ?: if (effectivePinnedMedia.byteRange != byteRange) {
-                    lookupExactInMapLocked(registeredMediaSegments, resolvedUrl, effectivePinnedMedia.byteRange)
+                    lookupExactMediaPreferPrimaryLocked(resolvedUrl, effectivePinnedMedia.byteRange)
                 } else {
                     null
                 }
                 ?: if (byteRange != null && effectivePinnedMedia.byteRange != null) {
-                    lookupExactInMapLocked(registeredMediaSegments, resolvedUrl, null)
+                    lookupExactMediaPreferPrimaryLocked(resolvedUrl, null)
                 } else {
                     null
                 }
@@ -1197,14 +1499,14 @@ internal class HlsStreamTapHub {
                 null
             }
         if (effectivePinnedInit != null) {
-            val resInit = lookupExactInMapLocked(registeredInitSegments, resolvedUrl, byteRange)
+            val resInit = lookupExactInitPreferPrimaryLocked(resolvedUrl, byteRange)
                 ?: if (effectivePinnedInit.byteRange != byteRange) {
-                    lookupExactInMapLocked(registeredInitSegments, resolvedUrl, effectivePinnedInit.byteRange)
+                    lookupExactInitPreferPrimaryLocked(resolvedUrl, effectivePinnedInit.byteRange)
                 } else {
                     null
                 }
                 ?: if (byteRange != null && effectivePinnedInit.byteRange != null) {
-                    lookupExactInMapLocked(registeredInitSegments, resolvedUrl, null)
+                    lookupExactInitPreferPrimaryLocked(resolvedUrl, null)
                 } else {
                     null
                 }
@@ -1217,6 +1519,28 @@ internal class HlsStreamTapHub {
             }
         }
         return false
+    }
+
+    private fun lookupExactInitPreferPrimaryLocked(
+        url: String,
+        byteRange: HlsTapByteRange?
+    ): RegisteredInitSegment? {
+        if (url.isEmpty()) return null
+        if (lookupExactInMapLocked(conflictingPrimaryInitKeys, url, byteRange) != null) return null
+        lookupExactInMapLocked(registeredInitSegments, url, byteRange)?.let { return it }
+        if (lookupExactInMapLocked(conflictingRfcFallbackInitKeys, url, byteRange) != null) return null
+        return lookupExactInMapLocked(registeredInitSegmentsRfcFallback, url, byteRange)
+    }
+
+    private fun lookupExactMediaPreferPrimaryLocked(
+        url: String,
+        byteRange: HlsTapByteRange?
+    ): RegisteredMediaSegment? {
+        if (url.isEmpty()) return null
+        if (lookupExactInMapLocked(conflictingPrimaryMediaKeys, url, byteRange) != null) return null
+        lookupExactInMapLocked(registeredMediaSegments, url, byteRange)?.let { return it }
+        if (lookupExactInMapLocked(conflictingRfcFallbackMediaKeys, url, byteRange) != null) return null
+        return lookupExactInMapLocked(registeredMediaSegmentsRfcFallback, url, byteRange)
     }
 
     private fun isConfirmedExternalAudioResourceLocked(
@@ -1245,12 +1569,16 @@ internal class HlsStreamTapHub {
         resolvedUrl: String,
         byteRange: HlsTapByteRange?
     ): RegisteredInitSegment? {
-        if (currentSourceScopeRevision <= 0L || registeredInitSegments.isEmpty()) return null
-        val reqMatch = lookupExactInMapLocked(registeredInitSegments, requestUrl, byteRange)
+        if (currentSourceScopeRevision <= 0L ||
+            (registeredInitSegments.isEmpty() && registeredInitSegmentsRfcFallback.isEmpty())
+        ) {
+            return null
+        }
+        val reqMatch = lookupExactInitPreferPrimaryLocked(requestUrl, byteRange)
             ?.takeIf { it.sourceScopeRevision == currentSourceScopeRevision }
         if (reqMatch != null) return reqMatch
         if (resolvedUrl.isNotEmpty() && resolvedUrl != requestUrl) {
-            return lookupExactInMapLocked(registeredInitSegments, resolvedUrl, byteRange)
+            return lookupExactInitPreferPrimaryLocked(resolvedUrl, byteRange)
                 ?.takeIf { it.sourceScopeRevision == currentSourceScopeRevision }
         }
         return null
@@ -1261,15 +1589,228 @@ internal class HlsStreamTapHub {
         resolvedUrl: String,
         byteRange: HlsTapByteRange?
     ): RegisteredMediaSegment? {
-        if (currentSourceScopeRevision <= 0L || registeredMediaSegments.isEmpty()) return null
-        val reqMatch = lookupExactInMapLocked(registeredMediaSegments, requestUrl, byteRange)
+        if (currentSourceScopeRevision <= 0L ||
+            (registeredMediaSegments.isEmpty() && registeredMediaSegmentsRfcFallback.isEmpty())
+        ) {
+            return null
+        }
+        val reqMatch = lookupExactMediaPreferPrimaryLocked(requestUrl, byteRange)
             ?.takeIf { it.sourceScopeRevision == currentSourceScopeRevision }
         if (reqMatch != null) return reqMatch
         if (resolvedUrl.isNotEmpty() && resolvedUrl != requestUrl) {
-            return lookupExactInMapLocked(registeredMediaSegments, resolvedUrl, byteRange)
+            return lookupExactMediaPreferPrimaryLocked(resolvedUrl, byteRange)
                 ?.takeIf { it.sourceScopeRevision == currentSourceScopeRevision }
         }
         return null
+    }
+
+    internal fun findBlockedOrConflictMediaReason(
+        requestUrl: String,
+        resolvedUrl: String,
+        byteRange: HlsTapByteRange?,
+        matchedAtOpen: RegisteredMediaSegment? = null
+    ): String? {
+        synchronized(lock) {
+            return findBlockedOrConflictMediaReasonLocked(
+                requestUrl = requestUrl,
+                resolvedUrl = resolvedUrl,
+                byteRange = byteRange,
+                matchedAtOpen = matchedAtOpen
+            )
+        }
+    }
+
+    private fun findBlockedOrConflictMediaReasonLocked(
+        requestUrl: String,
+        resolvedUrl: String,
+        byteRange: HlsTapByteRange?,
+        matchedAtOpen: RegisteredMediaSegment?
+    ): String? {
+        findBlockedMediaSegmentReasonLocked(
+            requestUrl = requestUrl,
+            resolvedUrl = resolvedUrl,
+            byteRange = byteRange,
+            matchedAtOpen = matchedAtOpen
+        )?.let { return it }
+        return findMediaConflictDropReasonLocked(
+            requestUrl = requestUrl,
+            resolvedUrl = resolvedUrl,
+            byteRange = byteRange,
+            matchedAtOpen = matchedAtOpen
+        )
+    }
+
+    private fun findBlockedMediaSegmentReasonLocked(
+        requestUrl: String,
+        resolvedUrl: String,
+        byteRange: HlsTapByteRange?,
+        matchedAtOpen: RegisteredMediaSegment?
+    ): String? {
+        val hasPrimaryBlocked = blockedUnresolvedInitMediaKeys.isNotEmpty() ||
+            blockedUnverifiedDeltaMediaKeys.isNotEmpty() ||
+            blockedUnresolvedInitPathQueries.isNotEmpty() ||
+            blockedUnverifiedDeltaPathQueries.isNotEmpty()
+        val hasRfcBlocked = blockedUnresolvedInitRfcFallbackMediaKeys.isNotEmpty() ||
+            blockedUnverifiedDeltaRfcFallbackMediaKeys.isNotEmpty()
+        if (!hasPrimaryBlocked && !hasRfcBlocked) return null
+
+        fun lookupPrimaryBlockedExact(url: String, range: HlsTapByteRange?): String? {
+            if (url.isEmpty()) return null
+            return lookupExactInMapLocked(blockedUnresolvedInitMediaKeys, url, range)
+                ?: lookupExactInMapLocked(blockedUnverifiedDeltaMediaKeys, url, range)
+        }
+
+        fun lookupRfcBlockedExact(url: String, range: HlsTapByteRange?): String? {
+            if (url.isEmpty()) return null
+            return lookupExactInMapLocked(blockedUnresolvedInitRfcFallbackMediaKeys, url, range)
+                ?: lookupExactInMapLocked(blockedUnverifiedDeltaRfcFallbackMediaKeys, url, range)
+        }
+
+        // 1. Primary blocked exact match (checks requestUrl, resolvedUrl, and pinned matchedAtOpen)
+        if (hasPrimaryBlocked) {
+            lookupPrimaryBlockedExact(requestUrl, byteRange)?.let { return it }
+            if (resolvedUrl.isNotEmpty() && resolvedUrl != requestUrl) {
+                lookupPrimaryBlockedExact(resolvedUrl, byteRange)?.let { return it }
+            }
+            if (matchedAtOpen != null && !matchedAtOpen.isRfcFallback) {
+                lookupPrimaryBlockedExact(matchedAtOpen.url, matchedAtOpen.byteRange)?.let { return it }
+            }
+        }
+
+        val hasExactPrimaryValid = (requestUrl.isNotEmpty() &&
+            lookupExactInMapLocked(registeredMediaSegments, requestUrl, byteRange) != null) ||
+            (resolvedUrl.isNotEmpty() && resolvedUrl != requestUrl &&
+                lookupExactInMapLocked(registeredMediaSegments, resolvedUrl, byteRange) != null)
+
+        // 2. Secondary RFC fallback blocked exact match ONLY when NOT validly registered in Primary
+        if (hasRfcBlocked && !hasExactPrimaryValid) {
+            lookupRfcBlockedExact(requestUrl, byteRange)?.let { return it }
+            if (resolvedUrl.isNotEmpty() && resolvedUrl != requestUrl) {
+                lookupRfcBlockedExact(resolvedUrl, byteRange)?.let { return it }
+            }
+            if (matchedAtOpen != null && matchedAtOpen.isRfcFallback) {
+                lookupRfcBlockedExact(matchedAtOpen.url, matchedAtOpen.byteRange)?.let { return it }
+            }
+        }
+
+        // 3. Cross-host path+query blocked check ONLY when no exact valid registration exists
+        val hasExactValid = hasExactPrimaryValid ||
+            (requestUrl.isNotEmpty() &&
+                lookupExactInMapLocked(registeredMediaSegmentsRfcFallback, requestUrl, byteRange) != null) ||
+            (resolvedUrl.isNotEmpty() && resolvedUrl != requestUrl &&
+                lookupExactInMapLocked(registeredMediaSegmentsRfcFallback, resolvedUrl, byteRange) != null)
+        if (!hasExactValid &&
+            (blockedUnresolvedInitPathQueries.isNotEmpty() || blockedUnverifiedDeltaPathQueries.isNotEmpty())
+        ) {
+            val probeUrls = arrayOf(requestUrl, resolvedUrl, matchedAtOpen?.url.orEmpty())
+            val probeRanges = arrayOf(byteRange, byteRange, matchedAtOpen?.byteRange)
+            for (i in probeUrls.indices) {
+                val u = probeUrls[i]
+                if (u.isEmpty()) continue
+                val pq = extractPathAndQuery(u)
+                if (pq.isEmpty()) continue
+                val pqKey = TapResourceKey(pq, probeRanges[i])
+                blockedUnresolvedInitPathQueries[pqKey]?.let { return it }
+                blockedUnverifiedDeltaPathQueries[pqKey]?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun findMediaConflictDropReasonLocked(
+        requestUrl: String,
+        resolvedUrl: String,
+        byteRange: HlsTapByteRange?,
+        matchedAtOpen: RegisteredMediaSegment?
+    ): String? {
+        if (conflictingPrimaryMediaKeys.isEmpty() && conflictingRfcFallbackMediaKeys.isEmpty()) return null
+        if (conflictingPrimaryMediaKeys.isNotEmpty()) {
+            lookupExactInMapLocked(conflictingPrimaryMediaKeys, requestUrl, byteRange)?.let { return it }
+            if (resolvedUrl.isNotEmpty() && resolvedUrl != requestUrl) {
+                lookupExactInMapLocked(conflictingPrimaryMediaKeys, resolvedUrl, byteRange)?.let { return it }
+            }
+            if (matchedAtOpen != null && !matchedAtOpen.isRfcFallback) {
+                lookupExactInMapLocked(conflictingPrimaryMediaKeys, matchedAtOpen.url, matchedAtOpen.byteRange)
+                    ?.let { return it }
+            }
+        }
+        if (conflictingRfcFallbackMediaKeys.isNotEmpty()) {
+            val hasExactPrimaryValid = (requestUrl.isNotEmpty() &&
+                lookupExactInMapLocked(registeredMediaSegments, requestUrl, byteRange) != null) ||
+                (resolvedUrl.isNotEmpty() && resolvedUrl != requestUrl &&
+                    lookupExactInMapLocked(registeredMediaSegments, resolvedUrl, byteRange) != null)
+            if (!hasExactPrimaryValid) {
+                lookupExactInMapLocked(conflictingRfcFallbackMediaKeys, requestUrl, byteRange)?.let { return it }
+                if (resolvedUrl.isNotEmpty() && resolvedUrl != requestUrl) {
+                    lookupExactInMapLocked(conflictingRfcFallbackMediaKeys, resolvedUrl, byteRange)?.let { return it }
+                }
+                if (matchedAtOpen != null && matchedAtOpen.isRfcFallback) {
+                    lookupExactInMapLocked(conflictingRfcFallbackMediaKeys, matchedAtOpen.url, matchedAtOpen.byteRange)
+                        ?.let { return it }
+                }
+            }
+        }
+        return null
+    }
+
+    internal fun findInitConflictDropReason(
+        requestUrl: String,
+        resolvedUrl: String,
+        byteRange: HlsTapByteRange?,
+        matchedInit: RegisteredInitSegment? = null
+    ): String? {
+        synchronized(lock) {
+            return findInitConflictDropReasonLocked(
+                requestUrl = requestUrl,
+                resolvedUrl = resolvedUrl,
+                byteRange = byteRange,
+                matchedInit = matchedInit
+            )
+        }
+    }
+
+    private fun findInitConflictDropReasonLocked(
+        requestUrl: String,
+        resolvedUrl: String,
+        byteRange: HlsTapByteRange?,
+        matchedInit: RegisteredInitSegment?
+    ): String? {
+        if (conflictingPrimaryInitKeys.isEmpty() && conflictingRfcFallbackInitKeys.isEmpty()) return null
+        if (conflictingPrimaryInitKeys.isNotEmpty()) {
+            lookupExactInMapLocked(conflictingPrimaryInitKeys, requestUrl, byteRange)?.let { return it }
+            if (resolvedUrl.isNotEmpty() && resolvedUrl != requestUrl) {
+                lookupExactInMapLocked(conflictingPrimaryInitKeys, resolvedUrl, byteRange)?.let { return it }
+            }
+            if (matchedInit != null && !matchedInit.isRfcFallback) {
+                lookupExactInMapLocked(conflictingPrimaryInitKeys, matchedInit.url, matchedInit.byteRange)
+                    ?.let { return it }
+            }
+        }
+        if (conflictingRfcFallbackInitKeys.isNotEmpty()) {
+            val hasExactPrimaryValid = (requestUrl.isNotEmpty() &&
+                lookupExactInMapLocked(registeredInitSegments, requestUrl, byteRange) != null) ||
+                (resolvedUrl.isNotEmpty() && resolvedUrl != requestUrl &&
+                    lookupExactInMapLocked(registeredInitSegments, resolvedUrl, byteRange) != null)
+            if (!hasExactPrimaryValid) {
+                lookupExactInMapLocked(conflictingRfcFallbackInitKeys, requestUrl, byteRange)?.let { return it }
+                if (resolvedUrl.isNotEmpty() && resolvedUrl != requestUrl) {
+                    lookupExactInMapLocked(conflictingRfcFallbackInitKeys, resolvedUrl, byteRange)?.let { return it }
+                }
+                if (matchedInit != null && matchedInit.isRfcFallback) {
+                    lookupExactInMapLocked(conflictingRfcFallbackInitKeys, matchedInit.url, matchedInit.byteRange)
+                        ?.let { return it }
+                }
+            }
+        }
+        return null
+    }
+
+    private fun findInitConflictDropReasonForEntryLocked(init: RegisteredInitSegment): String? {
+        return if (init.isRfcFallback) {
+            lookupExactInMapLocked(conflictingRfcFallbackInitKeys, init.url, init.byteRange)
+        } else {
+            lookupExactInMapLocked(conflictingPrimaryInitKeys, init.url, init.byteRange)
+        }
     }
 
     private fun exactMatchesUrlAndRange(
@@ -1277,27 +1818,19 @@ internal class HlsStreamTapHub {
         segmentByteRange: HlsTapByteRange?,
         requestUrl: String,
         resolvedUrl: String,
-        byteRange: HlsTapByteRange?,
-        media3CompatUrl: String? = null
+        byteRange: HlsTapByteRange?
     ): Boolean {
         if (segmentByteRange != byteRange) return false
-        fun matchesOne(candidateUrl: String): Boolean {
-            val normSeg = normalizeUrl(candidateUrl)
-            if (requestUrl.isNotEmpty()) {
-                if (candidateUrl == requestUrl || normSeg == requestUrl) return true
-                val normReq = normalizeUrl(requestUrl)
-                if (candidateUrl == normReq || normSeg == normReq) return true
-            }
-            if (resolvedUrl.isNotEmpty() && resolvedUrl != requestUrl) {
-                if (candidateUrl == resolvedUrl || normSeg == resolvedUrl) return true
-                val normRes = normalizeUrl(resolvedUrl)
-                if (candidateUrl == normRes || normSeg == normRes) return true
-            }
-            return false
+        val normSeg = normalizeUrl(segmentUrl)
+        if (requestUrl.isNotEmpty()) {
+            if (segmentUrl == requestUrl || normSeg == requestUrl) return true
+            val normReq = normalizeUrl(requestUrl)
+            if (segmentUrl == normReq || normSeg == normReq) return true
         }
-        if (matchesOne(segmentUrl)) return true
-        if (!media3CompatUrl.isNullOrEmpty() && media3CompatUrl != segmentUrl && matchesOne(media3CompatUrl)) {
-            return true
+        if (resolvedUrl.isNotEmpty() && resolvedUrl != requestUrl) {
+            if (segmentUrl == resolvedUrl || normSeg == resolvedUrl) return true
+            val normRes = normalizeUrl(resolvedUrl)
+            if (segmentUrl == normRes || normSeg == normRes) return true
         }
         return false
     }
@@ -1419,7 +1952,12 @@ internal class HlsStreamTapHub {
         resolvedUrl: String,
         byteRange: HlsTapByteRange? = null
     ): Boolean {
-        if (externalAudioUrls.isEmpty() && externalAudioSegmentOwners.isEmpty()) return false
+        if (externalAudioUrls.isEmpty() &&
+            rfcFallbackExternalAudioUrls.isEmpty() &&
+            externalAudioSegmentOwners.isEmpty()
+        ) {
+            return false
+        }
         // External audio playlists are never byte-ranged; only match when byteRange == null.
         if (byteRange == null &&
             resolveMatchedExternalAudioPlaylistFormsLocked(requestUrl, resolvedUrl).isNotEmpty()
@@ -1543,19 +2081,25 @@ internal class HlsStreamTapHub {
                     } else if (openedAtScopeRevision > 0L && openedAtScopeRevision < currentSourceScopeRevision) {
                         return
                     }
-                    val parsedDemuxedOnly = parsed.hasExternalDemuxedAudio && parsed.bestMuxedVariant() == null
+                    val nonAudioVariants = parsed.variants.filterNot { it.isAudioOnly }
+                    val parsedDemuxedOnly = when {
+                        nonAudioVariants.isNotEmpty() ->
+                            nonAudioVariants.all { parsed.hasMedia3ExternalDemuxedAudioFor(it) }
+                        parsed.variants.isNotEmpty() -> false
+                        else -> parsed.effectiveMedia3ExternalAudioUrls().isNotEmpty()
+                    }
+                    // Primary Media3 Master tables (strictly keyed by variant.media3CompatUrl ?: variant.url
+                    // and Media3 audio URLs so RFC aliases NEVER shadow distinct literal variants).
                     val parsedVariantAudio = LinkedHashMap<String, MutableSet<String>>()
                     val parsedVariantAudioGroups = LinkedHashMap<String, String>()
                     val parsedDemuxedVariants = LinkedHashSet<String>()
                     val parsedMuxedOrMixedVariants = LinkedHashSet<String>()
                     for (variant in parsed.variants) {
                         if (variant.isAudioOnly) continue
-                        val forms = LinkedHashSet<String>().apply {
-                            addAll(collectPlaylistUrlForms(variant.url, ""))
-                            variant.media3CompatUrl?.let { addAll(collectPlaylistUrlForms(it, "")) }
-                        }
+                        val primaryVariantUrl = variant.media3CompatUrl ?: variant.url
+                        val forms = collectPlaylistUrlForms(primaryVariantUrl, "")
                         val extAudioForms = LinkedHashSet<String>()
-                        for (audioUrl in parsed.externalAudioUrlsFor(variant)) {
+                        for (audioUrl in parsed.media3ExternalAudioUrlsFor(variant)) {
                             extAudioForms.addAll(collectPlaylistUrlForms(audioUrl, ""))
                         }
                         val audioGroupId = variant.audioGroupId?.trim()?.takeIf { it.isNotEmpty() }
@@ -1565,14 +2109,73 @@ internal class HlsStreamTapHub {
                                 parsedVariantAudioGroups[variantForm] = audioGroupId
                             }
                         }
-                        if (parsed.hasExternalDemuxedAudioFor(variant)) {
+                        if (parsed.hasMedia3ExternalDemuxedAudioFor(variant)) {
                             parsedDemuxedVariants.addAll(forms)
                         } else {
                             parsedMuxedOrMixedVariants.addAll(forms)
                         }
                     }
+                    val parsedExternalAudioForms = LinkedHashSet<String>()
+                    for (audioUrl in parsed.effectiveMedia3ExternalAudioUrls()) {
+                        parsedExternalAudioForms.addAll(collectPlaylistUrlForms(audioUrl, ""))
+                    }
+                    val newMasterVideoForms = LinkedHashSet<String>(
+                        parsedMuxedOrMixedVariants.size + parsedDemuxedVariants.size
+                    ).apply {
+                        addAll(parsedMuxedOrMixedVariants)
+                        addAll(parsedDemuxedVariants)
+                    }
+
+                    // Secondary RFC fallback Master tables (ONLY for entries where media3CompatUrl != url,
+                    // strictly excluding any URL declared in Primary Media3 Master tables).
+                    val parsedRfcVariantAudio = LinkedHashMap<String, MutableSet<String>>()
+                    val parsedRfcVariantAudioGroups = LinkedHashMap<String, String>()
+                    val parsedRfcDemuxedVariants = LinkedHashSet<String>()
+                    val parsedRfcMuxedOrMixedVariants = LinkedHashSet<String>()
+                    for (variant in parsed.variants) {
+                        if (variant.isAudioOnly) continue
+                        val compatUrl = variant.media3CompatUrl
+                        if (compatUrl == null || compatUrl == variant.url) continue
+                        val rfcForms = collectPlaylistUrlForms(variant.url, "")
+                            .filterNot { it in newMasterVideoForms || it in parsedExternalAudioForms }
+                        if (rfcForms.isEmpty()) continue
+                        val rfcExtAudioForms = LinkedHashSet<String>()
+                        for (audioUrl in parsed.rfcExternalAudioUrlsFor(variant)) {
+                            rfcExtAudioForms.addAll(collectPlaylistUrlForms(audioUrl, ""))
+                        }
+                        val audioGroupId = variant.audioGroupId?.trim()?.takeIf { it.isNotEmpty() }
+                        for (variantForm in rfcForms) {
+                            parsedRfcVariantAudio.getOrPut(variantForm) { LinkedHashSet() }.addAll(rfcExtAudioForms)
+                            if (audioGroupId != null) {
+                                parsedRfcVariantAudioGroups[variantForm] = audioGroupId
+                            }
+                        }
+                        if (parsed.hasRfcExternalDemuxedAudioFor(variant)) {
+                            parsedRfcDemuxedVariants.addAll(rfcForms)
+                        } else {
+                            parsedRfcMuxedOrMixedVariants.addAll(rfcForms)
+                        }
+                    }
+                    val parsedRfcVideoForms = LinkedHashSet<String>(
+                        parsedRfcMuxedOrMixedVariants.size + parsedRfcDemuxedVariants.size
+                    ).apply {
+                        addAll(parsedRfcMuxedOrMixedVariants)
+                        addAll(parsedRfcDemuxedVariants)
+                    }
+                    val parsedRfcExternalAudioForms = LinkedHashSet<String>()
+                    for (audioUrl in parsed.effectiveRfcExternalAudioUrls()) {
+                        for (form in collectPlaylistUrlForms(audioUrl, "")) {
+                            if (form !in newMasterVideoForms &&
+                                form !in parsedExternalAudioForms &&
+                                form !in parsedRfcVideoForms
+                            ) {
+                                parsedRfcExternalAudioForms.add(form)
+                            }
+                        }
+                    }
+
                     val activeVideoInThisMaster = activeVideoVariantUrls.isNotEmpty() && activeVideoVariantUrls.any {
-                        parsedVariantAudio.containsKey(it)
+                        parsedVariantAudio.containsKey(it) || parsedRfcVariantAudio.containsKey(it)
                     }
                     if (activeVideoVariantUrls.isNotEmpty() && parsedDemuxedOnly && !activeVideoInThisMaster) {
                         if (playlistOpenOrder == 0L || playlistOpenOrder < lastAcceptedVideoSelectionOpenOrder) {
@@ -1589,33 +2192,33 @@ internal class HlsStreamTapHub {
                     val topologyChanged = oldTopology != null && oldTopology != newTopology
                     val existingTopologyMutated = topologyChanged &&
                         hasExistingMasterTopologyMutated(oldTopology, newTopology)
-                    val parsedExternalAudioForms = LinkedHashSet<String>()
-                    for (audioUrl in parsed.externalAudioUrls) {
-                        parsedExternalAudioForms.addAll(collectPlaylistUrlForms(audioUrl, ""))
-                    }
-                    val newMasterVideoForms = LinkedHashSet<String>(
-                        parsedMuxedOrMixedVariants.size + parsedDemuxedVariants.size
-                    ).apply {
-                        addAll(parsedMuxedOrMixedVariants)
-                        addAll(parsedDemuxedVariants)
-                    }
 
                     // Compute per-active-variant impact BEFORE replacing variant/audio maps.
-                    val oldActiveWasDemuxed = activeVideoVariantUrls.any { demuxedVariantUrls.containsKey(it) }
+                    val oldActiveWasDemuxed = activeVideoVariantUrls.any {
+                        demuxedVariantUrls.containsKey(it) || rfcFallbackDemuxedVariantUrls.containsKey(it)
+                    }
                     val oldActiveAssocScopeUrls = activeVideoVariantUrls
-                        .firstNotNullOfOrNull { variantAssociatedAudioUrls[it] }
+                        .firstNotNullOfOrNull {
+                            variantAssociatedAudioUrls[it] ?: rfcFallbackVariantAssociatedAudioUrls[it]
+                        }
                         ?.mapTo(HashSet()) { normalizeMasterTopologyUrl(it) }
                     val oldActiveAudioGroupId = findAudioGroupIdForActiveVideoLocked()
-                    val newActiveIsDemuxed = activeVideoVariantUrls.any { it in parsedDemuxedVariants }
+                    val newActiveIsDemuxed = activeVideoVariantUrls.any {
+                        it in parsedDemuxedVariants || it in parsedRfcDemuxedVariants
+                    }
                     val newActiveAssocForms = activeVideoVariantUrls
-                        .firstNotNullOfOrNull { parsedVariantAudio[it] }
+                        .firstNotNullOfOrNull {
+                            parsedVariantAudio[it] ?: parsedRfcVariantAudio[it]
+                        }
                         ?.toSet()
                     val newActiveAssocScopeUrls = newActiveAssocForms
                         ?.mapTo(HashSet()) { normalizeMasterTopologyUrl(it) }
                     val newActiveAudioGroupId = activeVideoVariantUrls
-                        .firstNotNullOfOrNull { parsedVariantAudioGroups[it] }
+                        .firstNotNullOfOrNull {
+                            parsedVariantAudioGroups[it] ?: parsedRfcVariantAudioGroups[it]
+                        }
                     val demotedActiveVideoToAudio = activeVideoVariantUrls.any {
-                        it in parsedExternalAudioForms
+                        it in parsedExternalAudioForms || it in parsedRfcExternalAudioForms
                     }
                     val activeVariantAudioUnchanged = activeVideoVariantUrls.isNotEmpty() &&
                         !demotedActiveVideoToAudio &&
@@ -1664,6 +2267,10 @@ internal class HlsStreamTapHub {
                         variantAssociatedAudioUrls.clear()
                         variantAudioGroupIds.clear()
                         demuxedVariantUrls.clear()
+                        rfcFallbackVariantAssociatedAudioUrls.clear()
+                        rfcFallbackVariantAudioGroupIds.clear()
+                        rfcFallbackDemuxedVariantUrls.clear()
+                        rfcFallbackExternalAudioUrls.clear()
                         observedExternalAudioPlaylists.clear()
                         variantInvalidatedAtOrderByScopeUrl.clear()
                         audioInvalidatedAtOrderByScopeUrl.clear()
@@ -1676,7 +2283,9 @@ internal class HlsStreamTapHub {
                         previousVideoVariantSwitchScopeRevision = 0L
                         videoVariantCommitEpoch = 0L
                         lastAcceptedSameVariantRefreshOrderByScope.clear()
-                        activeVideoVariantUrls.retainAll(parsedVariantAudio.keys)
+                        activeVideoVariantUrls.retainAll {
+                            parsedVariantAudio.containsKey(it) || parsedRfcVariantAudio.containsKey(it)
+                        }
                         if (demotedActiveVideoToAudio) {
                             nextSourceScopeRevision += 1L
                             currentSourceScopeRevision = nextSourceScopeRevision
@@ -1697,7 +2306,13 @@ internal class HlsStreamTapHub {
                         variantAssociatedAudioUrls.clear()
                         variantAudioGroupIds.clear()
                         demuxedVariantUrls.clear()
-                        activeVideoVariantUrls.retainAll(parsedVariantAudio.keys)
+                        rfcFallbackVariantAssociatedAudioUrls.clear()
+                        rfcFallbackVariantAudioGroupIds.clear()
+                        rfcFallbackDemuxedVariantUrls.clear()
+                        rfcFallbackExternalAudioUrls.clear()
+                        activeVideoVariantUrls.retainAll {
+                            parsedVariantAudio.containsKey(it) || parsedRfcVariantAudio.containsKey(it)
+                        }
                         if (demotedActiveVideoToAudio) {
                             observedExternalAudioPlaylists.clear()
                             lastSwitchedAwayFromAudioOpenOrderByScopeUrl.clear()
@@ -1807,6 +2422,10 @@ internal class HlsStreamTapHub {
                         val newMasterVideoScopeUrls = HashSet<String>(newMasterVideoForms.size)
                         for (form in newMasterVideoForms) {
                             externalAudioUrls.remove(form)
+                            rfcFallbackExternalAudioUrls.remove(form)
+                            rfcFallbackDemuxedVariantUrls.remove(form)
+                            rfcFallbackVariantAssociatedAudioUrls.remove(form)
+                            rfcFallbackVariantAudioGroupIds.remove(form)
                             observedExternalAudioPlaylists.remove(form)
                             val scope = HlsPlaylistParser.normalizePlaylistScopeUrl(form)
                             if (scope.isNotEmpty()) {
@@ -1815,6 +2434,10 @@ internal class HlsStreamTapHub {
                         }
                         if (newMasterVideoScopeUrls.isNotEmpty()) {
                             externalAudioUrls.keys.removeAll { key ->
+                                key in newMasterVideoForms ||
+                                    HlsPlaylistParser.normalizePlaylistScopeUrl(key) in newMasterVideoScopeUrls
+                            }
+                            rfcFallbackExternalAudioUrls.keys.removeAll { key ->
                                 key in newMasterVideoForms ||
                                     HlsPlaylistParser.normalizePlaylistScopeUrl(key) in newMasterVideoScopeUrls
                             }
@@ -1833,6 +2456,27 @@ internal class HlsStreamTapHub {
                     }
                     for ((variantForm, groupId) in parsedVariantAudioGroups) {
                         variantAudioGroupIds[variantForm] = groupId
+                    }
+                    // Populate secondary RFC fallback Master tables cleanly without shadowing Primary entries.
+                    for (audioForm in parsedExternalAudioForms) {
+                        rfcFallbackExternalAudioUrls.remove(audioForm)
+                        rfcFallbackDemuxedVariantUrls.remove(audioForm)
+                        rfcFallbackVariantAssociatedAudioUrls.remove(audioForm)
+                        rfcFallbackVariantAudioGroupIds.remove(audioForm)
+                    }
+                    rememberUrlFormsInMapLocked(rfcFallbackExternalAudioUrls, parsedRfcExternalAudioForms)
+                    for (rfcVideoForm in parsedRfcVideoForms) {
+                        rfcFallbackExternalAudioUrls.remove(rfcVideoForm)
+                    }
+                    for (muxedForm in parsedRfcMuxedOrMixedVariants) {
+                        rfcFallbackDemuxedVariantUrls.remove(muxedForm)
+                    }
+                    rememberUrlFormsInMapLocked(rfcFallbackDemuxedVariantUrls, parsedRfcDemuxedVariants)
+                    for ((variantForm, audioSet) in parsedRfcVariantAudio) {
+                        rfcFallbackVariantAssociatedAudioUrls[variantForm] = audioSet.toSet()
+                    }
+                    for ((variantForm, groupId) in parsedRfcVariantAudioGroups) {
+                        rfcFallbackVariantAudioGroupIds[variantForm] = groupId
                     }
                     // Immediately flag incompatible external audio when NO muxed video variant exists
                     // in the master playlist (or the currently active video variant just became demuxed).
@@ -2144,81 +2788,266 @@ internal class HlsStreamTapHub {
                         val activeScopeRevision = currentSourceScopeRevision
                         dispatchMinScopeRevision = activeScopeRevision
 
+                        var resolvedLatestPrimaryInit: RegisteredInitSegment? = null
                         if (!parsed.hasUnverifiedDeltaSkip) {
-                            // If requestUrl differed from post-redirect resolvedUrl (e.g. CDN redirect on media playlist),
-                            // also parse relative URLs against requestUrl if needed; primary resolution uses resolvedUrl.
-                            parsed.latestInitMap?.let {
-                                registerInitSegmentLocked(it, scopeKey, activeScopeRevision)
+                            val primaryInitInThisPlaylist = HashMap<TapResourceKey, HlsPlaylistParser.HlsInitSegment>()
+                            val primaryInitConflictsThisPlaylist = HashSet<TapResourceKey>()
+                            val rfcInitInThisPlaylist = HashMap<TapResourceKey, HlsPlaylistParser.HlsInitSegment>()
+                            val rfcInitConflictsThisPlaylist = HashSet<TapResourceKey>()
+
+                            val primaryMediaInThisPlaylist = HashMap<TapResourceKey, RegisteredMediaSegment>()
+                            val primaryMediaConflictsThisPlaylist = HashSet<TapResourceKey>()
+                            val rfcMediaInThisPlaylist = HashMap<TapResourceKey, RegisteredMediaSegment>()
+                            val rfcMediaConflictsThisPlaylist = HashSet<TapResourceKey>()
+
+                            fun registerInitForPlaylist(
+                                initSeg: HlsPlaylistParser.HlsInitSegment
+                            ): Pair<RegisteredInitSegment, RegisteredInitSegment> {
+                                return registerInitSegmentForPlaylistLocked(
+                                    initSegment = initSeg,
+                                    sourceScopeKey = scopeKey,
+                                    sourceScopeRevision = activeScopeRevision,
+                                    primaryInitInThisPlaylist = primaryInitInThisPlaylist,
+                                    primaryInitConflictsThisPlaylist = primaryInitConflictsThisPlaylist,
+                                    rfcInitInThisPlaylist = rfcInitInThisPlaylist,
+                                    rfcInitConflictsThisPlaylist = rfcInitConflictsThisPlaylist
+                                )
                             }
+
+                            fun registerMediaOrPartItem(
+                                canonicalUrl: String,
+                                media3CompatUrl: String?,
+                                byteRange: HlsPlaylistParser.HlsByteRange?,
+                                sequenceNumber: Long,
+                                partIndex: Int?,
+                                initMap: HlsPlaylistParser.HlsInitSegment?,
+                                durationSec: Double,
+                                hasInvalidByteRange: Boolean,
+                                hasUnresolvedInitMap: Boolean
+                            ): Boolean {
+                                val tapRange = byteRange?.toTapByteRange()
+                                val m3Url = media3CompatUrl ?: canonicalUrl
+                                val hasDistinctRfc = media3CompatUrl != null && media3CompatUrl != canonicalUrl
+                                if (hasUnresolvedInitMap) {
+                                    val unresolvedInitReason = when {
+                                        initMap?.hasInvalidByteRange == true ->
+                                            "Invalid #EXT-X-MAP BYTERANGE declaration in HLS playlist"
+                                        parsed.hasUnresolvedVariables ->
+                                            UNRESOLVED_INIT_MAP_DEFINE_DROP_REASON
+                                        else ->
+                                            UNRESOLVED_INIT_MAP_DROP_REASON
+                                    }
+                                    evictPrimaryMediaSegmentKeyLocked(m3Url, tapRange)
+                                    blockPrimaryMediaSegmentKeyLocked(
+                                        map = blockedUnresolvedInitMediaKeys,
+                                        pqMap = blockedUnresolvedInitPathQueries,
+                                        url = m3Url,
+                                        byteRange = tapRange,
+                                        reason = unresolvedInitReason
+                                    )
+                                    if (hasDistinctRfc) {
+                                        evictRfcFallbackMediaSegmentKeyLocked(canonicalUrl, tapRange)
+                                        blockRfcFallbackMediaSegmentKeyLocked(
+                                            map = blockedUnresolvedInitRfcFallbackMediaKeys,
+                                            url = canonicalUrl,
+                                            byteRange = tapRange,
+                                            reason = unresolvedInitReason
+                                        )
+                                    }
+                                    publishedSegmentPartSpecs.remove(ScopedPublishedSpecKey(scopeKey, sequenceNumber))
+                                    return false
+                                }
+
+                                unblockPrimaryMediaSegmentKeyLocked(m3Url, tapRange)
+                                if (hasDistinctRfc) {
+                                    unblockRfcFallbackMediaSegmentKeyLocked(canonicalUrl, tapRange)
+                                }
+
+                                val initPair = initMap?.let(::registerInitForPlaylist)
+                                val primaryInit = initPair?.first
+                                val rfcInit = initPair?.second
+
+                                // 1. Primary Media3 registration (keyed by m3Url = media3CompatUrl ?: canonicalUrl)
+                                val primaryEntry = RegisteredMediaSegment(
+                                    url = m3Url,
+                                    byteRange = tapRange,
+                                    sequenceNumber = sequenceNumber,
+                                    partIndex = partIndex,
+                                    initMap = primaryInit,
+                                    durationSec = durationSec,
+                                    targetDurationSec = parsed.targetDurationSec,
+                                    sourceScopeKey = scopeKey,
+                                    sourceScopeRevision = activeScopeRevision,
+                                    hasInvalidByteRange = hasInvalidByteRange,
+                                    isRfcFallback = false
+                                )
+                                val rawM3Key = TapResourceKey(m3Url, tapRange)
+                                val normM3Key = TapResourceKey(normalizeUrl(m3Url), tapRange)
+                                val existingPrimary = primaryMediaInThisPlaylist[normM3Key]
+                                val primaryCollides = normM3Key in primaryMediaConflictsThisPlaylist ||
+                                    (existingPrimary != null &&
+                                        (existingPrimary.sequenceNumber != primaryEntry.sequenceNumber ||
+                                            existingPrimary.partIndex != primaryEntry.partIndex ||
+                                            existingPrimary.initMap?.cacheKey != primaryEntry.initMap?.cacheKey))
+                                if (primaryCollides) {
+                                    primaryMediaConflictsThisPlaylist.add(normM3Key)
+                                    evictPrimaryMediaSegmentKeyLocked(m3Url, tapRange)
+                                    conflictingPrimaryMediaKeys[rawM3Key] = DEFINE_ALIAS_COLLISION_DROP_REASON
+                                    conflictingPrimaryMediaKeys[normM3Key] = DEFINE_ALIAS_COLLISION_DROP_REASON
+                                } else {
+                                    conflictingPrimaryMediaKeys.remove(rawM3Key)
+                                    conflictingPrimaryMediaKeys.remove(normM3Key)
+                                    primaryMediaInThisPlaylist[normM3Key] = primaryEntry
+                                    putMediaSegmentLocked(m3Url, tapRange, primaryEntry)
+                                }
+
+                                // 2. Secondary RFC fallback registration ONLY when media3CompatUrl != canonicalUrl
+                                if (hasDistinctRfc) {
+                                    val rfcEntry = RegisteredMediaSegment(
+                                        url = canonicalUrl,
+                                        byteRange = tapRange,
+                                        sequenceNumber = sequenceNumber,
+                                        partIndex = partIndex,
+                                        initMap = rfcInit,
+                                        durationSec = durationSec,
+                                        targetDurationSec = parsed.targetDurationSec,
+                                        sourceScopeKey = scopeKey,
+                                        sourceScopeRevision = activeScopeRevision,
+                                        hasInvalidByteRange = hasInvalidByteRange,
+                                        isRfcFallback = true
+                                    )
+                                    val rawRfcKey = TapResourceKey(canonicalUrl, tapRange)
+                                    val normRfcKey = TapResourceKey(normalizeUrl(canonicalUrl), tapRange)
+                                    val existingRfc = rfcMediaInThisPlaylist[normRfcKey]
+                                    val rfcCollides = normRfcKey in rfcMediaConflictsThisPlaylist ||
+                                        (existingRfc != null &&
+                                            (existingRfc.sequenceNumber != rfcEntry.sequenceNumber ||
+                                                existingRfc.partIndex != rfcEntry.partIndex ||
+                                                existingRfc.initMap?.cacheKey != rfcEntry.initMap?.cacheKey))
+                                    if (rfcCollides) {
+                                        rfcMediaConflictsThisPlaylist.add(normRfcKey)
+                                        evictRfcFallbackMediaSegmentKeyLocked(canonicalUrl, tapRange)
+                                        conflictingRfcFallbackMediaKeys[rawRfcKey] = DEFINE_ALIAS_COLLISION_DROP_REASON
+                                        conflictingRfcFallbackMediaKeys[normRfcKey] = DEFINE_ALIAS_COLLISION_DROP_REASON
+                                    } else {
+                                        conflictingRfcFallbackMediaKeys.remove(rawRfcKey)
+                                        conflictingRfcFallbackMediaKeys.remove(normRfcKey)
+                                        rfcMediaInThisPlaylist[normRfcKey] = rfcEntry
+                                        registeredMediaSegmentsRfcFallback[rawRfcKey] = rfcEntry
+                                    }
+                                }
+                                return !primaryCollides
+                            }
+
                             var registeredAnyMedia = false
                             for (seg in parsed.segments) {
-                                if (seg.hasUnresolvedInitMap) continue
-                                val regInit = seg.initMap?.let {
-                                    registerInitSegmentLocked(it, scopeKey, activeScopeRevision)
+                                if (registerMediaOrPartItem(
+                                        canonicalUrl = seg.url,
+                                        media3CompatUrl = seg.media3CompatUrl,
+                                        byteRange = seg.byteRange,
+                                        sequenceNumber = seg.sequenceNumber,
+                                        partIndex = null,
+                                        initMap = seg.initMap,
+                                        durationSec = seg.durationSec,
+                                        hasInvalidByteRange = seg.hasInvalidByteRange,
+                                        hasUnresolvedInitMap = seg.hasUnresolvedInitMap
+                                    )
+                                ) {
+                                    registeredAnyMedia = true
                                 }
-                                val tapRange = seg.byteRange?.toTapByteRange()
-                                val entry = RegisteredMediaSegment(
-                                    url = seg.url,
-                                    byteRange = tapRange,
-                                    sequenceNumber = seg.sequenceNumber,
-                                    partIndex = null,
-                                    initMap = regInit,
-                                    durationSec = seg.durationSec,
-                                    targetDurationSec = parsed.targetDurationSec,
-                                    sourceScopeKey = scopeKey,
-                                    sourceScopeRevision = activeScopeRevision,
-                                    hasInvalidByteRange = seg.hasInvalidByteRange,
-                                    media3CompatUrl = seg.media3CompatUrl
-                                )
-                                putMediaSegmentLocked(seg.url, tapRange, entry)
-                                if (seg.media3CompatUrl != null && seg.media3CompatUrl != seg.url) {
-                                    putMediaSegmentLocked(seg.media3CompatUrl, tapRange, entry)
-                                }
-                                registeredAnyMedia = true
                             }
                             for (part in parsed.partSegments) {
-                                if (part.hasUnresolvedInitMap) continue
-                                val regInit = part.initMap?.let {
-                                    registerInitSegmentLocked(it, scopeKey, activeScopeRevision)
+                                if (registerMediaOrPartItem(
+                                        canonicalUrl = part.url,
+                                        media3CompatUrl = part.media3CompatUrl,
+                                        byteRange = part.byteRange,
+                                        sequenceNumber = part.parentSequenceNumber,
+                                        partIndex = part.partIndex,
+                                        initMap = part.initMap,
+                                        durationSec = part.durationSec,
+                                        hasInvalidByteRange = part.hasInvalidByteRange,
+                                        hasUnresolvedInitMap = part.hasUnresolvedInitMap
+                                    )
+                                ) {
+                                    registeredAnyMedia = true
                                 }
-                                val tapRange = part.byteRange?.toTapByteRange()
-                                val entry = RegisteredMediaSegment(
-                                    url = part.url,
-                                    byteRange = tapRange,
-                                    sequenceNumber = part.parentSequenceNumber,
-                                    partIndex = part.partIndex,
-                                    initMap = regInit,
-                                    durationSec = part.durationSec,
-                                    targetDurationSec = parsed.targetDurationSec,
-                                    sourceScopeKey = scopeKey,
-                                    sourceScopeRevision = activeScopeRevision,
-                                    hasInvalidByteRange = part.hasInvalidByteRange,
-                                    media3CompatUrl = part.media3CompatUrl
-                                )
-                                putMediaSegmentLocked(part.url, tapRange, entry)
-                                if (part.media3CompatUrl != null && part.media3CompatUrl != part.url) {
-                                    putMediaSegmentLocked(part.media3CompatUrl, tapRange, entry)
+                            }
+                            parsed.latestInitMap?.let { latestInit ->
+                                val (primaryLatest, _) = registerInitForPlaylist(latestInit)
+                                val latestKey = TapResourceKey(normalizeUrl(primaryLatest.url), primaryLatest.byteRange)
+                                if (latestKey !in primaryInitConflictsThisPlaylist) {
+                                    resolvedLatestPrimaryInit = primaryLatest
                                 }
-                                registeredAnyMedia = true
                             }
                             if (registeredAnyMedia) {
                                 currentScopeHasRegisteredMedia = true
                             }
 
-                            val extractedSpecs = extractPublishedSegmentPartSpecs(parsed, scopeKey, activeScopeRevision)
+                            val extractedSpecs = extractPublishedSegmentPartSpecs(
+                                media = parsed,
+                                sourceScopeKey = scopeKey,
+                                sourceScopeRevision = activeScopeRevision,
+                                preferMedia3CompatUrls = true
+                            )
                             if (extractedSpecs.isNotEmpty()) {
                                 for (spec in extractedSpecs) {
                                     publishedSegmentPartSpecs[ScopedPublishedSpecKey(spec.sourceScopeKey, spec.sequenceNumber)] = spec
                                 }
                                 notifyPartSpecs = extractedSpecs
                             }
-                        } else if (!hasIncompatibleExternalAudio) {
-                            notifyDropReason = UNVERIFIED_DELTA_SKIP_DROP_REASON
+                        } else {
+                            for (seg in parsed.segments) {
+                                val tapRange = seg.byteRange?.toTapByteRange()
+                                val m3Url = seg.media3CompatUrl ?: seg.url
+                                evictPrimaryMediaSegmentKeyLocked(m3Url, tapRange)
+                                blockPrimaryMediaSegmentKeyLocked(
+                                    map = blockedUnverifiedDeltaMediaKeys,
+                                    pqMap = blockedUnverifiedDeltaPathQueries,
+                                    url = m3Url,
+                                    byteRange = tapRange,
+                                    reason = UNVERIFIED_DELTA_SKIP_DROP_REASON
+                                )
+                                if (seg.media3CompatUrl != null && seg.media3CompatUrl != seg.url) {
+                                    evictRfcFallbackMediaSegmentKeyLocked(seg.url, tapRange)
+                                    blockRfcFallbackMediaSegmentKeyLocked(
+                                        map = blockedUnverifiedDeltaRfcFallbackMediaKeys,
+                                        url = seg.url,
+                                        byteRange = tapRange,
+                                        reason = UNVERIFIED_DELTA_SKIP_DROP_REASON
+                                    )
+                                }
+                                publishedSegmentPartSpecs.remove(ScopedPublishedSpecKey(scopeKey, seg.sequenceNumber))
+                            }
+                            for (part in parsed.partSegments) {
+                                val tapRange = part.byteRange?.toTapByteRange()
+                                val m3Url = part.media3CompatUrl ?: part.url
+                                evictPrimaryMediaSegmentKeyLocked(m3Url, tapRange)
+                                blockPrimaryMediaSegmentKeyLocked(
+                                    map = blockedUnverifiedDeltaMediaKeys,
+                                    pqMap = blockedUnverifiedDeltaPathQueries,
+                                    url = m3Url,
+                                    byteRange = tapRange,
+                                    reason = UNVERIFIED_DELTA_SKIP_DROP_REASON
+                                )
+                                if (part.media3CompatUrl != null && part.media3CompatUrl != part.url) {
+                                    evictRfcFallbackMediaSegmentKeyLocked(part.url, tapRange)
+                                    blockRfcFallbackMediaSegmentKeyLocked(
+                                        map = blockedUnverifiedDeltaRfcFallbackMediaKeys,
+                                        url = part.url,
+                                        byteRange = tapRange,
+                                        reason = UNVERIFIED_DELTA_SKIP_DROP_REASON
+                                    )
+                                }
+                                publishedSegmentPartSpecs.remove(ScopedPublishedSpecKey(scopeKey, part.parentSequenceNumber))
+                            }
+                            if (!hasIncompatibleExternalAudio) {
+                                notifyDropReason = UNVERIFIED_DELTA_SKIP_DROP_REASON
+                            }
                         }
 
                         playlistKnown = true
                         usesFmp4InitMap = parsed.hasInitMap || scopeHasUnresolvedInitMap
-                        latestInitMap = parsed.latestInitMap?.toRegisteredInitSegment(scopeKey, activeScopeRevision)
+                        latestInitMap = resolvedLatestPrimaryInit
                         notifyUsesInitMap = usesFmp4InitMap
                         notifyIncompatibleAudio = hasIncompatibleExternalAudio
                         notifyReg = acquireActiveRegistrationLocked()
@@ -2281,7 +3110,26 @@ internal class HlsStreamTapHub {
         synchronized(lock) {
             if (sourceGeneration != currentSourceGeneration) return
             val effectiveRequestUrl = requestUrl.ifEmpty { initSegment.url }
-            if (isResolvedUrlConflictingExternalAudioLocked(effectiveRequestUrl, resolvedUrl, initSegment.byteRange) ||
+            val initAliasConflict = findInitConflictDropReasonLocked(
+                requestUrl = effectiveRequestUrl,
+                resolvedUrl = resolvedUrl,
+                byteRange = initSegment.byteRange,
+                matchedInit = initSegment
+            )
+            if (initAliasConflict != null) {
+                val effectiveConflictRevision =
+                    initSegment.sourceScopeRevision.takeIf { it > 0L } ?: sourceScopeRevision
+                if (!isPlaybackStoppingOrSwitchingLocked(sourceGeneration, effectiveConflictRevision)) {
+                    effectiveScopeRevision = if (effectiveConflictRevision > 0L) {
+                        effectiveConflictRevision
+                    } else {
+                        currentSourceScopeRevision
+                    }
+                    conflictDropReason = initAliasConflict
+                    reg = acquireActiveRegistrationLocked()
+                }
+                if (reg == null) return
+            } else if (isResolvedUrlConflictingExternalAudioLocked(effectiveRequestUrl, resolvedUrl, initSegment.byteRange) ||
                 hasRedirectRoleConflictLocked(
                     requestUrl = effectiveRequestUrl,
                     resolvedUrl = resolvedUrl,
@@ -2297,8 +3145,7 @@ internal class HlsStreamTapHub {
                     segmentByteRange = initSegment.byteRange,
                     requestUrl = effectiveRequestUrl,
                     resolvedUrl = "",
-                    byteRange = initSegment.byteRange,
-                    media3CompatUrl = initSegment.media3CompatUrl
+                    byteRange = initSegment.byteRange
                 )
                 if (isExactBoundInit &&
                     !isPlaybackStoppingOrSwitchingLocked(sourceGeneration, effectiveConflictRevision)
@@ -2335,7 +3182,9 @@ internal class HlsStreamTapHub {
                     latestInitMap = initSegment
                 }
                 usesFmp4InitMap = true
-                reg = acquireActiveRegistrationLocked()
+                reg = acquireActiveRegistrationLocked()?.also { active ->
+                    active.deliveredInitKeys.add(initSegment.cacheKey)
+                }
             }
         }
 
@@ -2388,7 +3237,25 @@ internal class HlsStreamTapHub {
             var conflictDropRevision = 0L
             synchronized(lock) {
                 if (sourceGeneration != currentSourceGeneration) return
-                if (isResolvedUrlConflictingExternalAudioLocked(requestUrl, resolvedUrl, requestByteRange) ||
+                val blockedOrConflictZero = findBlockedOrConflictMediaReasonLocked(
+                    requestUrl = requestUrl,
+                    resolvedUrl = resolvedUrl,
+                    byteRange = requestByteRange,
+                    matchedAtOpen = matchedAtOpen
+                )
+                if (blockedOrConflictZero != null) {
+                    val effectiveRevision = matchedAtOpen?.sourceScopeRevision?.takeIf { it > 0L } ?: openedScopeRevision
+                    if (!isPlaybackStoppingOrSwitchingLocked(sourceGeneration, effectiveRevision)) {
+                        conflictDropRevision = if (effectiveRevision > 0L) {
+                            effectiveRevision
+                        } else {
+                            currentSourceScopeRevision
+                        }
+                        conflictDropReason = blockedOrConflictZero
+                        conflictDropReg = acquireActiveRegistrationLocked()
+                    }
+                    if (conflictDropReg == null) return
+                } else if (isResolvedUrlConflictingExternalAudioLocked(requestUrl, resolvedUrl, requestByteRange) ||
                     hasRedirectRoleConflictLocked(
                         requestUrl = requestUrl,
                         resolvedUrl = resolvedUrl,
@@ -2433,8 +3300,7 @@ internal class HlsStreamTapHub {
                                 segmentByteRange = matchedAtOpen.byteRange,
                                 requestUrl = requestUrl,
                                 resolvedUrl = resolvedUrl,
-                                byteRange = requestByteRange,
-                                media3CompatUrl = matchedAtOpen.media3CompatUrl
+                                byteRange = requestByteRange
                             )) ||
                             findExactCurrentScopeMediaSegmentLocked(
                                 requestUrl = requestUrl,
@@ -2496,6 +3362,8 @@ internal class HlsStreamTapHub {
         if (activeListener == null || hasIncompatibleExternalAudio) return
 
         var tappedSegment: HlsTappedSegment? = null
+        var pendingCachedInitSeg: RegisteredInitSegment? = null
+        var pendingCachedInitBytes: ByteArray? = null
         var dropReason: String? = null
         var dropScopeRevision = 0L
         val reg: ListenerRegistration
@@ -2507,12 +3375,32 @@ internal class HlsStreamTapHub {
                 // BEFORE any fallback findMediaSegmentLocked so we never rebind to a newer rendition!
                 return
             }
-            // Reject redirect role conflicts (e.g. exact video segment redirected to known external
-            // audio, exact init segment, or a different concrete media segment) BEFORE exactVideoOverride
-            // so original requestUrl can never override a conflicting post-redirect resolvedUrl!
-            // When the conflict is discovered at EOF (e.g. target segment registered while reading),
-            // emit a recoverable keyed drop using the pre-open bound video segment identity.
-            if (isResolvedUrlConflictingExternalAudioLocked(requestUrl, resolvedUrl, requestByteRange) ||
+            // Enforce blocked (unresolved-init / unverified-delta) AND alias-colliding segments at EOF
+            // BEFORE accepting matchedAtOpen so same-scope refreshes during an in-flight read NEVER leak
+            // bare or ambiguous media bytes!
+            val blockedOrConflictReason = findBlockedOrConflictMediaReasonLocked(
+                requestUrl = requestUrl,
+                resolvedUrl = resolvedUrl,
+                byteRange = requestByteRange,
+                matchedAtOpen = matchedAtOpen
+            )
+            if (blockedOrConflictReason != null) {
+                val effectiveOpenRevision = matchedAtOpen?.sourceScopeRevision?.takeIf { it > 0L } ?: openedScopeRevision
+                if (effectiveOpenRevision > 0L && effectiveOpenRevision < currentSourceScopeRevision) {
+                    return
+                }
+                val effectiveScopeRevision = if (effectiveOpenRevision > 0L) {
+                    effectiveOpenRevision
+                } else {
+                    currentSourceScopeRevision
+                }
+                if (isPlaybackStoppingOrSwitchingLocked(sourceGeneration, effectiveScopeRevision)) {
+                    return
+                }
+                dropReason = blockedOrConflictReason
+                dropScopeRevision = effectiveScopeRevision
+                reg = acquireActiveRegistrationLocked() ?: return
+            } else if (isResolvedUrlConflictingExternalAudioLocked(requestUrl, resolvedUrl, requestByteRange) ||
                 hasRedirectRoleConflictLocked(
                     requestUrl = requestUrl,
                     resolvedUrl = resolvedUrl,
@@ -2557,8 +3445,7 @@ internal class HlsStreamTapHub {
                             segmentByteRange = matchedAtOpen.byteRange,
                             requestUrl = requestUrl,
                             resolvedUrl = resolvedUrl,
-                            byteRange = requestByteRange,
-                            media3CompatUrl = matchedAtOpen.media3CompatUrl
+                            byteRange = requestByteRange
                         )) ||
                         findExactCurrentScopeMediaSegmentLocked(
                             requestUrl = requestUrl,
@@ -2612,8 +3499,14 @@ internal class HlsStreamTapHub {
                         return
                     }
                 } else {
-                    val initMap = if (meta != null) meta.initMap else latestInitMap
-                    if (meta?.hasInvalidByteRange == true || meta?.initMap?.hasInvalidByteRange == true) {
+                    val rawInitMap = if (meta != null) meta.initMap else latestInitMap
+                    val initMap = resolveEffectiveInitForCacheLocked(rawInitMap)
+                    val initConflictReason = initMap?.let(::findInitConflictDropReasonForEntryLocked)
+                    if (initConflictReason != null) {
+                        dropReason = initConflictReason
+                        dropScopeRevision = effectiveScopeRevision
+                        reg = acquireActiveRegistrationLocked() ?: return
+                    } else if (meta?.hasInvalidByteRange == true || meta?.initMap?.hasInvalidByteRange == true) {
                         dropReason = "Invalid #EXT-X-BYTERANGE declaration in HLS playlist"
                         dropScopeRevision = effectiveScopeRevision
                         reg = acquireActiveRegistrationLocked() ?: return
@@ -2652,6 +3545,14 @@ internal class HlsStreamTapHub {
                             sourceScopeRevision = effectiveScopeRevision
                         )
                         reg = acquireActiveRegistrationLocked() ?: return
+                        if (initMap != null && !reg.deliveredInitKeys.contains(initMap.cacheKey)) {
+                            val cached = initSegmentBytesCache[initMap.cacheKey]
+                            if (cached != null && cached.isNotEmpty()) {
+                                reg.deliveredInitKeys.add(initMap.cacheKey)
+                                pendingCachedInitSeg = initMap
+                                pendingCachedInitBytes = cached
+                            }
+                        }
                     }
                 }
             }
@@ -2673,11 +3574,22 @@ internal class HlsStreamTapHub {
             return
         }
         val segment = tappedSegment ?: return
+        val cachedInitSeg = pendingCachedInitSeg
+        val cachedInitBytes = pendingCachedInitBytes
         dispatchWithBarrier(
             reg,
             expectedSourceGeneration = sourceGeneration,
             minScopeRevision = segment.sourceScopeRevision
         ) { listener ->
+            if (cachedInitSeg != null && cachedInitBytes != null) {
+                listener.onInitSegment(
+                    sourceGeneration = sourceGeneration,
+                    cacheKey = cachedInitSeg.cacheKey,
+                    url = cachedInitSeg.url,
+                    byteRange = cachedInitSeg.byteRange,
+                    bytes = cachedInitBytes
+                )
+            }
             listener.onMediaSegment(segment)
         }
     }
@@ -2761,25 +3673,213 @@ internal class HlsStreamTapHub {
         }
     }
 
+    private fun evictPrimaryMediaSegmentKeyLocked(
+        url: String,
+        byteRange: HlsTapByteRange?
+    ) {
+        if (url.isEmpty()) return
+        val key = TapResourceKey(url, byteRange)
+        registeredMediaSegments.remove(key)?.let { removed ->
+            unindexMediaSegmentLocked(key, removed)
+        }
+        conflictingPrimaryMediaKeys.remove(key)
+        val norm = normalizeUrl(url)
+        if (norm != url && norm.isNotEmpty()) {
+            val normKey = TapResourceKey(norm, byteRange)
+            registeredMediaSegments.remove(normKey)?.let { removed ->
+                unindexMediaSegmentLocked(normKey, removed)
+            }
+            conflictingPrimaryMediaKeys.remove(normKey)
+        }
+    }
+
+    private fun evictRfcFallbackMediaSegmentKeyLocked(
+        url: String,
+        byteRange: HlsTapByteRange?
+    ) {
+        if (url.isEmpty()) return
+        val key = TapResourceKey(url, byteRange)
+        registeredMediaSegmentsRfcFallback.remove(key)
+        conflictingRfcFallbackMediaKeys.remove(key)
+        val norm = normalizeUrl(url)
+        if (norm != url && norm.isNotEmpty()) {
+            val normKey = TapResourceKey(norm, byteRange)
+            registeredMediaSegmentsRfcFallback.remove(normKey)
+            conflictingRfcFallbackMediaKeys.remove(normKey)
+        }
+    }
+
+    private fun blockPrimaryMediaSegmentKeyLocked(
+        map: MutableMap<TapResourceKey, String>,
+        pqMap: MutableMap<TapResourceKey, String>,
+        url: String,
+        byteRange: HlsTapByteRange?,
+        reason: String
+    ) {
+        if (url.isEmpty()) return
+        map[TapResourceKey(url, byteRange)] = reason
+        val norm = normalizeUrl(url)
+        if (norm != url && norm.isNotEmpty()) {
+            map[TapResourceKey(norm, byteRange)] = reason
+        }
+        val pq = extractPathAndQuery(url)
+        if (pq.isNotEmpty()) {
+            pqMap[TapResourceKey(pq, byteRange)] = reason
+        }
+    }
+
+    private fun unblockPrimaryMediaSegmentKeyLocked(
+        url: String,
+        byteRange: HlsTapByteRange?
+    ) {
+        if (url.isEmpty()) return
+        val key = TapResourceKey(url, byteRange)
+        blockedUnresolvedInitMediaKeys.remove(key)
+        blockedUnverifiedDeltaMediaKeys.remove(key)
+        val norm = normalizeUrl(url)
+        if (norm != url && norm.isNotEmpty()) {
+            val normKey = TapResourceKey(norm, byteRange)
+            blockedUnresolvedInitMediaKeys.remove(normKey)
+            blockedUnverifiedDeltaMediaKeys.remove(normKey)
+        }
+        val pq = extractPathAndQuery(url)
+        if (pq.isNotEmpty()) {
+            val pqKey = TapResourceKey(pq, byteRange)
+            blockedUnresolvedInitPathQueries.remove(pqKey)
+            blockedUnverifiedDeltaPathQueries.remove(pqKey)
+        }
+    }
+
+    private fun blockRfcFallbackMediaSegmentKeyLocked(
+        map: MutableMap<TapResourceKey, String>,
+        url: String,
+        byteRange: HlsTapByteRange?,
+        reason: String
+    ) {
+        if (url.isEmpty()) return
+        map[TapResourceKey(url, byteRange)] = reason
+        val norm = normalizeUrl(url)
+        if (norm != url && norm.isNotEmpty()) {
+            map[TapResourceKey(norm, byteRange)] = reason
+        }
+    }
+
+    private fun unblockRfcFallbackMediaSegmentKeyLocked(
+        url: String,
+        byteRange: HlsTapByteRange?
+    ) {
+        if (url.isEmpty()) return
+        val key = TapResourceKey(url, byteRange)
+        blockedUnresolvedInitRfcFallbackMediaKeys.remove(key)
+        blockedUnverifiedDeltaRfcFallbackMediaKeys.remove(key)
+        val norm = normalizeUrl(url)
+        if (norm != url && norm.isNotEmpty()) {
+            val normKey = TapResourceKey(norm, byteRange)
+            blockedUnresolvedInitRfcFallbackMediaKeys.remove(normKey)
+            blockedUnverifiedDeltaRfcFallbackMediaKeys.remove(normKey)
+        }
+    }
+
     private fun clearMediaSegmentsLocked() {
         registeredMediaSegments.clear()
         registeredMediaPathQueries.clear()
         mediaSegmentsByPathQuery.clear()
         mediaSegmentsByPathOnly.clear()
+        registeredMediaSegmentsRfcFallback.clear()
+        conflictingPrimaryMediaKeys.clear()
+        conflictingRfcFallbackMediaKeys.clear()
+        conflictingPrimaryInitKeys.clear()
+        conflictingRfcFallbackInitKeys.clear()
+        blockedUnresolvedInitMediaKeys.clear()
+        blockedUnresolvedInitPathQueries.clear()
+        blockedUnresolvedInitRfcFallbackMediaKeys.clear()
+        blockedUnverifiedDeltaMediaKeys.clear()
+        blockedUnverifiedDeltaPathQueries.clear()
+        blockedUnverifiedDeltaRfcFallbackMediaKeys.clear()
     }
 
-    private fun registerInitSegmentLocked(
+    private fun registerInitSegmentForPlaylistLocked(
         initSegment: HlsPlaylistParser.HlsInitSegment,
-        sourceScopeKey: String = "",
-        sourceScopeRevision: Long = 0L
-    ): RegisteredInitSegment {
-        val registered = initSegment.toRegisteredInitSegment(sourceScopeKey, sourceScopeRevision)
-        registeredInitSegments[TapResourceKey(registered.url, registered.byteRange)] = registered
-        val compatUrl = registered.media3CompatUrl
-        if (!compatUrl.isNullOrEmpty() && compatUrl != registered.url) {
-            registeredInitSegments[TapResourceKey(compatUrl, registered.byteRange)] = registered
+        sourceScopeKey: String,
+        sourceScopeRevision: Long,
+        primaryInitInThisPlaylist: MutableMap<TapResourceKey, HlsPlaylistParser.HlsInitSegment>,
+        primaryInitConflictsThisPlaylist: MutableSet<TapResourceKey>,
+        rfcInitInThisPlaylist: MutableMap<TapResourceKey, HlsPlaylistParser.HlsInitSegment>,
+        rfcInitConflictsThisPlaylist: MutableSet<TapResourceKey>
+    ): Pair<RegisteredInitSegment, RegisteredInitSegment> {
+        val tapRange = initSegment.byteRange?.toTapByteRange()
+        val m3Url = initSegment.media3CompatUrl ?: initSegment.url
+        val hasDistinctRfc = initSegment.media3CompatUrl != null && initSegment.media3CompatUrl != initSegment.url
+
+        var rfcRegInit: RegisteredInitSegment? = null
+        var rfcCollided = false
+        if (hasDistinctRfc) {
+            val rawRfcCacheKey = HlsPlaylistParser.HlsInitSegment.cacheKeyForUrl(
+                effectiveUrl = initSegment.url,
+                byteRange = initSegment.byteRange
+            )
+            val candidateRfc = RegisteredInitSegment(
+                url = initSegment.url,
+                byteRange = tapRange,
+                cacheKey = buildScopedInitMapCacheKey(sourceScopeKey, sourceScopeRevision, rawRfcCacheKey),
+                hasInvalidByteRange = initSegment.hasInvalidByteRange,
+                sourceScopeRevision = sourceScopeRevision,
+                isRfcFallback = true,
+                rfcFallbackInit = null
+            )
+            val rawRfcKey = TapResourceKey(initSegment.url, tapRange)
+            val normRfcKey = TapResourceKey(normalizeUrl(initSegment.url), tapRange)
+            val prevRfc = rfcInitInThisPlaylist[normRfcKey]
+            rfcCollided = normRfcKey in rfcInitConflictsThisPlaylist ||
+                (prevRfc != null && prevRfc != initSegment)
+            if (rfcCollided) {
+                rfcInitConflictsThisPlaylist.add(normRfcKey)
+                registeredInitSegmentsRfcFallback.remove(rawRfcKey)
+                registeredInitSegmentsRfcFallback.remove(normRfcKey)
+                conflictingRfcFallbackInitKeys[rawRfcKey] = DEFINE_INIT_ALIAS_COLLISION_DROP_REASON
+                conflictingRfcFallbackInitKeys[normRfcKey] = DEFINE_INIT_ALIAS_COLLISION_DROP_REASON
+                initSegmentBytesCache.remove(candidateRfc.cacheKey)
+            } else {
+                conflictingRfcFallbackInitKeys.remove(rawRfcKey)
+                conflictingRfcFallbackInitKeys.remove(normRfcKey)
+                rfcInitInThisPlaylist[normRfcKey] = initSegment
+                registeredInitSegmentsRfcFallback[rawRfcKey] = candidateRfc
+            }
+            rfcRegInit = candidateRfc
         }
-        return registered
+
+        val rawPrimaryCacheKey = HlsPlaylistParser.HlsInitSegment.cacheKeyForUrl(
+            effectiveUrl = m3Url,
+            byteRange = initSegment.byteRange
+        )
+        val primaryRegInit = RegisteredInitSegment(
+            url = m3Url,
+            byteRange = tapRange,
+            cacheKey = buildScopedInitMapCacheKey(sourceScopeKey, sourceScopeRevision, rawPrimaryCacheKey),
+            hasInvalidByteRange = initSegment.hasInvalidByteRange,
+            sourceScopeRevision = sourceScopeRevision,
+            isRfcFallback = false,
+            rfcFallbackInit = if (!rfcCollided) rfcRegInit else null
+        )
+        val rawM3Key = TapResourceKey(m3Url, tapRange)
+        val normM3Key = TapResourceKey(normalizeUrl(m3Url), tapRange)
+        val prevPrimary = primaryInitInThisPlaylist[normM3Key]
+        val primaryCollided = normM3Key in primaryInitConflictsThisPlaylist ||
+            (prevPrimary != null && prevPrimary != initSegment)
+        if (primaryCollided) {
+            primaryInitConflictsThisPlaylist.add(normM3Key)
+            registeredInitSegments.remove(rawM3Key)
+            registeredInitSegments.remove(normM3Key)
+            conflictingPrimaryInitKeys[rawM3Key] = DEFINE_INIT_ALIAS_COLLISION_DROP_REASON
+            conflictingPrimaryInitKeys[normM3Key] = DEFINE_INIT_ALIAS_COLLISION_DROP_REASON
+            initSegmentBytesCache.remove(primaryRegInit.cacheKey)
+        } else {
+            conflictingPrimaryInitKeys.remove(rawM3Key)
+            conflictingPrimaryInitKeys.remove(normM3Key)
+            primaryInitInThisPlaylist[normM3Key] = initSegment
+            registeredInitSegments[rawM3Key] = primaryRegInit
+        }
+        return primaryRegInit to (rfcRegInit ?: primaryRegInit)
     }
 
     private fun <V> lookupExactInMapLocked(
@@ -2916,39 +4016,69 @@ internal class HlsStreamTapHub {
         resolvedUrl: String
     ): MasterPlaylistClassification {
         val reqForms = collectPlaylistUrlForms(requestUrl, "")
-        if (reqForms.isNotEmpty()) {
-            val reqDemuxed = reqForms.any { demuxedVariantUrls.containsKey(it) }
-            val reqAssoc = reqForms.firstNotNullOfOrNull { variantAssociatedAudioUrls[it] }
-            val reqExtAudio = !reqDemuxed && reqAssoc == null &&
-                reqForms.any { externalAudioUrls.containsKey(it) }
-            if (reqDemuxed || reqAssoc != null || reqExtAudio) {
-                return MasterPlaylistClassification(
-                    isDemuxedVideo = reqDemuxed,
-                    associatedAudio = reqAssoc,
-                    isExternalAudio = reqExtAudio,
-                    matchedViaRequestUrl = true
-                )
-            }
-        }
         val resForms = if (resolvedUrl.isNotEmpty() && resolvedUrl != requestUrl) {
             collectPlaylistUrlForms("", resolvedUrl)
         } else {
             emptySet()
         }
-        if (resForms.isNotEmpty()) {
-            val resDemuxed = resForms.any { demuxedVariantUrls.containsKey(it) }
-            val resAssoc = resForms.firstNotNullOfOrNull { variantAssociatedAudioUrls[it] }
-            val resExtAudio = !resDemuxed && resAssoc == null &&
-                resForms.any { externalAudioUrls.containsKey(it) }
-            if (resDemuxed || resAssoc != null || resExtAudio) {
-                return MasterPlaylistClassification(
-                    isDemuxedVideo = resDemuxed,
-                    associatedAudio = resAssoc,
-                    isExternalAudio = resExtAudio,
-                    matchedViaRequestUrl = false
+
+        fun classifyInTables(
+            forms: Set<String>,
+            demuxedMap: Map<String, Boolean>,
+            assocMap: Map<String, Set<String>>,
+            extAudioMap: Map<String, Boolean>,
+            viaRequestUrl: Boolean
+        ): MasterPlaylistClassification? {
+            if (forms.isEmpty()) return null
+            val isDemuxed = forms.any { demuxedMap.containsKey(it) }
+            val assoc = forms.firstNotNullOfOrNull { assocMap[it] }
+            val isExtAudio = !isDemuxed && assoc == null && forms.any { extAudioMap.containsKey(it) }
+            return if (isDemuxed || assoc != null || isExtAudio) {
+                MasterPlaylistClassification(
+                    isDemuxedVideo = isDemuxed,
+                    associatedAudio = assoc,
+                    isExternalAudio = isExtAudio,
+                    matchedViaRequestUrl = viaRequestUrl
                 )
+            } else {
+                null
             }
         }
+
+        // 1. Primary Media3 Master tables ALWAYS checked FIRST (requestUrl, then resolvedUrl)
+        classifyInTables(
+            forms = reqForms,
+            demuxedMap = demuxedVariantUrls,
+            assocMap = variantAssociatedAudioUrls,
+            extAudioMap = externalAudioUrls,
+            viaRequestUrl = true
+        )?.let { return it }
+
+        classifyInTables(
+            forms = resForms,
+            demuxedMap = demuxedVariantUrls,
+            assocMap = variantAssociatedAudioUrls,
+            extAudioMap = externalAudioUrls,
+            viaRequestUrl = false
+        )?.let { return it }
+
+        // 2. Secondary RFC fallback Master tables ONLY if NO Primary Media3 entry matched
+        classifyInTables(
+            forms = reqForms,
+            demuxedMap = rfcFallbackDemuxedVariantUrls,
+            assocMap = rfcFallbackVariantAssociatedAudioUrls,
+            extAudioMap = rfcFallbackExternalAudioUrls,
+            viaRequestUrl = true
+        )?.let { return it }
+
+        classifyInTables(
+            forms = resForms,
+            demuxedMap = rfcFallbackDemuxedVariantUrls,
+            assocMap = rfcFallbackVariantAssociatedAudioUrls,
+            extAudioMap = rfcFallbackExternalAudioUrls,
+            viaRequestUrl = false
+        )?.let { return it }
+
         return MasterPlaylistClassification(
             isDemuxedVideo = false,
             associatedAudio = null,
@@ -2961,13 +4091,13 @@ internal class HlsStreamTapHub {
         requestUrl: String,
         resolvedUrl: String
     ): Set<String> {
-        if (externalAudioUrls.isEmpty()) return emptySet()
+        if (externalAudioUrls.isEmpty() && rfcFallbackExternalAudioUrls.isEmpty()) return emptySet()
         val reqForms = collectPlaylistUrlForms(requestUrl, "")
         if (reqForms.isNotEmpty()) {
-            val reqIsKnownVideo = reqForms.any {
+            val reqIsKnownPrimaryVideo = reqForms.any {
                 demuxedVariantUrls.containsKey(it) || variantAssociatedAudioUrls.containsKey(it)
             }
-            if (reqIsKnownVideo) return emptySet()
+            if (reqIsKnownPrimaryVideo) return emptySet()
             if (reqForms.any { externalAudioUrls.containsKey(it) }) {
                 return reqForms
             }
@@ -2977,8 +4107,36 @@ internal class HlsStreamTapHub {
         } else {
             emptySet()
         }
-        if (resForms.isNotEmpty() && resForms.any { externalAudioUrls.containsKey(it) }) {
-            return resForms
+        if (resForms.isNotEmpty()) {
+            val resIsKnownPrimaryVideo = resForms.any {
+                demuxedVariantUrls.containsKey(it) || variantAssociatedAudioUrls.containsKey(it)
+            }
+            if (resIsKnownPrimaryVideo) return emptySet()
+            if (resForms.any { externalAudioUrls.containsKey(it) }) {
+                return resForms
+            }
+        }
+        if (rfcFallbackExternalAudioUrls.isNotEmpty()) {
+            if (reqForms.isNotEmpty()) {
+                val reqIsKnownRfcVideo = reqForms.any {
+                    rfcFallbackDemuxedVariantUrls.containsKey(it) ||
+                        rfcFallbackVariantAssociatedAudioUrls.containsKey(it)
+                }
+                if (reqIsKnownRfcVideo) return emptySet()
+                if (reqForms.any { rfcFallbackExternalAudioUrls.containsKey(it) }) {
+                    return reqForms
+                }
+            }
+            if (resForms.isNotEmpty()) {
+                val resIsKnownRfcVideo = resForms.any {
+                    rfcFallbackDemuxedVariantUrls.containsKey(it) ||
+                        rfcFallbackVariantAssociatedAudioUrls.containsKey(it)
+                }
+                if (resIsKnownRfcVideo) return emptySet()
+                if (resForms.any { rfcFallbackExternalAudioUrls.containsKey(it) }) {
+                    return resForms
+                }
+            }
         }
         return emptySet()
     }
@@ -3015,7 +4173,10 @@ internal class HlsStreamTapHub {
             val reqMax = maxInForms(reqForms)
             if (reqMax > 0L) return reqMax
             val reqKnownInMaster = reqForms.any {
-                variantAssociatedAudioUrls.containsKey(it) || demuxedVariantUrls.containsKey(it)
+                variantAssociatedAudioUrls.containsKey(it) ||
+                    demuxedVariantUrls.containsKey(it) ||
+                    rfcFallbackVariantAssociatedAudioUrls.containsKey(it) ||
+                    rfcFallbackDemuxedVariantUrls.containsKey(it)
             }
             if (reqKnownInMaster) return 0L
         }
@@ -3233,7 +4394,7 @@ internal class HlsStreamTapHub {
         demuxedOnly: Boolean
     ): MasterTopologySnapshot {
         val extAudio = LinkedHashSet<String>()
-        for (audioUrl in parsed.externalAudioUrls) {
+        for (audioUrl in parsed.effectiveMedia3ExternalAudioUrls()) {
             val norm = normalizeMasterTopologyUrl(audioUrl)
             if (norm.isNotEmpty()) extAudio.add(norm)
         }
@@ -3242,15 +4403,16 @@ internal class HlsStreamTapHub {
         val variantAudioGroup = LinkedHashMap<String, String?>()
         for (variant in parsed.variants) {
             if (variant.isAudioOnly) continue
-            val variantNorm = normalizeMasterTopologyUrl(variant.url)
+            val primaryVariantUrl = variant.media3CompatUrl ?: variant.url
+            val variantNorm = normalizeMasterTopologyUrl(primaryVariantUrl)
             if (variantNorm.isEmpty()) continue
             val audioSet = variantAudio.getOrPut(variantNorm) { LinkedHashSet() }
-            for (audioUrl in parsed.externalAudioUrlsFor(variant)) {
+            for (audioUrl in parsed.media3ExternalAudioUrlsFor(variant)) {
                 val audioNorm = normalizeMasterTopologyUrl(audioUrl)
                 if (audioNorm.isNotEmpty()) audioSet.add(audioNorm)
             }
             variantAudioGroup[variantNorm] = variant.audioGroupId?.trim()?.takeIf { it.isNotEmpty() }
-            if (parsed.hasExternalDemuxedAudioFor(variant)) {
+            if (parsed.hasMedia3ExternalDemuxedAudioFor(variant)) {
                 demuxedVariants.add(variantNorm)
             }
         }
@@ -3314,8 +4476,7 @@ internal class HlsStreamTapHub {
                 segmentByteRange = matchedAtOpen.byteRange,
                 requestUrl = requestUrl,
                 resolvedUrl = "",
-                byteRange = requestByteRange,
-                media3CompatUrl = matchedAtOpen.media3CompatUrl
+                byteRange = requestByteRange
             )
         ) {
             return matchedAtOpen
@@ -3612,17 +4773,31 @@ internal class HlsStreamTapHub {
     }
 
     private fun findAssociatedExternalAudioForActiveVideoLocked(): Set<String>? {
-        if (activeVideoVariantUrls.isEmpty() || variantAssociatedAudioUrls.isEmpty()) return null
-        for (form in activeVideoVariantUrls) {
-            variantAssociatedAudioUrls[form]?.let { return it }
+        if (activeVideoVariantUrls.isEmpty()) return null
+        if (variantAssociatedAudioUrls.isNotEmpty()) {
+            for (form in activeVideoVariantUrls) {
+                variantAssociatedAudioUrls[form]?.let { return it }
+            }
+        }
+        if (rfcFallbackVariantAssociatedAudioUrls.isNotEmpty()) {
+            for (form in activeVideoVariantUrls) {
+                rfcFallbackVariantAssociatedAudioUrls[form]?.let { return it }
+            }
         }
         return null
     }
 
     private fun findAudioGroupIdForVariantFormsLocked(variantForms: Set<String>): String? {
-        if (variantForms.isEmpty() || variantAudioGroupIds.isEmpty()) return null
-        for (form in variantForms) {
-            variantAudioGroupIds[form]?.let { return it }
+        if (variantForms.isEmpty()) return null
+        if (variantAudioGroupIds.isNotEmpty()) {
+            for (form in variantForms) {
+                variantAudioGroupIds[form]?.let { return it }
+            }
+        }
+        if (rfcFallbackVariantAudioGroupIds.isNotEmpty()) {
+            for (form in variantForms) {
+                rfcFallbackVariantAudioGroupIds[form]?.let { return it }
+            }
         }
         return null
     }
@@ -3643,7 +4818,7 @@ internal class HlsStreamTapHub {
             // recorder while a delayed muxed variant is still loading. observedExternalAudioPlaylists
             // still records this playlist so if a demuxed or matching mixed-group video variant
             // commits next, it immediately flags hasIncompatibleExternalAudio = true.
-            return variantAssociatedAudioUrls.isEmpty()
+            return variantAssociatedAudioUrls.isEmpty() && rfcFallbackVariantAssociatedAudioUrls.isEmpty()
         }
         val activeAssociated = findAssociatedExternalAudioForActiveVideoLocked()
         if (activeAssociated != null) {
@@ -3681,6 +4856,10 @@ internal class HlsStreamTapHub {
             "HLS 播放列表包含未解析的 #EXT-X-DEFINE 变量，无法匹配共享分片"
         internal const val DEFINE_SEGMENT_MISMATCH_DROP_REASON: String =
             "HLS #EXT-X-DEFINE 变量展开后的共享分片地址未匹配到播放列表声明"
+        internal const val DEFINE_ALIAS_COLLISION_DROP_REASON: String =
+            "HLS #EXT-X-DEFINE 变量展开后的多个不同分片地址发生冲突，已阻止写入歧义分片"
+        internal const val DEFINE_INIT_ALIAS_COLLISION_DROP_REASON: String =
+            "HLS #EXT-X-DEFINE 变量展开后的多个不同 #EXT-X-MAP 初始化段地址发生冲突，已阻止写入歧义初始化段"
         internal const val UNRESOLVED_INIT_MAP_DROP_REASON: String =
             "HLS 播放列表包含未解析或非法的 #EXT-X-MAP 初始化段，已阻止写入无头媒体分片"
         internal const val UNRESOLVED_INIT_MAP_DEFINE_DROP_REASON: String =
@@ -3759,7 +4938,8 @@ internal class HlsStreamTapHub {
         internal fun extractPublishedSegmentPartSpecs(
             media: HlsPlaylistParser.HlsParsedPlaylist.Media,
             sourceScopeKey: String,
-            sourceScopeRevision: Long = 0L
+            sourceScopeRevision: Long = 0L,
+            preferMedia3CompatUrls: Boolean = false
         ): List<HlsPublishedSegmentPartSpec> {
             if (sourceScopeKey.isEmpty() || media.segments.isEmpty() || media.partSegments.isEmpty()) {
                 return emptyList()
@@ -3790,8 +4970,9 @@ internal class HlsStreamTapHub {
                         contiguous = false
                         break
                     }
+                    val effectivePartUrl = if (preferMedia3CompatUrls) (p.media3CompatUrl ?: p.url) else p.url
                     val partKey = HlsPlaylistParser.normalizeSegmentDedupKey(
-                        rawUrl = p.url,
+                        rawUrl = effectivePartUrl,
                         rangeOffset = p.byteRange?.offset,
                         rangeLength = p.byteRange?.length
                     )
@@ -3820,19 +5001,6 @@ internal class HlsStreamTapHub {
 
         private fun HlsPlaylistParser.HlsByteRange.toTapByteRange(): HlsTapByteRange =
             HlsTapByteRange(offset = offset, length = length)
-
-        private fun HlsPlaylistParser.HlsInitSegment.toRegisteredInitSegment(
-            sourceScopeKey: String = "",
-            sourceScopeRevision: Long = 0L
-        ): RegisteredInitSegment =
-            RegisteredInitSegment(
-                url = url,
-                byteRange = byteRange?.toTapByteRange(),
-                cacheKey = buildScopedInitMapCacheKey(sourceScopeKey, sourceScopeRevision, cacheKey),
-                hasInvalidByteRange = hasInvalidByteRange,
-                sourceScopeRevision = sourceScopeRevision,
-                media3CompatUrl = media3CompatUrl
-            )
 
         internal fun normalizeUrl(url: String): String {
             val trimmed = url.trim()
@@ -4045,6 +5213,17 @@ internal class TeeingHlsDataSource(
                                 displayReason = "共享 HLS 分片打开失败（$detail）"
                             )
                         }
+                    } else {
+                        val preOpenUnrecoverable = matched.blockedDropReason ?: matched.conflictDropReason
+                        if (preOpenUnrecoverable != null &&
+                            !hub.isPlaybackStoppingOrSwitching(sourceGeneration, openStartScopeRevision)
+                        ) {
+                            hub.onMediaSegmentDropped(
+                                sourceGeneration = sourceGeneration,
+                                reason = preOpenUnrecoverable,
+                                sourceScopeRevision = openStartScopeRevision
+                            )
+                        }
                     }
                 }
             }
@@ -4128,6 +5307,30 @@ internal class TeeingHlsDataSource(
         //    cross-host redirect to external audio can NEVER be misclassified as a video init or segment.
         val isConfirmedExternalAudio = preOpen?.isExternalAudio == true ||
             hub.isConfirmedExternalAudioResource(reqUrl, resUrl, byteRange)
+        if (!isConfirmedExternalAudio) {
+            val initConflictReason = hub.findInitConflictDropReason(
+                requestUrl = reqUrl,
+                resolvedUrl = resUrl,
+                byteRange = byteRange,
+                matchedInit = preOpen?.initSegment
+            )
+            if (initConflictReason != null) {
+                val conflictRev = preOpen?.initSegment?.sourceScopeRevision?.takeIf { it > 0L }
+                    ?: openStartScopeRevision
+                if (hub.activeListener != null &&
+                    !hub.hasIncompatibleExternalAudio &&
+                    !hub.isPlaybackStoppingOrSwitching(sourceGeneration, conflictRev)
+                ) {
+                    hub.onMediaSegmentDropped(
+                        sourceGeneration = sourceGeneration,
+                        reason = initConflictReason,
+                        sourceScopeRevision = conflictRev
+                    )
+                }
+                mode = CaptureMode.PASS_THROUGH
+                return openedLength
+            }
+        }
         val matchedInit = when {
             isConfirmedExternalAudio -> null
             preOpen?.initSegment != null -> preOpen.initSegment
@@ -4266,6 +5469,25 @@ internal class TeeingHlsDataSource(
         // 4. Media / LL-HLS partial segment teeing (only when an active listener is attached)
         val listenerAttached = hub.activeListener != null && !hub.hasIncompatibleExternalAudio
         if (listenerAttached) {
+            val blockedOrConflictReason = hub.findBlockedOrConflictMediaReason(
+                requestUrl = reqUrl,
+                resolvedUrl = resUrl,
+                byteRange = byteRange,
+                matchedAtOpen = preOpen?.mediaSegment
+            )
+            if (blockedOrConflictReason != null) {
+                val blockedRevision = preOpen?.mediaSegment?.sourceScopeRevision?.takeIf { it > 0L }
+                    ?: openStartScopeRevision
+                if (!hub.isPlaybackStoppingOrSwitching(sourceGeneration, blockedRevision)) {
+                    hub.onMediaSegmentDropped(
+                        sourceGeneration = sourceGeneration,
+                        reason = blockedOrConflictReason,
+                        sourceScopeRevision = blockedRevision
+                    )
+                }
+                mode = CaptureMode.PASS_THROUGH
+                return openedLength
+            }
             // Pin pre-open match so an in-flight open() can NEVER be rebound to a newer rendition!
             val matchedMedia = when {
                 preOpen?.mediaSegment != null -> preOpen.mediaSegment
