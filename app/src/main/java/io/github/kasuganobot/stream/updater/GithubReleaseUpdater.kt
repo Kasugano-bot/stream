@@ -768,15 +768,22 @@ class GithubReleaseUpdater internal constructor(
             "(?<![a-z0-9])(?:${ABI_RULES.joinToString("|") { it.pattern }})(?![a-z0-9])"
         )
 
-        private val NON_STANDALONE_SPLIT_APK_REGEX = Regex(
+        private val STRONG_SPLIT_APK_REGEX = Regex(
             listOf(
                 "(^|[-_.])split[-_]?config($|[-_.])",
                 "^split[._-]",
                 "^config[._-]",
                 "(?<![a-z0-9])config\\.(arm|x86|mips|riscv|ldpi|mdpi|hdpi|xhdpi|xxhdpi|xxxhdpi|tvdpi|[a-z]{2}(?:_[a-z]{2})?)(?![a-z0-9])",
-                "(^|[-_.])feature[-_.]",
-                "(^|[-_.])(ldpi|mdpi|hdpi|xhdpi|xxhdpi|xxxhdpi|tvdpi)($|[-_.])",
                 "^base[-_.](master|arm[a-z0-9_-]*|x86[a-z0-9_-]*|mips[a-z0-9_-]*|riscv[a-z0-9_-]*|[a-z]{2}(?:[-_][a-z0-9]{2,4})?)$"
+            ).joinToString("|")
+        )
+
+        private val AMBIGUOUS_SPLIT_APK_REGEX = Regex(
+            listOf(
+                "(^|[-_.])feature($|[-_.])",
+                "(^|[-_.])(ldpi|mdpi|hdpi|xhdpi|xxhdpi|xxxhdpi|tvdpi)($|[-_.])",
+                "(^|[-_.])split($|[-_.])",
+                "(^|[-_.])config($|[-_.])"
             ).joinToString("|")
         )
 
@@ -837,10 +844,6 @@ class GithubReleaseUpdater internal constructor(
             val base = fileName.trim().lowercase(Locale.ROOT).removeSuffix(".apk")
             if (base.isEmpty()) return null
 
-            // Reject Android App Bundle configuration / feature / density / language split APKs
-            // that cannot be installed standalone via ACTION_VIEW package installer.
-            if (NON_STANDALONE_SPLIT_APK_REGEX.containsMatchIn(base)) return null
-
             val advertisedAbis = LinkedHashMap<String, Boolean>()
             var hasUniversalToken = false
             for (match in ABI_TOKEN_REGEX.findAll(base)) {
@@ -879,7 +882,18 @@ class GithubReleaseUpdater internal constructor(
                 DEBUG_TOKEN_REGEX.containsMatchIn(base) -> -2
                 else -> 0
             }
-            return abiScore + buildVariantBonus
+
+            // Treat split/config/density/feature filename hints as ranking penalties rather than
+            // hard exclusions so legitimate standalone APKs (e.g. feature-preview or hdpi builds)
+            // still reach download + binary AXML AndroidManifest.xml verification, while clean
+            // standalone/universal APKs always rank strictly ahead of split-looking names.
+            val splitHintPenalty = when {
+                STRONG_SPLIT_APK_REGEX.containsMatchIn(base) -> 60
+                AMBIGUOUS_SPLIT_APK_REGEX.containsMatchIn(base) -> 30
+                else -> 0
+            }
+
+            return (abiScore + buildVariantBonus - splitHintPenalty).coerceAtLeast(1)
         }
 
         private fun readU16Le(data: ByteArray, offset: Int): Int {

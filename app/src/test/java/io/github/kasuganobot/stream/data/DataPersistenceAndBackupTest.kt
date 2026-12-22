@@ -1,6 +1,7 @@
 package io.github.kasuganobot.stream.data
 
 import android.content.ContextWrapper
+import android.os.Environment
 import androidx.datastore.core.DataStore
 import androidx.datastore.core.InterProcessCoordinator
 import androidx.datastore.core.ReadScope
@@ -2373,6 +2374,367 @@ class DataPersistenceAndBackupTest {
             assertEquals(listOf("old_search"), reopenedLib.searchHistory.value)
         } finally {
             closeDataStoreScope(verifyScope)
+        }
+    }
+
+    @Test
+    fun `BackupManager exportBackupJson reconciles committed pending restore before exporting so snapshot never mixes old prefs with new library`() = runBlocking {
+        val prefsFile = File(tempFolder.root, "codex_r3_3_export_prefs.preferences_pb")
+        val libFile = File(tempFolder.root, "codex_r3_3_export_lib.preferences_pb")
+
+        // 1. Seed initial pre-restore state: defaultPlatform=HUYA and one followed room
+        val seedScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val seedPrefs = AppPreferencesRepository(
+            dataStore = PreferenceDataStoreFactory.create(scope = seedScope) { prefsFile },
+            scope = seedScope
+        )
+        val seedLib = UserLibraryRepository(
+            dataStore = PreferenceDataStoreFactory.create(scope = seedScope) { libFile },
+            scope = seedScope
+        )
+        seedPrefs.awaitLoaded()
+        seedLib.awaitLoaded()
+        seedPrefs.updatePreferences {
+            it.copy(
+                defaultPlatform = Platform.HUYA,
+                dynamicColor = false,
+                githubToken = "secret_tok_r3_3"
+            )
+        }
+        seedLib.toggleFollow(LiveRoom(Platform.BILIBILI, "100", "200", "Old Room", streamerName = "Old"))
+        closeDataStoreScope(seedScope)
+
+        // 2. Dual-store restore commits NEW prefs (DOUYU, dynamicColor=true) + NEW emptied followedRooms,
+        //    but Phase 3 journal cleanup fails (leaving KEY_PENDING_BACKUP_RESTORE on disk).
+        val faultScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val rawPrefsStore = PreferenceDataStoreFactory.create(scope = faultScope) { prefsFile }
+        val rawLibStore = PreferenceDataStoreFactory.create(scope = faultScope) { libFile }
+        val failPhase3PrefsStore = FaultInjectingDataStore(rawPrefsStore) { attempt -> attempt == 2 }
+
+        val faultPrefs = AppPreferencesRepository(dataStore = failPhase3PrefsStore, scope = faultScope)
+        val faultLib = UserLibraryRepository(dataStore = rawLibStore, scope = faultScope)
+        faultPrefs.awaitLoaded()
+        faultLib.awaitLoaded()
+
+        val faultManager = BackupManager(faultPrefs, faultLib)
+        val newEmptyLibraryBackup = """
+            {
+              "schemaVersion": 2,
+              "appName": "PureStream",
+              "preferences": {
+                "defaultPlatform": "DOUYU",
+                "dynamicColor": true
+              },
+              "followedRooms": [],
+              "followGroups": []
+            }
+        """.trimIndent()
+        val preview = faultManager.prepareBackupJson(newEmptyLibraryBackup)
+        assertTrue(faultManager.restore(preview, merge = false).isSuccess)
+        assertNotNull(rawPrefsStore.data.first()[AppPreferencesRepository.KEY_PENDING_BACKUP_RESTORE])
+        assertNotNull(rawLibStore.data.first()[UserLibraryRepository.KEY_LAST_RESTORE_TX])
+        closeDataStoreScope(faultScope)
+
+        // 3. Simulate restart: recreate fresh repos + BackupManager and IMMEDIATELY call
+        //    exportBackupJson() BEFORE calling reconcilePendingRestore()!
+        val restartScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val restartPrefsStore = PreferenceDataStoreFactory.create(scope = restartScope) { prefsFile }
+            val restartLibStore = PreferenceDataStoreFactory.create(scope = restartScope) { libFile }
+            val reopenedPrefs = AppPreferencesRepository(dataStore = restartPrefsStore, scope = restartScope)
+            val reopenedLib = UserLibraryRepository(dataStore = restartLibStore, scope = restartScope)
+            val reopenedManager = BackupManager(reopenedPrefs, reopenedLib)
+
+            val exportedJson = reopenedManager.exportBackupJson()
+            val payload = BackupManager.backupJson.decodeFromString(
+                PureStreamBackupPayload.serializer(),
+                exportedJson
+            )
+
+            // Exported JSON MUST contain consistent NEW prefs AND NEW library (zero mix of old HUYA + new empty library!)
+            assertEquals(Platform.DOUYU, payload.preferences.defaultPlatform)
+            assertTrue(payload.preferences.dynamicColor)
+            assertEquals("", payload.preferences.githubToken)
+            assertTrue(payload.followedRooms.isEmpty())
+            assertTrue(payload.followGroups.isEmpty())
+            assertNull(
+                "exportBackupJson must reconcile and clear stale pending journal",
+                restartPrefsStore.data.first()[AppPreferencesRepository.KEY_PENDING_BACKUP_RESTORE]
+            )
+            assertFalse(reopenedManager.hasPendingRestore())
+            assertEquals(Platform.DOUYU, reopenedPrefs.preferencesFlow.value.defaultPlatform)
+        } finally {
+            closeDataStoreScope(restartScope)
+        }
+    }
+
+    @Test
+    fun `BackupManager exportBackupJson fails cleanly without leaking mixed JSON and preserves journal when libraryRepo is unreadable`() = runBlocking {
+        val prefsFile = File(tempFolder.root, "codex_r3_3_unreadable_prefs.preferences_pb")
+        val libFile = File(tempFolder.root, "codex_r3_3_unreadable_lib.preferences_pb")
+
+        // 1. Seed initial state & leave a committed pending journal on disk
+        val seedScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val seedPrefs = AppPreferencesRepository(
+            dataStore = PreferenceDataStoreFactory.create(scope = seedScope) { prefsFile },
+            scope = seedScope
+        )
+        val seedLib = UserLibraryRepository(
+            dataStore = PreferenceDataStoreFactory.create(scope = seedScope) { libFile },
+            scope = seedScope
+        )
+        seedPrefs.awaitLoaded()
+        seedLib.awaitLoaded()
+        seedPrefs.updatePreferences { it.copy(defaultPlatform = Platform.HUYA, dynamicColor = false) }
+        seedLib.toggleFollow(LiveRoom(Platform.BILIBILI, "100", "200", "Old", streamerName = "Old"))
+        closeDataStoreScope(seedScope)
+
+        val faultScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val rawPrefsStore = PreferenceDataStoreFactory.create(scope = faultScope) { prefsFile }
+        val rawLibStore = PreferenceDataStoreFactory.create(scope = faultScope) { libFile }
+        val failPhase3Prefs = AppPreferencesRepository(
+            dataStore = FaultInjectingDataStore(rawPrefsStore) { attempt -> attempt == 2 },
+            scope = faultScope
+        )
+        val healthyLib = UserLibraryRepository(dataStore = rawLibStore, scope = faultScope)
+        failPhase3Prefs.awaitLoaded()
+        healthyLib.awaitLoaded()
+        val faultManager = BackupManager(failPhase3Prefs, healthyLib)
+        assertTrue(faultManager.importBackupJson(sampleOverwriteBackupJson(), merge = false).isSuccess)
+        assertNotNull(rawPrefsStore.data.first()[AppPreferencesRepository.KEY_PENDING_BACKUP_RESTORE])
+        closeDataStoreScope(faultScope)
+
+        // 2. Reopen with libraryRepo unreadable: exportBackupJson() must fail cleanly & keep journal intact
+        val restartScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val restartPrefsStore = PreferenceDataStoreFactory.create(scope = restartScope) { prefsFile }
+            val restartLibStore = PreferenceDataStoreFactory.create(scope = restartScope) { libFile }
+            val libUnreadable = AtomicBoolean(true)
+            val flakyLibStore = object : DataStore<Preferences> {
+                override val data: Flow<Preferences>
+                    get() = kotlinx.coroutines.flow.flow {
+                        if (libUnreadable.get()) {
+                            throw IOException("Simulated unreadable library store during export")
+                        }
+                        restartLibStore.data.collect { emit(it) }
+                    }
+
+                override suspend fun updateData(transform: suspend (t: Preferences) -> Preferences): Preferences {
+                    if (libUnreadable.get()) {
+                        throw IOException("Simulated unreadable library store during export")
+                    }
+                    return restartLibStore.updateData(transform)
+                }
+            }
+
+            val reopenedPrefs = AppPreferencesRepository(dataStore = restartPrefsStore, scope = restartScope)
+            val reopenedLib = UserLibraryRepository(dataStore = flakyLibStore, scope = restartScope)
+            val reopenedManager = BackupManager(reopenedPrefs, reopenedLib)
+
+            val failedExport = runCatching { reopenedManager.exportBackupJson() }
+            assertTrue("exportBackupJson must fail when libraryRepo is unreadable", failedExport.isFailure)
+            assertTrue(failedExport.exceptionOrNull() is IOException)
+            assertNotNull(
+                "Pending restore journal must stay intact when export fails during reconciliation",
+                restartPrefsStore.data.first()[AppPreferencesRepository.KEY_PENDING_BACKUP_RESTORE]
+            )
+
+            // 3. Once libraryRepo becomes readable again, exportBackupJson() reconciles & exports consistent NEW data
+            libUnreadable.set(false)
+            val exportedJson = reopenedManager.exportBackupJson()
+            val payload = BackupManager.backupJson.decodeFromString(
+                PureStreamBackupPayload.serializer(),
+                exportedJson
+            )
+            assertEquals(Platform.DOUYU, payload.preferences.defaultPlatform)
+            assertTrue(payload.preferences.dynamicColor)
+            assertEquals(listOf("huya:lpl"), payload.followedRooms.map { it.uniqueKey })
+            assertNull(restartPrefsStore.data.first()[AppPreferencesRepository.KEY_PENDING_BACKUP_RESTORE])
+        } finally {
+            closeDataStoreScope(restartScope)
+        }
+    }
+
+    @Test
+    fun `UserLibraryRepository probeFileWith and deleteRecording retain entry when external volume is unmounted and prune when mounted and absent`() = runBlocking {
+        // 1. Direct verification of pure probeFileWith state machine
+        assertEquals(
+            UserLibraryRepository.StoragePresence.EXISTS,
+            UserLibraryRepository.probeFileWith(
+                fileExists = { true },
+                externalStorageStateProvider = { Environment.MEDIA_UNMOUNTED },
+                isExternalStoragePath = { true },
+                parentDirReadable = { false },
+                storageRootAvailable = { false }
+            )
+        )
+
+        for (unmountedState in listOf(
+            Environment.MEDIA_UNMOUNTED,
+            Environment.MEDIA_REMOVED,
+            Environment.MEDIA_EJECTING,
+            Environment.MEDIA_UNKNOWN,
+            Environment.MEDIA_BAD_REMOVAL,
+            Environment.MEDIA_CHECKING,
+            null
+        )) {
+            assertEquals(
+                "Expected UNKNOWN when external volume state is $unmountedState",
+                UserLibraryRepository.StoragePresence.UNKNOWN,
+                UserLibraryRepository.probeFileWith(
+                    fileExists = { false },
+                    externalStorageStateProvider = { unmountedState },
+                    isExternalStoragePath = { true },
+                    parentDirReadable = { false },
+                    storageRootAvailable = { false }
+                )
+            )
+        }
+
+        // Mounted external volume + readable parent dir -> ABSENT
+        assertEquals(
+            UserLibraryRepository.StoragePresence.ABSENT,
+            UserLibraryRepository.probeFileWith(
+                fileExists = { false },
+                externalStorageStateProvider = { Environment.MEDIA_MOUNTED },
+                isExternalStoragePath = { true },
+                parentDirReadable = { true },
+                storageRootAvailable = { false }
+            )
+        )
+        assertEquals(
+            UserLibraryRepository.StoragePresence.ABSENT,
+            UserLibraryRepository.probeFileWith(
+                fileExists = { false },
+                externalStorageStateProvider = { Environment.MEDIA_MOUNTED_READ_ONLY },
+                isExternalStoragePath = { true },
+                parentDirReadable = { true },
+                storageRootAvailable = { false }
+            )
+        )
+
+        // Mounted external volume + deleted PureStream subdir + live storage root -> ABSENT
+        assertEquals(
+            UserLibraryRepository.StoragePresence.ABSENT,
+            UserLibraryRepository.probeFileWith(
+                fileExists = { false },
+                externalStorageStateProvider = { Environment.MEDIA_MOUNTED },
+                isExternalStoragePath = { true },
+                parentDirReadable = { false },
+                storageRootAvailable = { true }
+            )
+        )
+
+        // Neither parent dir nor storage root readable -> UNKNOWN
+        assertEquals(
+            UserLibraryRepository.StoragePresence.UNKNOWN,
+            UserLibraryRepository.probeFileWith(
+                fileExists = { false },
+                externalStorageStateProvider = { Environment.MEDIA_MOUNTED },
+                isExternalStoragePath = { true },
+                parentDirReadable = { false },
+                storageRootAvailable = { false }
+            )
+        )
+
+        // Path heuristic recognizes Android external storage paths even when Context external dirs are unavailable
+        assertTrue(
+            UserLibraryRepository.isExternalStorageFile(
+                ContextWrapper(null),
+                File("/storage/emulated/0/Android/data/io.github.kasuganobot.stream/files/Movies/PureStream/rec.flv")
+            )
+        )
+        assertTrue(
+            UserLibraryRepository.isExternalStorageFile(
+                ContextWrapper(null),
+                File("/storage/1234-5678/Android/data/io.github.kasuganobot.stream/files/Movies/PureStream/rec.flv")
+            )
+        )
+        assertFalse(
+            UserLibraryRepository.isExternalStorageFile(
+                ContextWrapper(null),
+                tempFolder.newFile("non_external_probe.flv")
+            )
+        )
+
+        // 2. End-to-end deleteRecording: unmounted external volume -> Result.failure & recording retained on disk
+        val libFile = File(tempFolder.root, "codex_r3_9_unmounted_volume.preferences_pb")
+        val localScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val library = UserLibraryRepository(
+            dataStore = PreferenceDataStoreFactory.create(scope = localScope) { libFile },
+            scope = localScope
+        )
+        library.awaitLoaded()
+
+        val externalFallbackPath =
+            "/storage/1234-5678/Android/data/io.github.kasuganobot.stream/files/Movies/PureStream/fallback_rec.flv"
+        val recItem = RecordedVideoItem(
+            id = "rec-ext-unmounted",
+            platform = Platform.DOUYU,
+            roomId = "9999",
+            streamerName = "Anchor",
+            title = "External SD Fallback Recording",
+            fileName = "fallback_rec.flv",
+            uriString = "file://$externalFallbackPath",
+            filePath = externalFallbackPath,
+            sizeBytes = 2048L,
+            durationSec = 30L,
+            createdAtMs = 1_760_000_000_000L
+        )
+        library.addRecording(recItem)
+
+        val unmountedRes = library.deleteRecording(
+            item = recItem,
+            storage = object : UserLibraryRepository.RecordingStorageAccess {
+                override fun deleteContentUri(uriString: String): Int = 0
+                override fun probeContentUri(uriString: String): UserLibraryRepository.StoragePresence =
+                    UserLibraryRepository.StoragePresence.ABSENT
+                override fun probeFile(file: File): UserLibraryRepository.StoragePresence =
+                    UserLibraryRepository.probeFileWith(
+                        fileExists = { false },
+                        externalStorageStateProvider = { Environment.MEDIA_UNMOUNTED },
+                        isExternalStoragePath = { true },
+                        parentDirReadable = { false },
+                        storageRootAvailable = { false }
+                    )
+            }
+        )
+        assertTrue("Unmounted external volume must fail deletion and preserve index", unmountedRes.isFailure)
+        assertTrue(unmountedRes.exceptionOrNull()?.message.orEmpty().contains("外部存储卷"))
+        assertEquals(listOf("rec-ext-unmounted"), library.recordings.value.map { it.id })
+
+        // Verify persisted DataStore still retains the recording after reopening
+        closeDataStoreScope(localScope)
+        val reopenScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val reopened = UserLibraryRepository(
+                dataStore = PreferenceDataStoreFactory.create(scope = reopenScope) { libFile },
+                scope = reopenScope
+            )
+            reopened.awaitLoaded()
+            assertEquals(listOf("rec-ext-unmounted"), reopened.recordings.value.map { it.id })
+
+            // 3. Once volume is mounted and parent directory is readable (confirmed ABSENT) -> prunes stale index cleanly
+            val mountedAbsentRes = reopened.deleteRecording(
+                item = recItem,
+                storage = object : UserLibraryRepository.RecordingStorageAccess {
+                    override fun deleteContentUri(uriString: String): Int = 0
+                    override fun probeContentUri(uriString: String): UserLibraryRepository.StoragePresence =
+                        UserLibraryRepository.StoragePresence.ABSENT
+                    override fun probeFile(file: File): UserLibraryRepository.StoragePresence =
+                        UserLibraryRepository.probeFileWith(
+                            fileExists = { false },
+                            externalStorageStateProvider = { Environment.MEDIA_MOUNTED },
+                            isExternalStoragePath = { true },
+                            parentDirReadable = { true },
+                            storageRootAvailable = { true }
+                        )
+                }
+            )
+            assertTrue("Mounted volume with confirmed absent file should prune stale index", mountedAbsentRes.isSuccess)
+            assertTrue(reopened.recordings.value.isEmpty())
+        } finally {
+            closeDataStoreScope(reopenScope)
         }
     }
 }

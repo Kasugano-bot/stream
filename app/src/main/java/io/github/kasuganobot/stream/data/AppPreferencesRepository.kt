@@ -313,6 +313,13 @@ class AppPreferencesRepository(
         }
     }
 
+    internal suspend fun <T> withLockedSnapshot(block: suspend (AppPreferences) -> T): T {
+        return writeMutex.withLock {
+            val snapshot = dataStore.data.first()
+            block(decodeEffectivePreferences(snapshot))
+        }
+    }
+
     suspend fun updateDanmakuConfig(transform: (DanmakuConfig) -> DanmakuConfig) {
         updatePreferences { current ->
             current.copy(danmakuConfig = transform(current.danmakuConfig))

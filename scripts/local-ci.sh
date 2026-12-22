@@ -134,10 +134,16 @@ verify_staged_sha256() {
 verify_and_stage_apk() {
   local version_tag="$1"
   local stage_dir="${2:-}"
+  local build_dir="${3:-$PROJECT_ROOT/app/build}"
+  local release_apk_dir="${build_dir}/outputs/apk/release"
+  if [[ ! -d "$release_apk_dir" ]]; then
+    echo "错误：未在 ${release_apk_dir} 下找到编译产物目录" >&2
+    exit 1
+  fi
   local raw_apk
-  raw_apk="$(find "$PROJECT_ROOT/app/build/outputs/apk/release" -maxdepth 2 -name "*.apk" ! -name "*unsigned*" | sort | head -n 1)"
+  raw_apk="$(find "$release_apk_dir" -maxdepth 2 -name "*.apk" ! -name "*unsigned*" | sort | head -n 1)"
   if [[ -z "$raw_apk" || ! -f "$raw_apk" ]]; then
-    echo "错误：未在 app/build/outputs/apk/release 下找到编译产物 APK" >&2
+    echo "错误：未在 ${release_apk_dir} 下找到编译产物 APK" >&2
     exit 1
   fi
 
@@ -253,22 +259,159 @@ normalize_gh_repo_slug() {
   printf '%s\n' "$lower"
 }
 
-extract_json_string_field() {
-  local json="$1"
-  local field="$2"
-  printf '%s' "$json" \
-    | tr '\n' ' ' \
-    | grep -oE "\"${field}\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" \
-    | head -n 1 \
-    | sed -E 's/^[^:]*:[[:space:]]*"([^"]*)"$/\1/'
+parse_release_json() {
+  local mode="$1"
+  local json_input="$2"
+  local arg="${3:-}"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import json, sys
+
+mode = sys.argv[1]
+arg = sys.argv[2] if len(sys.argv) > 2 else ""
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+
+if not isinstance(data, dict):
+    sys.exit(1)
+
+def norm_str(v):
+    if v is None:
+        return ""
+    return str(v)
+
+def asset_identity(a):
+    return "|".join([
+        "id=" + norm_str(a.get("id")),
+        "databaseId=" + norm_str(a.get("databaseId")),
+        "apiUrl=" + norm_str(a.get("apiUrl")),
+        "url=" + norm_str(a.get("url")),
+        "size=" + norm_str(a.get("size")),
+        "updatedAt=" + norm_str(a.get("updatedAt")),
+        "digest=" + norm_str(a.get("digest")),
+    ])
+
+if mode == "targetCommitish":
+    print(norm_str(data.get("targetCommitish")))
+elif mode == "releaseIdentity":
+    rid = norm_str(data.get("id"))
+    dbid = norm_str(data.get("databaseId"))
+    tag = norm_str(data.get("tagName"))
+    print(f"id={rid}|databaseId={dbid}|tagName={tag}")
+elif mode == "assetFingerprint":
+    assets = data.get("assets") or []
+    rows = []
+    for a in assets:
+        if isinstance(a, dict):
+            rows.append((norm_str(a.get("name")), asset_identity(a)))
+    rows.sort()
+    for name, ident in rows:
+        print(f"{name}\t{ident}")
+elif mode == "hasAsset":
+    assets = data.get("assets") or []
+    found = any(isinstance(a, dict) and norm_str(a.get("name")) == arg for a in assets)
+    sys.exit(0 if found else 1)
+elif mode == "assetIdentity":
+    assets = data.get("assets") or []
+    matches = [asset_identity(a) for a in assets if isinstance(a, dict) and norm_str(a.get("name")) == arg]
+    if not matches:
+        sys.exit(1)
+    matches.sort()
+    print("\n".join(matches))
+elif mode == "assetSize":
+    assets = data.get("assets") or []
+    for a in assets:
+        if isinstance(a, dict) and norm_str(a.get("name")) == arg:
+            print(norm_str(a.get("size")))
+            sys.exit(0)
+    sys.exit(1)
+elif mode == "assetDigest":
+    assets = data.get("assets") or []
+    for a in assets:
+        if isinstance(a, dict) and norm_str(a.get("name")) == arg:
+            d = norm_str(a.get("digest")).strip().lower()
+            if d.startswith("sha256:"):
+                d = d[len("sha256:"):]
+            print(d)
+            sys.exit(0)
+    sys.exit(1)
+else:
+    sys.exit(2)
+' "$mode" "$arg" <<<"$json_input"
+    return $?
+  elif command -v jq >/dev/null 2>&1; then
+    case "$mode" in
+      targetCommitish)
+        jq -r '.targetCommitish // ""' <<<"$json_input"
+        ;;
+      releaseIdentity)
+        jq -r '"id=\(.id // "")|databaseId=\(.databaseId // "")|tagName=\(.tagName // "")"' <<<"$json_input"
+        ;;
+      assetFingerprint)
+        jq -r '(.assets // []) | map("\(.name // "")\tid=\(.id // "")|databaseId=\(.databaseId // "")|apiUrl=\(.apiUrl // "")|url=\(.url // "")|size=\(.size // "")|updatedAt=\(.updatedAt // "")|digest=\(.digest // "")") | sort | .[]' <<<"$json_input"
+        ;;
+      hasAsset)
+        jq -e --arg name "$arg" 'any((.assets // [])[]; (.name // "") == $name)' >/dev/null <<<"$json_input"
+        ;;
+      assetIdentity)
+        jq -e -r --arg name "$arg" '
+          [(.assets // [])[] | select((.name // "") == $name) |
+            "id=\(.id // "")|databaseId=\(.databaseId // "")|apiUrl=\(.apiUrl // "")|url=\(.url // "")|size=\(.size // "")|updatedAt=\(.updatedAt // "")|digest=\(.digest // "")"]
+          | if length == 0 then empty else sort | .[] end
+        ' <<<"$json_input"
+        ;;
+      assetSize)
+        jq -e -r --arg name "$arg" 'first((.assets // [])[] | select((.name // "") == $name) | (.size // "") | tostring)' <<<"$json_input"
+        ;;
+      assetDigest)
+        jq -e -r --arg name "$arg" 'first((.assets // [])[] | select((.name // "") == $name) | (.digest // "") | ascii_downcase | sub("^sha256:"; ""))' <<<"$json_input"
+        ;;
+      *)
+        return 2
+        ;;
+    esac
+    return $?
+  else
+    echo "错误：本机缺少 python3 与 jq，无法解析 GitHub Release JSON 身份信息。" >&2
+    return 1
+  fi
 }
 
 release_json_has_asset() {
   local json="$1"
   local asset_name="$2"
-  local escaped
-  escaped="$(printf '%s' "$asset_name" | sed 's/[.[\*^$()+?{|\\]/\\&/g')"
-  printf '%s' "$json" | grep -Eq "\"name\"[[:space:]]*:[[:space:]]*\"${escaped}\""
+  parse_release_json "hasAsset" "$json" "$asset_name"
+}
+
+asset_matches_staged_file() {
+  local json="$1"
+  local asset_name="$2"
+  local staged_file="$3"
+  if [[ ! -f "$staged_file" ]]; then
+    return 1
+  fi
+  local cur_size cur_digest staged_size staged_sha256
+  cur_size="$(parse_release_json "assetSize" "$json" "$asset_name" 2>/dev/null || true)"
+  cur_digest="$(parse_release_json "assetDigest" "$json" "$asset_name" 2>/dev/null || true)"
+  staged_size="$(wc -c < "$staged_file" | tr -d ' ')"
+  staged_sha256="$(compute_sha256_hex "$staged_file")"
+
+  if [[ -z "$cur_digest" && -z "$cur_size" ]]; then
+    return 1
+  fi
+  if [[ -n "$cur_digest" ]]; then
+    if [[ "$cur_digest" != "$staged_sha256" ]]; then
+      return 1
+    fi
+  fi
+  if [[ -n "$cur_size" ]]; then
+    if [[ "$cur_size" != "$staged_size" ]]; then
+      return 1
+    fi
+  fi
+  return 0
 }
 
 # Re-verifies clean working tree, HEAD == BUILD_COMMIT, local tag, and live remote origin tag.
@@ -353,7 +496,7 @@ inspect_github_release() {
 
   RELEASE_EXISTS=false
   GH_VIEW_OUTPUT=""
-  if GH_VIEW_OUTPUT="$(gh release view "$tag_name" --json tagName,assets,targetCommitish ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"} 2>&1)"; then
+  if GH_VIEW_OUTPUT="$(gh release view "$tag_name" --json id,databaseId,tagName,targetCommitish,assets ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"} 2>&1)"; then
     RELEASE_EXISTS=true
   else
     local gh_view_exit=$?
@@ -368,7 +511,10 @@ inspect_github_release() {
 
   if [[ "$RELEASE_EXISTS" == "true" ]]; then
     local target_commitish
-    target_commitish="$(extract_json_string_field "$GH_VIEW_OUTPUT" "targetCommitish" || true)"
+    if ! target_commitish="$(parse_release_json "targetCommitish" "$GH_VIEW_OUTPUT")"; then
+      echo "错误（${stage}）：解析 GitHub Release ${tag_name} 元数据 JSON 失败，已中止发布！" >&2
+      exit 1
+    fi
     if [[ "$target_commitish" =~ ^[0-9a-fA-F]{40}$ ]]; then
       local tc_lc ec_lc
       tc_lc="$(printf '%s' "$target_commitish" | tr '[:upper:]' '[:lower:]')"
@@ -533,16 +679,58 @@ case "$CMD" in
     fi
 
     # ---- 发版前安全预检（在任何 Gradle 编译、git tag、git push 或 gh release 操作之前）----
-    if ! ORIGIN_URL="$(git remote get-url origin 2>&1)"; then
-      echo "错误：无法获取 Git 远端 origin 地址：${ORIGIN_URL}" >&2
+    if ! ORIGIN_FETCH_URL="$(git remote get-url origin 2>&1)"; then
+      echo "错误：无法获取 Git 远端 origin fetch 地址：${ORIGIN_FETCH_URL}" >&2
       exit 1
+    fi
+    if ! ORIGIN_PUSH_URL="$(git remote get-url --push origin 2>&1)"; then
+      echo "错误：无法获取 Git 远端 origin push 地址：${ORIGIN_PUSH_URL}" >&2
+      exit 1
+    fi
+    ORIGIN_ALL_PUSH_URLS="$(git remote get-url --all --push origin 2>/dev/null || printf '%s\n' "$ORIGIN_PUSH_URL")"
+    ORIGIN_PUSH_URL_COUNT="$(printf '%s\n' "$ORIGIN_ALL_PUSH_URLS" | sed '/^$/d' | wc -l | tr -d ' ')"
+    if [[ "$ORIGIN_PUSH_URL_COUNT" -gt 1 ]]; then
+      echo "错误：Git 远端 origin 配置了多个 push URL，无法唯一确定发布目标仓库，已中止发布！" >&2
+      exit 1
+    fi
+
+    ORIGIN_RAW_URL="$(git config --get remote.origin.url 2>/dev/null || true)"
+    FETCH_GH_REPO="$(parse_github_repo_from_url "$ORIGIN_FETCH_URL" 2>/dev/null || true)"
+    PUSH_GH_REPO="$(parse_github_repo_from_url "$ORIGIN_PUSH_URL" 2>/dev/null || true)"
+    RAW_GH_REPO=""
+    if [[ -n "$ORIGIN_RAW_URL" ]]; then
+      RAW_GH_REPO="$(parse_github_repo_from_url "$ORIGIN_RAW_URL" 2>/dev/null || true)"
+    fi
+
+    # 严格仅使用生效的 fetch/push URL 推断 GitHub 仓库，严禁回退读取原始 remote.origin.url！
+    if [[ -n "$FETCH_GH_REPO" && -z "$PUSH_GH_REPO" ]] || [[ -z "$FETCH_GH_REPO" && -n "$PUSH_GH_REPO" ]]; then
+      echo "错误：Git 远端 origin 的 fetch 地址 (${ORIGIN_FETCH_URL}) 与 push 地址 (${ORIGIN_PUSH_URL}) 不一致（仅一侧指向 GitHub 仓库），已中止发布！" >&2
+      exit 1
+    fi
+    if [[ -n "$FETCH_GH_REPO" && -n "$PUSH_GH_REPO" ]]; then
+      FETCH_GH_NORM="$(normalize_gh_repo_slug "$FETCH_GH_REPO")"
+      PUSH_GH_NORM="$(normalize_gh_repo_slug "$PUSH_GH_REPO")"
+      if [[ "$FETCH_GH_NORM" != "$PUSH_GH_NORM" ]]; then
+        echo "错误：Git 远端 origin 的 fetch 仓库 (${FETCH_GH_REPO}) 与 push 仓库 (${PUSH_GH_REPO}) 不一致，已中止发布！" >&2
+        exit 1
+      fi
+    fi
+    if [[ -n "$RAW_GH_REPO" ]]; then
+      RAW_GH_NORM="$(normalize_gh_repo_slug "$RAW_GH_REPO")"
+      PUSH_GH_NORM=""
+      if [[ -n "$PUSH_GH_REPO" ]]; then
+        PUSH_GH_NORM="$(normalize_gh_repo_slug "$PUSH_GH_REPO")"
+      fi
+      if [[ -z "$PUSH_GH_REPO" || "$PUSH_GH_NORM" != "$RAW_GH_NORM" ]]; then
+        echo "错误：remote.origin.url (${ORIGIN_RAW_URL}) 指向 GitHub 仓库 ${RAW_GH_REPO}，但生效的 push URL (${ORIGIN_PUSH_URL}) 已被 insteadOf/pushurl 重定向至不同目标，已中止发布！" >&2
+        exit 1
+      fi
     fi
 
     ORIGIN_GH_REPO=""
     GH_REPO_ARGS=()
-    ORIGIN_CONFIG_URL="$(git config --get remote.origin.url 2>/dev/null || true)"
-    if ORIGIN_GH_REPO="$(parse_github_repo_from_url "$ORIGIN_URL")" || \
-       { [[ -n "$ORIGIN_CONFIG_URL" ]] && ORIGIN_GH_REPO="$(parse_github_repo_from_url "$ORIGIN_CONFIG_URL")"; }; then
+    if [[ -n "$PUSH_GH_REPO" ]]; then
+      ORIGIN_GH_REPO="$PUSH_GH_REPO"
       if [[ -n "${GH_REPO:-}" ]]; then
         GH_REPO_NORM="$(normalize_gh_repo_slug "${GH_REPO}")"
         ORIGIN_GH_NORM="$(normalize_gh_repo_slug "${ORIGIN_GH_REPO}")"
@@ -574,14 +762,11 @@ case "$CMD" in
     verify_release_tag_integrity "发版前预检" "$TAG_NAME" "$BUILD_COMMIT" "false"
     inspect_github_release "发版前预检" "$TAG_NAME" "$BUILD_COMMIT"
 
-    if [[ "$SKIP_TESTS" == "true" ]]; then
-      ./gradlew assembleRelease "${GRADLE_VER_ARGS[@]}" --no-daemon --stacktrace
-    else
-      ./gradlew lintRelease testDebugUnitTest assembleRelease "${GRADLE_VER_ARGS[@]}" --no-daemon --stacktrace
-    fi
-
     RELEASE_STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/purestream-release-${TAG_NAME}.XXXXXX")"
     chmod 700 "$RELEASE_STAGE_DIR"
+    RELEASE_BUILD_DIR="${RELEASE_STAGE_DIR}/gradle-build"
+    mkdir -p "$RELEASE_BUILD_DIR"
+    chmod 700 "$RELEASE_BUILD_DIR"
     TEMP_NOTES=""
     cleanup_release_temp() {
       if [[ -n "${TEMP_NOTES:-}" && -f "${TEMP_NOTES}" ]]; then
@@ -594,7 +779,14 @@ case "$CMD" in
     }
     trap cleanup_release_temp EXIT
 
-    verify_and_stage_apk "$TAG_NAME" "$RELEASE_STAGE_DIR"
+    RELEASE_GRADLE_ARGS=("${GRADLE_VER_ARGS[@]}" "-PpureStreamBuildDir=${RELEASE_BUILD_DIR}")
+    if [[ "$SKIP_TESTS" == "true" ]]; then
+      ./gradlew assembleRelease "${RELEASE_GRADLE_ARGS[@]}" --no-daemon --stacktrace
+    else
+      ./gradlew lintRelease testDebugUnitTest assembleRelease "${RELEASE_GRADLE_ARGS[@]}" --no-daemon --stacktrace
+    fi
+
+    verify_and_stage_apk "$TAG_NAME" "$RELEASE_STAGE_DIR" "$RELEASE_BUILD_DIR"
 
     OUT_APK_NAME="PureStream-${TAG_NAME}-universal-release.apk"
     OUT_SHA_NAME="${OUT_APK_NAME}.sha256"
@@ -632,7 +824,12 @@ case "$CMD" in
     fi
 
     if [[ "$RELEASE_EXISTS" == "true" ]]; then
-      echo "==> Release ${TAG_NAME} 已存在且已显式指定 --replace-assets，正在备份已有资产并准备覆盖上传..."
+      echo "==> Release ${TAG_NAME} 已存在且已显式指定 --replace-assets，正在快照 Release 与资产身份并备份已有资产..."
+      PRE_RELEASE_IDENTITY="$(parse_release_json "releaseIdentity" "$GH_VIEW_OUTPUT")"
+      PRE_ASSET_FINGERPRINT="$(parse_release_json "assetFingerprint" "$GH_VIEW_OUTPUT")"
+      PRE_APK_IDENTITY="$(parse_release_json "assetIdentity" "$GH_VIEW_OUTPUT" "$OUT_APK_NAME" 2>/dev/null || true)"
+      PRE_SHA_IDENTITY="$(parse_release_json "assetIdentity" "$GH_VIEW_OUTPUT" "$OUT_SHA_NAME" 2>/dev/null || true)"
+
       APK_EXISTED_BEFORE=false
       SHA_EXISTED_BEFORE=false
       EXISTING_ASSETS_TO_BACKUP=()
@@ -669,55 +866,118 @@ case "$CMD" in
         done
       fi
 
-      # ---- 备份完成后、执行 gh release upload 前最终完整性复检（拦截备份期间的标签漂移、Release 变更与产物篡改）----
+      # ---- 备份完成后、执行 gh release upload 前最终完整性与身份漂移复检 ----
       verify_release_tag_integrity "备份后上传前最终复检" "$TAG_NAME" "$BUILD_COMMIT" "true"
       inspect_github_release "备份后上传前最终复检" "$TAG_NAME" "$BUILD_COMMIT"
       if [[ "$RELEASE_EXISTS" != "true" ]]; then
         echo "错误（备份后上传前最终复检）：Release ${TAG_NAME} 在备份期间状态变化（已不存在），已中止上传！" >&2
         exit 1
       fi
-      if [[ "$APK_EXISTED_BEFORE" != "true" ]] && release_json_has_asset "$GH_VIEW_OUTPUT" "$OUT_APK_NAME"; then
-        echo "错误（备份后上传前最终复检）：Release ${TAG_NAME} 在备份期间新增了未备份资产 ${OUT_APK_NAME}，已中止覆盖上传！" >&2
+      POST_RELEASE_IDENTITY="$(parse_release_json "releaseIdentity" "$GH_VIEW_OUTPUT")"
+      POST_ASSET_FINGERPRINT="$(parse_release_json "assetFingerprint" "$GH_VIEW_OUTPUT")"
+      if [[ "$POST_RELEASE_IDENTITY" != "$PRE_RELEASE_IDENTITY" ]]; then
+        echo "错误（备份后上传前最终复检）：Release ${TAG_NAME} 对象身份在备份期间发生漂移（${PRE_RELEASE_IDENTITY} -> ${POST_RELEASE_IDENTITY}），已中止覆盖上传！" >&2
         exit 1
       fi
-      if [[ "$SHA_EXISTED_BEFORE" != "true" ]] && release_json_has_asset "$GH_VIEW_OUTPUT" "$OUT_SHA_NAME"; then
-        echo "错误（备份后上传前最终复检）：Release ${TAG_NAME} 在备份期间新增了未备份资产 ${OUT_SHA_NAME}，已中止覆盖上传！" >&2
+      if [[ "$POST_ASSET_FINGERPRINT" != "$PRE_ASSET_FINGERPRINT" ]]; then
+        echo "错误（备份后上传前最终复检）：Release ${TAG_NAME} 资产列表或资产 ID/元数据在备份期间发生漂移，已中止覆盖上传！" >&2
         exit 1
       fi
       verify_staged_sha256 "上传前最终复检" "$STAGED_APK" "$STAGED_SHA"
 
       if ! gh release upload "$TAG_NAME" "$STAGED_APK" "$STAGED_SHA" --clobber ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"}; then
-        echo "错误：覆盖上传 Release ${TAG_NAME} 资产失败！正在回滚至上传前完整资产集合..." >&2
+        echo "错误：覆盖上传 Release ${TAG_NAME} 资产失败！正在核对 Release 与资产身份并执行最小范围回滚..." >&2
         ROLLBACK_HAD_ERROR=false
 
-        if [[ ${#BACKUP_FILES[@]} -gt 0 ]]; then
-          echo "==> 正在自动恢复上传前已存在的 Release 资产：${EXISTING_ASSETS_TO_BACKUP[*]}" >&2
-          if gh release upload "$TAG_NAME" "${BACKUP_FILES[@]}" --clobber ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"}; then
-            echo "==> 已自动恢复上传前旧版 Release 资产。本地备份仍保留于：${BACKUP_DIR}" >&2
-          else
+        CUR_GH_VIEW_OUTPUT=""
+        if ! CUR_GH_VIEW_OUTPUT="$(gh release view "$TAG_NAME" --json id,databaseId,tagName,targetCommitish,assets ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"} 2>&1)"; then
+          ROLLBACK_HAD_ERROR=true
+          echo "警告：回滚前重新查询 Release ${TAG_NAME} 状态失败，为避免覆盖未知状态已跳过自动回滚：${CUR_GH_VIEW_OUTPUT}" >&2
+        else
+          CUR_RELEASE_IDENTITY="$(parse_release_json "releaseIdentity" "$CUR_GH_VIEW_OUTPUT" 2>/dev/null || true)"
+          if [[ -z "$CUR_RELEASE_IDENTITY" || "$CUR_RELEASE_IDENTITY" != "$PRE_RELEASE_IDENTITY" ]]; then
             ROLLBACK_HAD_ERROR=true
-            echo "警告：自动恢复旧版 Release 资产失败！本地备份保留于：${BACKUP_DIR}" >&2
-          fi
-        fi
-
-        if [[ ${#NEWLY_ADDED_ASSETS[@]} -gt 0 ]]; then
-          for new_asset in "${NEWLY_ADDED_ASSETS[@]}"; do
-            echo "==> 检查并清理上传失败遗留的新增资产（上传前不存在）：${new_asset}" >&2
-            DELETE_ASSET_OUTPUT=""
-            if DELETE_ASSET_OUTPUT="$(gh release delete-asset "$TAG_NAME" "$new_asset" -y ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"} 2>&1)"; then
-              echo "==> 已删除遗留新增资产：${new_asset}" >&2
-            elif grep -Eiq 'not found|no asset|HTTP 404' <<<"$DELETE_ASSET_OUTPUT"; then
-              echo "==> 新增资产 ${new_asset} 未残留在 Release 上，无需删除。" >&2
-            else
-              ROLLBACK_HAD_ERROR=true
-              echo "警告：删除遗留新增资产 ${new_asset} 失败：${DELETE_ASSET_OUTPUT}" >&2
-              if [[ ${#GH_REPO_ARGS[@]} -gt 0 ]]; then
-                echo "手动删除命令：gh release delete-asset ${TAG_NAME} ${new_asset} -y ${GH_REPO_ARGS[*]}" >&2
+            echo "警告：Release ${TAG_NAME} 对象身份已变更（${PRE_RELEASE_IDENTITY} -> ${CUR_RELEASE_IDENTITY:-unknown}），禁止覆盖不同 Release 对象，请手动核查恢复！" >&2
+          else
+            RESTORE_FILES=()
+            RESTORE_NAMES=()
+            if [[ "$APK_EXISTED_BEFORE" == "true" ]]; then
+              CUR_APK_IDENTITY="$(parse_release_json "assetIdentity" "$CUR_GH_VIEW_OUTPUT" "$OUT_APK_NAME" 2>/dev/null || true)"
+              if [[ -z "$CUR_APK_IDENTITY" ]]; then
+                RESTORE_FILES+=("${BACKUP_DIR}/${OUT_APK_NAME}")
+                RESTORE_NAMES+=("$OUT_APK_NAME")
+              elif [[ "$CUR_APK_IDENTITY" == "$PRE_APK_IDENTITY" ]]; then
+                echo "==> 资产 ${OUT_APK_NAME} 仍保持上传前身份 (${PRE_APK_IDENTITY})，无需覆盖恢复。" >&2
+              elif asset_matches_staged_file "$CUR_GH_VIEW_OUTPUT" "$OUT_APK_NAME" "$STAGED_APK"; then
+                RESTORE_FILES+=("${BACKUP_DIR}/${OUT_APK_NAME}")
+                RESTORE_NAMES+=("$OUT_APK_NAME")
               else
-                echo "手动删除命令：gh release delete-asset ${TAG_NAME} ${new_asset} -y" >&2
+                ROLLBACK_HAD_ERROR=true
+                echo "警告：资产 ${OUT_APK_NAME} 已被其他发布者修改（与本次上传产物不匹配），跳过自动覆盖恢复，请手动核查！" >&2
               fi
             fi
-          done
+
+            if [[ "$SHA_EXISTED_BEFORE" == "true" ]]; then
+              CUR_SHA_IDENTITY="$(parse_release_json "assetIdentity" "$CUR_GH_VIEW_OUTPUT" "$OUT_SHA_NAME" 2>/dev/null || true)"
+              if [[ -z "$CUR_SHA_IDENTITY" ]]; then
+                RESTORE_FILES+=("${BACKUP_DIR}/${OUT_SHA_NAME}")
+                RESTORE_NAMES+=("$OUT_SHA_NAME")
+              elif [[ "$CUR_SHA_IDENTITY" == "$PRE_SHA_IDENTITY" ]]; then
+                echo "==> 资产 ${OUT_SHA_NAME} 仍保持上传前身份 (${PRE_SHA_IDENTITY})，无需覆盖恢复。" >&2
+              elif asset_matches_staged_file "$CUR_GH_VIEW_OUTPUT" "$OUT_SHA_NAME" "$STAGED_SHA"; then
+                RESTORE_FILES+=("${BACKUP_DIR}/${OUT_SHA_NAME}")
+                RESTORE_NAMES+=("$OUT_SHA_NAME")
+              else
+                ROLLBACK_HAD_ERROR=true
+                echo "警告：资产 ${OUT_SHA_NAME} 已被其他发布者修改（与本次上传产物不匹配），跳过自动覆盖恢复，请手动核查！" >&2
+              fi
+            fi
+
+            if [[ ${#RESTORE_FILES[@]} -gt 0 ]]; then
+              echo "==> 正在自动恢复上传前已存在的 Release 资产：${RESTORE_NAMES[*]}" >&2
+              if gh release upload "$TAG_NAME" "${RESTORE_FILES[@]}" --clobber ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"}; then
+                echo "==> 已自动恢复上传前旧版 Release 资产。本地备份仍保留于：${BACKUP_DIR}" >&2
+              else
+                ROLLBACK_HAD_ERROR=true
+                echo "警告：自动恢复旧版 Release 资产失败！本地备份保留于：${BACKUP_DIR}" >&2
+              fi
+            fi
+
+            if [[ ${#NEWLY_ADDED_ASSETS[@]} -gt 0 ]]; then
+              for new_asset in "${NEWLY_ADDED_ASSETS[@]}"; do
+                if ! release_json_has_asset "$CUR_GH_VIEW_OUTPUT" "$new_asset"; then
+                  echo "==> 新增资产 ${new_asset} 未残留在 Release 上，无需删除。" >&2
+                  continue
+                fi
+                new_staged_file=""
+                if [[ "$new_asset" == "$OUT_APK_NAME" ]]; then
+                  new_staged_file="$STAGED_APK"
+                elif [[ "$new_asset" == "$OUT_SHA_NAME" ]]; then
+                  new_staged_file="$STAGED_SHA"
+                fi
+                if [[ -n "$new_staged_file" ]] && ! asset_matches_staged_file "$CUR_GH_VIEW_OUTPUT" "$new_asset" "$new_staged_file"; then
+                  ROLLBACK_HAD_ERROR=true
+                  echo "警告：新增资产 ${new_asset} 与本次上传产物不匹配（可能由并发发布创建），跳过自动删除，请手动核查！" >&2
+                  continue
+                fi
+                echo "==> 检查并清理上传失败遗留的新增资产（上传前不存在）：${new_asset}" >&2
+                DELETE_ASSET_OUTPUT=""
+                if DELETE_ASSET_OUTPUT="$(gh release delete-asset "$TAG_NAME" "$new_asset" -y ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"} 2>&1)"; then
+                  echo "==> 已删除遗留新增资产：${new_asset}" >&2
+                elif grep -Eiq 'not found|no asset|HTTP 404' <<<"$DELETE_ASSET_OUTPUT"; then
+                  echo "==> 新增资产 ${new_asset} 未残留在 Release 上，无需删除。" >&2
+                else
+                  ROLLBACK_HAD_ERROR=true
+                  echo "警告：删除遗留新增资产 ${new_asset} 失败：${DELETE_ASSET_OUTPUT}" >&2
+                  if [[ ${#GH_REPO_ARGS[@]} -gt 0 ]]; then
+                    echo "手动删除命令：gh release delete-asset ${TAG_NAME} ${new_asset} -y ${GH_REPO_ARGS[*]}" >&2
+                  else
+                    echo "手动删除命令：gh release delete-asset ${TAG_NAME} ${new_asset} -y" >&2
+                  fi
+                fi
+              done
+            fi
+          fi
         fi
 
         if [[ ${#BACKUP_FILES[@]} -gt 0 ]]; then
@@ -729,7 +989,7 @@ case "$CMD" in
           fi
         fi
         if [[ "$ROLLBACK_HAD_ERROR" == "true" ]]; then
-          echo "回滚状态：部分回滚步骤失败，请按上述命令核查并手动恢复（备份路径：${BACKUP_DIR:-无}）。" >&2
+          echo "回滚状态：部分或全部回滚步骤跳过/失败，请按上述命令核查并手动恢复（备份路径：${BACKUP_DIR:-无}）。" >&2
         else
           echo "回滚状态：已回滚至上传前资产集合（备份路径：${BACKUP_DIR:-无}）。" >&2
         fi
