@@ -894,6 +894,33 @@ internal class HlsSegmentTracker {
         if (stagedPartsBySequence.isEmpty()) emptyList()
         else ArrayList(stagedPartsBySequence.keys)
 
+    fun isFullSegmentAlreadyCovered(sequenceNumber: Long?, dedupKey: String): Boolean {
+        if (dedupKey.isNotEmpty() && recentSegmentKeys.contains(dedupKey)) return true
+        if (sequenceNumber != null) {
+            if (completedFullSequences.containsKey(sequenceNumber)) return true
+            if (hasAnyWrittenPartForSequence(sequenceNumber)) return true
+        }
+        return false
+    }
+
+    fun isPartSegmentAlreadyCovered(
+        sequenceNumber: Long?,
+        partIndex: Int,
+        dedupKey: String
+    ): Boolean {
+        if (dedupKey.isNotEmpty() &&
+            (recentSegmentKeys.contains(dedupKey) || stagedDedupKeys.contains(dedupKey))
+        ) {
+            return true
+        }
+        if (sequenceNumber != null) {
+            if (completedFullSequences.containsKey(sequenceNumber)) return true
+            if (writtenPartsBySequence[sequenceNumber]?.contains(partIndex) == true) return true
+            if (stagedPartsBySequence[sequenceNumber]?.containsKey(partIndex) == true) return true
+        }
+        return false
+    }
+
     fun shouldWriteFullSegment(
         sequenceNumber: Long?,
         dedupKey: String,

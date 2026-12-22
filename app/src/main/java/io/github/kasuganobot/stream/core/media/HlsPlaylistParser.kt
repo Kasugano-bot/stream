@@ -102,7 +102,9 @@ object HlsPlaylistParser {
             val variants: List<HlsVariantStream>,
             val externalAudioUrls: Set<String> = emptySet(),
             val audioGroupExternalUrls: Map<String, Set<String>> = emptyMap(),
-            val audioGroupHasMuxedRendition: Map<String, Boolean> = emptyMap()
+            val audioGroupHasMuxedRendition: Map<String, Boolean> = emptyMap(),
+            val definedVariables: Map<String, String> = emptyMap(),
+            val hasUnresolvedVariables: Boolean = false
         ) : HlsParsedPlaylist {
             val hasExternalDemuxedAudio: Boolean
                 get() = if (variants.isNotEmpty()) {
@@ -169,14 +171,159 @@ object HlsPlaylistParser {
             val segments: List<HlsMediaSegment>,
             val partSegments: List<HlsPartSegment> = emptyList(),
             val latestInitMap: HlsInitSegment? = segments.lastOrNull { it.initMap != null }?.initMap
-                ?: partSegments.lastOrNull { it.initMap != null }?.initMap
+                ?: partSegments.lastOrNull { it.initMap != null }?.initMap,
+            val hasUnresolvedVariables: Boolean = false
         ) : HlsParsedPlaylist {
             val hasInitMap: Boolean
                 get() = latestInitMap != null || segments.any { it.initMap != null } || partSegments.any { it.initMap != null }
         }
     }
 
-    fun parse(playlistText: String, baseUrl: String): HlsParsedPlaylist {
+    private val VALID_DEFINE_NAME_REGEX = Regex("^[A-Za-z0-9_-]+$")
+    private val VARIABLE_REFERENCE_REGEX = Regex("\\{\\$([A-Za-z0-9_-]+)\\}")
+
+    internal fun substituteVariables(
+        raw: String,
+        variables: Map<String, String>
+    ): Pair<String, Boolean> {
+        if (!raw.contains("{\$")) return raw to false
+        var unresolved = false
+        val replaced = VARIABLE_REFERENCE_REGEX.replace(raw) { match ->
+            val name = match.groupValues[1]
+            val value = variables[name]
+            if (value != null) {
+                value
+            } else {
+                unresolved = true
+                match.value
+            }
+        }
+        return replaced to unresolved
+    }
+
+    private fun substituteAttributeValues(
+        attrs: Map<String, String>,
+        variables: Map<String, String>
+    ): Pair<Map<String, String>, Boolean> {
+        if (attrs.isEmpty()) return attrs to false
+        var anyUnresolved = false
+        var copied: LinkedHashMap<String, String>? = null
+        for ((k, v) in attrs) {
+            if (v.contains("{\$")) {
+                val (replaced, unresolved) = substituteVariables(v, variables)
+                if (unresolved) anyUnresolved = true
+                if (replaced != v) {
+                    if (copied == null) {
+                        copied = LinkedHashMap(attrs)
+                    }
+                    copied[k] = replaced
+                }
+            }
+        }
+        return (copied ?: attrs) to anyUnresolved
+    }
+
+    private fun parseDefineTag(
+        rawAttrList: String,
+        baseUrl: String,
+        inheritedVariables: Map<String, String>?,
+        variables: MutableMap<String, String>
+    ) {
+        val defineAttrs = parseAttributeList(rawAttrList)
+        val name = defineAttrs["NAME"]?.trim()
+        if (name != null && VALID_DEFINE_NAME_REGEX.matches(name) && defineAttrs.containsKey("VALUE")) {
+            variables[name] = defineAttrs["VALUE"].orEmpty()
+            return
+        }
+        val queryParam = defineAttrs["QUERYPARAM"]?.trim()
+        if (queryParam != null && VALID_DEFINE_NAME_REGEX.matches(queryParam)) {
+            extractQueryParameter(baseUrl, queryParam)?.let { value ->
+                variables[queryParam] = value
+            }
+            return
+        }
+        val importName = defineAttrs["IMPORT"]?.trim()
+        if (inheritedVariables != null &&
+            importName != null &&
+            VALID_DEFINE_NAME_REGEX.matches(importName)
+        ) {
+            inheritedVariables[importName]?.let { value ->
+                variables[importName] = value
+            }
+        }
+    }
+
+    private fun extractQueryParameter(baseUrl: String, paramName: String): String? {
+        val trimmed = baseUrl.trim()
+        if (trimmed.isEmpty() || paramName.isEmpty()) return null
+        val parsed = trimmed.toHttpUrlOrNull()
+        if (parsed != null) {
+            return parsed.queryParameter(paramName)
+        }
+        val noFragment = trimmed.substringBefore('#')
+        val qIdx = noFragment.indexOf('?')
+        if (qIdx < 0 || qIdx >= noFragment.length - 1) return null
+        val query = noFragment.substring(qIdx + 1)
+        for (part in query.split('&')) {
+            if (part.isEmpty()) continue
+            val eqIdx = part.indexOf('=')
+            if (eqIdx <= 0) continue
+            val rawKey = part.substring(0, eqIdx)
+            if (percentDecodeUriComponent(rawKey) == paramName) {
+                return percentDecodeUriComponent(part.substring(eqIdx + 1))
+            }
+        }
+        return null
+    }
+
+    private fun percentDecodeUriComponent(raw: String): String {
+        if ('%' !in raw && '+' !in raw) return raw
+        val out = ByteArray(raw.length)
+        var outLen = 0
+        var i = 0
+        val n = raw.length
+        while (i < n) {
+            val ch = raw[i]
+            if (ch == '%' && i + 2 < n) {
+                val hi = Character.digit(raw[i + 1], 16)
+                val lo = Character.digit(raw[i + 2], 16)
+                if (hi >= 0 && lo >= 0) {
+                    out[outLen++] = ((hi shl 4) or lo).toByte()
+                    i += 3
+                    continue
+                }
+            }
+            if (ch == '+') {
+                out[outLen++] = ' '.code.toByte()
+                i += 1
+            } else if (ch.code < 0x80) {
+                out[outLen++] = ch.code.toByte()
+                i += 1
+            } else {
+                val utf8 = ch.toString().toByteArray(Charsets.UTF_8)
+                val grown = if (outLen + utf8.size > out.size) {
+                    out.copyOf(maxOf(out.size * 2, outLen + utf8.size))
+                } else {
+                    out
+                }
+                if (grown !== out) {
+                    System.arraycopy(utf8, 0, grown, outLen, utf8.size)
+                    return grown.decodeToString(0, outLen + utf8.size) +
+                        percentDecodeUriComponent(raw.substring(i + 1))
+                }
+                System.arraycopy(utf8, 0, out, outLen, utf8.size)
+                outLen += utf8.size
+                i += 1
+            }
+        }
+        return out.decodeToString(0, outLen)
+    }
+
+    fun parse(
+        playlistText: String,
+        baseUrl: String,
+        inheritedVariables: Map<String, String> = emptyMap()
+    ): HlsParsedPlaylist {
         val lines = playlistText
             .lineSequence()
             .map { it.trim() }
@@ -187,7 +334,7 @@ object HlsPlaylistParser {
         return if (isMaster) {
             parseMaster(lines, baseUrl)
         } else {
-            parseMedia(lines, baseUrl)
+            parseMedia(lines, baseUrl, inheritedVariables)
         }
     }
 
@@ -195,11 +342,24 @@ object HlsPlaylistParser {
         val variants = ArrayList<HlsVariantStream>()
         val audioGroupUris = LinkedHashMap<String, MutableSet<String>>()
         val audioGroupHasMuxed = LinkedHashMap<String, Boolean>()
+        val variables = LinkedHashMap<String, String>()
+        var hasUnresolvedVariables = false
         var pendingAttrs: Map<String, String>? = null
 
         for (line in lines) {
-            if (line.startsWith("#EXT-X-MEDIA:", ignoreCase = true)) {
-                val mediaAttrs = parseAttributeList(line.substringAfter(':'))
+            if (line.startsWith("#EXT-X-DEFINE:", ignoreCase = true)) {
+                parseDefineTag(
+                    rawAttrList = line.substringAfter(':'),
+                    baseUrl = baseUrl,
+                    inheritedVariables = null,
+                    variables = variables
+                )
+            } else if (line.startsWith("#EXT-X-MEDIA:", ignoreCase = true)) {
+                val (mediaAttrs, unresolved) = substituteAttributeValues(
+                    parseAttributeList(line.substringAfter(':')),
+                    variables
+                )
+                if (unresolved) hasUnresolvedVariables = true
                 val type = mediaAttrs["TYPE"]?.trim()
                 val groupId = mediaAttrs["GROUP-ID"]?.trim()
                 val rawUri = mediaAttrs["URI"]?.trim()
@@ -215,16 +375,23 @@ object HlsPlaylistParser {
                     }
                 }
             } else if (line.startsWith("#EXT-X-STREAM-INF:", ignoreCase = true)) {
-                pendingAttrs = parseAttributeList(line.substringAfter(':'))
+                val (streamAttrs, unresolved) = substituteAttributeValues(
+                    parseAttributeList(line.substringAfter(':')),
+                    variables
+                )
+                if (unresolved) hasUnresolvedVariables = true
+                pendingAttrs = streamAttrs
             } else if (!line.startsWith("#")) {
                 val attrs = pendingAttrs
                 if (attrs != null) {
+                    val (expandedLine, unresolved) = substituteVariables(line, variables)
+                    if (unresolved) hasUnresolvedVariables = true
                     val bw = attrs["AVERAGE-BANDWIDTH"]?.toLongOrNull()
                         ?: attrs["BANDWIDTH"]?.toLongOrNull()
                         ?: 0L
                     variants.add(
                         HlsVariantStream(
-                            url = resolveUrl(baseUrl, line),
+                            url = resolveUrl(baseUrl, expandedLine),
                             bandwidth = bw,
                             resolution = attrs["RESOLUTION"],
                             codecs = attrs["CODECS"],
@@ -254,15 +421,23 @@ object HlsPlaylistParser {
             variants = variants,
             externalAudioUrls = referencedExternalAudioUrls,
             audioGroupExternalUrls = audioGroupUris.mapValues { it.value.toSet() },
-            audioGroupHasMuxedRendition = audioGroupHasMuxed.toMap()
+            audioGroupHasMuxedRendition = audioGroupHasMuxed.toMap(),
+            definedVariables = variables.toMap(),
+            hasUnresolvedVariables = hasUnresolvedVariables
         )
     }
 
-    private fun parseMedia(lines: List<String>, baseUrl: String): HlsParsedPlaylist.Media {
+    private fun parseMedia(
+        lines: List<String>,
+        baseUrl: String,
+        inheritedVariables: Map<String, String> = emptyMap()
+    ): HlsParsedPlaylist.Media {
         var targetDurationSec = 4.0
         var mediaSequence = 0L
         var isEndList = false
         var currentInitMap: HlsInitSegment? = null
+        val variables = LinkedHashMap<String, String>()
+        var hasUnresolvedVariables = false
 
         var pendingExtInfDuration: Double? = null
         var pendingByteRangeSpec: String? = null
@@ -277,6 +452,15 @@ object HlsPlaylistParser {
 
         for (line in lines) {
             when {
+                line.startsWith("#EXT-X-DEFINE:", ignoreCase = true) -> {
+                    parseDefineTag(
+                        rawAttrList = line.substringAfter(':'),
+                        baseUrl = baseUrl,
+                        inheritedVariables = inheritedVariables,
+                        variables = variables
+                    )
+                }
+
                 line.startsWith("#EXT-X-TARGETDURATION:", ignoreCase = true) -> {
                     targetDurationSec = line.substringAfter(':').trim().toDoubleOrNull()
                         ?.coerceAtLeast(0.5) ?: targetDurationSec
@@ -291,7 +475,11 @@ object HlsPlaylistParser {
                 }
 
                 line.startsWith("#EXT-X-MAP:", ignoreCase = true) -> {
-                    val attrs = parseAttributeList(line.substringAfter(':'))
+                    val (attrs, unresolved) = substituteAttributeValues(
+                        parseAttributeList(line.substringAfter(':')),
+                        variables
+                    )
+                    if (unresolved) hasUnresolvedVariables = true
                     val rawUri = attrs["URI"]
                     if (!rawUri.isNullOrBlank()) {
                         val resolvedMapUrl = resolveUrl(baseUrl, rawUri)
@@ -312,7 +500,11 @@ object HlsPlaylistParser {
                 }
 
                 line.startsWith("#EXT-X-PART:", ignoreCase = true) -> {
-                    val attrs = parseAttributeList(line.substringAfter(':'))
+                    val (attrs, unresolved) = substituteAttributeValues(
+                        parseAttributeList(line.substringAfter(':')),
+                        variables
+                    )
+                    if (unresolved) hasUnresolvedVariables = true
                     val rawUri = attrs["URI"]
                     if (!rawUri.isNullOrBlank()) {
                         val resolvedPartUrl = resolveUrl(baseUrl, rawUri)
@@ -372,7 +564,11 @@ object HlsPlaylistParser {
                 }
 
                 line.startsWith("#EXT-X-PRELOAD-HINT:", ignoreCase = true) -> {
-                    val attrs = parseAttributeList(line.substringAfter(':'))
+                    val (attrs, unresolved) = substituteAttributeValues(
+                        parseAttributeList(line.substringAfter(':')),
+                        variables
+                    )
+                    if (unresolved) hasUnresolvedVariables = true
                     val hintType = attrs["TYPE"]?.trim()
                     val rawUri = attrs["URI"]
                     if (hintType.equals("PART", ignoreCase = true) && !rawUri.isNullOrBlank()) {
@@ -421,7 +617,10 @@ object HlsPlaylistParser {
                     line.equals("#EXT-X-BYTERANGE", ignoreCase = true) -> {
                     // Defer parsing until the segment URI line so implicit @offset can verify exact
                     // same-URI binding per RFC 8216 §4.3.2.2.
-                    pendingByteRangeSpec = if (':' in line) line.substringAfter(':').trim() else ""
+                    val rawRange = if (':' in line) line.substringAfter(':').trim() else ""
+                    val (expandedRange, unresolved) = substituteVariables(rawRange, variables)
+                    if (unresolved) hasUnresolvedVariables = true
+                    pendingByteRangeSpec = expandedRange
                 }
 
                 line.startsWith("#EXTINF:", ignoreCase = true) -> {
@@ -432,7 +631,9 @@ object HlsPlaylistParser {
                 !line.startsWith("#") -> {
                     val dur = pendingExtInfDuration ?: targetDurationSec
                     val seq = mediaSequence + segments.size.toLong()
-                    val resolvedSegUrl = resolveUrl(baseUrl, line)
+                    val (expandedLine, unresolved) = substituteVariables(line, variables)
+                    if (unresolved) hasUnresolvedVariables = true
+                    val resolvedSegUrl = resolveUrl(baseUrl, expandedLine)
                     val segByteRange: HlsByteRange?
                     val segInvalidRange: Boolean
                     val rawSpec = pendingByteRangeSpec
@@ -493,7 +694,8 @@ object HlsPlaylistParser {
             partSegments = partSegments,
             latestInitMap = currentInitMap
                 ?: segments.lastOrNull { it.initMap != null }?.initMap
-                ?: partSegments.lastOrNull { it.initMap != null }?.initMap
+                ?: partSegments.lastOrNull { it.initMap != null }?.initMap,
+            hasUnresolvedVariables = hasUnresolvedVariables
         )
     }
 
