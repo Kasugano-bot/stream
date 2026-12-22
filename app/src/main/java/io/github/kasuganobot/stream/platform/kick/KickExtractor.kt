@@ -17,6 +17,7 @@ import io.github.kasuganobot.stream.core.network.runCatchingCancellable
 import io.github.kasuganobot.stream.core.network.useCancellable
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
 import io.github.kasuganobot.stream.core.platform.LivePlatformExtractor
+import io.github.kasuganobot.stream.core.platform.RoomUnavailableException
 import java.io.IOException
 import java.util.Locale
 import java.util.UUID
@@ -702,7 +703,10 @@ class KickExtractor(
             val isLive = livestreamObj != null && livestreamObj.bool("is_live", default = true)
             val playbackUrl = KickJson.enforceHttpsIfRemote(channelObj.str("playback_url").trim())
 
-            if (!isLive || playbackUrl.isEmpty()) {
+            if (!isLive) {
+                throw RoomUnavailableException(LiveStatus.OFFLINE, "该 Kick 频道当前未开播")
+            }
+            if (playbackUrl.isEmpty()) {
                 throw IllegalStateException("该 Kick 频道当前未开播")
             }
 

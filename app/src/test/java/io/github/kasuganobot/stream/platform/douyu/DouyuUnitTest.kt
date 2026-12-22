@@ -6,6 +6,7 @@ import io.github.kasuganobot.stream.core.model.LiveStatus
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
+import io.github.kasuganobot.stream.core.platform.RoomUnavailableException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -18,9 +19,14 @@ import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
+import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
 import okio.Buffer
+import okio.ByteString
+import okio.ByteString.Companion.toByteString
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -1022,6 +1028,10 @@ class DouyuUnitTest {
             h5GuestCalls.set(0)
             val offlineResult = extractor.resolvePlayableStream("40404")
             assertTrue(offlineResult.isFailure)
+            assertEquals(
+                LiveStatus.OFFLINE,
+                (offlineResult.exceptionOrNull() as? RoomUnavailableException)?.status
+            )
             assertEquals("Offline (-5) must not retry getH5PlayV1 as guest", 0, h5GuestCalls.get())
         }
 
@@ -1078,5 +1088,296 @@ class DouyuUnitTest {
             assertEquals(2, betardCalls.get())
             extractor.clearMemoryCaches()
             assertEquals("288016", extractor.resolveVanityRealRoomId("lpltopic"))
+        }
+
+    @Test
+    fun `DouyuDanmakuClient rotates immediately to Node 1 when Node 0 drops before loginres`() =
+        runBlocking {
+            ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).use { node0 ->
+                ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).use { node1 ->
+                    val node0Hits = AtomicInteger(0)
+                    val node1Hits = AtomicInteger(0)
+
+                    val node0Thread = Thread {
+                        try {
+                            node0.accept().use { conn ->
+                                node0Hits.incrementAndGet()
+                                // Read loginreq and immediately close TCP socket without sending loginres
+                                DouyuSttCodec.readPacket(conn.getInputStream())
+                            }
+                        } catch (_: Throwable) {
+                        }
+                    }.apply { isDaemon = true; start() }
+
+                    val node1Thread = Thread {
+                        try {
+                            node1.accept().use { conn ->
+                                node1Hits.incrementAndGet()
+                                val input = conn.getInputStream()
+                                val output = conn.getOutputStream()
+                                val login = DouyuSttCodec.readPacket(input)
+                                if (login != null) {
+                                    val reply = ByteArrayOutputStream().apply {
+                                        write(DouyuSttCodec.encodePacket("type@=loginres/userid@=0/", DouyuSttCodec.SERVER_MSG_TYPE))
+                                        write(
+                                            DouyuSttCodec.encodePacket(
+                                                "type@=chatmsg/nn@=备用节点水友/txt@=Node1接管成功/",
+                                                DouyuSttCodec.SERVER_MSG_TYPE
+                                            )
+                                        )
+                                    }.toByteArray()
+                                    output.write(reply)
+                                    output.flush()
+                                    // Keep socket open briefly while client reads and sends joingroup
+                                    DouyuSttCodec.readPacket(input)
+                                    Thread.sleep(500L)
+                                }
+                            }
+                        } catch (_: Throwable) {
+                        }
+                    }.apply { isDaemon = true; start() }
+
+                    val client = DouyuDanmakuClient(
+                        realRoomId = "6496945",
+                        tcpEndpoints = listOf(
+                            "127.0.0.1" to node0.localPort,
+                            "127.0.0.1" to node1.localPort
+                        ),
+                        wsFallbackUrl = null,
+                        heartbeatIntervalMs = 45_000L,
+                        handshakeTimeoutMs = 2_000L
+                    )
+
+                    val events = Collections.synchronizedList(ArrayList<DanmakuEvent>())
+                    val msgReceived = CompletableDeferred<DanmakuEvent.Message>()
+                    val collectJob = launch(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
+                        client.events.collect { ev ->
+                            events.add(ev)
+                            if (ev is DanmakuEvent.Message) {
+                                msgReceived.complete(ev)
+                            }
+                        }
+                    }
+
+                    val startedNs = System.nanoTime()
+                    client.connect()
+                    val msgEvent = withTimeout(3_000L) { msgReceived.await() }
+                    val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNs)
+
+                    client.disconnect()
+                    collectJob.cancel()
+                    node0Thread.join(1_000L)
+                    node1Thread.join(1_000L)
+
+                    assertEquals(1, node0Hits.get())
+                    assertEquals(1, node1Hits.get())
+                    assertTrue("Rotation from Node 0 to Node 1 must be immediate (took ${elapsedMs}ms)", elapsedMs < 900L)
+                    assertTrue(events.any { it is DanmakuEvent.Connected })
+                    assertEquals("Node1接管成功", msgEvent.message.content)
+                    assertEquals("备用节点水友", msgEvent.message.userName)
+                }
+            }
+        }
+
+    @Test
+    fun `DouyuDanmakuClient rotates to Node 1 when Node 0 hangs past handshakeTimeoutMs`() =
+        runBlocking {
+            ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).use { node0 ->
+                ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).use { node1 ->
+                    val releaseNode0 = CountDownLatch(1)
+                    val node0Hits = AtomicInteger(0)
+
+                    val node0Thread = Thread {
+                        try {
+                            node0.accept().use { conn ->
+                                node0Hits.incrementAndGet()
+                                DouyuSttCodec.readPacket(conn.getInputStream())
+                                // Hang silently without sending loginres
+                                releaseNode0.await(5, TimeUnit.SECONDS)
+                            }
+                        } catch (_: Throwable) {
+                        }
+                    }.apply { isDaemon = true; start() }
+
+                    val node1Thread = Thread {
+                        try {
+                            node1.accept().use { conn ->
+                                val input = conn.getInputStream()
+                                val output = conn.getOutputStream()
+                                DouyuSttCodec.readPacket(input)
+                                val reply = ByteArrayOutputStream().apply {
+                                    write(DouyuSttCodec.encodePacket("type@=loginres/userid@=0/", DouyuSttCodec.SERVER_MSG_TYPE))
+                                    write(
+                                        DouyuSttCodec.encodePacket(
+                                            "type@=chatmsg/nn@=超时切换/txt@=握手超时切Node1成功/",
+                                            DouyuSttCodec.SERVER_MSG_TYPE
+                                        )
+                                    )
+                                }.toByteArray()
+                                output.write(reply)
+                                output.flush()
+                                DouyuSttCodec.readPacket(input)
+                                Thread.sleep(500L)
+                            }
+                        } catch (_: Throwable) {
+                        }
+                    }.apply { isDaemon = true; start() }
+
+                    val client = DouyuDanmakuClient(
+                        realRoomId = "6496945",
+                        tcpEndpoints = listOf(
+                            "127.0.0.1" to node0.localPort,
+                            "127.0.0.1" to node1.localPort
+                        ),
+                        wsFallbackUrl = null,
+                        heartbeatIntervalMs = 45_000L,
+                        handshakeTimeoutMs = 200L
+                    )
+
+                    val msgReceived = CompletableDeferred<DanmakuEvent.Message>()
+                    val collectJob = launch(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
+                        client.events.collect { ev ->
+                            if (ev is DanmakuEvent.Message) msgReceived.complete(ev)
+                        }
+                    }
+
+                    val startedNs = System.nanoTime()
+                    client.connect()
+                    val msgEvent = withTimeout(3_000L) { msgReceived.await() }
+                    val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNs)
+
+                    releaseNode0.countDown()
+                    client.disconnect()
+                    collectJob.cancel()
+                    node0Thread.join(1_000L)
+                    node1Thread.join(1_000L)
+
+                    assertEquals(1, node0Hits.get())
+                    assertTrue("Expected handshake timeout failover well under 2s (took ${elapsedMs}ms)", elapsedMs < 2_000L)
+                    assertEquals("握手超时切Node1成功", msgEvent.message.content)
+                }
+            }
+        }
+
+    @Test
+    fun `DouyuDanmakuClient falls back to wsFallbackUrl when all TCP nodes drop before loginres`() =
+        runBlocking {
+            ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).use { node0 ->
+                ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).use { node1 ->
+                    val node0Hits = AtomicInteger(0)
+                    val node1Hits = AtomicInteger(0)
+                    val wsUrlHit = CompletableDeferred<String>()
+
+                    val node0Thread = Thread {
+                        try {
+                            node0.accept().use { conn ->
+                                node0Hits.incrementAndGet()
+                                DouyuSttCodec.readPacket(conn.getInputStream())
+                            }
+                        } catch (_: Throwable) {
+                        }
+                    }.apply { isDaemon = true; start() }
+
+                    val node1Thread = Thread {
+                        try {
+                            node1.accept().use { conn ->
+                                node1Hits.incrementAndGet()
+                                val output = conn.getOutputStream()
+                                DouyuSttCodec.readPacket(conn.getInputStream())
+                                // Reply with pre-loginres server error to verify error-before-loginres also fails over
+                                output.write(
+                                    DouyuSttCodec.encodePacket("type@=error/code@=51/", DouyuSttCodec.SERVER_MSG_TYPE)
+                                )
+                                output.flush()
+                            }
+                        } catch (_: Throwable) {
+                        }
+                    }.apply { isDaemon = true; start() }
+
+                    val fakeWsHttpClient = object : OkHttpClient() {
+                        override fun newWebSocket(request: Request, listener: WebSocketListener): WebSocket {
+                            wsUrlHit.complete(request.url.toString())
+                            lateinit var fakeWs: WebSocket
+                            fakeWs = object : WebSocket {
+                                override fun request(): Request = request
+                                override fun queueSize(): Long = 0L
+                                override fun send(text: String): Boolean = true
+                                override fun send(bytes: ByteString): Boolean {
+                                    val packets = DouyuSttCodec.decodeAllPackets(bytes.toByteArray())
+                                    if (packets.any { it.contains("type@=loginreq") }) {
+                                        val reply = ByteArrayOutputStream().apply {
+                                            write(
+                                                DouyuSttCodec.encodePacket(
+                                                    "type@=loginres/userid@=0/",
+                                                    DouyuSttCodec.SERVER_MSG_TYPE
+                                                )
+                                            )
+                                            write(
+                                                DouyuSttCodec.encodePacket(
+                                                    "type@=chatmsg/nn@=WS回退/txt@=WebSocket回退成功/",
+                                                    DouyuSttCodec.SERVER_MSG_TYPE
+                                                )
+                                            )
+                                        }.toByteArray()
+                                        listener.onMessage(fakeWs, reply.toByteString())
+                                    }
+                                    return true
+                                }
+                                override fun close(code: Int, reason: String?): Boolean = true
+                                override fun cancel() {}
+                            }
+                            val fakeResp = Response.Builder()
+                                .request(request)
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(101)
+                                .message("Switching Protocols")
+                                .body(ByteArray(0).toResponseBody(null))
+                                .build()
+                            listener.onOpen(fakeWs, fakeResp)
+                            return fakeWs
+                        }
+                    }
+
+                    val wsFallback = "wss://danmuproxy.douyu.com:8506/"
+                    val client = DouyuDanmakuClient(
+                        realRoomId = "6496945",
+                        httpClient = fakeWsHttpClient,
+                        tcpEndpoints = listOf(
+                            "127.0.0.1" to node0.localPort,
+                            "127.0.0.1" to node1.localPort
+                        ),
+                        wsFallbackUrl = wsFallback,
+                        heartbeatIntervalMs = 45_000L,
+                        handshakeTimeoutMs = 1_500L
+                    )
+
+                    val connectedSeen = CompletableDeferred<Unit>()
+                    val msgSeen = CompletableDeferred<DanmakuEvent.Message>()
+                    val collectJob = launch(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
+                        client.events.collect { ev ->
+                            when (ev) {
+                                is DanmakuEvent.Connected -> connectedSeen.complete(Unit)
+                                is DanmakuEvent.Message -> msgSeen.complete(ev)
+                                else -> Unit
+                            }
+                        }
+                    }
+
+                    client.connect()
+                    val hitUrl = withTimeout(3_000L) { wsUrlHit.await() }
+                    withTimeout(3_000L) { connectedSeen.await() }
+                    val msg = withTimeout(3_000L) { msgSeen.await() }
+
+                    client.disconnect()
+                    collectJob.cancel()
+                    node0Thread.join(1_000L)
+                    node1Thread.join(1_000L)
+
+                    assertEquals(1, node0Hits.get())
+                    assertEquals(1, node1Hits.get())
+                    assertEquals("https://danmuproxy.douyu.com:8506/", hitUrl)
+                    assertEquals("WebSocket回退成功", msg.message.content)
+                }
+            }
         }
 }

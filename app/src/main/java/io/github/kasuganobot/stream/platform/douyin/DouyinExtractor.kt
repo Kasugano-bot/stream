@@ -25,6 +25,7 @@ import io.github.kasuganobot.stream.core.platform.PlatformSessionCheckResult
 import io.github.kasuganobot.stream.core.platform.QrLoginCapable
 import io.github.kasuganobot.stream.core.platform.QrLoginSession
 import io.github.kasuganobot.stream.core.platform.QrPollStatus
+import io.github.kasuganobot.stream.core.platform.RoomUnavailableException
 import io.github.kasuganobot.stream.core.text.LiveTextUtils
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -389,7 +390,13 @@ class DouyinExtractor internal constructor(
         preferredLineId: String?
     ): Result<PlayableStream> = runCatchingCancellable {
         val snapshot = fetchRoomSnapshot(roomId)
-        if (snapshot.room.status != LiveStatus.LIVE || snapshot.tiers.isEmpty()) {
+        if (snapshot.room.status != LiveStatus.LIVE) {
+            throw RoomUnavailableException(
+                snapshot.room.status,
+                "主播当前未开播 (${snapshot.room.streamerName.ifBlank { snapshot.room.roomId }})"
+            )
+        }
+        if (snapshot.tiers.isEmpty()) {
             throw IllegalStateException("主播当前未开播 (${snapshot.room.streamerName.ifBlank { snapshot.room.roomId }})")
         }
 

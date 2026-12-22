@@ -22,6 +22,7 @@ import io.github.kasuganobot.stream.core.network.runCatchingCancellable
 import io.github.kasuganobot.stream.core.network.useCancellable
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
 import io.github.kasuganobot.stream.core.platform.LivePlatformExtractor
+import io.github.kasuganobot.stream.core.platform.RoomUnavailableException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -804,7 +805,10 @@ class TwitchExtractor(
                     return bodyText
                 }
                 resp.code == 404 ->
-                    throw IllegalStateException("该 Twitch 频道当前未开播 ($login)")
+                    throw RoomUnavailableException(
+                        LiveStatus.OFFLINE,
+                        "该 Twitch 频道当前未开播 ($login)"
+                    )
                 resp.code == 403 ->
                     throw IllegalStateException("该 Twitch 直播间受订阅或地区权限限制无法播放 (HTTP 403)")
                 else ->
@@ -1160,8 +1164,8 @@ class TwitchExtractor(
 
         fun highestKnownPageBelow(targetPage: Int): Int {
             var best = 1
-            for (p in nextCursorByTargetPage.keys) {
-                if (p in 2 until targetPage && nextCursorByTargetPage[p] != END_SENTINEL && p > best) {
+            for ((p, cursor) in nextCursorByTargetPage.entries) {
+                if (p in 2 until targetPage && cursor != END_SENTINEL && p > best) {
                     best = p
                 }
             }

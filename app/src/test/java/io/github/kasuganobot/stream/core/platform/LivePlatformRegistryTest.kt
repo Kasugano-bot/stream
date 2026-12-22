@@ -25,15 +25,17 @@ class LivePlatformRegistryTest {
 
     private class FakePlatformExtractor(
         override val platform: Platform,
+        private val onGetPopularRooms: suspend (Int) -> Result<List<LiveRoom>> = { Result.success(emptyList()) },
+        private val onSearchRooms: suspend (String, Int) -> Result<List<LiveRoom>> = { _, _ -> Result.success(emptyList()) },
         private val onRefreshBatch: (suspend (List<LiveRoom>) -> Map<String, LiveRoom>?)? = null,
-        private val onGetRoomDetail: suspend (String) -> Result<LiveRoom>
+        private val onGetRoomDetail: suspend (String) -> Result<LiveRoom> = { Result.failure(UnsupportedOperationException()) }
     ) : LivePlatformExtractor {
-        override suspend fun getPopularRooms(page: Int): Result<List<LiveRoom>> = Result.success(emptyList())
+        override suspend fun getPopularRooms(page: Int): Result<List<LiveRoom>> = onGetPopularRooms(page)
         override suspend fun getCategories(): Result<List<LiveCategoryGroup>> = Result.success(emptyList())
         override suspend fun getCategoryRooms(category: LiveCategory, page: Int): Result<List<LiveRoom>> =
             Result.success(emptyList())
         override suspend fun searchRooms(keyword: String, page: Int): Result<List<LiveRoom>> =
-            Result.success(emptyList())
+            onSearchRooms(keyword, page)
         override suspend fun getRoomDetail(roomId: String): Result<LiveRoom> = onGetRoomDetail(roomId)
         override suspend fun refreshRoomsStatusBatch(rooms: List<LiveRoom>): Map<String, LiveRoom>? =
             onRefreshBatch?.invoke(rooms)
@@ -286,5 +288,157 @@ class LivePlatformRegistryTest {
         // Timed-out Twitch rooms preserved intact
         assertEquals(t1, refreshed[2])
         assertEquals(t2, refreshed[3])
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `getAggregatedPopularRooms and searchAllPlatforms throw IOException when all platforms fail or time out`() = runTest {
+        val registry = LivePlatformRegistry(
+            listOf(
+                FakePlatformExtractor(
+                    platform = Platform.BILIBILI,
+                    onGetPopularRooms = { Result.failure(IOException("DNS resolution failed")) },
+                    onSearchRooms = { _, _ -> Result.failure(IOException("Search DNS failed")) }
+                ),
+                FakePlatformExtractor(
+                    platform = Platform.HUYA,
+                    onGetPopularRooms = { throw IllegalStateException("TLS handshake failed") },
+                    onSearchRooms = { _, _ -> throw IllegalStateException("Search TLS failed") }
+                ),
+                FakePlatformExtractor(
+                    platform = Platform.TWITCH,
+                    onGetPopularRooms = {
+                        delay(20_000L)
+                        Result.success(listOf(sampleRoom(Platform.TWITCH, "shroud")))
+                    },
+                    onSearchRooms = { _, _ ->
+                        delay(20_000L)
+                        Result.success(listOf(sampleRoom(Platform.TWITCH, "shroud")))
+                    }
+                )
+            )
+        )
+
+        val popularStart = currentTime
+        var popularError: Throwable? = null
+        try {
+            registry.getAggregatedPopularRooms(page = 1)
+        } catch (t: Throwable) {
+            popularError = t
+        }
+        assertEquals(LivePlatformRegistry.CROSS_PLATFORM_QUERY_TIMEOUT_MS, currentTime - popularStart)
+        assertTrue("Expected IOException when all platforms fail, got $popularError", popularError is IOException)
+        assertTrue(popularError!!.message.orEmpty().contains("DNS resolution failed"))
+
+        val searchStart = currentTime
+        var searchError: Throwable? = null
+        try {
+            registry.searchAllPlatforms(keyword = "esports", page = 1)
+        } catch (t: Throwable) {
+            searchError = t
+        }
+        assertEquals(LivePlatformRegistry.CROSS_PLATFORM_QUERY_TIMEOUT_MS, currentTime - searchStart)
+        assertTrue("Expected IOException when all search platforms fail, got $searchError", searchError is IOException)
+        assertTrue(searchError!!.message.orEmpty().contains("Search DNS failed"))
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `getAggregatedPopularRooms and searchAllPlatforms succeed on partial failure and legitimate empty pages`() = runTest {
+        val bRoom = sampleRoom(Platform.BILIBILI, "6")
+        val kRoom = sampleRoom(Platform.KICK, "xqc")
+
+        val partialRegistry = LivePlatformRegistry(
+            listOf(
+                FakePlatformExtractor(
+                    platform = Platform.BILIBILI,
+                    onGetPopularRooms = { Result.success(listOf(bRoom)) },
+                    onSearchRooms = { _, _ -> Result.success(listOf(bRoom)) }
+                ),
+                FakePlatformExtractor(
+                    platform = Platform.HUYA,
+                    onGetPopularRooms = { Result.failure(IOException("Huya down")) },
+                    onSearchRooms = { _, _ -> Result.failure(IOException("Huya down")) }
+                ),
+                FakePlatformExtractor(
+                    platform = Platform.KICK,
+                    onGetPopularRooms = { Result.success(listOf(kRoom)) },
+                    onSearchRooms = { _, _ -> Result.success(listOf(kRoom)) }
+                ),
+                FakePlatformExtractor(
+                    platform = Platform.TWITCH,
+                    onGetPopularRooms = {
+                        delay(20_000L)
+                        Result.success(emptyList())
+                    },
+                    onSearchRooms = { _, _ ->
+                        delay(20_000L)
+                        Result.success(emptyList())
+                    }
+                )
+            )
+        )
+
+        val popular = partialRegistry.getAggregatedPopularRooms(page = 1)
+        assertEquals(listOf("bilibili:6", "kick:xqc"), popular.map { it.uniqueKey })
+
+        val searched = partialRegistry.searchAllPlatforms(keyword = "live", page = 1)
+        assertEquals(listOf("6"), searched.getValue(Platform.BILIBILI).map { it.roomId })
+        assertEquals(listOf("xqc"), searched.getValue(Platform.KICK).map { it.roomId })
+        assertTrue(searched.getValue(Platform.HUYA).isEmpty())
+        assertTrue(searched.getValue(Platform.TWITCH).isEmpty())
+
+        // Legitimate empty pages (Result.success(emptyList())) must NOT throw IOException
+        val emptySuccessRegistry = LivePlatformRegistry(
+            listOf(
+                FakePlatformExtractor(
+                    platform = Platform.BILIBILI,
+                    onGetPopularRooms = { Result.success(emptyList()) },
+                    onSearchRooms = { _, _ -> Result.success(emptyList()) }
+                ),
+                FakePlatformExtractor(
+                    platform = Platform.DOUYU,
+                    onGetPopularRooms = { Result.success(emptyList()) },
+                    onSearchRooms = { _, _ -> Result.success(emptyList()) }
+                )
+            )
+        )
+
+        assertTrue(emptySuccessRegistry.getAggregatedPopularRooms(page = 99).isEmpty())
+        val emptySearch = emptySuccessRegistry.searchAllPlatforms(keyword = "no_matches_xyz", page = 1)
+        assertEquals(setOf(Platform.BILIBILI, Platform.DOUYU), emptySearch.keys)
+        assertTrue(emptySearch.values.all { it.isEmpty() })
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `getAggregatedPopularRooms propagates caller coroutine cancellation promptly`() = runTest {
+        var wasCancelled = false
+        val registry = LivePlatformRegistry(
+            listOf(
+                FakePlatformExtractor(
+                    platform = Platform.TWITCH,
+                    onGetPopularRooms = {
+                        try {
+                            delay(10_000L)
+                            Result.failure(IOException("Unreachable"))
+                        } catch (ce: CancellationException) {
+                            wasCancelled = true
+                            throw ce
+                        }
+                    }
+                )
+            )
+        )
+
+        val job = launch {
+            registry.getAggregatedPopularRooms(page = 1)
+        }
+        advanceTimeBy(500L)
+        job.cancel()
+        advanceTimeBy(100L)
+
+        assertTrue(job.isCancelled)
+        assertTrue(wasCancelled)
     }
 }

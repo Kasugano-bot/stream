@@ -21,16 +21,28 @@ import io.github.kasuganobot.stream.platform.twitch.TwitchExtractor
 import io.github.kasuganobot.stream.player.FlvDemuxer
 import io.github.kasuganobot.stream.player.SeamlessFlvRenewalDataSource
 import io.github.kasuganobot.stream.ui.screens.isPlatformReadyForDanmakuSend
+import java.io.IOException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
+import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
 import okio.Buffer
+import okio.ByteString
+import okio.ByteString.Companion.toByteString
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -465,4 +477,454 @@ class DanmakuSendProtocolTest {
         demuxer.reset()
         assertEquals(0, demuxer.pendingBytes)
     }
+
+    // =========================================================================
+    // 7. P2-12: Post-send Disconnect -> DeliveryUncertain (Zero Silent Cancel)
+    // =========================================================================
+
+    @Test
+    fun huyaSendDanmakuReturnsDeliveryUncertainOnPostSendDisconnectWhileRunningAndSupportsPreSendFallback() =
+        runBlocking {
+            val authStore = FakeAuthStore(
+                mapOf(Platform.HUYA to "yyuid=88888; guid=0123456789abcdef; udb_biztoken=valid_tok")
+            )
+            val room = LiveRoom(
+                platform = Platform.HUYA,
+                roomId = "660000",
+                realRoomId = "660000",
+                title = "虎牙断线测试",
+                coverUrl = "",
+                streamerName = "主播",
+                extraData = mapOf(
+                    "lChannelId" to "23456789",
+                    "lSubChannelId" to "23456789",
+                    "lYyid" to "23456789"
+                )
+            )
+
+            // 1) Pre-send failure when socket is not yet connected -> NetworkError(canFallbackHttp = true)
+            val disconnectedClient = HuyaDanmakuClient(
+                room = room,
+                httpClient = OkHttpClient(),
+                authStore = authStore
+            )
+            val notConnectedRes = disconnectedClient.sendDanmakuMessage("未连接测试")
+            assertTrue(notConnectedRes is DanmakuSendResult.NetworkError)
+            assertTrue((notConnectedRes as DanmakuSendResult.NetworkError).canFallbackHttp)
+
+            // 2) Post-send disconnect (onClosed & onFailure while running == true) -> DeliveryUncertain
+            for (useFailureCallback in listOf(false, true)) {
+                val connected = CompletableDeferred<Unit>()
+                val fakeHttp = object : OkHttpClient() {
+                    override fun newWebSocket(request: Request, listener: WebSocketListener): WebSocket {
+                        lateinit var fakeWs: WebSocket
+                        fakeWs = object : WebSocket {
+                            override fun request(): Request = request
+                            override fun queueSize(): Long = 0L
+                            override fun send(text: String): Boolean = true
+                            override fun send(bytes: ByteString): Boolean {
+                                val raw = bytes.toByteArray()
+                                val cmdType = runCatching { HuyaTarsCodec.Reader(raw).readInt(0, -1) }.getOrDefault(-1)
+                                if (cmdType == HuyaDanmakuClient.CMD_WUP_REQ) {
+                                    // Inspect if this is liveui.sendMessage (not doLaunch)
+                                    val inner = HuyaTarsCodec.Reader(raw).readBytes(1)
+                                    val tup = inner?.let { runCatching { HuyaTarsCodec.decodeTupPacket(it) }.getOrNull() }
+                                    if (tup?.funcName == "sendMessage") {
+                                        // Payload accepted by transport (return true), then socket drops before ACK!
+                                        Thread {
+                                            Thread.sleep(20L)
+                                            if (useFailureCallback) {
+                                                listener.onFailure(fakeWs, IOException("Connection reset"), null)
+                                            } else {
+                                                listener.onClosed(fakeWs, 1006, "Abnormal Closure")
+                                            }
+                                        }.apply { isDaemon = true; start() }
+                                        return true
+                                    }
+                                }
+                                return true
+                            }
+                            override fun close(code: Int, reason: String?): Boolean = true
+                            override fun cancel() {}
+                        }
+                        val fakeResp = Response.Builder()
+                            .request(request)
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(101)
+                            .message("Switching Protocols")
+                            .body(ByteArray(0).toResponseBody(null))
+                            .build()
+                        listener.onOpen(fakeWs, fakeResp)
+                        connected.complete(Unit)
+                        return fakeWs
+                    }
+                }
+
+                val client = HuyaDanmakuClient(
+                    room = room,
+                    httpClient = fakeHttp,
+                    heartbeatIntervalMs = 60_000L,
+                    baseReconnectDelayMs = 60_000L,
+                    authStore = authStore
+                )
+                client.connect()
+                withTimeout(2_000L) { connected.await() }
+
+                val sendResult = withTimeout(2_000L) {
+                    client.sendDanmakuMessage("发完就断线测试")
+                }
+                assertTrue(
+                    "Expected DeliveryUncertain (failureCallback=$useFailureCallback), got $sendResult",
+                    sendResult is DanmakuSendResult.DeliveryUncertain
+                )
+                assertEquals(0, client.pendingWupRequestCountForTest)
+                client.disconnect()
+            }
+
+            // 3) Pre-send failure when ws.send() returns false -> NetworkError(canFallbackHttp = true)
+            val sendFalseConnected = CompletableDeferred<Unit>()
+            val sendFalseHttp = object : OkHttpClient() {
+                override fun newWebSocket(request: Request, listener: WebSocketListener): WebSocket {
+                    lateinit var fakeWs: WebSocket
+                    fakeWs = object : WebSocket {
+                        override fun request(): Request = request
+                        override fun queueSize(): Long = 0L
+                        override fun send(text: String): Boolean = true
+                        override fun send(bytes: ByteString): Boolean {
+                            val raw = bytes.toByteArray()
+                            val cmdType = runCatching { HuyaTarsCodec.Reader(raw).readInt(0, -1) }.getOrDefault(-1)
+                            if (cmdType == HuyaDanmakuClient.CMD_WUP_REQ) {
+                                val inner = HuyaTarsCodec.Reader(raw).readBytes(1)
+                                val tup = inner?.let { runCatching { HuyaTarsCodec.decodeTupPacket(it) }.getOrNull() }
+                                if (tup?.funcName == "sendMessage") return false
+                            }
+                            return true
+                        }
+                        override fun close(code: Int, reason: String?): Boolean = true
+                        override fun cancel() {}
+                    }
+                    val fakeResp = Response.Builder()
+                        .request(request)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(101)
+                        .message("Switching Protocols")
+                        .body(ByteArray(0).toResponseBody(null))
+                        .build()
+                    listener.onOpen(fakeWs, fakeResp)
+                    sendFalseConnected.complete(Unit)
+                    return fakeWs
+                }
+            }
+            val sendFalseClient = HuyaDanmakuClient(
+                room = room,
+                httpClient = sendFalseHttp,
+                heartbeatIntervalMs = 60_000L,
+                baseReconnectDelayMs = 60_000L,
+                authStore = authStore
+            )
+            sendFalseClient.connect()
+            withTimeout(2_000L) { sendFalseConnected.await() }
+            val sendFalseRes = sendFalseClient.sendDanmakuMessage("发送入队失败")
+            assertTrue(sendFalseRes is DanmakuSendResult.NetworkError)
+            assertTrue((sendFalseRes as DanmakuSendResult.NetworkError).canFallbackHttp)
+            assertEquals(0, sendFalseClient.pendingWupRequestCountForTest)
+            sendFalseClient.disconnect()
+
+            // 4) Post-send ACK timeout -> DeliveryUncertain; Caller coroutine cancel -> CancellationException + cleanup
+            val ackWaitConnected = CompletableDeferred<Unit>()
+            val sendMessageDispatched = CompletableDeferred<Unit>()
+            val silentAckHttp = object : OkHttpClient() {
+                override fun newWebSocket(request: Request, listener: WebSocketListener): WebSocket {
+                    lateinit var fakeWs: WebSocket
+                    fakeWs = object : WebSocket {
+                        override fun request(): Request = request
+                        override fun queueSize(): Long = 0L
+                        override fun send(text: String): Boolean = true
+                        override fun send(bytes: ByteString): Boolean {
+                            val raw = bytes.toByteArray()
+                            val cmdType = runCatching { HuyaTarsCodec.Reader(raw).readInt(0, -1) }.getOrDefault(-1)
+                            if (cmdType == HuyaDanmakuClient.CMD_WUP_REQ) {
+                                val inner = HuyaTarsCodec.Reader(raw).readBytes(1)
+                                val tup = inner?.let { runCatching { HuyaTarsCodec.decodeTupPacket(it) }.getOrNull() }
+                                if (tup?.funcName == "sendMessage") {
+                                    sendMessageDispatched.complete(Unit)
+                                    return true
+                                }
+                            }
+                            return true
+                        }
+                        override fun close(code: Int, reason: String?): Boolean = true
+                        override fun cancel() {}
+                    }
+                    val fakeResp = Response.Builder()
+                        .request(request)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(101)
+                        .message("Switching Protocols")
+                        .body(ByteArray(0).toResponseBody(null))
+                        .build()
+                    listener.onOpen(fakeWs, fakeResp)
+                    ackWaitConnected.complete(Unit)
+                    return fakeWs
+                }
+            }
+
+            // 4a) ACK timeout returns DeliveryUncertain
+            val timeoutClient = HuyaDanmakuClient(
+                room = room,
+                httpClient = silentAckHttp,
+                heartbeatIntervalMs = 60_000L,
+                baseReconnectDelayMs = 60_000L,
+                authStore = authStore,
+                sendAckTimeoutMs = 120L
+            )
+            timeoutClient.connect()
+            withTimeout(2_000L) { ackWaitConnected.await() }
+            val timeoutRes = withTimeout(2_000L) { timeoutClient.sendDanmakuMessage("等待确认超时") }
+            assertTrue(timeoutRes is DanmakuSendResult.DeliveryUncertain)
+            assertEquals(0, timeoutClient.pendingWupRequestCountForTest)
+            timeoutClient.disconnect()
+
+            // 4b) Real caller coroutine cancellation propagates CancellationException cleanly and clears map
+            val cancelConnected = CompletableDeferred<Unit>()
+            val cancelDispatched = CompletableDeferred<Unit>()
+            val cancelHttp = object : OkHttpClient() {
+                override fun newWebSocket(request: Request, listener: WebSocketListener): WebSocket {
+                    lateinit var fakeWs: WebSocket
+                    fakeWs = object : WebSocket {
+                        override fun request(): Request = request
+                        override fun queueSize(): Long = 0L
+                        override fun send(text: String): Boolean = true
+                        override fun send(bytes: ByteString): Boolean {
+                            val raw = bytes.toByteArray()
+                            val cmdType = runCatching { HuyaTarsCodec.Reader(raw).readInt(0, -1) }.getOrDefault(-1)
+                            if (cmdType == HuyaDanmakuClient.CMD_WUP_REQ) {
+                                val inner = HuyaTarsCodec.Reader(raw).readBytes(1)
+                                val tup = inner?.let { runCatching { HuyaTarsCodec.decodeTupPacket(it) }.getOrNull() }
+                                if (tup?.funcName == "sendMessage") {
+                                    cancelDispatched.complete(Unit)
+                                    return true
+                                }
+                            }
+                            return true
+                        }
+                        override fun close(code: Int, reason: String?): Boolean = true
+                        override fun cancel() {}
+                    }
+                    val fakeResp = Response.Builder()
+                        .request(request)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(101)
+                        .message("Switching Protocols")
+                        .body(ByteArray(0).toResponseBody(null))
+                        .build()
+                    listener.onOpen(fakeWs, fakeResp)
+                    cancelConnected.complete(Unit)
+                    return fakeWs
+                }
+            }
+            val cancelClient = HuyaDanmakuClient(
+                room = room,
+                httpClient = cancelHttp,
+                heartbeatIntervalMs = 60_000L,
+                baseReconnectDelayMs = 60_000L,
+                authStore = authStore,
+                sendAckTimeoutMs = 10_000L
+            )
+            cancelClient.connect()
+            withTimeout(2_000L) { cancelConnected.await() }
+
+            var caughtCancel = false
+            val sendJob = launch(Dispatchers.Default) {
+                try {
+                    cancelClient.sendDanmakuMessage("用户退房取消")
+                } catch (ce: CancellationException) {
+                    caughtCancel = true
+                    throw ce
+                }
+            }
+            withTimeout(2_000L) { cancelDispatched.await() }
+            sendJob.cancel()
+            sendJob.join()
+
+            assertTrue("Caller coroutine cancellation must propagate CancellationException", caughtCancel)
+            assertEquals("pendingWupRequests must be cleaned up on cancellation", 0, cancelClient.pendingWupRequestCountForTest)
+            cancelClient.disconnect()
+        }
+
+    @Test
+    fun douyuDanmakuSenderReturnsDeliveryUncertainOnPostSendDisconnectAndPropagatesCallerCancellation() =
+        runBlocking {
+            val validCookie =
+                "acf_uid=123456; acf_username=auto_abc; acf_ltkid=998877; acf_stk=stk_xyz; acf_biz=1; dy_did=fedcba0987654321"
+
+            // 1) Post-send disconnect (onClosed & onFailure) -> DeliveryUncertain (never CancellationException)
+            for (useFailure in listOf(false, true)) {
+                val fakeWsClient = object : OkHttpClient() {
+                    override fun newWebSocket(request: Request, listener: WebSocketListener): WebSocket {
+                        lateinit var fakeWs: WebSocket
+                        fakeWs = object : WebSocket {
+                            override fun request(): Request = request
+                            override fun queueSize(): Long = 0L
+                            override fun send(text: String): Boolean = true
+                            override fun send(bytes: ByteString): Boolean {
+                                val packets = DouyuSttCodec.decodeAllPackets(bytes.toByteArray())
+                                if (packets.any { it.contains("type@=loginreq") }) {
+                                    val loginRes = DouyuSttCodec.encodePacket(
+                                        "type@=loginres/userid@=123456/",
+                                        DouyuSttCodec.SERVER_MSG_TYPE
+                                    )
+                                    listener.onMessage(fakeWs, loginRes.toByteString())
+                                } else if (packets.any { it.contains("type@=chatmessage") }) {
+                                    Thread {
+                                        Thread.sleep(20L)
+                                        if (useFailure) {
+                                            listener.onFailure(fakeWs, IOException("EOF"), null)
+                                        } else {
+                                            listener.onClosed(fakeWs, 1006, "Drop")
+                                        }
+                                    }.apply { isDaemon = true; start() }
+                                }
+                                return true
+                            }
+                            override fun close(code: Int, reason: String?): Boolean = true
+                            override fun cancel() {}
+                        }
+                        val resp = Response.Builder()
+                            .request(request)
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(101)
+                            .message("Switching Protocols")
+                            .body(ByteArray(0).toResponseBody(null))
+                            .build()
+                        listener.onOpen(fakeWs, resp)
+                        return fakeWs
+                    }
+                }
+
+                val sender = DouyuDanmakuSender(
+                    httpClient = fakeWsClient,
+                    gatewayBaseUrl = "",
+                    fallbackWsUrl = "wss://wsproxy.douyu.com:6671"
+                )
+                val res = withTimeout(2_000L) {
+                    sender.send(
+                        roomId = "9999",
+                        content = "斗鱼发完断线测试",
+                        rawCookie = validCookie,
+                        fallbackDid = "fallback_did"
+                    )
+                }
+                assertTrue(
+                    "Expected DeliveryUncertain (useFailure=$useFailure), got $res",
+                    res is DanmakuSendResult.DeliveryUncertain
+                )
+                sender.close()
+            }
+
+            // 2) Post-send ACK timeout -> DeliveryUncertain, and caller cancel -> CancellationException
+            val chatSent = CompletableDeferred<Unit>()
+            val silentWsClient = object : OkHttpClient() {
+                override fun newWebSocket(request: Request, listener: WebSocketListener): WebSocket {
+                    lateinit var fakeWs: WebSocket
+                    fakeWs = object : WebSocket {
+                        override fun request(): Request = request
+                        override fun queueSize(): Long = 0L
+                        override fun send(text: String): Boolean = true
+                        override fun send(bytes: ByteString): Boolean {
+                            val packets = DouyuSttCodec.decodeAllPackets(bytes.toByteArray())
+                            if (packets.any { it.contains("type@=loginreq") }) {
+                                val loginRes = DouyuSttCodec.encodePacket(
+                                    "type@=loginres/userid@=123456/",
+                                    DouyuSttCodec.SERVER_MSG_TYPE
+                                )
+                                listener.onMessage(fakeWs, loginRes.toByteString())
+                            } else if (packets.any { it.contains("type@=chatmessage") }) {
+                                chatSent.complete(Unit)
+                            }
+                            return true
+                        }
+                        override fun close(code: Int, reason: String?): Boolean = true
+                        override fun cancel() {}
+                    }
+                    val resp = Response.Builder()
+                        .request(request)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(101)
+                        .message("Switching Protocols")
+                        .body(ByteArray(0).toResponseBody(null))
+                        .build()
+                    listener.onOpen(fakeWs, resp)
+                    return fakeWs
+                }
+            }
+
+            val timeoutSender = DouyuDanmakuSender(
+                httpClient = silentWsClient,
+                gatewayBaseUrl = "",
+                fallbackWsUrl = "wss://wsproxy.douyu.com:6671",
+                sendAckTimeoutMs = 120L
+            )
+            val timeoutRes = withTimeout(2_000L) {
+                timeoutSender.send("9999", "斗鱼超时测试", validCookie, "fallback_did")
+            }
+            assertTrue(timeoutRes is DanmakuSendResult.DeliveryUncertain)
+            timeoutSender.close()
+
+            val cancelSent = CompletableDeferred<Unit>()
+            val cancelWsClient = object : OkHttpClient() {
+                override fun newWebSocket(request: Request, listener: WebSocketListener): WebSocket {
+                    lateinit var fakeWs: WebSocket
+                    fakeWs = object : WebSocket {
+                        override fun request(): Request = request
+                        override fun queueSize(): Long = 0L
+                        override fun send(text: String): Boolean = true
+                        override fun send(bytes: ByteString): Boolean {
+                            val packets = DouyuSttCodec.decodeAllPackets(bytes.toByteArray())
+                            if (packets.any { it.contains("type@=loginreq") }) {
+                                val loginRes = DouyuSttCodec.encodePacket(
+                                    "type@=loginres/userid@=123456/",
+                                    DouyuSttCodec.SERVER_MSG_TYPE
+                                )
+                                listener.onMessage(fakeWs, loginRes.toByteString())
+                            } else if (packets.any { it.contains("type@=chatmessage") }) {
+                                cancelSent.complete(Unit)
+                            }
+                            return true
+                        }
+                        override fun close(code: Int, reason: String?): Boolean = true
+                        override fun cancel() {}
+                    }
+                    val resp = Response.Builder()
+                        .request(request)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(101)
+                        .message("Switching Protocols")
+                        .body(ByteArray(0).toResponseBody(null))
+                        .build()
+                    listener.onOpen(fakeWs, resp)
+                    return fakeWs
+                }
+            }
+            val cancelSender = DouyuDanmakuSender(
+                httpClient = cancelWsClient,
+                gatewayBaseUrl = "",
+                fallbackWsUrl = "wss://wsproxy.douyu.com:6671",
+                sendAckTimeoutMs = 10_000L
+            )
+            var callerCancelled = false
+            val job = launch(Dispatchers.Default) {
+                try {
+                    cancelSender.send("9999", "取消发送", validCookie, "fallback_did")
+                } catch (ce: CancellationException) {
+                    callerCancelled = true
+                    throw ce
+                }
+            }
+            withTimeout(2_000L) { cancelSent.await() }
+            job.cancel()
+            job.join()
+            assertTrue("Caller cancellation must propagate CancellationException", callerCancelled)
+            cancelSender.close()
+        }
 }

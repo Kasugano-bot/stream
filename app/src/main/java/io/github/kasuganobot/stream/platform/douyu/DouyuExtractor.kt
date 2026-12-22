@@ -25,6 +25,7 @@ import io.github.kasuganobot.stream.core.platform.PlatformSessionCheckResult
 import io.github.kasuganobot.stream.core.platform.QrLoginCapable
 import io.github.kasuganobot.stream.core.platform.QrLoginSession
 import io.github.kasuganobot.stream.core.platform.QrPollStatus
+import io.github.kasuganobot.stream.core.platform.RoomUnavailableException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -726,10 +727,16 @@ class DouyuExtractor internal constructor(
         val recom = root.objectField("data")?.objectField("recom")
             ?: throw IOException("Douyu wxapp fallback missing data.recom (h5 cause: ${cause.message})", cause)
 
-        val isLive = recom.intField("isLive") ?: 0
+        val isLive = recom.intField("isLive")
         val rawStream = cleanDouyuUrl(recom.stringField("stream"))
             .ifBlank { cleanDouyuUrl(recom.stringField("hls_url")) }
         if (isLive != 1 || !isPlayableMediaUrl(rawStream)) {
+            if (isLive == 0) {
+                throw RoomUnavailableException(
+                    LiveStatus.OFFLINE,
+                    "斗鱼直播间当前未开播 ($realRoomId)"
+                ).apply { initCause(cause) }
+            }
             throw IOException(
                 "Douyu room $realRoomId is offline or unavailable in wxapp fallback (h5 cause: ${cause.message})",
                 cause
