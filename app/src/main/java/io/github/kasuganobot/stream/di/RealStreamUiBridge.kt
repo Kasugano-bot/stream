@@ -9,6 +9,7 @@ import androidx.core.content.ContextCompat
 import android.net.Uri
 import android.graphics.Rect
 import android.os.SystemClock
+import android.widget.Toast
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.collectAsState
@@ -1088,16 +1089,16 @@ class RealStreamUiBridge(
         streamResolveJob?.cancel()
         streamResolveJob = null
         stopDanmakuSession()
-        if (streamRecorder.isRecording) {
-            streamRecorder.prepareStop()
+        val stoppingSessionId = streamRecorder.prepareStop()
+        if (stoppingSessionId != null) {
             appScope.launch(Dispatchers.IO) {
-                streamRecorder.stopRecording()?.let { item ->
+                streamRecorder.stopRecording(expectedSessionId = stoppingSessionId)?.let { item ->
                     if (markRecordingPersistedOnce(item.id)) {
                         libraryRepo.addRecording(item)
                     }
                 }
-                if (!streamRecorder.isRecording && activeRoomSessionToken == token) {
-                    streamRecorder.resetState()
+                if (activeRoomSessionToken == token) {
+                    streamRecorder.resetState(expectedSessionId = stoppingSessionId)
                 }
             }
         } else {
@@ -1263,10 +1264,9 @@ class RealStreamUiBridge(
     }
 
     private fun stopActiveRecordingAsync() {
-        if (!streamRecorder.isRecording) return
-        streamRecorder.prepareStop()
+        val stoppingSessionId = streamRecorder.prepareStop() ?: return
         appScope.launch(Dispatchers.IO) {
-            val saved = streamRecorder.stopRecording()
+            val saved = streamRecorder.stopRecording(expectedSessionId = stoppingSessionId)
             if (saved != null && markRecordingPersistedOnce(saved.id)) {
                 libraryRepo.addRecording(saved)
             }
@@ -1751,16 +1751,16 @@ class RealStreamUiBridge(
         streamResolveJob?.cancel()
         streamResolveJob = null
         stopDanmakuSession()
-        if (streamRecorder.isRecording) {
-            streamRecorder.prepareStop()
+        val stoppingSessionId = streamRecorder.prepareStop()
+        if (stoppingSessionId != null) {
             appScope.launch(Dispatchers.IO) {
-                streamRecorder.stopRecording()?.let { item ->
+                streamRecorder.stopRecording(expectedSessionId = stoppingSessionId)?.let { item ->
                     if (markRecordingPersistedOnce(item.id)) {
                         libraryRepo.addRecording(item)
                     }
                 }
-                if (!streamRecorder.isRecording && activeRoomSessionToken == closeToken) {
-                    streamRecorder.resetState()
+                if (activeRoomSessionToken == closeToken) {
+                    streamRecorder.resetState(expectedSessionId = stoppingSessionId)
                 }
             }
         } else {
@@ -2004,7 +2004,8 @@ class RealStreamUiBridge(
                 format = candidate.format,
                 headers = currentStream.headers + candidate.headers,
                 candidateUrls = reorderedCandidates,
-                expiresAtEpochSec = updatedExpiresAt
+                expiresAtEpochSec = updatedExpiresAt,
+                hasExternalDemuxedAudio = candidate.hasExternalDemuxedAudio
             )
             _liveRoomState.update { it.copy(stream = updatedStream, errorMessage = null) }
             val extractor = registry.get(currentRoom.platform)
@@ -2038,9 +2039,20 @@ class RealStreamUiBridge(
     }
 
     override fun setDecodeMode(mode: DecodeMode) {
+        val previousDecode = prefsRepo.preferencesFlow.value.decodeMode
         playerController.setDecodeMode(mode)
         appScope.launch {
-            prefsRepo.updatePreferences { it.copy(decodeMode = mode) }
+            val saved = executeBridgePreferenceMutation(
+                onError = { err ->
+                    playerController.setDecodeMode(prefsRepo.preferencesFlow.value.decodeMode)
+                    notifyPreferenceSaveError("切换解码模式失败", err)
+                }
+            ) {
+                prefsRepo.updatePreferences { it.copy(decodeMode = mode) }
+            }
+            if (!saved && prefsRepo.preferencesFlow.value.decodeMode == previousDecode) {
+                playerController.setDecodeMode(previousDecode)
+            }
         }
     }
 
@@ -2087,17 +2099,38 @@ class RealStreamUiBridge(
     override fun updatePreferences(transform: (AppPreferences) -> AppPreferences) {
         appScope.launch {
             val previousDecode = prefsRepo.preferencesFlow.value.decodeMode
-            prefsRepo.updatePreferences(transform)
-            val updated = prefsRepo.preferencesFlow.value
-            if (updated.decodeMode != previousDecode) {
-                playerController.setDecodeMode(updated.decodeMode)
+            val saved = executeBridgePreferenceMutation(
+                onError = { err -> notifyPreferenceSaveError("保存设置失败", err) }
+            ) {
+                prefsRepo.updatePreferences(transform)
+            }
+            if (saved) {
+                val updated = prefsRepo.preferencesFlow.value
+                if (updated.decodeMode != previousDecode) {
+                    playerController.setDecodeMode(updated.decodeMode)
+                }
             }
         }
     }
 
     override fun updateDanmakuConfig(transform: (DanmakuConfig) -> DanmakuConfig) {
         appScope.launch {
-            prefsRepo.updateDanmakuConfig(transform)
+            executeBridgePreferenceMutation(
+                onError = { err -> notifyPreferenceSaveError("保存弹幕设置失败", err) }
+            ) {
+                prefsRepo.updateDanmakuConfig(transform)
+            }
+        }
+    }
+
+    private fun notifyPreferenceSaveError(prefix: String, err: Throwable) {
+        AppLog.w("Prefs", "$prefix: ${err.message}", err)
+        val detail = err.message?.takeIf { it.isNotBlank() } ?: "请检查存储状态后重试"
+        val message = "$prefix：$detail，请稍后重试"
+        appScope.launch(Dispatchers.Main.immediate) {
+            val _ = runCatching {
+                Toast.makeText(appContext, message, Toast.LENGTH_LONG).show()
+            }
         }
     }
 
@@ -2287,5 +2320,25 @@ class RealStreamUiBridge(
         internal const val MAX_CATEGORY_ROOMS_CACHE_ENTRIES = 16
         internal const val MIN_AUTO_FOLLOWED_REFRESH_GAP_MS = 25_000L
         internal const val SILENT_UPDATE_CHECK_COOLDOWN_MS = 60_000L
+    }
+}
+
+/**
+ * Runs a fire-and-forget preference mutation from the UI bridge while propagating coroutine
+ * cancellation and routing persistence/reconciliation errors to a user-visible handler instead of
+ * crashing `appScope`.
+ */
+internal suspend fun executeBridgePreferenceMutation(
+    onError: (Throwable) -> Unit,
+    block: suspend () -> Unit
+): Boolean {
+    return try {
+        block()
+        true
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (t: Throwable) {
+        onError(t)
+        false
     }
 }
