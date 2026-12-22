@@ -3575,6 +3575,681 @@ class TwitchUnitTest {
             assertEquals(1, driftBCalls.get())
         }
 
+    @Test
+    fun missingOrErroredContinuationCursorFailsWithoutClearingVerifiedDownstreamCursorAndRetriesWhenDrifted() =
+        runBlocking {
+            fun edgeJson(login: String, cursorLiteral: String): String = """
+                {
+                  "cursor": $cursorLiteral,
+                  "node": {
+                    "id": "id_$login",
+                    "title": "Stream $login",
+                    "type": "live",
+                    "viewersCount": 1500,
+                    "previewImageURL": "https://static-cdn.jtvnw.net/$login.jpg",
+                    "broadcaster": { "id": "b_$login", "login": "$login", "displayName": "$login", "profileImageURL": "" },
+                    "game": { "id": "g_valorant", "slug": "valorant", "name": "VALORANT", "displayName": "VALORANT" }
+                  }
+                }
+            """.trimIndent()
+
+            fun popularConnJson(edgesBody: String, hasNextPage: Boolean, errorsBody: String? = null): String {
+                val errorsPart = if (errorsBody != null) ""","errors":$errorsBody""" else ""
+                return """{"data":{"streams":{"pageInfo":{"hasNextPage":$hasNextPage},"edges":[$edgesBody]}}$errorsPart}"""
+            }
+
+            fun categoryConnJson(slug: String, edgesBody: String, hasNextPage: Boolean, errorsBody: String? = null): String {
+                val errorsPart = if (errorsBody != null) ""","errors":$errorsBody""" else ""
+                return """{"data":{"game":{"id":"g_$slug","slug":"$slug","name":"$slug","displayName":"$slug","streams":{"pageInfo":{"hasNextPage":$hasNextPage},"edges":[$edgesBody]}}}${errorsPart}}"""
+            }
+
+            val category = LiveCategory(
+                platform = Platform.TWITCH,
+                id = "valorant",
+                parentId = "twitch_top",
+                name = "VALORANT",
+                parentName = "热门品类"
+            )
+
+            // 1) Exact Codex Round 10 #17A Repro — Popular streams:
+            //    Populate Page 1 (A) -> Page 2 (B) -> Page 3 (p3_room).
+            //    Re-fetch Page 2 across all missing/errored continuation cursor variants when hasNextPage=true:
+            //      a) edges[0].cursor = null + error at ["streams","edges",0,"cursor"]
+            //      b) edges[0].cursor = null without errors
+            //      c) 2 edges where edges[0].cursor = "X", edges[1].cursor = null + error at ["streams","edges",1,"cursor"]
+            //      d) edges[0].cursor = "X" + explicit error at ["streams","edges",0,"cursor"]
+            //      e) 2 edges where edges[0].cursor = "X", edges[1] = null
+            //    Each MUST fail with IOException AND preserve cached Page 3 cursor B so immediate getPopularRooms(3)
+            //    still fetches via B and returns [p3_room]!
+            val popularFaultPayloads = listOf(
+                "null_cursor_with_error" to popularConnJson(
+                    edgesBody = edgeJson("p2_partial", "null"),
+                    hasNextPage = true,
+                    errorsBody = """[{"message":"cursor failed","path":["streams","edges",0,"cursor"]}]"""
+                ),
+                "null_cursor_without_error" to popularConnJson(
+                    edgesBody = edgeJson("p2_no_cursor", "null"),
+                    hasNextPage = true
+                ),
+                "second_edge_null_cursor_with_error" to popularConnJson(
+                    edgesBody = "${edgeJson("p2_first", "\"X\"")},${edgeJson("p2_second", "null")}",
+                    hasNextPage = true,
+                    errorsBody = """[{"message":"terminal cursor failed","path":["streams","edges",1,"cursor"]}]"""
+                ),
+                "non_empty_cursor_with_error_at_consumed_index" to popularConnJson(
+                    edgesBody = edgeJson("p2_err_cursor", "\"X\""),
+                    hasNextPage = true,
+                    errorsBody = """[{"message":"corrupt cursor","path":["streams","edges",0,"cursor"]}]"""
+                ),
+                "trailing_null_edge" to popularConnJson(
+                    edgesBody = "${edgeJson("p2_first", "\"X\"")},null",
+                    hasNextPage = true
+                )
+            )
+
+            for ((label, faultPayload) in popularFaultPayloads) {
+                val page2Calls = AtomicInteger(0)
+                val observedCursors = CopyOnWriteArrayList<String>()
+                val client = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val req = chain.request()
+                        val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                        val afterElem = vars["after"]
+                        val afterCursor =
+                            if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                        observedCursors.add(afterCursor ?: "<null>")
+                        when (afterCursor) {
+                            null -> jsonResponse(req, popularConnJson(edgeJson("p1_room", "\"A\""), hasNextPage = true))
+                            "A" -> {
+                                if (page2Calls.incrementAndGet() == 1) {
+                                    jsonResponse(req, popularConnJson(edgeJson("p2_room", "\"B\""), hasNextPage = true))
+                                } else {
+                                    jsonResponse(req, faultPayload)
+                                }
+                            }
+                            "B" -> jsonResponse(req, popularConnJson(edgeJson("p3_room", "\"C\""), hasNextPage = true))
+                            else -> error("Unexpected popular cursor in #17A ($label): $afterCursor")
+                        }
+                    })
+                    .build()
+
+                val extractor = TwitchExtractor(httpClient = client)
+                assertEquals(listOf("p1_room"), extractor.getPopularRooms(1).getOrThrow().map { it.roomId })
+                assertEquals(listOf("p2_room"), extractor.getPopularRooms(2).getOrThrow().map { it.roomId })
+                assertEquals(listOf("p3_room"), extractor.getPopularRooms(3).getOrThrow().map { it.roomId })
+                observedCursors.clear()
+
+                val faultRes = extractor.getPopularRooms(2)
+                assertTrue(
+                    "Popular Page 2 ($label) must fail with IOException when hasNextPage=true has missing/errored cursor",
+                    faultRes.exceptionOrNull() is IOException
+                )
+                assertTrue("supportsPopularPage(3) must stay true ($label)", extractor.supportsPopularPage(3))
+
+                // Immediate Page 3 must STILL use cached cursor B directly (never cleared to null/cold-walk)!
+                val p3AfterFault = extractor.getPopularRooms(3).getOrThrow().map { it.roomId }
+                assertEquals("Verified Page 3 room must still load via preserved cursor B ($label)", listOf("p3_room"), p3AfterFault)
+                assertEquals(
+                    "Page 2 re-fetch requested A and immediate Page 3 hit preserved cursor B directly ($label)",
+                    listOf("A", "B"),
+                    observedCursors.toList()
+                )
+            }
+
+            // 2) Exact Codex Round 10 #17A Repro — Category streams:
+            val categoryFaultPayloads = listOf(
+                "cat_null_cursor_with_error" to categoryConnJson(
+                    slug = "valorant",
+                    edgesBody = edgeJson("cat_p2_partial", "null"),
+                    hasNextPage = true,
+                    errorsBody = """[{"message":"cursor failed","path":["game","streams","edges",0,"cursor"]}]"""
+                ),
+                "cat_null_cursor_without_error" to categoryConnJson(
+                    slug = "valorant",
+                    edgesBody = edgeJson("cat_p2_no_cursor", "null"),
+                    hasNextPage = true
+                ),
+                "cat_second_edge_null_cursor_with_error" to categoryConnJson(
+                    slug = "valorant",
+                    edgesBody = "${edgeJson("cat_p2_first", "\"X\"")},${edgeJson("cat_p2_second", "null")}",
+                    hasNextPage = true,
+                    errorsBody = """[{"message":"terminal cursor failed","path":["game","streams","edges",1,"cursor"]}]"""
+                ),
+                "cat_non_empty_cursor_with_error_at_consumed_index" to categoryConnJson(
+                    slug = "valorant",
+                    edgesBody = edgeJson("cat_p2_err_cursor", "\"X\""),
+                    hasNextPage = true,
+                    errorsBody = """[{"message":"corrupt cursor","path":["game","streams","edges",0,"cursor"]}]"""
+                )
+            )
+
+            for ((label, faultPayload) in categoryFaultPayloads) {
+                val page2Calls = AtomicInteger(0)
+                val observedCursors = CopyOnWriteArrayList<String>()
+                val client = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val req = chain.request()
+                        val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                        val slug = (vars["slug"] as JsonPrimitive).content
+                        val afterElem = vars["after"]
+                        val afterCursor =
+                            if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                        observedCursors.add(afterCursor ?: "<null>")
+                        when (afterCursor) {
+                            null -> jsonResponse(req, categoryConnJson(slug, edgeJson("cat_p1", "\"A\""), hasNextPage = true))
+                            "A" -> {
+                                if (page2Calls.incrementAndGet() == 1) {
+                                    jsonResponse(req, categoryConnJson(slug, edgeJson("cat_p2", "\"B\""), hasNextPage = true))
+                                } else {
+                                    jsonResponse(req, faultPayload)
+                                }
+                            }
+                            "B" -> jsonResponse(req, categoryConnJson(slug, edgeJson("cat_p3", "\"C\""), hasNextPage = true))
+                            else -> error("Unexpected category cursor in #17A ($label): $afterCursor")
+                        }
+                    })
+                    .build()
+
+                val extractor = TwitchExtractor(httpClient = client)
+                assertEquals(listOf("cat_p1"), extractor.getCategoryRooms(category, 1).getOrThrow().map { it.roomId })
+                assertEquals(listOf("cat_p2"), extractor.getCategoryRooms(category, 2).getOrThrow().map { it.roomId })
+                assertEquals(listOf("cat_p3"), extractor.getCategoryRooms(category, 3).getOrThrow().map { it.roomId })
+                observedCursors.clear()
+
+                val faultRes = extractor.getCategoryRooms(category, 2)
+                assertTrue(
+                    "Category Page 2 ($label) must fail with IOException when hasNextPage=true has missing/errored cursor",
+                    faultRes.exceptionOrNull() is IOException
+                )
+
+                val p3AfterFault = extractor.getCategoryRooms(category, 3).getOrThrow().map { it.roomId }
+                assertEquals("Category Page 3 must still load via preserved cursor B ($label)", listOf("cat_p3"), p3AfterFault)
+                assertEquals(listOf("A", "B"), observedCursors.toList())
+            }
+
+            // 3) Control: error-free empty edges: [] with hasNextPage=true still succeeds (no regression on empty-page contract),
+            //    while empty edges: [] with cursor error at ["streams","edges",0,"cursor"] fails with IOException.
+            run {
+                var emptyMode = "clean"
+                val emptyClient = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val req = chain.request()
+                        when (emptyMode) {
+                            "clean" -> jsonResponse(req, popularConnJson(edgesBody = "", hasNextPage = true))
+                            "cursor_error" -> jsonResponse(
+                                req,
+                                popularConnJson(
+                                    edgesBody = "",
+                                    hasNextPage = true,
+                                    errorsBody = """[{"message":"cursor failed","path":["streams","edges",0,"cursor"]}]"""
+                                )
+                            )
+                            else -> error("Unknown mode: $emptyMode")
+                        }
+                    })
+                    .build()
+
+                val emptyExtractor = TwitchExtractor(httpClient = emptyClient)
+                assertTrue(
+                    "Error-free empty edges with hasNextPage=true must return emptyList without failing",
+                    emptyExtractor.getPopularRooms(1).getOrThrow().isEmpty()
+                )
+                emptyMode = "cursor_error"
+                assertTrue(
+                    "Empty edges with hasNextPage=true and edge cursor error must fail with IOException",
+                    emptyExtractor.getPopularRooms(1).exceptionOrNull() is IOException
+                )
+            }
+
+            // 4) Drifted stale Page 2 returning missing/errored cursor transparently retries on the refreshed cursor!
+            run {
+                val p1Calls = AtomicInteger(0)
+                val bCalls = AtomicInteger(0)
+                val staleEntered = CountDownLatch(1)
+                val releaseStale = CountDownLatch(1)
+
+                val driftClient = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val req = chain.request()
+                        val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                        val afterElem = vars["after"]
+                        val afterCursor =
+                            if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                        when (afterCursor) {
+                            null -> {
+                                if (p1Calls.incrementAndGet() == 1) {
+                                    jsonResponse(req, popularConnJson(edgeJson("p1_old", "\"A\""), hasNextPage = true))
+                                } else {
+                                    jsonResponse(req, popularConnJson(edgeJson("p1_new", "\"B\""), hasNextPage = true))
+                                }
+                            }
+                            "A" -> {
+                                staleEntered.countDown()
+                                assertTrue("Timed out waiting to release drifted stale Page 2", releaseStale.await(5, TimeUnit.SECONDS))
+                                jsonResponse(
+                                    req,
+                                    popularConnJson(
+                                        edgesBody = edgeJson("p2_stale_missing_cursor", "null"),
+                                        hasNextPage = true,
+                                        errorsBody = """[{"message":"stale cursor error","path":["streams","edges",0,"cursor"]}]"""
+                                    )
+                                )
+                            }
+                            "B" -> {
+                                bCalls.incrementAndGet()
+                                jsonResponse(req, popularConnJson(edgeJson("p2_fresh", "\"C_fresh\""), hasNextPage = true))
+                            }
+                            else -> error("Unexpected cursor in drifted missing-cursor test: $afterCursor")
+                        }
+                    })
+                    .build()
+
+                val driftExtractor = TwitchExtractor(httpClient = driftClient)
+                assertEquals(listOf("p1_old"), driftExtractor.getPopularRooms(1).getOrThrow().map { it.roomId })
+
+                val pausedP2 = async(Dispatchers.IO) { driftExtractor.getPopularRooms(2) }
+                assertTrue("Drifted Page 2 never reached network", staleEntered.await(3, TimeUnit.SECONDS))
+
+                // Page 1 refreshes cursor A -> B while stale Page 2 (A) is in flight
+                assertEquals(listOf("p1_new"), driftExtractor.getPopularRooms(1).getOrThrow().map { it.roomId })
+
+                releaseStale.countDown()
+                val recoveredP2 = withTimeout(3_000L) { pausedP2.await().getOrThrow() }.map { it.roomId }
+                assertEquals(
+                    "Drifted stale Page 2 with missing/errored cursor must transparently retry on cursor B",
+                    listOf("p2_fresh"),
+                    recoveredP2
+                )
+                assertEquals(1, bCalls.get())
+            }
+        }
+
+    @Test
+    fun multiCursorCyclesRejectedBeforeCachingForColdWalkAndSequentialCachedPages() =
+        runBlocking {
+            fun popularPageJson(login: String, endCursor: String, hasNextPage: Boolean): String = """
+                {
+                  "data": {
+                    "streams": {
+                      "pageInfo": { "hasNextPage": $hasNextPage },
+                      "edges": [
+                        {
+                          "cursor": "$endCursor",
+                          "node": {
+                            "id": "id_$login",
+                            "title": "Stream $login",
+                            "type": "live",
+                            "viewersCount": 1800,
+                            "previewImageURL": "https://static-cdn.jtvnw.net/$login.jpg",
+                            "broadcaster": { "id": "b_$login", "login": "$login", "displayName": "$login", "profileImageURL": "" },
+                            "game": { "id": "1", "slug": "just-chatting", "name": "Just Chatting", "displayName": "Just Chatting" }
+                          }
+                        }
+                      ]
+                    }
+                  }
+                }
+            """.trimIndent()
+
+            fun categoryPageJson(slug: String, login: String, endCursor: String, hasNextPage: Boolean): String = """
+                {
+                  "data": {
+                    "game": {
+                      "id": "g_$slug",
+                      "slug": "$slug",
+                      "name": "$slug",
+                      "displayName": "$slug",
+                      "streams": {
+                        "pageInfo": { "hasNextPage": $hasNextPage },
+                        "edges": [
+                          {
+                            "cursor": "$endCursor",
+                            "node": {
+                              "id": "id_$login",
+                              "title": "Stream $login",
+                              "type": "live",
+                              "viewersCount": 1800,
+                              "previewImageURL": "https://static-cdn.jtvnw.net/$login.jpg",
+                              "broadcaster": { "id": "b_$login", "login": "$login", "displayName": "$login", "profileImageURL": "" },
+                              "game": { "id": "g_$slug", "slug": "$slug", "name": "$slug", "displayName": "$slug" }
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  }
+                }
+            """.trimIndent()
+
+            val category = LiveCategory(
+                platform = Platform.TWITCH,
+                id = "valorant",
+                parentId = "twitch_top",
+                name = "VALORANT",
+                parentName = "热门品类"
+            )
+
+            // 1) Exact Codex Round 10 #17B Repro — Popular cold-start direct Page 4 against A -> B -> A cycle:
+            //    MUST fail with IOException at Page 3 BEFORE requesting A a second time (trace: <null>, A, B)
+            //    and MUST NOT cache A at Page 4!
+            run {
+                val healed = AtomicBoolean(false)
+                val trace = CopyOnWriteArrayList<String>()
+                val client = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val req = chain.request()
+                        val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                        val afterElem = vars["after"]
+                        val afterCursor =
+                            if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                        trace.add(afterCursor ?: "<null>")
+                        when (afterCursor) {
+                            null -> jsonResponse(req, popularPageJson("p1", "A", hasNextPage = true))
+                            "A" -> jsonResponse(req, popularPageJson("p2", "B", hasNextPage = true))
+                            "B" -> {
+                                if (!healed.get()) {
+                                    jsonResponse(req, popularPageJson("p3_cyclic", "A", hasNextPage = true))
+                                } else {
+                                    jsonResponse(req, popularPageJson("p3_ok", "C", hasNextPage = true))
+                                }
+                            }
+                            "C" -> jsonResponse(req, popularPageJson("p4_ok", "D", hasNextPage = true))
+                            else -> error("Unexpected popular cursor in cold-walk A->B->A test: $afterCursor")
+                        }
+                    })
+                    .build()
+
+                val extractor = TwitchExtractor(httpClient = client)
+                val failedP4 = extractor.getPopularRooms(4)
+                assertTrue(
+                    "Cold-start getPopularRooms(4) must fail with IOException on A -> B -> A cycle",
+                    failedP4.exceptionOrNull() is IOException
+                )
+                assertEquals(
+                    "Must abort at Page 3 BEFORE requesting cursor A a second time",
+                    listOf("<null>", "A", "B"),
+                    trace.toList()
+                )
+                assertTrue(extractor.supportsPopularPage(4))
+
+                // Heal backend: B now advances to C -> Page 4 walks B -> C (proving A was NEVER cached at Page 4!)
+                trace.clear()
+                healed.set(true)
+                assertEquals(listOf("p4_ok"), extractor.getPopularRooms(4).getOrThrow().map { it.roomId })
+                assertEquals(listOf("B", "C"), trace.toList())
+            }
+
+            // 2) Exact Codex Round 10 #17B Repro — Category cold-start direct Page 4 against A -> B -> A cycle:
+            run {
+                val healed = AtomicBoolean(false)
+                val trace = CopyOnWriteArrayList<String>()
+                val client = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val req = chain.request()
+                        val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                        val slug = (vars["slug"] as JsonPrimitive).content
+                        val afterElem = vars["after"]
+                        val afterCursor =
+                            if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                        trace.add(afterCursor ?: "<null>")
+                        when (afterCursor) {
+                            null -> jsonResponse(req, categoryPageJson(slug, "cat_p1", "A", hasNextPage = true))
+                            "A" -> jsonResponse(req, categoryPageJson(slug, "cat_p2", "B", hasNextPage = true))
+                            "B" -> {
+                                if (!healed.get()) {
+                                    jsonResponse(req, categoryPageJson(slug, "cat_p3_cyclic", "A", hasNextPage = true))
+                                } else {
+                                    jsonResponse(req, categoryPageJson(slug, "cat_p3_ok", "C", hasNextPage = true))
+                                }
+                            }
+                            "C" -> jsonResponse(req, categoryPageJson(slug, "cat_p4_ok", "D", hasNextPage = true))
+                            else -> error("Unexpected category cursor in cold-walk A->B->A test: $afterCursor")
+                        }
+                    })
+                    .build()
+
+                val extractor = TwitchExtractor(httpClient = client)
+                val failedP4 = extractor.getCategoryRooms(category, 4)
+                assertTrue(
+                    "Cold-start getCategoryRooms(cat, 4) must fail with IOException on A -> B -> A cycle",
+                    failedP4.exceptionOrNull() is IOException
+                )
+                assertEquals(listOf("<null>", "A", "B"), trace.toList())
+
+                trace.clear()
+                healed.set(true)
+                assertEquals(listOf("cat_p4_ok"), extractor.getCategoryRooms(category, 4).getOrThrow().map { it.roomId })
+                assertEquals(listOf("B", "C"), trace.toList())
+            }
+
+            // 3) Sequential cached calls (Popular & Category): page 1 (A) -> page 2 (B) -> page 3 (returns A, hasNextPage=true)
+            //    Page 3 MUST fail with IOException without caching A for Page 4; once Page 3 returns C, Page 3 & Page 4 succeed!
+            run {
+                val popHealed = AtomicBoolean(false)
+                val popTrace = CopyOnWriteArrayList<String>()
+                val popClient = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val req = chain.request()
+                        val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                        val afterElem = vars["after"]
+                        val afterCursor =
+                            if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                        popTrace.add(afterCursor ?: "<null>")
+                        when (afterCursor) {
+                            null -> jsonResponse(req, popularPageJson("seq_p1", "A", hasNextPage = true))
+                            "A" -> jsonResponse(req, popularPageJson("seq_p2", "B", hasNextPage = true))
+                            "B" -> {
+                                if (!popHealed.get()) {
+                                    jsonResponse(req, popularPageJson("seq_p3_cyclic", "A", hasNextPage = true))
+                                } else {
+                                    jsonResponse(req, popularPageJson("seq_p3_ok", "C", hasNextPage = true))
+                                }
+                            }
+                            "C" -> jsonResponse(req, popularPageJson("seq_p4_ok", "D", hasNextPage = true))
+                            else -> error("Unexpected popular cursor in sequential cycle test: $afterCursor")
+                        }
+                    })
+                    .build()
+
+                val popExtractor = TwitchExtractor(httpClient = popClient)
+                assertEquals(listOf("seq_p1"), popExtractor.getPopularRooms(1).getOrThrow().map { it.roomId })
+                assertEquals(listOf("seq_p2"), popExtractor.getPopularRooms(2).getOrThrow().map { it.roomId })
+                val popP3Fail = popExtractor.getPopularRooms(3)
+                assertTrue(
+                    "Sequential popular Page 3 returning upstream cursor A must fail with IOException",
+                    popP3Fail.exceptionOrNull() is IOException
+                )
+                // Prove A was NOT cached for Page 4: calling getPopularRooms(4) while still broken walks B -> fails at Page 3 (NEVER requests A!)
+                popTrace.clear()
+                assertTrue(popExtractor.getPopularRooms(4).exceptionOrNull() is IOException)
+                assertEquals("Page 4 must NOT have cached A; it must re-try Page 3 via B", listOf("B"), popTrace.toList())
+
+                // Heal Page 3 -> C: Page 3 and Page 4 now succeed cleanly
+                popTrace.clear()
+                popHealed.set(true)
+                assertEquals(listOf("seq_p3_ok"), popExtractor.getPopularRooms(3).getOrThrow().map { it.roomId })
+                assertEquals(listOf("seq_p4_ok"), popExtractor.getPopularRooms(4).getOrThrow().map { it.roomId })
+                assertEquals(listOf("B", "C"), popTrace.toList())
+
+                // Same sequential test for Category rooms
+                val catHealed = AtomicBoolean(false)
+                val catTrace = CopyOnWriteArrayList<String>()
+                val catClient = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val req = chain.request()
+                        val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                        val slug = (vars["slug"] as JsonPrimitive).content
+                        val afterElem = vars["after"]
+                        val afterCursor =
+                            if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                        catTrace.add(afterCursor ?: "<null>")
+                        when (afterCursor) {
+                            null -> jsonResponse(req, categoryPageJson(slug, "cat_seq_p1", "A", hasNextPage = true))
+                            "A" -> jsonResponse(req, categoryPageJson(slug, "cat_seq_p2", "B", hasNextPage = true))
+                            "B" -> {
+                                if (!catHealed.get()) {
+                                    jsonResponse(req, categoryPageJson(slug, "cat_seq_p3_cyclic", "A", hasNextPage = true))
+                                } else {
+                                    jsonResponse(req, categoryPageJson(slug, "cat_seq_p3_ok", "C", hasNextPage = true))
+                                }
+                            }
+                            "C" -> jsonResponse(req, categoryPageJson(slug, "cat_seq_p4_ok", "D", hasNextPage = true))
+                            else -> error("Unexpected category cursor in sequential cycle test: $afterCursor")
+                        }
+                    })
+                    .build()
+
+                val catExtractor = TwitchExtractor(httpClient = catClient)
+                assertEquals(listOf("cat_seq_p1"), catExtractor.getCategoryRooms(category, 1).getOrThrow().map { it.roomId })
+                assertEquals(listOf("cat_seq_p2"), catExtractor.getCategoryRooms(category, 2).getOrThrow().map { it.roomId })
+                assertTrue(catExtractor.getCategoryRooms(category, 3).exceptionOrNull() is IOException)
+                catTrace.clear()
+                assertTrue(catExtractor.getCategoryRooms(category, 4).exceptionOrNull() is IOException)
+                assertEquals(listOf("B"), catTrace.toList())
+
+                catTrace.clear()
+                catHealed.set(true)
+                assertEquals(listOf("cat_seq_p3_ok"), catExtractor.getCategoryRooms(category, 3).getOrThrow().map { it.roomId })
+                assertEquals(listOf("cat_seq_p4_ok"), catExtractor.getCategoryRooms(category, 4).getOrThrow().map { it.roomId })
+                assertEquals(listOf("B", "C"), catTrace.toList())
+            }
+
+            // 4) 3-cursor cycle A -> B -> C -> A on cold-start direct Page 5 (Popular & Category):
+            //    MUST be rejected at Page 4 (trace: <null>, A, B, C) before caching A at Page 5!
+            run {
+                val popTrace = CopyOnWriteArrayList<String>()
+                val pop3Client = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val req = chain.request()
+                        val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                        val afterElem = vars["after"]
+                        val afterCursor =
+                            if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                        popTrace.add(afterCursor ?: "<null>")
+                        when (afterCursor) {
+                            null -> jsonResponse(req, popularPageJson("c3_p1", "A", hasNextPage = true))
+                            "A" -> jsonResponse(req, popularPageJson("c3_p2", "B", hasNextPage = true))
+                            "B" -> jsonResponse(req, popularPageJson("c3_p3", "C", hasNextPage = true))
+                            "C" -> jsonResponse(req, popularPageJson("c3_p4_loop", "A", hasNextPage = true))
+                            else -> error("Unexpected popular cursor in 3-cursor cycle: $afterCursor")
+                        }
+                    })
+                    .build()
+
+                val pop3Extractor = TwitchExtractor(httpClient = pop3Client)
+                assertTrue(
+                    "3-cursor cycle A -> B -> C -> A must fail with IOException at Page 4",
+                    pop3Extractor.getPopularRooms(5).exceptionOrNull() is IOException
+                )
+                assertEquals(listOf("<null>", "A", "B", "C"), popTrace.toList())
+
+                // Re-calling Page 5 resumes from Page 4 (C) and fails again without ever caching A at Page 5
+                popTrace.clear()
+                assertTrue(pop3Extractor.getPopularRooms(5).exceptionOrNull() is IOException)
+                assertEquals(listOf("C"), popTrace.toList())
+
+                val catTrace = CopyOnWriteArrayList<String>()
+                val cat3Client = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val req = chain.request()
+                        val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                        val slug = (vars["slug"] as JsonPrimitive).content
+                        val afterElem = vars["after"]
+                        val afterCursor =
+                            if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                        catTrace.add(afterCursor ?: "<null>")
+                        when (afterCursor) {
+                            null -> jsonResponse(req, categoryPageJson(slug, "cat_c3_p1", "A", hasNextPage = true))
+                            "A" -> jsonResponse(req, categoryPageJson(slug, "cat_c3_p2", "B", hasNextPage = true))
+                            "B" -> jsonResponse(req, categoryPageJson(slug, "cat_c3_p3", "C", hasNextPage = true))
+                            "C" -> jsonResponse(req, categoryPageJson(slug, "cat_c3_p4_loop", "A", hasNextPage = true))
+                            else -> error("Unexpected category cursor in 3-cursor cycle: $afterCursor")
+                        }
+                    })
+                    .build()
+
+                val cat3Extractor = TwitchExtractor(httpClient = cat3Client)
+                assertTrue(cat3Extractor.getCategoryRooms(category, 5).exceptionOrNull() is IOException)
+                assertEquals(listOf("<null>", "A", "B", "C"), catTrace.toList())
+            }
+
+            // 5) Control: valid hasNextPage=false returning upstream cursor A on Page 3 succeeds and marks feed end,
+            //    and drifted stale Page 3 returning cyclic cursor A retries cleanly on new cursor B_new!
+            run {
+                val endClient = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val req = chain.request()
+                        val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                        val afterElem = vars["after"]
+                        val afterCursor =
+                            if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                        when (afterCursor) {
+                            null -> jsonResponse(req, popularPageJson("end_p1", "A", hasNextPage = true))
+                            "A" -> jsonResponse(req, popularPageJson("end_p2", "B", hasNextPage = true))
+                            "B" -> jsonResponse(req, popularPageJson("end_p3", "A", hasNextPage = false))
+                            else -> error("Unexpected cursor in hasNextPage=false control: $afterCursor")
+                        }
+                    })
+                    .build()
+
+                val endExtractor = TwitchExtractor(httpClient = endClient)
+                assertEquals(listOf("end_p3"), endExtractor.getPopularRooms(3).getOrThrow().map { it.roomId })
+                assertFalse("hasNextPage=false must still mark feed end even if last edge cursor repeats A", endExtractor.supportsPopularPage(4))
+
+                val page2Calls = AtomicInteger(0)
+                val bNewCalls = AtomicInteger(0)
+                val staleP3Entered = CountDownLatch(1)
+                val releaseStaleP3 = CountDownLatch(1)
+                val driftCycleClient = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val req = chain.request()
+                        val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                        val afterElem = vars["after"]
+                        val afterCursor =
+                            if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                        when (afterCursor) {
+                            null -> jsonResponse(req, popularPageJson("dc_p1", "A", hasNextPage = true))
+                            "A" -> {
+                                if (page2Calls.incrementAndGet() == 1) {
+                                    jsonResponse(req, popularPageJson("dc_p2_old", "B_old", hasNextPage = true))
+                                } else {
+                                    jsonResponse(req, popularPageJson("dc_p2_new", "B_new", hasNextPage = true))
+                                }
+                            }
+                            "B_old" -> {
+                                staleP3Entered.countDown()
+                                assertTrue("Timed out waiting to release drifted cyclic Page 3", releaseStaleP3.await(5, TimeUnit.SECONDS))
+                                jsonResponse(req, popularPageJson("dc_p3_stale_cycle", "A", hasNextPage = true))
+                            }
+                            "B_new" -> {
+                                bNewCalls.incrementAndGet()
+                                jsonResponse(req, popularPageJson("dc_p3_fresh", "C_new", hasNextPage = true))
+                            }
+                            else -> error("Unexpected cursor in drifted cycle control: $afterCursor")
+                        }
+                    })
+                    .build()
+
+                val driftCycleExtractor = TwitchExtractor(httpClient = driftCycleClient)
+                assertEquals(listOf("dc_p1"), driftCycleExtractor.getPopularRooms(1).getOrThrow().map { it.roomId })
+                assertEquals(listOf("dc_p2_old"), driftCycleExtractor.getPopularRooms(2).getOrThrow().map { it.roomId })
+
+                val pausedP3 = async(Dispatchers.IO) { driftCycleExtractor.getPopularRooms(3) }
+                assertTrue("Drifted cyclic Page 3 never reached network", staleP3Entered.await(3, TimeUnit.SECONDS))
+
+                // Page 2 refreshes B_old -> B_new while Page 3 (B_old) is in flight
+                assertEquals(listOf("dc_p2_new"), driftCycleExtractor.getPopularRooms(2).getOrThrow().map { it.roomId })
+                releaseStaleP3.countDown()
+
+                assertEquals(
+                    "Drifted stale Page 3 returning cyclic cursor A must retry cleanly on B_new",
+                    listOf("dc_p3_fresh"),
+                    withTimeout(3_000L) { pausedP3.await().getOrThrow() }.map { it.roomId }
+                )
+                assertEquals(1, bNewCalls.get())
+            }
+        }
+
     // -------------------------------------------------------------------------
     // Local HTTP & RFC 6455 WebSocket Test Helpers
     // -------------------------------------------------------------------------
