@@ -715,6 +715,7 @@ class TwitchExtractor(
                         token = context.token,
                         afterCursor = context.afterCursor,
                         previousPageLogins = context.previousPageLogins,
+                        visitedCursors = context.upstreamCursors,
                         cursorCacheKeySlug = cursorCacheKeySlug,
                         fetchConnection = fetchConnection
                     )
@@ -731,6 +732,10 @@ class TwitchExtractor(
                     var curAfterCursor = context.startAfterCursor
                     var curPrevLogins = context.startPreviousLogins
                     var curToken = context.startToken
+                    val visitedWalkCursors = LinkedHashSet<String>(context.startVisitedCursors)
+                    if (curAfterCursor != null) {
+                        visitedWalkCursors.add(curAfterCursor)
+                    }
                     var driftedDuringWalk = false
 
                     while (curPage < targetPage) {
@@ -739,6 +744,7 @@ class TwitchExtractor(
                             token = curToken,
                             afterCursor = curAfterCursor,
                             previousPageLogins = curPrevLogins,
+                            visitedCursors = visitedWalkCursors,
                             cursorCacheKeySlug = cursorCacheKeySlug,
                             fetchConnection = fetchConnection
                         )
@@ -755,6 +761,9 @@ class TwitchExtractor(
                             (curAfterCursor != null && nextCursor == curAfterCursor)
                         ) {
                             return emptyList()
+                        }
+                        if (!visitedWalkCursors.add(nextCursor)) {
+                            throw IOException("Twitch 分页游标出现循环回指，无法继续加载下一页")
                         }
                         curPage++
                         curAfterCursor = nextCursor
@@ -808,6 +817,7 @@ class TwitchExtractor(
                         token = curToken,
                         afterCursor = curAfterCursor,
                         previousPageLogins = curPrevLogins,
+                        visitedCursors = visitedWalkCursors,
                         cursorCacheKeySlug = cursorCacheKeySlug,
                         fetchConnection = fetchConnection
                     )
@@ -846,15 +856,20 @@ class TwitchExtractor(
         token: PageFetchToken,
         afterCursor: String?,
         previousPageLogins: Set<String>,
+        visitedCursors: Set<String> = emptySet(),
         cursorCacheKeySlug: String?,
         fetchConnection: suspend (afterCursor: String?) -> StreamConnectionResponse
     ): StreamPageFetchResult {
         val response: StreamConnectionResponse
+        val edges: JsonArray
         val explicitHasNextPage: Boolean?
         val hasNextPage: Boolean
         val currentPageLogins: LinkedHashSet<String>
         val rawRooms: ArrayList<LiveRoom>
         var lastCursor = ""
+        var lastCursorEdgeIndex = -1
+        var lastEdgeIndex = -1
+        var lastEdgeCursor = ""
         try {
             response = fetchConnection(afterCursor)
             val streamsConn = response.connection
@@ -875,8 +890,7 @@ class TwitchExtractor(
                     committedGeneration = null
                 )
             }
-            val edges = streamsConn.arrayField("edges")
-            if (edges == null) {
+            edges = streamsConn.arrayField("edges") ?: run {
                 throwIfGraphQlErrorsAffectTarget(
                     root = response.root,
                     targetPathPrefixes = response.targetPathPrefixes,
@@ -891,10 +905,15 @@ class TwitchExtractor(
             currentPageLogins = LinkedHashSet(edges.size)
             rawRooms = ArrayList(edges.size)
 
-            for (edgeElem in edges) {
+            for ((edgeIndex, edgeElem) in edges.withIndex()) {
                 val edge = edgeElem as? JsonObject ?: continue
-                val c = edge.stringField("cursor")
-                if (c.isNotEmpty()) lastCursor = c
+                val c = edge.stringField("cursor").takeIf { it.isNotBlank() }.orEmpty()
+                lastEdgeIndex = edgeIndex
+                lastEdgeCursor = c
+                if (c.isNotEmpty()) {
+                    lastCursor = c
+                    lastCursorEdgeIndex = edgeIndex
+                }
                 val node = edge.objectField("node") ?: continue
                 val room = mapStreamNodeToRoom(node) ?: continue
                 if (currentPageLogins.add(room.roomId)) {
@@ -919,26 +938,46 @@ class TwitchExtractor(
             throw e
         }
 
-        if (hasNextPage && afterCursor != null && lastCursor == afterCursor) {
-            coroutineContext.ensureActive()
-            if (hasTokenEntryCursorDrifted(cursorCacheKeySlug, token)) {
-                return driftedPageFetchResult()
+        if (hasNextPage) {
+            val missingOrErroredContinuationCursor =
+                (lastCursor.isEmpty() &&
+                    (edges.isNotEmpty() || hasGraphQlErrorAtEdgeCursor(response.root, response.targetPathPrefixes))) ||
+                    (edges.isNotEmpty() && (lastEdgeIndex != edges.lastIndex || lastEdgeCursor.isEmpty())) ||
+                    (lastCursorEdgeIndex >= 0 &&
+                        hasGraphQlErrorAtEdgeCursor(response.root, response.targetPathPrefixes, lastCursorEdgeIndex))
+            if (missingOrErroredContinuationCursor) {
+                coroutineContext.ensureActive()
+                if (hasTokenEntryCursorDrifted(cursorCacheKeySlug, token)) {
+                    return driftedPageFetchResult()
+                }
+                throw IOException("Twitch 分页响应声称存在下一页但缺少有效游标")
             }
-            throw IOException("Twitch 分页返回未推进的重复游标，无法继续加载下一页")
         }
 
         val reachedExplicitEnd = explicitHasNextPage == false &&
             !hasGraphQlErrorAt(response.root, response.pageInfoPaths)
         val nextCursor = if (hasNextPage && lastCursor.isNotEmpty()) lastCursor else null
 
+        coroutineContext.ensureActive()
+
         var entryCursorDrifted = false
+        var cyclicCursorDetected = false
         val (effectivePrevLogins, committedGen) = synchronized(cacheLock) {
             val tracker = existingCursorCacheFor(cursorCacheKeySlug)
-            if (tracker == null || tracker.instanceId != token.cacheInstanceId) {
-                previousPageLogins to null
-            } else if (tracker.hasEntryCursorDrifted(token)) {
+                ?.takeIf { it.instanceId == token.cacheInstanceId }
+            if (tracker != null && tracker.hasEntryCursorDrifted(token)) {
                 entryCursorDrifted = true
                 emptySet<String>() to null
+            } else if (nextCursor != null && (
+                    (afterCursor != null && nextCursor == afterCursor) ||
+                        nextCursor in visitedCursors ||
+                        (tracker != null && tracker.isVisitedUpstreamCursor(page, nextCursor))
+                    )
+            ) {
+                cyclicCursorDetected = true
+                emptySet<String>() to null
+            } else if (tracker == null) {
+                previousPageLogins to null
             } else {
                 val freshPrevLogins = if (page > 1) {
                     tracker.currentPreviousPageLoginsFor(token) ?: previousPageLogins
@@ -958,6 +997,9 @@ class TwitchExtractor(
 
         if (entryCursorDrifted) {
             return driftedPageFetchResult()
+        }
+        if (cyclicCursorDetected) {
+            throw IOException("Twitch 分页游标出现循环回指，无法继续加载下一页")
         }
 
         val rooms = if (page > 1 && effectivePrevLogins.isNotEmpty()) {
@@ -1505,6 +1547,7 @@ class TwitchExtractor(
         data class CachedPage(
             val afterCursor: String,
             val previousPageLogins: Set<String>,
+            val upstreamCursors: Set<String>,
             val token: PageFetchToken
         ) : PageFetchContext
         data class ColdWalk(
@@ -1512,6 +1555,7 @@ class TwitchExtractor(
             val startWalkPage: Int,
             val startAfterCursor: String?,
             val startPreviousLogins: Set<String>,
+            val startVisitedCursors: Set<String>,
             val startToken: PageFetchToken
         ) : PageFetchContext
         data object ReachedEnd : PageFetchContext
@@ -1566,6 +1610,7 @@ class TwitchExtractor(
                     PageFetchContext.CachedPage(
                         afterCursor = lookup.cursor,
                         previousPageLogins = loginsOnPage(targetPage - 1),
+                        upstreamCursors = upstreamCursorsUpTo(targetPage),
                         token = PageFetchToken(
                             cacheInstanceId = instanceId,
                             generation = committedGeneration,
@@ -1600,6 +1645,7 @@ class TwitchExtractor(
                         startWalkPage = startWalkPage,
                         startAfterCursor = startCursor,
                         startPreviousLogins = if (startWalkPage > 1) loginsOnPage(startWalkPage - 1) else emptySet(),
+                        startVisitedCursors = upstreamCursorsUpTo(startWalkPage),
                         startToken = PageFetchToken(
                             cacheInstanceId = instanceId,
                             generation = committedGeneration,
@@ -1657,6 +1703,22 @@ class TwitchExtractor(
             nextCursorByTargetPage.entries.any { (page, cursor) ->
                 page <= targetPage && cursor == END_SENTINEL
             }
+
+        fun isVisitedUpstreamCursor(page: Int, candidateNextCursor: String): Boolean =
+            nextCursorByTargetPage.entries.any { (p, cursor) ->
+                p <= page && cursor != END_SENTINEL && cursor == candidateNextCursor
+            }
+
+        fun upstreamCursorsUpTo(page: Int): Set<String> {
+            if (page <= 1 || nextCursorByTargetPage.isEmpty()) return emptySet()
+            val cursors = LinkedHashSet<String>()
+            for ((p, cursor) in nextCursorByTargetPage.entries) {
+                if (p <= page && cursor != END_SENTINEL) {
+                    cursors.add(cursor)
+                }
+            }
+            return cursors
+        }
 
         fun highestKnownPageBelow(targetPage: Int): Int {
             var best = 1
@@ -2053,6 +2115,35 @@ class TwitchExtractor(
                     }
                 ) {
                     return true
+                }
+            }
+            return false
+        }
+
+        private fun hasGraphQlErrorAtEdgeCursor(
+            root: JsonObject?,
+            targetPathPrefixes: List<List<String>>,
+            edgeIndex: Int? = null
+        ): Boolean {
+            val errorsArray = root?.arrayField("errors")
+            if (errorsArray.isNullOrEmpty()) return false
+            for (errElem in errorsArray) {
+                val errorPath = extractGraphQlErrorPath(errElem as? JsonObject)
+                if (errorPath.isEmpty()) continue
+                for (targetPrefix in targetPathPrefixes) {
+                    val edgesPrefix = if (targetPrefix.lastOrNull() == "edges") {
+                        targetPrefix
+                    } else {
+                        targetPrefix + "edges"
+                    }
+                    if (errorPath.size < edgesPrefix.size + 2) continue
+                    if (!edgesPrefix.isPrefixOf(errorPath)) continue
+                    val idx = errorPath[edgesPrefix.size].toIntOrNull() ?: continue
+                    if (idx < 0) continue
+                    if (edgeIndex != null && idx != edgeIndex) continue
+                    if (errorPath[edgesPrefix.size + 1] == "cursor") {
+                        return true
+                    }
                 }
             }
             return false
