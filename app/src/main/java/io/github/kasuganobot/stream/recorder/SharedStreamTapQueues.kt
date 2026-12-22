@@ -566,6 +566,11 @@ internal class HlsSegmentTracker {
             size > MAX_CACHED_INIT_MAPS
     }
 
+    private val committedInitMapKeys = object : LinkedHashMap<String, Boolean>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?): Boolean =
+            size > MAX_COMMITTED_INIT_MAP_KEYS
+    }
+
     private val completedFullSequences = object : LinkedHashMap<Long, Boolean>(64, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, Boolean>?): Boolean =
             size > MAX_TRACKED_SEQUENCES
@@ -614,6 +619,20 @@ internal class HlsSegmentTracker {
 
     fun hasCachedInitMap(cacheKey: String?): Boolean =
         getCachedInitMap(cacheKey)?.isNotEmpty() == true
+
+    fun markInitMapWritten(cacheKey: String?) {
+        if (!cacheKey.isNullOrEmpty()) {
+            writtenInitMapKey = cacheKey
+            committedInitMapKeys[cacheKey] = true
+        }
+    }
+
+    fun isInitMapSatisfied(cacheKey: String?): Boolean {
+        if (cacheKey.isNullOrEmpty()) return false
+        return hasCachedInitMap(cacheKey) ||
+            writtenInitMapKey == cacheKey ||
+            committedInitMapKeys.containsKey(cacheKey)
+    }
 
     fun rememberSkippedKey(dedupKey: String) {
         if (dedupKey.isNotEmpty()) {
@@ -968,6 +987,7 @@ internal class HlsSegmentTracker {
     companion object {
         private const val RECENT_KEY_CAPACITY = 64
         private const val MAX_CACHED_INIT_MAPS = 4
+        private const val MAX_COMMITTED_INIT_MAP_KEYS = 32
         private const val MAX_TRACKED_SEQUENCES = 32
         private const val COMPLETE_DURATION_EPSILON_SEC = 0.05
     }

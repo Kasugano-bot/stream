@@ -1312,6 +1312,12 @@ class LiveStreamRecorder private constructor(
             if (recoveryKey.isNullOrEmpty()) {
                 session.recordUnrecoverableGap(displayReason)
             } else {
+                if (recoveryKey.startsWith("init:")) {
+                    val initKey = recoveryKey.removePrefix("init:")
+                    if (tracker.isInitMapSatisfied(initKey)) {
+                        return
+                    }
+                }
                 val segDedupKey = extractSegmentDedupKeyFromRecoveryKey(recoveryKey)
                 if (segDedupKey != null && tracker.hasAlreadyCommittedDedupKey(segDedupKey)) {
                     return
@@ -1532,7 +1538,8 @@ class LiveStreamRecorder private constructor(
             if (!initKey.isNullOrEmpty() && initKey != tracker.writtenInitMapKey) {
                 if (initBytes != null && initBytes.isNotEmpty()) {
                     countingWriter.write(initBytes)
-                    tracker.writtenInitMapKey = initKey
+                    tracker.markInitMapWritten(initKey)
+                    session.clearRecoverableGapByInitKey(initKey)
                 }
             }
             for (i in chunks.indices) {
@@ -1984,7 +1991,7 @@ class LiveStreamRecorder private constructor(
                                 val initKey = rb.initMapCacheKey
                                 if (!initKey.isNullOrEmpty() &&
                                     ((rb.initMapBytes != null && rb.initMapBytes.isNotEmpty()) ||
-                                        tracker.hasCachedInitMap(initKey))
+                                        tracker.isInitMapSatisfied(initKey))
                                 ) {
                                     session.clearRecoverableGapByInitKey(initKey)
                                 }
