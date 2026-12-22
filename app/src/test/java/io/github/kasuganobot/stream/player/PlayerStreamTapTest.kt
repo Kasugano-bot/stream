@@ -31,10 +31,12 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.lang.reflect.Proxy
 import java.nio.ByteBuffer
+import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
@@ -49,6 +51,7 @@ import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -534,7 +537,14 @@ class PlayerStreamTapTest {
         assertTrue(bootstrap.usesFmp4InitMap)
         assertFalse(bootstrap.hasIncompatibleExternalAudio)
         assertEquals(initUrl, bootstrap.initMapUrl)
-        assertEquals(initUrl, bootstrap.initMapCacheKey)
+        assertEquals(
+            HlsStreamTapHub.buildScopedInitMapCacheKey(
+                bootstrap.sourceScopeKey,
+                bootstrap.sourceScopeRevision,
+                initUrl
+            ),
+            bootstrap.initMapCacheKey
+        )
         assertNull(bootstrap.initMapByteRange)
         assertNotNull(bootstrap.initMapBytes)
         assertArrayEquals(initBytes, bootstrap.initMapBytes)
@@ -549,7 +559,7 @@ class PlayerStreamTapTest {
         assertEquals(11L, tapped11.sequenceNumber)
         assertNull(tapped11.partIndex)
         assertTrue(tapped11.usesFmp4InitMap)
-        assertEquals(initUrl, tapped11.initMapCacheKey)
+        assertEquals(bootstrap.initMapCacheKey, tapped11.initMapCacheKey)
         assertEquals(3, tapped11.chunks.size)
         assertEquals(64 * 1024, tapped11.chunkLengths[0])
         assertEquals(64 * 1024, tapped11.chunkLengths[1])
@@ -672,7 +682,16 @@ class PlayerStreamTapTest {
         // 2. Byte-range #EXT-X-MAP (0..256 of stream.mp4)
         readFully(teeFactory.createDataSource(), buildTestDataSpec(combinedMp4Url, position = 0L, length = 256L))
         assertEquals(1, initCallbacks.size)
-        assertEquals("$combinedMp4Url#0:256", initCallbacks.single().first)
+        val byteRangeBoot = hub.snapshotBootstrap()
+        assertEquals(combinedMp4Url, byteRangeBoot.initMapUrl)
+        assertEquals(
+            HlsStreamTapHub.buildScopedInitMapCacheKey(
+                byteRangeBoot.sourceScopeKey,
+                byteRangeBoot.sourceScopeRevision,
+                "$combinedMp4Url#0:256"
+            ),
+            initCallbacks.single().first
+        )
         assertEquals(HlsTapByteRange(offset = 0L, length = 256L), initCallbacks.single().second)
         assertArrayEquals(combinedMp4Bytes.copyOfRange(0, 256), initCallbacks.single().third)
 
@@ -863,7 +882,15 @@ class PlayerStreamTapTest {
         readFully(teeFactory.createDataSource(), buildTestDataSpec(init3Url))
 
         val bootLatest = hub.snapshotBootstrap()
-        assertEquals(init3Url, bootLatest.initMapCacheKey)
+        assertEquals(init3Url, bootLatest.initMapUrl)
+        assertEquals(
+            HlsStreamTapHub.buildScopedInitMapCacheKey(
+                bootLatest.sourceScopeKey,
+                bootLatest.sourceScopeRevision,
+                init3Url
+            ),
+            bootLatest.initMapCacheKey
+        )
         assertArrayEquals(init3Bytes, bootLatest.initMapBytes)
 
         // Reloading a playlist referencing init1.mp4 verifies init1 was evicted when init3 was cached (cap = 2)
@@ -3507,6 +3534,580 @@ class PlayerStreamTapTest {
         assertNotNull(mixedFmp4Seg.initMapCacheKey)
         assertEquals("$baseUrl/init_mixed.mp4", mixedFmp4Seg.initMapUrl)
         assertEquals("MIXED_FMP4_301", String(flattenTappedSegment(mixedFmp4Seg)))
+    }
+
+    @Test
+    fun `Round9 Finding2 blocked delegate open for stale rendition A media and init segments never rebinds to rendition B or emits drops`() {
+        val hub = HlsStreamTapHub()
+        val baseUrl = "https://cdn-r9-f2.example.com/live"
+        val playlistA = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:100
+            #EXT-X-MAP:URI="init.mp4"
+            #EXTINF:2.0,
+            piece.ts
+        """.trimIndent()
+        val playlistB = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:500
+            #EXT-X-MAP:URI="init.mp4"
+            #EXTINF:2.0,
+            piece.ts
+        """.trimIndent()
+
+        val stalePieceEnteredOpen = CountDownLatch(1)
+        val staleInitEnteredOpen = CountDownLatch(1)
+        val staleFailEnteredOpen = CountDownLatch(1)
+        val staleRedirectEnteredOpen = CountDownLatch(1)
+        val releaseStaleOpens = CountDownLatch(1)
+
+        val pieceOpenAttempt = AtomicInteger(0)
+        val initOpenAttempt = AtomicInteger(0)
+
+        val factory = DataSource.Factory {
+            object : DataSource, ResolvedUrlProvider {
+                private var reqUrl: String = ""
+                private var resUrl: String = ""
+                private var data: ByteArray = ByteArray(0)
+                private var pos: Int = 0
+                override val resolvedUrl: String get() = resUrl
+                override fun addTransferListener(transferListener: TransferListener) = Unit
+                override fun getUri(): Uri? = null
+
+                override fun open(dataSpec: DataSpec): Long {
+                    reqUrl = TeeingHlsDataSource.extractDataSpecUrl(dataSpec)
+                    resUrl = reqUrl
+                    pos = 0
+                    when (reqUrl) {
+                        "$baseUrl/a.m3u8" -> data = playlistA.toByteArray()
+                        "$baseUrl/b.m3u8" -> data = playlistB.toByteArray()
+                        "$baseUrl/piece.ts" -> {
+                            when (pieceOpenAttempt.incrementAndGet()) {
+                                1 -> {
+                                    // Stale A piece.ts blocked in delegate.open() while B commits
+                                    stalePieceEnteredOpen.countDown()
+                                    assertTrue(releaseStaleOpens.await(5, TimeUnit.SECONDS))
+                                    data = "STALE_A_100".toByteArray()
+                                }
+                                2 -> {
+                                    // Stale A piece.ts blocked in delegate.open(), then throws IOException after B commits
+                                    staleFailEnteredOpen.countDown()
+                                    assertTrue(releaseStaleOpens.await(5, TimeUnit.SECONDS))
+                                    throw IOException("HTTP 503 on stale A piece.ts")
+                                }
+                                else -> {
+                                    // Real Rendition B piece.ts (seq = 500)
+                                    data = "REAL_B_500".toByteArray()
+                                }
+                            }
+                        }
+                        "$baseUrl/init.mp4" -> {
+                            if (initOpenAttempt.incrementAndGet() == 1) {
+                                // Stale A init.mp4 blocked in delegate.open() while B commits
+                                staleInitEnteredOpen.countDown()
+                                assertTrue(releaseStaleOpens.await(5, TimeUnit.SECONDS))
+                                data = "OLD_INIT_A".toByteArray()
+                            } else {
+                                data = "NEW_INIT_B".toByteArray()
+                            }
+                        }
+                        "https://proxy-r9.example.com/alias_for_a" -> {
+                            // Cross-host redirect where preOpen misses and resolvedUrl matches B's piece.ts
+                            staleRedirectEnteredOpen.countDown()
+                            assertTrue(releaseStaleOpens.await(5, TimeUnit.SECONDS))
+                            resUrl = "$baseUrl/piece.ts"
+                            data = "STALE_REDIRECT_A".toByteArray()
+                        }
+                        else -> throw IOException("404: $reqUrl")
+                    }
+                    return data.size.toLong()
+                }
+
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    val rem = data.size - pos
+                    if (rem <= 0) return C.RESULT_END_OF_INPUT
+                    val n = minOf(length, rem)
+                    System.arraycopy(data, pos, buffer, offset, n)
+                    pos += n
+                    return n
+                }
+
+                override fun close() {
+                    data = ByteArray(0)
+                    pos = 0
+                }
+            }
+        }
+
+        val teeFactory = TeeingHlsDataSource.Factory(factory, hub, sourceGeneration = 1L)
+        val emittedInits = Collections.synchronizedList(ArrayList<Pair<String, ByteArray>>())
+        val emittedSegments = Collections.synchronizedList(ArrayList<HlsTappedSegment>())
+        val drops = Collections.synchronizedList(ArrayList<Pair<String, Long>>())
+
+        // 1. Commit Rendition A (revA) BEFORE attaching listener for init, then attach listener
+        readFully(teeFactory.createDataSource(), buildTestDataSpec("$baseUrl/a.m3u8"))
+        val revA = hub.currentSourceScopeRevision
+
+        // Start stale init.mp4 while unattached (proves preOpen is NOT gated on activeListener != null!)
+        val staleInitThread = Thread {
+            readFully(teeFactory.createDataSource(), buildTestDataSpec("$baseUrl/init.mp4"))
+        }
+        staleInitThread.start()
+        assertTrue(staleInitEnteredOpen.await(3, TimeUnit.SECONDS))
+
+        hub.attachListener(
+            object : HlsStreamTapListener by NoopHlsTapListener {
+                override fun onInitSegment(
+                    sourceGeneration: Long,
+                    cacheKey: String,
+                    url: String,
+                    byteRange: HlsTapByteRange?,
+                    bytes: ByteArray
+                ) {
+                    emittedInits.add(cacheKey to bytes)
+                }
+
+                override fun onMediaSegment(segment: HlsTappedSegment) {
+                    emittedSegments.add(segment)
+                }
+
+                override fun onMediaSegmentDropped(
+                    sourceGeneration: Long,
+                    reason: String,
+                    sourceScopeRevision: Long
+                ) {
+                    drops.add(reason to sourceScopeRevision)
+                }
+            },
+            fallbackSourceGeneration = 1L
+        )
+
+        // Start stale A piece.ts (succeeding), stale A piece.ts (failing IOException), and stale redirect
+        val stalePieceThread = Thread {
+            readFully(teeFactory.createDataSource(), buildTestDataSpec("$baseUrl/piece.ts"))
+        }
+        stalePieceThread.start()
+        assertTrue(stalePieceEnteredOpen.await(3, TimeUnit.SECONDS))
+
+        val staleFailThrew = AtomicBoolean(false)
+        val staleFailThread = Thread {
+            try {
+                teeFactory.createDataSource().open(buildTestDataSpec("$baseUrl/piece.ts"))
+            } catch (_: IOException) {
+                staleFailThrew.set(true)
+            }
+        }
+        staleFailThread.start()
+        assertTrue(staleFailEnteredOpen.await(3, TimeUnit.SECONDS))
+
+        val staleRedirectThread = Thread {
+            readFully(teeFactory.createDataSource(), buildTestDataSpec("https://proxy-r9.example.com/alias_for_a"))
+        }
+        staleRedirectThread.start()
+        assertTrue(staleRedirectEnteredOpen.await(3, TimeUnit.SECONDS))
+
+        // 2. While all 4 Rendition A requests are blocked in delegate.open(), Rendition B commits
+        //    referencing the EXACT SAME init.mp4 and piece.ts (seq = 500)!
+        readFully(teeFactory.createDataSource(), buildTestDataSpec("$baseUrl/b.m3u8"))
+        val revB = hub.currentSourceScopeRevision
+        assertEquals(revA + 1L, revB)
+
+        // 3. Release all blocked Rendition A requests
+        releaseStaleOpens.countDown()
+        staleInitThread.join(3_000L)
+        stalePieceThread.join(3_000L)
+        staleFailThread.join(3_000L)
+        staleRedirectThread.join(3_000L)
+        assertTrue("Stale failing open must still rethrow IOException to delegate caller", staleFailThrew.get())
+
+        assertTrue("Stale Rendition A init.mp4 must NEVER be emitted or cached after B committed", emittedInits.isEmpty())
+        assertNull("Bootstrap initMapBytes must remain null until B's own init.mp4 loads", hub.snapshotBootstrap().initMapBytes)
+        assertTrue("Stale Rendition A piece.ts must NEVER be rebound to B's seq=500 or emitted", emittedSegments.isEmpty())
+        assertTrue("Stale Rendition A open IOException must NEVER emit a drop against B", drops.isEmpty())
+
+        // 4. Direct onMediaSegmentLoaded with matchedAtOpen = null and stale openedScopeRevision = revA
+        //    must ALSO be rejected BEFORE fallback findMediaSegmentLocked can rebind to B!
+        val staleDirectChunk = "STALE_DIRECT".toByteArray()
+        hub.onMediaSegmentLoaded(
+            sourceGeneration = 1L,
+            requestUrl = "$baseUrl/piece.ts",
+            resolvedUrl = "$baseUrl/piece.ts",
+            requestByteRange = null,
+            matchedAtOpen = null,
+            chunks = listOf(staleDirectChunk),
+            chunkLengths = intArrayOf(staleDirectChunk.size),
+            totalBytes = staleDirectChunk.size,
+            openedScopeRevision = revA
+        )
+        assertTrue("onMediaSegmentLoaded with stale openedScopeRevision must not rebind to B", emittedSegments.isEmpty())
+
+        // 5. Real Rendition B init.mp4 and piece.ts (seq = 500) MUST deliver cleanly with B's bytes!
+        readFully(teeFactory.createDataSource(), buildTestDataSpec("$baseUrl/init.mp4"))
+        readFully(teeFactory.createDataSource(), buildTestDataSpec("$baseUrl/piece.ts"))
+
+        assertEquals(1, emittedInits.size)
+        assertEquals("NEW_INIT_B", String(emittedInits.single().second))
+        assertEquals(1, emittedSegments.size)
+        val segB = emittedSegments.single()
+        assertEquals(500L, segB.sequenceNumber)
+        assertEquals(revB, segB.sourceScopeRevision)
+        assertEquals("REAL_B_500", String(flattenTappedSegment(segB)))
+        assertTrue(drops.isEmpty())
+    }
+
+    @Test
+    fun `Round9 Finding6 rendition switch reusing identical init mp4 URL and byteRange never leaks old init bytes in bootstrap snapshot`() {
+        val hub = HlsStreamTapHub()
+        val baseUrl = "https://cdn-r9-f6.example.com/live"
+        val sharedInitUrl = "$baseUrl/init.mp4"
+        val playlistA = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:10
+            #EXT-X-MAP:URI="init.mp4",BYTERANGE="10@0"
+            #EXTINF:2.0,
+            #EXT-X-BYTERANGE:6@10
+            seg_a.m4s
+        """.trimIndent()
+        val playlistB = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:20
+            #EXT-X-MAP:URI="init.mp4",BYTERANGE="10@0"
+            #EXTINF:2.0,
+            #EXT-X-BYTERANGE:6@10
+            seg_b.m4s
+        """.trimIndent()
+        val playlistBRefresh = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:21
+            #EXT-X-MAP:URI="init.mp4",BYTERANGE="10@0"
+            #EXTINF:2.0,
+            #EXT-X-BYTERANGE:6@10
+            seg_b2.m4s
+        """.trimIndent()
+
+        var currentInitPayload = "OLD_INIT_A".toByteArray()
+        var currentPlaylistB = playlistB
+
+        val factory = DataSource.Factory {
+            object : DataSource, ResolvedUrlProvider {
+                private var url: String = ""
+                private var data: ByteArray = ByteArray(0)
+                private var pos: Int = 0
+                override val resolvedUrl: String get() = url
+                override fun addTransferListener(transferListener: TransferListener) = Unit
+                override fun getUri(): Uri? = null
+
+                override fun open(dataSpec: DataSpec): Long {
+                    url = TeeingHlsDataSource.extractDataSpecUrl(dataSpec)
+                    pos = 0
+                    data = when (url) {
+                        "$baseUrl/rendition_a.m3u8" -> playlistA.toByteArray()
+                        "$baseUrl/rendition_b.m3u8" -> currentPlaylistB.toByteArray()
+                        sharedInitUrl -> currentInitPayload
+                        else -> throw IOException("404: $url")
+                    }
+                    return data.size.toLong()
+                }
+
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    val rem = data.size - pos
+                    if (rem <= 0) return C.RESULT_END_OF_INPUT
+                    val n = minOf(length, rem)
+                    System.arraycopy(data, pos, buffer, offset, n)
+                    pos += n
+                    return n
+                }
+
+                override fun close() {
+                    data = ByteArray(0)
+                    pos = 0
+                }
+            }
+        }
+
+        val teeFactory = TeeingHlsDataSource.Factory(factory, hub, sourceGeneration = 1L)
+
+        // 1. Rendition A commits and caches OLD_INIT_A for init.mp4 (0..10)
+        readFully(teeFactory.createDataSource(), buildTestDataSpec("$baseUrl/rendition_a.m3u8"))
+        readFully(teeFactory.createDataSource(), buildTestDataSpec(sharedInitUrl, position = 0L, length = 10L))
+        val bootA = hub.snapshotBootstrap()
+        assertTrue(bootA.sourceScopeKey.endsWith("rendition_a.m3u8"))
+        assertEquals(sharedInitUrl, bootA.initMapUrl)
+        assertEquals(
+            HlsStreamTapHub.buildScopedInitMapCacheKey(
+                bootA.sourceScopeKey,
+                bootA.sourceScopeRevision,
+                "$sharedInitUrl#0:10"
+            ),
+            bootA.initMapCacheKey
+        )
+        assertEquals("OLD_INIT_A", String(bootA.initMapBytes!!))
+
+        // 2. Switch to Rendition B referencing the EXACT SAME init.mp4 URL + byte range
+        //    and re-attach listener BEFORE B's init.mp4 loads!
+        readFully(teeFactory.createDataSource(), buildTestDataSpec("$baseUrl/rendition_b.m3u8"))
+        val receivedInits = ArrayList<Pair<String, ByteArray>>()
+        val bootB = hub.attachListener(
+            object : HlsStreamTapListener by NoopHlsTapListener {
+                override fun onInitSegment(
+                    sourceGeneration: Long,
+                    cacheKey: String,
+                    url: String,
+                    byteRange: HlsTapByteRange?,
+                    bytes: ByteArray
+                ) {
+                    receivedInits.add(cacheKey to bytes)
+                }
+            },
+            fallbackSourceGeneration = 1L
+        )
+        assertTrue(bootB.sourceScopeKey.endsWith("rendition_b.m3u8"))
+        assertTrue(bootB.sourceScopeRevision > bootA.sourceScopeRevision)
+        assertEquals(sharedInitUrl, bootB.initMapUrl)
+        assertNotEquals(
+            "Rendition B's scoped initMapCacheKey MUST be disjoint from Rendition A's",
+            bootA.initMapCacheKey,
+            bootB.initMapCacheKey
+        )
+        assertEquals(
+            HlsStreamTapHub.buildScopedInitMapCacheKey(
+                bootB.sourceScopeKey,
+                bootB.sourceScopeRevision,
+                "$sharedInitUrl#0:10"
+            ),
+            bootB.initMapCacheKey
+        )
+        assertNull(
+            "Bootstrap snapshot for Rendition B MUST NOT leak Rendition A's cached OLD_INIT_A bytes",
+            bootB.initMapBytes
+        )
+
+        // 3. Now B's own init.mp4 (NEW_INIT_B) loads -> onInitSegment and bootstrap expose B's scoped key & NEW_INIT_B
+        currentInitPayload = "NEW_INIT_B".toByteArray()
+        readFully(teeFactory.createDataSource(), buildTestDataSpec(sharedInitUrl, position = 0L, length = 10L))
+        assertEquals(1, receivedInits.size)
+        assertEquals(bootB.initMapCacheKey, receivedInits.single().first)
+        assertEquals("NEW_INIT_B", String(receivedInits.single().second))
+        val bootBAfterInit = hub.snapshotBootstrap()
+        assertEquals(bootB.initMapCacheKey, bootBAfterInit.initMapCacheKey)
+        assertEquals("NEW_INIT_B", String(bootBAfterInit.initMapBytes!!))
+
+        // 4. Same-rendition playlist refresh preserves B's scoped key and keeps LRU cache hit (0 extra HTTP fetch)
+        currentPlaylistB = playlistBRefresh
+        readFully(teeFactory.createDataSource(), buildTestDataSpec("$baseUrl/rendition_b.m3u8"))
+        val bootBRefreshed = hub.snapshotBootstrap()
+        assertEquals(bootB.initMapCacheKey, bootBRefreshed.initMapCacheKey)
+        assertEquals("NEW_INIT_B", String(bootBRefreshed.initMapBytes!!))
+    }
+
+    @Test
+    fun `Round9 Finding7 external audio playlist never blocks delayed muxed video playlist and respects mixed audio groups`() {
+        val baseUrl = "https://cdn-r9-f7.example.com/live"
+        val masterPlaylist = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="ext_a",NAME="DemuxedA",DEFAULT=YES,URI="audio-a.m3u8"
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="mixed",NAME="English",DEFAULT=YES
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="mixed",NAME="Spanish",DEFAULT=NO,URI="audio-es.m3u8"
+            #EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS="avc1.64002a,mp4a.40.2",AUDIO="ext_a"
+            video-a.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=4500000,RESOLUTION=1280x720,CODECS="avc1.4d401f,mp4a.40.2",AUDIO="mixed"
+            video-v.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720,CODECS="avc1.4d401f,mp4a.40.2"
+            muxed-b.m3u8
+        """.trimIndent()
+        val audioAPlaylist = """
+            #EXTM3U
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:10
+            #EXTINF:2.0,
+            aud-a-10.aac
+        """.trimIndent()
+        val audioEsPlaylist = """
+            #EXTM3U
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:10
+            #EXTINF:2.0,
+            aud-es-10.aac
+        """.trimIndent()
+        val muxedBPlaylist = """
+            #EXTM3U
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:200
+            #EXTINF:2.0,
+            seg-b-200.ts
+        """.trimIndent()
+        val videoVPlaylist = """
+            #EXTM3U
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:300
+            #EXTINF:2.0,
+            seg-v-300.ts
+        """.trimIndent()
+
+        val resources = mapOf(
+            "$baseUrl/master.m3u8" to masterPlaylist.toByteArray(),
+            "$baseUrl/audio-a.m3u8" to audioAPlaylist.toByteArray(),
+            "$baseUrl/aud-a-10.aac" to "AUD_A_10".toByteArray(),
+            "$baseUrl/audio-es.m3u8" to audioEsPlaylist.toByteArray(),
+            "$baseUrl/aud-es-10.aac" to "AUD_ES_10".toByteArray(),
+            "$baseUrl/muxed-b.m3u8" to muxedBPlaylist.toByteArray(),
+            "$baseUrl/seg-b-200.ts" to "SEG_B_200".toByteArray(),
+            "$baseUrl/video-v.m3u8" to videoVPlaylist.toByteArray(),
+            "$baseUrl/seg-v-300.ts" to "SEG_V_300".toByteArray()
+        )
+        val factory = DataSource.Factory {
+            object : DataSource, ResolvedUrlProvider {
+                private var url: String = ""
+                private var data: ByteArray = ByteArray(0)
+                private var pos: Int = 0
+                override val resolvedUrl: String get() = url
+                override fun addTransferListener(transferListener: TransferListener) = Unit
+                override fun getUri(): Uri? = null
+                override fun open(dataSpec: DataSpec): Long {
+                    url = TeeingHlsDataSource.extractDataSpecUrl(dataSpec)
+                    data = resources[url] ?: throw IOException("404: $url")
+                    pos = 0
+                    return data.size.toLong()
+                }
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    val rem = data.size - pos
+                    if (rem <= 0) return C.RESULT_END_OF_INPUT
+                    val n = minOf(length, rem)
+                    System.arraycopy(data, pos, buffer, offset, n)
+                    pos += n
+                    return n
+                }
+                override fun close() {
+                    data = ByteArray(0)
+                    pos = 0
+                }
+            }
+        }
+
+        // --- Subcase 1: Exact Codex #7 repro (muxed B opens delayed, audio-a finishes first, then muxed B finishes) ---
+        val hub1 = HlsStreamTapHub()
+        val tee1 = TeeingHlsDataSource.Factory(factory, hub1, sourceGeneration = 1L)
+        readFully(tee1.createDataSource(), buildTestDataSpec("$baseUrl/master.m3u8"))
+        assertFalse(hub1.hasIncompatibleExternalAudio)
+
+        // Open muxed-b.m3u8 first (delayed read)
+        val delayedMuxedB = tee1.createDataSource()
+        delayedMuxedB.open(buildTestDataSpec("$baseUrl/muxed-b.m3u8"))
+        val scratch = ByteArray(64)
+        assertTrue(delayedMuxedB.read(scratch, 0, 8) > 0)
+
+        // Open and finish earlier rendition's audio-a.m3u8 to EOF BEFORE muxed-b finishes
+        readFully(tee1.createDataSource(), buildTestDataSpec("$baseUrl/audio-a.m3u8"))
+
+        // Now finish reading muxed-b.m3u8 to EOF -> MUST commit B's scope AND clear hasIncompatibleExternalAudio!
+        while (delayedMuxedB.read(scratch, 0, scratch.size) != C.RESULT_END_OF_INPUT) {}
+        delayedMuxedB.close()
+
+        assertTrue(
+            "Delayed muxed-b.m3u8 MUST commit its scope after audio-a.m3u8 finished",
+            hub1.currentSourceScopeKey.endsWith("muxed-b.m3u8")
+        )
+        assertFalse(
+            "Pure-muxed muxed-b.m3u8 MUST have hasIncompatibleExternalAudio == false",
+            hub1.hasIncompatibleExternalAudio
+        )
+
+        // Attach listener and verify audio-a.m3u8 + aud-a-10.aac arriving AFTER muxed-b commits still keep false!
+        val emitted1 = ArrayList<HlsTappedSegment>()
+        val formatEvents1 = ArrayList<Boolean>()
+        hub1.attachListener(
+            object : HlsStreamTapListener by NoopHlsTapListener {
+                override fun onPlaylistFormatResolved(
+                    sourceGeneration: Long,
+                    usesFmp4InitMap: Boolean,
+                    hasIncompatibleExternalAudio: Boolean
+                ) {
+                    formatEvents1.add(hasIncompatibleExternalAudio)
+                }
+
+                override fun onMediaSegment(segment: HlsTappedSegment) {
+                    emitted1.add(segment)
+                }
+            },
+            fallbackSourceGeneration = 1L
+        )
+        readFully(tee1.createDataSource(), buildTestDataSpec("$baseUrl/audio-a.m3u8"))
+        readFully(tee1.createDataSource(), buildTestDataSpec("$baseUrl/aud-a-10.aac"))
+        assertFalse(
+            "Stale audio-a.m3u8 / aud-a-10.aac arriving after muxed-b committed MUST NOT flip hasIncompatibleExternalAudio",
+            hub1.hasIncompatibleExternalAudio
+        )
+        assertTrue("No incompatible audio format event should fire for muxed-b", formatEvents1.none { it })
+
+        // B's media segment delivers cleanly!
+        readFully(tee1.createDataSource(), buildTestDataSpec("$baseUrl/seg-b-200.ts"))
+        assertEquals(1, emitted1.size)
+        assertEquals("SEG_B_200", String(flattenTappedSegment(emitted1.single())))
+
+        // --- Subcase 2: Mixed audio group variant V (default muxed English + external audio-es.m3u8) ---
+        val hub2 = HlsStreamTapHub()
+        val tee2 = TeeingHlsDataSource.Factory(factory, hub2, sourceGeneration = 1L)
+        val formatEvents2 = ArrayList<Boolean>()
+        hub2.attachListener(
+            object : HlsStreamTapListener by NoopHlsTapListener {
+                override fun onPlaylistFormatResolved(
+                    sourceGeneration: Long,
+                    usesFmp4InitMap: Boolean,
+                    hasIncompatibleExternalAudio: Boolean
+                ) {
+                    formatEvents2.add(hasIncompatibleExternalAudio)
+                }
+            },
+            fallbackSourceGeneration = 1L
+        )
+        readFully(tee2.createDataSource(), buildTestDataSpec("$baseUrl/master.m3u8"))
+        readFully(tee2.createDataSource(), buildTestDataSpec("$baseUrl/video-v.m3u8"))
+        assertFalse("Mixed-group variant V with default muxed English starts compatible", hub2.hasIncompatibleExternalAudio)
+
+        // Unrelated audio-a.m3u8 MUST NOT poison mixed-group variant V!
+        readFully(tee2.createDataSource(), buildTestDataSpec("$baseUrl/audio-a.m3u8"))
+        assertFalse("Unrelated audio-a.m3u8 must NOT poison variant V", hub2.hasIncompatibleExternalAudio)
+
+        // V's OWN external audio-es.m3u8 loads -> MUST flip hasIncompatibleExternalAudio == true!
+        readFully(tee2.createDataSource(), buildTestDataSpec("$baseUrl/audio-es.m3u8"))
+        assertTrue(
+            "Mixed-group variant V loading its own external audio-es.m3u8 MUST flip hasIncompatibleExternalAudio == true",
+            hub2.hasIncompatibleExternalAudio
+        )
+        assertTrue(formatEvents2.last())
+
+        // Refreshing V stays incompatible because audio-es.m3u8 was observed for V
+        readFully(tee2.createDataSource(), buildTestDataSpec("$baseUrl/video-v.m3u8"))
+        assertTrue(hub2.hasIncompatibleExternalAudio)
+
+        // Switching to pure-muxed B (even with LL-HLS blocking reload params _HLS_msn/_HLS_part!)
+        // matches Master variant B and clears hasIncompatibleExternalAudio back to false!
+        hub2.onPlaylistLoaded(
+            sourceGeneration = 1L,
+            requestUrl = "$baseUrl/muxed-b.m3u8?_HLS_msn=200&_HLS_part=0",
+            resolvedUrl = "$baseUrl/muxed-b.m3u8?_HLS_msn=200&_HLS_part=0",
+            rawText = muxedBPlaylist
+        )
+        assertFalse(hub2.hasIncompatibleExternalAudio)
+        // Late LL-HLS external audio reload from unrelated variant A still cannot poison LL-HLS muxed B
+        hub2.onPlaylistLoaded(
+            sourceGeneration = 1L,
+            requestUrl = "$baseUrl/audio-a.m3u8?_HLS_msn=10&_HLS_part=0",
+            resolvedUrl = "$baseUrl/audio-a.m3u8?_HLS_msn=10&_HLS_part=0",
+            rawText = audioAPlaylist
+        )
+        assertFalse(hub2.hasIncompatibleExternalAudio)
     }
 
     private object NoopFlvTapListener : FlvStreamTapListener {

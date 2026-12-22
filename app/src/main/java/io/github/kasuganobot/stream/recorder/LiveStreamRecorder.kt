@@ -2240,10 +2240,22 @@ class LiveStreamRecorder private constructor(
                         }
 
                         val initMap = fullSeg.initMap
-                        val needsInit = initMap != null && initMap.cacheKey != tracker.writtenInitMapKey
+                        val scopedInitKey = initMap?.let {
+                            val initRev = if (parseTapSourceScopeKey(standaloneScopeKey) != null) {
+                                highestSeenScopeRevision
+                            } else {
+                                0L
+                            }
+                            HlsStreamTapHub.buildScopedInitMapCacheKey(
+                                sourceScopeKey = standaloneScopeKey,
+                                sourceScopeRevision = initRev,
+                                rawCacheKey = it.cacheKey
+                            )
+                        }
+                        val needsInit = initMap != null && scopedInitKey != tracker.writtenInitMapKey
                         val initBytes = if (initMap != null && needsInit) {
                             ensureInitMapCached(
-                                initKey = initMap.cacheKey,
+                                initKey = scopedInitKey,
                                 initUrl = initMap.url,
                                 initRange = initMap.byteRange,
                                 allowNetworkFetch = true
@@ -2262,7 +2274,7 @@ class LiveStreamRecorder private constructor(
 
                         flushStagedSequencesBefore(seq, StagedCommitReason.SEQUENCE_ROLLED_OVER)
                         commitInitMapAndMedia(
-                            initKey = initMap?.cacheKey,
+                            initKey = scopedInitKey,
                             initBytes = initBytes,
                             chunks = downloaded.chunks,
                             chunkLengths = downloaded.chunkLengths,
@@ -2306,10 +2318,22 @@ class LiveStreamRecorder private constructor(
                             }
 
                             val initMap = part.initMap
-                            val needsInit = initMap != null && initMap.cacheKey != tracker.writtenInitMapKey
+                            val scopedInitKey = initMap?.let {
+                                val initRev = if (parseTapSourceScopeKey(standaloneScopeKey) != null) {
+                                    highestSeenScopeRevision
+                                } else {
+                                    0L
+                                }
+                                HlsStreamTapHub.buildScopedInitMapCacheKey(
+                                    sourceScopeKey = standaloneScopeKey,
+                                    sourceScopeRevision = initRev,
+                                    rawCacheKey = it.cacheKey
+                                )
+                            }
+                            val needsInit = initMap != null && scopedInitKey != tracker.writtenInitMapKey
                             if (initMap != null && needsInit) {
                                 val cached = ensureInitMapCached(
-                                    initKey = initMap.cacheKey,
+                                    initKey = scopedInitKey,
                                     initUrl = initMap.url,
                                     initRange = initMap.byteRange,
                                     allowNetworkFetch = true
@@ -2340,7 +2364,7 @@ class LiveStreamRecorder private constructor(
                                     sourceScopeKey = standaloneScopeKey,
                                     durationSec = part.durationSec,
                                     targetDurationSec = mediaPlaylist.targetDurationSec,
-                                    initMapCacheKey = initMap?.cacheKey,
+                                    initMapCacheKey = scopedInitKey,
                                     initMapUrl = initMap?.url,
                                     initMapByteRange = initMap?.byteRange,
                                     chunks = downloaded.chunks,
