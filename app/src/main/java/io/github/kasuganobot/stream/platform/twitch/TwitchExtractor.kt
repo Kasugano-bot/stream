@@ -684,8 +684,16 @@ class TwitchExtractor(
         val nextCursor: String?,
         val committedGeneration: Long?,
         val reachedExplicitEnd: Boolean = false,
+        val paginationMetadataValid: Boolean = true,
         val entryCursorDrifted: Boolean = false
     )
+
+    private sealed interface WalkFallbackCursor {
+        data class Found(val cursor: String, val verifiedPrevLogins: Set<String>?) : WalkFallbackCursor
+        data object ReachedEnd : WalkFallbackCursor
+        data object GenerationDrifted : WalkFallbackCursor
+        data object Unavailable : WalkFallbackCursor
+    }
 
     private suspend fun fetchPaginatedStreams(
         targetPage: Int,
@@ -756,11 +764,66 @@ class TwitchExtractor(
                         if (curPage == 1 && stepResult.committedGeneration != null) {
                             walkGeneration = stepResult.committedGeneration
                         }
-                        val nextCursor = stepResult.nextCursor
-                        if (nextCursor == null ||
-                            stepResult.reachedExplicitEnd ||
-                            (curAfterCursor != null && nextCursor == curAfterCursor)
-                        ) {
+                        // Case 1: Genuine explicit end of feed (`hasNextPage === false` without errors).
+                        if (stepResult.reachedExplicitEnd) {
+                            return emptyList()
+                        }
+
+                        var nextCursor = stepResult.nextCursor
+                        var nextPrevLogins = stepResult.pageLogins
+                        var canAcquireWalkToken = stepResult.committedGeneration != null
+
+                        // Case 2: Intermediate walk page returned invalid/errored pageInfo.hasNextPage.
+                        // Never silently treat the target page as legitimately empty unless a previously
+                        // verified cursor/end marker in the cache already answers `curPage + 1`.
+                        if (!stepResult.paginationMetadataValid) {
+                            val fallback = synchronized(cacheLock) {
+                                val tracker = existingCursorCacheFor(cursorCacheKeySlug)
+                                    ?.takeIf { it.instanceId == walkCacheInstanceId }
+                                if (tracker == null) {
+                                    WalkFallbackCursor.Unavailable
+                                } else if (tracker.currentGeneration() != walkGeneration) {
+                                    if (tracker.lookupCursor(curPage + 1) != CursorLookup.Missing) {
+                                        WalkFallbackCursor.GenerationDrifted
+                                    } else {
+                                        WalkFallbackCursor.Unavailable
+                                    }
+                                } else {
+                                    when (val cachedNext = tracker.lookupCursor(curPage + 1)) {
+                                        is CursorLookup.Found -> WalkFallbackCursor.Found(
+                                            cursor = cachedNext.cursor,
+                                            verifiedPrevLogins = tracker.cachedLoginsOnPage(curPage)
+                                        )
+                                        is CursorLookup.ReachedEnd -> WalkFallbackCursor.ReachedEnd
+                                        is CursorLookup.Missing -> WalkFallbackCursor.Unavailable
+                                    }
+                                }
+                            }
+                            when (fallback) {
+                                is WalkFallbackCursor.ReachedEnd -> return emptyList()
+                                is WalkFallbackCursor.GenerationDrifted -> {
+                                    driftedDuringWalk = true
+                                    break
+                                }
+                                is WalkFallbackCursor.Found -> {
+                                    if (fallback.cursor in visitedWalkCursors) {
+                                        throw IOException("Twitch 分页游标出现循环回指，无法继续加载下一页")
+                                    }
+                                    nextCursor = fallback.cursor
+                                    if (fallback.verifiedPrevLogins != null) {
+                                        nextPrevLogins = fallback.verifiedPrevLogins
+                                    }
+                                    canAcquireWalkToken = true
+                                }
+                                is WalkFallbackCursor.Unavailable -> {
+                                    throw IOException("Twitch 翻页中间页分页元数据无效或报错，无法加载目标页")
+                                }
+                            }
+                        }
+
+                        // Case 3: Valid pagination metadata with no continuation cursor
+                        // (e.g. legitimate `data.game == null` or error-free empty `edges: []`).
+                        if (nextCursor == null) {
                             return emptyList()
                         }
                         if (!visitedWalkCursors.add(nextCursor)) {
@@ -768,7 +831,7 @@ class TwitchExtractor(
                         }
                         curPage++
                         curAfterCursor = nextCursor
-                        curPrevLogins = stepResult.pageLogins
+                        curPrevLogins = nextPrevLogins
                         val (nextToken, preStepDrifted) = synchronized(cacheLock) {
                             val tracker = existingCursorCacheFor(cursorCacheKeySlug)
                             if (tracker == null || tracker.instanceId != walkCacheInstanceId) {
@@ -781,7 +844,7 @@ class TwitchExtractor(
                                     upstreamMembersRevision = BoundedPageCursorCache.INVALID_MEMBERS_REVISION
                                 ) to false
                             } else {
-                                val candidate = if (stepResult.committedGeneration == null) {
+                                val candidate = if (!canAcquireWalkToken) {
                                     PageFetchToken(
                                         cacheInstanceId = walkCacheInstanceId,
                                         generation = walkGeneration,
@@ -849,6 +912,7 @@ class TwitchExtractor(
         nextCursor = null,
         committedGeneration = null,
         reachedExplicitEnd = false,
+        paginationMetadataValid = true,
         entryCursorDrifted = true
     )
 
@@ -885,11 +949,14 @@ class TwitchExtractor(
                 if (hasTokenEntryCursorDrifted(cursorCacheKeySlug, token)) {
                     return driftedPageFetchResult()
                 }
+                val pageInfoErrored = hasGraphQlErrorAt(response.root, response.pageInfoPaths)
                 return StreamPageFetchResult(
                     rooms = emptyList(),
                     pageLogins = emptySet(),
                     nextCursor = null,
-                    committedGeneration = null
+                    committedGeneration = null,
+                    reachedExplicitEnd = false,
+                    paginationMetadataValid = !pageInfoErrored
                 )
             }
             edges = streamsConn.arrayField("edges") ?: run {
@@ -1023,6 +1090,7 @@ class TwitchExtractor(
             nextCursor = nextCursor,
             committedGeneration = committedGen,
             reachedExplicitEnd = reachedExplicitEnd,
+            paginationMetadataValid = paginationMetadataValid,
             entryCursorDrifted = false
         )
     }
@@ -1704,6 +1772,8 @@ class TwitchExtractor(
             )
         }
 
+        fun currentGeneration(): Long = committedGeneration
+
         fun lookupCursor(targetPage: Int): CursorLookup {
             val raw = nextCursorByTargetPage[targetPage] ?: return CursorLookup.Missing
             return if (raw == END_SENTINEL) CursorLookup.ReachedEnd else CursorLookup.Found(raw)
@@ -1754,6 +1824,8 @@ class TwitchExtractor(
         }
 
         fun loginsOnPage(page: Int): Set<String> = membersByPage[page]?.logins.orEmpty()
+
+        fun cachedLoginsOnPage(page: Int): Set<String>? = membersByPage[page]?.logins
 
         private fun membersRevisionOnPage(page: Int): Long =
             membersByPage[page]?.revision ?: NO_MEMBERS_REVISION

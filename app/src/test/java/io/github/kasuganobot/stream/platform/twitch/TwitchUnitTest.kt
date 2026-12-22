@@ -5223,6 +5223,600 @@ class TwitchUnitTest {
             }
         }
 
+    @Test
+    fun coldWalkIntermediateInvalidOrErroredPageInfoFailsRetryablyForPopularAndCategoryWhileControlsSucceed() =
+        runBlocking {
+            fun edgeJson(login: String, cursor: String?): String {
+                val cursorLit = if (cursor != null) "\"$cursor\"" else "null"
+                return """
+                    {
+                      "cursor": $cursorLit,
+                      "node": {
+                        "id": "id_$login",
+                        "title": "Stream $login",
+                        "type": "live",
+                        "viewersCount": 3100,
+                        "previewImageURL": "https://static-cdn.jtvnw.net/$login.jpg",
+                        "broadcaster": { "id": "b_$login", "login": "$login", "displayName": "$login", "profileImageURL": "" },
+                        "game": { "id": "g_valorant", "slug": "valorant", "name": "VALORANT", "displayName": "VALORANT" }
+                      }
+                    }
+                """.trimIndent()
+            }
+
+            fun popularRawPageInfoJson(
+                edgesBody: String,
+                pageInfoJson: String?,
+                errorsJson: String? = null
+            ): String {
+                val pageInfoPart = if (pageInfoJson != null) """"pageInfo":$pageInfoJson,""" else ""
+                val errorsPart = if (errorsJson != null) ""","errors":$errorsJson""" else ""
+                return """{"data":{"streams":{${pageInfoPart}"edges":[$edgesBody]}}$errorsPart}"""
+            }
+
+            fun categoryRawPageInfoJson(
+                slug: String,
+                edgesBody: String,
+                pageInfoJson: String?,
+                errorsJson: String? = null
+            ): String {
+                val pageInfoPart = if (pageInfoJson != null) """"pageInfo":$pageInfoJson,""" else ""
+                val errorsPart = if (errorsJson != null) ""","errors":$errorsJson""" else ""
+                return """{"data":{"game":{"id":"g_$slug","slug":"$slug","name":"$slug","displayName":"$slug","streams":{${pageInfoPart}"edges":[$edgesBody]}}}${errorsPart}}"""
+            }
+
+            fun buildInvalidPageInfoResponse(
+                mode: String,
+                roomId: String,
+                cursor: String,
+                isCategory: Boolean,
+                slug: String = "valorant"
+            ): String {
+                val pageInfoPath = if (isCategory) """["game","streams","pageInfo","hasNextPage"]""" else """["streams","pageInfo","hasNextPage"]"""
+                val pageInfoParentPath = if (isCategory) """["game","streams","pageInfo"]""" else """["streams","pageInfo"]"""
+                val (piJson, errJson) = when (mode) {
+                    "null_with_pageinfo_error" -> """{"hasNextPage":null}""" to """[{"message":"pageInfo unavailable","path":$pageInfoPath}]"""
+                    "bool_false_with_pageinfo_error" -> """{"hasNextPage":false}""" to """[{"message":"pageInfo failed","path":$pageInfoPath}]"""
+                    "bool_true_with_pageinfo_error" -> """{"hasNextPage":true}""" to """[{"message":"pageInfo failed","path":$pageInfoParentPath}]"""
+                    "null_without_error" -> """{"hasNextPage":null}""" to null
+                    "string_false" -> """{"hasNextPage":"false"}""" to null
+                    "string_true" -> """{"hasNextPage":"true"}""" to null
+                    "number_zero" -> """{"hasNextPage":0}""" to null
+                    "empty_page_info" -> """{}""" to null
+                    "omitted_page_info" -> null to null
+                    else -> error("Unknown invalid pageInfo mode: $mode")
+                }
+                return if (isCategory) {
+                    categoryRawPageInfoJson(slug, edgeJson(roomId, cursor), piJson, errJson)
+                } else {
+                    popularRawPageInfoJson(edgeJson(roomId, cursor), piJson, errJson)
+                }
+            }
+
+            val invalidModes = listOf(
+                "null_with_pageinfo_error",
+                "bool_false_with_pageinfo_error",
+                "bool_true_with_pageinfo_error",
+                "null_without_error",
+                "string_false",
+                "string_true",
+                "number_zero",
+                "empty_page_info",
+                "omitted_page_info"
+            )
+
+            val category = LiveCategory(
+                platform = Platform.TWITCH,
+                id = "valorant",
+                parentId = "twitch_top",
+                name = "VALORANT",
+                parentName = "热门品类"
+            )
+
+            // 1) Exact Codex Round 13 #17 P2-5 repro — Popular cold-start direct Page 3 with Page 1 invalid/errored pageInfo
+            for (mode in invalidModes) {
+                var p1Mode = mode
+                val trace = CopyOnWriteArrayList<String>()
+                val client = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val req = chain.request()
+                        val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                        val afterElem = vars["after"]
+                        val afterCursor =
+                            if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                        trace.add(afterCursor ?: "<null>")
+                        when (afterCursor) {
+                            null -> if (p1Mode == "healthy") {
+                                jsonResponse(req, popularRawPageInfoJson(edgeJson("pop_p1", "C1"), """{"hasNextPage":true}"""))
+                            } else {
+                                jsonResponse(req, buildInvalidPageInfoResponse(p1Mode, "pop_p1_bad", "C1_ignored", isCategory = false))
+                            }
+                            "C1" -> jsonResponse(req, popularRawPageInfoJson(edgeJson("pop_p2", "C2"), """{"hasNextPage":true}"""))
+                            "C2" -> jsonResponse(req, popularRawPageInfoJson(edgeJson("pop_p3", "C3"), """{"hasNextPage":true}"""))
+                            else -> error("Unexpected popular cursor in P1 cold-walk test ($mode): $afterCursor")
+                        }
+                    })
+                    .build()
+
+                val extractor = TwitchExtractor(httpClient = client)
+                val failed = extractor.getPopularRooms(3)
+                assertTrue(
+                    "Cold-start popular Page 3 with Page 1 ($mode) must fail with IOException (not emptyList)",
+                    failed.exceptionOrNull() is IOException
+                )
+                assertEquals("Should stop after failed Page 1 ($mode)", listOf("<null>"), trace.toList())
+                assertTrue("supportsPopularPage(2) must remain true after Page 1 ($mode)", extractor.supportsPopularPage(2))
+                assertTrue("supportsPopularPage(3) must remain true after Page 1 ($mode)", extractor.supportsPopularPage(3))
+
+                // Once healthy, retry succeeds cleanly without cache poisoning
+                trace.clear()
+                p1Mode = "healthy"
+                assertEquals(listOf("pop_p3"), extractor.getPopularRooms(3).getOrThrow().map { it.roomId })
+                assertEquals(listOf("<null>", "C1", "C2"), trace.toList())
+            }
+
+            // 2) Exact Codex Round 13 #17 P2-5 repro — Popular cold-start direct Page 3 with Page 1 valid (C1) & Page 2 invalid/errored pageInfo
+            for (mode in invalidModes) {
+                var p2Mode = mode
+                val trace = CopyOnWriteArrayList<String>()
+                val client = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val req = chain.request()
+                        val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                        val afterElem = vars["after"]
+                        val afterCursor =
+                            if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                        trace.add(afterCursor ?: "<null>")
+                        when (afterCursor) {
+                            null -> jsonResponse(req, popularRawPageInfoJson(edgeJson("pop_p1", "C1"), """{"hasNextPage":true}"""))
+                            "C1" -> if (p2Mode == "healthy") {
+                                jsonResponse(req, popularRawPageInfoJson(edgeJson("pop_p2", "C2"), """{"hasNextPage":true}"""))
+                            } else {
+                                jsonResponse(req, buildInvalidPageInfoResponse(p2Mode, "pop_p2_bad", "C2_ignored", isCategory = false))
+                            }
+                            "C2" -> jsonResponse(req, popularRawPageInfoJson(edgeJson("pop_p3", "C3"), """{"hasNextPage":true}"""))
+                            else -> error("Unexpected popular cursor in P2 cold-walk test ($mode): $afterCursor")
+                        }
+                    })
+                    .build()
+
+                val extractor = TwitchExtractor(httpClient = client)
+                val failed = extractor.getPopularRooms(3)
+                assertTrue(
+                    "Cold-start popular Page 3 with Page 2 ($mode) must fail with IOException (not emptyList)",
+                    failed.exceptionOrNull() is IOException
+                )
+                assertEquals("Should walk Page 1 -> C1 and fail on Page 2 ($mode)", listOf("<null>", "C1"), trace.toList())
+                assertTrue("supportsPopularPage(3) must remain true after Page 2 ($mode)", extractor.supportsPopularPage(3))
+
+                // Retry preserves verified C1 (no re-fetch of Page 1) and loads Page 3 cleanly once Page 2 heals
+                trace.clear()
+                p2Mode = "healthy"
+                assertEquals(listOf("pop_p3"), extractor.getPopularRooms(3).getOrThrow().map { it.roomId })
+                assertEquals("Retry must resume directly from verified C1 -> C2", listOf("C1", "C2"), trace.toList())
+            }
+
+            // 3) Exact Codex Round 13 #17 P2-5 repro — Category cold-start direct Page 3 (Page 1 error & Page 2 error)
+            for (mode in invalidModes) {
+                // 3a) Category Page 1 invalid/errored pageInfo
+                run {
+                    var p1Mode = mode
+                    val trace = CopyOnWriteArrayList<String>()
+                    val client = OkHttpClient.Builder()
+                        .addInterceptor(Interceptor { chain ->
+                            val req = chain.request()
+                            val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                            val slug = (vars["slug"] as JsonPrimitive).content
+                            val afterElem = vars["after"]
+                            val afterCursor =
+                                if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                            trace.add(afterCursor ?: "<null>")
+                            when (afterCursor) {
+                                null -> if (p1Mode == "healthy") {
+                                    jsonResponse(req, categoryRawPageInfoJson(slug, edgeJson("cat_p1", "C1"), """{"hasNextPage":true}"""))
+                                } else {
+                                    jsonResponse(req, buildInvalidPageInfoResponse(p1Mode, "cat_p1_bad", "C1_ignored", isCategory = true, slug = slug))
+                                }
+                                "C1" -> jsonResponse(req, categoryRawPageInfoJson(slug, edgeJson("cat_p2", "C2"), """{"hasNextPage":true}"""))
+                                "C2" -> jsonResponse(req, categoryRawPageInfoJson(slug, edgeJson("cat_p3", "C3"), """{"hasNextPage":true}"""))
+                                else -> error("Unexpected category cursor in P1 cold-walk test ($mode): $afterCursor")
+                            }
+                        })
+                        .build()
+
+                    val extractor = TwitchExtractor(httpClient = client)
+                    assertTrue(
+                        "Cold-start category Page 3 with Page 1 ($mode) must fail with IOException",
+                        extractor.getCategoryRooms(category, 3).exceptionOrNull() is IOException
+                    )
+                    assertEquals(listOf("<null>"), trace.toList())
+
+                    trace.clear()
+                    p1Mode = "healthy"
+                    assertEquals(listOf("cat_p3"), extractor.getCategoryRooms(category, 3).getOrThrow().map { it.roomId })
+                    assertEquals(listOf("<null>", "C1", "C2"), trace.toList())
+                }
+
+                // 3b) Category Page 2 invalid/errored pageInfo after valid Page 1 (C1)
+                run {
+                    var p2Mode = mode
+                    val trace = CopyOnWriteArrayList<String>()
+                    val client = OkHttpClient.Builder()
+                        .addInterceptor(Interceptor { chain ->
+                            val req = chain.request()
+                            val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                            val slug = (vars["slug"] as JsonPrimitive).content
+                            val afterElem = vars["after"]
+                            val afterCursor =
+                                if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                            trace.add(afterCursor ?: "<null>")
+                            when (afterCursor) {
+                                null -> jsonResponse(req, categoryRawPageInfoJson(slug, edgeJson("cat_p1", "C1"), """{"hasNextPage":true}"""))
+                                "C1" -> if (p2Mode == "healthy") {
+                                    jsonResponse(req, categoryRawPageInfoJson(slug, edgeJson("cat_p2", "C2"), """{"hasNextPage":true}"""))
+                                } else {
+                                    jsonResponse(req, buildInvalidPageInfoResponse(p2Mode, "cat_p2_bad", "C2_ignored", isCategory = true, slug = slug))
+                                }
+                                "C2" -> jsonResponse(req, categoryRawPageInfoJson(slug, edgeJson("cat_p3", "C3"), """{"hasNextPage":true}"""))
+                                else -> error("Unexpected category cursor in P2 cold-walk test ($mode): $afterCursor")
+                            }
+                        })
+                        .build()
+
+                    val extractor = TwitchExtractor(httpClient = client)
+                    assertTrue(
+                        "Cold-start category Page 3 with Page 2 ($mode) must fail with IOException",
+                        extractor.getCategoryRooms(category, 3).exceptionOrNull() is IOException
+                    )
+                    assertEquals(listOf("<null>", "C1"), trace.toList())
+
+                    trace.clear()
+                    p2Mode = "healthy"
+                    assertEquals(listOf("cat_p3"), extractor.getCategoryRooms(category, 3).getOrThrow().map { it.roomId })
+                    assertEquals(listOf("C1", "C2"), trace.toList())
+                }
+            }
+
+            // 4) Controls:
+            //    4a) Cold-start Page 3 where Page 2 returns genuine boolean hasNextPage=false (no error) -> Result.success(emptyList())
+            //    4b) Cold-start category Page 3 where data.game == null (no error) -> Result.success(emptyList())
+            //    4c) Cold-start Page 3 where Page 2 returns error-free empty edges: [] + hasNextPage: true -> Result.success(emptyList()) without poisoning cache
+            //    4d) Direct targetPage (FirstPage, CachedPage, ColdWalk final targetPage) with displayable rooms + pageInfo error -> Result.success(displayableRooms)
+            run {
+                // 4a) Genuine boolean hasNextPage=false on Page 2 (Popular + Category)
+                val endClient = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val req = chain.request()
+                        val root = json.parseToJsonElement(readBody(req)).jsonObject
+                        val query = (root["query"] as JsonPrimitive).content
+                        val vars = root["variables"]!!.jsonObject
+                        val afterElem = vars["after"]
+                        val afterCursor =
+                            if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                        if (query.contains("CategoryStreams")) {
+                            val slug = (vars["slug"] as JsonPrimitive).content
+                            if (slug == "nonexistent-game") {
+                                jsonResponse(req, """{"data":{"game":null}}""")
+                            } else {
+                                when (afterCursor) {
+                                    null -> jsonResponse(req, categoryRawPageInfoJson(slug, edgeJson("cat_p1", "C1"), """{"hasNextPage":true}"""))
+                                    "C1" -> jsonResponse(req, categoryRawPageInfoJson(slug, edgeJson("cat_p2_last", "C2_end"), """{"hasNextPage":false}"""))
+                                    else -> error("Unexpected cursor in explicit-end category control: $afterCursor")
+                                }
+                            }
+                        } else {
+                            when (afterCursor) {
+                                null -> jsonResponse(req, popularRawPageInfoJson(edgeJson("pop_p1", "C1"), """{"hasNextPage":true}"""))
+                                "C1" -> jsonResponse(req, popularRawPageInfoJson(edgeJson("pop_p2_last", "C2_end"), """{"hasNextPage":false}"""))
+                                else -> error("Unexpected cursor in explicit-end popular control: $afterCursor")
+                            }
+                        }
+                    })
+                    .build()
+
+                val endExtractor = TwitchExtractor(httpClient = endClient)
+                assertEquals(emptyList<String>(), endExtractor.getPopularRooms(3).getOrThrow().map { it.roomId })
+                assertFalse("Genuine boolean hasNextPage=false on Page 2 must mark supportsPopularPage(3) false", endExtractor.supportsPopularPage(3))
+                assertEquals(emptyList<String>(), endExtractor.getCategoryRooms(category, 3).getOrThrow().map { it.roomId })
+
+                // 4b) Legitimate data.game == null (nonexistent category slug) on ColdWalk Page 3 -> Result.success(emptyList())
+                val missingCat = category.copy(id = "nonexistent-game", name = "Nonexistent")
+                assertEquals(emptyList<String>(), endExtractor.getCategoryRooms(missingCat, 3).getOrThrow().map { it.roomId })
+
+                // 4c) Error-free empty edges: [] + hasNextPage: true on intermediate Page 2 -> Result.success(emptyList()) without END_SENTINEL
+                val emptyEdgesClient = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val req = chain.request()
+                        val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                        val afterElem = vars["after"]
+                        val afterCursor =
+                            if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                        when (afterCursor) {
+                            null -> jsonResponse(req, popularRawPageInfoJson(edgeJson("pop_p1", "C1"), """{"hasNextPage":true}"""))
+                            "C1" -> jsonResponse(req, popularRawPageInfoJson(edgesBody = "", pageInfoJson = """{"hasNextPage":true}"""))
+                            else -> error("Unexpected cursor in empty-edges control: $afterCursor")
+                        }
+                    })
+                    .build()
+                val emptyEdgesExtractor = TwitchExtractor(httpClient = emptyEdgesClient)
+                assertEquals(emptyList<String>(), emptyEdgesExtractor.getPopularRooms(3).getOrThrow().map { it.roomId })
+                assertTrue(
+                    "Error-free empty edges with hasNextPage=true must NOT poison supportsPopularPage(3)",
+                    emptyEdgesExtractor.supportsPopularPage(3)
+                )
+
+                // 4d) Direct targetPage controls (FirstPage, ColdWalk final targetPage, CachedPage) with displayable rooms + pageInfo error
+                var directP1Errored = true
+                var directP2Errored = true
+                val directClient = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val req = chain.request()
+                        val root = json.parseToJsonElement(readBody(req)).jsonObject
+                        val query = (root["query"] as JsonPrimitive).content
+                        val vars = root["variables"]!!.jsonObject
+                        val isCat = query.contains("CategoryStreams")
+                        val slug = if (isCat) (vars["slug"] as JsonPrimitive).content else "valorant"
+                        val afterElem = vars["after"]
+                        val afterCursor =
+                            if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                        when (afterCursor) {
+                            null -> if (directP1Errored) {
+                                jsonResponse(req, buildInvalidPageInfoResponse("null_with_pageinfo_error", if (isCat) "cat_d1" else "pop_d1", "C1_bad", isCategory = isCat, slug = slug))
+                            } else {
+                                jsonResponse(
+                                    req,
+                                    if (isCat) categoryRawPageInfoJson(slug, edgeJson("cat_p1", "C1"), """{"hasNextPage":true}""")
+                                    else popularRawPageInfoJson(edgeJson("pop_p1", "C1"), """{"hasNextPage":true}""")
+                                )
+                            }
+                            "C1" -> if (directP2Errored) {
+                                jsonResponse(req, buildInvalidPageInfoResponse("null_with_pageinfo_error", if (isCat) "cat_d2" else "pop_d2", "C2_bad", isCategory = isCat, slug = slug))
+                            } else {
+                                jsonResponse(
+                                    req,
+                                    if (isCat) categoryRawPageInfoJson(slug, edgeJson("cat_p2", "C2"), """{"hasNextPage":true}""")
+                                    else popularRawPageInfoJson(edgeJson("pop_p2", "C2"), """{"hasNextPage":true}""")
+                                )
+                            }
+                            "C2" -> jsonResponse(
+                                req,
+                                if (isCat) categoryRawPageInfoJson(slug, edgeJson("cat_p3", "C3"), """{"hasNextPage":true}""")
+                                else popularRawPageInfoJson(edgeJson("pop_p3", "C3"), """{"hasNextPage":true}""")
+                            )
+                            else -> error("Unexpected cursor in direct targetPage control: $afterCursor")
+                        }
+                    })
+                    .build()
+
+                val directExtractor = TwitchExtractor(httpClient = directClient)
+                // Direct Page 1 (FirstPage) with pageInfo error -> succeeds with displayable room
+                assertEquals(listOf("pop_d1"), directExtractor.getPopularRooms(1).getOrThrow().map { it.roomId })
+                assertEquals(listOf("cat_d1"), directExtractor.getCategoryRooms(category, 1).getOrThrow().map { it.roomId })
+
+                // Cold-walk final targetPage (Page 2) with pageInfo error -> succeeds with displayable room & doesn't poison Page 3
+                directP1Errored = false
+                assertEquals(listOf("pop_d2"), directExtractor.getPopularRooms(2).getOrThrow().map { it.roomId })
+                assertTrue("Final targetPage pageInfo error must NOT poison supportsPopularPage(3)", directExtractor.supportsPopularPage(3))
+                assertEquals(listOf("cat_d2"), directExtractor.getCategoryRooms(category, 2).getOrThrow().map { it.roomId })
+
+                // Populate verified C2, then direct CachedPage Page 2 with pageInfo error -> succeeds AND preserves C2 for Page 3
+                directP2Errored = false
+                assertEquals(listOf("pop_p2"), directExtractor.getPopularRooms(2).getOrThrow().map { it.roomId })
+                assertEquals(listOf("cat_p2"), directExtractor.getCategoryRooms(category, 2).getOrThrow().map { it.roomId })
+                directP2Errored = true
+                assertEquals(listOf("pop_d2"), directExtractor.getPopularRooms(2).getOrThrow().map { it.roomId })
+                assertEquals(listOf("pop_p3"), directExtractor.getPopularRooms(3).getOrThrow().map { it.roomId })
+                assertEquals(listOf("cat_d2"), directExtractor.getCategoryRooms(category, 2).getOrThrow().map { it.roomId })
+                assertEquals(listOf("cat_p3"), directExtractor.getCategoryRooms(category, 3).getOrThrow().map { it.roomId })
+            }
+        }
+
+    @Test
+    fun coldWalkIntermediateInvalidPageInfoUsesConcurrentVerifiedFallbackCursorAndHandlesReachedEnd() =
+        runBlocking {
+            fun edgeJson(login: String, cursor: String): String = """
+                {
+                  "cursor": "$cursor",
+                  "node": {
+                    "id": "id_$login",
+                    "title": "Stream $login",
+                    "type": "live",
+                    "viewersCount": 4200,
+                    "previewImageURL": "https://static-cdn.jtvnw.net/$login.jpg",
+                    "broadcaster": { "id": "b_$login", "login": "$login", "displayName": "$login", "profileImageURL": "" },
+                    "game": { "id": "g_valorant", "slug": "valorant", "name": "VALORANT", "displayName": "VALORANT" }
+                  }
+                }
+            """.trimIndent()
+
+            fun popularJson(edgesBody: String, pageInfoJson: String, errorsJson: String? = null): String {
+                val errorsPart = if (errorsJson != null) ""","errors":$errorsJson""" else ""
+                return """{"data":{"streams":{"pageInfo":$pageInfoJson,"edges":[$edgesBody]}}$errorsPart}"""
+            }
+
+            // 1) Same-generation concurrent verified fallback cursor:
+            //    Page 1 cached (2 -> C1). Walk for Page 3 enters Page 2 (C1) and pauses while a concurrent
+            //    getPopularRooms(2) commits verified 3 -> C2 and members [p2_verified].
+            //    Walk's Page 2 then returns errored pageInfo -> advances via verified C2, dedupes p2_verified, returns [p3_room].
+            run {
+                val walkP2Entered = CountDownLatch(1)
+                val releaseWalkP2 = CountDownLatch(1)
+                val p2Calls = AtomicInteger(0)
+
+                val client = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val req = chain.request()
+                        val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                        val afterElem = vars["after"]
+                        val afterCursor =
+                            if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                        when (afterCursor) {
+                            null -> jsonResponse(req, popularJson(edgeJson("p1_room", "C1"), """{"hasNextPage":true}"""))
+                            "C1" -> {
+                                val callNo = p2Calls.incrementAndGet()
+                                if (callNo == 1) {
+                                    walkP2Entered.countDown()
+                                    assertTrue(releaseWalkP2.await(5, TimeUnit.SECONDS))
+                                    jsonResponse(
+                                        req,
+                                        popularJson(
+                                            edgesBody = edgeJson("p2_partial", "C2_ignored"),
+                                            pageInfoJson = """{"hasNextPage":null}""",
+                                            errorsJson = """[{"message":"pageInfo unavailable","path":["streams","pageInfo","hasNextPage"]}]"""
+                                        )
+                                    )
+                                } else {
+                                    jsonResponse(
+                                        req,
+                                        popularJson(edgeJson("p2_verified", "C2"), """{"hasNextPage":true}""")
+                                    )
+                                }
+                            }
+                            "C2" -> jsonResponse(
+                                req,
+                                popularJson(
+                                    edgesBody = "${edgeJson("p2_verified", "C2_dup")},${edgeJson("p3_room", "C3")}",
+                                    pageInfoJson = """{"hasNextPage":true}"""
+                                )
+                            )
+                            else -> error("Unexpected cursor in fallback Found test: $afterCursor")
+                        }
+                    })
+                    .build()
+
+                val extractor = TwitchExtractor(httpClient = client)
+                assertEquals(listOf("p1_room"), extractor.getPopularRooms(1).getOrThrow().map { it.roomId })
+
+                val walkJob = async(Dispatchers.IO) { extractor.getPopularRooms(3) }
+                assertTrue("Walk Page 2 did not enter network", walkP2Entered.await(5, TimeUnit.SECONDS))
+
+                assertEquals(listOf("p2_verified"), extractor.getPopularRooms(2).getOrThrow().map { it.roomId })
+                releaseWalkP2.countDown()
+
+                assertEquals(
+                    "Walk must advance via concurrent verified fallback cursor C2 and dedupe p2_verified",
+                    listOf("p3_room"),
+                    walkJob.await().getOrThrow().map { it.roomId }
+                )
+            }
+
+            // 2) Same-generation concurrent explicit end (ReachedEnd):
+            //    Concurrent getPopularRooms(2) commits verified hasNextPage=false (3 -> END_SENTINEL) while walk's
+            //    Page 2 is in flight; walk's Page 2 returns errored pageInfo -> sees ReachedEnd and returns emptyList().
+            run {
+                val walkP2Entered = CountDownLatch(1)
+                val releaseWalkP2 = CountDownLatch(1)
+                val p2Calls = AtomicInteger(0)
+
+                val client = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val req = chain.request()
+                        val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                        val afterElem = vars["after"]
+                        val afterCursor =
+                            if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                        when (afterCursor) {
+                            null -> jsonResponse(req, popularJson(edgeJson("p1_room", "C1"), """{"hasNextPage":true}"""))
+                            "C1" -> {
+                                val callNo = p2Calls.incrementAndGet()
+                                if (callNo == 1) {
+                                    walkP2Entered.countDown()
+                                    assertTrue(releaseWalkP2.await(5, TimeUnit.SECONDS))
+                                    jsonResponse(
+                                        req,
+                                        popularJson(
+                                            edgesBody = edgeJson("p2_partial", "C2_ignored"),
+                                            pageInfoJson = """{"hasNextPage":null}""",
+                                            errorsJson = """[{"message":"pageInfo unavailable","path":["streams","pageInfo","hasNextPage"]}]"""
+                                        )
+                                    )
+                                } else {
+                                    jsonResponse(
+                                        req,
+                                        popularJson(edgeJson("p2_end", "C2_end"), """{"hasNextPage":false}""")
+                                    )
+                                }
+                            }
+                            else -> error("Unexpected cursor in fallback ReachedEnd test: $afterCursor")
+                        }
+                    })
+                    .build()
+
+                val extractor = TwitchExtractor(httpClient = client)
+                assertEquals(listOf("p1_room"), extractor.getPopularRooms(1).getOrThrow().map { it.roomId })
+
+                val walkJob = async(Dispatchers.IO) { extractor.getPopularRooms(3) }
+                assertTrue("Walk Page 2 did not enter network", walkP2Entered.await(5, TimeUnit.SECONDS))
+
+                assertEquals(listOf("p2_end"), extractor.getPopularRooms(2).getOrThrow().map { it.roomId })
+                releaseWalkP2.countDown()
+
+                assertEquals(emptyList<String>(), walkJob.await().getOrThrow().map { it.roomId })
+            }
+
+            // 3) Concurrent Page 1 generation refresh while cold-walk Page 1 returns errored pageInfo:
+            //    Walk detects GenerationDrifted and retries cleanly from fresh generation's cursor C1_fresh -> C2_fresh -> [p3_fresh].
+            run {
+                val walkP1Entered = CountDownLatch(1)
+                val releaseWalkP1 = CountDownLatch(1)
+                val p1Calls = AtomicInteger(0)
+
+                val client = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val req = chain.request()
+                        val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                        val afterElem = vars["after"]
+                        val afterCursor =
+                            if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                        when (afterCursor) {
+                            null -> {
+                                val callNo = p1Calls.incrementAndGet()
+                                if (callNo == 1) {
+                                    walkP1Entered.countDown()
+                                    assertTrue(releaseWalkP1.await(5, TimeUnit.SECONDS))
+                                    jsonResponse(
+                                        req,
+                                        popularJson(
+                                            edgesBody = edgeJson("p1_stale_err", "C1_ignored"),
+                                            pageInfoJson = """{"hasNextPage":null}""",
+                                            errorsJson = """[{"message":"pageInfo failed","path":["streams","pageInfo","hasNextPage"]}]"""
+                                        )
+                                    )
+                                } else {
+                                    jsonResponse(
+                                        req,
+                                        popularJson(edgeJson("p1_fresh", "C1_fresh"), """{"hasNextPage":true}""")
+                                    )
+                                }
+                            }
+                            "C1_fresh" -> jsonResponse(
+                                req,
+                                popularJson(edgeJson("p2_fresh", "C2_fresh"), """{"hasNextPage":true}""")
+                            )
+                            "C2_fresh" -> jsonResponse(
+                                req,
+                                popularJson(edgeJson("p3_fresh", "C3_fresh"), """{"hasNextPage":true}""")
+                            )
+                            else -> error("Unexpected cursor in generation drift fallback test: $afterCursor")
+                        }
+                    })
+                    .build()
+
+                val extractor = TwitchExtractor(httpClient = client)
+                val walkJob = async(Dispatchers.IO) { extractor.getPopularRooms(3) }
+                assertTrue("Walk Page 1 did not enter network", walkP1Entered.await(5, TimeUnit.SECONDS))
+
+                assertEquals(listOf("p1_fresh"), extractor.getPopularRooms(1).getOrThrow().map { it.roomId })
+                releaseWalkP1.countDown()
+
+                assertEquals(
+                    "Walk must restart on refreshed generation and fetch Page 3 cleanly",
+                    listOf("p3_fresh"),
+                    walkJob.await().getOrThrow().map { it.roomId }
+                )
+            }
+        }
+
     // -------------------------------------------------------------------------
     // Local HTTP & RFC 6455 WebSocket Test Helpers
     // -------------------------------------------------------------------------
