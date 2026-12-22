@@ -28,8 +28,11 @@ import io.github.kasuganobot.stream.core.platform.LivePlatformExtractor
 import io.github.kasuganobot.stream.core.platform.LivePlatformRegistry
 import io.github.kasuganobot.stream.core.platform.PlatformAuthAnomaly
 import java.io.File
+import java.io.FileNotFoundException
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -1512,7 +1515,8 @@ class DataPersistenceAndBackupTest {
             item = fileFailItem,
             storage = object : UserLibraryRepository.RecordingStorageAccess {
                 override fun deleteContentUri(uriString: String): Int = 0
-                override fun contentUriExists(uriString: String): Boolean = false
+                override fun probeContentUri(uriString: String): UserLibraryRepository.StoragePresence =
+                    UserLibraryRepository.StoragePresence.ABSENT
                 override fun fileExists(file: File): Boolean = true
                 override fun deleteFile(file: File): Boolean = false
             }
@@ -1539,7 +1543,8 @@ class DataPersistenceAndBackupTest {
             item = contentStillExistsItem,
             storage = object : UserLibraryRepository.RecordingStorageAccess {
                 override fun deleteContentUri(uriString: String): Int = 0
-                override fun contentUriExists(uriString: String): Boolean = true
+                override fun probeContentUri(uriString: String): UserLibraryRepository.StoragePresence =
+                    UserLibraryRepository.StoragePresence.EXISTS
             }
         )
         assertTrue(contentFailRes.isFailure)
@@ -1552,7 +1557,8 @@ class DataPersistenceAndBackupTest {
                 override fun deleteContentUri(uriString: String): Int {
                     throw SecurityException("No write permission for MediaStore item")
                 }
-                override fun contentUriExists(uriString: String): Boolean = true
+                override fun probeContentUri(uriString: String): UserLibraryRepository.StoragePresence =
+                    UserLibraryRepository.StoragePresence.EXISTS
             }
         )
         assertTrue(securityFailRes.isFailure)
@@ -1566,7 +1572,8 @@ class DataPersistenceAndBackupTest {
             item = contentStillExistsItem,
             storage = object : UserLibraryRepository.RecordingStorageAccess {
                 override fun deleteContentUri(uriString: String): Int = 0
-                override fun contentUriExists(uriString: String): Boolean = false
+                override fun probeContentUri(uriString: String): UserLibraryRepository.StoragePresence =
+                    UserLibraryRepository.StoragePresence.ABSENT
                 override fun fileExists(file: File): Boolean {
                     fileCheckedForRelativePath = true
                     return true
@@ -1677,5 +1684,419 @@ class DataPersistenceAndBackupTest {
 
         assertFalse(library.setFollow(shortOnlyQuery, follow = false))
         assertTrue(library.followedRooms.value.isEmpty())
+    }
+
+    @Test
+    fun `BackupManager does not roll back prefsRepo when CancellationException fires right after libraryRepo disk commit`() = runBlocking {
+        val prefsFile = File(tempFolder.root, "codex_repro_a1_prefs.preferences_pb")
+        val libFile = File(tempFolder.root, "codex_repro_a1_lib.preferences_pb")
+
+        // 1. Seed initial pre-restore state on disk
+        val seedScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val seedPrefs = AppPreferencesRepository(
+            dataStore = PreferenceDataStoreFactory.create(scope = seedScope) { prefsFile },
+            scope = seedScope
+        )
+        val seedLib = UserLibraryRepository(
+            dataStore = PreferenceDataStoreFactory.create(scope = seedScope) { libFile },
+            scope = seedScope
+        )
+        seedPrefs.awaitLoaded()
+        seedLib.awaitLoaded()
+        seedPrefs.updatePreferences {
+            it.copy(defaultPlatform = Platform.HUYA, dynamicColor = false, githubToken = "keep_tok_a1")
+        }
+        seedLib.toggleFollow(LiveRoom(Platform.BILIBILI, "100", "200", "Old Room", streamerName = "Old"))
+        closeDataStoreScope(seedScope)
+
+        // 2. Wrap library DataStore so updateData commits to disk FIRST and then throws CancellationException!
+        val faultScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val rawPrefsStore = PreferenceDataStoreFactory.create(scope = faultScope) { prefsFile }
+        val rawLibStore = PreferenceDataStoreFactory.create(scope = faultScope) { libFile }
+        val cancelAfterCommitLibStore = object : DataStore<Preferences> {
+            override val data: Flow<Preferences> get() = rawLibStore.data
+            override suspend fun updateData(transform: suspend (t: Preferences) -> Preferences): Preferences {
+                rawLibStore.updateData(transform)
+                throw CancellationException("Simulated caller cancellation right after Phase 2 disk commit")
+            }
+        }
+
+        val prefsRepo = AppPreferencesRepository(dataStore = rawPrefsStore, scope = faultScope)
+        val libRepo = UserLibraryRepository(dataStore = cancelAfterCommitLibStore, scope = faultScope)
+        prefsRepo.awaitLoaded()
+        libRepo.awaitLoaded()
+
+        val manager = BackupManager(prefsRepo, libRepo)
+        val preview = manager.prepareBackupJson(sampleOverwriteBackupJson())
+
+        var caughtCancel = false
+        try {
+            manager.restore(preview, merge = false)
+        } catch (_: CancellationException) {
+            caughtCancel = true
+        }
+        assertTrue("CancellationException must still propagate after committing forward", caughtCancel)
+
+        // In-memory state of BOTH stores must reflect the committed restore (NOT half-committed!)
+        assertEquals(Platform.DOUYU, prefsRepo.preferencesFlow.value.defaultPlatform)
+        assertTrue(prefsRepo.preferencesFlow.value.dynamicColor)
+        assertEquals("keep_tok_a1", prefsRepo.preferencesFlow.value.githubToken)
+        assertEquals(listOf("huya:lpl"), libRepo.followedRooms.value.map { it.uniqueKey })
+        assertNull(
+            "Committed forward restore must clean KEY_PENDING_BACKUP_RESTORE",
+            rawPrefsStore.data.first()[AppPreferencesRepository.KEY_PENDING_BACKUP_RESTORE]
+        )
+        closeDataStoreScope(faultScope)
+
+        // 3. Reopen fresh repositories from disk -> both stores read 100% consistent restored state!
+        val verifyScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val verifyPrefsStore = PreferenceDataStoreFactory.create(scope = verifyScope) { prefsFile }
+            val verifyLibStore = PreferenceDataStoreFactory.create(scope = verifyScope) { libFile }
+            val reopenedPrefs = AppPreferencesRepository(dataStore = verifyPrefsStore, scope = verifyScope)
+            val reopenedLib = UserLibraryRepository(dataStore = verifyLibStore, scope = verifyScope)
+            reopenedPrefs.awaitLoaded()
+            reopenedLib.awaitLoaded()
+
+            assertNull(verifyPrefsStore.data.first()[AppPreferencesRepository.KEY_PENDING_BACKUP_RESTORE])
+            assertEquals(Platform.DOUYU, reopenedPrefs.preferencesFlow.value.defaultPlatform)
+            assertTrue(reopenedPrefs.preferencesFlow.value.dynamicColor)
+            assertEquals("keep_tok_a1", reopenedPrefs.preferencesFlow.value.githubToken)
+            assertEquals(listOf("huya:lpl"), reopenedLib.followedRooms.value.map { it.uniqueKey })
+            assertEquals(listOf("新分组"), reopenedLib.followGroups.value.map { it.name })
+        } finally {
+            closeDataStoreScope(verifyScope)
+        }
+    }
+
+    @Test
+    fun `BackupManager preserves pending journal when library commit and probe both throw IOException then reconciles once readable`() = runBlocking {
+        val prefsFile = File(tempFolder.root, "codex_repro_a2_prefs.preferences_pb")
+        val libFile = File(tempFolder.root, "codex_repro_a2_lib.preferences_pb")
+
+        // 1. Seed initial state
+        val seedScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val seedPrefs = AppPreferencesRepository(
+            dataStore = PreferenceDataStoreFactory.create(scope = seedScope) { prefsFile },
+            scope = seedScope
+        )
+        val seedLib = UserLibraryRepository(
+            dataStore = PreferenceDataStoreFactory.create(scope = seedScope) { libFile },
+            scope = seedScope
+        )
+        seedPrefs.awaitLoaded()
+        seedLib.awaitLoaded()
+        seedPrefs.updatePreferences { it.copy(defaultPlatform = Platform.HUYA, dynamicColor = false) }
+        seedLib.toggleFollow(LiveRoom(Platform.BILIBILI, "100", "200", "Old", streamerName = "Old"))
+        closeDataStoreScope(seedScope)
+
+        // 2. Simulate disk commit succeeding while updateData throws IOException AND immediate reads throw IOException (outcome UNKNOWN!)
+        val faultScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val rawPrefsStore = PreferenceDataStoreFactory.create(scope = faultScope) { prefsFile }
+        val rawLibStore = PreferenceDataStoreFactory.create(scope = faultScope) { libFile }
+        val libUnreadable = AtomicBoolean(false)
+        val flakyLibStore = object : DataStore<Preferences> {
+            override val data: Flow<Preferences>
+                get() = kotlinx.coroutines.flow.flow {
+                    if (libUnreadable.get()) {
+                        throw IOException("Simulated unreadable library DataStore during probe")
+                    }
+                    rawLibStore.data.collect { emit(it) }
+                }
+
+            override suspend fun updateData(transform: suspend (t: Preferences) -> Preferences): Preferences {
+                rawLibStore.updateData(transform)
+                libUnreadable.set(true)
+                throw IOException("Simulated post-write IOException while library storage becomes unreadable")
+            }
+        }
+
+        val prefsRepo = AppPreferencesRepository(dataStore = rawPrefsStore, scope = faultScope)
+        val libRepo = UserLibraryRepository(dataStore = flakyLibStore, scope = faultScope)
+        prefsRepo.awaitLoaded()
+        libRepo.awaitLoaded()
+
+        val manager = BackupManager(prefsRepo, libRepo)
+        val preview = manager.prepareBackupJson(sampleOverwriteBackupJson())
+        val failedResult = manager.restore(preview, merge = false)
+        assertTrue("Restore must fail when Phase 2 throws and probe cannot verify commit", failedResult.isFailure)
+
+        // Journal MUST remain intact on disk because outcome was UNKNOWN!
+        assertNotNull(
+            "KEY_PENDING_BACKUP_RESTORE must NOT be deleted when library probe fails",
+            rawPrefsStore.data.first()[AppPreferencesRepository.KEY_PENDING_BACKUP_RESTORE]
+        )
+
+        // Calling reconcilePendingRestore while library is still unreadable must fail and keep journal intact
+        val reconcileWhileUnreadable = runCatching { manager.reconcilePendingRestore() }
+        assertTrue(reconcileWhileUnreadable.isFailure)
+        assertNotNull(rawPrefsStore.data.first()[AppPreferencesRepository.KEY_PENDING_BACKUP_RESTORE])
+
+        // Once library becomes readable again, reconcilePendingRestore deterministically commits forward & clears journal
+        libUnreadable.set(false)
+        manager.reconcilePendingRestore()
+        assertNull(rawPrefsStore.data.first()[AppPreferencesRepository.KEY_PENDING_BACKUP_RESTORE])
+        assertEquals(Platform.DOUYU, prefsRepo.preferencesFlow.value.defaultPlatform)
+        assertTrue(prefsRepo.preferencesFlow.value.dynamicColor)
+        assertEquals(listOf("huya:lpl"), libRepo.followedRooms.value.map { it.uniqueKey })
+        closeDataStoreScope(faultScope)
+    }
+
+    @Test
+    fun `AppPreferencesRepository reconciles pending restore before normal updatePreferences immediately after restart`() = runBlocking {
+        val prefsFile = File(tempFolder.root, "codex_repro_b_prefs.preferences_pb")
+        val libFile = File(tempFolder.root, "codex_repro_b_lib.preferences_pb")
+
+        // 1. Seed initial pre-restore state
+        val seedScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val seedPrefs = AppPreferencesRepository(
+            dataStore = PreferenceDataStoreFactory.create(scope = seedScope) { prefsFile },
+            scope = seedScope
+        )
+        val seedLib = UserLibraryRepository(
+            dataStore = PreferenceDataStoreFactory.create(scope = seedScope) { libFile },
+            scope = seedScope
+        )
+        seedPrefs.awaitLoaded()
+        seedLib.awaitLoaded()
+        seedPrefs.updatePreferences {
+            it.copy(
+                defaultPlatform = Platform.HUYA,
+                dynamicColor = false,
+                compactFavorites = false,
+                githubToken = "keep_tok_b"
+            )
+        }
+        seedLib.toggleFollow(LiveRoom(Platform.BILIBILI, "100", "200", "Old", streamerName = "Old"))
+        closeDataStoreScope(seedScope)
+
+        // 2. Dual-store restore commits both stores, but Phase 3 journal cleanup fails (leaving KEY_PENDING_BACKUP_RESTORE on disk)
+        val faultScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val rawPrefsStore = PreferenceDataStoreFactory.create(scope = faultScope) { prefsFile }
+        val rawLibStore = PreferenceDataStoreFactory.create(scope = faultScope) { libFile }
+        val failPhase3PrefsStore = FaultInjectingDataStore(rawPrefsStore) { attempt -> attempt == 2 }
+        val faultPrefs = AppPreferencesRepository(dataStore = failPhase3PrefsStore, scope = faultScope)
+        val faultLib = UserLibraryRepository(dataStore = rawLibStore, scope = faultScope)
+        faultPrefs.awaitLoaded()
+        faultLib.awaitLoaded()
+
+        val faultManager = BackupManager(faultPrefs, faultLib)
+        val backupJson = sampleOverwriteBackupJson().replace("\"compactFavorites\": true", "\"compactFavorites\": false")
+        val preview = faultManager.prepareBackupJson(backupJson)
+        assertTrue(faultManager.restore(preview, merge = false).isSuccess)
+        assertNotNull(rawPrefsStore.data.first()[AppPreferencesRepository.KEY_PENDING_BACKUP_RESTORE])
+        assertNotNull(rawLibStore.data.first()[UserLibraryRepository.KEY_LAST_RESTORE_TX])
+        closeDataStoreScope(faultScope)
+
+        // 3. Simulate restart: recreate fresh repos + BackupManager, and IMMEDIATELY call updatePreferences
+        // BEFORE manually invoking reconcilePendingRestore()!
+        val restartScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val restartPrefsStore = PreferenceDataStoreFactory.create(scope = restartScope) { prefsFile }
+        val restartLibStore = PreferenceDataStoreFactory.create(scope = restartScope) { libFile }
+        val restartedPrefs = AppPreferencesRepository(dataStore = restartPrefsStore, scope = restartScope)
+        val restartedLib = UserLibraryRepository(dataStore = restartLibStore, scope = restartScope)
+        // Constructing BackupManager registers prefsRepo.pendingRestoreReconciler automatically
+        BackupManager(restartedPrefs, restartedLib)
+
+        restartedPrefs.updatePreferences { it.copy(compactFavorites = true) }
+
+        // Both restored preferences (DOUYU, dynamicColor=true, new_keyword) AND compactFavorites=true MUST survive!
+        assertNull(restartPrefsStore.data.first()[AppPreferencesRepository.KEY_PENDING_BACKUP_RESTORE])
+        assertEquals(Platform.DOUYU, restartedPrefs.preferencesFlow.value.defaultPlatform)
+        assertTrue(restartedPrefs.preferencesFlow.value.dynamicColor)
+        assertTrue(restartedPrefs.preferencesFlow.value.compactFavorites)
+        assertEquals("keep_tok_b", restartedPrefs.preferencesFlow.value.githubToken)
+        assertEquals(listOf("new_keyword"), restartedPrefs.preferencesFlow.value.danmakuFilters.keywords)
+        closeDataStoreScope(restartScope)
+
+        // 4. Verify persisted on disk after reopening again
+        val verifyScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val verifyPrefs = AppPreferencesRepository(
+                dataStore = PreferenceDataStoreFactory.create(scope = verifyScope) { prefsFile },
+                scope = verifyScope
+            )
+            verifyPrefs.awaitLoaded()
+            assertEquals(Platform.DOUYU, verifyPrefs.preferencesFlow.value.defaultPlatform)
+            assertTrue(verifyPrefs.preferencesFlow.value.dynamicColor)
+            assertTrue(verifyPrefs.preferencesFlow.value.compactFavorites)
+            assertEquals("keep_tok_b", verifyPrefs.preferencesFlow.value.githubToken)
+            assertEquals(listOf("new_keyword"), verifyPrefs.preferencesFlow.value.danmakuFilters.keywords)
+        } finally {
+            closeDataStoreScope(verifyScope)
+        }
+    }
+
+    @Test
+    fun `BackupManager restore preserves followGroup membership when backup contains duplicate short and real room aliases`() = runBlocking {
+        val prefs = createPrefsRepo("dup_alias_group_prefs.preferences_pb")
+        val lib = createLibraryRepo("dup_alias_group_lib.preferences_pb")
+        prefs.awaitLoaded()
+        lib.awaitLoaded()
+
+        val manager = BackupManager(prefs, lib)
+        val duplicateAliasBackup = """
+            {
+              "schemaVersion": 2,
+              "appName": "PureStream",
+              "followedRooms": [
+                {
+                  "platform": "BILIBILI",
+                  "roomId": "200",
+                  "realRoomId": "200",
+                  "title": "Real Room 200",
+                  "streamerName": "Bili Anchor"
+                },
+                {
+                  "platform": "BILIBILI",
+                  "roomId": "100",
+                  "realRoomId": "200",
+                  "title": "Short Alias 100",
+                  "streamerName": "Bili Anchor"
+                }
+              ],
+              "followGroups": [
+                {
+                  "id": "g_alias",
+                  "name": "G",
+                  "roomKeys": ["bilibili:100"]
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val res = manager.importBackupJson(duplicateAliasBackup, merge = false)
+        assertTrue(res.isSuccess)
+        assertEquals(1, lib.followedRooms.value.size)
+        val surviving = lib.followedRooms.value.single()
+        assertEquals("200", surviving.roomId)
+        assertEquals("100", surviving.extraData["short_id"])
+        assertEquals(1, lib.followGroups.value.size)
+        assertEquals("G", lib.followGroups.value.single().name)
+        assertEquals(setOf("bilibili:200"), lib.followGroups.value.single().roomKeys)
+    }
+
+    @Test
+    fun `UserLibraryRepository probeContentUriWith treats null query and null AFD as UNKNOWN and deleteRecording retains entry`() = runBlocking {
+        // 1. Direct verification of real Android probe logic (probeContentUriWith)
+        assertEquals(
+            UserLibraryRepository.StoragePresence.UNKNOWN,
+            UserLibraryRepository.probeContentUriWith(
+                queryHasRow = { null },
+                openReadableAfd = { null }
+            )
+        )
+        assertEquals(
+            UserLibraryRepository.StoragePresence.ABSENT,
+            UserLibraryRepository.probeContentUriWith(
+                queryHasRow = { null },
+                openReadableAfd = { throw FileNotFoundException("Gone") }
+            )
+        )
+        assertEquals(
+            UserLibraryRepository.StoragePresence.ABSENT,
+            UserLibraryRepository.probeContentUriWith(
+                queryHasRow = { throw FileNotFoundException("Deleted") },
+                openReadableAfd = { null }
+            )
+        )
+        assertEquals(
+            UserLibraryRepository.StoragePresence.UNKNOWN,
+            UserLibraryRepository.probeContentUriWith(
+                queryHasRow = { throw SecurityException("Provider denied") },
+                openReadableAfd = { null }
+            )
+        )
+        assertEquals(
+            UserLibraryRepository.StoragePresence.UNKNOWN,
+            UserLibraryRepository.probeContentUriWith(
+                queryHasRow = { null },
+                openReadableAfd = { throw SecurityException("AFD denied") }
+            )
+        )
+        var afdClosed = false
+        assertEquals(
+            UserLibraryRepository.StoragePresence.EXISTS,
+            UserLibraryRepository.probeContentUriWith(
+                queryHasRow = { null },
+                openReadableAfd = { AutoCloseable { afdClosed = true } }
+            )
+        )
+        assertTrue("Non-null AFD must be closed after EXISTS probe", afdClosed)
+        assertEquals(
+            UserLibraryRepository.StoragePresence.EXISTS,
+            UserLibraryRepository.probeContentUriWith(queryHasRow = { true }, openReadableAfd = { null })
+        )
+        assertEquals(
+            UserLibraryRepository.StoragePresence.ABSENT,
+            UserLibraryRepository.probeContentUriWith(queryHasRow = { false }, openReadableAfd = { null })
+        )
+
+        // 2. deleteRecording when deleteContentUri returns 0 and probe returns UNKNOWN -> Result.failure & recording retained on disk
+        val libFile = File(tempFolder.root, "codex_repro_9_unknown_probe.preferences_pb")
+        val localScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val library = UserLibraryRepository(
+            dataStore = PreferenceDataStoreFactory.create(scope = localScope) { libFile },
+            scope = localScope
+        )
+        library.awaitLoaded()
+
+        val mediaStoreItem = RecordedVideoItem(
+            id = "rec-media-unknown",
+            platform = Platform.BILIBILI,
+            roomId = "6",
+            streamerName = "Anchor",
+            title = "MediaProvider Crashed Video",
+            fileName = "video.flv",
+            uriString = "content://media/external/video/media/99",
+            filePath = "Movies/PureStream/video.flv",
+            sizeBytes = 512L,
+            durationSec = 15L,
+            createdAtMs = 99L
+        )
+        library.addRecording(mediaStoreItem)
+
+        val unknownRes = library.deleteRecording(
+            item = mediaStoreItem,
+            storage = object : UserLibraryRepository.RecordingStorageAccess {
+                override fun deleteContentUri(uriString: String): Int = 0
+                override fun probeContentUri(uriString: String): UserLibraryRepository.StoragePresence =
+                    UserLibraryRepository.probeContentUriWith(
+                        queryHasRow = { null },
+                        openReadableAfd = { null }
+                    )
+            }
+        )
+        assertTrue("UNKNOWN probe must fail deletion instead of silently dropping index", unknownRes.isFailure)
+        assertEquals(listOf("rec-media-unknown"), library.recordings.value.map { it.id })
+
+        // Confirm persisted DataStore still retains the recording after reopening
+        closeDataStoreScope(localScope)
+        val reopenScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val reopened = UserLibraryRepository(
+                dataStore = PreferenceDataStoreFactory.create(scope = reopenScope) { libFile },
+                scope = reopenScope
+            )
+            reopened.awaitLoaded()
+            assertEquals(listOf("rec-media-unknown"), reopened.recordings.value.map { it.id })
+
+            // Once FileNotFoundException confirms ABSENT, stale recording is pruned cleanly
+            val absentRes = reopened.deleteRecording(
+                item = mediaStoreItem,
+                storage = object : UserLibraryRepository.RecordingStorageAccess {
+                    override fun deleteContentUri(uriString: String): Int = 0
+                    override fun probeContentUri(uriString: String): UserLibraryRepository.StoragePresence =
+                        UserLibraryRepository.probeContentUriWith(
+                            queryHasRow = { null },
+                            openReadableAfd = { throw FileNotFoundException("Not found") }
+                        )
+                }
+            )
+            assertTrue(absentRes.isSuccess)
+            assertTrue(reopened.recordings.value.isEmpty())
+        } finally {
+            closeDataStoreScope(reopenScope)
+        }
     }
 }

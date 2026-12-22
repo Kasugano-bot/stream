@@ -155,7 +155,10 @@ class LocalCiScriptTest {
             setExecutable(true)
         }
 
-        // Stub gh CLI driven by STUB_GH_RELEASE_STATE env var (missing | exists | auth_error)
+        // Stub gh CLI driven by env vars:
+        // - STUB_GH_RELEASE_STATE (missing | exists | auth_error)
+        // - STUB_GH_FAIL_FIRST_UPLOAD (true | false)
+        // - STUB_GH_TARGET_COMMITISH (optional SHA)
         File(binDir, "gh").apply {
             writeText(
                 """
@@ -170,7 +173,11 @@ class LocalCiScriptTest {
                   fi
                   case "${'$'}state" in
                     exists)
-                      echo '{"tagName":"'"${'$'}3"'","assets":[{"name":"PureStream-'"${'$'}3"'-universal-release.apk"}]}'
+                      tc_part=""
+                      if [[ -n "${'$'}{STUB_GH_TARGET_COMMITISH:-}" ]]; then
+                        tc_part=',"targetCommitish":"'"${'$'}{STUB_GH_TARGET_COMMITISH}"'"'
+                      fi
+                      echo '{"tagName":"'"${'$'}3"'","assets":[{"name":"PureStream-'"${'$'}3"'-universal-release.apk"},{"name":"PureStream-'"${'$'}3"'-universal-release.apk.sha256"}]'"${'$'}tc_part"'}'
                       exit 0
                       ;;
                     missing)
@@ -183,7 +190,41 @@ class LocalCiScriptTest {
                       ;;
                   esac
                 fi
+                if [[ "${'$'}1" == "release" && "${'$'}2" == "download" ]]; then
+                  pattern=""
+                  out_dir="."
+                  shift 3
+                  while [[ ${'$'}# -gt 0 ]]; do
+                    case "${'$'}1" in
+                      --pattern|-p)
+                        pattern="${'$'}2"
+                        shift 2
+                        ;;
+                      --dir|-D)
+                        out_dir="${'$'}2"
+                        shift 2
+                        ;;
+                      -R|--repo)
+                        shift 2
+                        ;;
+                      *)
+                        shift
+                        ;;
+                    esac
+                  done
+                  mkdir -p "${'$'}out_dir"
+                  printf 'OLD_BACKUP_%s\n' "${'$'}pattern" > "${'$'}out_dir/${'$'}pattern"
+                  exit 0
+                fi
                 if [[ "${'$'}1" == "release" && "${'$'}2" == "upload" ]]; then
+                  if [[ "${'$'}{STUB_GH_FAIL_FIRST_UPLOAD:-false}" == "true" ]]; then
+                    marker="${'$'}{STUB_GH_UPLOAD_MARKER:-${ghLog.absolutePath}.upload_failed_once}"
+                    if [[ ! -f "${'$'}marker" ]]; then
+                      touch "${'$'}marker"
+                      echo "Simulated upload failure after clobber!" >&2
+                      exit 1
+                    fi
+                  fi
                   exit 0
                 fi
                 if [[ "${'$'}1" == "release" && "${'$'}2" == "create" ]]; then
@@ -215,7 +256,8 @@ class LocalCiScriptTest {
     private fun runLocalCiRelease(
         env: IsolatedRepoEnv,
         ghReleaseState: String,
-        vararg args: String
+        vararg args: String,
+        extraEnv: Map<String, String> = emptyMap()
     ): CommandResult {
         val currentPath = System.getenv("PATH").orEmpty()
         return runExec(
@@ -226,7 +268,7 @@ class LocalCiScriptTest {
                 "ANDROID_HOME" to env.fakeAndroidSdkDir.absolutePath,
                 "ANDROID_SDK_ROOT" to env.fakeAndroidSdkDir.absolutePath,
                 "STUB_GH_RELEASE_STATE" to ghReleaseState
-            )
+            ) + extraEnv
         )
     }
 
@@ -353,7 +395,172 @@ class LocalCiScriptTest {
         val remoteTag = git(env.repoDir, "ls-remote", "--tags", "origin", "refs/tags/v1.0.0^{}")
         assertTrue("Expected remote tag v1.0.0 on origin:\n$remoteTag", remoteTag.startsWith(env.commitA))
         val ghCalls = env.ghLog.readText()
-        assertTrue("Expected gh release create:\n$ghCalls", ghCalls.contains("release create v1.0.0"))
+        assertTrue("Expected gh release create with --verify-tag:\n$ghCalls", ghCalls.contains("release create v1.0.0") && ghCalls.contains("--verify-tag"))
         assertFalse("Fresh release must NOT use --clobber", ghCalls.contains("--clobber"))
+    }
+
+    @Test
+    fun `release aborts before push or upload when remote tag moves to a different commit during build (TOCTOU)`() {
+        val env = createIsolatedRepo()
+        git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
+        git(env.repoDir, "push", "origin", "v1.0.0")
+
+        // Create a second commit B in a side clone pushed to a side branch so origin has another valid commit SHA
+        val sideClone = tempFolder.newFolder("toctou_side_clone_${System.nanoTime()}")
+        git(sideClone, "clone", env.bareOriginDir.absolutePath, ".")
+        git(sideClone, "config", "user.name", "Other Maintainer")
+        git(sideClone, "config", "user.email", "other@purestream.local")
+        File(sideClone, "other.txt").writeText("concurrent commit B\n")
+        git(sideClone, "add", "other.txt")
+        git(sideClone, "commit", "-m", "Commit B on side clone")
+        val commitB = git(sideClone, "rev-parse", "HEAD")
+        git(sideClone, "push", "origin", "HEAD:refs/heads/side-work")
+
+        // Replace gradlew stub so DURING the Gradle build, origin's v1.0.0 tag moves to commit B!
+        File(env.repoDir, "gradlew").apply {
+            writeText(
+                """
+                #!/usr/bin/env bash
+                set -euo pipefail
+                printf '%s\n' "$*" >> "${env.gradlewLog.absolutePath}"
+                mkdir -p app/build/outputs/apk/release
+                printf '\x50\x4b\x03\x04TEST_APK_PAYLOAD' > app/build/outputs/apk/release/app-release.apk
+                git --git-dir="${env.bareOriginDir.absolutePath}" update-ref refs/tags/v1.0.0 "$commitB"
+                """.trimIndent()
+            )
+            setExecutable(true)
+        }
+        // Keep repo working tree clean after updating gradlew stub
+        git(env.repoDir, "add", "gradlew")
+        git(env.repoDir, "commit", "-m", "Install TOCTOU gradlew stub")
+        val newHead = git(env.repoDir, "rev-parse", "HEAD")
+        git(env.repoDir, "tag", "-f", "-a", "v1.0.0", "-m", "Release v1.0.0", newHead)
+        git(env.repoDir, "push", "-f", "origin", "v1.0.0")
+        git(env.repoDir, "push", "origin", "main")
+
+        val res = runLocalCiRelease(
+            env,
+            ghReleaseState = "exists",
+            "v1.0.0",
+            "--skip-tests",
+            "--allow-debug-sign",
+            "--replace-assets"
+        )
+        assertNotEquals("Expected TOCTOU tag drift during build to abort release", 0, res.exitCode)
+        assertTrue("gradlew should have executed before TOCTOU check caught drift", env.gradlewLog.exists())
+        val ghCalls = if (env.ghLog.exists()) env.ghLog.readText() else ""
+        assertFalse("gh release upload must NOT run after remote tag drifted during build:\n$ghCalls", ghCalls.contains("release upload"))
+        assertFalse("gh release download must NOT run after remote tag drifted during build:\n$ghCalls", ghCalls.contains("release download"))
+    }
+
+    @Test
+    fun `release aborts in preflight when GH_REPO disagrees with GitHub origin and passes -R when aligned`() {
+        val env = createIsolatedRepo()
+        val fakeGitHubUrl = "https://github.com/Kasugano-bot/stream.git"
+        git(env.repoDir, "remote", "set-url", "origin", fakeGitHubUrl)
+        // Route git operations transparently to local bare origin while keeping origin URL as GitHub
+        git(env.repoDir, "config", "url.${env.bareOriginDir.absolutePath}.insteadOf", fakeGitHubUrl)
+
+        // 1. Mismatched GH_REPO -> must abort immediately BEFORE build or gh calls!
+        val mismatchRes = runLocalCiRelease(
+            env,
+            ghReleaseState = "missing",
+            "v1.0.0",
+            "--skip-tests",
+            "--allow-debug-sign",
+            extraEnv = mapOf("GH_REPO" to "other/repo")
+        )
+        assertNotEquals("Expected non-zero exit when GH_REPO mismatches origin", 0, mismatchRes.exitCode)
+        assertTrue(mismatchRes.output.contains("GH_REPO") && mismatchRes.output.contains("Kasugano-bot/stream"))
+        assertFalse("gradlew must NOT run on GH_REPO mismatch", env.gradlewLog.exists())
+        assertFalse("gh must NOT run on GH_REPO mismatch", env.ghLog.exists())
+
+        // 2. Matching GH_REPO (case-insensitive) -> succeeds and pins -R Kasugano-bot/stream on every gh release call
+        val okRes = runLocalCiRelease(
+            env,
+            ghReleaseState = "missing",
+            "v1.0.0",
+            "--skip-tests",
+            "--allow-debug-sign",
+            extraEnv = mapOf("GH_REPO" to "kasugano-bot/stream")
+        )
+        assertEquals("Expected aligned GH_REPO release to succeed:\n${okRes.output}", 0, okRes.exitCode)
+        val ghLines = env.ghLog.readLines().filter { it.isNotBlank() }
+        assertTrue("Expected gh calls to be logged", ghLines.isNotEmpty())
+        assertTrue(
+            "Every gh release call must pass -R Kasugano-bot/stream:\n${ghLines.joinToString("\n")}",
+            ghLines.all { it.contains("-R Kasugano-bot/stream") }
+        )
+        assertTrue(
+            "gh release create must include --verify-tag:\n${ghLines.joinToString("\n")}",
+            ghLines.any { it.contains("release create v1.0.0") && it.contains("--verify-tag") }
+        )
+    }
+
+    @Test
+    fun `release replace-assets backs up existing assets before clobber and auto-restores them when upload fails`() {
+        val env = createIsolatedRepo()
+        git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
+        git(env.repoDir, "push", "origin", "v1.0.0")
+
+        val res = runLocalCiRelease(
+            env,
+            ghReleaseState = "exists",
+            "v1.0.0",
+            "--skip-tests",
+            "--allow-debug-sign",
+            "--replace-assets",
+            extraEnv = mapOf("STUB_GH_FAIL_FIRST_UPLOAD" to "true")
+        )
+        assertNotEquals("Expected release to exit non-zero when clobber upload fails", 0, res.exitCode)
+
+        val ghLines = env.ghLog.readLines().filter { it.isNotBlank() }
+        val apkBackupIdx = ghLines.indexOfFirst {
+            it.contains("release download v1.0.0") && it.contains("PureStream-v1.0.0-universal-release.apk") && !it.contains(".sha256")
+        }
+        val shaBackupIdx = ghLines.indexOfFirst {
+            it.contains("release download v1.0.0") && it.contains("PureStream-v1.0.0-universal-release.apk.sha256")
+        }
+        val failedUploadIdx = ghLines.indexOfFirst {
+            it.contains("release upload v1.0.0") && it.contains("/dist/PureStream-v1.0.0-universal-release.apk")
+        }
+        val recoveryUploadIdx = ghLines.indexOfFirst {
+            it.contains("release upload v1.0.0") && it.contains("/dist/.release-backup/")
+        }
+
+        assertTrue("Expected APK backup download before clobber:\n${ghLines.joinToString("\n")}", apkBackupIdx >= 0)
+        assertTrue("Expected SHA256 backup download before clobber:\n${ghLines.joinToString("\n")}", shaBackupIdx >= 0)
+        assertTrue("Expected initial clobber upload attempt:\n${ghLines.joinToString("\n")}", failedUploadIdx > apkBackupIdx && failedUploadIdx > shaBackupIdx)
+        assertTrue("Expected automatic recovery re-upload with backed-up assets:\n${ghLines.joinToString("\n")}", recoveryUploadIdx > failedUploadIdx)
+        assertTrue(
+            "Recovery upload must restore both APK and SHA256 backup files:\n${ghLines[recoveryUploadIdx]}",
+            ghLines[recoveryUploadIdx].contains("PureStream-v1.0.0-universal-release.apk") &&
+                ghLines[recoveryUploadIdx].contains("PureStream-v1.0.0-universal-release.apk.sha256")
+        )
+        assertTrue("Failure output should print manual recovery command", res.output.contains("gh release upload v1.0.0"))
+        assertTrue("Backup directory should be preserved on upload failure", File(env.repoDir, "dist/.release-backup").exists())
+    }
+
+    @Test
+    fun `release aborts when GitHub Release targetCommitish SHA disagrees with BUILD_COMMIT`() {
+        val env = createIsolatedRepo()
+        git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
+        git(env.repoDir, "push", "origin", "v1.0.0")
+
+        val wrongSha = "0123456789abcdef0123456789abcdef01234567"
+        val res = runLocalCiRelease(
+            env,
+            ghReleaseState = "exists",
+            "v1.0.0",
+            "--skip-tests",
+            "--allow-debug-sign",
+            "--replace-assets",
+            extraEnv = mapOf("STUB_GH_TARGET_COMMITISH" to wrongSha)
+        )
+        assertNotEquals("Expected targetCommitish SHA mismatch to abort release", 0, res.exitCode)
+        assertTrue(res.output.contains("targetCommitish"))
+        assertFalse("gradlew must NOT run when targetCommitish mismatches", env.gradlewLog.exists())
+        val ghCalls = if (env.ghLog.exists()) env.ghLog.readText() else ""
+        assertFalse("gh release upload must NOT run on targetCommitish mismatch", ghCalls.contains("release upload"))
     }
 }

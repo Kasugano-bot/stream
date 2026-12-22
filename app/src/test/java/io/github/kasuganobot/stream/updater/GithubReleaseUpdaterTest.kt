@@ -2,6 +2,7 @@ package io.github.kasuganobot.stream.updater
 
 import android.content.ContextWrapper
 import com.sun.net.httpserver.HttpServer
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.io.PipedInputStream
@@ -12,6 +13,8 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -40,6 +43,26 @@ class GithubReleaseUpdaterTest {
     private class TestCacheContext(private val testCacheDir: File) : ContextWrapper(null) {
         override fun getCacheDir(): File = testCacheDir
         override fun getPackageName(): String = "io.github.kasuganobot.stream"
+    }
+
+    private fun buildMinimalApkZipBytes(
+        includeManifest: Boolean = true,
+        nativeAbis: List<String> = emptyList()
+    ): ByteArray {
+        val baos = ByteArrayOutputStream()
+        ZipOutputStream(baos).use { zos ->
+            if (includeManifest) {
+                zos.putNextEntry(ZipEntry("AndroidManifest.xml"))
+                zos.write(byteArrayOf(0x03, 0x00, 0x08, 0x00))
+                zos.closeEntry()
+            }
+            for (abi in nativeAbis) {
+                zos.putNextEntry(ZipEntry("lib/$abi/libfoo.so"))
+                zos.write(byteArrayOf(0x7F, 0x45, 0x4C, 0x46))
+                zos.closeEntry()
+            }
+        }
+        return baos.toByteArray()
     }
 
     @Test
@@ -228,15 +251,10 @@ class GithubReleaseUpdaterTest {
 
     @Test
     fun `downloadUpdate handles private repo API redirect stripping Authorization across ports and validates APK magic`() = runBlocking {
-        val fakeApkPayload = ByteArray(1024) { idx ->
-            when (idx) {
-                0 -> 0x50
-                1 -> 0x4B
-                2 -> 0x03
-                3 -> 0x04
-                else -> (idx and 0xFF).toByte()
-            }
-        }
+        val fakeApkPayload = buildMinimalApkZipBytes(
+            includeManifest = true,
+            nativeAbis = listOf("arm64-v8a")
+        )
 
         val apiAuthHeader = AtomicReference<String?>()
         val apiAcceptHeader = AtomicReference<String?>()
@@ -277,7 +295,8 @@ class GithubReleaseUpdaterTest {
                     .followSslRedirects(true)
                     .build(),
                 currentVersionName = "1.0.0",
-                apiBaseUrl = "http://127.0.0.1:$apiPort"
+                apiBaseUrl = "http://127.0.0.1:$apiPort",
+                supportedAbisProvider = { listOf("arm64-v8a", "armeabi-v7a") }
             )
 
             val info = io.github.kasuganobot.stream.core.model.ReleaseUpdateInfo(
@@ -782,5 +801,154 @@ class GithubReleaseUpdaterTest {
         currentAbis = listOf("arm64-v8a", "armeabi-v7a")
         val arm64Info = updater.checkForUpdate(owner = "o", repo = "r").getOrThrow()
         assertEquals("PureStream-v2.0.0-arm64-v8a-release.apk", arm64Info.apkAssetName)
+    }
+
+    @Test
+    fun `selectBestApkAsset and scoreApkAsset reject non-standalone split APKs and unrecognized ABI spellings`() {
+        fun asset(id: Long, name: String) = GithubReleaseUpdater.GithubAssetDto(
+            id = id,
+            name = name,
+            size = 10_000_000L,
+            browserDownloadUrl = "https://example.com/$name",
+            url = "https://api.github.com/repos/o/r/releases/assets/$id"
+        )
+
+        val arm64Device = listOf("arm64-v8a", "armeabi-v7a")
+        val x8664Device = listOf("x86_64", "x86")
+
+        // 1. Exact Codex repro: ARM64 device with [split_config.arm64_v8a.apk, PureStream-v2.0.0-universal.apk]
+        // MUST pick universal and NEVER pick split_config.arm64_v8a.apk!
+        val splitArm64 = asset(1, "split_config.arm64_v8a.apk")
+        val universal = asset(2, "PureStream-v2.0.0-universal.apk")
+        assertNull(GithubReleaseUpdater.scoreApkAsset(splitArm64.name, supportedAbis = arm64Device))
+        assertEquals(
+            universal.name,
+            GithubReleaseUpdater.selectBestApkAsset(
+                listOf(splitArm64, universal),
+                supportedAbis = arm64Device
+            )?.name
+        )
+
+        // 2. Reject other split / config / density / bundle-base APK names
+        for (nonStandalone in listOf(
+            "config.arm64_v8a.apk",
+            "split-xxhdpi.apk",
+            "base-arm64_v8a.apk",
+            "base-master.apk",
+            "split-config-arm64_v8a.apk",
+            "feature-chat.apk",
+            "PureStream-v2.0.0-xxhdpi-release.apk"
+        )) {
+            assertNull(
+                "Non-standalone split APK '$nonStandalone' must be rejected",
+                GithubReleaseUpdater.scoreApkAsset(nonStandalone, supportedAbis = arm64Device)
+            )
+        }
+
+        // 3. Unrecognized / non-Android ABI spellings MUST be rejected (NEVER treated as ABI-neutral 85!)
+        for (unknownAbiApk in listOf(
+            "PureStream-loongarch64.apk",
+            "PureStream-armhf.apk",
+            "PureStream-armel.apk",
+            "PureStream-ppc64le.apk",
+            "PureStream-mips64el.apk",
+            "PureStream-s390x.apk",
+            "PureStream-sparc64.apk",
+            "PureStream-aarch32.apk",
+            "PureStream-arm64-v9a.apk",
+            "PureStream-x86_32.apk"
+        )) {
+            assertNull(
+                "Unrecognized ABI APK '$unknownAbiApk' must be rejected instead of scored as ABI-neutral",
+                GithubReleaseUpdater.scoreApkAsset(unknownAbiApk, supportedAbis = arm64Device)
+            )
+            assertNull(
+                "Unrecognized ABI APK '$unknownAbiApk' must be rejected on x86_64 too",
+                GithubReleaseUpdater.scoreApkAsset(unknownAbiApk, supportedAbis = x8664Device)
+            )
+        }
+
+        // 4. Compact known ABI spellings (arm64v8, armv8a, armv7a, x8664) map cleanly to canonical ABIs
+        assertNotNull(GithubReleaseUpdater.scoreApkAsset("PureStream-arm64v8.apk", supportedAbis = arm64Device))
+        assertNull(GithubReleaseUpdater.scoreApkAsset("PureStream-arm64v8.apk", supportedAbis = x8664Device))
+        assertNotNull(GithubReleaseUpdater.scoreApkAsset("PureStream-armv8a.apk", supportedAbis = arm64Device))
+        assertNull(GithubReleaseUpdater.scoreApkAsset("PureStream-armv8a.apk", supportedAbis = x8664Device))
+        assertNotNull(GithubReleaseUpdater.scoreApkAsset("PureStream-armv7a.apk", supportedAbis = listOf("armeabi-v7a")))
+        assertNull(GithubReleaseUpdater.scoreApkAsset("PureStream-armv7a.apk", supportedAbis = x8664Device))
+        assertNotNull(GithubReleaseUpdater.scoreApkAsset("PureStream-x8664.apk", supportedAbis = x8664Device))
+        assertNull(GithubReleaseUpdater.scoreApkAsset("PureStream-x8664.apk", supportedAbis = arm64Device))
+
+        // Normal prerelease names like alpha/beta/rc remain unaffected
+        assertNotNull(GithubReleaseUpdater.scoreApkAsset("PureStream-v2.0.0-alpha.1-release.apk", supportedAbis = arm64Device))
+        assertNotNull(GithubReleaseUpdater.scoreApkAsset("PureStream-v2.0.0-arm64-release.apk", supportedAbis = arm64Device))
+    }
+
+    @Test
+    fun `validateApkArchive and downloadUpdate reject incompatible native lib ABIs and missing AndroidManifest`() = runBlocking {
+        // 1. Real ZIP with AndroidManifest.xml + lib/arm64-v8a/libfoo.so
+        val arm64OnlyApk = tempFolder.newFile("arm64_only.apk").apply {
+            writeBytes(buildMinimalApkZipBytes(includeManifest = true, nativeAbis = listOf("arm64-v8a")))
+        }
+        assertNull(GithubReleaseUpdater.validateApkArchive(arm64OnlyApk, supportedAbis = listOf("arm64-v8a")))
+        val mismatchErr = GithubReleaseUpdater.validateApkArchive(arm64OnlyApk, supportedAbis = listOf("x86_64"))
+        assertNotNull("Expected ABI mismatch error on x86_64-only device", mismatchErr)
+        assertTrue(mismatchErr!!.contains("arm64-v8a"))
+
+        // 2. Real ZIP missing AndroidManifest.xml -> rejected on all devices
+        val noManifestApk = tempFolder.newFile("no_manifest.apk").apply {
+            writeBytes(buildMinimalApkZipBytes(includeManifest = false, nativeAbis = listOf("arm64-v8a")))
+        }
+        val manifestErr = GithubReleaseUpdater.validateApkArchive(noManifestApk, supportedAbis = listOf("arm64-v8a"))
+        assertNotNull(manifestErr)
+        assertTrue(manifestErr!!.contains("AndroidManifest.xml"))
+
+        // 3. Universal / pure-DEX ZIP APKs pass on any device
+        val universalApk = tempFolder.newFile("universal.apk").apply {
+            writeBytes(buildMinimalApkZipBytes(includeManifest = true, nativeAbis = listOf("arm64-v8a", "x86_64")))
+        }
+        val pureDexApk = tempFolder.newFile("pure_dex.apk").apply {
+            writeBytes(buildMinimalApkZipBytes(includeManifest = true, nativeAbis = emptyList()))
+        }
+        assertNull(GithubReleaseUpdater.validateApkArchive(universalApk, supportedAbis = listOf("x86_64")))
+        assertNull(GithubReleaseUpdater.validateApkArchive(pureDexApk, supportedAbis = listOf("x86_64")))
+
+        // 4. End-to-end downloadUpdate rejects mismatched native ABI APK before emitting ReadyToInstall
+        val arm64Bytes = arm64OnlyApk.readBytes()
+        val mismatchClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(arm64Bytes.toResponseBody("application/vnd.android.package-archive".toMediaType()))
+                    .build()
+            }
+            .build()
+        val cacheDir = tempFolder.newFolder("mismatch_zip_cache")
+        val x86Updater = GithubReleaseUpdater(
+            context = TestCacheContext(cacheDir),
+            httpClient = mismatchClient,
+            currentVersionName = "1.0.0",
+            supportedAbisProvider = { listOf("x86_64") }
+        )
+        val info = io.github.kasuganobot.stream.core.model.ReleaseUpdateInfo(
+            currentVersionName = "1.0.0",
+            latestTagName = "v2.0.0",
+            latestVersionName = "2.0.0",
+            hasUpdate = true,
+            releaseTitle = "v2.0.0",
+            releaseNotes = "",
+            publishedAt = "",
+            apkAssetName = "PureStream-v2.0.0-release.apk",
+            apkSizeBytes = arm64Bytes.size.toLong(),
+            browserDownloadUrl = "https://github.com/Kasugano-bot/stream/releases/download/v2.0.0/app.apk",
+            apiAssetUrl = null,
+            htmlReleaseUrl = "https://github.com/Kasugano-bot/stream/releases/tag/v2.0.0"
+        )
+        val dlRes = x86Updater.downloadUpdate(info)
+        assertTrue("downloadUpdate must reject mismatched APK archive", dlRes.isFailure)
+        assertTrue(x86Updater.state.value is UpdateDownloadState.Error)
+        assertFalse(File(cacheDir, "updates/PureStream-v2.0.0-release.apk").exists())
     }
 }

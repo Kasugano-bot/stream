@@ -17,6 +17,7 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import java.util.zip.ZipFile
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -400,6 +401,16 @@ class GithubReleaseUpdater internal constructor(
                         return@withContext Result.failure(IOException(msg))
                     }
 
+                    val archiveError = validateApkArchive(
+                        file = tempFile,
+                        supportedAbis = normalizeSupportedAbis(supportedAbisProvider())
+                    )
+                    if (archiveError != null) {
+                        tempFile.delete()
+                        _state.value = UpdateDownloadState.Error(archiveError, isPrivateOrNotFound = false)
+                        return@withContext Result.failure(IOException(archiveError))
+                    }
+
                     if (targetFile.exists() && !targetFile.delete()) {
                         throw IOException("无法覆盖旧安装包缓存文件: ${targetFile.name}")
                     }
@@ -555,54 +566,92 @@ class GithubReleaseUpdater internal constructor(
             } ?: published.first()
         }
 
-        private data class AbiTokenSpec(
-            val token: String,
-            val canonicalAbi: String?,
-            val isCanonical: Boolean = false,
-            val isUniversal: Boolean = false
-        )
+        private enum class AbiTokenKind {
+            KNOWN,
+            UNIVERSAL,
+            UNKNOWN
+        }
 
-        // Composite & longer tokens MUST precede shorter prefixes (e.g. x86_64 before x86, armeabi-v7a before armeabi).
-        private val ABI_TOKEN_SPECS: List<AbiTokenSpec> = listOf(
-            AbiTokenSpec("arm64-v8a", canonicalAbi = "arm64-v8a", isCanonical = true),
-            AbiTokenSpec("arm64_v8a", canonicalAbi = "arm64-v8a", isCanonical = false),
-            AbiTokenSpec("armeabi-v7a", canonicalAbi = "armeabi-v7a", isCanonical = true),
-            AbiTokenSpec("armeabi_v7a", canonicalAbi = "armeabi-v7a", isCanonical = false),
-            AbiTokenSpec("arm-v7a", canonicalAbi = "armeabi-v7a", isCanonical = false),
-            AbiTokenSpec("arm_v7a", canonicalAbi = "armeabi-v7a", isCanonical = false),
-            AbiTokenSpec("x86_64", canonicalAbi = "x86_64", isCanonical = true),
-            AbiTokenSpec("x86-64", canonicalAbi = "x86_64", isCanonical = false),
-            AbiTokenSpec("riscv-64", canonicalAbi = "riscv64", isCanonical = false),
-            AbiTokenSpec("riscv_64", canonicalAbi = "riscv64", isCanonical = false),
-            AbiTokenSpec("riscv64", canonicalAbi = "riscv64", isCanonical = true),
-            AbiTokenSpec("mips-64", canonicalAbi = "mips64", isCanonical = false),
-            AbiTokenSpec("mips_64", canonicalAbi = "mips64", isCanonical = false),
-            AbiTokenSpec("mips64", canonicalAbi = "mips64", isCanonical = true),
-            AbiTokenSpec("aarch64", canonicalAbi = "arm64-v8a", isCanonical = false),
-            AbiTokenSpec("arm64", canonicalAbi = "arm64-v8a", isCanonical = false),
-            AbiTokenSpec("armv8a", canonicalAbi = "arm64-v8a", isCanonical = false),
-            AbiTokenSpec("armv8", canonicalAbi = "arm64-v8a", isCanonical = false),
-            AbiTokenSpec("armeabi", canonicalAbi = "armeabi", isCanonical = true),
-            AbiTokenSpec("armv7a", canonicalAbi = "armeabi-v7a", isCanonical = false),
-            AbiTokenSpec("armv7", canonicalAbi = "armeabi-v7a", isCanonical = false),
-            AbiTokenSpec("arm32", canonicalAbi = "armeabi-v7a", isCanonical = false),
-            AbiTokenSpec("amd64", canonicalAbi = "x86_64", isCanonical = false),
-            AbiTokenSpec("x64", canonicalAbi = "x86_64", isCanonical = false),
-            AbiTokenSpec("x86", canonicalAbi = "x86", isCanonical = true),
-            AbiTokenSpec("i686", canonicalAbi = "x86", isCanonical = false),
-            AbiTokenSpec("i386", canonicalAbi = "x86", isCanonical = false),
-            AbiTokenSpec("ia32", canonicalAbi = "x86", isCanonical = false),
-            AbiTokenSpec("mips", canonicalAbi = "mips", isCanonical = true),
-            AbiTokenSpec("universal", canonicalAbi = null, isUniversal = true),
-            AbiTokenSpec("fat", canonicalAbi = null, isUniversal = true),
-            AbiTokenSpec("all", canonicalAbi = null, isUniversal = true)
-        )
+        private data class AbiRule(
+            val pattern: String,
+            val kind: AbiTokenKind,
+            val canonicalAbi: String? = null,
+            val isCanonical: Boolean = false
+        ) {
+            val exactRegex: Regex = Regex("^$pattern$")
+        }
 
-        private val ABI_TOKEN_SPEC_BY_TOKEN: Map<String, AbiTokenSpec> =
-            ABI_TOKEN_SPECS.associateBy { it.token }
+        // Order matters: longer/specific compound known tokens first, then compound unknown tokens
+        // sharing those prefixes (so e.g. arm64-v9a or mips64el never degrades to arm64 or mips),
+        // then single-word known tokens, and finally fallback unknown architecture tokens.
+        private val ABI_RULES: List<AbiRule> = listOf(
+            // 1. Canonical & compound known ABIs
+            AbiRule("arm64-v8a", AbiTokenKind.KNOWN, canonicalAbi = "arm64-v8a", isCanonical = true),
+            AbiRule("arm64[-_]?v8a?", AbiTokenKind.KNOWN, canonicalAbi = "arm64-v8a"),
+            AbiRule("arm[-_]?v8a?", AbiTokenKind.KNOWN, canonicalAbi = "arm64-v8a"),
+            AbiRule("armeabi-v7a", AbiTokenKind.KNOWN, canonicalAbi = "armeabi-v7a", isCanonical = true),
+            AbiRule("armeabi[-_]?v7a?", AbiTokenKind.KNOWN, canonicalAbi = "armeabi-v7a"),
+            AbiRule("arm32[-_]?v7a?", AbiTokenKind.KNOWN, canonicalAbi = "armeabi-v7a"),
+            AbiRule("arm[-_]?v7a?", AbiTokenKind.KNOWN, canonicalAbi = "armeabi-v7a"),
+            AbiRule("armv[56][a-z0-9]*", AbiTokenKind.KNOWN, canonicalAbi = "armeabi"),
+            AbiRule("x86_64", AbiTokenKind.KNOWN, canonicalAbi = "x86_64", isCanonical = true),
+            AbiRule("x86[-_]?64", AbiTokenKind.KNOWN, canonicalAbi = "x86_64"),
+            AbiRule("riscv64", AbiTokenKind.KNOWN, canonicalAbi = "riscv64", isCanonical = true),
+            AbiRule("riscv[-_]64", AbiTokenKind.KNOWN, canonicalAbi = "riscv64"),
+            AbiRule("mips64", AbiTokenKind.KNOWN, canonicalAbi = "mips64", isCanonical = true),
+            AbiRule("mips[-_]64", AbiTokenKind.KNOWN, canonicalAbi = "mips64"),
+
+            // 2. Compound unknown / unsupported architecture variants (must precede shorter prefixes)
+            AbiRule("arm64[-_](?:v\\d+[a-z0-9]*|be|le|ilp32)", AbiTokenKind.UNKNOWN),
+            AbiRule("armeabi[-_]v\\d+[a-z0-9]*", AbiTokenKind.UNKNOWN),
+            AbiRule("arm[-_]v\\d+[a-z0-9]*", AbiTokenKind.UNKNOWN),
+            AbiRule("x86[-_](?:32|64[a-z0-9]+|pae)", AbiTokenKind.UNKNOWN),
+            AbiRule("mips64[-_]?(?:el|le)", AbiTokenKind.UNKNOWN),
+            AbiRule("mips[-_]?(?:el|le)", AbiTokenKind.UNKNOWN),
+            AbiRule("riscv[-_]?32", AbiTokenKind.UNKNOWN),
+            AbiRule("aarch64[-_]?be", AbiTokenKind.UNKNOWN),
+
+            // 3. Single-word known ABIs & universal markers
+            AbiRule("aarch64", AbiTokenKind.KNOWN, canonicalAbi = "arm64-v8a"),
+            AbiRule("arm64", AbiTokenKind.KNOWN, canonicalAbi = "arm64-v8a"),
+            AbiRule("arm32", AbiTokenKind.KNOWN, canonicalAbi = "armeabi-v7a"),
+            AbiRule("armeabi", AbiTokenKind.KNOWN, canonicalAbi = "armeabi", isCanonical = true),
+            AbiRule("amd64", AbiTokenKind.KNOWN, canonicalAbi = "x86_64"),
+            AbiRule("x64", AbiTokenKind.KNOWN, canonicalAbi = "x86_64"),
+            AbiRule("x86", AbiTokenKind.KNOWN, canonicalAbi = "x86", isCanonical = true),
+            AbiRule("i[3-6]86", AbiTokenKind.KNOWN, canonicalAbi = "x86"),
+            AbiRule("ia32", AbiTokenKind.KNOWN, canonicalAbi = "x86"),
+            AbiRule("mips", AbiTokenKind.KNOWN, canonicalAbi = "mips", isCanonical = true),
+            AbiRule("universal", AbiTokenKind.UNIVERSAL),
+            AbiRule("fat", AbiTokenKind.UNIVERSAL),
+            AbiRule("all", AbiTokenKind.UNIVERSAL),
+
+            // 4. Unrecognized / non-Android architecture tokens (must NEVER be scored as ABI-neutral)
+            AbiRule("loongarch[a-z0-9]*", AbiTokenKind.UNKNOWN),
+            AbiRule("ppc64le|ppc64be|ppc64|ppc32|ppc|powerpc[a-z0-9]*", AbiTokenKind.UNKNOWN),
+            AbiRule("s390x|s390|sparc64|sparcv9|sparc|ia64", AbiTokenKind.UNKNOWN),
+            AbiRule("armhf|armel|armeb|armbe|armle|aarch32", AbiTokenKind.UNKNOWN),
+            AbiRule("armv\\d+[a-z0-9]*", AbiTokenKind.UNKNOWN),
+            AbiRule("arm64[a-z0-9]+|armeabi[a-z0-9]+|arm32[a-z0-9]+", AbiTokenKind.UNKNOWN),
+            AbiRule("x86[a-z0-9]+", AbiTokenKind.UNKNOWN),
+            AbiRule("riscv[a-z0-9]+|mips[a-z0-9]+", AbiTokenKind.UNKNOWN),
+            AbiRule("i\\d86", AbiTokenKind.UNKNOWN)
+        )
 
         private val ABI_TOKEN_REGEX = Regex(
-            "(?<![a-z0-9])(${ABI_TOKEN_SPECS.joinToString("|") { Regex.escape(it.token) }})(?![a-z0-9])"
+            "(?<![a-z0-9])(?:${ABI_RULES.joinToString("|") { it.pattern }})(?![a-z0-9])"
+        )
+
+        private val NON_STANDALONE_SPLIT_APK_REGEX = Regex(
+            listOf(
+                "(^|[-_.])split[-_]?config($|[-_.])",
+                "^split[._-]",
+                "^config[._-]",
+                "(?<![a-z0-9])config\\.(arm|x86|mips|riscv|ldpi|mdpi|hdpi|xhdpi|xxhdpi|xxxhdpi|tvdpi|[a-z]{2}(?:_[a-z]{2})?)(?![a-z0-9])",
+                "(^|[-_.])feature[-_.]",
+                "(^|[-_.])(ldpi|mdpi|hdpi|xhdpi|xxhdpi|xxxhdpi|tvdpi)($|[-_.])",
+                "^base[-_.](master|arm[a-z0-9_-]*|x86[a-z0-9_-]*|mips[a-z0-9_-]*|riscv[a-z0-9_-]*|[a-z]{2}(?:[-_][a-z0-9]{2,4})?)$"
+            ).joinToString("|")
         )
 
         private val RELEASE_TOKEN_REGEX = Regex("(?<![a-z0-9])release(?![a-z0-9])")
@@ -614,11 +663,18 @@ class GithubReleaseUpdater internal constructor(
             return normalizeSupportedAbis(abis.asList())
         }
 
+        private fun classifyAbiToken(token: String): AbiRule? =
+            ABI_RULES.firstOrNull { it.exactRegex.matches(token) }
+
         private fun normalizeAbiName(raw: String): String? {
             val cleaned = raw.trim().lowercase(Locale.ROOT)
             if (cleaned.isEmpty()) return null
-            val matched = ABI_TOKEN_SPEC_BY_TOKEN[cleaned]?.canonicalAbi
-            return matched ?: cleaned
+            val matched = classifyAbiToken(cleaned)
+            return if (matched?.kind == AbiTokenKind.KNOWN && matched.canonicalAbi != null) {
+                matched.canonicalAbi
+            } else {
+                cleaned
+            }
         }
 
         private fun normalizeSupportedAbis(abis: List<String>): List<String> {
@@ -649,16 +705,22 @@ class GithubReleaseUpdater internal constructor(
             val base = fileName.trim().lowercase(Locale.ROOT).removeSuffix(".apk")
             if (base.isEmpty()) return null
 
+            // Reject Android App Bundle configuration / feature / density / language split APKs
+            // that cannot be installed standalone via ACTION_VIEW package installer.
+            if (NON_STANDALONE_SPLIT_APK_REGEX.containsMatchIn(base)) return null
+
             val advertisedAbis = LinkedHashMap<String, Boolean>()
             var hasUniversalToken = false
             for (match in ABI_TOKEN_REGEX.findAll(base)) {
-                val spec = ABI_TOKEN_SPEC_BY_TOKEN[match.groupValues[1]] ?: continue
-                if (spec.isUniversal) {
-                    hasUniversalToken = true
-                } else {
-                    val canonical = spec.canonicalAbi ?: continue
-                    val prevCanonical = advertisedAbis[canonical] ?: false
-                    advertisedAbis[canonical] = prevCanonical || spec.isCanonical
+                val rule = classifyAbiToken(match.value) ?: continue
+                when (rule.kind) {
+                    AbiTokenKind.UNKNOWN -> return null
+                    AbiTokenKind.UNIVERSAL -> hasUniversalToken = true
+                    AbiTokenKind.KNOWN -> {
+                        val canonical = rule.canonicalAbi ?: continue
+                        val prevCanonical = advertisedAbis[canonical] ?: false
+                        advertisedAbis[canonical] = prevCanonical || rule.isCanonical
+                    }
                 }
             }
 
@@ -686,6 +748,52 @@ class GithubReleaseUpdater internal constructor(
                 else -> 0
             }
             return abiScore + buildVariantBonus
+        }
+
+        /**
+         * Validates that a downloaded APK is a readable ZIP archive containing `AndroidManifest.xml`
+         * and, when native `.so` libraries under `lib/<abi>/` are present, at least one packaged ABI is
+         * supported by the target device. Returns `null` when valid, or an explanatory error message.
+         */
+        internal fun validateApkArchive(
+            file: File,
+            supportedAbis: List<String> = deviceSupportedAbis()
+        ): String? {
+            if (!isValidApkFile(file)) {
+                return "下载文件校验失败：文件为空或不是有效的 APK 安装包（ZIP Magic 校验未通过）"
+            }
+            val normalizedDeviceAbis = normalizeSupportedAbis(supportedAbis)
+            return try {
+                ZipFile(file).use { zip ->
+                    if (zip.getEntry("AndroidManifest.xml") == null) {
+                        return "下载文件校验失败：安装包缺少 AndroidManifest.xml，无法独立安装"
+                    }
+                    val packagedAbis = LinkedHashSet<String>()
+                    val entries = zip.entries()
+                    while (entries.hasMoreElements()) {
+                        val entry = entries.nextElement()
+                        if (entry.isDirectory) continue
+                        val name = entry.name
+                        if (name.startsWith("lib/") && name.endsWith(".so", ignoreCase = true)) {
+                            val rest = name.removePrefix("lib/")
+                            val slashIdx = rest.indexOf('/')
+                            if (slashIdx > 0 && slashIdx == rest.lastIndexOf('/')) {
+                                val abiDir = rest.substring(0, slashIdx)
+                                normalizeAbiName(abiDir)?.let { packagedAbis.add(it) }
+                            }
+                        }
+                    }
+                    if (packagedAbis.isNotEmpty() &&
+                        normalizedDeviceAbis.isNotEmpty() &&
+                        packagedAbis.none { it in normalizedDeviceAbis }
+                    ) {
+                        return "下载文件校验失败：安装包原生库架构（${packagedAbis.joinToString(", ")}）与当前设备（${normalizedDeviceAbis.joinToString(", ")}）不兼容"
+                    }
+                    null
+                }
+            } catch (_: Exception) {
+                "下载文件校验失败：APK 压缩包结构损坏，无法安装"
+            }
         }
 
         internal fun toReleaseUpdateInfo(

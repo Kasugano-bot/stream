@@ -14,6 +14,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
@@ -44,6 +45,10 @@ class BackupManager(
     private val libraryRepo: UserLibraryRepository
 ) {
     private val restoreMutex = Mutex()
+
+    init {
+        prefsRepo.pendingRestoreReconciler = { reconcilePendingRestore() }
+    }
 
     /**
      * Exports preferences, followed rooms, favorite categories, watch history, and search history
@@ -130,9 +135,12 @@ class BackupManager(
         prefsRepo.withRestoreLock { prefsTx ->
             val prefsSnapshot = prefsTx.readCurrentSnapshot()
             val pending = prefsTx.decodePendingRestore(prefsSnapshot) ?: return@withRestoreLock
-            val lastLibraryTxId = libraryRepo.withRestoreLock { libTx ->
-                libTx.readLastRestoreTxId()
+            val libSnapshot = libraryRepo.withRestoreLock { libTx ->
+                libTx.readPersistedRestoreSnapshotResult().getOrThrow().also { snapshot ->
+                    libTx.applySnapshot(snapshot)
+                }
             }
+            val lastLibraryTxId = libSnapshot[UserLibraryRepository.KEY_LAST_RESTORE_TX]
             if (lastLibraryTxId == pending.txId) {
                 val committedPrefs = prefsTx.decodeRawPreferences(prefsSnapshot)
                 prefsTx.publishCommittedRestore(pending.txId, committedPrefs)
@@ -220,13 +228,46 @@ class BackupManager(
                                 libTx.commitRestore(preparedLib, txId = txId)
                             } catch (t: Throwable) {
                                 withContext(NonCancellable) {
-                                    runCatching {
-                                        prefsTx.rollbackPreparedRestore(txId, previousPrefs)
-                                    }.exceptionOrNull()?.let { rollbackErr ->
-                                        t.addSuppressed(rollbackErr)
+                                    // Authoritatively probe whether libraryRepo actually persisted txId
+                                    // before deciding to commit-forward, roll back, or leave journal intact.
+                                    val probeResult = libTx.readPersistedRestoreSnapshotResult()
+                                    if (probeResult.isSuccess) {
+                                        val persistedSnapshot = probeResult.getOrThrow()
+                                        val persistedTxId =
+                                            persistedSnapshot[UserLibraryRepository.KEY_LAST_RESTORE_TX]
+                                        if (persistedTxId == txId) {
+                                            // Phase 2 ALREADY COMMITTED on disk! Never roll back prefsRepo.
+                                            libTx.applySnapshot(persistedSnapshot)
+                                            prefsTx.publishCommittedRestore(txId, nextPrefs)
+                                            if (t is CancellationException) {
+                                                runCatching {
+                                                    prefsTx.clearPendingJournal(txId)
+                                                }.exceptionOrNull()?.let { cleanupErr ->
+                                                    t.addSuppressed(cleanupErr)
+                                                }
+                                                throw t
+                                            }
+                                            preparedLib.restoredCount
+                                        } else {
+                                            // Phase 2 definitely did NOT commit -> safe to roll back prefsRepo.
+                                            runCatching {
+                                                prefsTx.rollbackPreparedRestore(txId, previousPrefs)
+                                            }.exceptionOrNull()?.let { rollbackErr ->
+                                                t.addSuppressed(rollbackErr)
+                                            }
+                                            throw t
+                                        }
+                                    } else {
+                                        // Outcome UNKNOWN because libraryRepo could not be read:
+                                        // preserve KEY_PENDING_BACKUP_RESTORE on disk for deterministic reconciliation.
+                                        probeResult.exceptionOrNull()?.let { probeErr ->
+                                            if (probeErr !== t) {
+                                                t.addSuppressed(probeErr)
+                                            }
+                                        }
+                                        throw t
                                     }
                                 }
-                                throw t
                             }
 
                             // Both stores are durably committed; publish nextPrefs in memory immediately.

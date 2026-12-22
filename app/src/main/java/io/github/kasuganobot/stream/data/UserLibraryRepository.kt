@@ -398,9 +398,15 @@ class UserLibraryRepository(
         }
     }
 
+    internal enum class StoragePresence {
+        EXISTS,
+        ABSENT,
+        UNKNOWN
+    }
+
     internal interface RecordingStorageAccess {
         fun deleteContentUri(uriString: String): Int
-        fun contentUriExists(uriString: String): Boolean
+        fun probeContentUri(uriString: String): StoragePresence
         fun fileExists(file: File): Boolean = file.exists()
         fun deleteFile(file: File): Boolean = file.delete()
     }
@@ -414,8 +420,8 @@ class UserLibraryRepository(
                 return requireResolver().delete(uriString.toUri(), null, null)
             }
 
-            override fun contentUriExists(uriString: String): Boolean {
-                return probeContentUriExists(requireResolver(), uriString.toUri())
+            override fun probeContentUri(uriString: String): StoragePresence {
+                return Companion.probeContentUri(requireResolver(), uriString.toUri())
             }
         }
         return deleteRecording(item, storage)
@@ -432,8 +438,14 @@ class UserLibraryRepository(
 
             if (isContentUri) {
                 val deleted = storage.deleteContentUri(rawUri)
-                if (deleted <= 0 && storage.contentUriExists(rawUri)) {
-                    throw IOException("无法删除录像文件，请检查系统存储权限")
+                if (deleted <= 0) {
+                    when (storage.probeContentUri(rawUri)) {
+                        StoragePresence.ABSENT -> Unit
+                        StoragePresence.EXISTS ->
+                            throw IOException("无法删除录像文件，请检查系统存储权限")
+                        StoragePresence.UNKNOWN ->
+                            throw IOException("无法确认系统相册中的录像状态，已保留记录，请稍后重试")
+                    }
                 }
             }
 
@@ -487,10 +499,29 @@ class UserLibraryRepository(
         val restoredCount: Int
     )
 
+    internal suspend fun readPersistedRestoreTxIdResult(): Result<String?> =
+        runCatchingCancellable { dataStore.data.first()[KEY_LAST_RESTORE_TX] }
+
+    internal suspend fun reloadFromDisk(): Result<Unit> =
+        runCatchingCancellable {
+            val snapshot = dataStore.data.first()
+            applyPreferencesSnapshot(snapshot)
+        }
+
     internal inner class RestoreTransaction {
         suspend fun readCurrentSnapshot(): Preferences = dataStore.data.first()
 
         suspend fun readLastRestoreTxId(): String? = dataStore.data.first()[KEY_LAST_RESTORE_TX]
+
+        suspend fun readPersistedRestoreSnapshotResult(): Result<Preferences> =
+            runCatchingCancellable { dataStore.data.first() }
+
+        suspend fun readPersistedRestoreTxIdResult(): Result<String?> =
+            readPersistedRestoreSnapshotResult().map { it[KEY_LAST_RESTORE_TX] }
+
+        fun applySnapshot(snapshot: Preferences) {
+            applyPreferencesSnapshot(snapshot)
+        }
 
         fun prepareRestore(
             currentPrefs: Preferences,
@@ -514,9 +545,10 @@ class UserLibraryRepository(
                 emptyList()
             }
 
+            val rawFollowed = (followed.orEmpty() + baseFollowed).map { it.copy(isFollowed = true) }
             val nextFollowed = sortFollowedRooms(
                 deduplicateRooms(
-                    (followed.orEmpty() + baseFollowed).map { it.copy(isFollowed = true) },
+                    rawFollowed,
                     keepPins = merge
                 )
             )
@@ -526,7 +558,13 @@ class UserLibraryRepository(
             } else {
                 emptyList()
             }
-            val nextGroups = FollowGroups.restore(groups.orEmpty(), nextFollowed, baseGroups, previousRooms)
+            val nextGroups = FollowGroups.restore(
+                imported = groups.orEmpty(),
+                rooms = nextFollowed,
+                existing = baseGroups,
+                previousRooms = previousRooms,
+                aliasRooms = rawFollowed
+            )
             val nextCategories = deduplicateCategories(categories.orEmpty() + baseCategories)
             // Backups have no per-entry timestamps. Keep recent on-device items when a list is full.
             val nextHistory = deduplicateRooms(baseHistory + history.orEmpty()).take(MAX_WATCH_HISTORY)
@@ -664,20 +702,44 @@ class UserLibraryRepository(
             LiveStatus.OFFLINE -> 2
         }
 
-        private fun probeContentUriExists(resolver: ContentResolver, uri: Uri): Boolean {
-            val cursor = try {
-                resolver.query(uri, arrayOf(MediaStore.MediaColumns._ID), null, null, null)
+        internal fun probeContentUriWith(
+            queryHasRow: () -> Boolean?,
+            openReadableAfd: () -> AutoCloseable?
+        ): StoragePresence {
+            val queryResult = try {
+                queryHasRow()
             } catch (_: FileNotFoundException) {
-                return false
+                return StoragePresence.ABSENT
+            } catch (_: Exception) {
+                return StoragePresence.UNKNOWN
             }
-            if (cursor != null) {
-                return cursor.use { it.moveToFirst() }
+            if (queryResult != null) {
+                return if (queryResult) StoragePresence.EXISTS else StoragePresence.ABSENT
             }
             return try {
-                resolver.openAssetFileDescriptor(uri, "r")?.use { true } ?: false
+                val afd = openReadableAfd()
+                if (afd != null) {
+                    afd.use { StoragePresence.EXISTS }
+                } else {
+                    StoragePresence.UNKNOWN
+                }
             } catch (_: FileNotFoundException) {
-                false
+                StoragePresence.ABSENT
+            } catch (_: Exception) {
+                StoragePresence.UNKNOWN
             }
+        }
+
+        private fun probeContentUri(resolver: ContentResolver, uri: Uri): StoragePresence {
+            return probeContentUriWith(
+                queryHasRow = {
+                    resolver.query(uri, arrayOf(MediaStore.MediaColumns._ID), null, null, null)
+                        ?.use { it.moveToFirst() }
+                },
+                openReadableAfd = {
+                    resolver.openAssetFileDescriptor(uri, "r")
+                }
+            )
         }
 
         private fun resolveFileFromFileUri(rawUri: String): File? {
@@ -716,8 +778,18 @@ class UserLibraryRepository(
 
             var extraData = primary.extraData
             val donorShortId = donor.extraData["short_id"]
-            if (!isMeaningfulRoomAlias(extraData["short_id"]) && isMeaningfulRoomAlias(donorShortId)) {
-                extraData = extraData + ("short_id" to donorShortId!!.trim())
+            if (!isMeaningfulRoomAlias(extraData["short_id"])) {
+                val preservedAlias = when {
+                    isMeaningfulRoomAlias(donorShortId) -> donorShortId!!.trim()
+                    isMeaningfulRoomAlias(donor.roomId) &&
+                        !donor.roomId.trim().equals(primary.roomId.trim(), ignoreCase = true) &&
+                        !donor.roomId.trim().equals(realRoomId.trim(), ignoreCase = true) ->
+                        donor.roomId.trim()
+                    else -> null
+                }
+                if (preservedAlias != null) {
+                    extraData = extraData + ("short_id" to preservedAlias)
+                }
             }
 
             return if (realRoomId == primary.realRoomId && extraData === primary.extraData) {
@@ -747,6 +819,9 @@ class UserLibraryRepository(
                         merged = merged.copy(isPinned = true)
                     }
                     result[savedIdx] = merged
+                    for (key in keys) {
+                        index.putIfAbsent(key, savedIdx)
+                    }
                     for (key in merged.identityKeys().ifEmpty { setOf(merged.followKey) }) {
                         index.putIfAbsent(key, savedIdx)
                     }
