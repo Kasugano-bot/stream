@@ -321,6 +321,14 @@ class LocalCiScriptTest {
                 if [[ "${'$'}1" == "release" && "${'$'}2" == "view" ]]; then
                   state="${'$'}{STUB_GH_RELEASE_STATE:-missing}"
                   if [[ "${'$'}*" == *"--json url"* ]]; then
+                    if [[ "${'$'}{STUB_GH_FAIL_URL_VIEW:-false}" == "true" ]]; then
+                      echo "HTTP 404: release not found (simulated --json url failure)" >&2
+                      exit 1
+                    fi
+                    if [[ "${'$'}{STUB_GH_EMPTY_URL_VIEW:-false}" == "true" ]]; then
+                      echo ""
+                      exit 0
+                    fi
                     echo "https://github.com/test/stream/releases/tag/${'$'}3"
                     exit 0
                   fi
@@ -333,7 +341,11 @@ class LocalCiScriptTest {
                     rv_count=$((rv_count + 1))
                     echo "${'$'}rv_count" > "${'$'}rv_count_file"
                     if [[ "${'$'}rv_count" -gt "${'$'}{STUB_GH_FAIL_RELEASE_VIEW_AFTER_COUNT}" ]]; then
-                      echo "HTTP 503: Service Unavailable (simulated release view failure on call ${'$'}rv_count)" >&2
+                      if [[ "${'$'}{STUB_GH_RELEASE_VIEW_FAIL_CODE:-503}" == "404" ]]; then
+                        echo "HTTP 404: release not found (simulated release view 404 on call ${'$'}rv_count)" >&2
+                      else
+                        echo "HTTP 503: Service Unavailable (simulated release view failure on call ${'$'}rv_count)" >&2
+                      fi
                       exit 1
                     fi
                   fi
@@ -344,6 +356,10 @@ class LocalCiScriptTest {
                       tc_part=""
                       if [[ -n "${'$'}{STUB_GH_TARGET_COMMITISH:-}" ]]; then
                         tc_part=',"targetCommitish":"'"${'$'}{STUB_GH_TARGET_COMMITISH}"'"'
+                      fi
+                      url_part=""
+                      if [[ "${'$'}{STUB_GH_OMIT_RELEASE_URL:-false}" != "true" ]]; then
+                        url_part=',"url":"https://'"${'$'}rel_host"'/'"${'$'}rel_repo"'/releases/tag/'"${'$'}3"'"'
                       fi
                       active_state_file="$(stub_active_state_file "${'$'}3")"
                       assets_json=""
@@ -359,9 +375,9 @@ class LocalCiScriptTest {
                         done < "${'$'}active_state_file"
                       fi
                       if [[ "${'$'}{STUB_GH_OMIT_RELEASE_DB_ID:-false}" == "true" ]]; then
-                        echo '{"id":"'"${'$'}rel_id"'","tagName":"'"${'$'}3"'","assets":['"${'$'}assets_json"']'"${'$'}tc_part"'}'
+                        echo '{"id":"'"${'$'}rel_id"'","tagName":"'"${'$'}3"'","assets":['"${'$'}assets_json"']'"${'$'}tc_part${'$'}url_part"'}'
                       else
-                        echo '{"id":"'"${'$'}rel_id"'","databaseId":'"${'$'}rel_db_id"',"tagName":"'"${'$'}3"'","apiUrl":"https://api.'"${'$'}rel_host"'/repos/'"${'$'}rel_repo"'/releases/'"${'$'}rel_db_id"'","uploadUrl":"https://uploads.'"${'$'}rel_host"'/repos/'"${'$'}rel_repo"'/releases/'"${'$'}rel_db_id"'/assets{?name,label}","assets":['"${'$'}assets_json"']'"${'$'}tc_part"'}'
+                        echo '{"id":"'"${'$'}rel_id"'","databaseId":'"${'$'}rel_db_id"',"tagName":"'"${'$'}3"'","apiUrl":"https://api.'"${'$'}rel_host"'/repos/'"${'$'}rel_repo"'/releases/'"${'$'}rel_db_id"'","uploadUrl":"https://uploads.'"${'$'}rel_host"'/repos/'"${'$'}rel_repo"'/releases/'"${'$'}rel_db_id"'/assets{?name,label}","assets":['"${'$'}assets_json"']'"${'$'}tc_part${'$'}url_part"'}'
                       fi
                       exit 0
                       ;;
@@ -2792,5 +2808,360 @@ class LocalCiScriptTest {
                 )
             )
         )
+    }
+
+    @Test
+    fun `release replace-assets fails final verification and preserves backups when remote tag drifts during upload or verification`() {
+        // Exact Codex Round 9 Finding #4A Repro:
+        // Subcase A: During the first asset POST in --replace-assets mode, the bare origin remote
+        // tag v1.0.0 moves from commitA (BUILD_COMMIT) to commitB while the Release ID (201), both
+        // uploaded asset IDs (501, 502), and both SHA-256 digests stay completely valid.
+        // Script MUST catch the drifted remote tag BEFORE deleting backups, exit non-zero, NEVER
+        // print 本机发版完成, preserve BOTH backups on disk, and print manual verification warning!
+        run {
+            val env = createIsolatedRepo()
+            git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
+            git(env.repoDir, "push", "origin", "v1.0.0")
+
+            val sideClone = tempFolder.newFolder("r9_4a_upload_drift_side_${System.nanoTime()}")
+            git(sideClone, "clone", env.bareOriginDir.absolutePath, ".")
+            git(sideClone, "config", "user.name", "Other Maintainer")
+            git(sideClone, "config", "user.email", "other@purestream.local")
+            File(sideClone, "drifted.txt").writeText("concurrent commit B\n")
+            git(sideClone, "add", "drifted.txt")
+            git(sideClone, "commit", "-m", "Commit B on side clone")
+            val commitB = git(sideClone, "rev-parse", "HEAD")
+            git(sideClone, "push", "origin", "HEAD:refs/heads/side-drift")
+
+            val assetsStateFile = File(env.repoDir.parentFile, "r9_4a_tag_drift_during_upload.txt").apply {
+                writeText(
+                    """
+                    PureStream-v1.0.0-universal-release.apk|101|1001|2026-12-22T00:00:00Z|
+                    PureStream-v1.0.0-universal-release.apk.sha256|102|1002|2026-12-22T00:00:00Z|
+                    """.trimIndent() + "\n"
+                )
+            }
+            val driftTagOnFirstPostHook = File(env.binDir, "drift_tag_on_first_post.sh").apply {
+                writeText(
+                    """
+                    #!/usr/bin/env bash
+                    set -euo pipefail
+                    # args: <target_rel_id> <asset_name> <input_file>
+                    if [[ "${'$'}2" == *.apk ]]; then
+                      git --git-dir="${env.bareOriginDir.absolutePath}" update-ref refs/tags/v1.0.0 "$commitB"
+                    fi
+                    """.trimIndent()
+                )
+                setExecutable(true)
+            }
+
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "exists",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                "--replace-assets",
+                extraEnv = mapOf(
+                    "STUB_GH_RELEASE_ID" to "REL_201",
+                    "STUB_GH_RELEASE_DB_ID" to "201",
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_ON_UPLOAD_ATTEMPT_SCRIPT" to driftTagOnFirstPostHook.absolutePath
+                )
+            )
+
+            assertNotEquals("Expected non-zero exit when remote tag drifts during upload", 0, res.exitCode)
+            assertFalse(
+                "Script MUST NEVER print 本机发版完成 when remote tag drifted during upload:\n${res.output}",
+                res.output.contains("本机发版完成")
+            )
+            assertTrue(
+                "Output MUST report 发版终态标签核查 with drifted commit SHA:\n${res.output}",
+                res.output.contains("发版终态标签核查") && res.output.contains(commitB)
+            )
+            assertTrue(
+                "Output MUST report 发版终态核查失败 / 待人工核查:\n${res.output}",
+                res.output.contains("发版终态核查失败") && res.output.contains("待人工核查")
+            )
+            val backupRoot = File(env.repoDir, "dist/.release-backup")
+            assertTrue("Backup directory MUST be preserved when remote tag drifted", backupRoot.isDirectory)
+            val preservedBackups = backupRoot.walkTopDown().filter { it.isFile }.map { it.name }.toSet()
+            assertTrue(
+                "BOTH local backup files must be preserved on disk: $preservedBackups",
+                preservedBackups.containsAll(
+                    listOf(
+                        "PureStream-v1.0.0-universal-release.apk",
+                        "PureStream-v1.0.0-universal-release.apk.sha256"
+                    )
+                )
+            )
+        }
+
+        // Subcase B: Omitted digest path -> tag drifts DURING by-ID verification download of
+        // asset 502; the final tag check AFTER post-download Release re-query MUST still catch it!
+        run {
+            val env = createIsolatedRepo()
+            git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
+            git(env.repoDir, "push", "origin", "v1.0.0")
+
+            val sideClone = tempFolder.newFolder("r9_4a_dl_drift_side_${System.nanoTime()}")
+            git(sideClone, "clone", env.bareOriginDir.absolutePath, ".")
+            git(sideClone, "config", "user.name", "Other Maintainer")
+            git(sideClone, "config", "user.email", "other@purestream.local")
+            File(sideClone, "drifted_dl.txt").writeText("concurrent commit B during download\n")
+            git(sideClone, "add", "drifted_dl.txt")
+            git(sideClone, "commit", "-m", "Commit B during verify download")
+            val commitB = git(sideClone, "rev-parse", "HEAD")
+            git(sideClone, "push", "origin", "HEAD:refs/heads/side-drift-dl")
+
+            val assetsStateFile = File(env.repoDir.parentFile, "r9_4a_tag_drift_during_dl.txt").apply {
+                writeText(
+                    """
+                    PureStream-v1.0.0-universal-release.apk|101|1001|2026-12-22T00:00:00Z|
+                    PureStream-v1.0.0-universal-release.apk.sha256|102|1002|2026-12-22T00:00:00Z|
+                    """.trimIndent() + "\n"
+                )
+            }
+            val driftTagDuring502DownloadHook = File(env.binDir, "drift_tag_during_502_dl.sh").apply {
+                writeText(
+                    """
+                    #!/usr/bin/env bash
+                    set -euo pipefail
+                    # args: <dl_name> <dl_id>
+                    if [[ "${'$'}2" == "502" ]]; then
+                      git --git-dir="${env.bareOriginDir.absolutePath}" update-ref refs/tags/v1.0.0 "$commitB"
+                    fi
+                    """.trimIndent()
+                )
+                setExecutable(true)
+            }
+
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "exists",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                "--replace-assets",
+                extraEnv = mapOf(
+                    "STUB_GH_RELEASE_ID" to "REL_201",
+                    "STUB_GH_RELEASE_DB_ID" to "201",
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_OMIT_ASSET_DIGEST" to "true",
+                    "STUB_GH_ON_DOWNLOAD_SCRIPT" to driftTagDuring502DownloadHook.absolutePath
+                )
+            )
+
+            assertNotEquals("Expected non-zero exit when remote tag drifts during by-ID verification", 0, res.exitCode)
+            assertFalse(
+                "Script MUST NEVER print 本机发版完成 when remote tag drifted during verification:\n${res.output}",
+                res.output.contains("本机发版完成")
+            )
+            assertTrue(
+                "Output MUST report 发版终态标签核查 + 发版终态核查失败:\n${res.output}",
+                res.output.contains("发版终态标签核查") &&
+                    res.output.contains(commitB) &&
+                    res.output.contains("发版终态核查失败")
+            )
+            val backupRoot = File(env.repoDir, "dist/.release-backup")
+            assertTrue("Backup directory MUST be preserved when remote tag drifted during download verify", backupRoot.isDirectory)
+            val preservedBackups = backupRoot.walkTopDown().filter { it.isFile }.map { it.name }.toSet()
+            assertTrue(
+                "BOTH local backup files must be preserved on disk: $preservedBackups",
+                preservedBackups.containsAll(
+                    listOf(
+                        "PureStream-v1.0.0-universal-release.apk",
+                        "PureStream-v1.0.0-universal-release.apk.sha256"
+                    )
+                )
+            )
+        }
+    }
+
+    @Test
+    fun `release replace-assets extracts Release URL from final verified JSON without extra post-cleanup query and fails preserving backups on 404 or missing URL`() {
+        // Exact Codex Round 9 Finding #4B Repro (replace-assets path):
+        // Subcase A: Happy path with STUB_GH_FAIL_URL_VIEW=true proves NO separate unverified
+        // `gh release view --json url` call is ever issued after backup deletion, and the URL from
+        // the final identity-bound verified Release JSON is printed on completion!
+        run {
+            val env = createIsolatedRepo()
+            git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
+            git(env.repoDir, "push", "origin", "v1.0.0")
+
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "exists",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                "--replace-assets",
+                extraEnv = mapOf(
+                    "STUB_GH_RELEASE_ID" to "REL_201",
+                    "STUB_GH_RELEASE_DB_ID" to "201",
+                    "STUB_GH_FAIL_URL_VIEW" to "true"
+                )
+            )
+
+            assertEquals(
+                "replace-assets must succeed using URL from final verified Release JSON without calling --json url:\n${res.output}",
+                0,
+                res.exitCode
+            )
+            assertTrue(
+                "Expected verified Release URL in completion line:\n${res.output}",
+                res.output.contains("==> 本机发版完成：https://github.com/test/stream/releases/tag/v1.0.0")
+            )
+            val ghLines = env.ghLog.readLines().filter { it.isNotBlank() }
+            assertTrue(
+                "replace-assets must NEVER invoke separate unverified `release view --json url`:\n${ghLines.joinToString("\n")}",
+                ghLines.none { it.contains("--json url") }
+            )
+            assertFalse("Backup dir should be deleted after verified success", File(env.repoDir, "dist/.release-backup").exists())
+        }
+
+        // Subcase B: Final verified Release view returns HTTP 404 -> MUST exit non-zero, preserve
+        // BOTH backups on disk, report 发版终态核查失败 / 待人工核查, and NEVER print 本机发版完成!
+        run {
+            val env = createIsolatedRepo()
+            git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
+            git(env.repoDir, "push", "origin", "v1.0.0")
+
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "exists",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                "--replace-assets",
+                extraEnv = mapOf(
+                    "STUB_GH_RELEASE_ID" to "REL_201",
+                    "STUB_GH_RELEASE_DB_ID" to "201",
+                    // 3 pre-mutation release views succeed; 4th (final verification) returns HTTP 404
+                    "STUB_GH_FAIL_RELEASE_VIEW_AFTER_COUNT" to "3",
+                    "STUB_GH_RELEASE_VIEW_FAIL_CODE" to "404"
+                )
+            )
+
+            assertNotEquals("Expected non-zero exit when final verified Release view returns HTTP 404", 0, res.exitCode)
+            assertFalse(
+                "Script MUST NEVER print 本机发版完成 when final verified Release view returns 404:\n${res.output}",
+                res.output.contains("本机发版完成")
+            )
+            assertTrue(
+                "Output MUST include HTTP 404 and 发版终态核查失败 / 待人工核查:\n${res.output}",
+                res.output.contains("HTTP 404") &&
+                    res.output.contains("发版终态核查失败") &&
+                    res.output.contains("待人工核查")
+            )
+            val backupRoot = File(env.repoDir, "dist/.release-backup")
+            assertTrue("Backup directory MUST be preserved when final verified Release view fails with 404", backupRoot.isDirectory)
+            val preservedBackups = backupRoot.walkTopDown().filter { it.isFile }.map { it.name }.toSet()
+            assertTrue(
+                "BOTH local backup files must be preserved on disk: $preservedBackups",
+                preservedBackups.containsAll(
+                    listOf(
+                        "PureStream-v1.0.0-universal-release.apk",
+                        "PureStream-v1.0.0-universal-release.apk.sha256"
+                    )
+                )
+            )
+        }
+
+        // Subcase C: Final verified Release JSON omits `url` -> MUST exit non-zero, preserve BOTH
+        // backups, and NEVER print 本机发版完成 with an empty URL!
+        run {
+            val env = createIsolatedRepo()
+            git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
+            git(env.repoDir, "push", "origin", "v1.0.0")
+
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "exists",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                "--replace-assets",
+                extraEnv = mapOf(
+                    "STUB_GH_RELEASE_ID" to "REL_201",
+                    "STUB_GH_RELEASE_DB_ID" to "201",
+                    "STUB_GH_OMIT_RELEASE_URL" to "true"
+                )
+            )
+
+            assertNotEquals("Expected non-zero exit when final verified Release JSON lacks url", 0, res.exitCode)
+            assertFalse(
+                "Script MUST NEVER print 本机发版完成 when Release URL is missing:\n${res.output}",
+                res.output.contains("本机发版完成")
+            )
+            assertTrue(
+                "Output MUST report missing Release URL and 发版终态核查失败:\n${res.output}",
+                res.output.contains("Release URL") && res.output.contains("发版终态核查失败")
+            )
+            val backupRoot = File(env.repoDir, "dist/.release-backup")
+            assertTrue("Backup directory MUST be preserved when Release URL is missing", backupRoot.isDirectory)
+            val preservedBackups = backupRoot.walkTopDown().filter { it.isFile }.map { it.name }.toSet()
+            assertTrue(
+                "BOTH local backup files must be preserved on disk: $preservedBackups",
+                preservedBackups.containsAll(
+                    listOf(
+                        "PureStream-v1.0.0-universal-release.apk",
+                        "PureStream-v1.0.0-universal-release.apk.sha256"
+                    )
+                )
+            )
+        }
+    }
+
+    @Test
+    fun `release fresh create fails and never reports completion when post-create Release URL view returns 404 or empty`() {
+        // Exact Codex Round 9 Finding #4B Repro (fresh `gh release create` path):
+        // Subcase A: post-create `gh release view --json url -q .url` returns HTTP 404 -> MUST
+        // exit non-zero and NEVER print 本机发版完成!
+        run {
+            val env = createIsolatedRepo()
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "missing",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                extraEnv = mapOf("STUB_GH_FAIL_URL_VIEW" to "true")
+            )
+
+            assertNotEquals("Expected non-zero exit when post-create URL query returns 404", 0, res.exitCode)
+            assertFalse(
+                "Fresh release MUST NEVER print 本机发版完成 when post-create URL view returns 404:\n${res.output}",
+                res.output.contains("本机发版完成")
+            )
+            assertTrue(
+                "Output MUST report HTTP 404 and URL query failure:\n${res.output}",
+                res.output.contains("HTTP 404") && res.output.contains("查询 Release URL 失败")
+            )
+        }
+
+        // Subcase B: post-create `gh release view --json url -q .url` exits 0 with blank output ->
+        // MUST exit non-zero and NEVER print 本机发版完成 with an empty URL!
+        run {
+            val env = createIsolatedRepo()
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "missing",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                extraEnv = mapOf("STUB_GH_EMPTY_URL_VIEW" to "true")
+            )
+
+            assertNotEquals("Expected non-zero exit when post-create URL query returns empty string", 0, res.exitCode)
+            assertFalse(
+                "Fresh release MUST NEVER print 本机发版完成 when post-create URL is empty:\n${res.output}",
+                res.output.contains("本机发版完成")
+            )
+            assertTrue(
+                "Output MUST report missing valid Release URL:\n${res.output}",
+                res.output.contains("未获取到有效 Release URL")
+            )
+        }
     }
 }

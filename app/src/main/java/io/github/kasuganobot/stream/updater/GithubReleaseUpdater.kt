@@ -648,6 +648,8 @@ class GithubReleaseUpdater internal constructor(
         private const val PROGRESS_INTERVAL_MS = 50L
         private const val MAX_RELEASE_JSON_BYTES = 2 * 1024 * 1024
         private const val MAX_MANIFEST_XML_BYTES = 4 * 1024 * 1024
+        // Matches AOSP FrameworkParsingPackageUtils.MAX_FILE_NAME_SIZE (223 ASCII chars/bytes)
+        internal const val MAX_ANDROID_PACKAGE_NAME_LENGTH: Int = 223
 
         // Android Binary XML (AXML) constants from AOSP ResourceTypes.h / android.R.attr
         private const val RES_STRING_POOL_TYPE = 0x0001
@@ -988,10 +990,10 @@ class GithubReleaseUpdater internal constructor(
 
         /**
          * Validates an Android package name using AOSP `FrameworkParsingPackageUtils.validateName`
-         * (`requireSeparator = true, requireFilename = false`).
+         * (`requireSeparator = true, requireFilename = true`) and `MAX_FILE_NAME_SIZE` (223).
          */
         internal fun isValidAndroidPackageName(name: String?): Boolean {
-            if (name.isNullOrEmpty()) return false
+            if (name.isNullOrEmpty() || name.length > MAX_ANDROID_PACKAGE_NAME_LENGTH) return false
             var hasSep = false
             var front = true
             for (i in 0 until name.length) {
