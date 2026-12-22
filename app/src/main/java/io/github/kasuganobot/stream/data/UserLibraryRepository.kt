@@ -1,8 +1,12 @@
 package io.github.kasuganobot.stream.data
 
+import android.content.ContentResolver
 import android.content.Context
+import android.net.Uri
+import android.provider.MediaStore
 import androidx.core.net.toUri
 import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
@@ -12,13 +16,20 @@ import io.github.kasuganobot.stream.core.model.FollowGroup
 import io.github.kasuganobot.stream.core.model.FollowGroupEdit
 import io.github.kasuganobot.stream.core.model.FollowGroups
 import io.github.kasuganobot.stream.core.model.followKey
+import io.github.kasuganobot.stream.core.model.identityKeys
+import io.github.kasuganobot.stream.core.model.isMeaningfulRoomAlias
 import io.github.kasuganobot.stream.core.model.LiveCategory
 import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.LiveStatus
+import io.github.kasuganobot.stream.core.model.matchesRoomId
+import io.github.kasuganobot.stream.core.model.matchesSameRoom
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.RecordedVideoItem
+import io.github.kasuganobot.stream.core.network.runCatchingCancellable
 import java.io.File
+import java.io.FileNotFoundException
 import java.io.IOException
+import java.net.URI
 import java.util.Locale
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -129,12 +140,24 @@ class UserLibraryRepository(
         initialLoadComplete.await()
     }
 
+    fun findFollowed(room: LiveRoom): LiveRoom? {
+        return _followedRooms.value.firstOrNull { it.matchesSameRoom(room) }
+    }
+
+    fun isFollowed(room: LiveRoom): Boolean {
+        return findFollowed(room) != null
+    }
+
     fun isFollowed(platform: Platform, roomId: String): Boolean {
-        return _followedRooms.value.any { matchesRoomId(it, platform, roomId) }
+        return _followedRooms.value.any { it.matchesRoomId(platform, roomId) }
+    }
+
+    fun isPinned(room: LiveRoom): Boolean {
+        return findFollowed(room)?.isPinned == true
     }
 
     fun isPinned(platform: Platform, roomId: String): Boolean {
-        return _followedRooms.value.firstOrNull { matchesRoomId(it, platform, roomId) }?.isPinned == true
+        return _followedRooms.value.firstOrNull { it.matchesRoomId(platform, roomId) }?.isPinned == true
     }
 
     suspend fun editFollowGroups(edit: FollowGroupEdit) {
@@ -148,26 +171,11 @@ class UserLibraryRepository(
         }
     }
 
-    suspend fun toggleFollow(room: LiveRoom): Boolean {
+    suspend fun setFollow(room: LiveRoom, follow: Boolean): Boolean {
         return writeMutex.withLock {
-            var nowFollowed = false
+            var nowFollowed = follow
             val snapshot = dataStore.edit { prefs ->
-                val current = decodeList(prefs, KEY_FOLLOWED_ROOMS, roomListSerializer)
-                val existingIndex = current.indexOfFirst { matchesSameRoom(it, room) }
-                val next = if (existingIndex >= 0) {
-                    nowFollowed = false
-                    val removed = current[existingIndex].followKey
-                    val groups = decodeList(prefs, KEY_FOLLOW_GROUPS, groupListSerializer)
-                    if (groups.any { removed in it.roomKeys }) {
-                        val cleaned = groups.map { it.copy(roomKeys = it.roomKeys - removed) }
-                        prefs[KEY_FOLLOW_GROUPS] = encodeList(cleaned, groupListSerializer)
-                    }
-                    current.filterIndexed { index, _ -> index != existingIndex }
-                } else {
-                    nowFollowed = true
-                    sortFollowedRooms(current + room.copy(isFollowed = true))
-                }
-                prefs[KEY_FOLLOWED_ROOMS] = encodeList(next, roomListSerializer)
+                nowFollowed = mutateFollowInPrefs(prefs, room, targetFollow = follow)
             }
             _followedRooms.value = sortFollowedRooms(decodeList(snapshot, KEY_FOLLOWED_ROOMS, roomListSerializer))
             if (!nowFollowed) {
@@ -177,13 +185,72 @@ class UserLibraryRepository(
         }
     }
 
+    suspend fun toggleFollow(room: LiveRoom): Boolean {
+        return writeMutex.withLock {
+            var nowFollowed = false
+            val snapshot = dataStore.edit { prefs ->
+                nowFollowed = mutateFollowInPrefs(prefs, room, targetFollow = null)
+            }
+            _followedRooms.value = sortFollowedRooms(decodeList(snapshot, KEY_FOLLOWED_ROOMS, roomListSerializer))
+            if (!nowFollowed) {
+                _followGroups.value = decodeList(snapshot, KEY_FOLLOW_GROUPS, groupListSerializer)
+            }
+            nowFollowed
+        }
+    }
+
+    private fun mutateFollowInPrefs(
+        prefs: MutablePreferences,
+        room: LiveRoom,
+        targetFollow: Boolean?
+    ): Boolean {
+        val current = decodeList(prefs, KEY_FOLLOWED_ROOMS, roomListSerializer)
+        val matchingIndices = current.indices.filter { current[it].matchesSameRoom(room) }
+        val shouldFollow = targetFollow ?: matchingIndices.isEmpty()
+
+        if (!shouldFollow) {
+            if (matchingIndices.isNotEmpty()) {
+                val removedKeys = matchingIndices.mapTo(hashSetOf()) { current[it].followKey }
+                val groups = decodeList(prefs, KEY_FOLLOW_GROUPS, groupListSerializer)
+                if (groups.any { g -> removedKeys.any { it in g.roomKeys } }) {
+                    val cleaned = groups.map { it.copy(roomKeys = it.roomKeys - removedKeys) }
+                    prefs[KEY_FOLLOW_GROUPS] = encodeList(cleaned, groupListSerializer)
+                }
+                val next = current.filterNot { it.matchesSameRoom(room) }
+                prefs[KEY_FOLLOWED_ROOMS] = encodeList(next, roomListSerializer)
+            }
+            return false
+        }
+
+        if (matchingIndices.isNotEmpty()) {
+            val existingIndex = matchingIndices.first()
+            val saved = current[existingIndex]
+            val merged = mergeRoomAliases(saved, room).copy(
+                roomId = saved.roomId,
+                isFollowed = true,
+                isPinned = saved.isPinned
+            )
+            if (merged != saved) {
+                val mutated = current.toMutableList().apply {
+                    this[existingIndex] = merged
+                }
+                prefs[KEY_FOLLOWED_ROOMS] = encodeList(sortFollowedRooms(mutated), roomListSerializer)
+            }
+            return true
+        }
+
+        val next = sortFollowedRooms(current + room.copy(isFollowed = true))
+        prefs[KEY_FOLLOWED_ROOMS] = encodeList(next, roomListSerializer)
+        return true
+    }
+
     suspend fun togglePin(platform: Platform, roomId: String): Boolean {
         return writeMutex.withLock {
             var nowPinned = false
             val snapshot = dataStore.edit { prefs ->
                 nowPinned = false
                 val current = decodeList(prefs, KEY_FOLLOWED_ROOMS, roomListSerializer)
-                val targetIndex = current.indexOfFirst { matchesRoomId(it, platform, roomId) }
+                val targetIndex = current.indexOfFirst { it.matchesRoomId(platform, roomId) }
                 if (targetIndex >= 0) {
                     val toggled = current[targetIndex].let {
                         nowPinned = !it.isPinned
@@ -211,8 +278,16 @@ class UserLibraryRepository(
                 val current = decodeList(prefs, KEY_FOLLOWED_ROOMS, roomListSerializer)
                 // A request in flight must not resurrect the last room after an unfollow.
                 val merged = current.map { saved ->
-                    val fresh = freshList.firstOrNull { candidate -> matchesSameRoom(saved, candidate) }
-                    (fresh ?: saved).copy(roomId = saved.roomId, isFollowed = true, isPinned = saved.isPinned)
+                    val fresh = freshList.firstOrNull { candidate -> saved.matchesSameRoom(candidate) }
+                    if (fresh != null) {
+                        mergeRoomAliases(fresh, saved).copy(
+                            roomId = saved.roomId,
+                            isFollowed = true,
+                            isPinned = saved.isPinned
+                        )
+                    } else {
+                        saved.copy(roomId = saved.roomId, isFollowed = true, isPinned = saved.isPinned)
+                    }
                 }
                 val sorted = sortFollowedRooms(merged)
                 prefs[KEY_FOLLOWED_ROOMS] = encodeList(sorted, roomListSerializer)
@@ -249,9 +324,9 @@ class UserLibraryRepository(
         writeMutex.withLock {
             val snapshot = dataStore.edit { prefs ->
                 val current = decodeList(prefs, KEY_WATCH_HISTORY, roomListSerializer)
-                val filtered = current.filterNot { matchesSameRoom(it, room) }
+                val filtered = current.filterNot { it.matchesSameRoom(room) }
                 val isCurrentlyFollowed = decodeList(prefs, KEY_FOLLOWED_ROOMS, roomListSerializer)
-                    .firstOrNull { matchesSameRoom(it, room) }
+                    .firstOrNull { it.matchesSameRoom(room) }
                 val entry = room.copy(
                     isFollowed = isCurrentlyFollowed != null,
                     isPinned = isCurrentlyFollowed?.isPinned ?: room.isPinned
@@ -323,28 +398,69 @@ class UserLibraryRepository(
         }
     }
 
-    suspend fun deleteRecording(context: Context, item: RecordedVideoItem) {
+    internal interface RecordingStorageAccess {
+        fun deleteContentUri(uriString: String): Int
+        fun contentUriExists(uriString: String): Boolean
+        fun fileExists(file: File): Boolean = file.exists()
+        fun deleteFile(file: File): Boolean = file.delete()
+    }
+
+    suspend fun deleteRecording(context: Context, item: RecordedVideoItem): Result<Unit> {
+        val storage = object : RecordingStorageAccess {
+            private fun requireResolver(): ContentResolver =
+                context.contentResolver ?: throw IOException("无法访问系统存储服务，未能删除录像文件")
+
+            override fun deleteContentUri(uriString: String): Int {
+                return requireResolver().delete(uriString.toUri(), null, null)
+            }
+
+            override fun contentUriExists(uriString: String): Boolean {
+                return probeContentUriExists(requireResolver(), uriString.toUri())
+            }
+        }
+        return deleteRecording(item, storage)
+    }
+
+    internal suspend fun deleteRecording(
+        item: RecordedVideoItem,
+        storage: RecordingStorageAccess
+    ): Result<Unit> = runCatchingCancellable {
         withContext(Dispatchers.IO) {
-            if (item.filePath.isNotBlank()) {
-                try {
-                    val file = File(item.filePath)
-                    if (file.exists()) {
-                        file.delete()
-                    }
-                } catch (_: Exception) {
+            val rawUri = item.uriString.trim()
+            val isContentUri = rawUri.startsWith("content:", ignoreCase = true)
+            val isFileUri = rawUri.startsWith("file:", ignoreCase = true)
+
+            if (isContentUri) {
+                val deleted = storage.deleteContentUri(rawUri)
+                if (deleted <= 0 && storage.contentUriExists(rawUri)) {
+                    throw IOException("无法删除录像文件，请检查系统存储权限")
                 }
             }
 
-            if (item.uriString.isNotBlank()) {
-                try {
-                    val uri = runCatching { item.uriString.toUri() }.getOrNull()
-                    if (uri != null) {
-                        when (uri.scheme?.lowercase(Locale.ROOT)) {
-                            "file" -> uri.path?.takeIf { it.isNotBlank() }?.let { File(it).delete() }
-                            "content" -> context.contentResolver?.delete(uri, null, null)
-                        }
-                    }
-                } catch (_: Exception) {
+            val fileTargets = LinkedHashMap<String, File>()
+            fun addFileTarget(file: File) {
+                val key = runCatching { file.canonicalFile.path }.getOrElse { file.absoluteFile.path }
+                fileTargets.putIfAbsent(key, file)
+            }
+
+            if (isFileUri) {
+                resolveFileFromFileUri(rawUri)?.let(::addFileTarget)
+            }
+
+            val rawFilePath = item.filePath.trim()
+            if (rawFilePath.isNotEmpty()) {
+                val candidate = File(rawFilePath)
+                // Ignore relative MediaStore display paths (e.g. "Movies/PureStream/foo.flv") when backed by content://
+                if (!isContentUri || candidate.isAbsolute) {
+                    addFileTarget(candidate)
+                }
+            }
+
+            for (file in fileTargets.values) {
+                if (!storage.fileExists(file)) continue
+                val deleted = storage.deleteFile(file)
+                if (!deleted && storage.fileExists(file)) {
+                    throw IOException("无法删除录像文件：${file.name}")
                 }
             }
         }
@@ -362,6 +478,108 @@ class UserLibraryRepository(
         }
     }
 
+    internal data class PreparedLibraryRestore(
+        val followed: List<LiveRoom>,
+        val groups: List<FollowGroup>,
+        val categories: List<LiveCategory>,
+        val history: List<LiveRoom>,
+        val searches: List<String>?,
+        val restoredCount: Int
+    )
+
+    internal inner class RestoreTransaction {
+        suspend fun readCurrentSnapshot(): Preferences = dataStore.data.first()
+
+        suspend fun readLastRestoreTxId(): String? = dataStore.data.first()[KEY_LAST_RESTORE_TX]
+
+        fun prepareRestore(
+            currentPrefs: Preferences,
+            followed: List<LiveRoom>?,
+            categories: List<LiveCategory>?,
+            history: List<LiveRoom>?,
+            searches: List<String>? = null,
+            merge: Boolean = false,
+            groups: List<FollowGroup>? = null
+        ): PreparedLibraryRestore {
+            val previousRooms = decodeList(currentPrefs, KEY_FOLLOWED_ROOMS, roomListSerializer)
+            val baseFollowed = if (merge || followed == null) previousRooms else emptyList()
+            val baseCategories = if (merge || categories == null) {
+                decodeList(currentPrefs, KEY_FAVORITE_CATEGORIES, categoryListSerializer)
+            } else {
+                emptyList()
+            }
+            val baseHistory = if (merge || history == null) {
+                decodeList(currentPrefs, KEY_WATCH_HISTORY, roomListSerializer)
+            } else {
+                emptyList()
+            }
+
+            val nextFollowed = sortFollowedRooms(
+                deduplicateRooms(
+                    (followed.orEmpty() + baseFollowed).map { it.copy(isFollowed = true) },
+                    keepPins = merge
+                )
+            )
+            // Old backups have no group field. Retain local assignments for surviving rooms.
+            val baseGroups = if (merge || groups == null) {
+                decodeList(currentPrefs, KEY_FOLLOW_GROUPS, groupListSerializer)
+            } else {
+                emptyList()
+            }
+            val nextGroups = FollowGroups.restore(groups.orEmpty(), nextFollowed, baseGroups, previousRooms)
+            val nextCategories = deduplicateCategories(categories.orEmpty() + baseCategories)
+            // Backups have no per-entry timestamps. Keep recent on-device items when a list is full.
+            val nextHistory = deduplicateRooms(baseHistory + history.orEmpty()).take(MAX_WATCH_HISTORY)
+            val nextSearches = searches?.let { incoming ->
+                val baseSearches = if (merge) {
+                    decodeList(currentPrefs, KEY_SEARCH_HISTORY, stringListSerializer)
+                } else {
+                    emptyList()
+                }
+                (baseSearches + incoming.map { it.trim() }.filter { it.isNotEmpty() })
+                    .distinct()
+                    .take(MAX_SEARCH_HISTORY)
+            }
+
+            // Do not count untouched local data as imported when reading a partial / older backup.
+            val restoredCount = (if (followed != null) nextFollowed.size else 0) +
+                (if (categories != null) nextCategories.size else 0) +
+                (if (history != null) nextHistory.size else 0)
+
+            return PreparedLibraryRestore(
+                followed = nextFollowed,
+                groups = nextGroups,
+                categories = nextCategories,
+                history = nextHistory,
+                searches = nextSearches,
+                restoredCount = restoredCount
+            )
+        }
+
+        suspend fun commitRestore(prepared: PreparedLibraryRestore, txId: String? = null): Int {
+            val snapshot = dataStore.edit { prefs ->
+                prefs[KEY_FOLLOW_GROUPS] = encodeList(prepared.groups, groupListSerializer)
+                prefs[KEY_FOLLOWED_ROOMS] = encodeList(prepared.followed, roomListSerializer)
+                prefs[KEY_FAVORITE_CATEGORIES] = encodeList(prepared.categories, categoryListSerializer)
+                prefs[KEY_WATCH_HISTORY] = encodeList(prepared.history, roomListSerializer)
+                if (prepared.searches != null) {
+                    prefs[KEY_SEARCH_HISTORY] = encodeList(prepared.searches, stringListSerializer)
+                }
+                if (txId != null) {
+                    prefs[KEY_LAST_RESTORE_TX] = txId
+                }
+            }
+            applyPreferencesSnapshot(snapshot)
+            return prepared.restoredCount
+        }
+    }
+
+    internal suspend fun <T> withRestoreLock(block: suspend (RestoreTransaction) -> T): T {
+        return writeMutex.withLock {
+            block(RestoreTransaction())
+        }
+    }
+
     internal suspend fun restoreLibrarySnapshot(
         followed: List<LiveRoom>?,
         categories: List<LiveCategory>?,
@@ -370,56 +588,18 @@ class UserLibraryRepository(
         merge: Boolean = false,
         groups: List<FollowGroup>? = null
     ): Int {
-        return writeMutex.withLock {
-            var nextFollowed = emptyList<LiveRoom>()
-            var nextCategories = emptyList<LiveCategory>()
-            var nextHistory = emptyList<LiveRoom>()
-
-            val snapshot = dataStore.edit { prefs ->
-                val previousRooms = decodeList(prefs, KEY_FOLLOWED_ROOMS, roomListSerializer)
-                val baseFollowed = if (merge || followed == null) previousRooms else emptyList()
-                val baseCategories = if (merge || categories == null) {
-                    decodeList(prefs, KEY_FAVORITE_CATEGORIES, categoryListSerializer)
-                } else emptyList()
-                val baseHistory = if (merge || history == null) {
-                    decodeList(prefs, KEY_WATCH_HISTORY, roomListSerializer)
-                } else emptyList()
-
-                nextFollowed = sortFollowedRooms(
-                    deduplicateRooms(
-                        (followed.orEmpty() + baseFollowed).map { it.copy(isFollowed = true) },
-                        keepPins = merge
-                    )
-                )
-                // Old backups have no group field. Retain local assignments for surviving rooms.
-                val baseGroups = if (merge || groups == null) {
-                    decodeList(prefs, KEY_FOLLOW_GROUPS, groupListSerializer)
-                } else emptyList()
-                val nextGroups = FollowGroups.restore(groups.orEmpty(), nextFollowed, baseGroups, previousRooms)
-                prefs[KEY_FOLLOW_GROUPS] = encodeList(nextGroups, groupListSerializer)
-                nextCategories = deduplicateCategories(categories.orEmpty() + baseCategories)
-                // Backups have no per-entry timestamps. Keep recent on-device items when a list is full.
-                nextHistory = deduplicateRooms(baseHistory + history.orEmpty()).take(MAX_WATCH_HISTORY)
-
-                prefs[KEY_FOLLOWED_ROOMS] = encodeList(nextFollowed, roomListSerializer)
-                prefs[KEY_FAVORITE_CATEGORIES] = encodeList(nextCategories, categoryListSerializer)
-                prefs[KEY_WATCH_HISTORY] = encodeList(nextHistory, roomListSerializer)
-
-                if (searches != null) {
-                    val baseSearches = if (merge) decodeList(prefs, KEY_SEARCH_HISTORY, stringListSerializer) else emptyList()
-                    val mergedSearches = (baseSearches + searches.map { it.trim() }.filter { it.isNotEmpty() })
-                        .distinct()
-                        .take(MAX_SEARCH_HISTORY)
-                    prefs[KEY_SEARCH_HISTORY] = encodeList(mergedSearches, stringListSerializer)
-                }
-            }
-
-            applyPreferencesSnapshot(snapshot)
-
-            // Do not count untouched local data as imported when reading a partial / older backup.
-            (if (followed != null) nextFollowed.size else 0) +
-                (if (categories != null) nextCategories.size else 0) +
-                (if (history != null) nextHistory.size else 0)
+        return withRestoreLock { tx ->
+            val current = tx.readCurrentSnapshot()
+            val prepared = tx.prepareRestore(
+                currentPrefs = current,
+                followed = followed,
+                categories = categories,
+                history = history,
+                searches = searches,
+                merge = merge,
+                groups = groups
+            )
+            tx.commitRestore(prepared, txId = null)
         }
     }
 
@@ -463,6 +643,7 @@ class UserLibraryRepository(
         private val KEY_WATCH_HISTORY = stringPreferencesKey("watch_history_json")
         private val KEY_SEARCH_HISTORY = stringPreferencesKey("search_history_json")
         private val KEY_RECORDINGS = stringPreferencesKey("recorded_videos_json")
+        internal val KEY_LAST_RESTORE_TX = stringPreferencesKey("last_backup_restore_tx_id")
 
         private val roomListSerializer = ListSerializer(LiveRoom.serializer())
         private val groupListSerializer = ListSerializer(FollowGroup.serializer())
@@ -483,48 +664,92 @@ class UserLibraryRepository(
             LiveStatus.OFFLINE -> 2
         }
 
-        private fun isMeaningfulRealId(id: String): Boolean =
-            id.isNotBlank() && id != "0"
-
-        private fun matchesRoomId(room: LiveRoom, platform: Platform, roomId: String): Boolean {
-            if (room.platform != platform) return false
-            val target = roomId.trim()
-            if (target.isEmpty()) return false
-            return room.roomId.equals(target, ignoreCase = true) ||
-                (isMeaningfulRealId(room.realRoomId) && room.realRoomId.equals(target, ignoreCase = true))
+        private fun probeContentUriExists(resolver: ContentResolver, uri: Uri): Boolean {
+            val cursor = try {
+                resolver.query(uri, arrayOf(MediaStore.MediaColumns._ID), null, null, null)
+            } catch (_: FileNotFoundException) {
+                return false
+            }
+            if (cursor != null) {
+                return cursor.use { it.moveToFirst() }
+            }
+            return try {
+                resolver.openAssetFileDescriptor(uri, "r")?.use { true } ?: false
+            } catch (_: FileNotFoundException) {
+                false
+            }
         }
 
-        private fun matchesSameRoom(a: LiveRoom, b: LiveRoom): Boolean {
-            if (a.platform != b.platform) return false
-            if (a.roomId.equals(b.roomId, ignoreCase = true)) return true
-            if (isMeaningfulRealId(a.realRoomId) &&
-                isMeaningfulRealId(b.realRoomId) &&
-                a.realRoomId.equals(b.realRoomId, ignoreCase = true)
-            ) {
-                return true
+        private fun resolveFileFromFileUri(rawUri: String): File? {
+            val fromJavaUri = runCatching {
+                val parsed = URI(rawUri)
+                if (parsed.scheme.equals("file", ignoreCase = true) && !parsed.path.isNullOrBlank()) {
+                    File(parsed)
+                } else {
+                    null
+                }
+            }.getOrNull()
+            if (fromJavaUri != null) return fromJavaUri
+
+            val fromAndroidUri = runCatching {
+                rawUri.toUri().path?.takeIf { it.isNotBlank() }?.let(::File)
+            }.getOrNull()
+            if (fromAndroidUri != null) return fromAndroidUri
+
+            if (rawUri.startsWith("file://", ignoreCase = true)) {
+                val stripped = rawUri.substring("file://".length)
+                if (stripped.isNotBlank()) return File(stripped)
             }
-            if (isMeaningfulRealId(a.realRoomId) && a.realRoomId.equals(b.roomId, ignoreCase = true)) return true
-            if (isMeaningfulRealId(b.realRoomId) && b.realRoomId.equals(a.roomId, ignoreCase = true)) return true
-            return false
+            return null
+        }
+
+        internal fun mergeRoomAliases(primary: LiveRoom, donor: LiveRoom): LiveRoom {
+            var realRoomId = primary.realRoomId
+            val primaryNeedsBetterRealId = !isMeaningfulRoomAlias(primary.realRoomId) ||
+                primary.realRoomId.trim().equals(primary.roomId.trim(), ignoreCase = true)
+            if (primaryNeedsBetterRealId &&
+                isMeaningfulRoomAlias(donor.realRoomId) &&
+                !donor.realRoomId.trim().equals(primary.roomId.trim(), ignoreCase = true)
+            ) {
+                realRoomId = donor.realRoomId.trim()
+            }
+
+            var extraData = primary.extraData
+            val donorShortId = donor.extraData["short_id"]
+            if (!isMeaningfulRoomAlias(extraData["short_id"]) && isMeaningfulRoomAlias(donorShortId)) {
+                extraData = extraData + ("short_id" to donorShortId!!.trim())
+            }
+
+            return if (realRoomId == primary.realRoomId && extraData === primary.extraData) {
+                primary
+            } else {
+                primary.copy(realRoomId = realRoomId, extraData = extraData)
+            }
         }
 
         private fun deduplicateRooms(rooms: List<LiveRoom>, keepPins: Boolean = false): List<LiveRoom> {
-            // Backups may contain thousands of follows. Index both IDs instead of
+            // Backups may contain thousands of follows. Index all canonical identity keys instead of
             // rescanning the list for each alias during import.
-            val index = HashMap<String, Int>(rooms.size)
+            val index = HashMap<String, Int>(rooms.size * 2)
             val result = ArrayList<LiveRoom>(rooms.size)
             for (candidate in rooms) {
-                val key = candidate.followKey
-                val real = candidate.realRoomId.takeIf(::isMeaningfulRealId)?.let {
-                    "${candidate.platform.id}:$it".lowercase(Locale.ROOT)
-                }
-                val saved = index[key] ?: real?.let(index::get)
-                if (saved == null) {
-                    index[key] = result.size
-                    if (real != null) index[real] = result.size
+                val keys = candidate.identityKeys().ifEmpty { setOf(candidate.followKey) }
+                val savedIdx = keys.firstNotNullOfOrNull { index[it] }
+                if (savedIdx == null) {
+                    val newIdx = result.size
                     result.add(candidate)
-                } else if (keepPins && candidate.isPinned && !result[saved].isPinned) {
-                    result[saved] = result[saved].copy(isPinned = true)
+                    for (key in keys) {
+                        index.putIfAbsent(key, newIdx)
+                    }
+                } else {
+                    var merged = mergeRoomAliases(result[savedIdx], candidate)
+                    if (keepPins && candidate.isPinned && !merged.isPinned) {
+                        merged = merged.copy(isPinned = true)
+                    }
+                    result[savedIdx] = merged
+                    for (key in merged.identityKeys().ifEmpty { setOf(merged.followKey) }) {
+                        index.putIfAbsent(key, savedIdx)
+                    }
                 }
             }
             return result

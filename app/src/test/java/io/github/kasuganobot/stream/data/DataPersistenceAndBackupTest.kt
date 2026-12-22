@@ -1,7 +1,9 @@
 package io.github.kasuganobot.stream.data
 
 import android.content.ContextWrapper
+import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import io.github.kasuganobot.stream.core.model.AppPreferences
 import io.github.kasuganobot.stream.core.model.DanmakuConfig
@@ -26,15 +28,20 @@ import io.github.kasuganobot.stream.core.platform.LivePlatformExtractor
 import io.github.kasuganobot.stream.core.platform.LivePlatformRegistry
 import io.github.kasuganobot.stream.core.platform.PlatformAuthAnomaly
 import java.io.File
+import java.io.IOException
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -43,6 +50,8 @@ import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -1063,5 +1072,610 @@ class DataPersistenceAndBackupTest {
 
         assertEquals(20, library.followedRooms.value.size)
         assertEquals(20, library.searchHistory.value.size)
+    }
+
+    private class FaultInjectingDataStore(
+        private val delegate: DataStore<Preferences>,
+        private val shouldFailWrite: (attempt: Int) -> Boolean
+    ) : DataStore<Preferences> {
+        private val writeAttempts = AtomicInteger(0)
+
+        override val data: Flow<Preferences>
+            get() = delegate.data
+
+        override suspend fun updateData(
+            transform: suspend (t: Preferences) -> Preferences
+        ): Preferences {
+            val attempt = writeAttempts.incrementAndGet()
+            if (shouldFailWrite(attempt)) {
+                throw IOException("Injected DataStore write failure on attempt #$attempt")
+            }
+            return delegate.updateData(transform)
+        }
+    }
+
+    private suspend fun closeDataStoreScope(scope: CoroutineScope) {
+        scope.coroutineContext[Job]?.cancelAndJoin()
+    }
+
+    private fun sampleOverwriteBackupJson(): String = """
+        {
+          "schemaVersion": 2,
+          "appName": "PureStream",
+          "preferences": {
+            "defaultPlatform": "DOUYU",
+            "dynamicColor": true,
+            "compactFavorites": true,
+            "danmakuFilters": {
+              "keywords": ["new_keyword"],
+              "hideSystem": true
+            }
+          },
+          "followedRooms": [
+            {
+              "platform": "HUYA",
+              "roomId": "lpl",
+              "realRoomId": "lpl",
+              "title": "New LPL Room",
+              "streamerName": "LPL Official"
+            }
+          ],
+          "followGroups": [
+            {
+              "id": "g_new",
+              "name": "新分组",
+              "roomKeys": ["huya:lpl"]
+            }
+          ],
+          "watchHistory": [
+            {
+              "platform": "HUYA",
+              "roomId": "lpl",
+              "realRoomId": "lpl",
+              "title": "New LPL Room",
+              "streamerName": "LPL Official"
+            }
+          ],
+          "searchHistory": ["new_search"]
+        }
+    """.trimIndent()
+
+    @Test
+    fun `BackupManager overwrite restore leaves both stores intact when either prefsRepo or libraryRepo write fails`() = runBlocking {
+        suspend fun verifyRollbackOnFailure(failStore: String) {
+            val prefsFile = File(tempFolder.root, "p1_3_${failStore}_prefs.preferences_pb")
+            val libFile = File(tempFolder.root, "p1_3_${failStore}_lib.preferences_pb")
+
+            // 1. Seed initial durable state on disk
+            val seedScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val seedPrefs = AppPreferencesRepository(
+                dataStore = PreferenceDataStoreFactory.create(scope = seedScope) { prefsFile },
+                scope = seedScope
+            )
+            val seedLib = UserLibraryRepository(
+                dataStore = PreferenceDataStoreFactory.create(scope = seedScope) { libFile },
+                scope = seedScope
+            )
+            seedPrefs.awaitLoaded()
+            seedLib.awaitLoaded()
+
+            val oldRoom = LiveRoom(
+                platform = Platform.BILIBILI,
+                roomId = "100",
+                realRoomId = "200",
+                title = "Old Followed Room",
+                streamerName = "Old Streamer"
+            )
+            seedPrefs.updatePreferences {
+                it.copy(
+                    defaultPlatform = Platform.HUYA,
+                    dynamicColor = false,
+                    compactFavorites = false,
+                    githubOwner = "private-owner",
+                    githubRepo = "private-repo",
+                    githubToken = "local_secret_token",
+                    danmakuFilters = DanmakuFilters(keywords = listOf("old_kw"))
+                )
+            }
+            seedLib.toggleFollow(oldRoom)
+            seedLib.editFollowGroups(FollowGroupEdit.Save(null, "老分组", setOf(oldRoom.followKey)))
+            seedLib.recordWatch(oldRoom)
+            seedLib.addSearchQuery("old_search")
+            closeDataStoreScope(seedScope)
+
+            // 2. Reopen with fault injected into either prefsRepo (Phase 1) or libraryRepo (Phase 2)
+            val faultScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val rawPrefsStore = PreferenceDataStoreFactory.create(scope = faultScope) { prefsFile }
+            val rawLibStore = PreferenceDataStoreFactory.create(scope = faultScope) { libFile }
+            val prefsStore = if (failStore == "prefs") {
+                FaultInjectingDataStore(rawPrefsStore) { attempt -> attempt == 1 }
+            } else {
+                rawPrefsStore
+            }
+            val libStore = if (failStore == "library") {
+                FaultInjectingDataStore(rawLibStore) { attempt -> attempt == 1 }
+            } else {
+                rawLibStore
+            }
+
+            val prefsRepo = AppPreferencesRepository(dataStore = prefsStore, scope = faultScope)
+            val libRepo = UserLibraryRepository(dataStore = libStore, scope = faultScope)
+            prefsRepo.awaitLoaded()
+            libRepo.awaitLoaded()
+
+            val manager = BackupManager(prefsRepo, libRepo)
+            val preview = manager.prepareBackupJson(sampleOverwriteBackupJson())
+            val res = manager.restore(preview, merge = false)
+            assertTrue("Expected failure when $failStore write throws IOException", res.isFailure)
+
+            // In-memory state of BOTH stores must stay completely intact
+            assertEquals(Platform.HUYA, prefsRepo.preferencesFlow.value.defaultPlatform)
+            assertFalse(prefsRepo.preferencesFlow.value.dynamicColor)
+            assertEquals("local_secret_token", prefsRepo.preferencesFlow.value.githubToken)
+            assertEquals(listOf("old_kw"), prefsRepo.preferencesFlow.value.danmakuFilters.keywords)
+            assertEquals(listOf("bilibili:100"), libRepo.followedRooms.value.map { it.uniqueKey })
+            assertEquals(listOf("老分组"), libRepo.followGroups.value.map { it.name })
+            assertEquals(listOf("bilibili:100"), libRepo.watchHistory.value.map { it.uniqueKey })
+            assertEquals(listOf("old_search"), libRepo.searchHistory.value)
+            closeDataStoreScope(faultScope)
+
+            // 3. Recreate fresh repositories from the same files -> on-disk state must also be 100% intact
+            val verifyScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            try {
+                val verifyPrefsStore = PreferenceDataStoreFactory.create(scope = verifyScope) { prefsFile }
+                val verifyLibStore = PreferenceDataStoreFactory.create(scope = verifyScope) { libFile }
+                val reopenedPrefs = AppPreferencesRepository(dataStore = verifyPrefsStore, scope = verifyScope)
+                val reopenedLib = UserLibraryRepository(dataStore = verifyLibStore, scope = verifyScope)
+                reopenedPrefs.awaitLoaded()
+                reopenedLib.awaitLoaded()
+
+                assertNull(
+                    "Immediate rollback must clear pending restore journal on disk",
+                    verifyPrefsStore.data.first()[AppPreferencesRepository.KEY_PENDING_BACKUP_RESTORE]
+                )
+                assertEquals(Platform.HUYA, reopenedPrefs.preferencesFlow.value.defaultPlatform)
+                assertFalse(reopenedPrefs.preferencesFlow.value.dynamicColor)
+                assertEquals("local_secret_token", reopenedPrefs.preferencesFlow.value.githubToken)
+                assertEquals(listOf("old_kw"), reopenedPrefs.preferencesFlow.value.danmakuFilters.keywords)
+                assertEquals(listOf("bilibili:100"), reopenedLib.followedRooms.value.map { it.uniqueKey })
+                assertEquals(listOf("老分组"), reopenedLib.followGroups.value.map { it.name })
+                assertEquals(listOf("bilibili:100"), reopenedLib.watchHistory.value.map { it.uniqueKey })
+                assertEquals(listOf("old_search"), reopenedLib.searchHistory.value)
+            } finally {
+                closeDataStoreScope(verifyScope)
+            }
+        }
+
+        verifyRollbackOnFailure("prefs")
+        verifyRollbackOnFailure("library")
+    }
+
+    @Test
+    fun `BackupManager recovers cleanly via persistent journal when both Phase 2 and immediate rollback fail`() = runBlocking {
+        val prefsFile = File(tempFolder.root, "p1_3_crash_rollback_prefs.preferences_pb")
+        val libFile = File(tempFolder.root, "p1_3_crash_rollback_lib.preferences_pb")
+
+        // 1. Seed initial state
+        val seedScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val seedPrefs = AppPreferencesRepository(
+            dataStore = PreferenceDataStoreFactory.create(scope = seedScope) { prefsFile },
+            scope = seedScope
+        )
+        val seedLib = UserLibraryRepository(
+            dataStore = PreferenceDataStoreFactory.create(scope = seedScope) { libFile },
+            scope = seedScope
+        )
+        seedPrefs.awaitLoaded()
+        seedLib.awaitLoaded()
+        seedPrefs.updatePreferences {
+            it.copy(
+                defaultPlatform = Platform.HUYA,
+                dynamicColor = false,
+                githubToken = "keep_my_token"
+            )
+        }
+        seedLib.toggleFollow(
+            LiveRoom(Platform.BILIBILI, "100", "200", "Old Room", streamerName = "Old")
+        )
+        closeDataStoreScope(seedScope)
+
+        // 2. Phase 1 succeeds on prefsRepo (#1), Phase 2 fails on libraryRepo (#1), immediate rollback fails on prefsRepo (#2)
+        val faultScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val rawPrefsStore = PreferenceDataStoreFactory.create(scope = faultScope) { prefsFile }
+        val rawLibStore = PreferenceDataStoreFactory.create(scope = faultScope) { libFile }
+        val prefsStore = FaultInjectingDataStore(rawPrefsStore) { attempt -> attempt == 2 }
+        val libStore = FaultInjectingDataStore(rawLibStore) { attempt -> attempt == 1 }
+
+        val prefsRepo = AppPreferencesRepository(dataStore = prefsStore, scope = faultScope)
+        val libRepo = UserLibraryRepository(dataStore = libStore, scope = faultScope)
+        prefsRepo.awaitLoaded()
+        libRepo.awaitLoaded()
+
+        val failingManager = BackupManager(prefsRepo, libRepo)
+        val preview = failingManager.prepareBackupJson(sampleOverwriteBackupJson())
+        val failedResult = failingManager.restore(preview, merge = false)
+        assertTrue(failedResult.isFailure)
+
+        // Even after async collector settles, uncommitted prepared prefs must NEVER leak in memory
+        delay(80L)
+        assertEquals(Platform.HUYA, prefsRepo.preferencesFlow.value.defaultPlatform)
+        assertFalse(prefsRepo.preferencesFlow.value.dynamicColor)
+        assertEquals(listOf("bilibili:100"), libRepo.followedRooms.value.map { it.uniqueKey })
+        assertNotNull(
+            "Pending journal must remain persisted on disk after rollback failure",
+            rawPrefsStore.data.first()[AppPreferencesRepository.KEY_PENDING_BACKUP_RESTORE]
+        )
+        closeDataStoreScope(faultScope)
+
+        // 3. Recreate healthy repositories + BackupManager, reconcile, verify pre-restore state, then retry restore
+        val recoverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val healthyPrefsStore = PreferenceDataStoreFactory.create(scope = recoverScope) { prefsFile }
+            val healthyLibStore = PreferenceDataStoreFactory.create(scope = recoverScope) { libFile }
+            val recoveredPrefs = AppPreferencesRepository(dataStore = healthyPrefsStore, scope = recoverScope)
+            val recoveredLib = UserLibraryRepository(dataStore = healthyLibStore, scope = recoverScope)
+            recoveredPrefs.awaitLoaded()
+            recoveredLib.awaitLoaded()
+
+            // Before explicit reconcile, uncommitted state still does not leak
+            assertEquals(Platform.HUYA, recoveredPrefs.preferencesFlow.value.defaultPlatform)
+
+            val recoveredManager = BackupManager(recoveredPrefs, recoveredLib)
+            recoveredManager.reconcilePendingRestore()
+
+            assertNull(
+                "reconcilePendingRestore must remove rolled-back journal marker",
+                healthyPrefsStore.data.first()[AppPreferencesRepository.KEY_PENDING_BACKUP_RESTORE]
+            )
+            assertEquals(Platform.HUYA, recoveredPrefs.preferencesFlow.value.defaultPlatform)
+            assertFalse(recoveredPrefs.preferencesFlow.value.dynamicColor)
+            assertEquals("keep_my_token", recoveredPrefs.preferencesFlow.value.githubToken)
+            assertEquals(listOf("bilibili:100"), recoveredLib.followedRooms.value.map { it.uniqueKey })
+
+            // Retry restore now succeeds completely across both stores
+            val retryResult = recoveredManager.restore(preview, merge = false)
+            assertTrue(retryResult.isSuccess)
+            assertEquals(2, retryResult.getOrThrow())
+            assertEquals(Platform.DOUYU, recoveredPrefs.preferencesFlow.value.defaultPlatform)
+            assertTrue(recoveredPrefs.preferencesFlow.value.dynamicColor)
+            assertEquals("keep_my_token", recoveredPrefs.preferencesFlow.value.githubToken)
+            assertEquals(listOf("huya:lpl"), recoveredLib.followedRooms.value.map { it.uniqueKey })
+            assertEquals(listOf("新分组"), recoveredLib.followGroups.value.map { it.name })
+            assertEquals(listOf("new_search"), recoveredLib.searchHistory.value)
+        } finally {
+            closeDataStoreScope(recoverScope)
+        }
+
+        // 4. Also verify direct restore(merge = true) without manually calling reconcilePendingRestore() first
+        // reconciles an aborted overwrite journal back to pre-restore prefs before merging.
+        val directPrefsFile = File(tempFolder.root, "p1_3_direct_retry_prefs.preferences_pb")
+        val directLibFile = File(tempFolder.root, "p1_3_direct_retry_lib.preferences_pb")
+        val seedDirectScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val seedDirectPrefs = AppPreferencesRepository(
+            dataStore = PreferenceDataStoreFactory.create(scope = seedDirectScope) { directPrefsFile },
+            scope = seedDirectScope
+        )
+        val seedDirectLib = UserLibraryRepository(
+            dataStore = PreferenceDataStoreFactory.create(scope = seedDirectScope) { directLibFile },
+            scope = seedDirectScope
+        )
+        seedDirectPrefs.awaitLoaded()
+        seedDirectLib.awaitLoaded()
+        seedDirectPrefs.updatePreferences {
+            it.copy(defaultPlatform = Platform.HUYA, danmakuFilters = DanmakuFilters(keywords = listOf("local_kw")))
+        }
+        seedDirectLib.toggleFollow(LiveRoom(Platform.BILIBILI, "100", "200", "Local", streamerName = "Local"))
+        closeDataStoreScope(seedDirectScope)
+
+        val failDirectScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val failDirectPrefs = AppPreferencesRepository(
+            dataStore = FaultInjectingDataStore(
+                PreferenceDataStoreFactory.create(scope = failDirectScope) { directPrefsFile }
+            ) { attempt -> attempt == 2 },
+            scope = failDirectScope
+        )
+        val failDirectLib = UserLibraryRepository(
+            dataStore = FaultInjectingDataStore(
+                PreferenceDataStoreFactory.create(scope = failDirectScope) { directLibFile }
+            ) { attempt -> attempt == 1 },
+            scope = failDirectScope
+        )
+        failDirectPrefs.awaitLoaded()
+        failDirectLib.awaitLoaded()
+        assertTrue(BackupManager(failDirectPrefs, failDirectLib).restore(preview, merge = false).isFailure)
+        closeDataStoreScope(failDirectScope)
+
+        val directRetryScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val retryPrefsStore = PreferenceDataStoreFactory.create(scope = directRetryScope) { directPrefsFile }
+            val retryPrefs = AppPreferencesRepository(dataStore = retryPrefsStore, scope = directRetryScope)
+            val retryLib = UserLibraryRepository(
+                dataStore = PreferenceDataStoreFactory.create(scope = directRetryScope) { directLibFile },
+                scope = directRetryScope
+            )
+            retryPrefs.awaitLoaded()
+            retryLib.awaitLoaded()
+
+            // Directly calling restore(merge = true) reconciles first so defaultPlatform stays HUYA and keywords merge cleanly!
+            val directMergeRes = BackupManager(retryPrefs, retryLib).restore(preview, merge = true)
+            assertTrue(directMergeRes.isSuccess)
+            assertNull(retryPrefsStore.data.first()[AppPreferencesRepository.KEY_PENDING_BACKUP_RESTORE])
+            assertEquals(Platform.HUYA, retryPrefs.preferencesFlow.value.defaultPlatform)
+            assertEquals(listOf("local_kw", "new_keyword"), retryPrefs.preferencesFlow.value.danmakuFilters.keywords)
+            assertEquals(setOf("bilibili:100", "huya:lpl"), retryLib.followedRooms.value.map { it.uniqueKey }.toSet())
+        } finally {
+            closeDataStoreScope(directRetryScope)
+        }
+    }
+
+    @Test
+    fun `BackupManager succeeds when only Phase 3 journal cleanup fails and preserves committed data on reconcile`() = runBlocking {
+        val prefsFile = File(tempFolder.root, "p1_3_phase3_fail_prefs.preferences_pb")
+        val libFile = File(tempFolder.root, "p1_3_phase3_fail_lib.preferences_pb")
+
+        // 1. Seed initial state
+        val seedScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val seedPrefs = AppPreferencesRepository(
+            dataStore = PreferenceDataStoreFactory.create(scope = seedScope) { prefsFile },
+            scope = seedScope
+        )
+        val seedLib = UserLibraryRepository(
+            dataStore = PreferenceDataStoreFactory.create(scope = seedScope) { libFile },
+            scope = seedScope
+        )
+        seedPrefs.awaitLoaded()
+        seedLib.awaitLoaded()
+        seedPrefs.updatePreferences { it.copy(defaultPlatform = Platform.HUYA, githubToken = "keep_tok") }
+        seedLib.toggleFollow(LiveRoom(Platform.BILIBILI, "100", "200", "Old", streamerName = "Old"))
+        closeDataStoreScope(seedScope)
+
+        // 2. Phase 1 (#1 prefs) succeeds, Phase 2 (#1 lib) succeeds, Phase 3 cleanup (#2 prefs) fails
+        val faultScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val rawPrefsStore = PreferenceDataStoreFactory.create(scope = faultScope) { prefsFile }
+        val rawLibStore = PreferenceDataStoreFactory.create(scope = faultScope) { libFile }
+        val prefsStore = FaultInjectingDataStore(rawPrefsStore) { attempt -> attempt == 2 }
+
+        val prefsRepo = AppPreferencesRepository(dataStore = prefsStore, scope = faultScope)
+        val libRepo = UserLibraryRepository(dataStore = rawLibStore, scope = faultScope)
+        prefsRepo.awaitLoaded()
+        libRepo.awaitLoaded()
+
+        val manager = BackupManager(prefsRepo, libRepo)
+        val preview = manager.prepareBackupJson(sampleOverwriteBackupJson())
+        val result = manager.restore(preview, merge = false)
+        assertTrue("Phase 3 cleanup failure must NOT fail an already committed restore", result.isSuccess)
+        assertEquals(2, result.getOrThrow())
+
+        delay(80L)
+        assertEquals(Platform.DOUYU, prefsRepo.preferencesFlow.value.defaultPlatform)
+        assertEquals("keep_tok", prefsRepo.preferencesFlow.value.githubToken)
+        assertEquals(listOf("huya:lpl"), libRepo.followedRooms.value.map { it.uniqueKey })
+        assertNotNull(rawPrefsStore.data.first()[AppPreferencesRepository.KEY_PENDING_BACKUP_RESTORE])
+        assertNotNull(rawLibStore.data.first()[UserLibraryRepository.KEY_LAST_RESTORE_TX])
+        closeDataStoreScope(faultScope)
+
+        // 3. Recreate healthy repos + reconcilePendingRestore -> newly restored data preserved & stale marker cleaned
+        val verifyScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val healthyPrefsStore = PreferenceDataStoreFactory.create(scope = verifyScope) { prefsFile }
+            val healthyLibStore = PreferenceDataStoreFactory.create(scope = verifyScope) { libFile }
+            val reopenedPrefs = AppPreferencesRepository(dataStore = healthyPrefsStore, scope = verifyScope)
+            val reopenedLib = UserLibraryRepository(dataStore = healthyLibStore, scope = verifyScope)
+            reopenedPrefs.awaitLoaded()
+            reopenedLib.awaitLoaded()
+
+            val reopenedManager = BackupManager(reopenedPrefs, reopenedLib)
+            reopenedManager.reconcilePendingRestore()
+
+            assertNull(
+                "reconcilePendingRestore must clear stale journal marker after committed tx",
+                healthyPrefsStore.data.first()[AppPreferencesRepository.KEY_PENDING_BACKUP_RESTORE]
+            )
+            assertEquals(Platform.DOUYU, reopenedPrefs.preferencesFlow.value.defaultPlatform)
+            assertTrue(reopenedPrefs.preferencesFlow.value.dynamicColor)
+            assertEquals("keep_tok", reopenedPrefs.preferencesFlow.value.githubToken)
+            assertEquals(listOf("huya:lpl"), reopenedLib.followedRooms.value.map { it.uniqueKey })
+            assertEquals(listOf("新分组"), reopenedLib.followGroups.value.map { it.name })
+        } finally {
+            closeDataStoreScope(verifyScope)
+        }
+    }
+
+    @Test
+    fun `UserLibraryRepository deleteRecording retains index entry on storage failure and prunes only when deleted or confirmed absent`() = runBlocking {
+        val libFile = File(tempFolder.root, "p2_5_delete_recording.preferences_pb")
+        val localScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val library = UserLibraryRepository(
+            dataStore = PreferenceDataStoreFactory.create(scope = localScope) { libFile },
+            scope = localScope
+        )
+        library.awaitLoaded()
+
+        val unremovableFile = tempFolder.newFile("locked_record.flv").apply { writeBytes(byteArrayOf(1, 2, 3, 4)) }
+        val fileFailItem = RecordedVideoItem(
+            id = "rec-file-fail",
+            platform = Platform.BILIBILI,
+            roomId = "6",
+            streamerName = "Anchor",
+            title = "Locked File",
+            fileName = unremovableFile.name,
+            uriString = "",
+            filePath = unremovableFile.absolutePath,
+            sizeBytes = 4L,
+            durationSec = 10L,
+            createdAtMs = 1L
+        )
+        library.addRecording(fileFailItem)
+
+        // 1. File deletion returns false while file still exists -> Result.failure & item preserved in memory + DataStore
+        val fileFailRes = library.deleteRecording(
+            item = fileFailItem,
+            storage = object : UserLibraryRepository.RecordingStorageAccess {
+                override fun deleteContentUri(uriString: String): Int = 0
+                override fun contentUriExists(uriString: String): Boolean = false
+                override fun fileExists(file: File): Boolean = true
+                override fun deleteFile(file: File): Boolean = false
+            }
+        )
+        assertTrue(fileFailRes.isFailure)
+        assertEquals(listOf("rec-file-fail"), library.recordings.value.map { it.id })
+
+        // 2. content:// delete returns 0 while URI still exists -> Result.failure & item preserved
+        val contentStillExistsItem = RecordedVideoItem(
+            id = "rec-content-locked",
+            platform = Platform.HUYA,
+            roomId = "lpl",
+            streamerName = "LPL",
+            title = "Scoped MediaStore Video",
+            fileName = "lpl.flv",
+            uriString = "content://media/external/video/media/42",
+            filePath = "Movies/PureStream/lpl.flv",
+            sizeBytes = 100L,
+            durationSec = 20L,
+            createdAtMs = 2L
+        )
+        library.addRecording(contentStillExistsItem)
+        val contentFailRes = library.deleteRecording(
+            item = contentStillExistsItem,
+            storage = object : UserLibraryRepository.RecordingStorageAccess {
+                override fun deleteContentUri(uriString: String): Int = 0
+                override fun contentUriExists(uriString: String): Boolean = true
+            }
+        )
+        assertTrue(contentFailRes.isFailure)
+        assertTrue(library.recordings.value.any { it.id == "rec-content-locked" })
+
+        // 3. content:// delete throws SecurityException -> Result.failure & item preserved
+        val securityFailRes = library.deleteRecording(
+            item = contentStillExistsItem,
+            storage = object : UserLibraryRepository.RecordingStorageAccess {
+                override fun deleteContentUri(uriString: String): Int {
+                    throw SecurityException("No write permission for MediaStore item")
+                }
+                override fun contentUriExists(uriString: String): Boolean = true
+            }
+        )
+        assertTrue(securityFailRes.isFailure)
+        assertTrue(securityFailRes.exceptionOrNull() is SecurityException)
+        assertTrue(library.recordings.value.any { it.id == "rec-content-locked" })
+
+        // 4. content:// delete returns 0 and URI is confirmed absent -> Result.success & stale index removed
+        // (and relative MediaStore display path "Movies/PureStream/lpl.flv" must NOT be treated as a File target)
+        var fileCheckedForRelativePath = false
+        val stalePruneRes = library.deleteRecording(
+            item = contentStillExistsItem,
+            storage = object : UserLibraryRepository.RecordingStorageAccess {
+                override fun deleteContentUri(uriString: String): Int = 0
+                override fun contentUriExists(uriString: String): Boolean = false
+                override fun fileExists(file: File): Boolean {
+                    fileCheckedForRelativePath = true
+                    return true
+                }
+                override fun deleteFile(file: File): Boolean = false
+            }
+        )
+        assertTrue(stalePruneRes.isSuccess)
+        assertFalse("Relative MediaStore display path must be ignored for content:// recordings", fileCheckedForRelativePath)
+        assertFalse(library.recordings.value.any { it.id == "rec-content-locked" })
+
+        // 5. Normal real file deletion succeeds -> Result.success, file removed & index removed
+        val realFile = tempFolder.newFile("deletable_record.flv").apply { writeBytes(byteArrayOf(0x46, 0x4C, 0x56, 0x01)) }
+        val realItem = RecordedVideoItem(
+            id = "rec-real-ok",
+            platform = Platform.DOUYU,
+            roomId = "9999",
+            streamerName = "Tester",
+            title = "Deletable File",
+            fileName = realFile.name,
+            uriString = realFile.toURI().toString(),
+            filePath = realFile.absolutePath,
+            sizeBytes = 4L,
+            durationSec = 5L,
+            createdAtMs = 3L
+        )
+        library.addRecording(realItem)
+        val okRes = library.deleteRecording(ContextWrapper(null), realItem)
+        assertTrue(okRes.isSuccess)
+        assertFalse(realFile.exists())
+        assertFalse(library.recordings.value.any { it.id == "rec-real-ok" })
+
+        // Verify persisted DataStore still holds the failed item ("rec-file-fail") after reopening
+        closeDataStoreScope(localScope)
+        val reopenScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val reopened = UserLibraryRepository(
+                dataStore = PreferenceDataStoreFactory.create(scope = reopenScope) { libFile },
+                scope = reopenScope
+            )
+            reopened.awaitLoaded()
+            assertEquals(listOf("rec-file-fail"), reopened.recordings.value.map { it.id })
+        } finally {
+            closeDataStoreScope(reopenScope)
+        }
+    }
+
+    @Test
+    fun `UserLibraryRepository matches Bilibili short and real room aliases bidirectionally with idempotent setFollow`() = runBlocking {
+        val library = createLibraryRepo("p2_6_bilibili_alias.preferences_pb")
+        library.awaitLoaded()
+
+        // Direction 1: follow short room (roomId="100", realRoomId="200"), then query & setFollow via real room ("200")
+        val shortRoom = LiveRoom(
+            platform = Platform.BILIBILI,
+            roomId = "100",
+            realRoomId = "200",
+            title = "B站短号直播间",
+            streamerName = "短号主播"
+        )
+        val resolvedRealRoom = LiveRoom(
+            platform = Platform.BILIBILI,
+            roomId = "200",
+            realRoomId = "200",
+            title = "B站短号直播间",
+            streamerName = "短号主播",
+            extraData = mapOf("short_id" to "100")
+        )
+
+        assertTrue(library.setFollow(shortRoom, follow = true))
+        assertTrue(library.togglePin(Platform.BILIBILI, "100"))
+        library.editFollowGroups(FollowGroupEdit.Save(null, "B站常看", setOf(shortRoom.followKey)))
+
+        assertEquals("100", library.findFollowed(resolvedRealRoom)?.roomId)
+        assertTrue(library.isFollowed(resolvedRealRoom))
+        assertTrue(library.isPinned(resolvedRealRoom))
+
+        // Idempotent setFollow(room200, true) must NEVER unfollow, must preserve roomId="100", pin, and groups!
+        assertTrue(library.setFollow(resolvedRealRoom, follow = true))
+        assertEquals(1, library.followedRooms.value.size)
+        val kept = library.followedRooms.value.single()
+        assertEquals("100", kept.roomId)
+        assertEquals("200", kept.realRoomId)
+        assertEquals("100", kept.extraData["short_id"])
+        assertTrue(kept.isPinned)
+        assertEquals(setOf("bilibili:100"), library.followGroups.value.single().roomKeys)
+
+        // Explicit setFollow(room200, false) unfollows "100" cleanly and cleans its followKey from FollowGroups
+        assertFalse(library.setFollow(resolvedRealRoom, follow = false))
+        assertTrue(library.followedRooms.value.isEmpty())
+        assertTrue(library.followGroups.value.single().roomKeys.isEmpty())
+
+        // Direction 2: follow real room carrying extraData["short_id"]="100", then match via shortId "100"
+        assertTrue(library.setFollow(resolvedRealRoom, follow = true))
+        assertTrue(library.isFollowed(Platform.BILIBILI, "100"))
+        val shortOnlyQuery = LiveRoom(
+            platform = Platform.BILIBILI,
+            roomId = "100",
+            realRoomId = "100",
+            title = "短号入口",
+            streamerName = "短号主播"
+        )
+        assertEquals("200", library.findFollowed(shortOnlyQuery)?.roomId)
+        assertTrue(library.isFollowed(shortOnlyQuery))
+        assertTrue(library.setFollow(shortOnlyQuery, follow = true))
+        assertEquals(1, library.followedRooms.value.size)
+        assertEquals("200", library.followedRooms.value.single().roomId)
+
+        assertFalse(library.setFollow(shortOnlyQuery, follow = false))
+        assertTrue(library.followedRooms.value.isEmpty())
     }
 }

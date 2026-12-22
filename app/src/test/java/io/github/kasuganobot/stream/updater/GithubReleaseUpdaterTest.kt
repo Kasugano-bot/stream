@@ -87,7 +87,11 @@ class GithubReleaseUpdaterTest {
         """.trimIndent()
 
         val dto = GithubReleaseUpdater.parseSingleRelease(sampleJson)
-        val info = GithubReleaseUpdater.toReleaseUpdateInfo(dto, currentVersion = "1.0.0")
+        val info = GithubReleaseUpdater.toReleaseUpdateInfo(
+            release = dto,
+            currentVersion = "1.0.0",
+            supportedAbis = listOf("arm64-v8a", "armeabi-v7a")
+        )
 
         assertTrue(info.hasUpdate)
         assertEquals("v1.2.0", info.latestTagName)
@@ -603,5 +607,180 @@ class GithubReleaseUpdaterTest {
         val oversizedRes = cappedUpdater.checkForUpdate(owner = "Kasugano-bot", repo = "stream", force = true)
         assertTrue(oversizedRes.isFailure)
         assertTrue(cappedUpdater.state.value is UpdateDownloadState.Error)
+    }
+
+    @Test
+    fun `selectBestApkAsset and scoreApkAsset honor device supportedAbis and strictly exclude incompatible ABIs`() {
+        fun asset(id: Long, name: String) = GithubReleaseUpdater.GithubAssetDto(
+            id = id,
+            name = name,
+            size = 10_000_000L,
+            browserDownloadUrl = "https://example.com/$name",
+            url = "https://api.github.com/repos/o/r/releases/assets/$id"
+        )
+
+        val arm64 = asset(1, "PureStream-v1.5.0-arm64-v8a-release.apk")
+        val armeabiV7a = asset(2, "PureStream-v1.5.0-armeabi-v7a-release.apk")
+        val x8664 = asset(3, "PureStream-v1.5.0-x86_64-release.apk")
+        val x86 = asset(4, "PureStream-v1.5.0-x86-release.apk")
+        val riscv64 = asset(5, "PureStream-v1.5.0-riscv64-release.apk")
+        val universal = asset(6, "PureStream-v1.5.0-universal-release.apk")
+        val neutral = asset(7, "PureStream-v1.5.0-release.apk")
+
+        // 1. armeabi-v7a-only device with [arm64-v8a, universal] -> picks universal, NEVER arm64-v8a
+        assertEquals(
+            universal.name,
+            GithubReleaseUpdater.selectBestApkAsset(
+                listOf(arm64, universal),
+                supportedAbis = listOf("armeabi-v7a")
+            )?.name
+        )
+        assertNull(GithubReleaseUpdater.scoreApkAsset(arm64.name, supportedAbis = listOf("armeabi-v7a")))
+
+        // 2. armeabi-v7a-only device with [arm64-v8a, armeabi-v7a, universal] -> picks native armeabi-v7a
+        assertEquals(
+            armeabiV7a.name,
+            GithubReleaseUpdater.selectBestApkAsset(
+                listOf(arm64, armeabiV7a, universal),
+                supportedAbis = listOf("armeabi-v7a")
+            )?.name
+        )
+
+        // 3. x86_64 device (["x86_64", "x86"]) picks x86_64 over arm64-v8a & universal
+        assertEquals(
+            x8664.name,
+            GithubReleaseUpdater.selectBestApkAsset(
+                listOf(arm64, x8664, universal),
+                supportedAbis = listOf("x86_64", "x86")
+            )?.name
+        )
+
+        // 4. x86-only device (["x86"]) rejects x86_64 & arm64-v8a, picks x86 or falls back to universal
+        assertNull(GithubReleaseUpdater.scoreApkAsset(x8664.name, supportedAbis = listOf("x86")))
+        assertNull(GithubReleaseUpdater.scoreApkAsset(arm64.name, supportedAbis = listOf("x86")))
+        assertEquals(
+            x86.name,
+            GithubReleaseUpdater.selectBestApkAsset(
+                listOf(x8664, arm64, x86, universal),
+                supportedAbis = listOf("x86")
+            )?.name
+        )
+        assertEquals(
+            universal.name,
+            GithubReleaseUpdater.selectBestApkAsset(
+                listOf(x8664, arm64, universal),
+                supportedAbis = listOf("x86")
+            )?.name
+        )
+
+        // 5. arm64-v8a device (["arm64-v8a", "armeabi-v7a"]) with [armeabi-v7a, universal] prefers universal over 32-bit secondary
+        assertEquals(
+            universal.name,
+            GithubReleaseUpdater.selectBestApkAsset(
+                listOf(armeabiV7a, universal),
+                supportedAbis = listOf("arm64-v8a", "armeabi-v7a")
+            )?.name
+        )
+        // Secondary ABI is still usable when no universal / ABI-neutral / primary split exists
+        assertEquals(
+            armeabiV7a.name,
+            GithubReleaseUpdater.selectBestApkAsset(
+                listOf(armeabiV7a),
+                supportedAbis = listOf("arm64-v8a", "armeabi-v7a")
+            )?.name
+        )
+
+        // 6. Release with ONLY arm64-v8a on x86_64-only device (or ONLY riscv64 on arm64-v8a device) -> null!
+        assertNull(
+            GithubReleaseUpdater.selectBestApkAsset(
+                listOf(arm64),
+                supportedAbis = listOf("x86_64")
+            )
+        )
+        assertNull(
+            GithubReleaseUpdater.selectBestApkAsset(
+                listOf(riscv64),
+                supportedAbis = listOf("arm64-v8a", "armeabi-v7a")
+            )
+        )
+
+        // 7. Empty supportedAbis picks universal / ABI-neutral and NEVER guesses arm64-v8a
+        assertEquals(
+            universal.name,
+            GithubReleaseUpdater.selectBestApkAsset(
+                listOf(arm64, universal),
+                supportedAbis = emptyList()
+            )?.name
+        )
+        assertEquals(
+            neutral.name,
+            GithubReleaseUpdater.selectBestApkAsset(
+                listOf(arm64, neutral),
+                supportedAbis = emptyList()
+            )?.name
+        )
+        assertNull(
+            GithubReleaseUpdater.selectBestApkAsset(
+                listOf(arm64),
+                supportedAbis = emptyList()
+            )
+        )
+    }
+
+    @Test
+    fun `checkForUpdate uses supportedAbisProvider separates cache by ABI and reports incompatible download cleanly`() = runBlocking {
+        val multiAssetReleaseJson = """
+            {
+              "tag_name": "v2.0.0",
+              "name": "PureStream v2.0.0",
+              "draft": false,
+              "prerelease": false,
+              "assets": [
+                {
+                  "id": 1,
+                  "name": "PureStream-v2.0.0-arm64-v8a-release.apk",
+                  "size": 15000000,
+                  "browser_download_url": "https://example.com/arm64.apk",
+                  "url": "https://api.github.com/repos/o/r/releases/assets/1"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val client = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(multiAssetReleaseJson.toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+
+        var currentAbis = listOf("x86_64")
+        val updater = GithubReleaseUpdater(
+            context = TestCacheContext(tempFolder.newFolder("abi_provider_cache")),
+            httpClient = client,
+            currentVersionName = "1.0.0",
+            apiBaseUrl = "https://api.github.com",
+            supportedAbisProvider = { currentAbis }
+        )
+
+        // On x86_64-only device, arm64-only release has no compatible APK asset
+        val x86Info = updater.checkForUpdate(owner = "o", repo = "r").getOrThrow()
+        assertTrue(x86Info.hasUpdate)
+        assertNull(x86Info.apkAssetName)
+        assertNull(x86Info.browserDownloadUrl)
+
+        val dlFailure = updater.downloadUpdate(x86Info)
+        assertTrue(dlFailure.isFailure)
+        assertTrue(dlFailure.exceptionOrNull()?.message.orEmpty().contains("架构"))
+
+        // Switching supportedAbis misses cache key and resolves arm64-v8a cleanly
+        currentAbis = listOf("arm64-v8a", "armeabi-v7a")
+        val arm64Info = updater.checkForUpdate(owner = "o", repo = "r").getOrThrow()
+        assertEquals("PureStream-v2.0.0-arm64-v8a-release.apk", arm64Info.apkAssetName)
     }
 }
