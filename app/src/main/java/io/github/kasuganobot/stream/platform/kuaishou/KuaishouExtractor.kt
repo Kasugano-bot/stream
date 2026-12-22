@@ -46,6 +46,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
@@ -1599,6 +1600,14 @@ class KuaishouExtractor internal constructor(
                 .ifBlank { root.stringOrEmpty("message") }
             throw IOException(errMsg.ifBlank { "$defaultMessage (code=$code)" })
         }
+        val status = dataObj.intOrNull("status") ?: root.intOrNull("status")
+        if (status != null && status != 0 && status !in 200..299) {
+            val errMsg = dataObj.stringOrEmpty("error_msg")
+                .ifBlank { dataObj.stringOrEmpty("message") }
+                .ifBlank { root.stringOrEmpty("error_msg") }
+                .ifBlank { root.stringOrEmpty("message") }
+            throw IOException(errMsg.ifBlank { "$defaultMessage (status=$status)" })
+        }
     }
 
     private fun parseSearchAuthorJson(
@@ -1624,6 +1633,10 @@ class KuaishouExtractor internal constructor(
         if (code != null && code != 0 && code != 200) {
             throw IOException(dataObj.stringOrEmpty("message").ifBlank { "快手搜索失败 (code=$code)" })
         }
+        val status = dataObj.intOrNull("status") ?: root.intOrNull("status")
+        if (status != null && status != 0 && status !in 200..299) {
+            throw IOException(dataObj.stringOrEmpty("message").ifBlank { "快手搜索失败 (status=$status)" })
+        }
 
         val nextUssid = dataObj.stringOrEmpty("ussid").trim()
         synchronized(paginationLock) {
@@ -1633,10 +1646,13 @@ class KuaishouExtractor internal constructor(
             }
         }
 
-        if ("list" !in dataObj) {
-            throw IOException("快手主播搜索响应缺少 list 字段")
+        val listElem = dataObj["list"]
+            ?: throw IOException("快手主播搜索响应缺少 list 字段")
+        val list = when (listElem) {
+            is JsonArray -> listElem
+            is JsonNull -> return emptyList()
+            else -> throw IOException("快手主播搜索响应 list 类型无效")
         }
-        val list = dataObj.arrayOrNull("list") ?: return emptyList()
         val seenIds = HashSet<String>()
         val parsed = ArrayList<LiveRoom>(list.size)
 

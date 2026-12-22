@@ -7,6 +7,7 @@ import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.LiveStatus
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.PlayableStream
+import io.github.kasuganobot.stream.platform.bilibili.BilibiliExtractor
 import io.github.kasuganobot.stream.platform.douyin.DouyinExtractor
 import io.github.kasuganobot.stream.platform.douyu.DouyuExtractor
 import io.github.kasuganobot.stream.platform.huya.HuyaExtractor
@@ -19,6 +20,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -674,5 +677,141 @@ class LivePlatformRegistryTest {
                 twitchPage2Err = t
             }
             assertTrue("Expected IOException when only active page-2 platform fails, got $twitchPage2Err", twitchPage2Err is IOException)
+        }
+
+    @Test
+    fun `getAggregatedPopularRooms fails on Kick HTTP 200 status 503 Twitch missing edges and Bilibili empty data object`() =
+        runBlocking {
+            // Repro 1: Real KickExtractor Page 2 receiving HTTP 200 {"status": 503, "data": {"livestreams": []}}
+            val kick503 = KickExtractor(
+                httpClient = jsonHttpClient { """{"status": 503, "data": {"livestreams": []}}""" }
+            )
+            val kickRegistry = LivePlatformRegistry(
+                listOf(
+                    kick503,
+                    FakePlatformExtractor(
+                        platform = Platform.BILIBILI,
+                        onGetPopularRooms = { Result.failure(IOException("Bilibili offline")) }
+                    )
+                )
+            )
+            var kickErr: Throwable? = null
+            try {
+                kickRegistry.getAggregatedPopularRooms(page = 2)
+            } catch (t: Throwable) {
+                kickErr = t
+            }
+            assertTrue(
+                "Expected IOException when Kick Page 2 returns HTTP 200 status=503, got $kickErr",
+                kickErr is IOException
+            )
+
+            // Repro 2: Real TwitchExtractor receiving {"data": {"streams": {}}} (missing edges)
+            // Must fail with IOException AND must NOT write END_SENTINEL (supportsPopularPage(2) stays true)
+            val twitchHits = AtomicInteger(0)
+            var twitchBroken = true
+            val realTwitch = TwitchExtractor(
+                httpClient = jsonHttpClient {
+                    twitchHits.incrementAndGet()
+                    if (twitchBroken) {
+                        """{"data": {"streams": {}}}"""
+                    } else {
+                        """
+                        {
+                          "data": {
+                            "streams": {
+                              "pageInfo": { "hasNextPage": true },
+                              "edges": [
+                                {
+                                  "cursor": "cur_recovered",
+                                  "node": {
+                                    "id": "1",
+                                    "title": "Back Online",
+                                    "type": "live",
+                                    "viewersCount": 4200,
+                                    "previewImageURL": "https://static-cdn.jtvnw.net/ok.jpg",
+                                    "broadcaster": { "id": "42", "login": "backonline", "displayName": "BackOnline", "profileImageURL": "" },
+                                    "game": { "id": "1", "slug": "just-chatting", "name": "Just Chatting", "displayName": "Just Chatting" }
+                                  }
+                                }
+                              ]
+                            }
+                          }
+                        }
+                        """.trimIndent()
+                    }
+                }
+            )
+            val twitchRegistry = LivePlatformRegistry(
+                listOf(
+                    realTwitch,
+                    FakePlatformExtractor(
+                        platform = Platform.HUYA,
+                        onGetPopularRooms = { Result.failure(IOException("Huya offline")) }
+                    )
+                )
+            )
+            var twitchErr: Throwable? = null
+            try {
+                twitchRegistry.getAggregatedPopularRooms(page = 1)
+            } catch (t: Throwable) {
+                twitchErr = t
+            }
+            assertTrue(
+                "Expected IOException when Twitch returns data.streams={}, got $twitchErr",
+                twitchErr is IOException
+            )
+            assertTrue(
+                "Twitch missing edges must NOT poison cursor cache with END_SENTINEL",
+                realTwitch.supportsPopularPage(2)
+            )
+            val hitsAfterFail = twitchHits.get()
+            twitchBroken = false
+            val recoveredRooms = realTwitch.getPopularRooms(1).getOrThrow()
+            assertEquals(listOf("backonline"), recoveredRooms.map { it.roomId })
+            assertTrue("Next Twitch call must still hit network", twitchHits.get() > hitsAfterFail)
+
+            // Repro 3: Real BilibiliExtractor Page 2 receiving {"code": 0, "data": {}} (missing list array)
+            val emptyAuthStore = object : PlatformAuthStore {
+                override val cookiesFlow: StateFlow<Map<Platform, String>> = MutableStateFlow(emptyMap())
+                override fun getCookie(platform: Platform): String = ""
+                override suspend fun setCookie(platform: Platform, cookie: String) {}
+                override suspend fun clearCookie(platform: Platform) {}
+            }
+            val biliBroken = BilibiliExtractor(
+                authStore = emptyAuthStore,
+                httpClient = jsonHttpClient { """{"code": 0, "data": {}}""" }
+            )
+            val biliFailResult = biliBroken.getPopularRooms(2)
+            assertTrue(
+                "Bilibili Page 2 missing data.list must fail with IOException, got ${biliFailResult.exceptionOrNull()}",
+                biliFailResult.exceptionOrNull() is IOException
+            )
+            val biliRegistry = LivePlatformRegistry(
+                listOf(
+                    biliBroken,
+                    FakePlatformExtractor(
+                        platform = Platform.HUYA,
+                        onGetPopularRooms = { Result.failure(IOException("Huya offline")) }
+                    )
+                )
+            )
+            var biliAggErr: Throwable? = null
+            try {
+                biliRegistry.getAggregatedPopularRooms(page = 2)
+            } catch (t: Throwable) {
+                biliAggErr = t
+            }
+            assertTrue(
+                "Expected IOException when Bilibili Page 2 returns code=0 data={}, got $biliAggErr",
+                biliAggErr is IOException
+            )
+
+            // Control: Real BilibiliExtractor Page 2 receiving valid {"code": 0, "data": {"list": []}} succeeds as empty
+            val biliValidEmpty = BilibiliExtractor(
+                authStore = emptyAuthStore,
+                httpClient = jsonHttpClient { """{"code": 0, "data": {"list": []}}""" }
+            )
+            assertTrue(biliValidEmpty.getPopularRooms(2).getOrThrow().isEmpty())
         }
 }

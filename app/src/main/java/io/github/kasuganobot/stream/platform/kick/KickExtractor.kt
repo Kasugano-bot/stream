@@ -1,6 +1,7 @@
 package io.github.kasuganobot.stream.platform.kick
 
 import io.github.kasuganobot.stream.core.log.LogSanitizer
+import io.github.kasuganobot.stream.core.media.HlsPlaylistParser
 import io.github.kasuganobot.stream.core.model.LiveCategory
 import io.github.kasuganobot.stream.core.model.LiveCategoryGroup
 import io.github.kasuganobot.stream.core.model.LiveRoom
@@ -31,7 +32,11 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.longOrNull
 import okhttp3.Call
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
@@ -253,6 +258,7 @@ class KickExtractor(
         subPage2Raw: String?
     ): List<LiveCategoryGroup> {
         val parentsElem = KickJson.parseElement(parentsRaw)
+        validateKickEnvelope(parentsElem, "Kick 分类")
         val parentsArr = parentsElem.asArr()
             ?: parentsElem.asObj()?.arr("data")
             ?: parentsElem.asObj()?.arr("categories")
@@ -418,6 +424,7 @@ class KickExtractor(
             return parseChannelsSearchArray(element, existingBySlug = LinkedHashMap())
         }
         val obj = element.asObj() ?: throw IOException("Kick 搜索响应格式无效")
+        validateKickEnvelope(obj, "Kick 搜索")
         val container = obj.obj("data") ?: obj
 
         val livestreamsArr = container.arr("livestreams")
@@ -740,6 +747,20 @@ class KickExtractor(
             val audioQuality = renditions.audioUrl?.let { StreamQuality("audio_only", "仅音频") }
             val selectedAudio = audioQuality?.takeIf { it.id.equals(preferredQualityId, ignoreCase = true) }
             val selectedUrl = if (selectedAudio != null) requireNotNull(renditions.audioUrl) else selectedVariant.url
+
+            val hlsMaster = HlsPlaylistParser.parse(masterPlaylist, playbackUrl) as? HlsPlaylistParser.HlsParsedPlaylist.Master
+            val selectedHasExternalAudio = if (selectedAudio != null) {
+                false
+            } else {
+                hlsMaster?.let { master ->
+                    val matched = master.variants.firstOrNull { variant ->
+                        variant.url.equals(selectedUrl, ignoreCase = true) ||
+                            KickJson.enforceHttpsIfRemote(variant.url).equals(selectedUrl, ignoreCase = true)
+                    }
+                    matched != null && master.hasExternalDemuxedAudioFor(matched)
+                } ?: false
+            }
+
             val awsIvsLine = StreamLine(
                 id = LINE_ID_AWS_IVS,
                 name = "AWS IVS 官方原画线",
@@ -761,13 +782,15 @@ class KickExtractor(
                         line = awsIvsLine,
                         url = selectedUrl,
                         format = StreamFormat.HLS,
-                        headers = streamHeaders
+                        headers = streamHeaders,
+                        hasExternalDemuxedAudio = selectedHasExternalAudio
                     )
                 ),
                 headers = streamHeaders,
                 format = StreamFormat.HLS,
                 expiresAtEpochSec = null,
-                audioOnlyQuality = audioQuality
+                audioOnlyQuality = audioQuality,
+                hasExternalDemuxedAudio = selectedHasExternalAudio
             )
         }
     }
@@ -870,7 +893,102 @@ class KickExtractor(
     // Shared Livestream List & HTTP Helpers
     // =========================================================================
 
+    private fun validateKickEnvelope(element: JsonElement, context: String) {
+        val obj = element.asObj() ?: return
+
+        val errorElem = obj["error"]
+        if (errorElem != null && errorElem !is JsonNull) {
+            val isError = when (errorElem) {
+                is JsonPrimitive -> {
+                    val boolVal = errorElem.booleanOrNull
+                    if (boolVal != null) {
+                        boolVal
+                    } else {
+                        val text = errorElem.content.trim()
+                        text.isNotEmpty() &&
+                            !text.equals("false", ignoreCase = true) &&
+                            text != "0" &&
+                            !text.equals("null", ignoreCase = true)
+                    }
+                }
+                is JsonObject -> errorElem.isNotEmpty()
+                is JsonArray -> errorElem.isNotEmpty()
+            }
+            if (isError) {
+                val detail = KickJson.firstNonBlank(
+                    obj.str("message"),
+                    obj.str("msg"),
+                    (errorElem as? JsonPrimitive)?.content,
+                    (errorElem as? JsonObject)?.str("message")
+                )
+                throw IOException(
+                    if (detail.isNotEmpty()) "$context 返回错误: $detail" else "$context 返回错误"
+                )
+            }
+        }
+
+        val statusElem = obj["status"]
+        if (statusElem != null && statusElem !is JsonNull) {
+            when (statusElem) {
+                is JsonPrimitive -> {
+                    val numericStatus = statusElem.longOrNull ?: statusElem.content.trim().toLongOrNull()
+                    if (numericStatus != null) {
+                        if (numericStatus != 0L && numericStatus !in 200L..299L) {
+                            val detail = KickJson.firstNonBlank(obj.str("message"), obj.str("msg"))
+                            throw IOException(
+                                if (detail.isNotEmpty()) "$context 返回异常状态 status=$numericStatus ($detail)"
+                                else "$context 返回异常状态 status=$numericStatus"
+                            )
+                        }
+                    } else {
+                        val strStatus = statusElem.content.trim().lowercase(Locale.ROOT)
+                        if (strStatus in setOf("error", "fail", "failed", "unavailable", "forbidden", "unauthorized")) {
+                            val detail = KickJson.firstNonBlank(obj.str("message"), obj.str("msg"))
+                            throw IOException(
+                                if (detail.isNotEmpty()) "$context 返回异常状态 status=$strStatus ($detail)"
+                                else "$context 返回异常状态 status=$strStatus"
+                            )
+                        }
+                    }
+                }
+                is JsonObject -> {
+                    val nestedError = statusElem["error"]
+                    if (nestedError is JsonPrimitive && nestedError.booleanOrNull == true) {
+                        val detail = KickJson.firstNonBlank(statusElem.str("message"), obj.str("message"))
+                        throw IOException(
+                            if (detail.isNotEmpty()) "$context 返回错误: $detail" else "$context 返回错误"
+                        )
+                    }
+                    val nestedCode = (statusElem["code"] as? JsonPrimitive)?.let {
+                        it.longOrNull ?: it.content.trim().toLongOrNull()
+                    }
+                    if (nestedCode != null && nestedCode != 0L && nestedCode !in 200L..299L) {
+                        val detail = KickJson.firstNonBlank(statusElem.str("message"), obj.str("message"))
+                        throw IOException(
+                            if (detail.isNotEmpty()) "$context 返回异常状态 status.code=$nestedCode ($detail)"
+                            else "$context 返回异常状态 status.code=$nestedCode"
+                        )
+                    }
+                }
+                else -> Unit
+            }
+        }
+
+        for (codeKey in listOf("statusCode", "status_code", "code")) {
+            val codeElem = obj[codeKey] as? JsonPrimitive ?: continue
+            val numericCode = codeElem.longOrNull ?: codeElem.content.trim().toLongOrNull() ?: continue
+            if (numericCode != 0L && numericCode !in 200L..299L) {
+                val detail = KickJson.firstNonBlank(obj.str("message"), obj.str("msg"))
+                throw IOException(
+                    if (detail.isNotEmpty()) "$context 返回异常状态 $codeKey=$numericCode ($detail)"
+                    else "$context 返回异常状态 $codeKey=$numericCode"
+                )
+            }
+        }
+    }
+
     private fun parseLivestreamRoomsFromElement(element: JsonElement): List<LiveRoom> {
+        validateKickEnvelope(element, "Kick 直播列表")
         val arr: JsonArray = when (element) {
             is JsonArray -> element
             is JsonObject -> element.obj("data")?.arr("livestreams")

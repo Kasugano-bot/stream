@@ -84,10 +84,10 @@ class DouyuDanmakuClient(
         val error: Throwable? = null
     )
 
-    private enum class TcpHandshakeState {
+    private enum class HandshakeState {
         PENDING,
         ESTABLISHED,
-        TIMED_OUT
+        FAILED
     }
 
     private val eventsFlow = MutableSharedFlow<DanmakuEvent>(
@@ -302,19 +302,21 @@ class DouyuDanmakuClient(
         port: Int
     ): SessionOutcome = coroutineScope {
         val writeLock = Any()
-        val handshakeState = AtomicReference(TcpHandshakeState.PENDING)
+        val handshakeState = AtomicReference(HandshakeState.PENDING)
+        val handshakeFailure = AtomicReference<Throwable?>(null)
         val establishedAtMs = AtomicLong(0L)
         val handshakeBudgetMs = handshakeTimeoutMs.coerceAtLeast(1L)
-        var handshakeWatchdog: Job? = null
-        val markEstablished = {
-            if (handshakeState.compareAndSet(TcpHandshakeState.PENDING, TcpHandshakeState.ESTABLISHED)) {
-                establishedAtMs.set(System.currentTimeMillis())
-                handshakeWatchdog?.cancel()
-                try {
-                    socket.soTimeout = READ_TIMEOUT_MS
-                } catch (_: Throwable) {
+        val handshakeWatchdogRef = AtomicReference<Job?>(null)
+        val failHandshake: (Throwable, Boolean) -> Unit = { cause, closeSocket ->
+            if (handshakeState.compareAndSet(HandshakeState.PENDING, HandshakeState.FAILED)) {
+                handshakeFailure.compareAndSet(null, cause)
+                handshakeWatchdogRef.get()?.cancel()
+                if (closeSocket) {
+                    try {
+                        socket.close()
+                    } catch (_: Throwable) {
+                    }
                 }
-                eventsFlow.tryEmit(DanmakuEvent.Connected)
             }
         }
         try {
@@ -328,23 +330,25 @@ class DouyuDanmakuClient(
 
             // Secondary watchdog closes a socket stuck in partial-frame drip-feeding inside readFully
             // without racing normal soTimeout expiration or already-established sessions.
-            handshakeWatchdog = launch {
+            val handshakeWatchdog = launch {
                 delay(handshakeBudgetMs + 50L)
-                if (running.get() &&
-                    handshakeState.compareAndSet(TcpHandshakeState.PENDING, TcpHandshakeState.TIMED_OUT)
-                ) {
-                    try {
-                        socket.close()
-                    } catch (_: Throwable) {
-                    }
+                if (running.get()) {
+                    val timeoutErr = SocketTimeoutException(
+                        "Douyu TCP login handshake total deadline (${handshakeBudgetMs}ms) exceeded"
+                    )
+                    failHandshake(timeoutErr, true)
                 }
+            }
+            handshakeWatchdogRef.set(handshakeWatchdog)
+            if (handshakeState.get() != HandshakeState.PENDING) {
+                handshakeWatchdog.cancel()
             }
 
             val heartbeatJob = launch {
                 while (isActive && running.get()) {
                     delay(heartbeatIntervalMs)
                     if (!isActive || !running.get()) break
-                    if (handshakeState.get() != TcpHandshakeState.ESTABLISHED) continue
+                    if (handshakeState.get() != HandshakeState.ESTABLISHED) continue
                     try {
                         writeSttSynchronized(output, writeLock, HEARTBEAT_STT)
                     } catch (_: Throwable) {
@@ -357,75 +361,113 @@ class DouyuDanmakuClient(
                 }
             }
 
-            var preHandshakeError: Throwable? = null
             try {
                 while (isActive && running.get()) {
-                    if (handshakeState.get() != TcpHandshakeState.ESTABLISHED) {
-                        val remainingMs = TimeUnit.NANOSECONDS.toMillis(
-                            handshakeDeadlineNs - System.nanoTime()
-                        )
-                        if (remainingMs <= 0L) {
-                            handshakeState.compareAndSet(
-                                TcpHandshakeState.PENDING,
-                                TcpHandshakeState.TIMED_OUT
+                    val currentState: HandshakeState = handshakeState.get() ?: HandshakeState.FAILED
+                    if (currentState == HandshakeState.FAILED) break
+                    if (currentState == HandshakeState.PENDING) {
+                        val remainingNs = handshakeDeadlineNs - System.nanoTime()
+                        if (remainingNs <= 0L) {
+                            failHandshake(
+                                SocketTimeoutException(
+                                    "Douyu TCP login handshake total deadline (${handshakeBudgetMs}ms) exceeded"
+                                ),
+                                false
                             )
-                            throw SocketTimeoutException(
-                                "Douyu TCP login handshake total deadline (${handshakeBudgetMs}ms) exceeded"
-                            )
+                            break
                         }
-                        socket.soTimeout = remainingMs.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
+                        val remainingMs = ((remainingNs + 999_999L) / 1_000_000L)
+                            .coerceIn(1L, Int.MAX_VALUE.toLong())
+                        socket.soTimeout = remainingMs.toInt()
                     }
                     val sttBody = DouyuSttCodec.readPacket(input) ?: break
-                    handleSttPacket(
+                    val keepProcessing = handleSttPacket(
                         sttBody = sttBody,
+                        isHandshakeEstablished = { handshakeState.get() == HandshakeState.ESTABLISHED },
                         onLoginSuccess = {
-                            writeSttSynchronized(output, writeLock, joinGroupStt)
-                            writeSttSynchronized(output, writeLock, HEARTBEAT_STT)
-                            markEstablished()
+                            val state: HandshakeState = handshakeState.get() ?: HandshakeState.FAILED
+                            when (state) {
+                                HandshakeState.FAILED -> false
+                                HandshakeState.ESTABLISHED -> {
+                                    writeSttSynchronized(output, writeLock, joinGroupStt)
+                                    writeSttSynchronized(output, writeLock, HEARTBEAT_STT)
+                                    true
+                                }
+                                HandshakeState.PENDING -> {
+                                    if (System.nanoTime() > handshakeDeadlineNs) {
+                                        failHandshake(
+                                            SocketTimeoutException(
+                                                "Douyu TCP login handshake total deadline (${handshakeBudgetMs}ms) exceeded"
+                                            ),
+                                            false
+                                        )
+                                        false
+                                    } else {
+                                        writeSttSynchronized(output, writeLock, joinGroupStt)
+                                        writeSttSynchronized(output, writeLock, HEARTBEAT_STT)
+                                        if (System.nanoTime() > handshakeDeadlineNs) {
+                                            failHandshake(
+                                                SocketTimeoutException(
+                                                    "Douyu TCP login handshake total deadline (${handshakeBudgetMs}ms) exceeded"
+                                                ),
+                                                false
+                                            )
+                                            false
+                                        } else if (handshakeState.compareAndSet(
+                                                HandshakeState.PENDING,
+                                                HandshakeState.ESTABLISHED
+                                            )
+                                        ) {
+                                            establishedAtMs.set(System.currentTimeMillis())
+                                            handshakeWatchdogRef.get()?.cancel()
+                                            try {
+                                                socket.soTimeout = READ_TIMEOUT_MS
+                                            } catch (_: Throwable) {
+                                            }
+                                            eventsFlow.tryEmit(DanmakuEvent.Connected)
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    }
+                                }
+                            }
                         },
                         replyHeartbeat = {
                             writeSttSynchronized(output, writeLock, HEARTBEAT_STT)
                         },
-                        ensureConnectedEmitted = {
-                            markEstablished()
-                        },
                         onServerError = { code ->
-                            if (handshakeState.get() != TcpHandshakeState.ESTABLISHED) {
-                                preHandshakeError = IOException(
-                                    "$host:$port -> 斗鱼弹幕握手返回错误 (code=$code)"
-                                )
-                            } else {
+                            if (handshakeState.get() == HandshakeState.ESTABLISHED) {
                                 eventsFlow.tryEmit(
                                     DanmakuEvent.Error("斗鱼弹幕服务返回错误 (code=$code)")
                                 )
+                                true
+                            } else {
+                                failHandshake(
+                                    IOException("$host:$port -> 斗鱼弹幕握手返回错误 (code=$code)"),
+                                    false
+                                )
+                                false
                             }
                         }
                     )
-                    if (preHandshakeError != null) break
+                    if (!keepProcessing) break
                 }
             } finally {
                 handshakeWatchdog.cancel()
                 heartbeatJob.cancel()
             }
 
-            val established = handshakeState.get() == TcpHandshakeState.ESTABLISHED
+            val established = handshakeState.get() == HandshakeState.ESTABLISHED
             if (!running.get()) {
                 return@coroutineScope SessionOutcome(
                     established = established,
                     establishedAtMs = establishedAtMs.get()
                 )
             }
-            if (preHandshakeError != null) {
-                return@coroutineScope SessionOutcome(established = false, error = preHandshakeError)
-            }
             if (!established) {
-                val err = if (handshakeState.get() == TcpHandshakeState.TIMED_OUT) {
-                    SocketTimeoutException(
-                        "Douyu TCP login handshake total deadline (${handshakeBudgetMs}ms) exceeded"
-                    )
-                } else {
-                    IOException("$host:$port -> 斗鱼弹幕握手阶段连接关闭 (未收到 loginres)")
-                }
+                val err = handshakeFailure.get()
+                    ?: IOException("$host:$port -> 斗鱼弹幕握手阶段连接关闭 (未收到 loginres)")
                 return@coroutineScope SessionOutcome(
                     established = false,
                     error = err
@@ -438,19 +480,19 @@ class DouyuDanmakuClient(
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            val established = handshakeState.get() == TcpHandshakeState.ESTABLISHED
+            val established = handshakeState.get() == HandshakeState.ESTABLISHED
             if (!running.get()) {
                 return@coroutineScope SessionOutcome(
                     established = established,
                     establishedAtMs = establishedAtMs.get()
                 )
             }
-            val cause = if (handshakeState.get() == TcpHandshakeState.TIMED_OUT && t !is SocketTimeoutException) {
-                SocketTimeoutException(
-                    "Douyu TCP login handshake total deadline (${handshakeBudgetMs}ms) exceeded"
-                ).apply { initCause(t) }
-            } else {
-                t
+            val recordedFailure = handshakeFailure.get()
+            val cause = when {
+                !established && recordedFailure is SocketTimeoutException && t !is SocketTimeoutException ->
+                    SocketTimeoutException(recordedFailure.message).apply { initCause(t) }
+                !established && recordedFailure != null -> recordedFailure
+                else -> t
             }
             return@coroutineScope SessionOutcome(
                 established = established,
@@ -458,7 +500,7 @@ class DouyuDanmakuClient(
                 error = IOException("$host:$port -> ${cause.message ?: cause::class.java.simpleName}", cause)
             )
         } finally {
-            handshakeWatchdog?.cancel()
+            handshakeWatchdogRef.get()?.cancel()
             synchronized(stateLock) {
                 if (activeSocket === socket) {
                     activeSocket = null
@@ -477,18 +519,23 @@ class DouyuDanmakuClient(
     ): SessionOutcome = coroutineScope {
         val closedDeferred = CompletableDeferred<Throwable?>()
         val opened = AtomicBoolean(false)
-        val notifiedConnected = AtomicBoolean(false)
+        val handshakeState = AtomicReference(HandshakeState.PENDING)
         val establishedAtMs = AtomicLong(0L)
+        val handshakeBudgetMs = handshakeTimeoutMs.coerceAtLeast(1L)
+        val handshakeDeadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(handshakeBudgetMs)
         val escapedRid = DouyuSttCodec.escape(targetRoomId)
         val joinGroupPacket = DouyuSttCodec.encodePacket("type@=joingroup/rid@=$escapedRid/gid@=-9999/").toByteString()
         val heartbeatPacket = DouyuSttCodec.encodePacket(HEARTBEAT_STT).toByteString()
+        val handshakeWatchdogRef = AtomicReference<Job?>(null)
 
-        var handshakeWatchdog: Job? = null
-        val markConnected = {
-            if (notifiedConnected.compareAndSet(false, true)) {
-                establishedAtMs.set(System.currentTimeMillis())
-                handshakeWatchdog?.cancel()
-                eventsFlow.tryEmit(DanmakuEvent.Connected)
+        val failHandshake: (Throwable, WebSocket?) -> Unit = { cause, wsToCancel ->
+            if (handshakeState.compareAndSet(HandshakeState.PENDING, HandshakeState.FAILED)) {
+                handshakeWatchdogRef.get()?.cancel()
+                closedDeferred.complete(cause)
+                try {
+                    wsToCancel?.cancel()
+                } catch (_: Throwable) {
+                }
             }
         }
 
@@ -502,9 +549,16 @@ class DouyuDanmakuClient(
             request,
             object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
-                    if (!running.get()) {
+                    if (!running.get() || handshakeState.get() == HandshakeState.FAILED) {
                         webSocket.close(1000, "Stopped")
                         closedDeferred.complete(null)
+                        return
+                    }
+                    if (System.nanoTime() > handshakeDeadlineNs) {
+                        failHandshake(
+                            IOException("Douyu WS handshake timeout (${handshakeBudgetMs}ms)"),
+                            webSocket
+                        )
                         return
                     }
                     opened.set(true)
@@ -512,46 +566,80 @@ class DouyuDanmakuClient(
                         DouyuSttCodec.encodePacket("type@=loginreq/roomid@=$escapedRid/").toByteString()
                     )
                     if (!sent) {
-                        closedDeferred.complete(IOException("Douyu WS failed to send loginreq"))
+                        failHandshake(IOException("Douyu WS failed to send loginreq"), webSocket)
                     }
                 }
 
                 override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
                     try {
+                        if (!running.get() || handshakeState.get() == HandshakeState.FAILED) return
                         val packets = DouyuSttCodec.decodeAllPackets(bytes.toByteArray())
                         for (sttBody in packets) {
-                            handleSttPacket(
+                            if (!running.get() || handshakeState.get() == HandshakeState.FAILED) break
+                            val keepProcessing = handleSttPacket(
                                 sttBody = sttBody,
+                                isHandshakeEstablished = { handshakeState.get() == HandshakeState.ESTABLISHED },
                                 onLoginSuccess = {
-                                    webSocket.send(joinGroupPacket)
-                                    webSocket.send(heartbeatPacket)
-                                    markConnected()
+                                    val state: HandshakeState = handshakeState.get() ?: HandshakeState.FAILED
+                                    when (state) {
+                                        HandshakeState.FAILED -> false
+                                        HandshakeState.ESTABLISHED -> {
+                                            webSocket.send(joinGroupPacket)
+                                            webSocket.send(heartbeatPacket)
+                                            true
+                                        }
+                                        HandshakeState.PENDING -> {
+                                            if (System.nanoTime() > handshakeDeadlineNs) {
+                                                failHandshake(
+                                                    IOException("Douyu WS handshake timeout (${handshakeBudgetMs}ms)"),
+                                                    webSocket
+                                                )
+                                                false
+                                            } else if (handshakeState.compareAndSet(
+                                                    HandshakeState.PENDING,
+                                                    HandshakeState.ESTABLISHED
+                                                )
+                                            ) {
+                                                establishedAtMs.set(System.currentTimeMillis())
+                                                handshakeWatchdogRef.get()?.cancel()
+                                                webSocket.send(joinGroupPacket)
+                                                webSocket.send(heartbeatPacket)
+                                                eventsFlow.tryEmit(DanmakuEvent.Connected)
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        }
+                                    }
                                 },
                                 replyHeartbeat = {
                                     webSocket.send(heartbeatPacket)
                                 },
-                                ensureConnectedEmitted = {
-                                    markConnected()
-                                },
                                 onServerError = { code ->
-                                    if (!notifiedConnected.get()) {
-                                        closedDeferred.complete(
-                                            IOException("Douyu WS handshake error (code=$code)")
-                                        )
-                                        webSocket.cancel()
-                                    } else {
+                                    if (handshakeState.get() == HandshakeState.ESTABLISHED) {
                                         eventsFlow.tryEmit(
                                             DanmakuEvent.Error("斗鱼弹幕服务返回错误 (code=$code)")
                                         )
+                                        true
+                                    } else {
+                                        failHandshake(
+                                            IOException("Douyu WS handshake error (code=$code)"),
+                                            webSocket
+                                        )
+                                        false
                                     }
                                 }
                             )
+                            if (!keepProcessing) break
                         }
                     } catch (_: Throwable) {
                     }
                 }
 
                 override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    if (handshakeState.compareAndSet(HandshakeState.PENDING, HandshakeState.FAILED)) {
+                        handshakeWatchdogRef.get()?.cancel()
+                    }
                     webSocket.close(code, reason)
                     closedDeferred.complete(
                         if (running.get()) IOException("Douyu WS closed ($code $reason)") else null
@@ -559,12 +647,18 @@ class DouyuDanmakuClient(
                 }
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    if (handshakeState.compareAndSet(HandshakeState.PENDING, HandshakeState.FAILED)) {
+                        handshakeWatchdogRef.get()?.cancel()
+                    }
                     closedDeferred.complete(
                         if (running.get()) IOException("Douyu WS closed ($code $reason)") else null
                     )
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    if (handshakeState.compareAndSet(HandshakeState.PENDING, HandshakeState.FAILED)) {
+                        handshakeWatchdogRef.get()?.cancel()
+                    }
                     closedDeferred.complete(t)
                 }
             }
@@ -572,24 +666,25 @@ class DouyuDanmakuClient(
 
         synchronized(stateLock) {
             if (!running.get()) {
+                handshakeState.compareAndSet(HandshakeState.PENDING, HandshakeState.FAILED)
                 ws.cancel()
                 return@coroutineScope SessionOutcome(established = false)
             }
             activeWebSocket = ws
         }
 
-        if (!notifiedConnected.get()) {
+        if (handshakeState.get() == HandshakeState.PENDING) {
             val watchdog = launch {
-                delay(handshakeTimeoutMs.coerceAtLeast(1L))
-                if (running.get() && !notifiedConnected.get()) {
-                    closedDeferred.complete(
-                        IOException("Douyu WS handshake timeout (${handshakeTimeoutMs}ms)")
+                delay(handshakeBudgetMs)
+                if (running.get()) {
+                    failHandshake(
+                        IOException("Douyu WS handshake timeout (${handshakeBudgetMs}ms)"),
+                        ws
                     )
-                    ws.cancel()
                 }
             }
-            handshakeWatchdog = watchdog
-            if (notifiedConnected.get()) {
+            handshakeWatchdogRef.set(watchdog)
+            if (handshakeState.get() != HandshakeState.PENDING) {
                 watchdog.cancel()
             }
         }
@@ -598,7 +693,7 @@ class DouyuDanmakuClient(
             while (isActive && running.get()) {
                 delay(heartbeatIntervalMs)
                 if (!isActive || !running.get()) break
-                if (opened.get() && notifiedConnected.get()) {
+                if (opened.get() && handshakeState.get() == HandshakeState.ESTABLISHED) {
                     val sent = ws.send(heartbeatPacket)
                     if (!sent) {
                         ws.cancel()
@@ -611,12 +706,12 @@ class DouyuDanmakuClient(
         try {
             val failure = closedDeferred.await()
             return@coroutineScope SessionOutcome(
-                established = notifiedConnected.get(),
+                established = handshakeState.get() == HandshakeState.ESTABLISHED,
                 establishedAtMs = establishedAtMs.get(),
                 error = if (running.get()) failure else null
             )
         } finally {
-            handshakeWatchdog?.cancel()
+            handshakeWatchdogRef.get()?.cancel()
             heartbeatJob.cancel()
             synchronized(stateLock) {
                 if (activeWebSocket === ws) {
@@ -632,15 +727,15 @@ class DouyuDanmakuClient(
 
     internal fun handleSttPacket(
         sttBody: String,
-        onLoginSuccess: () -> Unit = {},
+        isHandshakeEstablished: () -> Boolean = { true },
+        onLoginSuccess: () -> Boolean = { true },
         replyHeartbeat: () -> Unit,
-        ensureConnectedEmitted: () -> Unit = {},
-        onServerError: ((String) -> Unit)? = null
-    ) {
+        onServerError: ((String) -> Boolean)? = null
+    ): Boolean {
         val fields = DouyuSttCodec.parseMap(sttBody)
         when (fields["type"]) {
             "loginres" -> {
-                onLoginSuccess()
+                return onLoginSuccess()
             }
 
             "pingreq" -> {
@@ -649,15 +744,17 @@ class DouyuDanmakuClient(
                     replyHeartbeat()
                 } catch (_: Throwable) {
                 }
+                return true
             }
 
             "chatmsg" -> {
+                // Pre-loginres chatmsg MUST NOT establish the handshake, emit Connected, or emit bogus chat.
+                if (!isHandshakeEstablished()) return true
                 // dms == "0" indicates server-filtered/muted message; omit only when explicitly "0"
-                if (fields["dms"] == "0") return
+                if (fields["dms"] == "0") return true
                 val content = fields["txt"].orEmpty()
-                if (content.isEmpty()) return
+                if (content.isEmpty()) return true
 
-                ensureConnectedEmitted()
                 val userName = fields["nn"]?.takeIf { it.isNotBlank() } ?: "斗鱼用户"
                 val colorRgb = DouyuSttCodec.mapColorRgb(fields["col"])
                 val timestampMs = fields["cst"]?.toLongOrNull()?.takeIf { it > 0L }
@@ -677,19 +774,22 @@ class DouyuDanmakuClient(
                         )
                     )
                 )
+                return true
             }
 
             "error" -> {
                 val code = fields["code"].orEmpty()
                 if (onServerError != null) {
-                    onServerError(code)
+                    return onServerError(code)
                 } else {
                     eventsFlow.tryEmit(
                         DanmakuEvent.Error("斗鱼弹幕服务返回错误 (code=$code)")
                     )
+                    return true
                 }
             }
         }
+        return true
     }
 
     private fun writeSttSynchronized(output: OutputStream, writeLock: Any, sttMessage: String) {

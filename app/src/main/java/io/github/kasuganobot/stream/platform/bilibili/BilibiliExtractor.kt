@@ -31,6 +31,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -277,9 +278,8 @@ class BilibiliExtractor(
         val root = executeWbiGetJson(URL_LIST_BY_AREA, params)
         val code = root.int("code", -1)
         if (code == 0) {
-            val dataObj = root.obj("data")
-            if (dataObj != null) {
-                val list = dataObj.arr("list")
+            val list = root.obj("data")?.arr("list")
+            if (list != null) {
                 val rooms = parseLiveRoomArray(list)
                 if (rooms.isNotEmpty() || safePage > 1) {
                     return@runCatchingCancellable rooms
@@ -386,8 +386,13 @@ class BilibiliExtractor(
                     forceRefreshKeys = attempt > 0
                 )
                 val root = runCatchingCancellable { executeGetJson(signedUrl, cookieHeader = boundCookie) }.getOrNull()
-                if (root != null && root.int("code", -1) == 0) {
-                    return@runCatchingCancellable parseLiveRoomArray(root.obj("data")?.arr("list"))
+                val list = if (root != null && root.int("code", -1) == 0) {
+                    root.obj("data")?.arr("list")
+                } else {
+                    null
+                }
+                if (list != null) {
+                    return@runCatchingCancellable parseLiveRoomArray(list)
                 }
                 if (attempt == 0) {
                     signer.invalidateAccessId()
@@ -415,13 +420,10 @@ class BilibiliExtractor(
         val root = executeGetJson(url, cookieHeader = cookie)
         val code = root.int("code", -1)
         if (code != 0) {
-            throw IllegalStateException("获取分区直播间失败 code=$code (${root.str("message")})")
+            throw IOException("获取分区直播间失败 code=$code (${root.str("message")})")
         }
-        val dataObj = root.obj("data")
-        val list = dataObj?.arr("list") ?: root.arr("data")
-        if (dataObj == null && list == null) {
-            throw IOException("Bilibili 分区直播间响应缺少 data 字段")
-        }
+        val list = root.obj("data")?.arr("list") ?: root.arr("data")
+            ?: throw IOException("Bilibili 直播间列表响应缺少 list 数组")
         return parseLiveRoomArray(list)
     }
 
@@ -483,12 +485,31 @@ class BilibiliExtractor(
 
         val code = root.int("code", -1)
         if (code != 0) {
-            throw IllegalStateException("Bilibili 搜索失败 code=$code (${root.str("message")})")
+            throw IOException("Bilibili 搜索失败 code=$code (${root.str("message")})")
         }
 
         val dataObj = root.obj("data")
             ?: throw IOException("Bilibili 搜索响应缺少 data 字段")
-        val resultObj = dataObj.obj("result")
+        val resultElem = dataObj["result"]
+            ?: throw IOException("Bilibili 搜索响应缺少 data.result 字段")
+        val resultObj = when (resultElem) {
+            is JsonObject -> {
+                if ("live_room" !in resultElem && "live_user" !in resultElem) {
+                    throw IOException("Bilibili 搜索响应 data.result 缺少 live_room/live_user 字段")
+                }
+                val liveRoomRaw = resultElem["live_room"]
+                if (liveRoomRaw != null && liveRoomRaw !is JsonArray && liveRoomRaw !is JsonNull) {
+                    throw IOException("Bilibili 搜索响应 live_room 字段类型无效")
+                }
+                val liveUserRaw = resultElem["live_user"]
+                if (liveUserRaw != null && liveUserRaw !is JsonArray && liveUserRaw !is JsonNull) {
+                    throw IOException("Bilibili 搜索响应 live_user 字段类型无效")
+                }
+                resultElem
+            }
+            is JsonArray -> null
+            else -> throw IOException("Bilibili 搜索响应 data.result 格式无效")
+        }
         val liveRoomsArr = resultObj?.arr("live_room")
         val liveUsersArr = resultObj?.arr("live_user")
 

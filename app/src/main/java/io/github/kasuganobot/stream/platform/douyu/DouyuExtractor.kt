@@ -31,6 +31,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import okhttp3.FormBody
@@ -293,21 +295,26 @@ class DouyuExtractor internal constructor(
                 )
                 error = root.intField("error") ?: root.intField("code") ?: 0
             }
-            val hasExplicitStatus = root.intField("error") != null || root.intField("code") != null
+            val statusVal = root.intField("status")
+            if (statusVal != null && statusVal != 0 && statusVal !in 200..299) {
+                throw IOException("Douyu searchShow returned status=$statusVal msg=${root.stringField("msg")}")
+            }
+            val hasExplicitStatus = root.intField("error") != null || root.intField("code") != null || statusVal != null
             if (!hasExplicitStatus && root.objectField("data") == null) {
-                val statusVal = root.intField("status")
-                throw IOException(
-                    if (statusVal != null) "Douyu searchShow returned status=$statusVal"
-                    else "Douyu searchShow missing status/data"
-                )
+                throw IOException("Douyu searchShow missing status/data")
             }
             if (error != 0) {
                 throw IOException("Douyu searchShow failed with error=$error msg=${root.stringField("msg")}")
             }
             val data = root.objectField("data")
                 ?: throw IOException("Douyu searchShow missing data")
-            val relateShow = data.arrayField("relateShow")
-                ?: return@runCatchingCancellable emptyList()
+            val relateShowElem = data["relateShow"]
+                ?: throw IOException("Douyu searchShow missing relateShow")
+            val relateShow = when (relateShowElem) {
+                is JsonArray -> relateShowElem
+                is JsonNull -> return@runCatchingCancellable emptyList()
+                else -> throw IOException("Douyu searchShow invalid relateShow type")
+            }
 
             buildList(relateShow.size) {
                 for (elem in relateShow) {
