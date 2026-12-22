@@ -26,9 +26,11 @@ import io.github.kasuganobot.stream.core.platform.LivePlatformExtractor
 import io.github.kasuganobot.stream.core.platform.RoomUnavailableException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.coroutineContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -690,6 +692,7 @@ class TwitchExtractor(
         fetchConnection: suspend (afterCursor: String?) -> StreamConnectionResponse
     ): List<LiveRoom> {
         for (attempt in 0..MAX_CURSOR_DRIFT_RETRIES) {
+            coroutineContext.ensureActive()
             val context = synchronized(cacheLock) {
                 cursorCacheFor(cursorCacheKeySlug).acquirePageFetchContext(targetPage)
             }
@@ -819,6 +822,25 @@ class TwitchExtractor(
         throw IOException("Twitch 分页游标已变更，请重试")
     }
 
+    private fun hasTokenEntryCursorDrifted(
+        cursorCacheKeySlug: String?,
+        token: PageFetchToken
+    ): Boolean = synchronized(cacheLock) {
+        val tracker = existingCursorCacheFor(cursorCacheKeySlug)
+        tracker != null &&
+            tracker.instanceId == token.cacheInstanceId &&
+            tracker.hasEntryCursorDrifted(token)
+    }
+
+    private fun driftedPageFetchResult(): StreamPageFetchResult = StreamPageFetchResult(
+        rooms = emptyList(),
+        pageLogins = emptySet(),
+        nextCursor = null,
+        committedGeneration = null,
+        reachedExplicitEnd = false,
+        entryCursorDrifted = true
+    )
+
     private suspend fun executeStreamPageFetch(
         page: Int,
         token: PageFetchToken,
@@ -827,56 +849,84 @@ class TwitchExtractor(
         cursorCacheKeySlug: String?,
         fetchConnection: suspend (afterCursor: String?) -> StreamConnectionResponse
     ): StreamPageFetchResult {
-        val response = fetchConnection(afterCursor)
-        val streamsConn = response.connection
-        if (streamsConn == null) {
-            throwIfGraphQlErrorsAffectTarget(
-                root = response.root,
-                targetPathPrefixes = response.targetPathPrefixes,
-                hasUsableResults = false
-            )
-            return StreamPageFetchResult(
-                rooms = emptyList(),
-                pageLogins = emptySet(),
-                nextCursor = null,
-                committedGeneration = null
-            )
-        }
-        val edges = streamsConn.arrayField("edges")
-        if (edges == null) {
-            throwIfGraphQlErrorsAffectTarget(
-                root = response.root,
-                targetPathPrefixes = response.targetPathPrefixes,
-                hasUsableResults = false
-            )
-            throw IOException("Twitch streams 响应缺少 edges 数组")
-        }
-        val pageInfoObj = streamsConn.objectField("pageInfo")
-        val explicitHasNextPage: Boolean? = (pageInfoObj?.get("hasNextPage") as? JsonPrimitive)?.booleanOrNull
-        val hasNextPage = explicitHasNextPage == true
-
-        val currentPageLogins = LinkedHashSet<String>(edges.size)
-        val rawRooms = ArrayList<LiveRoom>(edges.size)
+        val response: StreamConnectionResponse
+        val explicitHasNextPage: Boolean?
+        val hasNextPage: Boolean
+        val currentPageLogins: LinkedHashSet<String>
+        val rawRooms: ArrayList<LiveRoom>
         var lastCursor = ""
-
-        for (edgeElem in edges) {
-            val edge = edgeElem as? JsonObject ?: continue
-            val c = edge.stringField("cursor")
-            if (c.isNotEmpty()) lastCursor = c
-            val node = edge.objectField("node") ?: continue
-            val room = mapStreamNodeToRoom(node) ?: continue
-            if (currentPageLogins.add(room.roomId)) {
-                rawRooms.add(room)
+        try {
+            response = fetchConnection(afterCursor)
+            val streamsConn = response.connection
+            if (streamsConn == null) {
+                throwIfGraphQlErrorsAffectTarget(
+                    root = response.root,
+                    targetPathPrefixes = response.targetPathPrefixes,
+                    hasUsableResults = false
+                )
+                coroutineContext.ensureActive()
+                if (hasTokenEntryCursorDrifted(cursorCacheKeySlug, token)) {
+                    return driftedPageFetchResult()
+                }
+                return StreamPageFetchResult(
+                    rooms = emptyList(),
+                    pageLogins = emptySet(),
+                    nextCursor = null,
+                    committedGeneration = null
+                )
             }
+            val edges = streamsConn.arrayField("edges")
+            if (edges == null) {
+                throwIfGraphQlErrorsAffectTarget(
+                    root = response.root,
+                    targetPathPrefixes = response.targetPathPrefixes,
+                    hasUsableResults = false
+                )
+                throw IOException("Twitch streams 响应缺少 edges 数组")
+            }
+            val pageInfoObj = streamsConn.objectField("pageInfo")
+            explicitHasNextPage = (pageInfoObj?.get("hasNextPage") as? JsonPrimitive)?.booleanOrNull
+            hasNextPage = explicitHasNextPage == true
+
+            currentPageLogins = LinkedHashSet(edges.size)
+            rawRooms = ArrayList(edges.size)
+
+            for (edgeElem in edges) {
+                val edge = edgeElem as? JsonObject ?: continue
+                val c = edge.stringField("cursor")
+                if (c.isNotEmpty()) lastCursor = c
+                val node = edge.objectField("node") ?: continue
+                val room = mapStreamNodeToRoom(node) ?: continue
+                if (currentPageLogins.add(room.roomId)) {
+                    rawRooms.add(room)
+                }
+            }
+
+            // Check GraphQL errors targeting the stream container/edges BEFORE updating pagination
+            // cursors so partial/empty error responses never poison the cache with END_SENTINEL.
+            throwIfGraphQlErrorsAffectTarget(
+                root = response.root,
+                targetPathPrefixes = response.targetPathPrefixes,
+                hasUsableResults = currentPageLogins.isNotEmpty()
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            coroutineContext.ensureActive()
+            if (hasTokenEntryCursorDrifted(cursorCacheKeySlug, token)) {
+                return driftedPageFetchResult()
+            }
+            throw e
         }
 
-        // Check GraphQL errors targeting the stream container/edges BEFORE updating pagination
-        // cursors so partial/empty error responses never poison the cache with END_SENTINEL.
-        throwIfGraphQlErrorsAffectTarget(
-            root = response.root,
-            targetPathPrefixes = response.targetPathPrefixes,
-            hasUsableResults = currentPageLogins.isNotEmpty()
-        )
+        if (hasNextPage && afterCursor != null && lastCursor == afterCursor) {
+            coroutineContext.ensureActive()
+            if (hasTokenEntryCursorDrifted(cursorCacheKeySlug, token)) {
+                return driftedPageFetchResult()
+            }
+            throw IOException("Twitch 分页返回未推进的重复游标，无法继续加载下一页")
+        }
+
         val reachedExplicitEnd = explicitHasNextPage == false &&
             !hasGraphQlErrorAt(response.root, response.pageInfoPaths)
         val nextCursor = if (hasNextPage && lastCursor.isNotEmpty()) lastCursor else null
@@ -907,14 +957,7 @@ class TwitchExtractor(
         }
 
         if (entryCursorDrifted) {
-            return StreamPageFetchResult(
-                rooms = emptyList(),
-                pageLogins = emptySet(),
-                nextCursor = null,
-                committedGeneration = null,
-                reachedExplicitEnd = false,
-                entryCursorDrifted = true
-            )
+            return driftedPageFetchResult()
         }
 
         val rooms = if (page > 1 && effectivePrevLogins.isNotEmpty()) {
