@@ -696,6 +696,131 @@ class KickUnitTest {
             )
         }
 
+    @Test
+    fun `resolvePlayableStream propagates external demuxed audio metadata from AWS IVS master playlist`() =
+        runBlocking {
+            val signedMasterUrl =
+                "https://fa723fc1b171.us-west-2.playback.live-video.net/api/video/v1/us-west-2.196.channel.DEMUX.m3u8?token=sig"
+
+            val externalAudioMasterM3u8 = """
+                #EXTM3U
+                #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="English",DEFAULT=YES,AUTOSELECT=YES,URI="audio.m3u8"
+                #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio_only",NAME="Audio Only",DEFAULT=NO,AUTOSELECT=NO,URI="audio_only.m3u8"
+                #EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="chunked",NAME="1080p60",AUTOSELECT=YES,DEFAULT=YES
+                #EXT-X-STREAM-INF:BANDWIDTH=9035000,RESOLUTION=1920x1080,CODECS="avc1.640033",VIDEO="chunked",AUDIO="aud",FRAME-RATE=60.000
+                /v1/playlist/1080p60_video_only.m3u8
+            """.trimIndent()
+
+            val muxedMasterM3u8 = """
+                #EXTM3U
+                #EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="chunked",NAME="1080p60",AUTOSELECT=YES,DEFAULT=YES
+                #EXT-X-STREAM-INF:BANDWIDTH=9035000,RESOLUTION=1920x1080,CODECS="avc1.640033,mp4a.40.2",VIDEO="chunked",FRAME-RATE=60.000
+                /v1/playlist/1080p60_muxed.m3u8
+            """.trimIndent()
+
+            val mixedMuxedAndExternalGroupM3u8 = """
+                #EXTM3U
+                #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Default Muxed",DEFAULT=YES,AUTOSELECT=YES
+                #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="External Alt",DEFAULT=NO,AUTOSELECT=NO,URI="alt_audio.m3u8"
+                #EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="chunked",NAME="1080p60",AUTOSELECT=YES,DEFAULT=YES
+                #EXT-X-STREAM-INF:BANDWIDTH=9035000,RESOLUTION=1920x1080,CODECS="avc1.640033,mp4a.40.2",VIDEO="chunked",AUDIO="aud",FRAME-RATE=60.000
+                /v1/playlist/1080p60_mixed.m3u8
+            """.trimIndent()
+
+            var activeMasterM3u8 = externalAudioMasterM3u8
+            val mockClient = OkHttpClient.Builder()
+                .addInterceptor(Interceptor { chain ->
+                    val req = chain.request()
+                    when {
+                        req.url.encodedPath == "/api/v2/channels/demuxkick" -> {
+                            jsonResponse(
+                                req,
+                                """
+                                {
+                                  "id": 999,
+                                  "slug": "demuxkick",
+                                  "playback_url": "$signedMasterUrl",
+                                  "livestream": { "id": 9002, "is_live": true, "session_title": "External Audio Test" }
+                                }
+                                """.trimIndent()
+                            )
+                        }
+                        req.url.host.endsWith("live-video.net") -> {
+                            Response.Builder()
+                                .request(req)
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(200)
+                                .message("OK")
+                                .body(activeMasterM3u8.toResponseBody("application/vnd.apple.mpegurl".toMediaType()))
+                                .build()
+                        }
+                        else -> jsonResponse(req, "{}", code = 404)
+                    }
+                })
+                .build()
+
+            val extractor = KickExtractor(httpClient = mockClient)
+
+            // 1) Video variant referencing external AUDIO group without muxed rendition -> true
+            val demuxed = extractor.resolvePlayableStream("demuxkick").getOrThrow()
+            assertTrue(demuxed.url.endsWith("/1080p60_video_only.m3u8"))
+            assertTrue("PlayableStream must flag external demuxed audio", demuxed.hasExternalDemuxedAudio)
+            assertTrue("StreamCandidateUrl must flag external demuxed audio", demuxed.candidateUrls.single().hasExternalDemuxedAudio)
+
+            // Selecting audio_only explicitly must keep hasExternalDemuxedAudio == false
+            val audioOnly = extractor.resolvePlayableStream("demuxkick", preferredQualityId = "audio_only").getOrThrow()
+            assertTrue(audioOnly.currentQuality.isAudioOnly)
+            assertFalse(audioOnly.hasExternalDemuxedAudio)
+            assertFalse(audioOnly.candidateUrls.single().hasExternalDemuxedAudio)
+
+            // 2) Control A: Muxed variant (no external audio group) -> false
+            activeMasterM3u8 = muxedMasterM3u8
+            val muxed = extractor.resolvePlayableStream("demuxkick").getOrThrow()
+            assertTrue(muxed.url.endsWith("/1080p60_muxed.m3u8"))
+            assertFalse(muxed.hasExternalDemuxedAudio)
+            assertFalse(muxed.candidateUrls.single().hasExternalDemuxedAudio)
+
+            // 3) Control B: RFC 8216 §4.3.4.2.1 mixed audio group with no-URI muxed default -> false
+            activeMasterM3u8 = mixedMuxedAndExternalGroupM3u8
+            val mixed = extractor.resolvePlayableStream("demuxkick").getOrThrow()
+            assertTrue(mixed.url.endsWith("/1080p60_mixed.m3u8"))
+            assertFalse(mixed.hasExternalDemuxedAudio)
+            assertFalse(mixed.candidateUrls.single().hasExternalDemuxedAudio)
+        }
+
+    @Test
+    fun `getPopularRooms and searchRooms reject HTTP 200 status 503 or error envelopes even when arrays are empty`() =
+        runBlocking {
+            for (badBody in listOf(
+                """{"status": 503, "data": {"livestreams": [], "channels": []}}""",
+                """{"statusCode": 503, "data": {"livestreams": [], "channels": []}}""",
+                """{"error": "service_unavailable", "data": {"livestreams": [], "channels": []}}""",
+                """{"status": {"error": true, "code": 503}, "data": {"livestreams": [], "channels": []}}"""
+            )) {
+                val client = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain -> jsonResponse(chain.request(), badBody, code = 200) })
+                    .build()
+                val extractor = KickExtractor(httpClient = client)
+                assertTrue(
+                    "Kick getPopularRooms(2) must fail on '$badBody'",
+                    extractor.getPopularRooms(2).exceptionOrNull() is IOException
+                )
+                assertTrue(
+                    "Kick searchRooms(1) must fail on '$badBody'",
+                    extractor.searchRooms("xqc", 1).exceptionOrNull() is IOException
+                )
+            }
+
+            // Control: HTTP 200 with status=200 and empty livestreams array on page 2 succeeds as emptyList()
+            val okClient = OkHttpClient.Builder()
+                .addInterceptor(Interceptor { chain ->
+                    jsonResponse(chain.request(), """{"status": 200, "data": {"livestreams": []}}""", code = 200)
+                })
+                .build()
+            val okExtractor = KickExtractor(httpClient = okClient)
+            assertTrue(okExtractor.getPopularRooms(2).getOrThrow().isEmpty())
+        }
+
     // =========================================================================
     // 6. Dynamic Pusher Negotiation, 4001 Key Rotation Self-Healing & Danmaku
     // =========================================================================

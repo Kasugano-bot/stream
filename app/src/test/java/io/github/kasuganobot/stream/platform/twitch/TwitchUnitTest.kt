@@ -914,6 +914,149 @@ class TwitchUnitTest {
         )
     }
 
+    @Test
+    fun resolvePlayableStream_propagatesExternalDemuxedAudioFlagFromMasterPlaylist() = runBlocking {
+        val externalAudioMasterM3u8 = """
+            #EXTM3U
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="English",DEFAULT=YES,AUTOSELECT=YES,URI="audio.m3u8"
+            #EXT-X-STREAM-INF:BANDWIDTH=8200000,RESOLUTION=1920x1080,CODECS="avc1.64002A",FRAME-RATE=60.000,AUDIO="aud",STABLE-VARIANT-ID="1080p60",IVS-GROUPS="landscape",IVS-VARIANT-SOURCE="source"
+            video_1080p60.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=160000,CODECS="mp4a.40.2",STABLE-VARIANT-ID="audio_only",IVS-GROUPS="landscape,portrait",IVS-VARIANT-SOURCE="source"
+            audio_only.m3u8
+        """.trimIndent()
+
+        val muxedMasterM3u8 = """
+            #EXTM3U
+            #EXT-X-STREAM-INF:BANDWIDTH=8200000,RESOLUTION=1920x1080,CODECS="avc1.64002A,mp4a.40.2",FRAME-RATE=60.000,STABLE-VARIANT-ID="1080p60",IVS-GROUPS="landscape",IVS-VARIANT-SOURCE="source"
+            muxed_1080p60.m3u8
+        """.trimIndent()
+
+        val mixedMuxedAndExternalGroupM3u8 = """
+            #EXTM3U
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Default Muxed",DEFAULT=YES,AUTOSELECT=YES
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Commentary External",DEFAULT=NO,AUTOSELECT=NO,URI="commentary_audio.m3u8"
+            #EXT-X-STREAM-INF:BANDWIDTH=8200000,RESOLUTION=1920x1080,CODECS="avc1.64002A,mp4a.40.2",FRAME-RATE=60.000,AUDIO="aud",STABLE-VARIANT-ID="1080p60",IVS-GROUPS="landscape",IVS-VARIANT-SOURCE="source"
+            mixed_1080p60.m3u8
+        """.trimIndent()
+
+        var activeM3u8 = externalAudioMasterM3u8
+        val client = OkHttpClient.Builder()
+            .addInterceptor(Interceptor { chain ->
+                val req = chain.request()
+                if (req.url.host == "usher.ttvnw.net") {
+                    return@Interceptor Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(activeM3u8.toResponseBody("application/vnd.apple.mpegurl".toMediaType()))
+                        .build()
+                }
+                val tokVal = """{"channel":"demuxtest","authorization":{"forbidden":false,"reason":""},"geoblock_reason":"","private":{"allowed_to_view":true}}"""
+                val escapedVal = tokVal.replace("\"", "\\\"")
+                jsonResponse(
+                    req,
+                    """{"data":{"streamPlaybackAccessToken":{"value":"$escapedVal","signature":"sig_ok"}}}"""
+                )
+            })
+            .build()
+
+        val extractor = TwitchExtractor(httpClient = client)
+
+        // 1) External demuxed audio group without no-URI muxed rendition -> true on PlayableStream and candidateUrls
+        val demuxed = extractor.resolvePlayableStream("demuxtest").getOrThrow()
+        assertTrue(demuxed.url.endsWith("/video_1080p60.m3u8"))
+        assertTrue("PlayableStream must preserve external demuxed audio metadata", demuxed.hasExternalDemuxedAudio)
+        assertTrue("StreamCandidateUrl must preserve external demuxed audio metadata", demuxed.candidateUrls.single().hasExternalDemuxedAudio)
+
+        // Audio-only variant itself does NOT depend on external demuxed audio
+        val audioOnly = extractor.resolvePlayableStream("demuxtest", preferredQualityId = "audio_only").getOrThrow()
+        assertTrue(audioOnly.url.endsWith("/audio_only.m3u8"))
+        assertFalse(audioOnly.hasExternalDemuxedAudio)
+        assertFalse(audioOnly.candidateUrls.single().hasExternalDemuxedAudio)
+
+        // 2) Control A: Standard muxed variant (no external audio group) -> false
+        activeM3u8 = muxedMasterM3u8
+        val muxed = extractor.resolvePlayableStream("demuxtest").getOrThrow()
+        assertTrue(muxed.url.endsWith("/muxed_1080p60.m3u8"))
+        assertFalse(muxed.hasExternalDemuxedAudio)
+        assertFalse(muxed.candidateUrls.single().hasExternalDemuxedAudio)
+
+        // 3) Control B: RFC 8216 §4.3.4.2.1 mixed group with no-URI muxed rendition -> false
+        activeM3u8 = mixedMuxedAndExternalGroupM3u8
+        val mixed = extractor.resolvePlayableStream("demuxtest").getOrThrow()
+        assertTrue(mixed.url.endsWith("/mixed_1080p60.m3u8"))
+        assertFalse(mixed.hasExternalDemuxedAudio)
+        assertFalse(mixed.candidateUrls.single().hasExternalDemuxedAudio)
+    }
+
+    @Test
+    fun malformedStreamsAndSearchPayloads_missingEdgesFailWithoutWritingEndSentinel() = runBlocking {
+        var mode = "malformed"
+        val popularHits = AtomicInteger(0)
+
+        val client = OkHttpClient.Builder()
+            .addInterceptor(Interceptor { chain ->
+                val req = chain.request()
+                val body = readBody(req)
+                when {
+                    body.contains("PopularStreams") -> {
+                        popularHits.incrementAndGet()
+                        if (mode == "malformed") {
+                            jsonResponse(req, """{"data":{"streams":{}}}""")
+                        } else {
+                            jsonResponse(
+                                req,
+                                """
+                                {
+                                  "data": {
+                                    "streams": {
+                                      "pageInfo": { "hasNextPage": true },
+                                      "edges": [
+                                        {
+                                          "cursor": "cur_ok_1",
+                                          "node": {
+                                            "id": "1",
+                                            "title": "Recovered Stream",
+                                            "type": "live",
+                                            "viewersCount": 5000,
+                                            "previewImageURL": "https://static-cdn.jtvnw.net/ok.jpg",
+                                            "broadcaster": { "id": "10", "login": "recovered", "displayName": "Recovered", "profileImageURL": "" },
+                                            "game": { "id": "1", "slug": "just-chatting", "name": "Just Chatting", "displayName": "Just Chatting" }
+                                          }
+                                        }
+                                      ]
+                                    }
+                                  }
+                                }
+                                """.trimIndent()
+                            )
+                        }
+                    }
+                    body.contains("SearchChannels") -> {
+                        jsonResponse(req, """{"data":{"searchFor":{"channels":{}}}}""")
+                    }
+                    else -> error("Unexpected query: $body")
+                }
+            })
+            .build()
+
+        val extractor = TwitchExtractor(httpClient = client)
+
+        val popFail = extractor.getPopularRooms(1)
+        assertTrue("Missing edges must fail with IOException", popFail.exceptionOrNull() is IOException)
+        assertTrue("Malformed streams:{} MUST NOT record END_SENTINEL", extractor.supportsPopularPage(2))
+
+        val searchFail = extractor.searchRooms("shroud", 1)
+        assertTrue("Search missing channels.edges must fail with IOException", searchFail.exceptionOrNull() is IOException)
+
+        // Recovery call still fetches from network and succeeds
+        mode = "recovered"
+        val recovered = extractor.getPopularRooms(1).getOrThrow()
+        assertEquals(listOf("recovered"), recovered.map { it.roomId })
+        assertEquals(2, popularHits.get())
+    }
+
     // -------------------------------------------------------------------------
     // 3. TwitchIrcCodec & TwitchDanmakuClient Unit + Local WebSocket Tests
     // -------------------------------------------------------------------------

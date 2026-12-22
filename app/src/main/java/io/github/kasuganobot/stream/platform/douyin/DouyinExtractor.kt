@@ -1876,7 +1876,18 @@ class DouyinExtractor internal constructor(
                 throw IOException("抖音搜索响应缺少有效字段")
             }
 
-            val dataArr = root["data"] as? JsonArray ?: return emptyList()
+            val dataElem = root["data"]
+                ?: throw IOException("抖音搜索响应缺少 data 字段")
+            val dataArr = when (dataElem) {
+                is JsonArray -> dataElem
+                is JsonNull -> {
+                    if ("status_code" !in root) {
+                        throw IOException("抖音搜索响应缺少有效列表")
+                    }
+                    return emptyList()
+                }
+                else -> throw IOException("抖音搜索响应 data 字段格式无效")
+            }
             val seen = HashSet<String>(dataArr.size)
             val out = ArrayList<LiveRoom>(dataArr.size)
 

@@ -41,7 +41,10 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -1609,12 +1612,40 @@ class HuyaExtractor internal constructor(
             }
         }
 
+        private fun validateHuyaErrorField(root: JsonObject, context: String) {
+            val errorElem = root["error"] ?: return
+            if (errorElem is JsonNull) return
+            val isError = when (errorElem) {
+                is JsonPrimitive -> {
+                    val b = errorElem.booleanOrNull
+                    if (b != null) b
+                    else {
+                        val s = errorElem.content.trim()
+                        s.isNotEmpty() && !s.equals("false", ignoreCase = true) && s != "0" && !s.equals("null", ignoreCase = true)
+                    }
+                }
+                is JsonObject -> errorElem.isNotEmpty()
+                is JsonArray -> errorElem.isNotEmpty()
+            }
+            if (isError) {
+                val msg = firstNonBlank(
+                    HuyaTarsCodec.parseFlexString(root["message"]),
+                    HuyaTarsCodec.parseFlexString(root["msg"]),
+                    HuyaTarsCodec.parseFlexString(errorElem)
+                )
+                throw IOException(
+                    if (msg.isNotBlank()) "$context 返回错误: $msg" else "$context 返回错误"
+                )
+            }
+        }
+
         internal fun parseLiveListByPageJson(
             jsonText: String,
             fallbackAreaName: String = ""
         ): List<LiveRoom> {
             val root = jsonParser.parseToJsonElement(jsonText) as? JsonObject
                 ?: throw IOException("虎牙直播列表响应格式无效")
+            validateHuyaErrorField(root, "虎牙直播列表")
             val statusElem = root["status"]
             if (statusElem != null) {
                 val status = HuyaTarsCodec.parseFlexLong(statusElem)
@@ -1713,6 +1744,7 @@ class HuyaExtractor internal constructor(
         ): List<LiveRoom> {
             val root = jsonParser.parseToJsonElement(jsonText) as? JsonObject
                 ?: throw IOException("虎牙分区备用列表响应格式无效")
+            validateHuyaErrorField(root, "虎牙分区备用列表")
             val statusElem = root["status"]
             if (statusElem != null) {
                 val status = HuyaTarsCodec.parseFlexLong(statusElem)
@@ -1843,6 +1875,7 @@ class HuyaExtractor internal constructor(
         ): List<LiveRoom> {
             val root = jsonParser.parseToJsonElement(jsonText) as? JsonObject
                 ?: throw IOException("虎牙搜索响应格式无效")
+            validateHuyaErrorField(root, "虎牙搜索")
             val statusElem = root["status"]
             if (statusElem != null) {
                 val status = HuyaTarsCodec.parseFlexLong(statusElem)
@@ -1869,6 +1902,9 @@ class HuyaExtractor internal constructor(
 
             val anchorSection = responseObj["1"] as? JsonObject
             val liveSection = responseObj["3"] as? JsonObject
+            if (anchorSection == null && liveSection == null) {
+                throw IOException("虎牙搜索响应缺少结果分区")
+            }
             val rawAnchorDocs = (anchorSection?.get("docs") as? JsonArray).orEmpty()
             val liveDocs = sliceSearchSectionDocs(liveSection, start = start, rows = rows)
             val anchorDocs = sliceSearchSectionDocs(anchorSection, start = start, rows = rows)

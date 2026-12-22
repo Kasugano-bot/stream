@@ -33,6 +33,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Base64
@@ -1405,6 +1406,48 @@ class BilibiliSignerAndProtocolUnitTest {
             assertEquals("测试主播B", r2.streamerName)
 
             assertFalse("Room lacking UID must be omitted for per-room fallback", result.containsKey("999888"))
+        }
+
+    @Test
+    fun `getPopularRooms and searchRooms fail on code 0 missing list or result and succeed on valid empty list`() =
+        runBlocking {
+            val emptyAuthStore = object : PlatformAuthStore {
+                override val cookiesFlow: StateFlow<Map<Platform, String>> = MutableStateFlow(emptyMap())
+                override fun getCookie(platform: Platform): String = ""
+                override suspend fun setCookie(platform: Platform, cookie: String) {}
+                override suspend fun clearCookie(platform: Platform) {}
+            }
+
+            fun mockJsonClient(body: String): OkHttpClient = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(body.toResponseBody("application/json".toMediaType()))
+                        .build()
+                }
+                .build()
+
+            val malformedExtractor = BilibiliExtractor(
+                authStore = emptyAuthStore,
+                httpClient = mockJsonClient("""{"code": 0, "data": {}}""")
+            )
+            assertTrue(malformedExtractor.getPopularRooms(2).exceptionOrNull() is IOException)
+            assertTrue(malformedExtractor.searchRooms("lol", 1).exceptionOrNull() is IOException)
+
+            val validEmptyPopular = BilibiliExtractor(
+                authStore = emptyAuthStore,
+                httpClient = mockJsonClient("""{"code": 0, "data": {"list": []}}""")
+            )
+            assertTrue(validEmptyPopular.getPopularRooms(2).getOrThrow().isEmpty())
+
+            val validEmptySearch = BilibiliExtractor(
+                authStore = emptyAuthStore,
+                httpClient = mockJsonClient("""{"code": 0, "data": {"result": {"live_room": [], "live_user": []}}}""")
+            )
+            assertTrue(validEmptySearch.searchRooms("lol", 1).getOrThrow().isEmpty())
         }
 
     /**

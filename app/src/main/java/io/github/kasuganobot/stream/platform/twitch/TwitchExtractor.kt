@@ -6,6 +6,7 @@ import io.github.kasuganobot.stream.core.json.flexBool
 import io.github.kasuganobot.stream.core.json.flexLong
 import io.github.kasuganobot.stream.core.json.flexObj
 import io.github.kasuganobot.stream.core.json.flexStr
+import io.github.kasuganobot.stream.core.media.HlsPlaylistParser
 import io.github.kasuganobot.stream.core.model.LiveCategory
 import io.github.kasuganobot.stream.core.model.LiveCategoryGroup
 import io.github.kasuganobot.stream.core.model.LiveRoom
@@ -31,6 +32,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
@@ -192,11 +195,13 @@ class TwitchExtractor(
 
                 checkTransportCircuitBreaker()
                 val page1Conn = fetchGamesConnection(afterCursor = null)
+                    ?: throw IOException("Twitch 分类响应缺少 data.games 字段")
+                val page1Edges = page1Conn.arrayField("edges")
+                    ?: throw IOException("Twitch 分类响应缺少 data.games.edges 数组")
                 val seenSlugs = HashSet<String>(64)
                 val categories = ArrayList<LiveCategory>(60)
 
                 var lastPage1Cursor = ""
-                val page1Edges = page1Conn?.arrayField("edges").orEmpty()
                 for (edgeElem in page1Edges) {
                     val edge = edgeElem as? JsonObject ?: continue
                     val cursor = edge.stringField("cursor")
@@ -209,7 +214,7 @@ class TwitchExtractor(
                     }
                 }
 
-                val hasNextPage = page1Conn?.objectField("pageInfo")?.booleanField("hasNextPage")
+                val hasNextPage = page1Conn.objectField("pageInfo")?.booleanField("hasNextPage")
                     ?: (page1Edges.size >= CATEGORIES_PAGE_SIZE)
 
                 if (hasNextPage && categories.size < TOP_CATEGORIES_TARGET_COUNT) {
@@ -277,8 +282,16 @@ class TwitchExtractor(
                     }
                 }.toString()
                 val root = executeGql(payload)
-                val gameObj = root.objectField("data")?.objectField("game") ?: return@fetchPaginatedStreams null
+                val dataObj = root.objectField("data")
+                    ?: throw IOException("Twitch 分类直播响应缺少 data 字段")
+                if ("game" !in dataObj) {
+                    throw IOException("Twitch 分类直播响应缺少 data.game 字段")
+                }
+                if (dataObj["game"] is JsonNull) return@fetchPaginatedStreams null
+                val gameObj = dataObj.objectField("game")
+                    ?: throw IOException("Twitch 分类直播响应 data.game 格式无效")
                 gameObj.objectField("streams")
+                    ?: throw IOException("Twitch 分类直播响应缺少 game.streams 字段")
             }
         }
     }
@@ -313,7 +326,8 @@ class TwitchExtractor(
                 ?.objectField("searchFor")
                 ?.objectField("channels")
                 ?: throw IOException("Twitch 搜索响应缺少 searchFor.channels 字段")
-            val edges = channelsObj.arrayField("edges").orEmpty()
+            val edges = channelsObj.arrayField("edges")
+                ?: throw IOException("Twitch 搜索响应缺少 searchFor.channels.edges 数组")
 
             val seenLogins = HashSet<String>(edges.size)
             val parsedRooms = ArrayList<LiveRoom>(edges.size)
@@ -443,6 +457,18 @@ class TwitchExtractor(
             val selectedVariant = parsedMaster.selectVariant(preferredQualityId)
                 ?: throw IllegalStateException("Twitch 直播间暂未返回可用视频流 ($login)")
 
+            val hlsMaster = HlsPlaylistParser.parse(masterM3u8, masterUrl) as? HlsPlaylistParser.HlsParsedPlaylist.Master
+            val selectedHasExternalAudio = if (selectedVariant.category == TwitchHlsMasterParser.VariantCategory.AUDIO_ONLY) {
+                false
+            } else {
+                hlsMaster?.let { master ->
+                    val matched = master.variants.firstOrNull { variant ->
+                        urlsMatchIgnoringSchemeUpgrade(variant.url, selectedVariant.url)
+                    }
+                    matched != null && master.hasExternalDemuxedAudioFor(matched)
+                } ?: false
+            }
+
             val audioOnlyQuality = parsedMaster.qualities.firstOrNull { it.isAudioOnly }
             val videoQualities = parsedMaster.qualities.filterNot { it.isAudioOnly }
                 .ifEmpty { parsedMaster.qualities }
@@ -475,13 +501,15 @@ class TwitchExtractor(
                         line = activeLine,
                         url = selectedVariant.url,
                         format = StreamFormat.HLS,
-                        headers = playbackHeaders
+                        headers = playbackHeaders,
+                        hasExternalDemuxedAudio = selectedHasExternalAudio
                     )
                 ),
                 headers = playbackHeaders,
                 format = StreamFormat.HLS,
                 expiresAtEpochSec = null,
-                audioOnlyQuality = audioOnlyQuality
+                audioOnlyQuality = audioOnlyQuality,
+                hasExternalDemuxedAudio = selectedHasExternalAudio
             )
         }
     }
@@ -615,8 +643,12 @@ class TwitchExtractor(
         fetchConnection: suspend (afterCursor: String?) -> JsonObject?
     ): List<LiveRoom> {
         val streamsConn = fetchConnection(afterCursor) ?: return emptyList()
-        val edges = streamsConn.arrayField("edges").orEmpty()
-        val hasNextPage = streamsConn.objectField("pageInfo")?.booleanField("hasNextPage") ?: false
+        val edges = streamsConn.arrayField("edges")
+            ?: throw IOException("Twitch streams 响应缺少 edges 数组")
+        val pageInfoObj = streamsConn.objectField("pageInfo")
+        val explicitHasNextPage: Boolean? = (pageInfoObj?.get("hasNextPage") as? JsonPrimitive)?.booleanOrNull
+        val hasNextPage = explicitHasNextPage == true
+        val reachedExplicitEnd = explicitHasNextPage == false
 
         val previousPageLogins: Set<String> = if (page > 1) {
             synchronized(cacheLock) {
@@ -649,7 +681,8 @@ class TwitchExtractor(
             tracker.recordPageResult(
                 page = page,
                 logins = currentPageLogins,
-                nextCursor = if (hasNextPage && lastCursor.isNotEmpty()) lastCursor else null
+                nextCursor = if (hasNextPage && lastCursor.isNotEmpty()) lastCursor else null,
+                reachedExplicitEnd = reachedExplicitEnd
             )
         }
 
@@ -1198,9 +1231,18 @@ class TwitchExtractor(
 
         fun loginsOnPage(page: Int): Set<String> = loginsByPage[page].orEmpty()
 
-        fun recordPageResult(page: Int, logins: Set<String>, nextCursor: String?) {
+        fun recordPageResult(
+            page: Int,
+            logins: Set<String>,
+            nextCursor: String?,
+            reachedExplicitEnd: Boolean
+        ) {
             loginsByPage[page] = logins
-            nextCursorByTargetPage[page + 1] = nextCursor ?: END_SENTINEL
+            when {
+                nextCursor != null -> nextCursorByTargetPage[page + 1] = nextCursor
+                reachedExplicitEnd -> nextCursorByTargetPage[page + 1] = END_SENTINEL
+                else -> nextCursorByTargetPage.remove(page + 1)
+            }
         }
 
         fun clear() {
@@ -1411,6 +1453,16 @@ class TwitchExtractor(
 
         private fun urlEncodeComponent(raw: String): String =
             URLEncoder.encode(raw, StandardCharsets.UTF_8.name()).replace("+", "%20")
+
+        private fun urlsMatchIgnoringSchemeUpgrade(a: String, b: String): Boolean {
+            if (a.equals(b, ignoreCase = true)) return true
+            val isHttpA = a.startsWith("http://", ignoreCase = true) || a.startsWith("https://", ignoreCase = true)
+            val isHttpB = b.startsWith("http://", ignoreCase = true) || b.startsWith("https://", ignoreCase = true)
+            if (!isHttpA || !isHttpB) return false
+            val restA = a.substringAfter("://")
+            val restB = b.substringAfter("://")
+            return restA.equals(restB, ignoreCase = true)
+        }
 
         private fun resolveTwitchImageTemplate(raw: String, width: Int, height: Int): String {
             val trimmed = raw.trim()
