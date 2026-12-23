@@ -3415,24 +3415,9 @@ class LiveStreamRecorder private constructor(
                         }
                     }
                 }
-                val sliceInitsByKey = HashMap<String, HlsTapEvent.InitSegment>()
-                for (ev in slice) {
-                    if (ev is HlsTapEvent.InitSegment && ev.cacheKey.isNotEmpty() && ev.bytes.isNotEmpty()) {
-                        val revokedVer = sliceMaxRevokedByKey[ev.cacheKey] ?: 0L
-                        if (revokedVer > 0L && (ev.initCommitVersion <= 0L || ev.initCommitVersion <= revokedVer)) {
-                            continue
-                        }
-                        val prev = sliceInitsByKey[ev.cacheKey]
-                        if (prev == null ||
-                            (ev.initCommitVersion > 0L && prev.initCommitVersion < ev.initCommitVersion) ||
-                            (ev.initCommitVersion == 0L && prev.initCommitVersion == 0L)
-                        ) {
-                            sliceInitsByKey[ev.cacheKey] = ev
-                        }
-                    }
-                }
                 val appliedInits = HashSet<HlsTapEvent.InitSegment>()
-                for (ev in slice) {
+                for (idx in slice.indices) {
+                    val ev = slice[idx]
                     when (ev) {
                         is HlsTapEvent.PlaylistFormatResolved -> {
                             if (ev.hasIncompatibleExternalAudio &&
@@ -3463,9 +3448,52 @@ class LiveStreamRecorder private constructor(
                                 tracker.enforceMinimumInitCommitVersion(initKey, minReq)
                             }
                             if (!initKey.isNullOrEmpty() && !tracker.isInitMapCurrentlyAvailable(initKey)) {
-                                val deferredInit = sliceInitsByKey[initKey]
+                                // Only borrow a later queued InitSegment for this media segment if it
+                                // arrives BEFORE any intervening higher-sequence segment using a different
+                                // init key (otherwise a late init after a newer sequence like FULL12 would
+                                // violate causal ordering and mask an out-of-order missing-init gap).
+                                val segSeq = ev.segment.sequenceNumber
+                                var candidateInit: HlsTapEvent.InitSegment? = null
+                                for (j in (idx + 1) until slice.size) {
+                                    when (val later = slice[j]) {
+                                        is HlsTapEvent.InitSegmentRevoked -> {
+                                            if (later.cacheKey == initKey) {
+                                                // Do not look past an explicit revocation for initKey.
+                                                break
+                                            }
+                                        }
+                                        is HlsTapEvent.InitSegment -> {
+                                            if (later.cacheKey == initKey && later.bytes.isNotEmpty()) {
+                                                val revokedVer = sliceMaxRevokedByKey[initKey] ?: 0L
+                                                val revoked = revokedVer > 0L &&
+                                                    (later.initCommitVersion <= 0L || later.initCommitVersion <= revokedVer)
+                                                val meetsMinReq = minReq <= 0L || later.initCommitVersion >= minReq
+                                                if (!revoked && meetsMinReq) {
+                                                    val prev = candidateInit
+                                                    if (prev == null ||
+                                                        (later.initCommitVersion > 0L && prev.initCommitVersion < later.initCommitVersion) ||
+                                                        (later.initCommitVersion == 0L && prev.initCommitVersion == 0L)
+                                                    ) {
+                                                        candidateInit = later
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        is HlsTapEvent.MediaSegment -> {
+                                            val laterSeq = later.segment.sequenceNumber
+                                            if (segSeq != null &&
+                                                laterSeq != null &&
+                                                laterSeq > segSeq &&
+                                                later.segment.initMapCacheKey != initKey
+                                            ) {
+                                                break
+                                            }
+                                        }
+                                        else -> Unit
+                                    }
+                                }
+                                val deferredInit = candidateInit
                                 if (deferredInit != null &&
-                                    (minReq <= 0L || deferredInit.initCommitVersion >= minReq) &&
                                     appliedInits.add(deferredInit)
                                 ) {
                                     handleHlsTapEvent(deferredInit)
