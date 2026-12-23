@@ -725,9 +725,29 @@ class TwitchExtractor(
         cursorCacheKeySlug: String?,
         result: StreamPageFetchResult
     ): StreamPageOutcome {
-        val hasMore: Boolean? = if (page >= MAX_SUPPORTED_PAGINATION_PAGE) {
-            false
-        } else if (result.committedGeneration != null) {
+        if (page >= MAX_SUPPORTED_PAGINATION_PAGE) {
+            return StreamPageOutcome(rooms = result.rooms, hasMore = false)
+        }
+        if (!result.supersededByNewerRequest &&
+            result.rooms.isEmpty() &&
+            result.claimedHasNextPage &&
+            result.nextCursor == null
+        ) {
+            val auth = synchronized(cacheLock) {
+                existingCursorCacheFor(cursorCacheKeySlug)
+                    ?.authoritativeContinuationAfter(page, token)
+                    ?: AuthoritativeContinuation.UNKNOWN
+            }
+            return when (auth) {
+                AuthoritativeContinuation.HAS_NEXT_CURSOR ->
+                    StreamPageOutcome(rooms = emptyList(), hasMore = true)
+                AuthoritativeContinuation.CONFIRMED_END ->
+                    StreamPageOutcome(rooms = emptyList(), hasMore = false)
+                AuthoritativeContinuation.UNKNOWN ->
+                    throw IOException("Twitch 翻页响应声称存在下一页但缺少有效游标，请重试")
+            }
+        }
+        val hasMore: Boolean? = if (result.committedGeneration != null) {
             when {
                 result.nextCursor != null && !result.reachedExplicitEnd -> true
                 result.reachedExplicitEnd -> false
