@@ -10589,6 +10589,1273 @@ class PlayerStreamTapTest {
         }
     }
 
+    @Test
+    fun `Round24 Finding1_2_6 P1-2 delayed redirect from unregistered alias cannot poison repaired init across conflict or direct role flip while legitimate redirect succeeds`() {
+        val baseUrl = "https://cdn-r24-p12.example.com/live"
+        val playlistUrl = "$baseUrl/media.m3u8?clip=a+b"
+        val keyK = "$baseUrl/a%20b.mp4"
+        val aliasA = "https://edge-alias-r24.example.com/old-route"
+
+        val playlist0MediaK = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:40
+            #EXT-X-DEFINE:QUERYPARAM="clip"
+            #EXT-X-MAP:URI="init0.mp4"
+            #EXTINF:2.0,
+            a%20b.mp4
+        """.trimIndent()
+        val playlist1ConflictK = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:41
+            #EXT-X-DEFINE:QUERYPARAM="clip"
+            #EXT-X-MAP:URI="a%20b.mp4"
+            #EXTINF:2.0,
+            {${'$'}clip}.mp4
+        """.trimIndent()
+        val playlist2RepairInitK = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:41
+            #EXT-X-DEFINE:QUERYPARAM="clip"
+            #EXT-X-MAP:URI="a%20b.mp4"
+            #EXTINF:2.0,
+            seg41.m4s
+        """.trimIndent()
+        val playlist3HarmlessRefreshInitK = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:42
+            #EXT-X-DEFINE:QUERYPARAM="clip"
+            #EXT-X-MAP:URI="a%20b.mp4"
+            #EXTINF:2.0,
+            seg42.m4s
+        """.trimIndent()
+        val playlistFlipMediaK = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:43
+            #EXT-X-DEFINE:QUERYPARAM="clip"
+            #EXT-X-MAP:URI="init_new.mp4"
+            #EXTINF:2.0,
+            a%20b.mp4
+        """.trimIndent()
+
+        // Case 1 (Exact Codex P1-2 repro):
+        // Playlist 0 (K = MEDIA) -> unregistered alias_A blocks in delegate.open() ->
+        // Playlist 1 (role conflict on K) -> Playlist 2 (repairs K to INIT-only) ->
+        // Fresh request caches FRESH_INIT -> alias_A unblocks redirecting to K with OLD_BODY_FROM_MEDIA_ROUTE!
+        run {
+            val hub = HlsStreamTapHub()
+            var activePlaylist = playlist0MediaK
+            val aliasEnteredOpen = CountDownLatch(1)
+            val releaseAliasOpen = CountDownLatch(1)
+            val factory = DataSource.Factory {
+                object : DataSource, ResolvedUrlProvider {
+                    private var resUrl: String = ""
+                    private var data: ByteArray = ByteArray(0)
+                    private var pos: Int = 0
+                    override val resolvedUrl: String get() = resUrl
+                    override fun addTransferListener(transferListener: TransferListener) = Unit
+                    override fun getUri(): Uri? = null
+                    override fun open(dataSpec: DataSpec): Long {
+                        val reqUrl = TeeingHlsDataSource.extractDataSpecUrl(dataSpec)
+                        resUrl = reqUrl
+                        pos = 0
+                        data = when (reqUrl) {
+                            playlistUrl -> activePlaylist.toByteArray()
+                            aliasA -> {
+                                aliasEnteredOpen.countDown()
+                                assertTrue(releaseAliasOpen.await(5, TimeUnit.SECONDS))
+                                resUrl = keyK
+                                "OLD_BODY_FROM_MEDIA_ROUTE".toByteArray()
+                            }
+                            keyK -> "FRESH_INIT".toByteArray()
+                            "$baseUrl/seg41.m4s" -> "SEG41_BODY".toByteArray()
+                            else -> throw IOException("404: $reqUrl")
+                        }
+                        return data.size.toLong()
+                    }
+                    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                        val rem = data.size - pos
+                        if (rem <= 0) return C.RESULT_END_OF_INPUT
+                        val n = minOf(length, rem)
+                        System.arraycopy(data, pos, buffer, offset, n)
+                        pos += n
+                        return n
+                    }
+                    override fun close() {
+                        data = ByteArray(0)
+                        pos = 0
+                    }
+                }
+            }
+            val tee = TeeingHlsDataSource.Factory(factory, hub, sourceGeneration = 1L)
+            val inits = Collections.synchronizedList(ArrayList<Pair<String, String>>())
+            val drops = Collections.synchronizedList(ArrayList<String>())
+            hub.attachListener(
+                object : HlsStreamTapListener by NoopHlsTapListener {
+                    override fun onInitSegment(
+                        sourceGeneration: Long,
+                        cacheKey: String,
+                        url: String,
+                        byteRange: HlsTapByteRange?,
+                        bytes: ByteArray
+                    ) {
+                        inits.add(url to String(bytes))
+                    }
+                    override fun onMediaSegmentDropped(sourceGeneration: Long, reason: String, sourceScopeRevision: Long) {
+                        drops.add(reason)
+                    }
+                },
+                fallbackSourceGeneration = 1L
+            )
+
+            // Playlist 0: K is MEDIA
+            readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+            assertNull(hub.peekRegisteredResource(aliasA, null).initSegment)
+            assertNull(hub.peekRegisteredResource(aliasA, null).mediaSegment)
+
+            // Unregistered alias_A starts open() and blocks before delegate.open() resolves redirect -> K
+            val aliasThread = Thread {
+                readFully(tee.createDataSource(), buildTestDataSpec(aliasA))
+            }
+            aliasThread.start()
+            assertTrue(aliasEnteredOpen.await(3, TimeUnit.SECONDS))
+
+            // Playlist 1: role conflict on K; Playlist 2: repair K to INIT-only
+            activePlaylist = playlist1ConflictK
+            readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+            activePlaylist = playlist2RepairInitK
+            readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+
+            // Fresh request loads & caches FRESH_INIT for K
+            readFully(tee.createDataSource(), buildTestDataSpec(keyK))
+            assertEquals("FRESH_INIT", String(hub.snapshotBootstrap(1L).initMapBytes!!))
+            assertEquals(listOf(keyK to "FRESH_INIT"), inits)
+
+            // Unblock old alias_A redirecting to K with OLD_BODY_FROM_MEDIA_ROUTE
+            releaseAliasOpen.countDown()
+            aliasThread.join(3_000L)
+            assertFalse(aliasThread.isAlive)
+
+            assertEquals(
+                "FRESH_INIT MUST NOT be overwritten by delayed redirect from old media route",
+                "FRESH_INIT",
+                String(hub.snapshotBootstrap(1L).initMapBytes!!)
+            )
+            assertEquals("Listener MUST only receive FRESH_INIT", listOf(keyK to "FRESH_INIT"), inits)
+            assertEquals(
+                "Delayed pre-conflict alias redirect MUST report role ambiguity drop/gap",
+                listOf(HlsStreamTapHub.DEFINE_ROLE_AMBIGUITY_DROP_REASON),
+                drops
+            )
+            // Subsequent new recorder attach MUST receive preserved FRESH_INIT in bootstrap
+            val lateBootstrap = hub.attachListener(NoopHlsTapListener, fallbackSourceGeneration = 1L)
+            assertEquals("FRESH_INIT", String(lateBootstrap.initMapBytes!!))
+            assertEquals("In-flight capture tokens MUST NOT leak", 0, hub.activeInFlightCaptureCount())
+        }
+
+        // Case 2 (Direct role flip WITHOUT intermediate conflict playlist):
+        // Playlist 0 (K = MEDIA) -> alias_A blocks -> Playlist 1 flips K directly to INIT-only ->
+        // Fresh request caches FRESH_INIT -> alias_A unblocks redirecting to K -> rejected, FRESH_INIT preserved!
+        run {
+            val hub = HlsStreamTapHub()
+            var activePlaylist = playlist0MediaK
+            val aliasEnteredOpen = CountDownLatch(1)
+            val releaseAliasOpen = CountDownLatch(1)
+            val factory = DataSource.Factory {
+                object : DataSource, ResolvedUrlProvider {
+                    private var resUrl: String = ""
+                    private var data: ByteArray = ByteArray(0)
+                    private var pos: Int = 0
+                    override val resolvedUrl: String get() = resUrl
+                    override fun addTransferListener(transferListener: TransferListener) = Unit
+                    override fun getUri(): Uri? = null
+                    override fun open(dataSpec: DataSpec): Long {
+                        val reqUrl = TeeingHlsDataSource.extractDataSpecUrl(dataSpec)
+                        resUrl = reqUrl
+                        pos = 0
+                        data = when (reqUrl) {
+                            playlistUrl -> activePlaylist.toByteArray()
+                            aliasA -> {
+                                aliasEnteredOpen.countDown()
+                                assertTrue(releaseAliasOpen.await(5, TimeUnit.SECONDS))
+                                resUrl = keyK
+                                "OLD_BODY_BEFORE_DIRECT_FLIP".toByteArray()
+                            }
+                            keyK -> "FRESH_INIT_DIRECT_FLIP".toByteArray()
+                            else -> throw IOException("404: $reqUrl")
+                        }
+                        return data.size.toLong()
+                    }
+                    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                        val rem = data.size - pos
+                        if (rem <= 0) return C.RESULT_END_OF_INPUT
+                        val n = minOf(length, rem)
+                        System.arraycopy(data, pos, buffer, offset, n)
+                        pos += n
+                        return n
+                    }
+                    override fun close() {
+                        data = ByteArray(0)
+                        pos = 0
+                    }
+                }
+            }
+            val tee = TeeingHlsDataSource.Factory(factory, hub, sourceGeneration = 1L)
+            val inits = Collections.synchronizedList(ArrayList<String>())
+            val drops = Collections.synchronizedList(ArrayList<String>())
+            hub.attachListener(
+                object : HlsStreamTapListener by NoopHlsTapListener {
+                    override fun onInitSegment(
+                        sourceGeneration: Long,
+                        cacheKey: String,
+                        url: String,
+                        byteRange: HlsTapByteRange?,
+                        bytes: ByteArray
+                    ) {
+                        inits.add(String(bytes))
+                    }
+                    override fun onMediaSegmentDropped(sourceGeneration: Long, reason: String, sourceScopeRevision: Long) {
+                        drops.add(reason)
+                    }
+                },
+                fallbackSourceGeneration = 1L
+            )
+
+            // Playlist 0: K = MEDIA
+            readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+
+            val aliasThread = Thread {
+                readFully(tee.createDataSource(), buildTestDataSpec(aliasA))
+            }
+            aliasThread.start()
+            assertTrue(aliasEnteredOpen.await(3, TimeUnit.SECONDS))
+
+            // Playlist 1: directly flip K from MEDIA to INIT-only (NO intermediate conflict playlist!)
+            activePlaylist = playlist2RepairInitK
+            readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+
+            // Fresh request opened AFTER direct flip MUST succeed and cache FRESH_INIT_DIRECT_FLIP
+            readFully(tee.createDataSource(), buildTestDataSpec(keyK))
+            assertEquals("FRESH_INIT_DIRECT_FLIP", String(hub.snapshotBootstrap(1L).initMapBytes!!))
+
+            // Now unblock delayed pre-flip alias redirect -> MUST be rejected!
+            releaseAliasOpen.countDown()
+            aliasThread.join(3_000L)
+            assertFalse(aliasThread.isAlive)
+
+            assertEquals("FRESH_INIT_DIRECT_FLIP", String(hub.snapshotBootstrap(1L).initMapBytes!!))
+            assertEquals(listOf("FRESH_INIT_DIRECT_FLIP"), inits)
+            assertEquals(listOf(HlsStreamTapHub.DEFINE_ROLE_AMBIGUITY_DROP_REASON), drops)
+            assertEquals(0, hub.activeInFlightCaptureCount())
+        }
+
+        // Case 3 (Reverse direct role flip INIT -> MEDIA without conflict playlist):
+        // Playlist 0 (K = INIT) -> alias_A blocks -> Playlist 1 flips K directly to MEDIA ->
+        // alias_A redirects to K with stale INIT bytes -> rejected; fresh media request at K succeeds!
+        run {
+            val hub = HlsStreamTapHub()
+            var activePlaylist = playlist2RepairInitK
+            val aliasEnteredOpen = CountDownLatch(1)
+            val releaseAliasOpen = CountDownLatch(1)
+            val factory = DataSource.Factory {
+                object : DataSource, ResolvedUrlProvider {
+                    private var resUrl: String = ""
+                    private var data: ByteArray = ByteArray(0)
+                    private var pos: Int = 0
+                    override val resolvedUrl: String get() = resUrl
+                    override fun addTransferListener(transferListener: TransferListener) = Unit
+                    override fun getUri(): Uri? = null
+                    override fun open(dataSpec: DataSpec): Long {
+                        val reqUrl = TeeingHlsDataSource.extractDataSpecUrl(dataSpec)
+                        resUrl = reqUrl
+                        pos = 0
+                        data = when (reqUrl) {
+                            playlistUrl -> activePlaylist.toByteArray()
+                            aliasA -> {
+                                aliasEnteredOpen.countDown()
+                                assertTrue(releaseAliasOpen.await(5, TimeUnit.SECONDS))
+                                resUrl = keyK
+                                "OLD_INIT_BYTES_AFTER_FLIP_TO_MEDIA".toByteArray()
+                            }
+                            "$baseUrl/init_new.mp4" -> "INIT_NEW".toByteArray()
+                            keyK -> "FRESH_MEDIA_43".toByteArray()
+                            else -> throw IOException("404: $reqUrl")
+                        }
+                        return data.size.toLong()
+                    }
+                    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                        val rem = data.size - pos
+                        if (rem <= 0) return C.RESULT_END_OF_INPUT
+                        val n = minOf(length, rem)
+                        System.arraycopy(data, pos, buffer, offset, n)
+                        pos += n
+                        return n
+                    }
+                    override fun close() {
+                        data = ByteArray(0)
+                        pos = 0
+                    }
+                }
+            }
+            val tee = TeeingHlsDataSource.Factory(factory, hub, sourceGeneration = 1L)
+            val emitted = Collections.synchronizedList(ArrayList<HlsTappedSegment>())
+            val drops = Collections.synchronizedList(ArrayList<String>())
+            hub.attachListener(
+                object : HlsStreamTapListener by NoopHlsTapListener {
+                    override fun onMediaSegment(segment: HlsTappedSegment) {
+                        emitted.add(segment)
+                    }
+                    override fun onMediaSegmentDropped(sourceGeneration: Long, reason: String, sourceScopeRevision: Long) {
+                        drops.add(reason)
+                    }
+                },
+                fallbackSourceGeneration = 1L
+            )
+
+            readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+            val aliasThread = Thread {
+                readFully(tee.createDataSource(), buildTestDataSpec(aliasA))
+            }
+            aliasThread.start()
+            assertTrue(aliasEnteredOpen.await(3, TimeUnit.SECONDS))
+
+            // Directly flip K from INIT -> MEDIA
+            activePlaylist = playlistFlipMediaK
+            readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+
+            releaseAliasOpen.countDown()
+            aliasThread.join(3_000L)
+            assertFalse(aliasThread.isAlive)
+            assertTrue("Pre-flip delayed alias MUST NOT emit old init bytes as media", emitted.isEmpty())
+            assertEquals(listOf(HlsStreamTapHub.DEFINE_ROLE_AMBIGUITY_DROP_REASON), drops)
+
+            // Fresh request after flip MUST succeed cleanly as media #43!
+            readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/init_new.mp4"))
+            readFully(tee.createDataSource(), buildTestDataSpec(keyK))
+            assertEquals(listOf(43L), emitted.map { it.sequenceNumber })
+            assertEquals("FRESH_MEDIA_43", String(flattenTappedSegment(emitted.single())))
+            assertEquals(1, drops.size)
+            assertEquals(0, hub.activeInFlightCaptureCount())
+        }
+
+        // Case 4 (Control — legitimate redirect with NO conflict/role flip, even across harmless same-role refresh):
+        run {
+            val hub = HlsStreamTapHub()
+            var activePlaylist = playlist2RepairInitK
+            val aliasEnteredOpen = CountDownLatch(1)
+            val releaseAliasOpen = CountDownLatch(1)
+            val factory = DataSource.Factory {
+                object : DataSource, ResolvedUrlProvider {
+                    private var resUrl: String = ""
+                    private var data: ByteArray = ByteArray(0)
+                    private var pos: Int = 0
+                    override val resolvedUrl: String get() = resUrl
+                    override fun addTransferListener(transferListener: TransferListener) = Unit
+                    override fun getUri(): Uri? = null
+                    override fun open(dataSpec: DataSpec): Long {
+                        val reqUrl = TeeingHlsDataSource.extractDataSpecUrl(dataSpec)
+                        resUrl = reqUrl
+                        pos = 0
+                        data = when (reqUrl) {
+                            playlistUrl -> activePlaylist.toByteArray()
+                            aliasA -> {
+                                aliasEnteredOpen.countDown()
+                                assertTrue(releaseAliasOpen.await(5, TimeUnit.SECONDS))
+                                resUrl = keyK
+                                "LEGIT_REDIRECT_INIT".toByteArray()
+                            }
+                            else -> throw IOException("404: $reqUrl")
+                        }
+                        return data.size.toLong()
+                    }
+                    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                        val rem = data.size - pos
+                        if (rem <= 0) return C.RESULT_END_OF_INPUT
+                        val n = minOf(length, rem)
+                        System.arraycopy(data, pos, buffer, offset, n)
+                        pos += n
+                        return n
+                    }
+                    override fun close() {
+                        data = ByteArray(0)
+                        pos = 0
+                    }
+                }
+            }
+            val tee = TeeingHlsDataSource.Factory(factory, hub, sourceGeneration = 1L)
+            val inits = Collections.synchronizedList(ArrayList<String>())
+            val drops = Collections.synchronizedList(ArrayList<String>())
+            hub.attachListener(
+                object : HlsStreamTapListener by NoopHlsTapListener {
+                    override fun onInitSegment(
+                        sourceGeneration: Long,
+                        cacheKey: String,
+                        url: String,
+                        byteRange: HlsTapByteRange?,
+                        bytes: ByteArray
+                    ) {
+                        inits.add(String(bytes))
+                    }
+                    override fun onMediaSegmentDropped(sourceGeneration: Long, reason: String, sourceScopeRevision: Long) {
+                        drops.add(reason)
+                    }
+                },
+                fallbackSourceGeneration = 1L
+            )
+
+            // Playlist 0: K = INIT
+            readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+
+            val aliasThread = Thread {
+                readFully(tee.createDataSource(), buildTestDataSpec(aliasA))
+            }
+            aliasThread.start()
+            assertTrue(aliasEnteredOpen.await(3, TimeUnit.SECONDS))
+
+            // Harmless same-role refresh keeping K as the exact same INIT!
+            activePlaylist = playlist3HarmlessRefreshInitK
+            readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+
+            releaseAliasOpen.countDown()
+            aliasThread.join(3_000L)
+            assertFalse(aliasThread.isAlive)
+
+            assertEquals("LEGIT_REDIRECT_INIT", String(hub.snapshotBootstrap(1L).initMapBytes!!))
+            assertEquals(listOf("LEGIT_REDIRECT_INIT"), inits)
+            assertTrue("Legitimate redirect MUST emit ZERO drops, got $drops", drops.isEmpty())
+            assertEquals(0, hub.activeInFlightCaptureCount())
+        }
+    }
+
+    @Test
+    fun `Round24 Finding1_2_6 P2-4 active in-flight tainting and monotonic eviction watermark defeat 200-conflict LRU eviction without falsely dropping fresh requests`() {
+        val baseUrl = "https://cdn-r24-p24.example.com/live"
+        val playlistUrl = "$baseUrl/media.m3u8?clip=a+b"
+        val keyK = "$baseUrl/a%20b.mp4"
+        val aliasA = "https://edge-alias-p24.example.com/delayed-init"
+
+        val playlist0InitK = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:40
+            #EXT-X-DEFINE:QUERYPARAM="clip"
+            #EXT-X-MAP:URI="a%20b.mp4"
+            #EXTINF:2.0,
+            seg40.m4s
+        """.trimIndent()
+        val playlist1ConflictK = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:41
+            #EXT-X-DEFINE:QUERYPARAM="clip"
+            #EXT-X-MAP:URI="a%20b.mp4"
+            #EXTINF:2.0,
+            {${'$'}clip}.mp4
+        """.trimIndent()
+        val playlist2RepairInitK = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:41
+            #EXT-X-DEFINE:QUERYPARAM="clip"
+            #EXT-X-MAP:URI="a%20b.mp4"
+            #EXTINF:2.0,
+            seg41.m4s
+        """.trimIndent()
+
+        fun buildEvictingConflictPlaylist(idx: Int): String = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:${100 + idx}
+            #EXT-X-DEFINE:QUERYPARAM="clip"
+            #EXT-X-MAP:URI="evict_$idx.mp4"
+            #EXTINF:2.0,
+            evict_$idx.mp4
+        """.trimIndent()
+
+        // Case 1 (Exact Codex P2-4 repro):
+        // K INIT -> R_old opens K and stays in-flight -> conflict on K -> repair K to INIT-only ->
+        // FRESH_INIT cached -> 200 OTHER keys conflict on same scope evicting K from 192-entry LRU ->
+        // R_old finishes EOF with OLD_INIT -> MUST NOT overwrite FRESH_INIT and MUST report gap!
+        run {
+            val hub = HlsStreamTapHub()
+            var activePlaylist = playlist0InitK
+            var kPayload = "OLD_INIT_P0"
+            val factory = DataSource.Factory {
+                object : DataSource, ResolvedUrlProvider {
+                    private var resUrl: String = ""
+                    private var data: ByteArray = ByteArray(0)
+                    private var pos: Int = 0
+                    override val resolvedUrl: String get() = resUrl
+                    override fun addTransferListener(transferListener: TransferListener) = Unit
+                    override fun getUri(): Uri? = null
+                    override fun open(dataSpec: DataSpec): Long {
+                        val reqUrl = TeeingHlsDataSource.extractDataSpecUrl(dataSpec)
+                        resUrl = reqUrl
+                        pos = 0
+                        data = when (reqUrl) {
+                            playlistUrl -> activePlaylist.toByteArray()
+                            keyK -> kPayload.toByteArray()
+                            else -> throw IOException("404: $reqUrl")
+                        }
+                        return data.size.toLong()
+                    }
+                    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                        val rem = data.size - pos
+                        if (rem <= 0) return C.RESULT_END_OF_INPUT
+                        val n = minOf(length, rem)
+                        System.arraycopy(data, pos, buffer, offset, n)
+                        pos += n
+                        return n
+                    }
+                    override fun close() {
+                        data = ByteArray(0)
+                        pos = 0
+                    }
+                }
+            }
+            val tee = TeeingHlsDataSource.Factory(factory, hub, sourceGeneration = 1L)
+            val inits = ArrayList<String>()
+            val drops = ArrayList<String>()
+            hub.attachListener(
+                object : HlsStreamTapListener by NoopHlsTapListener {
+                    override fun onInitSegment(
+                        sourceGeneration: Long,
+                        cacheKey: String,
+                        url: String,
+                        byteRange: HlsTapByteRange?,
+                        bytes: ByteArray
+                    ) {
+                        inits.add(String(bytes))
+                    }
+                    override fun onMediaSegmentDropped(sourceGeneration: Long, reason: String, sourceScopeRevision: Long) {
+                        drops.add(reason)
+                    }
+                },
+                fallbackSourceGeneration = 1L
+            )
+
+            // Playlist 0: K = INIT -> open R_old and keep it in-flight!
+            readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+            val oldInitDs = tee.createDataSource()
+            kPayload = "OLD_INIT_P0"
+            oldInitDs.open(buildTestDataSpec(keyK))
+            assertEquals(1, hub.activeInFlightCaptureCount())
+
+            // Playlist 1: conflict on K; Playlist 2: repair K to INIT-only; cache FRESH_INIT
+            activePlaylist = playlist1ConflictK
+            readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+            activePlaylist = playlist2RepairInitK
+            readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+            kPayload = "FRESH_INIT_P2"
+            readFully(tee.createDataSource(), buildTestDataSpec(keyK))
+            assertEquals("FRESH_INIT_P2", String(hub.snapshotBootstrap(1L).initMapBytes!!))
+
+            // 200 OTHER keys conflict on the EXACT SAME scope, evicting K from 192-entry conflict history!
+            for (i in 0 until 200) {
+                activePlaylist = buildEvictingConflictPlaylist(i)
+                readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+            }
+            // Restore K as latestInitMap on same scope so bootstrap points to K's cacheKey
+            activePlaylist = playlist2RepairInitK
+            readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+            assertEquals("FRESH_INIT_P2", String(hub.snapshotBootstrap(1L).initMapBytes!!))
+
+            // Now R_old reaches EOF -> MUST be rejected by its tainted InFlightCaptureToken!
+            val buf = ByteArray(1024)
+            while (oldInitDs.read(buf, 0, buf.size) != C.RESULT_END_OF_INPUT) {}
+            oldInitDs.close()
+
+            assertEquals(
+                "FRESH_INIT_P2 MUST NOT be overwritten after 200-conflict LRU eviction",
+                "FRESH_INIT_P2",
+                String(hub.snapshotBootstrap(1L).initMapBytes!!)
+            )
+            assertEquals("Listener MUST NOT receive OLD_INIT_P0", listOf("FRESH_INIT_P2"), inits)
+            assertEquals(
+                "Eviction-surviving in-flight taint MUST report drop/gap",
+                listOf(HlsStreamTapHub.DEFINE_ROLE_AMBIGUITY_DROP_REASON),
+                drops
+            )
+            assertEquals(0, hub.activeInFlightCaptureCount())
+        }
+
+        // Case 2 (Delayed redirect + 200-conflict eviction):
+        // Unbound alias_A blocks in open() across conflict + repair + 200 evicting conflicts ->
+        // conservatively rejected on monotonic eviction watermark, FRESH_INIT preserved!
+        run {
+            val hub = HlsStreamTapHub()
+            var activePlaylist = playlist0InitK
+            val aliasEnteredOpen = CountDownLatch(1)
+            val releaseAliasOpen = CountDownLatch(1)
+            val factory = DataSource.Factory {
+                object : DataSource, ResolvedUrlProvider {
+                    private var resUrl: String = ""
+                    private var data: ByteArray = ByteArray(0)
+                    private var pos: Int = 0
+                    override val resolvedUrl: String get() = resUrl
+                    override fun addTransferListener(transferListener: TransferListener) = Unit
+                    override fun getUri(): Uri? = null
+                    override fun open(dataSpec: DataSpec): Long {
+                        val reqUrl = TeeingHlsDataSource.extractDataSpecUrl(dataSpec)
+                        resUrl = reqUrl
+                        pos = 0
+                        data = when (reqUrl) {
+                            playlistUrl -> activePlaylist.toByteArray()
+                            aliasA -> {
+                                aliasEnteredOpen.countDown()
+                                assertTrue(releaseAliasOpen.await(5, TimeUnit.SECONDS))
+                                resUrl = keyK
+                                "STALE_ALIAS_AFTER_200_EVICTIONS".toByteArray()
+                            }
+                            keyK -> "FRESH_INIT_WATERMARK".toByteArray()
+                            else -> throw IOException("404: $reqUrl")
+                        }
+                        return data.size.toLong()
+                    }
+                    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                        val rem = data.size - pos
+                        if (rem <= 0) return C.RESULT_END_OF_INPUT
+                        val n = minOf(length, rem)
+                        System.arraycopy(data, pos, buffer, offset, n)
+                        pos += n
+                        return n
+                    }
+                    override fun close() {
+                        data = ByteArray(0)
+                        pos = 0
+                    }
+                }
+            }
+            val tee = TeeingHlsDataSource.Factory(factory, hub, sourceGeneration = 1L)
+            val inits = Collections.synchronizedList(ArrayList<String>())
+            val drops = Collections.synchronizedList(ArrayList<String>())
+            hub.attachListener(
+                object : HlsStreamTapListener by NoopHlsTapListener {
+                    override fun onInitSegment(
+                        sourceGeneration: Long,
+                        cacheKey: String,
+                        url: String,
+                        byteRange: HlsTapByteRange?,
+                        bytes: ByteArray
+                    ) {
+                        inits.add(String(bytes))
+                    }
+                    override fun onMediaSegmentDropped(sourceGeneration: Long, reason: String, sourceScopeRevision: Long) {
+                        drops.add(reason)
+                    }
+                },
+                fallbackSourceGeneration = 1L
+            )
+
+            readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+            val aliasThread = Thread {
+                readFully(tee.createDataSource(), buildTestDataSpec(aliasA))
+            }
+            aliasThread.start()
+            assertTrue(aliasEnteredOpen.await(3, TimeUnit.SECONDS))
+
+            activePlaylist = playlist1ConflictK
+            readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+            activePlaylist = playlist2RepairInitK
+            readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+            readFully(tee.createDataSource(), buildTestDataSpec(keyK))
+            assertEquals("FRESH_INIT_WATERMARK", String(hub.snapshotBootstrap(1L).initMapBytes!!))
+
+            for (i in 0 until 200) {
+                activePlaylist = buildEvictingConflictPlaylist(i)
+                readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+            }
+            activePlaylist = playlist2RepairInitK
+            readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+
+            releaseAliasOpen.countDown()
+            aliasThread.join(3_000L)
+            assertFalse(aliasThread.isAlive)
+
+            assertEquals("FRESH_INIT_WATERMARK", String(hub.snapshotBootstrap(1L).initMapBytes!!))
+            assertEquals(listOf("FRESH_INIT_WATERMARK"), inits)
+            assertEquals(listOf(HlsStreamTapHub.DEFINE_ROLE_AMBIGUITY_DROP_REASON), drops)
+            assertEquals(0, hub.activeInFlightCaptureCount())
+        }
+
+        // Case 3 (Control — fresh request opened cleanly on K AFTER repair stays in-flight across 200 UNRELATED conflicts):
+        // Because its pre-open bound token was never tainted, R_fresh MUST STILL SUCCEED with ZERO drops!
+        // Also verifies playlist refreshes opened before 200 conflicts are NOT falsely dropped!
+        run {
+            val hub = HlsStreamTapHub()
+            var activePlaylist = playlist0InitK
+            val factory = DataSource.Factory {
+                object : DataSource, ResolvedUrlProvider {
+                    private var resUrl: String = ""
+                    private var data: ByteArray = ByteArray(0)
+                    private var pos: Int = 0
+                    override val resolvedUrl: String get() = resUrl
+                    override fun addTransferListener(transferListener: TransferListener) = Unit
+                    override fun getUri(): Uri? = null
+                    override fun open(dataSpec: DataSpec): Long {
+                        val reqUrl = TeeingHlsDataSource.extractDataSpecUrl(dataSpec)
+                        resUrl = reqUrl
+                        pos = 0
+                        data = when (reqUrl) {
+                            playlistUrl -> activePlaylist.toByteArray()
+                            keyK -> "CLEAN_FRESH_INIT".toByteArray()
+                            else -> throw IOException("404: $reqUrl")
+                        }
+                        return data.size.toLong()
+                    }
+                    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                        val rem = data.size - pos
+                        if (rem <= 0) return C.RESULT_END_OF_INPUT
+                        val n = minOf(length, rem)
+                        System.arraycopy(data, pos, buffer, offset, n)
+                        pos += n
+                        return n
+                    }
+                    override fun close() {
+                        data = ByteArray(0)
+                        pos = 0
+                    }
+                }
+            }
+            val tee = TeeingHlsDataSource.Factory(factory, hub, sourceGeneration = 1L)
+            val inits = ArrayList<String>()
+            val drops = ArrayList<String>()
+            hub.attachListener(
+                object : HlsStreamTapListener by NoopHlsTapListener {
+                    override fun onInitSegment(
+                        sourceGeneration: Long,
+                        cacheKey: String,
+                        url: String,
+                        byteRange: HlsTapByteRange?,
+                        bytes: ByteArray
+                    ) {
+                        inits.add(String(bytes))
+                    }
+                    override fun onMediaSegmentDropped(sourceGeneration: Long, reason: String, sourceScopeRevision: Long) {
+                        drops.add(reason)
+                    }
+                },
+                fallbackSourceGeneration = 1L
+            )
+
+            readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+            activePlaylist = playlist1ConflictK
+            readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+            activePlaylist = playlist2RepairInitK
+            readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+
+            // Open R_fresh cleanly AFTER repair and keep it in-flight while 200 OTHER keys conflict!
+            val freshInitDs = tee.createDataSource()
+            freshInitDs.open(buildTestDataSpec(keyK))
+            assertEquals(1, hub.activeInFlightCaptureCount())
+
+            for (i in 0 until 200) {
+                activePlaylist = buildEvictingConflictPlaylist(i)
+                readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+            }
+            activePlaylist = playlist2RepairInitK
+            readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+
+            val buf = ByteArray(1024)
+            while (freshInitDs.read(buf, 0, buf.size) != C.RESULT_END_OF_INPUT) {}
+            freshInitDs.close()
+
+            assertEquals("CLEAN_FRESH_INIT", String(hub.snapshotBootstrap(1L).initMapBytes!!))
+            assertEquals(listOf("CLEAN_FRESH_INIT"), inits)
+            assertTrue("Fresh request MUST NOT be falsely dropped by unrelated conflicts, got $drops", drops.isEmpty())
+            assertEquals(0, hub.activeInFlightCaptureCount())
+        }
+
+        // Case 4 (Cache overwrite protection + openStartPlaylistSeq == 0L edge check):
+        // Older openStartPlaylistSeq request MUST NOT overwrite cached init from strictly newer openStartPlaylistSeq;
+        // AND openStartPlaylistSeq == 0L MUST NOT skip conflict checks!
+        run {
+            val hub = HlsStreamTapHub()
+            var activePlaylist = playlist0InitK
+            var payload = "INIT_SEQ_1"
+            val factory = DataSource.Factory {
+                object : DataSource, ResolvedUrlProvider {
+                    private var resUrl: String = ""
+                    private var data: ByteArray = ByteArray(0)
+                    private var pos: Int = 0
+                    override val resolvedUrl: String get() = resUrl
+                    override fun addTransferListener(transferListener: TransferListener) = Unit
+                    override fun getUri(): Uri? = null
+                    override fun open(dataSpec: DataSpec): Long {
+                        val reqUrl = TeeingHlsDataSource.extractDataSpecUrl(dataSpec)
+                        resUrl = reqUrl
+                        pos = 0
+                        data = when (reqUrl) {
+                            playlistUrl -> activePlaylist.toByteArray()
+                            keyK -> payload.toByteArray()
+                            else -> throw IOException("404: $reqUrl")
+                        }
+                        return data.size.toLong()
+                    }
+                    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                        val rem = data.size - pos
+                        if (rem <= 0) return C.RESULT_END_OF_INPUT
+                        val n = minOf(length, rem)
+                        System.arraycopy(data, pos, buffer, offset, n)
+                        pos += n
+                        return n
+                    }
+                    override fun close() {
+                        data = ByteArray(0)
+                        pos = 0
+                    }
+                }
+            }
+            val tee = TeeingHlsDataSource.Factory(factory, hub, sourceGeneration = 1L)
+            val inits = ArrayList<String>()
+            val drops = ArrayList<String>()
+            hub.attachListener(
+                object : HlsStreamTapListener by NoopHlsTapListener {
+                    override fun onInitSegment(
+                        sourceGeneration: Long,
+                        cacheKey: String,
+                        url: String,
+                        byteRange: HlsTapByteRange?,
+                        bytes: ByteArray
+                    ) {
+                        inits.add(String(bytes))
+                    }
+                    override fun onMediaSegmentDropped(sourceGeneration: Long, reason: String, sourceScopeRevision: Long) {
+                        drops.add(reason)
+                    }
+                },
+                fallbackSourceGeneration = 1L
+            )
+
+            // Playlist 0 (seq 1): K = INIT -> open slow seq-1 request
+            readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+            val slowSeq1Ds = tee.createDataSource()
+            payload = "OLD_INIT_SEQ_1"
+            slowSeq1Ds.open(buildTestDataSpec(keyK))
+
+            // Harmless refresh Playlist 1 (seq 2): K still INIT -> fast seq-2 request finishes & caches first!
+            activePlaylist = playlist2RepairInitK
+            readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+            payload = "NEWER_INIT_SEQ_2"
+            readFully(tee.createDataSource(), buildTestDataSpec(keyK))
+            assertEquals("NEWER_INIT_SEQ_2", String(hub.snapshotBootstrap(1L).initMapBytes!!))
+
+            // Slow seq-1 finishes second -> MUST NOT overwrite NEWER_INIT_SEQ_2 and emits NO spurious drop!
+            val buf = ByteArray(1024)
+            while (slowSeq1Ds.read(buf, 0, buf.size) != C.RESULT_END_OF_INPUT) {}
+            slowSeq1Ds.close()
+            assertEquals("NEWER_INIT_SEQ_2", String(hub.snapshotBootstrap(1L).initMapBytes!!))
+            assertEquals(listOf("NEWER_INIT_SEQ_2"), inits)
+            assertTrue("Non-invalidated older openStartPlaylistSeq MUST silently preserve newer cache", drops.isEmpty())
+
+            // Now commit conflict -> repair, and verify openStartPlaylistSeq == 0L is NEVER skipped!
+            activePlaylist = playlist1ConflictK
+            readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+            activePlaylist = playlist2RepairInitK
+            readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+            val repairedInit = hub.findInitSegment(keyK, keyK, null)!!
+            hub.onInitSegmentLoaded(
+                sourceGeneration = 1L,
+                initSegment = repairedInit,
+                bytes = "ZERO_SEQ_STALE".toByteArray(),
+                sourceScopeRevision = repairedInit.sourceScopeRevision,
+                requestUrl = keyK,
+                resolvedUrl = keyK,
+                openStartPlaylistSeq = 0L
+            )
+            assertEquals(
+                "openStartPlaylistSeq == 0L MUST NOT bypass conflict history",
+                listOf(HlsStreamTapHub.DEFINE_ROLE_AMBIGUITY_DROP_REASON),
+                drops
+            )
+            assertNull("Rejected openStartPlaylistSeq == 0L MUST NOT populate init cache", hub.snapshotBootstrap(1L).initMapBytes)
+            assertEquals(0, hub.activeInFlightCaptureCount())
+        }
+    }
+
+    @Test
+    fun `Round24 Finding1_2_6 symmetric Secondary RFC fallback defends delayed redirects direct role flips and 200-conflict LRU eviction`() {
+        val baseUrl = "https://cdn-r24-rfc.example.com/live"
+        val playlistUrl = "$baseUrl/media.m3u8?clip=a+b"
+        val rfcKey = "$baseUrl/a+b.mp4" // RFC canonical (distinct from Media3 a%20b.mp4!)
+        val aliasA = "https://edge-rfc-r24.example.com/old-rfc-route"
+
+        val rfcPlaylist0Media = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:40
+            #EXT-X-DEFINE:QUERYPARAM="clip"
+            #EXT-X-MAP:URI="init0.mp4"
+            #EXTINF:2.0,
+            {${'$'}clip}.mp4
+        """.trimIndent()
+        val rfcPlaylist0Init = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:40
+            #EXT-X-DEFINE:QUERYPARAM="clip"
+            #EXT-X-MAP:URI="{${'$'}clip}.mp4"
+            #EXTINF:2.0,
+            seg40.m4s
+        """.trimIndent()
+        val rfcPlaylist1Conflict = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:41
+            #EXT-X-DEFINE:QUERYPARAM="clip"
+            #EXT-X-MAP:URI="{${'$'}clip}.mp4"
+            #EXTINF:2.0,
+            {${'$'}clip}.mp4
+        """.trimIndent()
+        val rfcPlaylist2RepairInit = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:41
+            #EXT-X-DEFINE:QUERYPARAM="clip"
+            #EXT-X-MAP:URI="{${'$'}clip}.mp4"
+            #EXTINF:2.0,
+            seg41.m4s
+        """.trimIndent()
+
+        fun buildEvictingRfcConflictPlaylist(idx: Int): String = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:${200 + idx}
+            #EXT-X-DEFINE:QUERYPARAM="clip"
+            #EXT-X-MAP:URI="{${'$'}clip}_evict_$idx.mp4"
+            #EXTINF:2.0,
+            {${'$'}clip}_evict_$idx.mp4
+        """.trimIndent()
+
+        // Case 1 (Symmetric RFC P1-2 delayed redirect across conflict + repair):
+        run {
+            val hub = HlsStreamTapHub()
+            var activePlaylist = rfcPlaylist0Media
+            val aliasEnteredOpen = CountDownLatch(1)
+            val releaseAliasOpen = CountDownLatch(1)
+            val factory = DataSource.Factory {
+                object : DataSource, ResolvedUrlProvider {
+                    private var resUrl: String = ""
+                    private var data: ByteArray = ByteArray(0)
+                    private var pos: Int = 0
+                    override val resolvedUrl: String get() = resUrl
+                    override fun addTransferListener(transferListener: TransferListener) = Unit
+                    override fun getUri(): Uri? = null
+                    override fun open(dataSpec: DataSpec): Long {
+                        val reqUrl = TeeingHlsDataSource.extractDataSpecUrl(dataSpec)
+                        resUrl = reqUrl
+                        pos = 0
+                        data = when (reqUrl) {
+                            playlistUrl -> activePlaylist.toByteArray()
+                            aliasA -> {
+                                aliasEnteredOpen.countDown()
+                                assertTrue(releaseAliasOpen.await(5, TimeUnit.SECONDS))
+                                resUrl = rfcKey
+                                "OLD_RFC_MEDIA_BODY".toByteArray()
+                            }
+                            rfcKey -> "FRESH_RFC_INIT".toByteArray()
+                            else -> throw IOException("404: $reqUrl")
+                        }
+                        return data.size.toLong()
+                    }
+                    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                        val rem = data.size - pos
+                        if (rem <= 0) return C.RESULT_END_OF_INPUT
+                        val n = minOf(length, rem)
+                        System.arraycopy(data, pos, buffer, offset, n)
+                        pos += n
+                        return n
+                    }
+                    override fun close() {
+                        data = ByteArray(0)
+                        pos = 0
+                    }
+                }
+            }
+            val tee = TeeingHlsDataSource.Factory(factory, hub, sourceGeneration = 1L)
+            val inits = Collections.synchronizedList(ArrayList<Pair<String, String>>())
+            val drops = Collections.synchronizedList(ArrayList<String>())
+            hub.attachListener(
+                object : HlsStreamTapListener by NoopHlsTapListener {
+                    override fun onInitSegment(
+                        sourceGeneration: Long,
+                        cacheKey: String,
+                        url: String,
+                        byteRange: HlsTapByteRange?,
+                        bytes: ByteArray
+                    ) {
+                        inits.add(url to String(bytes))
+                    }
+                    override fun onMediaSegmentDropped(sourceGeneration: Long, reason: String, sourceScopeRevision: Long) {
+                        drops.add(reason)
+                    }
+                },
+                fallbackSourceGeneration = 1L
+            )
+
+            readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+            val aliasThread = Thread {
+                readFully(tee.createDataSource(), buildTestDataSpec(aliasA))
+            }
+            aliasThread.start()
+            assertTrue(aliasEnteredOpen.await(3, TimeUnit.SECONDS))
+
+            activePlaylist = rfcPlaylist1Conflict
+            readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+            activePlaylist = rfcPlaylist2RepairInit
+            readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+
+            // Fresh RFC request caches FRESH_RFC_INIT
+            readFully(tee.createDataSource(), buildTestDataSpec(rfcKey))
+            assertEquals("FRESH_RFC_INIT", String(hub.snapshotBootstrap(1L).initMapBytes!!))
+
+            releaseAliasOpen.countDown()
+            aliasThread.join(3_000L)
+            assertFalse(aliasThread.isAlive)
+
+            assertEquals("FRESH_RFC_INIT", String(hub.snapshotBootstrap(1L).initMapBytes!!))
+            assertEquals(listOf(rfcKey to "FRESH_RFC_INIT"), inits)
+            assertEquals(listOf(HlsStreamTapHub.DEFINE_ROLE_AMBIGUITY_DROP_REASON), drops)
+            assertEquals(0, hub.activeInFlightCaptureCount())
+        }
+
+        // Case 2 (Symmetric RFC P1-2 direct role flip WITHOUT conflict playlist):
+        run {
+            val hub = HlsStreamTapHub()
+            var activePlaylist = rfcPlaylist0Media
+            val aliasEnteredOpen = CountDownLatch(1)
+            val releaseAliasOpen = CountDownLatch(1)
+            val factory = DataSource.Factory {
+                object : DataSource, ResolvedUrlProvider {
+                    private var resUrl: String = ""
+                    private var data: ByteArray = ByteArray(0)
+                    private var pos: Int = 0
+                    override val resolvedUrl: String get() = resUrl
+                    override fun addTransferListener(transferListener: TransferListener) = Unit
+                    override fun getUri(): Uri? = null
+                    override fun open(dataSpec: DataSpec): Long {
+                        val reqUrl = TeeingHlsDataSource.extractDataSpecUrl(dataSpec)
+                        resUrl = reqUrl
+                        pos = 0
+                        data = when (reqUrl) {
+                            playlistUrl -> activePlaylist.toByteArray()
+                            aliasA -> {
+                                aliasEnteredOpen.countDown()
+                                assertTrue(releaseAliasOpen.await(5, TimeUnit.SECONDS))
+                                resUrl = rfcKey
+                                "OLD_RFC_BEFORE_FLIP".toByteArray()
+                            }
+                            rfcKey -> "FRESH_RFC_DIRECT_FLIP".toByteArray()
+                            else -> throw IOException("404: $reqUrl")
+                        }
+                        return data.size.toLong()
+                    }
+                    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                        val rem = data.size - pos
+                        if (rem <= 0) return C.RESULT_END_OF_INPUT
+                        val n = minOf(length, rem)
+                        System.arraycopy(data, pos, buffer, offset, n)
+                        pos += n
+                        return n
+                    }
+                    override fun close() {
+                        data = ByteArray(0)
+                        pos = 0
+                    }
+                }
+            }
+            val tee = TeeingHlsDataSource.Factory(factory, hub, sourceGeneration = 1L)
+            val inits = Collections.synchronizedList(ArrayList<String>())
+            val drops = Collections.synchronizedList(ArrayList<String>())
+            hub.attachListener(
+                object : HlsStreamTapListener by NoopHlsTapListener {
+                    override fun onInitSegment(
+                        sourceGeneration: Long,
+                        cacheKey: String,
+                        url: String,
+                        byteRange: HlsTapByteRange?,
+                        bytes: ByteArray
+                    ) {
+                        inits.add(String(bytes))
+                    }
+                    override fun onMediaSegmentDropped(sourceGeneration: Long, reason: String, sourceScopeRevision: Long) {
+                        drops.add(reason)
+                    }
+                },
+                fallbackSourceGeneration = 1L
+            )
+
+            readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+            val aliasThread = Thread {
+                readFully(tee.createDataSource(), buildTestDataSpec(aliasA))
+            }
+            aliasThread.start()
+            assertTrue(aliasEnteredOpen.await(3, TimeUnit.SECONDS))
+
+            // Direct flip RFC MEDIA -> INIT without conflict playlist
+            activePlaylist = rfcPlaylist2RepairInit
+            readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+            readFully(tee.createDataSource(), buildTestDataSpec(rfcKey))
+            assertEquals("FRESH_RFC_DIRECT_FLIP", String(hub.snapshotBootstrap(1L).initMapBytes!!))
+
+            releaseAliasOpen.countDown()
+            aliasThread.join(3_000L)
+            assertFalse(aliasThread.isAlive)
+
+            assertEquals("FRESH_RFC_DIRECT_FLIP", String(hub.snapshotBootstrap(1L).initMapBytes!!))
+            assertEquals(listOf("FRESH_RFC_DIRECT_FLIP"), inits)
+            assertEquals(listOf(HlsStreamTapHub.DEFINE_ROLE_AMBIGUITY_DROP_REASON), drops)
+            assertEquals(0, hub.activeInFlightCaptureCount())
+        }
+
+        // Case 3 (Symmetric RFC P2-4: in-flight old RFC init + delayed RFC redirect across 200 RFC conflicts + clean fresh RFC control):
+        run {
+            val hub = HlsStreamTapHub()
+            var activePlaylist = rfcPlaylist0Init
+            var rfcPayload = "OLD_RFC_INIT_P0"
+            val aliasEnteredOpen = CountDownLatch(1)
+            val releaseAliasOpen = CountDownLatch(1)
+            val factory = DataSource.Factory {
+                object : DataSource, ResolvedUrlProvider {
+                    private var resUrl: String = ""
+                    private var data: ByteArray = ByteArray(0)
+                    private var pos: Int = 0
+                    override val resolvedUrl: String get() = resUrl
+                    override fun addTransferListener(transferListener: TransferListener) = Unit
+                    override fun getUri(): Uri? = null
+                    override fun open(dataSpec: DataSpec): Long {
+                        val reqUrl = TeeingHlsDataSource.extractDataSpecUrl(dataSpec)
+                        resUrl = reqUrl
+                        pos = 0
+                        data = when (reqUrl) {
+                            playlistUrl -> activePlaylist.toByteArray()
+                            aliasA -> {
+                                aliasEnteredOpen.countDown()
+                                assertTrue(releaseAliasOpen.await(5, TimeUnit.SECONDS))
+                                resUrl = rfcKey
+                                "OLD_RFC_ALIAS_AFTER_200".toByteArray()
+                            }
+                            rfcKey -> rfcPayload.toByteArray()
+                            else -> throw IOException("404: $reqUrl")
+                        }
+                        return data.size.toLong()
+                    }
+                    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                        val rem = data.size - pos
+                        if (rem <= 0) return C.RESULT_END_OF_INPUT
+                        val n = minOf(length, rem)
+                        System.arraycopy(data, pos, buffer, offset, n)
+                        pos += n
+                        return n
+                    }
+                    override fun close() {
+                        data = ByteArray(0)
+                        pos = 0
+                    }
+                }
+            }
+            val tee = TeeingHlsDataSource.Factory(factory, hub, sourceGeneration = 1L)
+            val inits = Collections.synchronizedList(ArrayList<String>())
+            val drops = Collections.synchronizedList(ArrayList<String>())
+            hub.attachListener(
+                object : HlsStreamTapListener by NoopHlsTapListener {
+                    override fun onInitSegment(
+                        sourceGeneration: Long,
+                        cacheKey: String,
+                        url: String,
+                        byteRange: HlsTapByteRange?,
+                        bytes: ByteArray
+                    ) {
+                        inits.add(String(bytes))
+                    }
+                    override fun onMediaSegmentDropped(sourceGeneration: Long, reason: String, sourceScopeRevision: Long) {
+                        drops.add(reason)
+                    }
+                },
+                fallbackSourceGeneration = 1L
+            )
+
+            // Playlist 0: RFC init -> open R_old_rfc AND start blocked alias_A!
+            readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+            val oldRfcDs = tee.createDataSource()
+            rfcPayload = "OLD_RFC_INIT_P0"
+            oldRfcDs.open(buildTestDataSpec(rfcKey))
+
+            val aliasThread = Thread {
+                readFully(tee.createDataSource(), buildTestDataSpec(aliasA))
+            }
+            aliasThread.start()
+            assertTrue(aliasEnteredOpen.await(3, TimeUnit.SECONDS))
+
+            // Playlist 1: RFC conflict on a+b.mp4; Playlist 2: repair to INIT-only
+            activePlaylist = rfcPlaylist1Conflict
+            readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+            activePlaylist = rfcPlaylist2RepairInit
+            readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+
+            // Open clean fresh RFC request AFTER repair and keep it in-flight across 200 unrelated RFC conflicts!
+            val freshRfcDs = tee.createDataSource()
+            rfcPayload = "FRESH_RFC_INIT_CLEAN"
+            freshRfcDs.open(buildTestDataSpec(rfcKey))
+
+            // 200 OTHER RFC keys conflict on the same scope, evicting a+b.mp4 from lastRfcConflictPlaylistSeq!
+            for (i in 0 until 200) {
+                activePlaylist = buildEvictingRfcConflictPlaylist(i)
+                readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+            }
+            activePlaylist = rfcPlaylist2RepairInit
+            readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+
+            // 1. Fresh RFC request (opened cleanly after repair) MUST STILL SUCCEED!
+            val buf = ByteArray(1024)
+            while (freshRfcDs.read(buf, 0, buf.size) != C.RESULT_END_OF_INPUT) {}
+            freshRfcDs.close()
+            assertEquals("FRESH_RFC_INIT_CLEAN", String(hub.snapshotBootstrap(1L).initMapBytes!!))
+            assertEquals(listOf("FRESH_RFC_INIT_CLEAN"), inits)
+            assertTrue("Fresh RFC request MUST NOT emit drops", drops.isEmpty())
+
+            // 2. Old in-flight RFC init from Playlist 0 reaches EOF -> MUST be rejected & report gap!
+            while (oldRfcDs.read(buf, 0, buf.size) != C.RESULT_END_OF_INPUT) {}
+            oldRfcDs.close()
+            assertEquals("FRESH_RFC_INIT_CLEAN", String(hub.snapshotBootstrap(1L).initMapBytes!!))
+            assertEquals(listOf("FRESH_RFC_INIT_CLEAN"), inits)
+            assertEquals(listOf(HlsStreamTapHub.DEFINE_ROLE_AMBIGUITY_DROP_REASON), drops)
+
+            // 3. Delayed unbound RFC alias unblocks redirecting to a+b.mp4 -> conservatively rejected on RFC watermark!
+            releaseAliasOpen.countDown()
+            aliasThread.join(3_000L)
+            assertFalse(aliasThread.isAlive)
+            assertEquals("FRESH_RFC_INIT_CLEAN", String(hub.snapshotBootstrap(1L).initMapBytes!!))
+            assertEquals(listOf("FRESH_RFC_INIT_CLEAN"), inits)
+            assertEquals(
+                listOf(
+                    HlsStreamTapHub.DEFINE_ROLE_AMBIGUITY_DROP_REASON,
+                    HlsStreamTapHub.DEFINE_ROLE_AMBIGUITY_DROP_REASON
+                ),
+                drops
+            )
+            assertEquals(0, hub.activeInFlightCaptureCount())
+        }
+    }
+
     private object NoopFlvTapListener : FlvStreamTapListener {
         override fun onSourceReset(bootstrap: FlvTapBootstrap) = Unit
         override fun onFlvHeader(sourceGeneration: Long, headerBytes: ByteArray) = Unit
