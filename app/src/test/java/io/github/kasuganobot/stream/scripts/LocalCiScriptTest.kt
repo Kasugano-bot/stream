@@ -5017,74 +5017,130 @@ class LocalCiScriptTest {
             draft_json='{"id":100,"node_id":"REL_100","draft":true,"tag_name":"v1.0.0","assets":[{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":1234,"digest":"sha256:$apkSha"},{"id":502,"node_id":"RA_502","name":"PureStream-v1.0.0-universal-release.apk.sha256","size":96,"digest":"sha256:$shaSha"}]}'
             draft_out="${'$'}(verify_draft_release_rest_json "${'$'}draft_json" "jq草稿测试" "v1.0.0" "100" "REL_100" "PureStream-v1.0.0-universal-release.apk" "501" "RA_501" "1234" "$apkSha" "false" "PureStream-v1.0.0-universal-release.apk.sha256" "502" "RA_502" "96" "$shaSha" "false")"
             [[ "${'$'}draft_out" == ${'$'}'VERIFIED\tVERIFIED' ]]
-            # 3b. verify_draft_release_rest_json via jq: MUST reject conflicting, missing, boolean, string, or float size even when already_dl_ok=true!
+            # 3b. verify_draft_release_rest_json via jq: MUST reject conflicting, missing, null, boolean, string, or float (1234.5 / 1234.0) size even when already_dl_ok=true!
             for bad_size_asset in \
               '{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":9999}' \
               '{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk"}' \
+              '{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":null}' \
               '{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":true}' \
               '{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":"1234"}' \
-              '{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":1234.5}'; do
+              '{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":1234.5}' \
+              '{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":1234.0}'; do
               bad_draft_json='{"id":100,"node_id":"REL_100","draft":true,"tag_name":"v1.0.0","assets":['"${'$'}bad_size_asset"',{"id":502,"node_id":"RA_502","name":"PureStream-v1.0.0-universal-release.apk.sha256","size":96,"digest":"sha256:$shaSha"}]}'
               bad_sz_err="${'$'}(verify_draft_release_rest_json "${'$'}bad_draft_json" "jq大小校验测试" "v1.0.0" "100" "REL_100" "PureStream-v1.0.0-universal-release.apk" "501" "RA_501" "1234" "$apkSha" "true" "PureStream-v1.0.0-universal-release.apk.sha256" "502" "RA_502" "96" "$shaSha" "true" 2>&1 || true)"
               grep -Fq "字节大小不匹配" <<<"${'$'}bad_sz_err"
             done
 
-            # 4. parse_joint_graphql_verification via jq: happy path with 3-level nested Tag -> Tag -> Tag -> Commit + aliased apkAssets/shaAssets
+            # 4. parse_joint_graphql_verification via jq: happy path with 3-level nested Tag -> Tag -> Tag -> Commit + aliased apkAssets/shaAssets + exact integer size
             outerTagOid="1111111111111111111111111111111111111111"
             ok_gql='{"data":{"repository":{"ref":{"target":{"__typename":"Tag","oid":"1111111111111111111111111111111111111111","target":{"__typename":"Tag","oid":"2222222222222222222222222222222222222222","target":{"__typename":"Tag","oid":"3333333333333333333333333333333333333333","target":{"__typename":"Commit","oid":"$commitSha"}}}}},"release":{"id":"REL_100","databaseId":100,"isDraft":false,"tagName":"v1.0.0","tagCommit":{"oid":"$commitSha"},"url":"https://github.com/test/stream/releases/tag/v1.0.0","apkAssets":{"totalCount":1,"pageInfo":{"hasNextPage":false},"nodes":[{"id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":1234,"digest":"sha256:$apkSha"}]},"shaAssets":{"totalCount":1,"pageInfo":{"hasNextPage":false},"nodes":[{"id":"RA_502","name":"PureStream-v1.0.0-universal-release.apk.sha256","size":96,"digest":"sha256:$shaSha"}]}}}}}'
-            gql_out="${'$'}(parse_joint_graphql_verification "${'$'}ok_gql" "jq联合测试" "v1.0.0" "$commitSha" "${'$'}outerTagOid" "100" "REL_100" "PureStream-v1.0.0-universal-release.apk" "$apkSha" "RA_501" "false" "PureStream-v1.0.0-universal-release.apk.sha256" "$shaSha" "RA_502" "false")"
+            gql_out="${'$'}(parse_joint_graphql_verification "${'$'}ok_gql" "jq联合测试" "v1.0.0" "$commitSha" "${'$'}outerTagOid" "100" "REL_100" "PureStream-v1.0.0-universal-release.apk" "1234" "$apkSha" "RA_501" "false" "PureStream-v1.0.0-universal-release.apk.sha256" "96" "$shaSha" "RA_502" "false")"
             [[ "${'$'}gql_out" == ${'$'}'VERIFIED\tVERIFIED\thttps://github.com/test/stream/releases/tag/v1.0.0' ]]
 
             # 4b. parse_joint_graphql_verification via jq: MUST reject outer ref.target.oid swap (annotated -> lightweight tag on SAME commit!)
             lightweight_swap_gql='{"data":{"repository":{"ref":{"target":{"__typename":"Commit","oid":"$commitSha"}},"release":{"id":"REL_100","databaseId":100,"isDraft":false,"tagName":"v1.0.0","tagCommit":{"oid":"$commitSha"},"url":"https://github.com/test/stream/releases/tag/v1.0.0","apkAssets":{"totalCount":1,"pageInfo":{"hasNextPage":false},"nodes":[{"id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":1234,"digest":"sha256:$apkSha"}]},"shaAssets":{"totalCount":1,"pageInfo":{"hasNextPage":false},"nodes":[{"id":"RA_502","name":"PureStream-v1.0.0-universal-release.apk.sha256","size":96,"digest":"sha256:$shaSha"}]}}}}}'
-            outer_swap_err="${'$'}(parse_joint_graphql_verification "${'$'}lightweight_swap_gql" "jq外层OID漂移测试" "v1.0.0" "$commitSha" "${'$'}outerTagOid" "100" "REL_100" "PureStream-v1.0.0-universal-release.apk" "$apkSha" "RA_501" "false" "PureStream-v1.0.0-universal-release.apk.sha256" "$shaSha" "RA_502" "false" 2>&1 || true)"
+            outer_swap_err="${'$'}(parse_joint_graphql_verification "${'$'}lightweight_swap_gql" "jq外层OID漂移测试" "v1.0.0" "$commitSha" "${'$'}outerTagOid" "100" "REL_100" "PureStream-v1.0.0-universal-release.apk" "1234" "$apkSha" "RA_501" "false" "PureStream-v1.0.0-universal-release.apk.sha256" "96" "$shaSha" "RA_502" "false" 2>&1 || true)"
             grep -Fq "外层对象 OID 已漂移" <<<"${'$'}outer_swap_err"
 
             # 4c. parse_joint_graphql_verification via jq: MUST reject missing/invalid expected_tag_outer_oid
-            empty_outer_err="${'$'}(parse_joint_graphql_verification "${'$'}ok_gql" "jq空外层OID测试" "v1.0.0" "$commitSha" "" "100" "REL_100" "PureStream-v1.0.0-universal-release.apk" "$apkSha" "RA_501" "false" "PureStream-v1.0.0-universal-release.apk.sha256" "$shaSha" "RA_502" "false" 2>&1 || true)"
+            empty_outer_err="${'$'}(parse_joint_graphql_verification "${'$'}ok_gql" "jq空外层OID测试" "v1.0.0" "$commitSha" "" "100" "REL_100" "PureStream-v1.0.0-universal-release.apk" "1234" "$apkSha" "RA_501" "false" "PureStream-v1.0.0-universal-release.apk.sha256" "96" "$shaSha" "RA_502" "false" 2>&1 || true)"
             grep -Fq "缺少有效的期望标签外层对象 OID" <<<"${'$'}empty_outer_err"
 
             # 5. parse_joint_graphql_verification via jq: MUST reject unpeeled Tag leaf (__typename="Tag")
             unpeeled_gql='{"data":{"repository":{"ref":{"target":{"__typename":"Tag","oid":"1111111111111111111111111111111111111111","target":{"__typename":"Tag","oid":"$commitSha"}}},"release":{"id":"REL_100","databaseId":100,"isDraft":false,"tagName":"v1.0.0","tagCommit":{"oid":"$commitSha"},"url":"https://github.com/test/stream/releases/tag/v1.0.0","apkAssets":{"totalCount":1,"pageInfo":{"hasNextPage":false},"nodes":[{"id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":1234,"digest":"sha256:$apkSha"}]},"shaAssets":{"totalCount":1,"pageInfo":{"hasNextPage":false},"nodes":[{"id":"RA_502","name":"PureStream-v1.0.0-universal-release.apk.sha256","size":96,"digest":"sha256:$shaSha"}]}}}}}'
-            unpeeled_err="${'$'}(parse_joint_graphql_verification "${'$'}unpeeled_gql" "jq深层标签测试" "v1.0.0" "$commitSha" "${'$'}outerTagOid" "100" "REL_100" "PureStream-v1.0.0-universal-release.apk" "$apkSha" "RA_501" "false" "PureStream-v1.0.0-universal-release.apk.sha256" "$shaSha" "RA_502" "false" 2>&1 || true)"
+            unpeeled_err="${'$'}(parse_joint_graphql_verification "${'$'}unpeeled_gql" "jq深层标签测试" "v1.0.0" "$commitSha" "${'$'}outerTagOid" "100" "REL_100" "PureStream-v1.0.0-universal-release.apk" "1234" "$apkSha" "RA_501" "false" "PureStream-v1.0.0-universal-release.apk.sha256" "96" "$shaSha" "RA_502" "false" 2>&1 || true)"
             grep -Fq "远端标签嵌套层数超出支持范围，未能剥离至 Commit 对象" <<<"${'$'}unpeeled_err"
 
             # 6. parse_joint_graphql_verification via jq: MUST reject empty expected_apk_node_id EVEN when digest matches!
-            empty_nid_err="${'$'}(parse_joint_graphql_verification "${'$'}ok_gql" "jq空节点ID测试" "v1.0.0" "$commitSha" "${'$'}outerTagOid" "100" "REL_100" "PureStream-v1.0.0-universal-release.apk" "$apkSha" "" "false" "PureStream-v1.0.0-universal-release.apk.sha256" "$shaSha" "RA_502" "false" 2>&1 || true)"
+            empty_nid_err="${'$'}(parse_joint_graphql_verification "${'$'}ok_gql" "jq空节点ID测试" "v1.0.0" "$commitSha" "${'$'}outerTagOid" "100" "REL_100" "PureStream-v1.0.0-universal-release.apk" "1234" "$apkSha" "" "false" "PureStream-v1.0.0-universal-release.apk.sha256" "96" "$shaSha" "RA_502" "false" 2>&1 || true)"
             grep -Fq "缺少期望的 GraphQL node_id" <<<"${'$'}empty_nid_err"
 
             # 7. parse_joint_graphql_verification via jq: MUST reject mismatched node_id EVEN when digest matches!
-            mismatch_nid_err="${'$'}(parse_joint_graphql_verification "${'$'}ok_gql" "jq错节点ID测试" "v1.0.0" "$commitSha" "${'$'}outerTagOid" "100" "REL_100" "PureStream-v1.0.0-universal-release.apk" "$apkSha" "RA_999" "false" "PureStream-v1.0.0-universal-release.apk.sha256" "$shaSha" "RA_502" "false" 2>&1 || true)"
+            mismatch_nid_err="${'$'}(parse_joint_graphql_verification "${'$'}ok_gql" "jq错节点ID测试" "v1.0.0" "$commitSha" "${'$'}outerTagOid" "100" "REL_100" "PureStream-v1.0.0-universal-release.apk" "1234" "$apkSha" "RA_999" "false" "PureStream-v1.0.0-universal-release.apk.sha256" "96" "$shaSha" "RA_502" "false" 2>&1 || true)"
             grep -Fq "节点 ID 不匹配" <<<"${'$'}mismatch_nid_err"
 
-            # 8. verify_published_release_patch_assets_if_present via jq: passes with both assets, skips when omitted, rejects when .sha256 is missing
-            patch_ok_json='{"id":100,"node_id":"REL_100","draft":false,"tag_name":"v1.0.0","assets":[{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","digest":"sha256:$apkSha"},{"id":502,"node_id":"RA_502","name":"PureStream-v1.0.0-universal-release.apk.sha256","digest":"sha256:$shaSha"}]}'
-            verify_published_release_patch_assets_if_present "${'$'}patch_ok_json" "jq-PATCH测试" "v1.0.0" "100" "PureStream-v1.0.0-universal-release.apk" "501" "RA_501" "$apkSha" "PureStream-v1.0.0-universal-release.apk.sha256" "502" "RA_502" "$shaSha"
-            verify_published_release_patch_assets_if_present '{"id":100,"node_id":"REL_100","draft":false,"tag_name":"v1.0.0"}' "jq-PATCH缺assets" "v1.0.0" "100" "PureStream-v1.0.0-universal-release.apk" "501" "RA_501" "$apkSha" "PureStream-v1.0.0-universal-release.apk.sha256" "502" "RA_502" "$shaSha"
-            patch_missing_sha='{"id":100,"node_id":"REL_100","draft":false,"tag_name":"v1.0.0","assets":[{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","digest":"sha256:$apkSha"}]}'
-            patch_missing_err="${'$'}(verify_published_release_patch_assets_if_present "${'$'}patch_missing_sha" "jq-PATCH缺sha" "v1.0.0" "100" "PureStream-v1.0.0-universal-release.apk" "501" "RA_501" "$apkSha" "PureStream-v1.0.0-universal-release.apk.sha256" "502" "RA_502" "$shaSha" 2>&1 || true)"
-            grep -Fq "count=0" <<<"${'$'}patch_missing_err"
+            # 7b. parse_joint_graphql_verification via jq: MUST reject conflicting, missing, null, boolean, string, or float (1234.5 / 1234.0) size BEFORE digest AND BEFORE already_dl_ok=true!
+            for bad_gql_apk in \
+              '{"id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":999999,"digest":"sha256:$apkSha"}' \
+              '{"id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","digest":"sha256:$apkSha"}' \
+              '{"id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":null,"digest":"sha256:$apkSha"}' \
+              '{"id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":true,"digest":"sha256:$apkSha"}' \
+              '{"id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":"1234","digest":"sha256:$apkSha"}' \
+              '{"id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":1234.5,"digest":"sha256:$apkSha"}' \
+              '{"id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":1234.0,"digest":"sha256:$apkSha"}' \
+              '{"id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":999999}'; do
+              bad_gql='{"data":{"repository":{"ref":{"target":{"__typename":"Tag","oid":"1111111111111111111111111111111111111111","target":{"__typename":"Commit","oid":"$commitSha"}}},"release":{"id":"REL_100","databaseId":100,"isDraft":false,"tagName":"v1.0.0","tagCommit":{"oid":"$commitSha"},"url":"https://github.com/test/stream/releases/tag/v1.0.0","apkAssets":{"totalCount":1,"pageInfo":{"hasNextPage":false},"nodes":['"${'$'}bad_gql_apk"']},"shaAssets":{"totalCount":1,"pageInfo":{"hasNextPage":false},"nodes":[{"id":"RA_502","name":"PureStream-v1.0.0-universal-release.apk.sha256","size":96,"digest":"sha256:$shaSha"}]}}}}}'
+              if parse_joint_graphql_verification "${'$'}bad_gql" "jq终态大小测试" "v1.0.0" "$commitSha" "${'$'}outerTagOid" "100" "REL_100" "PureStream-v1.0.0-universal-release.apk" "1234" "$apkSha" "RA_501" "true" "PureStream-v1.0.0-universal-release.apk.sha256" "96" "$shaSha" "RA_502" "true" >/dev/null 2>&1; then
+                echo "FAIL: parse_joint_graphql_verification jq must reject bad size: ${'$'}bad_gql_apk" >&2
+                exit 92
+              fi
+              bad_gql_sz_err="${'$'}(parse_joint_graphql_verification "${'$'}bad_gql" "jq终态大小测试" "v1.0.0" "$commitSha" "${'$'}outerTagOid" "100" "REL_100" "PureStream-v1.0.0-universal-release.apk" "1234" "$apkSha" "RA_501" "true" "PureStream-v1.0.0-universal-release.apk.sha256" "96" "$shaSha" "RA_502" "true" 2>&1 || true)"
+              grep -Fq "字节大小不匹配" <<<"${'$'}bad_gql_sz_err"
+            done
 
-            # 9. evaluate_live_release_rest_json & evaluate_live_assets_array_json via jq: enforce exact integer size (SIZE_CONFLICT -> UNKNOWN)
+            # 7c. parse_joint_draft_graphql_verification via jq: MUST ALSO reject float 1234.0 / 1234.5 / missing / conflicting size!
+            for bad_draft_gql_apk in \
+              '{"id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":1234.0,"digest":"sha256:$apkSha"}' \
+              '{"id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":1234.5,"digest":"sha256:$apkSha"}' \
+              '{"id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","digest":"sha256:$apkSha"}' \
+              '{"id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":999999}'; do
+              bad_draft_gql='{"data":{"repository":{"ref":{"target":{"__typename":"Tag","oid":"1111111111111111111111111111111111111111","target":{"__typename":"Commit","oid":"$commitSha"}}}},"node":{"__typename":"Release","id":"REL_100","databaseId":100,"isDraft":true,"tagName":"v1.0.0","url":"https://github.com/test/stream/releases/tag/v1.0.0","apkAssets":{"totalCount":1,"pageInfo":{"hasNextPage":false},"nodes":['"${'$'}bad_draft_gql_apk"']},"shaAssets":{"totalCount":1,"pageInfo":{"hasNextPage":false},"nodes":[{"id":"RA_502","name":"PureStream-v1.0.0-universal-release.apk.sha256","size":96,"digest":"sha256:$shaSha"}]}}}}'
+              if parse_joint_draft_graphql_verification "${'$'}bad_draft_gql" "jq草稿GQL大小测试" "v1.0.0" "$commitSha" "${'$'}outerTagOid" "100" "REL_100" "PureStream-v1.0.0-universal-release.apk" "1234" "$apkSha" "RA_501" "true" "PureStream-v1.0.0-universal-release.apk.sha256" "96" "$shaSha" "RA_502" "true" "0" >/dev/null 2>&1; then
+                echo "FAIL: parse_joint_draft_graphql_verification jq must reject bad size: ${'$'}bad_draft_gql_apk" >&2
+                exit 93
+              fi
+            done
+
+            # 8. verify_published_release_patch_assets_if_present via jq: passes with both assets (including exact size), skips when omitted, rejects missing .sha256 or bad size
+            patch_ok_json='{"id":100,"node_id":"REL_100","draft":false,"tag_name":"v1.0.0","assets":[{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":1234,"digest":"sha256:$apkSha"},{"id":502,"node_id":"RA_502","name":"PureStream-v1.0.0-universal-release.apk.sha256","size":96,"digest":"sha256:$shaSha"}]}'
+            verify_published_release_patch_assets_if_present "${'$'}patch_ok_json" "jq-PATCH测试" "v1.0.0" "100" "PureStream-v1.0.0-universal-release.apk" "501" "RA_501" "1234" "$apkSha" "PureStream-v1.0.0-universal-release.apk.sha256" "502" "RA_502" "96" "$shaSha"
+            verify_published_release_patch_assets_if_present '{"id":100,"node_id":"REL_100","draft":false,"tag_name":"v1.0.0"}' "jq-PATCH缺assets" "v1.0.0" "100" "PureStream-v1.0.0-universal-release.apk" "501" "RA_501" "1234" "$apkSha" "PureStream-v1.0.0-universal-release.apk.sha256" "502" "RA_502" "96" "$shaSha"
+            patch_missing_sha='{"id":100,"node_id":"REL_100","draft":false,"tag_name":"v1.0.0","assets":[{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":1234,"digest":"sha256:$apkSha"}]}'
+            patch_missing_err="${'$'}(verify_published_release_patch_assets_if_present "${'$'}patch_missing_sha" "jq-PATCH缺sha" "v1.0.0" "100" "PureStream-v1.0.0-universal-release.apk" "501" "RA_501" "1234" "$apkSha" "PureStream-v1.0.0-universal-release.apk.sha256" "502" "RA_502" "96" "$shaSha" 2>&1 || true)"
+            grep -Fq "count=0" <<<"${'$'}patch_missing_err"
+            for bad_patch_apk in \
+              '{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":999999,"digest":"sha256:$apkSha"}' \
+              '{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":1234.0,"digest":"sha256:$apkSha"}' \
+              '{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","digest":"sha256:$apkSha"}'; do
+              bad_patch_json='{"id":100,"node_id":"REL_100","draft":false,"tag_name":"v1.0.0","assets":['"${'$'}bad_patch_apk"',{"id":502,"node_id":"RA_502","name":"PureStream-v1.0.0-universal-release.apk.sha256","size":96,"digest":"sha256:$shaSha"}]}'
+              bad_patch_err="${'$'}(verify_published_release_patch_assets_if_present "${'$'}bad_patch_json" "jq-PATCH大小测试" "v1.0.0" "100" "PureStream-v1.0.0-universal-release.apk" "501" "RA_501" "1234" "$apkSha" "PureStream-v1.0.0-universal-release.apk.sha256" "502" "RA_502" "96" "$shaSha" 2>&1 || true)"
+              grep -Fq "字节大小不匹配" <<<"${'$'}bad_patch_err"
+            done
+
+            # 9. evaluate_live_release_rest_json & evaluate_live_assets_array_json via jq: enforce exact integer size BEFORE digest (SIZE_CONFLICT -> UNKNOWN even with wrong digest!)
+            wrongSha="ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
             live_ok_json='{"id":100,"node_id":"REL_100","draft":false,"tag_name":"v1.0.0","html_url":"https://github.com/test/stream/releases/tag/v1.0.0","assets":[{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":1234,"digest":"sha256:$apkSha"},{"id":502,"node_id":"RA_502","name":"PureStream-v1.0.0-universal-release.apk.sha256","size":96,"digest":"sha256:$shaSha"}]}'
             live_ok_out="${'$'}(evaluate_live_release_rest_json "${'$'}live_ok_json" "100" "REL_100" "v1.0.0" "PureStream-v1.0.0-universal-release.apk" "501" "RA_501" "1234" "$apkSha" "false" "PureStream-v1.0.0-universal-release.apk.sha256" "502" "RA_502" "96" "$shaSha" "false")"
             [[ "${'$'}(printf '%s\n' "${'$'}live_ok_out" | sed -n '1p')" == "PUBLIC_INTACT" ]]
             [[ "${'$'}(printf '%s\n' "${'$'}live_ok_out" | sed -n '2p')" == "VERIFIED" ]]
             [[ "${'$'}(printf '%s\n' "${'$'}live_ok_out" | sed -n '3p')" == "VERIFIED" ]]
 
+            # Control: matching size + wrong digest MUST still yield PUBLIC_INCOMPLETE / MISMATCH
+            live_digest_bad_json='{"id":100,"node_id":"REL_100","draft":false,"tag_name":"v1.0.0","html_url":"https://github.com/test/stream/releases/tag/v1.0.0","assets":[{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":1234,"digest":"sha256:'"${'$'}wrongSha"'"},{"id":502,"node_id":"RA_502","name":"PureStream-v1.0.0-universal-release.apk.sha256","size":96,"digest":"sha256:$shaSha"}]}'
+            live_digest_bad_out="${'$'}(evaluate_live_release_rest_json "${'$'}live_digest_bad_json" "100" "REL_100" "v1.0.0" "PureStream-v1.0.0-universal-release.apk" "501" "RA_501" "1234" "$apkSha" "false" "PureStream-v1.0.0-universal-release.apk.sha256" "502" "RA_502" "96" "$shaSha" "false")"
+            [[ "${'$'}(printf '%s\n' "${'$'}live_digest_bad_out" | sed -n '1p')" == "PUBLIC_INCOMPLETE" ]]
+            [[ "${'$'}(printf '%s\n' "${'$'}live_digest_bad_out" | sed -n '2p')" == "MISMATCH" ]]
+
             live_assets_file="${payloadOut.absolutePath}.live_assets.json"
             printf '[{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":1234,"digest":"sha256:%s"},{"id":502,"node_id":"RA_502","name":"PureStream-v1.0.0-universal-release.apk.sha256","size":96,"digest":"sha256:%s"}]\n' "$apkSha" "$shaSha" > "${'$'}live_assets_file"
             live_arr_ok_out="${'$'}(evaluate_live_assets_array_json "${'$'}live_assets_file" "false" "PureStream-v1.0.0-universal-release.apk" "501" "RA_501" "1234" "$apkSha" "false" "PureStream-v1.0.0-universal-release.apk.sha256" "502" "RA_502" "96" "$shaSha" "false")"
             [[ "${'$'}(printf '%s\n' "${'$'}live_arr_ok_out" | sed -n '1p')" == "PUBLIC_INTACT" ]]
 
+            printf '[{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":1234,"digest":"sha256:%s"},{"id":502,"node_id":"RA_502","name":"PureStream-v1.0.0-universal-release.apk.sha256","size":96,"digest":"sha256:%s"}]\n' "${'$'}wrongSha" "$shaSha" > "${'$'}live_assets_file"
+            live_arr_digest_bad_out="${'$'}(evaluate_live_assets_array_json "${'$'}live_assets_file" "false" "PureStream-v1.0.0-universal-release.apk" "501" "RA_501" "1234" "$apkSha" "false" "PureStream-v1.0.0-universal-release.apk.sha256" "502" "RA_502" "96" "$shaSha" "false")"
+            [[ "${'$'}(printf '%s\n' "${'$'}live_arr_digest_bad_out" | sed -n '1p')" == "PUBLIC_INCOMPLETE" ]]
+            [[ "${'$'}(printf '%s\n' "${'$'}live_arr_digest_bad_out" | sed -n '2p')" == "MISMATCH" ]]
+
             for bad_live_apk in \
               '{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":999999,"digest":"sha256:$apkSha"}' \
-              '{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","digest":"sha256:$apkSha"}' \
-              '{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":null,"digest":"sha256:$apkSha"}' \
-              '{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":true,"digest":"sha256:$apkSha"}' \
-              '{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":"1234","digest":"sha256:$apkSha"}' \
-              '{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":1234.5,"digest":"sha256:$apkSha"}' \
-              '{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":1234.0,"digest":"sha256:$apkSha"}' \
+              '{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":999999,"digest":"sha256:'"${'$'}wrongSha"'"}' \
+              '{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":999999,"digest":"md5:notasha"}' \
+              '{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","digest":"sha256:'"${'$'}wrongSha"'"}' \
+              '{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":null,"digest":"sha256:'"${'$'}wrongSha"'"}' \
+              '{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":true,"digest":"sha256:'"${'$'}wrongSha"'"}' \
+              '{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":"1234","digest":"sha256:'"${'$'}wrongSha"'"}' \
+              '{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":1234.5,"digest":"sha256:'"${'$'}wrongSha"'"}' \
+              '{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":1234.0,"digest":"sha256:'"${'$'}wrongSha"'"}' \
               '{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":999999}'; do
               bad_live_json='{"id":100,"node_id":"REL_100","draft":false,"tag_name":"v1.0.0","html_url":"https://github.com/test/stream/releases/tag/v1.0.0","assets":['"${'$'}bad_live_apk"',{"id":502,"node_id":"RA_502","name":"PureStream-v1.0.0-universal-release.apk.sha256","size":96,"digest":"sha256:$shaSha"}]}'
               bad_live_out="${'$'}(evaluate_live_release_rest_json "${'$'}bad_live_json" "100" "REL_100" "v1.0.0" "PureStream-v1.0.0-universal-release.apk" "501" "RA_501" "1234" "$apkSha" "true" "PureStream-v1.0.0-universal-release.apk.sha256" "502" "RA_502" "96" "$shaSha" "true")"
@@ -10365,6 +10421,620 @@ class LocalCiScriptTest {
                 )
                 assertFalse("Control P2-6 ($ctrlLabel, $mode): MUST NOT emit size_conflict:\n${res.output}", res.output.contains("size_conflict"))
             }
+        }
+    }
+
+    @Test
+    fun `release post-publish live diagnosis prioritizes SIZE_CONFLICT as UNKNOWN over simultaneous digest mismatch on direct REST and paginated assets in both python3 and jq modes`() {
+        // Exact Codex Round 24 Finding #4 P2-7 Repro in BOTH python3 AND jq-only PATH:
+        // Keep Release and asset bound identities (id, node_id, name) matching.
+        // In direct live REST OR paginated `/assets` during post-publish read-only diagnosis, return
+        // BOTH wrong `size: 999999` AND another valid SHA-256 `digest` (`ffffffff...`):
+        //   - Subcase A (Direct REST): simultaneous size conflict + wrong valid SHA-256 digest ->
+        //     MUST output `[UNKNOWN]` with `size_conflict` and read-only `gh api` guidance (ZERO `PUBLIC_INCOMPLETE`,
+        //     ZERO `-F draft=true` manual retract command, ZERO revert PATCH / DELETE)!
+        //   - Subcase B (Paginated `/assets` via BOTH `omit_assets` AND `truncated_30_assets`, PLUS cross-asset
+        //     case where APK has `size: 999999` + wrong digest AND `.sha256` has matching size + wrong digest):
+        //     MUST output `[UNKNOWN]` with `size_conflict` and read-only guidance (ZERO `-F draft=true`)!
+        //   - Subcase C (Controls):
+        //     1) Matching `size` + wrong valid SHA-256 `digest` (direct REST & paginated `/assets`) MUST STILL output `PUBLIC_INCOMPLETE`!
+        //     2) Matching `size` + matching `digest` MUST STILL output `PUBLIC_INTACT`!
+        val wrongValidSha = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+
+        for (useJqOnly in listOf(false, true)) {
+            val mode = if (useJqOnly) "jq" else "py3"
+
+            // Subcase A: Direct live REST returns BOTH wrong size (999999) AND another valid SHA-256 digest
+            run {
+                val env = createIsolatedRepo()
+                val releaseStateFile = File(env.repoDir.parentFile, "r25_p2_7_direct_${mode}_state.txt").apply { writeText("missing\n") }
+                val metaFile = File(env.repoDir.parentFile, "r25_p2_7_direct_${mode}_meta.txt").apply { writeText("REL_100|100|true\n") }
+                val assetsStateFile = File(env.repoDir.parentFile, "r25_p2_7_direct_${mode}_assets.txt")
+
+                val mutateSizeAndDigestHook = File(env.binDir, "r25_p2_7_direct_patch_${mode}.sh").apply {
+                    writeText(
+                        """
+                        #!/usr/bin/env bash
+                        set -euo pipefail
+                        if [[ "${'$'}{3:-false}" == "false" ]]; then
+                          awk -F'|' 'BEGIN{OFS="|"} ${'$'}2 == "501" {${'$'}3 = "999999"; ${'$'}5 = "$wrongValidSha"} {print}' "${'$'}2" > "${'$'}2.tmp"
+                          mv "${'$'}2.tmp" "${'$'}2"
+                        fi
+                        """.trimIndent()
+                    )
+                    setExecutable(true)
+                }
+
+                val extraEnv = mutableMapOf(
+                    "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
+                    "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_ON_PATCH_SCRIPT" to mutateSizeAndDigestHook.absolutePath,
+                    "STUB_GH_PUBLISH_PATCH_DROP_AFTER_APPLY_CODE" to "503"
+                )
+                if (useJqOnly) {
+                    extraEnv["PATH"] = createJqOnlyBinDir(env, "r25_p2_7_direct").absolutePath
+                }
+
+                val res = runLocalCiRelease(
+                    env,
+                    ghReleaseState = "missing",
+                    "v1.0.0",
+                    "--skip-tests",
+                    "--allow-debug-sign",
+                    "--publish",
+                    "--confirm-exclusive-writer",
+                    extraEnv = extraEnv
+                )
+
+                assertNotEquals("Expected non-zero exit (direct simultaneous conflict, $mode)", 0, res.exitCode)
+                assertTrue(
+                    "CRITICAL P2-7 (direct, $mode): Simultaneous wrong size + wrong digest MUST output [UNKNOWN], size_conflict, 999999, and read-only inspect command:\n${res.output}",
+                    res.output.contains("[UNKNOWN]") &&
+                        res.output.contains("size_conflict") &&
+                        res.output.contains("999999") &&
+                        res.output.contains("gh api --hostname github.com repos/test/stream/releases/100")
+                )
+                assertFalse(
+                    "CRITICAL P2-7 (direct, $mode): MUST NEVER output PUBLIC_INCOMPLETE or manual retract command (-F draft=true):\n${res.output}",
+                    res.output.contains("PUBLIC_INCOMPLETE") || res.output.contains("-F draft=true")
+                )
+                assertFalse(
+                    "CRITICAL P2-7 (direct, $mode): MUST NEVER output PUBLIC_INTACT:\n${res.output}",
+                    res.output.contains("PUBLIC_INTACT")
+                )
+                val ghLines = env.ghLog.readLines()
+                assertEquals("Expected ONLY the 1 initial publish PATCH (direct, $mode)", 1, ghLines.count { it.contains("api -X PATCH") })
+                assertFalse("MUST NEVER send DELETE (direct, $mode)", ghLines.any { it.contains("api -X DELETE") })
+            }
+
+            // Subcase B: Paginated `/assets` returns BOTH wrong size (999999) AND another valid SHA-256 digest
+            // (covering BOTH `omit_assets` + cross-asset sha digest mismatch AND `truncated_30_assets` pagination)
+            for (paginationKind in listOf("omit_assets_cross_mismatch", "truncated_30_assets")) {
+                val env = createIsolatedRepo()
+                val releaseStateFile = File(env.repoDir.parentFile, "r25_p2_7_paged_${paginationKind}_${mode}_state.txt").apply { writeText("missing\n") }
+                val metaFile = File(env.repoDir.parentFile, "r25_p2_7_paged_${paginationKind}_${mode}_meta.txt").apply { writeText("REL_100|100|true\n") }
+                val assetsStateFile = File(env.repoDir.parentFile, "r25_p2_7_paged_${paginationKind}_${mode}_assets.txt")
+                val origBackup = File(env.repoDir.parentFile, "r25_p2_7_paged_${paginationKind}_${mode}_orig.txt")
+                val phaseFile = File(env.repoDir.parentFile, "r25_p2_7_paged_${paginationKind}_${mode}_phase.txt")
+
+                val extraEnv = mutableMapOf(
+                    "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
+                    "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_PUBLISH_PATCH_DROP_AFTER_APPLY_CODE" to "503"
+                )
+
+                if (paginationKind == "omit_assets_cross_mismatch") {
+                    // APK (501) has BOTH size=999999 AND wrong digest; `.sha256` (502) ALSO has wrong digest (matching size) ->
+                    // SIZE_CONFLICT on APK MUST STILL beat MISMATCH on `.sha256` and emit UNKNOWN!
+                    val onPatchHook = File(env.binDir, "r25_p2_7_paged_omit_patch_${mode}.sh").apply {
+                        writeText(
+                            """
+                            #!/usr/bin/env bash
+                            set -euo pipefail
+                            if [[ "${'$'}{3:-false}" == "false" ]]; then
+                              awk -F'|' 'BEGIN{OFS="|"} ${'$'}2 == "501" {${'$'}3 = "999999"; ${'$'}5 = "$wrongValidSha"} ${'$'}2 == "502" {${'$'}5 = "$wrongValidSha"} {print}' "${'$'}2" > "${'$'}2.tmp"
+                              mv "${'$'}2.tmp" "${'$'}2"
+                            fi
+                            """.trimIndent()
+                        )
+                        setExecutable(true)
+                    }
+                    extraEnv["STUB_GH_OMIT_PUBLIC_GET_RELEASE_ASSETS"] = "true"
+                    extraEnv["STUB_GH_ON_PATCH_SCRIPT"] = onPatchHook.absolutePath
+                } else {
+                    val onPatchHook = File(env.binDir, "r25_p2_7_paged_30_patch_${mode}.sh").apply {
+                        writeText(
+                            """
+                            #!/usr/bin/env bash
+                            set -euo pipefail
+                            if [[ "${'$'}{3:-false}" == "false" ]]; then
+                              cp -f "${'$'}2" "${origBackup.absolutePath}"
+                              : > "${'$'}2"
+                              for i in $(seq -w 1 30); do
+                                printf 'dummy-filler-%s.bin|%d|10|2026-12-22T00:05:00Z|\n' "${'$'}i" "$((700 + 10#${'$'}i))" >> "${'$'}2"
+                              done
+                              printf 'pre_get_ready\n' > "${phaseFile.absolutePath}"
+                            fi
+                            """.trimIndent()
+                        )
+                        setExecutable(true)
+                    }
+                    val afterDraftGetHook = File(env.binDir, "r25_p2_7_paged_30_after_get_${mode}.sh").apply {
+                        writeText(
+                            """
+                            #!/usr/bin/env bash
+                            set -euo pipefail
+                            if [[ -f "${phaseFile.absolutePath}" ]] && [[ "$(cat "${phaseFile.absolutePath}")" == "pre_get_ready" ]]; then
+                              : > "${'$'}2"
+                              for i in $(seq -w 1 30); do
+                                printf 'dummy-filler-%s.bin|%d|10|2026-12-22T00:05:00Z|\n' "${'$'}i" "$((700 + 10#${'$'}i))" >> "${'$'}2"
+                              done
+                              awk -F'|' 'BEGIN{OFS="|"} ${'$'}2 == "501" {${'$'}3 = "999999"; ${'$'}5 = "$wrongValidSha"} {print}' "${origBackup.absolutePath}" >> "${'$'}2"
+                              printf 'paged_ready\n' > "${phaseFile.absolutePath}"
+                            fi
+                            """.trimIndent()
+                        )
+                        setExecutable(true)
+                    }
+                    val afterAssetsListHook = File(env.binDir, "r25_p2_7_paged_30_after_pages_${mode}.sh").apply {
+                        writeText(
+                            """
+                            #!/usr/bin/env bash
+                            set -euo pipefail
+                            : > "${'$'}2"
+                            for i in $(seq -w 1 30); do
+                              printf 'dummy-filler-%s.bin|%d|10|2026-12-22T00:05:00Z|\n' "${'$'}i" "$((700 + 10#${'$'}i))" >> "${'$'}2"
+                            done
+                            """.trimIndent()
+                        )
+                        setExecutable(true)
+                    }
+                    extraEnv["STUB_GH_ON_PATCH_SCRIPT"] = onPatchHook.absolutePath
+                    extraEnv["STUB_GH_AFTER_DRAFT_GET_SCRIPT"] = afterDraftGetHook.absolutePath
+                    extraEnv["STUB_GH_AFTER_ASSETS_LIST_SCRIPT"] = afterAssetsListHook.absolutePath
+                }
+
+                if (useJqOnly) {
+                    extraEnv["PATH"] = createJqOnlyBinDir(env, "r25_p2_7_paged_${paginationKind}").absolutePath
+                }
+
+                val res = runLocalCiRelease(
+                    env,
+                    ghReleaseState = "missing",
+                    "v1.0.0",
+                    "--skip-tests",
+                    "--allow-debug-sign",
+                    "--publish",
+                    "--confirm-exclusive-writer",
+                    extraEnv = extraEnv
+                )
+
+                assertNotEquals("Expected non-zero exit (paged $paginationKind, $mode)", 0, res.exitCode)
+                assertTrue(
+                    "Expected paginated /assets query (paged $paginationKind, $mode):\n${env.ghLog.readText()}",
+                    env.ghLog.readText().contains("repos/test/stream/releases/100/assets?per_page=100&page=1")
+                )
+                assertTrue(
+                    "CRITICAL P2-7 (paged $paginationKind, $mode): Simultaneous size conflict + digest mismatch MUST output [UNKNOWN], size_conflict, 999999, and read-only guidance:\n${res.output}",
+                    res.output.contains("[UNKNOWN]") &&
+                        res.output.contains("size_conflict") &&
+                        res.output.contains("999999") &&
+                        res.output.contains("gh api --hostname github.com repos/test/stream/releases/100")
+                )
+                assertFalse(
+                    "CRITICAL P2-7 (paged $paginationKind, $mode): MUST NEVER output PUBLIC_INCOMPLETE or retract command (-F draft=true):\n${res.output}",
+                    res.output.contains("PUBLIC_INCOMPLETE") || res.output.contains("-F draft=true")
+                )
+                assertFalse(
+                    "CRITICAL P2-7 (paged $paginationKind, $mode): MUST NEVER output PUBLIC_INTACT:\n${res.output}",
+                    res.output.contains("PUBLIC_INTACT")
+                )
+                val ghLines = env.ghLog.readLines()
+                assertEquals("Expected ONLY the 1 initial publish PATCH (paged $paginationKind, $mode)", 1, ghLines.count { it.contains("api -X PATCH") })
+                assertFalse("MUST NEVER send DELETE (paged $paginationKind, $mode)", ghLines.any { it.contains("api -X DELETE") })
+            }
+
+            // Subcase C: Controls — matching size + wrong valid SHA-256 digest STILL outputs PUBLIC_INCOMPLETE;
+            // matching size + matching digest STILL outputs PUBLIC_INTACT!
+            for (ctrl in listOf("direct_digest_only_mismatch", "paged_digest_only_mismatch", "direct_intact")) {
+                val env = createIsolatedRepo()
+                val releaseStateFile = File(env.repoDir.parentFile, "r25_p2_7_ctrl_${ctrl}_${mode}_state.txt").apply { writeText("missing\n") }
+                val metaFile = File(env.repoDir.parentFile, "r25_p2_7_ctrl_${ctrl}_${mode}_meta.txt").apply { writeText("REL_100|100|true\n") }
+                val assetsStateFile = File(env.repoDir.parentFile, "r25_p2_7_ctrl_${ctrl}_${mode}_assets.txt")
+
+                val extraEnv = mutableMapOf(
+                    "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
+                    "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_PUBLISH_PATCH_DROP_AFTER_APPLY_CODE" to "503"
+                )
+                if (ctrl != "direct_intact") {
+                    val digestOnlyHook = File(env.binDir, "r25_p2_7_ctrl_${ctrl}_patch_${mode}.sh").apply {
+                        writeText(
+                            """
+                            #!/usr/bin/env bash
+                            set -euo pipefail
+                            if [[ "${'$'}{3:-false}" == "false" ]]; then
+                              awk -F'|' 'BEGIN{OFS="|"} ${'$'}2 == "501" {${'$'}5 = "$wrongValidSha"} {print}' "${'$'}2" > "${'$'}2.tmp"
+                              mv "${'$'}2.tmp" "${'$'}2"
+                            fi
+                            """.trimIndent()
+                        )
+                        setExecutable(true)
+                    }
+                    extraEnv["STUB_GH_ON_PATCH_SCRIPT"] = digestOnlyHook.absolutePath
+                }
+                if (ctrl == "paged_digest_only_mismatch") {
+                    extraEnv["STUB_GH_OMIT_PUBLIC_GET_RELEASE_ASSETS"] = "true"
+                }
+                if (useJqOnly) {
+                    extraEnv["PATH"] = createJqOnlyBinDir(env, "r25_p2_7_ctrl_${ctrl}").absolutePath
+                }
+
+                val res = runLocalCiRelease(
+                    env,
+                    ghReleaseState = "missing",
+                    "v1.0.0",
+                    "--skip-tests",
+                    "--allow-debug-sign",
+                    "--publish",
+                    "--confirm-exclusive-writer",
+                    extraEnv = extraEnv
+                )
+
+                assertNotEquals("Expected non-zero exit ($ctrl, $mode)", 0, res.exitCode)
+                if (ctrl == "direct_intact") {
+                    assertTrue(
+                        "Control P2-7 ($ctrl, $mode): Matching size + matching digest MUST output PUBLIC_INTACT:\n${res.output}",
+                        res.output.contains("PUBLIC_INTACT")
+                    )
+                    assertFalse("Control P2-7 ($ctrl, $mode): MUST NOT output PUBLIC_INCOMPLETE:\n${res.output}", res.output.contains("PUBLIC_INCOMPLETE"))
+                } else {
+                    if (ctrl == "paged_digest_only_mismatch") {
+                        assertTrue(
+                            "Expected paginated /assets query ($ctrl, $mode):\n${env.ghLog.readText()}",
+                            env.ghLog.readText().contains("repos/test/stream/releases/100/assets?per_page=100&page=1")
+                        )
+                    }
+                    assertTrue(
+                        "Control P2-7 ($ctrl, $mode): Matching size + wrong digest MUST still output PUBLIC_INCOMPLETE with manual retract guidance:\n${res.output}",
+                        res.output.contains("[PUBLIC_INCOMPLETE]") && res.output.contains("-F draft=true")
+                    )
+                    assertFalse("Control P2-7 ($ctrl, $mode): MUST NOT emit size_conflict:\n${res.output}", res.output.contains("size_conflict"))
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `release final public GraphQL verification enforces exact asset size before digest and inherited download proof in both python3 and jq modes`() {
+        // Exact Codex Round 24 Finding #4 P2-8 Repro in BOTH python3 AND jq-only PATH:
+        // Simulate a full `--publish --confirm-exclusive-writer` release where draft GET and publish PATCH
+        // succeed with verified 20-byte assets, and ONLY the final public GraphQL query returns matching
+        // `id`, `name`, and expected `digest`, YET `"size": 999999`:
+        //   - Subcase A1 (GraphQL-only size conflict — live REST remains 20 bytes after GraphQL):
+        //     `verify_release_final_state_atomic` MUST FAIL, exit non-zero, NEVER print `"本机发版完成"`,
+        //     and trigger post-publish read-only live diagnosis!
+        //   - Subcase A2 (GraphQL + live REST both report `"size": 999999`):
+        //     `verify_release_final_state_atomic` MUST FAIL, exit non-zero, NEVER print `"本机发版完成"`,
+        //     and post-publish live diagnosis MUST classify as `[UNKNOWN]` (`size_conflict`, ZERO `-F draft=true`)!
+        //   - Subcase B (Inherited download proof `already_dl_ok="true"` with omitted digest):
+        //     Public GraphQL #1 omits APK digest (20-byte size) -> downloads & verifies 501 by ID (`apk_dl_done=true`) ->
+        //     Public GraphQL #2 omits APK digest AND mutates APK `size` to `999999` -> MUST STILL FAIL before
+        //     honoring `apk_dl_done=true`, exit non-zero, NEVER print `"本机发版完成"`!
+        //   - Subcase C (`download_and_verify_created_asset_by_id` byte count check):
+        //     Public GraphQL #1 omits APK digest (20-byte size), and binary download returns wrong-length bytes ->
+        //     MUST reject byte-size mismatch, exit non-zero, NEVER print `"本机发版完成"`!
+        //   - Subcase D (Direct `python3` & `jq` unit checks on `parse_joint_graphql_verification`):
+        //     Reject missing, null, bool, string, float (`1234.5`, `1234.0`), and wrong-int (`999999`) sizes
+        //     even when `digest` matches OR `already_dl_ok="true"`!
+        //   - Subcase E (Positive control):
+        //     Full `--publish --confirm-exclusive-writer` with exact matching sizes exits `0` and prints `"本机发版完成"`!
+        for (useJqOnly in listOf(false, true)) {
+            val mode = if (useJqOnly) "jq" else "py3"
+
+            // Subcases A1 & A2: Draft & PATCH verified 20-byte assets; ONLY final public GraphQL returns size=999999 (matching id/name/digest)
+            for (restoreRestAfterGql in listOf(true, false)) {
+                val variant = if (restoreRestAfterGql) "gql_only_size_999999" else "gql_and_live_rest_size_999999"
+                val env = createIsolatedRepo()
+                val releaseStateFile = File(env.repoDir.parentFile, "r25_p2_8_${variant}_${mode}_state.txt").apply { writeText("missing\n") }
+                val metaFile = File(env.repoDir.parentFile, "r25_p2_8_${variant}_${mode}_meta.txt").apply { writeText("REL_100|100|true\n") }
+                val assetsStateFile = File(env.repoDir.parentFile, "r25_p2_8_${variant}_${mode}_assets.txt")
+                val origBackup = File(env.repoDir.parentFile, "r25_p2_8_${variant}_${mode}_orig.txt")
+
+                val onGqlMutateSizeHook = File(env.binDir, "r25_p2_8_${variant}_on_gql_${mode}.sh").apply {
+                    writeText(
+                        """
+                        #!/usr/bin/env bash
+                        set -euo pipefail
+                        cp -f "${'$'}2" "${origBackup.absolutePath}"
+                        awk -F'|' 'BEGIN{OFS="|"} ${'$'}2 == "501" {${'$'}3 = "999999"} {print}' "${origBackup.absolutePath}" > "${'$'}2.tmp"
+                        mv "${'$'}2.tmp" "${'$'}2"
+                        """.trimIndent()
+                    )
+                    setExecutable(true)
+                }
+
+                val extraEnv = mutableMapOf(
+                    "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
+                    "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_ON_GRAPHQL_SCRIPT" to onGqlMutateSizeHook.absolutePath
+                )
+                if (restoreRestAfterGql) {
+                    val afterGqlRestoreHook = File(env.binDir, "r25_p2_8_${variant}_after_gql_${mode}.sh").apply {
+                        writeText(
+                            """
+                            #!/usr/bin/env bash
+                            set -euo pipefail
+                            if [[ -f "${origBackup.absolutePath}" ]]; then
+                              cp -f "${origBackup.absolutePath}" "${'$'}2"
+                            fi
+                            """.trimIndent()
+                        )
+                        setExecutable(true)
+                    }
+                    extraEnv["STUB_GH_AFTER_GRAPHQL_SCRIPT"] = afterGqlRestoreHook.absolutePath
+                }
+                if (useJqOnly) {
+                    extraEnv["PATH"] = createJqOnlyBinDir(env, "r25_p2_8_${variant}").absolutePath
+                }
+
+                val res = runLocalCiRelease(
+                    env,
+                    ghReleaseState = "missing",
+                    "v1.0.0",
+                    "--skip-tests",
+                    "--allow-debug-sign",
+                    "--publish",
+                    "--confirm-exclusive-writer",
+                    extraEnv = extraEnv
+                )
+
+                assertNotEquals(
+                    "CRITICAL P2-8 ($variant, $mode): Final public GraphQL size=999999 MUST exit non-zero:\n${res.output}",
+                    0,
+                    res.exitCode
+                )
+                assertFalse(
+                    "CRITICAL P2-8 ($variant, $mode): MUST NEVER print 本机发版完成 when public GraphQL size mismatches:\n${res.output}",
+                    res.output.contains("本机发版完成")
+                )
+                assertTrue(
+                    "CRITICAL P2-8 ($variant, $mode): Expected byte-size mismatch warning and post-publish live diagnosis:\n${res.output}",
+                    res.output.contains("字节大小不匹配") &&
+                        res.output.contains("999999") &&
+                        res.output.contains("发版终态原子 GraphQL 联合核查失败")
+                )
+                if (restoreRestAfterGql) {
+                    assertTrue(
+                        "Expected post-publish read-only live diagnosis to see live 20-byte REST as PUBLIC_INTACT ($variant, $mode):\n${res.output}",
+                        res.output.contains("[PUBLIC_INTACT]")
+                    )
+                } else {
+                    assertTrue(
+                        "Expected post-publish read-only live diagnosis to classify 999999 live REST as [UNKNOWN] size_conflict ($variant, $mode):\n${res.output}",
+                        res.output.contains("[UNKNOWN]") && res.output.contains("size_conflict")
+                    )
+                }
+                assertFalse("MUST NEVER print -F draft=true retract command ($variant, $mode):\n${res.output}", res.output.contains("-F draft=true"))
+                val ghLines = env.ghLog.readLines()
+                assertTrue("Expected final public GraphQL query to have executed ($variant, $mode)", ghLines.any { it.contains("api graphql") })
+                assertEquals("Expected ONLY the 1 initial publish PATCH ($variant, $mode)", 1, ghLines.count { it.contains("api -X PATCH") })
+                assertFalse("MUST NEVER send DELETE ($variant, $mode)", ghLines.any { it.contains("api -X DELETE") })
+            }
+
+            // Subcase B: Inherited download proof (`apk_dl_done=true`) with omitted digest MUST STILL reject `size: 999999` on post-download public GraphQL!
+            run {
+                val env = createIsolatedRepo()
+                val releaseStateFile = File(env.repoDir.parentFile, "r25_p2_8_dl_ok_${mode}_state.txt").apply { writeText("missing\n") }
+                val metaFile = File(env.repoDir.parentFile, "r25_p2_8_dl_ok_${mode}_meta.txt").apply { writeText("REL_100|100|true\n") }
+                val assetsStateFile = File(env.repoDir.parentFile, "r25_p2_8_dl_ok_${mode}_assets.txt")
+                val origBackup = File(env.repoDir.parentFile, "r25_p2_8_dl_ok_${mode}_orig.txt")
+                val gqlCountFile = File(env.repoDir.parentFile, "r25_p2_8_dl_ok_${mode}_cnt.txt")
+
+                val twoStepPublicGqlHook = File(env.binDir, "r25_p2_8_dl_ok_gql_${mode}.sh").apply {
+                    writeText(
+                        """
+                        #!/usr/bin/env bash
+                        set -euo pipefail
+                        cnt=0
+                        if [[ -f "${gqlCountFile.absolutePath}" ]]; then
+                          cnt="$(cat "${gqlCountFile.absolutePath}")"
+                        fi
+                        cnt=$((cnt + 1))
+                        echo "${'$'}cnt" > "${gqlCountFile.absolutePath}"
+                        if [[ "${'$'}cnt" -eq 1 ]]; then
+                          cp -f "${'$'}2" "${origBackup.absolutePath}"
+                          # GQL #1: omit APK digest (matching 20-byte size) -> forces by-ID download verification (apk_dl_done=true)
+                          awk -F'|' 'BEGIN{OFS="|"} ${'$'}2 == "501" {${'$'}5 = ""} {print}' "${origBackup.absolutePath}" > "${'$'}2.tmp"
+                          mv "${'$'}2.tmp" "${'$'}2"
+                        else
+                          # GQL #2: keep APK digest omitted (relying on apk_dl_done=true) YET mutate size to 999999!
+                          awk -F'|' 'BEGIN{OFS="|"} ${'$'}2 == "501" {${'$'}3 = "999999"; ${'$'}5 = ""} {print}' "${origBackup.absolutePath}" > "${'$'}2.tmp"
+                          mv "${'$'}2.tmp" "${'$'}2"
+                        fi
+                        """.trimIndent()
+                    )
+                    setExecutable(true)
+                }
+
+                val extraEnv = mutableMapOf(
+                    "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
+                    "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_ON_GRAPHQL_SCRIPT" to twoStepPublicGqlHook.absolutePath
+                )
+                if (useJqOnly) {
+                    extraEnv["PATH"] = createJqOnlyBinDir(env, "r25_p2_8_dl_ok").absolutePath
+                }
+
+                val res = runLocalCiRelease(
+                    env,
+                    ghReleaseState = "missing",
+                    "v1.0.0",
+                    "--skip-tests",
+                    "--allow-debug-sign",
+                    "--publish",
+                    "--confirm-exclusive-writer",
+                    extraEnv = extraEnv
+                )
+
+                assertNotEquals("CRITICAL P2-8 (dl_ok, $mode): Inherited download proof MUST NOT bypass GraphQL size check:\n${res.output}", 0, res.exitCode)
+                assertFalse("CRITICAL P2-8 (dl_ok, $mode): MUST NEVER print 本机发版完成:\n${res.output}", res.output.contains("本机发版完成"))
+                assertTrue(
+                    "CRITICAL P2-8 (dl_ok, $mode): Expected byte-size mismatch on post-download GraphQL + read-only live diagnosis:\n${res.output}",
+                    res.output.contains("字节大小不匹配") &&
+                        res.output.contains("999999") &&
+                        res.output.contains("[UNKNOWN]") &&
+                        res.output.contains("size_conflict")
+                )
+                val ghLines = env.ghLog.readLines()
+                assertEquals("Expected 2 GraphQL calls (pre-dl + post-dl) ($mode)", 2, ghLines.count { it.contains("api graphql") })
+                assertTrue("Expected APK (501) by-ID download between GQL #1 and GQL #2 ($mode)", ghLines.any { it.contains("releases/assets/501") })
+                assertFalse("MUST NEVER print -F draft=true retract command (dl_ok, $mode):\n${res.output}", res.output.contains("-F draft=true"))
+            }
+
+            // Subcase C: `download_and_verify_created_asset_by_id` validates exact byte count BEFORE SHA-256!
+            run {
+                val env = createIsolatedRepo()
+                val releaseStateFile = File(env.repoDir.parentFile, "r25_p2_8_dl_sz_${mode}_state.txt").apply { writeText("missing\n") }
+                val metaFile = File(env.repoDir.parentFile, "r25_p2_8_dl_sz_${mode}_meta.txt").apply { writeText("REL_100|100|true\n") }
+                val assetsStateFile = File(env.repoDir.parentFile, "r25_p2_8_dl_sz_${mode}_assets.txt")
+                val origBackup = File(env.repoDir.parentFile, "r25_p2_8_dl_sz_${mode}_orig.txt")
+                val overrideDir = tempFolder.newFolder("r25_p2_8_dl_sz_ov_${mode}_${System.nanoTime()}")
+                File(overrideDir, "501").writeBytes("SHORT_BYTES\n".toByteArray())
+
+                val stripApkDigestOnGqlHook = File(env.binDir, "r25_p2_8_dl_sz_gql_${mode}.sh").apply {
+                    writeText(
+                        """
+                        #!/usr/bin/env bash
+                        set -euo pipefail
+                        cp -f "${'$'}2" "${origBackup.absolutePath}"
+                        awk -F'|' 'BEGIN{OFS="|"} ${'$'}2 == "501" {${'$'}5 = ""} {print}' "${origBackup.absolutePath}" > "${'$'}2.tmp"
+                        mv "${'$'}2.tmp" "${'$'}2"
+                        """.trimIndent()
+                    )
+                    setExecutable(true)
+                }
+
+                val extraEnv = mutableMapOf(
+                    "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
+                    "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_ON_GRAPHQL_SCRIPT" to stripApkDigestOnGqlHook.absolutePath,
+                    "STUB_GH_ASSET_BYTES_OVERRIDE_DIR" to overrideDir.absolutePath
+                )
+                if (useJqOnly) {
+                    extraEnv["PATH"] = createJqOnlyBinDir(env, "r25_p2_8_dl_sz").absolutePath
+                }
+
+                val res = runLocalCiRelease(
+                    env,
+                    ghReleaseState = "missing",
+                    "v1.0.0",
+                    "--skip-tests",
+                    "--allow-debug-sign",
+                    "--publish",
+                    "--confirm-exclusive-writer",
+                    extraEnv = extraEnv
+                )
+
+                assertNotEquals("CRITICAL P2-8 (dl_sz, $mode): Wrong downloaded byte count MUST fail:\n${res.output}", 0, res.exitCode)
+                assertFalse("CRITICAL P2-8 (dl_sz, $mode): MUST NEVER print 本机发版完成:\n${res.output}", res.output.contains("本机发版完成"))
+                assertTrue(
+                    "CRITICAL P2-8 (dl_sz, $mode): Expected downloaded byte-size mismatch diagnostic before SHA-256:\n${res.output}",
+                    res.output.contains("下载复核") && res.output.contains("字节大小 (12)")
+                )
+            }
+
+            // Subcase E: Positive control — full `--publish --confirm-exclusive-writer` with exact matching sizes exits 0 and prints 本机发版完成!
+            run {
+                val env = createIsolatedRepo()
+                val releaseStateFile = File(env.repoDir.parentFile, "r25_p2_8_ok_${mode}_state.txt").apply { writeText("missing\n") }
+                val metaFile = File(env.repoDir.parentFile, "r25_p2_8_ok_${mode}_meta.txt").apply { writeText("REL_100|100|true\n") }
+                val assetsStateFile = File(env.repoDir.parentFile, "r25_p2_8_ok_${mode}_assets.txt")
+
+                val extraEnv = mutableMapOf(
+                    "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
+                    "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath
+                )
+                if (useJqOnly) {
+                    extraEnv["PATH"] = createJqOnlyBinDir(env, "r25_p2_8_ok").absolutePath
+                }
+
+                val res = runLocalCiRelease(
+                    env,
+                    ghReleaseState = "missing",
+                    "v1.0.0",
+                    "--skip-tests",
+                    "--allow-debug-sign",
+                    "--publish",
+                    "--confirm-exclusive-writer",
+                    extraEnv = extraEnv
+                )
+
+                assertEquals(
+                    "Control P2-8 (positive, $mode): Full --publish --confirm-exclusive-writer with exact matching sizes MUST exit 0:\n${res.output}",
+                    0,
+                    res.exitCode
+                )
+                assertTrue(
+                    "Control P2-8 (positive, $mode): Expected 本机发版完成:\n${res.output}",
+                    res.output.contains("本机发版完成：https://github.com/test/stream/releases/tag/v1.0.0")
+                )
+            }
+        }
+
+        // Subcase D: Direct Python3 unit verification of `parse_joint_graphql_verification` across ALL malformed size types
+        // (matching the jq-only coverage in the jq fallback test: missing, null, bool, string, float 1234.5 & 1234.0, wrong int 999999)
+        run {
+            val scriptFile = locateLocalCiScript()
+            val helperScript = File(tempFolder.root, "local_ci_py3_gql_size_${System.nanoTime()}.sh")
+            helperScript.writeText(scriptFile.readLines().takeWhile { !it.startsWith("CMD=") }.joinToString("\n") + "\n")
+
+            val commitSha = "1234567890abcdef1234567890abcdef12345678"
+            val outerTagOid = "1111111111111111111111111111111111111111"
+            val apkSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            val shaSha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+            val py3Driver = """
+                set -euo pipefail
+                command -v python3 >/dev/null 2>&1
+                source "${helperScript.absolutePath}"
+
+                ok_gql='{"data":{"repository":{"ref":{"target":{"__typename":"Tag","oid":"$outerTagOid","target":{"__typename":"Commit","oid":"$commitSha"}}},"release":{"id":"REL_100","databaseId":100,"isDraft":false,"tagName":"v1.0.0","tagCommit":{"oid":"$commitSha"},"url":"https://github.com/test/stream/releases/tag/v1.0.0","apkAssets":{"totalCount":1,"pageInfo":{"hasNextPage":false},"nodes":[{"id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":1234,"digest":"sha256:$apkSha"}]},"shaAssets":{"totalCount":1,"pageInfo":{"hasNextPage":false},"nodes":[{"id":"RA_502","name":"PureStream-v1.0.0-universal-release.apk.sha256","size":96,"digest":"sha256:$shaSha"}]}}}}}'
+                ok_out="${'$'}(parse_joint_graphql_verification "${'$'}ok_gql" "py3终态大小测试" "v1.0.0" "$commitSha" "$outerTagOid" "100" "REL_100" "PureStream-v1.0.0-universal-release.apk" "1234" "$apkSha" "RA_501" "false" "PureStream-v1.0.0-universal-release.apk.sha256" "96" "$shaSha" "RA_502" "false")"
+                [[ "${'$'}ok_out" == ${'$'}'VERIFIED\tVERIFIED\thttps://github.com/test/stream/releases/tag/v1.0.0' ]]
+
+                for bad_gql_apk in \
+                  '{"id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":999999,"digest":"sha256:$apkSha"}' \
+                  '{"id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","digest":"sha256:$apkSha"}' \
+                  '{"id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":null,"digest":"sha256:$apkSha"}' \
+                  '{"id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":true,"digest":"sha256:$apkSha"}' \
+                  '{"id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":false,"digest":"sha256:$apkSha"}' \
+                  '{"id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":"1234","digest":"sha256:$apkSha"}' \
+                  '{"id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":1234.5,"digest":"sha256:$apkSha"}' \
+                  '{"id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":1234.0,"digest":"sha256:$apkSha"}' \
+                  '{"id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":999999}'; do
+                  bad_gql='{"data":{"repository":{"ref":{"target":{"__typename":"Tag","oid":"$outerTagOid","target":{"__typename":"Commit","oid":"$commitSha"}}},"release":{"id":"REL_100","databaseId":100,"isDraft":false,"tagName":"v1.0.0","tagCommit":{"oid":"$commitSha"},"url":"https://github.com/test/stream/releases/tag/v1.0.0","apkAssets":{"totalCount":1,"pageInfo":{"hasNextPage":false},"nodes":['"${'$'}bad_gql_apk"']},"shaAssets":{"totalCount":1,"pageInfo":{"hasNextPage":false},"nodes":[{"id":"RA_502","name":"PureStream-v1.0.0-universal-release.apk.sha256","size":96,"digest":"sha256:$shaSha"}]}}}}}'
+                  if parse_joint_graphql_verification "${'$'}bad_gql" "py3终态大小测试" "v1.0.0" "$commitSha" "$outerTagOid" "100" "REL_100" "PureStream-v1.0.0-universal-release.apk" "1234" "$apkSha" "RA_501" "true" "PureStream-v1.0.0-universal-release.apk.sha256" "96" "$shaSha" "RA_502" "true" >/dev/null 2>&1; then
+                    echo "FAIL: python3 parse_joint_graphql_verification must reject bad size: ${'$'}bad_gql_apk" >&2
+                    exit 94
+                  fi
+                  err="${'$'}(parse_joint_graphql_verification "${'$'}bad_gql" "py3终态大小测试" "v1.0.0" "$commitSha" "$outerTagOid" "100" "REL_100" "PureStream-v1.0.0-universal-release.apk" "1234" "$apkSha" "RA_501" "true" "PureStream-v1.0.0-universal-release.apk.sha256" "96" "$shaSha" "RA_502" "true" 2>&1 || true)"
+                  grep -Fq "字节大小不匹配" <<<"${'$'}err"
+                done
+
+                echo "PY3_GQL_SIZE_ALL_OK"
+            """.trimIndent()
+
+            val res = runExec(tempFolder.root, listOf("bash", "-c", py3Driver))
+            assertEquals("Expected python3 direct parse_joint_graphql_verification size tests to pass:\n${res.output}", 0, res.exitCode)
+            assertTrue("Expected PY3_GQL_SIZE_ALL_OK marker:\n${res.output}", res.output.contains("PY3_GQL_SIZE_ALL_OK"))
         }
     }
 }
