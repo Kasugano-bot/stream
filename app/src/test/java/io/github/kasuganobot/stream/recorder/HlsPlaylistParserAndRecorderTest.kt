@@ -1787,6 +1787,101 @@ class HlsPlaylistParserAndRecorderTest {
         assertEquals(258L, unverifiedHugeSkip.segments.single().sequenceNumber)
     }
 
+    @Test
+    fun `Round20 Finding1_7 P1-1 parseMaster expands GROUP-ID AUDIO audioGroupHasMuxed and external audio URIs separately for Media3 vs RFC`() {
+        val masterUrl = "https://cdn.example/live/master.m3u8?grp=a+b"
+        val masterText = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-DEFINE:QUERYPARAM="grp"
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="{${'$'}grp}",NAME="External",URI="ext-audio.m3u8"
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a+b",NAME="Muxed"
+            #EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS="avc1.64002a,mp4a.40.2",AUDIO="{${'$'}grp}"
+            video-a.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720,CODECS="avc1.4d401f,mp4a.40.2",AUDIO="a+b"
+            video-c.m3u8
+        """.trimIndent()
+
+        val parsed = HlsPlaylistParser.parse(masterText, masterUrl) as HlsPlaylistParser.HlsParsedPlaylist.Master
+        assertEquals(2, parsed.variants.size)
+        val variantA = parsed.variants[0]
+        val variantC = parsed.variants[1]
+
+        // RFC vs Media3 AUDIO group IDs MUST remain strictly separate
+        assertEquals("a+b", variantA.audioGroupId)
+        assertEquals("a b", variantA.media3AudioGroupId)
+        assertEquals("a+b", variantC.audioGroupId)
+        assertNull(variantC.media3AudioGroupId)
+
+        // Separate muxed and external-audio maps for Media3 vs RFC
+        assertEquals(mapOf("a+b" to true), parsed.media3AudioGroupHasMuxedRendition)
+        assertEquals(mapOf("a+b" to true), parsed.rfcAudioGroupHasMuxedRendition)
+        assertEquals(
+            mapOf("a b" to setOf("https://cdn.example/live/ext-audio.m3u8")),
+            parsed.media3AudioGroupExternalUrls
+        )
+        assertEquals(
+            mapOf("a+b" to setOf("https://cdn.example/live/ext-audio.m3u8")),
+            parsed.rfcAudioGroupExternalUrls
+        )
+
+        // Under Media3: Variant A ("a b") is external-only demuxed; Variant C ("a+b") is muxed!
+        assertTrue(
+            "Variant A (AUDIO={\$grp} -> Media3 group 'a b') MUST be classified as external demuxed audio",
+            parsed.hasMedia3ExternalDemuxedAudioFor(variantA)
+        )
+        assertFalse(
+            "Variant C (AUDIO='a+b') MUST remain muxed under Media3",
+            parsed.hasMedia3ExternalDemuxedAudioFor(variantC)
+        )
+        assertEquals(
+            setOf("https://cdn.example/live/ext-audio.m3u8"),
+            parsed.media3ExternalAudioUrlsFor(variantA)
+        )
+        assertTrue(
+            "Variant C ('a+b') has NO Media3 external audio URLs",
+            parsed.media3ExternalAudioUrlsFor(variantC).isEmpty()
+        )
+
+        // Under RFC: both Variant A and Variant C map to mixed group "a+b" (which has muxed rendition)
+        assertFalse(parsed.hasRfcExternalDemuxedAudioFor(variantA))
+        assertFalse(parsed.hasRfcExternalDemuxedAudioFor(variantC))
+        assertEquals(
+            setOf("https://cdn.example/live/ext-audio.m3u8"),
+            parsed.rfcExternalAudioUrlsFor(variantA)
+        )
+        assertEquals(
+            setOf("https://cdn.example/live/ext-audio.m3u8"),
+            parsed.rfcExternalAudioUrlsFor(variantC)
+        )
+
+        // Control: when EXT-X-MEDIA URI ALSO expands {$grp}, Media3 vs RFC resolve separate audio URLs under their own groups
+        val masterWithTemplateUri = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-DEFINE:QUERYPARAM="grp"
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="{${'$'}grp}",NAME="External",URI="{${'$'}grp}/ext-audio.m3u8"
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a+b",NAME="Muxed"
+            #EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS="avc1.64002a,mp4a.40.2",AUDIO="{${'$'}grp}"
+            video-a.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720,CODECS="avc1.4d401f,mp4a.40.2",AUDIO="a+b"
+            video-c.m3u8
+        """.trimIndent()
+        val parsedTemplated = HlsPlaylistParser.parse(masterWithTemplateUri, masterUrl) as HlsPlaylistParser.HlsParsedPlaylist.Master
+        val templatedA = parsedTemplated.variants[0]
+        val templatedC = parsedTemplated.variants[1]
+        assertTrue(parsedTemplated.hasMedia3ExternalDemuxedAudioFor(templatedA))
+        assertFalse(parsedTemplated.hasMedia3ExternalDemuxedAudioFor(templatedC))
+        assertEquals(
+            setOf("https://cdn.example/live/a%20b/ext-audio.m3u8"),
+            parsedTemplated.media3ExternalAudioUrlsFor(templatedA)
+        )
+        assertEquals(
+            setOf("https://cdn.example/live/a+b/ext-audio.m3u8"),
+            parsedTemplated.rfcExternalAudioUrlsFor(templatedA)
+        )
+    }
+
     private fun createTempSinkFactory(onCreated: (File) -> Unit): RecordingOutputSinkFactory {
         return RecordingOutputSinkFactory { fileName, _ ->
             val file = File(tempFolder.root, fileName)
