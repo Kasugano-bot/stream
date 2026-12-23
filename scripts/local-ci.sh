@@ -1809,7 +1809,8 @@ print(f"{apk_status}\t{sha_status}\t{rel_url}")
 #     (or explicit `NEED_DOWNLOAD` when digest is absent and not yet download-verified).
 # Outputs on stdout when valid:
 #   - `VERIFIED_NODE\t<apk_status>\t<sha_status>\t<release_url>` when `data.node` is returned & valid
-#   - `NODE_UNSUPPORTED` when `data.repository.ref` PASSED and `data.node` is absent/null
+#   - `DRAFT_NODE_HIDDEN` when `data.repository.ref` PASSED and `data.node` is absent/null (including
+#     partial-success GraphQL responses whose `errors` are strictly `path == ["node"]` + `type == "NOT_FOUND"`)
 parse_joint_draft_graphql_verification() {
   local json_input="$1"
   local phase_label="$2"
@@ -1828,6 +1829,7 @@ parse_joint_draft_graphql_verification() {
   local expected_sha_sha="${15}"
   local expected_sha_node_id="${16}"
   local sha_already_dl_verified="${17}"
+  local gql_rc="${18:-0}"
 
   if command -v python3 >/dev/null 2>&1; then
     python3 -c '
@@ -1850,7 +1852,8 @@ import json, re, sys
     expected_sha_sha,
     expected_sha_node_id,
     sha_dl_ok,
-) = sys.argv[1:17]
+    gql_rc,
+) = sys.argv[1:18]
 
 def fail(msg):
     sys.stderr.write(f"警告（{phase_label}）：{msg}\n")
@@ -1864,17 +1867,35 @@ except Exception as exc:
 if not isinstance(root, dict):
     fail("原子 GraphQL 草稿联合核查响应格式无效（非 JSON 对象）！")
 
-errors = root.get("errors")
-if errors:
-    first_msg = ""
-    if isinstance(errors, list) and errors:
-        e0 = errors[0]
-        first_msg = e0.get("message", str(e0)) if isinstance(e0, dict) else str(e0)
-    else:
-        first_msg = str(errors)
-    fail(f"原子 GraphQL 草稿联合核查返回 errors：{first_msg}")
-
 data = root.get("data")
+has_errors = ("errors" in root) and (root.get("errors") is not None) and (root.get("errors") != [])
+if not has_errors:
+    if gql_rc != "0":
+        fail(f"原子 GraphQL 草稿联合核查命令非零退出（exit={gql_rc}）且未返回草稿节点 NOT_FOUND 部分成功响应！")
+else:
+    errors = root.get("errors")
+    is_strict_draft_node_not_found = (
+        isinstance(errors, list)
+        and len(errors) > 0
+        and all(
+            isinstance(e, dict)
+            and e.get("path") == ["node"]
+            and e.get("type") == "NOT_FOUND"
+            for e in errors
+        )
+        and isinstance(data, dict)
+        and ("node" in data)
+        and data.get("node") is None
+    )
+    if not is_strict_draft_node_not_found:
+        first_msg = ""
+        if isinstance(errors, list) and errors:
+            e0 = errors[0]
+            first_msg = e0.get("message", str(e0)) if isinstance(e0, dict) else str(e0)
+        else:
+            first_msg = str(errors)
+        fail(f"原子 GraphQL 草稿联合核查返回 errors：{first_msg}")
+
 repo = data.get("repository") if isinstance(data, dict) else None
 if not isinstance(repo, dict):
     fail("原子 GraphQL 草稿联合核查响应缺少 data.repository 对象！")
@@ -1927,7 +1948,7 @@ if ref_oid.strip().lower() != expected_commit_lc:
 
 # 2. Check optional/supported draft Release `node(id: $releaseNodeId)`
 if "node" not in data or data.get("node") is None:
-    print("NODE_UNSUPPORTED")
+    print("DRAFT_NODE_HIDDEN")
     sys.exit(0)
 
 node = data.get("node")
@@ -2032,7 +2053,8 @@ print(f"VERIFIED_NODE\t{apk_status}\t{sha_status}\t{rel_url}")
       "$expected_sha_size" \
       "$expected_sha_sha" \
       "$expected_sha_node_id" \
-      "$sha_already_dl_verified" <<<"$json_input"
+      "$sha_already_dl_verified" \
+      "$gql_rc" <<<"$json_input"
     return $?
   elif command -v jq >/dev/null 2>&1; then
     local jq_out=""
@@ -2052,8 +2074,28 @@ print(f"VERIFIED_NODE\t{apk_status}\t{sha_status}\t{rel_url}")
       --arg expected_sha_size "$expected_sha_size" \
       --arg expected_sha_sha "$expected_sha_sha" \
       --arg expected_sha_node_id "$expected_sha_node_id" \
-      --arg sha_dl_ok "$sha_already_dl_verified" '
+      --arg sha_dl_ok "$sha_already_dl_verified" \
+      --arg gql_rc "$gql_rc" '
       def fail($m): error("警告（\($phase_label)）：\($m)");
+      def has_errors:
+        has("errors") and (.errors != null) and (.errors != []);
+      def is_strict_draft_node_not_found:
+        ((.errors | type) == "array")
+        and ((.errors | length) > 0)
+        and all(.errors[]; (type == "object") and (.path == ["node"]) and (.type == "NOT_FOUND"))
+        and ((.data | type) == "object")
+        and (.data | has("node"))
+        and (.data.node == null);
+      def first_error_msg:
+        if ((.errors | type) == "array") and ((.errors | length) > 0) then
+          if (.errors[0] | type) == "object" then
+            (.errors[0].message // (.errors[0] | tostring))
+          else
+            (.errors[0] | tostring)
+          end
+        else
+          (.errors | tostring)
+        end;
       def peel($rem):
         if (type == "object") and ((.target | type) == "object") then
           if $rem > 0 then .target | peel($rem - 1)
@@ -2109,7 +2151,10 @@ print(f"VERIFIED_NODE\t{apk_status}\t{sha_status}\t{rel_url}")
       ($expected_tag_outer_oid | gsub("^\\s+|\\s+$"; "")) as $exp_outer
       | ($expected_commit | gsub("^\\s+|\\s+$"; "")) as $exp_commit
       | if (type != "object") then fail("原子 GraphQL 草稿联合核查响应格式无效！")
-        elif ((.errors // []) | length) > 0 then fail("原子 GraphQL 草稿联合核查返回 errors：\((.errors[0].message // (.errors[0] | tostring)))")
+        elif (has_errors | not) and ($gql_rc != "0") then
+          fail("原子 GraphQL 草稿联合核查命令非零退出（exit=\($gql_rc)）且未返回草稿节点 NOT_FOUND 部分成功响应！")
+        elif has_errors and (is_strict_draft_node_not_found | not) then
+          fail("原子 GraphQL 草稿联合核查返回 errors：\(first_error_msg)")
         elif ((.data.repository | type) != "object") then fail("原子 GraphQL 草稿联合核查响应缺少 data.repository！")
         elif ($exp_commit | test("^[0-9a-fA-F]{40}$") | not) then fail("缺少有效的期望提交 OID (\($expected_commit))！")
         elif ($exp_outer | test("^[0-9a-fA-F]{40}$") | not) then fail("缺少有效的期望标签外层对象 OID (\($expected_tag_outer_oid))！")
@@ -2139,7 +2184,7 @@ print(f"VERIFIED_NODE\t{apk_status}\t{sha_status}\t{rel_url}")
                         elif (($ref_oid | gsub("^\\s+|\\s+$"; "") | ascii_downcase) != ($exp_commit | ascii_downcase)) then
                           fail("草稿终态标签核查失败：远端标签 \($expected_tag) 已漂移至 \($ref_oid)，与构建锁定提交 (\($expected_commit)) 不一致！")
                         elif (($data | has("node") | not) or ($data.node == null)) then
-                          "NODE_UNSUPPORTED"
+                          "DRAFT_NODE_HIDDEN"
                         elif (($data.node | type) != "object") then
                           fail("原子 GraphQL 草稿联合核查响应中的 data.node 格式无效！")
                         else
@@ -2976,12 +3021,111 @@ verify_live_published_release_assets_state() {
         "$v_sha_name" "$v_sha_db_id" "$v_sha_node_id" "$v_sha_sha256" "$cur_sha_dl_ok")"
       rm -rf "$pages_dir"
 
+      local paged_verdict="" paged_apk_st="" paged_sha_st="" paged_detail=""
       {
-        IFS= read -r meta_verdict || true
-        IFS= read -r meta_apk_st || true
-        IFS= read -r meta_sha_st || true
-        IFS= read -r meta_detail || true
+        IFS= read -r paged_verdict || true
+        IFS= read -r paged_apk_st || true
+        IFS= read -r paged_sha_st || true
+        IFS= read -r paged_detail || true
       } <<<"$assets_eval_out"
+
+      # Post-pagination live Release identity, tag, and draft state re-check:
+      # `/releases/{id}/assets` pages carry no Release `tag_name`, `node_id`, or `draft` flag,
+      # so re-verify live Release metadata AFTER pagination completes before allowing any
+      # paginated assets verdict (`PUBLIC_INCOMPLETE` / `PUBLIC_INTACT` / `NEED_DOWNLOAD`) to stand.
+      local post_rel_json=""
+      local post_get_err_log=""
+      post_get_err_log="$(mktemp "${stage_tmp_dir}/live-rel-post-page-get-err.XXXXXX")"
+      if ! post_rel_json="$(run_gh api --hostname "$v_host" \
+          -H "Accept: application/vnd.github+json" \
+          "repos/${v_owner_repo}/releases/${v_rel_db_id}" 2>"$post_get_err_log")"; then
+        local post_get_err_msg=""
+        post_get_err_msg="$(cat "$post_get_err_log" 2>/dev/null || true)"
+        rm -f "$post_get_err_log"
+        meta_verdict="UNKNOWN"
+        meta_apk_st="UNKNOWN"
+        meta_sha_st="UNKNOWN"
+        meta_url=""
+        meta_live_tag=""
+        meta_detail="分页资产核查后复核 Release 身份与标签失败：${post_get_err_msg} ${post_rel_json}"
+        return 0
+      fi
+      rm -f "$post_get_err_log"
+
+      local post_eval_out=""
+      post_eval_out="$(evaluate_live_release_rest_json \
+        "$post_rel_json" \
+        "$v_rel_db_id" "$v_rel_node_id" "$v_tag_name" \
+        "$v_apk_name" "$v_apk_db_id" "$v_apk_node_id" "$v_apk_sha256" "$cur_apk_dl_ok" \
+        "$v_sha_name" "$v_sha_db_id" "$v_sha_node_id" "$v_sha_sha256" "$cur_sha_dl_ok")"
+
+      local post_verdict="" post_apk_st="" post_sha_st="" post_url="" post_live_tag="" post_detail=""
+      {
+        IFS= read -r post_verdict || true
+        IFS= read -r post_apk_st || true
+        IFS= read -r post_sha_st || true
+        IFS= read -r post_url || true
+        IFS= read -r post_live_tag || true
+        IFS= read -r post_detail || true
+      } <<<"$post_eval_out"
+
+      case "$post_verdict" in
+        UNKNOWN)
+          meta_verdict="UNKNOWN"
+          meta_apk_st="UNKNOWN"
+          meta_sha_st="UNKNOWN"
+          meta_url="$post_url"
+          meta_live_tag="$post_live_tag"
+          meta_detail="post_pagination_identity_drift: ${post_detail}"
+          ;;
+        ALREADY_DRAFT)
+          meta_verdict="ALREADY_DRAFT"
+          meta_apk_st="UNKNOWN"
+          meta_sha_st="UNKNOWN"
+          meta_url="$post_url"
+          meta_live_tag="$post_live_tag"
+          meta_detail="$post_detail"
+          ;;
+        NEED_ASSETS_LIST)
+          meta_verdict="$paged_verdict"
+          meta_apk_st="$paged_apk_st"
+          meta_sha_st="$paged_sha_st"
+          if [[ -n "$post_url" ]]; then
+            meta_url="$post_url"
+          fi
+          meta_live_tag="$post_live_tag"
+          meta_detail="$paged_detail"
+          ;;
+        PUBLIC_INCOMPLETE|PUBLIC_INTACT|NEED_DOWNLOAD)
+          if [[ "$post_verdict" == "$paged_verdict" ]]; then
+            meta_verdict="$paged_verdict"
+            meta_apk_st="$paged_apk_st"
+            meta_sha_st="$paged_sha_st"
+            if [[ -n "$post_url" ]]; then
+              meta_url="$post_url"
+            fi
+            meta_live_tag="$post_live_tag"
+            meta_detail="$paged_detail"
+          else
+            meta_verdict="UNKNOWN"
+            meta_apk_st="UNKNOWN"
+            meta_sha_st="UNKNOWN"
+            if [[ -n "$post_url" ]]; then
+              meta_url="$post_url"
+            fi
+            meta_live_tag="$post_live_tag"
+            meta_detail="post_pagination_state_changed: 分页资产结果 (${paged_verdict}) 与分页后复核结果 (${post_verdict}) 不一致，远端资产可能发生并发变更，需人工核查"
+          fi
+          ;;
+        *)
+          meta_verdict="UNKNOWN"
+          meta_apk_st="UNKNOWN"
+          meta_sha_st="UNKNOWN"
+          meta_url="$post_url"
+          meta_live_tag="$post_live_tag"
+          meta_detail="post_pagination_identity_drift: 分页资产核查后复核返回未知状态 (${post_verdict:-empty})"
+          ;;
+      esac
     fi
     return 0
   }
@@ -3117,9 +3261,14 @@ verify_live_published_release_assets_state() {
               LIVE_RELEASE_DETAIL="二进制下载复核失败后经实时元数据确认资产缺失或不匹配：${meta_detail}（原下载异常：${read_failed_details}）"
               return 0
               ;;
-            ALREADY_DRAFT|PUBLIC_INTACT)
-              LIVE_RELEASE_ASSET_STATE="$meta_verdict"
+            ALREADY_DRAFT)
+              LIVE_RELEASE_ASSET_STATE="ALREADY_DRAFT"
               LIVE_RELEASE_DETAIL="$meta_detail"
+              return 0
+              ;;
+            PUBLIC_INTACT)
+              LIVE_RELEASE_ASSET_STATE="UNKNOWN"
+              LIVE_RELEASE_DETAIL="binary_read_failed: 首次按资产 ID 下载复核失败，后续元数据虽列出同 ID 并宣称摘要一致，但尚未重新验证二进制字节，需人工核查（原下载异常：${read_failed_details}）"
               return 0
               ;;
             NEED_DOWNLOAD)
@@ -5520,23 +5669,24 @@ case "$CMD" in
           local out_var="$4"
 
           local gql_resp=""
+          local gql_rc=0
           local gql_err_log="${RELEASE_STAGE_DIR}/draft_graphql_verify_err.log"
           : > "$gql_err_log"
-          if ! gql_resp="$(run_gh api graphql --hostname "$v_host" \
+          gql_resp="$(run_gh api graphql --hostname "$v_host" \
               -f query="$draft_graphql_query" \
               -f owner="$v_owner" \
               -f name="$v_repo_name" \
               -f qualifiedTag="refs/tags/${TAG_NAME}" \
               -f releaseNodeId="$v_rel_node_id" \
               -f apkName="$OUT_APK_NAME" \
-              -f shaName="$OUT_SHA_NAME" 2>"$gql_err_log")"; then
-            local err_msg=""
-            err_msg="$(cat "$gql_err_log" 2>/dev/null || true)"
-            rm -f "$gql_err_log"
-            echo "警告（${phase_label}）：原子 GraphQL 草稿联合核查请求失败：${err_msg} ${gql_resp}" >&2
+              -f shaName="$OUT_SHA_NAME" 2>"$gql_err_log")" || gql_rc=$?
+          local err_msg=""
+          err_msg="$(cat "$gql_err_log" 2>/dev/null || true)"
+          rm -f "$gql_err_log"
+          if [[ "$gql_rc" -ne 0 && -z "${gql_resp//[[:space:]]/}" ]]; then
+            echo "警告（${phase_label}）：原子 GraphQL 草稿联合核查请求失败：${err_msg}" >&2
             return 1
           fi
-          rm -f "$gql_err_log"
 
           local parsed_out=""
           if ! parsed_out="$(parse_joint_draft_graphql_verification \
@@ -5556,7 +5706,11 @@ case "$CMD" in
               "$EXPECTED_NEW_SHA_SIZE" \
               "$EXPECTED_NEW_SHA_SHA256" \
               "$v_sha_node_id" \
-              "$sha_dl_ok")"; then
+              "$sha_dl_ok" \
+              "$gql_rc")"; then
+            if [[ "$gql_rc" -ne 0 && -n "${err_msg//[[:space:]]/}" ]]; then
+              echo "警告（${phase_label}）：原子 GraphQL 草稿联合核查请求退出码=${gql_rc}：${err_msg}" >&2
+            fi
             return 1
           fi
           printf -v "$out_var" '%s' "$parsed_out"
@@ -5613,7 +5767,7 @@ case "$CMD" in
         local gql_mode="" apk_st="" sha_st="" gql_url=""
         IFS=$'\t' read -r gql_mode apk_st sha_st gql_url <<<"$draft_gql_out"
 
-        if [[ "$gql_mode" == "NODE_UNSUPPORTED" ]]; then
+        if [[ "$gql_mode" == "DRAFT_NODE_HIDDEN" ]]; then
           echo "==> 草稿终态原子核查：远端标签 ref 外层 OID 与提交剥离已通过 GraphQL 验证，服务端对草稿隐藏 node(id:...)；正在回退复核 REST 草稿状态并再次复核实时标签..." >&2
           local fallback_resp=""
           local fallback_err_log="${RELEASE_STAGE_DIR}/draft_fallback_get_err.log"
