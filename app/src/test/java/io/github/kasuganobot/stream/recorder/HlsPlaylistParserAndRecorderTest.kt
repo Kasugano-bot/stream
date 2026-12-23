@@ -1116,7 +1116,9 @@ class HlsPlaylistParserAndRecorderTest {
                     cacheKey: String,
                     url: String,
                     byteRange: io.github.kasuganobot.stream.core.platform.HlsTapByteRange?,
-                    bytes: ByteArray
+                    bytes: ByteArray,
+                    sourceScopeRevision: Long,
+                    initCommitVersion: Long
                 ) = Unit
                 override fun onMediaSegment(segment: io.github.kasuganobot.stream.core.platform.HlsTappedSegment) {
                     emitted.add(segment)

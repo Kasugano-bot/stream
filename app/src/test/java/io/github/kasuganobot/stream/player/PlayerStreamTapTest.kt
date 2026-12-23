@@ -524,7 +524,9 @@ class PlayerStreamTapTest {
                 cacheKey: String,
                 url: String,
                 byteRange: HlsTapByteRange?,
-                bytes: ByteArray
+                bytes: ByteArray,
+                sourceScopeRevision: Long,
+                initCommitVersion: Long
             ) = Unit
 
             override fun onMediaSegment(segment: HlsTappedSegment) {
@@ -658,7 +660,9 @@ class PlayerStreamTapTest {
                     cacheKey: String,
                     url: String,
                     byteRange: HlsTapByteRange?,
-                    bytes: ByteArray
+                    bytes: ByteArray,
+                    sourceScopeRevision: Long,
+                    initCommitVersion: Long
                 ) {
                     initCallbacks.add(Triple(cacheKey, byteRange, bytes))
                 }
@@ -788,7 +792,9 @@ class PlayerStreamTapTest {
                     cacheKey: String,
                     url: String,
                     byteRange: HlsTapByteRange?,
-                    bytes: ByteArray
+                    bytes: ByteArray,
+                    sourceScopeRevision: Long,
+                    initCommitVersion: Long
                 ) = Unit
 
                 override fun onMediaSegment(segment: HlsTappedSegment) {
@@ -1379,7 +1385,9 @@ class PlayerStreamTapTest {
                 cacheKey: String,
                 url: String,
                 byteRange: HlsTapByteRange?,
-                bytes: ByteArray
+                bytes: ByteArray,
+                sourceScopeRevision: Long,
+                initCommitVersion: Long
             ) = Unit
 
             override fun onMediaSegment(segment: HlsTappedSegment) {
@@ -1513,7 +1521,9 @@ class PlayerStreamTapTest {
                     cacheKey: String,
                     url: String,
                     byteRange: HlsTapByteRange?,
-                    bytes: ByteArray
+                    bytes: ByteArray,
+                    sourceScopeRevision: Long,
+                    initCommitVersion: Long
                 ) {
                     emittedInits.add(bytes)
                 }
@@ -2432,7 +2442,9 @@ class PlayerStreamTapTest {
                     cacheKey: String,
                     url: String,
                     byteRange: HlsTapByteRange?,
-                    bytes: ByteArray
+                    bytes: ByteArray,
+                    sourceScopeRevision: Long,
+                    initCommitVersion: Long
                 ) {
                     inits.add(bytes)
                 }
@@ -3464,7 +3476,9 @@ class PlayerStreamTapTest {
                     cacheKey: String,
                     url: String,
                     byteRange: HlsTapByteRange?,
-                    bytes: ByteArray
+                    bytes: ByteArray,
+                    sourceScopeRevision: Long,
+                    initCommitVersion: Long
                 ) {
                     emittedInits.add(url)
                 }
@@ -3673,7 +3687,9 @@ class PlayerStreamTapTest {
                     cacheKey: String,
                     url: String,
                     byteRange: HlsTapByteRange?,
-                    bytes: ByteArray
+                    bytes: ByteArray,
+                    sourceScopeRevision: Long,
+                    initCommitVersion: Long
                 ) {
                     emittedInits.add(cacheKey to bytes)
                 }
@@ -3871,7 +3887,9 @@ class PlayerStreamTapTest {
                     cacheKey: String,
                     url: String,
                     byteRange: HlsTapByteRange?,
-                    bytes: ByteArray
+                    bytes: ByteArray,
+                    sourceScopeRevision: Long,
+                    initCommitVersion: Long
                 ) {
                     receivedInits.add(cacheKey to bytes)
                 }
@@ -4675,7 +4693,9 @@ class PlayerStreamTapTest {
                     cacheKey: String,
                     url: String,
                     byteRange: HlsTapByteRange?,
-                    bytes: ByteArray
+                    bytes: ByteArray,
+                    sourceScopeRevision: Long,
+                    initCommitVersion: Long
                 ) {
                     emittedInits.add(bytes)
                 }
@@ -5104,7 +5124,9 @@ class PlayerStreamTapTest {
                     cacheKey: String,
                     url: String,
                     byteRange: HlsTapByteRange?,
-                    bytes: ByteArray
+                    bytes: ByteArray,
+                    sourceScopeRevision: Long,
+                    initCommitVersion: Long
                 ) {
                     emittedInits.add(bytes)
                 }
@@ -5254,7 +5276,9 @@ class PlayerStreamTapTest {
                     cacheKey: String,
                     url: String,
                     byteRange: HlsTapByteRange?,
-                    bytes: ByteArray
+                    bytes: ByteArray,
+                    sourceScopeRevision: Long,
+                    initCommitVersion: Long
                 ) {
                     emittedInits.add(bytes)
                 }
@@ -5691,7 +5715,9 @@ class PlayerStreamTapTest {
                     cacheKey: String,
                     url: String,
                     byteRange: HlsTapByteRange?,
-                    bytes: ByteArray
+                    bytes: ByteArray,
+                    sourceScopeRevision: Long,
+                    initCommitVersion: Long
                 ) {
                     emittedInits.add(cacheKey to bytes)
                 }
@@ -6615,7 +6641,9 @@ class PlayerStreamTapTest {
                     cacheKey: String,
                     url: String,
                     byteRange: HlsTapByteRange?,
-                    bytes: ByteArray
+                    bytes: ByteArray,
+                    sourceScopeRevision: Long,
+                    initCommitVersion: Long
                 ) {
                     emittedInits.add(cacheKey to bytes)
                 }
@@ -9375,7 +9403,9 @@ class PlayerStreamTapTest {
                     cacheKey: String,
                     url: String,
                     byteRange: HlsTapByteRange?,
-                    bytes: ByteArray
+                    bytes: ByteArray,
+                    sourceScopeRevision: Long,
+                    initCommitVersion: Long
                 ) {
                     inits1.add(url)
                 }
@@ -9415,7 +9445,9 @@ class PlayerStreamTapTest {
                     cacheKey: String,
                     url: String,
                     byteRange: HlsTapByteRange?,
-                    bytes: ByteArray
+                    bytes: ByteArray,
+                    sourceScopeRevision: Long,
+                    initCommitVersion: Long
                 ) {
                     inits2.add(url)
                 }
@@ -9696,7 +9728,7 @@ class PlayerStreamTapTest {
         val drops1 = ArrayList<String>()
         hub1.attachListener(
             object : HlsStreamTapListener by NoopHlsTapListener {
-                override fun onInitSegment(sourceGeneration: Long, cacheKey: String, url: String, byteRange: HlsTapByteRange?, bytes: ByteArray) {
+                override fun onInitSegment(sourceGeneration: Long, cacheKey: String, url: String, byteRange: HlsTapByteRange?, bytes: ByteArray, sourceScopeRevision: Long, initCommitVersion: Long) {
                     inits1.add(url)
                 }
                 override fun onMediaSegment(segment: HlsTappedSegment) {
@@ -9730,7 +9762,7 @@ class PlayerStreamTapTest {
         val drops2 = ArrayList<String>()
         hub2.attachListener(
             object : HlsStreamTapListener by NoopHlsTapListener {
-                override fun onInitSegment(sourceGeneration: Long, cacheKey: String, url: String, byteRange: HlsTapByteRange?, bytes: ByteArray) {
+                override fun onInitSegment(sourceGeneration: Long, cacheKey: String, url: String, byteRange: HlsTapByteRange?, bytes: ByteArray, sourceScopeRevision: Long, initCommitVersion: Long) {
                     inits2.add(url)
                 }
                 override fun onMediaSegmentDropped(sourceGeneration: Long, reason: String, sourceScopeRevision: Long) {
@@ -10170,7 +10202,7 @@ class PlayerStreamTapTest {
         val drops1 = ArrayList<String>()
         hub1.attachListener(
             object : HlsStreamTapListener by NoopHlsTapListener {
-                override fun onInitSegment(sourceGeneration: Long, cacheKey: String, url: String, byteRange: HlsTapByteRange?, bytes: ByteArray) {
+                override fun onInitSegment(sourceGeneration: Long, cacheKey: String, url: String, byteRange: HlsTapByteRange?, bytes: ByteArray, sourceScopeRevision: Long, initCommitVersion: Long) {
                     inits1.add(url)
                 }
                 override fun onMediaSegment(segment: HlsTappedSegment) {
@@ -10202,7 +10234,7 @@ class PlayerStreamTapTest {
         val drops2 = ArrayList<String>()
         hub2.attachListener(
             object : HlsStreamTapListener by NoopHlsTapListener {
-                override fun onInitSegment(sourceGeneration: Long, cacheKey: String, url: String, byteRange: HlsTapByteRange?, bytes: ByteArray) {
+                override fun onInitSegment(sourceGeneration: Long, cacheKey: String, url: String, byteRange: HlsTapByteRange?, bytes: ByteArray, sourceScopeRevision: Long, initCommitVersion: Long) {
                     inits2.add(url)
                 }
                 override fun onMediaSegmentDropped(sourceGeneration: Long, reason: String, sourceScopeRevision: Long) {
@@ -10258,7 +10290,7 @@ class PlayerStreamTapTest {
         val drops4 = ArrayList<String>()
         hub4.attachListener(
             object : HlsStreamTapListener by NoopHlsTapListener {
-                override fun onInitSegment(sourceGeneration: Long, cacheKey: String, url: String, byteRange: HlsTapByteRange?, bytes: ByteArray) {
+                override fun onInitSegment(sourceGeneration: Long, cacheKey: String, url: String, byteRange: HlsTapByteRange?, bytes: ByteArray, sourceScopeRevision: Long, initCommitVersion: Long) {
                     inits4.add(bytes)
                 }
                 override fun onMediaSegment(segment: HlsTappedSegment) {
@@ -10408,7 +10440,7 @@ class PlayerStreamTapTest {
             val drops = ArrayList<String>()
             hub.attachListener(
                 object : HlsStreamTapListener by NoopHlsTapListener {
-                    override fun onInitSegment(sourceGeneration: Long, cacheKey: String, url: String, byteRange: HlsTapByteRange?, bytes: ByteArray) {
+                    override fun onInitSegment(sourceGeneration: Long, cacheKey: String, url: String, byteRange: HlsTapByteRange?, bytes: ByteArray, sourceScopeRevision: Long, initCommitVersion: Long) {
                         inits.add(url)
                     }
                     override fun onMediaSegment(segment: HlsTappedSegment) {
@@ -10460,7 +10492,7 @@ class PlayerStreamTapTest {
             val drops = ArrayList<String>()
             hub.attachListener(
                 object : HlsStreamTapListener by NoopHlsTapListener {
-                    override fun onInitSegment(sourceGeneration: Long, cacheKey: String, url: String, byteRange: HlsTapByteRange?, bytes: ByteArray) {
+                    override fun onInitSegment(sourceGeneration: Long, cacheKey: String, url: String, byteRange: HlsTapByteRange?, bytes: ByteArray, sourceScopeRevision: Long, initCommitVersion: Long) {
                         inits.add(url)
                     }
                     override fun onMediaSegment(segment: HlsTappedSegment) {
@@ -10507,7 +10539,7 @@ class PlayerStreamTapTest {
             val drops = ArrayList<String>()
             hub.attachListener(
                 object : HlsStreamTapListener by NoopHlsTapListener {
-                    override fun onInitSegment(sourceGeneration: Long, cacheKey: String, url: String, byteRange: HlsTapByteRange?, bytes: ByteArray) {
+                    override fun onInitSegment(sourceGeneration: Long, cacheKey: String, url: String, byteRange: HlsTapByteRange?, bytes: ByteArray, sourceScopeRevision: Long, initCommitVersion: Long) {
                         inits.add(url)
                     }
                     override fun onMediaSegment(segment: HlsTappedSegment) {
@@ -10706,7 +10738,9 @@ class PlayerStreamTapTest {
                         cacheKey: String,
                         url: String,
                         byteRange: HlsTapByteRange?,
-                        bytes: ByteArray
+                        bytes: ByteArray,
+                        sourceScopeRevision: Long,
+                        initCommitVersion: Long
                     ) {
                         inits.add(url to String(bytes))
                     }
@@ -10819,7 +10853,9 @@ class PlayerStreamTapTest {
                         cacheKey: String,
                         url: String,
                         byteRange: HlsTapByteRange?,
-                        bytes: ByteArray
+                        bytes: ByteArray,
+                        sourceScopeRevision: Long,
+                        initCommitVersion: Long
                     ) {
                         inits.add(String(bytes))
                     }
@@ -11001,7 +11037,9 @@ class PlayerStreamTapTest {
                         cacheKey: String,
                         url: String,
                         byteRange: HlsTapByteRange?,
-                        bytes: ByteArray
+                        bytes: ByteArray,
+                        sourceScopeRevision: Long,
+                        initCommitVersion: Long
                     ) {
                         inits.add(String(bytes))
                     }
@@ -11136,7 +11174,9 @@ class PlayerStreamTapTest {
                         cacheKey: String,
                         url: String,
                         byteRange: HlsTapByteRange?,
-                        bytes: ByteArray
+                        bytes: ByteArray,
+                        sourceScopeRevision: Long,
+                        initCommitVersion: Long
                     ) {
                         inits.add(String(bytes))
                     }
@@ -11249,7 +11289,9 @@ class PlayerStreamTapTest {
                         cacheKey: String,
                         url: String,
                         byteRange: HlsTapByteRange?,
-                        bytes: ByteArray
+                        bytes: ByteArray,
+                        sourceScopeRevision: Long,
+                        initCommitVersion: Long
                     ) {
                         inits.add(String(bytes))
                     }
@@ -11340,7 +11382,9 @@ class PlayerStreamTapTest {
                         cacheKey: String,
                         url: String,
                         byteRange: HlsTapByteRange?,
-                        bytes: ByteArray
+                        bytes: ByteArray,
+                        sourceScopeRevision: Long,
+                        initCommitVersion: Long
                     ) {
                         inits.add(String(bytes))
                     }
@@ -11429,7 +11473,9 @@ class PlayerStreamTapTest {
                         cacheKey: String,
                         url: String,
                         byteRange: HlsTapByteRange?,
-                        bytes: ByteArray
+                        bytes: ByteArray,
+                        sourceScopeRevision: Long,
+                        initCommitVersion: Long
                     ) {
                         inits.add(String(bytes))
                     }
@@ -11600,7 +11646,9 @@ class PlayerStreamTapTest {
                         cacheKey: String,
                         url: String,
                         byteRange: HlsTapByteRange?,
-                        bytes: ByteArray
+                        bytes: ByteArray,
+                        sourceScopeRevision: Long,
+                        initCommitVersion: Long
                     ) {
                         inits.add(url to String(bytes))
                     }
@@ -11692,7 +11740,9 @@ class PlayerStreamTapTest {
                         cacheKey: String,
                         url: String,
                         byteRange: HlsTapByteRange?,
-                        bytes: ByteArray
+                        bytes: ByteArray,
+                        sourceScopeRevision: Long,
+                        initCommitVersion: Long
                     ) {
                         inits.add(String(bytes))
                     }
@@ -11782,7 +11832,9 @@ class PlayerStreamTapTest {
                         cacheKey: String,
                         url: String,
                         byteRange: HlsTapByteRange?,
-                        bytes: ByteArray
+                        bytes: ByteArray,
+                        sourceScopeRevision: Long,
+                        initCommitVersion: Long
                     ) {
                         inits.add(String(bytes))
                     }
@@ -11856,6 +11908,619 @@ class PlayerStreamTapTest {
         }
     }
 
+    @Test
+    fun `Round25 Finding1_2_6 P1-1 monotonic initCommitVersion blocks out-of-order init callbacks in hub, queue, and tracker`() {
+        val baseUrl = "https://cdn-r25-p11.example.com/live"
+        val playlistUrl = "$baseUrl/index.m3u8"
+        val initUrl = "$baseUrl/init.mp4"
+        val playlist1 = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:40
+            #EXT-X-MAP:URI="init.mp4"
+            #EXTINF:2.0,
+            seg40.m4s
+        """.trimIndent()
+        val playlist2 = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:41
+            #EXT-X-MAP:URI="init.mp4"
+            #EXTINF:2.0,
+            seg41.m4s
+        """.trimIndent()
+
+        // Subcase 1: Old init commits inside Hub lock, pauses on a latch right before Hub callback
+        // dispatch -> playlist refreshes & FRESH_INIT commits and dispatches -> release old latch
+        // -> Hub bootstrap retains FRESH_INIT and listener NEVER receives stale OLD_INIT!
+        run {
+            val hub = HlsStreamTapHub()
+            var activePlaylist = playlist1
+            var initPayload = "OLD_INIT|"
+            val oldPausedBeforeDispatch = CountDownLatch(1)
+            val releaseOldDispatch = CountDownLatch(1)
+            hub.beforeInitCallbackDispatchForTest = { _, commitVersion ->
+                if (commitVersion == 1L) {
+                    oldPausedBeforeDispatch.countDown()
+                    assertTrue(releaseOldDispatch.await(5, TimeUnit.SECONDS))
+                }
+            }
+            val factory = DataSource.Factory {
+                object : DataSource, ResolvedUrlProvider {
+                    private var resUrl: String = ""
+                    private var data: ByteArray = ByteArray(0)
+                    private var pos: Int = 0
+                    override val resolvedUrl: String get() = resUrl
+                    override fun addTransferListener(transferListener: TransferListener) = Unit
+                    override fun getUri(): Uri? = null
+                    override fun open(dataSpec: DataSpec): Long {
+                        val reqUrl = TeeingHlsDataSource.extractDataSpecUrl(dataSpec)
+                        resUrl = reqUrl
+                        pos = 0
+                        data = when (reqUrl) {
+                            playlistUrl -> activePlaylist.toByteArray()
+                            initUrl -> initPayload.toByteArray()
+                            else -> throw IOException("404: $reqUrl")
+                        }
+                        return data.size.toLong()
+                    }
+                    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                        val rem = data.size - pos
+                        if (rem <= 0) return C.RESULT_END_OF_INPUT
+                        val n = minOf(length, rem)
+                        System.arraycopy(data, pos, buffer, offset, n)
+                        pos += n
+                        return n
+                    }
+                    override fun close() {
+                        data = ByteArray(0)
+                        pos = 0
+                    }
+                }
+            }
+            val tee = TeeingHlsDataSource.Factory(factory, hub, sourceGeneration = 1L)
+            val receivedInits = Collections.synchronizedList(ArrayList<Pair<Long, String>>())
+            hub.attachListener(
+                object : HlsStreamTapListener by NoopHlsTapListener {
+                    override fun onInitSegment(
+                        sourceGeneration: Long,
+                        cacheKey: String,
+                        url: String,
+                        byteRange: HlsTapByteRange?,
+                        bytes: ByteArray,
+                        sourceScopeRevision: Long,
+                        initCommitVersion: Long
+                    ) {
+                        receivedInits.add(initCommitVersion to String(bytes))
+                    }
+                },
+                fallbackSourceGeneration = 1L
+            )
+
+            readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+            val oldThread = Thread {
+                readFully(tee.createDataSource(), buildTestDataSpec(initUrl))
+            }
+            oldThread.start()
+            assertTrue("Old init MUST pause right before Hub dispatch", oldPausedBeforeDispatch.await(3, TimeUnit.SECONDS))
+
+            activePlaylist = playlist2
+            initPayload = "FRESH_INIT|"
+            readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+            readFully(tee.createDataSource(), buildTestDataSpec(initUrl))
+
+            val bootBeforeRelease = hub.snapshotBootstrap(1L)
+            assertEquals("FRESH_INIT|", String(bootBeforeRelease.initMapBytes!!))
+            assertTrue("Expected commitVersion >= 2", bootBeforeRelease.initMapCommitVersion >= 2L)
+
+            releaseOldDispatch.countDown()
+            oldThread.join(3_000L)
+            assertFalse(oldThread.isAlive)
+
+            assertEquals("FRESH_INIT|", String(hub.snapshotBootstrap(1L).initMapBytes!!))
+            assertEquals(
+                "Stale OLD_INIT paused before dispatch MUST NOT be delivered after FRESH_INIT",
+                listOf(bootBeforeRelease.initMapCommitVersion to "FRESH_INIT|"),
+                receivedInits
+            )
+        }
+
+        // Subcase 2: HlsTapEventQueue AND HlsSegmentTracker independently enforce monotonic
+        // initCommitVersion even if out-of-order callbacks arrive after Hub already invoked listener.
+        run {
+            val queue = io.github.kasuganobot.stream.recorder.HlsTapEventQueue()
+            queue.onInitSegment(1L, "scope1#1::$initUrl", initUrl, null, "FRESH_INIT|".toByteArray(), 1L, 2L)
+            queue.onInitSegment(1L, "scope1#1::$initUrl", initUrl, null, "OLD_INIT|".toByteArray(), 1L, 1L)
+            val first = queue.channel.tryReceive().getOrNull() as? io.github.kasuganobot.stream.recorder.HlsTapEvent.InitSegment
+            val second = queue.channel.tryReceive().getOrNull()
+            assertNotNull(first)
+            assertEquals("FRESH_INIT|", String(first!!.bytes))
+            assertEquals(2L, first.initCommitVersion)
+            assertNull("Stale lower initCommitVersion MUST be dropped by HlsTapEventQueue", second)
+
+            val tracker = io.github.kasuganobot.stream.recorder.HlsSegmentTracker()
+            assertTrue(tracker.cacheInitMap("scope1#1::$initUrl", "FRESH_INIT|".toByteArray(), initCommitVersion = 5L))
+            assertFalse(
+                "HlsSegmentTracker MUST reject lower initCommitVersion overwrite",
+                tracker.cacheInitMap("scope1#1::$initUrl", "OLD_INIT|".toByteArray(), initCommitVersion = 4L)
+            )
+            assertFalse(
+                "HlsSegmentTracker MUST reject equal initCommitVersion overwrite",
+                tracker.cacheInitMap("scope1#1::$initUrl", "DUP_OLD_INIT|".toByteArray(), initCommitVersion = 5L)
+            )
+            assertEquals("FRESH_INIT|", String(tracker.getCachedInitMap("scope1#1::$initUrl")!!))
+            assertTrue(
+                "HlsSegmentTracker MUST accept strictly higher initCommitVersion",
+                tracker.cacheInitMap("scope1#1::$initUrl", "NEWER_INIT|".toByteArray(), initCommitVersion = 6L)
+            )
+            assertEquals("NEWER_INIT|", String(tracker.getCachedInitMap("scope1#1::$initUrl")!!))
+            // Standalone unversioned (0L) caching of a missing key MUST still succeed!
+            assertTrue(tracker.cacheInitMap("standalone::init2.mp4", "STANDALONE_INIT|".toByteArray()))
+            assertEquals("STANDALONE_INIT|", String(tracker.getCachedInitMap("standalone::init2.mp4")!!))
+        }
+    }
+
+    @Test
+    fun `Round25 Finding1_2_6 P2-2 init cache ordering ranks actual openStartPlaylistSeq and captureOpenOrder rather than registeredAtPlaylistSeq`() {
+        val baseUrl = "https://cdn-r25-p22.example.com/live"
+        val playlistUrl = "$baseUrl/index.m3u8"
+        val initKUrl = "$baseUrl/init_k.mp4"
+        val initLUrl = "$baseUrl/init_l.mp4"
+        val playlist1K = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:10
+            #EXT-X-MAP:URI="init_k.mp4"
+            #EXTINF:2.0,
+            seg10.m4s
+        """.trimIndent()
+        val playlist2L = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:11
+            #EXT-X-MAP:URI="init_l.mp4"
+            #EXTINF:2.0,
+            seg11.m4s
+        """.trimIndent()
+
+        // Subcase 1 (Exact Codex P2-2 repro):
+        // Playlist seq 1 registers K (registeredAtPlaylistSeq = 1) and opens slow R_slow on K.
+        // Playlist seq 2 (same scope) switches to L while K remains registered at seq 1.
+        // Fresh R_fresh opens K at seq 2 and finishes FIRST; R_slow finishes SECOND.
+        // Hub MUST retain FRESH_K and NEVER overwrite cache or emit SLOW_OLD_K!
+        run {
+            val hub = HlsStreamTapHub()
+            var activePlaylist = playlist1K
+            var kPayload = "SLOW_OLD_K"
+            val factory = DataSource.Factory {
+                object : DataSource, ResolvedUrlProvider {
+                    private var resUrl: String = ""
+                    private var data: ByteArray = ByteArray(0)
+                    private var pos: Int = 0
+                    override val resolvedUrl: String get() = resUrl
+                    override fun addTransferListener(transferListener: TransferListener) = Unit
+                    override fun getUri(): Uri? = null
+                    override fun open(dataSpec: DataSpec): Long {
+                        val reqUrl = TeeingHlsDataSource.extractDataSpecUrl(dataSpec)
+                        resUrl = reqUrl
+                        pos = 0
+                        data = when (reqUrl) {
+                            playlistUrl -> activePlaylist.toByteArray()
+                            initKUrl -> kPayload.toByteArray()
+                            initLUrl -> "INIT_L".toByteArray()
+                            else -> throw IOException("404: $reqUrl")
+                        }
+                        return data.size.toLong()
+                    }
+                    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                        val rem = data.size - pos
+                        if (rem <= 0) return C.RESULT_END_OF_INPUT
+                        val n = minOf(length, rem)
+                        System.arraycopy(data, pos, buffer, offset, n)
+                        pos += n
+                        return n
+                    }
+                    override fun close() {
+                        data = ByteArray(0)
+                        pos = 0
+                    }
+                }
+            }
+            val tee = TeeingHlsDataSource.Factory(factory, hub, sourceGeneration = 1L)
+            val emittedInits = Collections.synchronizedList(ArrayList<Pair<String, String>>())
+            hub.attachListener(
+                object : HlsStreamTapListener by NoopHlsTapListener {
+                    override fun onInitSegment(
+                        sourceGeneration: Long,
+                        cacheKey: String,
+                        url: String,
+                        byteRange: HlsTapByteRange?,
+                        bytes: ByteArray,
+                        sourceScopeRevision: Long,
+                        initCommitVersion: Long
+                    ) {
+                        emittedInits.add(url to String(bytes))
+                    }
+                },
+                fallbackSourceGeneration = 1L
+            )
+
+            // Playlist seq 1 registers K; open slow R_slow on K (stays open!)
+            readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+            kPayload = "SLOW_OLD_K"
+            val slowDs = tee.createDataSource()
+            slowDs.open(buildTestDataSpec(initKUrl))
+
+            // Playlist seq 2 switches active init to L while K remains registered at registeredAtPlaylistSeq = 1
+            activePlaylist = playlist2L
+            readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+
+            // Fresh R_fresh opens K at seq 2 and finishes FIRST
+            kPayload = "FRESH_K"
+            readFully(tee.createDataSource(), buildTestDataSpec(initKUrl))
+            assertEquals(listOf(initKUrl to "FRESH_K"), emittedInits)
+
+            // Slow R_slow from seq 1 finishes SECOND -> MUST be rejected!
+            val buf = ByteArray(1024)
+            while (slowDs.read(buf, 0, buf.size) != C.RESULT_END_OF_INPUT) {}
+            slowDs.close()
+
+            assertEquals(
+                "Slow seq-1 request on K MUST NOT emit after seq-2 FRESH_K completed",
+                listOf(initKUrl to "FRESH_K"),
+                emittedInits
+            )
+            // Reload playlist1K to inspect bootstrap for K and prove cache still holds FRESH_K
+            activePlaylist = playlist1K
+            readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+            assertEquals("FRESH_K", String(hub.snapshotBootstrap(1L).initMapBytes!!))
+            assertEquals(0, hub.activeInFlightCaptureCount())
+        }
+
+        // Subcase 2 (Same-playlist-seq captureOpenOrder tie-breaker):
+        // R_slow opens K FIRST at seq 1; R_fresh opens K SECOND at seq 1 and finishes FIRST;
+        // R_slow finishes SECOND -> captureOpenOrder guarantees FRESH_SAME_SEQ_K wins!
+        run {
+            val hub = HlsStreamTapHub()
+            var kPayload = "SLOW_SAME_SEQ_K"
+            val factory = DataSource.Factory {
+                object : DataSource, ResolvedUrlProvider {
+                    private var resUrl: String = ""
+                    private var data: ByteArray = ByteArray(0)
+                    private var pos: Int = 0
+                    override val resolvedUrl: String get() = resUrl
+                    override fun addTransferListener(transferListener: TransferListener) = Unit
+                    override fun getUri(): Uri? = null
+                    override fun open(dataSpec: DataSpec): Long {
+                        val reqUrl = TeeingHlsDataSource.extractDataSpecUrl(dataSpec)
+                        resUrl = reqUrl
+                        pos = 0
+                        data = when (reqUrl) {
+                            playlistUrl -> playlist1K.toByteArray()
+                            initKUrl -> kPayload.toByteArray()
+                            else -> throw IOException("404: $reqUrl")
+                        }
+                        return data.size.toLong()
+                    }
+                    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                        val rem = data.size - pos
+                        if (rem <= 0) return C.RESULT_END_OF_INPUT
+                        val n = minOf(length, rem)
+                        System.arraycopy(data, pos, buffer, offset, n)
+                        pos += n
+                        return n
+                    }
+                    override fun close() {
+                        data = ByteArray(0)
+                        pos = 0
+                    }
+                }
+            }
+            val tee = TeeingHlsDataSource.Factory(factory, hub, sourceGeneration = 1L)
+            val emittedInits = Collections.synchronizedList(ArrayList<String>())
+            hub.attachListener(
+                object : HlsStreamTapListener by NoopHlsTapListener {
+                    override fun onInitSegment(
+                        sourceGeneration: Long,
+                        cacheKey: String,
+                        url: String,
+                        byteRange: HlsTapByteRange?,
+                        bytes: ByteArray,
+                        sourceScopeRevision: Long,
+                        initCommitVersion: Long
+                    ) {
+                        emittedInits.add(String(bytes))
+                    }
+                },
+                fallbackSourceGeneration = 1L
+            )
+
+            readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+            kPayload = "SLOW_SAME_SEQ_K"
+            val slowDs = tee.createDataSource()
+            slowDs.open(buildTestDataSpec(initKUrl))
+
+            kPayload = "FRESH_SAME_SEQ_K"
+            readFully(tee.createDataSource(), buildTestDataSpec(initKUrl))
+            assertEquals("FRESH_SAME_SEQ_K", String(hub.snapshotBootstrap(1L).initMapBytes!!))
+            assertEquals(listOf("FRESH_SAME_SEQ_K"), emittedInits)
+
+            val buf = ByteArray(1024)
+            while (slowDs.read(buf, 0, buf.size) != C.RESULT_END_OF_INPUT) {}
+            slowDs.close()
+
+            assertEquals("FRESH_SAME_SEQ_K", String(hub.snapshotBootstrap(1L).initMapBytes!!))
+            assertEquals(
+                "Earlier captureOpenOrder within same playlist seq MUST NOT overwrite newer init",
+                listOf("FRESH_SAME_SEQ_K"),
+                emittedInits
+            )
+            assertEquals(0, hub.activeInFlightCaptureCount())
+        }
+    }
+
+    @Test
+    fun `Round25 Finding1_2_6 P2-3 unrelated conflict history eviction never blocks freshly opened delayed redirect while still blocking stale aliases`() {
+        val baseUrl = "https://cdn-r25-p23.example.com/live"
+        val playlistUrl = "$baseUrl/index.m3u8"
+        val validInitK = "$baseUrl/init_k.mp4"
+        val staleAlias = "$baseUrl/alias_stale.mp4"
+        val freshAlias = "$baseUrl/alias_fresh.mp4"
+
+        val playlist1RegisterK = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:1
+            #EXT-X-MAP:URI="init_k.mp4"
+            #EXTINF:2.0,
+            seg_clean_1.m4s
+        """.trimIndent()
+
+        fun buildOtherPrimaryConflictPlaylist(idx: Int): String = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:${10 + idx}
+            #EXT-X-MAP:URI="other_conflict_$idx.mp4"
+            #EXTINF:2.0,
+            other_conflict_$idx.mp4
+        """.trimIndent()
+
+        // Subcase 1 (Exact Codex P2-3 repro + negative stale-alias control on Primary path):
+        run {
+            val hub = HlsStreamTapHub()
+            var activePlaylist = playlist1RegisterK
+            val staleAliasEnteredOpen = CountDownLatch(1)
+            val releaseStaleAliasOpen = CountDownLatch(1)
+            val factory = DataSource.Factory {
+                object : DataSource, ResolvedUrlProvider {
+                    private var resUrl: String = ""
+                    private var data: ByteArray = ByteArray(0)
+                    private var pos: Int = 0
+                    override val resolvedUrl: String get() = resUrl
+                    override fun addTransferListener(transferListener: TransferListener) = Unit
+                    override fun getUri(): Uri? = null
+                    override fun open(dataSpec: DataSpec): Long {
+                        val reqUrl = TeeingHlsDataSource.extractDataSpecUrl(dataSpec)
+                        resUrl = reqUrl
+                        pos = 0
+                        data = when (reqUrl) {
+                            playlistUrl -> activePlaylist.toByteArray()
+                            freshAlias -> {
+                                resUrl = validInitK
+                                "VALID_K_INIT".toByteArray()
+                            }
+                            staleAlias -> {
+                                staleAliasEnteredOpen.countDown()
+                                assertTrue(releaseStaleAliasOpen.await(5, TimeUnit.SECONDS))
+                                resUrl = validInitK
+                                "STALE_ALIAS_K_INIT".toByteArray()
+                            }
+                            else -> throw IOException("404: $reqUrl")
+                        }
+                        return data.size.toLong()
+                    }
+                    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                        val rem = data.size - pos
+                        if (rem <= 0) return C.RESULT_END_OF_INPUT
+                        val n = minOf(length, rem)
+                        System.arraycopy(data, pos, buffer, offset, n)
+                        pos += n
+                        return n
+                    }
+                    override fun close() {
+                        data = ByteArray(0)
+                        pos = 0
+                    }
+                }
+            }
+            val tee = TeeingHlsDataSource.Factory(factory, hub, sourceGeneration = 1L)
+            val inits = Collections.synchronizedList(ArrayList<String>())
+            val drops = Collections.synchronizedList(ArrayList<String>())
+            hub.attachListener(
+                object : HlsStreamTapListener by NoopHlsTapListener {
+                    override fun onInitSegment(
+                        sourceGeneration: Long,
+                        cacheKey: String,
+                        url: String,
+                        byteRange: HlsTapByteRange?,
+                        bytes: ByteArray,
+                        sourceScopeRevision: Long,
+                        initCommitVersion: Long
+                    ) {
+                        inits.add(String(bytes))
+                    }
+                    override fun onMediaSegmentDropped(sourceGeneration: Long, reason: String, sourceScopeRevision: Long) {
+                        drops.add(reason)
+                    }
+                },
+                fallbackSourceGeneration = 1L
+            )
+
+            // Playlist seq 1 registers valid init K (registeredAtPlaylistSeq = 1)
+            readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+
+            // Open stale unregistered alias at seq 1 (BEFORE the 200 conflicts)
+            val staleThread = Thread {
+                readFully(tee.createDataSource(), buildTestDataSpec(staleAlias))
+            }
+            staleThread.start()
+            assertTrue(staleAliasEnteredOpen.await(3, TimeUnit.SECONDS))
+
+            // Seqs 2..201 produce 200 unrelated role conflicts on OTHER keys in the same scope,
+            // evicting old entries and raising maxEvictedPrimaryConflictMinValidOpenSeq!
+            for (i in 0 until 200) {
+                activePlaylist = buildOtherPrimaryConflictPlaylist(i)
+                readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+            }
+
+            // At seq 201, brand-new unregistered alias opens and redirects to K (registeredAtPlaylistSeq = 1):
+            // actualOpenStartPlaylistSeq = 201 >= maxEvictedPrimaryConflictMinValidOpenSeq -> MUST SUCCEED!
+            readFully(tee.createDataSource(), buildTestDataSpec(freshAlias))
+            assertEquals("Fresh alias opened at seq 201 redirecting to clean K MUST succeed", listOf("VALID_K_INIT"), inits)
+            assertTrue("Fresh alias MUST NOT produce any conflict drop", drops.isEmpty())
+
+            // Stale alias opened at seq 1 across 200 conflicts MUST STILL be conservatively rejected!
+            releaseStaleAliasOpen.countDown()
+            staleThread.join(3_000L)
+            assertFalse(staleThread.isAlive)
+            assertEquals(listOf("VALID_K_INIT"), inits)
+            assertEquals(listOf(HlsStreamTapHub.DEFINE_ROLE_AMBIGUITY_DROP_REASON), drops)
+            assertEquals(0, hub.activeInFlightCaptureCount())
+        }
+
+        // Subcase 2 (Symmetric Secondary RFC fallback path):
+        // Seq 1 registers valid RFC fallback init K_rfc -> 200 unrelated RFC conflicts evict
+        // lastRfcConflictPlaylistSeq -> fresh alias at seq 201 redirecting to K_rfc SUCCEEDS,
+        // while stale alias opened at seq 1 redirecting to K_rfc is STILL rejected!
+        run {
+            val rfcPlaylistUrl = "$baseUrl/rfc.m3u8?k=a+b"
+            val rfcValidInitK = "$baseUrl/init_a%20b.mp4"
+            val rfcPlaylist1RegisterK = """
+                #EXTM3U
+                #EXT-X-VERSION:8
+                #EXT-X-TARGETDURATION:2
+                #EXT-X-MEDIA-SEQUENCE:1
+                #EXT-X-DEFINE:QUERYPARAM="k"
+                #EXT-X-MAP:URI="init_${'$'}{k}.mp4"
+                #EXTINF:2.0,
+                seg_rfc_1.m4s
+            """.trimIndent().replace("${'$'}{k}", "{\$" + "k}")
+
+            fun buildOtherRfcConflictPlaylist(idx: Int): String = """
+                #EXTM3U
+                #EXT-X-VERSION:8
+                #EXT-X-TARGETDURATION:2
+                #EXT-X-MEDIA-SEQUENCE:${10 + idx}
+                #EXT-X-DEFINE:QUERYPARAM="k"
+                #EXT-X-MAP:URI="other_${idx}_${'$'}{k}.mp4"
+                #EXTINF:2.0,
+                other_${idx}_${'$'}{k}.mp4
+            """.trimIndent().replace("${'$'}{k}", "{\$" + "k}")
+
+            val hub = HlsStreamTapHub()
+            var activePlaylist = rfcPlaylist1RegisterK
+            val staleAliasEnteredOpen = CountDownLatch(1)
+            val releaseStaleAliasOpen = CountDownLatch(1)
+            val factory = DataSource.Factory {
+                object : DataSource, ResolvedUrlProvider {
+                    private var resUrl: String = ""
+                    private var data: ByteArray = ByteArray(0)
+                    private var pos: Int = 0
+                    override val resolvedUrl: String get() = resUrl
+                    override fun addTransferListener(transferListener: TransferListener) = Unit
+                    override fun getUri(): Uri? = null
+                    override fun open(dataSpec: DataSpec): Long {
+                        val reqUrl = TeeingHlsDataSource.extractDataSpecUrl(dataSpec)
+                        resUrl = reqUrl
+                        pos = 0
+                        data = when (reqUrl) {
+                            rfcPlaylistUrl -> activePlaylist.toByteArray()
+                            freshAlias -> {
+                                resUrl = rfcValidInitK
+                                "VALID_RFC_K_INIT".toByteArray()
+                            }
+                            staleAlias -> {
+                                staleAliasEnteredOpen.countDown()
+                                assertTrue(releaseStaleAliasOpen.await(5, TimeUnit.SECONDS))
+                                resUrl = rfcValidInitK
+                                "STALE_RFC_K_INIT".toByteArray()
+                            }
+                            else -> throw IOException("404: $reqUrl")
+                        }
+                        return data.size.toLong()
+                    }
+                    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                        val rem = data.size - pos
+                        if (rem <= 0) return C.RESULT_END_OF_INPUT
+                        val n = minOf(length, rem)
+                        System.arraycopy(data, pos, buffer, offset, n)
+                        pos += n
+                        return n
+                    }
+                    override fun close() {
+                        data = ByteArray(0)
+                        pos = 0
+                    }
+                }
+            }
+            val tee = TeeingHlsDataSource.Factory(factory, hub, sourceGeneration = 1L)
+            val inits = Collections.synchronizedList(ArrayList<String>())
+            val drops = Collections.synchronizedList(ArrayList<String>())
+            hub.attachListener(
+                object : HlsStreamTapListener by NoopHlsTapListener {
+                    override fun onInitSegment(
+                        sourceGeneration: Long,
+                        cacheKey: String,
+                        url: String,
+                        byteRange: HlsTapByteRange?,
+                        bytes: ByteArray,
+                        sourceScopeRevision: Long,
+                        initCommitVersion: Long
+                    ) {
+                        inits.add(String(bytes))
+                    }
+                    override fun onMediaSegmentDropped(sourceGeneration: Long, reason: String, sourceScopeRevision: Long) {
+                        drops.add(reason)
+                    }
+                },
+                fallbackSourceGeneration = 1L
+            )
+
+            readFully(tee.createDataSource(), buildTestDataSpec(rfcPlaylistUrl))
+            val staleThread = Thread {
+                readFully(tee.createDataSource(), buildTestDataSpec(staleAlias))
+            }
+            staleThread.start()
+            assertTrue(staleAliasEnteredOpen.await(3, TimeUnit.SECONDS))
+
+            for (i in 0 until 200) {
+                activePlaylist = buildOtherRfcConflictPlaylist(i)
+                readFully(tee.createDataSource(), buildTestDataSpec(rfcPlaylistUrl))
+            }
+
+            readFully(tee.createDataSource(), buildTestDataSpec(freshAlias))
+            assertEquals(
+                "Fresh alias opened at seq 201 redirecting to clean RFC fallback K MUST succeed",
+                listOf("VALID_RFC_K_INIT"),
+                inits
+            )
+            assertTrue("Fresh RFC alias MUST NOT emit drops", drops.isEmpty())
+
+            releaseStaleAliasOpen.countDown()
+            staleThread.join(3_000L)
+            assertFalse(staleThread.isAlive)
+            assertEquals(listOf("VALID_RFC_K_INIT"), inits)
+            assertEquals(listOf(HlsStreamTapHub.DEFINE_ROLE_AMBIGUITY_DROP_REASON), drops)
+            assertEquals(0, hub.activeInFlightCaptureCount())
+        }
+    }
+
     private object NoopFlvTapListener : FlvStreamTapListener {
         override fun onSourceReset(bootstrap: FlvTapBootstrap) = Unit
         override fun onFlvHeader(sourceGeneration: Long, headerBytes: ByteArray) = Unit
@@ -11883,7 +12548,9 @@ class PlayerStreamTapTest {
             cacheKey: String,
             url: String,
             byteRange: HlsTapByteRange?,
-            bytes: ByteArray
+            bytes: ByteArray,
+            sourceScopeRevision: Long,
+            initCommitVersion: Long
         ) = Unit
         override fun onMediaSegment(segment: HlsTappedSegment) = Unit
         override fun onTapDetached(reason: String) = Unit
