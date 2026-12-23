@@ -571,10 +571,12 @@ class TwitchExtractor(
                 "&sig=$encodedSig" +
                 "&token=$encodedToken"
 
-            val masterM3u8 = fetchUsherMasterPlaylist(masterUrl, login)
+            val masterResp = fetchUsherMasterPlaylist(masterUrl, login)
+            val masterM3u8 = masterResp.body
+            val effectiveMasterUrl = masterResp.effectiveUrl
 
             // Step 3: Parse & sort uncapped multi-codec HLS variants
-            val parsedMaster = TwitchHlsMasterParser.parse(masterM3u8, baseUrl = masterUrl)
+            val parsedMaster = TwitchHlsMasterParser.parse(masterM3u8, baseUrl = effectiveMasterUrl)
             val selectedVariant = parsedMaster.selectVariant(preferredQualityId)
                 ?: throw IllegalStateException("Twitch 直播间暂未返回可用视频流 ($login)")
 
@@ -583,7 +585,7 @@ class TwitchExtractor(
             } else {
                 hasExternalDemuxedAudioForSelectedVariant(
                     masterPlaylist = masterM3u8,
-                    baseUrl = masterUrl,
+                    baseUrl = effectiveMasterUrl,
                     selectedUrl = selectedVariant.url
                 )
             }
@@ -725,9 +727,9 @@ class TwitchExtractor(
         cursorCacheKeySlug: String?,
         result: StreamPageFetchResult
     ): StreamPageOutcome {
-        if (page >= MAX_SUPPORTED_PAGINATION_PAGE) {
-            return StreamPageOutcome(rooms = result.rooms, hasMore = false)
-        }
+        // Step 1: Validate current page BEFORE applying the MAX_SUPPORTED_PAGINATION_PAGE ceiling
+        // so transient empty/corrupted responses on the final supported page (Page 257) remain
+        // retryable instead of advancing the reducer to a terminal empty end state.
         if (!result.supersededByNewerRequest &&
             result.rooms.isEmpty() &&
             result.nextCursor == null &&
@@ -740,7 +742,10 @@ class TwitchExtractor(
             }
             return when (auth) {
                 AuthoritativeContinuation.HAS_NEXT_CURSOR ->
-                    StreamPageOutcome(rooms = emptyList(), hasMore = true)
+                    StreamPageOutcome(
+                        rooms = emptyList(),
+                        hasMore = page < MAX_SUPPORTED_PAGINATION_PAGE
+                    )
                 AuthoritativeContinuation.CONFIRMED_END ->
                     StreamPageOutcome(rooms = emptyList(), hasMore = false)
                 AuthoritativeContinuation.UNKNOWN -> {
@@ -752,6 +757,10 @@ class TwitchExtractor(
                     throw IOException(msg)
                 }
             }
+        }
+        // Step 2: Apply next-page ceiling ONLY to valid/accepted current page results.
+        if (page >= MAX_SUPPORTED_PAGINATION_PAGE) {
+            return StreamPageOutcome(rooms = result.rooms, hasMore = false)
         }
         val hasMore: Boolean? = if (result.committedGeneration != null) {
             when {
@@ -1416,7 +1425,12 @@ class TwitchExtractor(
         }
     }
 
-    private suspend fun fetchUsherMasterPlaylist(masterUrl: String, login: String): String {
+    private data class UsherMasterPlaylistResponse(
+        val body: String,
+        val effectiveUrl: String
+    )
+
+    private suspend fun fetchUsherMasterPlaylist(masterUrl: String, login: String): UsherMasterPlaylistResponse {
         val request = Request.Builder()
             .url(masterUrl)
             .get()
@@ -1433,7 +1447,10 @@ class TwitchExtractor(
                     if (!bodyText.trimStart().startsWith("#EXTM3U")) {
                         throw IllegalStateException("Twitch Usher 返回了无效的播放列表 ($login)")
                     }
-                    return bodyText
+                    return UsherMasterPlaylistResponse(
+                        body = bodyText,
+                        effectiveUrl = resp.request.url.toString()
+                    )
                 }
                 resp.code == 404 ->
                     throw RoomUnavailableException(
@@ -1949,17 +1966,17 @@ class TwitchExtractor(
 
         fun isAtOrPastEnd(targetPage: Int): Boolean =
             targetPage > MAX_SUPPORTED_PAGINATION_PAGE ||
-                nextCursorByTargetPage.entries.any { (page, cursor) ->
-                    page <= targetPage && cursor == END_SENTINEL
-                }
+                hasCommittedEndAtOrBefore(targetPage)
+
+        private fun hasCommittedEndAtOrBefore(targetPage: Int): Boolean =
+            nextCursorByTargetPage.entries.any { (page, cursor) ->
+                page <= targetPage && cursor == END_SENTINEL
+            }
 
         fun authoritativeContinuationAfter(
             page: Int,
             token: PageFetchToken
         ): AuthoritativeContinuation {
-            if (page >= MAX_SUPPORTED_PAGINATION_PAGE) {
-                return AuthoritativeContinuation.CONFIRMED_END
-            }
             if (instanceId != token.cacheInstanceId) {
                 return AuthoritativeContinuation.UNKNOWN
             }
@@ -1986,7 +2003,7 @@ class TwitchExtractor(
         }
 
         private fun continuationAtNextPage(nextPage: Int): AuthoritativeContinuation {
-            if (isAtOrPastEnd(nextPage)) {
+            if (hasCommittedEndAtOrBefore(nextPage)) {
                 return AuthoritativeContinuation.CONFIRMED_END
             }
             return when (lookupCursor(nextPage)) {
@@ -2132,8 +2149,10 @@ class TwitchExtractor(
 
             val previousNextValue = nextCursorByTargetPage[targetNextPage]
             val nextCursorChanged = previousNextValue != newNextValue
-            if (targetNextPage <= MAX_SUPPORTED_PAGINATION_PAGE) {
+            if (targetNextPage <= MAX_SUPPORTED_PAGINATION_PAGE || newNextValue == END_SENTINEL) {
                 nextCursorByTargetPage[targetNextPage] = newNextValue
+            } else {
+                nextCursorByTargetPage.remove(targetNextPage)
             }
             if (nextCursorChanged || membersChanged) {
                 nextCursorByTargetPage.keys.removeAll { it > targetNextPage }
@@ -2513,58 +2532,15 @@ class TwitchExtractor(
             baseUrl: String,
             selectedUrl: String
         ): Boolean {
-            val lines = masterPlaylist
-                .lineSequence()
-                .map { it.trim() }
-                .filter { it.isNotEmpty() }
-                .toList()
-            if (lines.isEmpty()) return false
-
-            val audioGroupExternalUrls = LinkedHashMap<String, MutableSet<String>>()
-            val audioGroupHasMuxed = LinkedHashMap<String, Boolean>()
-            var matchedVariantAudioGroup: String? = null
-            var matchedVariantUrl: String? = null
-            var pendingAttrs: Map<String, String>? = null
-
-            for (line in lines) {
-                when {
-                    line.startsWith("#EXT-X-MEDIA:", ignoreCase = true) -> {
-                        val mediaAttrs = HlsPlaylistParser.parseAttributeList(line.substringAfter(':'))
-                        val type = mediaAttrs["TYPE"]?.trim()
-                        val groupId = mediaAttrs["GROUP-ID"]?.trim()
-                        val rawUri = mediaAttrs["URI"]?.trim()
-                        if (type.equals("AUDIO", ignoreCase = true) && !groupId.isNullOrEmpty()) {
-                            if (!rawUri.isNullOrEmpty()) {
-                                audioGroupExternalUrls.getOrPut(groupId) { LinkedHashSet() }
-                                    .add(HlsPlaylistParser.resolveUrl(baseUrl, rawUri))
-                            } else {
-                                // RFC 8216 §4.3.4.2.1: omitting URI declares audio muxed inside variant segments.
-                                audioGroupHasMuxed[groupId] = true
-                            }
-                        }
-                    }
-                    line.startsWith("#EXT-X-STREAM-INF:", ignoreCase = true) -> {
-                        pendingAttrs = HlsPlaylistParser.parseAttributeList(line.substringAfter(':'))
-                    }
-                    !line.startsWith("#") -> {
-                        val attrs = pendingAttrs
-                        pendingAttrs = null
-                        if (attrs != null && matchedVariantUrl == null) {
-                            val resolvedVariantUrl = HlsPlaylistParser.resolveUrl(baseUrl, line)
-                            if (urlsMatchRfc3986(resolvedVariantUrl, selectedUrl)) {
-                                matchedVariantUrl = resolvedVariantUrl
-                                matchedVariantAudioGroup = attrs["AUDIO"]?.trim()?.takeIf { it.isNotEmpty() }
-                            }
-                        }
-                    }
-                }
-            }
-
-            val variantUrl = matchedVariantUrl ?: return false
-            val audioGroup = matchedVariantAudioGroup ?: return false
-            if (audioGroupHasMuxed[audioGroup] == true) return false
-            val externalUrls = audioGroupExternalUrls[audioGroup] ?: return false
-            return externalUrls.any { audioUrl -> !urlsMatchRfc3986(audioUrl, variantUrl) }
+            val parsed = HlsPlaylistParser.parse(masterPlaylist, baseUrl)
+                as? HlsPlaylistParser.HlsParsedPlaylist.Master
+                ?: return false
+            val matchedVariant = parsed.variants.firstOrNull { variant ->
+                !variant.isAudioOnly && variant.url == selectedUrl
+            } ?: parsed.variants.firstOrNull { variant ->
+                !variant.isAudioOnly && urlsMatchRfc3986(variant.url, selectedUrl)
+            } ?: return false
+            return parsed.hasRfcExternalDemuxedAudioFor(matchedVariant)
         }
 
         private fun urlsMatchRfc3986(a: String, b: String): Boolean {

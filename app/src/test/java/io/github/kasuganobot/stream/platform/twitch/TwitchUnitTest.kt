@@ -1058,6 +1058,112 @@ class TwitchUnitTest {
     }
 
     @Test
+    fun resolvePlayableStream_preservesRfc8216WhitespaceAndExtXDefineQueryParamForExternalAudio() = runBlocking {
+        // Exact Codex Round 21 #1/#7 P1-1 Repro:
+        // Master declares external-only audio group GROUP-ID="voice " and muxed group GROUP-ID="voice" (no URI),
+        // with highest-quality video variant referencing AUDIO="voice ".
+        val whitespaceExternalMasterM3u8 = """
+            #EXTM3U
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="voice",NAME="Muxed Trimmed",DEFAULT=YES,AUTOSELECT=YES
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="voice ",NAME="External Trailing Space",DEFAULT=YES,AUTOSELECT=YES,URI="voice_space_audio.m3u8"
+            #EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=1920x1080,CODECS="avc1.64002A",FRAME-RATE=60.000,AUDIO="voice ",STABLE-VARIANT-ID="1080p60",IVS-GROUPS="landscape",IVS-VARIANT-SOURCE="source"
+            /video_1080p60.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720,CODECS="avc1.4D401F,mp4a.40.2",FRAME-RATE=30.000,AUDIO="voice",STABLE-VARIANT-ID="720p30",IVS-GROUPS="landscape"
+            /video_720p30.m3u8
+        """.trimIndent()
+
+        // #EXT-X-DEFINE:QUERYPARAM="grp" with ?grp=a+: RFC 8216bis preserves literal '+' ("a+"),
+        // NOT collapsing to "a" or "a ".
+        val defineQueryParamMasterM3u8 = """
+            #EXTM3U
+            #EXT-X-DEFINE:QUERYPARAM="grp"
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Muxed Plain",DEFAULT=YES,AUTOSELECT=YES
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a ",NAME="Muxed Space",DEFAULT=YES,AUTOSELECT=YES
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a+",NAME="External Plus",DEFAULT=YES,AUTOSELECT=YES,URI="audio_plus.m3u8"
+            #EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=1920x1080,CODECS="avc1.64002A",FRAME-RATE=60.000,AUDIO="{${'$'}grp}",STABLE-VARIANT-ID="1080p60",IVS-GROUPS="landscape",IVS-VARIANT-SOURCE="source"
+            /define_video_1080p60.m3u8
+        """.trimIndent()
+
+        var activeM3u8 = whitespaceExternalMasterM3u8
+        var effectiveMasterUrlOverride: String? = null
+        val client = OkHttpClient.Builder()
+            .addInterceptor(Interceptor { chain ->
+                val req = chain.request()
+                if (req.url.host == "usher.ttvnw.net") {
+                    val effectiveReq = effectiveMasterUrlOverride?.let { target ->
+                        req.newBuilder().url(target).build()
+                    } ?: req
+                    return@Interceptor Response.Builder()
+                        .request(effectiveReq)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(activeM3u8.toResponseBody("application/vnd.apple.mpegurl".toMediaType()))
+                        .build()
+                }
+                val tokVal = """{"channel":"wstest","authorization":{"forbidden":false,"reason":""},"geoblock_reason":"","private":{"allowed_to_view":true}}"""
+                val escapedVal = tokVal.replace("\"", "\\\"")
+                jsonResponse(
+                    req,
+                    """{"data":{"streamPlaybackAccessToken":{"value":"$escapedVal","signature":"sig_ok"}}}"""
+                )
+            })
+            .build()
+
+        val extractor = TwitchExtractor(httpClient = client)
+
+        // 1) Highest-quality variant referencing AUDIO="voice " MUST be flagged external on both stream and candidate!
+        val externalStream = extractor.resolvePlayableStream("wstest").getOrThrow()
+        assertEquals("https://usher.ttvnw.net/video_1080p60.m3u8", externalStream.url)
+        assertTrue(
+            "GROUP-ID=\"voice \" must NOT be trimmed into muxed GROUP-ID=\"voice\" on PlayableStream",
+            externalStream.hasExternalDemuxedAudio
+        )
+        assertTrue(
+            "GROUP-ID=\"voice \" must NOT be trimmed into muxed GROUP-ID=\"voice\" on StreamCandidateUrl",
+            externalStream.candidateUrls.first().hasExternalDemuxedAudio
+        )
+
+        // 2) Control: Selecting the 720p variant referencing muxed AUDIO="voice" MUST remain false on both!
+        val muxedControl = extractor.resolvePlayableStream("wstest", preferredQualityId = "720p30").getOrThrow()
+        assertEquals("https://usher.ttvnw.net/video_720p30.m3u8", muxedControl.url)
+        assertFalse(
+            "Variant referencing muxed AUDIO=\"voice\" must remain false on PlayableStream",
+            muxedControl.hasExternalDemuxedAudio
+        )
+        assertFalse(
+            "Variant referencing muxed AUDIO=\"voice\" must remain false on StreamCandidateUrl",
+            muxedControl.candidateUrls.first().hasExternalDemuxedAudio
+        )
+
+        // 3) #EXT-X-DEFINE:QUERYPARAM="grp" with final Master URL carrying ?grp=a+ -> AUDIO="{$grp}" resolves to "a+" (external)
+        activeM3u8 = defineQueryParamMasterM3u8
+        effectiveMasterUrlOverride = "https://usher.ttvnw.net/api/v2/channel/hls/wstest.m3u8?grp=a+"
+        val defineExternal = extractor.resolvePlayableStream("wstest").getOrThrow()
+        assertEquals("https://usher.ttvnw.net/define_video_1080p60.m3u8", defineExternal.url)
+        assertTrue(
+            "EXT-X-DEFINE QUERYPARAM=\"grp\" with ?grp=a+ must preserve '+' and flag external audio on PlayableStream",
+            defineExternal.hasExternalDemuxedAudio
+        )
+        assertTrue(
+            "EXT-X-DEFINE QUERYPARAM=\"grp\" with ?grp=a+ must preserve '+' and flag external audio on StreamCandidateUrl",
+            defineExternal.candidateUrls.first().hasExternalDemuxedAudio
+        )
+
+        // 4) Control: Same playlist with ?grp=a resolves AUDIO="{$grp}" to muxed "a" -> false on both!
+        effectiveMasterUrlOverride = "https://usher.ttvnw.net/api/v2/channel/hls/wstest.m3u8?grp=a"
+        val defineMuxedControl = extractor.resolvePlayableStream("wstest").getOrThrow()
+        assertFalse(
+            "EXT-X-DEFINE QUERYPARAM=\"grp\" with ?grp=a must resolve to muxed group \"a\" on PlayableStream",
+            defineMuxedControl.hasExternalDemuxedAudio
+        )
+        assertFalse(
+            "EXT-X-DEFINE QUERYPARAM=\"grp\" with ?grp=a must resolve to muxed group \"a\" on StreamCandidateUrl",
+            defineMuxedControl.candidateUrls.first().hasExternalDemuxedAudio
+        )
+    }
+
+    @Test
     fun graphQlErrorsTargetingEdgesFailWithoutEndSentinel_whileUnrelatedLeafErrorsOnValidRoomsSucceed() = runBlocking {
         var mode = "edges_error"
 
@@ -8423,10 +8529,14 @@ class TwitchUnitTest {
                 assertEquals(false, p1.hasMore)
             }
 
-            // Control 4f: Max pagination page (MAX_SUPPORTED_PAGINATION_PAGE = 257) returning edges=[] + hasNextPage=true ->
-            //             returns Success([], hasMore = false) without throwing!
+            // Control 4f (Updated for Round 21 #17 P2-7):
+            // Max pagination page (MAX_SUPPORTED_PAGINATION_PAGE = 257) returning edges=[] + hasNextPage=true
+            // MUST validate the current page BEFORE applying the next-page ceiling -> returns retryable IOException
+            // without poisoning cursor C256, and subsequent valid Page 257 (either rooms or genuine hasNextPage=false)
+            // succeeds with hasMore = false!
             run {
                 val maxPage = TwitchExtractor.MAX_GENERATION_CURSOR_HISTORY + 1
+                var maxPageMode = "empty_has_next_true"
                 val client = OkHttpClient.Builder()
                     .addInterceptor(Interceptor { chain ->
                         val req = chain.request()
@@ -8441,7 +8551,18 @@ class TwitchUnitTest {
                                 pageJson(false, edgeJson("room_$pageIdx", "cur_${pageIdx + 1}"), hasNextPage = true)
                             )
                         } else {
-                            jsonResponse(req, pageJson(false, edgesBody = "", hasNextPage = true))
+                            when (maxPageMode) {
+                                "empty_has_next_true" ->
+                                    jsonResponse(req, pageJson(false, edgesBody = "", hasNextPage = true))
+                                "valid_rooms_has_next_true" ->
+                                    jsonResponse(
+                                        req,
+                                        pageJson(false, edgeJson("room_$maxPage", "cur_${maxPage + 1}"), hasNextPage = true)
+                                    )
+                                "genuine_empty_end" ->
+                                    jsonResponse(req, pageJson(false, edgesBody = "", hasNextPage = false))
+                                else -> error("Unexpected maxPageMode: $maxPageMode")
+                            }
                         }
                     })
                     .build()
@@ -8450,9 +8571,29 @@ class TwitchUnitTest {
                     val res = extractor.getPopularRoomPage(p).getOrThrow()
                     assertEquals(true, res.hasMore)
                 }
-                val lastPage = extractor.getPopularRoomPage(maxPage).getOrThrow()
-                assertTrue(lastPage.rooms.isEmpty())
-                assertEquals("Max pagination page must return hasMore=false without throwing", false, lastPage.hasMore)
+                val failedMaxPage = extractor.getPopularRoomPage(maxPage)
+                assertTrue(
+                    "Max pagination page (257) returning edges=[] + hasNextPage=true must fail retryably with IOException",
+                    failedMaxPage.exceptionOrNull() is IOException
+                )
+                assertTrue(
+                    "Failed Page 257 must preserve supportsPopularPage(257) for retry",
+                    extractor.supportsPopularPage(maxPage)
+                )
+
+                maxPageMode = "valid_rooms_has_next_true"
+                val recoveredMaxPage = extractor.getPopularRoomPage(maxPage).getOrThrow()
+                assertEquals(listOf("room_$maxPage"), recoveredMaxPage.rooms.map { it.roomId })
+                assertEquals(
+                    "Valid Page 257 with hasNextPage=true must still cap hasMore=false at ceiling",
+                    false,
+                    recoveredMaxPage.hasMore
+                )
+
+                maxPageMode = "genuine_empty_end"
+                val genuineEndMaxPage = extractor.getPopularRoomPage(maxPage).getOrThrow()
+                assertTrue(genuineEndMaxPage.rooms.isEmpty())
+                assertEquals(false, genuineEndMaxPage.hasMore)
             }
         }
 
@@ -9017,6 +9158,332 @@ class TwitchUnitTest {
                     "data.game == null with explicit pageInfo error must fail retryably with IOException",
                     erroredNullGame.exceptionOrNull() is IOException
                 )
+            }
+        }
+
+    @Test
+    fun maxSupportedPaginationPage257_validatesCurrentPageBeforeApplyingCeiling_forPopularAndCategoryWithReducer() =
+        runBlocking {
+            val maxPage = TwitchExtractor.MAX_GENERATION_CURSOR_HISTORY + 1 // 257
+            val category = LiveCategory(
+                platform = Platform.TWITCH,
+                id = "valorant",
+                parentId = "twitch_top",
+                name = "VALORANT"
+            )
+
+            fun edgeJson(login: String, cursor: String): String = """
+                {
+                  "cursor": "$cursor",
+                  "node": {
+                    "id": "id_$login",
+                    "title": "Stream $login",
+                    "type": "live",
+                    "viewersCount": 4200,
+                    "previewImageURL": "https://static-cdn.jtvnw.net/$login.jpg",
+                    "broadcaster": { "id": "b_$login", "login": "$login", "displayName": "$login", "profileImageURL": "" },
+                    "game": { "id": "516575", "slug": "valorant", "name": "VALORANT", "displayName": "VALORANT" }
+                  }
+                }
+            """.trimIndent()
+
+            fun rawPageJson(
+                isCategory: Boolean,
+                edgesBody: String,
+                pageInfoJson: String?,
+                errorsJson: String? = null
+            ): String {
+                val pageInfoPart = if (pageInfoJson != null) """"pageInfo":$pageInfoJson,""" else ""
+                val errorsPart = if (errorsJson != null) ""","errors":$errorsJson""" else ""
+                val streamsObj = """{${pageInfoPart}"edges":[$edgesBody]}"""
+                return if (isCategory) {
+                    """{"data":{"game":{"id":"516575","slug":"valorant","displayName":"VALORANT","streams":$streamsObj}}$errorsPart}"""
+                } else {
+                    """{"data":{"streams":$streamsObj}$errorsPart}"""
+                }
+            }
+
+            // 1) Exact Codex Round 21 #17 P2-7 Repro (BOTH Popular AND Category + PagedRoomFeedReducer):
+            //    Pages 1..256 succeed with cursors C1..C256.
+            //    Page 257 transiently returns edges=[] with:
+            //      - missing pageInfo
+            //      - hasNextPage=true (no cursor)
+            //      - GraphQL error targeting pageInfo.hasNextPage
+            //    MUST return Result.failure(IOException), keep Reducer at currentPage=256, hasMore=true,
+            //    appendError != null, and retry Page 257 with the EXACT SAME cursor C256 to load [p257_room]
+            //    and advance Reducer to currentPage=257, hasMore=false!
+            val failureModes = listOf(
+                "missing_page_info",
+                "has_next_true_without_cursor",
+                "errored_page_info_has_next_page"
+            )
+            for (isCategory in listOf(false, true)) {
+                for (mode in failureModes) {
+                    val p257Attempts = AtomicInteger(0)
+                    val p257ObservedCursors = CopyOnWriteArrayList<String>()
+                    val totalRequests = AtomicInteger(0)
+
+                    val client = OkHttpClient.Builder()
+                        .addInterceptor(Interceptor { chain ->
+                            totalRequests.incrementAndGet()
+                            val req = chain.request()
+                            val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                            val afterElem = vars["after"]
+                            val afterCursor =
+                                if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                            val pageIdx = if (afterCursor == null) {
+                                1
+                            } else {
+                                afterCursor.removePrefix("C").toInt() + 1
+                            }
+                            if (pageIdx < maxPage) {
+                                jsonResponse(
+                                    req,
+                                    rawPageJson(
+                                        isCategory = isCategory,
+                                        edgesBody = edgeJson("p${pageIdx}_room", "C$pageIdx"),
+                                        pageInfoJson = """{"hasNextPage":true}"""
+                                    )
+                                )
+                            } else {
+                                assertEquals(maxPage, pageIdx)
+                                p257ObservedCursors.add(afterCursor ?: "NULL")
+                                val attempt = p257Attempts.incrementAndGet()
+                                if (attempt <= 2) {
+                                    // First two attempts (get*RoomPage(257) and legacy get*Rooms(257)) fail transiently
+                                    val pageInfoHasNextPath = if (isCategory) {
+                                        """["game","streams","pageInfo","hasNextPage"]"""
+                                    } else {
+                                        """["streams","pageInfo","hasNextPage"]"""
+                                    }
+                                    val body = when (mode) {
+                                        "missing_page_info" -> rawPageJson(
+                                            isCategory = isCategory,
+                                            edgesBody = "",
+                                            pageInfoJson = null
+                                        )
+                                        "has_next_true_without_cursor" -> rawPageJson(
+                                            isCategory = isCategory,
+                                            edgesBody = "",
+                                            pageInfoJson = """{"hasNextPage":true}"""
+                                        )
+                                        "errored_page_info_has_next_page" -> rawPageJson(
+                                            isCategory = isCategory,
+                                            edgesBody = "",
+                                            pageInfoJson = """{"hasNextPage":false}""",
+                                            errorsJson = """[{"message":"pageInfo failed","path":$pageInfoHasNextPath}]"""
+                                        )
+                                        else -> error("Unknown mode: $mode")
+                                    }
+                                    jsonResponse(req, body)
+                                } else {
+                                    jsonResponse(
+                                        req,
+                                        rawPageJson(
+                                            isCategory = isCategory,
+                                            edgesBody = edgeJson("p257_room", "C257"),
+                                            pageInfoJson = """{"hasNextPage":true}"""
+                                        )
+                                    )
+                                }
+                            }
+                        })
+                        .build()
+
+                    val extractor = TwitchExtractor(httpClient = client)
+                    suspend fun fetchPage(page: Int) =
+                        if (isCategory) extractor.getCategoryRoomPage(category, page)
+                        else extractor.getPopularRoomPage(page)
+
+                    suspend fun fetchRooms(page: Int) =
+                        if (isCategory) extractor.getCategoryRooms(category, page)
+                        else extractor.getPopularRooms(page)
+
+                    // Walk Pages 1..256 through PagedRoomFeedReducer
+                    val r1 = PagedRoomFeedReducer.startRefresh(PagedRoomFeedState())!!
+                    val p1Res = fetchPage(1)
+                    assertEquals(true, p1Res.getOrThrow().hasMore)
+                    var feedState = PagedRoomFeedReducer.completeRefreshPage(r1.state, r1.token, p1Res)
+                    for (p in 2 until maxPage) {
+                        val ap = PagedRoomFeedReducer.startAppend(feedState, page = feedState.nextAppendPage)!!
+                        assertEquals(p, ap.page)
+                        val res = fetchPage(p)
+                        assertEquals(true, res.getOrThrow().hasMore)
+                        feedState = PagedRoomFeedReducer.completeAppendPage(
+                            ap.state,
+                            ap.generation,
+                            ap.token,
+                            ap.page,
+                            res
+                        )
+                    }
+                    assertEquals(maxPage - 1, feedState.currentPage)
+                    assertTrue(feedState.hasMore)
+
+                    // Attempt 1 on Page 257: transient empty/broken response -> retryable IOException!
+                    val a257Fail = PagedRoomFeedReducer.startAppend(feedState, page = feedState.nextAppendPage)!!
+                    assertEquals(maxPage, a257Fail.page)
+                    val p257FailRes = fetchPage(maxPage)
+                    assertTrue(
+                        "Page 257 ($mode, isCategory=$isCategory) must return Result.failure(IOException)",
+                        p257FailRes.exceptionOrNull() is IOException
+                    )
+                    val p257LegacyFailRes = fetchRooms(maxPage)
+                    assertTrue(
+                        "Legacy get*Rooms(257) ($mode, isCategory=$isCategory) must also return Result.failure(IOException)",
+                        p257LegacyFailRes.exceptionOrNull() is IOException
+                    )
+                    if (!isCategory) {
+                        assertTrue("supportsPopularPage(257) must remain true after failure ($mode)", extractor.supportsPopularPage(maxPage))
+                        assertFalse("supportsPopularPage(258) must remain false ($mode)", extractor.supportsPopularPage(maxPage + 1))
+                    }
+
+                    feedState = PagedRoomFeedReducer.completeAppendPage(
+                        a257Fail.state,
+                        a257Fail.generation,
+                        a257Fail.token,
+                        a257Fail.page,
+                        p257FailRes
+                    )
+                    assertEquals("Reducer must stay on Page 256 after Page 257 failure ($mode)", 256, feedState.currentPage)
+                    assertTrue("Reducer must keep hasMore=true for retry ($mode)", feedState.hasMore)
+                    assertNotNull("Reducer must expose appendError for retry ($mode)", feedState.appendError)
+                    assertFalse("Auto-load pauses while appendError is shown ($mode)", feedState.canAutoLoadMore)
+
+                    // Retry Page 257 uses the EXACT SAME cursor C256 and recovers [p257_room] with hasMore = false!
+                    val a257Retry = PagedRoomFeedReducer.startAppend(feedState, page = feedState.nextAppendPage)!!
+                    assertEquals(maxPage, a257Retry.page)
+                    val p257OkRes = fetchPage(maxPage)
+                    assertEquals(listOf("p257_room"), p257OkRes.getOrThrow().rooms.map { it.roomId })
+                    assertEquals(
+                        "Valid Page 257 with hasNextPage=true must cap hasMore=false at MAX_SUPPORTED_PAGINATION_PAGE",
+                        false,
+                        p257OkRes.getOrThrow().hasMore
+                    )
+                    feedState = PagedRoomFeedReducer.completeAppendPage(
+                        a257Retry.state,
+                        a257Retry.generation,
+                        a257Retry.token,
+                        a257Retry.page,
+                        p257OkRes
+                    )
+                    assertEquals("Reducer must advance to Page 257 after retry succeeds ($mode)", 257, feedState.currentPage)
+                    assertFalse("Reducer must close pagination at Page 257 ceiling ($mode)", feedState.hasMore)
+                    assertNull(feedState.appendError)
+                    assertEquals("p257_room", feedState.rooms.last().roomId)
+                    assertEquals(
+                        "All 3 Page 257 requests (fail, legacy fail, retry) must reuse exact cursor C256",
+                        listOf("C256", "C256", "C256"),
+                        p257ObservedCursors.toList()
+                    )
+
+                    // Page 258 terminates immediately with 0 network requests
+                    val requestsBefore258 = totalRequests.get()
+                    val p258Res = fetchPage(maxPage + 1).getOrThrow()
+                    assertTrue(p258Res.rooms.isEmpty())
+                    assertEquals(false, p258Res.hasMore)
+                    assertEquals("Page 258 must issue 0 network requests", requestsBefore258, totalRequests.get())
+                }
+            }
+
+            // 2) Controls on Page 257 (Popular AND Category):
+            //    a) Genuine edges=[] + boolean hasNextPage=false -> returns Success([], hasMore=false) cleanly!
+            //    b) Once genuine hasNextPage=false committed real END_SENTINEL on Page 257, a subsequent broken
+            //       empty + missing pageInfo re-fetch honors authoritative CONFIRMED_END without throwing!
+            //    c) Category genuine data.game == null (no pageInfo error) on Page 257 -> Success([], hasMore=false)!
+            for (isCategory in listOf(false, true)) {
+                var p257ControlMode = "genuine_empty_end"
+                val client = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val req = chain.request()
+                        val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                        val afterElem = vars["after"]
+                        val afterCursor =
+                            if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                        val pageIdx = if (afterCursor == null) 1 else afterCursor.removePrefix("C").toInt() + 1
+                        if (pageIdx < maxPage) {
+                            jsonResponse(
+                                req,
+                                rawPageJson(
+                                    isCategory = isCategory,
+                                    edgesBody = edgeJson("ctrl_${pageIdx}", "C$pageIdx"),
+                                    pageInfoJson = """{"hasNextPage":true}"""
+                                )
+                            )
+                        } else {
+                            when (p257ControlMode) {
+                                "genuine_empty_end" -> jsonResponse(
+                                    req,
+                                    rawPageJson(
+                                        isCategory = isCategory,
+                                        edgesBody = "",
+                                        pageInfoJson = """{"hasNextPage":false}"""
+                                    )
+                                )
+                                "missing_page_info_after_committed_end" -> jsonResponse(
+                                    req,
+                                    rawPageJson(
+                                        isCategory = isCategory,
+                                        edgesBody = "",
+                                        pageInfoJson = null
+                                    )
+                                )
+                                "clean_null_game" -> jsonResponse(req, """{"data":{"game":null}}""")
+                                else -> error("Unexpected p257ControlMode: $p257ControlMode")
+                            }
+                        }
+                    })
+                    .build()
+
+                val extractor = TwitchExtractor(httpClient = client)
+                suspend fun fetchPage(page: Int) =
+                    if (isCategory) extractor.getCategoryRoomPage(category, page)
+                    else extractor.getPopularRoomPage(page)
+
+                for (p in 1 until maxPage) {
+                    assertEquals(true, fetchPage(p).getOrThrow().hasMore)
+                }
+
+                val cleanEnd = fetchPage(maxPage).getOrThrow()
+                assertTrue(cleanEnd.rooms.isEmpty())
+                assertEquals(false, cleanEnd.hasMore)
+
+                p257ControlMode = "missing_page_info_after_committed_end"
+                val afterCommittedEnd = fetchPage(maxPage).getOrThrow()
+                assertTrue(afterCommittedEnd.rooms.isEmpty())
+                assertEquals(false, afterCommittedEnd.hasMore)
+
+                if (isCategory) {
+                    val freshNullGameClient = OkHttpClient.Builder()
+                        .addInterceptor(Interceptor { chain ->
+                            val req = chain.request()
+                            val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                            val afterElem = vars["after"]
+                            val afterCursor =
+                                if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                            val pageIdx = if (afterCursor == null) 1 else afterCursor.removePrefix("C").toInt() + 1
+                            if (pageIdx < maxPage) {
+                                jsonResponse(
+                                    req,
+                                    rawPageJson(
+                                        isCategory = true,
+                                        edgesBody = edgeJson("ng_${pageIdx}", "C$pageIdx"),
+                                        pageInfoJson = """{"hasNextPage":true}"""
+                                    )
+                                )
+                            } else {
+                                jsonResponse(req, """{"data":{"game":null}}""")
+                            }
+                        })
+                        .build()
+                    val ngExtractor = TwitchExtractor(httpClient = freshNullGameClient)
+                    for (p in 1 until maxPage) {
+                        assertEquals(true, ngExtractor.getCategoryRoomPage(category, p).getOrThrow().hasMore)
+                    }
+                    val ngRes = ngExtractor.getCategoryRoomPage(category, maxPage).getOrThrow()
+                    assertTrue(ngRes.rooms.isEmpty())
+                    assertEquals(false, ngRes.hasMore)
+                }
             }
         }
 
