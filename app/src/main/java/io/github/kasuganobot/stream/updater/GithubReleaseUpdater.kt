@@ -20,8 +20,10 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.io.RandomAccessFile
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.CancellationException
@@ -686,6 +688,24 @@ class GithubReleaseUpdater internal constructor(
             }
     }
 
+    internal data class ZipEntryStorageLayout(
+        val centralMethod: Int,
+        val localMethod: Int,
+        val dataOffset: Long,
+        val compressedSize: Long,
+        val uncompressedSize: Long,
+        val error: String? = null
+    )
+
+    private data class MatchedCdEntry(
+        val gpFlag: Int,
+        val cdMethod: Int,
+        val compressedSize: Long,
+        val uncompressedSize: Long,
+        val localHeaderOffset: Long,
+        val diskStart: Int
+    )
+
     companion object {
         const val DEFAULT_GITHUB_API_BASE_URL = "https://api.github.com"
         const val UPDATES_CACHE_SUBDIR = "updates"
@@ -751,6 +771,26 @@ class GithubReleaseUpdater internal constructor(
         // Matches AOSP libs/androidfw/ApkParsing.cpp ValidLibraryPathLastSlash:
         // "lib/" (4) + 2 + "/lib" (4) + 1 + ".so" (3) = 14 bytes minimum full ZIP entry path length
         private const val AOSP_MIN_NATIVE_LIB_PATH_LENGTH = 14
+
+        // ZIP binary layout constants (PKWARE APPNOTE / AOSP libziparchive / ParsingPackageUtils)
+        private const val ZIP_EOCD_SIGNATURE = 0x06054b50L
+        private const val ZIP_EOCD_MIN_SIZE = 22
+        private const val ZIP_MAX_COMMENT_SIZE = 65_535
+        private const val ZIP64_EOCD_LOCATOR_SIGNATURE = 0x07064b50L
+        private const val ZIP64_EOCD_LOCATOR_SIZE = 20
+        private const val ZIP64_EOCD_SIGNATURE = 0x06064b50L
+        private const val ZIP64_EOCD_MIN_SIZE = 56
+        private const val ZIP_CEN_SIGNATURE = 0x02014b50L
+        private const val ZIP_CEN_HEADER_SIZE = 46
+        private const val ZIP_LOC_SIGNATURE = 0x04034b50L
+        private const val ZIP_LOC_HEADER_SIZE = 30
+        private const val ZIP64_EXTRA_HEADER_ID = 0x0001
+        private const val ZIP_U16_SENTINEL = 0xFFFF
+        private const val ZIP_U32_SENTINEL = 0xFFFFFFFFL
+        private const val ZIP_GP_FLAG_ENCRYPTED = 0x0001
+        private const val ZIP_CD_READ_BUFFER_BYTES = 32 * 1024
+        private const val RESOURCES_ARSC_ENTRY_NAME = "resources.arsc"
+        private const val RESOURCES_ARSC_ALIGNMENT_BYTES = 4L
 
         private val APK_ZIP_MAGIC = byteArrayOf(0x50, 0x4B, 0x03, 0x04)
 
@@ -1123,6 +1163,12 @@ class GithubReleaseUpdater internal constructor(
 
         private fun readU32Le(data: ByteArray, offset: Int): Long =
             readI32Le(data, offset).toLong() and 0xFFFF_FFFFL
+
+        private fun readI64Le(data: ByteArray, offset: Int): Long {
+            val lo = readU32Le(data, offset)
+            val hi = readU32Le(data, offset + 4)
+            return lo or (hi shl 32)
+        }
 
         private class AxmlStringPool(
             private val data: ByteArray,
@@ -2378,8 +2424,393 @@ class GithubReleaseUpdater internal constructor(
         }
 
         /**
+         * Inspects the raw ZIP Central Directory and Local File Header storage layout of
+         * [entryName] in [file] using a bounded [RandomAccessFile] pass (supporting standard ZIP,
+         * APK Signing Block v2/v3/v3.1, and ZIP64 records).
+         *
+         * Java's `ZipFile` / `ZipEntry.extra` exposes only the Central Directory extra field,
+         * whereas `aapt2` and `zipalign` write alignment padding into the **Local File Header**
+         * extra field (leaving Central Directory extra length 0). Computing exact `dataOffset`
+         * matching AOSP `libziparchive` requires reading the Local File Header directly:
+         * `localHeaderOffset + 30 + localNameLen + localExtraLen`.
+         *
+         * Returns `null` when [entryName] is not present in a valid Central Directory; otherwise
+         * returns the entry's [ZipEntryStorageLayout] (when duplicate entries share [entryName],
+         * prioritizes any malformed, compressed, or unaligned match so invalid duplicates cannot
+         * hide behind a valid sibling).
+         */
+        internal fun inspectZipEntryStorageLayout(
+            file: File,
+            entryName: String
+        ): ZipEntryStorageLayout? {
+            fun malformed(reason: String): ZipEntryStorageLayout = ZipEntryStorageLayout(
+                centralMethod = -1,
+                localMethod = -1,
+                dataOffset = -1L,
+                compressedSize = -1L,
+                uncompressedSize = -1L,
+                error = reason
+            )
+
+            val targetNameBytes = entryName.toByteArray(Charsets.UTF_8)
+            return try {
+                RandomAccessFile(file, "r").use { raf ->
+                    val fileLength = raf.length()
+                    if (fileLength < ZIP_EOCD_MIN_SIZE.toLong()) {
+                        return malformed("ZIP 文件长度不足（$fileLength 字节）")
+                    }
+
+                    val maxSearchLen = minOf(
+                        fileLength,
+                        (ZIP_EOCD_MIN_SIZE + ZIP_MAX_COMMENT_SIZE).toLong()
+                    ).toInt()
+                    val tailStart = fileLength - maxSearchLen.toLong()
+                    val tail = ByteArray(maxSearchLen)
+                    raf.seek(tailStart)
+                    raf.readFully(tail)
+
+                    var eocdIndex = -1
+                    for (i in (maxSearchLen - ZIP_EOCD_MIN_SIZE) downTo 0) {
+                        if (readU32Le(tail, i) == ZIP_EOCD_SIGNATURE) {
+                            val commentLen = readU16Le(tail, i + 20)
+                            if (i + ZIP_EOCD_MIN_SIZE + commentLen == maxSearchLen) {
+                                eocdIndex = i
+                                break
+                            }
+                        }
+                    }
+                    if (eocdIndex < 0) {
+                        return malformed("未找到有效的 ZIP EOCD 记录")
+                    }
+
+                    val eocdOffset = tailStart + eocdIndex.toLong()
+                    val diskNum = readU16Le(tail, eocdIndex + 4)
+                    val cdStartDisk = readU16Le(tail, eocdIndex + 6)
+                    val diskEntries = readU16Le(tail, eocdIndex + 8)
+                    val totalEntries = readU16Le(tail, eocdIndex + 10)
+                    var cdSize = readU32Le(tail, eocdIndex + 12)
+                    var cdOffset = readU32Le(tail, eocdIndex + 16)
+
+                    val needsZip64Eocd = diskNum == ZIP_U16_SENTINEL ||
+                        cdStartDisk == ZIP_U16_SENTINEL ||
+                        diskEntries == ZIP_U16_SENTINEL ||
+                        totalEntries == ZIP_U16_SENTINEL ||
+                        cdSize == ZIP_U32_SENTINEL ||
+                        cdOffset == ZIP_U32_SENTINEL
+
+                    var effectiveDiskNum = diskNum.toLong()
+                    var effectiveCdStartDisk = cdStartDisk.toLong()
+                    var resolvedCdSize = cdSize != ZIP_U32_SENTINEL
+                    var resolvedCdOffset = cdOffset != ZIP_U32_SENTINEL
+
+                    if (needsZip64Eocd && eocdOffset >= ZIP64_EOCD_LOCATOR_SIZE.toLong()) {
+                        val locatorOffset = eocdOffset - ZIP64_EOCD_LOCATOR_SIZE.toLong()
+                        val locator = ByteArray(ZIP64_EOCD_LOCATOR_SIZE)
+                        raf.seek(locatorOffset)
+                        raf.readFully(locator)
+                        if (readU32Le(locator, 0) == ZIP64_EOCD_LOCATOR_SIGNATURE) {
+                            val zip64EocdDisk = readU32Le(locator, 4)
+                            val zip64EocdOffset = readI64Le(locator, 8)
+                            val zip64TotalDisks = readU32Le(locator, 16)
+                            if (zip64EocdDisk != 0L || (zip64TotalDisks != 0L && zip64TotalDisks != 1L)) {
+                                return malformed("不支持多分卷 ZIP64 归档")
+                            }
+                            if (zip64EocdOffset < 0L ||
+                                zip64EocdOffset > locatorOffset - ZIP64_EOCD_MIN_SIZE.toLong()
+                            ) {
+                                return malformed("ZIP64 EOCD 偏移越界（offset=$zip64EocdOffset）")
+                            }
+                            val zip64Eocd = ByteArray(ZIP64_EOCD_MIN_SIZE)
+                            raf.seek(zip64EocdOffset)
+                            raf.readFully(zip64Eocd)
+                            if (readU32Le(zip64Eocd, 0) != ZIP64_EOCD_SIGNATURE) {
+                                return malformed("ZIP64 EOCD 签名无效")
+                            }
+                            val zip64RecordSize = readI64Le(zip64Eocd, 4)
+                            if (zip64RecordSize < 44L ||
+                                zip64RecordSize > locatorOffset - zip64EocdOffset - 12L
+                            ) {
+                                return malformed("ZIP64 EOCD 长度越界（size=$zip64RecordSize）")
+                            }
+                            if (diskNum == ZIP_U16_SENTINEL) {
+                                effectiveDiskNum = readU32Le(zip64Eocd, 16)
+                            }
+                            if (cdStartDisk == ZIP_U16_SENTINEL) {
+                                effectiveCdStartDisk = readU32Le(zip64Eocd, 20)
+                            }
+                            if (cdSize == ZIP_U32_SENTINEL) {
+                                cdSize = readI64Le(zip64Eocd, 40)
+                                resolvedCdSize = true
+                            }
+                            if (cdOffset == ZIP_U32_SENTINEL) {
+                                cdOffset = readI64Le(zip64Eocd, 48)
+                                resolvedCdOffset = true
+                            }
+                        }
+                    }
+
+                    if (!resolvedCdSize || !resolvedCdOffset) {
+                        return malformed("缺少有效的 ZIP64 EOCD 记录")
+                    }
+                    if (effectiveDiskNum != 0L || effectiveCdStartDisk != 0L) {
+                        return malformed("不支持多分卷 ZIP 归档")
+                    }
+                    if (cdOffset < 0L || cdSize < 0L || cdOffset > eocdOffset || cdSize > eocdOffset - cdOffset) {
+                        return malformed("ZIP 中央目录偏移或长度越界（offset=$cdOffset, size=$cdSize）")
+                    }
+
+                    val cdEnd = cdOffset + cdSize
+                    var cdPos = cdOffset
+                    val cdBuf = ByteArray(ZIP_CD_READ_BUFFER_BYTES)
+                    var bufPos = 0
+                    var bufLen = 0
+                    raf.seek(cdOffset)
+
+                    fun remainingBytes(): Long = (bufLen - bufPos).toLong() + (cdEnd - cdPos)
+
+                    fun readExact(dest: ByteArray, length: Int): Boolean {
+                        var written = 0
+                        while (written < length) {
+                            if (bufPos >= bufLen) {
+                                val rem = cdEnd - cdPos
+                                if (rem <= 0L) return false
+                                val toRead = minOf(rem, cdBuf.size.toLong()).toInt()
+                                raf.readFully(cdBuf, 0, toRead)
+                                cdPos += toRead.toLong()
+                                bufPos = 0
+                                bufLen = toRead
+                            }
+                            val copy = minOf(bufLen - bufPos, length - written)
+                            System.arraycopy(cdBuf, bufPos, dest, written, copy)
+                            bufPos += copy
+                            written += copy
+                        }
+                        return true
+                    }
+
+                    fun skipExact(count: Long): Boolean {
+                        var left = count
+                        while (left > 0L) {
+                            val avail = (bufLen - bufPos).toLong()
+                            if (avail > 0L) {
+                                val take = minOf(avail, left).toInt()
+                                bufPos += take
+                                left -= take.toLong()
+                            } else {
+                                val rem = cdEnd - cdPos
+                                if (left > rem) return false
+                                cdPos += left
+                                raf.seek(cdPos)
+                                left = 0L
+                            }
+                        }
+                        return true
+                    }
+
+                    val cdHeader = ByteArray(ZIP_CEN_HEADER_SIZE)
+                    val nameBuf = ByteArray(targetNameBytes.size)
+                    val matchedEntries = ArrayList<MatchedCdEntry>(2)
+
+                    while (remainingBytes() > 0L) {
+                        if (!readExact(cdHeader, ZIP_CEN_HEADER_SIZE)) {
+                            return malformed("ZIP 中央目录记录截断")
+                        }
+                        if (readU32Le(cdHeader, 0) != ZIP_CEN_SIGNATURE) {
+                            return malformed("ZIP 中央目录记录签名无效")
+                        }
+                        val gpFlag = readU16Le(cdHeader, 8)
+                        val cdMethod = readU16Le(cdHeader, 10)
+                        var compressedSize = readU32Le(cdHeader, 20)
+                        var uncompressedSize = readU32Le(cdHeader, 24)
+                        val nameLen = readU16Le(cdHeader, 28)
+                        val cdExtraLen = readU16Le(cdHeader, 30)
+                        val commentLen = readU16Le(cdHeader, 32)
+                        var diskStart = readU16Le(cdHeader, 34)
+                        var localHeaderOffset = readU32Le(cdHeader, 42)
+
+                        val varLenTotal = nameLen.toLong() + cdExtraLen.toLong() + commentLen.toLong()
+                        if (remainingBytes() < varLenTotal) {
+                            return malformed("ZIP 中央目录变长字段越界")
+                        }
+
+                        if (nameLen != targetNameBytes.size) {
+                            if (!skipExact(varLenTotal)) {
+                                return malformed("跳过 ZIP 中央目录条目失败")
+                            }
+                            continue
+                        }
+
+                        if (!readExact(nameBuf, nameLen)) {
+                            return malformed("读取 ZIP 条目名称失败")
+                        }
+                        if (!nameBuf.contentEquals(targetNameBytes)) {
+                            if (!skipExact(cdExtraLen.toLong() + commentLen.toLong())) {
+                                return malformed("跳过 ZIP 条目扩展区失败")
+                            }
+                            continue
+                        }
+
+                        var needsUncomp = uncompressedSize == ZIP_U32_SENTINEL
+                        var needsComp = compressedSize == ZIP_U32_SENTINEL
+                        var needsOffset = localHeaderOffset == ZIP_U32_SENTINEL
+                        var needsDisk = diskStart == ZIP_U16_SENTINEL
+
+                        if (needsUncomp || needsComp || needsOffset || needsDisk) {
+                            if (cdExtraLen > 0) {
+                                val cdExtra = ByteArray(cdExtraLen)
+                                if (!readExact(cdExtra, cdExtraLen)) {
+                                    return malformed("读取 ZIP64 中央目录扩展区失败")
+                                }
+                                var extraPos = 0
+                                while (extraPos + 4 <= cdExtraLen) {
+                                    val headerId = readU16Le(cdExtra, extraPos)
+                                    val dataSize = readU16Le(cdExtra, extraPos + 2)
+                                    val dataStart = extraPos + 4
+                                    val dataEnd = dataStart + dataSize
+                                    if (dataEnd > cdExtraLen) break
+                                    if (headerId == ZIP64_EXTRA_HEADER_ID) {
+                                        var fieldPos = dataStart
+                                        if (needsUncomp) {
+                                            if (fieldPos + 8 > dataEnd) {
+                                                return malformed("ZIP64 扩展区缺少未压缩大小")
+                                            }
+                                            uncompressedSize = readI64Le(cdExtra, fieldPos)
+                                            fieldPos += 8
+                                            needsUncomp = false
+                                        }
+                                        if (needsComp) {
+                                            if (fieldPos + 8 > dataEnd) {
+                                                return malformed("ZIP64 扩展区缺少压缩大小")
+                                            }
+                                            compressedSize = readI64Le(cdExtra, fieldPos)
+                                            fieldPos += 8
+                                            needsComp = false
+                                        }
+                                        if (needsOffset) {
+                                            if (fieldPos + 8 > dataEnd) {
+                                                return malformed("ZIP64 扩展区缺少本地文件头偏移")
+                                            }
+                                            localHeaderOffset = readI64Le(cdExtra, fieldPos)
+                                            fieldPos += 8
+                                            needsOffset = false
+                                        }
+                                        if (needsDisk) {
+                                            if (fieldPos + 4 > dataEnd) {
+                                                return malformed("ZIP64 扩展区缺少分卷编号")
+                                            }
+                                            val resolvedDisk = readU32Le(cdExtra, fieldPos)
+                                            diskStart = if (resolvedDisk == 0L) 0 else -1
+                                            needsDisk = false
+                                        }
+                                        break
+                                    }
+                                    extraPos = dataEnd
+                                }
+                            }
+                            if (needsUncomp || needsComp || needsOffset || needsDisk) {
+                                return malformed("ZIP64 哨兵字段未在中央目录扩展区中完整解析")
+                            }
+                        } else if (cdExtraLen > 0) {
+                            if (!skipExact(cdExtraLen.toLong())) {
+                                return malformed("跳过 ZIP 中央目录扩展区失败")
+                            }
+                        }
+
+                        if (commentLen > 0 && !skipExact(commentLen.toLong())) {
+                            return malformed("跳过 ZIP 条目注释失败")
+                        }
+
+                        matchedEntries.add(
+                            MatchedCdEntry(
+                                gpFlag = gpFlag,
+                                cdMethod = cdMethod,
+                                compressedSize = compressedSize,
+                                uncompressedSize = uncompressedSize,
+                                localHeaderOffset = localHeaderOffset,
+                                diskStart = diskStart
+                            )
+                        )
+                    }
+
+                    if (matchedEntries.isEmpty()) {
+                        return null
+                    }
+
+                    val lfh = ByteArray(ZIP_LOC_HEADER_SIZE)
+                    var selectedLayout: ZipEntryStorageLayout? = null
+                    var selectedSeverity = -1
+
+                    for (match in matchedEntries) {
+                        val layout = when {
+                            match.diskStart != 0 -> malformed("条目位于非首分卷（disk=${match.diskStart}）")
+                            (match.gpFlag and ZIP_GP_FLAG_ENCRYPTED) != 0 -> malformed("条目已加密，无法直接内存映射")
+                            match.compressedSize < 0L || match.uncompressedSize < 0L ->
+                                malformed("条目大小无效（compressed=${match.compressedSize}, uncompressed=${match.uncompressedSize}）")
+                            match.localHeaderOffset < 0L ||
+                                match.localHeaderOffset > cdOffset - ZIP_LOC_HEADER_SIZE.toLong() ->
+                                malformed("本地文件头偏移越界（offset=${match.localHeaderOffset}）")
+                            else -> {
+                                raf.seek(match.localHeaderOffset)
+                                raf.readFully(lfh)
+                                if (readU32Le(lfh, 0) != ZIP_LOC_SIGNATURE) {
+                                    malformed("本地文件头签名无效（offset=${match.localHeaderOffset}）")
+                                } else {
+                                    val lfhGpFlag = readU16Le(lfh, 6)
+                                    val localMethod = readU16Le(lfh, 8)
+                                    val localNameLen = readU16Le(lfh, 26)
+                                    val localExtraLen = readU16Le(lfh, 28)
+                                    val dataOffset = match.localHeaderOffset +
+                                        ZIP_LOC_HEADER_SIZE.toLong() +
+                                        localNameLen.toLong() +
+                                        localExtraLen.toLong()
+                                    when {
+                                        (lfhGpFlag and ZIP_GP_FLAG_ENCRYPTED) != 0 ->
+                                            malformed("本地文件头标记条目已加密，无法直接内存映射")
+                                        dataOffset < 0L || dataOffset > cdOffset ||
+                                            match.compressedSize > cdOffset - dataOffset ->
+                                            malformed("条目数据区越界（dataOffset=$dataOffset, compressedSize=${match.compressedSize}）")
+                                        match.cdMethod == ZipEntry.STORED &&
+                                            localMethod == ZipEntry.STORED &&
+                                            match.compressedSize != match.uncompressedSize ->
+                                            malformed("STORED 条目大小不一致（compressed=${match.compressedSize}, uncompressed=${match.uncompressedSize}）")
+                                        else -> ZipEntryStorageLayout(
+                                            centralMethod = match.cdMethod,
+                                            localMethod = localMethod,
+                                            dataOffset = dataOffset,
+                                            compressedSize = match.compressedSize,
+                                            uncompressedSize = match.uncompressedSize,
+                                            error = null
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        val severity = when {
+                            layout.error != null -> 3
+                            layout.centralMethod != ZipEntry.STORED || layout.localMethod != ZipEntry.STORED -> 2
+                            layout.dataOffset % RESOURCES_ARSC_ALIGNMENT_BYTES != 0L -> 1
+                            else -> 0
+                        }
+                        if (severity > selectedSeverity) {
+                            selectedSeverity = severity
+                            selectedLayout = layout
+                            if (severity == 3) break
+                        }
+                    }
+
+                    selectedLayout
+                }
+            } catch (e: Exception) {
+                malformed(e.message ?: e.javaClass.simpleName)
+            }
+        }
+
+        /**
          * Validates that a downloaded APK is a readable ZIP archive containing a valid standalone
-         * binary `AndroidManifest.xml` (rejecting configuration/feature/split APKs) and, when native
+         * binary `AndroidManifest.xml` (rejecting configuration/feature/split APKs), satisfies
+         * Android 11+ (`deviceSdkInt >= 30`) `resources.arsc` uncompressed (`STORED`) and 4-byte
+         * Local File Header data-offset alignment rules when targeting API 30+, and, when native
          * payloads matching AOSP `ApkParsing.cpp` (`ValidLibraryPathLastSlash`, honoring
          * `android:debuggable="true"` for non-`.so` debug tools such as `wrap.sh`/`gdbserver` and
          * keeping raw `<abi>` directory names verbatim) are present, at least one packaged ABI
@@ -2521,6 +2952,32 @@ class GithubReleaseUpdater internal constructor(
                             if (actualExtVer < minExtVer) {
                                 return "下载文件校验失败：安装包要求 SDK 扩展版本（sdk=$extSdk, minExtension=$minExtVer），当前设备扩展版本为 $actualExtVer，无法安装"
                             }
+                        }
+                    }
+
+                    // Match AOSP ParsingPackageUtils.java (DeferredError.RESOURCES_ARSC_COMPRESSED,
+                    // Android 11+ / API 30+): APKs targeting R+ (effectiveTargetSdkVersion >= 30 or
+                    // preview codename target) MUST store resources.arsc uncompressed (STORED,
+                    // method 0) AND with its Local File Header data start offset aligned on a
+                    // 4-byte boundary, otherwise PackageManager rejects installation with
+                    // INSTALL_PARSE_FAILED_RESOURCES_ARSC_COMPRESSED.
+                    if (deviceSdkInt >= Build.VERSION_CODES.R &&
+                        (manifestInspection.targetSdkCodename != null ||
+                            manifestInspection.effectiveTargetSdkVersion >= Build.VERSION_CODES.R) &&
+                        zip.getEntry(RESOURCES_ARSC_ENTRY_NAME) != null
+                    ) {
+                        val arscLayout = inspectZipEntryStorageLayout(file, RESOURCES_ARSC_ENTRY_NAME)
+                            ?: return "下载文件校验失败：无法校验安装包 resources.arsc 的存储布局，无法安装"
+                        if (arscLayout.error != null) {
+                            return "下载文件校验失败：安装包 resources.arsc 压缩包结构异常（${arscLayout.error}），无法安装"
+                        }
+                        if (arscLayout.centralMethod != ZipEntry.STORED ||
+                            arscLayout.localMethod != ZipEntry.STORED
+                        ) {
+                            return "下载文件校验失败：安装包目标系统为 Android 11+（API 30+），但 resources.arsc 被压缩存储，系统安装器将拒绝安装"
+                        }
+                        if (arscLayout.dataOffset % RESOURCES_ARSC_ALIGNMENT_BYTES != 0L) {
+                            return "下载文件校验失败：安装包目标系统为 Android 11+（API 30+），但 resources.arsc 数据偏移（${arscLayout.dataOffset}）未按 4 字节对齐，系统安装器将拒绝安装"
                         }
                     }
 
