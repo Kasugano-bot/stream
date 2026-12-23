@@ -1345,11 +1345,20 @@ class GithubReleaseUpdater internal constructor(
         /**
          * Matches AOSP `ResTable_config::isBetterThan(currentBest, &installerSettings)` for two
          * candidates that already satisfied [matchesInstallerResTableConfig].
+         *
+         * Uses [platformSdkInt] to select the platform's exact `ResourceTypes.cpp` density rule:
+         * - Android 11–12L (API 30–32, `platformSdkInt in 1..32`): weighted 2x downscale-vs-upscale
+         *   formula (`((2 * l) - requestedDensity) * h > requestedDensity * requestedDensity`).
+         * - Android 13+ (API 33+, or unspecified `platformSdkInt <= 0`): always-prefer-scaling-down
+         *   formula (`h == requestedDensity` / `l >= requestedDensity` / `else`).
+         *
+         * Uses [resourcesSdkInt] (`Build.VERSION.RESOURCES_SDK_INT`) for `-vN` SDK ranking.
          */
         private fun isBetterArscCandidate(
             candidate: ResolvedArscEntry,
             currentBest: ResolvedArscEntry?,
-            resourcesSdkInt: Int
+            resourcesSdkInt: Int,
+            platformSdkInt: Int
         ): Boolean {
             if (currentBest == null) return true
 
@@ -1382,10 +1391,22 @@ class GithubReleaseUpdater internal constructor(
                     imBigger = false
                 }
 
-                return when {
-                    h == requestedDensity -> imBigger
-                    l >= requestedDensity -> !imBigger
-                    else -> imBigger
+                return if (platformSdkInt in 1 until Build.VERSION_CODES.TIRAMISU) {
+                    // Android 11-12L (API 30-32) AOSP ResourceTypes.cpp weighted rule:
+                    // saying that scaling down is 2x better than up when l < requestedDensity < h.
+                    when {
+                        requestedDensity >= h -> imBigger
+                        l >= requestedDensity -> !imBigger
+                        ((2 * l) - requestedDensity) * h > requestedDensity * requestedDensity -> !imBigger
+                        else -> imBigger
+                    }
+                } else {
+                    // Android 13+ (API 33+) AOSP ResourceTypes.cpp: always prefer scaling down.
+                    when {
+                        h == requestedDensity -> imBigger
+                        l >= requestedDensity -> !imBigger
+                        else -> imBigger
+                    }
                 }
             }
 
@@ -1406,14 +1427,16 @@ class GithubReleaseUpdater internal constructor(
          * (`0x01`), standard `ResTable_entry` + `Res_value`, and compact 8-byte `FLAG_COMPACT`
          * (`0x0008`) entries. Filters strictly against the installer's empty `ResTable_config`
          * with `sdkVersion = resourcesSdkInt` (`Build.VERSION.RESOURCES_SDK_INT`), ranks matched
-         * candidates via AOSP density & SDK rules, follows chained `@integer` aliases up to
+         * candidates via AOSP density (selected by [platformSdkInt]) & SDK (selected by
+         * [resourcesSdkInt]) rules, follows chained `@integer` aliases up to
          * [MAX_RESOURCE_REF_DEPTH] with cycle detection, and returns `null` when no matching
          * configuration defines an integer entry.
          */
         internal fun resolveApkIntegerResource(
             arscBytes: ByteArray,
             resId: Int,
-            resourcesSdkInt: Int = 0
+            resourcesSdkInt: Int = 0,
+            platformSdkInt: Int = resourcesSdkInt
         ): Int? {
             if (resId == 0) return null
             if (arscBytes.size < 12 || arscBytes.size > MAX_RESOURCES_ARSC_BYTES) {
@@ -1580,7 +1603,13 @@ class GithubReleaseUpdater internal constructor(
                                                                 configDensity = configDensity,
                                                                 configSdkVersion = configSdkVersion
                                                             )
-                                                            if (isBetterArscCandidate(candidate, bestCandidate, resourcesSdkInt)) {
+                                                            if (isBetterArscCandidate(
+                                                                    candidate = candidate,
+                                                                    currentBest = bestCandidate,
+                                                                    resourcesSdkInt = resourcesSdkInt,
+                                                                    platformSdkInt = platformSdkInt
+                                                                )
+                                                            ) {
                                                                 bestCandidate = candidate
                                                             }
                                                         }
@@ -2409,7 +2438,12 @@ class GithubReleaseUpdater internal constructor(
                                 }
                                 val bytes = cachedArscBytes
                                 if (bytes != null) {
-                                    resolveApkIntegerResource(bytes, resId, effectiveResourcesSdkInt)
+                                    resolveApkIntegerResource(
+                                        arscBytes = bytes,
+                                        resId = resId,
+                                        resourcesSdkInt = effectiveResourcesSdkInt,
+                                        platformSdkInt = deviceSdkInt
+                                    )
                                 } else if (((resId ushr 24) and 0xFF) == 0x01) {
                                     resolveSystemIntegerResource(resId)
                                 } else {

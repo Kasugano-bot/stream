@@ -8103,4 +8103,758 @@ class GithubReleaseUpdaterTest {
             }
         }
     }
+
+    @Test
+    fun `validateApkArchive and downloadUpdate match Android 11-12L vs Android 13+ AOSP density selection rules`() = runBlocking {
+        // Exact Codex Round 24 Finding #18 P2-9 verification against real host SDK 37 aapt2:
+        // - Android 11 (API 30), 12 (API 31), 12L (API 32) ResourceTypes.cpp weighted rule:
+        //   when l < requestedDensity(160) < h, prefers scaling down 2x over scaling up:
+        //   if (((2 * l) - 160) * h > 160 * 160) pick l else pick h.
+        // - Android 13+ (API 33+) ResourceTypes.cpp always-prefer-scaling-down rule:
+        //   if (h == 160) pick h else if (l >= 160) pick l else pick h.
+        // - platformSdkInt controls which AOSP density formula runs, separately from
+        //   resourcesSdkInt (Build.VERSION.RESOURCES_SDK_INT) which controls -vN matching/ranking.
+
+        // 0. Pure synthetic ARSC unit checks for platformSdkInt <= 0 default & explicit separation
+        fun buildSyntheticTwoDensityArsc(
+            densityA: Int,
+            valueA: Int,
+            densityB: Int,
+            valueB: Int,
+            sdkVersionA: Int = 0,
+            sdkVersionB: Int = 0
+        ): ByteArray {
+            fun putU16(buf: ByteArrayOutputStream, v: Int) {
+                buf.write(v and 0xFF); buf.write((v ushr 8) and 0xFF)
+            }
+            fun putU32(buf: ByteArrayOutputStream, v: Int) {
+                buf.write(v and 0xFF); buf.write((v ushr 8) and 0xFF)
+                buf.write((v ushr 16) and 0xFF); buf.write((v ushr 24) and 0xFF)
+            }
+            fun makeTypeChunk(density: Int, sdkVersion: Int, intValue: Int): ByteArray {
+                val cfg = ByteArray(64)
+                cfg[0] = 64
+                cfg[14] = (density and 0xFF).toByte()
+                cfg[15] = ((density ushr 8) and 0xFF).toByte()
+                cfg[24] = (sdkVersion and 0xFF).toByte()
+                cfg[25] = ((sdkVersion ushr 8) and 0xFF).toByte()
+                val typeHeaderSize = 20 + cfg.size
+                val entriesStart = typeHeaderSize + 4
+                val typeSize = entriesStart + 16
+                return ByteArrayOutputStream().apply {
+                    putU16(this, 0x0201); putU16(this, typeHeaderSize); putU32(this, typeSize)
+                    write(1); write(0); putU16(this, 0)
+                    putU32(this, 1)
+                    putU32(this, entriesStart)
+                    write(cfg)
+                    putU32(this, 0)
+                    putU16(this, 8); putU16(this, 0); putU32(this, 0)
+                    putU16(this, 8); write(0); write(0x10); putU32(this, intValue)
+                }.toByteArray()
+            }
+            val typeA = makeTypeChunk(densityA, sdkVersionA, valueA)
+            val typeB = makeTypeChunk(densityB, sdkVersionB, valueB)
+            val pkgChunk = ByteArrayOutputStream().apply {
+                putU16(this, 0x0200); putU16(this, 12); putU32(this, 12 + typeA.size + typeB.size)
+                putU32(this, 0x7f)
+                write(typeA)
+                write(typeB)
+            }.toByteArray()
+            return ByteArrayOutputStream().apply {
+                putU16(this, 0x0002); putU16(this, 12); putU32(this, 12 + pkgChunk.size)
+                putU32(this, 1)
+                write(pkgChunk)
+            }.toByteArray()
+        }
+
+        val synth150vs200 = buildSyntheticTwoDensityArsc(150, 2, 200, 1)
+        val synth200vs150 = buildSyntheticTwoDensityArsc(200, 1, 150, 2)
+        // Default unspecified platformSdkInt=0 -> Android 13+ rule (picks 200dpi=1)
+        assertEquals(1, GithubReleaseUpdater.resolveApkIntegerResource(synth150vs200, 0x7f010000, resourcesSdkInt = 0))
+        assertEquals(1, GithubReleaseUpdater.resolveApkIntegerResource(synth200vs150, 0x7f010000, resourcesSdkInt = 0))
+        // Explicit platformSdkInt=30..32 -> Android 11-12L weighted rule (picks 150dpi=2 regardless of chunk order)
+        for (api in 30..32) {
+            assertEquals(2, GithubReleaseUpdater.resolveApkIntegerResource(synth150vs200, 0x7f010000, resourcesSdkInt = api))
+            assertEquals(2, GithubReleaseUpdater.resolveApkIntegerResource(synth200vs150, 0x7f010000, resourcesSdkInt = api))
+            assertEquals(2, GithubReleaseUpdater.resolveApkIntegerResource(synth150vs200, 0x7f010000, resourcesSdkInt = 0, platformSdkInt = api))
+        }
+        // Explicit platformSdkInt=33..35 -> Android 13+ rule (picks 200dpi=1 regardless of chunk order)
+        for (api in 33..35) {
+            assertEquals(1, GithubReleaseUpdater.resolveApkIntegerResource(synth150vs200, 0x7f010000, resourcesSdkInt = api))
+            assertEquals(1, GithubReleaseUpdater.resolveApkIntegerResource(synth200vs150, 0x7f010000, resourcesSdkInt = api))
+        }
+        // Explicit separation: resourcesSdkInt=33 with platformSdkInt=32 vs resourcesSdkInt=30 with platformSdkInt=33
+        assertEquals(2, GithubReleaseUpdater.resolveApkIntegerResource(synth150vs200, 0x7f010000, resourcesSdkInt = 33, platformSdkInt = 32))
+        assertEquals(1, GithubReleaseUpdater.resolveApkIntegerResource(synth150vs200, 0x7f010000, resourcesSdkInt = 30, platformSdkInt = 33))
+
+        // Real host SDK 37 aapt2 verification
+        val aapt2Tools = findHostAapt2AndAndroidJar()
+        assertNotNull("Expected host Android SDK aapt2 and android.jar for real SDK 37 verification", aapt2Tools)
+        val (aapt2, androidJar) = aapt2Tools!!
+        val aaptDir = tempFolder.newFolder("codex_r24_18_p2_9_${System.nanoTime()}")
+
+        fun compileApkWithResources(
+            name: String,
+            manifestXml: String,
+            resFiles: Map<String, String>,
+            extraLinkFlags: List<String> = listOf("--no-resource-removal"),
+            nativeAbis: List<String> = listOf("arm64-v8a")
+        ): ByteArray {
+            val caseDir = File(aaptDir, name).apply { mkdirs() }
+            val resDir = File(caseDir, "res").apply { mkdirs() }
+            for ((relPath, content) in resFiles) {
+                val target = File(resDir, relPath)
+                target.parentFile?.mkdirs()
+                target.writeText(content)
+            }
+            val compiledResZip = File(caseDir, "compiled_res.zip")
+            val compileProc = ProcessBuilder(
+                aapt2.absolutePath,
+                "compile",
+                "--dir", resDir.absolutePath,
+                "-o", compiledResZip.absolutePath
+            ).redirectErrorStream(true).start()
+            val compileOut = compileProc.inputStream.bufferedReader(Charsets.UTF_8).readText()
+            assertTrue("aapt2 compile timed out ($name):\n$compileOut", compileProc.waitFor(30, TimeUnit.SECONDS))
+            assertEquals("aapt2 compile failed ($name):\n$compileOut", 0, compileProc.exitValue())
+
+            val manifestFile = File(caseDir, "AndroidManifest.xml").apply { writeText(manifestXml) }
+            val linkedApk = File(caseDir, "$name.apk")
+            val linkCmd = mutableListOf(
+                aapt2.absolutePath,
+                "link",
+                "-I", androidJar.absolutePath,
+                "--manifest", manifestFile.absolutePath,
+                "-o", linkedApk.absolutePath,
+                compiledResZip.absolutePath
+            )
+            linkCmd.addAll(extraLinkFlags)
+            val linkProc = ProcessBuilder(linkCmd).redirectErrorStream(true).start()
+            val linkOut = linkProc.inputStream.bufferedReader(Charsets.UTF_8).readText()
+            assertTrue("aapt2 link timed out ($name):\n$linkOut", linkProc.waitFor(30, TimeUnit.SECONDS))
+            assertEquals("aapt2 link failed ($name):\n$linkOut", 0, linkProc.exitValue())
+
+            val out = ByteArrayOutputStream()
+            ZipFile(linkedApk).use { srcZip ->
+                ZipOutputStream(out).use { dstZip ->
+                    val entries = srcZip.entries()
+                    while (entries.hasMoreElements()) {
+                        val entry = entries.nextElement()
+                        if (entry.isDirectory) continue
+                        dstZip.putNextEntry(ZipEntry(entry.name))
+                        srcZip.getInputStream(entry).use { it.copyTo(dstZip) }
+                        dstZip.closeEntry()
+                    }
+                    for (abi in nativeAbis) {
+                        dstZip.putNextEntry(ZipEntry("lib/$abi/libpurestream.so"))
+                        dstZip.write(byteArrayOf(0x7F, 0x45, 0x4C, 0x46))
+                        dstZip.closeEntry()
+                    }
+                }
+            }
+            return out.toByteArray()
+        }
+
+        val extManifest = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                package="io.github.kasuganobot.stream"
+                android:versionCode="37"
+                android:versionName="3.7.0">
+                <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="35">
+                    <extension-sdk android:sdkVersion="@integer/ext_sdk" android:minExtensionVersion="@integer/ext_ver" />
+                </uses-sdk>
+                <application android:label="PureStream" />
+            </manifest>
+        """.trimIndent()
+
+        val extSdkBaseXml = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <resources>
+                <integer name="ext_sdk">30</integer>
+            </resources>
+        """.trimIndent()
+
+        fun extVerXml(v: Int): String = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <resources>
+                <integer name="ext_ver">$v</integer>
+            </resources>
+        """.trimIndent()
+
+        fun writeTempApk(prefix: String, bytes: ByteArray): File =
+            tempFolder.newFile("${prefix}_${System.nanoTime()}.apk").apply { writeBytes(bytes) }
+
+        // 1. EXACT CODEX REPRO: values-150dpi/ = 2, values-200dpi/ = 1, simulated ext(30) = 1
+        //    ((2 * 150) - 160) * 200 = 28000 > 25600 (160 * 160):
+        //    - API 30, 31, 32 (REL): selects 150dpi (2) -> REJECTED (minExtension=2)!
+        //    - API 33, 34, 35 (REL): selects 200dpi (1) -> ACCEPTED!
+        val codex150vs200Bytes = compileApkWithResources(
+            name = "codex_150dpi_2_vs_200dpi_1",
+            manifestXml = extManifest,
+            resFiles = mapOf(
+                "values/ext_sdk.xml" to extSdkBaseXml,
+                "values-150dpi/ext_ver.xml" to extVerXml(2),
+                "values-200dpi/ext_ver.xml" to extVerXml(1)
+            )
+        )
+        val codex150vs200File = writeTempApk("codex_150_2_vs_200_1", codex150vs200Bytes)
+
+        for (api in listOf(30, 31, 32)) {
+            val errExt1 = GithubReleaseUpdater.validateApkArchive(
+                codex150vs200File,
+                supportedAbis = listOf("arm64-v8a"),
+                deviceSdkInt = api,
+                deviceSdkCodename = "REL",
+                deviceExtensionVersion = { if (it == 30) 1 else 0 }
+            )
+            assertNotNull(
+                "CRITICAL P2-9 (API $api REL): Android 11-12L weighted rule MUST select 150dpi (2) over 200dpi (1) and reject ext=1",
+                errExt1
+            )
+            assertTrue("Expected minExtension=2 on API $api, got: $errExt1", errExt1!!.contains("minExtension=2"))
+
+            assertNull(
+                "API $api REL with ext=2 MUST accept 150dpi (2)",
+                GithubReleaseUpdater.validateApkArchive(
+                    codex150vs200File,
+                    supportedAbis = listOf("arm64-v8a"),
+                    deviceSdkInt = api,
+                    deviceSdkCodename = "REL",
+                    deviceExtensionVersion = { if (it == 30) 2 else 0 }
+                )
+            )
+        }
+        for (api in listOf(33, 34, 35)) {
+            assertNull(
+                "CRITICAL P2-9 (API $api REL): Android 13+ rule MUST select 200dpi (1) over 150dpi (2) and accept ext=1",
+                GithubReleaseUpdater.validateApkArchive(
+                    codex150vs200File,
+                    supportedAbis = listOf("arm64-v8a"),
+                    deviceSdkInt = api,
+                    deviceSdkCodename = "REL",
+                    deviceExtensionVersion = { if (it == 30) 1 else 0 }
+                )
+            )
+            val errExt0 = GithubReleaseUpdater.validateApkArchive(
+                codex150vs200File,
+                supportedAbis = listOf("arm64-v8a"),
+                deviceSdkInt = api,
+                deviceSdkCodename = "REL",
+                deviceExtensionVersion = { 0 }
+            )
+            assertNotNull(errExt0)
+            assertTrue("Expected minExtension=1 on API $api, got: $errExt0", errExt0!!.contains("minExtension=1"))
+        }
+
+        // Swapped values polarity: values-150dpi/ = 1, values-200dpi/ = 2 -> API 30-32 accepts ext=1, API 33-35 rejects ext=1
+        val swapped150vs200File = writeTempApk(
+            "swapped_150_1_vs_200_2",
+            compileApkWithResources(
+                name = "swapped_150dpi_1_vs_200dpi_2",
+                manifestXml = extManifest,
+                resFiles = mapOf(
+                    "values/ext_sdk.xml" to extSdkBaseXml,
+                    "values-150dpi/ext_ver.xml" to extVerXml(1),
+                    "values-200dpi/ext_ver.xml" to extVerXml(2)
+                )
+            )
+        )
+        for (api in listOf(30, 31, 32)) {
+            assertNull(
+                "Swapped polarity (API $api REL): MUST select 150dpi (1) and accept ext=1",
+                GithubReleaseUpdater.validateApkArchive(
+                    swapped150vs200File,
+                    supportedAbis = listOf("arm64-v8a"),
+                    deviceSdkInt = api,
+                    deviceSdkCodename = "REL",
+                    deviceExtensionVersion = { if (it == 30) 1 else 0 }
+                )
+            )
+        }
+        for (api in listOf(33, 34, 35)) {
+            val err = GithubReleaseUpdater.validateApkArchive(
+                swapped150vs200File,
+                supportedAbis = listOf("arm64-v8a"),
+                deviceSdkInt = api,
+                deviceSdkCodename = "REL",
+                deviceExtensionVersion = { if (it == 30) 1 else 0 }
+            )
+            assertNotNull("Swapped polarity (API $api REL): MUST select 200dpi (2) and reject ext=1", err)
+            assertTrue("Expected minExtension=2 on API $api, got: $err", err!!.contains("minExtension=2"))
+        }
+
+        // 2. Weighted-boundary tests on API 30-32 vs API 33+
+        // 2a. values-120dpi (l=120, val=99) vs values-240dpi (h=240, val=2):
+        //     ((2 * 120) - 160) * 240 = 19200 <= 25600 -> selects h = 240dpi (2) on BOTH API 30-32 AND API 33+!
+        val apk120vs240File = writeTempApk(
+            "boundary_120_vs_240",
+            compileApkWithResources(
+                name = "boundary_120dpi_vs_240dpi",
+                manifestXml = extManifest,
+                resFiles = mapOf(
+                    "values/ext_sdk.xml" to extSdkBaseXml,
+                    "values-120dpi/ext_ver.xml" to extVerXml(99),
+                    "values-240dpi/ext_ver.xml" to extVerXml(2)
+                )
+            )
+        )
+        for (api in listOf(30, 31, 32, 33, 34, 35)) {
+            assertNull(
+                "120dpi vs 240dpi (API $api): 19200 <= 25600 MUST select 240dpi (2) and accept ext=2",
+                GithubReleaseUpdater.validateApkArchive(
+                    apk120vs240File,
+                    supportedAbis = listOf("arm64-v8a"),
+                    deviceSdkInt = api,
+                    deviceSdkCodename = "REL",
+                    deviceExtensionVersion = { if (it == 30) 2 else 0 }
+                )
+            )
+            val errExt1 = GithubReleaseUpdater.validateApkArchive(
+                apk120vs240File,
+                supportedAbis = listOf("arm64-v8a"),
+                deviceSdkInt = api,
+                deviceSdkCodename = "REL",
+                deviceExtensionVersion = { if (it == 30) 1 else 0 }
+            )
+            assertNotNull(errExt1)
+            assertTrue("Expected minExtension=2 (not 99) on API $api, got: $errExt1", errExt1!!.contains("minExtension=2"))
+        }
+
+        // 2b. Exact equality tie boundary: values-144dpi (l=144, val=99) vs values-200dpi (h=200, val=2):
+        //     ((2 * 144) - 160) * 200 = 128 * 200 = 25600 == 160 * 160 (strict '>' is false!) -> selects h = 200dpi (2)!
+        //     Contrast with values-145dpi (l=145, val=2) vs values-200dpi (h=200, val=1):
+        //     ((2 * 145) - 160) * 200 = 130 * 200 = 26000 > 25600 -> selects 145dpi (2) on API 30-32, 200dpi (1) on API 33+!
+        val apk144vs200File = writeTempApk(
+            "boundary_exact_144_vs_200",
+            compileApkWithResources(
+                name = "boundary_exact_144dpi_vs_200dpi",
+                manifestXml = extManifest,
+                resFiles = mapOf(
+                    "values/ext_sdk.xml" to extSdkBaseXml,
+                    "values-144dpi/ext_ver.xml" to extVerXml(99),
+                    "values-200dpi/ext_ver.xml" to extVerXml(2)
+                )
+            )
+        )
+        for (api in listOf(30, 32, 33)) {
+            assertNull(
+                "Exact tie 144dpi vs 200dpi (25600 == 25600, API $api): strict '>' MUST pick 200dpi (2)",
+                GithubReleaseUpdater.validateApkArchive(
+                    apk144vs200File,
+                    supportedAbis = listOf("arm64-v8a"),
+                    deviceSdkInt = api,
+                    deviceSdkCodename = "REL",
+                    deviceExtensionVersion = { if (it == 30) 2 else 0 }
+                )
+            )
+        }
+        val apk145vs200File = writeTempApk(
+            "boundary_145_vs_200",
+            compileApkWithResources(
+                name = "boundary_145dpi_vs_200dpi",
+                manifestXml = extManifest,
+                resFiles = mapOf(
+                    "values/ext_sdk.xml" to extSdkBaseXml,
+                    "values-145dpi/ext_ver.xml" to extVerXml(2),
+                    "values-200dpi/ext_ver.xml" to extVerXml(1)
+                )
+            )
+        )
+        val err145Api32 = GithubReleaseUpdater.validateApkArchive(
+            apk145vs200File,
+            supportedAbis = listOf("arm64-v8a"),
+            deviceSdkInt = 32,
+            deviceSdkCodename = "REL",
+            deviceExtensionVersion = { if (it == 30) 1 else 0 }
+        )
+        assertNotNull("145dpi vs 200dpi (26000 > 25600) on API 32 MUST pick 145dpi (2) and reject ext=1", err145Api32)
+        assertTrue("Expected minExtension=2, got: $err145Api32", err145Api32!!.contains("minExtension=2"))
+        assertNull(
+            "145dpi vs 200dpi on API 33 MUST pick 200dpi (1) and accept ext=1",
+            GithubReleaseUpdater.validateApkArchive(
+                apk145vs200File,
+                supportedAbis = listOf("arm64-v8a"),
+                deviceSdkInt = 33,
+                deviceSdkCodename = "REL",
+                deviceExtensionVersion = { if (it == 30) 1 else 0 }
+            )
+        )
+
+        // 2c. values-120dpi (ldpi, l=120, val=2) vs values-nodpi (0xFFFF=65535, val=1):
+        //     - API 30-32: ((2 * 120) - 160) * 65535 = 5,242,800 > 25,600 -> selects 120dpi (2) -> REJECTS ext=1!
+        //     - API 33+: always prefers scaling down -> selects nodpi (1) -> ACCEPTS ext=1!
+        val apk120vsNodpiFile = writeTempApk(
+            "boundary_120_vs_nodpi",
+            compileApkWithResources(
+                name = "boundary_120dpi_vs_nodpi",
+                manifestXml = extManifest,
+                resFiles = mapOf(
+                    "values/ext_sdk.xml" to extSdkBaseXml,
+                    "values-120dpi/ext_ver.xml" to extVerXml(2),
+                    "values-nodpi/ext_ver.xml" to extVerXml(1)
+                )
+            )
+        )
+        for (api in listOf(30, 31, 32)) {
+            val err = GithubReleaseUpdater.validateApkArchive(
+                apk120vsNodpiFile,
+                supportedAbis = listOf("arm64-v8a"),
+                deviceSdkInt = api,
+                deviceSdkCodename = "REL",
+                deviceExtensionVersion = { if (it == 30) 1 else 0 }
+            )
+            assertNotNull("120dpi vs nodpi on API $api MUST select 120dpi (2) and reject ext=1", err)
+            assertTrue("Expected minExtension=2 on API $api, got: $err", err!!.contains("minExtension=2"))
+        }
+        for (api in listOf(33, 34, 35)) {
+            assertNull(
+                "120dpi vs nodpi on API $api MUST select nodpi (1) and accept ext=1",
+                GithubReleaseUpdater.validateApkArchive(
+                    apk120vsNodpiFile,
+                    supportedAbis = listOf("arm64-v8a"),
+                    deviceSdkInt = api,
+                    deviceSdkCodename = "REL",
+                    deviceExtensionVersion = { if (it == 30) 1 else 0 }
+                )
+            )
+        }
+
+        // 2d. values-80dpi (l=80, val=99) vs values-nodpi (h=65535, val=2):
+        //     ((2 * 80) - 160) * 65535 = 0 <= 25600 -> selects nodpi (2) on BOTH API 30-32 AND API 33+!
+        val apk80vsNodpiFile = writeTempApk(
+            "boundary_80_vs_nodpi",
+            compileApkWithResources(
+                name = "boundary_80dpi_vs_nodpi",
+                manifestXml = extManifest,
+                resFiles = mapOf(
+                    "values/ext_sdk.xml" to extSdkBaseXml,
+                    "values-80dpi/ext_ver.xml" to extVerXml(99),
+                    "values-nodpi/ext_ver.xml" to extVerXml(2)
+                )
+            )
+        )
+        for (api in listOf(30, 32, 33)) {
+            assertNull(
+                "80dpi vs nodpi (0 <= 25600, API $api) MUST select nodpi (2) and accept ext=2",
+                GithubReleaseUpdater.validateApkArchive(
+                    apk80vsNodpiFile,
+                    supportedAbis = listOf("arm64-v8a"),
+                    deviceSdkInt = api,
+                    deviceSdkCodename = "REL",
+                    deviceExtensionVersion = { if (it == 30) 2 else 0 }
+                )
+            )
+        }
+
+        // 2e. Both below 160: values-120dpi (99) vs values-150dpi (2) -> reqValue(160) >= h(150) -> selects 150dpi (2) on all APIs!
+        val apk120vs150File = writeTempApk(
+            "both_below_160_120_vs_150",
+            compileApkWithResources(
+                name = "both_below_160_120dpi_vs_150dpi",
+                manifestXml = extManifest,
+                resFiles = mapOf(
+                    "values/ext_sdk.xml" to extSdkBaseXml,
+                    "values-120dpi/ext_ver.xml" to extVerXml(99),
+                    "values-150dpi/ext_ver.xml" to extVerXml(2)
+                )
+            )
+        )
+        for (api in listOf(30, 32, 33, 35)) {
+            assertNull(
+                "120dpi vs 150dpi (API $api) MUST select 150dpi (2) and accept ext=2",
+                GithubReleaseUpdater.validateApkArchive(
+                    apk120vs150File,
+                    supportedAbis = listOf("arm64-v8a"),
+                    deviceSdkInt = api,
+                    deviceSdkCodename = "REL",
+                    deviceExtensionVersion = { if (it == 30) 2 else 0 }
+                )
+            )
+        }
+
+        // 2f. DENSITY_ANY (values-anydpi) always wins over 150dpi/200dpi/nodpi on BOTH API 30-32 AND API 33+!
+        val apkAnydpiVs150File = writeTempApk(
+            "anydpi_vs_150_and_nodpi",
+            compileApkWithResources(
+                name = "anydpi_vs_150dpi_and_nodpi",
+                manifestXml = extManifest,
+                resFiles = mapOf(
+                    "values/ext_sdk.xml" to extSdkBaseXml,
+                    "values-150dpi/ext_ver.xml" to extVerXml(99),
+                    "values-nodpi/ext_ver.xml" to extVerXml(98),
+                    "values-anydpi/ext_ver.xml" to extVerXml(2)
+                )
+            )
+        )
+        for (api in listOf(30, 32, 33, 35)) {
+            assertNull(
+                "values-anydpi (API $api) MUST beat 150dpi and nodpi and accept ext=2",
+                GithubReleaseUpdater.validateApkArchive(
+                    apkAnydpiVs150File,
+                    supportedAbis = listOf("arm64-v8a"),
+                    deviceSdkInt = api,
+                    deviceSdkCodename = "REL",
+                    deviceExtensionVersion = { if (it == 30) 2 else 0 }
+                )
+            )
+        }
+
+        // 3. Separation of platformSdkInt vs resourcesSdkInt on preview builds
+        // 3a. API 32 + "Tiramisu" preview (platformSdkInt=32 -> Android 11-12L density rule,
+        //     resourcesSdkInt=33 -> matches -v33):
+        val apkV33DensitySplitFile = writeTempApk(
+            "v33_150_vs_200",
+            compileApkWithResources(
+                name = "v33_150dpi_vs_200dpi",
+                manifestXml = extManifest,
+                resFiles = mapOf(
+                    "values/ext_sdk.xml" to extSdkBaseXml,
+                    "values-150dpi-v33/ext_ver.xml" to extVerXml(2),
+                    "values-200dpi-v33/ext_ver.xml" to extVerXml(1)
+                )
+            )
+        )
+        // API 32 REL (resourcesSdkInt=32): neither -v33 matches -> unresolvable!
+        val errV33Api32Rel = GithubReleaseUpdater.validateApkArchive(
+            apkV33DensitySplitFile,
+            supportedAbis = listOf("arm64-v8a"),
+            deviceSdkInt = 32,
+            deviceSdkCodename = "REL",
+            deviceExtensionVersion = { 100 }
+        )
+        assertNotNull("API 32 REL MUST NOT match -v33 configs", errV33Api32Rel)
+        assertTrue("Expected unresolvable error on API 32 REL, got: $errV33Api32Rel", errV33Api32Rel!!.contains("无法解析"))
+
+        // API 32 Tiramisu preview (resourcesSdkInt=33 matches -v33, platformSdkInt=32 uses 11-12L weighted rule -> 150dpi=2!)
+        val errV33Api32TiramisuExt1 = GithubReleaseUpdater.validateApkArchive(
+            apkV33DensitySplitFile,
+            supportedAbis = listOf("arm64-v8a"),
+            deviceSdkInt = 32,
+            deviceSdkCodename = "Tiramisu",
+            deviceExtensionVersion = { if (it == 30) 1 else 0 }
+        )
+        assertNotNull(
+            "API 32 Tiramisu preview MUST match -v33 via resourcesSdkInt=33 AND pick 150dpi (2) via platformSdkInt=32",
+            errV33Api32TiramisuExt1
+        )
+        assertTrue("Expected minExtension=2, got: $errV33Api32TiramisuExt1", errV33Api32TiramisuExt1!!.contains("minExtension=2"))
+        assertNull(
+            "API 32 Tiramisu preview with ext=2 MUST accept 150dpi-v33 (2)",
+            GithubReleaseUpdater.validateApkArchive(
+                apkV33DensitySplitFile,
+                supportedAbis = listOf("arm64-v8a"),
+                deviceSdkInt = 32,
+                deviceSdkCodename = "Tiramisu",
+                deviceExtensionVersion = { if (it == 30) 2 else 0 }
+            )
+        )
+        // Explicit deviceResourcesSdkInt=33 override on API 32 REL matches -v33 while keeping platformSdkInt=32 density rule
+        val errV33Api32Override = GithubReleaseUpdater.validateApkArchive(
+            apkV33DensitySplitFile,
+            supportedAbis = listOf("arm64-v8a"),
+            deviceSdkInt = 32,
+            deviceSdkCodename = "REL",
+            deviceExtensionVersion = { if (it == 30) 1 else 0 },
+            deviceResourcesSdkInt = 33
+        )
+        assertNotNull(errV33Api32Override)
+        assertTrue("Expected minExtension=2, got: $errV33Api32Override", errV33Api32Override!!.contains("minExtension=2"))
+
+        // API 33 REL (resourcesSdkInt=33 matches -v33, platformSdkInt=33 uses Android 13+ rule -> 200dpi=1!)
+        assertNull(
+            "API 33 REL MUST match -v33 AND pick 200dpi (1) via platformSdkInt=33",
+            GithubReleaseUpdater.validateApkArchive(
+                apkV33DensitySplitFile,
+                supportedAbis = listOf("arm64-v8a"),
+                deviceSdkInt = 33,
+                deviceSdkCodename = "REL",
+                deviceExtensionVersion = { if (it == 30) 1 else 0 }
+            )
+        )
+
+        // 3b. API 35 + "Baklava" preview (resourcesSdkInt=36 matches -v36, platformSdkInt=35 uses Android 13+ rule -> 200dpi-v36=1!)
+        val apkV36DensitySplitFile = writeTempApk(
+            "v36_150_vs_200",
+            compileApkWithResources(
+                name = "v36_150dpi_vs_200dpi",
+                manifestXml = extManifest,
+                resFiles = mapOf(
+                    "values/ext_sdk.xml" to extSdkBaseXml,
+                    "values-150dpi/ext_ver.xml" to extVerXml(9),
+                    "values-200dpi/ext_ver.xml" to extVerXml(8),
+                    "values-150dpi-v36/ext_ver.xml" to extVerXml(2),
+                    "values-200dpi-v36/ext_ver.xml" to extVerXml(1)
+                )
+            )
+        )
+        val errV36Api35Rel = GithubReleaseUpdater.validateApkArchive(
+            apkV36DensitySplitFile,
+            supportedAbis = listOf("arm64-v8a"),
+            deviceSdkInt = 35,
+            deviceSdkCodename = "REL",
+            deviceExtensionVersion = { if (it == 30) 7 else 0 }
+        )
+        assertNotNull("API 35 REL MUST ignore -v36 and pick 200dpi (8)", errV36Api35Rel)
+        assertTrue("Expected minExtension=8, got: $errV36Api35Rel", errV36Api35Rel!!.contains("minExtension=8"))
+        assertNull(
+            "API 35 Baklava preview MUST match -v36 via resourcesSdkInt=36 AND pick 200dpi-v36 (1) via platformSdkInt=35",
+            GithubReleaseUpdater.validateApkArchive(
+                apkV36DensitySplitFile,
+                supportedAbis = listOf("arm64-v8a"),
+                deviceSdkInt = 35,
+                deviceSdkCodename = "Baklava",
+                deviceExtensionVersion = { if (it == 30) 1 else 0 }
+            )
+        )
+
+        // 4. End-to-end checkForUpdate + downloadUpdate fallback matrix for Exact Codex Repro (values-150dpi=2, values-200dpi=1, ext=1)
+        val universalApkFile = File(aaptDir, "universal_fallback_r24.apk")
+        compileRealApkWithAapt2(
+            aapt2 = aapt2,
+            androidJar = androidJar,
+            manifestXml = """
+                <?xml version="1.0" encoding="utf-8"?>
+                <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                    package="io.github.kasuganobot.stream"
+                    android:versionCode="37"
+                    android:versionName="3.7.0">
+                    <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="35" />
+                    <application android:label="PureStream" />
+                </manifest>
+            """.trimIndent(),
+            outputApk = universalApkFile,
+            minSdkVersion = null,
+            targetSdkVersion = null
+        )
+        val universalManifestBytes = ZipFile(universalApkFile).use { z ->
+            z.getInputStream(z.getEntry("AndroidManifest.xml")).use { it.readBytes() }
+        }
+        val universalBytes = buildMinimalApkZipBytes(
+            includeManifest = true,
+            nativeAbis = listOf("arm64-v8a", "x86_64"),
+            manifestBytes = universalManifestBytes
+        )
+
+        data class Round24DensityScenario(
+            val label: String,
+            val deviceSdkInt: Int,
+            val expectFallbackToUniversal: Boolean
+        )
+
+        val scenarios = listOf(
+            Round24DensityScenario("api30_rel_fallback", deviceSdkInt = 30, expectFallbackToUniversal = true),
+            Round24DensityScenario("api31_rel_fallback", deviceSdkInt = 31, expectFallbackToUniversal = true),
+            Round24DensityScenario("api32_rel_fallback", deviceSdkInt = 32, expectFallbackToUniversal = true),
+            Round24DensityScenario("api33_rel_accept", deviceSdkInt = 33, expectFallbackToUniversal = false),
+            Round24DensityScenario("api34_rel_accept", deviceSdkInt = 34, expectFallbackToUniversal = false),
+            Round24DensityScenario("api35_rel_accept", deviceSdkInt = 35, expectFallbackToUniversal = false)
+        )
+
+        for (scenario in scenarios) {
+            val arm64AssetName = "PureStream-v3.7.0-arm64-v8a-release.apk"
+            val universalAssetName = "PureStream-v3.7.0-universal-release.apk"
+            val releaseJson = """
+                {
+                  "tag_name": "v3.7.0",
+                  "name": "PureStream v3.7.0",
+                  "draft": false,
+                  "prerelease": false,
+                  "assets": [
+                    {
+                      "id": 1701,
+                      "name": "$arm64AssetName",
+                      "size": ${codex150vs200Bytes.size},
+                      "browser_download_url": "https://cdn.example.com/$arm64AssetName"
+                    },
+                    {
+                      "id": 1702,
+                      "name": "$universalAssetName",
+                      "size": ${universalBytes.size},
+                      "browser_download_url": "https://cdn.example.com/$universalAssetName"
+                    }
+                  ]
+                }
+            """.trimIndent()
+
+            val requestedDownloads = ArrayList<String>()
+            val client = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val url = chain.request().url.toString()
+                    when {
+                        url.endsWith("/releases/latest") -> Response.Builder()
+                            .request(chain.request())
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .body(releaseJson.toResponseBody("application/json".toMediaType()))
+                            .build()
+
+                        url.endsWith(arm64AssetName) -> {
+                            requestedDownloads.add(arm64AssetName)
+                            Response.Builder()
+                                .request(chain.request())
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(200)
+                                .message("OK")
+                                .body(codex150vs200Bytes.toResponseBody("application/vnd.android.package-archive".toMediaType()))
+                                .build()
+                        }
+
+                        url.endsWith(universalAssetName) -> {
+                            requestedDownloads.add(universalAssetName)
+                            Response.Builder()
+                                .request(chain.request())
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(200)
+                                .message("OK")
+                                .body(universalBytes.toResponseBody("application/vnd.android.package-archive".toMediaType()))
+                                .build()
+                        }
+
+                        else -> error("Unexpected URL: $url")
+                    }
+                }
+                .build()
+
+            val cacheDir = tempFolder.newFolder("codex_r24_18_${scenario.label}_${System.nanoTime()}")
+            val updater = GithubReleaseUpdater(
+                context = TestCacheContext(cacheDir),
+                httpClient = client,
+                currentVersionName = "1.0.0",
+                apiBaseUrl = "https://api.github.com",
+                supportedAbisProvider = { listOf("arm64-v8a") },
+                deviceSdkIntProvider = { scenario.deviceSdkInt },
+                deviceSdkCodenameProvider = { "REL" },
+                deviceExtensionVersionProvider = { if (it == 30) 1 else 0 }
+            )
+
+            val info = updater.checkForUpdate(owner = "o", repo = "r").getOrThrow()
+            assertEquals(arm64AssetName, info.apkAssetName)
+            assertEquals(listOf(universalAssetName), info.fallbackApkCandidates.map { it.apkAssetName })
+
+            val dlRes = updater.downloadUpdate(info)
+            assertTrue("Expected downloadUpdate to succeed (${scenario.label}): ${dlRes.exceptionOrNull()}", dlRes.isSuccess)
+            val ready = updater.state.value as UpdateDownloadState.ReadyToInstall
+            if (scenario.expectFallbackToUniversal) {
+                assertEquals(
+                    "CRITICAL P2-9 (${scenario.label}): MUST reject ARM64 (150dpi=2) and fall back cleanly to universal",
+                    listOf(arm64AssetName, universalAssetName),
+                    requestedDownloads
+                )
+                assertEquals(universalAssetName, ready.info.apkAssetName)
+                assertEquals(File(cacheDir, "updates/$universalAssetName"), ready.apkFile)
+                assertFalse(File(cacheDir, "updates/$arm64AssetName").exists())
+            } else {
+                assertEquals(
+                    "CRITICAL P2-9 (${scenario.label}): MUST accept ARM64 (200dpi=1) directly without fallback",
+                    listOf(arm64AssetName),
+                    requestedDownloads
+                )
+                assertEquals(arm64AssetName, ready.info.apkAssetName)
+                assertEquals(File(cacheDir, "updates/$arm64AssetName"), ready.apkFile)
+                assertFalse(File(cacheDir, "updates/$universalAssetName").exists())
+            }
+        }
+    }
 }
