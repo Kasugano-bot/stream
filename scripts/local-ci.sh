@@ -346,10 +346,13 @@ parse_release_json() {
     python3 -c '
 import json, re, sys
 
+def _reject_json_constant(token):
+    raise ValueError(f"invalid non-RFC-8259 JSON constant: {token}")
+
 mode = sys.argv[1]
 arg = sys.argv[2] if len(sys.argv) > 2 else ""
 try:
-    data = json.load(sys.stdin)
+    data = json.load(sys.stdin, parse_constant=_reject_json_constant)
 except Exception:
     sys.exit(1)
 
@@ -742,8 +745,12 @@ parse_uploaded_asset_id() {
   if command -v python3 >/dev/null 2>&1; then
     python3 -c '
 import json, sys
+
+def _reject_json_constant(token):
+    raise ValueError(f"invalid non-RFC-8259 JSON constant: {token}")
+
 try:
-    data = json.load(sys.stdin)
+    data = json.load(sys.stdin, parse_constant=_reject_json_constant)
 except Exception:
     sys.exit(1)
 if not isinstance(data, dict):
@@ -776,8 +783,12 @@ parse_uploaded_asset_node_id() {
   if command -v python3 >/dev/null 2>&1; then
     python3 -c '
 import json, sys
+
+def _reject_json_constant(token):
+    raise ValueError(f"invalid non-RFC-8259 JSON constant: {token}")
+
 try:
-    data = json.load(sys.stdin)
+    data = json.load(sys.stdin, parse_constant=_reject_json_constant)
 except Exception:
     sys.exit(1)
 if not isinstance(data, dict):
@@ -806,9 +817,12 @@ parse_asset_metadata_node_id() {
     python3 -c '
 import json, sys
 
+def _reject_json_constant(token):
+    raise ValueError(f"invalid non-RFC-8259 JSON constant: {token}")
+
 expected_id, expected_name = sys.argv[1:3]
 try:
-    data = json.load(sys.stdin)
+    data = json.load(sys.stdin, parse_constant=_reject_json_constant)
 except Exception:
     sys.exit(1)
 if not isinstance(data, dict):
@@ -900,9 +914,12 @@ parse_created_release_json() {
     python3 -c '
 import json, sys
 
+def _reject_json_constant(token):
+    raise ValueError(f"invalid non-RFC-8259 JSON constant: {token}")
+
 mode = sys.argv[1]
 try:
-    data = json.load(sys.stdin)
+    data = json.load(sys.stdin, parse_constant=_reject_json_constant)
 except Exception:
     sys.exit(1)
 
@@ -1003,8 +1020,12 @@ parse_repo_view_json() {
   if command -v python3 >/dev/null 2>&1; then
     python3 -c '
 import json, re, sys
+
+def _reject_json_constant(token):
+    raise ValueError(f"invalid non-RFC-8259 JSON constant: {token}")
+
 try:
-    data = json.load(sys.stdin)
+    data = json.load(sys.stdin, parse_constant=_reject_json_constant)
 except Exception:
     sys.exit(1)
 if not isinstance(data, dict):
@@ -1067,7 +1088,7 @@ else:
     payload["generate_release_notes"] = True
 
 with open(out_file, "w", encoding="utf-8") as of:
-    json.dump(payload, of, ensure_ascii=False)
+    json.dump(payload, of, ensure_ascii=False, allow_nan=False)
 ' "$out_file" "$tag_name" "$target_commitish" "$release_name" "$is_prerelease" "$notes_file" "$draft_flag"
     return $?
   elif command -v jq >/dev/null 2>&1; then
@@ -1153,8 +1174,11 @@ def fail(msg):
     sys.stderr.write(f"警告（{phase_label}）：{msg}\n")
     sys.exit(1)
 
+def _reject_json_constant(token):
+    raise ValueError(f"invalid non-RFC-8259 JSON constant: {token}")
+
 try:
-    rel = json.load(sys.stdin)
+    rel = json.load(sys.stdin, parse_constant=_reject_json_constant)
 except Exception as exc:
     fail(f"解析草稿 Release 核查响应 JSON 失败：{exc}")
 
@@ -1380,8 +1404,11 @@ def fail(msg):
     sys.stderr.write(f"警告（{phase_label}）：{msg}\n")
     sys.exit(1)
 
+def _reject_json_constant(token):
+    raise ValueError(f"invalid non-RFC-8259 JSON constant: {token}")
+
 try:
-    rel = json.load(sys.stdin)
+    rel = json.load(sys.stdin, parse_constant=_reject_json_constant)
 except Exception as exc:
     fail(f"解析 PATCH 发布响应 JSON 失败：{exc}")
 
@@ -1584,8 +1611,11 @@ def fail(msg):
     sys.stderr.write(f"警告（{phase_label}）：{msg}\n")
     sys.exit(1)
 
+def _reject_json_constant(token):
+    raise ValueError(f"invalid non-RFC-8259 JSON constant: {token}")
+
 try:
-    root = json.load(sys.stdin)
+    root = json.load(sys.stdin, parse_constant=_reject_json_constant)
 except Exception as exc:
     fail(f"解析原子 GraphQL 联合核查响应 JSON 失败：{exc}")
 
@@ -1989,8 +2019,11 @@ def fail(msg):
     sys.stderr.write(f"警告（{phase_label}）：{msg}\n")
     sys.exit(1)
 
+def _reject_json_constant(token):
+    raise ValueError(f"invalid non-RFC-8259 JSON constant: {token}")
+
 try:
-    root = json.load(sys.stdin)
+    root = json.load(sys.stdin, parse_constant=_reject_json_constant)
 except Exception as exc:
     fail(f"解析原子 GraphQL 草稿联合核查响应 JSON 失败：{exc}")
 
@@ -2366,9 +2399,13 @@ json_array_length_from_file() {
   if command -v python3 >/dev/null 2>&1; then
     python3 -c '
 import json, sys
+
+def _reject_json_constant(token):
+    raise ValueError(f"invalid non-RFC-8259 JSON constant: {token}")
+
 try:
     with open(sys.argv[1], "r", encoding="utf-8") as fh:
-        data = json.load(fh)
+        data = json.load(fh, parse_constant=_reject_json_constant)
 except Exception:
     sys.exit(1)
 if not isinstance(data, list):
@@ -2391,19 +2428,27 @@ merge_json_array_files() {
   if command -v python3 >/dev/null 2>&1; then
     python3 -c '
 import json, sys
+
+def _reject_json_constant(token):
+    raise ValueError(f"invalid non-RFC-8259 JSON constant: {token}")
+
 out_file = sys.argv[1]
 merged = []
 for p in sys.argv[2:]:
     try:
         with open(p, "r", encoding="utf-8") as fh:
-            arr = json.load(fh)
+            arr = json.load(fh, parse_constant=_reject_json_constant)
     except Exception:
         sys.exit(1)
     if not isinstance(arr, list):
         sys.exit(1)
     merged.extend(arr)
+try:
+    serialized = json.dumps(merged, allow_nan=False)
+except Exception:
+    sys.exit(1)
 with open(out_file, "w", encoding="utf-8") as of:
-    json.dump(merged, of)
+    of.write(serialized)
 ' "$out_file" "$@"
     return $?
   elif command -v jq >/dev/null 2>&1; then
@@ -2509,8 +2554,11 @@ if (
 ):
     emit("UNKNOWN", detail="缺少有效的期望 Release 或资产绑定参数，无法核查实时状态")
 
+def _reject_json_constant(token):
+    raise ValueError(f"invalid non-RFC-8259 JSON constant: {token}")
+
 try:
-    rel = json.load(sys.stdin)
+    rel = json.load(sys.stdin, parse_constant=_reject_json_constant)
 except Exception as exc:
     emit("UNKNOWN", detail=f"解析远端 Release 实时状态 JSON 失败：{exc}")
 
@@ -2864,9 +2912,12 @@ if (
 ):
     emit("UNKNOWN", detail="缺少有效的期望资产绑定参数，无法核查分页资产列表")
 
+def _reject_json_constant(token):
+    raise ValueError(f"invalid non-RFC-8259 JSON constant: {token}")
+
 try:
     with open(assets_file, "r", encoding="utf-8") as fh:
-        assets = json.load(fh)
+        assets = json.load(fh, parse_constant=_reject_json_constant)
 except Exception as exc:
     emit("UNKNOWN", detail=f"解析分页资产列表 JSON 失败：{exc}")
 
