@@ -119,7 +119,8 @@ class KickExtractor(
 
     private data class HttpResponsePayload(
         val code: Int,
-        val body: String
+        val body: String,
+        val finalUrl: String = ""
     )
 
     private val categoryMutex = Mutex()
@@ -788,11 +789,16 @@ class KickExtractor(
                 throw IOException("Kick 直播流地址暂不可用，请重试")
             }
 
-            val masterPlaylist = executeGetString(
+            val masterPayload = executeGetPayload(
                 url = playbackUrl,
                 acceptHeader = "application/vnd.apple.mpegurl, application/x-mpegURL, */*"
             )
-            val renditions = KickHlsParser.parseRenditions(masterPlaylist, playbackUrl)
+            if (masterPayload.code !in 200..299) {
+                throw IOException("Kick HTTP ${masterPayload.code} for ${LogSanitizer.sanitizeUrl(playbackUrl)}")
+            }
+            val masterPlaylist = masterPayload.body
+            val effectiveMasterUrl = masterPayload.finalUrl.ifBlank { playbackUrl }
+            val renditions = KickHlsParser.parseRenditions(masterPlaylist, effectiveMasterUrl)
             val variants = renditions.video
             if (variants.isEmpty()) {
                 throw IllegalStateException("未能从 Kick HLS Master 播放列表解析出可用视频流")
@@ -818,7 +824,7 @@ class KickExtractor(
             } else {
                 hasExternalDemuxedAudioForSelectedVariant(
                     masterPlaylist = masterPlaylist,
-                    baseUrl = playbackUrl,
+                    baseUrl = effectiveMasterUrl,
                     selectedUrl = selectedUrl
                 )
             }
@@ -1275,7 +1281,8 @@ class KickExtractor(
         fastHttpClient.newCall(reqBuilder.build()).useCancellable { resp ->
             return HttpResponsePayload(
                 code = resp.code,
-                body = resp.body.readUtf8Limited(MAX_API_RESPONSE_BYTES, "Kick API")
+                body = resp.body.readUtf8Limited(MAX_API_RESPONSE_BYTES, "Kick API"),
+                finalUrl = resp.request.url.toString()
             )
         }
     }
@@ -1320,61 +1327,18 @@ class KickExtractor(
             baseUrl: String,
             selectedUrl: String
         ): Boolean {
-            val lines = masterPlaylist
-                .lineSequence()
-                .map { it.trim() }
-                .filter { it.isNotEmpty() }
-                .toList()
-            if (lines.isEmpty()) return false
-
-            val audioGroupExternalUrls = LinkedHashMap<String, MutableSet<String>>()
-            val audioGroupHasMuxed = LinkedHashMap<String, Boolean>()
-            var matchedVariantAudioGroup: String? = null
-            var matchedVariantUrl: String? = null
-            var pendingAttrs: Map<String, String>? = null
-
-            for (line in lines) {
-                when {
-                    line.startsWith("#EXT-X-MEDIA:", ignoreCase = true) -> {
-                        val mediaAttrs = HlsPlaylistParser.parseAttributeList(line.substringAfter(':'))
-                        val type = mediaAttrs["TYPE"]?.trim()
-                        val groupId = mediaAttrs["GROUP-ID"]?.trim()
-                        val rawUri = mediaAttrs["URI"]?.trim()
-                        if (type.equals("AUDIO", ignoreCase = true) && !groupId.isNullOrEmpty()) {
-                            if (!rawUri.isNullOrEmpty()) {
-                                audioGroupExternalUrls.getOrPut(groupId) { LinkedHashSet() }
-                                    .add(HlsPlaylistParser.resolveUrl(baseUrl, rawUri))
-                            } else {
-                                // RFC 8216 §4.3.4.2.1: omitting URI declares audio muxed inside variant segments.
-                                audioGroupHasMuxed[groupId] = true
-                            }
-                        }
-                    }
-                    line.startsWith("#EXT-X-STREAM-INF:", ignoreCase = true) -> {
-                        pendingAttrs = HlsPlaylistParser.parseAttributeList(line.substringAfter(':'))
-                    }
-                    !line.startsWith("#") -> {
-                        val attrs = pendingAttrs
-                        pendingAttrs = null
-                        if (attrs != null && matchedVariantUrl == null) {
-                            val resolvedVariantUrl = HlsPlaylistParser.resolveUrl(baseUrl, line)
-                            val upgradedVariantUrl = KickJson.enforceHttpsIfRemote(resolvedVariantUrl)
-                            if (urlsMatchRfc3986(resolvedVariantUrl, selectedUrl) ||
-                                urlsMatchRfc3986(upgradedVariantUrl, selectedUrl)
-                            ) {
-                                matchedVariantUrl = resolvedVariantUrl
-                                matchedVariantAudioGroup = attrs["AUDIO"]?.trim()?.takeIf { it.isNotEmpty() }
-                            }
-                        }
-                    }
-                }
-            }
-
-            val variantUrl = matchedVariantUrl ?: return false
-            val audioGroup = matchedVariantAudioGroup ?: return false
-            if (audioGroupHasMuxed[audioGroup] == true) return false
-            val externalUrls = audioGroupExternalUrls[audioGroup] ?: return false
-            return externalUrls.any { audioUrl -> !urlsMatchRfc3986(audioUrl, variantUrl) }
+            val parsed = HlsPlaylistParser.parse(masterPlaylist, baseUrl)
+                as? HlsPlaylistParser.HlsParsedPlaylist.Master
+                ?: return false
+            val matchedVariant = parsed.variants.firstOrNull { variant ->
+                !variant.isAudioOnly && variant.url == selectedUrl
+            } ?: parsed.variants.firstOrNull { variant ->
+                !variant.isAudioOnly && (
+                    urlsMatchRfc3986(variant.url, selectedUrl) ||
+                        urlsMatchRfc3986(KickJson.enforceHttpsIfRemote(variant.url), selectedUrl)
+                    )
+            } ?: return false
+            return parsed.hasRfcExternalDemuxedAudioFor(matchedVariant)
         }
 
         private fun urlsMatchRfc3986(a: String, b: String): Boolean {

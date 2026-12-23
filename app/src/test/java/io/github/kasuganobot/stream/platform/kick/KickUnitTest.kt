@@ -869,6 +869,164 @@ class KickUnitTest {
         }
 
     @Test
+    fun `resolvePlayableStream preserves RFC 8216 whitespace, HTTP-to-HTTPS upgrade, and EXT-X-DEFINE for external audio`() =
+        runBlocking {
+            val defaultSignedMasterUrl =
+                "https://fa723fc1b171.us-west-2.playback.live-video.net/api/video/v1/us-west-2.196.channel.WS.m3u8?token=sig"
+
+            // Exact Codex Round 21 #1/#7 P1-1 Repro:
+            // Master declares external-only audio group GROUP-ID="voice " and muxed group GROUP-ID="voice" (no URI),
+            // with highest-quality video variant referencing AUDIO="voice ".
+            val whitespaceExternalMasterM3u8 = """
+                #EXTM3U
+                #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="voice",NAME="Muxed Trimmed",DEFAULT=YES,AUTOSELECT=YES
+                #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="voice ",NAME="External Trailing Space",DEFAULT=YES,AUTOSELECT=YES,URI="voice_space_audio.m3u8"
+                #EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="chunked",NAME="1080p60",AUTOSELECT=YES,DEFAULT=YES
+                #EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="720p30",NAME="720p30",AUTOSELECT=NO,DEFAULT=NO
+                #EXT-X-STREAM-INF:BANDWIDTH=9035000,RESOLUTION=1920x1080,CODECS="avc1.640033",VIDEO="chunked",AUDIO="voice ",FRAME-RATE=60.000
+                /v1/playlist/1080p60_voice_space.m3u8
+                #EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720,CODECS="avc1.4D401F,mp4a.40.2",VIDEO="720p30",AUDIO="voice",FRAME-RATE=30.000
+                /v1/playlist/720p30_voice_muxed.m3u8
+            """.trimIndent()
+
+            // Remote http:// variant URI rewritten to https:// by KickJson.enforceHttpsIfRemote + GROUP-ID="voice "
+            val httpUpgradeWhitespaceMasterM3u8 = """
+                #EXTM3U
+                #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="voice",NAME="Muxed Trimmed",DEFAULT=YES,AUTOSELECT=YES
+                #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="voice ",NAME="External Trailing Space",DEFAULT=YES,AUTOSELECT=YES,URI="http://cdn.live-video.net/v1/audio_voice_space.m3u8"
+                #EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="chunked",NAME="1080p60",AUTOSELECT=YES,DEFAULT=YES
+                #EXT-X-STREAM-INF:BANDWIDTH=9035000,RESOLUTION=1920x1080,CODECS="avc1.640033",VIDEO="chunked",AUDIO="voice ",FRAME-RATE=60.000
+                http://cdn.live-video.net/v1/1080p60_upgraded.m3u8
+            """.trimIndent()
+
+            // #EXT-X-DEFINE:QUERYPARAM="grp" with ?grp=a+ (preserving literal '+' per RFC 8216bis)
+            val defineQueryParamMasterM3u8 = """
+                #EXTM3U
+                #EXT-X-DEFINE:QUERYPARAM="grp"
+                #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Muxed Plain",DEFAULT=YES,AUTOSELECT=YES
+                #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a ",NAME="Muxed Space",DEFAULT=YES,AUTOSELECT=YES
+                #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a+",NAME="External Plus",DEFAULT=YES,AUTOSELECT=YES,URI="audio_plus.m3u8"
+                #EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="chunked",NAME="1080p60",AUTOSELECT=YES,DEFAULT=YES
+                #EXT-X-STREAM-INF:BANDWIDTH=9035000,RESOLUTION=1920x1080,CODECS="avc1.640033",VIDEO="chunked",AUDIO="{${'$'}grp}",FRAME-RATE=60.000
+                /v1/playlist/1080p60_define.m3u8
+            """.trimIndent()
+
+            var activePlaybackUrl = defaultSignedMasterUrl
+            var activeMasterM3u8 = whitespaceExternalMasterM3u8
+            var redirectedMasterUrlOverride: String? = null
+
+            val mockClient = OkHttpClient.Builder()
+                .addInterceptor(Interceptor { chain ->
+                    val req = chain.request()
+                    when {
+                        req.url.encodedPath.startsWith("/api/v2/channels/") -> {
+                            val slug = req.url.encodedPath.substringAfterLast('/')
+                            jsonResponse(
+                                req,
+                                """
+                                {
+                                  "id": 1002,
+                                  "slug": "$slug",
+                                  "playback_url": "$activePlaybackUrl",
+                                  "livestream": { "id": 9004, "is_live": true, "session_title": "RFC 8216 Whitespace Test" }
+                                }
+                                """.trimIndent()
+                            )
+                        }
+                        req.url.host.endsWith("live-video.net") -> {
+                            val effectiveReq = redirectedMasterUrlOverride?.let { target ->
+                                req.newBuilder().url(target).build()
+                            } ?: req
+                            Response.Builder()
+                                .request(effectiveReq)
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(200)
+                                .message("OK")
+                                .body(activeMasterM3u8.toResponseBody("application/vnd.apple.mpegurl".toMediaType()))
+                                .build()
+                        }
+                        else -> jsonResponse(req, "{}", code = 404)
+                    }
+                })
+                .build()
+
+            val extractor = KickExtractor(httpClient = mockClient)
+
+            // 1) Highest-quality variant referencing AUDIO="voice " MUST be flagged external on both stream and candidate!
+            val externalStream = extractor.resolvePlayableStream("wskick1").getOrThrow()
+            assertEquals(
+                "https://fa723fc1b171.us-west-2.playback.live-video.net/v1/playlist/1080p60_voice_space.m3u8",
+                externalStream.url
+            )
+            assertTrue(
+                "GROUP-ID=\"voice \" must NOT collapse into muxed GROUP-ID=\"voice\" on PlayableStream",
+                externalStream.hasExternalDemuxedAudio
+            )
+            assertTrue(
+                "GROUP-ID=\"voice \" must NOT collapse into muxed GROUP-ID=\"voice\" on StreamCandidateUrl",
+                externalStream.candidateUrls.first().hasExternalDemuxedAudio
+            )
+
+            // 2) Control: Selecting the 720p variant referencing muxed AUDIO="voice" MUST remain false on both!
+            val muxedControl = extractor.resolvePlayableStream("wskick1", preferredQualityId = "720p30").getOrThrow()
+            assertEquals(
+                "https://fa723fc1b171.us-west-2.playback.live-video.net/v1/playlist/720p30_voice_muxed.m3u8",
+                muxedControl.url
+            )
+            assertFalse(
+                "Variant referencing muxed AUDIO=\"voice\" must remain false on PlayableStream",
+                muxedControl.hasExternalDemuxedAudio
+            )
+            assertFalse(
+                "Variant referencing muxed AUDIO=\"voice\" must remain false on StreamCandidateUrl",
+                muxedControl.candidateUrls.first().hasExternalDemuxedAudio
+            )
+
+            // 3) HTTP -> HTTPS enforceHttpsIfRemote rewrite + GROUP-ID="voice " preserves hasExternalDemuxedAudio == true
+            activeMasterM3u8 = httpUpgradeWhitespaceMasterM3u8
+            val upgradedStream = extractor.resolvePlayableStream("wskick2").getOrThrow()
+            assertEquals("https://cdn.live-video.net/v1/1080p60_upgraded.m3u8", upgradedStream.url)
+            assertTrue(
+                "HTTP->HTTPS upgraded variant referencing AUDIO=\"voice \" must preserve external audio on PlayableStream",
+                upgradedStream.hasExternalDemuxedAudio
+            )
+            assertTrue(
+                "HTTP->HTTPS upgraded variant referencing AUDIO=\"voice \" must preserve external audio on StreamCandidateUrl",
+                upgradedStream.candidateUrls.first().hasExternalDemuxedAudio
+            )
+
+            // 4) #EXT-X-DEFINE:QUERYPARAM="grp" with redirected effective Master URL ?grp=a+ -> external true; ?grp=a -> false
+            activeMasterM3u8 = defineQueryParamMasterM3u8
+            redirectedMasterUrlOverride =
+                "https://fa723fc1b171.us-west-2.playback.live-video.net/api/video/v1/final.m3u8?grp=a+"
+            val defineExternal = extractor.resolvePlayableStream("wskick3").getOrThrow()
+            assertEquals(
+                "https://fa723fc1b171.us-west-2.playback.live-video.net/v1/playlist/1080p60_define.m3u8",
+                defineExternal.url
+            )
+            assertTrue(
+                "EXT-X-DEFINE QUERYPARAM=\"grp\" with ?grp=a+ must preserve '+' and flag external audio on PlayableStream",
+                defineExternal.hasExternalDemuxedAudio
+            )
+            assertTrue(
+                "EXT-X-DEFINE QUERYPARAM=\"grp\" with ?grp=a+ must preserve '+' and flag external audio on StreamCandidateUrl",
+                defineExternal.candidateUrls.first().hasExternalDemuxedAudio
+            )
+
+            redirectedMasterUrlOverride =
+                "https://fa723fc1b171.us-west-2.playback.live-video.net/api/video/v1/final.m3u8?grp=a"
+            val defineMuxedControl = extractor.resolvePlayableStream("wskick4").getOrThrow()
+            assertFalse(
+                "EXT-X-DEFINE QUERYPARAM=\"grp\" with ?grp=a must resolve to muxed group \"a\" on PlayableStream",
+                defineMuxedControl.hasExternalDemuxedAudio
+            )
+            assertFalse(
+                "EXT-X-DEFINE QUERYPARAM=\"grp\" with ?grp=a must resolve to muxed group \"a\" on StreamCandidateUrl",
+                defineMuxedControl.candidateUrls.first().hasExternalDemuxedAudio
+            )
+        }
+
+    @Test
     fun `getPopularRooms and searchRooms reject HTTP 200 status 503 or error envelopes even when arrays are empty`() =
         runBlocking {
             for (badBody in listOf(
