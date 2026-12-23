@@ -2899,7 +2899,7 @@ internal class HlsStreamTapHub {
                             lastTrustedDeltaHistoryPlaylist = null
                             lastTrustedDeltaHistoryScopeKey = ""
                             lastTrustedDeltaHistoryPlaylistVersion += 1L
-                            usesFmp4InitMap = parsed.hasInitMap || scopeHasUnresolvedInitMap
+                            usesFmp4InitMap = false
                             currentSourceScopeKey = scopeKey
                             notifyScopeKey = scopeKey
                             notifyScopeRevision = currentSourceScopeRevision
@@ -3137,6 +3137,229 @@ internal class HlsStreamTapHub {
                                     resolvedLatestPrimaryInit = primaryLatest
                                 }
                             }
+
+                            // Enforce Primary role ambiguity: the exact same (normalizedUrl, byteRange)
+                            // in the same scope MUST NOT act as both a Primary #EXT-X-MAP init segment
+                            // and a Primary media/part segment (within this playlist OR across refreshes
+                            // of the same scope revision). Same-URI with DIFFERENT byteRange has distinct
+                            // TapResourceKeys and continues working cleanly.
+                            val evictedRoleAmbiguousSequences = HashSet<Long>()
+                            fun markPrimaryRoleAmbiguityLocked(
+                                normKey: TapResourceKey,
+                                extraRawInitKey: TapResourceKey? = null,
+                                extraRawMediaKey: TapResourceKey? = null
+                            ) {
+                                val reason = lookupExactInMapLocked(conflictingPrimaryInitKeys, normKey.url, normKey.byteRange)
+                                    ?: extraRawInitKey?.let { conflictingPrimaryInitKeys[it] }
+                                    ?: lookupExactInMapLocked(conflictingPrimaryMediaKeys, normKey.url, normKey.byteRange)
+                                    ?: extraRawMediaKey?.let { conflictingPrimaryMediaKeys[it] }
+                                    ?: DEFINE_ROLE_AMBIGUITY_DROP_REASON
+
+                                val evictedInitRawKeys = ArrayList<TapResourceKey>(2)
+                                val initIter = registeredInitSegments.entries.iterator()
+                                while (initIter.hasNext()) {
+                                    val (k, v) = initIter.next()
+                                    if (v.sourceScopeRevision == activeScopeRevision &&
+                                        k.byteRange == normKey.byteRange &&
+                                        normalizeUrl(k.url) == normKey.url
+                                    ) {
+                                        evictedInitRawKeys.add(k)
+                                        initSegmentBytesCache.remove(v.cacheKey)
+                                        initIter.remove()
+                                    }
+                                }
+
+                                val evictedMediaRawKeys = ArrayList<TapResourceKey>(2)
+                                val mediaIter = registeredMediaSegments.entries.iterator()
+                                while (mediaIter.hasNext()) {
+                                    val (k, v) = mediaIter.next()
+                                    if (v.sourceScopeRevision == activeScopeRevision &&
+                                        k.byteRange == normKey.byteRange &&
+                                        normalizeUrl(k.url) == normKey.url
+                                    ) {
+                                        evictedMediaRawKeys.add(k)
+                                        evictedRoleAmbiguousSequences.add(v.sequenceNumber)
+                                        unindexMediaSegmentLocked(k, v)
+                                        mediaIter.remove()
+                                    }
+                                }
+
+                                val currentLatest = resolvedLatestPrimaryInit
+                                if (currentLatest != null &&
+                                    currentLatest.byteRange == normKey.byteRange &&
+                                    normalizeUrl(currentLatest.url) == normKey.url
+                                ) {
+                                    resolvedLatestPrimaryInit = null
+                                }
+
+                                primaryInitConflictsThisPlaylist.add(normKey)
+                                primaryMediaConflictsThisPlaylist.add(normKey)
+                                conflictingPrimaryInitKeys[normKey] = reason
+                                conflictingPrimaryMediaKeys[normKey] = reason
+                                extraRawInitKey?.let {
+                                    conflictingPrimaryInitKeys[it] = reason
+                                    conflictingPrimaryMediaKeys[it] = reason
+                                }
+                                extraRawMediaKey?.let {
+                                    conflictingPrimaryInitKeys[it] = reason
+                                    conflictingPrimaryMediaKeys[it] = reason
+                                }
+                                for (k in evictedInitRawKeys) {
+                                    conflictingPrimaryInitKeys[k] = reason
+                                    conflictingPrimaryMediaKeys[k] = reason
+                                }
+                                for (k in evictedMediaRawKeys) {
+                                    conflictingPrimaryInitKeys[k] = reason
+                                    conflictingPrimaryMediaKeys[k] = reason
+                                }
+                            }
+
+                            val activeScopeInitNormKeys = HashSet<TapResourceKey>(registeredInitSegments.size * 2)
+                            for ((k, v) in registeredInitSegments) {
+                                if (v.sourceScopeRevision == activeScopeRevision) {
+                                    activeScopeInitNormKeys.add(TapResourceKey(normalizeUrl(k.url), k.byteRange))
+                                }
+                            }
+                            val roleAmbiguousKeys = LinkedHashSet<TapResourceKey>()
+                            for (normInitKey in primaryInitInThisPlaylist.keys) {
+                                if (normInitKey in primaryMediaInThisPlaylist) {
+                                    roleAmbiguousKeys.add(normInitKey)
+                                }
+                            }
+                            for (normMediaKey in primaryMediaInThisPlaylist.keys) {
+                                if (normMediaKey in activeScopeInitNormKeys) {
+                                    roleAmbiguousKeys.add(normMediaKey)
+                                }
+                            }
+                            if (primaryInitInThisPlaylist.isNotEmpty() && registeredMediaSegments.isNotEmpty()) {
+                                for ((k, v) in registeredMediaSegments) {
+                                    if (v.sourceScopeRevision == activeScopeRevision) {
+                                        val mediaNormKey = TapResourceKey(normalizeUrl(k.url), k.byteRange)
+                                        if (mediaNormKey in primaryInitInThisPlaylist) {
+                                            roleAmbiguousKeys.add(mediaNormKey)
+                                        }
+                                    }
+                                }
+                            }
+                            for (ambiguousNormKey in roleAmbiguousKeys) {
+                                val initSeg = primaryInitInThisPlaylist[ambiguousNormKey]
+                                val extraInitRaw = initSeg?.let {
+                                    TapResourceKey(it.media3CompatUrl ?: it.url, it.byteRange?.toTapByteRange())
+                                }
+                                val mediaEntry = primaryMediaInThisPlaylist[ambiguousNormKey]
+                                val extraMediaRaw = mediaEntry?.let { TapResourceKey(it.url, it.byteRange) }
+                                markPrimaryRoleAmbiguityLocked(
+                                    normKey = ambiguousNormKey,
+                                    extraRawInitKey = extraInitRaw,
+                                    extraRawMediaKey = extraMediaRaw
+                                )
+                            }
+
+                            // Symmetric RFC fallback role-ambiguity enforcement (strictly isolated
+                            // to RFC fallback tables so it can NEVER shadow valid Primary entries).
+                            fun markRfcRoleAmbiguityLocked(
+                                normKey: TapResourceKey,
+                                extraRawInitKey: TapResourceKey? = null,
+                                extraRawMediaKey: TapResourceKey? = null
+                            ) {
+                                val reason = lookupExactInMapLocked(conflictingRfcFallbackInitKeys, normKey.url, normKey.byteRange)
+                                    ?: extraRawInitKey?.let { conflictingRfcFallbackInitKeys[it] }
+                                    ?: lookupExactInMapLocked(conflictingRfcFallbackMediaKeys, normKey.url, normKey.byteRange)
+                                    ?: extraRawMediaKey?.let { conflictingRfcFallbackMediaKeys[it] }
+                                    ?: DEFINE_ROLE_AMBIGUITY_DROP_REASON
+
+                                val evictedInitRawKeys = ArrayList<TapResourceKey>(2)
+                                val initIter = registeredInitSegmentsRfcFallback.entries.iterator()
+                                while (initIter.hasNext()) {
+                                    val (k, v) = initIter.next()
+                                    if (v.sourceScopeRevision == activeScopeRevision &&
+                                        k.byteRange == normKey.byteRange &&
+                                        normalizeUrl(k.url) == normKey.url
+                                    ) {
+                                        evictedInitRawKeys.add(k)
+                                        initSegmentBytesCache.remove(v.cacheKey)
+                                        initIter.remove()
+                                    }
+                                }
+
+                                val evictedMediaRawKeys = ArrayList<TapResourceKey>(2)
+                                val mediaIter = registeredMediaSegmentsRfcFallback.entries.iterator()
+                                while (mediaIter.hasNext()) {
+                                    val (k, v) = mediaIter.next()
+                                    if (v.sourceScopeRevision == activeScopeRevision &&
+                                        k.byteRange == normKey.byteRange &&
+                                        normalizeUrl(k.url) == normKey.url
+                                    ) {
+                                        evictedMediaRawKeys.add(k)
+                                        mediaIter.remove()
+                                    }
+                                }
+
+                                rfcInitConflictsThisPlaylist.add(normKey)
+                                rfcMediaConflictsThisPlaylist.add(normKey)
+                                conflictingRfcFallbackInitKeys[normKey] = reason
+                                conflictingRfcFallbackMediaKeys[normKey] = reason
+                                extraRawInitKey?.let {
+                                    conflictingRfcFallbackInitKeys[it] = reason
+                                    conflictingRfcFallbackMediaKeys[it] = reason
+                                }
+                                extraRawMediaKey?.let {
+                                    conflictingRfcFallbackInitKeys[it] = reason
+                                    conflictingRfcFallbackMediaKeys[it] = reason
+                                }
+                                for (k in evictedInitRawKeys) {
+                                    conflictingRfcFallbackInitKeys[k] = reason
+                                    conflictingRfcFallbackMediaKeys[k] = reason
+                                }
+                                for (k in evictedMediaRawKeys) {
+                                    conflictingRfcFallbackInitKeys[k] = reason
+                                    conflictingRfcFallbackMediaKeys[k] = reason
+                                }
+                            }
+
+                            if (rfcInitInThisPlaylist.isNotEmpty() || rfcMediaInThisPlaylist.isNotEmpty()) {
+                                val activeScopeRfcInitNormKeys = HashSet<TapResourceKey>(registeredInitSegmentsRfcFallback.size * 2)
+                                for ((k, v) in registeredInitSegmentsRfcFallback) {
+                                    if (v.sourceScopeRevision == activeScopeRevision) {
+                                        activeScopeRfcInitNormKeys.add(TapResourceKey(normalizeUrl(k.url), k.byteRange))
+                                    }
+                                }
+                                val rfcRoleAmbiguousKeys = LinkedHashSet<TapResourceKey>()
+                                for (normInitKey in rfcInitInThisPlaylist.keys) {
+                                    if (normInitKey in rfcMediaInThisPlaylist) {
+                                        rfcRoleAmbiguousKeys.add(normInitKey)
+                                    }
+                                }
+                                for (normMediaKey in rfcMediaInThisPlaylist.keys) {
+                                    if (normMediaKey in activeScopeRfcInitNormKeys) {
+                                        rfcRoleAmbiguousKeys.add(normMediaKey)
+                                    }
+                                }
+                                if (rfcInitInThisPlaylist.isNotEmpty() && registeredMediaSegmentsRfcFallback.isNotEmpty()) {
+                                    for ((k, v) in registeredMediaSegmentsRfcFallback) {
+                                        if (v.sourceScopeRevision == activeScopeRevision) {
+                                            val mediaNormKey = TapResourceKey(normalizeUrl(k.url), k.byteRange)
+                                            if (mediaNormKey in rfcInitInThisPlaylist) {
+                                                rfcRoleAmbiguousKeys.add(mediaNormKey)
+                                            }
+                                        }
+                                    }
+                                }
+                                for (ambiguousNormKey in rfcRoleAmbiguousKeys) {
+                                    val initSeg = rfcInitInThisPlaylist[ambiguousNormKey]
+                                    val extraInitRaw = initSeg?.let {
+                                        TapResourceKey(it.url, it.byteRange?.toTapByteRange())
+                                    }
+                                    val mediaEntry = rfcMediaInThisPlaylist[ambiguousNormKey]
+                                    val extraMediaRaw = mediaEntry?.let { TapResourceKey(it.url, it.byteRange) }
+                                    markRfcRoleAmbiguityLocked(
+                                        normKey = ambiguousNormKey,
+                                        extraRawInitKey = extraInitRaw,
+                                        extraRawMediaKey = extraMediaRaw
+                                    )
+                                }
+                            }
+
                             if (registeredAnyMedia) {
                                 currentScopeHasRegisteredMedia = true
                             }
@@ -3147,11 +3370,21 @@ internal class HlsStreamTapHub {
                                 sourceScopeRevision = activeScopeRevision,
                                 preferMedia3CompatUrls = true
                             )
-                            if (extractedSpecs.isNotEmpty()) {
-                                for (spec in extractedSpecs) {
+                            if (evictedRoleAmbiguousSequences.isNotEmpty()) {
+                                for (evictedSeq in evictedRoleAmbiguousSequences) {
+                                    publishedSegmentPartSpecs.remove(ScopedPublishedSpecKey(scopeKey, evictedSeq))
+                                }
+                            }
+                            val effectiveSpecs = if (evictedRoleAmbiguousSequences.isEmpty()) {
+                                extractedSpecs
+                            } else {
+                                extractedSpecs.filterNot { it.sequenceNumber in evictedRoleAmbiguousSequences }
+                            }
+                            if (effectiveSpecs.isNotEmpty()) {
+                                for (spec in effectiveSpecs) {
                                     publishedSegmentPartSpecs[ScopedPublishedSpecKey(spec.sourceScopeKey, spec.sequenceNumber)] = spec
                                 }
-                                notifyPartSpecs = extractedSpecs
+                                notifyPartSpecs = effectiveSpecs
                             }
                         } else {
                             for (seg in parsed.segments) {
@@ -3209,12 +3442,13 @@ internal class HlsStreamTapHub {
                         if (parsed.hasUnverifiedDeltaSkip) {
                             if (hasTrustedHistoryInScope) {
                                 playlistKnown = true
-                                usesFmp4InitMap = usesFmp4InitMap || parsed.hasInitMap || scopeHasUnresolvedInitMap
-                                // Preserve latestInitMap from the verified playlist in this scope!
+                                // Keep usesFmp4InitMap and latestInitMap 100% unchanged from the
+                                // trusted playlist in this scope; NEVER let a rejected unverified
+                                // delta playlist's #EXT-X-MAP flip container format!
                                 notifyPlaylistFormatResolved = true
                             } else {
                                 playlistKnown = false
-                                usesFmp4InitMap = parsed.hasInitMap || scopeHasUnresolvedInitMap
+                                usesFmp4InitMap = false
                                 latestInitMap = null
                                 // Do NOT fire onPlaylistFormatResolved with an unverified format;
                                 // only notify if we must flag incompatible external audio immediately.
@@ -5049,6 +5283,8 @@ internal class HlsStreamTapHub {
             "HLS #EXT-X-DEFINE 变量展开后的多个不同分片地址发生冲突，已阻止写入歧义分片"
         internal const val DEFINE_INIT_ALIAS_COLLISION_DROP_REASON: String =
             "HLS #EXT-X-DEFINE 变量展开后的多个不同 #EXT-X-MAP 初始化段地址发生冲突，已阻止写入歧义初始化段"
+        internal const val DEFINE_ROLE_AMBIGUITY_DROP_REASON: String =
+            "共享 HLS 初始化段与媒体分片在同一地址及字节范围发生角色冲突，无法安全分流"
         internal const val UNRESOLVED_INIT_MAP_DROP_REASON: String =
             "HLS 播放列表包含未解析或非法的 #EXT-X-MAP 初始化段，已阻止写入无头媒体分片"
         internal const val UNRESOLVED_INIT_MAP_DEFINE_DROP_REASON: String =
