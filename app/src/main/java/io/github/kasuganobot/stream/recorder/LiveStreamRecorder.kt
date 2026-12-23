@@ -1382,7 +1382,7 @@ class LiveStreamRecorder private constructor(
         }
 
         var resolvedIsFmp4: Boolean? = null
-        var pendingFirstTapSegment: HlsTappedSegment? = null
+        val pendingInitialTapSegments = ArrayList<HlsTappedSegment>()
         var prefetchedInitialMedia: HlsPlaylistParser.HlsParsedPlaylist.Media? = null
         var standaloneMasterDefinedVariables: Map<String, String> = emptyMap()
         var lastStandaloneParsedMediaPlaylist: HlsPlaylistParser.HlsParsedPlaylist.Media? = null
@@ -1390,6 +1390,10 @@ class LiveStreamRecorder private constructor(
         val boot = tapAttachment?.initialBootstrap
         val initialTapQueue = tapQueue
 
+        // Returns true ONLY on terminal initial-tap events that must stop draining/waiting
+        // immediately (concrete MediaSegment locking in scope+format, TapDetached, or
+        // incompatible external audio). Metadata/format events return false so callers can
+        // keep draining already-queued newer scope/format events before creating the sink.
         fun processInitialTapEvent(ev: HlsTapEvent): Boolean {
             when (ev) {
                 is HlsTapEvent.PlaylistFormatResolved -> {
@@ -1403,10 +1407,13 @@ class LiveStreamRecorder private constructor(
                         quietly { tapAttachment?.subscription?.close() }
                         tapAttachment = null
                         session.activeTapSubscription = null
+                        if (pendingInitialTapSegments.isEmpty()) {
+                            resolvedIsFmp4 = null
+                        }
                         return true
                     }
                     resolvedIsFmp4 = ev.usesFmp4InitMap
-                    return true
+                    return false
                 }
 
                 is HlsTapEvent.SourceScopeChanged -> {
@@ -1427,11 +1434,17 @@ class LiveStreamRecorder private constructor(
                             tracker.updateActiveScopeKey(
                                 buildLedgerScopeKey(ev.sourceScopeKey, ev.sourceScopeRevision)
                             )
+                            if (pendingInitialTapSegments.isEmpty()) {
+                                resolvedIsFmp4 = null
+                            }
                         } else if (ev.sourceScopeRevision > currentSourceScopeRevision) {
                             currentSourceScopeRevision = ev.sourceScopeRevision
                             tracker.updateActiveScopeKey(
                                 buildLedgerScopeKey(ev.sourceScopeKey, ev.sourceScopeRevision)
                             )
+                            if (pendingInitialTapSegments.isEmpty()) {
+                                resolvedIsFmp4 = null
+                            }
                         }
                         recordObservedTapScope(ev.sourceScopeKey)
                     }
@@ -1446,7 +1459,6 @@ class LiveStreamRecorder private constructor(
                             session.clearRecoverableGapByInitKey(ev.cacheKey)
                         }
                         resolvedIsFmp4 = true
-                        return true
                     }
                     return false
                 }
@@ -1487,7 +1499,7 @@ class LiveStreamRecorder private constructor(
                 is HlsTapEvent.MediaSegment -> {
                     if (!acceptTapScope(ev.segment.sourceGeneration, ev.segment.sourceScopeRevision)) return false
                     resolvedIsFmp4 = ev.segment.usesFmp4InitMap
-                    pendingFirstTapSegment = ev.segment
+                    pendingInitialTapSegments.add(ev.segment)
                     return true
                 }
 
@@ -1510,9 +1522,9 @@ class LiveStreamRecorder private constructor(
         suspend fun drainAvailableInitialTapEvents() {
             val queue = initialTapQueue ?: return
             while (!session.stopRequested.get() &&
-                resolvedIsFmp4 == null &&
                 !tapIncompatibleExternalAudio &&
-                tapAttachment != null
+                tapAttachment != null &&
+                pendingInitialTapSegments.isEmpty()
             ) {
                 val ev = queue.receiveOrTimeout(0L) ?: break
                 queue.onEventConsumed(ev)
@@ -1524,14 +1536,23 @@ class LiveStreamRecorder private constructor(
 
         if (!tapIncompatibleExternalAudio && boot != null && (boot.playlistKnown || boot.usesFmp4InitMap || boot.initMapBytes != null)) {
             resolvedIsFmp4 = boot.usesFmp4InitMap || boot.initMapBytes != null
-        } else if (provider != null &&
+            // Drain any already-queued newer scope/format events (e.g., Scope B superseding
+            // Scope A's bootstrap format right after attachListener) before sink creation.
+            drainAvailableInitialTapEvents()
+        }
+        if (resolvedIsFmp4 == null &&
+            provider != null &&
             initialTapQueue != null &&
             !tapIncompatibleExternalAudio &&
             tapAttachment?.subscription?.isAttached == true &&
             provider.isActivelyStreamingForTap(session.room, currentStream)
         ) {
             val waitDeadlineMonoMs = recorderMonotonicMs() + HLS_FORMAT_RESOLVE_WAIT_MS
-            while (!session.stopRequested.get() && resolvedIsFmp4 == null) {
+            while (!session.stopRequested.get() &&
+                resolvedIsFmp4 == null &&
+                !tapIncompatibleExternalAudio &&
+                tapAttachment != null
+            ) {
                 val remaining = waitDeadlineMonoMs - recorderMonotonicMs()
                 if (remaining <= 0L) break
                 val ev = initialTapQueue.receiveOrTimeout(minOf(remaining, 250L))
@@ -1547,10 +1568,22 @@ class LiveStreamRecorder private constructor(
                 if (processInitialTapEvent(ev)) {
                     break
                 }
+                if (resolvedIsFmp4 != null) {
+                    // Drain any already-queued newer scope/format events before exiting the wait loop;
+                    // if a newer SourceScopeChanged invalidates resolvedIsFmp4 back to null, keep waiting.
+                    drainAvailableInitialTapEvents()
+                }
             }
         }
 
-        while (resolvedIsFmp4 == null) {
+        while (true) {
+            if (resolvedIsFmp4 != null &&
+                prefetchedInitialMedia == null &&
+                pendingInitialTapSegments.isEmpty()
+            ) {
+                drainAvailableInitialTapEvents()
+            }
+            if (resolvedIsFmp4 != null) break
             if (session.stopRequested.get()) {
                 quietly { tapAttachment?.subscription?.close() }
                 return
@@ -1571,11 +1604,29 @@ class LiveStreamRecorder private constructor(
                     previousMediaPlaylist = lastStandaloneParsedMediaPlaylist
                 )
             } catch (e: UnsupportedExternalAudioException) {
+                drainAvailableInitialTapEvents()
+                val tapRecovered = !tapIncompatibleExternalAudio &&
+                    resolvedIsFmp4 != null &&
+                    (pendingInitialTapSegments.isNotEmpty() ||
+                        (tapAttachment != null &&
+                            tapAttachment!!.subscription.isAttached &&
+                            initialTapQueue?.detached?.get() != true))
+                if (tapRecovered) {
+                    break
+                }
                 throw e
             } catch (e: IOException) {
                 drainAvailableInitialTapEvents()
                 if (resolvedIsFmp4 != null) break
                 throw e
+            }
+            drainAvailableInitialTapEvents()
+            if (resolvedIsFmp4 != null) break
+            if (!hadIncompatibleBeforeFetch &&
+                tapIncompatibleExternalAudio &&
+                !initialResolved.resolvedFromMuxedMaster
+            ) {
+                continue
             }
             if (initialResolved.resolvedFromMuxedMaster) {
                 requireMasterMuxedProof = false
@@ -1586,8 +1637,6 @@ class LiveStreamRecorder private constructor(
                 session.recordUnrecoverableGap(
                     "HLS 增量播放列表 (#EXT-X-SKIP) 缺少历史分片上下文，无法安全验证连续性与初始化段"
                 )
-                drainAvailableInitialTapEvents()
-                if (resolvedIsFmp4 != null) break
                 if (initialResolved.media.isEndList) {
                     quietly { tapAttachment?.subscription?.close() }
                     return
@@ -1607,8 +1656,13 @@ class LiveStreamRecorder private constructor(
                         val ev = initialTapQueue.receiveOrTimeout(minOf(remaining, 150L))
                         if (ev != null) {
                             initialTapQueue.onEventConsumed(ev)
-                            if (processInitialTapEvent(ev) && resolvedIsFmp4 != null) {
-                                break
+                            if (processInitialTapEvent(ev)) {
+                                if (resolvedIsFmp4 != null || tapIncompatibleExternalAudio) {
+                                    break
+                                }
+                            } else if (resolvedIsFmp4 != null) {
+                                drainAvailableInitialTapEvents()
+                                if (resolvedIsFmp4 != null) break
                             }
                         }
                     } else {
@@ -1618,14 +1672,6 @@ class LiveStreamRecorder private constructor(
                         break
                     }
                 }
-                continue
-            }
-            drainAvailableInitialTapEvents()
-            if (resolvedIsFmp4 != null) break
-            if (!hadIncompatibleBeforeFetch &&
-                tapIncompatibleExternalAudio &&
-                !initialResolved.resolvedFromMuxedMaster
-            ) {
                 continue
             }
             resolvedIsFmp4 = initialResolved.media.hasInitMap
@@ -1662,6 +1708,7 @@ class LiveStreamRecorder private constructor(
         session.countingStream = countingWriter
 
         var lastTapActivityMonoMs = recorderMonotonicMs()
+        var tapActivityEvents = 0L
         var detachedSinceMonoMs = if (tapAttachment == null) recorderMonotonicMs() else 0L
         var isFirstStandalonePoll = true
         var consecutiveErrors = 0
@@ -2142,6 +2189,7 @@ class LiveStreamRecorder private constructor(
                         session.activeTapSubscription = null
                     } else {
                         lastTapActivityMonoMs = recorderMonotonicMs()
+                        tapActivityEvents += 1L
                     }
                 }
 
@@ -2149,6 +2197,7 @@ class LiveStreamRecorder private constructor(
                     if (!acceptTapScope(ev.sourceGeneration, ev.sourceScopeRevision)) return
                     transitionSourceScope(ev.sourceScopeKey, ev.sourceScopeRevision)
                     lastTapActivityMonoMs = recorderMonotonicMs()
+                    tapActivityEvents += 1L
                 }
 
                 is HlsTapEvent.InitSegment -> {
@@ -2160,6 +2209,7 @@ class LiveStreamRecorder private constructor(
                         }
                     }
                     lastTapActivityMonoMs = recorderMonotonicMs()
+                    tapActivityEvents += 1L
                 }
 
                 is HlsTapEvent.PublishedSegmentPartSpecs -> {
@@ -2175,11 +2225,13 @@ class LiveStreamRecorder private constructor(
                         flushProvablyCompleteStagedPrefix(maxStaged)
                     }
                     lastTapActivityMonoMs = recorderMonotonicMs()
+                    tapActivityEvents += 1L
                 }
 
                 is HlsTapEvent.MediaSegment -> {
                     if (!acceptTapScope(ev.segment.sourceGeneration, ev.segment.sourceScopeRevision)) return
                     lastTapActivityMonoMs = recorderMonotonicMs()
+                    tapActivityEvents += 1L
                     if (standaloneBridgeLogged) {
                         standaloneBridgeLogged = false
                         AppLog.i(
@@ -2237,10 +2289,13 @@ class LiveStreamRecorder private constructor(
         }
 
         try {
-            pendingFirstTapSegment?.let { firstSeg ->
-                pendingFirstTapSegment = null
+            if (pendingInitialTapSegments.isNotEmpty()) {
                 lastTapActivityMonoMs = recorderMonotonicMs()
-                writeTappedSegment(firstSeg)
+                tapActivityEvents += pendingInitialTapSegments.size.toLong()
+                for (initialSeg in pendingInitialTapSegments) {
+                    writeTappedSegment(initialSeg)
+                }
+                pendingInitialTapSegments.clear()
             }
 
             while (!session.stopRequested.get()) {
@@ -2450,6 +2505,19 @@ class LiveStreamRecorder private constructor(
                         consecutiveErrors = 0
                         resolved.media
                     } catch (e: UnsupportedExternalAudioException) {
+                        val activeQueue = tapQueue
+                        if (activeQueue != null && !tapIncompatibleExternalAudio && tapAttachment != null) {
+                            val prevTapEvents = tapActivityEvents
+                            drainHlsTapQueue(activeQueue)
+                            val resumedOnTap = !tapIncompatibleExternalAudio &&
+                                tapAttachment != null &&
+                                tapAttachment!!.subscription.isAttached &&
+                                !activeQueue.detached.get() &&
+                                tapActivityEvents > prevTapEvents
+                            if (resumedOnTap) {
+                                continue
+                            }
+                        }
                         throw e
                     } catch (e: IOException) {
                         if (session.stopRequested.get()) break
