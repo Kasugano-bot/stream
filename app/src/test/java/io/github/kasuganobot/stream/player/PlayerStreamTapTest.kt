@@ -38,6 +38,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -13027,6 +13028,573 @@ class PlayerStreamTapTest {
         )
         assertTrue(hub.snapshotBootstrap(1L).playlistKnown)
         assertFalse(hub.snapshotBootstrap(1L).usesFmp4InitMap)
+    }
+
+    @Test
+    fun `Round27 P1-1 restored media segment carries minRequiredInitCommitVersion floor even when onInitSegmentRevoked callback is paused`() {
+        val baseUrl = "https://cdn-r27-p11.example.com/live"
+        val playlistUrl = "$baseUrl/index.m3u8"
+        val keyKUrl = "$baseUrl/k.mp4"
+
+        val playlist1InitK = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:40
+            #EXT-X-MAP:URI="k.mp4"
+            #EXTINF:2.0,
+            seg40.m4s
+        """.trimIndent()
+        val playlist2ConflictK = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:41
+            #EXT-X-MAP:URI="k.mp4"
+            #EXTINF:2.0,
+            k.mp4
+        """.trimIndent()
+        val playlist3RestoreInitK = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:41
+            #EXT-X-MAP:URI="k.mp4"
+            #EXTINF:2.0,
+            seg41.m4s
+            #EXTINF:2.0,
+            seg42.m4s
+        """.trimIndent()
+
+        // Subcase 1: Paused onInitSegmentRevoked overtaken by restored seg41
+        run {
+            val hub = HlsStreamTapHub()
+            var activePlaylist = playlist1InitK
+            var kPayload = "OLD_INIT_K|"
+            val revokePaused = CountDownLatch(1)
+            val releaseRevoke = CountDownLatch(1)
+            val pausedRevocationVersion = AtomicLong(0L)
+            hub.beforeInitRevokedCallbackDispatchForTest = { _, revokedVer ->
+                pausedRevocationVersion.set(revokedVer)
+                revokePaused.countDown()
+                assertTrue(releaseRevoke.await(5, TimeUnit.SECONDS))
+            }
+
+            val factory = DataSource.Factory {
+                object : DataSource, ResolvedUrlProvider {
+                    private var resUrl: String = ""
+                    private var data: ByteArray = ByteArray(0)
+                    private var pos: Int = 0
+                    override val resolvedUrl: String get() = resUrl
+                    override fun addTransferListener(transferListener: TransferListener) = Unit
+                    override fun getUri(): Uri? = null
+                    override fun open(dataSpec: DataSpec): Long {
+                        val reqUrl = TeeingHlsDataSource.extractDataSpecUrl(dataSpec)
+                        resUrl = reqUrl
+                        pos = 0
+                        data = when (reqUrl) {
+                            playlistUrl -> activePlaylist.toByteArray()
+                            keyKUrl -> kPayload.toByteArray()
+                            "$baseUrl/seg41.m4s" -> "SEG41|".toByteArray()
+                            "$baseUrl/seg42.m4s" -> "SEG42|".toByteArray()
+                            else -> throw IOException("404: $reqUrl")
+                        }
+                        return data.size.toLong()
+                    }
+                    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                        val rem = data.size - pos
+                        if (rem <= 0) return C.RESULT_END_OF_INPUT
+                        val n = minOf(length, rem)
+                        System.arraycopy(data, pos, buffer, offset, n)
+                        pos += n
+                        return n
+                    }
+                    override fun close() {
+                        data = ByteArray(0)
+                        pos = 0
+                    }
+                }
+            }
+            val tee = TeeingHlsDataSource.Factory(factory, hub, sourceGeneration = 1L)
+            val queue = io.github.kasuganobot.stream.recorder.HlsTapEventQueue()
+            val tracker = io.github.kasuganobot.stream.recorder.HlsSegmentTracker()
+            val receivedSegments = Collections.synchronizedList(ArrayList<HlsTappedSegment>())
+            val revokedCount = AtomicInteger(0)
+
+            hub.attachListener(
+                object : HlsStreamTapListener by NoopHlsTapListener {
+                    override fun onInitSegment(
+                        sourceGeneration: Long,
+                        cacheKey: String,
+                        url: String,
+                        byteRange: HlsTapByteRange?,
+                        bytes: ByteArray,
+                        sourceScopeRevision: Long,
+                        initCommitVersion: Long
+                    ) {
+                        queue.onInitSegment(
+                            sourceGeneration, cacheKey, url, byteRange, bytes, sourceScopeRevision, initCommitVersion
+                        )
+                    }
+
+                    override fun onInitSegmentRevoked(
+                        sourceGeneration: Long,
+                        cacheKey: String,
+                        sourceScopeRevision: Long,
+                        revokedUpToCommitVersion: Long
+                    ) {
+                        revokedCount.incrementAndGet()
+                        queue.onInitSegmentRevoked(
+                            sourceGeneration, cacheKey, sourceScopeRevision, revokedUpToCommitVersion
+                        )
+                    }
+
+                    override fun onMediaSegment(segment: HlsTappedSegment) {
+                        receivedSegments.add(segment)
+                        queue.onMediaSegment(segment)
+                    }
+                },
+                fallbackSourceGeneration = 1L
+            )
+
+            // 1. Cache OLD_INIT(K, v=1) in Hub, Queue, and Tracker (and mark written)
+            readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+            readFully(tee.createDataSource(), buildTestDataSpec(keyKUrl))
+            val oldInitEv = queue.channel.tryReceive().getOrNull() as? io.github.kasuganobot.stream.recorder.HlsTapEvent.InitSegment
+            assertNotNull(oldInitEv)
+            assertEquals(1L, oldInitEv!!.initCommitVersion)
+            assertTrue(tracker.cacheInitMap(oldInitEv.cacheKey, oldInitEv.bytes, oldInitEv.initCommitVersion))
+            tracker.markInitMapWritten(oldInitEv.cacheKey)
+
+            // 2. Conflict playlist revokes K in hub.lock (v=2) and PAUSES before onInitSegmentRevoked!
+            activePlaylist = playlist2ConflictK
+            val conflictThread = Thread {
+                readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+            }
+            conflictThread.start()
+            assertTrue(revokePaused.await(3, TimeUnit.SECONDS))
+            val revokeVer = pausedRevocationVersion.get()
+            assertTrue("Revocation version MUST exceed v=1, got $revokeVer", revokeVer > 1L)
+            assertEquals("onInitSegmentRevoked MUST still be paused", 0, revokedCount.get())
+
+            // 3. Clean playlist restores K as init-only WITHOUT re-downloading K, then SEG41 arrives!
+            activePlaylist = playlist3RestoreInitK
+            readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+            readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/seg41.m4s"))
+
+            assertEquals(1, receivedSegments.size)
+            val seg41 = receivedSegments[0]
+            assertEquals("onInitSegmentRevoked MUST STILL be paused when SEG41 arrives", 0, revokedCount.get())
+            assertEquals(
+                "SEG41 MUST carry minRequiredInitCommitVersion = revokeVer + 1",
+                revokeVer + 1L,
+                seg41.minRequiredInitCommitVersion
+            )
+
+            // 4. Queue & Tracker enforce minRequiredInitCommitVersion immediately before onInitSegmentRevoked!
+            val seg41Ev = queue.channel.tryReceive().getOrNull() as? io.github.kasuganobot.stream.recorder.HlsTapEvent.MediaSegment
+            assertNotNull(seg41Ev)
+            tracker.enforceMinimumInitCommitVersion(seg41.initMapCacheKey, seg41.minRequiredInitCommitVersion)
+            assertNull("Tracker MUST evict revoked OLD_INIT(v=1) immediately", tracker.getCachedInitMap(oldInitEv.cacheKey))
+            assertNull("Tracker MUST clear writtenInitMapKey for revoked OLD_INIT(v=1)", tracker.writtenInitMapKey)
+            // Late OLD_INIT(v=1) MUST be rejected by BOTH Queue and Tracker even before onInitSegmentRevoked arrives!
+            assertEquals(oldInitEv.sourceScopeRevision, seg41.sourceScopeRevision)
+            queue.onInitSegment(
+                1L,
+                oldInitEv.cacheKey,
+                keyKUrl,
+                null,
+                "OLD_INIT_K|".toByteArray(),
+                oldInitEv.sourceScopeRevision,
+                1L
+            )
+            assertNull("Queue MUST reject late OLD_INIT(v=1) after SEG41 floor", queue.channel.tryReceive().getOrNull())
+            assertFalse(
+                "Tracker MUST reject late OLD_INIT(v=1) after SEG41 floor",
+                tracker.cacheInitMap(oldInitEv.cacheKey, "OLD_INIT_K|".toByteArray(), 1L)
+            )
+
+            // 5. Release paused onInitSegmentRevoked, then commit FRESH_INIT(v=3) + SEG42
+            releaseRevoke.countDown()
+            conflictThread.join(3_000L)
+            assertFalse(conflictThread.isAlive)
+            assertEquals(1, revokedCount.get())
+
+            kPayload = "FRESH_INIT_K|"
+            readFully(tee.createDataSource(), buildTestDataSpec(keyKUrl))
+            readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/seg42.m4s"))
+            assertEquals(2, receivedSegments.size)
+            val seg42 = receivedSegments[1]
+            assertTrue(
+                "SEG42 minRequiredInitCommitVersion (${seg42.minRequiredInitCommitVersion}) MUST be >= ${revokeVer + 1L}",
+                seg42.minRequiredInitCommitVersion >= revokeVer + 1L
+            )
+            // Drain revoke + fresh init + seg42 from queue and verify fresh init is accepted
+            var acceptedFreshInit: io.github.kasuganobot.stream.recorder.HlsTapEvent.InitSegment? = null
+            while (true) {
+                val ev = queue.channel.tryReceive().getOrNull() ?: break
+                if (ev is io.github.kasuganobot.stream.recorder.HlsTapEvent.InitSegment) {
+                    acceptedFreshInit = ev
+                }
+            }
+            assertNotNull("FRESH_INIT_K MUST pass queue", acceptedFreshInit)
+            assertEquals("FRESH_INIT_K|", String(acceptedFreshInit!!.bytes))
+            assertTrue(tracker.cacheInitMap(acceptedFreshInit.cacheKey, acceptedFreshInit.bytes, acceptedFreshInit.initCommitVersion))
+            assertEquals("FRESH_INIT_K|", String(tracker.getCachedInitMap(acceptedFreshInit.cacheKey)!!))
+        }
+
+        // Subcase 2: Evicting >192 revoked init keys preserves monotonic revocation watermark floor
+        run {
+            val hub = HlsStreamTapHub()
+            var activePlaylist = ""
+            val factory = DataSource.Factory {
+                object : DataSource, ResolvedUrlProvider {
+                    private var resUrl: String = ""
+                    private var data: ByteArray = ByteArray(0)
+                    private var pos: Int = 0
+                    override val resolvedUrl: String get() = resUrl
+                    override fun addTransferListener(transferListener: TransferListener) = Unit
+                    override fun getUri(): Uri? = null
+                    override fun open(dataSpec: DataSpec): Long {
+                        val reqUrl = TeeingHlsDataSource.extractDataSpecUrl(dataSpec)
+                        resUrl = reqUrl
+                        pos = 0
+                        data = when {
+                            reqUrl == playlistUrl -> activePlaylist.toByteArray()
+                            reqUrl.endsWith(".m4s") -> "SEG|".toByteArray()
+                            else -> "INIT|".toByteArray()
+                        }
+                        return data.size.toLong()
+                    }
+                    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                        val rem = data.size - pos
+                        if (rem <= 0) return C.RESULT_END_OF_INPUT
+                        val n = minOf(length, rem)
+                        System.arraycopy(data, pos, buffer, offset, n)
+                        pos += n
+                        return n
+                    }
+                    override fun close() {
+                        data = ByteArray(0)
+                        pos = 0
+                    }
+                }
+            }
+            val tee = TeeingHlsDataSource.Factory(factory, hub, sourceGeneration = 1L)
+            val segments = Collections.synchronizedList(ArrayList<HlsTappedSegment>())
+            val revokedVersions = Collections.synchronizedMap(HashMap<String, Long>())
+            hub.attachListener(
+                object : HlsStreamTapListener by NoopHlsTapListener {
+                    override fun onInitSegmentRevoked(
+                        sourceGeneration: Long,
+                        cacheKey: String,
+                        sourceScopeRevision: Long,
+                        revokedUpToCommitVersion: Long
+                    ) {
+                        revokedVersions[cacheKey] = revokedUpToCommitVersion
+                    }
+                    override fun onMediaSegment(segment: HlsTappedSegment) {
+                        segments.add(segment)
+                    }
+                },
+                fallbackSourceGeneration = 1L
+            )
+
+            // Revoke 200 distinct init keys so rk_1 is evicted from Hub's 192-entry latestRevokedInitCommitVersionByKey
+            for (i in 1..200) {
+                val initName = "rk_$i.mp4"
+                activePlaylist = """
+                    #EXTM3U
+                    #EXT-X-VERSION:7
+                    #EXT-X-TARGETDURATION:2
+                    #EXT-X-MEDIA-SEQUENCE:${i * 2}
+                    #EXT-X-MAP:URI="$initName"
+                    #EXTINF:2.0,
+                    $initName
+                """.trimIndent()
+                readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+            }
+            val rk1RevokeEntry = revokedVersions.entries.firstOrNull { it.key.contains("rk_1.mp4") }
+            assertNotNull("rk_1.mp4 MUST have been revoked", rk1RevokeEntry)
+            val rk1RevokeVer = rk1RevokeEntry!!.value
+
+            // Restore rk_1.mp4 WITHOUT re-downloading it, then deliver seg referencing rk_1.mp4
+            activePlaylist = """
+                #EXTM3U
+                #EXT-X-VERSION:7
+                #EXT-X-TARGETDURATION:2
+                #EXT-X-MEDIA-SEQUENCE:500
+                #EXT-X-MAP:URI="rk_1.mp4"
+                #EXTINF:2.0,
+                seg500.m4s
+            """.trimIndent()
+            readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+            readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/seg500.m4s"))
+
+            assertEquals(1, segments.size)
+            assertTrue(
+                "Evicted revoked key rk_1 MUST still carry minRequiredInitCommitVersion > $rk1RevokeVer, got ${segments[0].minRequiredInitCommitVersion}",
+                segments[0].minRequiredInitCommitVersion > rk1RevokeVer
+            )
+        }
+    }
+
+    @Test
+    fun `Round27 P1-2 delayed old init EOF cannot allocate newer initCommitVersion after 2-entry byte cache or 192-entry open-age eviction`() {
+        val baseUrl = "https://cdn-r27-p12.example.com/live"
+        val playlistUrl = "$baseUrl/index.m3u8"
+        val initKUrl = "$baseUrl/k.mp4"
+
+        fun playlistWithInits(vararg initsAndSeqs: Pair<String, Int>): String = buildString {
+            appendLine("#EXTM3U")
+            appendLine("#EXT-X-VERSION:7")
+            appendLine("#EXT-X-TARGETDURATION:2")
+            appendLine("#EXT-X-MEDIA-SEQUENCE:${initsAndSeqs.first().second}")
+            for ((initName, seq) in initsAndSeqs) {
+                appendLine("""#EXT-X-MAP:URI="$initName"""")
+                appendLine("#EXTINF:2.0,")
+                appendLine("seg$seq.m4s")
+            }
+        }
+
+        // Subcase 1 (Exact Codex P1-2 repro via TeeingHlsDataSource + 2-entry initSegmentBytesCache eviction by L and M):
+        run {
+            val hub = HlsStreamTapHub()
+            var activePlaylist = playlistWithInits("k.mp4" to 1, "l.mp4" to 2, "m.mp4" to 3)
+            val kOpenCount = AtomicInteger(0)
+            val oldMidRead = CountDownLatch(1)
+            val releaseOld = CountDownLatch(1)
+            val factory = DataSource.Factory {
+                object : DataSource, ResolvedUrlProvider {
+                    private var resUrl: String = ""
+                    private var data: ByteArray = ByteArray(0)
+                    private var pos: Int = 0
+                    private var pauseBeforeEof: Boolean = false
+                    override val resolvedUrl: String get() = resUrl
+                    override fun addTransferListener(transferListener: TransferListener) = Unit
+                    override fun getUri(): Uri? = null
+                    override fun open(dataSpec: DataSpec): Long {
+                        val reqUrl = TeeingHlsDataSource.extractDataSpecUrl(dataSpec)
+                        resUrl = reqUrl
+                        pos = 0
+                        pauseBeforeEof = false
+                        data = when (reqUrl) {
+                            playlistUrl -> activePlaylist.toByteArray()
+                            initKUrl -> {
+                                when (kOpenCount.incrementAndGet()) {
+                                    1 -> {
+                                        pauseBeforeEof = true
+                                        "OLD_K|".toByteArray()
+                                    }
+                                    2 -> "FRESH_K|".toByteArray()
+                                    else -> "BRAND_NEW_K|".toByteArray()
+                                }
+                            }
+                            "$baseUrl/l.mp4" -> "INIT_L|".toByteArray()
+                            "$baseUrl/m.mp4" -> "INIT_M|".toByteArray()
+                            else -> throw IOException("404: $reqUrl")
+                        }
+                        return data.size.toLong()
+                    }
+                    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                        val rem = data.size - pos
+                        if (rem <= 0) {
+                            if (pauseBeforeEof) {
+                                pauseBeforeEof = false
+                                oldMidRead.countDown()
+                                assertTrue(releaseOld.await(5, TimeUnit.SECONDS))
+                            }
+                            return C.RESULT_END_OF_INPUT
+                        }
+                        val n = minOf(length, rem)
+                        System.arraycopy(data, pos, buffer, offset, n)
+                        pos += n
+                        return n
+                    }
+                    override fun close() {
+                        data = ByteArray(0)
+                        pos = 0
+                        pauseBeforeEof = false
+                    }
+                }
+            }
+            val tee = TeeingHlsDataSource.Factory(factory, hub, sourceGeneration = 1L)
+            val kInits = Collections.synchronizedList(ArrayList<Pair<Long, String>>())
+            val allInitVersions = Collections.synchronizedList(ArrayList<Pair<String, Long>>())
+            hub.attachListener(
+                object : HlsStreamTapListener by NoopHlsTapListener {
+                    override fun onInitSegment(
+                        sourceGeneration: Long,
+                        cacheKey: String,
+                        url: String,
+                        byteRange: HlsTapByteRange?,
+                        bytes: ByteArray,
+                        sourceScopeRevision: Long,
+                        initCommitVersion: Long
+                    ) {
+                        allInitVersions.add(url to initCommitVersion)
+                        if (url == initKUrl) {
+                            kInits.add(initCommitVersion to String(bytes))
+                        }
+                    }
+                },
+                fallbackSourceGeneration = 1L
+            )
+
+            // 1. Register k.mp4, l.mp4, m.mp4 in the same scope
+            readFully(tee.createDataSource(), buildTestDataSpec(playlistUrl))
+
+            // 2. R_old opens k.mp4 (openOrder = 1) and pauses right before EOF
+            val oldThread = Thread {
+                readFully(tee.createDataSource(), buildTestDataSpec(initKUrl))
+            }
+            oldThread.start()
+            assertTrue(oldMidRead.await(3, TimeUnit.SECONDS))
+
+            // 3. R_fresh opens k.mp4 (openOrder = 2) and commits FRESH_K (v=1)
+            readFully(tee.createDataSource(), buildTestDataSpec(initKUrl))
+            assertEquals(listOf(1L to "FRESH_K|"), kInits)
+
+            // 4. Commit L (v=2) and M (v=3) -> EVICTS K from 2-entry initSegmentBytesCache!
+            readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/l.mp4"))
+            readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/m.mp4"))
+            assertEquals(3, allInitVersions.size)
+            assertEquals(3L, allInitVersions.last().second)
+
+            // 5. Release R_old EOF -> MUST be rejected WITHOUT allocating v=4 or emitting OLD_K!
+            releaseOld.countDown()
+            oldThread.join(3_000L)
+            assertFalse(oldThread.isAlive)
+            assertEquals(
+                "Delayed R_old MUST NEVER overwrite cache or emit OLD_K after 2-entry eviction",
+                listOf(1L to "FRESH_K|"),
+                kInits
+            )
+            assertEquals("R_old MUST NOT emit any init event", 3, allInitVersions.size)
+
+            // 6. Verify nextInitCommitVersion was NOT consumed by rejected R_old: next commit gets v=4!
+            readFully(tee.createDataSource(), buildTestDataSpec(initKUrl))
+            assertEquals(
+                "Fresh BRAND_NEW_K MUST receive v=4 (proving rejected R_old allocated NO version)",
+                listOf(1L to "FRESH_K|", 4L to "BRAND_NEW_K|"),
+                kInits
+            )
+        }
+
+        // Subcase 2 (No-token direct open-age tracking: survives BOTH 2-entry byte cache eviction AND 192-entry open-age eviction watermark!):
+        run {
+            val hub = HlsStreamTapHub()
+            hub.ensureInitialSourceGeneration(1L)
+            val initK = HlsStreamTapHub.RegisteredInitSegment(
+                url = initKUrl,
+                byteRange = null,
+                cacheKey = "scope1#rev:1|$initKUrl",
+                sourceScopeRevision = 1L,
+                registeredAtPlaylistSeq = 1L
+            )
+            val kEmissions = Collections.synchronizedList(ArrayList<Pair<Long, String>>())
+            hub.attachListener(
+                object : HlsStreamTapListener by NoopHlsTapListener {
+                    override fun onInitSegment(
+                        sourceGeneration: Long,
+                        cacheKey: String,
+                        url: String,
+                        byteRange: HlsTapByteRange?,
+                        bytes: ByteArray,
+                        sourceScopeRevision: Long,
+                        initCommitVersion: Long
+                    ) {
+                        if (url == initKUrl) {
+                            kEmissions.add(initCommitVersion to String(bytes))
+                        }
+                    }
+                },
+                fallbackSourceGeneration = 1L
+            )
+
+            // 1. Commit FRESH_K at (seq=1, openOrder=2)
+            hub.onInitSegmentLoaded(
+                sourceGeneration = 1L,
+                initSegment = initK,
+                bytes = "FRESH_K|".toByteArray(),
+                sourceScopeRevision = 1L,
+                openStartPlaylistSeq = 1L,
+                openOrder = 2L
+            )
+            assertEquals(listOf(1L to "FRESH_K|"), kEmissions)
+
+            // 2. Commit L (openOrder=3) and M (openOrder=4) -> evicts K from 2-entry initSegmentBytesCache
+            for (i in 1..2) {
+                val otherUrl = "$baseUrl/lm_$i.mp4"
+                hub.onInitSegmentLoaded(
+                    sourceGeneration = 1L,
+                    initSegment = HlsStreamTapHub.RegisteredInitSegment(
+                        url = otherUrl,
+                        byteRange = null,
+                        cacheKey = "scope1#rev:1|$otherUrl",
+                        sourceScopeRevision = 1L,
+                        registeredAtPlaylistSeq = 1L
+                    ),
+                    bytes = "LM_$i|".toByteArray(),
+                    sourceScopeRevision = 1L,
+                    openStartPlaylistSeq = 1L,
+                    openOrder = 2L + i
+                )
+            }
+
+            // 3. Delayed OLD_K (seq=1, openOrder=1) WITHOUT captureToken -> rejected by latestCommittedInitOpenAgeByKey!
+            hub.onInitSegmentLoaded(
+                sourceGeneration = 1L,
+                initSegment = initK,
+                bytes = "OLD_K|".toByteArray(),
+                sourceScopeRevision = 1L,
+                openStartPlaylistSeq = 1L,
+                openOrder = 1L
+            )
+            assertEquals("latestCommittedInitOpenAgeByKey MUST reject OLD_K after 2-entry cache eviction", 1, kEmissions.size)
+
+            // 4. Commit 200 distinct inits (openOrder=5..204) -> evicts K from 192-entry latestCommittedInitOpenAgeByKey!
+            for (i in 1..200) {
+                val otherUrl = "$baseUrl/evict_$i.mp4"
+                hub.onInitSegmentLoaded(
+                    sourceGeneration = 1L,
+                    initSegment = HlsStreamTapHub.RegisteredInitSegment(
+                        url = otherUrl,
+                        byteRange = null,
+                        cacheKey = "scope1#rev:1|$otherUrl",
+                        sourceScopeRevision = 1L,
+                        registeredAtPlaylistSeq = 1L
+                    ),
+                    bytes = "E_$i|".toByteArray(),
+                    sourceScopeRevision = 1L,
+                    openStartPlaylistSeq = 1L,
+                    openOrder = 4L + i
+                )
+            }
+
+            // 5. Ancient OLD_K (seq=1, openOrder=1) -> STILL rejected by maxEvictedCommittedInitOpenAge watermark!
+            hub.onInitSegmentLoaded(
+                sourceGeneration = 1L,
+                initSegment = initK,
+                bytes = "ANCIENT_K|".toByteArray(),
+                sourceScopeRevision = 1L,
+                openStartPlaylistSeq = 1L,
+                openOrder = 1L
+            )
+            assertEquals("maxEvictedCommittedInitOpenAge watermark MUST reject ANCIENT_K after 200 evictions", 1, kEmissions.size)
+
+            // 6. Brand-new NEW_K (seq=1, openOrder=250) -> ACCEPTED cleanly!
+            hub.onInitSegmentLoaded(
+                sourceGeneration = 1L,
+                initSegment = initK,
+                bytes = "NEW_K|".toByteArray(),
+                sourceScopeRevision = 1L,
+                openStartPlaylistSeq = 1L,
+                openOrder = 250L
+            )
+            assertEquals(2, kEmissions.size)
+            assertEquals("NEW_K|", kEmissions[1].second)
+        }
     }
 
     private object NoopFlvTapListener : FlvStreamTapListener {

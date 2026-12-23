@@ -110,7 +110,8 @@ class HlsTappedSegment(
     val durationSec: Double = 0.0,
     val targetDurationSec: Double = 0.0,
     val sourceScopeKey: String = "",
-    val sourceScopeRevision: Long = 0L
+    val sourceScopeRevision: Long = 0L,
+    val minRequiredInitCommitVersion: Long = 0L
 )
 
 /**
