@@ -48,7 +48,8 @@ class GithubReleaseUpdater internal constructor(
     private val deviceSdkIntProvider: () -> Int = { deviceApiLevel() },
     private val deviceSdkCodenameProvider: () -> String = { deviceSdkCodename() },
     private val deviceActiveCodenamesProvider: (() -> Set<String>)? = null,
-    private val deviceExtensionVersionProvider: (Int) -> Int? = { deviceExtensionVersion(it) }
+    private val deviceExtensionVersionProvider: (Int) -> Int? = { deviceExtensionVersion(it) },
+    private val deviceResourcesSdkIntProvider: (() -> Int)? = null
 ) {
 
     @JvmOverloads
@@ -66,7 +67,8 @@ class GithubReleaseUpdater internal constructor(
         deviceSdkIntProvider = { deviceApiLevel() },
         deviceSdkCodenameProvider = { deviceSdkCodename() },
         deviceActiveCodenamesProvider = { deviceActiveCodenames() },
-        deviceExtensionVersionProvider = { deviceExtensionVersion(it) }
+        deviceExtensionVersionProvider = { deviceExtensionVersion(it) },
+        deviceResourcesSdkIntProvider = { deviceResourcesSdkInt() }
     )
 
     private data class CheckCacheKey(
@@ -367,6 +369,8 @@ class GithubReleaseUpdater internal constructor(
                 val deviceSdkCodename = deviceSdkCodenameProvider()
                 val deviceActiveCodenames = deviceActiveCodenamesProvider?.invoke()
                     ?: activeCodenamesFromSingleCodename(deviceSdkCodename)
+                val deviceResourcesSdkInt = deviceResourcesSdkIntProvider?.invoke()
+                    ?: computeResourcesSdkInt(deviceSdkInt, deviceActiveCodenames)
                 var lastErrorMessage: String? = null
                 var lastErrorIsPrivateOrNotFound = false
                 var lastException: Exception? = null
@@ -502,7 +506,8 @@ class GithubReleaseUpdater internal constructor(
                                 deviceSdkInt = deviceSdkInt,
                                 deviceSdkCodename = deviceSdkCodename,
                                 deviceActiveCodenames = deviceActiveCodenames,
-                                deviceExtensionVersion = deviceExtensionVersionProvider
+                                deviceExtensionVersion = deviceExtensionVersionProvider,
+                                deviceResourcesSdkInt = deviceResourcesSdkInt
                             )
                             if (archiveError != null) {
                                 tempFile.delete()
@@ -696,7 +701,7 @@ class GithubReleaseUpdater internal constructor(
         private const val MAX_RELEASE_JSON_BYTES = 2 * 1024 * 1024
         private const val MAX_MANIFEST_XML_BYTES = 4 * 1024 * 1024
         private const val MAX_RESOURCES_ARSC_BYTES = 16 * 1024 * 1024
-        private const val MAX_RESOURCE_REF_DEPTH = 8
+        private const val MAX_RESOURCE_REF_DEPTH = 20
         // Matches AOSP FrameworkParsingPackageUtils.MAX_FILE_NAME_SIZE (223 ASCII chars/bytes)
         internal const val MAX_ANDROID_PACKAGE_NAME_LENGTH: Int = 223
 
@@ -718,6 +723,13 @@ class GithubReleaseUpdater internal constructor(
         private const val RES_TABLE_ENTRY_FLAG_COMPACT = 0x0008
         private const val RES_TABLE_TYPE_FLAG_SPARSE = 0x01
         private const val RES_TABLE_TYPE_FLAG_OFFSET16 = 0x02
+        private const val RES_CONFIG_DENSITY_MEDIUM = 160
+        private const val RES_CONFIG_DENSITY_ANY = 0xFFFE
+        private const val RES_CONFIG_MASK_INPUT_FLAGS = 0x0F
+        private const val RES_CONFIG_MASK_UI_MODE = 0x3F
+        private const val RES_CONFIG_MASK_SCREEN_ROUND = 0x03
+        private const val RES_CONFIG_MASK_COLOR_MODE = 0x0F
+        private const val RES_CONFIG_STRUCT_SIZE = 64
         private const val STRING_POOL_UTF8_FLAG = 1 shl 8
         private const val AXML_TYPE_NULL = 0x00
         private const val AXML_TYPE_REFERENCE = 0x01
@@ -941,6 +953,31 @@ class GithubReleaseUpdater internal constructor(
                 active.add(codename)
             }
             return active
+        }
+
+        /**
+         * Computes AOSP `Build.VERSION.RESOURCES_SDK_INT` (`SDK_INT + ACTIVE_CODENAMES.length`)
+         * for resource qualifier resolution (`-vN` in `resources.arsc`), ignoring blank or `"REL"`
+         * sentinel entries.
+         */
+        internal fun computeResourcesSdkInt(
+            deviceSdkInt: Int,
+            activeCodenames: Set<String>
+        ): Int {
+            if (deviceSdkInt <= 0) return 0
+            val activePreviewCount = activeCodenames.count { name ->
+                val trimmed = name.trim()
+                trimmed.isNotEmpty() && !trimmed.equals("REL", ignoreCase = true)
+            }
+            return deviceSdkInt + activePreviewCount
+        }
+
+        internal fun deviceResourcesSdkInt(): Int {
+            val reflected = runCatching {
+                val field = Build.VERSION::class.java.getField("RESOURCES_SDK_INT")
+                (field.get(null) as? Int)?.takeIf { it > 0 }
+            }.getOrNull()
+            return reflected ?: computeResourcesSdkInt(deviceApiLevel(), deviceActiveCodenames())
         }
 
         internal fun normalizeAospPreviewCodename(rawCodename: String): String {
@@ -1188,7 +1225,7 @@ class GithubReleaseUpdater internal constructor(
         private data class ResolvedArscEntry(
             val valueType: Int,
             val valueData: Int,
-            val otherNonZeroConfigBytes: Int,
+            val configDensity: Int,
             val configSdkVersion: Int
         )
 
@@ -1198,49 +1235,185 @@ class GithubReleaseUpdater internal constructor(
             }.getOrNull()
         }
 
-        private fun isBetterArscCandidate(
-            candidate: ResolvedArscEntry,
-            currentBest: ResolvedArscEntry?,
-            deviceSdkInt: Int
-        ): Boolean {
-            if (currentBest == null) return true
-            val candIsDefaultOrSdkOnly = candidate.otherNonZeroConfigBytes == 0
-            val bestIsDefaultOrSdkOnly = currentBest.otherNonZeroConfigBytes == 0
-            if (candIsDefaultOrSdkOnly != bestIsDefaultOrSdkOnly) {
-                return candIsDefaultOrSdkOnly
-            }
-            if (!candIsDefaultOrSdkOnly &&
-                candidate.otherNonZeroConfigBytes != currentBest.otherNonZeroConfigBytes
-            ) {
-                return candidate.otherNonZeroConfigBytes < currentBest.otherNonZeroConfigBytes
-            }
-            return if (deviceSdkInt > 0) {
-                candidate.configSdkVersion > currentBest.configSdkVersion
+        private fun readConfigU8(data: ByteArray, configStart: Int, configLen: Int, fieldOffset: Int): Int {
+            return if (fieldOffset < configLen) {
+                data[configStart + fieldOffset].toInt() and 0xFF
             } else {
-                // Without a target device API level, prefer the default config (sdkVersion == 0),
-                // otherwise prefer the lowest sdkVersion qualifier.
-                when {
-                    candidate.configSdkVersion == 0 && currentBest.configSdkVersion != 0 -> true
-                    candidate.configSdkVersion != 0 && currentBest.configSdkVersion == 0 -> false
-                    else -> candidate.configSdkVersion < currentBest.configSdkVersion
-                }
+                0
+            }
+        }
+
+        private fun readConfigU16(data: ByteArray, configStart: Int, configLen: Int, fieldOffset: Int): Int {
+            return when {
+                fieldOffset + 2 <= configLen -> readU16Le(data, configStart + fieldOffset)
+                fieldOffset < configLen -> data[configStart + fieldOffset].toInt() and 0xFF
+                else -> 0
             }
         }
 
         /**
+         * Matches AOSP `ResTable_config::match(installerSettings)` against the configuration
+         * applied by `DefaultSplitAssetLoader#getBaseAssetManager()`:
+         * `assets.setConfiguration(0, 0, null, new String[0], 0, ..., Build.VERSION.RESOURCES_SDK_INT)`.
+         *
+         * Every field in `installerSettings` is zero/empty except `sdkVersion = resourcesSdkInt`:
+         * - Non-zero IMSI, locale (`language`, `country`, `localeScript`, `localeVariant`,
+         *   `localeNumberingSystem`), orientation, touchscreen, input, `grammaticalInflection`,
+         *   screen size/dp/layout/round, UI mode, color mode, `minorVersion`, or unknown trailing
+         *   bytes beyond `sizeof(ResTable_config)` (64) fail to match.
+         * - `density` always matches per AOSP `ResTable_config::match()` and is ranked in
+         *   [isBetterArscCandidate].
+         * - `sdkVersion` matches iff `sdkVersion == 0 || sdkVersion <= resourcesSdkInt.coerceAtLeast(0)`.
+         */
+        internal fun matchesInstallerResTableConfig(
+            arscBytes: ByteArray,
+            configStart: Int,
+            configLen: Int,
+            resourcesSdkInt: Int
+        ): Boolean {
+            val effectiveReqSdk = resourcesSdkInt.coerceAtLeast(0)
+
+            // 4..7: imsi (mcc, mnc)
+            if (readConfigU16(arscBytes, configStart, configLen, 4) != 0) return false
+            if (readConfigU16(arscBytes, configStart, configLen, 6) != 0) return false
+
+            // 8..11: locale (language[2], country[2])
+            for (off in 8..11) {
+                if (readConfigU8(arscBytes, configStart, configLen, off) != 0) return false
+            }
+
+            // 12..15: screenType (orientation, touchscreen, density) — density always matches
+            if (readConfigU8(arscBytes, configStart, configLen, 12) != 0) return false
+            if (readConfigU8(arscBytes, configStart, configLen, 13) != 0) return false
+
+            // 16..19: input (keyboard, navigation, inputFlags) + grammaticalInflection
+            if (readConfigU8(arscBytes, configStart, configLen, 16) != 0) return false
+            if (readConfigU8(arscBytes, configStart, configLen, 17) != 0) return false
+            if ((readConfigU8(arscBytes, configStart, configLen, 18) and RES_CONFIG_MASK_INPUT_FLAGS) != 0) {
+                return false
+            }
+            if (readConfigU8(arscBytes, configStart, configLen, 19) != 0) return false
+
+            // 20..23: screenSize (screenWidth, screenHeight)
+            if (readConfigU16(arscBytes, configStart, configLen, 20) != 0) return false
+            if (readConfigU16(arscBytes, configStart, configLen, 22) != 0) return false
+
+            // 24..27: version (sdkVersion, minorVersion)
+            val sdkVersion = readConfigU16(arscBytes, configStart, configLen, 24)
+            if (sdkVersion != 0 && sdkVersion > effectiveReqSdk) return false
+            if (readConfigU16(arscBytes, configStart, configLen, 26) != 0) return false
+
+            // 28..31: screenConfig (screenLayout, uiMode, smallestScreenWidthDp)
+            if (readConfigU8(arscBytes, configStart, configLen, 28) != 0) return false
+            if ((readConfigU8(arscBytes, configStart, configLen, 29) and RES_CONFIG_MASK_UI_MODE) != 0) {
+                return false
+            }
+            if (readConfigU16(arscBytes, configStart, configLen, 30) != 0) return false
+
+            // 32..35: screenSizeDp (screenWidthDp, screenHeightDp)
+            if (readConfigU16(arscBytes, configStart, configLen, 32) != 0) return false
+            if (readConfigU16(arscBytes, configStart, configLen, 34) != 0) return false
+
+            // 36..39: localeScript[4], 40..47: localeVariant[8]
+            for (off in 36..47) {
+                if (readConfigU8(arscBytes, configStart, configLen, off) != 0) return false
+            }
+
+            // 48..51: screenConfig2 (screenLayout2, colorMode, screenConfigPad2)
+            if ((readConfigU8(arscBytes, configStart, configLen, 48) and RES_CONFIG_MASK_SCREEN_ROUND) != 0) {
+                return false
+            }
+            if ((readConfigU8(arscBytes, configStart, configLen, 49) and RES_CONFIG_MASK_COLOR_MODE) != 0) {
+                return false
+            }
+
+            // 52: bool localeScriptWasComputed (internal flag ignored when locale is empty)
+            // 53..60: localeNumberingSystem[8]
+            for (off in 53..60) {
+                if (readConfigU8(arscBytes, configStart, configLen, off) != 0) return false
+            }
+
+            // 61..63: struct alignment padding (sizeof(ResTable_config) == 64)
+            // >= 64: unknown future qualifiers cannot match empty installer settings
+            for (off in RES_CONFIG_STRUCT_SIZE until configLen) {
+                if (arscBytes[configStart + off].toInt() != 0) return false
+            }
+
+            return true
+        }
+
+        /**
+         * Matches AOSP `ResTable_config::isBetterThan(currentBest, &installerSettings)` for two
+         * candidates that already satisfied [matchesInstallerResTableConfig].
+         */
+        private fun isBetterArscCandidate(
+            candidate: ResolvedArscEntry,
+            currentBest: ResolvedArscEntry?,
+            resourcesSdkInt: Int
+        ): Boolean {
+            if (currentBest == null) return true
+
+            if (candidate.configDensity != currentBest.configDensity) {
+                val thisDensity = if (candidate.configDensity != 0) {
+                    candidate.configDensity
+                } else {
+                    RES_CONFIG_DENSITY_MEDIUM
+                }
+                val otherDensity = if (currentBest.configDensity != 0) {
+                    currentBest.configDensity
+                } else {
+                    RES_CONFIG_DENSITY_MEDIUM
+                }
+
+                // Exact AOSP ResourceTypes.cpp: always prefer DENSITY_ANY over scaling a density bucket.
+                if (thisDensity == RES_CONFIG_DENSITY_ANY) return true
+                if (otherDensity == RES_CONFIG_DENSITY_ANY) return false
+
+                // DefaultSplitAssetLoader sets requested.density = 0 -> AOSP defaults to DENSITY_MEDIUM (160).
+                val requestedDensity = RES_CONFIG_DENSITY_MEDIUM
+
+                var h = thisDensity
+                var l = otherDensity
+                var imBigger = true
+                if (l > h) {
+                    val tmp = l
+                    l = h
+                    h = tmp
+                    imBigger = false
+                }
+
+                return when {
+                    h == requestedDensity -> imBigger
+                    l >= requestedDensity -> !imBigger
+                    else -> imBigger
+                }
+            }
+
+            val effectiveReqSdk = resourcesSdkInt.coerceAtLeast(0)
+            if (candidate.configSdkVersion != currentBest.configSdkVersion && effectiveReqSdk > 0) {
+                return candidate.configSdkVersion > currentBest.configSdkVersion
+            }
+
+            return false
+        }
+
+        /**
          * Resolves an Android integer resource ID (e.g. `0x7f...` `@integer/...`) from an APK's
-         * binary `resources.arsc` table following AOSP `ResourceTypes.h` and `AttributeResolution.cpp`.
+         * binary `resources.arsc` table following AOSP `DefaultSplitAssetLoader`,
+         * `ResTable_config::match`, `ResTable_config::isBetterThan`, and `AssetManager2`.
          *
          * Supports standard 32-bit entry offset tables, `FLAG_OFFSET16` (`0x02`), `FLAG_SPARSE`
          * (`0x01`), standard `ResTable_entry` + `Res_value`, and compact 8-byte `FLAG_COMPACT`
-         * (`0x0008`) entries. Follows chained `@integer` aliases up to [MAX_RESOURCE_REF_DEPTH]
-         * with cycle detection, prioritizes default / SDK-compatible `ResTable_config` entries,
-         * and returns `null` for missing IDs, cycles, complex bags, or non-integer types.
+         * (`0x0008`) entries. Filters strictly against the installer's empty `ResTable_config`
+         * with `sdkVersion = resourcesSdkInt` (`Build.VERSION.RESOURCES_SDK_INT`), ranks matched
+         * candidates via AOSP density & SDK rules, follows chained `@integer` aliases up to
+         * [MAX_RESOURCE_REF_DEPTH] with cycle detection, and returns `null` when no matching
+         * configuration defines an integer entry.
          */
         internal fun resolveApkIntegerResource(
             arscBytes: ByteArray,
             resId: Int,
-            deviceSdkInt: Int = 0
+            resourcesSdkInt: Int = 0
         ): Int? {
             if (resId == 0) return null
             if (arscBytes.size < 12 || arscBytes.size > MAX_RESOURCES_ARSC_BYTES) {
@@ -1315,15 +1488,15 @@ class GithubReleaseUpdater internal constructor(
                                         ) {
                                             val configStart = subOffset + 20
                                             val configLen = configSizeLong.toInt()
-                                            val configSdkVersion = if (configLen >= 26) {
-                                                readU16Le(arscBytes, configStart + 24)
-                                            } else {
-                                                0
-                                            }
-                                            val sdkCompatible = configSdkVersion == 0 ||
-                                                deviceSdkInt <= 0 ||
-                                                configSdkVersion <= deviceSdkInt
-                                            if (sdkCompatible) {
+                                            if (matchesInstallerResTableConfig(
+                                                    arscBytes = arscBytes,
+                                                    configStart = configStart,
+                                                    configLen = configLen,
+                                                    resourcesSdkInt = resourcesSdkInt
+                                                )
+                                            ) {
+                                                val configDensity = readConfigU16(arscBytes, configStart, configLen, 14)
+                                                val configSdkVersion = readConfigU16(arscBytes, configStart, configLen, 24)
                                                 val offsetsBase = subOffset + subHeaderSize
                                                 val entriesBaseLong = subOffset.toLong() + entriesStartLong
                                                 val offsetsBytesAvailable = entriesBaseLong - offsetsBase.toLong()
@@ -1401,20 +1574,13 @@ class GithubReleaseUpdater internal constructor(
                                                             }
                                                         }
                                                         if (validLayout) {
-                                                            var otherNonZero = 0
-                                                            for (b in 4 until configLen) {
-                                                                if (b == 24 || b == 25) continue
-                                                                if (arscBytes[configStart + b].toInt() != 0) {
-                                                                    otherNonZero++
-                                                                }
-                                                            }
                                                             val candidate = ResolvedArscEntry(
                                                                 valueType = decodedType,
                                                                 valueData = decodedData,
-                                                                otherNonZeroConfigBytes = otherNonZero,
+                                                                configDensity = configDensity,
                                                                 configSdkVersion = configSdkVersion
                                                             )
-                                                            if (isBetterArscCandidate(candidate, bestCandidate, deviceSdkInt)) {
+                                                            if (isBetterArscCandidate(candidate, bestCandidate, resourcesSdkInt)) {
                                                                 bestCandidate = candidate
                                                             }
                                                         }
@@ -2197,7 +2363,8 @@ class GithubReleaseUpdater internal constructor(
             deviceSdkInt: Int = deviceApiLevel(),
             deviceSdkCodename: String = deviceSdkCodename(),
             deviceActiveCodenames: Set<String>? = null,
-            deviceExtensionVersion: (Int) -> Int? = { GithubReleaseUpdater.deviceExtensionVersion(it) }
+            deviceExtensionVersion: (Int) -> Int? = { GithubReleaseUpdater.deviceExtensionVersion(it) },
+            deviceResourcesSdkInt: Int? = null
         ): String? {
             if (!isValidApkFile(file)) {
                 return "下载文件校验失败：文件为空或不是有效的 APK 安装包（ZIP Magic 校验未通过）"
@@ -2208,6 +2375,8 @@ class GithubReleaseUpdater internal constructor(
             } else {
                 activeCodenamesFromSingleCodename(deviceSdkCodename)
             }
+            val effectiveResourcesSdkInt = deviceResourcesSdkInt
+                ?: computeResourcesSdkInt(deviceSdkInt, effectiveActiveCodenames)
             val activeSummary = if (effectiveActiveCodenames.isEmpty()) {
                 "REL"
             } else {
@@ -2240,7 +2409,7 @@ class GithubReleaseUpdater internal constructor(
                                 }
                                 val bytes = cachedArscBytes
                                 if (bytes != null) {
-                                    resolveApkIntegerResource(bytes, resId, deviceSdkInt)
+                                    resolveApkIntegerResource(bytes, resId, effectiveResourcesSdkInt)
                                 } else if (((resId ushr 24) and 0xFF) == 0x01) {
                                     resolveSystemIntegerResource(resId)
                                 } else {
@@ -2421,7 +2590,11 @@ class GithubReleaseUpdater internal constructor(
                 if (lowerName.endsWith(".part") ||
                     (lowerName.startsWith("purestream-") && lowerName.endsWith(".apk"))
                 ) {
-                    runCatching { child.delete() }
+                    try {
+                        child.delete()
+                    } catch (_: SecurityException) {
+                        // Ignore best-effort stale cache cleanup errors.
+                    }
                 }
             }
         }
