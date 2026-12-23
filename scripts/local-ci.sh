@@ -3087,17 +3087,29 @@ verify_live_published_release_assets_state() {
           meta_detail="$post_detail"
           ;;
         NEED_ASSETS_LIST)
-          meta_verdict="$paged_verdict"
-          meta_apk_st="$paged_apk_st"
-          meta_sha_st="$paged_sha_st"
-          if [[ -n "$post_url" ]]; then
-            meta_url="$post_url"
+          if [[ ( "$post_apk_st" != "UNKNOWN" && "$post_apk_st" != "MISSING" && "$post_apk_st" != "$paged_apk_st" ) || \
+                ( "$post_sha_st" != "UNKNOWN" && "$post_sha_st" != "MISSING" && "$post_sha_st" != "$paged_sha_st" ) ]]; then
+            meta_verdict="UNKNOWN"
+            meta_apk_st="UNKNOWN"
+            meta_sha_st="UNKNOWN"
+            if [[ -n "$post_url" ]]; then
+              meta_url="$post_url"
+            fi
+            meta_live_tag="$post_live_tag"
+            meta_detail="post_pagination_state_changed: 分页资产逐项状态 (verdict=${paged_verdict}, apk=${paged_apk_st}, sha=${paged_sha_st}) 与分页后复核截断观测状态 (verdict=${post_verdict}, apk=${post_apk_st}, sha=${post_sha_st}) 不一致，远端资产可能发生并发变更，需人工核查"
+          else
+            meta_verdict="$paged_verdict"
+            meta_apk_st="$paged_apk_st"
+            meta_sha_st="$paged_sha_st"
+            if [[ -n "$post_url" ]]; then
+              meta_url="$post_url"
+            fi
+            meta_live_tag="$post_live_tag"
+            meta_detail="$paged_detail"
           fi
-          meta_live_tag="$post_live_tag"
-          meta_detail="$paged_detail"
           ;;
         PUBLIC_INCOMPLETE|PUBLIC_INTACT|NEED_DOWNLOAD)
-          if [[ "$post_verdict" == "$paged_verdict" ]]; then
+          if [[ "$post_verdict" == "$paged_verdict" && "$post_apk_st" == "$paged_apk_st" && "$post_sha_st" == "$paged_sha_st" ]]; then
             meta_verdict="$paged_verdict"
             meta_apk_st="$paged_apk_st"
             meta_sha_st="$paged_sha_st"
@@ -3114,7 +3126,7 @@ verify_live_published_release_assets_state() {
               meta_url="$post_url"
             fi
             meta_live_tag="$post_live_tag"
-            meta_detail="post_pagination_state_changed: 分页资产结果 (${paged_verdict}) 与分页后复核结果 (${post_verdict}) 不一致，远端资产可能发生并发变更，需人工核查"
+            meta_detail="post_pagination_state_changed: 分页资产逐项状态 (verdict=${paged_verdict}, apk=${paged_apk_st}, sha=${paged_sha_st}) 与分页后复核逐项状态 (verdict=${post_verdict}, apk=${post_apk_st}, sha=${post_sha_st}) 不一致，远端资产可能发生并发变更，需人工核查"
           fi
           ;;
         *)
@@ -5754,20 +5766,10 @@ case "$CMD" in
           return 0
         }
 
-        # Step 2: 单请求原子 GraphQL 联合核查（repository.ref 外层 OID + Commit 剥离 + node(id: $releaseNodeId) 草稿与双资产）
-        local draft_gql_out=""
-        if ! run_single_atomic_draft_graphql_check \
-            "草稿终态原子核查" \
-            "$DRAFT_APK_VERIFIED_BY_DOWNLOAD" \
-            "$DRAFT_SHA_VERIFIED_BY_DOWNLOAD" \
-            draft_gql_out; then
-          return 1
-        fi
+        verify_draft_rest_fallback_after_hidden_node() {
+          local fb_apk_dl_ok="$1"
+          local fb_sha_dl_ok="$2"
 
-        local gql_mode="" apk_st="" sha_st="" gql_url=""
-        IFS=$'\t' read -r gql_mode apk_st sha_st gql_url <<<"$draft_gql_out"
-
-        if [[ "$gql_mode" == "DRAFT_NODE_HIDDEN" ]]; then
           echo "==> 草稿终态原子核查：远端标签 ref 外层 OID 与提交剥离已通过 GraphQL 验证，服务端对草稿隐藏 node(id:...)；正在回退复核 REST 草稿状态并再次复核实时标签..." >&2
           local fallback_resp=""
           local fallback_err_log="${RELEASE_STAGE_DIR}/draft_fallback_get_err.log"
@@ -5793,12 +5795,12 @@ case "$CMD" in
               "$v_apk_db_id" \
               "$v_apk_node_id" \
               "$EXPECTED_NEW_APK_SHA256" \
-              "$DRAFT_APK_VERIFIED_BY_DOWNLOAD" \
+              "$fb_apk_dl_ok" \
               "$OUT_SHA_NAME" \
               "$v_sha_db_id" \
               "$v_sha_node_id" \
               "$EXPECTED_NEW_SHA_SHA256" \
-              "$DRAFT_SHA_VERIFIED_BY_DOWNLOAD")"; then
+              "$fb_sha_dl_ok")"; then
             return 1
           fi
           local fb_apk_st="" fb_sha_st=""
@@ -5816,6 +5818,26 @@ case "$CMD" in
             return 1
           fi
           return 0
+        }
+
+        # Step 2: 单请求原子 GraphQL 联合核查（repository.ref 外层 OID + Commit 剥离 + node(id: $releaseNodeId) 草稿与双资产）
+        local draft_gql_out=""
+        if ! run_single_atomic_draft_graphql_check \
+            "草稿终态原子核查" \
+            "$DRAFT_APK_VERIFIED_BY_DOWNLOAD" \
+            "$DRAFT_SHA_VERIFIED_BY_DOWNLOAD" \
+            draft_gql_out; then
+          return 1
+        fi
+
+        local gql_mode="" apk_st="" sha_st="" gql_url=""
+        IFS=$'\t' read -r gql_mode apk_st sha_st gql_url <<<"$draft_gql_out"
+
+        if [[ "$gql_mode" == "DRAFT_NODE_HIDDEN" ]]; then
+          verify_draft_rest_fallback_after_hidden_node \
+            "$DRAFT_APK_VERIFIED_BY_DOWNLOAD" \
+            "$DRAFT_SHA_VERIFIED_BY_DOWNLOAD"
+          return $?
         fi
 
         if [[ "$gql_mode" != "VERIFIED_NODE" ]]; then
@@ -5844,6 +5866,10 @@ case "$CMD" in
             return 1
           fi
           IFS=$'\t' read -r gql_mode apk_st sha_st gql_url <<<"$post_dl_out"
+          if [[ "$gql_mode" == "DRAFT_NODE_HIDDEN" ]]; then
+            verify_draft_rest_fallback_after_hidden_node "$apk_dl_done" "$sha_dl_done"
+            return $?
+          fi
           if [[ "$gql_mode" != "VERIFIED_NODE" ]]; then
             echo "警告（草稿终态原子核查）：按 ID 下载复核后草稿 GraphQL 状态异常 (${gql_mode:-empty})！" >&2
             return 1

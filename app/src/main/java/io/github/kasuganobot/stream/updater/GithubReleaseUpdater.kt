@@ -47,7 +47,7 @@ class GithubReleaseUpdater internal constructor(
     private val deviceSdkIntProvider: () -> Int = { deviceApiLevel() },
     private val deviceSdkCodenameProvider: () -> String = { deviceSdkCodename() },
     private val deviceActiveCodenamesProvider: (() -> Set<String>)? = null,
-    private val deviceExtensionVersionProvider: (Int) -> Int = { deviceExtensionVersion(it) }
+    private val deviceExtensionVersionProvider: (Int) -> Int? = { deviceExtensionVersion(it) }
 ) {
 
     @JvmOverloads
@@ -659,7 +659,8 @@ class GithubReleaseUpdater internal constructor(
         val targetSdkVersion: Int? = null,
         val targetSdkCodename: String? = null,
         val maxSdkVersion: Int? = null,
-        val requiredExtensionSdks: Map<Int, Int> = emptyMap()
+        val requiredExtensionSdks: Map<Int, Int> = emptyMap(),
+        val extensionSdkError: String? = null
     ) {
         /**
          * Effective `targetSdkVersion` matching AOSP `ApkLiteParseUtils` / `ParsingPackageUtils`:
@@ -869,10 +870,14 @@ class GithubReleaseUpdater internal constructor(
             return if (sdkInt > 0) sdkInt else APP_MIN_SDK_FALLBACK
         }
 
-        internal fun deviceExtensionVersion(sdkVersion: Int): Int {
-            if (sdkVersion <= 0) return 0
+        internal fun deviceExtensionVersion(sdkVersion: Int): Int? {
+            if (sdkVersion < Build.VERSION_CODES.R) return null
             return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                runCatching { SdkExtensions.getExtensionVersion(sdkVersion) }.getOrDefault(0)
+                try {
+                    SdkExtensions.getExtensionVersion(sdkVersion).takeIf { it >= 0 }
+                } catch (_: Throwable) {
+                    null
+                }
             } else {
                 0
             }
@@ -1207,6 +1212,7 @@ class GithubReleaseUpdater internal constructor(
             var targetSdkCodename: String? = null
             var maxSdkVersion: Int? = null
             val requiredExtensionSdks = LinkedHashMap<Int, Int>()
+            var extensionSdkError: String? = null
 
             fun extractAttrString(
                 pool: AxmlStringPool,
@@ -1632,11 +1638,19 @@ class GithubReleaseUpdater internal constructor(
                                 }
                             }
                         } else if (elementDepth == 2 && inUsesSdkElement && elemName == "extension-sdk") {
-                            // Match AOSP ParsingPackageUtils#parseUsesSdk: direct <extension-sdk> children
-                            // of <uses-sdk> require valid android:sdkVersion (> 0) and
+                            // Match AOSP ParsingPackageUtils#parseUsesSdk (Android 11+ / API 30+) vs
+                            // Android 9/10 PackageParser (API 28/29 skips all child subtrees inside
+                            // <uses-sdk>): store any <extension-sdk> semantic/attribute error in
+                            // `extensionSdkError` so API 28/29 ignores <extension-sdk> children while
+                            // API 30+ strictly enforces valid android:sdkVersion (>= 30) and
                             // android:minExtensionVersion (>= 0) under the Android XML namespace.
                             var extSdkVersion: Int? = null
                             var minExtVersion: Int? = null
+                            var extElemError: String? = null
+                            fun recordExtElemError(msg: String) {
+                                if (extElemError == null) extElemError = msg
+                                if (extensionSdkError == null) extensionSdkError = msg
+                            }
                             for (i in 0 until attrCount) {
                                 val attrOffset = (attrsBaseLong + i.toLong() * attrSize.toLong()).toInt()
                                 val attrNsIdx = readI32Le(data, attrOffset)
@@ -1660,7 +1674,7 @@ class GithubReleaseUpdater internal constructor(
                                 when {
                                     isAndroidNs &&
                                         (attrResId == ATTR_RES_ID_EXTENSION_SDK_VERSION || attrName == "sdkVersion") -> {
-                                        val parsedSdk = when {
+                                        val parsedSdk: Int? = when {
                                             valueType == AXML_TYPE_INT_DEC || valueType == AXML_TYPE_INT_HEX -> valueData
                                             valueType == AXML_TYPE_STRING ||
                                                 (valueType == AXML_TYPE_NULL && rawValueIdx >= 0) -> {
@@ -1670,33 +1684,39 @@ class GithubReleaseUpdater internal constructor(
                                                     valueType,
                                                     valueData
                                                 )?.trim()
-                                                if (rawStr.isNullOrEmpty() || !rawStr.all { it in '0'..'9' }) {
-                                                    return BinaryManifestInspection(
-                                                        error = "下载文件校验失败：AndroidManifest.xml 的 <extension-sdk> sdkVersion 属性无效（${rawStr.orEmpty()}），无法安装"
+                                                val parsed = if (!rawStr.isNullOrEmpty() && rawStr.all { it in '0'..'9' }) {
+                                                    rawStr.toIntOrNull()
+                                                } else {
+                                                    null
+                                                }
+                                                if (parsed == null) {
+                                                    recordExtElemError(
+                                                        "下载文件校验失败：AndroidManifest.xml 的 <extension-sdk> sdkVersion 属性无效（${rawStr.orEmpty()}），无法安装"
                                                     )
                                                 }
-                                                rawStr.toIntOrNull()
-                                                    ?: return BinaryManifestInspection(
-                                                        error = "下载文件校验失败：AndroidManifest.xml 的 <extension-sdk> sdkVersion 属性无效（$rawStr），无法安装"
-                                                    )
+                                                parsed
                                             }
                                             else -> {
-                                                return BinaryManifestInspection(
-                                                    error = "下载文件校验失败：AndroidManifest.xml 的 <extension-sdk> sdkVersion 属性无法解析（type=0x${valueType.toString(16)}），无法安装"
+                                                recordExtElemError(
+                                                    "下载文件校验失败：AndroidManifest.xml 的 <extension-sdk> sdkVersion 属性无法解析（type=0x${valueType.toString(16)}），无法安装"
                                                 )
+                                                null
                                             }
                                         }
-                                        if (parsedSdk <= 0) {
-                                            return BinaryManifestInspection(
-                                                error = "下载文件校验失败：AndroidManifest.xml 的 <extension-sdk> sdkVersion 属性无效（$parsedSdk），无法安装"
-                                            )
+                                        if (parsedSdk != null) {
+                                            if (parsedSdk <= 0) {
+                                                recordExtElemError(
+                                                    "下载文件校验失败：AndroidManifest.xml 的 <extension-sdk> sdkVersion 属性无效（$parsedSdk），无法安装"
+                                                )
+                                            } else {
+                                                extSdkVersion = parsedSdk
+                                            }
                                         }
-                                        extSdkVersion = parsedSdk
                                     }
 
                                     isAndroidNs &&
                                         (attrResId == ATTR_RES_ID_MIN_EXTENSION_VERSION || attrName == "minExtensionVersion") -> {
-                                        val parsedMinExt = when {
+                                        val parsedMinExt: Int? = when {
                                             valueType == AXML_TYPE_INT_DEC || valueType == AXML_TYPE_INT_HEX -> valueData
                                             valueType == AXML_TYPE_STRING ||
                                                 (valueType == AXML_TYPE_NULL && rawValueIdx >= 0) -> {
@@ -1706,43 +1726,51 @@ class GithubReleaseUpdater internal constructor(
                                                     valueType,
                                                     valueData
                                                 )?.trim()
-                                                if (rawStr.isNullOrEmpty() || !rawStr.all { it in '0'..'9' }) {
-                                                    return BinaryManifestInspection(
-                                                        error = "下载文件校验失败：AndroidManifest.xml 的 <extension-sdk> minExtensionVersion 属性无效（${rawStr.orEmpty()}），无法安装"
+                                                val parsed = if (!rawStr.isNullOrEmpty() && rawStr.all { it in '0'..'9' }) {
+                                                    rawStr.toIntOrNull()
+                                                } else {
+                                                    null
+                                                }
+                                                if (parsed == null) {
+                                                    recordExtElemError(
+                                                        "下载文件校验失败：AndroidManifest.xml 的 <extension-sdk> minExtensionVersion 属性无效（${rawStr.orEmpty()}），无法安装"
                                                     )
                                                 }
-                                                rawStr.toIntOrNull()
-                                                    ?: return BinaryManifestInspection(
-                                                        error = "下载文件校验失败：AndroidManifest.xml 的 <extension-sdk> minExtensionVersion 属性无效（$rawStr），无法安装"
-                                                    )
+                                                parsed
                                             }
                                             else -> {
-                                                return BinaryManifestInspection(
-                                                    error = "下载文件校验失败：AndroidManifest.xml 的 <extension-sdk> minExtensionVersion 属性无法解析（type=0x${valueType.toString(16)}），无法安装"
+                                                recordExtElemError(
+                                                    "下载文件校验失败：AndroidManifest.xml 的 <extension-sdk> minExtensionVersion 属性无法解析（type=0x${valueType.toString(16)}），无法安装"
                                                 )
+                                                null
                                             }
                                         }
-                                        if (parsedMinExt < 0) {
-                                            return BinaryManifestInspection(
-                                                error = "下载文件校验失败：AndroidManifest.xml 的 <extension-sdk> minExtensionVersion 属性无效（$parsedMinExt），无法安装"
-                                            )
+                                        if (parsedMinExt != null) {
+                                            if (parsedMinExt < 0) {
+                                                recordExtElemError(
+                                                    "下载文件校验失败：AndroidManifest.xml 的 <extension-sdk> minExtensionVersion 属性无效（$parsedMinExt），无法安装"
+                                                )
+                                            } else {
+                                                minExtVersion = parsedMinExt
+                                            }
                                         }
-                                        minExtVersion = parsedMinExt
                                     }
                                 }
                             }
-                            if (extSdkVersion == null) {
-                                return BinaryManifestInspection(
-                                    error = "下载文件校验失败：AndroidManifest.xml 的 <extension-sdk> 缺少有效的 android:sdkVersion 属性，无法安装"
-                                )
+                            if (extElemError == null) {
+                                if (extSdkVersion == null) {
+                                    recordExtElemError(
+                                        "下载文件校验失败：AndroidManifest.xml 的 <extension-sdk> 缺少有效的 android:sdkVersion 属性，无法安装"
+                                    )
+                                } else if (minExtVersion == null) {
+                                    recordExtElemError(
+                                        "下载文件校验失败：AndroidManifest.xml 的 <extension-sdk> 缺少有效的 android:minExtensionVersion 属性，无法安装"
+                                    )
+                                } else {
+                                    requiredExtensionSdks[extSdkVersion] =
+                                        maxOf(requiredExtensionSdks[extSdkVersion] ?: 0, minExtVersion)
+                                }
                             }
-                            if (minExtVersion == null) {
-                                return BinaryManifestInspection(
-                                    error = "下载文件校验失败：AndroidManifest.xml 的 <extension-sdk> 缺少有效的 android:minExtensionVersion 属性，无法安装"
-                                )
-                            }
-                            requiredExtensionSdks[extSdkVersion] =
-                                maxOf(requiredExtensionSdks[extSdkVersion] ?: 0, minExtVersion)
                         }
                         elementDepth++
                     }
@@ -1781,7 +1809,8 @@ class GithubReleaseUpdater internal constructor(
                 targetSdkVersion = targetSdkVersion,
                 targetSdkCodename = targetSdkCodename,
                 maxSdkVersion = maxSdkVersion,
-                requiredExtensionSdks = if (requiredExtensionSdks.isEmpty()) emptyMap() else requiredExtensionSdks
+                requiredExtensionSdks = if (requiredExtensionSdks.isEmpty()) emptyMap() else requiredExtensionSdks,
+                extensionSdkError = extensionSdkError
             )
         }
 
@@ -1871,7 +1900,7 @@ class GithubReleaseUpdater internal constructor(
             deviceSdkInt: Int = deviceApiLevel(),
             deviceSdkCodename: String = deviceSdkCodename(),
             deviceActiveCodenames: Set<String>? = null,
-            deviceExtensionVersion: (Int) -> Int = { GithubReleaseUpdater.deviceExtensionVersion(it) }
+            deviceExtensionVersion: (Int) -> Int? = { GithubReleaseUpdater.deviceExtensionVersion(it) }
         ): String? {
             if (!isValidApkFile(file)) {
                 return "下载文件校验失败：文件为空或不是有效的 APK 安装包（ZIP Magic 校验未通过）"
@@ -1936,17 +1965,32 @@ class GithubReleaseUpdater internal constructor(
                     // Note: Match AOSP ParsingPackageUtils#parseUsesSdk — android:maxSdkVersion is only
                     // enforced for APEX packages, never for normal APKs.
 
-                    // Match AOSP ParsingPackageUtils#parseUsesSdk: enforce <uses-sdk><extension-sdk>
-                    // requirements against SdkExtensions.getExtensionVersion(sdkVersion). On API < 30,
-                    // SdkExtensions does not exist so effective extension version is 0.
-                    for ((extSdk, minExtVer) in manifestInspection.requiredExtensionSdks) {
-                        val actualExtVer = if (deviceSdkInt >= Build.VERSION_CODES.R) {
-                            deviceExtensionVersion(extSdk)
-                        } else {
-                            0
+                    // Match AOSP PackageParser (Android 9/10, API 28/29) vs ParsingPackageUtils
+                    // (Android 11+, API 30+):
+                    // - On API 28/29, PackageParser skips all child subtrees inside <uses-sdk>, so
+                    //   <extension-sdk> declarations are NOT enforced.
+                    // - On API 30+, enforce <uses-sdk><extension-sdk> parse errors, reject invalid
+                    //   extension IDs (< 30) or IDs rejected by SdkExtensions.getExtensionVersion,
+                    //   and require actualExtVer >= minExtVer.
+                    if (deviceSdkInt >= Build.VERSION_CODES.R) {
+                        if (manifestInspection.extensionSdkError != null) {
+                            return manifestInspection.extensionSdkError
                         }
-                        if (actualExtVer < minExtVer) {
-                            return "下载文件校验失败：安装包要求 SDK 扩展版本（sdk=$extSdk, minExtension=$minExtVer），当前设备扩展版本为 $actualExtVer，无法安装"
+                        for ((extSdk, minExtVer) in manifestInspection.requiredExtensionSdks) {
+                            if (extSdk < Build.VERSION_CODES.R) {
+                                return "下载文件校验失败：安装包声明了无效的 SDK 扩展标识（sdkVersion=$extSdk < 30），无法安装"
+                            }
+                            val actualExtVer = try {
+                                deviceExtensionVersion(extSdk)
+                            } catch (_: Throwable) {
+                                null
+                            }
+                            if (actualExtVer == null) {
+                                return "下载文件校验失败：当前设备拒绝或不支持安装包要求的 SDK 扩展标识（sdk=$extSdk），无法安装"
+                            }
+                            if (actualExtVer < minExtVer) {
+                                return "下载文件校验失败：安装包要求 SDK 扩展版本（sdk=$extSdk, minExtension=$minExtVer），当前设备扩展版本为 $actualExtVer，无法安装"
+                            }
                         }
                     }
 

@@ -611,7 +611,11 @@ class LocalCiScriptTest {
                     fi
 
                     if [[ -n "${'$'}gql_release_node_id" || "${'$'}gql_query" == *"node(id:"* ]]; then
-                      if [[ "${'$'}{STUB_GH_GRAPHQL_DRAFT_NODE_NULL:-false}" == "true" || "${'$'}gql_state" != "exists" ]]; then
+                      eff_gql_node_null="${'$'}{STUB_GH_GRAPHQL_DRAFT_NODE_NULL:-false}"
+                      if [[ -f "${ghLog.absolutePath}.graphql_draft_node_null_override" ]]; then
+                        eff_gql_node_null="$(tr -d '\r\n' < "${ghLog.absolutePath}.graphql_draft_node_null_override")"
+                      fi
+                      if [[ "${'$'}eff_gql_node_null" == "true" || "${'$'}gql_state" != "exists" ]]; then
                         node_json='null'
                       else
                         IFS='|' read -r rel_id rel_db_id rel_is_draft <<< "$(stub_current_release_meta)"
@@ -628,9 +632,13 @@ class LocalCiScriptTest {
                           node_json='{"__typename":"Release","id":"'"${'$'}rel_id"'","databaseId":'"${'$'}rel_db_id"',"isDraft":'"${'$'}rel_is_draft"',"tagName":"'"${'$'}live_gql_tag"'","url":"'"${'$'}gql_url"'","apkAssets":'"${'$'}apk_conn_json"',"shaAssets":'"${'$'}sha_conn_json"'}'
                         fi
                       fi
+                      eff_gql_errors="${'$'}{STUB_GH_GRAPHQL_DRAFT_ERRORS_JSON:-}"
+                      if [[ -f "${ghLog.absolutePath}.graphql_draft_errors_json_override" ]]; then
+                        eff_gql_errors="$(tr -d '\r\n' < "${ghLog.absolutePath}.graphql_draft_errors_json_override")"
+                      fi
                       draft_errors_part=""
-                      if [[ -n "${'$'}{STUB_GH_GRAPHQL_DRAFT_ERRORS_JSON:-}" ]]; then
-                        draft_errors_part=',"errors":'"${'$'}{STUB_GH_GRAPHQL_DRAFT_ERRORS_JSON}"
+                      if [[ -n "${'$'}eff_gql_errors" ]]; then
+                        draft_errors_part=',"errors":'"${'$'}eff_gql_errors"
                       fi
                       if [[ "${'$'}{STUB_GH_GRAPHQL_OMIT_NODE_KEY:-false}" == "true" ]]; then
                         echo '{"data":{"repository":{"ref":'"${'$'}ref_json"'}}'"${'$'}draft_errors_part"'}'
@@ -643,7 +651,11 @@ class LocalCiScriptTest {
                       if [[ -n "${'$'}{STUB_GH_AFTER_GRAPHQL_SCRIPT:-}" && -x "${'$'}{STUB_GH_AFTER_GRAPHQL_SCRIPT}" ]]; then
                         "${'$'}{STUB_GH_AFTER_GRAPHQL_SCRIPT}" "${'$'}effective_gql_tag" "${'$'}active_state_file"
                       fi
-                      exit "${'$'}{STUB_GH_GRAPHQL_DRAFT_EXIT_CODE:-0}"
+                      eff_gql_exit="${'$'}{STUB_GH_GRAPHQL_DRAFT_EXIT_CODE:-0}"
+                      if [[ -f "${ghLog.absolutePath}.graphql_draft_exit_code_override" ]]; then
+                        eff_gql_exit="$(tr -d '\r\n' < "${ghLog.absolutePath}.graphql_draft_exit_code_override")"
+                      fi
+                      exit "${'$'}eff_gql_exit"
                     else
                       if [[ "${'$'}gql_state" != "exists" ]]; then
                         rel_json='null'
@@ -8670,6 +8682,414 @@ class LocalCiScriptTest {
                 )
                 assertFalse(
                     "CRITICAL P2-7 Negative (${neg.label}, $mode): MUST NOT print draft-verified success or publish instructions:\n${res.output}",
+                    res.output.contains("已完成私有草稿 Release 核验") || res.output.contains("Publish release")
+                )
+                val ghCalls = env.ghLog.readText()
+                assertFalse("MUST NEVER send PATCH or DELETE (${neg.label}, $mode)", ghCalls.contains("api -X PATCH") || ghCalls.contains("api -X DELETE"))
+            }
+        }
+    }
+
+    @Test
+    fun `release post-pagination recheck compares per-asset statuses and rejects flipped NEED_DOWNLOAD contradiction as UNKNOWN in both python3 and jq modes`() {
+        // Exact Codex Round 21 Finding #4 P2-5 Repro in BOTH python3 AND jq-only PATH:
+        // APK by-ID download returns computed SHA-256 mismatch (CONTENT_MISMATCH) ->
+        // recheck GET /releases/100 omits assets (NEED_ASSETS_LIST) -> paginated /assets returns
+        // paged_verdict=NEED_DOWNLOAD (paged_apk_st=NEED_DOWNLOAD, paged_sha_st=VERIFIED) ->
+        // post-pagination GET /releases/100 returns assets with flipped digests:
+        // post_verdict=NEED_DOWNLOAD (post_apk_st=VERIFIED, post_sha_st=NEED_DOWNLOAD)!
+        // Overall verdict matches (`NEED_DOWNLOAD == NEED_DOWNLOAD`), but per-asset statuses contradict ->
+        // MUST classify strictly as [UNKNOWN] (`post_pagination_state_changed`), read-only inspect only,
+        // ZERO PUBLIC_INCOMPLETE, ZERO retract command (`-F draft=true`), ZERO DELETE!
+        for (useJqOnly in listOf(false, true)) {
+            val mode = if (useJqOnly) "jq" else "py3"
+
+            // Subcase A (Exact Codex Round 21 repro — flipped per-asset NEED_DOWNLOAD vs VERIFIED):
+            run {
+                val env = createIsolatedRepo()
+                val releaseStateFile = File(env.repoDir.parentFile, "r22_p2_5_a_${mode}_state.txt").apply { writeText("missing\n") }
+                val metaFile = File(env.repoDir.parentFile, "r22_p2_5_a_${mode}_meta.txt").apply { writeText("REL_100|100|true\n") }
+                val assetsStateFile = File(env.repoDir.parentFile, "r22_p2_5_a_${mode}_assets.txt")
+                val origAssetsBackup = File(env.repoDir.parentFile, "r22_p2_5_a_${mode}_assets_orig.txt")
+                val overrideDir = tempFolder.newFolder("r22_p2_5_a_bytes_${mode}_${System.nanoTime()}")
+
+                val stripApkDigestOnPatchHook = File(env.binDir, "r22_p2_5_a_on_patch_${mode}.sh").apply {
+                    writeText(
+                        """
+                        #!/usr/bin/env bash
+                        set -euo pipefail
+                        if [[ "${'$'}{3:-false}" == "false" ]]; then
+                          cp -f "${'$'}2" "${origAssetsBackup.absolutePath}"
+                          # Strip digest ONLY from APK (501) -> APK=NEED_DOWNLOAD, SHA(502)=VERIFIED
+                          awk -F'|' 'BEGIN{OFS="|"} ${'$'}2 == "501" {${'$'}5 = ""} {print}' "${origAssetsBackup.absolutePath}" > "${'$'}2.tmp"
+                          mv "${'$'}2.tmp" "${'$'}2"
+                        fi
+                        """.trimIndent()
+                    )
+                    setExecutable(true)
+                }
+
+                val corruptApkAndOmitRecheckAssetsHook = File(env.binDir, "r22_p2_5_a_before_dl_${mode}.sh").apply {
+                    writeText(
+                        """
+                        #!/usr/bin/env bash
+                        set -euo pipefail
+                        if [[ "${'$'}1" == "501" ]] && grep -q 'api -X PATCH' "${env.ghLog.absolutePath}" 2>/dev/null; then
+                          printf 'CORRUPTED_APK_BYTES_FOR_PER_ASSET_FLIP\n' > "${overrideDir.absolutePath}/501"
+                          printf 'true\n' > "${env.ghLog.absolutePath}.omit_public_get_assets_override"
+                        fi
+                        """.trimIndent()
+                    )
+                    setExecutable(true)
+                }
+
+                val flipPerAssetDigestAfterPaginationHook = File(env.binDir, "r22_p2_5_a_after_pages_${mode}.sh").apply {
+                    writeText(
+                        """
+                        #!/usr/bin/env bash
+                        set -euo pipefail
+                        # Post-pagination GET /releases/100 now includes assets, with flipped digests:
+                        # APK(501)=VERIFIED (real sha256 restored), SHA(502)=NEED_DOWNLOAD (digest stripped)!
+                        printf 'false\n' > "${env.ghLog.absolutePath}.omit_public_get_assets_override"
+                        awk -F'|' 'BEGIN{OFS="|"} ${'$'}2 == "502" {${'$'}5 = ""} {print}' "${origAssetsBackup.absolutePath}" > "${'$'}2.tmp"
+                        mv "${'$'}2.tmp" "${'$'}2"
+                        """.trimIndent()
+                    )
+                    setExecutable(true)
+                }
+
+                val extraEnv = mutableMapOf(
+                    "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
+                    "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_ON_PATCH_SCRIPT" to stripApkDigestOnPatchHook.absolutePath,
+                    "STUB_GH_PUBLISH_PATCH_DROP_AFTER_APPLY_CODE" to "503",
+                    "STUB_GH_ASSET_BYTES_OVERRIDE_DIR" to overrideDir.absolutePath,
+                    "STUB_GH_BEFORE_DOWNLOAD_SCRIPT" to corruptApkAndOmitRecheckAssetsHook.absolutePath,
+                    "STUB_GH_AFTER_ASSETS_LIST_SCRIPT" to flipPerAssetDigestAfterPaginationHook.absolutePath
+                )
+                if (useJqOnly) {
+                    extraEnv["PATH"] = createJqOnlyBinDir(env, "r22_p2_5_a").absolutePath
+                }
+
+                val res = runLocalCiRelease(
+                    env,
+                    ghReleaseState = "missing",
+                    "v1.0.0",
+                    "--skip-tests",
+                    "--allow-debug-sign",
+                    "--publish",
+                    "--confirm-exclusive-writer",
+                    extraEnv = extraEnv
+                )
+
+                assertNotEquals("Expected non-zero exit ($mode)", 0, res.exitCode)
+                val ghCalls = env.ghLog.readText()
+                assertTrue(
+                    "Expected paginated /releases/100/assets call ($mode):\n$ghCalls",
+                    ghCalls.contains("repos/test/stream/releases/100/assets?per_page=100&page=1")
+                )
+                val afterAssetsCall = ghCalls.substringAfter("releases/100/assets?per_page=100&page=1", "")
+                assertTrue(
+                    "Expected post-pagination GET /releases/100 re-check ($mode):\n$ghCalls",
+                    afterAssetsCall.contains("repos/test/stream/releases/100")
+                )
+                val patchPayloads = File("${env.ghLog.absolutePath}.patch_payloads.jsonl").readLines().filter { it.isNotBlank() }
+                assertEquals("ZERO unguarded PATCH {\"draft\":true} allowed ($mode)", listOf("{\"draft\":false}"), patchPayloads)
+                assertFalse("MUST NEVER send DELETE ($mode)", ghCalls.contains("api -X DELETE"))
+                assertTrue(
+                    "CRITICAL P2-5 A ($mode): Flipped per-asset statuses (apk=NEED_DOWNLOAD,sha=VERIFIED vs apk=VERIFIED,sha=NEED_DOWNLOAD) MUST classify strictly as [UNKNOWN] with post_pagination_state_changed:\n${res.output}",
+                    res.output.contains("[UNKNOWN]") &&
+                        res.output.contains("post_pagination_state_changed") &&
+                        res.output.contains("apk=NEED_DOWNLOAD, sha=VERIFIED") &&
+                        res.output.contains("apk=VERIFIED, sha=NEED_DOWNLOAD") &&
+                        res.output.contains("gh api --hostname github.com repos/test/stream/releases/100")
+                )
+                assertFalse(
+                    "CRITICAL P2-5 A ($mode): MUST NOT classify contradicted per-asset state as PUBLIC_INCOMPLETE:\n${res.output}",
+                    res.output.contains("PUBLIC_INCOMPLETE")
+                )
+                assertFalse(
+                    "CRITICAL P2-5 A ($mode): MUST NOT emit retract command (-F draft=true) or DELETE on UNKNOWN:\n${res.output}",
+                    res.output.contains("-F draft=true") || res.output.contains("-X DELETE")
+                )
+            }
+
+            // Subcase B (Control): Post-pagination GET /releases/100 returns assets AGREEING on per-asset
+            // statuses (both paged & post have verdict=NEED_DOWNLOAD, apk=NEED_DOWNLOAD, sha=VERIFIED) ->
+            // PUBLIC_INCOMPLETE stands cleanly!
+            run {
+                val env = createIsolatedRepo()
+                val releaseStateFile = File(env.repoDir.parentFile, "r22_p2_5_b_${mode}_state.txt").apply { writeText("missing\n") }
+                val metaFile = File(env.repoDir.parentFile, "r22_p2_5_b_${mode}_meta.txt").apply { writeText("REL_100|100|true\n") }
+                val assetsStateFile = File(env.repoDir.parentFile, "r22_p2_5_b_${mode}_assets.txt")
+                val overrideDir = tempFolder.newFolder("r22_p2_5_b_bytes_${mode}_${System.nanoTime()}")
+
+                val stripApkDigestOnPatchHook = File(env.binDir, "r22_p2_5_b_on_patch_${mode}.sh").apply {
+                    writeText(
+                        """
+                        #!/usr/bin/env bash
+                        set -euo pipefail
+                        if [[ "${'$'}{3:-false}" == "false" ]]; then
+                          awk -F'|' 'BEGIN{OFS="|"} ${'$'}2 == "501" {${'$'}5 = ""} {print}' "${'$'}2" > "${'$'}2.tmp"
+                          mv "${'$'}2.tmp" "${'$'}2"
+                        fi
+                        """.trimIndent()
+                    )
+                    setExecutable(true)
+                }
+
+                val corruptApkAndOmitRecheckAssetsHook = File(env.binDir, "r22_p2_5_b_before_dl_${mode}.sh").apply {
+                    writeText(
+                        """
+                        #!/usr/bin/env bash
+                        set -euo pipefail
+                        if [[ "${'$'}1" == "501" ]] && grep -q 'api -X PATCH' "${env.ghLog.absolutePath}" 2>/dev/null; then
+                          printf 'CORRUPTED_APK_BYTES_CONSISTENT_CONTROL\n' > "${overrideDir.absolutePath}/501"
+                          printf 'true\n' > "${env.ghLog.absolutePath}.omit_public_get_assets_override"
+                        fi
+                        """.trimIndent()
+                    )
+                    setExecutable(true)
+                }
+
+                val keepMatchingPerAssetDigestAfterPaginationHook = File(env.binDir, "r22_p2_5_b_after_pages_${mode}.sh").apply {
+                    writeText(
+                        """
+                        #!/usr/bin/env bash
+                        set -euo pipefail
+                        # Post-pagination GET /releases/100 includes assets with SAME per-asset status (apk=NEED_DOWNLOAD, sha=VERIFIED)
+                        printf 'false\n' > "${env.ghLog.absolutePath}.omit_public_get_assets_override"
+                        """.trimIndent()
+                    )
+                    setExecutable(true)
+                }
+
+                val extraEnv = mutableMapOf(
+                    "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
+                    "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_ON_PATCH_SCRIPT" to stripApkDigestOnPatchHook.absolutePath,
+                    "STUB_GH_PUBLISH_PATCH_DROP_AFTER_APPLY_CODE" to "503",
+                    "STUB_GH_ASSET_BYTES_OVERRIDE_DIR" to overrideDir.absolutePath,
+                    "STUB_GH_BEFORE_DOWNLOAD_SCRIPT" to corruptApkAndOmitRecheckAssetsHook.absolutePath,
+                    "STUB_GH_AFTER_ASSETS_LIST_SCRIPT" to keepMatchingPerAssetDigestAfterPaginationHook.absolutePath
+                )
+                if (useJqOnly) {
+                    extraEnv["PATH"] = createJqOnlyBinDir(env, "r22_p2_5_b").absolutePath
+                }
+
+                val res = runLocalCiRelease(
+                    env,
+                    ghReleaseState = "missing",
+                    "v1.0.0",
+                    "--skip-tests",
+                    "--allow-debug-sign",
+                    "--publish",
+                    "--confirm-exclusive-writer",
+                    extraEnv = extraEnv
+                )
+
+                assertNotEquals("Expected non-zero exit ($mode)", 0, res.exitCode)
+                assertTrue(
+                    "Control P2-5 B ($mode): Matching per-asset statuses post-pagination MUST confirm PUBLIC_INCOMPLETE:\n${res.output}",
+                    res.output.contains("PUBLIC_INCOMPLETE") && res.output.contains("-F draft=true")
+                )
+                assertFalse("Control P2-5 B ($mode): MUST NOT fail with post_pagination_state_changed:\n${res.output}", res.output.contains("post_pagination_state_changed"))
+            }
+        }
+    }
+
+    @Test
+    fun `release second post-download draft GraphQL hidden node falls back to bound-ID REST inheriting verified downloads in both python3 and jq modes`() {
+        // Exact Codex Round 21 Finding #4 P2-6 Repro in BOTH python3 AND jq-only PATH:
+        // 1st draft GraphQL returns visible node with missing digests on both assets -> both by-ID
+        // downloads (501 & 502) succeed (apk_dl_done=true, sha_dl_done=true) ->
+        // 2nd post-download draft GraphQL returns valid `repository.ref`, `node: null`, and
+        // `errors: [{"type":"NOT_FOUND","path":["node"]}]` (tested with BOTH gh exit 1 AND exit 0) ->
+        // MUST invoke bound-ID REST fallback inheriting BOTH verified downloads, re-check tag, and exit 0!
+        val strictNodeNotFoundErrors =
+            """[{"type":"NOT_FOUND","path":["node"],"message":"Could not resolve to a node with the global id of 'REL_100'."}]"""
+
+        for (useJqOnly in listOf(false, true)) {
+            val mode = if (useJqOnly) "jq" else "py3"
+
+            // Positive cases: 2nd GraphQL returns DRAFT_NODE_HIDDEN with gh exit 1 AND exit 0
+            for (gql2Exit in listOf("1", "0")) {
+                val env = createIsolatedRepo()
+                val releaseStateFile = File(env.repoDir.parentFile, "r22_p2_6_ok_rc${gql2Exit}_${mode}_state.txt").apply { writeText("missing\n") }
+                val metaFile = File(env.repoDir.parentFile, "r22_p2_6_ok_rc${gql2Exit}_${mode}_meta.txt").apply { writeText("REL_100|100|true\n") }
+                val assetsStateFile = File(env.repoDir.parentFile, "r22_p2_6_ok_rc${gql2Exit}_${mode}_assets.txt")
+                val gqlCountFile = File(env.repoDir.parentFile, "r22_p2_6_ok_rc${gql2Exit}_${mode}_gql_cnt.txt")
+
+                val twoStepGraphqlHook = File(env.binDir, "r22_p2_6_ok_rc${gql2Exit}_gql_${mode}.sh").apply {
+                    writeText(
+                        """
+                        #!/usr/bin/env bash
+                        set -euo pipefail
+                        cnt=0
+                        if [[ -f "${gqlCountFile.absolutePath}" ]]; then
+                          cnt="$(cat "${gqlCountFile.absolutePath}")"
+                        fi
+                        cnt=$((cnt + 1))
+                        echo "${'$'}cnt" > "${gqlCountFile.absolutePath}"
+                        if [[ "${'$'}cnt" -eq 1 ]]; then
+                          # 1st GraphQL: visible draft node, but omit asset digests -> triggers both by-ID downloads!
+                          printf 'true\n' > "${env.ghLog.absolutePath}.omit_asset_digest_override"
+                        else
+                          # 2nd post-download GraphQL: hide draft node with strict NOT_FOUND on ["node"]
+                          # while keeping omit_asset_digest_override=true so bound-ID REST fallback MUST inherit
+                          # apk_dl_done=true & sha_dl_done=true!
+                          printf 'true\n' > "${env.ghLog.absolutePath}.graphql_draft_node_null_override"
+                          printf '%s\n' '${strictNodeNotFoundErrors}' > "${env.ghLog.absolutePath}.graphql_draft_errors_json_override"
+                          printf '%s\n' '${gql2Exit}' > "${env.ghLog.absolutePath}.graphql_draft_exit_code_override"
+                        fi
+                        """.trimIndent()
+                    )
+                    setExecutable(true)
+                }
+
+                val extraEnv = mutableMapOf(
+                    "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
+                    "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_ON_GRAPHQL_SCRIPT" to twoStepGraphqlHook.absolutePath,
+                    "STUB_GH_GRAPHQL_DRAFT_STDERR" to "gh: Could not resolve to a node with the global id of 'REL_100'."
+                )
+                if (useJqOnly) {
+                    extraEnv["PATH"] = createJqOnlyBinDir(env, "r22_p2_6_ok_rc${gql2Exit}").absolutePath
+                }
+
+                val res = runLocalCiRelease(
+                    env,
+                    ghReleaseState = "missing",
+                    "v1.0.0",
+                    "--skip-tests",
+                    "--allow-debug-sign",
+                    extraEnv = extraEnv
+                )
+
+                assertEquals(
+                    "CRITICAL P2-6 ($mode, gql2Exit=$gql2Exit): 2nd post-download GraphQL DRAFT_NODE_HIDDEN MUST fall back to bound-ID REST inheriting both verified downloads and exit 0:\n${res.output}",
+                    0,
+                    res.exitCode
+                )
+                val ghLines = env.ghLog.readLines()
+                val gqlIndices = ghLines.mapIndexedNotNull { idx, line -> if (line.contains("api graphql")) idx else null }
+                assertEquals("Expected exactly 2 GraphQL checks ($mode, gql2Exit=$gql2Exit):\n${ghLines.joinToString("\n")}", 2, gqlIndices.size)
+                val betweenGqlLines = ghLines.subList(gqlIndices[0] + 1, gqlIndices[1]).joinToString("\n")
+                assertTrue(
+                    "Expected by-ID downloads for BOTH APK (501) and SHA (502) between 1st and 2nd GraphQL ($mode):\n$betweenGqlLines",
+                    betweenGqlLines.contains("releases/assets/501") && betweenGqlLines.contains("releases/assets/502")
+                )
+                val afterSecondGql = ghLines.subList(gqlIndices[1] + 1, ghLines.size).joinToString("\n")
+                assertTrue(
+                    "CRITICAL P2-6 ($mode, gql2Exit=$gql2Exit): Expected bound-ID REST fallback GET /releases/100 AFTER 2nd GraphQL:\n$afterSecondGql",
+                    afterSecondGql.contains("repos/test/stream/releases/100")
+                )
+                assertTrue(
+                    "Expected verified draft summary ($mode, gql2Exit=$gql2Exit):\n${res.output}",
+                    res.output.contains("已完成私有草稿 Release 核验") && res.output.contains("draft=true")
+                )
+                val ghCalls = env.ghLog.readText()
+                assertFalse("MUST NEVER send PATCH or DELETE ($mode)", ghCalls.contains("api -X PATCH") || ghCalls.contains("api -X DELETE"))
+            }
+
+            // Negative controls on 2nd post-download GraphQL check: ALL MUST exit non-zero and NEVER report draft verified!
+            data class SecondGqlNegativeCase(
+                val label: String,
+                val errorsJson: String,
+                val gql2Exit: String,
+                val deleteRefOnSecondGql: Boolean = false,
+                val mutateDraftPublishedOnSecondGql: Boolean = false
+            )
+
+            val negativeCases = listOf(
+                SecondGqlNegativeCase(
+                    label = "second_gql_forbidden_on_node",
+                    errorsJson = """[{"type":"FORBIDDEN","path":["node"],"message":"Resource not accessible"}]""",
+                    gql2Exit = "1"
+                ),
+                SecondGqlNegativeCase(
+                    label = "second_gql_ref_deleted",
+                    errorsJson = strictNodeNotFoundErrors,
+                    gql2Exit = "1",
+                    deleteRefOnSecondGql = true
+                ),
+                SecondGqlNegativeCase(
+                    label = "second_gql_hidden_but_rest_published",
+                    errorsJson = strictNodeNotFoundErrors,
+                    gql2Exit = "1",
+                    mutateDraftPublishedOnSecondGql = true
+                )
+            )
+
+            for (neg in negativeCases) {
+                val env = createIsolatedRepo()
+                val releaseStateFile = File(env.repoDir.parentFile, "r22_p2_6_neg_${neg.label}_${mode}_state.txt").apply { writeText("missing\n") }
+                val metaFile = File(env.repoDir.parentFile, "r22_p2_6_neg_${neg.label}_${mode}_meta.txt").apply { writeText("REL_100|100|true\n") }
+                val assetsStateFile = File(env.repoDir.parentFile, "r22_p2_6_neg_${neg.label}_${mode}_assets.txt")
+                val gqlCountFile = File(env.repoDir.parentFile, "r22_p2_6_neg_${neg.label}_${mode}_gql_cnt.txt")
+
+                val extraAction = buildString {
+                    if (neg.deleteRefOnSecondGql) {
+                        appendLine("""git --git-dir="${env.bareOriginDir.absolutePath}" update-ref -d refs/tags/v1.0.0""")
+                    }
+                    if (neg.mutateDraftPublishedOnSecondGql) {
+                        appendLine("""printf 'REL_100|100|false\n' > "${metaFile.absolutePath}"""")
+                    }
+                }
+
+                val twoStepNegHook = File(env.binDir, "r22_p2_6_neg_${neg.label}_gql_${mode}.sh").apply {
+                    writeText(
+                        """
+                        #!/usr/bin/env bash
+                        set -euo pipefail
+                        cnt=0
+                        if [[ -f "${gqlCountFile.absolutePath}" ]]; then
+                          cnt="$(cat "${gqlCountFile.absolutePath}")"
+                        fi
+                        cnt=$((cnt + 1))
+                        echo "${'$'}cnt" > "${gqlCountFile.absolutePath}"
+                        if [[ "${'$'}cnt" -eq 1 ]]; then
+                          printf 'true\n' > "${env.ghLog.absolutePath}.omit_asset_digest_override"
+                        else
+                          printf 'true\n' > "${env.ghLog.absolutePath}.graphql_draft_node_null_override"
+                          printf '%s\n' '${neg.errorsJson}' > "${env.ghLog.absolutePath}.graphql_draft_errors_json_override"
+                          printf '%s\n' '${neg.gql2Exit}' > "${env.ghLog.absolutePath}.graphql_draft_exit_code_override"
+                          $extraAction
+                        fi
+                        """.trimIndent()
+                    )
+                    setExecutable(true)
+                }
+
+                val extraEnv = mutableMapOf(
+                    "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
+                    "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_ON_GRAPHQL_SCRIPT" to twoStepNegHook.absolutePath
+                )
+                if (useJqOnly) {
+                    extraEnv["PATH"] = createJqOnlyBinDir(env, "r22_p2_6_neg_${neg.label}").absolutePath
+                }
+
+                val res = runLocalCiRelease(
+                    env,
+                    ghReleaseState = "missing",
+                    "v1.0.0",
+                    "--skip-tests",
+                    "--allow-debug-sign",
+                    extraEnv = extraEnv
+                )
+
+                assertNotEquals(
+                    "CRITICAL P2-6 Negative (${neg.label}, $mode): MUST exit non-zero:\n${res.output}",
+                    0,
+                    res.exitCode
+                )
+                assertFalse(
+                    "CRITICAL P2-6 Negative (${neg.label}, $mode): MUST NOT claim draft verified:\n${res.output}",
                     res.output.contains("已完成私有草稿 Release 核验") || res.output.contains("Publish release")
                 )
                 val ghCalls = env.ghLog.readText()

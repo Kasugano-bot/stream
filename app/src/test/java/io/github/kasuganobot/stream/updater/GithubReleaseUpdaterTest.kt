@@ -6002,10 +6002,26 @@ class GithubReleaseUpdaterTest {
         assertNull("minExtensionVersion=0 must parse cleanly", inspMinZero.error)
         assertEquals(mapOf(30 to 0), inspMinZero.requiredExtensionSdks)
 
-        assertNotNull("Missing minExtensionVersion MUST fail manifest inspection", GithubReleaseUpdater.inspectBinaryAndroidManifest(manifestExtMissingMin).error)
-        assertNotNull("Missing sdkVersion MUST fail manifest inspection", GithubReleaseUpdater.inspectBinaryAndroidManifest(manifestExtMissingSdk).error)
-        assertNotNull("Negative minExtensionVersion MUST fail manifest inspection", GithubReleaseUpdater.inspectBinaryAndroidManifest(manifestExtNegativeMin).error)
-        assertNotNull("sdkVersion=0 MUST fail manifest inspection", GithubReleaseUpdater.inspectBinaryAndroidManifest(manifestExtZeroSdk).error)
+        // Malformed <extension-sdk> elements record `extensionSdkError` without failing base manifest
+        // `error` so Android 9/10 (API 28/29) PackageParser skips <uses-sdk> child subtrees while
+        // Android 11+ (API 30+) strictly rejects them!
+        for ((label, badManifest) in listOf(
+            "missing_min" to manifestExtMissingMin,
+            "missing_sdk" to manifestExtMissingSdk,
+            "neg_min" to manifestExtNegativeMin,
+            "zero_sdk" to manifestExtZeroSdk
+        )) {
+            val badInsp = GithubReleaseUpdater.inspectBinaryAndroidManifest(badManifest)
+            assertNull("Malformed <extension-sdk> ($label) must not fail base manifest error for API 28/29", badInsp.error)
+            assertNotNull("Malformed <extension-sdk> ($label) MUST record extensionSdkError for API 30+", badInsp.extensionSdkError)
+            val badApk = tempFolder.newFile("r21_bad_${label}_${System.nanoTime()}.apk").apply {
+                writeBytes(buildMinimalApkZipBytes(includeManifest = true, nativeAbis = listOf("arm64-v8a"), manifestBytes = badManifest))
+            }
+            assertNull("API 28 skips <uses-sdk> child subtrees ($label)", GithubReleaseUpdater.validateApkArchive(badApk, supportedAbis = listOf("arm64-v8a"), deviceSdkInt = 28))
+            assertNull("API 29 skips <uses-sdk> child subtrees ($label)", GithubReleaseUpdater.validateApkArchive(badApk, supportedAbis = listOf("arm64-v8a"), deviceSdkInt = 29))
+            assertNotNull("API 30 MUST reject malformed <extension-sdk> ($label)", GithubReleaseUpdater.validateApkArchive(badApk, supportedAbis = listOf("arm64-v8a"), deviceSdkInt = 30))
+            assertNotNull("API 34 MUST reject malformed <extension-sdk> ($label)", GithubReleaseUpdater.validateApkArchive(badApk, supportedAbis = listOf("arm64-v8a"), deviceSdkInt = 34))
+        }
 
         // 2. Direct validateApkArchive checks
         fun writeTempApk(prefix: String, manifest: ByteArray): File =
@@ -6047,15 +6063,24 @@ class GithubReleaseUpdaterTest {
             )
         )
 
-        // API 29 (< 30) EVEN IF mock provider returns 1000 -> actualExt=0 < 1000 -> REJECTED!
-        val errApi29 = GithubReleaseUpdater.validateApkArchive(
-            apkExt30,
-            supportedAbis = listOf("arm64-v8a"),
-            deviceSdkInt = 29,
-            deviceExtensionVersion = { 1000 }
+        // API 28 & API 29 (< 30): AOSP Android 9/10 PackageParser skips all child subtrees inside
+        // <uses-sdk> completely, so <extension-sdk> is NOT enforced and the APK installs normally!
+        assertNull(
+            "On API 28, PackageParser skips <uses-sdk> child subtrees so <extension-sdk> MUST be accepted",
+            GithubReleaseUpdater.validateApkArchive(
+                apkExt30,
+                supportedAbis = listOf("arm64-v8a"),
+                deviceSdkInt = 28
+            )
         )
-        assertNotNull("On API 29 (< 30), effective extension version MUST be 0 even if provider returns 1000", errApi29)
-        assertTrue("Expected actual version 0 on API 29, got: $errApi29", errApi29!!.contains("0"))
+        assertNull(
+            "On API 29, PackageParser skips <uses-sdk> child subtrees so <extension-sdk> MUST be accepted",
+            GithubReleaseUpdater.validateApkArchive(
+                apkExt30,
+                supportedAbis = listOf("arm64-v8a"),
+                deviceSdkInt = 29
+            )
+        )
 
         // Multiple <extension-sdk>: sdk=30 satisfied (5) + sdk=34 unsatisfied (99) -> REJECTED; both satisfied -> ACCEPTED
         val errMultiPartial = GithubReleaseUpdater.validateApkArchive(
@@ -6146,7 +6171,9 @@ class GithubReleaseUpdaterTest {
                 )
             )
         )
-        assertNotNull("Custom-namespace-only <extension-sdk> lacks required android:sdkVersion and MUST fail", GithubReleaseUpdater.inspectBinaryAndroidManifest(manifestCustomNsOnly).error)
+        val inspCustomNsOnly = GithubReleaseUpdater.inspectBinaryAndroidManifest(manifestCustomNsOnly)
+        assertNull("Custom-namespace-only <extension-sdk> must keep base error null for API 28/29", inspCustomNsOnly.error)
+        assertNotNull("Custom-namespace-only <extension-sdk> lacks required android:sdkVersion and MUST record extensionSdkError for API 30+", inspCustomNsOnly.extensionSdkError)
 
         // Stripped resId-only (0x01010610 / 0x01010611) + UTF-8/UTF-16LE + string digits + @resource reference rejection
         for (utf8 in listOf(false, true)) {
@@ -6186,7 +6213,9 @@ class GithubReleaseUpdaterTest {
                 )
             )
         )
-        assertNotNull("Unresolvable @resource reference in minExtensionVersion MUST fail", GithubReleaseUpdater.inspectBinaryAndroidManifest(manifestResourceRefExt).error)
+        val inspResourceRefExt = GithubReleaseUpdater.inspectBinaryAndroidManifest(manifestResourceRefExt)
+        assertNull("Unresolvable @resource reference in minExtensionVersion must keep base error null for API 28/29", inspResourceRefExt.error)
+        assertNotNull("Unresolvable @resource reference in minExtensionVersion MUST record extensionSdkError for API 30+", inspResourceRefExt.extensionSdkError)
 
         // 4. End-to-end checkForUpdate + downloadUpdate fallback matrix
         val primaryBytes = buildMinimalApkZipBytes(
@@ -6208,10 +6237,12 @@ class GithubReleaseUpdaterTest {
         )
 
         val scenarios = listOf(
+            ExtSdkScenario("api30_default0_fallback", 30, { 0 }, expectFallbackToUniversal = true),
             ExtSdkScenario("api34_default0_fallback", 34, { 0 }, expectFallbackToUniversal = true),
             ExtSdkScenario("api34_ext12_fallback", 34, { if (it == 30) 12 else 0 }, expectFallbackToUniversal = true),
             ExtSdkScenario("api34_ext1000_accepted", 34, { if (it == 30) 1000 else 0 }, expectFallbackToUniversal = false),
-            ExtSdkScenario("api29_provider1000_still_fallback", 29, { 1000 }, expectFallbackToUniversal = true)
+            ExtSdkScenario("api28_skips_extension_sdk_accepted", 28, { 0 }, expectFallbackToUniversal = false),
+            ExtSdkScenario("api29_skips_extension_sdk_accepted", 29, { 0 }, expectFallbackToUniversal = false)
         )
 
         for (scenario in scenarios) {
@@ -6311,6 +6342,323 @@ class GithubReleaseUpdaterTest {
             } else {
                 assertEquals(
                     "Control P2-9 (${scenario.label}): Satisfied <extension-sdk> MUST accept ARM64 directly",
+                    listOf(arm64AssetName),
+                    requestedDownloads
+                )
+                assertEquals(arm64AssetName, ready.info.apkAssetName)
+                assertEquals(File(cacheDir, "updates/$arm64AssetName"), ready.apkFile)
+                assertFalse(File(cacheDir, "updates/$universalAssetName").exists())
+            }
+        }
+    }
+
+    @Test
+    fun `validateApkArchive and downloadUpdate match AOSP API 28-29 skip and API 30+ invalid extension-sdk ID rejection`() = runBlocking {
+        // Exact Codex Round 21 Findings #18 P2-8 & P2-9 against real host SDK 37 aapt2:
+        // - P2-8: minSdk=28, targetSdk=34, <extension-sdk android:sdkVersion="30" android:minExtensionVersion="1"/>
+        //   -> Android 9/10 (API 28 & 29) skip child subtrees inside <uses-sdk> -> ACCEPTED directly!
+        //   -> Android 11+ (API 30 & 34) with ext=0 -> REJECTED & falls back to universal!
+        // - P2-9: minSdk=28, targetSdk=34, <extension-sdk android:sdkVersion="29" android:minExtensionVersion="0"/>
+        //   -> Android 11+ (API 30 & 34) reject invalid extension ID (< 30) and any ID rejected by
+        //      SdkExtensions.getExtensionVersion (null / IllegalArgumentException), distinct from
+        //      legitimate extension version 0 satisfying minExtensionVersion=0!
+        val aapt2Tools = findHostAapt2AndAndroidJar()
+        assertNotNull("Expected host Android SDK aapt2 and android.jar for real SDK 37 manifest verification", aapt2Tools)
+        val (aapt2, androidJar) = aapt2Tools!!
+        val aaptDir = tempFolder.newFolder("codex_r21_18_p2_8_9_aapt2_${System.nanoTime()}")
+
+        fun compileManifestWithAapt2(name: String, xml: String): ByteArray {
+            val outApk = File(aaptDir, "$name.apk")
+            compileRealApkWithAapt2(
+                aapt2 = aapt2,
+                androidJar = androidJar,
+                manifestXml = xml,
+                outputApk = outApk,
+                minSdkVersion = null,
+                targetSdkVersion = null
+            )
+            return ZipFile(outApk).use { zip ->
+                val entry = zip.getEntry("AndroidManifest.xml")
+                    ?: error("Missing AndroidManifest.xml in aapt2 output $outApk")
+                zip.getInputStream(entry).use { it.readBytes() }
+            }
+        }
+
+        // Direct unit checks on deviceExtensionVersion(sdkVersion): invalid IDs (< 30) MUST return null,
+        // while valid IDs (>= 30) on plain JVM return 0.
+        assertNull("sdkVersion=29 MUST return null from deviceExtensionVersion", GithubReleaseUpdater.deviceExtensionVersion(29))
+        assertNull("sdkVersion=0 MUST return null from deviceExtensionVersion", GithubReleaseUpdater.deviceExtensionVersion(0))
+        assertNull("sdkVersion=-1 MUST return null from deviceExtensionVersion", GithubReleaseUpdater.deviceExtensionVersion(-1))
+        assertEquals("sdkVersion=30 on JVM stub MUST return 0", 0, GithubReleaseUpdater.deviceExtensionVersion(30))
+        assertEquals("sdkVersion=34 on JVM stub MUST return 0", 0, GithubReleaseUpdater.deviceExtensionVersion(34))
+
+        val manifestExt30Min1 = compileManifestWithAapt2(
+            "p2_8_ext_30_min_1",
+            """
+            <?xml version="1.0" encoding="utf-8"?>
+            <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                package="io.github.kasuganobot.stream"
+                android:versionCode="34"
+                android:versionName="3.4.0">
+                <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="34">
+                    <extension-sdk android:sdkVersion="30" android:minExtensionVersion="1" />
+                </uses-sdk>
+                <application android:label="PureStream" />
+            </manifest>
+            """.trimIndent()
+        )
+        val manifestExt29Min0 = compileManifestWithAapt2(
+            "p2_9_ext_29_min_0",
+            """
+            <?xml version="1.0" encoding="utf-8"?>
+            <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                package="io.github.kasuganobot.stream"
+                android:versionCode="34"
+                android:versionName="3.4.0">
+                <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="34">
+                    <extension-sdk android:sdkVersion="29" android:minExtensionVersion="0" />
+                </uses-sdk>
+                <application android:label="PureStream" />
+            </manifest>
+            """.trimIndent()
+        )
+        val manifestExtUnknownMin0 = compileManifestWithAapt2(
+            "p2_9_ext_unknown_min_0",
+            """
+            <?xml version="1.0" encoding="utf-8"?>
+            <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                package="io.github.kasuganobot.stream"
+                android:versionCode="34"
+                android:versionName="3.4.0">
+                <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="34">
+                    <extension-sdk android:sdkVersion="999999" android:minExtensionVersion="0" />
+                </uses-sdk>
+                <application android:label="PureStream" />
+            </manifest>
+            """.trimIndent()
+        )
+        val manifestExt30Min0 = compileManifestWithAapt2(
+            "p2_9_ext_30_min_0",
+            """
+            <?xml version="1.0" encoding="utf-8"?>
+            <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                package="io.github.kasuganobot.stream"
+                android:versionCode="34"
+                android:versionName="3.4.0">
+                <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="34">
+                    <extension-sdk android:sdkVersion="30" android:minExtensionVersion="0" />
+                </uses-sdk>
+                <application android:label="PureStream" />
+            </manifest>
+            """.trimIndent()
+        )
+        val manifestUniversal = compileManifestWithAapt2(
+            "p2_8_9_universal",
+            """
+            <?xml version="1.0" encoding="utf-8"?>
+            <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                package="io.github.kasuganobot.stream"
+                android:versionCode="34"
+                android:versionName="3.4.0">
+                <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="34" />
+                <application android:label="PureStream" />
+            </manifest>
+            """.trimIndent()
+        )
+
+        fun writeTempApk(prefix: String, manifest: ByteArray): File =
+            tempFolder.newFile("${prefix}_${System.nanoTime()}.apk").apply {
+                writeBytes(buildMinimalApkZipBytes(includeManifest = true, nativeAbis = listOf("arm64-v8a"), manifestBytes = manifest))
+            }
+
+        val apkExt30Min1 = writeTempApk("r22_p2_8_ext30_min1", manifestExt30Min1)
+        val apkExt29Min0 = writeTempApk("r22_p2_9_ext29_min0", manifestExt29Min0)
+        val apkExtUnknownMin0 = writeTempApk("r22_p2_9_ext999999_min0", manifestExtUnknownMin0)
+        val apkExt30Min0 = writeTempApk("r22_p2_9_ext30_min0", manifestExt30Min0)
+
+        // 1. P2-8 validateApkArchive checks: API 28 & 29 accept; API 30 & 34 reject with default ext=0
+        assertNull("CRITICAL P2-8: API 28 MUST accept <extension-sdk sdkVersion=30 minExtensionVersion=1>", GithubReleaseUpdater.validateApkArchive(apkExt30Min1, supportedAbis = listOf("arm64-v8a"), deviceSdkInt = 28))
+        assertNull("CRITICAL P2-8: API 29 MUST accept <extension-sdk sdkVersion=30 minExtensionVersion=1>", GithubReleaseUpdater.validateApkArchive(apkExt30Min1, supportedAbis = listOf("arm64-v8a"), deviceSdkInt = 29))
+        val errP28Api30 = GithubReleaseUpdater.validateApkArchive(apkExt30Min1, supportedAbis = listOf("arm64-v8a"), deviceSdkInt = 30)
+        val errP28Api34 = GithubReleaseUpdater.validateApkArchive(apkExt30Min1, supportedAbis = listOf("arm64-v8a"), deviceSdkInt = 34)
+        assertNotNull("CRITICAL P2-8: API 30 with ext=0 MUST reject minExtensionVersion=1", errP28Api30)
+        assertNotNull("CRITICAL P2-8: API 34 with ext=0 MUST reject minExtensionVersion=1", errP28Api34)
+
+        // 2. P2-9 validateApkArchive checks:
+        //    - sdkVersion=29, minExtensionVersion=0: accepted on API 28/29; REJECTED on API 30 & 34!
+        assertNull("API 28 skips <uses-sdk> child subtrees for sdkVersion=29", GithubReleaseUpdater.validateApkArchive(apkExt29Min0, supportedAbis = listOf("arm64-v8a"), deviceSdkInt = 28))
+        assertNull("API 29 skips <uses-sdk> child subtrees for sdkVersion=29", GithubReleaseUpdater.validateApkArchive(apkExt29Min0, supportedAbis = listOf("arm64-v8a"), deviceSdkInt = 29))
+        val errP29Api30 = GithubReleaseUpdater.validateApkArchive(apkExt29Min0, supportedAbis = listOf("arm64-v8a"), deviceSdkInt = 30)
+        val errP29Api34 = GithubReleaseUpdater.validateApkArchive(apkExt29Min0, supportedAbis = listOf("arm64-v8a"), deviceSdkInt = 34)
+        val errP29Api34EvenWithMock100 = GithubReleaseUpdater.validateApkArchive(
+            apkExt29Min0,
+            supportedAbis = listOf("arm64-v8a"),
+            deviceSdkInt = 34,
+            deviceExtensionVersion = { 100 }
+        )
+        assertNotNull("CRITICAL P2-9: API 30 MUST reject invalid sdkVersion=29 even with minExtensionVersion=0", errP29Api30)
+        assertTrue("Expected sdkVersion=29 < 30 message, got: $errP29Api30", errP29Api30!!.contains("sdkVersion=29 < 30"))
+        assertNotNull("CRITICAL P2-9: API 34 MUST reject invalid sdkVersion=29 even with minExtensionVersion=0", errP29Api34)
+        assertTrue("Expected sdkVersion=29 < 30 message, got: $errP29Api34", errP29Api34!!.contains("sdkVersion=29 < 30"))
+        assertNotNull("CRITICAL P2-9: Invalid sdkVersion=29 MUST be rejected before consulting provider", errP29Api34EvenWithMock100)
+
+        //    - Unknown extension ID rejected by platform (provider throws IllegalArgumentException or returns null)
+        //      MUST be rejected on API 34 even when minExtensionVersion=0, while legitimate 0 for sdkVersion=30 IS accepted!
+        val errProviderNull = GithubReleaseUpdater.validateApkArchive(
+            apkExtUnknownMin0,
+            supportedAbis = listOf("arm64-v8a"),
+            deviceSdkInt = 34,
+            deviceExtensionVersion = { null }
+        )
+        assertNotNull("CRITICAL P2-9: Provider returning null for unknown extension ID MUST reject on API 34", errProviderNull)
+        assertTrue("Expected sdk=999999 rejection message, got: $errProviderNull", errProviderNull!!.contains("sdk=999999"))
+
+        val errProviderThrows = GithubReleaseUpdater.validateApkArchive(
+            apkExtUnknownMin0,
+            supportedAbis = listOf("arm64-v8a"),
+            deviceSdkInt = 34,
+            deviceExtensionVersion = { throw IllegalArgumentException("not a valid extension: $it") }
+        )
+        assertNotNull("CRITICAL P2-9: Provider throwing IllegalArgumentException MUST reject on API 34", errProviderThrows)
+        assertTrue("Expected sdk=999999 rejection message, got: $errProviderThrows", errProviderThrows!!.contains("sdk=999999"))
+
+        // Legitimate version 0 for valid ID >= 30 with minExtensionVersion=0 IS accepted on API 30 & 34!
+        assertNull("Valid sdkVersion=30 with ext=0 and minExtensionVersion=0 MUST be accepted on API 30", GithubReleaseUpdater.validateApkArchive(apkExt30Min0, supportedAbis = listOf("arm64-v8a"), deviceSdkInt = 30))
+        assertNull("Valid sdkVersion=30 with ext=0 and minExtensionVersion=0 MUST be accepted on API 34", GithubReleaseUpdater.validateApkArchive(apkExt30Min0, supportedAbis = listOf("arm64-v8a"), deviceSdkInt = 34))
+
+        // 3. End-to-end checkForUpdate + downloadUpdate matrix for P2-8 & P2-9
+        val universalBytes = buildMinimalApkZipBytes(
+            includeManifest = true,
+            nativeAbis = listOf("arm64-v8a", "x86_64"),
+            manifestBytes = manifestUniversal
+        )
+
+        data class Round22ExtScenario(
+            val label: String,
+            val primaryManifest: ByteArray,
+            val deviceSdkInt: Int,
+            val extProvider: (Int) -> Int?,
+            val expectFallbackToUniversal: Boolean
+        )
+
+        val scenarios = listOf(
+            // P2-8: sdkVersion=30, minExtensionVersion=1
+            Round22ExtScenario("p2_8_api28_accept_direct", manifestExt30Min1, 28, { GithubReleaseUpdater.deviceExtensionVersion(it) }, expectFallbackToUniversal = false),
+            Round22ExtScenario("p2_8_api29_accept_direct", manifestExt30Min1, 29, { GithubReleaseUpdater.deviceExtensionVersion(it) }, expectFallbackToUniversal = false),
+            Round22ExtScenario("p2_8_api30_fallback", manifestExt30Min1, 30, { GithubReleaseUpdater.deviceExtensionVersion(it) }, expectFallbackToUniversal = true),
+            Round22ExtScenario("p2_8_api34_fallback", manifestExt30Min1, 34, { GithubReleaseUpdater.deviceExtensionVersion(it) }, expectFallbackToUniversal = true),
+            // P2-9: sdkVersion=29, minExtensionVersion=0
+            Round22ExtScenario("p2_9_ext29_api30_fallback", manifestExt29Min0, 30, { GithubReleaseUpdater.deviceExtensionVersion(it) }, expectFallbackToUniversal = true),
+            Round22ExtScenario("p2_9_ext29_api34_fallback", manifestExt29Min0, 34, { GithubReleaseUpdater.deviceExtensionVersion(it) }, expectFallbackToUniversal = true),
+            // P2-9: provider throws IllegalArgumentException / returns null for unknown ID with minExtensionVersion=0
+            Round22ExtScenario("p2_9_unknown_throws_api34_fallback", manifestExtUnknownMin0, 34, { throw IllegalArgumentException("bad ext $it") }, expectFallbackToUniversal = true),
+            Round22ExtScenario("p2_9_unknown_null_api34_fallback", manifestExtUnknownMin0, 34, { null }, expectFallbackToUniversal = true),
+            // Control: legitimate ext=0 satisfies valid sdkVersion=30, minExtensionVersion=0
+            Round22ExtScenario("p2_9_ext30_min0_api34_accept_direct", manifestExt30Min0, 34, { GithubReleaseUpdater.deviceExtensionVersion(it) }, expectFallbackToUniversal = false)
+        )
+
+        for (scenario in scenarios) {
+            val primaryBytes = buildMinimalApkZipBytes(
+                includeManifest = true,
+                nativeAbis = listOf("arm64-v8a"),
+                manifestBytes = scenario.primaryManifest
+            )
+            val arm64AssetName = "PureStream-v3.4.0-arm64-v8a-release.apk"
+            val universalAssetName = "PureStream-v3.4.0-universal-release.apk"
+            val releaseJson = """
+                {
+                  "tag_name": "v3.4.0",
+                  "name": "PureStream v3.4.0",
+                  "draft": false,
+                  "prerelease": false,
+                  "assets": [
+                    {
+                      "id": 1401,
+                      "name": "$arm64AssetName",
+                      "size": ${primaryBytes.size},
+                      "browser_download_url": "https://cdn.example.com/$arm64AssetName"
+                    },
+                    {
+                      "id": 1402,
+                      "name": "$universalAssetName",
+                      "size": ${universalBytes.size},
+                      "browser_download_url": "https://cdn.example.com/$universalAssetName"
+                    }
+                  ]
+                }
+            """.trimIndent()
+
+            val requestedDownloads = ArrayList<String>()
+            val client = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val url = chain.request().url.toString()
+                    when {
+                        url.endsWith("/releases/latest") -> Response.Builder()
+                            .request(chain.request())
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .body(releaseJson.toResponseBody("application/json".toMediaType()))
+                            .build()
+
+                        url.endsWith(arm64AssetName) -> {
+                            requestedDownloads.add(arm64AssetName)
+                            Response.Builder()
+                                .request(chain.request())
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(200)
+                                .message("OK")
+                                .body(primaryBytes.toResponseBody("application/vnd.android.package-archive".toMediaType()))
+                                .build()
+                        }
+
+                        url.endsWith(universalAssetName) -> {
+                            requestedDownloads.add(universalAssetName)
+                            Response.Builder()
+                                .request(chain.request())
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(200)
+                                .message("OK")
+                                .body(universalBytes.toResponseBody("application/vnd.android.package-archive".toMediaType()))
+                                .build()
+                        }
+
+                        else -> error("Unexpected URL: $url")
+                    }
+                }
+                .build()
+
+            val cacheDir = tempFolder.newFolder("codex_r21_18_${scenario.label}_${System.nanoTime()}")
+            val updater = GithubReleaseUpdater(
+                context = TestCacheContext(cacheDir),
+                httpClient = client,
+                currentVersionName = "1.0.0",
+                apiBaseUrl = "https://api.github.com",
+                supportedAbisProvider = { listOf("arm64-v8a") },
+                deviceSdkIntProvider = { scenario.deviceSdkInt },
+                deviceSdkCodenameProvider = { "REL" },
+                deviceExtensionVersionProvider = scenario.extProvider
+            )
+
+            val info = updater.checkForUpdate(owner = "o", repo = "r").getOrThrow()
+            assertEquals(arm64AssetName, info.apkAssetName)
+            assertEquals(listOf(universalAssetName), info.fallbackApkCandidates.map { it.apkAssetName })
+
+            val dlRes = updater.downloadUpdate(info)
+            assertTrue("Expected downloadUpdate to succeed (${scenario.label}): ${dlRes.exceptionOrNull()}", dlRes.isSuccess)
+            val ready = updater.state.value as UpdateDownloadState.ReadyToInstall
+            if (scenario.expectFallbackToUniversal) {
+                assertEquals(
+                    "CRITICAL (${scenario.label}): MUST reject ARM64 and fall back cleanly to universal",
+                    listOf(arm64AssetName, universalAssetName),
+                    requestedDownloads
+                )
+                assertEquals(universalAssetName, ready.info.apkAssetName)
+                assertEquals(File(cacheDir, "updates/$universalAssetName"), ready.apkFile)
+                assertFalse(File(cacheDir, "updates/$arm64AssetName").exists())
+            } else {
+                assertEquals(
+                    "CRITICAL (${scenario.label}): MUST accept ARM64 directly without falling back to universal",
                     listOf(arm64AssetName),
                     requestedDownloads
                 )
