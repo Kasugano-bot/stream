@@ -1061,7 +1061,7 @@ with open(out_file, "w", encoding="utf-8") as of:
 # Validates REST `GET repos/{owner}/{repo}/releases/{release_id}` response for a draft Release
 # BEFORE publishing (`PATCH {"draft": false}`).
 # Verifies: draft === true, exact id & node_id, tag_name == expected_tag, and BOTH bound assets
-# (exact name count 1, exact numeric id, exact node_id, and sha256 digest or NEED_DOWNLOAD).
+# (exact name count 1, exact numeric id, exact node_id, exact integer size, and sha256 digest or NEED_DOWNLOAD).
 # Outputs "<apk_status>\t<sha_status>" on stdout when valid.
 verify_draft_release_rest_json() {
   local json_input="$1"
@@ -1072,13 +1072,15 @@ verify_draft_release_rest_json() {
   local apk_name="$6"
   local expected_apk_db_id="$7"
   local expected_apk_node_id="$8"
-  local expected_apk_sha="$9"
-  local apk_dl_ok="${10}"
-  local sha_name="${11}"
-  local expected_sha_db_id="${12}"
-  local expected_sha_node_id="${13}"
-  local expected_sha_sha="${14}"
-  local sha_dl_ok="${15}"
+  local expected_apk_size="$9"
+  local expected_apk_sha="${10}"
+  local apk_dl_ok="${11}"
+  local sha_name="${12}"
+  local expected_sha_db_id="${13}"
+  local expected_sha_node_id="${14}"
+  local expected_sha_size="${15}"
+  local expected_sha_sha="${16}"
+  local sha_dl_ok="${17}"
 
   if command -v python3 >/dev/null 2>&1; then
     python3 -c '
@@ -1092,14 +1094,16 @@ import json, re, sys
     apk_name,
     expected_apk_db_id,
     expected_apk_node_id,
+    expected_apk_size,
     expected_apk_sha,
     apk_dl_ok,
     sha_name,
     expected_sha_db_id,
     expected_sha_node_id,
+    expected_sha_size,
     expected_sha_sha,
     sha_dl_ok,
-) = sys.argv[1:15]
+) = sys.argv[1:17]
 
 def fail(msg):
     sys.stderr.write(f"警告（{phase_label}）：{msg}\n")
@@ -1133,12 +1137,16 @@ assets = rel.get("assets")
 if not isinstance(assets, list):
     fail(f"草稿 Release {expected_tag} (releaseId={expected_rel_db_id}) 缺少 assets 列表！")
 
+digits_re = re.compile(r"^[0-9]+$")
 digest_re = re.compile(r"^sha256:([0-9a-f]{64})$")
 
-def check_asset(asset_name, expected_db_id, expected_node_id, expected_sha, already_dl_ok):
+def check_asset(asset_name, expected_db_id, expected_node_id, expected_size_str, expected_sha, already_dl_ok):
     expected_node_id = expected_node_id.strip()
     if not expected_node_id:
         fail(f"草稿资产 {asset_name} 缺少期望的 node_id，拒绝发布！")
+    if not digits_re.fullmatch(expected_size_str.strip()):
+        fail(f"草稿资产 {asset_name} 缺少有效的期望字节大小 ({expected_size_str!r})！")
+    expected_size_int = int(expected_size_str.strip())
     matches = [a for a in assets if isinstance(a, dict) and a.get("name") == asset_name]
     if len(matches) != 1:
         fail(f"草稿 Release {expected_tag} (releaseId={expected_rel_db_id}) 资产 {asset_name} 数量异常（count={len(matches)}，期望 1）！")
@@ -1152,6 +1160,9 @@ def check_asset(asset_name, expected_db_id, expected_node_id, expected_sha, alre
     nid = nid.strip()
     if nid != expected_node_id:
         fail(f"草稿资产 {asset_name} node_id 不匹配（actual={nid}, expected={expected_node_id}）！")
+    item_size = a.get("size")
+    if isinstance(item_size, bool) or not isinstance(item_size, int) or item_size != expected_size_int:
+        fail(f"草稿资产 {asset_name} (assetId={expected_db_id}, nodeId={nid}) 字节大小不匹配（actual={item_size!r}, expected={expected_size_int}）！")
     raw_digest = a.get("digest")
     if isinstance(raw_digest, str) and raw_digest.strip():
         m = digest_re.fullmatch(raw_digest.strip().lower())
@@ -1164,8 +1175,8 @@ def check_asset(asset_name, expected_db_id, expected_node_id, expected_sha, alre
         return "VERIFIED"
     return "NEED_DOWNLOAD"
 
-apk_st = check_asset(apk_name, expected_apk_db_id, expected_apk_node_id, expected_apk_sha, apk_dl_ok)
-sha_st = check_asset(sha_name, expected_sha_db_id, expected_sha_node_id, expected_sha_sha, sha_dl_ok)
+apk_st = check_asset(apk_name, expected_apk_db_id, expected_apk_node_id, expected_apk_size, expected_apk_sha, apk_dl_ok)
+sha_st = check_asset(sha_name, expected_sha_db_id, expected_sha_node_id, expected_sha_size, expected_sha_sha, sha_dl_ok)
 print(f"{apk_st}\t{sha_st}")
 ' \
       "$phase_label" \
@@ -1175,11 +1186,13 @@ print(f"{apk_st}\t{sha_st}")
       "$apk_name" \
       "$expected_apk_db_id" \
       "$expected_apk_node_id" \
+      "$expected_apk_size" \
       "$expected_apk_sha" \
       "$apk_dl_ok" \
       "$sha_name" \
       "$expected_sha_db_id" \
       "$expected_sha_node_id" \
+      "$expected_sha_size" \
       "$expected_sha_sha" \
       "$sha_dl_ok" <<<"$json_input"
     return $?
@@ -1193,20 +1206,26 @@ print(f"{apk_st}\t{sha_st}")
       --arg apk_name "$apk_name" \
       --arg expected_apk_db_id "$expected_apk_db_id" \
       --arg expected_apk_node_id "$expected_apk_node_id" \
+      --arg expected_apk_size "$expected_apk_size" \
       --arg expected_apk_sha "$expected_apk_sha" \
       --arg apk_dl_ok "$apk_dl_ok" \
       --arg sha_name "$sha_name" \
       --arg expected_sha_db_id "$expected_sha_db_id" \
       --arg expected_sha_node_id "$expected_sha_node_id" \
+      --arg expected_sha_size "$expected_sha_size" \
       --arg expected_sha_sha "$expected_sha_sha" \
       --arg sha_dl_ok "$sha_dl_ok" '
       def fail($m): error("警告（\($phase_label)）：\($m)");
-      def check_draft_asset($assets; $aname; $eid; $enode; $esha; $dl_ok):
+      def check_draft_asset($assets; $aname; $eid; $enode; $esize_str; $esha; $dl_ok):
         ($enode | gsub("^\\s+|\\s+$"; "")) as $exp_nid
+        | ($esize_str | gsub("^\\s+|\\s+$"; "")) as $exp_sz_s
         | if ($exp_nid | length) == 0 then
             fail("草稿资产 \($aname) 缺少期望的 node_id，拒绝发布！")
+          elif ($exp_sz_s | test("^[0-9]+$") | not) then
+            fail("草稿资产 \($aname) 缺少有效的期望字节大小 (\($esize_str))！")
           else
-            [$assets[] | select((type == "object") and (.name == $aname))] as $m
+            ($exp_sz_s | tonumber) as $exp_sz
+            | [$assets[] | select((type == "object") and (.name == $aname))] as $m
             | if ($m | length) != 1 then
                 fail("草稿 Release \($expected_tag) (releaseId=\($expected_rel_db_id)) 资产 \($aname) 数量异常（count=\($m | length)，期望 1）！")
               else
@@ -1220,6 +1239,8 @@ print(f"{apk_st}\t{sha_st}")
                     ($a.node_id | gsub("^\\s+|\\s+$"; "")) as $nid
                     | if $nid != $exp_nid then
                         fail("草稿资产 \($aname) node_id 不匹配（actual=\($nid), expected=\($exp_nid)）！")
+                      elif (($a.size | type) != "number") or (($a.size | floor) != $a.size) or ($a.size != $exp_sz) then
+                        fail("草稿资产 \($aname) (assetId=\($aid), nodeId=\($nid)) 字节大小不匹配（actual=\($a.size), expected=\($exp_sz)）！")
                       elif (($a.digest | type) == "string") and (($a.digest | gsub("^\\s+|\\s+$"; "")) | length) > 0 then
                         ($a.digest | gsub("^\\s+|\\s+$"; "") | ascii_downcase) as $d
                         | if ($d | test("^sha256:[0-9a-f]{64}$") | not) then
@@ -1247,8 +1268,8 @@ print(f"{apk_st}\t{sha_st}")
           elif ((.assets | type) != "array") then
             fail("草稿 Release \($expected_tag) (releaseId=\($expected_rel_db_id)) 缺少 assets 列表！")
           else
-            (check_draft_asset(.assets; $apk_name; $expected_apk_db_id; $expected_apk_node_id; $expected_apk_sha; $apk_dl_ok)) as $apk_st
-            | (check_draft_asset(.assets; $sha_name; $expected_sha_db_id; $expected_sha_node_id; $expected_sha_sha; $sha_dl_ok)) as $sha_st
+            (check_draft_asset(.assets; $apk_name; $expected_apk_db_id; $expected_apk_node_id; $expected_apk_size; $expected_apk_sha; $apk_dl_ok)) as $apk_st
+            | (check_draft_asset(.assets; $sha_name; $expected_sha_db_id; $expected_sha_node_id; $expected_sha_size; $expected_sha_sha; $sha_dl_ok)) as $sha_st
             | "\($apk_st)\t\($sha_st)"
           end
       end
@@ -2968,6 +2989,9 @@ verify_live_published_release_assets_state() {
       IFS= read -r meta_detail || true
     } <<<"$eval_out"
 
+    local pre_apk_st="$meta_apk_st"
+    local pre_sha_st="$meta_sha_st"
+
     if [[ "$meta_verdict" == "NEED_ASSETS_LIST" ]]; then
       local pages_dir=""
       pages_dir="$(mktemp -d "${stage_tmp_dir}/live-assets-pages.XXXXXX")"
@@ -3087,8 +3111,20 @@ verify_live_published_release_assets_state() {
           meta_detail="$post_detail"
           ;;
         NEED_ASSETS_LIST)
-          if [[ ( "$post_apk_st" != "UNKNOWN" && "$post_apk_st" != "MISSING" && "$post_apk_st" != "$paged_apk_st" ) || \
-                ( "$post_sha_st" != "UNKNOWN" && "$post_sha_st" != "MISSING" && "$post_sha_st" != "$paged_sha_st" ) ]]; then
+          if [[ ( "$pre_apk_st" != "UNKNOWN" && "$pre_apk_st" != "MISSING" && \
+                  ( "$pre_apk_st" != "$paged_apk_st" || ( "$post_apk_st" != "UNKNOWN" && "$post_apk_st" != "MISSING" && "$pre_apk_st" != "$post_apk_st" ) ) ) || \
+                ( "$pre_sha_st" != "UNKNOWN" && "$pre_sha_st" != "MISSING" && \
+                  ( "$pre_sha_st" != "$paged_sha_st" || ( "$post_sha_st" != "UNKNOWN" && "$post_sha_st" != "MISSING" && "$pre_sha_st" != "$post_sha_st" ) ) ) ]]; then
+            meta_verdict="UNKNOWN"
+            meta_apk_st="UNKNOWN"
+            meta_sha_st="UNKNOWN"
+            if [[ -n "$post_url" ]]; then
+              meta_url="$post_url"
+            fi
+            meta_live_tag="$post_live_tag"
+            meta_detail="pre_pagination_state_changed: 分页前观测逐项状态 (apk=${pre_apk_st}, sha=${pre_sha_st}) 与分页/分页后状态 (paged: apk=${paged_apk_st}, sha=${paged_sha_st}; post: apk=${post_apk_st}, sha=${post_sha_st}) 不一致，存在摘要证据冲突，需人工核查"
+          elif [[ ( "$post_apk_st" != "UNKNOWN" && "$post_apk_st" != "MISSING" && "$post_apk_st" != "$paged_apk_st" ) || \
+                  ( "$post_sha_st" != "UNKNOWN" && "$post_sha_st" != "MISSING" && "$post_sha_st" != "$paged_sha_st" ) ]]; then
             meta_verdict="UNKNOWN"
             meta_apk_st="UNKNOWN"
             meta_sha_st="UNKNOWN"
@@ -3109,7 +3145,19 @@ verify_live_published_release_assets_state() {
           fi
           ;;
         PUBLIC_INCOMPLETE|PUBLIC_INTACT|NEED_DOWNLOAD)
-          if [[ "$post_verdict" == "$paged_verdict" && "$post_apk_st" == "$paged_apk_st" && "$post_sha_st" == "$paged_sha_st" ]]; then
+          if [[ ( "$pre_apk_st" != "UNKNOWN" && "$pre_apk_st" != "MISSING" && \
+                  ( "$pre_apk_st" != "$paged_apk_st" || ( "$post_apk_st" != "UNKNOWN" && "$post_apk_st" != "MISSING" && "$pre_apk_st" != "$post_apk_st" ) ) ) || \
+                ( "$pre_sha_st" != "UNKNOWN" && "$pre_sha_st" != "MISSING" && \
+                  ( "$pre_sha_st" != "$paged_sha_st" || ( "$post_sha_st" != "UNKNOWN" && "$post_sha_st" != "MISSING" && "$pre_sha_st" != "$post_sha_st" ) ) ) ]]; then
+            meta_verdict="UNKNOWN"
+            meta_apk_st="UNKNOWN"
+            meta_sha_st="UNKNOWN"
+            if [[ -n "$post_url" ]]; then
+              meta_url="$post_url"
+            fi
+            meta_live_tag="$post_live_tag"
+            meta_detail="pre_pagination_state_changed: 分页前观测逐项状态 (apk=${pre_apk_st}, sha=${pre_sha_st}) 与分页/分页后状态 (paged: apk=${paged_apk_st}, sha=${paged_sha_st}; post: apk=${post_apk_st}, sha=${post_sha_st}) 不一致，存在摘要证据冲突，需人工核查"
+          elif [[ "$post_verdict" == "$paged_verdict" && "$post_apk_st" == "$paged_apk_st" && "$post_sha_st" == "$paged_sha_st" ]]; then
             meta_verdict="$paged_verdict"
             meta_apk_st="$paged_apk_st"
             meta_sha_st="$paged_sha_st"
@@ -5539,11 +5587,13 @@ case "$CMD" in
               "$OUT_APK_NAME" \
               "$CREATED_APK_ASSET_DB_ID" \
               "$CREATED_APK_ASSET_NODE_ID" \
+              "$EXPECTED_NEW_APK_SIZE" \
               "$EXPECTED_NEW_APK_SHA256" \
               "$apk_dl_ok" \
               "$OUT_SHA_NAME" \
               "$CREATED_SHA_ASSET_DB_ID" \
               "$CREATED_SHA_ASSET_NODE_ID" \
+              "$EXPECTED_NEW_SHA_SIZE" \
               "$EXPECTED_NEW_SHA_SHA256" \
               "$sha_dl_ok")"; then
             return 1
@@ -5560,9 +5610,10 @@ case "$CMD" in
         download_and_verify_draft_asset_by_id() {
           local asset_name="$1"
           local asset_db_id="$2"
-          local expected_sha="$3"
+          local expected_size="$3"
+          local expected_sha="$4"
 
-          echo "==> 发布前草稿核验：草稿元数据未提供资产 ${asset_name} (assetId=${asset_db_id}) 的有效 sha256 digest，正在按资产 ID 下载复核内容哈希..." >&2
+          echo "==> 发布前草稿核验：草稿元数据未提供资产 ${asset_name} (assetId=${asset_db_id}) 的有效 sha256 digest，正在按资产 ID 下载复核字节大小与内容哈希..." >&2
           local verify_tmp_file=""
           local verify_err_log="${RELEASE_STAGE_DIR}/verify_draft_asset_${asset_db_id}.err"
           verify_tmp_file="$(mktemp "${RELEASE_STAGE_DIR}/verify-draft-asset-${asset_db_id}.XXXXXX")"
@@ -5583,6 +5634,13 @@ case "$CMD" in
             echo "警告（发布前草稿核验）：按资产 ID (${asset_db_id}) 下载复核草稿资产 ${asset_name} 为空！" >&2
             return 1
           fi
+          local downloaded_size=""
+          downloaded_size="$(wc -c < "$verify_tmp_file" | tr -d '[:space:]')"
+          if [[ ! "$expected_size" =~ ^[0-9]+$ || "$downloaded_size" != "$expected_size" ]]; then
+            rm -f "$verify_tmp_file"
+            echo "警告（发布前草稿核验）：按资产 ID (${asset_db_id}) 下载复核草稿资产 ${asset_name} 字节大小 (${downloaded_size:-missing}) 与上传产物大小 (${expected_size:-missing}) 不一致！" >&2
+            return 1
+          fi
           local downloaded_sha=""
           downloaded_sha="$(compute_sha256_hex "$verify_tmp_file")"
           rm -f "$verify_tmp_file"
@@ -5590,7 +5648,7 @@ case "$CMD" in
             echo "警告（发布前草稿核验）：按资产 ID (${asset_db_id}) 下载复核草稿资产 ${asset_name} SHA-256 (${downloaded_sha}) 与上传产物 SHA-256 (${expected_sha}) 不一致！" >&2
             return 1
           fi
-          echo "==> 发布前草稿核验：按资产 ID (${asset_db_id}) 下载复核草稿资产 ${asset_name} SHA-256 一致 (${downloaded_sha})。" >&2
+          echo "==> 发布前草稿核验：按资产 ID (${asset_db_id}) 下载复核草稿资产 ${asset_name} 字节大小 (${downloaded_size}) 与 SHA-256 一致 (${downloaded_sha})。" >&2
           return 0
         }
 
@@ -5606,12 +5664,12 @@ case "$CMD" in
           local apk_dl_done="false"
           local sha_dl_done="false"
           if [[ "$draft_apk_st" == "NEED_DOWNLOAD" ]]; then
-            download_and_verify_draft_asset_by_id "$OUT_APK_NAME" "$CREATED_APK_ASSET_DB_ID" "$EXPECTED_NEW_APK_SHA256" || return 1
+            download_and_verify_draft_asset_by_id "$OUT_APK_NAME" "$CREATED_APK_ASSET_DB_ID" "$EXPECTED_NEW_APK_SIZE" "$EXPECTED_NEW_APK_SHA256" || return 1
             apk_dl_done="true"
             DRAFT_APK_VERIFIED_BY_DOWNLOAD="true"
           fi
           if [[ "$draft_sha_st" == "NEED_DOWNLOAD" ]]; then
-            download_and_verify_draft_asset_by_id "$OUT_SHA_NAME" "$CREATED_SHA_ASSET_DB_ID" "$EXPECTED_NEW_SHA_SHA256" || return 1
+            download_and_verify_draft_asset_by_id "$OUT_SHA_NAME" "$CREATED_SHA_ASSET_DB_ID" "$EXPECTED_NEW_SHA_SIZE" "$EXPECTED_NEW_SHA_SHA256" || return 1
             sha_dl_done="true"
             DRAFT_SHA_VERIFIED_BY_DOWNLOAD="true"
           fi
@@ -5732,9 +5790,10 @@ case "$CMD" in
         download_and_verify_draft_final_asset_by_id() {
           local asset_name="$1"
           local asset_db_id="$2"
-          local expected_sha="$3"
+          local expected_size="$3"
+          local expected_sha="$4"
 
-          echo "==> 草稿终态原子核查：GraphQL 未提供资产 ${asset_name} (assetId=${asset_db_id}) 的有效 sha256 digest，正在按资产 ID 下载复核内容哈希..." >&2
+          echo "==> 草稿终态原子核查：远端元数据未提供资产 ${asset_name} (assetId=${asset_db_id}) 的有效 sha256 digest，正在按资产 ID 下载复核字节大小与内容哈希..." >&2
           local verify_tmp_file=""
           local verify_err_log="${RELEASE_STAGE_DIR}/verify_draft_final_asset_${asset_db_id}.err"
           verify_tmp_file="$(mktemp "${RELEASE_STAGE_DIR}/verify-draft-final-asset-${asset_db_id}.XXXXXX")"
@@ -5755,6 +5814,13 @@ case "$CMD" in
             echo "警告（草稿终态原子核查）：按资产 ID (${asset_db_id}) 下载复核草稿资产 ${asset_name} 为空！" >&2
             return 1
           fi
+          local downloaded_size=""
+          downloaded_size="$(wc -c < "$verify_tmp_file" | tr -d '[:space:]')"
+          if [[ ! "$expected_size" =~ ^[0-9]+$ || "$downloaded_size" != "$expected_size" ]]; then
+            rm -f "$verify_tmp_file"
+            echo "警告（草稿终态原子核查）：按资产 ID (${asset_db_id}) 下载复核草稿资产 ${asset_name} 字节大小 (${downloaded_size:-missing}) 与上传产物大小 (${expected_size:-missing}) 不一致！" >&2
+            return 1
+          fi
           local downloaded_sha=""
           downloaded_sha="$(compute_sha256_hex "$verify_tmp_file")"
           rm -f "$verify_tmp_file"
@@ -5762,7 +5828,7 @@ case "$CMD" in
             echo "警告（草稿终态原子核查）：按资产 ID (${asset_db_id}) 下载复核草稿资产 ${asset_name} SHA-256 (${downloaded_sha}) 与上传产物 SHA-256 (${expected_sha}) 不一致！" >&2
             return 1
           fi
-          echo "==> 草稿终态原子核查：按资产 ID (${asset_db_id}) 下载复核草稿资产 ${asset_name} SHA-256 一致 (${downloaded_sha})。" >&2
+          echo "==> 草稿终态原子核查：按资产 ID (${asset_db_id}) 下载复核草稿资产 ${asset_name} 字节大小 (${downloaded_size}) 与 SHA-256 一致 (${downloaded_sha})。" >&2
           return 0
         }
 
@@ -5794,17 +5860,63 @@ case "$CMD" in
               "$OUT_APK_NAME" \
               "$v_apk_db_id" \
               "$v_apk_node_id" \
+              "$EXPECTED_NEW_APK_SIZE" \
               "$EXPECTED_NEW_APK_SHA256" \
               "$fb_apk_dl_ok" \
               "$OUT_SHA_NAME" \
               "$v_sha_db_id" \
               "$v_sha_node_id" \
+              "$EXPECTED_NEW_SHA_SIZE" \
               "$EXPECTED_NEW_SHA_SHA256" \
               "$fb_sha_dl_ok")"; then
             return 1
           fi
           local fb_apk_st="" fb_sha_st=""
           IFS=$'\t' read -r fb_apk_st fb_sha_st <<<"$fb_parsed"
+          if [[ "$fb_apk_st" == "NEED_DOWNLOAD" || "$fb_sha_st" == "NEED_DOWNLOAD" ]]; then
+            if [[ "$fb_apk_st" == "NEED_DOWNLOAD" ]]; then
+              download_and_verify_draft_final_asset_by_id "$OUT_APK_NAME" "$v_apk_db_id" "$EXPECTED_NEW_APK_SIZE" "$EXPECTED_NEW_APK_SHA256" || return 1
+              fb_apk_dl_ok="true"
+              DRAFT_APK_VERIFIED_BY_DOWNLOAD="true"
+            fi
+            if [[ "$fb_sha_st" == "NEED_DOWNLOAD" ]]; then
+              download_and_verify_draft_final_asset_by_id "$OUT_SHA_NAME" "$v_sha_db_id" "$EXPECTED_NEW_SHA_SIZE" "$EXPECTED_NEW_SHA_SHA256" || return 1
+              fb_sha_dl_ok="true"
+              DRAFT_SHA_VERIFIED_BY_DOWNLOAD="true"
+            fi
+            : > "$fallback_err_log"
+            if ! fallback_resp="$(run_gh api --hostname "$v_host" \
+                -H "Accept: application/vnd.github+json" \
+                "repos/${v_owner_repo}/releases/${v_rel_db_id}" 2>"$fallback_err_log")"; then
+              local fb_recheck_err=""
+              fb_recheck_err="$(cat "$fallback_err_log" 2>/dev/null || true)"
+              rm -f "$fallback_err_log"
+              echo "警告（草稿终态回退复核）：按 ID 下载复核后重查草稿 Release (${v_rel_db_id}) 失败：${fb_recheck_err} ${fallback_resp}" >&2
+              return 1
+            fi
+            rm -f "$fallback_err_log"
+            if ! fb_parsed="$(verify_draft_release_rest_json \
+                "$fallback_resp" \
+                "草稿终态回退复核" \
+                "$TAG_NAME" \
+                "$v_rel_db_id" \
+                "$v_rel_node_id" \
+                "$OUT_APK_NAME" \
+                "$v_apk_db_id" \
+                "$v_apk_node_id" \
+                "$EXPECTED_NEW_APK_SIZE" \
+                "$EXPECTED_NEW_APK_SHA256" \
+                "$fb_apk_dl_ok" \
+                "$OUT_SHA_NAME" \
+                "$v_sha_db_id" \
+                "$v_sha_node_id" \
+                "$EXPECTED_NEW_SHA_SIZE" \
+                "$EXPECTED_NEW_SHA_SHA256" \
+                "$fb_sha_dl_ok")"; then
+              return 1
+            fi
+            IFS=$'\t' read -r fb_apk_st fb_sha_st <<<"$fb_parsed"
+          fi
           if [[ "$fb_apk_st" != "VERIFIED" || "$fb_sha_st" != "VERIFIED" ]]; then
             echo "警告（草稿终态回退复核）：REST 回退复核未能确认草稿双资产完整性（apk=${fb_apk_st:-missing}, sha=${fb_sha_st:-missing}）！" >&2
             return 1
@@ -5849,12 +5961,12 @@ case "$CMD" in
           local apk_dl_done="$DRAFT_APK_VERIFIED_BY_DOWNLOAD"
           local sha_dl_done="$DRAFT_SHA_VERIFIED_BY_DOWNLOAD"
           if [[ "$apk_st" == "NEED_DOWNLOAD" ]]; then
-            download_and_verify_draft_final_asset_by_id "$OUT_APK_NAME" "$v_apk_db_id" "$EXPECTED_NEW_APK_SHA256" || return 1
+            download_and_verify_draft_final_asset_by_id "$OUT_APK_NAME" "$v_apk_db_id" "$EXPECTED_NEW_APK_SIZE" "$EXPECTED_NEW_APK_SHA256" || return 1
             apk_dl_done="true"
             DRAFT_APK_VERIFIED_BY_DOWNLOAD="true"
           fi
           if [[ "$sha_st" == "NEED_DOWNLOAD" ]]; then
-            download_and_verify_draft_final_asset_by_id "$OUT_SHA_NAME" "$v_sha_db_id" "$EXPECTED_NEW_SHA_SHA256" || return 1
+            download_and_verify_draft_final_asset_by_id "$OUT_SHA_NAME" "$v_sha_db_id" "$EXPECTED_NEW_SHA_SIZE" "$EXPECTED_NEW_SHA_SHA256" || return 1
             sha_dl_done="true"
             DRAFT_SHA_VERIFIED_BY_DOWNLOAD="true"
           fi
