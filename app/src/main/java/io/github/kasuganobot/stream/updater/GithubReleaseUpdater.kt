@@ -2,6 +2,7 @@ package io.github.kasuganobot.stream.updater
 
 import android.content.Context
 import android.content.Intent
+import android.content.res.Resources
 import android.os.Build
 import android.os.ext.SdkExtensions
 import android.provider.Settings
@@ -694,6 +695,8 @@ class GithubReleaseUpdater internal constructor(
         private const val PROGRESS_INTERVAL_MS = 50L
         private const val MAX_RELEASE_JSON_BYTES = 2 * 1024 * 1024
         private const val MAX_MANIFEST_XML_BYTES = 4 * 1024 * 1024
+        private const val MAX_RESOURCES_ARSC_BYTES = 16 * 1024 * 1024
+        private const val MAX_RESOURCE_REF_DEPTH = 8
         // Matches AOSP FrameworkParsingPackageUtils.MAX_FILE_NAME_SIZE (223 ASCII chars/bytes)
         internal const val MAX_ANDROID_PACKAGE_NAME_LENGTH: Int = 223
 
@@ -702,14 +705,22 @@ class GithubReleaseUpdater internal constructor(
         // Matches AOSP Build.VERSION_CODES.CUR_DEVELOPMENT
         private const val CUR_DEVELOPMENT_SDK_INT = 10_000
 
-        // Android Binary XML (AXML) constants from AOSP ResourceTypes.h / android.R.attr
+        // Android Binary XML (AXML) & Resource Table (resources.arsc) constants from AOSP ResourceTypes.h / android.R.attr
         private const val RES_STRING_POOL_TYPE = 0x0001
+        private const val RES_TABLE_TYPE = 0x0002
         private const val RES_XML_TYPE = 0x0003
         private const val RES_XML_RESOURCE_MAP_TYPE = 0x0180
         private const val RES_XML_START_ELEMENT_TYPE = 0x0102
         private const val RES_XML_END_ELEMENT_TYPE = 0x0103
+        private const val RES_TABLE_PACKAGE_TYPE = 0x0200
+        private const val RES_TABLE_TYPE_TYPE = 0x0201
+        private const val RES_TABLE_ENTRY_FLAG_COMPLEX = 0x0001
+        private const val RES_TABLE_ENTRY_FLAG_COMPACT = 0x0008
+        private const val RES_TABLE_TYPE_FLAG_SPARSE = 0x01
+        private const val RES_TABLE_TYPE_FLAG_OFFSET16 = 0x02
         private const val STRING_POOL_UTF8_FLAG = 1 shl 8
         private const val AXML_TYPE_NULL = 0x00
+        private const val AXML_TYPE_REFERENCE = 0x01
         private const val AXML_TYPE_STRING = 0x03
         private const val AXML_TYPE_INT_DEC = 0x10
         private const val AXML_TYPE_INT_HEX = 0x11
@@ -1174,12 +1185,280 @@ class GithubReleaseUpdater internal constructor(
             return hasSep && !front
         }
 
+        private data class ResolvedArscEntry(
+            val valueType: Int,
+            val valueData: Int,
+            val otherNonZeroConfigBytes: Int,
+            val configSdkVersion: Int
+        )
+
+        private fun resolveSystemIntegerResource(resId: Int): Int? {
+            return runCatching {
+                Resources.getSystem()?.getInteger(resId)
+            }.getOrNull()
+        }
+
+        private fun isBetterArscCandidate(
+            candidate: ResolvedArscEntry,
+            currentBest: ResolvedArscEntry?,
+            deviceSdkInt: Int
+        ): Boolean {
+            if (currentBest == null) return true
+            val candIsDefaultOrSdkOnly = candidate.otherNonZeroConfigBytes == 0
+            val bestIsDefaultOrSdkOnly = currentBest.otherNonZeroConfigBytes == 0
+            if (candIsDefaultOrSdkOnly != bestIsDefaultOrSdkOnly) {
+                return candIsDefaultOrSdkOnly
+            }
+            if (!candIsDefaultOrSdkOnly &&
+                candidate.otherNonZeroConfigBytes != currentBest.otherNonZeroConfigBytes
+            ) {
+                return candidate.otherNonZeroConfigBytes < currentBest.otherNonZeroConfigBytes
+            }
+            return if (deviceSdkInt > 0) {
+                candidate.configSdkVersion > currentBest.configSdkVersion
+            } else {
+                // Without a target device API level, prefer the default config (sdkVersion == 0),
+                // otherwise prefer the lowest sdkVersion qualifier.
+                when {
+                    candidate.configSdkVersion == 0 && currentBest.configSdkVersion != 0 -> true
+                    candidate.configSdkVersion != 0 && currentBest.configSdkVersion == 0 -> false
+                    else -> candidate.configSdkVersion < currentBest.configSdkVersion
+                }
+            }
+        }
+
+        /**
+         * Resolves an Android integer resource ID (e.g. `0x7f...` `@integer/...`) from an APK's
+         * binary `resources.arsc` table following AOSP `ResourceTypes.h` and `AttributeResolution.cpp`.
+         *
+         * Supports standard 32-bit entry offset tables, `FLAG_OFFSET16` (`0x02`), `FLAG_SPARSE`
+         * (`0x01`), standard `ResTable_entry` + `Res_value`, and compact 8-byte `FLAG_COMPACT`
+         * (`0x0008`) entries. Follows chained `@integer` aliases up to [MAX_RESOURCE_REF_DEPTH]
+         * with cycle detection, prioritizes default / SDK-compatible `ResTable_config` entries,
+         * and returns `null` for missing IDs, cycles, complex bags, or non-integer types.
+         */
+        internal fun resolveApkIntegerResource(
+            arscBytes: ByteArray,
+            resId: Int,
+            deviceSdkInt: Int = 0
+        ): Int? {
+            if (resId == 0) return null
+            if (arscBytes.size < 12 || arscBytes.size > MAX_RESOURCES_ARSC_BYTES) {
+                return if (((resId ushr 24) and 0xFF) == 0x01) {
+                    resolveSystemIntegerResource(resId)
+                } else {
+                    null
+                }
+            }
+            val tableType = readU16Le(arscBytes, 0)
+            val tableHeaderSize = readU16Le(arscBytes, 2)
+            val tableSizeLong = readU32Le(arscBytes, 4)
+            if (tableType != RES_TABLE_TYPE ||
+                tableHeaderSize < 12 ||
+                tableSizeLong < tableHeaderSize.toLong() ||
+                tableSizeLong > arscBytes.size.toLong()
+            ) {
+                return null
+            }
+            val tableEnd = tableSizeLong.toInt()
+
+            var currentResId = resId
+            val visited = HashSet<Int>(MAX_RESOURCE_REF_DEPTH)
+            for (depth in 0 until MAX_RESOURCE_REF_DEPTH) {
+                if (currentResId == 0 || !visited.add(currentResId)) return null
+                val targetPkgId = (currentResId ushr 24) and 0xFF
+                val targetTypeId = (currentResId ushr 16) and 0xFF
+                val targetEntryIndex = currentResId and 0xFFFF
+                if (targetPkgId == 0 || targetTypeId == 0) return null
+
+                var bestCandidate: ResolvedArscEntry? = null
+                var offset = tableHeaderSize
+                while (offset + 8 <= tableEnd) {
+                    val chunkType = readU16Le(arscBytes, offset)
+                    val chunkHeaderSize = readU16Le(arscBytes, offset + 2)
+                    val chunkSizeLong = readU32Le(arscBytes, offset + 4)
+                    if (chunkHeaderSize < 8 ||
+                        chunkSizeLong < chunkHeaderSize.toLong() ||
+                        offset.toLong() + chunkSizeLong > tableEnd.toLong()
+                    ) {
+                        return null
+                    }
+                    val chunkEnd = offset + chunkSizeLong.toInt()
+
+                    if (chunkType == RES_TABLE_PACKAGE_TYPE && chunkHeaderSize >= 12) {
+                        val pkgId = readU32Le(arscBytes, offset + 8)
+                        if (pkgId == targetPkgId.toLong()) {
+                            var subOffset = offset + chunkHeaderSize
+                            while (subOffset + 8 <= chunkEnd) {
+                                val subType = readU16Le(arscBytes, subOffset)
+                                val subHeaderSize = readU16Le(arscBytes, subOffset + 2)
+                                val subSizeLong = readU32Le(arscBytes, subOffset + 4)
+                                if (subHeaderSize < 8 ||
+                                    subSizeLong < subHeaderSize.toLong() ||
+                                    subOffset.toLong() + subSizeLong > chunkEnd.toLong()
+                                ) {
+                                    return null
+                                }
+                                val subEnd = subOffset + subSizeLong.toInt()
+
+                                if (subType == RES_TABLE_TYPE_TYPE && subHeaderSize >= 24) {
+                                    val typeId = arscBytes[subOffset + 8].toInt() and 0xFF
+                                    if (typeId == targetTypeId) {
+                                        val typeFlags = arscBytes[subOffset + 9].toInt() and 0xFF
+                                        val entryCountLong = readU32Le(arscBytes, subOffset + 12)
+                                        val entriesStartLong = readU32Le(arscBytes, subOffset + 16)
+                                        val configSizeLong = readU32Le(arscBytes, subOffset + 20)
+                                        if (entriesStartLong >= subHeaderSize.toLong() &&
+                                            entriesStartLong <= subSizeLong &&
+                                            configSizeLong >= 4L &&
+                                            20L + configSizeLong <= subHeaderSize.toLong()
+                                        ) {
+                                            val configStart = subOffset + 20
+                                            val configLen = configSizeLong.toInt()
+                                            val configSdkVersion = if (configLen >= 26) {
+                                                readU16Le(arscBytes, configStart + 24)
+                                            } else {
+                                                0
+                                            }
+                                            val sdkCompatible = configSdkVersion == 0 ||
+                                                deviceSdkInt <= 0 ||
+                                                configSdkVersion <= deviceSdkInt
+                                            if (sdkCompatible) {
+                                                val offsetsBase = subOffset + subHeaderSize
+                                                val entriesBaseLong = subOffset.toLong() + entriesStartLong
+                                                val offsetsBytesAvailable = entriesBaseLong - offsetsBase.toLong()
+
+                                                var actualOffsetLong: Long? = null
+                                                if ((typeFlags and RES_TABLE_TYPE_FLAG_SPARSE) != 0) {
+                                                    if (entryCountLong * 4L <= offsetsBytesAvailable) {
+                                                        val sparseCount = entryCountLong.toInt()
+                                                        for (i in 0 until sparseCount) {
+                                                            val recPos = offsetsBase + i * 4
+                                                            val sparseIdx = readU16Le(arscBytes, recPos)
+                                                            if (sparseIdx == targetEntryIndex) {
+                                                                val off16 = readU16Le(arscBytes, recPos + 2)
+                                                                if (off16 != 0xFFFF) {
+                                                                    actualOffsetLong = off16.toLong() * 4L
+                                                                }
+                                                                break
+                                                            }
+                                                        }
+                                                    }
+                                                } else if ((typeFlags and RES_TABLE_TYPE_FLAG_OFFSET16) != 0) {
+                                                    if (targetEntryIndex.toLong() < entryCountLong) {
+                                                        val offPosLong = offsetsBase.toLong() + targetEntryIndex.toLong() * 2L
+                                                        if (offPosLong + 2L <= entriesBaseLong) {
+                                                            val off16 = readU16Le(arscBytes, offPosLong.toInt())
+                                                            if (off16 != 0xFFFF) {
+                                                                actualOffsetLong = off16.toLong() * 4L
+                                                            }
+                                                        }
+                                                    }
+                                                } else {
+                                                    if (targetEntryIndex.toLong() < entryCountLong) {
+                                                        val offPosLong = offsetsBase.toLong() + targetEntryIndex.toLong() * 4L
+                                                        if (offPosLong + 4L <= entriesBaseLong) {
+                                                            val off32 = readU32Le(arscBytes, offPosLong.toInt())
+                                                            if (off32 != 0xFFFF_FFFFL) {
+                                                                actualOffsetLong = off32
+                                                            }
+                                                        }
+                                                    }
+                                                }
+
+                                                if (actualOffsetLong != null) {
+                                                    val entryPosLong = entriesBaseLong + actualOffsetLong
+                                                    if (entryPosLong >= entriesBaseLong &&
+                                                        entryPosLong + 8L <= subEnd.toLong()
+                                                    ) {
+                                                        val entryPos = entryPosLong.toInt()
+                                                        val word0 = readU16Le(arscBytes, entryPos)
+                                                        val entryFlags = readU16Le(arscBytes, entryPos + 2)
+                                                        var decodedType = -1
+                                                        var decodedData = 0
+                                                        var validLayout = true
+                                                        if ((entryFlags and RES_TABLE_ENTRY_FLAG_COMPACT) != 0) {
+                                                            if ((entryFlags and RES_TABLE_ENTRY_FLAG_COMPLEX) == 0) {
+                                                                decodedType = (entryFlags ushr 8) and 0xFF
+                                                                decodedData = readI32Le(arscBytes, entryPos + 4)
+                                                            }
+                                                        } else if ((entryFlags and RES_TABLE_ENTRY_FLAG_COMPLEX) == 0) {
+                                                            val entrySize = word0
+                                                            val valPosLong = entryPosLong + entrySize.toLong()
+                                                            if (entrySize >= 8 && valPosLong + 8L <= subEnd.toLong()) {
+                                                                val valPos = valPosLong.toInt()
+                                                                val valSize = readU16Le(arscBytes, valPos)
+                                                                if (valSize >= 8 &&
+                                                                    valPosLong + valSize.toLong() <= subEnd.toLong()
+                                                                ) {
+                                                                    decodedType = arscBytes[valPos + 3].toInt() and 0xFF
+                                                                    decodedData = readI32Le(arscBytes, valPos + 4)
+                                                                } else {
+                                                                    validLayout = false
+                                                                }
+                                                            } else {
+                                                                validLayout = false
+                                                            }
+                                                        }
+                                                        if (validLayout) {
+                                                            var otherNonZero = 0
+                                                            for (b in 4 until configLen) {
+                                                                if (b == 24 || b == 25) continue
+                                                                if (arscBytes[configStart + b].toInt() != 0) {
+                                                                    otherNonZero++
+                                                                }
+                                                            }
+                                                            val candidate = ResolvedArscEntry(
+                                                                valueType = decodedType,
+                                                                valueData = decodedData,
+                                                                otherNonZeroConfigBytes = otherNonZero,
+                                                                configSdkVersion = configSdkVersion
+                                                            )
+                                                            if (isBetterArscCandidate(candidate, bestCandidate, deviceSdkInt)) {
+                                                                bestCandidate = candidate
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                subOffset = subEnd
+                            }
+                        }
+                    }
+                    offset = chunkEnd
+                }
+
+                val winner = bestCandidate
+                if (winner == null) {
+                    return if (targetPkgId == 0x01) {
+                        resolveSystemIntegerResource(currentResId)
+                    } else {
+                        null
+                    }
+                }
+                when (winner.valueType) {
+                    AXML_TYPE_INT_DEC, AXML_TYPE_INT_HEX -> return winner.valueData
+                    AXML_TYPE_REFERENCE -> {
+                        currentResId = winner.valueData
+                    }
+                    else -> return null
+                }
+            }
+            return null
+        }
+
         /**
          * Parses Android Binary XML (`AXML`) `AndroidManifest.xml` to verify that the APK is a valid
          * standalone package (not a configuration/ABI/feature split APK or split-requiring base APK)
          * and extracts whether `<application android:debuggable="true">` is enabled.
          */
-        internal fun inspectBinaryAndroidManifest(data: ByteArray): BinaryManifestInspection {
+        internal fun inspectBinaryAndroidManifest(
+            data: ByteArray,
+            resolveIntResource: ((Int) -> Int?)? = null
+        ): BinaryManifestInspection {
             val invalidManifestErr =
                 "下载文件校验失败：AndroidManifest.xml 不是有效的 Android 二进制清单（AXML），无法安装"
             if (data.size < 8) return BinaryManifestInspection(error = invalidManifestErr)
@@ -1676,6 +1955,15 @@ class GithubReleaseUpdater internal constructor(
                                         (attrResId == ATTR_RES_ID_EXTENSION_SDK_VERSION || attrName == "sdkVersion") -> {
                                         val parsedSdk: Int? = when {
                                             valueType == AXML_TYPE_INT_DEC || valueType == AXML_TYPE_INT_HEX -> valueData
+                                            valueType == AXML_TYPE_REFERENCE -> {
+                                                val resolved = resolveIntResource?.invoke(valueData)
+                                                if (resolved == null) {
+                                                    recordExtElemError(
+                                                        "下载文件校验失败：AndroidManifest.xml 的 <extension-sdk> sdkVersion 资源引用无法解析（resId=0x${valueData.toUInt().toString(16)}），无法安装"
+                                                    )
+                                                }
+                                                resolved
+                                            }
                                             valueType == AXML_TYPE_STRING ||
                                                 (valueType == AXML_TYPE_NULL && rawValueIdx >= 0) -> {
                                                 val rawStr = extractAttrString(
@@ -1718,6 +2006,15 @@ class GithubReleaseUpdater internal constructor(
                                         (attrResId == ATTR_RES_ID_MIN_EXTENSION_VERSION || attrName == "minExtensionVersion") -> {
                                         val parsedMinExt: Int? = when {
                                             valueType == AXML_TYPE_INT_DEC || valueType == AXML_TYPE_INT_HEX -> valueData
+                                            valueType == AXML_TYPE_REFERENCE -> {
+                                                val resolved = resolveIntResource?.invoke(valueData)
+                                                if (resolved == null) {
+                                                    recordExtElemError(
+                                                        "下载文件校验失败：AndroidManifest.xml 的 <extension-sdk> minExtensionVersion 资源引用无法解析（resId=0x${valueData.toUInt().toString(16)}），无法安装"
+                                                    )
+                                                }
+                                                resolved
+                                            }
                                             valueType == AXML_TYPE_STRING ||
                                                 (valueType == AXML_TYPE_NULL && rawValueIdx >= 0) -> {
                                                 val rawStr = extractAttrString(
@@ -1927,7 +2224,37 @@ class GithubReleaseUpdater internal constructor(
                         readEntryBytesLimited(input, MAX_MANIFEST_XML_BYTES)
                     } ?: return "下载文件校验失败：AndroidManifest.xml 体积异常，无法校验"
 
-                    val manifestInspection = inspectBinaryAndroidManifest(manifestBytes)
+                    var arscLoaded = false
+                    var cachedArscBytes: ByteArray? = null
+                    val resolveIntResource: ((Int) -> Int?)? =
+                        if (deviceSdkInt >= Build.VERSION_CODES.R) {
+                            { resId ->
+                                if (!arscLoaded) {
+                                    arscLoaded = true
+                                    val arscEntry = zip.getEntry("resources.arsc")
+                                    if (arscEntry != null && !arscEntry.isDirectory) {
+                                        cachedArscBytes = zip.getInputStream(arscEntry).use { input ->
+                                            readEntryBytesLimited(input, MAX_RESOURCES_ARSC_BYTES)
+                                        }
+                                    }
+                                }
+                                val bytes = cachedArscBytes
+                                if (bytes != null) {
+                                    resolveApkIntegerResource(bytes, resId, deviceSdkInt)
+                                } else if (((resId ushr 24) and 0xFF) == 0x01) {
+                                    resolveSystemIntegerResource(resId)
+                                } else {
+                                    null
+                                }
+                            }
+                        } else {
+                            null
+                        }
+
+                    val manifestInspection = inspectBinaryAndroidManifest(
+                        data = manifestBytes,
+                        resolveIntResource = resolveIntResource
+                    )
                     if (manifestInspection.error != null) {
                         return manifestInspection.error
                     }

@@ -5013,10 +5013,21 @@ class LocalCiScriptTest {
               exit 91
             fi
 
-            # 3. verify_draft_release_rest_json via jq
-            draft_json='{"id":100,"node_id":"REL_100","draft":true,"tag_name":"v1.0.0","assets":[{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","digest":"sha256:$apkSha"},{"id":502,"node_id":"RA_502","name":"PureStream-v1.0.0-universal-release.apk.sha256","digest":"sha256:$shaSha"}]}'
-            draft_out="${'$'}(verify_draft_release_rest_json "${'$'}draft_json" "jq草稿测试" "v1.0.0" "100" "REL_100" "PureStream-v1.0.0-universal-release.apk" "501" "RA_501" "$apkSha" "false" "PureStream-v1.0.0-universal-release.apk.sha256" "502" "RA_502" "$shaSha" "false")"
+            # 3. verify_draft_release_rest_json via jq (with mandatory integer size check before digest / already_dl_ok)
+            draft_json='{"id":100,"node_id":"REL_100","draft":true,"tag_name":"v1.0.0","assets":[{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":1234,"digest":"sha256:$apkSha"},{"id":502,"node_id":"RA_502","name":"PureStream-v1.0.0-universal-release.apk.sha256","size":96,"digest":"sha256:$shaSha"}]}'
+            draft_out="${'$'}(verify_draft_release_rest_json "${'$'}draft_json" "jq草稿测试" "v1.0.0" "100" "REL_100" "PureStream-v1.0.0-universal-release.apk" "501" "RA_501" "1234" "$apkSha" "false" "PureStream-v1.0.0-universal-release.apk.sha256" "502" "RA_502" "96" "$shaSha" "false")"
             [[ "${'$'}draft_out" == ${'$'}'VERIFIED\tVERIFIED' ]]
+            # 3b. verify_draft_release_rest_json via jq: MUST reject conflicting, missing, boolean, string, or float size even when already_dl_ok=true!
+            for bad_size_asset in \
+              '{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":9999}' \
+              '{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk"}' \
+              '{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":true}' \
+              '{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":"1234"}' \
+              '{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":1234.5}'; do
+              bad_draft_json='{"id":100,"node_id":"REL_100","draft":true,"tag_name":"v1.0.0","assets":['"${'$'}bad_size_asset"',{"id":502,"node_id":"RA_502","name":"PureStream-v1.0.0-universal-release.apk.sha256","size":96,"digest":"sha256:$shaSha"}]}'
+              bad_sz_err="${'$'}(verify_draft_release_rest_json "${'$'}bad_draft_json" "jq大小校验测试" "v1.0.0" "100" "REL_100" "PureStream-v1.0.0-universal-release.apk" "501" "RA_501" "1234" "$apkSha" "true" "PureStream-v1.0.0-universal-release.apk.sha256" "502" "RA_502" "96" "$shaSha" "true" 2>&1 || true)"
+              grep -Fq "字节大小不匹配" <<<"${'$'}bad_sz_err"
+            done
 
             # 4. parse_joint_graphql_verification via jq: happy path with 3-level nested Tag -> Tag -> Tag -> Commit + aliased apkAssets/shaAssets
             outerTagOid="1111111111111111111111111111111111111111"
@@ -9094,6 +9105,593 @@ class LocalCiScriptTest {
                 )
                 val ghCalls = env.ghLog.readText()
                 assertFalse("MUST NEVER send PATCH or DELETE (${neg.label}, $mode)", ghCalls.contains("api -X PATCH") || ghCalls.contains("api -X DELETE"))
+            }
+        }
+    }
+
+    @Test
+    fun `release pre-pagination truncated preview VERIFIED observation contradicted by pagination classifies strictly as UNKNOWN in both python3 and jq modes`() {
+        // Exact Codex Round 22 Finding #4 P2-5 Repro in BOTH python3 AND jq-only PATH:
+        // APK by-ID download returns computed SHA-256 mismatch (CONTENT_MISMATCH) ->
+        // recheck initial GET /releases/100 returns >=30 assets truncated preview where APK ALREADY
+        // has valid digest (`pre_apk_st=VERIFIED`) and SHA is missing (`pre_sha_st=MISSING`,
+        // `meta_verdict=NEED_ASSETS_LIST`) -> paginated `/assets` omits APK digest (`paged_apk_st=NEED_DOWNLOAD`,
+        // `paged_sha_st=VERIFIED`) -> post-pagination GET /releases/100 either:
+        //   - Subcase A (exact repro): returns truncated preview omitting APK (`post_apk_st=MISSING`,
+        //     `post_verdict=NEED_ASSETS_LIST`) -> MUST preserve `pre_apk_st=VERIFIED` contradiction
+        //     and classify strictly as `[UNKNOWN]` (`pre_pagination_state_changed`), ZERO retract command!
+        //   - Subcase B: returns non-truncated assets matching paged (`post_verdict=NEED_DOWNLOAD`,
+        //     `post_apk_st=NEED_DOWNLOAD`, `post_sha_st=VERIFIED`) -> MUST STILL detect `pre_apk_st=VERIFIED`
+        //     contradiction and classify strictly as `[UNKNOWN]` (`pre_pagination_state_changed`)!
+        //   - Subcase C (control): pre-pagination truncated preview observed `pre_apk_st=NEED_DOWNLOAD`
+        //     (consistent with `paged_apk_st=NEED_DOWNLOAD`), post-pagination omits APK (`MISSING`) ->
+        //     NO contradiction -> confirms `PUBLIC_INCOMPLETE` with manual retract command!
+        for (useJqOnly in listOf(false, true)) {
+            val mode = if (useJqOnly) "jq" else "py3"
+
+            // Subcase A (Exact Codex Round 22 repro — post-pagination truncated preview omits APK)
+            // and Subcase B (Post-pagination full list agrees with paged, contradicting pre_apk_st=VERIFIED)
+            for (postMode in listOf("truncated_missing_apk", "full_matching_paged")) {
+                val env = createIsolatedRepo()
+                val releaseStateFile = File(env.repoDir.parentFile, "r23_p2_5_${postMode}_${mode}_state.txt").apply { writeText("missing\n") }
+                val metaFile = File(env.repoDir.parentFile, "r23_p2_5_${postMode}_${mode}_meta.txt").apply { writeText("REL_100|100|true\n") }
+                val assetsStateFile = File(env.repoDir.parentFile, "r23_p2_5_${postMode}_${mode}_assets.txt")
+                val origAssetsBackup = File(env.repoDir.parentFile, "r23_p2_5_${postMode}_${mode}_assets_orig.txt")
+                val phaseFile = File(env.repoDir.parentFile, "r23_p2_5_${postMode}_${mode}_phase.txt")
+                val overrideDir = tempFolder.newFolder("r23_p2_5_${postMode}_bytes_${mode}_${System.nanoTime()}")
+
+                val onPatchHook = File(env.binDir, "r23_p2_5_${postMode}_on_patch_${mode}.sh").apply {
+                    writeText(
+                        """
+                        #!/usr/bin/env bash
+                        set -euo pipefail
+                        if [[ "${'$'}{3:-false}" == "false" ]]; then
+                          cp -f "${'$'}2" "${origAssetsBackup.absolutePath}"
+                          # Strip digest ONLY from APK (501) so attempt 1 triggers APK by-ID download
+                          awk -F'|' 'BEGIN{OFS="|"} ${'$'}2 == "501" {${'$'}5 = ""} {print}' "${origAssetsBackup.absolutePath}" > "${'$'}2.tmp"
+                          mv "${'$'}2.tmp" "${'$'}2"
+                        fi
+                        """.trimIndent()
+                    )
+                    setExecutable(true)
+                }
+
+                val beforeDownloadHook = File(env.binDir, "r23_p2_5_${postMode}_before_dl_${mode}.sh").apply {
+                    writeText(
+                        """
+                        #!/usr/bin/env bash
+                        set -euo pipefail
+                        if [[ "${'$'}1" == "501" ]] && grep -q 'api -X PATCH' "${env.ghLog.absolutePath}" 2>/dev/null; then
+                          # 1. Corrupt APK download so verify_live_asset_download_by_id returns CONTENT_MISMATCH
+                          printf 'CORRUPTED_APK_BYTES_FOR_PRE_PAGINATION_CONFLICT\n' > "${overrideDir.absolutePath}/501"
+                          # 2. Prepare recheck pre-pagination GET /releases/100 as >=30-item truncated preview:
+                          #    APK (501) WITH valid sha256 digest (pre_apk_st=VERIFIED!) + 29 dummy assets, SHA (502) omitted (pre_sha_st=MISSING)!
+                          apk_line="$(awk -F'|' '${'$'}2 == "501" {print}' "${origAssetsBackup.absolutePath}")"
+                          {
+                            printf '%s\n' "${'$'}apk_line"
+                            for i in $(seq -w 1 29); do
+                              printf 'dummy-preview-%s.bin|%d|10|2026-12-22T00:05:00Z|\n' "${'$'}i" "$((700 + 10#${'$'}i))"
+                            done
+                          } > "${'$'}2"
+                          printf 'pre_get_ready\n' > "${phaseFile.absolutePath}"
+                        fi
+                        """.trimIndent()
+                    )
+                    setExecutable(true)
+                }
+
+                val afterDraftGetHook = File(env.binDir, "r23_p2_5_${postMode}_after_get_${mode}.sh").apply {
+                    writeText(
+                        """
+                        #!/usr/bin/env bash
+                        set -euo pipefail
+                        if [[ -f "${phaseFile.absolutePath}" ]] && [[ "$(cat "${phaseFile.absolutePath}")" == "pre_get_ready" ]]; then
+                          # Pre-pagination GET just returned APK=VERIFIED + SHA=MISSING (len=30 -> NEED_ASSETS_LIST).
+                          # Now switch assets list for /assets pagination: APK (501) digest stripped (paged_apk_st=NEED_DOWNLOAD),
+                          # SHA (502) valid digest (paged_sha_st=VERIFIED), plus 29 dummy assets.
+                          apk_no_digest="$(awk -F'|' 'BEGIN{OFS="|"} ${'$'}2 == "501" {${'$'}5 = ""; print}' "${origAssetsBackup.absolutePath}")"
+                          sha_valid="$(awk -F'|' '${'$'}2 == "502" {print}' "${origAssetsBackup.absolutePath}")"
+                          {
+                            printf '%s\n' "${'$'}apk_no_digest"
+                            printf '%s\n' "${'$'}sha_valid"
+                            for i in $(seq -w 1 29); do
+                              printf 'dummy-preview-%s.bin|%d|10|2026-12-22T00:05:00Z|\n' "${'$'}i" "$((700 + 10#${'$'}i))"
+                            done
+                          } > "${'$'}2"
+                          printf 'paged_ready\n' > "${phaseFile.absolutePath}"
+                        fi
+                        """.trimIndent()
+                    )
+                    setExecutable(true)
+                }
+
+                val postHookBody = if (postMode == "truncated_missing_apk") {
+                    """
+                    # Post-pagination GET /releases/100 truncated preview omits APK (post_apk_st=MISSING, post_verdict=NEED_ASSETS_LIST)
+                    sha_valid="$(awk -F'|' '${'$'}2 == "502" {print}' "${origAssetsBackup.absolutePath}")"
+                    {
+                      printf '%s\n' "${'$'}sha_valid"
+                      for i in $(seq -w 1 29); do
+                        printf 'dummy-post-%s.bin|%d|10|2026-12-22T00:05:00Z|\n' "${'$'}i" "$((800 + 10#${'$'}i))"
+                      done
+                    } > "${'$'}2"
+                    """.trimIndent()
+                } else {
+                    """
+                    # Post-pagination GET /releases/100 returns non-truncated 2-asset list agreeing with paged
+                    # (post_verdict=NEED_DOWNLOAD, post_apk_st=NEED_DOWNLOAD, post_sha_st=VERIFIED),
+                    # contradicting pre_apk_st=VERIFIED!
+                    apk_no_digest="$(awk -F'|' 'BEGIN{OFS="|"} ${'$'}2 == "501" {${'$'}5 = ""; print}' "${origAssetsBackup.absolutePath}")"
+                    sha_valid="$(awk -F'|' '${'$'}2 == "502" {print}' "${origAssetsBackup.absolutePath}")"
+                    {
+                      printf '%s\n' "${'$'}apk_no_digest"
+                      printf '%s\n' "${'$'}sha_valid"
+                    } > "${'$'}2"
+                    """.trimIndent()
+                }
+
+                val afterAssetsListHook = File(env.binDir, "r23_p2_5_${postMode}_after_pages_${mode}.sh").apply {
+                    writeText(
+                        """
+                        #!/usr/bin/env bash
+                        set -euo pipefail
+                        $postHookBody
+                        """.trimIndent()
+                    )
+                    setExecutable(true)
+                }
+
+                val extraEnv = mutableMapOf(
+                    "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
+                    "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_ON_PATCH_SCRIPT" to onPatchHook.absolutePath,
+                    "STUB_GH_PUBLISH_PATCH_DROP_AFTER_APPLY_CODE" to "503",
+                    "STUB_GH_ASSET_BYTES_OVERRIDE_DIR" to overrideDir.absolutePath,
+                    "STUB_GH_BEFORE_DOWNLOAD_SCRIPT" to beforeDownloadHook.absolutePath,
+                    "STUB_GH_AFTER_DRAFT_GET_SCRIPT" to afterDraftGetHook.absolutePath,
+                    "STUB_GH_AFTER_ASSETS_LIST_SCRIPT" to afterAssetsListHook.absolutePath
+                )
+                if (useJqOnly) {
+                    extraEnv["PATH"] = createJqOnlyBinDir(env, "r23_p2_5_${postMode}").absolutePath
+                }
+
+                val res = runLocalCiRelease(
+                    env,
+                    ghReleaseState = "missing",
+                    "v1.0.0",
+                    "--skip-tests",
+                    "--allow-debug-sign",
+                    "--publish",
+                    "--confirm-exclusive-writer",
+                    extraEnv = extraEnv
+                )
+
+                assertNotEquals("Expected non-zero exit ($postMode, $mode)", 0, res.exitCode)
+                val ghCalls = env.ghLog.readText()
+                assertTrue(
+                    "Expected paginated /releases/100/assets call ($postMode, $mode):\n$ghCalls",
+                    ghCalls.contains("repos/test/stream/releases/100/assets?per_page=100&page=1")
+                )
+                val patchPayloads = File("${env.ghLog.absolutePath}.patch_payloads.jsonl").readLines().filter { it.isNotBlank() }
+                assertEquals("ZERO unguarded PATCH {\"draft\":true} allowed ($postMode, $mode)", listOf("{\"draft\":false}"), patchPayloads)
+                assertFalse("MUST NEVER send DELETE ($postMode, $mode)", ghCalls.contains("api -X DELETE"))
+                assertTrue(
+                    "CRITICAL P2-5 ($postMode, $mode): Pre-pagination VERIFIED observation contradicted by pagination MUST classify strictly as [UNKNOWN] with pre_pagination_state_changed:\n${res.output}",
+                    res.output.contains("[UNKNOWN]") &&
+                        res.output.contains("pre_pagination_state_changed") &&
+                        res.output.contains("apk=VERIFIED, sha=MISSING") &&
+                        res.output.contains("paged: apk=NEED_DOWNLOAD, sha=VERIFIED") &&
+                        res.output.contains("gh api --hostname github.com repos/test/stream/releases/100")
+                )
+                assertFalse(
+                    "CRITICAL P2-5 ($postMode, $mode): MUST NOT classify contradicted pre-pagination state as PUBLIC_INCOMPLETE:\n${res.output}",
+                    res.output.contains("PUBLIC_INCOMPLETE")
+                )
+                assertFalse(
+                    "CRITICAL P2-5 ($postMode, $mode): MUST NOT emit retract command (-F draft=true) or DELETE on UNKNOWN:\n${res.output}",
+                    res.output.contains("-F draft=true") || res.output.contains("-X DELETE")
+                )
+            }
+
+            // Subcase C (Control): Pre-pagination truncated preview observes APK=NEED_DOWNLOAD (matching paged),
+            // SHA=MISSING -> pagination observes APK=NEED_DOWNLOAD, SHA=VERIFIED -> post-pagination truncated
+            // preview omits APK (MISSING) -> NO contradiction -> confirms PUBLIC_INCOMPLETE!
+            run {
+                val env = createIsolatedRepo()
+                val releaseStateFile = File(env.repoDir.parentFile, "r23_p2_5_ctrl_${mode}_state.txt").apply { writeText("missing\n") }
+                val metaFile = File(env.repoDir.parentFile, "r23_p2_5_ctrl_${mode}_meta.txt").apply { writeText("REL_100|100|true\n") }
+                val assetsStateFile = File(env.repoDir.parentFile, "r23_p2_5_ctrl_${mode}_assets.txt")
+                val origAssetsBackup = File(env.repoDir.parentFile, "r23_p2_5_ctrl_${mode}_assets_orig.txt")
+                val phaseFile = File(env.repoDir.parentFile, "r23_p2_5_ctrl_${mode}_phase.txt")
+                val overrideDir = tempFolder.newFolder("r23_p2_5_ctrl_bytes_${mode}_${System.nanoTime()}")
+
+                val onPatchHook = File(env.binDir, "r23_p2_5_ctrl_on_patch_${mode}.sh").apply {
+                    writeText(
+                        """
+                        #!/usr/bin/env bash
+                        set -euo pipefail
+                        if [[ "${'$'}{3:-false}" == "false" ]]; then
+                          cp -f "${'$'}2" "${origAssetsBackup.absolutePath}"
+                          awk -F'|' 'BEGIN{OFS="|"} ${'$'}2 == "501" {${'$'}5 = ""} {print}' "${origAssetsBackup.absolutePath}" > "${'$'}2.tmp"
+                          mv "${'$'}2.tmp" "${'$'}2"
+                        fi
+                        """.trimIndent()
+                    )
+                    setExecutable(true)
+                }
+
+                val beforeDownloadHook = File(env.binDir, "r23_p2_5_ctrl_before_dl_${mode}.sh").apply {
+                    writeText(
+                        """
+                        #!/usr/bin/env bash
+                        set -euo pipefail
+                        if [[ "${'$'}1" == "501" ]] && grep -q 'api -X PATCH' "${env.ghLog.absolutePath}" 2>/dev/null; then
+                          printf 'CORRUPTED_APK_BYTES_CONSISTENT_PRE_PAGINATION\n' > "${overrideDir.absolutePath}/501"
+                          apk_no_digest="$(awk -F'|' 'BEGIN{OFS="|"} ${'$'}2 == "501" {${'$'}5 = ""; print}' "${origAssetsBackup.absolutePath}")"
+                          {
+                            printf '%s\n' "${'$'}apk_no_digest"
+                            for i in $(seq -w 1 29); do
+                              printf 'dummy-preview-%s.bin|%d|10|2026-12-22T00:05:00Z|\n' "${'$'}i" "$((700 + 10#${'$'}i))"
+                            done
+                          } > "${'$'}2"
+                          printf 'pre_get_ready\n' > "${phaseFile.absolutePath}"
+                        fi
+                        """.trimIndent()
+                    )
+                    setExecutable(true)
+                }
+
+                val afterDraftGetHook = File(env.binDir, "r23_p2_5_ctrl_after_get_${mode}.sh").apply {
+                    writeText(
+                        """
+                        #!/usr/bin/env bash
+                        set -euo pipefail
+                        if [[ -f "${phaseFile.absolutePath}" ]] && [[ "$(cat "${phaseFile.absolutePath}")" == "pre_get_ready" ]]; then
+                          apk_no_digest="$(awk -F'|' 'BEGIN{OFS="|"} ${'$'}2 == "501" {${'$'}5 = ""; print}' "${origAssetsBackup.absolutePath}")"
+                          sha_valid="$(awk -F'|' '${'$'}2 == "502" {print}' "${origAssetsBackup.absolutePath}")"
+                          {
+                            printf '%s\n' "${'$'}apk_no_digest"
+                            printf '%s\n' "${'$'}sha_valid"
+                            for i in $(seq -w 1 29); do
+                              printf 'dummy-preview-%s.bin|%d|10|2026-12-22T00:05:00Z|\n' "${'$'}i" "$((700 + 10#${'$'}i))"
+                            done
+                          } > "${'$'}2"
+                          printf 'paged_ready\n' > "${phaseFile.absolutePath}"
+                        fi
+                        """.trimIndent()
+                    )
+                    setExecutable(true)
+                }
+
+                val afterAssetsListHook = File(env.binDir, "r23_p2_5_ctrl_after_pages_${mode}.sh").apply {
+                    writeText(
+                        """
+                        #!/usr/bin/env bash
+                        set -euo pipefail
+                        sha_valid="$(awk -F'|' '${'$'}2 == "502" {print}' "${origAssetsBackup.absolutePath}")"
+                        {
+                          printf '%s\n' "${'$'}sha_valid"
+                          for i in $(seq -w 1 29); do
+                            printf 'dummy-post-%s.bin|%d|10|2026-12-22T00:05:00Z|\n' "${'$'}i" "$((800 + 10#${'$'}i))"
+                          done
+                        } > "${'$'}2"
+                        """.trimIndent()
+                    )
+                    setExecutable(true)
+                }
+
+                val extraEnv = mutableMapOf(
+                    "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
+                    "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_ON_PATCH_SCRIPT" to onPatchHook.absolutePath,
+                    "STUB_GH_PUBLISH_PATCH_DROP_AFTER_APPLY_CODE" to "503",
+                    "STUB_GH_ASSET_BYTES_OVERRIDE_DIR" to overrideDir.absolutePath,
+                    "STUB_GH_BEFORE_DOWNLOAD_SCRIPT" to beforeDownloadHook.absolutePath,
+                    "STUB_GH_AFTER_DRAFT_GET_SCRIPT" to afterDraftGetHook.absolutePath,
+                    "STUB_GH_AFTER_ASSETS_LIST_SCRIPT" to afterAssetsListHook.absolutePath
+                )
+                if (useJqOnly) {
+                    extraEnv["PATH"] = createJqOnlyBinDir(env, "r23_p2_5_ctrl").absolutePath
+                }
+
+                val res = runLocalCiRelease(
+                    env,
+                    ghReleaseState = "missing",
+                    "v1.0.0",
+                    "--skip-tests",
+                    "--allow-debug-sign",
+                    "--publish",
+                    "--confirm-exclusive-writer",
+                    extraEnv = extraEnv
+                )
+
+                assertNotEquals("Expected non-zero exit (control, $mode)", 0, res.exitCode)
+                assertTrue(
+                    "Control P2-5 ($mode): Consistent pre-pagination NEED_DOWNLOAD observation MUST confirm PUBLIC_INCOMPLETE:\n${res.output}",
+                    res.output.contains("PUBLIC_INCOMPLETE") && res.output.contains("-F draft=true")
+                )
+                assertFalse("Control P2-5 ($mode): MUST NOT fail with pre_pagination_state_changed:\n${res.output}", res.output.contains("pre_pagination_state_changed"))
+            }
+        }
+    }
+
+    @Test
+    fun `release draft REST fallback validates exact expected asset size even after prior downloads in both python3 and jq modes`() {
+        // Exact Codex Round 22 Finding #4 P2-6 Repro in BOTH python3 AND jq-only PATH:
+        // 1st final draft GraphQL returns visible draft node with correct sizes, omitted digests ->
+        // both bound-ID downloads (501 & 502) pass ->
+        // 2nd final draft GraphQL hides draft node (`DRAFT_NODE_HIDDEN`) ->
+        // REST fallback keeps exact IDs/node_ids/names, omits digest, AND reports a conflicting `size`
+        // for APK (501) -> verify_draft_release_rest_json MUST reject size mismatch BEFORE trusting
+        // already_dl_ok=true, exit non-zero, and preserve draft (ZERO PATCH, ZERO DELETE)!
+        val strictNodeNotFoundErrors =
+            """[{"type":"NOT_FOUND","path":["node"],"message":"Could not resolve to a node with the global id of 'REL_100'."}]"""
+
+        for (useJqOnly in listOf(false, true)) {
+            val mode = if (useJqOnly) "jq" else "py3"
+
+            // Subcase A (Exact Codex Round 22 repro: conflicting size after both by-ID downloads passed)
+            // Subcase B (Conflicting size even when REST fallback restores valid digest -> size MUST be checked BEFORE digest!)
+            for (omitDigestInFallback in listOf(true, false)) {
+                val label = if (omitDigestInFallback) "omit_digest" else "with_digest"
+                val env = createIsolatedRepo()
+                val releaseStateFile = File(env.repoDir.parentFile, "r23_p2_6_${label}_${mode}_state.txt").apply { writeText("missing\n") }
+                val metaFile = File(env.repoDir.parentFile, "r23_p2_6_${label}_${mode}_meta.txt").apply { writeText("REL_100|100|true\n") }
+                val assetsStateFile = File(env.repoDir.parentFile, "r23_p2_6_${label}_${mode}_assets.txt")
+                val gqlCountFile = File(env.repoDir.parentFile, "r23_p2_6_${label}_${mode}_gql_cnt.txt")
+
+                val omitOverrideFlag = if (omitDigestInFallback) "true" else "false"
+                val twoStepSizeConflictHook = File(env.binDir, "r23_p2_6_${label}_gql_${mode}.sh").apply {
+                    writeText(
+                        """
+                        #!/usr/bin/env bash
+                        set -euo pipefail
+                        cnt=0
+                        if [[ -f "${gqlCountFile.absolutePath}" ]]; then
+                          cnt="$(cat "${gqlCountFile.absolutePath}")"
+                        fi
+                        cnt=$((cnt + 1))
+                        echo "${'$'}cnt" > "${gqlCountFile.absolutePath}"
+                        if [[ "${'$'}cnt" -eq 1 ]]; then
+                          # 1st GraphQL: visible draft node with valid sizes, omitted digests -> triggers both by-ID downloads
+                          printf 'true\n' > "${env.ghLog.absolutePath}.omit_asset_digest_override"
+                        else
+                          # 2nd post-download GraphQL: hide draft node AND mutate APK (501) size to conflicting value
+                          # before REST fallback GET /releases/100 runs!
+                          printf 'true\n' > "${env.ghLog.absolutePath}.graphql_draft_node_null_override"
+                          printf '%s\n' '${strictNodeNotFoundErrors}' > "${env.ghLog.absolutePath}.graphql_draft_errors_json_override"
+                          printf '1\n' > "${env.ghLog.absolutePath}.graphql_draft_exit_code_override"
+                          printf '%s\n' '${omitOverrideFlag}' > "${env.ghLog.absolutePath}.omit_asset_digest_override"
+                          awk -F'|' 'BEGIN{OFS="|"} ${'$'}2 == "501" {${'$'}3 = "999999"} {print}' "${'$'}2" > "${'$'}2.tmp"
+                          mv "${'$'}2.tmp" "${'$'}2"
+                        fi
+                        """.trimIndent()
+                    )
+                    setExecutable(true)
+                }
+
+                val extraEnv = mutableMapOf(
+                    "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
+                    "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_ON_GRAPHQL_SCRIPT" to twoStepSizeConflictHook.absolutePath
+                )
+                if (useJqOnly) {
+                    extraEnv["PATH"] = createJqOnlyBinDir(env, "r23_p2_6_${label}").absolutePath
+                }
+
+                val res = runLocalCiRelease(
+                    env,
+                    ghReleaseState = "missing",
+                    "v1.0.0",
+                    "--skip-tests",
+                    "--allow-debug-sign",
+                    extraEnv = extraEnv
+                )
+
+                assertNotEquals(
+                    "CRITICAL P2-6 ($label, $mode): Conflicting APK size in REST fallback MUST fail with non-zero exit:\n${res.output}",
+                    0,
+                    res.exitCode
+                )
+                assertTrue(
+                    "CRITICAL P2-6 ($label, $mode): Expected size mismatch diagnostic (actual=999999):\n${res.output}",
+                    res.output.contains("字节大小不匹配") && res.output.contains("999999")
+                )
+                assertFalse(
+                    "CRITICAL P2-6 ($label, $mode): MUST NOT claim draft verified:\n${res.output}",
+                    res.output.contains("已完成私有草稿 Release 核验") || res.output.contains("Publish release")
+                )
+                val ghCalls = env.ghLog.readText()
+                assertTrue(
+                    "Expected BOTH by-ID downloads before 2nd GraphQL ($label, $mode):\n$ghCalls",
+                    ghCalls.contains("releases/assets/501") && ghCalls.contains("releases/assets/502")
+                )
+                assertFalse("MUST NEVER send PATCH or DELETE ($label, $mode)", ghCalls.contains("api -X PATCH") || ghCalls.contains("api -X DELETE"))
+            }
+        }
+    }
+
+    @Test
+    fun `release first draft GraphQL hidden node with REST fallback omitting digests runs bound-ID downloads rechecks REST and succeeds in both python3 and jq modes`() {
+        // Exact Codex Round 22 Finding #4 P2-7 Repro in BOTH python3 AND jq-only PATH:
+        // Pre-publish REST had valid digests (so NO prior by-ID download ran) ->
+        // 1st final draft GraphQL returns `DRAFT_NODE_HIDDEN` (tested with BOTH gh exit 1 AND exit 0) ->
+        // REST fallback GET /releases/100 omits BOTH digests (while identity, draft=true, sizes, tag are valid) ->
+        // verify_draft_rest_fallback_after_hidden_node MUST perform bound-ID downloads for 501 & 502
+        // (validating non-empty, exact byte size, and SHA-256), re-fetch GET /releases/100, re-verify
+        // REST + sizes + live tag, and exit 0 (ZERO PATCH, ZERO DELETE)!
+        val strictNodeNotFoundErrors =
+            """[{"type":"NOT_FOUND","path":["node"],"message":"Could not resolve to a node with the global id of 'REL_100'."}]"""
+
+        for (useJqOnly in listOf(false, true)) {
+            val mode = if (useJqOnly) "jq" else "py3"
+
+            // Positive cases: gh exit 1 AND exit 0 on hidden draft node
+            for (gqlExit in listOf("1", "0")) {
+                val env = createIsolatedRepo()
+                val releaseStateFile = File(env.repoDir.parentFile, "r23_p2_7_ok_rc${gqlExit}_${mode}_state.txt").apply { writeText("missing\n") }
+                val metaFile = File(env.repoDir.parentFile, "r23_p2_7_ok_rc${gqlExit}_${mode}_meta.txt").apply { writeText("REL_100|100|true\n") }
+                val assetsStateFile = File(env.repoDir.parentFile, "r23_p2_7_ok_rc${gqlExit}_${mode}_assets.txt")
+
+                val hideNodeAndStripFallbackDigestsHook = File(env.binDir, "r23_p2_7_ok_rc${gqlExit}_gql_${mode}.sh").apply {
+                    writeText(
+                        """
+                        #!/usr/bin/env bash
+                        set -euo pipefail
+                        # Pre-publish REST already passed with valid digests (no prior downloads!).
+                        # Now on 1st final draft GraphQL: hide draft node AND strip digests for REST fallback!
+                        printf 'true\n' > "${env.ghLog.absolutePath}.omit_asset_digest_override"
+                        """.trimIndent()
+                    )
+                    setExecutable(true)
+                }
+
+                val extraEnv = mutableMapOf(
+                    "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
+                    "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_ON_GRAPHQL_SCRIPT" to hideNodeAndStripFallbackDigestsHook.absolutePath,
+                    "STUB_GH_GRAPHQL_DRAFT_NODE_NULL" to "true",
+                    "STUB_GH_GRAPHQL_DRAFT_ERRORS_JSON" to strictNodeNotFoundErrors,
+                    "STUB_GH_GRAPHQL_DRAFT_EXIT_CODE" to gqlExit,
+                    "STUB_GH_GRAPHQL_DRAFT_STDERR" to "gh: Could not resolve to a node with the global id of 'REL_100'."
+                )
+                if (useJqOnly) {
+                    extraEnv["PATH"] = createJqOnlyBinDir(env, "r23_p2_7_ok_rc${gqlExit}").absolutePath
+                }
+
+                val res = runLocalCiRelease(
+                    env,
+                    ghReleaseState = "missing",
+                    "v1.0.0",
+                    "--skip-tests",
+                    "--allow-debug-sign",
+                    extraEnv = extraEnv
+                )
+
+                assertEquals(
+                    "CRITICAL P2-7 ($mode, gqlExit=$gqlExit): Hidden draft node + REST fallback omitting digests MUST perform bound-ID downloads, recheck REST + tag, and exit 0:\n${res.output}",
+                    0,
+                    res.exitCode
+                )
+                val ghLines = env.ghLog.readLines()
+                val gqlIdx = ghLines.indexOfFirst { it.contains("api graphql") }
+                assertTrue("Expected GraphQL call ($mode, gqlExit=$gqlExit):\n${ghLines.joinToString("\n")}", gqlIdx >= 0)
+                val beforeGql = ghLines.subList(0, gqlIdx).joinToString("\n")
+                assertFalse(
+                    "Pre-publish REST had valid digests, so ZERO by-ID downloads should run before GraphQL ($mode):\n$beforeGql",
+                    beforeGql.contains("releases/assets/501") || beforeGql.contains("releases/assets/502")
+                )
+                val afterGqlLines = ghLines.subList(gqlIdx + 1, ghLines.size)
+                val firstFallbackGetIdx = afterGqlLines.indexOfFirst { it.contains("repos/test/stream/releases/100") }
+                val dl501Idx = afterGqlLines.indexOfFirst { it.contains("releases/assets/501") }
+                val dl502Idx = afterGqlLines.indexOfFirst { it.contains("releases/assets/502") }
+                val secondFallbackGetIdx = afterGqlLines.indexOfLast { it.contains("repos/test/stream/releases/100") }
+                assertTrue(
+                    "CRITICAL P2-7 ($mode, gqlExit=$gqlExit): Expected sequence GET /releases/100 -> download 501 & 502 -> recheck GET /releases/100:\n${afterGqlLines.joinToString("\n")}",
+                    firstFallbackGetIdx >= 0 &&
+                        dl501Idx > firstFallbackGetIdx &&
+                        dl502Idx > firstFallbackGetIdx &&
+                        secondFallbackGetIdx > dl501Idx &&
+                        secondFallbackGetIdx > dl502Idx
+                )
+                assertTrue(
+                    "Expected verified draft summary ($mode, gqlExit=$gqlExit):\n${res.output}",
+                    res.output.contains("已完成私有草稿 Release 核验") && res.output.contains("draft=true")
+                )
+                val ghCalls = env.ghLog.readText()
+                assertFalse("MUST NEVER send PATCH or DELETE ($mode)", ghCalls.contains("api -X PATCH") || ghCalls.contains("api -X DELETE"))
+            }
+
+            // Negative controls on P2-7 REST fallback download + recheck:
+            // (1) Downloaded APK has wrong byte size -> rejected!
+            // (2) Downloads pass, but post-download REST recheck returns conflicting APK size -> rejected!
+            for (negKind in listOf("bad_download_size", "post_dl_rest_size_conflict")) {
+                val env = createIsolatedRepo()
+                val releaseStateFile = File(env.repoDir.parentFile, "r23_p2_7_neg_${negKind}_${mode}_state.txt").apply { writeText("missing\n") }
+                val metaFile = File(env.repoDir.parentFile, "r23_p2_7_neg_${negKind}_${mode}_meta.txt").apply { writeText("REL_100|100|true\n") }
+                val assetsStateFile = File(env.repoDir.parentFile, "r23_p2_7_neg_${negKind}_${mode}_assets.txt")
+                val overrideDir = tempFolder.newFolder("r23_p2_7_neg_${negKind}_bytes_${mode}_${System.nanoTime()}")
+
+                val gqlHook = File(env.binDir, "r23_p2_7_neg_${negKind}_gql_${mode}.sh").apply {
+                    writeText(
+                        """
+                        #!/usr/bin/env bash
+                        set -euo pipefail
+                        printf 'true\n' > "${env.ghLog.absolutePath}.omit_asset_digest_override"
+                        """.trimIndent()
+                    )
+                    setExecutable(true)
+                }
+
+                val beforeDlHook = File(env.binDir, "r23_p2_7_neg_${negKind}_before_dl_${mode}.sh").apply {
+                    writeText(
+                        if (negKind == "bad_download_size") {
+                            """
+                            #!/usr/bin/env bash
+                            set -euo pipefail
+                            if [[ "${'$'}1" == "501" ]]; then
+                              printf 'TINY_WRONG_SIZE' > "${overrideDir.absolutePath}/501"
+                            fi
+                            """.trimIndent()
+                        } else {
+                            """
+                            #!/usr/bin/env bash
+                            set -euo pipefail
+                            if [[ "${'$'}1" == "502" ]]; then
+                              # After 501 passed and during 502 download, mutate APK (501) size so post-download
+                              # REST recheck catches conflicting size!
+                              awk -F'|' 'BEGIN{OFS="|"} ${'$'}2 == "501" {${'$'}3 = "888888"} {print}' "${'$'}2" > "${'$'}2.tmp"
+                              mv "${'$'}2.tmp" "${'$'}2"
+                            fi
+                            """.trimIndent()
+                        }
+                    )
+                    setExecutable(true)
+                }
+
+                val extraEnv = mutableMapOf(
+                    "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
+                    "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_ON_GRAPHQL_SCRIPT" to gqlHook.absolutePath,
+                    "STUB_GH_GRAPHQL_DRAFT_NODE_NULL" to "true",
+                    "STUB_GH_GRAPHQL_DRAFT_ERRORS_JSON" to strictNodeNotFoundErrors,
+                    "STUB_GH_GRAPHQL_DRAFT_EXIT_CODE" to "1",
+                    "STUB_GH_ASSET_BYTES_OVERRIDE_DIR" to overrideDir.absolutePath,
+                    "STUB_GH_BEFORE_DOWNLOAD_SCRIPT" to beforeDlHook.absolutePath
+                )
+                if (useJqOnly) {
+                    extraEnv["PATH"] = createJqOnlyBinDir(env, "r23_p2_7_neg_${negKind}").absolutePath
+                }
+
+                val res = runLocalCiRelease(
+                    env,
+                    ghReleaseState = "missing",
+                    "v1.0.0",
+                    "--skip-tests",
+                    "--allow-debug-sign",
+                    extraEnv = extraEnv
+                )
+
+                assertNotEquals(
+                    "CRITICAL P2-7 Negative ($negKind, $mode): MUST fail with non-zero exit:\n${res.output}",
+                    0,
+                    res.exitCode
+                )
+                assertTrue(
+                    "CRITICAL P2-7 Negative ($negKind, $mode): Expected byte-size mismatch diagnostic:\n${res.output}",
+                    res.output.contains("字节大小")
+                )
+                assertFalse(
+                    "CRITICAL P2-7 Negative ($negKind, $mode): MUST NOT claim draft verified:\n${res.output}",
+                    res.output.contains("已完成私有草稿 Release 核验") || res.output.contains("Publish release")
+                )
+                val ghCalls = env.ghLog.readText()
+                assertFalse("MUST NEVER send PATCH or DELETE ($negKind, $mode)", ghCalls.contains("api -X PATCH") || ghCalls.contains("api -X DELETE"))
             }
         }
     }

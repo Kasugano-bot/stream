@@ -6668,4 +6668,553 @@ class GithubReleaseUpdaterTest {
             }
         }
     }
+
+    @Test
+    fun `validateApkArchive and downloadUpdate resolve extension-sdk integer resource references from resources arsc on API 30+`() = runBlocking {
+        // Exact Codex Round 22 Finding #18 P2-9 Repro against real host SDK 37 aapt2:
+        // Real APK compiles res/values/integers.xml (`base=30`, `ver=1`, chained alias `ver_alias -> ver`,
+        // `bad_base=29`, `ver_zero=0`, `hex_base=0x1e`, plus `string/not_an_int` and versioned `values-v31/ver=2`)
+        // and links <extension-sdk android:sdkVersion="@integer/..." android:minExtensionVersion="@integer/..." />.
+        // Verifies BOTH standard resources.arsc AND compact/sparse (`--enable-compact-entries --enable-sparse-encoding`)
+        // layouts, API 30/34 accept & reject/fallback, bad resolved values, unresolvable/non-int refs, cycles,
+        // and API 28/29 skipping <uses-sdk> child subtrees!
+        val aapt2Tools = findHostAapt2AndAndroidJar()
+        assertNotNull("Expected host Android SDK aapt2 and android.jar for real SDK 37 resources.arsc verification", aapt2Tools)
+        val (aapt2, androidJar) = aapt2Tools!!
+        val aaptDir = tempFolder.newFolder("codex_r22_18_p2_9_arsc_${System.nanoTime()}")
+
+        fun compileApkWithResources(
+            name: String,
+            manifestXml: String,
+            resFiles: Map<String, String>,
+            extraLinkFlags: List<String> = emptyList(),
+            nativeAbis: List<String> = listOf("arm64-v8a")
+        ): ByteArray {
+            val caseDir = File(aaptDir, name).apply { mkdirs() }
+            val resDir = File(caseDir, "res").apply { mkdirs() }
+            for ((relPath, content) in resFiles) {
+                val target = File(resDir, relPath)
+                target.parentFile?.mkdirs()
+                target.writeText(content)
+            }
+            val compiledResZip = File(caseDir, "compiled_res.zip")
+            val compileProc = ProcessBuilder(
+                aapt2.absolutePath,
+                "compile",
+                "--dir", resDir.absolutePath,
+                "-o", compiledResZip.absolutePath
+            ).redirectErrorStream(true).start()
+            val compileOut = compileProc.inputStream.bufferedReader(Charsets.UTF_8).readText()
+            assertTrue("aapt2 compile timed out ($name):\n$compileOut", compileProc.waitFor(30, TimeUnit.SECONDS))
+            assertEquals("aapt2 compile failed ($name):\n$compileOut", 0, compileProc.exitValue())
+
+            val manifestFile = File(caseDir, "AndroidManifest.xml").apply { writeText(manifestXml) }
+            val linkedApk = File(caseDir, "$name.apk")
+            val linkCmd = mutableListOf(
+                aapt2.absolutePath,
+                "link",
+                "-I", androidJar.absolutePath,
+                "--manifest", manifestFile.absolutePath,
+                "-o", linkedApk.absolutePath,
+                compiledResZip.absolutePath
+            )
+            linkCmd.addAll(extraLinkFlags)
+            val linkProc = ProcessBuilder(linkCmd).redirectErrorStream(true).start()
+            val linkOut = linkProc.inputStream.bufferedReader(Charsets.UTF_8).readText()
+            assertTrue("aapt2 link timed out ($name):\n$linkOut", linkProc.waitFor(30, TimeUnit.SECONDS))
+            assertEquals("aapt2 link failed ($name):\n$linkOut", 0, linkProc.exitValue())
+
+            // Repackage real aapt2 AndroidManifest.xml + resources.arsc with native ABI stub so
+            // validateApkArchive exercises both manifest & resources.arsc & ABI checks!
+            val out = ByteArrayOutputStream()
+            ZipFile(linkedApk).use { srcZip ->
+                ZipOutputStream(out).use { dstZip ->
+                    val entries = srcZip.entries()
+                    while (entries.hasMoreElements()) {
+                        val entry = entries.nextElement()
+                        if (entry.isDirectory) continue
+                        dstZip.putNextEntry(ZipEntry(entry.name))
+                        srcZip.getInputStream(entry).use { it.copyTo(dstZip) }
+                        dstZip.closeEntry()
+                    }
+                    for (abi in nativeAbis) {
+                        dstZip.putNextEntry(ZipEntry("lib/$abi/libpurestream.so"))
+                        dstZip.write(byteArrayOf(0x7F, 0x45, 0x4C, 0x46))
+                        dstZip.closeEntry()
+                    }
+                }
+            }
+            return out.toByteArray()
+        }
+
+        val standardIntegersXml = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <resources>
+                <integer name="base">30</integer>
+                <integer name="ver">1</integer>
+                <integer name="ver_alias">@integer/ver</integer>
+                <integer name="bad_base">29</integer>
+                <integer name="ver_zero">0</integer>
+                <integer name="hex_base">0x1e</integer>
+                <string name="not_an_int">not_a_number</string>
+            </resources>
+        """.trimIndent()
+
+        // 1. Direct @integer/base=30, @integer/ver=1 (exact Codex Round 22 repro)
+        val apkDirectRefBytes = compileApkWithResources(
+            name = "direct_ref",
+            manifestXml = """
+                <?xml version="1.0" encoding="utf-8"?>
+                <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                    package="io.github.kasuganobot.stream"
+                    android:versionCode="35"
+                    android:versionName="3.5.0">
+                    <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="34">
+                        <extension-sdk android:sdkVersion="@integer/base" android:minExtensionVersion="@integer/ver" />
+                    </uses-sdk>
+                    <application android:label="PureStream" />
+                </manifest>
+            """.trimIndent(),
+            resFiles = mapOf("values/integers.xml" to standardIntegersXml)
+        )
+
+        // 2. Chained alias @integer/hex_base (0x1e=30) + @integer/ver_alias -> @integer/ver (=1)
+        val apkAliasRefBytes = compileApkWithResources(
+            name = "alias_ref",
+            manifestXml = """
+                <?xml version="1.0" encoding="utf-8"?>
+                <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                    package="io.github.kasuganobot.stream"
+                    android:versionCode="35"
+                    android:versionName="3.5.0">
+                    <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="34">
+                        <extension-sdk android:sdkVersion="@integer/hex_base" android:minExtensionVersion="@integer/ver_alias" />
+                    </uses-sdk>
+                    <application android:label="PureStream" />
+                </manifest>
+            """.trimIndent(),
+            resFiles = mapOf("values/integers.xml" to standardIntegersXml)
+        )
+
+        // 3. Invalid resolved @integer/bad_base=29 + @integer/ver_zero=0
+        val apkBadBaseRefBytes = compileApkWithResources(
+            name = "bad_base_ref",
+            manifestXml = """
+                <?xml version="1.0" encoding="utf-8"?>
+                <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                    package="io.github.kasuganobot.stream"
+                    android:versionCode="35"
+                    android:versionName="3.5.0">
+                    <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="34">
+                        <extension-sdk android:sdkVersion="@integer/bad_base" android:minExtensionVersion="@integer/ver_zero" />
+                    </uses-sdk>
+                    <application android:label="PureStream" />
+                </manifest>
+            """.trimIndent(),
+            resFiles = mapOf("values/integers.xml" to standardIntegersXml)
+        )
+
+        // 4. Compact + sparse resources.arsc (`--enable-compact-entries --enable-sparse-encoding`, minSdk=34)
+        //    with values/ver=1 and values-v35/ver=2 (sparse chunk for v35, offset16 + compact chunk for default!)
+        val manyIntegersXml = buildString {
+            appendLine("""<?xml version="1.0" encoding="utf-8"?>""")
+            appendLine("<resources>")
+            appendLine("""    <integer name="base">30</integer>""")
+            appendLine("""    <integer name="ver">1</integer>""")
+            appendLine("""    <integer name="ver_alias">@integer/ver</integer>""")
+            for (i in 0 until 50) {
+                appendLine("""    <integer name="pad_$i">$i</integer>""")
+            }
+            appendLine("</resources>")
+        }
+        val v35OverrideXml = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <resources>
+                <integer name="ver">2</integer>
+            </resources>
+        """.trimIndent()
+        val apkCompactSparseBytes = compileApkWithResources(
+            name = "compact_sparse_ref",
+            manifestXml = """
+                <?xml version="1.0" encoding="utf-8"?>
+                <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                    package="io.github.kasuganobot.stream"
+                    android:versionCode="35"
+                    android:versionName="3.5.0">
+                    <uses-sdk android:minSdkVersion="34" android:targetSdkVersion="35">
+                        <extension-sdk android:sdkVersion="@integer/base" android:minExtensionVersion="@integer/ver_alias" />
+                    </uses-sdk>
+                    <application android:label="PureStream" />
+                </manifest>
+            """.trimIndent(),
+            resFiles = mapOf(
+                "values/integers.xml" to manyIntegersXml,
+                "values-v35/integers.xml" to v35OverrideXml
+            ),
+            extraLinkFlags = listOf("--enable-compact-entries", "--enable-sparse-encoding")
+        )
+
+        // 5. Compatible universal fallback APK
+        val universalApkFile = File(aaptDir, "universal_fallback.apk")
+        compileRealApkWithAapt2(
+            aapt2 = aapt2,
+            androidJar = androidJar,
+            manifestXml = """
+                <?xml version="1.0" encoding="utf-8"?>
+                <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                    package="io.github.kasuganobot.stream"
+                    android:versionCode="35"
+                    android:versionName="3.5.0">
+                    <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="34" />
+                    <application android:label="PureStream" />
+                </manifest>
+            """.trimIndent(),
+            outputApk = universalApkFile,
+            minSdkVersion = null,
+            targetSdkVersion = null
+        )
+        val universalManifestBytes = ZipFile(universalApkFile).use { z ->
+            z.getInputStream(z.getEntry("AndroidManifest.xml")).use { it.readBytes() }
+        }
+        val universalBytes = buildMinimalApkZipBytes(
+            includeManifest = true,
+            nativeAbis = listOf("arm64-v8a", "x86_64"),
+            manifestBytes = universalManifestBytes
+        )
+
+        fun writeTempApkBytes(prefix: String, bytes: ByteArray): File =
+            tempFolder.newFile("${prefix}_${System.nanoTime()}.apk").apply { writeBytes(bytes) }
+
+        val directRefFile = writeTempApkBytes("r23_p2_9_direct", apkDirectRefBytes)
+        val aliasRefFile = writeTempApkBytes("r23_p2_9_alias", apkAliasRefBytes)
+        val badBaseRefFile = writeTempApkBytes("r23_p2_9_bad_base", apkBadBaseRefBytes)
+        val compactSparseFile = writeTempApkBytes("r23_p2_9_compact_sparse", apkCompactSparseBytes)
+
+        // Direct validateApkArchive matrix for direct & chained alias APKs:
+        for ((label, apkFile) in listOf("direct" to directRefFile, "alias" to aliasRefFile)) {
+            // API 30 & API 34 with ext(30)=1 -> ACCEPTED!
+            assertNull(
+                "CRITICAL P2-9 ($label): API 30 with ext(30)=1 MUST accept @integer ref",
+                GithubReleaseUpdater.validateApkArchive(
+                    apkFile,
+                    supportedAbis = listOf("arm64-v8a"),
+                    deviceSdkInt = 30,
+                    deviceExtensionVersion = { if (it == 30) 1 else 0 }
+                )
+            )
+            assertNull(
+                "CRITICAL P2-9 ($label): API 34 with ext(30)=1 MUST accept @integer ref",
+                GithubReleaseUpdater.validateApkArchive(
+                    apkFile,
+                    supportedAbis = listOf("arm64-v8a"),
+                    deviceSdkInt = 34,
+                    deviceExtensionVersion = { if (it == 30) 1 else 0 }
+                )
+            )
+            // API 30 & API 34 with ext(30)=0 -> REJECTED!
+            val errApi30 = GithubReleaseUpdater.validateApkArchive(
+                apkFile,
+                supportedAbis = listOf("arm64-v8a"),
+                deviceSdkInt = 30,
+                deviceExtensionVersion = { 0 }
+            )
+            val errApi34 = GithubReleaseUpdater.validateApkArchive(
+                apkFile,
+                supportedAbis = listOf("arm64-v8a"),
+                deviceSdkInt = 34,
+                deviceExtensionVersion = { 0 }
+            )
+            assertNotNull("CRITICAL P2-9 ($label): API 30 with ext(30)=0 MUST reject", errApi30)
+            assertTrue("Expected sdk=30, minExtension=1 in error ($label), got: $errApi30", errApi30!!.contains("sdk=30") && errApi30.contains("minExtension=1"))
+            assertNotNull("CRITICAL P2-9 ($label): API 34 with ext(30)=0 MUST reject", errApi34)
+            assertTrue("Expected sdk=30, minExtension=1 in error ($label), got: $errApi34", errApi34!!.contains("sdk=30") && errApi34.contains("minExtension=1"))
+            // API 28 & API 29 -> ACCEPTED (skips <extension-sdk> child subtree)!
+            assertNull("API 28 skips <extension-sdk> ($label)", GithubReleaseUpdater.validateApkArchive(apkFile, supportedAbis = listOf("arm64-v8a"), deviceSdkInt = 28, deviceExtensionVersion = { 0 }))
+            assertNull("API 29 skips <extension-sdk> ($label)", GithubReleaseUpdater.validateApkArchive(apkFile, supportedAbis = listOf("arm64-v8a"), deviceSdkInt = 29, deviceExtensionVersion = { 0 }))
+        }
+
+        // Compact + sparse + v35 SDK config override checks:
+        // On API 34 -> values/ver=1 -> ext(30)=1 ACCEPTED, ext(30)=0 REJECTED!
+        // On API 35 -> sparse values-v35/ver=2 -> ext(30)=1 REJECTED (needs 2!), ext(30)=2 ACCEPTED!
+        assertNull(
+            "Compact+offset16 APK on API 34 with ext(30)=1 MUST accept (ver=1)",
+            GithubReleaseUpdater.validateApkArchive(
+                compactSparseFile,
+                supportedAbis = listOf("arm64-v8a"),
+                deviceSdkInt = 34,
+                deviceExtensionVersion = { if (it == 30) 1 else 0 }
+            )
+        )
+        assertNotNull(
+            "Compact+offset16 APK on API 34 with ext(30)=0 MUST reject (ver=1)",
+            GithubReleaseUpdater.validateApkArchive(
+                compactSparseFile,
+                supportedAbis = listOf("arm64-v8a"),
+                deviceSdkInt = 34,
+                deviceExtensionVersion = { 0 }
+            )
+        )
+        val errV35Ext1 = GithubReleaseUpdater.validateApkArchive(
+            compactSparseFile,
+            supportedAbis = listOf("arm64-v8a"),
+            deviceSdkInt = 35,
+            deviceExtensionVersion = { if (it == 30) 1 else 0 }
+        )
+        assertNotNull("Compact+sparse APK on API 35 with ext(30)=1 MUST reject (values-v35 ver=2)", errV35Ext1)
+        assertTrue("Expected minExtension=2 in error, got: $errV35Ext1", errV35Ext1!!.contains("minExtension=2"))
+        assertNull(
+            "Compact+sparse APK on API 35 with ext(30)=2 MUST accept (values-v35 ver=2)",
+            GithubReleaseUpdater.validateApkArchive(
+                compactSparseFile,
+                supportedAbis = listOf("arm64-v8a"),
+                deviceSdkInt = 35,
+                deviceExtensionVersion = { if (it == 30) 2 else 0 }
+            )
+        )
+
+        // Invalid resolved @integer/bad_base=29 + @integer/ver_zero=0:
+        assertNull("API 28 skips <extension-sdk> for bad_base=29", GithubReleaseUpdater.validateApkArchive(badBaseRefFile, supportedAbis = listOf("arm64-v8a"), deviceSdkInt = 28))
+        assertNull("API 29 skips <extension-sdk> for bad_base=29", GithubReleaseUpdater.validateApkArchive(badBaseRefFile, supportedAbis = listOf("arm64-v8a"), deviceSdkInt = 29))
+        val errBadBase30 = GithubReleaseUpdater.validateApkArchive(badBaseRefFile, supportedAbis = listOf("arm64-v8a"), deviceSdkInt = 30)
+        val errBadBase34 = GithubReleaseUpdater.validateApkArchive(badBaseRefFile, supportedAbis = listOf("arm64-v8a"), deviceSdkInt = 34)
+        assertNotNull("API 30 MUST reject resolved @integer/bad_base=29", errBadBase30)
+        assertTrue("Expected sdkVersion=29 < 30, got: $errBadBase30", errBadBase30!!.contains("sdkVersion=29 < 30"))
+        assertNotNull("API 34 MUST reject resolved @integer/bad_base=29", errBadBase34)
+        assertTrue("Expected sdkVersion=29 < 30, got: $errBadBase34", errBadBase34!!.contains("sdkVersion=29 < 30"))
+
+        // Unresolvable @integer ID, non-integer @string ref, missing resources.arsc, and reference cycle:
+        val realArscBytes = ZipFile(directRefFile).use { z ->
+            z.getInputStream(z.getEntry("resources.arsc")).use { it.readBytes() }
+        }
+        // Extract actual @string/not_an_int ID (typeId=0x02, entryIndex=0 -> 0x7f020000) and verify resolver returns null
+        assertNull("Non-integer @string/not_an_int MUST resolve to null", GithubReleaseUpdater.resolveApkIntegerResource(realArscBytes, 0x7f020000, 34))
+        assertNull("Unknown resource ID MUST resolve to null", GithubReleaseUpdater.resolveApkIntegerResource(realArscBytes, 0x7f019999, 34))
+        assertNull("@null (resId=0) MUST resolve to null", GithubReleaseUpdater.resolveApkIntegerResource(realArscBytes, 0, 34))
+
+        val androidNs = "http://schemas.android.com/apk/res/android"
+        fun buildApkWithManifestAndOptionalArsc(manifestBytes: ByteArray, arscBytes: ByteArray?): File {
+            val out = ByteArrayOutputStream()
+            ZipOutputStream(out).use { zos ->
+                zos.putNextEntry(ZipEntry("AndroidManifest.xml"))
+                zos.write(manifestBytes)
+                zos.closeEntry()
+                if (arscBytes != null) {
+                    zos.putNextEntry(ZipEntry("resources.arsc"))
+                    zos.write(arscBytes)
+                    zos.closeEntry()
+                }
+                zos.putNextEntry(ZipEntry("lib/arm64-v8a/libpurestream.so"))
+                zos.write(byteArrayOf(0x7F, 0x45, 0x4C, 0x46))
+                zos.closeEntry()
+            }
+            return writeTempApkBytes("r23_p2_9_syn", out.toByteArray())
+        }
+
+        val manifestUnresolvableRef = buildBinaryAndroidManifest(
+            usesSdkElements = listOf(
+                null to listOf(
+                    AxmlAttrSpec(namespace = androidNs, name = "minSdkVersion", resId = 0x0101020c, intValue = 28),
+                    AxmlAttrSpec(namespace = androidNs, name = "targetSdkVersion", resId = 0x01010270, intValue = 34)
+                )
+            ),
+            usesSdkExtensionSdkChildren = listOf(
+                listOf(
+                    AxmlAttrSpec(namespace = androidNs, name = "sdkVersion", resId = 0x01010610, customValueType = 0x01, customValueData = 0x7f019999),
+                    AxmlAttrSpec(namespace = androidNs, name = "minExtensionVersion", resId = 0x01010611, intValue = 1)
+                )
+            )
+        )
+        val manifestStringRef = buildBinaryAndroidManifest(
+            usesSdkElements = listOf(
+                null to listOf(
+                    AxmlAttrSpec(namespace = androidNs, name = "minSdkVersion", resId = 0x0101020c, intValue = 28),
+                    AxmlAttrSpec(namespace = androidNs, name = "targetSdkVersion", resId = 0x01010270, intValue = 34)
+                )
+            ),
+            usesSdkExtensionSdkChildren = listOf(
+                listOf(
+                    AxmlAttrSpec(namespace = androidNs, name = "sdkVersion", resId = 0x01010610, intValue = 30),
+                    AxmlAttrSpec(namespace = androidNs, name = "minExtensionVersion", resId = 0x01010611, customValueType = 0x01, customValueData = 0x7f020000)
+                )
+            )
+        )
+        val apkUnresolvable = buildApkWithManifestAndOptionalArsc(manifestUnresolvableRef, realArscBytes)
+        val apkNonIntStringRef = buildApkWithManifestAndOptionalArsc(manifestStringRef, realArscBytes)
+        val apkMissingArsc = buildApkWithManifestAndOptionalArsc(manifestUnresolvableRef, null)
+
+        for ((label, badApk) in listOf(
+            "unresolvable_id" to apkUnresolvable,
+            "non_int_string_ref" to apkNonIntStringRef,
+            "missing_arsc" to apkMissingArsc
+        )) {
+            assertNotNull("API 30 MUST reject $label", GithubReleaseUpdater.validateApkArchive(badApk, supportedAbis = listOf("arm64-v8a"), deviceSdkInt = 30))
+            assertNotNull("API 34 MUST reject $label", GithubReleaseUpdater.validateApkArchive(badApk, supportedAbis = listOf("arm64-v8a"), deviceSdkInt = 34))
+            assertNull("API 28 skips <extension-sdk> for $label", GithubReleaseUpdater.validateApkArchive(badApk, supportedAbis = listOf("arm64-v8a"), deviceSdkInt = 28))
+            assertNull("API 29 skips <extension-sdk> for $label", GithubReleaseUpdater.validateApkArchive(badApk, supportedAbis = listOf("arm64-v8a"), deviceSdkInt = 29))
+        }
+
+        // Reference cycle A (0x7f010000) -> B (0x7f010001) -> A (0x7f010000) in minimal synthetic resources.arsc
+        val cyclicArsc = run {
+            fun putU16(buf: ByteArrayOutputStream, v: Int) {
+                buf.write(v and 0xFF); buf.write((v ushr 8) and 0xFF)
+            }
+            fun putU32(buf: ByteArrayOutputStream, v: Int) {
+                buf.write(v and 0xFF); buf.write((v ushr 8) and 0xFF)
+                buf.write((v ushr 16) and 0xFF); buf.write((v ushr 24) and 0xFF)
+            }
+            // Build RES_TABLE_TYPE_TYPE chunk (header=24, offsets=8, 2 entries * 16B = 32 -> size=64)
+            val typeChunk = ByteArrayOutputStream().apply {
+                putU16(this, 0x0201); putU16(this, 24); putU32(this, 64)
+                write(1); write(0); putU16(this, 0) // typeId=1, flags=0, reserved=0
+                putU32(this, 2) // entryCount=2
+                putU32(this, 32) // entriesStart=32
+                putU32(this, 4) // config.size=4
+                putU32(this, 0); putU32(this, 16) // offsets[0]=0, offsets[1]=16
+                // entry 0: ref -> 0x7f010001
+                putU16(this, 8); putU16(this, 0); putU32(this, 0)
+                putU16(this, 8); write(0); write(0x01); putU32(this, 0x7f010001)
+                // entry 1: ref -> 0x7f010000
+                putU16(this, 8); putU16(this, 0); putU32(this, 1)
+                putU16(this, 8); write(0); write(0x01); putU32(this, 0x7f010000)
+            }.toByteArray()
+            val pkgChunk = ByteArrayOutputStream().apply {
+                putU16(this, 0x0200); putU16(this, 12); putU32(this, 12 + typeChunk.size)
+                putU32(this, 0x7f)
+                write(typeChunk)
+            }.toByteArray()
+            ByteArrayOutputStream().apply {
+                putU16(this, 0x0002); putU16(this, 12); putU32(this, 12 + pkgChunk.size)
+                putU32(this, 1)
+                write(pkgChunk)
+            }.toByteArray()
+        }
+        assertNull("Cyclic @integer reference MUST terminate cleanly and return null", GithubReleaseUpdater.resolveApkIntegerResource(cyclicArsc, 0x7f010000, 34))
+
+        // End-to-end checkForUpdate + downloadUpdate matrix:
+        data class ResRefScenario(
+            val label: String,
+            val primaryBytes: ByteArray,
+            val deviceSdkInt: Int,
+            val extProvider: (Int) -> Int?,
+            val expectFallbackToUniversal: Boolean
+        )
+
+        val scenarios = listOf(
+            ResRefScenario("direct_api30_ext1_accept", apkDirectRefBytes, 30, { if (it == 30) 1 else 0 }, expectFallbackToUniversal = false),
+            ResRefScenario("direct_api34_ext1_accept", apkDirectRefBytes, 34, { if (it == 30) 1 else 0 }, expectFallbackToUniversal = false),
+            ResRefScenario("alias_api34_ext1_accept", apkAliasRefBytes, 34, { if (it == 30) 1 else 0 }, expectFallbackToUniversal = false),
+            ResRefScenario("direct_api30_ext0_fallback", apkDirectRefBytes, 30, { 0 }, expectFallbackToUniversal = true),
+            ResRefScenario("direct_api34_ext0_fallback", apkDirectRefBytes, 34, { 0 }, expectFallbackToUniversal = true),
+            ResRefScenario("bad_base29_api30_fallback", apkBadBaseRefBytes, 30, { 100 }, expectFallbackToUniversal = true),
+            ResRefScenario("bad_base29_api34_fallback", apkBadBaseRefBytes, 34, { 100 }, expectFallbackToUniversal = true),
+            ResRefScenario("direct_api28_accept", apkDirectRefBytes, 28, { 0 }, expectFallbackToUniversal = false),
+            ResRefScenario("direct_api29_accept", apkDirectRefBytes, 29, { 0 }, expectFallbackToUniversal = false)
+        )
+
+        for (scenario in scenarios) {
+            val arm64AssetName = "PureStream-v3.5.0-arm64-v8a-release.apk"
+            val universalAssetName = "PureStream-v3.5.0-universal-release.apk"
+            val releaseJson = """
+                {
+                  "tag_name": "v3.5.0",
+                  "name": "PureStream v3.5.0",
+                  "draft": false,
+                  "prerelease": false,
+                  "assets": [
+                    {
+                      "id": 1501,
+                      "name": "$arm64AssetName",
+                      "size": ${scenario.primaryBytes.size},
+                      "browser_download_url": "https://cdn.example.com/$arm64AssetName"
+                    },
+                    {
+                      "id": 1502,
+                      "name": "$universalAssetName",
+                      "size": ${universalBytes.size},
+                      "browser_download_url": "https://cdn.example.com/$universalAssetName"
+                    }
+                  ]
+                }
+            """.trimIndent()
+
+            val requestedDownloads = ArrayList<String>()
+            val client = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val url = chain.request().url.toString()
+                    when {
+                        url.endsWith("/releases/latest") -> Response.Builder()
+                            .request(chain.request())
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .body(releaseJson.toResponseBody("application/json".toMediaType()))
+                            .build()
+
+                        url.endsWith(arm64AssetName) -> {
+                            requestedDownloads.add(arm64AssetName)
+                            Response.Builder()
+                                .request(chain.request())
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(200)
+                                .message("OK")
+                                .body(scenario.primaryBytes.toResponseBody("application/vnd.android.package-archive".toMediaType()))
+                                .build()
+                        }
+
+                        url.endsWith(universalAssetName) -> {
+                            requestedDownloads.add(universalAssetName)
+                            Response.Builder()
+                                .request(chain.request())
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(200)
+                                .message("OK")
+                                .body(universalBytes.toResponseBody("application/vnd.android.package-archive".toMediaType()))
+                                .build()
+                        }
+
+                        else -> error("Unexpected URL: $url")
+                    }
+                }
+                .build()
+
+            val cacheDir = tempFolder.newFolder("codex_r22_18_${scenario.label}_${System.nanoTime()}")
+            val updater = GithubReleaseUpdater(
+                context = TestCacheContext(cacheDir),
+                httpClient = client,
+                currentVersionName = "1.0.0",
+                apiBaseUrl = "https://api.github.com",
+                supportedAbisProvider = { listOf("arm64-v8a") },
+                deviceSdkIntProvider = { scenario.deviceSdkInt },
+                deviceSdkCodenameProvider = { "REL" },
+                deviceExtensionVersionProvider = scenario.extProvider
+            )
+
+            val info = updater.checkForUpdate(owner = "o", repo = "r").getOrThrow()
+            assertEquals(arm64AssetName, info.apkAssetName)
+            assertEquals(listOf(universalAssetName), info.fallbackApkCandidates.map { it.apkAssetName })
+
+            val dlRes = updater.downloadUpdate(info)
+            assertTrue("Expected downloadUpdate to succeed (${scenario.label}): ${dlRes.exceptionOrNull()}", dlRes.isSuccess)
+            val ready = updater.state.value as UpdateDownloadState.ReadyToInstall
+            if (scenario.expectFallbackToUniversal) {
+                assertEquals(
+                    "CRITICAL P2-9 (${scenario.label}): MUST reject ARM64 and fall back cleanly to universal",
+                    listOf(arm64AssetName, universalAssetName),
+                    requestedDownloads
+                )
+                assertEquals(universalAssetName, ready.info.apkAssetName)
+                assertEquals(File(cacheDir, "updates/$universalAssetName"), ready.apkFile)
+                assertFalse(File(cacheDir, "updates/$arm64AssetName").exists())
+            } else {
+                assertEquals(
+                    "CRITICAL P2-9 (${scenario.label}): MUST accept ARM64 directly without fallback",
+                    listOf(arm64AssetName),
+                    requestedDownloads
+                )
+                assertEquals(arm64AssetName, ready.info.apkAssetName)
+                assertEquals(File(cacheDir, "updates/$arm64AssetName"), ready.apkFile)
+                assertFalse(File(cacheDir, "updates/$universalAssetName").exists())
+            }
+        }
+    }
 }
