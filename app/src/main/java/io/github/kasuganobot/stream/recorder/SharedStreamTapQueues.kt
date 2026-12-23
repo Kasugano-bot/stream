@@ -242,7 +242,9 @@ internal sealed interface HlsTapEvent {
         val cacheKey: String,
         val url: String,
         val byteRange: HlsTapByteRange?,
-        val bytes: ByteArray
+        val bytes: ByteArray,
+        val sourceScopeRevision: Long = 0L,
+        val initCommitVersion: Long = 0L
     ) : HlsTapEvent
 
     class MediaSegment(
@@ -285,11 +287,24 @@ internal class HlsTapEventQueue(
     @Volatile var onEventUndelivered: ((HlsTapEvent) -> Unit)? = null
 ) : HlsStreamTapListener {
 
+    private data class InitVersionKey(
+        val sourceGeneration: Long,
+        val sourceScopeRevision: Long,
+        val cacheKey: String
+    )
+
     private val closeLock = Any()
     private val closed = AtomicBoolean(false)
     private val queuedMediaBytes = AtomicLong(0L)
     private val overflowDropped = AtomicBoolean(false)
     private val undeliveredDropped = AtomicBoolean(false)
+    private var highestInitGeneration: Long = 0L
+    private val latestInitCommitVersionByKey =
+        object : LinkedHashMap<InitVersionKey, Long>(16, 0.75f, true) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<InitVersionKey, Long>?
+            ): Boolean = size > MAX_TRACKED_INIT_VERSIONS
+        }
     val detached = AtomicBoolean(false)
     val lastMediaArrivalAtMs = AtomicLong(0L)
 
@@ -381,17 +396,35 @@ internal class HlsTapEventQueue(
         cacheKey: String,
         url: String,
         byteRange: HlsTapByteRange?,
-        bytes: ByteArray
+        bytes: ByteArray,
+        sourceScopeRevision: Long,
+        initCommitVersion: Long
     ) {
         synchronized(closeLock) {
             if (closed.get()) return
+            if (sourceGeneration > highestInitGeneration) {
+                highestInitGeneration = sourceGeneration
+                latestInitCommitVersionByKey.clear()
+            } else if (sourceGeneration > 0L && sourceGeneration < highestInitGeneration) {
+                return
+            }
+            if (initCommitVersion > 0L && cacheKey.isNotEmpty()) {
+                val versionKey = InitVersionKey(sourceGeneration, sourceScopeRevision, cacheKey)
+                val existing = latestInitCommitVersionByKey[versionKey]
+                if (existing != null && existing >= initCommitVersion) {
+                    return
+                }
+                latestInitCommitVersionByKey[versionKey] = initCommitVersion
+            }
             channel.trySend(
                 HlsTapEvent.InitSegment(
                     sourceGeneration = sourceGeneration,
                     cacheKey = cacheKey,
                     url = url,
                     byteRange = byteRange,
-                    bytes = bytes
+                    bytes = bytes,
+                    sourceScopeRevision = sourceScopeRevision,
+                    initCommitVersion = initCommitVersion
                 )
             )
         }
@@ -512,6 +545,7 @@ internal class HlsTapEventQueue(
 
     companion object {
         const val MAX_HLS_TAP_QUEUE_BYTES: Long = 24L * 1024L * 1024L
+        private const val MAX_TRACKED_INIT_VERSIONS: Int = 64
     }
 }
 
@@ -528,7 +562,8 @@ internal class StagedHlsPart(
     val chunks: List<ByteArray>,
     val chunkLengths: IntArray,
     val totalBytes: Int,
-    val sourceScopeRevision: Long = 0L
+    val sourceScopeRevision: Long = 0L,
+    val segmentIsFmp4: Boolean = !initMapCacheKey.isNullOrEmpty()
 )
 
 internal class StagedSequenceFlush(
@@ -826,6 +861,11 @@ internal class HlsSegmentTracker {
             size > MAX_CACHED_INIT_MAPS
     }
 
+    private val cachedInitMapVersions = object : LinkedHashMap<String, Long>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean =
+            size > MAX_TRACKED_INIT_MAP_VERSIONS
+    }
+
     private var activeScopeKey: String = ""
     private var activeScopeLedger = ScopeCommittedLedger()
     private val archivedScopeLedgers =
@@ -892,10 +932,21 @@ internal class HlsSegmentTracker {
         publishedSegmentPartSpecs.clear()
     }
 
-    fun cacheInitMap(cacheKey: String?, bytes: ByteArray?) {
-        if (!cacheKey.isNullOrEmpty() && bytes != null && bytes.isNotEmpty()) {
-            cachedInitMaps[cacheKey] = bytes
+    fun cacheInitMap(
+        cacheKey: String?,
+        bytes: ByteArray?,
+        initCommitVersion: Long = 0L
+    ): Boolean {
+        if (cacheKey.isNullOrEmpty() || bytes == null || bytes.isEmpty()) return false
+        if (initCommitVersion > 0L) {
+            val existingVersion = cachedInitMapVersions[cacheKey] ?: 0L
+            if (existingVersion >= initCommitVersion) {
+                return false
+            }
+            cachedInitMapVersions[cacheKey] = initCommitVersion
         }
+        cachedInitMaps[cacheKey] = bytes
+        return true
     }
 
     fun getCachedInitMap(cacheKey: String?): ByteArray? =
@@ -1344,6 +1395,7 @@ internal class HlsSegmentTracker {
     companion object {
         private const val RECENT_KEY_CAPACITY = 64
         private const val MAX_CACHED_INIT_MAPS = 4
+        private const val MAX_TRACKED_INIT_MAP_VERSIONS = 32
         private const val MAX_TRACKED_SEQUENCES = 32
         private const val MAX_ARCHIVED_SCOPES = 32
         private const val COMPLETE_DURATION_EPSILON_SEC = 0.05

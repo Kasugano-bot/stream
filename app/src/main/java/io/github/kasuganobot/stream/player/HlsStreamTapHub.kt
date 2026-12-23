@@ -33,6 +33,12 @@ internal interface ResolvedUrlProvider {
     val resolvedUrl: String?
 }
 
+internal enum class HlsContainerKind {
+    MPEG_TS,
+    FMP4,
+    UNKNOWN
+}
+
 /**
  * Thread-safe, zero-disk-I/O HLS playlist metadata registry, always-on `#EXT-X-MAP` initialization
  * segment cache, and clean-EOF media segment multiplexer backing [StreamPlayerController.attachHlsTap].
@@ -91,7 +97,8 @@ internal class HlsStreamTapHub {
         var boundInitIsRfcFallback: Boolean = false,
         var resolvedUrl: String = "",
         var boundAndVerified: Boolean = boundAtOpen,
-        var invalidatedDropReason: String? = null
+        var invalidatedDropReason: String? = null,
+        val captureOpenOrder: Long = 0L
     ) {
         internal enum class BoundCaptureRole {
             UNBOUND,
@@ -221,7 +228,10 @@ internal class HlsStreamTapHub {
 
     private class CachedInitSegmentBytes(
         val bytes: ByteArray,
-        val openStartPlaylistSeq: Long
+        val openStartPlaylistSeq: Long,
+        val openOrder: Long = 0L,
+        val commitVersion: Long = 0L,
+        val sourceScopeRevision: Long = 0L
     )
 
     private val lock = Any()
@@ -230,6 +240,11 @@ internal class HlsStreamTapHub {
     private var nextSourceScopeRevision: Long = 0L
     private var mediaPlaylistCommitSeq: Long = 0L
     private var playlistOpenOrderSeq: Long = 0L
+    private var nextInitCommitVersion: Long = 0L
+    private var nextCaptureOpenOrder: Long = 0L
+
+    @Volatile
+    internal var beforeInitCallbackDispatchForTest: ((cacheKey: String, commitVersion: Long) -> Unit)? = null
     private var videoVariantCommitEpoch: Long = 0L
     private var lastVideoVariantSwitchOpenOrder: Long = 0L
     private var previousVideoVariantSwitchOpenOrder: Long = 0L
@@ -446,6 +461,13 @@ internal class HlsStreamTapHub {
             override fun removeEldestEntry(
                 eldest: MutableMap.MutableEntry<String, CachedInitSegmentBytes>?
             ): Boolean = size > MAX_CACHED_INIT_SEGMENTS
+        }
+
+    private val latestInitCommitVersionByKey =
+        object : LinkedHashMap<String, Long>(16, 0.75f, true) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<String, Long>?
+            ): Boolean = size > MAX_TRACKED_INIT_COMMIT_VERSIONS
         }
 
     private val registeredMediaPathQueries = HashSet<String>(256)
@@ -963,6 +985,7 @@ internal class HlsStreamTapHub {
             conflictingPrimaryInitKeys.clear()
             conflictingRfcFallbackInitKeys.clear()
             initSegmentBytesCache.clear()
+            latestInitCommitVersionByKey.clear()
             activeInFlightCaptures.clear()
             clearMediaSegmentsLocked()
             return toAwait
@@ -1049,7 +1072,8 @@ internal class HlsStreamTapHub {
 
     private fun snapshotBootstrapLocked(sourceGeneration: Long): HlsTapBootstrap {
         val init = resolveEffectiveInitForCacheLocked(latestInitMap)
-        val cachedBytes = init?.takeIf { !it.hasInvalidByteRange }?.let { initSegmentBytesCache[it.cacheKey]?.bytes }
+        val cachedInitEntry = init?.takeIf { !it.hasInvalidByteRange }?.let { initSegmentBytesCache[it.cacheKey] }
+        val cachedBytes = cachedInitEntry?.bytes
         val activeScope = currentSourceScopeKey
         val specsSnapshot = if (publishedSegmentPartSpecs.isEmpty()) {
             emptyList()
@@ -1067,7 +1091,8 @@ internal class HlsStreamTapHub {
             initMapBytes = cachedBytes,
             publishedSegmentPartSpecs = specsSnapshot,
             sourceScopeKey = activeScope,
-            sourceScopeRevision = currentSourceScopeRevision
+            sourceScopeRevision = currentSourceScopeRevision,
+            initMapCommitVersion = cachedInitEntry?.commitVersion ?: 0L
         )
     }
 
@@ -1138,7 +1163,8 @@ internal class HlsStreamTapHub {
                 boundInitByteRange = boundInitByteRange,
                 boundInitIsRfcFallback = boundInitIsRfcFallback,
                 boundAndVerified = boundAtOpen,
-                invalidatedDropReason = preOpen.conflictDropReason
+                invalidatedDropReason = preOpen.conflictDropReason,
+                captureOpenOrder = ++nextCaptureOpenOrder
             )
             activeInFlightCaptures.add(token)
             return InFlightOpenCapture(preOpen = preOpen, token = token)
@@ -1210,10 +1236,6 @@ internal class HlsStreamTapHub {
                 else -> null
             } ?: return PostOpenInitResolution()
 
-            val effectiveOpenStartSeq = computeEffectiveOpenStartSeq(
-                openStartPlaylistSeq = openStartPlaylistSeq,
-                registeredAtPlaylistSeq = matchedInit.registeredAtPlaylistSeq
-            )
             val postBindConflict = findPrimaryAliasConflictDropReasonLocked(
                 requestUrl = requestUrl,
                 resolvedUrl = resolvedUrl,
@@ -1226,7 +1248,7 @@ internal class HlsStreamTapHub {
                 byteRange = byteRange,
                 matchedInit = matchedInit,
                 matchedMedia = null,
-                openStartPlaylistSeq = effectiveOpenStartSeq,
+                openStartPlaylistSeq = openStartPlaylistSeq,
                 captureToken = captureToken,
                 checkEvictionWatermark = captureToken == null || !captureToken.boundAndVerified
             )
@@ -1295,16 +1317,12 @@ internal class HlsStreamTapHub {
                 else -> null
             } ?: return PostOpenMediaResolution()
 
-            val effectiveOpenStartSeq = computeEffectiveOpenStartSeq(
-                openStartPlaylistSeq = openStartPlaylistSeq,
-                registeredAtPlaylistSeq = matchedMedia.registeredAtPlaylistSeq
-            )
             val postBindBlockedOrConflict = findBlockedOrConflictMediaReasonLocked(
                 requestUrl = requestUrl,
                 resolvedUrl = resolvedUrl,
                 byteRange = byteRange,
                 matchedAtOpen = matchedMedia,
-                openStartPlaylistSeq = effectiveOpenStartSeq,
+                openStartPlaylistSeq = openStartPlaylistSeq,
                 captureToken = captureToken,
                 checkEvictionWatermark = captureToken == null || !captureToken.boundAndVerified
             )
@@ -2402,8 +2420,13 @@ internal class HlsStreamTapHub {
         captureToken: InFlightCaptureToken? = null,
         checkEvictionWatermark: Boolean = false
     ): String? {
+        val actualOpenSeq = when {
+            captureToken != null && captureToken.openStartPlaylistSeq >= 0L -> captureToken.openStartPlaylistSeq
+            openStartPlaylistSeq >= 0L -> openStartPlaylistSeq
+            else -> -1L
+        }
         val effectiveSeq = computeEffectiveOpenStartSeq(
-            openStartPlaylistSeq = openStartPlaylistSeq,
+            openStartPlaylistSeq = actualOpenSeq,
             registeredAtPlaylistSeq = matchedInit?.registeredAtPlaylistSeq ?: 0L
         )
         val pinnedPrimary = (matchedInit != null && !matchedInit.isRfcFallback) ||
@@ -2448,24 +2471,27 @@ internal class HlsStreamTapHub {
                     )?.let { return it }
                 }
             }
-            if (checkEvictionWatermark && (captureToken == null || !captureToken.boundAndVerified)) {
-                if (matchedInit != null && matchedInit.isRfcFallback) {
-                    if (maxEvictedRfcConflictMinValidOpenSeq > 0L &&
-                        effectiveSeq < maxEvictedRfcConflictMinValidOpenSeq
-                    ) {
-                        return lastEvictedRfcConflictReason
-                    }
-                    if (maxEvictedPrimaryConflictMinValidOpenSeq > 0L &&
-                        effectiveSeq < maxEvictedPrimaryConflictMinValidOpenSeq
-                    ) {
-                        return lastEvictedPrimaryConflictReason
-                    }
-                } else {
-                    if (maxEvictedPrimaryConflictMinValidOpenSeq > 0L &&
-                        effectiveSeq < maxEvictedPrimaryConflictMinValidOpenSeq
-                    ) {
-                        return lastEvictedPrimaryConflictReason
-                    }
+        }
+        if (checkEvictionWatermark &&
+            actualOpenSeq >= 0L &&
+            (captureToken == null || !captureToken.boundAndVerified)
+        ) {
+            if (matchedInit != null && matchedInit.isRfcFallback) {
+                if (maxEvictedRfcConflictMinValidOpenSeq > 0L &&
+                    actualOpenSeq < maxEvictedRfcConflictMinValidOpenSeq
+                ) {
+                    return lastEvictedRfcConflictReason
+                }
+                if (maxEvictedPrimaryConflictMinValidOpenSeq > 0L &&
+                    actualOpenSeq < maxEvictedPrimaryConflictMinValidOpenSeq
+                ) {
+                    return lastEvictedPrimaryConflictReason
+                }
+            } else {
+                if (maxEvictedPrimaryConflictMinValidOpenSeq > 0L &&
+                    actualOpenSeq < maxEvictedPrimaryConflictMinValidOpenSeq
+                ) {
+                    return lastEvictedPrimaryConflictReason
                 }
             }
         }
@@ -2501,8 +2527,13 @@ internal class HlsStreamTapHub {
         captureToken: InFlightCaptureToken? = null,
         checkEvictionWatermark: Boolean = false
     ): String? {
+        val actualOpenSeq = when {
+            captureToken != null && captureToken.openStartPlaylistSeq >= 0L -> captureToken.openStartPlaylistSeq
+            openStartPlaylistSeq >= 0L -> openStartPlaylistSeq
+            else -> -1L
+        }
         val effectiveSeq = computeEffectiveOpenStartSeq(
-            openStartPlaylistSeq = openStartPlaylistSeq,
+            openStartPlaylistSeq = actualOpenSeq,
             registeredAtPlaylistSeq = matchedAtOpen?.registeredAtPlaylistSeq ?: 0L
         )
         val pinnedPrimary = matchedAtOpen != null && !matchedAtOpen.isRfcFallback
@@ -2546,24 +2577,27 @@ internal class HlsStreamTapHub {
                     )?.let { return it }
                 }
             }
-            if (checkEvictionWatermark && (captureToken == null || !captureToken.boundAndVerified)) {
-                if (matchedAtOpen != null && matchedAtOpen.isRfcFallback) {
-                    if (maxEvictedRfcConflictMinValidOpenSeq > 0L &&
-                        effectiveSeq < maxEvictedRfcConflictMinValidOpenSeq
-                    ) {
-                        return lastEvictedRfcConflictReason
-                    }
-                    if (maxEvictedPrimaryConflictMinValidOpenSeq > 0L &&
-                        effectiveSeq < maxEvictedPrimaryConflictMinValidOpenSeq
-                    ) {
-                        return lastEvictedPrimaryConflictReason
-                    }
-                } else {
-                    if (maxEvictedPrimaryConflictMinValidOpenSeq > 0L &&
-                        effectiveSeq < maxEvictedPrimaryConflictMinValidOpenSeq
-                    ) {
-                        return lastEvictedPrimaryConflictReason
-                    }
+        }
+        if (checkEvictionWatermark &&
+            actualOpenSeq >= 0L &&
+            (captureToken == null || !captureToken.boundAndVerified)
+        ) {
+            if (matchedAtOpen != null && matchedAtOpen.isRfcFallback) {
+                if (maxEvictedRfcConflictMinValidOpenSeq > 0L &&
+                    actualOpenSeq < maxEvictedRfcConflictMinValidOpenSeq
+                ) {
+                    return lastEvictedRfcConflictReason
+                }
+                if (maxEvictedPrimaryConflictMinValidOpenSeq > 0L &&
+                    actualOpenSeq < maxEvictedPrimaryConflictMinValidOpenSeq
+                ) {
+                    return lastEvictedPrimaryConflictReason
+                }
+            } else {
+                if (maxEvictedPrimaryConflictMinValidOpenSeq > 0L &&
+                    actualOpenSeq < maxEvictedPrimaryConflictMinValidOpenSeq
+                ) {
+                    return lastEvictedPrimaryConflictReason
                 }
             }
         }
@@ -3605,7 +3639,7 @@ internal class HlsStreamTapHub {
                             hasIncompatibleExternalAudio = true
                         }
                         playlistKnown = true
-                        usesFmp4InitMap = parsed.hasInitMap
+                        usesFmp4InitMap = classifyPlaylistUsesFmp4(parsed)
                         notifyPlaylistFormatResolved = true
                         notifyUsesInitMap = usesFmp4InitMap
                         notifyIncompatibleAudio = true
@@ -4551,7 +4585,9 @@ internal class HlsStreamTapHub {
                             }
                         } else {
                             playlistKnown = true
-                            usesFmp4InitMap = parsed.hasInitMap || scopeHasUnresolvedInitMap
+                            usesFmp4InitMap = classifyPlaylistUsesFmp4(parsed) ||
+                                (scopeHasUnresolvedInitMap &&
+                                    !parsed.segments.any { classifyContainerFromUrl(it.url) == HlsContainerKind.MPEG_TS })
                             latestInitMap = resolvedLatestPrimaryInit
                             notifyPlaylistFormatResolved = true
                         }
@@ -4601,6 +4637,14 @@ internal class HlsStreamTapHub {
         }
     }
 
+    private fun isInitCommitSupersededLocked(cacheKey: String, commitVersion: Long): Boolean {
+        if (commitVersion <= 0L) return false
+        val latestVersion = latestInitCommitVersionByKey[cacheKey]
+        if (latestVersion != null && latestVersion > commitVersion) return true
+        val cached = initSegmentBytesCache[cacheKey]
+        return cached != null && cached.commitVersion > commitVersion
+    }
+
     fun onInitSegmentLoaded(
         sourceGeneration: Long,
         initSegment: RegisteredInitSegment,
@@ -4609,7 +4653,8 @@ internal class HlsStreamTapHub {
         requestUrl: String = initSegment.url,
         resolvedUrl: String = initSegment.url,
         openStartPlaylistSeq: Long = -1L,
-        captureToken: InFlightCaptureToken? = null
+        captureToken: InFlightCaptureToken? = null,
+        openOrder: Long = captureToken?.captureOpenOrder ?: 0L
     ) {
         if (initSegment.hasInvalidByteRange) return
         if (bytes.isEmpty() || bytes.size > MAX_INIT_SEGMENT_BYTES) return
@@ -4618,13 +4663,10 @@ internal class HlsStreamTapHub {
         var reg: ListenerRegistration? = null
         var effectiveScopeRevision = 0L
         var conflictDropReason: String? = null
+        var committedVersion = 0L
         synchronized(lock) {
             if (sourceGeneration != currentSourceGeneration) return
             val effectiveRequestUrl = requestUrl.ifEmpty { initSegment.url }
-            val effectiveOpenStartSeq = computeEffectiveOpenStartSeq(
-                openStartPlaylistSeq = openStartPlaylistSeq,
-                registeredAtPlaylistSeq = initSegment.registeredAtPlaylistSeq
-            )
             val initAliasConflict = captureToken?.invalidatedDropReason
                 ?: findPrimaryAliasConflictDropReasonLocked(
                     requestUrl = effectiveRequestUrl,
@@ -4639,7 +4681,7 @@ internal class HlsStreamTapHub {
                     byteRange = initSegment.byteRange,
                     matchedInit = initSegment,
                     matchedMedia = null,
-                    openStartPlaylistSeq = effectiveOpenStartSeq,
+                    openStartPlaylistSeq = openStartPlaylistSeq,
                     captureToken = captureToken,
                     checkEvictionWatermark = captureToken == null || !captureToken.boundAndVerified
                 )
@@ -4706,23 +4748,49 @@ internal class HlsStreamTapHub {
                 } else {
                     currentSourceScopeRevision
                 }
-                val existingCached = initSegmentBytesCache[initSegment.cacheKey]
-                if (existingCached != null &&
-                    effectiveOpenStartSeq >= 0L &&
-                    existingCached.openStartPlaylistSeq > effectiveOpenStartSeq
-                ) {
-                    // Older openStartPlaylistSeq request MUST NEVER overwrite a cached init
-                    // committed by a strictly newer openStartPlaylistSeq in the same scope.
-                    return
+                val actualOpenStartSeq = when {
+                    captureToken != null && captureToken.openStartPlaylistSeq >= 0L -> captureToken.openStartPlaylistSeq
+                    openStartPlaylistSeq >= 0L -> openStartPlaylistSeq
+                    else -> initSegment.registeredAtPlaylistSeq.coerceAtLeast(0L)
                 }
+                val actualOpenOrder = when {
+                    openOrder > 0L -> openOrder
+                    captureToken != null && captureToken.captureOpenOrder > 0L -> captureToken.captureOpenOrder
+                    else -> 0L
+                }
+                val existingCached = initSegmentBytesCache[initSegment.cacheKey]
+                if (existingCached != null) {
+                    val existingIsStrictlyNewer =
+                        existingCached.openStartPlaylistSeq > actualOpenStartSeq ||
+                            (existingCached.openStartPlaylistSeq == actualOpenStartSeq &&
+                                actualOpenOrder > 0L &&
+                                existingCached.openOrder > actualOpenOrder)
+                    if (existingIsStrictlyNewer) {
+                        // Older init request MUST NEVER overwrite a cached init committed by a
+                        // newer request (either strictly newer openStartPlaylistSeq or newer
+                        // captureOpenOrder within the same playlist sequence).
+                        return
+                    }
+                }
+                committedVersion = ++nextInitCommitVersion
+                latestInitCommitVersionByKey[initSegment.cacheKey] = committedVersion
                 initSegmentBytesCache[initSegment.cacheKey] = CachedInitSegmentBytes(
                     bytes = bytes,
-                    openStartPlaylistSeq = maxOf(effectiveOpenStartSeq, 0L)
+                    openStartPlaylistSeq = maxOf(actualOpenStartSeq, 0L),
+                    openOrder = actualOpenOrder,
+                    commitVersion = committedVersion,
+                    sourceScopeRevision = effectiveScopeRevision
                 )
                 if (latestInitMap == null) {
                     latestInitMap = initSegment
                 }
-                usesFmp4InitMap = true
+                val initContainerKind = classifySegmentContainer(
+                    segmentUrl = null,
+                    initMapUrl = initSegment.url,
+                    initBytes = bytes,
+                    hasInitMap = true
+                )
+                usesFmp4InitMap = (initContainerKind != HlsContainerKind.MPEG_TS)
                 reg = acquireActiveRegistrationLocked()?.also { active ->
                     active.deliveredInitKeys.add(initSegment.cacheKey)
                 }
@@ -4745,18 +4813,26 @@ internal class HlsStreamTapHub {
             }
             return
         }
+        beforeInitCallbackDispatchForTest?.invoke(initSegment.cacheKey, committedVersion)
         dispatchWithBarrier(
             activeReg,
             expectedSourceGeneration = sourceGeneration,
             minScopeRevision = effectiveScopeRevision
         ) { listener ->
-            listener.onInitSegment(
-                sourceGeneration = sourceGeneration,
-                cacheKey = initSegment.cacheKey,
-                url = initSegment.url,
-                byteRange = initSegment.byteRange,
-                bytes = bytes
-            )
+            val superseded = synchronized(lock) {
+                isInitCommitSupersededLocked(initSegment.cacheKey, committedVersion)
+            }
+            if (!superseded) {
+                listener.onInitSegment(
+                    sourceGeneration = sourceGeneration,
+                    cacheKey = initSegment.cacheKey,
+                    url = initSegment.url,
+                    byteRange = initSegment.byteRange,
+                    bytes = bytes,
+                    sourceScopeRevision = effectiveScopeRevision,
+                    initCommitVersion = committedVersion
+                )
+            }
         }
     }
 
@@ -4780,17 +4856,13 @@ internal class HlsStreamTapHub {
             var conflictDropRevision = 0L
             synchronized(lock) {
                 if (sourceGeneration != currentSourceGeneration) return
-                val effectiveZeroSeq = computeEffectiveOpenStartSeq(
-                    openStartPlaylistSeq = openStartPlaylistSeq,
-                    registeredAtPlaylistSeq = matchedAtOpen?.registeredAtPlaylistSeq ?: 0L
-                )
                 val blockedOrConflictZero = captureToken?.invalidatedDropReason
                     ?: findBlockedOrConflictMediaReasonLocked(
                         requestUrl = requestUrl,
                         resolvedUrl = resolvedUrl,
                         byteRange = requestByteRange,
                         matchedAtOpen = matchedAtOpen,
-                        openStartPlaylistSeq = effectiveZeroSeq,
+                        openStartPlaylistSeq = openStartPlaylistSeq,
                         captureToken = captureToken,
                         checkEvictionWatermark = matchedAtOpen != null &&
                             (captureToken == null || !captureToken.boundAndVerified)
@@ -4916,6 +4988,8 @@ internal class HlsStreamTapHub {
         var tappedSegment: HlsTappedSegment? = null
         var pendingCachedInitSeg: RegisteredInitSegment? = null
         var pendingCachedInitBytes: ByteArray? = null
+        var pendingCachedInitCommitVersion = 0L
+        var pendingCachedInitScopeRevision = 0L
         var dropReason: String? = null
         var dropScopeRevision = 0L
         val reg: ListenerRegistration
@@ -4930,17 +5004,13 @@ internal class HlsStreamTapHub {
             // Enforce blocked (unresolved-init / unverified-delta), token invalidation, AND
             // alias-colliding / superseded segments at EOF BEFORE accepting matchedAtOpen so
             // same-scope refreshes during an in-flight read NEVER leak bare or ambiguous media bytes!
-            val effectiveOpenStartSeq = computeEffectiveOpenStartSeq(
-                openStartPlaylistSeq = openStartPlaylistSeq,
-                registeredAtPlaylistSeq = matchedAtOpen?.registeredAtPlaylistSeq ?: 0L
-            )
             val blockedOrConflictReason = captureToken?.invalidatedDropReason
                 ?: findBlockedOrConflictMediaReasonLocked(
                     requestUrl = requestUrl,
                     resolvedUrl = resolvedUrl,
                     byteRange = requestByteRange,
                     matchedAtOpen = matchedAtOpen,
-                    openStartPlaylistSeq = effectiveOpenStartSeq,
+                    openStartPlaylistSeq = openStartPlaylistSeq,
                     captureToken = captureToken,
                     checkEvictionWatermark = matchedAtOpen != null &&
                         (captureToken == null || !captureToken.boundAndVerified)
@@ -5041,16 +5111,12 @@ internal class HlsStreamTapHub {
                 }
                 val unresolvedReason = unresolvedScopeDropReasonOrNull()
                 val fallbackMetaConflict = if (matchedAtOpen == null && meta != null) {
-                    val effectiveFallbackSeq = computeEffectiveOpenStartSeq(
-                        openStartPlaylistSeq = openStartPlaylistSeq,
-                        registeredAtPlaylistSeq = meta.registeredAtPlaylistSeq
-                    )
                     findBlockedOrConflictMediaReasonLocked(
                         requestUrl = requestUrl,
                         resolvedUrl = resolvedUrl,
                         byteRange = requestByteRange,
                         matchedAtOpen = meta,
-                        openStartPlaylistSeq = effectiveFallbackSeq,
+                        openStartPlaylistSeq = openStartPlaylistSeq,
                         captureToken = captureToken,
                         checkEvictionWatermark = captureToken == null || !captureToken.boundAndVerified
                     ) ?: if ((captureToken == null || !captureToken.boundAtOpen) &&
@@ -5108,16 +5174,21 @@ internal class HlsStreamTapHub {
                         dropScopeRevision = effectiveScopeRevision
                         reg = acquireActiveRegistrationLocked() ?: return
                     } else {
-                        val effectiveUsesInitMap = if (meta != null) {
-                            meta.initMap != null
-                        } else {
-                            initMap != null || usesFmp4InitMap
-                        }
                         val effectiveUrl = meta?.url ?: requestUrl.ifEmpty { resolvedUrl }
                         val effectiveRange = meta?.byteRange ?: requestByteRange
                         val effectiveScopeKey = meta?.sourceScopeKey?.ifEmpty { currentSourceScopeKey }
                             ?.ifEmpty { "gen:$sourceGeneration" }
                             ?: currentSourceScopeKey.ifEmpty { "gen:$sourceGeneration" }
+                        val cachedInitEntry = initMap?.let { initSegmentBytesCache[it.cacheKey] }
+                        val effectiveUsesInitMap = classifySegmentContainer(
+                            segmentUrl = effectiveUrl,
+                            initMapUrl = initMap?.url,
+                            initBytes = cachedInitEntry?.bytes,
+                            mediaChunks = chunks,
+                            mediaChunkLengths = chunkLengths,
+                            mediaTotalBytes = totalBytes,
+                            hasInitMap = if (meta != null) meta.initMap != null else (initMap != null || usesFmp4InitMap)
+                        ) == HlsContainerKind.FMP4
 
                         tappedSegment = HlsTappedSegment(
                             sourceGeneration = sourceGeneration,
@@ -5139,11 +5210,16 @@ internal class HlsStreamTapHub {
                         )
                         reg = acquireActiveRegistrationLocked() ?: return
                         if (initMap != null && !reg.deliveredInitKeys.contains(initMap.cacheKey)) {
-                            val cached = initSegmentBytesCache[initMap.cacheKey]?.bytes
-                            if (cached != null && cached.isNotEmpty()) {
+                            if (cachedInitEntry != null && cachedInitEntry.bytes.isNotEmpty()) {
                                 reg.deliveredInitKeys.add(initMap.cacheKey)
                                 pendingCachedInitSeg = initMap
-                                pendingCachedInitBytes = cached
+                                pendingCachedInitBytes = cachedInitEntry.bytes
+                                pendingCachedInitCommitVersion = cachedInitEntry.commitVersion
+                                pendingCachedInitScopeRevision = if (cachedInitEntry.sourceScopeRevision > 0L) {
+                                    cachedInitEntry.sourceScopeRevision
+                                } else {
+                                    effectiveScopeRevision
+                                }
                             }
                         }
                     }
@@ -5169,19 +5245,28 @@ internal class HlsStreamTapHub {
         val segment = tappedSegment ?: return
         val cachedInitSeg = pendingCachedInitSeg
         val cachedInitBytes = pendingCachedInitBytes
+        val cachedInitVersion = pendingCachedInitCommitVersion
+        val cachedInitScopeRev = pendingCachedInitScopeRevision
         dispatchWithBarrier(
             reg,
             expectedSourceGeneration = sourceGeneration,
             minScopeRevision = segment.sourceScopeRevision
         ) { listener ->
             if (cachedInitSeg != null && cachedInitBytes != null) {
-                listener.onInitSegment(
-                    sourceGeneration = sourceGeneration,
-                    cacheKey = cachedInitSeg.cacheKey,
-                    url = cachedInitSeg.url,
-                    byteRange = cachedInitSeg.byteRange,
-                    bytes = cachedInitBytes
-                )
+                val superseded = synchronized(lock) {
+                    isInitCommitSupersededLocked(cachedInitSeg.cacheKey, cachedInitVersion)
+                }
+                if (!superseded) {
+                    listener.onInitSegment(
+                        sourceGeneration = sourceGeneration,
+                        cacheKey = cachedInitSeg.cacheKey,
+                        url = cachedInitSeg.url,
+                        byteRange = cachedInitSeg.byteRange,
+                        bytes = cachedInitBytes,
+                        sourceScopeRevision = cachedInitScopeRev,
+                        initCommitVersion = cachedInitVersion
+                    )
+                }
             }
             listener.onMediaSegment(segment)
         }
@@ -6510,6 +6595,7 @@ internal class HlsStreamTapHub {
 
         internal const val MAX_REGISTERED_INIT_SEGMENTS: Int = 16
         internal const val MAX_CACHED_INIT_SEGMENTS: Int = 2
+        private const val MAX_TRACKED_INIT_COMMIT_VERSIONS: Int = 32
         internal const val MAX_REGISTERED_MEDIA_SEGMENTS: Int = 192
         private const val MAX_EXTERNAL_AUDIO_URLS: Int = 64
         private const val MAX_EXTERNAL_AUDIO_SEGMENT_URLS: Int = 128
@@ -6535,6 +6621,163 @@ internal class HlsStreamTapHub {
             "HLS 增量播放列表 (#EXT-X-SKIP) 缺少可验证的历史分片上下文，无法保证连续性与初始化段完整"
 
         private val callbackDepth = ThreadLocal<Int>()
+
+        private fun isIsoBmffFourCc(b4: Byte, b5: Byte, b6: Byte, b7: Byte): Boolean {
+            val fourCc = ((b4.toInt() and 0xFF) shl 24) or
+                ((b5.toInt() and 0xFF) shl 16) or
+                ((b6.toInt() and 0xFF) shl 8) or
+                (b7.toInt() and 0xFF)
+            return when (fourCc) {
+                0x66747970, // ftyp
+                0x73747970, // styp
+                0x6D6F6F76, // moov
+                0x6D6F6F66, // moof
+                0x73696478, // sidx
+                0x70726674, // prft
+                0x656D7367, // emsg
+                0x66726565, // free
+                0x736B6970, // skip
+                0x6D646174 -> true // mdat
+                else -> false
+            }
+        }
+
+        internal fun sniffContainerFromBytes(
+            bytes: ByteArray?,
+            validLength: Int = bytes?.size ?: 0
+        ): HlsContainerKind {
+            if (bytes == null || validLength <= 0) return HlsContainerKind.UNKNOWN
+            val len = minOf(validLength, bytes.size)
+            if (len >= 8) {
+                val boxSize = ((bytes[0].toInt() and 0xFF).toLong() shl 24) or
+                    ((bytes[1].toInt() and 0xFF).toLong() shl 16) or
+                    ((bytes[2].toInt() and 0xFF).toLong() shl 8) or
+                    (bytes[3].toInt() and 0xFF).toLong()
+                val validBoxSize = boxSize == 0L || boxSize == 1L || boxSize in 8L..0x3FFFFFFFL
+                if (validBoxSize && isIsoBmffFourCc(bytes[4], bytes[5], bytes[6], bytes[7])) {
+                    return HlsContainerKind.FMP4
+                }
+            }
+            if (len >= 188 && bytes[0] == 0x47.toByte()) {
+                if (len == 188 || (len >= 189 && bytes[188] == 0x47.toByte())) {
+                    return HlsContainerKind.MPEG_TS
+                }
+            }
+            if (len >= 197 && bytes[4] == 0x47.toByte() && bytes[196] == 0x47.toByte()) {
+                return HlsContainerKind.MPEG_TS
+            }
+            return HlsContainerKind.UNKNOWN
+        }
+
+        internal fun sniffContainerFromChunks(
+            chunks: List<ByteArray>,
+            chunkLengths: IntArray,
+            totalBytes: Int
+        ): HlsContainerKind {
+            if (chunks.isEmpty() || totalBytes <= 0) return HlsContainerKind.UNKNOWN
+            val firstLen = chunkLengths[0]
+            if (firstLen >= 200 || firstLen >= totalBytes) {
+                return sniffContainerFromBytes(chunks[0], minOf(firstLen, totalBytes))
+            }
+            val probeLen = minOf(totalBytes, 200)
+            val scratch = ByteArray(probeLen)
+            var dst = 0
+            for (i in chunks.indices) {
+                if (dst >= probeLen) break
+                val take = minOf(chunkLengths[i], probeLen - dst)
+                if (take > 0) {
+                    System.arraycopy(chunks[i], 0, scratch, dst, take)
+                    dst += take
+                }
+            }
+            return sniffContainerFromBytes(scratch, dst)
+        }
+
+        internal fun classifyContainerFromUrl(url: String?): HlsContainerKind {
+            if (url.isNullOrBlank()) return HlsContainerKind.UNKNOWN
+            val path = url.substringBefore('#').substringBefore('?')
+            val lastSegment = path.substringAfterLast('/').lowercase(Locale.US)
+            return when {
+                lastSegment.endsWith(".ts") ||
+                    lastSegment.endsWith(".m2ts") ||
+                    lastSegment.endsWith(".mts") -> HlsContainerKind.MPEG_TS
+
+                lastSegment.endsWith(".mp4") ||
+                    lastSegment.endsWith(".m4s") ||
+                    lastSegment.endsWith(".cmfv") ||
+                    lastSegment.endsWith(".cmfa") ||
+                    lastSegment.endsWith(".cmfm") ||
+                    lastSegment.endsWith(".m4v") ||
+                    lastSegment.endsWith(".m4a") ||
+                    lastSegment.endsWith(".m4f") ||
+                    lastSegment.endsWith(".mp4s") -> HlsContainerKind.FMP4
+
+                else -> HlsContainerKind.UNKNOWN
+            }
+        }
+
+        internal fun classifySegmentContainer(
+            segmentUrl: String?,
+            initMapUrl: String?,
+            initBytes: ByteArray? = null,
+            mediaChunks: List<ByteArray>? = null,
+            mediaChunkLengths: IntArray? = null,
+            mediaTotalBytes: Int = 0,
+            hasInitMap: Boolean = !initMapUrl.isNullOrEmpty()
+        ): HlsContainerKind {
+            val initByteKind = sniffContainerFromBytes(initBytes)
+            if (initByteKind != HlsContainerKind.UNKNOWN) return initByteKind
+            if (mediaChunks != null && mediaChunkLengths != null && mediaTotalBytes > 0) {
+                val mediaByteKind = sniffContainerFromChunks(mediaChunks, mediaChunkLengths, mediaTotalBytes)
+                if (mediaByteKind != HlsContainerKind.UNKNOWN) return mediaByteKind
+            }
+            // Per RFC 8216 §4.3.2.5, fragmented MP4 in HLS requires #EXT-X-MAP. Without an
+            // #EXT-X-MAP declaration (and absent explicit ISO BMFF box bytes), treat the segment
+            // as MPEG-TS rather than misclassifying synthetic .m4s test fixtures without init maps.
+            if (!hasInitMap) {
+                return HlsContainerKind.MPEG_TS
+            }
+            val segUrlKind = classifyContainerFromUrl(segmentUrl)
+            val initUrlKind = classifyContainerFromUrl(initMapUrl)
+            if (segUrlKind == HlsContainerKind.FMP4 || initUrlKind == HlsContainerKind.FMP4) {
+                return HlsContainerKind.FMP4
+            }
+            if (segUrlKind == HlsContainerKind.MPEG_TS || initUrlKind == HlsContainerKind.MPEG_TS) {
+                return HlsContainerKind.MPEG_TS
+            }
+            return HlsContainerKind.FMP4
+        }
+
+        internal fun classifyPlaylistUsesFmp4(
+            media: HlsPlaylistParser.HlsParsedPlaylist.Media,
+            firstSegmentOverride: HlsPlaylistParser.HlsMediaSegment? = null
+        ): Boolean {
+            val firstSeg = firstSegmentOverride ?: media.segments.firstOrNull()
+            if (firstSeg != null) {
+                return classifySegmentContainer(
+                    segmentUrl = firstSeg.url,
+                    initMapUrl = firstSeg.initMap?.url,
+                    hasInitMap = firstSeg.initMap != null || firstSeg.hasUnresolvedInitMap
+                ) == HlsContainerKind.FMP4
+            }
+            val firstPart = media.partSegments.firstOrNull { !it.isPreloadHint }
+            if (firstPart != null) {
+                return classifySegmentContainer(
+                    segmentUrl = firstPart.url,
+                    initMapUrl = firstPart.initMap?.url,
+                    hasInitMap = firstPart.initMap != null || firstPart.hasUnresolvedInitMap
+                ) == HlsContainerKind.FMP4
+            }
+            val latestInit = media.latestInitMap
+            if (latestInit != null) {
+                return classifySegmentContainer(
+                    segmentUrl = null,
+                    initMapUrl = latestInit.url,
+                    hasInitMap = true
+                ) == HlsContainerKind.FMP4
+            }
+            return media.hasUnresolvedInitMap
+        }
 
         internal fun encodeDropReason(displayReason: String, recoveryKey: String?): String =
             if (recoveryKey.isNullOrEmpty()) {

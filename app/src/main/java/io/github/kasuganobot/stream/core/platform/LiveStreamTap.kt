@@ -83,7 +83,8 @@ class HlsTapBootstrap(
     val initMapBytes: ByteArray?,
     val publishedSegmentPartSpecs: List<HlsPublishedSegmentPartSpec> = emptyList(),
     val sourceScopeKey: String = "",
-    val sourceScopeRevision: Long = 0L
+    val sourceScopeRevision: Long = 0L,
+    val initMapCommitVersion: Long = 0L
 )
 
 /**
@@ -142,7 +143,9 @@ interface HlsStreamTapListener {
         cacheKey: String,
         url: String,
         byteRange: HlsTapByteRange?,
-        bytes: ByteArray
+        bytes: ByteArray,
+        sourceScopeRevision: Long = 0L,
+        initCommitVersion: Long = 0L
     )
 
     fun onMediaSegment(segment: HlsTappedSegment)
