@@ -312,6 +312,32 @@ run_gh() {
   fi
 }
 
+# Shared jq prelude for strict RFC 8259 JSON parsing via `jq -Rs` (raw text slurp BEFORE `fromjson`).
+# Prevents jq 1.7.1-apple from normalizing scientific-notation or decimal JSON number tokens
+# (`1.234e3`, `1234e0`, `1234E+0`, `12340e-1`, `1234.0`, `0e0`, etc.) or non-RFC-8259 numbers
+# (`1234.`, `1234.e0`, `+1234`, `01234`, `NaN`, `Infinity`) into plain integer `number` values.
+# Preserves all JSON strings verbatim while rewriting valid RFC 8259 non-integer numbers into
+# sentinel objects `{"__non_int_json_number__":"<raw>"}` so strict integer checks reject them
+# consistently with python3 across single-shot and paginated-merge paths.
+JQ_PARSE_STRICT_INT_JSON='
+def parse_strict_json:
+  gsub("(?<str>\"[^\"\\\\]*(?:\\\\.[^\"\\\\]*)*\")|(?<tok>[^\\t\\r\\n \"{}\\[\\]:,]+)";
+    if .str != null then .str
+    elif (.tok | test("^(?:true|false|null|-?(?:0|[1-9][0-9]*))$")) then .tok
+    elif (.tok | test("^-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[eE][+-]?[0-9]+)$")) then
+      ("{\"__non_int_json_number__\":" + (.tok | tojson) + "}")
+    else
+      error("invalid JSON token: \(.tok)")
+    end
+  ) | fromjson;
+def fmt_json_val($v):
+  if ($v | type) == "object" and ($v | length) == 1 and ($v | has("__non_int_json_number__")) and (($v.__non_int_json_number__ | type) == "string") then
+    $v.__non_int_json_number__
+  else
+    ($v | tostring)
+  end;
+'
+
 parse_release_json() {
   local mode="$1"
   local json_input="$2"
@@ -551,53 +577,59 @@ else:
   elif command -v jq >/dev/null 2>&1; then
     case "$mode" in
       targetCommitish)
-        jq -r '.targetCommitish // ""' <<<"$json_input"
+        jq -Rsr "${JQ_PARSE_STRICT_INT_JSON}"'parse_strict_json | if type != "object" then error("not object") else (.targetCommitish // "") end' <<<"$json_input"
         ;;
       tagName)
-        jq -r '.tagName // ""' <<<"$json_input"
+        jq -Rsr "${JQ_PARSE_STRICT_INT_JSON}"'parse_strict_json | if type != "object" then error("not object") else (.tagName // "") end' <<<"$json_input"
         ;;
       isDraft)
-        jq -r 'if (has("isDraft") and (.isDraft | type) == "boolean") then (.isDraft | tostring)
+        jq -Rsr "${JQ_PARSE_STRICT_INT_JSON}"'parse_strict_json | if type != "object" then error("not object")
+               elif (has("isDraft") and (.isDraft | type) == "boolean") then (.isDraft | tostring)
                elif (has("draft") and (.draft | type) == "boolean") then (.draft | tostring)
                else "unknown" end' <<<"$json_input"
         ;;
       releaseNodeId)
-        jq -e -r '
-          (if ((.node_id | type) == "string") and ((.node_id | gsub("^\\s+|\\s+$"; "")) | length) > 0 then (.node_id | gsub("^\\s+|\\s+$"; ""))
-           elif ((.id | type) == "string") and ((.id | gsub("^\\s+|\\s+$"; "")) | length) > 0 then (.id | gsub("^\\s+|\\s+$"; ""))
-           else empty end)
+        jq -e -Rsr "${JQ_PARSE_STRICT_INT_JSON}"'
+          parse_strict_json | select(type == "object")
+          | (if ((.node_id | type) == "string") and ((.node_id | gsub("^\\s+|\\s+$"; "")) | length) > 0 then (.node_id | gsub("^\\s+|\\s+$"; ""))
+             elif ((.id | type) == "string") and ((.id | gsub("^\\s+|\\s+$"; "")) | length) > 0 then (.id | gsub("^\\s+|\\s+$"; ""))
+             else empty end)
         ' <<<"$json_input"
         ;;
       releaseIdentity)
-        jq -r '
-          (
-            ((.databaseId // "") | tostring | select(test("^[0-9]+$")))
-            // (((.apiUrl // .api_url // "") | capture("/releases/(?<id>[0-9]+)$") | .id)?)
-            // (((.uploadUrl // .upload_url // "") | split("{")[0] | split("?")[0] | capture("/releases/(?<id>[0-9]+)/assets$") | .id)?)
-            // ((.databaseId // "") | tostring)
-          ) as $dbid
-          | "id=\(.id // "")|databaseId=\($dbid)|tagName=\(.tagName // "")"
+        jq -Rsr "${JQ_PARSE_STRICT_INT_JSON}"'
+          parse_strict_json | if type != "object" then error("not object") else
+            (
+              ((if (.databaseId | type) == "number" or (.databaseId | type) == "string" then (.databaseId | tostring) else "" end) | select(test("^[0-9]+$")))
+              // (((.apiUrl // .api_url // "") | capture("/releases/(?<id>[0-9]+)$") | .id)?)
+              // (((.uploadUrl // .upload_url // "") | split("{")[0] | split("?")[0] | capture("/releases/(?<id>[0-9]+)/assets$") | .id)?)
+              // fmt_json_val(.databaseId // "")
+            ) as $dbid
+            | "id=\(fmt_json_val(.id // ""))|databaseId=\($dbid)|tagName=\(.tagName // "")"
+          end
         ' <<<"$json_input"
         ;;
       releaseDatabaseId)
-        jq -e -r '
-          ((.databaseId // "") | tostring | select(test("^[0-9]+$")))
+        jq -e -Rsr "${JQ_PARSE_STRICT_INT_JSON}"'
+          parse_strict_json | select(type == "object")
+          | ((if (.databaseId | type) == "number" or (.databaseId | type) == "string" then (.databaseId | tostring) else "" end) | select(test("^[0-9]+$")))
           // (((.apiUrl // .api_url // "") | capture("/releases/(?<id>[0-9]+)$") | .id)?)
           // (((.uploadUrl // .upload_url // "") | split("{")[0] | split("?")[0] | capture("/releases/(?<id>[0-9]+)/assets$") | .id)?)
         ' <<<"$json_input"
         ;;
       releaseUploadUrl)
-        jq -r '(.uploadUrl // .upload_url // "") | split("{")[0] | split("?")[0]' <<<"$json_input"
+        jq -Rsr "${JQ_PARSE_STRICT_INT_JSON}"'parse_strict_json | if type != "object" then error("not object") else ((.uploadUrl // .upload_url // "") | split("{")[0] | split("?")[0]) end' <<<"$json_input"
         ;;
       releaseApiUrl)
-        jq -r '.apiUrl // .api_url // ""' <<<"$json_input"
+        jq -Rsr "${JQ_PARSE_STRICT_INT_JSON}"'parse_strict_json | if type != "object" then error("not object") else (.apiUrl // .api_url // "") end' <<<"$json_input"
         ;;
       releaseUrl)
-        jq -r 'if ((.url // "") | length) > 0 then .url else (.html_url // "") end' <<<"$json_input"
+        jq -Rsr "${JQ_PARSE_STRICT_INT_JSON}"'parse_strict_json | if type != "object" then error("not object") elif ((.url // "") | length) > 0 then .url else (.html_url // "") end' <<<"$json_input"
         ;;
       repoFromUrls)
-        jq -e -r '
-          first(
+        jq -e -Rsr "${JQ_PARSE_STRICT_INT_JSON}"'
+          parse_strict_json | select(type == "object")
+          | first(
             [(.apiUrl // .api_url // ""), (.uploadUrl // .upload_url // ""), ((.assets // [])[] | (.apiUrl // ""))][]
             | split("{")[0] | split("?")[0]
             | capture("^https?://(?<host>[^/]+)(?:/api/(?:v3|uploads))?/repos/(?<repo>[^/]+/[^/]+)/releases(?:/|$)")
@@ -610,80 +642,88 @@ else:
         ' <<<"$json_input"
         ;;
       assetFingerprint)
-        jq -r '(.assets // []) | map("\(.name // "")\tid=\(.id // "")|databaseId=\(.databaseId // "")|apiUrl=\(.apiUrl // "")|url=\(.url // "")|size=\(.size // "")|updatedAt=\(.updatedAt // "")|digest=\(.digest // "")") | sort | .[]' <<<"$json_input"
+        jq -Rsr "${JQ_PARSE_STRICT_INT_JSON}"'parse_strict_json | if type != "object" then error("not object") else (.assets // []) | map("\(.name // "")\tid=\(fmt_json_val(.id // ""))|databaseId=\(fmt_json_val(.databaseId // ""))|apiUrl=\(.apiUrl // "")|url=\(.url // "")|size=\(fmt_json_val(.size // ""))|updatedAt=\(.updatedAt // "")|digest=\(.digest // "")") | sort | .[] end' <<<"$json_input"
         ;;
       hasAsset)
-        jq -e --arg name "$arg" 'any((.assets // [])[]; (.name // "") == $name)' >/dev/null <<<"$json_input"
+        jq -e -Rs --arg name "$arg" "${JQ_PARSE_STRICT_INT_JSON}"'parse_strict_json | if type != "object" then error("not object") else any((.assets // [])[]; (type == "object") and ((.name // "") == $name)) end' >/dev/null <<<"$json_input"
         ;;
       hasAssetByDatabaseId)
-        jq -e --arg id "$arg" '
-          any((.assets // [])[];
-            (first(
-              ((.databaseId // "") | tostring | select(test("^[0-9]+$"))),
-              (((.apiUrl // "") | capture("/releases/assets/(?<id>[0-9]+)$") | .id)? // empty),
-              ((.id // "") | tostring | select(test("^[0-9]+$")))
-            ) // "") == $id)
+        jq -e -Rs --arg id "$arg" "${JQ_PARSE_STRICT_INT_JSON}"'
+          parse_strict_json | if type != "object" then error("not object") else
+            any((.assets // [])[];
+              (type == "object") and ((first(
+                ((if (.databaseId | type) == "number" or (.databaseId | type) == "string" then (.databaseId | tostring) else "" end) | select(test("^[0-9]+$"))),
+                (((.apiUrl // "") | capture("/releases/assets/(?<id>[0-9]+)$") | .id)? // empty),
+                ((if (.id | type) == "number" or (.id | type) == "string" then (.id | tostring) else "" end) | select(test("^[0-9]+$")))
+              ) // "") == $id))
+          end
         ' >/dev/null <<<"$json_input"
         ;;
       assetCountByName)
-        jq -r --arg name "$arg" '[(.assets // [])[] | select((.name // "") == $name)] | length' <<<"$json_input"
+        jq -Rsr --arg name "$arg" "${JQ_PARSE_STRICT_INT_JSON}"'parse_strict_json | if type != "object" then error("not object") else [(.assets // [])[] | select((type == "object") and ((.name // "") == $name))] | length end' <<<"$json_input"
         ;;
       assetIdentity)
-        jq -e -r --arg name "$arg" '
-          [(.assets // [])[] | select((.name // "") == $name) |
-            "id=\(.id // "")|databaseId=\(.databaseId // "")|apiUrl=\(.apiUrl // "")|url=\(.url // "")|size=\(.size // "")|updatedAt=\(.updatedAt // "")|digest=\(.digest // "")"]
+        jq -e -Rsr --arg name "$arg" "${JQ_PARSE_STRICT_INT_JSON}"'
+          parse_strict_json | select(type == "object")
+          | [(.assets // [])[] | select((type == "object") and ((.name // "") == $name)) |
+              "id=\(fmt_json_val(.id // ""))|databaseId=\(fmt_json_val(.databaseId // ""))|apiUrl=\(.apiUrl // "")|url=\(.url // "")|size=\(fmt_json_val(.size // ""))|updatedAt=\(.updatedAt // "")|digest=\(.digest // "")"]
           | if length == 0 then empty else sort | .[] end
         ' <<<"$json_input"
         ;;
       assetId)
-        jq -e -r --arg name "$arg" 'first((.assets // [])[] | select((.name // "") == $name) | ((.databaseId // .id // "") | tostring))' <<<"$json_input"
+        jq -e -Rsr --arg name "$arg" "${JQ_PARSE_STRICT_INT_JSON}"'parse_strict_json | select(type == "object") | first((.assets // [])[] | select((type == "object") and ((.name // "") == $name)) | fmt_json_val(.databaseId // .id // ""))' <<<"$json_input"
         ;;
       assetDatabaseId)
-        jq -e -r --arg name "$arg" '
-          first((.assets // [])[] | select((.name // "") == $name) |
-            ((( .databaseId // "" ) | tostring | select(test("^[0-9]+$")))
-              // ((.apiUrl // "") | capture("/releases/assets/(?<id>[0-9]+)$") | .id)))
+        jq -e -Rsr --arg name "$arg" "${JQ_PARSE_STRICT_INT_JSON}"'
+          parse_strict_json | select(type == "object")
+          | first((.assets // [])[] | select((type == "object") and ((.name // "") == $name)) |
+              (((if (.databaseId | type) == "number" or (.databaseId | type) == "string" then (.databaseId | tostring) else "" end) | select(test("^[0-9]+$")))
+                // ((.apiUrl // "") | capture("/releases/assets/(?<id>[0-9]+)$") | .id)))
         ' <<<"$json_input"
         ;;
       assetSize)
-        jq -e -r --arg name "$arg" 'first((.assets // [])[] | select((.name // "") == $name) | (.size // "") | tostring)' <<<"$json_input"
+        jq -e -Rsr --arg name "$arg" "${JQ_PARSE_STRICT_INT_JSON}"'parse_strict_json | select(type == "object") | first((.assets // [])[] | select((type == "object") and ((.name // "") == $name)) | fmt_json_val(.size // ""))' <<<"$json_input"
         ;;
       assetDigest)
-        jq -e -r --arg name "$arg" '
-          first((.assets // [])[] | select((.name // "") == $name)
-            | ((.digest // "") | ascii_downcase | select(test("^sha256:[0-9a-f]{64}$")) | sub("^sha256:"; "")))
+        jq -e -Rsr --arg name "$arg" "${JQ_PARSE_STRICT_INT_JSON}"'
+          parse_strict_json | select(type == "object")
+          | first((.assets // [])[] | select((type == "object") and ((.name // "") == $name))
+              | ((.digest // "") | ascii_downcase | select(test("^sha256:[0-9a-f]{64}$")) | sub("^sha256:"; "")))
         ' <<<"$json_input"
         ;;
       assetNodeId)
-        jq -e -r --arg name "$arg" '
-          first((.assets // [])[] | select((.name // "") == $name) |
-            (if ((.node_id | type) == "string") and ((.node_id | gsub("^\\s+|\\s+$"; "")) | length) > 0 then (.node_id | gsub("^\\s+|\\s+$"; ""))
-             elif ((.id | type) == "string") and ((.id | gsub("^\\s+|\\s+$"; "")) | length) > 0 then (.id | gsub("^\\s+|\\s+$"; ""))
-             else empty end))
-        ' <<<"$json_input"
-        ;;
-      assetNodeIdByDatabaseId)
-        jq -e -r --arg id "$arg" '
-          first((.assets // [])[] | select(
-            (first(
-              ((.databaseId // "") | tostring | select(test("^[0-9]+$"))),
-              (((.apiUrl // "") | capture("/releases/assets/(?<id>[0-9]+)$") | .id)? // empty),
-              ((.id // "") | tostring | select(test("^[0-9]+$")))
-            ) // "") == $id)
-            | (if ((.node_id | type) == "string") and ((.node_id | gsub("^\\s+|\\s+$"; "")) | length) > 0 then (.node_id | gsub("^\\s+|\\s+$"; ""))
+        jq -e -Rsr --arg name "$arg" "${JQ_PARSE_STRICT_INT_JSON}"'
+          parse_strict_json | select(type == "object")
+          | first((.assets // [])[] | select((type == "object") and ((.name // "") == $name)) |
+              (if ((.node_id | type) == "string") and ((.node_id | gsub("^\\s+|\\s+$"; "")) | length) > 0 then (.node_id | gsub("^\\s+|\\s+$"; ""))
                elif ((.id | type) == "string") and ((.id | gsub("^\\s+|\\s+$"; "")) | length) > 0 then (.id | gsub("^\\s+|\\s+$"; ""))
                else empty end))
         ' <<<"$json_input"
         ;;
+      assetNodeIdByDatabaseId)
+        jq -e -Rsr --arg id "$arg" "${JQ_PARSE_STRICT_INT_JSON}"'
+          parse_strict_json | select(type == "object")
+          | first((.assets // [])[] | select(
+              (type == "object") and ((first(
+                ((if (.databaseId | type) == "number" or (.databaseId | type) == "string" then (.databaseId | tostring) else "" end) | select(test("^[0-9]+$"))),
+                (((.apiUrl // "") | capture("/releases/assets/(?<id>[0-9]+)$") | .id)? // empty),
+                ((if (.id | type) == "number" or (.id | type) == "string" then (.id | tostring) else "" end) | select(test("^[0-9]+$")))
+              ) // "") == $id))
+              | (if ((.node_id | type) == "string") and ((.node_id | gsub("^\\s+|\\s+$"; "")) | length) > 0 then (.node_id | gsub("^\\s+|\\s+$"; ""))
+                 elif ((.id | type) == "string") and ((.id | gsub("^\\s+|\\s+$"; "")) | length) > 0 then (.id | gsub("^\\s+|\\s+$"; ""))
+                 else empty end))
+        ' <<<"$json_input"
+        ;;
       assetDigestByDatabaseId)
-        jq -e -r --arg id "$arg" '
-          first((.assets // [])[] | select(
-            (first(
-              ((.databaseId // "") | tostring | select(test("^[0-9]+$"))),
-              (((.apiUrl // "") | capture("/releases/assets/(?<id>[0-9]+)$") | .id)? // empty),
-              ((.id // "") | tostring | select(test("^[0-9]+$")))
-            ) // "") == $id)
-            | ((.digest // "") | ascii_downcase | select(test("^sha256:[0-9a-f]{64}$")) | sub("^sha256:"; "")))
+        jq -e -Rsr --arg id "$arg" "${JQ_PARSE_STRICT_INT_JSON}"'
+          parse_strict_json | select(type == "object")
+          | first((.assets // [])[] | select(
+              (type == "object") and ((first(
+                ((if (.databaseId | type) == "number" or (.databaseId | type) == "string" then (.databaseId | tostring) else "" end) | select(test("^[0-9]+$"))),
+                (((.apiUrl // "") | capture("/releases/assets/(?<id>[0-9]+)$") | .id)? // empty),
+                ((if (.id | type) == "number" or (.id | type) == "string" then (.id | tostring) else "" end) | select(test("^[0-9]+$")))
+              ) // "") == $id))
+              | ((.digest // "") | ascii_downcase | select(test("^sha256:[0-9a-f]{64}$")) | sub("^sha256:"; "")))
         ' <<<"$json_input"
         ;;
       *)
@@ -719,10 +759,11 @@ sys.exit(1)
 ' <<<"$json_input"
     return $?
   elif command -v jq >/dev/null 2>&1; then
-    jq -e -r '
-      (if (.id | type) == "number" or ((.id | type) == "string" and (.id | test("^[0-9]+$"))) then (.id | tostring)
-       elif (.databaseId | type) == "number" or ((.databaseId | type) == "string" and (.databaseId | test("^[0-9]+$"))) then (.databaseId | tostring)
-       else empty end) | select(test("^[0-9]+$"))
+    jq -e -Rsr "${JQ_PARSE_STRICT_INT_JSON}"'
+      parse_strict_json | select(type == "object")
+      | (if (.id | type) == "number" or ((.id | type) == "string" and (.id | gsub("^\\s+|\\s+$"; "") | test("^[0-9]+$"))) then (.id | tostring | gsub("^\\s+|\\s+$"; ""))
+         elif (.databaseId | type) == "number" or ((.databaseId | type) == "string" and (.databaseId | gsub("^\\s+|\\s+$"; "") | test("^[0-9]+$"))) then (.databaseId | tostring | gsub("^\\s+|\\s+$"; ""))
+         else empty end) | select(test("^[0-9]+$"))
     ' <<<"$json_input"
     return $?
   else
@@ -749,7 +790,7 @@ sys.exit(1)
 ' <<<"$json_input"
     return $?
   elif command -v jq >/dev/null 2>&1; then
-    jq -e -r 'select((.node_id | type) == "string") | .node_id | gsub("^\\s+|\\s+$"; "") | select(length > 0)' <<<"$json_input"
+    jq -e -Rsr "${JQ_PARSE_STRICT_INT_JSON}"'parse_strict_json | select(type == "object") | select((.node_id | type) == "string") | .node_id | gsub("^\\s+|\\s+$"; "") | select(length > 0)' <<<"$json_input"
     return $?
   else
     return 1
@@ -796,12 +837,12 @@ sys.exit(1)
 ' "$expected_asset_db_id" "$expected_asset_name" <<<"$json_input"
     return $?
   elif command -v jq >/dev/null 2>&1; then
-    jq -e -r \
+    jq -e -Rsr \
       --arg expected_id "$expected_asset_db_id" \
-      --arg expected_name "$expected_asset_name" '
-      select(type == "object")
-      | (if (.id | type) == "number" or ((.id | type) == "string" and (.id | test("^[0-9]+$"))) then (.id | tostring)
-         elif (.databaseId | type) == "number" or ((.databaseId | type) == "string" and (.databaseId | test("^[0-9]+$"))) then (.databaseId | tostring)
+      --arg expected_name "$expected_asset_name" "${JQ_PARSE_STRICT_INT_JSON}"'
+      parse_strict_json | select(type == "object")
+      | (if (.id | type) == "number" or ((.id | type) == "string" and (.id | gsub("^\\s+|\\s+$"; "") | test("^[0-9]+$"))) then (.id | tostring | gsub("^\\s+|\\s+$"; ""))
+         elif (.databaseId | type) == "number" or ((.databaseId | type) == "string" and (.databaseId | gsub("^\\s+|\\s+$"; "") | test("^[0-9]+$"))) then (.databaseId | tostring | gsub("^\\s+|\\s+$"; ""))
          else "" end) as $aid
       | select($aid == $expected_id)
       | select((.name | type) == "string" and .name == $expected_name)
@@ -915,34 +956,36 @@ else:
   elif command -v jq >/dev/null 2>&1; then
     case "$mode" in
       databaseId)
-        jq -e -r '
-          (if (.id | type) == "number" or ((.id | type) == "string" and (.id | test("^[0-9]+$"))) then (.id | tostring)
-           elif (.databaseId | type) == "number" or ((.databaseId | type) == "string" and (.databaseId | test("^[0-9]+$"))) then (.databaseId | tostring)
-           else empty end) | select(test("^[0-9]+$"))
+        jq -e -Rsr "${JQ_PARSE_STRICT_INT_JSON}"'
+          parse_strict_json | select(type == "object")
+          | (if (.id | type) == "number" or ((.id | type) == "string" and (.id | gsub("^\\s+|\\s+$"; "") | test("^[0-9]+$"))) then (.id | tostring | gsub("^\\s+|\\s+$"; ""))
+             elif (.databaseId | type) == "number" or ((.databaseId | type) == "string" and (.databaseId | gsub("^\\s+|\\s+$"; "") | test("^[0-9]+$"))) then (.databaseId | tostring | gsub("^\\s+|\\s+$"; ""))
+             else empty end) | select(test("^[0-9]+$"))
         ' <<<"$json_input"
         ;;
       nodeId)
-        jq -e -r 'select((.node_id | type) == "string") | .node_id | gsub("^\\s+|\\s+$"; "") | select(length > 0)' <<<"$json_input"
+        jq -e -Rsr "${JQ_PARSE_STRICT_INT_JSON}"'parse_strict_json | select(type == "object") | select((.node_id | type) == "string") | .node_id | gsub("^\\s+|\\s+$"; "") | select(length > 0)' <<<"$json_input"
         ;;
       isDraft)
-        jq -r 'if (has("draft") and (.draft | type) == "boolean") then (.draft | tostring)
+        jq -Rsr "${JQ_PARSE_STRICT_INT_JSON}"'parse_strict_json | if type != "object" then error("not object")
+               elif (has("draft") and (.draft | type) == "boolean") then (.draft | tostring)
                elif (has("isDraft") and (.isDraft | type) == "boolean") then (.isDraft | tostring)
                else "unknown" end' <<<"$json_input"
         ;;
       tagName)
-        jq -r 'if has("tag_name") then (.tag_name // "") else (.tagName // "") end' <<<"$json_input"
+        jq -Rsr "${JQ_PARSE_STRICT_INT_JSON}"'parse_strict_json | if type != "object" then error("not object") elif has("tag_name") then (.tag_name // "") else (.tagName // "") end' <<<"$json_input"
         ;;
       targetCommitish)
-        jq -r 'if has("target_commitish") then (.target_commitish // "") else (.targetCommitish // "") end' <<<"$json_input"
+        jq -Rsr "${JQ_PARSE_STRICT_INT_JSON}"'parse_strict_json | if type != "object" then error("not object") elif has("target_commitish") then (.target_commitish // "") else (.targetCommitish // "") end' <<<"$json_input"
         ;;
       uploadUrl)
-        jq -r '(if has("upload_url") then (.upload_url // "") else (.uploadUrl // "") end) | split("{")[0] | split("?")[0]' <<<"$json_input"
+        jq -Rsr "${JQ_PARSE_STRICT_INT_JSON}"'parse_strict_json | if type != "object" then error("not object") else ((if has("upload_url") then (.upload_url // "") else (.uploadUrl // "") end) | split("{")[0] | split("?")[0]) end' <<<"$json_input"
         ;;
       apiUrl)
-        jq -r '(.url // "") | tostring' <<<"$json_input"
+        jq -Rsr "${JQ_PARSE_STRICT_INT_JSON}"'parse_strict_json | if type != "object" then error("not object") else ((.url // "") | tostring) end' <<<"$json_input"
         ;;
       releaseUrl)
-        jq -r '(.html_url // "") | tostring' <<<"$json_input"
+        jq -Rsr "${JQ_PARSE_STRICT_INT_JSON}"'parse_strict_json | if type != "object" then error("not object") else ((.html_url // "") | tostring) end' <<<"$json_input"
         ;;
       *)
         return 2
@@ -982,8 +1025,9 @@ print(f"{host}|{slug}")
 ' <<<"$json_input"
     return $?
   elif command -v jq >/dev/null 2>&1; then
-    jq -e -r '
-      (.nameWithOwner // "") as $slug
+    jq -e -Rsr "${JQ_PARSE_STRICT_INT_JSON}"'
+      parse_strict_json | select(type == "object")
+      | (.nameWithOwner // "") as $slug
       | select(($slug | type) == "string" and ($slug | test("^[^/\\s]+/[^/\\s]+$")))
       | (((.url // "") | capture("^https?://(?<h>[^/]+)/") | .h | ascii_downcase)? // "github.com") as $h
       | (if $h == "api.github.com" or $h == "uploads.github.com" or $h == "www.github.com" or $h == "ssh.github.com" then "github.com" else $h end) + "|" + $slug
@@ -1198,7 +1242,7 @@ print(f"{apk_st}\t{sha_st}")
     return $?
   elif command -v jq >/dev/null 2>&1; then
     local jq_out=""
-    if ! jq_out="$(jq -e -r \
+    if ! jq_out="$(jq -e -Rsr \
       --arg phase_label "$phase_label" \
       --arg expected_tag "$expected_tag" \
       --arg expected_rel_db_id "$expected_rel_db_id" \
@@ -1214,7 +1258,7 @@ print(f"{apk_st}\t{sha_st}")
       --arg expected_sha_node_id "$expected_sha_node_id" \
       --arg expected_sha_size "$expected_sha_size" \
       --arg expected_sha_sha "$expected_sha_sha" \
-      --arg sha_dl_ok "$sha_dl_ok" '
+      --arg sha_dl_ok "$sha_dl_ok" "${JQ_PARSE_STRICT_INT_JSON}"'
       def fail($m): error("警告（\($phase_label)）：\($m)");
       def size_matches($a; $exp_sz):
         ($a | has("size"))
@@ -1236,9 +1280,9 @@ print(f"{apk_st}\t{sha_st}")
                 fail("草稿 Release \($expected_tag) (releaseId=\($expected_rel_db_id)) 资产 \($aname) 数量异常（count=\($m | length)，期望 1）！")
               else
                 $m[0] as $a
-                | (if ($a.id | type) == "number" or (($a.id | type) == "string" and ($a.id | test("^[0-9]+$"))) then ($a.id | tostring) else "" end) as $aid
+                | (if ($a.id | type) == "number" or (($a.id | type) == "string" and ($a.id | gsub("^\\s+|\\s+$"; "") | test("^[0-9]+$"))) then ($a.id | tostring | gsub("^\\s+|\\s+$"; "")) else "" end) as $aid
                 | if $aid != $eid then
-                    fail("草稿资产 \($aname) 数字 ID 不匹配（actual=\($aid), expected=\($eid)）！")
+                    fail("草稿资产 \($aname) 数字 ID 不匹配（actual=\(fmt_json_val($a.id)), expected=\($eid)）！")
                   elif (($a.node_id | type) != "string") or (($a.node_id | gsub("^\\s+|\\s+$"; "")) | length) == 0 then
                     fail("草稿资产 \($aname) (assetId=\($aid)) 缺少有效 node_id！")
                   else
@@ -1246,7 +1290,7 @@ print(f"{apk_st}\t{sha_st}")
                     | if $nid != $exp_nid then
                         fail("草稿资产 \($aname) node_id 不匹配（actual=\($nid), expected=\($exp_nid)）！")
                       elif (size_matches($a; $exp_sz) | not) then
-                        fail("草稿资产 \($aname) (assetId=\($aid), nodeId=\($nid)) 字节大小不匹配（actual=\($a.size), expected=\($exp_sz)）！")
+                        fail("草稿资产 \($aname) (assetId=\($aid), nodeId=\($nid)) 字节大小不匹配（actual=\(fmt_json_val($a.size)), expected=\($exp_sz)）！")
                       elif (($a.digest | type) == "string") and (($a.digest | gsub("^\\s+|\\s+$"; "")) | length) > 0 then
                         ($a.digest | gsub("^\\s+|\\s+$"; "") | ascii_downcase) as $d
                         | if ($d | test("^sha256:[0-9a-f]{64}$") | not) then
@@ -1260,25 +1304,26 @@ print(f"{apk_st}\t{sha_st}")
               end
           end;
 
-      if (type != "object") then fail("草稿 Release 核查响应格式无效！")
-      else
-        (if (.id | type) == "number" or ((.id | type) == "string" and (.id | test("^[0-9]+$"))) then (.id | tostring) else "" end) as $rid
-        | if $rid != $expected_rel_db_id then
-            fail("草稿 Release ID 不匹配（actual=\($rid), expected=\($expected_rel_db_id)）！")
-          elif ((.node_id | type) != "string") or ((.node_id | gsub("^\\s+|\\s+$"; "")) != $expected_rel_node_id) then
-            fail("草稿 Release node_id 不匹配（actual=\(.node_id), expected=\($expected_rel_node_id)）！")
-          elif ((.draft | type) != "boolean") or (.draft != true) then
-            fail("Release \($expected_tag) (releaseId=\($expected_rel_db_id)) 已非草稿状态（draft=\(.draft)），拒绝继续发布！")
-          elif ((.tag_name | type) != "string") or (.tag_name != $expected_tag) then
-            fail("草稿 Release 标签不匹配（actual=\(.tag_name), expected=\($expected_tag)）！")
-          elif ((.assets | type) != "array") then
-            fail("草稿 Release \($expected_tag) (releaseId=\($expected_rel_db_id)) 缺少 assets 列表！")
-          else
-            (check_draft_asset(.assets; $apk_name; $expected_apk_db_id; $expected_apk_node_id; $expected_apk_size; $expected_apk_sha; $apk_dl_ok)) as $apk_st
-            | (check_draft_asset(.assets; $sha_name; $expected_sha_db_id; $expected_sha_node_id; $expected_sha_size; $expected_sha_sha; $sha_dl_ok)) as $sha_st
-            | "\($apk_st)\t\($sha_st)"
-          end
-      end
+      parse_strict_json
+      | if (type != "object") then fail("草稿 Release 核查响应格式无效！")
+        else
+          (if (.id | type) == "number" or ((.id | type) == "string" and (.id | gsub("^\\s+|\\s+$"; "") | test("^[0-9]+$"))) then (.id | tostring | gsub("^\\s+|\\s+$"; "")) else "" end) as $rid
+          | if $rid != $expected_rel_db_id then
+              fail("草稿 Release ID 不匹配（actual=\(fmt_json_val(.id)), expected=\($expected_rel_db_id)）！")
+            elif ((.node_id | type) != "string") or ((.node_id | gsub("^\\s+|\\s+$"; "")) != $expected_rel_node_id) then
+              fail("草稿 Release node_id 不匹配（actual=\(.node_id), expected=\($expected_rel_node_id)）！")
+            elif ((.draft | type) != "boolean") or (.draft != true) then
+              fail("Release \($expected_tag) (releaseId=\($expected_rel_db_id)) 已非草稿状态（draft=\(.draft)），拒绝继续发布！")
+            elif ((.tag_name | type) != "string") or (.tag_name != $expected_tag) then
+              fail("草稿 Release 标签不匹配（actual=\(.tag_name), expected=\($expected_tag)）！")
+            elif ((.assets | type) != "array") then
+              fail("草稿 Release \($expected_tag) (releaseId=\($expected_rel_db_id)) 缺少 assets 列表！")
+            else
+              (check_draft_asset(.assets; $apk_name; $expected_apk_db_id; $expected_apk_node_id; $expected_apk_size; $expected_apk_sha; $apk_dl_ok)) as $apk_st
+              | (check_draft_asset(.assets; $sha_name; $expected_sha_db_id; $expected_sha_node_id; $expected_sha_size; $expected_sha_sha; $sha_dl_ok)) as $sha_st
+              | "\($apk_st)\t\($sha_st)"
+            end
+        end
     ' <<<"$json_input" 2>&1)"; then
       echo "$jq_out" >&2
       return 1
@@ -1403,7 +1448,7 @@ check_asset(sha_name, expected_sha_db_id, expected_sha_node_id, expected_sha_siz
     return $?
   elif command -v jq >/dev/null 2>&1; then
     local jq_out=""
-    if ! jq_out="$(jq -e -r \
+    if ! jq_out="$(jq -e -Rsr \
       --arg phase_label "$phase_label" \
       --arg expected_tag "$expected_tag" \
       --arg expected_rel_db_id "$expected_rel_db_id" \
@@ -1416,7 +1461,7 @@ check_asset(sha_name, expected_sha_db_id, expected_sha_node_id, expected_sha_siz
       --arg expected_sha_db_id "$expected_sha_db_id" \
       --arg expected_sha_node_id "$expected_sha_node_id" \
       --arg expected_sha_size "$expected_sha_size" \
-      --arg expected_sha_sha "$expected_sha_sha" '
+      --arg expected_sha_sha "$expected_sha_sha" "${JQ_PARSE_STRICT_INT_JSON}"'
       def fail($m): error("警告（\($phase_label)）：\($m)");
       def size_matches($a; $exp_sz):
         ($a | has("size"))
@@ -1438,9 +1483,9 @@ check_asset(sha_name, expected_sha_db_id, expected_sha_node_id, expected_sha_siz
                 fail("Release \($expected_tag) (releaseId=\($expected_rel_db_id)) PATCH 响应中资产 \($aname) 数量异常（count=\($m | length)，期望 1）！")
               else
                 $m[0] as $a
-                | (if ($a.id | type) == "number" or (($a.id | type) == "string" and ($a.id | test("^[0-9]+$"))) then ($a.id | tostring) else "" end) as $aid
+                | (if ($a.id | type) == "number" or (($a.id | type) == "string" and ($a.id | gsub("^\\s+|\\s+$"; "") | test("^[0-9]+$"))) then ($a.id | tostring | gsub("^\\s+|\\s+$"; "")) else "" end) as $aid
                 | if $aid != $eid then
-                    fail("PATCH 响应中资产 \($aname) 数字 ID 不匹配（actual=\($aid), expected=\($eid)）！")
+                    fail("PATCH 响应中资产 \($aname) 数字 ID 不匹配（actual=\(fmt_json_val($a.id)), expected=\($eid)）！")
                   elif (($a.node_id | type) != "string") or (($a.node_id | gsub("^\\s+|\\s+$"; "")) | length) == 0 then
                     fail("PATCH 响应中资产 \($aname) (assetId=\($aid)) 缺少有效 node_id！")
                   else
@@ -1448,7 +1493,7 @@ check_asset(sha_name, expected_sha_db_id, expected_sha_node_id, expected_sha_siz
                     | if $nid != $exp_nid then
                         fail("PATCH 响应中资产 \($aname) node_id 不匹配（actual=\($nid), expected=\($exp_nid)）！")
                       elif (size_matches($a; $exp_sz) | not) then
-                        fail("PATCH 响应中资产 \($aname) (assetId=\($aid), nodeId=\($nid)) 字节大小不匹配（actual=\($a.size), expected=\($exp_sz)）！")
+                        fail("PATCH 响应中资产 \($aname) (assetId=\($aid), nodeId=\($nid)) 字节大小不匹配（actual=\(fmt_json_val($a.size)), expected=\($exp_sz)）！")
                       elif (($a.digest | type) == "string") and (($a.digest | gsub("^\\s+|\\s+$"; "")) | length) > 0 then
                         ($a.digest | gsub("^\\s+|\\s+$"; "") | ascii_downcase) as $d
                         | if ($d | test("^sha256:[0-9a-f]{64}$") | not) then
@@ -1461,14 +1506,15 @@ check_asset(sha_name, expected_sha_db_id, expected_sha_node_id, expected_sha_siz
               end
           end;
 
-      if (type != "object") then fail("PATCH 发布响应格式无效！")
-      elif ((has("assets") | not) or (.assets == null)) then "SKIPPED"
-      elif ((.assets | type) != "array") then fail("Release \($expected_tag) (releaseId=\($expected_rel_db_id)) PATCH 响应中的 assets 字段格式无效！")
-      else
-        (check_patch_asset(.assets; $apk_name; $expected_apk_db_id; $expected_apk_node_id; $expected_apk_size; $expected_apk_sha)) as $_a
-        | (check_patch_asset(.assets; $sha_name; $expected_sha_db_id; $expected_sha_node_id; $expected_sha_size; $expected_sha_sha)) as $_s
-        | "OK"
-      end
+      parse_strict_json
+      | if (type != "object") then fail("PATCH 发布响应格式无效！")
+        elif ((has("assets") | not) or (.assets == null)) then "SKIPPED"
+        elif ((.assets | type) != "array") then fail("Release \($expected_tag) (releaseId=\($expected_rel_db_id)) PATCH 响应中的 assets 字段格式无效！")
+        else
+          (check_patch_asset(.assets; $apk_name; $expected_apk_db_id; $expected_apk_node_id; $expected_apk_size; $expected_apk_sha)) as $_a
+          | (check_patch_asset(.assets; $sha_name; $expected_sha_db_id; $expected_sha_node_id; $expected_sha_size; $expected_sha_sha)) as $_s
+          | "OK"
+        end
     ' <<<"$json_input" 2>&1)"; then
       echo "$jq_out" >&2
       return 1
@@ -1673,7 +1719,7 @@ def verify_asset_connection(conn_key, asset_name, expected_size_str, expected_sh
         fail_asset(f"Release {expected_tag} (releaseId={expected_rel_db_id}) 资产 {asset_name} 分页未完整返回 (hasNextPage=true)！")
     total_count = conn.get("totalCount")
     if total_count is not None:
-        if isinstance(total_count, bool) or total_count != 1:
+        if isinstance(total_count, bool) or not isinstance(total_count, int) or total_count != 1:
             fail_asset(f"Release {expected_tag} (releaseId={expected_rel_db_id}) 资产 {asset_name} 总数异常（totalCount={total_count!r}，期望 1）！")
     nodes = conn.get("nodes")
     if not isinstance(nodes, list):
@@ -1730,7 +1776,7 @@ print(f"{apk_status}\t{sha_status}\t{rel_url}")
     return $?
   elif command -v jq >/dev/null 2>&1; then
     local jq_out=""
-    if ! jq_out="$(jq -e -r \
+    if ! jq_out="$(jq -e -Rsr \
       --arg phase_label "$phase_label" \
       --arg expected_tag "$expected_tag" \
       --arg expected_commit "$expected_commit" \
@@ -1746,7 +1792,7 @@ print(f"{apk_status}\t{sha_status}\t{rel_url}")
       --arg expected_sha_size "$expected_sha_size" \
       --arg expected_sha_sha "$expected_sha_sha" \
       --arg expected_sha_node_id "$expected_sha_node_id" \
-      --arg sha_dl_ok "$sha_already_dl_verified" '
+      --arg sha_dl_ok "$sha_already_dl_verified" "${JQ_PARSE_STRICT_INT_JSON}"'
       def fail($m): error("警告（\($phase_label)）：\($m)");
       def fail_asset($m): error("ASSET_MISMATCH|警告（\($phase_label)）：\($m)");
       def size_matches($n; $exp_sz):
@@ -1776,7 +1822,7 @@ print(f"{apk_status}\t{sha_status}\t{rel_url}")
             | if (($conn.pageInfo.hasNextPage // false) == true) then
                 fail_asset("Release \($expected_tag) (releaseId=\($expected_rel_db_id)) 资产 \($aname) 分页未完整返回 (hasNextPage=true)！")
               elif (($conn | has("totalCount")) and ($conn.totalCount != null) and ((($conn.totalCount | type) != "number") or ($conn.totalCount != 1))) then
-                fail_asset("Release \($expected_tag) (releaseId=\($expected_rel_db_id)) 资产 \($aname) 总数异常（totalCount=\($conn.totalCount)，期望 1）！")
+                fail_asset("Release \($expected_tag) (releaseId=\($expected_rel_db_id)) 资产 \($aname) 总数异常（totalCount=\(fmt_json_val($conn.totalCount))，期望 1）！")
               elif (($conn.nodes | type) != "array") then
                 fail_asset("Release \($expected_tag) (releaseId=\($expected_rel_db_id)) \($conn_key).nodes 无效！")
               else
@@ -1792,7 +1838,7 @@ print(f"{apk_status}\t{sha_status}\t{rel_url}")
                         | if $nid != $exp_nid then
                             fail_asset("资产 \($aname) 节点 ID 不匹配（actual=\($nid), expected=\($exp_nid)）！")
                           elif (size_matches($n; $exp_sz) | not) then
-                            fail_asset("资产 \($aname) (nodeId=\($nid)) 字节大小不匹配（actual=\($n.size), expected=\($exp_sz)）！")
+                            fail_asset("资产 \($aname) (nodeId=\($nid)) 字节大小不匹配（actual=\(fmt_json_val($n.size)), expected=\($exp_sz)）！")
                           elif (($n.digest | type) == "string") and (($n.digest | gsub("^\\s+|\\s+$"; "")) | length) > 0 then
                             ($n.digest | gsub("^\\s+|\\s+$"; "") | ascii_downcase) as $d
                             | if ($d | test("^sha256:[0-9a-f]{64}$") | not) then
@@ -1807,7 +1853,8 @@ print(f"{apk_status}\t{sha_status}\t{rel_url}")
               end
           end;
 
-      ($expected_tag_outer_oid | gsub("^\\s+|\\s+$"; "")) as $exp_outer
+      parse_strict_json
+      | ($expected_tag_outer_oid | gsub("^\\s+|\\s+$"; "")) as $exp_outer
       | if (type != "object") then fail("原子 GraphQL 联合核查响应格式无效！")
         elif ((.errors // []) | length) > 0 then fail("原子 GraphQL 联合核查返回 errors：\((.errors[0].message // (.errors[0] | tostring)))")
         elif ((.data.repository | type) != "object") then fail("原子 GraphQL 联合核查响应缺少 data.repository！")
@@ -1848,8 +1895,8 @@ print(f"{apk_status}\t{sha_status}\t{rel_url}")
                               fail("Release \($expected_tag) 的 tagCommit.oid 无效！")
                             elif (($rel.tagCommit.oid | ascii_downcase) != ($expected_commit | ascii_downcase)) then
                               fail("Release \($expected_tag) 的 tagCommit.oid (\($rel.tagCommit.oid)) 与构建锁定提交 (\($expected_commit)) 不一致！")
-                            elif (($rel.databaseId | type) == "boolean") or (($rel.databaseId | tostring) != $expected_rel_db_id) then
-                              fail("Release \($expected_tag) 对象身份已变更（databaseId: \($expected_rel_db_id) -> \($rel.databaseId), id: \($expected_rel_node_id) -> \($rel.id)）！")
+                            elif ((($rel.databaseId | type) != "number") and (($rel.databaseId | type) != "string")) or (($rel.databaseId | tostring | gsub("^\\s+|\\s+$"; "")) != ($expected_rel_db_id | gsub("^\\s+|\\s+$"; ""))) then
+                              fail("Release \($expected_tag) 对象身份已变更（databaseId: \($expected_rel_db_id) -> \(fmt_json_val($rel.databaseId)), id: \($expected_rel_node_id) -> \($rel.id)）！")
                             elif (($rel.id | type) != "string") or (($rel.id | gsub("^\\s+|\\s+$"; "")) | length) == 0 then
                               fail("Release \($expected_tag) 缺少有效 GraphQL node id！")
                             elif ($expected_rel_node_id != "") and (($rel.id | gsub("^\\s+|\\s+$"; "")) != $expected_rel_node_id) then
@@ -2083,7 +2130,7 @@ def verify_draft_asset_conn(conn_key, asset_name, expected_size_str, expected_sh
         fail(f"草稿 Release {expected_tag} (releaseId={expected_rel_db_id}) 资产 {asset_name} 分页未完整返回 (hasNextPage=true)！")
     total_count = conn.get("totalCount")
     if total_count is not None:
-        if isinstance(total_count, bool) or total_count != 1:
+        if isinstance(total_count, bool) or not isinstance(total_count, int) or total_count != 1:
             fail(f"草稿 Release {expected_tag} (releaseId={expected_rel_db_id}) 资产 {asset_name} 总数异常（totalCount={total_count!r}，期望 1）！")
     nodes = conn.get("nodes")
     if not isinstance(nodes, list):
@@ -2141,7 +2188,7 @@ print(f"VERIFIED_NODE\t{apk_status}\t{sha_status}\t{rel_url}")
     return $?
   elif command -v jq >/dev/null 2>&1; then
     local jq_out=""
-    if ! jq_out="$(jq -e -r \
+    if ! jq_out="$(jq -e -Rsr \
       --arg phase_label "$phase_label" \
       --arg expected_tag "$expected_tag" \
       --arg expected_commit "$expected_commit" \
@@ -2158,7 +2205,7 @@ print(f"VERIFIED_NODE\t{apk_status}\t{sha_status}\t{rel_url}")
       --arg expected_sha_sha "$expected_sha_sha" \
       --arg expected_sha_node_id "$expected_sha_node_id" \
       --arg sha_dl_ok "$sha_already_dl_verified" \
-      --arg gql_rc "$gql_rc" '
+      --arg gql_rc "$gql_rc" "${JQ_PARSE_STRICT_INT_JSON}"'
       def fail($m): error("警告（\($phase_label)）：\($m)");
       def has_errors:
         has("errors") and (.errors != null) and (.errors != []);
@@ -2206,7 +2253,7 @@ print(f"VERIFIED_NODE\t{apk_status}\t{sha_status}\t{rel_url}")
             | if (($conn.pageInfo.hasNextPage // false) == true) then
                 fail("草稿 Release \($expected_tag) (releaseId=\($expected_rel_db_id)) 资产 \($aname) 分页未完整返回 (hasNextPage=true)！")
               elif (($conn | has("totalCount")) and ($conn.totalCount != null) and ((($conn.totalCount | type) != "number") or ($conn.totalCount != 1))) then
-                fail("草稿 Release \($expected_tag) (releaseId=\($expected_rel_db_id)) 资产 \($aname) 总数异常（totalCount=\($conn.totalCount)，期望 1）！")
+                fail("草稿 Release \($expected_tag) (releaseId=\($expected_rel_db_id)) 资产 \($aname) 总数异常（totalCount=\(fmt_json_val($conn.totalCount))，期望 1）！")
               elif (($conn.nodes | type) != "array") then
                 fail("草稿 Release \($expected_tag) (releaseId=\($expected_rel_db_id)) \($conn_key).nodes 无效！")
               else
@@ -2222,7 +2269,7 @@ print(f"VERIFIED_NODE\t{apk_status}\t{sha_status}\t{rel_url}")
                         | if $nid != $exp_nid then
                             fail("草稿资产 \($aname) 节点 ID 不匹配（actual=\($nid), expected=\($exp_nid)）！")
                           elif (size_matches($n; $exp_sz) | not) then
-                            fail("草稿资产 \($aname) (nodeId=\($nid)) 字节大小不匹配（actual=\($n.size), expected=\($exp_sz)）！")
+                            fail("草稿资产 \($aname) (nodeId=\($nid)) 字节大小不匹配（actual=\(fmt_json_val($n.size)), expected=\($exp_sz)）！")
                           elif (($n.digest | type) == "string") and (($n.digest | gsub("^\\s+|\\s+$"; "")) | length) > 0 then
                             ($n.digest | gsub("^\\s+|\\s+$"; "") | ascii_downcase) as $d
                             | if ($d | test("^sha256:[0-9a-f]{64}$") | not) then
@@ -2237,7 +2284,8 @@ print(f"VERIFIED_NODE\t{apk_status}\t{sha_status}\t{rel_url}")
               end
           end;
 
-      ($expected_tag_outer_oid | gsub("^\\s+|\\s+$"; "")) as $exp_outer
+      parse_strict_json
+      | ($expected_tag_outer_oid | gsub("^\\s+|\\s+$"; "")) as $exp_outer
       | ($expected_commit | gsub("^\\s+|\\s+$"; "")) as $exp_commit
       | if (type != "object") then fail("原子 GraphQL 草稿联合核查响应格式无效！")
         elif (has_errors | not) and ($gql_rc != "0") then
@@ -2280,8 +2328,8 @@ print(f"VERIFIED_NODE\t{apk_status}\t{sha_status}\t{rel_url}")
                           $data.node as $node
                           | if (($node | has("__typename")) and ($node.__typename != null) and ((($node.__typename | type) != "string") or (($node.__typename | gsub("^\\s+|\\s+$"; "")) != "Release"))) then
                               fail("草稿 Release node 类型异常（__typename=\($node.__typename)，期望 Release）！")
-                            elif (($node.databaseId | type) == "boolean") or (($node.databaseId | tostring) != ($expected_rel_db_id | gsub("^\\s+|\\s+$"; ""))) then
-                              fail("草稿 Release \($expected_tag) 对象身份不匹配（databaseId: expected=\($expected_rel_db_id), actual=\($node.databaseId)）！")
+                            elif ((($node.databaseId | type) != "number") and (($node.databaseId | type) != "string")) or (($node.databaseId | tostring | gsub("^\\s+|\\s+$"; "")) != ($expected_rel_db_id | gsub("^\\s+|\\s+$"; ""))) then
+                              fail("草稿 Release \($expected_tag) 对象身份不匹配（databaseId: expected=\($expected_rel_db_id), actual=\(fmt_json_val($node.databaseId))）！")
                             elif (($node.id | type) != "string") or (($node.id | gsub("^\\s+|\\s+$"; "")) != ($expected_rel_node_id | gsub("^\\s+|\\s+$"; ""))) then
                               fail("草稿 Release \($expected_tag) 对象节点 ID 不匹配（id: expected=\($expected_rel_node_id), actual=\($node.id)）！")
                             elif (($node.isDraft | type) != "boolean") or ($node.isDraft != true) then
@@ -2329,7 +2377,7 @@ print(len(data))
 ' "$json_file"
     return $?
   elif command -v jq >/dev/null 2>&1; then
-    jq -e -r 'if type == "array" then length else error("not array") end' "$json_file" 2>/dev/null
+    jq -e -Rsr "${JQ_PARSE_STRICT_INT_JSON}"'parse_strict_json | if type == "array" then length else error("not array") end' "$json_file" 2>/dev/null
     return $?
   else
     return 1
@@ -2359,8 +2407,24 @@ with open(out_file, "w", encoding="utf-8") as of:
 ' "$out_file" "$@"
     return $?
   elif command -v jq >/dev/null 2>&1; then
-    jq -s 'if all(type == "array") then (add // []) else error("not array") end' "$@" > "$out_file" 2>/dev/null
-    return $?
+    local tmp_stream=""
+    tmp_stream="$(mktemp "${out_file}.stream.XXXXXX" 2>/dev/null)" || return 1
+    local f
+    for f in "$@"; do
+      if ! jq -Rs "${JQ_PARSE_STRICT_INT_JSON}"'
+        parse_strict_json
+        | if type == "array" then . else error("not array") end
+      ' "$f" >> "$tmp_stream" 2>/dev/null; then
+        rm -f "$tmp_stream"
+        return 1
+      fi
+    done
+    if ! jq -s 'add // []' "$tmp_stream" > "$out_file" 2>/dev/null; then
+      rm -f "$tmp_stream"
+      return 1
+    fi
+    rm -f "$tmp_stream"
+    return 0
   else
     return 1
   fi
@@ -2595,7 +2659,7 @@ emit("PUBLIC_INTACT", apk_st, sha_st, rel_url, live_tag, "")
     return 0
   elif command -v jq >/dev/null 2>&1; then
     local jq_out=""
-    if jq_out="$(jq -r \
+    if jq_out="$(jq -Rsr \
       --arg expected_rel_db_id "$expected_rel_db_id" \
       --arg expected_rel_node_id "$expected_rel_node_id" \
       --arg expected_tag "$expected_tag" \
@@ -2610,7 +2674,7 @@ emit("PUBLIC_INTACT", apk_st, sha_st, rel_url, live_tag, "")
       --arg expected_sha_node_id "$expected_sha_node_id" \
       --arg expected_sha_size "$expected_sha_size" \
       --arg expected_sha_sha "$expected_sha_sha" \
-      --arg sha_dl_ok "$sha_dl_ok" '
+      --arg sha_dl_ok "$sha_dl_ok" "${JQ_PARSE_STRICT_INT_JSON}"'
       def clean($v): (($v // "") | tostring | gsub("[\\r\\n]+"; " ") | gsub("^\\s+|\\s+$"; ""));
       def emit($v; $a; $s; $u; $t; $d):
         "\(clean($v))\n\(clean($a))\n\(clean($s))\n\(clean($u))\n\(clean($t))\n\(clean($d))";
@@ -2638,7 +2702,7 @@ emit("PUBLIC_INTACT", apk_st, sha_st, rel_url, live_tag, "")
             $m[0] as $a
             | norm_id($a.id) as $aid
             | if $aid != $exp_id then
-                {st: "MISMATCH", msg: "资产 \($aname) 数字 ID 不匹配（actual=\($a.id), expected=\($exp_id)）"}
+                {st: "MISMATCH", msg: "资产 \($aname) 数字 ID 不匹配（actual=\(fmt_json_val($a.id)), expected=\($exp_id)）"}
               elif (($a.node_id | type) != "string") or (($a.node_id | gsub("^\\s+|\\s+$"; "")) | length) == 0 then
                 {st: "MISMATCH", msg: "资产 \($aname) (assetId=\($exp_id)) 缺少有效 node_id"}
               else
@@ -2646,7 +2710,7 @@ emit("PUBLIC_INTACT", apk_st, sha_st, rel_url, live_tag, "")
                 | if $nid != $exp_nid then
                     {st: "MISMATCH", msg: "资产 \($aname) node_id 不匹配（actual=\($nid), expected=\($exp_nid)）"}
                   elif (size_matches($a; $exp_sz) | not) then
-                    {st: "SIZE_CONFLICT", msg: "size_conflict: 资产 \($aname) (assetId=\($exp_id), nodeId=\($nid)) 字节大小 (\($a.size)) 与已核验期望大小 (\($exp_sz)) 不一致，存在元数据冲突，需人工核查"}
+                    {st: "SIZE_CONFLICT", msg: "size_conflict: 资产 \($aname) (assetId=\($exp_id), nodeId=\($nid)) 字节大小 (\(fmt_json_val($a.size))) 与已核验期望大小 (\($exp_sz)) 不一致，存在元数据冲突，需人工核查"}
                   elif (($a.digest | type) == "string") and (($a.digest | gsub("^\\s+|\\s+$"; "")) | length) > 0 then
                     ($a.digest | gsub("^\\s+|\\s+$"; "") | ascii_downcase) as $d
                     | if ($d | test("^sha256:[0-9a-f]{64}$") | not) then
@@ -2673,46 +2737,49 @@ emit("PUBLIC_INTACT", apk_st, sha_st, rel_url, live_tag, "")
          or (($expected_sha_size | gsub("^\\s+|\\s+$"; "")) | test("^[0-9]+$") | not)
          or (($expected_sha_sha | gsub("^\\s+|\\s+$"; "") | ascii_downcase) | test("^[0-9a-f]{64}$") | not) then
         emit("UNKNOWN"; "UNKNOWN"; "UNKNOWN"; ""; ""; "缺少有效的期望 Release 或资产绑定参数，无法核查实时状态")
-      elif (type != "object") then
-        emit("UNKNOWN"; "UNKNOWN"; "UNKNOWN"; ""; ""; "远端 Release 实时状态响应不是 JSON 对象")
       else
-        (if (.html_url | type) == "string" then .html_url else "" end) as $url
-        | (if (.tag_name | type) == "string" then .tag_name else "" end) as $live_tag
-        | norm_id(.id) as $rid
-        | (if (.node_id | type) == "string" then (.node_id | gsub("^\\s+|\\s+$"; "")) else "" end) as $rnid
-        | if ($rid != ($expected_rel_db_id | gsub("^\\s+|\\s+$"; ""))) or ($rnid != ($expected_rel_node_id | gsub("^\\s+|\\s+$"; ""))) then
-            emit("UNKNOWN"; "UNKNOWN"; "UNKNOWN"; $url; $live_tag; "远端 Release 对象身份不匹配（expected: databaseId=\($expected_rel_db_id), nodeId=\($expected_rel_node_id); live: databaseId=\(.id), nodeId=\(.node_id)）")
-          elif ((.tag_name | type) != "string") or (.tag_name != $expected_tag) then
-            emit("UNKNOWN"; "UNKNOWN"; "UNKNOWN"; $url; $live_tag; "tag_drift: 远端 Release 标签漂移或缺失（expected=\($expected_tag), actual=\(.tag_name), draft=\(.draft)），需人工核查")
-          elif (.draft | type) != "boolean" then
-            emit("UNKNOWN"; "UNKNOWN"; "UNKNOWN"; $url; $live_tag; "远端 Release draft 字段无效（draft=\(.draft)）")
-          elif .draft == true then
-            emit("ALREADY_DRAFT"; "UNKNOWN"; "UNKNOWN"; $url; $live_tag; "远端 Release 当前已处于私有草稿状态（draft=true）")
-          elif ((has("assets") | not) or (.assets == null)) then
-            emit("NEED_ASSETS_LIST"; "UNKNOWN"; "UNKNOWN"; $url; $live_tag; "REST Release 响应未包含 assets 列表，需拉取分页资产接口核查")
-          elif (.assets | type) != "array" then
-            emit("UNKNOWN"; "UNKNOWN"; "UNKNOWN"; $url; $live_tag; "REST Release 响应中的 assets 字段类型无效")
+        parse_strict_json
+        | if (type != "object") then
+            emit("UNKNOWN"; "UNKNOWN"; "UNKNOWN"; ""; ""; "远端 Release 实时状态响应不是 JSON 对象")
           else
-            (check_one(.assets; $apk_name; $expected_apk_db_id; $expected_apk_node_id; $expected_apk_size; $expected_apk_sha; $apk_dl_ok)) as $apk_r
-            | (check_one(.assets; $sha_name; $expected_sha_db_id; $expected_sha_node_id; $expected_sha_size; $expected_sha_sha; $sha_dl_ok)) as $sha_r
-            | if $apk_r.st == "SIZE_CONFLICT" then
-                emit("UNKNOWN"; $apk_r.st; $sha_r.st; $url; $live_tag; $apk_r.msg)
-              elif $sha_r.st == "SIZE_CONFLICT" then
-                emit("UNKNOWN"; $apk_r.st; $sha_r.st; $url; $live_tag; $sha_r.msg)
-              elif $apk_r.st == "MISMATCH" then
-                emit("PUBLIC_INCOMPLETE"; $apk_r.st; $sha_r.st; $url; $live_tag; $apk_r.msg)
-              elif $sha_r.st == "MISMATCH" then
-                emit("PUBLIC_INCOMPLETE"; $apk_r.st; $sha_r.st; $url; $live_tag; $sha_r.msg)
-              elif ($apk_r.st == "MISSING") or ($sha_r.st == "MISSING") then
-                if (.assets | length) < 30 then
-                  emit("PUBLIC_INCOMPLETE"; $apk_r.st; $sha_r.st; $url; $live_tag; (if $apk_r.st == "MISSING" then $apk_r.msg else $sha_r.msg end))
-                else
-                  emit("NEED_ASSETS_LIST"; $apk_r.st; $sha_r.st; $url; $live_tag; "REST Release 响应包含 \(.assets | length) 项资产且未命中全部目标资产，可能存在分页截断，需核查分页资产列表")
-                end
-              elif ($apk_r.st == "NEED_DOWNLOAD") or ($sha_r.st == "NEED_DOWNLOAD") then
-                emit("NEED_DOWNLOAD"; $apk_r.st; $sha_r.st; $url; $live_tag; (if $apk_r.st == "NEED_DOWNLOAD" then $apk_r.msg else $sha_r.msg end))
+            (if (.html_url | type) == "string" then .html_url else "" end) as $url
+            | (if (.tag_name | type) == "string" then .tag_name else "" end) as $live_tag
+            | norm_id(.id) as $rid
+            | (if (.node_id | type) == "string" then (.node_id | gsub("^\\s+|\\s+$"; "")) else "" end) as $rnid
+            | if ($rid != ($expected_rel_db_id | gsub("^\\s+|\\s+$"; ""))) or ($rnid != ($expected_rel_node_id | gsub("^\\s+|\\s+$"; ""))) then
+                emit("UNKNOWN"; "UNKNOWN"; "UNKNOWN"; $url; $live_tag; "远端 Release 对象身份不匹配（expected: databaseId=\($expected_rel_db_id), nodeId=\($expected_rel_node_id); live: databaseId=\(fmt_json_val(.id)), nodeId=\(.node_id)）")
+              elif ((.tag_name | type) != "string") or (.tag_name != $expected_tag) then
+                emit("UNKNOWN"; "UNKNOWN"; "UNKNOWN"; $url; $live_tag; "tag_drift: 远端 Release 标签漂移或缺失（expected=\($expected_tag), actual=\(.tag_name), draft=\(.draft)），需人工核查")
+              elif (.draft | type) != "boolean" then
+                emit("UNKNOWN"; "UNKNOWN"; "UNKNOWN"; $url; $live_tag; "远端 Release draft 字段无效（draft=\(.draft)）")
+              elif .draft == true then
+                emit("ALREADY_DRAFT"; "UNKNOWN"; "UNKNOWN"; $url; $live_tag; "远端 Release 当前已处于私有草稿状态（draft=true）")
+              elif ((has("assets") | not) or (.assets == null)) then
+                emit("NEED_ASSETS_LIST"; "UNKNOWN"; "UNKNOWN"; $url; $live_tag; "REST Release 响应未包含 assets 列表，需拉取分页资产接口核查")
+              elif (.assets | type) != "array" then
+                emit("UNKNOWN"; "UNKNOWN"; "UNKNOWN"; $url; $live_tag; "REST Release 响应中的 assets 字段类型无效")
               else
-                emit("PUBLIC_INTACT"; $apk_r.st; $sha_r.st; $url; $live_tag; "")
+                (check_one(.assets; $apk_name; $expected_apk_db_id; $expected_apk_node_id; $expected_apk_size; $expected_apk_sha; $apk_dl_ok)) as $apk_r
+                | (check_one(.assets; $sha_name; $expected_sha_db_id; $expected_sha_node_id; $expected_sha_size; $expected_sha_sha; $sha_dl_ok)) as $sha_r
+                | if $apk_r.st == "SIZE_CONFLICT" then
+                    emit("UNKNOWN"; $apk_r.st; $sha_r.st; $url; $live_tag; $apk_r.msg)
+                  elif $sha_r.st == "SIZE_CONFLICT" then
+                    emit("UNKNOWN"; $apk_r.st; $sha_r.st; $url; $live_tag; $sha_r.msg)
+                  elif $apk_r.st == "MISMATCH" then
+                    emit("PUBLIC_INCOMPLETE"; $apk_r.st; $sha_r.st; $url; $live_tag; $apk_r.msg)
+                  elif $sha_r.st == "MISMATCH" then
+                    emit("PUBLIC_INCOMPLETE"; $apk_r.st; $sha_r.st; $url; $live_tag; $sha_r.msg)
+                  elif ($apk_r.st == "MISSING") or ($sha_r.st == "MISSING") then
+                    if (.assets | length) < 30 then
+                      emit("PUBLIC_INCOMPLETE"; $apk_r.st; $sha_r.st; $url; $live_tag; (if $apk_r.st == "MISSING" then $apk_r.msg else $sha_r.msg end))
+                    else
+                      emit("NEED_ASSETS_LIST"; $apk_r.st; $sha_r.st; $url; $live_tag; "REST Release 响应包含 \(.assets | length) 项资产且未命中全部目标资产，可能存在分页截断，需核查分页资产列表")
+                    end
+                  elif ($apk_r.st == "NEED_DOWNLOAD") or ($sha_r.st == "NEED_DOWNLOAD") then
+                    emit("NEED_DOWNLOAD"; $apk_r.st; $sha_r.st; $url; $live_tag; (if $apk_r.st == "NEED_DOWNLOAD" then $apk_r.msg else $sha_r.msg end))
+                  else
+                    emit("PUBLIC_INTACT"; $apk_r.st; $sha_r.st; $url; $live_tag; "")
+                  end
               end
           end
       end
@@ -2887,7 +2954,7 @@ emit("PUBLIC_INTACT", apk_st, sha_st, "")
     return 0
   elif command -v jq >/dev/null 2>&1; then
     local jq_out=""
-    if jq_out="$(jq -r \
+    if jq_out="$(jq -Rsr \
       --arg is_truncated "$is_truncated" \
       --arg apk_name "$apk_name" \
       --arg expected_apk_db_id "$expected_apk_db_id" \
@@ -2900,7 +2967,7 @@ emit("PUBLIC_INTACT", apk_st, sha_st, "")
       --arg expected_sha_node_id "$expected_sha_node_id" \
       --arg expected_sha_size "$expected_sha_size" \
       --arg expected_sha_sha "$expected_sha_sha" \
-      --arg sha_dl_ok "$sha_dl_ok" '
+      --arg sha_dl_ok "$sha_dl_ok" "${JQ_PARSE_STRICT_INT_JSON}"'
       def clean($v): (($v // "") | tostring | gsub("[\\r\\n]+"; " ") | gsub("^\\s+|\\s+$"; ""));
       def emit($v; $a; $s; $d):
         "\(clean($v))\n\(clean($a))\n\(clean($s))\n\(clean($d))";
@@ -2928,7 +2995,7 @@ emit("PUBLIC_INTACT", apk_st, sha_st, "")
             $m[0] as $a
             | norm_id($a.id) as $aid
             | if $aid != $exp_id then
-                {st: "MISMATCH", msg: "资产 \($aname) 数字 ID 不匹配（actual=\($a.id), expected=\($exp_id)）"}
+                {st: "MISMATCH", msg: "资产 \($aname) 数字 ID 不匹配（actual=\(fmt_json_val($a.id)), expected=\($exp_id)）"}
               elif (($a.node_id | type) != "string") or (($a.node_id | gsub("^\\s+|\\s+$"; "")) | length) == 0 then
                 {st: "MISMATCH", msg: "资产 \($aname) (assetId=\($exp_id)) 缺少有效 node_id"}
               else
@@ -2936,7 +3003,7 @@ emit("PUBLIC_INTACT", apk_st, sha_st, "")
                 | if $nid != $exp_nid then
                     {st: "MISMATCH", msg: "资产 \($aname) node_id 不匹配（actual=\($nid), expected=\($exp_nid)）"}
                   elif (size_matches($a; $exp_sz) | not) then
-                    {st: "SIZE_CONFLICT", msg: "size_conflict: 资产 \($aname) (assetId=\($exp_id), nodeId=\($nid)) 字节大小 (\($a.size)) 与已核验期望大小 (\($exp_sz)) 不一致，存在元数据冲突，需人工核查"}
+                    {st: "SIZE_CONFLICT", msg: "size_conflict: 资产 \($aname) (assetId=\($exp_id), nodeId=\($nid)) 字节大小 (\(fmt_json_val($a.size))) 与已核验期望大小 (\($exp_sz)) 不一致，存在元数据冲突，需人工核查"}
                   elif (($a.digest | type) == "string") and (($a.digest | gsub("^\\s+|\\s+$"; "")) | length) > 0 then
                     ($a.digest | gsub("^\\s+|\\s+$"; "") | ascii_downcase) as $d
                     | if ($d | test("^sha256:[0-9a-f]{64}$") | not) then
@@ -2960,29 +3027,32 @@ emit("PUBLIC_INTACT", apk_st, sha_st, "")
          or (($expected_sha_size | gsub("^\\s+|\\s+$"; "")) | test("^[0-9]+$") | not)
          or (($expected_sha_sha | gsub("^\\s+|\\s+$"; "") | ascii_downcase) | test("^[0-9a-f]{64}$") | not) then
         emit("UNKNOWN"; "UNKNOWN"; "UNKNOWN"; "缺少有效的期望资产绑定参数，无法核查分页资产列表")
-      elif (type != "array") then
-        emit("UNKNOWN"; "UNKNOWN"; "UNKNOWN"; "分页资产列表响应不是 JSON 数组")
       else
-        (check_one(.; $apk_name; $expected_apk_db_id; $expected_apk_node_id; $expected_apk_size; $expected_apk_sha; $apk_dl_ok)) as $apk_r
-        | (check_one(.; $sha_name; $expected_sha_db_id; $expected_sha_node_id; $expected_sha_size; $expected_sha_sha; $sha_dl_ok)) as $sha_r
-        | if $apk_r.st == "SIZE_CONFLICT" then
-            emit("UNKNOWN"; $apk_r.st; $sha_r.st; $apk_r.msg)
-          elif $sha_r.st == "SIZE_CONFLICT" then
-            emit("UNKNOWN"; $apk_r.st; $sha_r.st; $sha_r.msg)
-          elif $apk_r.st == "MISMATCH" then
-            emit("PUBLIC_INCOMPLETE"; $apk_r.st; $sha_r.st; $apk_r.msg)
-          elif $sha_r.st == "MISMATCH" then
-            emit("PUBLIC_INCOMPLETE"; $apk_r.st; $sha_r.st; $sha_r.msg)
-          elif ($apk_r.st == "MISSING") or ($sha_r.st == "MISSING") then
-            if $is_truncated != "true" then
-              emit("PUBLIC_INCOMPLETE"; $apk_r.st; $sha_r.st; (if $apk_r.st == "MISSING" then $apk_r.msg else $sha_r.msg end))
-            else
-              emit("UNKNOWN"; $apk_r.st; $sha_r.st; "Release 资产列表达到分页核查上限，无法确认缺失资产状态")
-            end
-          elif ($apk_r.st == "NEED_DOWNLOAD") or ($sha_r.st == "NEED_DOWNLOAD") then
-            emit("NEED_DOWNLOAD"; $apk_r.st; $sha_r.st; (if $apk_r.st == "NEED_DOWNLOAD" then $apk_r.msg else $sha_r.msg end))
+        parse_strict_json
+        | if (type != "array") then
+            emit("UNKNOWN"; "UNKNOWN"; "UNKNOWN"; "分页资产列表响应不是 JSON 数组")
           else
-            emit("PUBLIC_INTACT"; $apk_r.st; $sha_r.st; "")
+            (check_one(.; $apk_name; $expected_apk_db_id; $expected_apk_node_id; $expected_apk_size; $expected_apk_sha; $apk_dl_ok)) as $apk_r
+            | (check_one(.; $sha_name; $expected_sha_db_id; $expected_sha_node_id; $expected_sha_size; $expected_sha_sha; $sha_dl_ok)) as $sha_r
+            | if $apk_r.st == "SIZE_CONFLICT" then
+                emit("UNKNOWN"; $apk_r.st; $sha_r.st; $apk_r.msg)
+              elif $sha_r.st == "SIZE_CONFLICT" then
+                emit("UNKNOWN"; $apk_r.st; $sha_r.st; $sha_r.msg)
+              elif $apk_r.st == "MISMATCH" then
+                emit("PUBLIC_INCOMPLETE"; $apk_r.st; $sha_r.st; $apk_r.msg)
+              elif $sha_r.st == "MISMATCH" then
+                emit("PUBLIC_INCOMPLETE"; $apk_r.st; $sha_r.st; $sha_r.msg)
+              elif ($apk_r.st == "MISSING") or ($sha_r.st == "MISSING") then
+                if $is_truncated != "true" then
+                  emit("PUBLIC_INCOMPLETE"; $apk_r.st; $sha_r.st; (if $apk_r.st == "MISSING" then $apk_r.msg else $sha_r.msg end))
+                else
+                  emit("UNKNOWN"; $apk_r.st; $sha_r.st; "Release 资产列表达到分页核查上限，无法确认缺失资产状态")
+                end
+              elif ($apk_r.st == "NEED_DOWNLOAD") or ($sha_r.st == "NEED_DOWNLOAD") then
+                emit("NEED_DOWNLOAD"; $apk_r.st; $sha_r.st; (if $apk_r.st == "NEED_DOWNLOAD" then $apk_r.msg else $sha_r.msg end))
+              else
+                emit("PUBLIC_INTACT"; $apk_r.st; $sha_r.st; "")
+              end
           end
       end
     ' "$assets_file" 2>/dev/null)"; then
