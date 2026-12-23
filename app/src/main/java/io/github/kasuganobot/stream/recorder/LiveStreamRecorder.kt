@@ -28,6 +28,7 @@ import io.github.kasuganobot.stream.core.platform.LiveStreamTapSubscription
 import io.github.kasuganobot.stream.player.FlvConstants
 import io.github.kasuganobot.stream.player.FlvDemuxer
 import io.github.kasuganobot.stream.player.FlvTagSplicer
+import io.github.kasuganobot.stream.player.HlsContainerAdjudication
 import io.github.kasuganobot.stream.player.HlsContainerKind
 import io.github.kasuganobot.stream.player.HlsStreamTapHub
 import kotlinx.coroutines.CancellationException
@@ -1388,6 +1389,10 @@ class LiveStreamRecorder private constructor(
         val pendingStopDrainEvents = ArrayList<HlsTapEvent>()
         var hasRescuedStopMedia = false
         var prefetchedInitialMedia: HlsPlaylistParser.HlsParsedPlaylist.Media? = null
+        val prefetchedStandaloneInitBytesByRawKey = HashMap<String, ByteArray>(4)
+        val prefetchedStandaloneMediaSlabsByDedupKey = HashMap<String, StagedHlsBytes>(4)
+        val probedConflictingStandaloneDedupKeys = HashSet<String>(4)
+        var ambiguousColdStartProbeFailures = 0
         var standaloneMasterDefinedVariables: Map<String, String> = emptyMap()
         var lastStandaloneParsedMediaPlaylist: HlsPlaylistParser.HlsParsedPlaylist.Media? = null
 
@@ -1419,12 +1424,12 @@ class LiveStreamRecorder private constructor(
             return kind != HlsContainerKind.MPEG_TS
         }
 
-        fun classifyTappedSegmentIsFmp4(
+        fun adjudicateTappedSegment(
             seg: HlsTappedSegment,
             overrideInitBytes: ByteArray? = null
-        ): Boolean {
+        ): HlsContainerAdjudication {
             val initBytes = overrideInitBytes ?: tracker.getCachedInitMap(seg.initMapCacheKey)
-            val kind = HlsStreamTapHub.classifySegmentContainer(
+            return HlsStreamTapHub.adjudicateSegmentContainer(
                 segmentUrl = seg.url,
                 initMapUrl = seg.initMapUrl,
                 initBytes = initBytes,
@@ -1433,7 +1438,6 @@ class LiveStreamRecorder private constructor(
                 mediaTotalBytes = seg.totalBytes,
                 hasInitMap = seg.usesFmp4InitMap || !seg.initMapCacheKey.isNullOrEmpty()
             )
-            return kind == HlsContainerKind.FMP4
         }
 
         fun partitionStopBatchIntoScopeSlices(events: List<HlsTapEvent>): List<List<HlsTapEvent>> {
@@ -1472,6 +1476,12 @@ class LiveStreamRecorder private constructor(
                     }
 
                     is HlsTapEvent.InitSegment -> {
+                        evGen = ev.sourceGeneration
+                        evRev = ev.sourceScopeRevision
+                        evScopeKey = ""
+                    }
+
+                    is HlsTapEvent.InitSegmentRevoked -> {
                         evGen = ev.sourceGeneration
                         evRev = ev.sourceScopeRevision
                         evScopeKey = ""
@@ -1585,12 +1595,17 @@ class LiveStreamRecorder private constructor(
                 is HlsTapEvent.InitSegment -> {
                     if (!acceptTapScope(ev.sourceGeneration, ev.sourceScopeRevision)) return false
                     if (ev.bytes.isNotEmpty()) {
-                        tracker.cacheInitMap(ev.cacheKey, ev.bytes, ev.initCommitVersion)
-                        if (tracker.hasCachedInitMap(ev.cacheKey)) {
+                        if (tracker.cacheInitMap(ev.cacheKey, ev.bytes, ev.initCommitVersion)) {
                             session.clearRecoverableGapByInitKey(ev.cacheKey)
+                            resolvedIsFmp4 = classifyInitEventIsFmp4(ev.url, ev.bytes)
                         }
-                        resolvedIsFmp4 = classifyInitEventIsFmp4(ev.url, ev.bytes)
                     }
+                    return false
+                }
+
+                is HlsTapEvent.InitSegmentRevoked -> {
+                    if (!acceptTapScope(ev.sourceGeneration, ev.sourceScopeRevision)) return false
+                    tracker.revokeInitMap(ev.cacheKey, ev.revokedUpToCommitVersion)
                     return false
                 }
 
@@ -1629,7 +1644,14 @@ class LiveStreamRecorder private constructor(
 
                 is HlsTapEvent.MediaSegment -> {
                     if (!acceptTapScope(ev.segment.sourceGeneration, ev.segment.sourceScopeRevision)) return false
-                    resolvedIsFmp4 = classifyTappedSegmentIsFmp4(ev.segment)
+                    val adj = adjudicateTappedSegment(ev.segment)
+                    if (adj.hasInitMediaConflict) {
+                        session.recordUnrecoverableGap(
+                            "HLS 初始化段与媒体分片封装格式冲突（init=${adj.initByteKind}, media=${adj.mediaByteKind}），已跳过异常分片"
+                        )
+                        return false
+                    }
+                    resolvedIsFmp4 = (adj.kind == HlsContainerKind.FMP4)
                     pendingInitialTapSegments.add(ev.segment)
                     return true
                 }
@@ -1729,6 +1751,10 @@ class LiveStreamRecorder private constructor(
                             scanAccept(ev.sourceGeneration, ev.sourceScopeRevision)
                         }
 
+                        is HlsTapEvent.InitSegmentRevoked -> {
+                            scanAccept(ev.sourceGeneration, ev.sourceScopeRevision)
+                        }
+
                         is HlsTapEvent.PublishedSegmentPartSpecs -> {
                             scanAccept(ev.sourceGeneration, ev.sourceScopeRevision)
                         }
@@ -1743,11 +1769,24 @@ class LiveStreamRecorder private constructor(
                             val initKey = seg.initMapCacheKey
                             var bestInitInSlice: HlsTapEvent.InitSegment? = null
                             if (!initKey.isNullOrEmpty()) {
+                                var maxRevokedInSlice = 0L
+                                for (candidate in slice) {
+                                    if (candidate is HlsTapEvent.InitSegmentRevoked &&
+                                        candidate.cacheKey == initKey &&
+                                        candidate.revokedUpToCommitVersion > maxRevokedInSlice
+                                    ) {
+                                        maxRevokedInSlice = candidate.revokedUpToCommitVersion
+                                    }
+                                }
                                 for (candidate in slice) {
                                     if (candidate is HlsTapEvent.InitSegment &&
                                         candidate.cacheKey == initKey &&
                                         candidate.bytes.isNotEmpty()
                                     ) {
+                                        val revoked = maxRevokedInSlice > 0L &&
+                                            (candidate.initCommitVersion <= 0L ||
+                                                candidate.initCommitVersion <= maxRevokedInSlice)
+                                        if (revoked) continue
                                         if (bestInitInSlice == null ||
                                             (candidate.initCommitVersion > 0L &&
                                                 bestInitInSlice.initCommitVersion < candidate.initCommitVersion) ||
@@ -1759,10 +1798,14 @@ class LiveStreamRecorder private constructor(
                                     }
                                 }
                             }
-                            resolvedIsFmp4 = classifyTappedSegmentIsFmp4(
+                            val adj = adjudicateTappedSegment(
                                 seg = seg,
                                 overrideInitBytes = bestInitInSlice?.bytes
                             )
+                            if (adj.hasInitMediaConflict) {
+                                continue
+                            }
+                            resolvedIsFmp4 = (adj.kind == HlsContainerKind.FMP4)
                             hasRescuedStopMedia = true
                             return true
                         }
@@ -1952,11 +1995,313 @@ class LiveStreamRecorder private constructor(
             } else {
                 initialMedia.segments.firstOrNull()
             }
-            resolvedIsFmp4 = HlsStreamTapHub.classifyPlaylistUsesFmp4(
+            val urlHintIsFmp4 = HlsStreamTapHub.classifyPlaylistContainerOrNull(
                 media = initialMedia,
                 firstSegmentOverride = firstWrittenCandidate
             )
-            prefetchedInitialMedia = initialMedia
+            if (urlHintIsFmp4 != null) {
+                resolvedIsFmp4 = urlHintIsFmp4
+                prefetchedInitialMedia = initialMedia
+            } else {
+                // Ambiguous extension-less #EXT-X-MAP: byte-probe playable items (reusing BOTH
+                // init bytes and media slabs in the main standalone loop with 0 duplicate downloads)
+                // before locking the output container extension (.ts vs .mp4).
+                var skippedProbeSeqCutoff = Long.MIN_VALUE
+                val probeSegments = if (!initialMedia.isEndList && initialMedia.segments.size > 3) {
+                    val skippedList = initialMedia.segments.dropLast(3)
+                    for (skipped in skippedList) {
+                        if (skipped.sequenceNumber > skippedProbeSeqCutoff) {
+                            skippedProbeSeqCutoff = skipped.sequenceNumber
+                        }
+                    }
+                    initialMedia.segments.takeLast(3)
+                } else {
+                    initialMedia.segments
+                }
+                val probeFullBySeq = LinkedHashMap<Long, HlsPlaylistParser.HlsMediaSegment>(probeSegments.size * 2)
+                for (seg in probeSegments) {
+                    probeFullBySeq[seg.sequenceNumber] = seg
+                }
+                val probePartsBySeq = LinkedHashMap<Long, MutableList<HlsPlaylistParser.HlsPartSegment>>()
+                for (part in initialMedia.partSegments) {
+                    if (part.isPreloadHint) continue
+                    if (part.parentSequenceNumber <= skippedProbeSeqCutoff) continue
+                    probePartsBySeq.getOrPut(part.parentSequenceNumber) { ArrayList() }.add(part)
+                }
+                val probeSeqs = (probeFullBySeq.keys + probePartsBySeq.keys).sorted()
+                var sawProbeConflict = false
+                var sawProbeDownloadFailure = false
+                var probeResolved: Boolean? = null
+
+                probeLoop@ for (seq in probeSeqs) {
+                    if (session.stopRequested.get()) break
+                    drainAvailableInitialTapEvents()
+                    if (resolvedIsFmp4 != null) break
+
+                    val fullSeg = probeFullBySeq[seq]
+                    if (fullSeg != null) {
+                        if (fullSeg.hasInvalidByteRange || fullSeg.initMap?.hasInvalidByteRange == true) {
+                            probeResolved = HlsStreamTapHub.classifyPlaylistUsesFmp4(initialMedia, fullSeg)
+                            break@probeLoop
+                        }
+                        if (fullSeg.hasUnresolvedInitMap) continue
+                        val initMap = fullSeg.initMap
+                        val segUrlHint = HlsStreamTapHub.classifySegmentContainerUrlOnlyOrNull(
+                            segmentUrl = fullSeg.url,
+                            initMapUrl = initMap?.url,
+                            hasInitMap = initMap != null,
+                            hasDownloadableInitMap = initMap != null
+                        )
+                        if (segUrlHint != null) {
+                            probeResolved = segUrlHint
+                            break@probeLoop
+                        }
+                        if (initMap == null) {
+                            probeResolved = false
+                            break@probeLoop
+                        }
+                        val dedupKey = normalizeHlsSegmentDedupKey(fullSeg)
+                        val probedInitBytes = prefetchedStandaloneInitBytesByRawKey[initMap.cacheKey] ?: try {
+                            downloadHlsBytesBounded(
+                                session = session,
+                                url = initMap.url,
+                                headers = activeHeaders,
+                                byteRange = initMap.byteRange
+                            )?.takeIf { it.isNotEmpty() }?.also {
+                                prefetchedStandaloneInitBytesByRawKey[initMap.cacheKey] = it
+                            }
+                        } catch (_: IOException) {
+                            sawProbeDownloadFailure = true
+                            null
+                        }
+                        if (session.stopRequested.get()) break@probeLoop
+                        drainAvailableInitialTapEvents()
+                        if (resolvedIsFmp4 != null) break@probeLoop
+                        if (probedInitBytes == null) {
+                            sawProbeDownloadFailure = true
+                            continue
+                        }
+                        val probedMediaSlabs = prefetchedStandaloneMediaSlabsByDedupKey[dedupKey] ?: try {
+                            downloadHlsSlabsBounded(
+                                session = session,
+                                url = fullSeg.url,
+                                headers = activeHeaders,
+                                byteRange = fullSeg.byteRange,
+                                maxBytes = MAX_STANDALONE_HLS_SEGMENT_BYTES
+                            )?.takeIf { it.totalBytes > 0 }?.also {
+                                prefetchedStandaloneMediaSlabsByDedupKey[dedupKey] = it
+                            }
+                        } catch (_: IOException) {
+                            sawProbeDownloadFailure = true
+                            null
+                        }
+                        if (session.stopRequested.get()) break@probeLoop
+                        drainAvailableInitialTapEvents()
+                        if (resolvedIsFmp4 != null) break@probeLoop
+                        if (probedMediaSlabs == null) {
+                            val initOnlyKind = HlsStreamTapHub.sniffContainerFromBytes(probedInitBytes)
+                            if (initOnlyKind != HlsContainerKind.UNKNOWN) {
+                                probeResolved = (initOnlyKind == HlsContainerKind.FMP4)
+                                break@probeLoop
+                            }
+                            continue
+                        }
+                        val adj = HlsStreamTapHub.adjudicateSegmentContainer(
+                            segmentUrl = fullSeg.url,
+                            initMapUrl = initMap.url,
+                            initBytes = probedInitBytes,
+                            mediaChunks = probedMediaSlabs.chunks,
+                            mediaChunkLengths = probedMediaSlabs.chunkLengths,
+                            mediaTotalBytes = probedMediaSlabs.totalBytes,
+                            hasInitMap = true
+                        )
+                        if (adj.hasInitMediaConflict) {
+                            sawProbeConflict = true
+                            prefetchedStandaloneMediaSlabsByDedupKey.remove(dedupKey)
+                            probedConflictingStandaloneDedupKeys.add(dedupKey)
+                            session.recordUnrecoverableGap(
+                                "HLS 初始化段与媒体分片封装格式冲突（init=${adj.initByteKind}, media=${adj.mediaByteKind}），已跳过异常分片"
+                            )
+                            continue
+                        }
+                        probeResolved = when {
+                            adj.initByteKind == HlsContainerKind.MPEG_TS ||
+                                adj.mediaByteKind == HlsContainerKind.MPEG_TS -> false
+                            adj.initByteKind == HlsContainerKind.FMP4 ||
+                                adj.mediaByteKind == HlsContainerKind.FMP4 -> true
+                            else -> true
+                        }
+                        break@probeLoop
+                    } else {
+                        val parts = probePartsBySeq[seq].orEmpty().sortedBy { it.partIndex }
+                        for (part in parts) {
+                            if (session.stopRequested.get()) break@probeLoop
+                            drainAvailableInitialTapEvents()
+                            if (resolvedIsFmp4 != null) break@probeLoop
+                            if (part.hasInvalidByteRange || part.initMap?.hasInvalidByteRange == true) {
+                                probeResolved = HlsStreamTapHub.classifyPlaylistUsesFmp4(initialMedia)
+                                break@probeLoop
+                            }
+                            if (part.hasUnresolvedInitMap) continue
+                            val initMap = part.initMap
+                            val partUrlHint = HlsStreamTapHub.classifySegmentContainerUrlOnlyOrNull(
+                                segmentUrl = part.url,
+                                initMapUrl = initMap?.url,
+                                hasInitMap = initMap != null,
+                                hasDownloadableInitMap = initMap != null
+                            )
+                            if (partUrlHint != null) {
+                                probeResolved = partUrlHint
+                                break@probeLoop
+                            }
+                            if (initMap == null) {
+                                probeResolved = false
+                                break@probeLoop
+                            }
+                            val partKey = normalizeHlsRawUrlAndRangeDedupKey(
+                                rawUrl = part.url,
+                                rangeOffset = part.byteRange?.offset,
+                                rangeLength = part.byteRange?.length
+                            )
+                            val probedInitBytes = prefetchedStandaloneInitBytesByRawKey[initMap.cacheKey] ?: try {
+                                downloadHlsBytesBounded(
+                                    session = session,
+                                    url = initMap.url,
+                                    headers = activeHeaders,
+                                    byteRange = initMap.byteRange
+                                )?.takeIf { it.isNotEmpty() }?.also {
+                                    prefetchedStandaloneInitBytesByRawKey[initMap.cacheKey] = it
+                                }
+                            } catch (_: IOException) {
+                                sawProbeDownloadFailure = true
+                                null
+                            }
+                            if (session.stopRequested.get()) break@probeLoop
+                            drainAvailableInitialTapEvents()
+                            if (resolvedIsFmp4 != null) break@probeLoop
+                            if (probedInitBytes == null) {
+                                sawProbeDownloadFailure = true
+                                continue
+                            }
+                            val probedPartSlabs = prefetchedStandaloneMediaSlabsByDedupKey[partKey] ?: try {
+                                downloadHlsSlabsBounded(
+                                    session = session,
+                                    url = part.url,
+                                    headers = activeHeaders,
+                                    byteRange = part.byteRange,
+                                    maxBytes = MAX_STANDALONE_HLS_SEGMENT_BYTES
+                                )?.takeIf { it.totalBytes > 0 }?.also {
+                                    prefetchedStandaloneMediaSlabsByDedupKey[partKey] = it
+                                }
+                            } catch (_: IOException) {
+                                sawProbeDownloadFailure = true
+                                null
+                            }
+                            if (session.stopRequested.get()) break@probeLoop
+                            drainAvailableInitialTapEvents()
+                            if (resolvedIsFmp4 != null) break@probeLoop
+                            if (probedPartSlabs == null) {
+                                val initOnlyKind = HlsStreamTapHub.sniffContainerFromBytes(probedInitBytes)
+                                if (initOnlyKind != HlsContainerKind.UNKNOWN) {
+                                    probeResolved = (initOnlyKind == HlsContainerKind.FMP4)
+                                    break@probeLoop
+                                }
+                                continue
+                            }
+                            val adj = HlsStreamTapHub.adjudicateSegmentContainer(
+                                segmentUrl = part.url,
+                                initMapUrl = initMap.url,
+                                initBytes = probedInitBytes,
+                                mediaChunks = probedPartSlabs.chunks,
+                                mediaChunkLengths = probedPartSlabs.chunkLengths,
+                                mediaTotalBytes = probedPartSlabs.totalBytes,
+                                hasInitMap = true
+                            )
+                            if (adj.hasInitMediaConflict) {
+                                sawProbeConflict = true
+                                prefetchedStandaloneMediaSlabsByDedupKey.remove(partKey)
+                                probedConflictingStandaloneDedupKeys.add(partKey)
+                                session.recordUnrecoverableGap(
+                                    "HLS 初始化段与媒体分片封装格式冲突（init=${adj.initByteKind}, media=${adj.mediaByteKind}），已跳过异常分片"
+                                )
+                                continue
+                            }
+                            probeResolved = when {
+                                adj.initByteKind == HlsContainerKind.MPEG_TS ||
+                                    adj.mediaByteKind == HlsContainerKind.MPEG_TS -> false
+                                adj.initByteKind == HlsContainerKind.FMP4 ||
+                                    adj.mediaByteKind == HlsContainerKind.FMP4 -> true
+                                else -> true
+                            }
+                            break@probeLoop
+                        }
+                    }
+                }
+
+                if (probeResolved == null &&
+                    resolvedIsFmp4 == null &&
+                    !session.stopRequested.get() &&
+                    probeSeqs.isEmpty() &&
+                    initialMedia.latestInitMap != null &&
+                    !initialMedia.latestInitMap.hasInvalidByteRange
+                ) {
+                    val latestInit = initialMedia.latestInitMap
+                    val probedInitBytes = prefetchedStandaloneInitBytesByRawKey[latestInit.cacheKey] ?: try {
+                        downloadHlsBytesBounded(
+                            session = session,
+                            url = latestInit.url,
+                            headers = activeHeaders,
+                            byteRange = latestInit.byteRange
+                        )?.takeIf { it.isNotEmpty() }?.also {
+                            prefetchedStandaloneInitBytesByRawKey[latestInit.cacheKey] = it
+                        }
+                    } catch (_: IOException) {
+                        sawProbeDownloadFailure = true
+                        null
+                    }
+                    if (probedInitBytes != null) {
+                        val initOnlyKind = HlsStreamTapHub.sniffContainerFromBytes(probedInitBytes)
+                        probeResolved = (initOnlyKind != HlsContainerKind.MPEG_TS)
+                    }
+                }
+
+                if (session.stopRequested.get()) {
+                    if (stopDrainInitialTapForPendingMedia()) break
+                    return
+                }
+                if (resolvedIsFmp4 != null) {
+                    prefetchedStandaloneInitBytesByRawKey.clear()
+                    prefetchedStandaloneMediaSlabsByDedupKey.clear()
+                    probedConflictingStandaloneDedupKeys.clear()
+                    break
+                }
+                if (probeResolved != null) {
+                    resolvedIsFmp4 = probeResolved
+                    prefetchedInitialMedia = initialMedia
+                } else if (sawProbeConflict) {
+                    if (initialMedia.isEndList) {
+                        if (session.stopRequested.get() && stopDrainInitialTapForPendingMedia()) break
+                        quietly { tapAttachment?.subscription?.close() }
+                        return
+                    }
+                    val pollDelayMs = ((initialMedia.targetDurationSec * 500.0).toLong()).coerceIn(500L, 1_500L)
+                    awaitSleepOrStop(session, pollDelayMs)
+                    continue
+                } else {
+                    ambiguousColdStartProbeFailures += 1
+                    if (initialMedia.isEndList || !sawProbeDownloadFailure || ambiguousColdStartProbeFailures >= 2) {
+                        resolvedIsFmp4 = HlsStreamTapHub.classifyPlaylistUsesFmp4(
+                            media = initialMedia,
+                            firstSegmentOverride = firstWrittenCandidate
+                        )
+                        prefetchedInitialMedia = initialMedia
+                    } else {
+                        val pollDelayMs = ((initialMedia.targetDurationSec * 500.0).toLong()).coerceIn(500L, 1_500L)
+                        awaitSleepOrStop(session, pollDelayMs)
+                        continue
+                    }
+                }
+            }
         }
 
         if (session.stopRequested.get()) {
@@ -1976,6 +2321,23 @@ class LiveStreamRecorder private constructor(
             session.recordUnrecoverableGap(
                 "录制中途流封装格式发生变化（当前文件为 $openLabel，收到 $incomingLabel 分片），已跳过不兼容分片并保留已录制的兼容内容"
             )
+        }
+
+        fun recordContainerConflictOrMismatchGap(adj: HlsContainerAdjudication) {
+            if (adj.hasInitMediaConflict) {
+                session.recordUnrecoverableGap(
+                    "HLS 初始化段与媒体分片封装格式冲突（init=${adj.initByteKind}, media=${adj.mediaByteKind}），已跳过不兼容分片并保留已录制的兼容内容"
+                )
+            } else {
+                val incomingIsFmp4 = when {
+                    adj.mediaByteKind == HlsContainerKind.FMP4 -> true
+                    adj.mediaByteKind == HlsContainerKind.MPEG_TS -> false
+                    adj.initByteKind == HlsContainerKind.FMP4 -> true
+                    adj.initByteKind == HlsContainerKind.MPEG_TS -> false
+                    else -> adj.kind == HlsContainerKind.FMP4
+                }
+                recordContainerMismatchGap(incomingIsFmp4 = incomingIsFmp4)
+            }
         }
         val ext = if (isFmp4) "mp4" else "ts"
         val mimeType = if (isFmp4) "video/mp4" else "video/mp2t"
@@ -2027,13 +2389,24 @@ class LiveStreamRecorder private constructor(
                 return it
             }
             if (!allowNetworkFetch || initUrl.isNullOrBlank()) return null
-            val downloaded = downloadHlsBytesBounded(
-                session = session,
-                url = initUrl,
-                headers = activeHeaders,
-                byteRange = initRange
-            ) ?: return null
+            val downloaded = try {
+                downloadHlsBytesBounded(
+                    session = session,
+                    url = initUrl,
+                    headers = activeHeaders,
+                    byteRange = initRange
+                )
+            } catch (_: IOException) {
+                null
+            } ?: return null
             if (downloaded.isEmpty()) return null
+            val expectedKind = if (outputIsFmp4) HlsContainerKind.FMP4 else HlsContainerKind.MPEG_TS
+            val initByteKind = HlsStreamTapHub.sniffContainerFromBytes(downloaded)
+            if (initByteKind != HlsContainerKind.UNKNOWN && initByteKind != expectedKind) {
+                // Return without caching so the caller records an unrecoverable container mismatch
+                // rather than polluting tracker with an incompatible init or misreporting missing init.
+                return downloaded
+            }
             tracker.cacheInitMap(initKey, downloaded)
             if (tracker.hasCachedInitMap(initKey)) {
                 session.clearRecoverableGapByInitKey(initKey)
@@ -2079,15 +2452,30 @@ class LiveStreamRecorder private constructor(
                 return null to true
             }
             val existingCached = tracker.getCachedInitMap(scopedInitKey)?.takeIf { it.isNotEmpty() }
+                ?: prefetchedStandaloneInitBytesByRawKey.remove(initMap.cacheKey)?.takeIf { it.isNotEmpty() }?.also { prefetched ->
+                    val prefetchedAdj = HlsStreamTapHub.adjudicateSegmentContainer(
+                        segmentUrl = segmentUrl,
+                        initMapUrl = initMap.url,
+                        initBytes = prefetched,
+                        hasInitMap = true
+                    )
+                    if (prefetchedAdj.isCompatibleWithOutput(outputIsFmp4)) {
+                        tracker.cacheInitMap(scopedInitKey, prefetched)
+                    } else {
+                        probedIncompatibleInitKeys.add(scopedInitKey)
+                    }
+                }
+            if (scopedInitKey in probedIncompatibleInitKeys) {
+                return null to true
+            }
             if (existingCached != null) {
-                val kind = HlsStreamTapHub.classifySegmentContainer(
+                val adj = HlsStreamTapHub.adjudicateSegmentContainer(
                     segmentUrl = segmentUrl,
                     initMapUrl = initMap.url,
                     initBytes = existingCached,
                     hasInitMap = true
                 )
-                val initIsFmp4 = (kind == HlsContainerKind.FMP4)
-                if (initIsFmp4 != outputIsFmp4) {
+                if (!adj.isCompatibleWithOutput(outputIsFmp4)) {
                     probedIncompatibleInitKeys.add(scopedInitKey)
                     return null to true
                 }
@@ -2107,14 +2495,13 @@ class LiveStreamRecorder private constructor(
             if (downloaded == null || downloaded.isEmpty()) {
                 return null to false
             }
-            val kind = HlsStreamTapHub.classifySegmentContainer(
+            val adj = HlsStreamTapHub.adjudicateSegmentContainer(
                 segmentUrl = segmentUrl,
                 initMapUrl = initMap.url,
                 initBytes = downloaded,
                 hasInitMap = true
             )
-            val initIsFmp4 = (kind == HlsContainerKind.FMP4)
-            if (initIsFmp4 != outputIsFmp4) {
+            if (!adj.isCompatibleWithOutput(outputIsFmp4)) {
                 probedIncompatibleInitKeys.add(scopedInitKey)
                 return null to true
             }
@@ -2132,24 +2519,58 @@ class LiveStreamRecorder private constructor(
             chunkLengths: IntArray,
             totalBytes: Int,
             segmentIsFmp4: Boolean
-        ): Boolean {
-            if (totalBytes <= 0) return false
+        ): CommitMediaOutcome {
+            if (totalBytes <= 0) return CommitMediaOutcome.CONTAINER_INCOMPATIBLE
             if (segmentIsFmp4 != outputIsFmp4) {
                 recordContainerMismatchGap(incomingIsFmp4 = segmentIsFmp4)
-                return false
+                return CommitMediaOutcome.CONTAINER_INCOMPATIBLE
             }
             val hasInitKey = !initKey.isNullOrEmpty()
             if (outputIsFmp4 && !hasInitKey) {
                 recordContainerMismatchGap(incomingIsFmp4 = false)
-                return false
+                return CommitMediaOutcome.CONTAINER_INCOMPATIBLE
             }
+            var resolvedInitToWrite: ByteArray? = null
             if (hasInitKey && initKey != tracker.writtenInitMapKey) {
                 val effectiveInitBytes = initBytes?.takeIf { it.isNotEmpty() }
                     ?: tracker.getCachedInitMap(initKey)?.takeIf { it.isNotEmpty() }
                 if (effectiveInitBytes == null) {
-                    return false
+                    return CommitMediaOutcome.MISSING_INIT
                 }
-                countingWriter.write(effectiveInitBytes)
+                resolvedInitToWrite = effectiveInitBytes
+            }
+            // Defense-in-depth independent init + media byte adjudication BEFORE writing any bytes
+            // so cross-container writes (e.g. TS init + fMP4 moof media or vice versa) are impossible.
+            val sniffInitBytes = resolvedInitToWrite
+                ?: initBytes?.takeIf { it.isNotEmpty() }
+                ?: initKey?.let { tracker.getCachedInitMap(it) }
+            val initByteKind = HlsStreamTapHub.sniffContainerFromBytes(sniffInitBytes)
+            val mediaByteKind = HlsStreamTapHub.sniffContainerFromChunks(chunks, chunkLengths, totalBytes)
+            val expectedKind = if (outputIsFmp4) HlsContainerKind.FMP4 else HlsContainerKind.MPEG_TS
+            if (initByteKind != HlsContainerKind.UNKNOWN &&
+                mediaByteKind != HlsContainerKind.UNKNOWN &&
+                initByteKind != mediaByteKind
+            ) {
+                recordContainerConflictOrMismatchGap(
+                    HlsContainerAdjudication(
+                        kind = HlsContainerKind.UNKNOWN,
+                        hasInitMediaConflict = true,
+                        initByteKind = initByteKind,
+                        mediaByteKind = mediaByteKind
+                    )
+                )
+                return CommitMediaOutcome.CONTAINER_INCOMPATIBLE
+            }
+            if (initByteKind != HlsContainerKind.UNKNOWN && initByteKind != expectedKind) {
+                recordContainerMismatchGap(incomingIsFmp4 = (initByteKind == HlsContainerKind.FMP4))
+                return CommitMediaOutcome.CONTAINER_INCOMPATIBLE
+            }
+            if (mediaByteKind != HlsContainerKind.UNKNOWN && mediaByteKind != expectedKind) {
+                recordContainerMismatchGap(incomingIsFmp4 = (mediaByteKind == HlsContainerKind.FMP4))
+                return CommitMediaOutcome.CONTAINER_INCOMPATIBLE
+            }
+            if (resolvedInitToWrite != null && hasInitKey) {
+                countingWriter.write(resolvedInitToWrite)
                 tracker.markInitMapWritten(initKey)
                 session.clearRecoverableGapByInitKey(initKey)
             }
@@ -2163,7 +2584,7 @@ class LiveStreamRecorder private constructor(
             hasWrittenAnySegments = true
             prefetchedInitialMedia = null
             countingWriter.flush()
-            return true
+            return CommitMediaOutcome.COMMITTED
         }
 
         fun recordMissingInitGap(
@@ -2253,27 +2674,51 @@ class LiveStreamRecorder private constructor(
                     }
                     break
                 }
-                val committed = commitInitMapAndMedia(
+                val effectivePartInitBytes = initBytes ?: tracker.getCachedInitMap(part.initMapCacheKey)
+                val partAdj = HlsStreamTapHub.adjudicateSegmentContainer(
+                    segmentUrl = part.dedupKey.substringBefore('#'),
+                    initMapUrl = part.initMapUrl,
+                    initBytes = effectivePartInitBytes,
+                    mediaChunks = part.chunks,
+                    mediaChunkLengths = part.chunkLengths,
+                    mediaTotalBytes = part.totalBytes,
+                    hasInitMap = !part.initMapCacheKey.isNullOrEmpty()
+                )
+                val partAlreadyWrittenOpaqueInit = !part.initMapCacheKey.isNullOrEmpty() &&
+                    effectivePartInitBytes == null &&
+                    part.initMapCacheKey == tracker.writtenInitMapKey &&
+                    partAdj.initByteKind == HlsContainerKind.UNKNOWN &&
+                    partAdj.mediaByteKind == HlsContainerKind.UNKNOWN &&
+                    !partAdj.hasInitMediaConflict &&
+                    part.segmentIsFmp4 == outputIsFmp4
+                if (!partAlreadyWrittenOpaqueInit && !partAdj.isCompatibleWithOutput(outputIsFmp4)) {
+                    recordContainerConflictOrMismatchGap(partAdj)
+                    continue
+                }
+                val commitOutcome = commitInitMapAndMedia(
                     initKey = part.initMapCacheKey,
                     initBytes = initBytes,
                     chunks = part.chunks,
                     chunkLengths = part.chunkLengths,
                     totalBytes = part.totalBytes,
-                    segmentIsFmp4 = part.segmentIsFmp4
+                    segmentIsFmp4 = outputIsFmp4
                 )
-                if (!committed) {
-                    for (remIdx in partIdxInFlush until flush.partsToCommit.size) {
-                        val remPart = flush.partsToCommit[remIdx]
-                        val remLedgerScope = buildLedgerScopeKey(remPart.sourceScopeKey, remPart.sourceScopeRevision)
-                            .ifEmpty { activeLedgerScopeKey() }
-                        recordMissingInitGap(
-                            dedupKey = remPart.dedupKey,
-                            ledgerScopeKey = remLedgerScope,
-                            seqNum = remPart.parentSequenceNumber,
-                            partIndex = remPart.partIndex
-                        )
+                if (commitOutcome != CommitMediaOutcome.COMMITTED) {
+                    if (commitOutcome == CommitMediaOutcome.MISSING_INIT) {
+                        for (remIdx in partIdxInFlush until flush.partsToCommit.size) {
+                            val remPart = flush.partsToCommit[remIdx]
+                            val remLedgerScope = buildLedgerScopeKey(remPart.sourceScopeKey, remPart.sourceScopeRevision)
+                                .ifEmpty { activeLedgerScopeKey() }
+                            recordMissingInitGap(
+                                dedupKey = remPart.dedupKey,
+                                ledgerScopeKey = remLedgerScope,
+                                seqNum = remPart.parentSequenceNumber,
+                                partIndex = remPart.partIndex
+                            )
+                        }
+                        break
                     }
-                    break
+                    continue
                 }
                 val partLedgerScope = buildLedgerScopeKey(part.sourceScopeKey, part.sourceScopeRevision)
                     .ifEmpty { activeLedgerScopeKey() }
@@ -2425,8 +2870,28 @@ class LiveStreamRecorder private constructor(
                     genBase
                 }
             }
-            val segIsFmp4 = classifyTappedSegmentIsFmp4(seg)
-            if (segIsFmp4 != outputIsFmp4) {
+            val initialAdj = adjudicateTappedSegment(seg)
+            val preFetchInitBytes = tracker.getCachedInitMap(seg.initMapCacheKey)
+            val preFetchAlreadyWrittenOpaque = !seg.initMapCacheKey.isNullOrEmpty() &&
+                preFetchInitBytes == null &&
+                seg.initMapCacheKey == tracker.writtenInitMapKey &&
+                initialAdj.initByteKind == HlsContainerKind.UNKNOWN &&
+                initialAdj.mediaByteKind == HlsContainerKind.UNKNOWN &&
+                !initialAdj.hasInitMediaConflict
+            val preFetchDeferForAmbiguousInit = !seg.initMapCacheKey.isNullOrEmpty() &&
+                preFetchInitBytes == null &&
+                seg.initMapCacheKey != tracker.writtenInitMapKey &&
+                !initialAdj.hasInitMediaConflict &&
+                initialAdj.mediaByteKind == HlsContainerKind.UNKNOWN &&
+                HlsStreamTapHub.classifySegmentContainerUrlOnlyOrNull(
+                    segmentUrl = seg.url,
+                    initMapUrl = seg.initMapUrl,
+                    hasInitMap = true
+                ) == null
+            if (!preFetchAlreadyWrittenOpaque &&
+                !preFetchDeferForAmbiguousInit &&
+                !initialAdj.isCompatibleWithOutput(outputIsFmp4)
+            ) {
                 val prevScope = currentSourceScopeKey
                 val sameScopeAndRevision = prevScope == effectiveScopeKey &&
                     (seg.sourceScopeRevision <= 0L ||
@@ -2447,7 +2912,7 @@ class LiveStreamRecorder private constructor(
                     }
                 }
                 tapCurrentScopeIncompatibleContainer = true
-                recordContainerMismatchGap(incomingIsFmp4 = segIsFmp4)
+                recordContainerConflictOrMismatchGap(initialAdj)
                 return
             }
             tapCurrentScopeIncompatibleContainer = false
@@ -2489,7 +2954,7 @@ class LiveStreamRecorder private constructor(
                     return
                 }
                 val needsInit = !initKey.isNullOrEmpty() && initKey != tracker.writtenInitMapKey
-                var effectiveSegIsFmp4 = segIsFmp4
+                var resolvedPartInitBytes: ByteArray? = null
                 if (needsInit) {
                     val cached = ensureInitMapCached(
                         initKey = initKey,
@@ -2501,12 +2966,20 @@ class LiveStreamRecorder private constructor(
                         recordMissingInitGap(dedupKey, ledgerScopeKey, seqNum, partIdx)
                         return
                     }
-                    effectiveSegIsFmp4 = classifyTappedSegmentIsFmp4(seg, overrideInitBytes = cached)
-                    if (effectiveSegIsFmp4 != outputIsFmp4) {
-                        tapCurrentScopeIncompatibleContainer = true
-                        recordContainerMismatchGap(incomingIsFmp4 = effectiveSegIsFmp4)
-                        return
-                    }
+                    resolvedPartInitBytes = cached
+                }
+                val finalPartAdj = adjudicateTappedSegment(seg, overrideInitBytes = resolvedPartInitBytes)
+                val partOpaqueAlreadyWritten = !initKey.isNullOrEmpty() &&
+                    resolvedPartInitBytes == null &&
+                    tracker.getCachedInitMap(initKey) == null &&
+                    initKey == tracker.writtenInitMapKey &&
+                    finalPartAdj.initByteKind == HlsContainerKind.UNKNOWN &&
+                    finalPartAdj.mediaByteKind == HlsContainerKind.UNKNOWN &&
+                    !finalPartAdj.hasInitMediaConflict
+                if (!partOpaqueAlreadyWritten && !finalPartAdj.isCompatibleWithOutput(outputIsFmp4)) {
+                    tapCurrentScopeIncompatibleContainer = true
+                    recordContainerConflictOrMismatchGap(finalPartAdj)
+                    return
                 }
                 val staged = tracker.stagePartSegment(
                     StagedHlsPart(
@@ -2523,7 +2996,7 @@ class LiveStreamRecorder private constructor(
                         chunkLengths = seg.chunkLengths,
                         totalBytes = seg.totalBytes,
                         sourceScopeRevision = currentSourceScopeRevision,
-                        segmentIsFmp4 = effectiveSegIsFmp4
+                        segmentIsFmp4 = outputIsFmp4
                     )
                 )
                 if (!staged) return
@@ -2547,19 +3020,29 @@ class LiveStreamRecorder private constructor(
                 } else {
                     null
                 }
-                val effectiveSegIsFmp4 = if (initBytes != null) {
-                    classifyTappedSegmentIsFmp4(seg, overrideInitBytes = initBytes)
-                } else {
-                    segIsFmp4
-                }
-                if (effectiveSegIsFmp4 != outputIsFmp4) {
+                val finalPartAdj = adjudicateTappedSegment(seg, overrideInitBytes = initBytes)
+                val partOpaqueAlreadyWritten = !initKey.isNullOrEmpty() &&
+                    initBytes == null &&
+                    tracker.getCachedInitMap(initKey) == null &&
+                    initKey == tracker.writtenInitMapKey &&
+                    finalPartAdj.initByteKind == HlsContainerKind.UNKNOWN &&
+                    finalPartAdj.mediaByteKind == HlsContainerKind.UNKNOWN &&
+                    !finalPartAdj.hasInitMediaConflict
+                if (!partOpaqueAlreadyWritten && !finalPartAdj.isCompatibleWithOutput(outputIsFmp4)) {
                     tapCurrentScopeIncompatibleContainer = true
-                    recordContainerMismatchGap(incomingIsFmp4 = effectiveSegIsFmp4)
+                    recordContainerConflictOrMismatchGap(finalPartAdj)
                     return
                 }
-                if (!commitInitMapAndMedia(initKey, initBytes, seg.chunks, seg.chunkLengths, seg.totalBytes, effectiveSegIsFmp4)) {
-                    recordMissingInitGap(dedupKey, ledgerScopeKey, null, partIdx)
-                    return
+                when (commitInitMapAndMedia(initKey, initBytes, seg.chunks, seg.chunkLengths, seg.totalBytes, outputIsFmp4)) {
+                    CommitMediaOutcome.COMMITTED -> Unit
+                    CommitMediaOutcome.MISSING_INIT -> {
+                        recordMissingInitGap(dedupKey, ledgerScopeKey, null, partIdx)
+                        return
+                    }
+                    CommitMediaOutcome.CONTAINER_INCOMPATIBLE -> {
+                        tapCurrentScopeIncompatibleContainer = true
+                        return
+                    }
                 }
                 tracker.markPartSegmentWritten(null, partIdx, dedupKey, sourceScopeKey = ledgerScopeKey)
                 session.clearRecoverableGapBySegmentKey(dedupKey, ledgerScopeKey, partIdx)
@@ -2599,19 +3082,29 @@ class LiveStreamRecorder private constructor(
                 } else {
                     null
                 }
-                val effectiveSegIsFmp4 = if (initBytes != null) {
-                    classifyTappedSegmentIsFmp4(seg, overrideInitBytes = initBytes)
-                } else {
-                    segIsFmp4
-                }
-                if (effectiveSegIsFmp4 != outputIsFmp4) {
+                val finalSegAdj = adjudicateTappedSegment(seg, overrideInitBytes = initBytes)
+                val segOpaqueAlreadyWritten = !initKey.isNullOrEmpty() &&
+                    initBytes == null &&
+                    tracker.getCachedInitMap(initKey) == null &&
+                    initKey == tracker.writtenInitMapKey &&
+                    finalSegAdj.initByteKind == HlsContainerKind.UNKNOWN &&
+                    finalSegAdj.mediaByteKind == HlsContainerKind.UNKNOWN &&
+                    !finalSegAdj.hasInitMediaConflict
+                if (!segOpaqueAlreadyWritten && !finalSegAdj.isCompatibleWithOutput(outputIsFmp4)) {
                     tapCurrentScopeIncompatibleContainer = true
-                    recordContainerMismatchGap(incomingIsFmp4 = effectiveSegIsFmp4)
+                    recordContainerConflictOrMismatchGap(finalSegAdj)
                     return
                 }
-                if (!commitInitMapAndMedia(initKey, initBytes, seg.chunks, seg.chunkLengths, seg.totalBytes, effectiveSegIsFmp4)) {
-                    recordMissingInitGap(dedupKey, ledgerScopeKey, seqNum)
-                    return
+                when (commitInitMapAndMedia(initKey, initBytes, seg.chunks, seg.chunkLengths, seg.totalBytes, outputIsFmp4)) {
+                    CommitMediaOutcome.COMMITTED -> Unit
+                    CommitMediaOutcome.MISSING_INIT -> {
+                        recordMissingInitGap(dedupKey, ledgerScopeKey, seqNum)
+                        return
+                    }
+                    CommitMediaOutcome.CONTAINER_INCOMPATIBLE -> {
+                        tapCurrentScopeIncompatibleContainer = true
+                        return
+                    }
                 }
                 tracker.markFullSegmentWritten(seqNum, dedupKey, sourceScopeKey = ledgerScopeKey)
                 session.clearRecoverableGapBySegmentKey(dedupKey, ledgerScopeKey)
@@ -2657,21 +3150,32 @@ class LiveStreamRecorder private constructor(
 
                 is HlsTapEvent.InitSegment -> {
                     if (!acceptTapScope(ev.sourceGeneration, ev.sourceScopeRevision)) return
-                    val initIsFmp4 = classifyInitEventIsFmp4(ev.url, ev.bytes)
-                    if (initIsFmp4 != outputIsFmp4) {
-                        tapCurrentScopeIncompatibleContainer = true
-                        recordContainerMismatchGap(incomingIsFmp4 = initIsFmp4)
-                        lastTapActivityMonoMs = recorderMonotonicMs()
-                        tapActivityEvents += 1L
-                        return
-                    }
-                    tapCurrentScopeIncompatibleContainer = false
                     if (ev.bytes.isNotEmpty()) {
-                        tracker.cacheInitMap(ev.cacheKey, ev.bytes, ev.initCommitVersion)
-                        if (tracker.hasCachedInitMap(ev.cacheKey)) {
+                        if (tracker.isInitCommitVersionStale(ev.cacheKey, ev.initCommitVersion)) {
+                            lastTapActivityMonoMs = recorderMonotonicMs()
+                            tapActivityEvents += 1L
+                            return
+                        }
+                        val initIsFmp4 = classifyInitEventIsFmp4(ev.url, ev.bytes)
+                        if (initIsFmp4 != outputIsFmp4) {
+                            tapCurrentScopeIncompatibleContainer = true
+                            recordContainerMismatchGap(incomingIsFmp4 = initIsFmp4)
+                            lastTapActivityMonoMs = recorderMonotonicMs()
+                            tapActivityEvents += 1L
+                            return
+                        }
+                        if (tracker.cacheInitMap(ev.cacheKey, ev.bytes, ev.initCommitVersion)) {
+                            tapCurrentScopeIncompatibleContainer = false
                             session.clearRecoverableGapByInitKey(ev.cacheKey)
                         }
                     }
+                    lastTapActivityMonoMs = recorderMonotonicMs()
+                    tapActivityEvents += 1L
+                }
+
+                is HlsTapEvent.InitSegmentRevoked -> {
+                    if (!acceptTapScope(ev.sourceGeneration, ev.sourceScopeRevision)) return
+                    tracker.revokeInitMap(ev.cacheKey, ev.revokedUpToCommitVersion)
                     lastTapActivityMonoMs = recorderMonotonicMs()
                     tapActivityEvents += 1L
                 }
@@ -2727,9 +3231,22 @@ class LiveStreamRecorder private constructor(
             if (events.isEmpty()) return
             val slices = partitionStopBatchIntoScopeSlices(events)
             for (slice in slices) {
+                val sliceMaxRevokedByKey = HashMap<String, Long>()
+                for (ev in slice) {
+                    if (ev is HlsTapEvent.InitSegmentRevoked && ev.cacheKey.isNotEmpty()) {
+                        val prev = sliceMaxRevokedByKey[ev.cacheKey] ?: 0L
+                        if (ev.revokedUpToCommitVersion > prev) {
+                            sliceMaxRevokedByKey[ev.cacheKey] = ev.revokedUpToCommitVersion
+                        }
+                    }
+                }
                 val sliceInitsByKey = HashMap<String, HlsTapEvent.InitSegment>()
                 for (ev in slice) {
                     if (ev is HlsTapEvent.InitSegment && ev.cacheKey.isNotEmpty() && ev.bytes.isNotEmpty()) {
+                        val revokedVer = sliceMaxRevokedByKey[ev.cacheKey] ?: 0L
+                        if (revokedVer > 0L && (ev.initCommitVersion <= 0L || ev.initCommitVersion <= revokedVer)) {
+                            continue
+                        }
                         val prev = sliceInitsByKey[ev.cacheKey]
                         if (prev == null ||
                             (ev.initCommitVersion > 0L && prev.initCommitVersion < ev.initCommitVersion) ||
@@ -2758,6 +3275,10 @@ class LiveStreamRecorder private constructor(
                             if (appliedInits.add(ev)) {
                                 handleHlsTapEvent(ev)
                             }
+                        }
+
+                        is HlsTapEvent.InitSegmentRevoked -> {
+                            handleHlsTapEvent(ev)
                         }
 
                         is HlsTapEvent.MediaSegment -> {
@@ -2967,6 +3488,7 @@ class LiveStreamRecorder private constructor(
                                 ev is HlsTapEvent.SourceScopeChanged ||
                                 ev is HlsTapEvent.MediaSegment ||
                                 ev is HlsTapEvent.InitSegment ||
+                                ev is HlsTapEvent.InitSegmentRevoked ||
                                 ev is HlsTapEvent.PublishedSegmentPartSpecs ||
                                 ev is HlsTapEvent.MediaSegmentDropped
                             ) {
@@ -3233,6 +3755,9 @@ class LiveStreamRecorder private constructor(
                                 continue
                             }
                             val dedupKey = normalizeHlsSegmentDedupKey(fullSeg)
+                            if (probedConflictingStandaloneDedupKeys.remove(dedupKey)) {
+                                continue
+                            }
                             val standaloneLedgerScopeKey = activeLedgerScopeKey()
                             if (!tracker.shouldWriteFullSegment(
                                     sequenceNumber = fullSeg.sequenceNumber,
@@ -3293,58 +3818,57 @@ class LiveStreamRecorder private constructor(
                                 verifiedInitBytes = probedInit
                             }
 
-                            val downloaded = downloadHlsSlabsBounded(
-                                session = session,
-                                url = fullSeg.url,
-                                headers = activeHeaders,
-                                byteRange = fullSeg.byteRange,
-                                maxBytes = MAX_STANDALONE_HLS_SEGMENT_BYTES
-                            ) ?: break
+                            val downloaded = prefetchedStandaloneMediaSlabsByDedupKey.remove(dedupKey)
+                                ?: downloadHlsSlabsBounded(
+                                    session = session,
+                                    url = fullSeg.url,
+                                    headers = activeHeaders,
+                                    byteRange = fullSeg.byteRange,
+                                    maxBytes = MAX_STANDALONE_HLS_SEGMENT_BYTES
+                                ) ?: break
 
-                            val finalSegIsFmp4 = if (initMap != null &&
-                                verifiedInitBytes == null &&
-                                scopedInitKey == tracker.writtenInitMapKey
-                            ) {
-                                when (
-                                    HlsStreamTapHub.sniffContainerFromChunks(
-                                        downloaded.chunks,
-                                        downloaded.chunkLengths,
-                                        downloaded.totalBytes
-                                    )
-                                ) {
-                                    HlsContainerKind.FMP4 -> true
-                                    HlsContainerKind.MPEG_TS -> false
-                                    HlsContainerKind.UNKNOWN -> outputIsFmp4
-                                }
-                            } else {
-                                HlsStreamTapHub.classifySegmentContainer(
-                                    segmentUrl = fullSeg.url,
-                                    initMapUrl = initMap?.url,
-                                    initBytes = verifiedInitBytes,
-                                    mediaChunks = downloaded.chunks,
-                                    mediaChunkLengths = downloaded.chunkLengths,
-                                    mediaTotalBytes = downloaded.totalBytes,
-                                    hasInitMap = initMap != null
-                                ) == HlsContainerKind.FMP4
-                            }
-                            if (finalSegIsFmp4 != outputIsFmp4) {
-                                recordContainerMismatchGap(incomingIsFmp4 = finalSegIsFmp4)
+                            val effectiveInitBytesForAdj = verifiedInitBytes
+                                ?: scopedInitKey?.let { tracker.getCachedInitMap(it) }
+                            val segAdj = HlsStreamTapHub.adjudicateSegmentContainer(
+                                segmentUrl = fullSeg.url,
+                                initMapUrl = initMap?.url,
+                                initBytes = effectiveInitBytesForAdj,
+                                mediaChunks = downloaded.chunks,
+                                mediaChunkLengths = downloaded.chunkLengths,
+                                mediaTotalBytes = downloaded.totalBytes,
+                                hasInitMap = initMap != null
+                            )
+                            val segOpaqueAlreadyWritten = initMap != null &&
+                                effectiveInitBytesForAdj == null &&
+                                scopedInitKey == tracker.writtenInitMapKey &&
+                                segAdj.initByteKind == HlsContainerKind.UNKNOWN &&
+                                segAdj.mediaByteKind == HlsContainerKind.UNKNOWN &&
+                                !segAdj.hasInitMediaConflict
+                            if (!segOpaqueAlreadyWritten && !segAdj.isCompatibleWithOutput(outputIsFmp4)) {
+                                recordContainerConflictOrMismatchGap(segAdj)
                                 continue
                             }
 
-                            if (!commitInitMapAndMedia(
+                            when (
+                                commitInitMapAndMedia(
                                     initKey = scopedInitKey,
                                     initBytes = verifiedInitBytes,
                                     chunks = downloaded.chunks,
                                     chunkLengths = downloaded.chunkLengths,
                                     totalBytes = downloaded.totalBytes,
-                                    segmentIsFmp4 = finalSegIsFmp4
+                                    segmentIsFmp4 = outputIsFmp4
                                 )
                             ) {
-                                if (!session.stopRequested.get()) {
-                                    recordMissingInitGap(dedupKey, standaloneLedgerScopeKey, fullSeg.sequenceNumber)
+                                CommitMediaOutcome.COMMITTED -> Unit
+                                CommitMediaOutcome.MISSING_INIT -> {
+                                    if (!session.stopRequested.get()) {
+                                        recordMissingInitGap(dedupKey, standaloneLedgerScopeKey, fullSeg.sequenceNumber)
+                                    }
+                                    break
                                 }
-                                break
+                                CommitMediaOutcome.CONTAINER_INCOMPATIBLE -> {
+                                    continue
+                                }
                             }
                             tracker.markFullSegmentWritten(
                                 sequenceNumber = fullSeg.sequenceNumber,
@@ -3388,6 +3912,9 @@ class LiveStreamRecorder private constructor(
                                     rangeOffset = part.byteRange?.offset,
                                     rangeLength = part.byteRange?.length
                                 )
+                                if (probedConflictingStandaloneDedupKeys.remove(partKey)) {
+                                    continue
+                                }
                                 if (!tracker.shouldWritePartSegment(
                                         parentSequenceNumber = part.parentSequenceNumber,
                                         partIndex = part.partIndex,
@@ -3453,46 +3980,38 @@ class LiveStreamRecorder private constructor(
                                     verifiedPartInitBytes = probedInit
                                 }
 
-                                val downloaded = downloadHlsSlabsBounded(
-                                    session = session,
-                                    url = part.url,
-                                    headers = activeHeaders,
-                                    byteRange = part.byteRange,
-                                    maxBytes = MAX_STANDALONE_HLS_SEGMENT_BYTES
-                                )
+                                val downloaded = prefetchedStandaloneMediaSlabsByDedupKey.remove(partKey)
+                                    ?: downloadHlsSlabsBounded(
+                                        session = session,
+                                        url = part.url,
+                                        headers = activeHeaders,
+                                        byteRange = part.byteRange,
+                                        maxBytes = MAX_STANDALONE_HLS_SEGMENT_BYTES
+                                    )
                                 if (downloaded == null) {
                                     abortedPartDownload = true
                                     break
                                 }
 
-                                val finalPartIsFmp4 = if (initMap != null &&
-                                    verifiedPartInitBytes == null &&
-                                    scopedInitKey == tracker.writtenInitMapKey
-                                ) {
-                                    when (
-                                        HlsStreamTapHub.sniffContainerFromChunks(
-                                            downloaded.chunks,
-                                            downloaded.chunkLengths,
-                                            downloaded.totalBytes
-                                        )
-                                    ) {
-                                        HlsContainerKind.FMP4 -> true
-                                        HlsContainerKind.MPEG_TS -> false
-                                        HlsContainerKind.UNKNOWN -> outputIsFmp4
-                                    }
-                                } else {
-                                    HlsStreamTapHub.classifySegmentContainer(
-                                        segmentUrl = part.url,
-                                        initMapUrl = initMap?.url,
-                                        initBytes = verifiedPartInitBytes,
-                                        mediaChunks = downloaded.chunks,
-                                        mediaChunkLengths = downloaded.chunkLengths,
-                                        mediaTotalBytes = downloaded.totalBytes,
-                                        hasInitMap = initMap != null
-                                    ) == HlsContainerKind.FMP4
-                                }
-                                if (finalPartIsFmp4 != outputIsFmp4) {
-                                    recordContainerMismatchGap(incomingIsFmp4 = finalPartIsFmp4)
+                                val effectivePartInitBytes = verifiedPartInitBytes
+                                    ?: scopedInitKey?.let { tracker.getCachedInitMap(it) }
+                                val partAdj = HlsStreamTapHub.adjudicateSegmentContainer(
+                                    segmentUrl = part.url,
+                                    initMapUrl = initMap?.url,
+                                    initBytes = effectivePartInitBytes,
+                                    mediaChunks = downloaded.chunks,
+                                    mediaChunkLengths = downloaded.chunkLengths,
+                                    mediaTotalBytes = downloaded.totalBytes,
+                                    hasInitMap = initMap != null
+                                )
+                                val partOpaqueAlreadyWritten = initMap != null &&
+                                    effectivePartInitBytes == null &&
+                                    scopedInitKey == tracker.writtenInitMapKey &&
+                                    partAdj.initByteKind == HlsContainerKind.UNKNOWN &&
+                                    partAdj.mediaByteKind == HlsContainerKind.UNKNOWN &&
+                                    !partAdj.hasInitMediaConflict
+                                if (!partOpaqueAlreadyWritten && !partAdj.isCompatibleWithOutput(outputIsFmp4)) {
+                                    recordContainerConflictOrMismatchGap(partAdj)
                                     continue
                                 }
 
@@ -3515,7 +4034,7 @@ class LiveStreamRecorder private constructor(
                                         } else {
                                             0L
                                         },
-                                        segmentIsFmp4 = finalPartIsFmp4
+                                        segmentIsFmp4 = outputIsFmp4
                                     )
                                 )
                                 session.clearRecoverableGapBySegmentKey(partKey, standaloneLedgerScopeKey, part.partIndex)
@@ -3548,6 +4067,10 @@ class LiveStreamRecorder private constructor(
                         }
                     }
                 }
+
+                prefetchedStandaloneInitBytesByRawKey.clear()
+                prefetchedStandaloneMediaSlabsByDedupKey.clear()
+                probedConflictingStandaloneDedupKeys.clear()
 
                 if (mediaPlaylist.isEndList || session.stopRequested.get()) {
                     break
@@ -3610,6 +4133,12 @@ class LiveStreamRecorder private constructor(
         val chunkLengths: IntArray,
         val totalBytes: Int
     )
+
+    private enum class CommitMediaOutcome {
+        COMMITTED,
+        MISSING_INIT,
+        CONTAINER_INCOMPATIBLE
+    }
 
     private enum class StagedCommitReason {
         SEQUENCE_ROLLED_OVER,
