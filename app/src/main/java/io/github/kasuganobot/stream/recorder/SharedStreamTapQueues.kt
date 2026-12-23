@@ -491,6 +491,27 @@ internal class HlsTapEventQueue(
             if (closed.get()) {
                 lateAfterClose = true
             } else {
+                val initKey = segment.initMapCacheKey
+                val minRequiredInitVer = segment.minRequiredInitCommitVersion
+                if (minRequiredInitVer > 1L && !initKey.isNullOrEmpty()) {
+                    val segGen = segment.sourceGeneration
+                    if (segGen > highestInitGeneration) {
+                        highestInitGeneration = segGen
+                        latestInitCommitVersionByKey.clear()
+                    }
+                    if (segGen == 0L || segGen >= highestInitGeneration) {
+                        val revokedFloor = minRequiredInitVer - 1L
+                        val versionKey = InitVersionKey(segGen, segment.sourceScopeRevision, initKey)
+                        val existing = latestInitCommitVersionByKey[versionKey]
+                        if (existing != null) {
+                            if (revokedFloor > existing) {
+                                latestInitCommitVersionByKey[versionKey] = revokedFloor
+                            }
+                        } else if (revokedFloor > maxEvictedInitCommitVersion) {
+                            latestInitCommitVersionByKey[versionKey] = revokedFloor
+                        }
+                    }
+                }
                 val byteLen = segment.totalBytes
                 if (byteLen <= 0) {
                     val dedupKey = HlsPlaylistParser.normalizeSegmentDedupKey(
@@ -618,7 +639,8 @@ internal class StagedHlsPart(
     val chunkLengths: IntArray,
     val totalBytes: Int,
     val sourceScopeRevision: Long = 0L,
-    val segmentIsFmp4: Boolean = !initMapCacheKey.isNullOrEmpty()
+    val segmentIsFmp4: Boolean = !initMapCacheKey.isNullOrEmpty(),
+    val minRequiredInitCommitVersion: Long = 0L
 )
 
 internal class StagedSequenceFlush(
@@ -911,12 +933,20 @@ internal class HlsSegmentTracker {
 
     private class CachedInitEntry(
         val bytes: ByteArray,
-        val commitVersion: Long
-    )
+        val commitVersion: Long,
+        val satisfiedMinVersion: Long = commitVersion
+    ) {
+        val effectiveVersion: Long
+            get() = maxOf(commitVersion, satisfiedMinVersion)
+    }
 
     var writtenInitMapKey: String? = null
     private var writtenInitMapCommitVersion: Long = 0L
+    private var writtenInitMapSatisfiedMinVersion: Long = 0L
     private var maxEvictedInitCommitVersion: Long = 0L
+
+    private val writtenInitMapEffectiveVersion: Long
+        get() = maxOf(writtenInitMapCommitVersion, writtenInitMapSatisfiedMinVersion)
 
     private val cachedInitMaps = object : LinkedHashMap<String, CachedInitEntry>(8, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedInitEntry>?): Boolean =
@@ -1028,6 +1058,47 @@ internal class HlsSegmentTracker {
         return true
     }
 
+    fun cacheNetworkFetchedInitMap(
+        cacheKey: String?,
+        bytes: ByteArray?,
+        satisfiedMinVersion: Long = 0L
+    ): Boolean {
+        if (cacheKey.isNullOrEmpty() || bytes == null || bytes.isEmpty()) return false
+        cachedInitMaps[cacheKey] = CachedInitEntry(
+            bytes = bytes,
+            commitVersion = 0L,
+            satisfiedMinVersion = satisfiedMinVersion.coerceAtLeast(0L)
+        )
+        return true
+    }
+
+    fun enforceMinimumInitCommitVersion(
+        cacheKey: String?,
+        minRequiredCommitVersion: Long
+    ) {
+        if (cacheKey.isNullOrEmpty() || minRequiredCommitVersion <= 0L) return
+        val revokedFloor = minRequiredCommitVersion - 1L
+        if (revokedFloor > 0L) {
+            val existingVersion = cachedInitMapVersions[cacheKey]
+            if (existingVersion != null) {
+                if (revokedFloor > existingVersion) {
+                    cachedInitMapVersions[cacheKey] = revokedFloor
+                }
+            } else if (revokedFloor > maxEvictedInitCommitVersion) {
+                cachedInitMapVersions[cacheKey] = revokedFloor
+            }
+        }
+        val cached = cachedInitMaps[cacheKey]
+        if (cached != null && cached.effectiveVersion < minRequiredCommitVersion) {
+            cachedInitMaps.remove(cacheKey)
+        }
+        if (writtenInitMapKey == cacheKey && writtenInitMapEffectiveVersion < minRequiredCommitVersion) {
+            writtenInitMapKey = null
+            writtenInitMapCommitVersion = 0L
+            writtenInitMapSatisfiedMinVersion = 0L
+        }
+    }
+
     fun revokeInitMap(
         cacheKey: String?,
         revokedUpToCommitVersion: Long = 0L
@@ -1043,20 +1114,24 @@ internal class HlsSegmentTracker {
                 cachedInitMapVersions[cacheKey] = revokedUpToCommitVersion
             }
             val cached = cachedInitMaps[cacheKey]
-            if (cached != null && (cached.commitVersion == 0L || cached.commitVersion <= revokedUpToCommitVersion)) {
+            if (cached != null &&
+                (cached.effectiveVersion == 0L || cached.effectiveVersion <= revokedUpToCommitVersion)
+            ) {
                 cachedInitMaps.remove(cacheKey)
             }
             if (writtenInitMapKey == cacheKey &&
-                (writtenInitMapCommitVersion == 0L || writtenInitMapCommitVersion <= revokedUpToCommitVersion)
+                (writtenInitMapEffectiveVersion == 0L || writtenInitMapEffectiveVersion <= revokedUpToCommitVersion)
             ) {
                 writtenInitMapKey = null
                 writtenInitMapCommitVersion = 0L
+                writtenInitMapSatisfiedMinVersion = 0L
             }
         } else {
             cachedInitMaps.remove(cacheKey)
             if (writtenInitMapKey == cacheKey) {
                 writtenInitMapKey = null
                 writtenInitMapCommitVersion = 0L
+                writtenInitMapSatisfiedMinVersion = 0L
             }
         }
     }
@@ -1064,15 +1139,30 @@ internal class HlsSegmentTracker {
     fun getCachedInitMap(cacheKey: String?): ByteArray? =
         if (cacheKey.isNullOrEmpty()) null else cachedInitMaps[cacheKey]?.bytes
 
+    fun getCachedInitMapAtLeastVersion(
+        cacheKey: String?,
+        minRequiredCommitVersion: Long
+    ): ByteArray? {
+        if (cacheKey.isNullOrEmpty()) return null
+        val entry = cachedInitMaps[cacheKey] ?: return null
+        if (minRequiredCommitVersion > 0L && entry.effectiveVersion < minRequiredCommitVersion) {
+            return null
+        }
+        return entry.bytes
+    }
+
     fun hasCachedInitMap(cacheKey: String?): Boolean =
         getCachedInitMap(cacheKey)?.isNotEmpty() == true
 
     fun markInitMapWritten(cacheKey: String?) {
         if (!cacheKey.isNullOrEmpty()) {
             writtenInitMapKey = cacheKey
-            writtenInitMapCommitVersion = cachedInitMaps[cacheKey]?.commitVersion
+            val cached = cachedInitMaps[cacheKey]
+            writtenInitMapCommitVersion = cached?.commitVersion
                 ?: cachedInitMapVersions[cacheKey]
                 ?: 0L
+            writtenInitMapSatisfiedMinVersion = cached?.effectiveVersion
+                ?: writtenInitMapCommitVersion
         }
     }
 
@@ -1145,6 +1235,7 @@ internal class HlsSegmentTracker {
         lastFullSequence = Long.MIN_VALUE
         writtenInitMapKey = null
         writtenInitMapCommitVersion = 0L
+        writtenInitMapSatisfiedMinVersion = 0L
         if (!preserveRecentDedupKeys) {
             recentSegmentKeys.clear()
         }

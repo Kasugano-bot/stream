@@ -110,9 +110,11 @@ internal class HlsStreamTapHub {
         var boundInitUrl: String = "",
         var boundInitByteRange: HlsTapByteRange? = null,
         var boundInitIsRfcFallback: Boolean = false,
+        var boundInitCacheKey: String = "",
         var resolvedUrl: String = "",
         var boundAndVerified: Boolean = boundAtOpen,
         var invalidatedDropReason: String? = null,
+        var supersededByNewerInit: Boolean = false,
         val captureOpenOrder: Long = 0L
     ) {
         internal enum class BoundCaptureRole {
@@ -255,6 +257,31 @@ internal class HlsStreamTapHub {
         val revokedUpToCommitVersion: Long
     )
 
+    private data class CommittedInitOpenAge(
+        val openStartPlaylistSeq: Long,
+        val openOrder: Long
+    ) {
+        fun isStrictlyNewerThan(otherSeq: Long, otherOrder: Long): Boolean {
+            if (openStartPlaylistSeq != otherSeq) {
+                return openStartPlaylistSeq > otherSeq
+            }
+            return otherOrder > 0L && openOrder > otherOrder
+        }
+    }
+
+    private fun maxOfCommittedInitOpenAge(
+        current: CommittedInitOpenAge?,
+        candidate: CommittedInitOpenAge
+    ): CommittedInitOpenAge {
+        if (current == null) return candidate
+        return when {
+            candidate.openStartPlaylistSeq > current.openStartPlaylistSeq -> candidate
+            candidate.openStartPlaylistSeq < current.openStartPlaylistSeq -> current
+            candidate.openOrder > current.openOrder -> candidate
+            else -> current
+        }
+    }
+
     private val lock = Any()
     private var activeRegistration: ListenerRegistration? = null
     private val drainingRegistrations = ArrayList<ListenerRegistration>(2)
@@ -263,10 +290,15 @@ internal class HlsStreamTapHub {
     private var playlistOpenOrderSeq: Long = 0L
     private var nextInitCommitVersion: Long = 0L
     private var maxEvictedInitCommitVersion: Long = 0L
+    private var maxEvictedRevokedInitCommitVersion: Long = 0L
+    private var maxEvictedCommittedInitOpenAge: CommittedInitOpenAge? = null
     private var nextCaptureOpenOrder: Long = 0L
 
     @Volatile
     internal var beforeInitCallbackDispatchForTest: ((cacheKey: String, commitVersion: Long) -> Unit)? = null
+
+    @Volatile
+    internal var beforeInitRevokedCallbackDispatchForTest: ((cacheKey: String, revokedUpToCommitVersion: Long) -> Unit)? = null
     private var videoVariantCommitEpoch: Long = 0L
     private var lastVideoVariantSwitchOpenOrder: Long = 0L
     private var previousVideoVariantSwitchOpenOrder: Long = 0L
@@ -493,6 +525,35 @@ internal class HlsStreamTapHub {
                 val shouldEvict = size > MAX_TRACKED_INIT_COMMIT_VERSIONS
                 if (shouldEvict && eldest != null && eldest.value > maxEvictedInitCommitVersion) {
                     maxEvictedInitCommitVersion = eldest.value
+                }
+                return shouldEvict
+            }
+        }
+
+    private val latestRevokedInitCommitVersionByKey =
+        object : LinkedHashMap<String, Long>(32, 0.75f, true) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<String, Long>?
+            ): Boolean {
+                val shouldEvict = size > MAX_TRACKED_REVOKED_INIT_COMMIT_VERSIONS
+                if (shouldEvict && eldest != null && eldest.value > maxEvictedRevokedInitCommitVersion) {
+                    maxEvictedRevokedInitCommitVersion = eldest.value
+                }
+                return shouldEvict
+            }
+        }
+
+    private val latestCommittedInitOpenAgeByKey =
+        object : LinkedHashMap<String, CommittedInitOpenAge>(32, 0.75f, true) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<String, CommittedInitOpenAge>?
+            ): Boolean {
+                val shouldEvict = size > MAX_REGISTERED_MEDIA_SEGMENTS
+                if (shouldEvict && eldest != null) {
+                    maxEvictedCommittedInitOpenAge = maxOfCommittedInitOpenAge(
+                        current = maxEvictedCommittedInitOpenAge,
+                        candidate = eldest.value
+                    )
                 }
                 return shouldEvict
             }
@@ -1015,8 +1076,14 @@ internal class HlsStreamTapHub {
             if (nextInitCommitVersion > maxEvictedInitCommitVersion) {
                 maxEvictedInitCommitVersion = nextInitCommitVersion
             }
+            for (revokedVer in latestRevokedInitCommitVersionByKey.values) {
+                if (revokedVer > maxEvictedRevokedInitCommitVersion) {
+                    maxEvictedRevokedInitCommitVersion = revokedVer
+                }
+            }
             initSegmentBytesCache.clear()
             latestInitCommitVersionByKey.clear()
+            latestRevokedInitCommitVersionByKey.clear()
             activeInFlightCaptures.clear()
             clearMediaSegmentsLocked()
             return toAwait
@@ -1149,6 +1216,7 @@ internal class HlsStreamTapHub {
             var boundInitUrl = ""
             var boundInitByteRange: HlsTapByteRange? = null
             var boundInitIsRfcFallback = false
+            var boundInitCacheKey = ""
             when {
                 initSeg != null -> {
                     boundAtOpen = true
@@ -1156,6 +1224,7 @@ internal class HlsStreamTapHub {
                     boundKeyUrl = initSeg.url
                     boundByteRange = initSeg.byteRange ?: byteRange
                     boundIsRfcFallback = initSeg.isRfcFallback
+                    boundInitCacheKey = initSeg.cacheKey
                 }
 
                 mediaSeg != null -> {
@@ -1193,6 +1262,7 @@ internal class HlsStreamTapHub {
                 boundInitUrl = boundInitUrl,
                 boundInitByteRange = boundInitByteRange,
                 boundInitIsRfcFallback = boundInitIsRfcFallback,
+                boundInitCacheKey = boundInitCacheKey,
                 boundAndVerified = boundAtOpen,
                 invalidatedDropReason = preOpen.conflictDropReason,
                 captureOpenOrder = ++nextCaptureOpenOrder
@@ -1298,6 +1368,7 @@ internal class HlsStreamTapHub {
                 captureToken.boundKeyUrl = matchedInit.url
                 captureToken.boundByteRange = matchedInit.byteRange ?: byteRange
                 captureToken.boundIsRfcFallback = matchedInit.isRfcFallback
+                captureToken.boundInitCacheKey = matchedInit.cacheKey
                 captureToken.resolvedUrl = resolvedUrl
                 captureToken.boundAndVerified = true
             }
@@ -3891,6 +3962,7 @@ internal class HlsStreamTapHub {
                                 activeRegistration?.deliveredInitKeys?.remove(cacheKey)
                                 val revocationVersion = ++nextInitCommitVersion
                                 latestInitCommitVersionByKey[cacheKey] = revocationVersion
+                                latestRevokedInitCommitVersionByKey[cacheKey] = revocationVersion
                                 pendingInitRevocations[cacheKey] = PendingInitRevocation(
                                     cacheKey = cacheKey,
                                     sourceScopeRevision = activeScopeRevision,
@@ -4751,6 +4823,10 @@ internal class HlsStreamTapHub {
             }
             if (notifyInitRevocations.isNotEmpty()) {
                 for (revocation in notifyInitRevocations) {
+                    beforeInitRevokedCallbackDispatchForTest?.invoke(
+                        revocation.cacheKey,
+                        revocation.revokedUpToCommitVersion
+                    )
                     listener.onInitSegmentRevoked(
                         sourceGeneration = sourceGeneration,
                         cacheKey = revocation.cacheKey,
@@ -4913,6 +4989,27 @@ internal class HlsStreamTapHub {
                     captureToken != null && captureToken.captureOpenOrder > 0L -> captureToken.captureOpenOrder
                     else -> 0L
                 }
+                if (captureToken?.supersededByNewerInit == true) {
+                    // Actively superseded by a newer in-flight init commit for the same cache key.
+                    return
+                }
+                val committedAge = CommittedInitOpenAge(
+                    openStartPlaylistSeq = maxOf(actualOpenStartSeq, 0L),
+                    openOrder = actualOpenOrder
+                )
+                val existingOpenAge = latestCommittedInitOpenAgeByKey[initSegment.cacheKey]
+                if (existingOpenAge != null) {
+                    if (existingOpenAge.isStrictlyNewerThan(committedAge.openStartPlaylistSeq, committedAge.openOrder)) {
+                        return
+                    }
+                } else {
+                    val evictedOpenAge = maxEvictedCommittedInitOpenAge
+                    if (evictedOpenAge != null &&
+                        evictedOpenAge.isStrictlyNewerThan(committedAge.openStartPlaylistSeq, committedAge.openOrder)
+                    ) {
+                        return
+                    }
+                }
                 val existingCached = initSegmentBytesCache[initSegment.cacheKey]
                 if (existingCached != null) {
                     val existingIsStrictlyNewer =
@@ -4925,6 +5022,45 @@ internal class HlsStreamTapHub {
                         // newer request (either strictly newer openStartPlaylistSeq or newer
                         // captureOpenOrder within the same playlist sequence).
                         return
+                    }
+                }
+                latestCommittedInitOpenAgeByKey[initSegment.cacheKey] = committedAge
+                if (activeInFlightCaptures.isNotEmpty()) {
+                    val committedNormUrl = normalizeUrl(initSegment.url)
+                    for (token in activeInFlightCaptures) {
+                        if (token === captureToken || token.supersededByNewerInit) continue
+                        if (token.sourceGeneration != sourceGeneration) continue
+                        if (effectiveScopeRevision > 0L &&
+                            token.openStartScopeRevision > 0L &&
+                            token.openStartScopeRevision != effectiveScopeRevision
+                        ) {
+                            continue
+                        }
+                        if (token.boundRole == InFlightCaptureToken.BoundCaptureRole.MEDIA) continue
+                        val matchesSameInit =
+                            (token.boundInitCacheKey.isNotEmpty() && token.boundInitCacheKey == initSegment.cacheKey) ||
+                                exactMatchesUrlAndRange(
+                                    segmentUrl = initSegment.url,
+                                    segmentByteRange = initSegment.byteRange,
+                                    requestUrl = token.boundKeyUrl,
+                                    resolvedUrl = token.resolvedUrl,
+                                    byteRange = token.boundByteRange
+                                ) ||
+                                exactMatchesUrlAndRange(
+                                    segmentUrl = initSegment.url,
+                                    segmentByteRange = initSegment.byteRange,
+                                    requestUrl = token.requestUrl,
+                                    resolvedUrl = "",
+                                    byteRange = token.requestByteRange
+                                ) ||
+                                (token.boundKeyUrl.isNotEmpty() &&
+                                    token.boundByteRange == initSegment.byteRange &&
+                                    normalizeUrl(token.boundKeyUrl) == committedNormUrl)
+                        if (!matchesSameInit) continue
+                        val tokenOpenSeq = token.openStartPlaylistSeq.coerceAtLeast(0L)
+                        if (committedAge.isStrictlyNewerThan(tokenOpenSeq, token.captureOpenOrder)) {
+                            token.supersededByNewerInit = true
+                        }
                     }
                 }
                 committedVersion = ++nextInitCommitVersion
@@ -5350,6 +5486,19 @@ internal class HlsStreamTapHub {
                             ?.ifEmpty { "gen:$sourceGeneration" }
                             ?: currentSourceScopeKey.ifEmpty { "gen:$sourceGeneration" }
                         val cachedInitEntry = initMap?.let { initSegmentBytesCache[it.cacheKey] }
+                        val minRequiredInitCommitVersion = if (initMap == null || initMap.cacheKey.isEmpty()) {
+                            0L
+                        } else {
+                            val segInitKey = initMap.cacheKey
+                            val keyRevoked = latestRevokedInitCommitVersionByKey[segInitKey] ?: 0L
+                            val liveCommitVersion = cachedInitEntry?.commitVersion ?: 0L
+                            when {
+                                keyRevoked > 0L -> maxOf(keyRevoked + 1L, liveCommitVersion)
+                                liveCommitVersion > 0L -> liveCommitVersion
+                                maxEvictedRevokedInitCommitVersion > 0L -> maxEvictedRevokedInitCommitVersion + 1L
+                                else -> 0L
+                            }
+                        }
                         val adjudication = adjudicateSegmentContainer(
                             segmentUrl = effectiveUrl,
                             initMapUrl = initMap?.url,
@@ -5387,7 +5536,8 @@ internal class HlsStreamTapHub {
                             durationSec = meta?.durationSec ?: 0.0,
                             targetDurationSec = meta?.targetDurationSec ?: 0.0,
                             sourceScopeKey = effectiveScopeKey,
-                            sourceScopeRevision = effectiveScopeRevision
+                            sourceScopeRevision = effectiveScopeRevision,
+                            minRequiredInitCommitVersion = minRequiredInitCommitVersion
                         )
                         reg = acquireActiveRegistrationLocked() ?: return
                         if (initMap != null && !reg.deliveredInitKeys.contains(initMap.cacheKey)) {
@@ -5689,6 +5839,8 @@ internal class HlsStreamTapHub {
         blockedUnverifiedDeltaMediaKeys.clear()
         blockedUnverifiedDeltaPathQueries.clear()
         blockedUnverifiedDeltaRfcFallbackMediaKeys.clear()
+        latestCommittedInitOpenAgeByKey.clear()
+        maxEvictedCommittedInitOpenAge = null
     }
 
     private fun registerInitSegmentForPlaylistLocked(
@@ -6788,6 +6940,7 @@ internal class HlsStreamTapHub {
         internal const val MAX_REGISTERED_INIT_SEGMENTS: Int = 16
         internal const val MAX_CACHED_INIT_SEGMENTS: Int = 2
         private const val MAX_TRACKED_INIT_COMMIT_VERSIONS: Int = 32
+        private const val MAX_TRACKED_REVOKED_INIT_COMMIT_VERSIONS: Int = 192
         internal const val MAX_REGISTERED_MEDIA_SEGMENTS: Int = 192
         private const val MAX_EXTERNAL_AUDIO_URLS: Int = 64
         private const val MAX_EXTERNAL_AUDIO_SEGMENT_URLS: Int = 128
