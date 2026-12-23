@@ -9487,6 +9487,353 @@ class TwitchUnitTest {
             }
         }
 
+    @Test
+    fun resolvePlayableStream_expandsExtXDefineNameAndQueryParamInVariantUrisAndFlagsExternalAudio() = runBlocking {
+        // 1) Exact Codex Round 22 #7 P2-4 Repro: #EXT-X-DEFINE:NAME="clip",VALUE="blue"
+        //    with sole video variant URI /video.m3u8?clip={$clip} referencing required external audio.
+        val defineNameExternalM3u8 = """
+            #EXTM3U
+            #EXT-X-DEFINE:NAME="clip",VALUE="blue"
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="English",DEFAULT=YES,AUTOSELECT=YES,URI="/audio.m3u8?clip={${'$'}clip}"
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio_only",NAME="Audio Only",DEFAULT=NO,AUTOSELECT=NO,URI="/audio_only.m3u8?clip={${'$'}clip}"
+            #EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=1920x1080,CODECS="avc1.64002A",FRAME-RATE=60.000,AUDIO="aud",STABLE-VARIANT-ID="1080p60",IVS-GROUPS="landscape",IVS-VARIANT-SOURCE="source"
+            /video.m3u8?clip={${'$'}clip}
+        """.trimIndent()
+
+        // 2) #EXT-X-DEFINE:QUERYPARAM="clip" with Master URL ?clip=a+b (RFC 3986 literal '+' preserved)
+        val defineQueryParamExternalM3u8 = """
+            #EXTM3U
+            #EXT-X-DEFINE:QUERYPARAM="clip"
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="English",DEFAULT=YES,AUTOSELECT=YES,URI="/audio.m3u8?clip={${'$'}clip}"
+            #EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=1920x1080,CODECS="avc1.64002A",FRAME-RATE=60.000,AUDIO="aud",STABLE-VARIANT-ID="1080p60",IVS-GROUPS="landscape",IVS-VARIANT-SOURCE="source"
+            /video.m3u8?clip={${'$'}clip}
+        """.trimIndent()
+
+        // 3) Chained #EXT-X-DEFINE + unresolved higher-resolution variant MUST be skipped (never returned with literal {$missing})
+        val defineChainedAndUnresolvedM3u8 = """
+            #EXTM3U
+            #EXT-X-DEFINE:NAME="base",VALUE="blue"
+            #EXT-X-DEFINE:NAME="clip",VALUE="{${'$'}base}_hd"
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="English",DEFAULT=YES,AUTOSELECT=YES,URI="/audio.m3u8?clip={${'$'}clip}"
+            #EXT-X-STREAM-INF:BANDWIDTH=15000000,RESOLUTION=3840x2160,CODECS="avc1.640033",FRAME-RATE=60.000,AUDIO="aud",STABLE-VARIANT-ID="2160p60",IVS-GROUPS="landscape",IVS-VARIANT-SOURCE="source"
+            /video_4k.m3u8?clip={${'$'}missing}
+            #EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=1920x1080,CODECS="avc1.64002A",FRAME-RATE=60.000,AUDIO="aud",STABLE-VARIANT-ID="1080p60",IVS-GROUPS="landscape",IVS-VARIANT-SOURCE="source"
+            /video.m3u8?clip={${'$'}clip}
+        """.trimIndent()
+
+        // 4) Muxed control with #EXT-X-DEFINE:NAME="clip",VALUE="blue" (no external audio)
+        val defineNameMuxedControlM3u8 = """
+            #EXTM3U
+            #EXT-X-DEFINE:NAME="clip",VALUE="blue"
+            #EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=1920x1080,CODECS="avc1.64002A,mp4a.40.2",FRAME-RATE=60.000,STABLE-VARIANT-ID="1080p60",IVS-GROUPS="landscape",IVS-VARIANT-SOURCE="source"
+            /video.m3u8?clip={${'$'}clip}
+        """.trimIndent()
+
+        var activeM3u8 = defineNameExternalM3u8
+        var effectiveMasterUrlOverride: String? = null
+        val client = OkHttpClient.Builder()
+            .addInterceptor(Interceptor { chain ->
+                val req = chain.request()
+                if (req.url.host == "usher.ttvnw.net") {
+                    val effectiveReq = effectiveMasterUrlOverride?.let { target ->
+                        req.newBuilder().url(target).build()
+                    } ?: req
+                    return@Interceptor Response.Builder()
+                        .request(effectiveReq)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(activeM3u8.toResponseBody("application/vnd.apple.mpegurl".toMediaType()))
+                        .build()
+                }
+                val tokVal = """{"channel":"definetest","authorization":{"forbidden":false,"reason":""},"geoblock_reason":"","private":{"allowed_to_view":true}}"""
+                val escapedVal = tokVal.replace("\"", "\\\"")
+                jsonResponse(
+                    req,
+                    """{"data":{"streamPlaybackAccessToken":{"value":"$escapedVal","signature":"sig_ok"}}}"""
+                )
+            })
+            .build()
+
+        val extractor = TwitchExtractor(httpClient = client)
+
+        // Case 1: NAME/VALUE expansion on variant URI + external audio detection
+        val nameExternal = extractor.resolvePlayableStream("definetest").getOrThrow()
+        assertEquals("https://usher.ttvnw.net/video.m3u8?clip=blue", nameExternal.url)
+        assertEquals("https://usher.ttvnw.net/video.m3u8?clip=blue", nameExternal.candidateUrls.single().url)
+        assertFalse(nameExternal.url.contains("{\$"))
+        assertTrue(
+            "PlayableStream must flag external demuxed audio after expanding #EXT-X-DEFINE NAME/VALUE",
+            nameExternal.hasExternalDemuxedAudio
+        )
+        assertTrue(
+            "StreamCandidateUrl must flag external demuxed audio after expanding #EXT-X-DEFINE NAME/VALUE",
+            nameExternal.candidateUrls.single().hasExternalDemuxedAudio
+        )
+
+        // Standalone audio_only #EXT-X-MEDIA URI also expands {$clip} cleanly
+        val audioOnly = extractor.resolvePlayableStream("definetest", preferredQualityId = "audio_only").getOrThrow()
+        assertEquals("https://usher.ttvnw.net/audio_only.m3u8?clip=blue", audioOnly.url)
+        assertEquals("https://usher.ttvnw.net/audio_only.m3u8?clip=blue", audioOnly.candidateUrls.single().url)
+        assertFalse(audioOnly.hasExternalDemuxedAudio)
+        assertFalse(audioOnly.candidateUrls.single().hasExternalDemuxedAudio)
+
+        // Case 2: QUERYPARAM="clip" with ?clip=a+b preserves literal '+' in expanded URI and flags external audio
+        activeM3u8 = defineQueryParamExternalM3u8
+        effectiveMasterUrlOverride = "https://usher.ttvnw.net/api/v2/channel/hls/definetest.m3u8?clip=a+b"
+        val queryParamExternal = extractor.resolvePlayableStream("definetest").getOrThrow()
+        assertEquals("https://usher.ttvnw.net/video.m3u8?clip=a+b", queryParamExternal.url)
+        assertEquals("https://usher.ttvnw.net/video.m3u8?clip=a+b", queryParamExternal.candidateUrls.single().url)
+        assertFalse(queryParamExternal.url.contains("{\$"))
+        assertTrue(
+            "PlayableStream must flag external demuxed audio after expanding QUERYPARAM ?clip=a+b",
+            queryParamExternal.hasExternalDemuxedAudio
+        )
+        assertTrue(
+            "StreamCandidateUrl must flag external demuxed audio after expanding QUERYPARAM ?clip=a+b",
+            queryParamExternal.candidateUrls.single().hasExternalDemuxedAudio
+        )
+
+        // Case 3: Chained #EXT-X-DEFINE expansion & unresolved 4K variant skipped cleanly
+        activeM3u8 = defineChainedAndUnresolvedM3u8
+        effectiveMasterUrlOverride = null
+        val chainedExternal = extractor.resolvePlayableStream("definetest").getOrThrow()
+        assertEquals("https://usher.ttvnw.net/video.m3u8?clip=blue_hd", chainedExternal.url)
+        assertEquals("https://usher.ttvnw.net/video.m3u8?clip=blue_hd", chainedExternal.candidateUrls.single().url)
+        assertEquals(1, chainedExternal.qualities.size)
+        assertTrue(chainedExternal.hasExternalDemuxedAudio)
+        assertTrue(chainedExternal.candidateUrls.single().hasExternalDemuxedAudio)
+
+        // Case 4: Muxed control expands URI cleanly and keeps hasExternalDemuxedAudio == false
+        activeM3u8 = defineNameMuxedControlM3u8
+        val muxedControl = extractor.resolvePlayableStream("definetest").getOrThrow()
+        assertEquals("https://usher.ttvnw.net/video.m3u8?clip=blue", muxedControl.url)
+        assertEquals("https://usher.ttvnw.net/video.m3u8?clip=blue", muxedControl.candidateUrls.single().url)
+        assertFalse(muxedControl.hasExternalDemuxedAudio)
+        assertFalse(muxedControl.candidateUrls.single().hasExternalDemuxedAudio)
+    }
+
+    @Test
+    fun pagination_treatsLiteralEndOfFeedCursorAsOpaqueCursorAcrossPopularCategoryCachedAndColdWalk() = runBlocking {
+        val literalSentinelLikeCursor = "__END_OF_FEED__"
+        val category = LiveCategory(
+            platform = Platform.TWITCH,
+            id = "valorant",
+            parentId = "twitch_top",
+            name = "VALORANT",
+            parentName = "热门品类"
+        )
+
+        fun edgeJson(login: String, cursor: String): String =
+            """{"cursor":"$cursor","node":{"id":"id_$login","title":"Stream $login","type":"live","viewersCount":100,"previewImageURL":"","broadcaster":{"id":"b_$login","login":"$login","displayName":"$login","profileImageURL":""},"game":{"id":"516575","slug":"valorant","name":"VALORANT","displayName":"VALORANT"}}}"""
+
+        fun pageJson(isCategory: Boolean, edgesBody: String, hasNextPage: Boolean): String {
+            val streamsObj = """{"pageInfo":{"hasNextPage":$hasNextPage},"edges":[$edgesBody]}"""
+            return if (isCategory) {
+                """{"data":{"game":{"id":"516575","slug":"valorant","displayName":"VALORANT","streams":$streamsObj}}}"""
+            } else {
+                """{"data":{"streams":$streamsObj}}"""
+            }
+        }
+
+        // 1) Exact Codex Round 22 #17 P2-8 Repro (BOTH Popular AND Category):
+        //    Page 1 returns rooms + hasNextPage=true + literal opaque cursor "__END_OF_FEED__".
+        //    Page 2 MUST issue an actual GraphQL HTTP request with after="__END_OF_FEED__" and return Page 2 rooms!
+        //    Page 3 issues HTTP request with after="cur_p2" and commits genuine EndOfFeed (hasNextPage=false).
+        //    Page 4 short-circuits with 0 HTTP requests!
+        for (isCategory in listOf(false, true)) {
+            val observedCursors = CopyOnWriteArrayList<String>()
+            val client = OkHttpClient.Builder()
+                .addInterceptor(Interceptor { chain ->
+                    val req = chain.request()
+                    val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                    val afterElem = vars["after"]
+                    val afterCursor =
+                        if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                    observedCursors.add(afterCursor ?: "NULL")
+                    when (afterCursor) {
+                        null -> jsonResponse(
+                            req,
+                            pageJson(
+                                isCategory = isCategory,
+                                edgesBody = edgeJson("p1_room", literalSentinelLikeCursor),
+                                hasNextPage = true
+                            )
+                        )
+                        literalSentinelLikeCursor -> jsonResponse(
+                            req,
+                            pageJson(
+                                isCategory = isCategory,
+                                edgesBody = edgeJson("p2_room", "cur_p2"),
+                                hasNextPage = true
+                            )
+                        )
+                        "cur_p2" -> jsonResponse(
+                            req,
+                            pageJson(
+                                isCategory = isCategory,
+                                edgesBody = edgeJson("p3_room", "cur_p3_end"),
+                                hasNextPage = false
+                            )
+                        )
+                        else -> error("Unexpected cursor: $afterCursor")
+                    }
+                })
+                .build()
+
+            val extractor = TwitchExtractor(httpClient = client)
+            suspend fun fetchPage(page: Int) =
+                if (isCategory) extractor.getCategoryRoomPage(category, page)
+                else extractor.getPopularRoomPage(page)
+
+            val p1 = fetchPage(1).getOrThrow()
+            assertEquals(listOf("p1_room"), p1.rooms.map { it.roomId })
+            assertEquals("Page 1 with literal '__END_OF_FEED__' cursor must report hasMore=true (isCategory=$isCategory)", true, p1.hasMore)
+            if (!isCategory) {
+                assertTrue("supportsPopularPage(2) must be true for opaque '__END_OF_FEED__' cursor", extractor.supportsPopularPage(2))
+                assertTrue("supportsPopularPage(3) must be true for opaque '__END_OF_FEED__' cursor", extractor.supportsPopularPage(3))
+            }
+
+            // Page 2 MUST execute a real HTTP request with after="__END_OF_FEED__" (NOT 0 HTTP requests!)
+            val p2 = fetchPage(2).getOrThrow()
+            assertEquals(listOf("p2_room"), p2.rooms.map { it.roomId })
+            assertEquals(true, p2.hasMore)
+            assertEquals(listOf("NULL", literalSentinelLikeCursor), observedCursors.toList())
+
+            // Page 3 commits genuine hasNextPage=false -> EndOfFeed
+            val p3 = fetchPage(3).getOrThrow()
+            assertEquals(listOf("p3_room"), p3.rooms.map { it.roomId })
+            assertEquals(false, p3.hasMore)
+            assertEquals(listOf("NULL", literalSentinelLikeCursor, "cur_p2"), observedCursors.toList())
+
+            // Page 4 short-circuits via genuine EndOfFeed with 0 additional HTTP requests
+            if (!isCategory) {
+                assertFalse("supportsPopularPage(4) must be false after genuine hasNextPage=false", extractor.supportsPopularPage(4))
+            }
+            val p4 = fetchPage(4).getOrThrow()
+            assertTrue(p4.rooms.isEmpty())
+            assertEquals(false, p4.hasMore)
+            assertEquals(3, observedCursors.size)
+        }
+
+        // 2) ColdWalk across literal "__END_OF_FEED__" cursor (BOTH from cached Page 1 AND from cold cache -> Page 3)
+        for (isCategory in listOf(false, true)) {
+            for (warmPage1First in listOf(true, false)) {
+                val observedCursors = CopyOnWriteArrayList<String>()
+                val client = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val req = chain.request()
+                        val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                        val afterElem = vars["after"]
+                        val afterCursor =
+                            if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                        observedCursors.add(afterCursor ?: "NULL")
+                        when (afterCursor) {
+                            null -> jsonResponse(
+                                req,
+                                pageJson(
+                                    isCategory = isCategory,
+                                    edgesBody = edgeJson("cw1_room", literalSentinelLikeCursor),
+                                    hasNextPage = true
+                                )
+                            )
+                            literalSentinelLikeCursor -> jsonResponse(
+                                req,
+                                pageJson(
+                                    isCategory = isCategory,
+                                    edgesBody = edgeJson("cw2_room", "cw_cur_p2"),
+                                    hasNextPage = true
+                                )
+                            )
+                            "cw_cur_p2" -> jsonResponse(
+                                req,
+                                pageJson(
+                                    isCategory = isCategory,
+                                    edgesBody = edgeJson("cw3_room", "cw_cur_p3"),
+                                    hasNextPage = false
+                                )
+                            )
+                            else -> error("Unexpected ColdWalk cursor: $afterCursor")
+                        }
+                    })
+                    .build()
+
+                val extractor = TwitchExtractor(httpClient = client)
+                suspend fun fetchPage(page: Int) =
+                    if (isCategory) extractor.getCategoryRoomPage(category, page)
+                    else extractor.getPopularRoomPage(page)
+
+                if (warmPage1First) {
+                    val p1 = fetchPage(1).getOrThrow()
+                    assertEquals(true, p1.hasMore)
+                }
+
+                // Jump straight to Page 3: ColdWalk must walk Page 2 with after="__END_OF_FEED__" then Page 3 with "cw_cur_p2"
+                val p3 = fetchPage(3).getOrThrow()
+                assertEquals(listOf("cw3_room"), p3.rooms.map { it.roomId })
+                assertEquals(false, p3.hasMore)
+                assertEquals(
+                    "ColdWalk (isCategory=$isCategory, warmPage1First=$warmPage1First) must traverse '__END_OF_FEED__' verbatim",
+                    listOf("NULL", literalSentinelLikeCursor, "cw_cur_p2"),
+                    observedCursors.toList()
+                )
+            }
+        }
+
+        // 3) Cyclic detection still rejects "__END_OF_FEED__" -> "__END_OF_FEED__" loop, while genuine hasNextPage=false
+        //    on Page 1 still commits real EndOfFeed with 0 requests on Page 2.
+        val cycleClient = OkHttpClient.Builder()
+            .addInterceptor(Interceptor { chain ->
+                val req = chain.request()
+                val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                val afterElem = vars["after"]
+                val afterCursor =
+                    if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                val roomId = if (afterCursor == null) "cyc_p1" else "cyc_p2"
+                jsonResponse(
+                    req,
+                    pageJson(
+                        isCategory = false,
+                        edgesBody = edgeJson(roomId, literalSentinelLikeCursor),
+                        hasNextPage = true
+                    )
+                )
+            })
+            .build()
+        val cycleExtractor = TwitchExtractor(httpClient = cycleClient)
+        assertEquals(true, cycleExtractor.getPopularRoomPage(1).getOrThrow().hasMore)
+        val cycleResult = cycleExtractor.getPopularRoomPage(2)
+        assertTrue(
+            "Repeating '__END_OF_FEED__' as Page 2 nextCursor must still trigger cyclic cursor IOException",
+            cycleResult.exceptionOrNull() is IOException
+        )
+
+        val genuineEndRequests = AtomicInteger(0)
+        val genuineEndClient = OkHttpClient.Builder()
+            .addInterceptor(Interceptor { chain ->
+                genuineEndRequests.incrementAndGet()
+                val req = chain.request()
+                jsonResponse(
+                    req,
+                    pageJson(
+                        isCategory = false,
+                        edgesBody = edgeJson("only_room", literalSentinelLikeCursor),
+                        hasNextPage = false
+                    )
+                )
+            })
+            .build()
+        val genuineEndExtractor = TwitchExtractor(httpClient = genuineEndClient)
+        val endP1 = genuineEndExtractor.getPopularRoomPage(1).getOrThrow()
+        assertEquals(listOf("only_room"), endP1.rooms.map { it.roomId })
+        assertEquals(false, endP1.hasMore)
+        assertFalse(genuineEndExtractor.supportsPopularPage(2))
+        val endP2 = genuineEndExtractor.getPopularRoomPage(2).getOrThrow()
+        assertTrue(endP2.rooms.isEmpty())
+        assertEquals(false, endP2.hasMore)
+        assertEquals("Genuine hasNextPage=false must still short-circuit Page 2 with 0 extra HTTP calls", 1, genuineEndRequests.get())
+    }
+
     // -------------------------------------------------------------------------
     // Local HTTP & RFC 6455 WebSocket Test Helpers
     // -------------------------------------------------------------------------

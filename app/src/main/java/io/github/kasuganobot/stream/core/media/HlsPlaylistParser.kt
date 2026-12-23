@@ -301,7 +301,7 @@ object HlsPlaylistParser {
         return replaced to unresolved
     }
 
-    private fun substituteAttributeValues(
+    internal fun substituteAttributeValues(
         attrs: Map<String, String>,
         variables: Map<String, String>
     ): Pair<Map<String, String>, Boolean> {
@@ -335,10 +335,10 @@ object HlsPlaylistParser {
         return true
     }
 
-    private fun parseDefineTag(
+    internal fun parseDefineTag(
         rawAttrList: String,
         baseUrl: String,
-        inheritedVariables: Map<String, String>?,
+        inheritedVariables: Map<String, String>? = null,
         variables: MutableMap<String, String>,
         inheritedMedia3Variables: Map<String, String>? = null,
         media3Variables: MutableMap<String, String>? = null

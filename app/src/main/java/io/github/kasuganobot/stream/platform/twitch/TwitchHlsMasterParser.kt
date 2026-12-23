@@ -142,7 +142,8 @@ object TwitchHlsMasterParser {
     private val TIER_HINT_REGEX = Regex("""(\d{3,4})p(\d{2,3})?""", RegexOption.IGNORE_CASE)
 
     fun parse(masterM3u8: String, baseUrl: String? = null): MasterParseResult {
-        val baseHttpUrl = baseUrl?.toHttpUrlOrNull()
+        val trimmedBaseUrl = baseUrl?.trim().orEmpty()
+        val baseHttpUrl = trimmedBaseUrl.takeIf { it.isNotEmpty() }?.toHttpUrlOrNull()
         val lines = masterM3u8.lineSequence()
             .map { it.trim() }
             .filter { it.isNotEmpty() }
@@ -150,64 +151,88 @@ object TwitchHlsMasterParser {
 
         val videoMediaByGroup = LinkedHashMap<String, MediaGroupInfo>()
         val allMediaByGroup = LinkedHashMap<String, MediaGroupInfo>()
+        val variables = LinkedHashMap<String, String>()
+        val pendingVariants = ArrayList<Pair<Map<String, String>, String>>()
+        val seenUrls = HashSet<String>()
+        var pendingStreamInfAttrs: Map<String, String>? = null
 
-        // Pass 1: collect #EXT-X-MEDIA renditions before resolving #EXT-X-STREAM-INF references
+        // Single document-order pass so RFC 8216bis #EXT-X-DEFINE variables expand progressively
+        // across #EXT-X-MEDIA attributes, #EXT-X-STREAM-INF attributes, and variant URI lines,
+        // while deferring media-group lookup until all #EXT-X-MEDIA tags (even trailing ones) are seen.
         for (line in lines) {
-            if (!line.startsWith("#EXT-X-MEDIA:", ignoreCase = true)) continue
-            val attrs = parseAttributeList(line.substringAfter(':'))
-            val groupId = attrs["GROUP-ID"].orEmpty().trim()
-            if (groupId.isEmpty()) continue
-            val type = attrs["TYPE"].orEmpty().trim().uppercase(Locale.ROOT)
-            val rawUri = attrs["URI"]?.trim()?.takeIf { it.isNotEmpty() }
-            val resolvedUri = rawUri?.let { resolveUri(it, baseHttpUrl) }
-            val info = MediaGroupInfo(
-                type = type,
-                groupId = groupId,
-                name = attrs["NAME"].orEmpty().trim(),
-                isDefault = attrs["DEFAULT"].equals("YES", ignoreCase = true),
-                isAutoselect = attrs["AUTOSELECT"].equals("YES", ignoreCase = true),
-                uri = resolvedUri
-            )
-            if (type == "VIDEO" || !allMediaByGroup.containsKey(groupId)) {
-                allMediaByGroup[groupId] = info
-            }
-            if (type == "VIDEO") {
-                videoMediaByGroup[groupId] = info
+            when {
+                line.startsWith("#EXT-X-DEFINE:", ignoreCase = true) -> {
+                    HlsPlaylistParser.parseDefineTag(
+                        rawAttrList = line.substringAfter(':'),
+                        baseUrl = trimmedBaseUrl,
+                        inheritedVariables = null,
+                        variables = variables
+                    )
+                }
+
+                line.startsWith("#EXT-X-MEDIA:", ignoreCase = true) -> {
+                    val rawAttrs = parseAttributeList(line.substringAfter(':'))
+                    val (attrs, _) = HlsPlaylistParser.substituteAttributeValues(rawAttrs, variables)
+                    val groupId = attrs["GROUP-ID"].orEmpty()
+                    if (groupId.isEmpty()) continue
+                    val type = attrs["TYPE"].orEmpty().trim().uppercase(Locale.ROOT)
+                    val rawUriTemplate = rawAttrs["URI"]
+                    val uriUnresolved = rawUriTemplate != null &&
+                        HlsPlaylistParser.substituteVariables(rawUriTemplate, variables).second
+                    val rawUri = if (uriUnresolved) {
+                        null
+                    } else {
+                        attrs["URI"]?.trim()?.takeIf { it.isNotEmpty() }
+                    }
+                    val resolvedUri = rawUri?.let { resolveUri(it, baseHttpUrl) }
+                    val info = MediaGroupInfo(
+                        type = type,
+                        groupId = groupId,
+                        name = attrs["NAME"].orEmpty().trim(),
+                        isDefault = attrs["DEFAULT"].equals("YES", ignoreCase = true),
+                        isAutoselect = attrs["AUTOSELECT"].equals("YES", ignoreCase = true),
+                        uri = resolvedUri
+                    )
+                    if (type == "VIDEO" || !allMediaByGroup.containsKey(groupId)) {
+                        allMediaByGroup[groupId] = info
+                    }
+                    if (type == "VIDEO") {
+                        videoMediaByGroup[groupId] = info
+                    }
+                }
+
+                line.startsWith("#EXT-X-STREAM-INF:", ignoreCase = true) -> {
+                    val rawAttrs = parseAttributeList(line.substringAfter(':'))
+                    val (attrs, _) = HlsPlaylistParser.substituteAttributeValues(rawAttrs, variables)
+                    pendingStreamInfAttrs = attrs
+                }
+
+                !line.startsWith("#") -> {
+                    val attrs = pendingStreamInfAttrs
+                    pendingStreamInfAttrs = null
+                    if (attrs != null) {
+                        val (expandedLine, uriUnresolved) = HlsPlaylistParser.substituteVariables(line, variables)
+                        if (!uriUnresolved) {
+                            val resolvedUrl = resolveUri(expandedLine, baseHttpUrl)
+                            if (resolvedUrl.isNotEmpty() && seenUrls.add(resolvedUrl)) {
+                                pendingVariants.add(attrs to resolvedUrl)
+                            }
+                        }
+                    }
+                }
             }
         }
 
-        // Pass 2: collect #EXT-X-STREAM-INF variants
-        val rawCandidates = ArrayList<RawVariantCandidate>()
-        val seenUrls = HashSet<String>()
-        var i = 0
-        while (i < lines.size) {
-            val line = lines[i]
-            if (line.startsWith("#EXT-X-STREAM-INF:", ignoreCase = true)) {
-                val attrs = parseAttributeList(line.substringAfter(':'))
-                var uriIndex = i + 1
-                while (uriIndex < lines.size && lines[uriIndex].startsWith("#")) {
-                    if (lines[uriIndex].startsWith("#EXT-X-STREAM-INF:", ignoreCase = true)) {
-                        break
-                    }
-                    uriIndex++
-                }
-                if (uriIndex < lines.size && !lines[uriIndex].startsWith("#")) {
-                    val resolvedUrl = resolveUri(lines[uriIndex], baseHttpUrl)
-                    if (resolvedUrl.isNotEmpty() && seenUrls.add(resolvedUrl)) {
-                        rawCandidates.add(
-                            buildRawCandidate(
-                                attrs = attrs,
-                                url = resolvedUrl,
-                                videoMediaByGroup = videoMediaByGroup,
-                                allMediaByGroup = allMediaByGroup
-                            )
-                        )
-                    }
-                    i = uriIndex + 1
-                    continue
-                }
-            }
-            i++
+        val rawCandidates = ArrayList<RawVariantCandidate>(pendingVariants.size)
+        for ((attrs, resolvedUrl) in pendingVariants) {
+            rawCandidates.add(
+                buildRawCandidate(
+                    attrs = attrs,
+                    url = resolvedUrl,
+                    videoMediaByGroup = videoMediaByGroup,
+                    allMediaByGroup = allMediaByGroup
+                )
+            )
         }
 
         // Fallback: if an audio_only #EXT-X-MEDIA carried a standalone URI without a matching STREAM-INF
@@ -329,7 +354,7 @@ object TwitchHlsMasterParser {
         val ivsName = attrs["IVS-NAME"].orEmpty().trim()
         val ivsGroups = attrs["IVS-GROUPS"].orEmpty().trim()
         val ivsVariantSource = attrs["IVS-VARIANT-SOURCE"].orEmpty().trim()
-        val videoGroup = attrs["VIDEO"].orEmpty().trim()
+        val videoGroup = attrs["VIDEO"].orEmpty()
 
         val mediaInfo = videoMediaByGroup[videoGroup]
             ?: allMediaByGroup[videoGroup]

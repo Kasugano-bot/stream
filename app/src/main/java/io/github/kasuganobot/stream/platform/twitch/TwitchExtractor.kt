@@ -1170,7 +1170,7 @@ class TwitchExtractor(
             }
 
             // Check GraphQL errors targeting the stream container/edges BEFORE updating pagination
-            // cursors so partial/empty error responses never poison the cache with END_SENTINEL.
+            // cursors so partial/empty error responses never poison the cache with EndOfFeed.
             throwIfGraphQlErrorsAffectTarget(
                 root = response.root,
                 targetPathPrefixes = response.targetPathPrefixes,
@@ -1789,6 +1789,11 @@ class TwitchExtractor(
     // Bounded Cursor Pagination State
     // -------------------------------------------------------------------------
 
+    private sealed interface CachedPageCursor {
+        data class Cursor(val value: String) : CachedPageCursor
+        data object EndOfFeed : CachedPageCursor
+    }
+
     private sealed interface CursorLookup {
         data class Found(val cursor: String) : CursorLookup
         data object ReachedEnd : CursorLookup
@@ -1837,8 +1842,8 @@ class TwitchExtractor(
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, Long>?): Boolean =
                 size > maxPages * 2
         }
-        private val nextCursorByTargetPage = object : LinkedHashMap<Int, String>(16, 0.75f, true) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, String>?): Boolean =
+        private val nextCursorByTargetPage = object : LinkedHashMap<Int, CachedPageCursor>(16, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, CachedPageCursor>?): Boolean =
                 size > maxPages
         }
         private val visitedCursorTargetPageByCursor = LinkedHashMap<String, Int>(64)
@@ -1846,6 +1851,9 @@ class TwitchExtractor(
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, PageMembersSnapshot>?): Boolean =
                 size > maxPages
         }
+
+        private fun cursorValueAt(targetPage: Int): String? =
+            (nextCursorByTargetPage[targetPage] as? CachedPageCursor.Cursor)?.value
 
         fun acquirePageFetchContext(targetPage: Int): PageFetchContext {
             if (targetPage <= 1) {
@@ -1934,7 +1942,7 @@ class TwitchExtractor(
         ): PageFetchToken {
             if (instanceId != expectedCacheInstanceId ||
                 committedGeneration != expectedGeneration ||
-                nextCursorByTargetPage[page] != entryCursor
+                cursorValueAt(page) != entryCursor
             ) {
                 return PageFetchToken(
                     cacheInstanceId = expectedCacheInstanceId,
@@ -1959,9 +1967,10 @@ class TwitchExtractor(
 
         fun currentGeneration(): Long = committedGeneration
 
-        fun lookupCursor(targetPage: Int): CursorLookup {
-            val raw = nextCursorByTargetPage[targetPage] ?: return CursorLookup.Missing
-            return if (raw == END_SENTINEL) CursorLookup.ReachedEnd else CursorLookup.Found(raw)
+        fun lookupCursor(targetPage: Int): CursorLookup = when (val cached = nextCursorByTargetPage[targetPage]) {
+            null -> CursorLookup.Missing
+            is CachedPageCursor.EndOfFeed -> CursorLookup.ReachedEnd
+            is CachedPageCursor.Cursor -> CursorLookup.Found(cached.value)
         }
 
         fun isAtOrPastEnd(targetPage: Int): Boolean =
@@ -1970,7 +1979,7 @@ class TwitchExtractor(
 
         private fun hasCommittedEndAtOrBefore(targetPage: Int): Boolean =
             nextCursorByTargetPage.entries.any { (page, cursor) ->
-                page <= targetPage && cursor == END_SENTINEL
+                page <= targetPage && cursor is CachedPageCursor.EndOfFeed
             }
 
         fun authoritativeContinuationAfter(
@@ -1984,7 +1993,7 @@ class TwitchExtractor(
             if (committedGeneration == token.generation) {
                 if (page > 1 &&
                     token.entryCursor != null &&
-                    nextCursorByTargetPage[page] != token.entryCursor
+                    cursorValueAt(page) != token.entryCursor
                 ) {
                     return AuthoritativeContinuation.UNKNOWN
                 }
@@ -1993,7 +2002,7 @@ class TwitchExtractor(
             if (committedGeneration > token.generation) {
                 return if (page == 1) {
                     continuationAtNextPage(2)
-                } else if (token.entryCursor != null && nextCursorByTargetPage[page] == token.entryCursor) {
+                } else if (token.entryCursor != null && cursorValueAt(page) == token.entryCursor) {
                     continuationAtNextPage(nextPage)
                 } else {
                     AuthoritativeContinuation.UNKNOWN
@@ -2014,11 +2023,10 @@ class TwitchExtractor(
         }
 
         fun isVisitedUpstreamCursor(page: Int, candidateNextCursor: String): Boolean {
-            if (candidateNextCursor == END_SENTINEL) return false
             val seenAtTargetPage = visitedCursorTargetPageByCursor[candidateNextCursor]
             if (seenAtTargetPage != null && seenAtTargetPage <= page) return true
             return nextCursorByTargetPage.entries.any { (p, cursor) ->
-                p <= page && cursor != END_SENTINEL && cursor == candidateNextCursor
+                p <= page && cursor is CachedPageCursor.Cursor && cursor.value == candidateNextCursor
             }
         }
 
@@ -2034,8 +2042,8 @@ class TwitchExtractor(
                 }
             }
             for ((p, cursor) in nextCursorByTargetPage.entries) {
-                if (p <= page && cursor != END_SENTINEL) {
-                    cursors.add(cursor)
+                if (p <= page && cursor is CachedPageCursor.Cursor) {
+                    cursors.add(cursor.value)
                 }
             }
             return cursors
@@ -2044,7 +2052,7 @@ class TwitchExtractor(
         fun highestKnownPageBelow(targetPage: Int): Int {
             var best = 1
             for ((p, cursor) in nextCursorByTargetPage.entries) {
-                if (p in 2 until targetPage && cursor != END_SENTINEL && p > best) {
+                if (p in 2 until targetPage && cursor is CachedPageCursor.Cursor && p > best) {
                     best = p
                 }
             }
@@ -2061,7 +2069,7 @@ class TwitchExtractor(
         fun hasEntryCursorDrifted(token: PageFetchToken): Boolean =
             token.page > 1 &&
                 token.entryCursor != null &&
-                nextCursorByTargetPage[token.page] != token.entryCursor
+                cursorValueAt(token.page) != token.entryCursor
 
         fun isTokenSuperseded(token: PageFetchToken): Boolean {
             if (token.cacheInstanceId != instanceId) return true
@@ -2072,7 +2080,7 @@ class TwitchExtractor(
                 token.generation != committedGeneration ||
                     latestPageRequestSeq[token.page] != token.requestSeq ||
                     token.entryCursor == null ||
-                    nextCursorByTargetPage[token.page] != token.entryCursor ||
+                    cursorValueAt(token.page) != token.entryCursor ||
                     token.upstreamMembersRevision == INVALID_MEMBERS_REVISION ||
                     membersRevisionOnPage(token.page - 1) != token.upstreamMembersRevision
             }
@@ -2082,7 +2090,7 @@ class TwitchExtractor(
             val prevPage = token.page - 1
             if (prevPage < 1) return null
             val entryCursor = token.entryCursor ?: return null
-            if (nextCursorByTargetPage[token.page] != entryCursor) return null
+            if (cursorValueAt(token.page) != entryCursor) return null
             return membersByPage[prevPage]?.logins
         }
 
@@ -2100,7 +2108,7 @@ class TwitchExtractor(
             if (!paginationMetadataValid || (nextCursor == null && !reachedExplicitEnd)) {
                 // Neither a valid continuation cursor nor a valid explicit end signal was present:
                 // preserve any previously verified generation, cursors, members, and request seqs
-                // (and avoid committing incomplete pagination state or fake END_SENTINEL on cold start).
+                // (and avoid committing incomplete pagination state or fake EndOfFeed on cold start).
                 return null
             }
             if (page == 1) {
@@ -2114,13 +2122,11 @@ class TwitchExtractor(
                     logins = logins,
                     revision = globalMembersRevisionSeq.incrementAndGet()
                 )
-                if (nextCursor != null) {
-                    nextCursorByTargetPage[2] = nextCursor
-                    if (nextCursor != END_SENTINEL) {
-                        visitedCursorTargetPageByCursor[nextCursor] = 2
-                    }
+                if (!reachedExplicitEnd && nextCursor != null) {
+                    nextCursorByTargetPage[2] = CachedPageCursor.Cursor(nextCursor)
+                    visitedCursorTargetPageByCursor[nextCursor] = 2
                 } else {
-                    nextCursorByTargetPage[2] = END_SENTINEL
+                    nextCursorByTargetPage[2] = CachedPageCursor.EndOfFeed
                 }
                 return committedGeneration
             }
@@ -2128,7 +2134,7 @@ class TwitchExtractor(
             if (token.page != page) return null
             if (token.generation != committedGeneration) return null
             if (latestPageRequestSeq[page] != token.requestSeq) return null
-            if (token.entryCursor == null || nextCursorByTargetPage[page] != token.entryCursor) return null
+            if (token.entryCursor == null || cursorValueAt(page) != token.entryCursor) return null
             if (token.upstreamMembersRevision == INVALID_MEMBERS_REVISION ||
                 membersRevisionOnPage(page - 1) != token.upstreamMembersRevision
             ) {
@@ -2136,7 +2142,11 @@ class TwitchExtractor(
             }
 
             val targetNextPage = page + 1
-            val newNextValue: String = nextCursor ?: END_SENTINEL
+            val newNextValue: CachedPageCursor = if (!reachedExplicitEnd && nextCursor != null) {
+                CachedPageCursor.Cursor(nextCursor)
+            } else {
+                CachedPageCursor.EndOfFeed
+            }
 
             val previousSnapshot = membersByPage[page]
             val membersChanged = previousSnapshot == null || previousSnapshot.logins != logins
@@ -2149,7 +2159,7 @@ class TwitchExtractor(
 
             val previousNextValue = nextCursorByTargetPage[targetNextPage]
             val nextCursorChanged = previousNextValue != newNextValue
-            if (targetNextPage <= MAX_SUPPORTED_PAGINATION_PAGE || newNextValue == END_SENTINEL) {
+            if (targetNextPage <= MAX_SUPPORTED_PAGINATION_PAGE || newNextValue is CachedPageCursor.EndOfFeed) {
                 nextCursorByTargetPage[targetNextPage] = newNextValue
             } else {
                 nextCursorByTargetPage.remove(targetNextPage)
@@ -2162,12 +2172,12 @@ class TwitchExtractor(
                     targetP > targetNextPage || (nextCursorChanged && targetP == targetNextPage)
                 }
             }
-            if (newNextValue != END_SENTINEL &&
+            if (newNextValue is CachedPageCursor.Cursor &&
                 targetNextPage <= MAX_SUPPORTED_PAGINATION_PAGE &&
-                (newNextValue in visitedCursorTargetPageByCursor ||
+                (newNextValue.value in visitedCursorTargetPageByCursor ||
                     visitedCursorTargetPageByCursor.size < MAX_GENERATION_CURSOR_HISTORY)
             ) {
-                visitedCursorTargetPageByCursor[newNextValue] = targetNextPage
+                visitedCursorTargetPageByCursor[newNextValue.value] = targetNextPage
             }
             return committedGeneration
         }
@@ -2182,7 +2192,6 @@ class TwitchExtractor(
         }
 
         companion object {
-            private const val END_SENTINEL = "__END_OF_FEED__"
             const val INVALID_REQUEST_SEQ = -1L
             const val NO_MEMBERS_REVISION = 0L
             const val INVALID_MEMBERS_REVISION = -1L

@@ -70,161 +70,189 @@ internal object KickHlsParser {
 
         if (lines.isEmpty()) return Renditions(emptyList(), null)
 
-        // Pass 1: Collect #EXT-X-MEDIA:TYPE=VIDEO group names and explicit audio-only / subtitle groups
         val videoMediaNames = LinkedHashMap<String, String>()
         val nonVideoGroupIds = HashSet<String>()
         val audioGroupIds = hashSetOf("audio_only")
+        val variables = LinkedHashMap<String, String>()
+        val pendingVariants = ArrayList<Pair<Map<String, String>, String>>()
         var explicitAudioUrl: String? = null
         var codecAudioUrl: String? = null
+        var pendingStreamInfAttrs: Map<String, String>? = null
 
+        // Single document-order pass so RFC 8216bis #EXT-X-DEFINE variables expand progressively
+        // across #EXT-X-MEDIA attributes, #EXT-X-STREAM-INF attributes, and variant URI lines,
+        // while deferring variant classification until all #EXT-X-MEDIA tags (even trailing ones) are seen.
         for (line in lines) {
-            if (!line.startsWith("#EXT-X-MEDIA:", ignoreCase = true)) continue
-            val attrs = parseAttributeList(line.substringAfter(':'))
-            val type = attrs["TYPE"].orEmpty().trim().uppercase(Locale.ROOT)
-            val groupId = attrs["GROUP-ID"].orEmpty().trim()
-            val name = attrs["NAME"].orEmpty().trim()
-
-            when (type) {
-                "SUBTITLES", "CLOSED-CAPTIONS" -> {
-                    // Explicitly ignore subtitle / caption media renditions
-                    if (groupId.isNotEmpty()) {
-                        nonVideoGroupIds.add(groupId.lowercase(Locale.ROOT))
-                    }
+            when {
+                line.startsWith("#EXT-X-DEFINE:", ignoreCase = true) -> {
+                    HlsPlaylistParser.parseDefineTag(
+                        rawAttrList = line.substringAfter(':'),
+                        baseUrl = masterUrl,
+                        inheritedVariables = null,
+                        variables = variables
+                    )
                 }
-                "AUDIO" -> {
-                    if (groupId.equals("audio_only", ignoreCase = true) ||
-                        name.equals("audio_only", ignoreCase = true) ||
-                        name.equals("audio only", ignoreCase = true)
-                    ) {
-                        val normalized = groupId.lowercase(Locale.ROOT)
-                        nonVideoGroupIds.add(normalized)
-                        if (normalized.isNotBlank()) audioGroupIds.add(normalized)
-                        attrs["URI"]?.let { uri ->
-                            explicitAudioUrl = resolveUrl(masterUrl, uri).takeIf { it.isNotBlank() } ?: explicitAudioUrl
+
+                line.startsWith("#EXT-X-MEDIA:", ignoreCase = true) -> {
+                    val rawAttrs = parseAttributeList(line.substringAfter(':'))
+                    val (attrs, _) = HlsPlaylistParser.substituteAttributeValues(rawAttrs, variables)
+                    val type = attrs["TYPE"].orEmpty().trim().uppercase(Locale.ROOT)
+                    val groupId = attrs["GROUP-ID"].orEmpty()
+                    val name = attrs["NAME"].orEmpty().trim()
+                    val rawUriTemplate = rawAttrs["URI"]
+                    val uriUnresolved = rawUriTemplate != null &&
+                        HlsPlaylistParser.substituteVariables(rawUriTemplate, variables).second
+
+                    when (type) {
+                        "SUBTITLES", "CLOSED-CAPTIONS" -> {
+                            // Explicitly ignore subtitle / caption media renditions
+                            if (groupId.isNotEmpty()) {
+                                nonVideoGroupIds.add(groupId.lowercase(Locale.ROOT))
+                            }
+                        }
+                        "AUDIO" -> {
+                            if (groupId.equals("audio_only", ignoreCase = true) ||
+                                name.equals("audio_only", ignoreCase = true) ||
+                                name.equals("audio only", ignoreCase = true)
+                            ) {
+                                val normalized = groupId.lowercase(Locale.ROOT)
+                                if (normalized.isNotEmpty()) {
+                                    nonVideoGroupIds.add(normalized)
+                                    if (normalized.isNotBlank()) audioGroupIds.add(normalized)
+                                }
+                                if (!uriUnresolved) {
+                                    attrs["URI"]?.let { uri ->
+                                        explicitAudioUrl = resolveUrl(masterUrl, uri).takeIf { it.isNotBlank() }
+                                            ?: explicitAudioUrl
+                                    }
+                                }
+                            }
+                        }
+                        "VIDEO" -> {
+                            if (groupId.equals("audio_only", ignoreCase = true) ||
+                                name.equals("audio_only", ignoreCase = true) ||
+                                name.equals("audio only", ignoreCase = true)
+                            ) {
+                                val normalized = groupId.lowercase(Locale.ROOT)
+                                if (normalized.isNotEmpty()) {
+                                    nonVideoGroupIds.add(normalized)
+                                    if (normalized.isNotBlank()) audioGroupIds.add(normalized)
+                                }
+                            } else if (groupId.isNotEmpty() && name.isNotEmpty()) {
+                                videoMediaNames[groupId] = name
+                            }
                         }
                     }
                 }
-                "VIDEO" -> {
-                    if (groupId.equals("audio_only", ignoreCase = true) ||
-                        name.equals("audio_only", ignoreCase = true) ||
-                        name.equals("audio only", ignoreCase = true)
-                    ) {
-                        val normalized = groupId.lowercase(Locale.ROOT)
-                        nonVideoGroupIds.add(normalized)
-                        if (normalized.isNotBlank()) audioGroupIds.add(normalized)
-                    } else if (groupId.isNotEmpty() && name.isNotEmpty()) {
-                        videoMediaNames[groupId] = name
-                    }
-                }
-            }
-        }
 
-        // Pass 2: Parse #EXT-X-STREAM-INF variant streams
-        val rawCandidates = ArrayList<RawVariantCandidate>()
-        var pendingStreamInfAttrs: Map<String, String>? = null
-
-        for (line in lines) {
-            when {
                 line.startsWith("#EXT-X-STREAM-INF:", ignoreCase = true) -> {
-                    pendingStreamInfAttrs = parseAttributeList(line.substringAfter(':'))
+                    val rawAttrs = parseAttributeList(line.substringAfter(':'))
+                    val (attrs, _) = HlsPlaylistParser.substituteAttributeValues(rawAttrs, variables)
+                    pendingStreamInfAttrs = attrs
                 }
+
                 line.startsWith("#") -> {
-                    // Keep pendingStreamInfAttrs across non-URI comments if any, except standalone media tags
+                    // Keep pendingStreamInfAttrs across non-URI comments if any
                 }
+
                 else -> {
                     val attrs = pendingStreamInfAttrs
                     pendingStreamInfAttrs = null
                     if (attrs == null) continue
 
-                    val videoGroup = attrs["VIDEO"].orEmpty().trim()
-                    val videoGroupLower = videoGroup.lowercase(Locale.ROOT)
+                    val (expandedLine, uriUnresolved) = HlsPlaylistParser.substituteVariables(line, variables)
+                    if (uriUnresolved) continue
 
-                    // Keep optional audio separate so it can never win a video rank or failover.
-                    // Exclude captions and conflicting declarations, even when labelled audio_only.
-                    val codecs = attrs["CODECS"].orEmpty().trim()
-                    val isPureAudioCodec = codecs.isNotEmpty() && containsOnlyAudioCodec(codecs)
-                    if (attrs["RESOLUTION"].isNullOrBlank() && (isPureAudioCodec || codecs.isBlank())) {
-                        val explicit = videoGroupLower in audioGroupIds
-                        if (explicit || (videoGroupLower.isBlank() && isPureAudioCodec)) {
-                            val audio = resolveUrl(masterUrl, line)
-                            if (audio.isNotBlank()) {
-                                if (explicit) explicitAudioUrl = audio
-                                else if (codecAudioUrl == null) codecAudioUrl = audio
-                            }
-                        }
-                    }
-
-                    // 1. Strictly filter VIDEO="audio_only" or any group marked non-video
-                    if (videoGroupLower == "audio_only" ||
-                        (videoGroupLower.isNotEmpty() && videoGroupLower in nonVideoGroupIds && !videoMediaNames.containsKey(videoGroup))
-                    ) {
-                        continue
-                    }
-
-                    val mediaName = if (videoGroup.isNotEmpty()) {
-                        videoMediaNames[videoGroup]
-                            ?: videoMediaNames.entries.firstOrNull { it.key.equals(videoGroup, ignoreCase = true) }?.value
-                    } else {
-                        null
-                    }
-                    if (mediaName != null &&
-                        (mediaName.equals("audio_only", ignoreCase = true) || mediaName.equals("audio only", ignoreCase = true))
-                    ) {
-                        continue
-                    }
-
-                    val hasVideoCodec = containsVideoCodec(codecs)
-                    if (isPureAudioCodec) {
-                        continue
-                    }
-
-                    val parsedRes = parseResolution(attrs["RESOLUTION"])
-                    val inferredRes = if (parsedRes == null) {
-                        inferResolutionFromLabel(mediaName ?: videoGroup)
-                    } else {
-                        null
-                    }
-                    val width = parsedRes?.first ?: inferredRes?.first ?: 0
-                    val height = parsedRes?.second ?: inferredRes?.second ?: 0
-
-                    // 2. Strictly filter tracks with neither valid video resolution nor recognized video codec
-                    if ((width <= 0 || height <= 0) && !hasVideoCodec) {
-                        continue
-                    }
-
-                    val explicitFps = attrs["FRAME-RATE"]?.trim()?.toDoubleOrNull() ?: 0.0
-                    val frameRate = if (explicitFps > 0.0) {
-                        explicitFps
-                    } else {
-                        inferFrameRateFromLabel(mediaName ?: videoGroup)
-                    }
-
-                    val bandwidth = attrs["BANDWIDTH"]?.trim()?.toLongOrNull()
-                        ?: attrs["AVERAGE-BANDWIDTH"]?.trim()?.toLongOrNull()
-                        ?: 0L
-
-                    val isSource = videoGroup.equals("chunked", ignoreCase = true) ||
-                        videoGroup.equals("source", ignoreCase = true)
-
-                    val resolvedUri = resolveUrl(masterUrl, line)
+                    val resolvedUri = resolveUrl(masterUrl, expandedLine)
                     if (resolvedUri.isEmpty()) continue
-
-                    rawCandidates.add(
-                        RawVariantCandidate(
-                            url = resolvedUri,
-                            videoGroupId = videoGroup,
-                            mediaName = mediaName,
-                            width = width,
-                            height = height,
-                            frameRate = frameRate,
-                            isSource = isSource,
-                            codecs = codecs,
-                            codecPriority = computeCodecPriority(codecs),
-                            bandwidth = bandwidth
-                        )
-                    )
+                    pendingVariants.add(attrs to resolvedUri)
                 }
             }
+        }
+
+        val rawCandidates = ArrayList<RawVariantCandidate>(pendingVariants.size)
+        for ((attrs, resolvedUri) in pendingVariants) {
+            val videoGroup = attrs["VIDEO"].orEmpty()
+            val videoGroupLower = videoGroup.lowercase(Locale.ROOT)
+
+            // Keep optional audio separate so it can never win a video rank or failover.
+            // Exclude captions and conflicting declarations, even when labelled audio_only.
+            val codecs = attrs["CODECS"].orEmpty().trim()
+            val isPureAudioCodec = codecs.isNotEmpty() && containsOnlyAudioCodec(codecs)
+            if (attrs["RESOLUTION"].isNullOrBlank() && (isPureAudioCodec || codecs.isBlank())) {
+                val explicit = videoGroupLower in audioGroupIds
+                if (explicit || (videoGroupLower.isBlank() && isPureAudioCodec)) {
+                    if (explicit) explicitAudioUrl = resolvedUri
+                    else if (codecAudioUrl == null) codecAudioUrl = resolvedUri
+                }
+            }
+
+            // 1. Strictly filter VIDEO="audio_only" or any group marked non-video
+            if (videoGroupLower == "audio_only" ||
+                (videoGroupLower.isNotEmpty() && videoGroupLower in nonVideoGroupIds && !videoMediaNames.containsKey(videoGroup))
+            ) {
+                continue
+            }
+
+            val mediaName = if (videoGroup.isNotEmpty()) {
+                videoMediaNames[videoGroup]
+                    ?: videoMediaNames.entries.firstOrNull { it.key.equals(videoGroup, ignoreCase = true) }?.value
+            } else {
+                null
+            }
+            if (mediaName != null &&
+                (mediaName.equals("audio_only", ignoreCase = true) || mediaName.equals("audio only", ignoreCase = true))
+            ) {
+                continue
+            }
+
+            val hasVideoCodec = containsVideoCodec(codecs)
+            if (isPureAudioCodec) {
+                continue
+            }
+
+            val parsedRes = parseResolution(attrs["RESOLUTION"])
+            val inferredRes = if (parsedRes == null) {
+                inferResolutionFromLabel(mediaName ?: videoGroup)
+            } else {
+                null
+            }
+            val width = parsedRes?.first ?: inferredRes?.first ?: 0
+            val height = parsedRes?.second ?: inferredRes?.second ?: 0
+
+            // 2. Strictly filter tracks with neither valid video resolution nor recognized video codec
+            if ((width <= 0 || height <= 0) && !hasVideoCodec) {
+                continue
+            }
+
+            val explicitFps = attrs["FRAME-RATE"]?.trim()?.toDoubleOrNull() ?: 0.0
+            val frameRate = if (explicitFps > 0.0) {
+                explicitFps
+            } else {
+                inferFrameRateFromLabel(mediaName ?: videoGroup)
+            }
+
+            val bandwidth = attrs["BANDWIDTH"]?.trim()?.toLongOrNull()
+                ?: attrs["AVERAGE-BANDWIDTH"]?.trim()?.toLongOrNull()
+                ?: 0L
+
+            val isSource = videoGroup.equals("chunked", ignoreCase = true) ||
+                videoGroup.equals("source", ignoreCase = true)
+
+            rawCandidates.add(
+                RawVariantCandidate(
+                    url = resolvedUri,
+                    videoGroupId = videoGroup,
+                    mediaName = mediaName,
+                    width = width,
+                    height = height,
+                    frameRate = frameRate,
+                    isSource = isSource,
+                    codecs = codecs,
+                    codecPriority = computeCodecPriority(codecs),
+                    bandwidth = bandwidth
+                )
+            )
         }
 
         val audioUrl = explicitAudioUrl ?: codecAudioUrl

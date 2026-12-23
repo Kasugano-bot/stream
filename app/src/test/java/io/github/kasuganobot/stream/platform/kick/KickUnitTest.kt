@@ -1888,6 +1888,176 @@ class KickUnitTest {
             assertEquals("9223372036854775807", validMaxRoom.extraData["livestreamId"])
         }
 
+    @Test
+    fun `resolvePlayableStream expands EXT-X-DEFINE NAME and QUERYPARAM in variant URIs and flags external demuxed audio`() =
+        runBlocking {
+            val defaultSignedMasterUrl =
+                "https://fa723fc1b171.us-west-2.playback.live-video.net/api/video/v1/us-west-2.196.channel.DEF.m3u8?token=sig"
+
+            // 1) Exact Codex Round 22 #7 P2-4 Repro: #EXT-X-DEFINE:NAME="clip",VALUE="blue"
+            //    with sole video variant URI /video.m3u8?clip={$clip} referencing required external audio.
+            val defineNameExternalM3u8 = """
+                #EXTM3U
+                #EXT-X-DEFINE:NAME="clip",VALUE="blue"
+                #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="English",DEFAULT=YES,AUTOSELECT=YES,URI="/audio.m3u8?clip={${'$'}clip}"
+                #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio_only",NAME="Audio Only",DEFAULT=NO,AUTOSELECT=NO,URI="/audio_only.m3u8?clip={${'$'}clip}"
+                #EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="chunked",NAME="1080p60",AUTOSELECT=YES,DEFAULT=YES
+                #EXT-X-STREAM-INF:BANDWIDTH=9035000,RESOLUTION=1920x1080,CODECS="avc1.640033",VIDEO="chunked",AUDIO="aud",FRAME-RATE=60.000
+                /video.m3u8?clip={${'$'}clip}
+            """.trimIndent()
+
+            // 2) #EXT-X-DEFINE:QUERYPARAM="clip" on ?clip=a+b WITH remote http:// -> https:// upgrade!
+            val defineQueryParamHttpUpgradeExternalM3u8 = """
+                #EXTM3U
+                #EXT-X-DEFINE:QUERYPARAM="clip"
+                #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="English",DEFAULT=YES,AUTOSELECT=YES,URI="http://cdn.live-video.net/v1/audio.m3u8?clip={${'$'}clip}"
+                #EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="chunked",NAME="1080p60",AUTOSELECT=YES,DEFAULT=YES
+                #EXT-X-STREAM-INF:BANDWIDTH=9035000,RESOLUTION=1920x1080,CODECS="avc1.640033",VIDEO="chunked",AUDIO="aud",FRAME-RATE=60.000
+                http://cdn.live-video.net/v1/video.m3u8?clip={${'$'}clip}
+            """.trimIndent()
+
+            // 3) Chained #EXT-X-DEFINE + unresolved higher-resolution variant skipped cleanly
+            val defineChainedAndUnresolvedM3u8 = """
+                #EXTM3U
+                #EXT-X-DEFINE:NAME="base",VALUE="blue"
+                #EXT-X-DEFINE:NAME="clip",VALUE="{${'$'}base}_hd"
+                #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="English",DEFAULT=YES,AUTOSELECT=YES,URI="/audio.m3u8?clip={${'$'}clip}"
+                #EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="chunked",NAME="1080p60",AUTOSELECT=YES,DEFAULT=YES
+                #EXT-X-STREAM-INF:BANDWIDTH=18000000,RESOLUTION=3840x2160,CODECS="avc1.640033",AUDIO="aud",FRAME-RATE=60.000
+                /video_4k.m3u8?clip={${'$'}missing}
+                #EXT-X-STREAM-INF:BANDWIDTH=9035000,RESOLUTION=1920x1080,CODECS="avc1.640033",VIDEO="chunked",AUDIO="aud",FRAME-RATE=60.000
+                /video.m3u8?clip={${'$'}clip}
+            """.trimIndent()
+
+            // 4) Muxed control with #EXT-X-DEFINE:NAME="clip",VALUE="blue"
+            val defineNameMuxedControlM3u8 = """
+                #EXTM3U
+                #EXT-X-DEFINE:NAME="clip",VALUE="blue"
+                #EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="chunked",NAME="1080p60",AUTOSELECT=YES,DEFAULT=YES
+                #EXT-X-STREAM-INF:BANDWIDTH=9035000,RESOLUTION=1920x1080,CODECS="avc1.640033,mp4a.40.2",VIDEO="chunked",FRAME-RATE=60.000
+                /video.m3u8?clip={${'$'}clip}
+            """.trimIndent()
+
+            var activeMasterM3u8 = defineNameExternalM3u8
+            var redirectedMasterUrlOverride: String? = null
+            val mockClient = OkHttpClient.Builder()
+                .addInterceptor(Interceptor { chain ->
+                    val req = chain.request()
+                    when {
+                        req.url.encodedPath.startsWith("/api/v2/channels/") -> {
+                            val slug = req.url.encodedPath.substringAfterLast('/')
+                            jsonResponse(
+                                req,
+                                """
+                                {
+                                  "id": 1009,
+                                  "slug": "$slug",
+                                  "playback_url": "$defaultSignedMasterUrl",
+                                  "livestream": { "id": 9009, "is_live": true, "session_title": "EXT-X-DEFINE URI Test" }
+                                }
+                                """.trimIndent()
+                            )
+                        }
+                        req.url.host.endsWith("live-video.net") -> {
+                            val effectiveReq = redirectedMasterUrlOverride?.let { target ->
+                                req.newBuilder().url(target).build()
+                            } ?: req
+                            Response.Builder()
+                                .request(effectiveReq)
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(200)
+                                .message("OK")
+                                .body(activeMasterM3u8.toResponseBody("application/vnd.apple.mpegurl".toMediaType()))
+                                .build()
+                        }
+                        else -> jsonResponse(req, "{}", code = 404)
+                    }
+                })
+                .build()
+
+            val extractor = KickExtractor(httpClient = mockClient)
+
+            // Case 1: NAME/VALUE expansion on variant URI + external audio detection
+            val nameExternal = extractor.resolvePlayableStream("defkick1").getOrThrow()
+            assertEquals(
+                "https://fa723fc1b171.us-west-2.playback.live-video.net/video.m3u8?clip=blue",
+                nameExternal.url
+            )
+            assertEquals(
+                "https://fa723fc1b171.us-west-2.playback.live-video.net/video.m3u8?clip=blue",
+                nameExternal.candidateUrls.single().url
+            )
+            assertFalse(nameExternal.url.contains("{\$"))
+            assertTrue(
+                "PlayableStream must flag external demuxed audio after expanding #EXT-X-DEFINE NAME/VALUE",
+                nameExternal.hasExternalDemuxedAudio
+            )
+            assertTrue(
+                "StreamCandidateUrl must flag external demuxed audio after expanding #EXT-X-DEFINE NAME/VALUE",
+                nameExternal.candidateUrls.single().hasExternalDemuxedAudio
+            )
+
+            // Standalone audio_only #EXT-X-MEDIA URI also expands {$clip} cleanly
+            val audioOnly = extractor.resolvePlayableStream("defkick1", preferredQualityId = "audio_only").getOrThrow()
+            assertEquals(
+                "https://fa723fc1b171.us-west-2.playback.live-video.net/audio_only.m3u8?clip=blue",
+                audioOnly.url
+            )
+            assertEquals(
+                "https://fa723fc1b171.us-west-2.playback.live-video.net/audio_only.m3u8?clip=blue",
+                audioOnly.candidateUrls.single().url
+            )
+            assertFalse(audioOnly.hasExternalDemuxedAudio)
+            assertFalse(audioOnly.candidateUrls.single().hasExternalDemuxedAudio)
+
+            // Case 2: QUERYPARAM="clip" with ?clip=a+b + remote http:// -> https:// upgrade!
+            activeMasterM3u8 = defineQueryParamHttpUpgradeExternalM3u8
+            redirectedMasterUrlOverride =
+                "https://fa723fc1b171.us-west-2.playback.live-video.net/api/video/v1/final.m3u8?clip=a+b"
+            val queryParamExternal = extractor.resolvePlayableStream("defkick2").getOrThrow()
+            assertEquals("https://cdn.live-video.net/v1/video.m3u8?clip=a+b", queryParamExternal.url)
+            assertEquals("https://cdn.live-video.net/v1/video.m3u8?clip=a+b", queryParamExternal.candidateUrls.single().url)
+            assertFalse(queryParamExternal.url.contains("{\$"))
+            assertTrue(
+                "PlayableStream must flag external demuxed audio after QUERYPARAM ?clip=a+b + HTTP->HTTPS upgrade",
+                queryParamExternal.hasExternalDemuxedAudio
+            )
+            assertTrue(
+                "StreamCandidateUrl must flag external demuxed audio after QUERYPARAM ?clip=a+b + HTTP->HTTPS upgrade",
+                queryParamExternal.candidateUrls.single().hasExternalDemuxedAudio
+            )
+
+            // Case 3: Chained #EXT-X-DEFINE + unresolved 4K variant skipped cleanly
+            activeMasterM3u8 = defineChainedAndUnresolvedM3u8
+            redirectedMasterUrlOverride = null
+            val chainedExternal = extractor.resolvePlayableStream("defkick3").getOrThrow()
+            assertEquals(
+                "https://fa723fc1b171.us-west-2.playback.live-video.net/video.m3u8?clip=blue_hd",
+                chainedExternal.url
+            )
+            assertEquals(
+                "https://fa723fc1b171.us-west-2.playback.live-video.net/video.m3u8?clip=blue_hd",
+                chainedExternal.candidateUrls.single().url
+            )
+            assertEquals(1, chainedExternal.qualities.size)
+            assertTrue(chainedExternal.hasExternalDemuxedAudio)
+            assertTrue(chainedExternal.candidateUrls.single().hasExternalDemuxedAudio)
+
+            // Case 4: Muxed control expands URI cleanly and keeps hasExternalDemuxedAudio == false
+            activeMasterM3u8 = defineNameMuxedControlM3u8
+            val muxedControl = extractor.resolvePlayableStream("defkick4").getOrThrow()
+            assertEquals(
+                "https://fa723fc1b171.us-west-2.playback.live-video.net/video.m3u8?clip=blue",
+                muxedControl.url
+            )
+            assertEquals(
+                "https://fa723fc1b171.us-west-2.playback.live-video.net/video.m3u8?clip=blue",
+                muxedControl.candidateUrls.single().url
+            )
+            assertFalse(muxedControl.hasExternalDemuxedAudio)
+            assertFalse(muxedControl.candidateUrls.single().hasExternalDemuxedAudio)
+        }
+
     private fun jsonResponse(
         request: Request,
         body: String,
