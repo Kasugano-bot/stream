@@ -657,18 +657,20 @@ class GithubReleaseUpdater internal constructor(
         val maxSdkVersion: Int? = null
     ) {
         /**
-         * Effective `targetSdkVersion` matching AOSP `ApkLiteParseUtils`:
+         * Effective `targetSdkVersion` matching AOSP `ApkLiteParseUtils` / `ParsingPackageUtils`:
          * - Preview codename `targetSdkVersion` (or omitted `targetSdkVersion` paired with a
          *   preview codename `minSdkVersion`) corresponds to `CUR_DEVELOPMENT` (`10000`) and is
          *   validated via [matchAospPreviewCodename].
-         * - Otherwise uses the positive numeric `targetSdkVersion`, falling back to `minSdkVersion`
-         *   when omitted or `0` (and `1` when `<uses-sdk>` is absent).
+         * - Otherwise preserves explicit numeric `targetSdkVersion` verbatim (including `0` and
+         *   negative values like `-1`, matching `sa.getInt(..., minSdkVersion)`), falling back to
+         *   `minSdkVersion` only when `android:targetSdkVersion` is genuinely omitted (`null`),
+         *   and `1` when `<uses-sdk>` is absent.
          */
         val effectiveTargetSdkVersion: Int
             get() = when {
                 targetSdkCodename != null -> CUR_DEVELOPMENT_SDK_INT
                 targetSdkVersion == null && minSdkCodename != null -> CUR_DEVELOPMENT_SDK_INT
-                else -> targetSdkVersion?.takeIf { it > 0 } ?: minSdkVersion
+                else -> targetSdkVersion ?: minSdkVersion
             }
     }
 
@@ -1527,10 +1529,8 @@ class GithubReleaseUpdater internal constructor(
                                         (attrResId == ATTR_RES_ID_TARGET_SDK_VERSION || attrName == "targetSdkVersion") -> {
                                         when {
                                             valueType == AXML_TYPE_INT_DEC || valueType == AXML_TYPE_INT_HEX -> {
-                                                if (valueData > 0) {
-                                                    targetSdkVersion = targetSdkVersion?.let { minOf(it, valueData) }
-                                                        ?: valueData
-                                                }
+                                                targetSdkVersion = targetSdkVersion?.let { minOf(it, valueData) }
+                                                    ?: valueData
                                             }
 
                                             valueType == AXML_TYPE_STRING ||
@@ -1546,15 +1546,16 @@ class GithubReleaseUpdater internal constructor(
                                                         error = "下载文件校验失败：AndroidManifest.xml 的 targetSdkVersion 属性为空，无法安装"
                                                     )
                                                 }
-                                                if (rawStr.all { it in '0'..'9' }) {
+                                                val isSignedDecimalInt =
+                                                    (rawStr.startsWith('-') && rawStr.length > 1 && rawStr.drop(1).all { it in '0'..'9' }) ||
+                                                        rawStr.all { it in '0'..'9' }
+                                                if (isSignedDecimalInt) {
                                                     val parsedTarget = rawStr.toIntOrNull()
                                                         ?: return BinaryManifestInspection(
                                                             error = "下载文件校验失败：AndroidManifest.xml 的 targetSdkVersion 属性无效（$rawStr），无法安装"
                                                         )
-                                                    if (parsedTarget > 0) {
-                                                        targetSdkVersion = targetSdkVersion?.let { minOf(it, parsedTarget) }
-                                                            ?: parsedTarget
-                                                    }
+                                                    targetSdkVersion = targetSdkVersion?.let { minOf(it, parsedTarget) }
+                                                        ?: parsedTarget
                                                 } else {
                                                     val normalized = normalizeAospPreviewCodename(rawStr)
                                                     if (normalized.isEmpty()) {
@@ -1781,9 +1782,10 @@ class GithubReleaseUpdater internal constructor(
                     // Match AOSP ApkLiteParseUtils + FrameworkParsingPackageUtils#computeTargetSdkVersion
                     // + Android 14+ / 15+ minimum installable targetSdkVersion enforcement:
                     // - Preview codename targetSdkVersion must match an active preview codename.
-                    // - Numeric targetSdkVersion (falling back to minSdkVersion when omitted or 0)
-                    //   must meet the Android 14 (>= 23) / Android 15+ (>= 24) install floor,
-                    //   otherwise Android rejects installation with INSTALL_FAILED_DEPRECATED_SDK_VERSION.
+                    // - Numeric targetSdkVersion (falling back to minSdkVersion only when omitted,
+                    //   preserving explicit <= 0 values such as 0 or -1) must meet the Android 14
+                    //   (>= 23) / Android 15+ (>= 24) install floor, otherwise Android rejects
+                    //   installation with INSTALL_FAILED_DEPRECATED_SDK_VERSION.
                     if (manifestInspection.targetSdkCodename != null) {
                         if (!matchAospPreviewCodename(effectiveActiveCodenames, manifestInspection.targetSdkCodename)) {
                             return "下载文件校验失败：安装包 targetSdkVersion 要求预览版系统代号（${manifestInspection.targetSdkCodename}），与当前设备系统（$activeSummary）不兼容，无法安装"

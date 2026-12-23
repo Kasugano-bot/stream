@@ -314,6 +314,14 @@ class LocalCiScriptTest {
                   fi
                 }
 
+                stub_effective_omit_digest() {
+                  if [[ -f "${ghLog.absolutePath}.omit_asset_digest_override" ]]; then
+                    tr -d '\r\n' < "${ghLog.absolutePath}.omit_asset_digest_override"
+                  else
+                    printf '%s\n' "${'$'}{STUB_GH_OMIT_ASSET_DIGEST:-false}"
+                  fi
+                }
+
                 stub_format_asset_json() {
                   local line="$1"
                   local tag="$2"
@@ -326,7 +334,7 @@ class LocalCiScriptTest {
                   [[ -z "${'$'}asize" ]] && asize="$((1000 + idx))"
                   [[ -z "${'$'}aupd" ]] && aupd="2026-12-22T00:00:00Z"
                   local digest_part=""
-                  if [[ -n "${'$'}adigest" && "${'$'}{STUB_GH_OMIT_ASSET_DIGEST:-false}" != "true" ]]; then
+                  if [[ -n "${'$'}adigest" && "$(stub_effective_omit_digest)" != "true" ]]; then
                     digest_part=',"digest":"sha256:'"${'$'}adigest"'"'
                   fi
                   if [[ "${'$'}{STUB_GH_OMIT_ASSET_DB_ID:-false}" == "true" ]]; then
@@ -457,6 +465,8 @@ class LocalCiScriptTest {
                   gql_name=""
                   gql_tag=""
                   gql_qualified_tag=""
+                  gql_release_node_id=""
+                  gql_query=""
                   gql_apk_name=""
                   gql_sha_name=""
                   shift
@@ -483,10 +493,12 @@ class LocalCiScriptTest {
                       -f|--raw-field|-F|--field)
                         kv="${'$'}2"
                         case "${'$'}kv" in
+                          query=*) gql_query="${'$'}{kv#query=}" ;;
                           owner=*) gql_owner="${'$'}{kv#owner=}" ;;
                           name=*) gql_name="${'$'}{kv#name=}" ;;
                           tag=*) gql_tag="${'$'}{kv#tag=}" ;;
                           qualifiedTag=*) gql_qualified_tag="${'$'}{kv#qualifiedTag=}" ;;
+                          releaseNodeId=*) gql_release_node_id="${'$'}{kv#releaseNodeId=}" ;;
                           apkName=*) gql_apk_name="${'$'}{kv#apkName=}" ;;
                           shaName=*) gql_sha_name="${'$'}{kv#shaName=}" ;;
                         esac
@@ -501,9 +513,11 @@ class LocalCiScriptTest {
 
                   # 0A. GraphQL joint atomic verification: gh api graphql
                   if [[ "${'$'}endpoint" == "graphql" ]]; then
-                    active_state_file="$(stub_active_state_file "${'$'}{gql_tag:-v1.0.0}")"
+                    effective_gql_tag="${'$'}{gql_tag:-${'$'}{gql_qualified_tag#refs/tags/}}"
+                    [[ -z "${'$'}effective_gql_tag" ]] && effective_gql_tag="v1.0.0"
+                    active_state_file="$(stub_active_state_file "${'$'}effective_gql_tag")"
                     if [[ -n "${'$'}{STUB_GH_ON_GRAPHQL_SCRIPT:-}" && -x "${'$'}{STUB_GH_ON_GRAPHQL_SCRIPT}" ]]; then
-                      "${'$'}{STUB_GH_ON_GRAPHQL_SCRIPT}" "${'$'}gql_tag" "${'$'}active_state_file"
+                      "${'$'}{STUB_GH_ON_GRAPHQL_SCRIPT}" "${'$'}effective_gql_tag" "${'$'}active_state_file"
                     fi
                     if [[ -n "${'$'}{STUB_GH_FAIL_GRAPHQL_CODE:-}" ]]; then
                       case "${'$'}{STUB_GH_FAIL_GRAPHQL_CODE}" in
@@ -559,26 +573,9 @@ class LocalCiScriptTest {
                 print(json.dumps({"target": build_target(p.stdout.strip(), 5)}))
                 ' "${'$'}bare_origin" "${'$'}gql_qualified_tag")"
 
-                    gql_state="$(stub_current_release_state)"
-                    if [[ "${'$'}gql_state" != "exists" ]]; then
-                      rel_json='null'
-                    else
-                      IFS='|' read -r rel_id rel_db_id rel_is_draft <<< "$(stub_current_release_meta)"
-                      tag_commit_oid="${'$'}{STUB_GH_GRAPHQL_TAG_COMMIT_OID:-${'$'}ref_peeled_oid}"
-                      if [[ -n "${'$'}tag_commit_oid" ]]; then
-                        tag_commit_json='{"oid":"'"${'$'}tag_commit_oid"'"}'
-                      else
-                        tag_commit_json='null'
-                      fi
-                      if [[ "${'$'}{STUB_GH_OMIT_RELEASE_URL:-false}" == "true" ]]; then
-                        gql_url=""
-                      else
-                        gql_url="https://${'$'}api_host/${'$'}gql_owner/${'$'}gql_name/releases/tag/${'$'}gql_tag"
-                      fi
-
-                      stub_build_filtered_assets_conn() {
-                        local filter_name="$1"
-                        python3 -c '
+                    stub_build_filtered_assets_conn() {
+                      local filter_name="$1"
+                      python3 -c '
                 import json, os, sys
 
                 state_file, filter_name, omit_digest = sys.argv[1:4]
@@ -604,14 +601,59 @@ class LocalCiScriptTest {
                     "pageInfo": {"hasNextPage": len(matches) > 10},
                     "nodes": matches[:10],
                 }))
-                ' "${'$'}active_state_file" "${'$'}filter_name" "${'$'}{STUB_GH_OMIT_ASSET_DIGEST:-false}"
-                      }
+                ' "${'$'}active_state_file" "${'$'}filter_name" "$(stub_effective_omit_digest)"
+                    }
 
-                      apk_conn_json="$(stub_build_filtered_assets_conn "${'$'}gql_apk_name")"
-                      sha_conn_json="$(stub_build_filtered_assets_conn "${'$'}gql_sha_name")"
-                      rel_json='{"id":"'"${'$'}rel_id"'","databaseId":'"${'$'}rel_db_id"',"isDraft":'"${'$'}rel_is_draft"',"tagName":"'"${'$'}gql_tag"'","tagCommit":'"${'$'}tag_commit_json"',"url":"'"${'$'}gql_url"'","apkAssets":'"${'$'}apk_conn_json"',"shaAssets":'"${'$'}sha_conn_json"'}'
+                    gql_state="$(stub_current_release_state)"
+                    live_gql_tag="${'$'}effective_gql_tag"
+                    if [[ -f "${ghLog.absolutePath}.live_release_tag" ]]; then
+                      live_gql_tag="$(tr -d '\r\n' < "${ghLog.absolutePath}.live_release_tag")"
                     fi
-                    echo '{"data":{"repository":{"ref":'"${'$'}ref_json"',"release":'"${'$'}rel_json"'}}}'
+
+                    if [[ -n "${'$'}gql_release_node_id" || "${'$'}gql_query" == *"node(id:"* ]]; then
+                      if [[ "${'$'}{STUB_GH_GRAPHQL_DRAFT_NODE_NULL:-false}" == "true" || "${'$'}gql_state" != "exists" ]]; then
+                        node_json='null'
+                      else
+                        IFS='|' read -r rel_id rel_db_id rel_is_draft <<< "$(stub_current_release_meta)"
+                        if [[ "${'$'}rel_id" != "${'$'}gql_release_node_id" && "${'$'}{STUB_GH_GRAPHQL_DRAFT_FORCE_RETURN_NODE:-false}" != "true" ]]; then
+                          node_json='null'
+                        else
+                          if [[ "${'$'}{STUB_GH_OMIT_RELEASE_URL:-false}" == "true" ]]; then
+                            gql_url=""
+                          else
+                            gql_url="https://${'$'}api_host/${'$'}gql_owner/${'$'}gql_name/releases/tag/${'$'}live_gql_tag"
+                          fi
+                          apk_conn_json="$(stub_build_filtered_assets_conn "${'$'}gql_apk_name")"
+                          sha_conn_json="$(stub_build_filtered_assets_conn "${'$'}gql_sha_name")"
+                          node_json='{"__typename":"Release","id":"'"${'$'}rel_id"'","databaseId":'"${'$'}rel_db_id"',"isDraft":'"${'$'}rel_is_draft"',"tagName":"'"${'$'}live_gql_tag"'","url":"'"${'$'}gql_url"'","apkAssets":'"${'$'}apk_conn_json"',"shaAssets":'"${'$'}sha_conn_json"'}'
+                        fi
+                      fi
+                      echo '{"data":{"repository":{"ref":'"${'$'}ref_json"'},"node":'"${'$'}node_json"'}}'
+                    else
+                      if [[ "${'$'}gql_state" != "exists" ]]; then
+                        rel_json='null'
+                      else
+                        IFS='|' read -r rel_id rel_db_id rel_is_draft <<< "$(stub_current_release_meta)"
+                        tag_commit_oid="${'$'}{STUB_GH_GRAPHQL_TAG_COMMIT_OID:-${'$'}ref_peeled_oid}"
+                        if [[ -n "${'$'}tag_commit_oid" ]]; then
+                          tag_commit_json='{"oid":"'"${'$'}tag_commit_oid"'"}'
+                        else
+                          tag_commit_json='null'
+                        fi
+                        if [[ "${'$'}{STUB_GH_OMIT_RELEASE_URL:-false}" == "true" ]]; then
+                          gql_url=""
+                        else
+                          gql_url="https://${'$'}api_host/${'$'}gql_owner/${'$'}gql_name/releases/tag/${'$'}live_gql_tag"
+                        fi
+                        apk_conn_json="$(stub_build_filtered_assets_conn "${'$'}gql_apk_name")"
+                        sha_conn_json="$(stub_build_filtered_assets_conn "${'$'}gql_sha_name")"
+                        rel_json='{"id":"'"${'$'}rel_id"'","databaseId":'"${'$'}rel_db_id"',"isDraft":'"${'$'}rel_is_draft"',"tagName":"'"${'$'}live_gql_tag"'","tagCommit":'"${'$'}tag_commit_json"',"url":"'"${'$'}gql_url"'","apkAssets":'"${'$'}apk_conn_json"',"shaAssets":'"${'$'}sha_conn_json"'}'
+                      fi
+                      echo '{"data":{"repository":{"ref":'"${'$'}ref_json"',"release":'"${'$'}rel_json"'}}}'
+                    fi
+                    if [[ -n "${'$'}{STUB_GH_AFTER_GRAPHQL_SCRIPT:-}" && -x "${'$'}{STUB_GH_AFTER_GRAPHQL_SCRIPT}" ]]; then
+                      "${'$'}{STUB_GH_AFTER_GRAPHQL_SCRIPT}" "${'$'}effective_gql_tag" "${'$'}active_state_file"
+                    fi
                     exit 0
                   fi
 
@@ -696,7 +738,7 @@ class LocalCiScriptTest {
                                 entry["digest"] = f"sha256:{adigest}"
                             items.append(entry)
                 print(json.dumps(items))
-                ' "${'$'}active_state_file" "${'$'}{STUB_GH_OMIT_ASSET_DIGEST:-false}")"
+                ' "${'$'}active_state_file" "$(stub_effective_omit_digest)")"
                       rest_assets_field=",\"assets\":${'$'}rest_assets_json"
                     fi
                     if [[ -f "${ghLog.absolutePath}.live_release_tag_omit" ]]; then
@@ -765,7 +807,7 @@ class LocalCiScriptTest {
                             items.append(entry)
                 start = max(0, (page - 1) * per_page)
                 print(json.dumps(items[start:start + per_page]))
-                ' "${'$'}active_state_file" "${'$'}{STUB_GH_OMIT_ASSET_DIGEST:-false}" "${'$'}req_query"
+                ' "${'$'}active_state_file" "$(stub_effective_omit_digest)" "${'$'}req_query"
                     exit 0
                   fi
 
@@ -843,7 +885,7 @@ class LocalCiScriptTest {
                                 entry["digest"] = f"sha256:{adigest}"
                             items.append(entry)
                 print(json.dumps(items))
-                ' "${'$'}active_state_file" "${'$'}{STUB_GH_OMIT_ASSET_DIGEST:-false}")"
+                ' "${'$'}active_state_file" "$(stub_effective_omit_digest)")"
                       patch_assets_field=",\"assets\":${'$'}patch_assets_json"
                     fi
                     printf '{"id":%s,"node_id":"%s","draft":%s,"tag_name":"%s","html_url":"%s","url":"https://api.%s/repos/%s/releases/%s","upload_url":"https://uploads.%s/repos/%s/releases/%s/assets{?name,label}"%s}\n' \
@@ -7161,20 +7203,20 @@ class LocalCiScriptTest {
             val metaFile = File(env.repoDir.parentFile, "r19_p1_1_default_meta.txt").apply { writeText("REL_100|100|true\n") }
             val assetsStateFile = File(env.repoDir.parentFile, "r19_p1_1_default_assets.txt")
 
-            // Simulate an external uncoordinated writer removing `.sha256` right AFTER the draft GET
-            // verification completes (the exact Codex Round 18 P1-1 attack window!). Because default
-            // mode withholds `PATCH {"draft":false}`, ZERO half-baked public Release is ever exposed!
-            val removeShaAfterDraftGetMarker = File(env.repoDir.parentFile, "r19_p1_1_removed_after_get.marker")
-            val postDraftGetMutator = File(env.binDir, "r19_p1_1_post_get_mutator.sh").apply {
+            // Simulate an external uncoordinated writer removing `.sha256` right AFTER the final
+            // draft verification completes (when `--publish` would have tried to send `PATCH {"draft":false}`).
+            // Because default mode withholds `PATCH {"draft":false}`, ZERO half-baked public Release is ever exposed!
+            val removeShaAfterFinalDraftVerifyMarker = File(env.repoDir.parentFile, "r19_p1_1_removed_after_verify.marker")
+            val postFinalVerifyMutator = File(env.binDir, "r19_p1_1_post_verify_mutator.sh").apply {
                 writeText(
                     """
                     #!/usr/bin/env bash
                     set -euo pipefail
-                    # args: <req_rel_id> <active_state_file>
-                    # Deterministically remove .sha256 (asset 502) AFTER GET /releases/100 has returned intact assets!
+                    # args: <tag> <active_state_file>
+                    # Deterministically remove .sha256 (asset 502) AFTER final joint draft GraphQL verification returns!
                     awk -F'|' '${'$'}2 != "502"' "${'$'}2" > "${'$'}2.tmp" || true
                     mv "${'$'}2.tmp" "${'$'}2"
-                    touch "${removeShaAfterDraftGetMarker.absolutePath}"
+                    touch "${removeShaAfterFinalDraftVerifyMarker.absolutePath}"
                     """.trimIndent()
                 )
                 setExecutable(true)
@@ -7191,13 +7233,13 @@ class LocalCiScriptTest {
                     "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
                     "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
                     "STUB_GH_IMMUTABLE_RELEASES" to "true",
-                    "STUB_GH_AFTER_DRAFT_GET_SCRIPT" to postDraftGetMutator.absolutePath
+                    "STUB_GH_AFTER_GRAPHQL_SCRIPT" to postFinalVerifyMutator.absolutePath
                 )
             )
 
             assertEquals("Default draft-first release MUST exit 0 cleanly:\n${res.output}", 0, res.exitCode)
-            assertTrue("Expected external post-draft-GET mutator to have fired", removeShaAfterDraftGetMarker.isFile)
-            assertFalse("External writer removed .sha256 after draft GET; remote MUST stay private draft=true (never promoted public!)", assetsStateFile.readText().contains("|502|"))
+            assertTrue("Expected external post-final-verify mutator to have fired", removeShaAfterFinalDraftVerifyMarker.isFile)
+            assertFalse("External writer removed .sha256 after draft verification; remote MUST stay private draft=true (never promoted public!)", assetsStateFile.readText().contains("|502|"))
             val ghCalls = env.ghLog.readText()
             assertTrue(
                 "Expected REST draft creation POST repos/test/stream/releases:\n$ghCalls",
@@ -7580,6 +7622,493 @@ class LocalCiScriptTest {
                 )
                 assertFalse("Bug B3 ($mode): MUST NOT misclassify reverted draft as PUBLIC_INCOMPLETE:\n${res.output}", res.output.contains("PUBLIC_INCOMPLETE"))
                 assertFalse("Bug B3 ($mode): MUST NOT emit retract command (-F draft=true) for ALREADY_DRAFT:\n${res.output}", res.output.contains("-F draft=true"))
+            }
+        }
+    }
+
+    @Test
+    fun `release default draft exit re-verifies live tag and joint GraphQL state after final draft GET in both python3 and jq modes`() {
+        // Exact Codex Round 19 Finding #4 P2-5 Repro in BOTH python3 AND jq-only PATH:
+        for (useJqOnly in listOf(false, true)) {
+            val mode = if (useJqOnly) "jq" else "py3"
+
+            // Subcase A (Exact Codex Round 19 repro): Remote tag in bare origin is DELETED AFTER
+            // `verify_draft_release_before_publish`'s pre-GET tag check and BEFORE the final draft
+            // `GET /releases/100` returns (while draft ID & both assets still match).
+            // Default draft mode MUST exit 1 (NOT 0!), print clear drift/deletion warning,
+            // NEVER print draft-verified success or publish instructions, and preserve draft untouched (ZERO DELETE)!
+            run {
+                val env = createIsolatedRepo()
+                val releaseStateFile = File(env.repoDir.parentFile, "r20_p2_5_a_${mode}_state.txt").apply { writeText("missing\n") }
+                val metaFile = File(env.repoDir.parentFile, "r20_p2_5_a_${mode}_meta.txt").apply { writeText("REL_100|100|true\n") }
+                val assetsStateFile = File(env.repoDir.parentFile, "r20_p2_5_a_${mode}_assets.txt")
+                val tagDeletedMarker = File(env.repoDir.parentFile, "r20_p2_5_a_${mode}_deleted.marker")
+
+                val deleteRemoteTagDuringDraftGetHook = File(env.binDir, "r20_p2_5_a_del_tag_${mode}.sh").apply {
+                    writeText(
+                        """
+                        #!/usr/bin/env bash
+                        set -euo pipefail
+                        if [[ ! -f "${tagDeletedMarker.absolutePath}" ]]; then
+                          git --git-dir="${env.bareOriginDir.absolutePath}" update-ref -d refs/tags/v1.0.0
+                          touch "${tagDeletedMarker.absolutePath}"
+                        fi
+                        """.trimIndent()
+                    )
+                    setExecutable(true)
+                }
+
+                val extraEnv = mutableMapOf(
+                    "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
+                    "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_ON_DRAFT_GET_SCRIPT" to deleteRemoteTagDuringDraftGetHook.absolutePath
+                )
+                if (useJqOnly) {
+                    extraEnv["PATH"] = createJqOnlyBinDir(env, "r20_p2_5_a").absolutePath
+                }
+
+                val res = runLocalCiRelease(
+                    env,
+                    ghReleaseState = "missing",
+                    "v1.0.0",
+                    "--skip-tests",
+                    "--allow-debug-sign",
+                    extraEnv = extraEnv
+                )
+
+                assertTrue("Expected remote tag delete hook to have fired ($mode)", tagDeletedMarker.isFile)
+                assertEquals("Remote tag MUST actually be gone on bare origin ($mode)", "", git(env.bareOriginDir, "ls-remote", "--tags", ".", "refs/tags/v1.0.0"))
+                assertNotEquals("CRITICAL P2-5 ($mode): Default draft mode MUST exit 1 when remote tag was deleted during final draft GET:\n${res.output}", 0, res.exitCode)
+                assertFalse("CRITICAL P2-5 ($mode): MUST NOT print draft-verified success:\n${res.output}", res.output.contains("已完成私有草稿 Release 核验") || res.output.contains("本机草稿发版完成") || res.output.contains("tagOuterOid="))
+                assertFalse("CRITICAL P2-5 ($mode): MUST NOT print publish instructions:\n${res.output}", res.output.contains("Publish release") || res.output.contains("-F draft=false") || res.output.contains("--publish --confirm-exclusive-writer"))
+                assertTrue("Expected clear draft final tag verification failure warning ($mode):\n${res.output}", res.output.contains("草稿终态标签复核") && res.output.contains("草稿终态"))
+                val ghCalls = env.ghLog.readText()
+                assertFalse("MUST NEVER send PATCH ($mode):\n$ghCalls", ghCalls.contains("api -X PATCH"))
+                assertFalse("MUST NEVER send DELETE ($mode):\n$ghCalls", ghCalls.contains("api -X DELETE"))
+                assertEquals("Remote draft Release MUST be preserved untouched ($mode)", "REL_100|100|true", metaFile.readText().trim())
+                assertEquals("Remote draft state MUST remain exists ($mode)", "exists", releaseStateFile.readText().trim())
+            }
+
+            // Subcase B: Joint GraphQL catches remote tag outer OID swap (annotated -> lightweight tag
+            // pointing to the SAME commit) right before GraphQL executes in default draft mode!
+            run {
+                val env = createIsolatedRepo()
+                val releaseStateFile = File(env.repoDir.parentFile, "r20_p2_5_b_${mode}_state.txt").apply { writeText("missing\n") }
+                val metaFile = File(env.repoDir.parentFile, "r20_p2_5_b_${mode}_meta.txt").apply { writeText("REL_100|100|true\n") }
+                val assetsStateFile = File(env.repoDir.parentFile, "r20_p2_5_b_${mode}_assets.txt")
+
+                val swapToLightweightOnGraphqlHook = File(env.binDir, "r20_p2_5_b_swap_tag_${mode}.sh").apply {
+                    writeText(
+                        """
+                        #!/usr/bin/env bash
+                        set -euo pipefail
+                        git --git-dir="${env.bareOriginDir.absolutePath}" update-ref refs/tags/v1.0.0 "${env.commitA}"
+                        """.trimIndent()
+                    )
+                    setExecutable(true)
+                }
+
+                val extraEnv = mutableMapOf(
+                    "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
+                    "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_ON_GRAPHQL_SCRIPT" to swapToLightweightOnGraphqlHook.absolutePath
+                )
+                if (useJqOnly) {
+                    extraEnv["PATH"] = createJqOnlyBinDir(env, "r20_p2_5_b").absolutePath
+                }
+
+                val res = runLocalCiRelease(
+                    env,
+                    ghReleaseState = "missing",
+                    "v1.0.0",
+                    "--skip-tests",
+                    "--allow-debug-sign",
+                    extraEnv = extraEnv
+                )
+
+                assertNotEquals("CRITICAL P2-5 ($mode): Joint draft GraphQL MUST reject tag outer OID drift:\n${res.output}", 0, res.exitCode)
+                assertTrue("Expected outer OID drift warning from joint draft GraphQL ($mode):\n${res.output}", res.output.contains("外层对象 OID 已漂移"))
+                assertFalse("MUST NOT print draft-verified success or publish instructions ($mode):\n${res.output}", res.output.contains("已完成私有草稿 Release 核验") || res.output.contains("Publish release"))
+                val ghCalls = env.ghLog.readText()
+                assertTrue("Expected joint draft GraphQL call with releaseNodeId=REL_100 ($mode):\n$ghCalls", ghCalls.contains("api graphql") && ghCalls.contains("releaseNodeId=REL_100"))
+                assertFalse("MUST NEVER send PATCH or DELETE ($mode):\n$ghCalls", ghCalls.contains("api -X PATCH") || ghCalls.contains("api -X DELETE"))
+                assertEquals("Remote draft MUST be preserved untouched ($mode)", "REL_100|100|true", metaFile.readText().trim())
+            }
+
+            // Subcase C: Joint GraphQL `node(id: REL_100)` catches asset removal occurring right AFTER
+            // `verify_draft_release_before_publish`'s REST GET!
+            run {
+                val env = createIsolatedRepo()
+                val releaseStateFile = File(env.repoDir.parentFile, "r20_p2_5_c_${mode}_state.txt").apply { writeText("missing\n") }
+                val metaFile = File(env.repoDir.parentFile, "r20_p2_5_c_${mode}_meta.txt").apply { writeText("REL_100|100|true\n") }
+                val assetsStateFile = File(env.repoDir.parentFile, "r20_p2_5_c_${mode}_assets.txt")
+
+                val dropShaAfterRestGetHook = File(env.binDir, "r20_p2_5_c_drop_sha_${mode}.sh").apply {
+                    writeText(
+                        """
+                        #!/usr/bin/env bash
+                        set -euo pipefail
+                        awk -F'|' '${'$'}2 != "502"' "${'$'}2" > "${'$'}2.tmp" || true
+                        mv "${'$'}2.tmp" "${'$'}2"
+                        """.trimIndent()
+                    )
+                    setExecutable(true)
+                }
+
+                val extraEnv = mutableMapOf(
+                    "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
+                    "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_AFTER_DRAFT_GET_SCRIPT" to dropShaAfterRestGetHook.absolutePath
+                )
+                if (useJqOnly) {
+                    extraEnv["PATH"] = createJqOnlyBinDir(env, "r20_p2_5_c").absolutePath
+                }
+
+                val res = runLocalCiRelease(
+                    env,
+                    ghReleaseState = "missing",
+                    "v1.0.0",
+                    "--skip-tests",
+                    "--allow-debug-sign",
+                    extraEnv = extraEnv
+                )
+
+                assertNotEquals("CRITICAL P2-5 ($mode): Joint draft GraphQL MUST reject missing .sha256 removed after REST GET:\n${res.output}", 0, res.exitCode)
+                assertTrue("Expected missing .sha256 asset warning from joint draft GraphQL ($mode):\n${res.output}", res.output.contains("PureStream-v1.0.0-universal-release.apk.sha256"))
+                assertFalse("MUST NOT print draft-verified success or publish instructions ($mode):\n${res.output}", res.output.contains("已完成私有草稿 Release 核验") || res.output.contains("Publish release"))
+                val ghCalls = env.ghLog.readText()
+                assertFalse("MUST NEVER send PATCH or DELETE ($mode):\n$ghCalls", ghCalls.contains("api -X PATCH") || ghCalls.contains("api -X DELETE"))
+                assertEquals("Remote draft MUST stay draft=true ($mode)", "REL_100|100|true", metaFile.readText().trim())
+            }
+
+            // Subcase D: Server hides draft Release from GraphQL `node(id:...)` (`data.node == null`):
+            // - D1: `ref` passes + fallback REST draft re-check + post-GraphQL tag check pass -> exits 0 cleanly!
+            // - D2: `data.node == null` AND remote tag is deleted on GraphQL -> `ref` check fails IMMEDIATELY (exits 1)!
+            for (deleteTagWhenNodeNull in listOf(false, true)) {
+                val env = createIsolatedRepo()
+                val tagSuffix = if (deleteTagWhenNodeNull) "del" else "ok"
+                val releaseStateFile = File(env.repoDir.parentFile, "r20_p2_5_d_${tagSuffix}_${mode}_state.txt").apply { writeText("missing\n") }
+                val metaFile = File(env.repoDir.parentFile, "r20_p2_5_d_${tagSuffix}_${mode}_meta.txt").apply { writeText("REL_100|100|true\n") }
+                val assetsStateFile = File(env.repoDir.parentFile, "r20_p2_5_d_${tagSuffix}_${mode}_assets.txt")
+
+                val extraEnv = mutableMapOf(
+                    "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
+                    "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_GRAPHQL_DRAFT_NODE_NULL" to "true"
+                )
+                if (deleteTagWhenNodeNull) {
+                    val delTagOnGqlHook = File(env.binDir, "r20_p2_5_d_del_${mode}.sh").apply {
+                        writeText(
+                            """
+                            #!/usr/bin/env bash
+                            set -euo pipefail
+                            git --git-dir="${env.bareOriginDir.absolutePath}" update-ref -d refs/tags/v1.0.0
+                            """.trimIndent()
+                        )
+                        setExecutable(true)
+                    }
+                    extraEnv["STUB_GH_ON_GRAPHQL_SCRIPT"] = delTagOnGqlHook.absolutePath
+                }
+                if (useJqOnly) {
+                    extraEnv["PATH"] = createJqOnlyBinDir(env, "r20_p2_5_d_${tagSuffix}").absolutePath
+                }
+
+                val res = runLocalCiRelease(
+                    env,
+                    ghReleaseState = "missing",
+                    "v1.0.0",
+                    "--skip-tests",
+                    "--allow-debug-sign",
+                    extraEnv = extraEnv
+                )
+
+                if (deleteTagWhenNodeNull) {
+                    assertNotEquals("CRITICAL P2-5 D2 ($mode): Even when GraphQL hides draft node, missing ref MUST fail immediately:\n${res.output}", 0, res.exitCode)
+                    assertFalse("MUST NOT print draft-verified success ($mode):\n${res.output}", res.output.contains("已完成私有草稿 Release 核验") || res.output.contains("Publish release"))
+                } else {
+                    assertEquals("P2-5 D1 ($mode): When GraphQL hides draft node while ref + REST + final tag pass, default draft MUST succeed:\n${res.output}", 0, res.exitCode)
+                    assertTrue("Expected verified draft summary ($mode):\n${res.output}", res.output.contains("已完成私有草稿 Release 核验") && res.output.contains("draft=true"))
+                }
+                assertFalse("MUST NEVER send PATCH or DELETE ($mode)", env.ghLog.readText().contains("api -X PATCH") || env.ghLog.readText().contains("api -X DELETE"))
+            }
+        }
+    }
+
+    @Test
+    fun `release live diagnostic never reports PUBLIC_INTACT when computed SHA-256 mismatch contradicts subsequent metadata digest in both python3 and jq modes`() {
+        // Exact Codex Round 19 Finding #4 P2-6 Repro in BOTH python3 AND jq-only PATH:
+        // Initial post-publish GET /releases/100 omits asset digests -> script downloads APK (501)
+        // by bound assetId and computes WRONG SHA-256 (`CONTENT_MISMATCH`) -> `recheck_live_metadata_after_content_mismatch`
+        // performs a second GET /releases/100 returning the SAME `tag_name=v1.0.0`, `id=100`, `node_id=REL_100`,
+        // `assetId=501` which NOW claims `digest: "sha256:<expected>"` (`PUBLIC_INTACT`).
+        // Script MUST NOT overwrite the computed SHA-256 mismatch with `PUBLIC_INTACT`!
+        // It MUST classify strictly as `[UNKNOWN]` with `contradictory_evidence`, preserve the mismatch warning,
+        // send ZERO PATCH {"draft":true} and ZERO DELETE, and exit 1!
+        for (useJqOnly in listOf(false, true)) {
+            val mode = if (useJqOnly) "jq" else "py3"
+
+            val env = createIsolatedRepo()
+            val releaseStateFile = File(env.repoDir.parentFile, "r20_p2_6_${mode}_state.txt").apply { writeText("missing\n") }
+            val metaFile = File(env.repoDir.parentFile, "r20_p2_6_${mode}_meta.txt").apply { writeText("REL_100|100|true\n") }
+            val assetsStateFile = File(env.repoDir.parentFile, "r20_p2_6_${mode}_assets.txt")
+            val overrideDir = tempFolder.newFolder("r20_p2_6_bytes_${mode}_${System.nanoTime()}")
+
+            val contradictDigestAfterCorruptDownloadHook = File(env.binDir, "r20_p2_6_contradict_${mode}.sh").apply {
+                writeText(
+                    """
+                    #!/usr/bin/env bash
+                    set -euo pipefail
+                    # args: <dl_id> <active_state_file>
+                    if [[ "${'$'}1" == "501" ]] && grep -q 'api -X PATCH' "${env.ghLog.absolutePath}" 2>/dev/null; then
+                      # 1. Serve corrupted non-empty bytes so computed SHA-256 triggers CONTENT_MISMATCH
+                      printf 'CORRUPTED_APK_BYTES_CONTRADICTORY_SERVER\n' > "${overrideDir.absolutePath}/501"
+                      # 2. Immediately flip server metadata to start advertising the matching sha256 digest on the next GET!
+                      printf 'false\n' > "${env.ghLog.absolutePath}.omit_asset_digest_override"
+                    fi
+                    """.trimIndent()
+                )
+                setExecutable(true)
+            }
+
+            val extraEnv = mutableMapOf(
+                "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
+                "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
+                "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                "STUB_GH_OMIT_ASSET_DIGEST" to "true",
+                "STUB_GH_PUBLISH_PATCH_DROP_AFTER_APPLY_CODE" to "503",
+                "STUB_GH_ASSET_BYTES_OVERRIDE_DIR" to overrideDir.absolutePath,
+                "STUB_GH_BEFORE_DOWNLOAD_SCRIPT" to contradictDigestAfterCorruptDownloadHook.absolutePath
+            )
+            if (useJqOnly) {
+                extraEnv["PATH"] = createJqOnlyBinDir(env, "r20_p2_6").absolutePath
+            }
+
+            val res = runLocalCiRelease(
+                env,
+                ghReleaseState = "missing",
+                "v1.0.0",
+                "--skip-tests",
+                "--allow-debug-sign",
+                "--publish",
+                "--confirm-exclusive-writer",
+                extraEnv = extraEnv
+            )
+
+            assertNotEquals("Expected non-zero exit ($mode) on contradictory computed SHA-256 vs metadata digest", 0, res.exitCode)
+            val ghCalls = env.ghLog.readText()
+            val postPatchGets = ghCalls.substringAfter("api -X PATCH", "")
+                .lineSequence()
+                .count { it.contains("repos/test/stream/releases/100") && !it.contains("/assets") }
+            assertTrue(
+                "Expected post-mismatch fresh GET /releases/100 re-check (got $postPatchGets) ($mode):\n$ghCalls",
+                postPatchGets >= 2
+            )
+            val patchPayloads = File("${env.ghLog.absolutePath}.patch_payloads.jsonl").readLines().filter { it.isNotBlank() }
+            assertEquals("ZERO unguarded PATCH {\"draft\":true} allowed ($mode)", listOf("{\"draft\":false}"), patchPayloads)
+            assertFalse("MUST NEVER send DELETE ($mode):\n$ghCalls", ghCalls.contains("api -X DELETE"))
+            assertTrue(
+                "CRITICAL P2-6 ($mode): Contradictory metadata claiming valid digest after computed CONTENT_MISMATCH MUST classify strictly as [UNKNOWN] with contradictory_evidence:\n${res.output}",
+                res.output.contains("[UNKNOWN]") &&
+                    res.output.contains("contradictory_evidence") &&
+                    res.output.contains("SHA-256") &&
+                    res.output.contains("gh api --hostname github.com repos/test/stream/releases/100")
+            )
+            assertFalse(
+                "CRITICAL P2-6 ($mode): MUST NEVER report PUBLIC_INTACT or '完整无误' after a computed SHA-256 CONTENT_MISMATCH:\n${res.output}",
+                res.output.contains("PUBLIC_INTACT") || res.output.contains("完整无误")
+            )
+            assertFalse("CRITICAL P2-6 ($mode): MUST NOT emit retract (-F draft=true) or DELETE on UNKNOWN contradiction:\n${res.output}", res.output.contains("-F draft=true") || res.output.contains("-X DELETE"))
+        }
+    }
+
+    @Test
+    fun `release early draft creation non-draft response performs read-only live inspection and never prints unverified DELETE command`() {
+        // Exact Codex Round 19 Finding #4 P2-7 Repro in BOTH python3 AND jq-only PATH:
+        for (useJqOnly in listOf(false, true)) {
+            val mode = if (useJqOnly) "jq" else "py3"
+
+            // Subcase A (Exact Codex Round 19 repro): POST /releases returns `draft=false` while live
+            // object for ID 100 is already published (`draft=false`) and bound to different tag `v2.0.0`!
+            run {
+                val env = createIsolatedRepo()
+                val metaFile = File(env.repoDir.parentFile, "r20_p2_7_a_${mode}_meta.txt").apply { writeText("REL_100|100|true\n") }
+                val rebindToPublishedV2Hook = File(env.binDir, "r20_p2_7_a_rebind_${mode}.sh").apply {
+                    writeText(
+                        """
+                        #!/usr/bin/env bash
+                        set -euo pipefail
+                        printf 'v2.0.0\n' > "${env.ghLog.absolutePath}.live_release_tag"
+                        printf 'REL_100|100|false\n' > "${metaFile.absolutePath}"
+                        """.trimIndent()
+                    )
+                    setExecutable(true)
+                }
+
+                val extraEnv = mutableMapOf(
+                    "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
+                    "STUB_GH_CREATE_RETURN_DRAFT" to "false",
+                    "STUB_GH_ON_CREATE_SCRIPT" to rebindToPublishedV2Hook.absolutePath
+                )
+                if (useJqOnly) {
+                    extraEnv["PATH"] = createJqOnlyBinDir(env, "r20_p2_7_a").absolutePath
+                }
+
+                val res = runLocalCiRelease(
+                    env,
+                    ghReleaseState = "missing",
+                    "v1.0.0",
+                    "--skip-tests",
+                    "--allow-debug-sign",
+                    extraEnv = extraEnv
+                )
+
+                assertNotEquals("Expected non-zero exit ($mode) when POST /releases returns draft=false", 0, res.exitCode)
+                val ghCalls = env.ghLog.readText()
+                assertTrue(
+                    "CRITICAL P2-7 A ($mode): MUST perform read-only live GET /releases/100 inspection:\n$ghCalls",
+                    ghCalls.contains("api --hostname github.com -H Accept: application/vnd.github+json repos/test/stream/releases/100")
+                )
+                assertFalse("Must NOT upload assets ($mode):\n$ghCalls", ghCalls.contains("/releases/100/assets?name="))
+                assertFalse("MUST NEVER send DELETE or PATCH ($mode):\n$ghCalls", ghCalls.contains("api -X DELETE") || ghCalls.contains("api -X PATCH"))
+                assertTrue(
+                    "CRITICAL P2-7 A ($mode): Output MUST classify drifted v2.0.0 as [UNKNOWN] with tag_drift and read-only inspect command:\n${res.output}",
+                    res.output.contains("[UNKNOWN]") &&
+                        res.output.contains("tag_drift") &&
+                        res.output.contains("liveTag=v2.0.0") &&
+                        res.output.contains("gh api --hostname github.com repos/test/stream/releases/100")
+                )
+                assertFalse(
+                    "CRITICAL P2-7 A ($mode): MUST NEVER print any -X DELETE command for published/drifted Release:\n${res.output}",
+                    res.output.contains("-X DELETE")
+                )
+            }
+
+            // Subcase B: POST /releases returns `draft=false`, while live object is `draft=true` BUT drifted to `v2.0.0`!
+            run {
+                val env = createIsolatedRepo()
+                val metaFile = File(env.repoDir.parentFile, "r20_p2_7_b_${mode}_meta.txt").apply { writeText("REL_100|100|true\n") }
+                val rebindToDraftV2Hook = File(env.binDir, "r20_p2_7_b_rebind_${mode}.sh").apply {
+                    writeText(
+                        """
+                        #!/usr/bin/env bash
+                        set -euo pipefail
+                        printf 'v2.0.0\n' > "${env.ghLog.absolutePath}.live_release_tag"
+                        printf 'REL_100|100|true\n' > "${metaFile.absolutePath}"
+                        """.trimIndent()
+                    )
+                    setExecutable(true)
+                }
+
+                val extraEnv = mutableMapOf(
+                    "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
+                    "STUB_GH_CREATE_RETURN_DRAFT" to "false",
+                    "STUB_GH_ON_CREATE_SCRIPT" to rebindToDraftV2Hook.absolutePath
+                )
+                if (useJqOnly) {
+                    extraEnv["PATH"] = createJqOnlyBinDir(env, "r20_p2_7_b").absolutePath
+                }
+
+                val res = runLocalCiRelease(
+                    env,
+                    ghReleaseState = "missing",
+                    "v1.0.0",
+                    "--skip-tests",
+                    "--allow-debug-sign",
+                    extraEnv = extraEnv
+                )
+
+                assertNotEquals("Expected non-zero exit ($mode)", 0, res.exitCode)
+                assertTrue("Expected live GET /releases/100 ($mode)", env.ghLog.readText().contains("repos/test/stream/releases/100"))
+                assertTrue(
+                    "CRITICAL P2-7 B ($mode): Drifted draft v2.0.0 MUST output [UNKNOWN] + tag_drift + read-only inspect command:\n${res.output}",
+                    res.output.contains("[UNKNOWN]") &&
+                        res.output.contains("tag_drift") &&
+                        res.output.contains("liveTag=v2.0.0") &&
+                        res.output.contains("gh api --hostname github.com repos/test/stream/releases/100")
+                )
+                assertFalse("CRITICAL P2-7 B ($mode): MUST NEVER print -X DELETE for drifted draft:\n${res.output}", res.output.contains("-X DELETE"))
+            }
+
+            // Subcase C: POST /releases returns `draft=false`, and live GET /releases/100 fails with HTTP 503!
+            run {
+                val env = createIsolatedRepo()
+                val extraEnv = mutableMapOf(
+                    "STUB_GH_CREATE_RETURN_DRAFT" to "false",
+                    "STUB_GH_FAIL_DRAFT_GET_CODE" to "503"
+                )
+                if (useJqOnly) {
+                    extraEnv["PATH"] = createJqOnlyBinDir(env, "r20_p2_7_c").absolutePath
+                }
+
+                val res = runLocalCiRelease(
+                    env,
+                    ghReleaseState = "missing",
+                    "v1.0.0",
+                    "--skip-tests",
+                    "--allow-debug-sign",
+                    extraEnv = extraEnv
+                )
+
+                assertNotEquals("Expected non-zero exit ($mode)", 0, res.exitCode)
+                assertTrue("Expected live GET /releases/100 attempt ($mode)", env.ghLog.readText().contains("repos/test/stream/releases/100"))
+                assertTrue(
+                    "CRITICAL P2-7 C ($mode): Failed live GET 503 MUST output [UNKNOWN] + read-only inspect command:\n${res.output}",
+                    res.output.contains("[UNKNOWN]") &&
+                        res.output.contains("503") &&
+                        res.output.contains("gh api --hostname github.com repos/test/stream/releases/100")
+                )
+                assertFalse("CRITICAL P2-7 C ($mode): MUST NEVER print -X DELETE when live GET failed:\n${res.output}", res.output.contains("-X DELETE"))
+            }
+
+            // Subcase D (Control): POST /releases returns `draft=false`, while live GET /releases/100
+            // POSITIVELY confirms exact databaseId=100, node_id=REL_100, tag_name=v1.0.0, AND draft=true ->
+            // exits 1, executes ZERO DELETE, and manual cleanup suggestion IS allowed!
+            run {
+                val env = createIsolatedRepo()
+                val metaFile = File(env.repoDir.parentFile, "r20_p2_7_d_${mode}_meta.txt").apply { writeText("REL_100|100|true\n") }
+                val restoreDraftLiveStateHook = File(env.binDir, "r20_p2_7_d_draft_${mode}.sh").apply {
+                    writeText(
+                        """
+                        #!/usr/bin/env bash
+                        set -euo pipefail
+                        printf 'REL_100|100|true\n' > "${metaFile.absolutePath}"
+                        """.trimIndent()
+                    )
+                    setExecutable(true)
+                }
+
+                val extraEnv = mutableMapOf(
+                    "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
+                    "STUB_GH_CREATE_RETURN_DRAFT" to "false",
+                    "STUB_GH_ON_CREATE_SCRIPT" to restoreDraftLiveStateHook.absolutePath
+                )
+                if (useJqOnly) {
+                    extraEnv["PATH"] = createJqOnlyBinDir(env, "r20_p2_7_d").absolutePath
+                }
+
+                val res = runLocalCiRelease(
+                    env,
+                    ghReleaseState = "missing",
+                    "v1.0.0",
+                    "--skip-tests",
+                    "--allow-debug-sign",
+                    extraEnv = extraEnv
+                )
+
+                assertNotEquals("Expected non-zero exit ($mode)", 0, res.exitCode)
+                val ghCalls = env.ghLog.readText()
+                assertTrue("Expected live GET /releases/100 ($mode)", ghCalls.contains("repos/test/stream/releases/100"))
+                assertFalse("MUST NEVER execute automatic DELETE ($mode)", ghCalls.contains("api -X DELETE"))
+                assertTrue(
+                    "Control P2-7 D ($mode): When live GET positively verifies draft=true + exact identity + tag v1.0.0, manual cleanup DELETE suggestion IS allowed:\n${res.output}",
+                    res.output.contains("draft=true") &&
+                        res.output.contains("tagName=v1.0.0") &&
+                        res.output.contains("gh api -X DELETE --hostname github.com repos/test/stream/releases/100")
+                )
             }
         }
     }
