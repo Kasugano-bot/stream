@@ -655,7 +655,22 @@ class GithubReleaseUpdater internal constructor(
         val targetSdkVersion: Int? = null,
         val targetSdkCodename: String? = null,
         val maxSdkVersion: Int? = null
-    )
+    ) {
+        /**
+         * Effective `targetSdkVersion` matching AOSP `ApkLiteParseUtils`:
+         * - Preview codename `targetSdkVersion` (or omitted `targetSdkVersion` paired with a
+         *   preview codename `minSdkVersion`) corresponds to `CUR_DEVELOPMENT` (`10000`) and is
+         *   validated via [matchAospPreviewCodename].
+         * - Otherwise uses the positive numeric `targetSdkVersion`, falling back to `minSdkVersion`
+         *   when omitted or `0` (and `1` when `<uses-sdk>` is absent).
+         */
+        val effectiveTargetSdkVersion: Int
+            get() = when {
+                targetSdkCodename != null -> CUR_DEVELOPMENT_SDK_INT
+                targetSdkVersion == null && minSdkCodename != null -> CUR_DEVELOPMENT_SDK_INT
+                else -> targetSdkVersion?.takeIf { it > 0 } ?: minSdkVersion
+            }
+    }
 
     companion object {
         const val DEFAULT_GITHUB_API_BASE_URL = "https://api.github.com"
@@ -676,6 +691,8 @@ class GithubReleaseUpdater internal constructor(
 
         // Matches app/build.gradle.kts minSdk = 28; used only when Build.VERSION.SDK_INT == 0 (plain JVM tests)
         private const val APP_MIN_SDK_FALLBACK = 28
+        // Matches AOSP Build.VERSION_CODES.CUR_DEVELOPMENT
+        private const val CUR_DEVELOPMENT_SDK_INT = 10_000
 
         // Android Binary XML (AXML) constants from AOSP ResourceTypes.h / android.R.attr
         private const val RES_STRING_POOL_TYPE = 0x0001
@@ -841,6 +858,20 @@ class GithubReleaseUpdater internal constructor(
         internal fun deviceApiLevel(): Int {
             val sdkInt = runCatching { Build.VERSION.SDK_INT }.getOrDefault(0)
             return if (sdkInt > 0) sdkInt else APP_MIN_SDK_FALLBACK
+        }
+
+        /**
+         * Minimum numeric `targetSdkVersion` accepted for normal APK installation on [deviceSdkInt]
+         * (matching AOSP `PackageInstallerService` / `InstallPackageHelper`
+         * `INSTALL_FAILED_DEPRECATED_SDK_VERSION` enforcement):
+         * - Android 15 (API 35) and Android 16+ block `targetSdkVersion < 24`.
+         * - Android 14 (API 34) blocks `targetSdkVersion < 23`.
+         * - Android 13 (API 33) and earlier impose no minimum numeric `targetSdkVersion` install floor.
+         */
+        internal fun minimumInstallableTargetSdk(deviceSdkInt: Int): Int = when {
+            deviceSdkInt >= 35 -> 24
+            deviceSdkInt == 34 -> 23
+            else -> 1
         }
 
         internal fun deviceSdkCodename(): String {
@@ -1497,7 +1528,8 @@ class GithubReleaseUpdater internal constructor(
                                         when {
                                             valueType == AXML_TYPE_INT_DEC || valueType == AXML_TYPE_INT_HEX -> {
                                                 if (valueData > 0) {
-                                                    targetSdkVersion = valueData
+                                                    targetSdkVersion = targetSdkVersion?.let { minOf(it, valueData) }
+                                                        ?: valueData
                                                 }
                                             }
 
@@ -1520,7 +1552,8 @@ class GithubReleaseUpdater internal constructor(
                                                             error = "下载文件校验失败：AndroidManifest.xml 的 targetSdkVersion 属性无效（$rawStr），无法安装"
                                                         )
                                                     if (parsedTarget > 0) {
-                                                        targetSdkVersion = parsedTarget
+                                                        targetSdkVersion = targetSdkVersion?.let { minOf(it, parsedTarget) }
+                                                            ?: parsedTarget
                                                     }
                                                 } else {
                                                     val normalized = normalizeAospPreviewCodename(rawStr)
@@ -1745,12 +1778,21 @@ class GithubReleaseUpdater internal constructor(
                         return "下载文件校验失败：安装包最低系统版本要求（API ${manifestInspection.minSdkVersion}）高于当前设备系统版本（API $deviceSdkInt），无法安装"
                     }
 
-                    // Match AOSP ApkLiteParseUtils + FrameworkParsingPackageUtils#computeTargetSdkVersion:
-                    // numeric targetSdkVersion is always permitted on normal APKs regardless of deviceSdkInt,
-                    // while preview codename targetSdkVersion must match an active preview codename.
+                    // Match AOSP ApkLiteParseUtils + FrameworkParsingPackageUtils#computeTargetSdkVersion
+                    // + Android 14+ / 15+ minimum installable targetSdkVersion enforcement:
+                    // - Preview codename targetSdkVersion must match an active preview codename.
+                    // - Numeric targetSdkVersion (falling back to minSdkVersion when omitted or 0)
+                    //   must meet the Android 14 (>= 23) / Android 15+ (>= 24) install floor,
+                    //   otherwise Android rejects installation with INSTALL_FAILED_DEPRECATED_SDK_VERSION.
                     if (manifestInspection.targetSdkCodename != null) {
                         if (!matchAospPreviewCodename(effectiveActiveCodenames, manifestInspection.targetSdkCodename)) {
                             return "下载文件校验失败：安装包 targetSdkVersion 要求预览版系统代号（${manifestInspection.targetSdkCodename}），与当前设备系统（$activeSummary）不兼容，无法安装"
+                        }
+                    } else if (manifestInspection.targetSdkVersion != null || manifestInspection.minSdkCodename == null) {
+                        val minTargetFloor = minimumInstallableTargetSdk(deviceSdkInt)
+                        val effectiveTarget = manifestInspection.effectiveTargetSdkVersion
+                        if (minTargetFloor > 1 && effectiveTarget < minTargetFloor) {
+                            return "下载文件校验失败：安装包目标系统版本（targetSdkVersion=$effectiveTarget）低于当前设备（API $deviceSdkInt）最低安装要求（API $minTargetFloor），无法安装"
                         }
                     }
                     // Note: Match AOSP ParsingPackageUtils#parseUsesSdk — android:maxSdkVersion is only
