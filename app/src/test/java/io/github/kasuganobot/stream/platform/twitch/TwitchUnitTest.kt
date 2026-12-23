@@ -8456,6 +8456,570 @@ class TwitchUnitTest {
             }
         }
 
+    @Test
+    fun emptyTargetPageWithMissingInvalidOrErroredPageInfo_returnsRetryableErrorUnlessAuthoritativeCacheExists_forPopularAndCategory() =
+        runBlocking {
+            val category = LiveCategory(
+                platform = Platform.TWITCH,
+                id = "valorant",
+                parentId = "twitch_top",
+                name = "VALORANT"
+            )
+
+            fun edgeJson(login: String, cursor: String): String = """
+                {
+                  "cursor": "$cursor",
+                  "node": {
+                    "id": "id_$login",
+                    "title": "Stream $login",
+                    "type": "live",
+                    "viewersCount": 4200,
+                    "previewImageURL": "https://static-cdn.jtvnw.net/$login.jpg",
+                    "broadcaster": { "id": "b_$login", "login": "$login", "displayName": "$login", "profileImageURL": "" },
+                    "game": { "id": "516575", "slug": "valorant", "name": "VALORANT", "displayName": "VALORANT" }
+                  }
+                }
+            """.trimIndent()
+
+            fun rawPageJson(
+                isCategory: Boolean,
+                edgesBody: String,
+                pageInfoJson: String?,
+                errorsJson: String? = null
+            ): String {
+                val pageInfoPart = if (pageInfoJson != null) """"pageInfo":$pageInfoJson,""" else ""
+                val errorsPart = if (errorsJson != null) ""","errors":$errorsJson""" else ""
+                val streamsObj = """{${pageInfoPart}"edges":[$edgesBody]}"""
+                return if (isCategory) {
+                    """{"data":{"game":{"id":"516575","slug":"valorant","displayName":"VALORANT","streams":$streamsObj}}$errorsPart}"""
+                } else {
+                    """{"data":{"streams":$streamsObj}$errorsPart}"""
+                }
+            }
+
+            fun untrustedPageInfoResponse(
+                isCategory: Boolean,
+                mode: String,
+                edgesBody: String = ""
+            ): String {
+                val pageInfoHasNextPath = if (isCategory) {
+                    """["game","streams","pageInfo","hasNextPage"]"""
+                } else {
+                    """["streams","pageInfo","hasNextPage"]"""
+                }
+                val pageInfoParentPath = if (isCategory) {
+                    """["game","streams","pageInfo"]"""
+                } else {
+                    """["streams","pageInfo"]"""
+                }
+                return when (mode) {
+                    "missing_page_info" -> rawPageJson(
+                        isCategory = isCategory,
+                        edgesBody = edgesBody,
+                        pageInfoJson = null
+                    )
+                    "null_has_next_page" -> rawPageJson(
+                        isCategory = isCategory,
+                        edgesBody = edgesBody,
+                        pageInfoJson = """{"hasNextPage":null}"""
+                    )
+                    "string_false_has_next_page" -> rawPageJson(
+                        isCategory = isCategory,
+                        edgesBody = edgesBody,
+                        pageInfoJson = """{"hasNextPage":"false"}"""
+                    )
+                    "errored_page_info_has_next_page" -> rawPageJson(
+                        isCategory = isCategory,
+                        edgesBody = edgesBody,
+                        pageInfoJson = """{"hasNextPage":false}""",
+                        errorsJson = """[{"message":"pageInfo unavailable","path":$pageInfoHasNextPath}]"""
+                    )
+                    "errored_page_info_parent" -> rawPageJson(
+                        isCategory = isCategory,
+                        edgesBody = edgesBody,
+                        pageInfoJson = """{"hasNextPage":null}""",
+                        errorsJson = """[{"message":"pageInfo unavailable","path":$pageInfoParentPath}]"""
+                    )
+                    else -> error("Unknown untrusted pageInfo mode: $mode")
+                }
+            }
+
+            val untrustedModes = listOf(
+                "missing_page_info",
+                "null_has_next_page",
+                "string_false_has_next_page",
+                "errored_page_info_has_next_page",
+                "errored_page_info_parent"
+            )
+
+            // 1) Exact Codex Round 20 #17 P2-8 End-to-End Repro (Popular AND Category + actual PagedRoomFeedReducer):
+            //    Page 1 obtains cursor A (hasNextPage=true).
+            //    Cold Page 2 returns edges=[] with missing pageInfo / hasNextPage:null / "false" / pageInfo GraphQL error ->
+            //    MUST return retryable IOException (NOT Success([], hasMore=false)), preserve cursor A and
+            //    supportsPopularPage(2/3), keep PagedRoomFeedReducer at currentPage=1, hasMore=true, appendError != null ->
+            //    retry loads Page 2 (cursor B) -> Page 3 loads cleanly!
+            for (isCategory in listOf(false, true)) {
+                for (mode in untrustedModes) {
+                    val p2Calls = AtomicInteger(0)
+                    val observedCursors = CopyOnWriteArrayList<String>()
+                    val client = OkHttpClient.Builder()
+                        .addInterceptor(Interceptor { chain ->
+                            val req = chain.request()
+                            val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                            val afterElem = vars["after"]
+                            val afterCursor =
+                                if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                            observedCursors.add(afterCursor ?: "NULL")
+                            when (afterCursor) {
+                                null -> jsonResponse(
+                                    req,
+                                    rawPageJson(isCategory, edgeJson("p1_room", "A"), """{"hasNextPage":true}""")
+                                )
+                                "A" -> {
+                                    val callNo = p2Calls.incrementAndGet()
+                                    if (callNo <= 2) {
+                                        // First two calls (get*RoomPage(2) and get*Rooms(2)) return empty page with untrusted pageInfo
+                                        jsonResponse(req, untrustedPageInfoResponse(isCategory, mode, edgesBody = ""))
+                                    } else {
+                                        jsonResponse(
+                                            req,
+                                            rawPageJson(isCategory, edgeJson("p2_room", "B"), """{"hasNextPage":true}""")
+                                        )
+                                    }
+                                }
+                                "B" -> jsonResponse(
+                                    req,
+                                    rawPageJson(isCategory, edgeJson("p3_room", "C"), """{"hasNextPage":false}""")
+                                )
+                                else -> error("Unexpected cursor in Round 20 P2-8 e2e ($isCategory/$mode): $afterCursor")
+                            }
+                        })
+                        .build()
+
+                    val extractor = TwitchExtractor(httpClient = client)
+                    suspend fun fetchPage(page: Int) =
+                        if (isCategory) extractor.getCategoryRoomPage(category, page)
+                        else extractor.getPopularRoomPage(page)
+
+                    suspend fun fetchRooms(page: Int) =
+                        if (isCategory) extractor.getCategoryRooms(category, page)
+                        else extractor.getPopularRooms(page)
+
+                    // Step 1: Page 1 refresh
+                    val r1 = PagedRoomFeedReducer.startRefresh(PagedRoomFeedState())!!
+                    val p1Res = fetchPage(1)
+                    assertEquals(listOf("p1_room"), p1Res.getOrThrow().rooms.map { it.roomId })
+                    assertEquals(true, p1Res.getOrThrow().hasMore)
+                    var feedState = PagedRoomFeedReducer.completeRefreshPage(r1.state, r1.token, p1Res)
+                    assertEquals(1, feedState.currentPage)
+                    assertTrue(feedState.hasMore)
+                    assertEquals(listOf("p1_room"), feedState.rooms.map { it.roomId })
+
+                    // Step 2: Cold Page 2 returns empty edges + untrusted pageInfo -> retryable IOException
+                    val a2Fail = PagedRoomFeedReducer.startAppend(feedState, page = feedState.nextAppendPage)!!
+                    assertEquals(2, a2Fail.page)
+                    val p2FailRes = fetchPage(2)
+                    assertTrue(
+                        "Cold empty Page 2 ($mode, isCategory=$isCategory) must return retryable IOException",
+                        p2FailRes.exceptionOrNull() is IOException
+                    )
+                    val p2LegacyFailRes = fetchRooms(2)
+                    assertTrue(
+                        "Legacy get*Rooms(2) ($mode, isCategory=$isCategory) must also return retryable IOException",
+                        p2LegacyFailRes.exceptionOrNull() is IOException
+                    )
+                    if (!isCategory) {
+                        assertTrue("supportsPopularPage(2) must stay true ($mode)", extractor.supportsPopularPage(2))
+                        assertTrue("supportsPopularPage(3) must stay true ($mode)", extractor.supportsPopularPage(3))
+                    }
+
+                    feedState = PagedRoomFeedReducer.completeAppendPage(
+                        a2Fail.state,
+                        a2Fail.generation,
+                        a2Fail.token,
+                        a2Fail.page,
+                        p2FailRes
+                    )
+                    assertEquals("Failed append must preserve currentPage=1 ($mode)", 1, feedState.currentPage)
+                    assertTrue("Failed append must preserve hasMore=true ($mode)", feedState.hasMore)
+                    assertFalse(feedState.isLoadingMore)
+                    assertNotNull("Failed append must set appendError for retry ($mode)", feedState.appendError)
+                    assertFalse("Auto-load pauses while appendError is shown ($mode)", feedState.canAutoLoadMore)
+                    assertEquals(listOf("p1_room"), feedState.rooms.map { it.roomId })
+
+                    // Step 3: Retry Page 2 succeeds via preserved cursor A -> commits cursor B
+                    val a2Retry = PagedRoomFeedReducer.startAppend(feedState, page = feedState.nextAppendPage)!!
+                    assertEquals(2, a2Retry.page)
+                    val p2OkRes = fetchPage(2)
+                    assertEquals(listOf("p2_room"), p2OkRes.getOrThrow().rooms.map { it.roomId })
+                    assertEquals(true, p2OkRes.getOrThrow().hasMore)
+                    feedState = PagedRoomFeedReducer.completeAppendPage(
+                        a2Retry.state,
+                        a2Retry.generation,
+                        a2Retry.token,
+                        a2Retry.page,
+                        p2OkRes
+                    )
+                    assertEquals(2, feedState.currentPage)
+                    assertTrue(feedState.hasMore)
+                    assertNull(feedState.appendError)
+                    assertEquals(listOf("p1_room", "p2_room"), feedState.rooms.map { it.roomId })
+
+                    // Step 4: Page 3 loads cleanly via cursor B
+                    val a3 = PagedRoomFeedReducer.startAppend(feedState, page = feedState.nextAppendPage)!!
+                    assertEquals(3, a3.page)
+                    val p3Res = fetchPage(3)
+                    assertEquals(listOf("p3_room"), p3Res.getOrThrow().rooms.map { it.roomId })
+                    assertEquals(false, p3Res.getOrThrow().hasMore)
+                    feedState = PagedRoomFeedReducer.completeAppendPage(
+                        a3.state,
+                        a3.generation,
+                        a3.token,
+                        a3.page,
+                        p3Res
+                    )
+                    assertEquals(3, feedState.currentPage)
+                    assertFalse(feedState.hasMore)
+                    assertEquals(listOf("p1_room", "p2_room", "p3_room"), feedState.rooms.map { it.roomId })
+                    assertEquals(listOf("NULL", "A", "A", "A", "B"), observedCursors.toList())
+                }
+            }
+
+            // 2) ColdWalk finalResult (direct cold Page 2 on fresh extractor) with empty + untrusted pageInfo:
+            //    fails retryably with IOException without poisoning cursor A, and retry hits A directly!
+            for (isCategory in listOf(false, true)) {
+                for (mode in listOf("missing_page_info", "errored_page_info_has_next_page")) {
+                    val p2Calls = AtomicInteger(0)
+                    val observedCursors = CopyOnWriteArrayList<String>()
+                    val client = OkHttpClient.Builder()
+                        .addInterceptor(Interceptor { chain ->
+                            val req = chain.request()
+                            val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                            val afterElem = vars["after"]
+                            val afterCursor =
+                                if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                            observedCursors.add(afterCursor ?: "NULL")
+                            when (afterCursor) {
+                                null -> jsonResponse(
+                                    req,
+                                    rawPageJson(isCategory, edgeJson("cw_p1", "A"), """{"hasNextPage":true}""")
+                                )
+                                "A" -> if (p2Calls.incrementAndGet() == 1) {
+                                    jsonResponse(req, untrustedPageInfoResponse(isCategory, mode, edgesBody = ""))
+                                } else {
+                                    jsonResponse(
+                                        req,
+                                        rawPageJson(isCategory, edgeJson("cw_p2", "B"), """{"hasNextPage":false}""")
+                                    )
+                                }
+                                else -> error("Unexpected cursor in ColdWalk untrusted pageInfo test: $afterCursor")
+                            }
+                        })
+                        .build()
+
+                    val extractor = TwitchExtractor(httpClient = client)
+                    val firstTry = if (isCategory) extractor.getCategoryRoomPage(category, 2) else extractor.getPopularRoomPage(2)
+                    assertTrue(
+                        "ColdWalk target Page 2 ($mode, isCategory=$isCategory) must fail retryably with IOException",
+                        firstTry.exceptionOrNull() is IOException
+                    )
+                    if (!isCategory) {
+                        assertTrue("ColdWalk target failure must preserve supportsPopularPage(2)", extractor.supportsPopularPage(2))
+                        assertTrue("ColdWalk target failure must preserve supportsPopularPage(3)", extractor.supportsPopularPage(3))
+                    }
+                    val retry = (if (isCategory) extractor.getCategoryRoomPage(category, 2) else extractor.getPopularRoomPage(2)).getOrThrow()
+                    assertEquals(listOf("cw_p2"), retry.rooms.map { it.roomId })
+                    assertEquals(false, retry.hasMore)
+                    assertEquals(
+                        "Retry after ColdWalk Page 2 failure must reuse committed cursor A directly",
+                        listOf("NULL", "A", "A"),
+                        observedCursors.toList()
+                    )
+                }
+            }
+
+            // 3) Cold Page 1 (FirstPage) empty with missing/errored pageInfo (Popular AND Category + PagedRoomFeedReducer):
+            //    returns retryable IOException -> reducer sets refreshError instead of false empty terminal state -> retry recovers!
+            for (isCategory in listOf(false, true)) {
+                for (mode in listOf("missing_page_info", "null_has_next_page", "string_false_has_next_page", "errored_page_info_has_next_page")) {
+                    val p1Calls = AtomicInteger(0)
+                    val client = OkHttpClient.Builder()
+                        .addInterceptor(Interceptor { chain ->
+                            val req = chain.request()
+                            val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                            val afterElem = vars["after"]
+                            val afterCursor =
+                                if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                            when (afterCursor) {
+                                null -> if (p1Calls.incrementAndGet() == 1) {
+                                    jsonResponse(req, untrustedPageInfoResponse(isCategory, mode, edgesBody = ""))
+                                } else {
+                                    jsonResponse(
+                                        req,
+                                        rawPageJson(isCategory, edgeJson("p1_recovered", "A"), """{"hasNextPage":true}""")
+                                    )
+                                }
+                                "A" -> jsonResponse(
+                                    req,
+                                    rawPageJson(isCategory, edgeJson("p2_after_p1_recovery", "B"), """{"hasNextPage":false}""")
+                                )
+                                else -> error("Unexpected cursor in FirstPage untrusted pageInfo test: $afterCursor")
+                            }
+                        })
+                        .build()
+
+                    val extractor = TwitchExtractor(httpClient = client)
+                    val r1 = PagedRoomFeedReducer.startRefresh(PagedRoomFeedState())!!
+                    val p1Fail = if (isCategory) extractor.getCategoryRoomPage(category, 1) else extractor.getPopularRoomPage(1)
+                    assertTrue(
+                        "Cold empty Page 1 ($mode, isCategory=$isCategory) must fail retryably with IOException",
+                        p1Fail.exceptionOrNull() is IOException
+                    )
+                    if (!isCategory) {
+                        assertTrue("Cold Page 1 failure must NOT poison supportsPopularPage(2) ($mode)", extractor.supportsPopularPage(2))
+                    }
+                    var feedState = PagedRoomFeedReducer.completeRefreshPage(r1.state, r1.token, p1Fail)
+                    assertEquals(0, feedState.currentPage)
+                    assertTrue("Failed initial refresh must keep hasMore=true ($mode)", feedState.hasMore)
+                    assertNotNull("Failed initial refresh must set refreshError ($mode)", feedState.refreshError)
+
+                    val r2 = PagedRoomFeedReducer.startRefresh(feedState)!!
+                    val p1Ok = if (isCategory) extractor.getCategoryRoomPage(category, 1) else extractor.getPopularRoomPage(1)
+                    assertEquals(listOf("p1_recovered"), p1Ok.getOrThrow().rooms.map { it.roomId })
+                    assertEquals(true, p1Ok.getOrThrow().hasMore)
+                    feedState = PagedRoomFeedReducer.completeRefreshPage(r2.state, r2.token, p1Ok)
+                    assertEquals(1, feedState.currentPage)
+                    assertTrue(feedState.hasMore)
+                    assertNull(feedState.refreshError)
+                    assertEquals(listOf("p1_recovered"), feedState.rooms.map { it.roomId })
+
+                    val p2Ok = (if (isCategory) extractor.getCategoryRoomPage(category, 2) else extractor.getPopularRoomPage(2)).getOrThrow()
+                    assertEquals(listOf("p2_after_p1_recovery"), p2Ok.rooms.map { it.roomId })
+                    assertEquals(false, p2Ok.hasMore)
+                }
+            }
+
+            // 4) Controls (Popular AND Category):
+            for (isCategory in listOf(false, true)) {
+                // Control 4a: Authoritative cached cursor B already exists + Page 2 returns empty + untrusted pageInfo ->
+                //             STILL returns Success(RoomPageResult([], hasMore = true)) and Page 3 loads via B!
+                run {
+                    var p2UntrustedMode: String? = null
+                    val client = OkHttpClient.Builder()
+                        .addInterceptor(Interceptor { chain ->
+                            val req = chain.request()
+                            val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                            val afterElem = vars["after"]
+                            val afterCursor =
+                                if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                            when (afterCursor) {
+                                null -> jsonResponse(
+                                    req,
+                                    rawPageJson(isCategory, edgeJson("p1_room", "A"), """{"hasNextPage":true}""")
+                                )
+                                "A" -> {
+                                    val badMode = p2UntrustedMode
+                                    if (badMode == null) {
+                                        jsonResponse(
+                                            req,
+                                            rawPageJson(isCategory, edgeJson("p2_room", "B"), """{"hasNextPage":true}""")
+                                        )
+                                    } else {
+                                        jsonResponse(req, untrustedPageInfoResponse(isCategory, badMode, edgesBody = ""))
+                                    }
+                                }
+                                "B" -> jsonResponse(
+                                    req,
+                                    rawPageJson(isCategory, edgeJson("p3_room", "C"), """{"hasNextPage":false}""")
+                                )
+                                else -> error("Unexpected cursor in Control 4a: $afterCursor")
+                            }
+                        })
+                        .build()
+                    val extractor = TwitchExtractor(httpClient = client)
+                    assertEquals(true, (if (isCategory) extractor.getCategoryRoomPage(category, 1) else extractor.getPopularRoomPage(1)).getOrThrow().hasMore)
+                    assertEquals(true, (if (isCategory) extractor.getCategoryRoomPage(category, 2) else extractor.getPopularRoomPage(2)).getOrThrow().hasMore)
+
+                    for (mode in untrustedModes) {
+                        p2UntrustedMode = mode
+                        val reFetchedP2 = (if (isCategory) extractor.getCategoryRoomPage(category, 2) else extractor.getPopularRoomPage(2)).getOrThrow()
+                        assertTrue("Cached cursor B reuse must return empty rooms ($mode)", reFetchedP2.rooms.isEmpty())
+                        assertEquals(
+                            "Cached cursor B reuse must return authoritative hasMore=true without throwing ($mode, isCategory=$isCategory)",
+                            true,
+                            reFetchedP2.hasMore
+                        )
+                    }
+                    val p3 = (if (isCategory) extractor.getCategoryRoomPage(category, 3) else extractor.getPopularRoomPage(3)).getOrThrow()
+                    assertEquals(listOf("p3_room"), p3.rooms.map { it.roomId })
+                    assertEquals(false, p3.hasMore)
+                }
+
+                // Control 4b: Authoritative cached END_SENTINEL already exists + Page 2 returns empty + untrusted pageInfo ->
+                //             STILL returns Success(RoomPageResult([], hasMore = false)) without throwing!
+                run {
+                    var p2UntrustedMode: String? = null
+                    val client = OkHttpClient.Builder()
+                        .addInterceptor(Interceptor { chain ->
+                            val req = chain.request()
+                            val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                            val afterElem = vars["after"]
+                            val afterCursor =
+                                if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                            when (afterCursor) {
+                                null -> jsonResponse(
+                                    req,
+                                    rawPageJson(isCategory, edgeJson("p1_room", "A"), """{"hasNextPage":true}""")
+                                )
+                                "A" -> {
+                                    val badMode = p2UntrustedMode
+                                    if (badMode == null) {
+                                        jsonResponse(
+                                            req,
+                                            rawPageJson(isCategory, edgeJson("p2_end", "B_END"), """{"hasNextPage":false}""")
+                                        )
+                                    } else {
+                                        jsonResponse(req, untrustedPageInfoResponse(isCategory, badMode, edgesBody = ""))
+                                    }
+                                }
+                                else -> error("Unexpected cursor in Control 4b: $afterCursor")
+                            }
+                        })
+                        .build()
+                    val extractor = TwitchExtractor(httpClient = client)
+                    assertEquals(true, (if (isCategory) extractor.getCategoryRoomPage(category, 1) else extractor.getPopularRoomPage(1)).getOrThrow().hasMore)
+                    assertEquals(false, (if (isCategory) extractor.getCategoryRoomPage(category, 2) else extractor.getPopularRoomPage(2)).getOrThrow().hasMore)
+
+                    for (mode in untrustedModes) {
+                        p2UntrustedMode = mode
+                        val reFetchedP2 = (if (isCategory) extractor.getCategoryRoomPage(category, 2) else extractor.getPopularRoomPage(2)).getOrThrow()
+                        assertTrue("Cached END_SENTINEL reuse must return empty rooms ($mode)", reFetchedP2.rooms.isEmpty())
+                        assertEquals(
+                            "Cached END_SENTINEL reuse must return authoritative hasMore=false without throwing ($mode, isCategory=$isCategory)",
+                            false,
+                            reFetchedP2.hasMore
+                        )
+                    }
+                    if (!isCategory) {
+                        assertFalse(extractor.supportsPopularPage(3))
+                    }
+                }
+
+                // Control 4c: Legitimate edges=[] with boolean hasNextPage=false (no pageInfo error) ->
+                //             commits END_SENTINEL and returns Success([], hasMore = false)!
+                run {
+                    val client = OkHttpClient.Builder()
+                        .addInterceptor(Interceptor { chain ->
+                            val req = chain.request()
+                            val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                            val afterElem = vars["after"]
+                            val afterCursor =
+                                if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                            when (afterCursor) {
+                                null -> jsonResponse(
+                                    req,
+                                    rawPageJson(isCategory, edgeJson("p1_room", "A"), """{"hasNextPage":true}""")
+                                )
+                                "A" -> jsonResponse(
+                                    req,
+                                    rawPageJson(isCategory, edgesBody = "", pageInfoJson = """{"hasNextPage":false}""")
+                                )
+                                else -> error("Unexpected cursor in Control 4c: $afterCursor")
+                            }
+                        })
+                        .build()
+                    val extractor = TwitchExtractor(httpClient = client)
+                    assertEquals(true, (if (isCategory) extractor.getCategoryRoomPage(category, 1) else extractor.getPopularRoomPage(1)).getOrThrow().hasMore)
+                    val p2 = (if (isCategory) extractor.getCategoryRoomPage(category, 2) else extractor.getPopularRoomPage(2)).getOrThrow()
+                    assertTrue(p2.rooms.isEmpty())
+                    assertEquals(false, p2.hasMore)
+                    if (!isCategory) {
+                        assertFalse(extractor.supportsPopularPage(3))
+                    }
+                }
+
+                // Control 4d: Non-empty Page 2 with missing/invalid/errored pageInfo ->
+                //             does NOT throw away real rooms; returns Success([r2], hasMore = null) so UI renders r2 AND keeps hasMore = true!
+                for (mode in untrustedModes) {
+                    val client = OkHttpClient.Builder()
+                        .addInterceptor(Interceptor { chain ->
+                            val req = chain.request()
+                            val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                            val afterElem = vars["after"]
+                            val afterCursor =
+                                if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                            when (afterCursor) {
+                                null -> jsonResponse(
+                                    req,
+                                    rawPageJson(isCategory, edgeJson("p1_room", "A"), """{"hasNextPage":true}""")
+                                )
+                                "A" -> jsonResponse(
+                                    req,
+                                    untrustedPageInfoResponse(isCategory, mode, edgesBody = edgeJson("r2", "B_untrusted"))
+                                )
+                                else -> error("Unexpected cursor in Control 4d ($mode): $afterCursor")
+                            }
+                        })
+                        .build()
+                    val extractor = TwitchExtractor(httpClient = client)
+                    val r1 = PagedRoomFeedReducer.startRefresh(PagedRoomFeedState())!!
+                    val p1 = if (isCategory) extractor.getCategoryRoomPage(category, 1) else extractor.getPopularRoomPage(1)
+                    var state = PagedRoomFeedReducer.completeRefreshPage(r1.state, r1.token, p1)
+                    val a2 = PagedRoomFeedReducer.startAppend(state)!!
+                    val p2 = if (isCategory) extractor.getCategoryRoomPage(category, 2) else extractor.getPopularRoomPage(2)
+                    assertEquals(
+                        "Non-empty Page 2 ($mode, isCategory=$isCategory) must return displayable rooms",
+                        listOf("r2"),
+                        p2.getOrThrow().rooms.map { it.roomId }
+                    )
+                    assertNull(
+                        "Non-empty Page 2 ($mode, isCategory=$isCategory) must report hasMore=null",
+                        p2.getOrThrow().hasMore
+                    )
+                    state = PagedRoomFeedReducer.completeAppendPage(a2.state, a2.generation, a2.token, a2.page, p2)
+                    assertEquals(listOf("p1_room", "r2"), state.rooms.map { it.roomId })
+                    assertTrue("Reducer must keep hasMore=true when non-empty Page 2 reports hasMore=null ($mode)", state.hasMore)
+                }
+            }
+
+            // Control 4e: Legitimate data.game == null (no pageInfo error) -> STILL returns Success([], hasMore = false)!
+            //             Contrast: data.game == null WITH pageInfo error -> returns retryable IOException!
+            run {
+                var includePageInfoError = false
+                val client = OkHttpClient.Builder()
+                    .addInterceptor(Interceptor { chain ->
+                        val req = chain.request()
+                        val vars = json.parseToJsonElement(readBody(req)).jsonObject["variables"]!!.jsonObject
+                        val afterElem = vars["after"]
+                        val afterCursor =
+                            if (afterElem is JsonNull || afterElem == null) null else (afterElem as JsonPrimitive).content
+                        when (afterCursor) {
+                            null -> if (!includePageInfoError) {
+                                jsonResponse(req, """{"data":{"game":null}}""")
+                            } else {
+                                jsonResponse(
+                                    req,
+                                    """{"data":{"game":null},"errors":[{"message":"pageInfo failed","path":["game","streams","pageInfo"]}]}"""
+                                )
+                            }
+                            else -> error("Unexpected cursor in Control 4e: $afterCursor")
+                        }
+                    })
+                    .build()
+                val extractor = TwitchExtractor(httpClient = client)
+                val cleanNullGame = extractor.getCategoryRoomPage(category, 1).getOrThrow()
+                assertTrue(cleanNullGame.rooms.isEmpty())
+                assertEquals(false, cleanNullGame.hasMore)
+
+                includePageInfoError = true
+                val erroredNullGame = extractor.getCategoryRoomPage(category, 1)
+                assertTrue(
+                    "data.game == null with explicit pageInfo error must fail retryably with IOException",
+                    erroredNullGame.exceptionOrNull() is IOException
+                )
+            }
+        }
+
     // -------------------------------------------------------------------------
     // Local HTTP & RFC 6455 WebSocket Test Helpers
     // -------------------------------------------------------------------------

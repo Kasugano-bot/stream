@@ -730,8 +730,8 @@ class TwitchExtractor(
         }
         if (!result.supersededByNewerRequest &&
             result.rooms.isEmpty() &&
-            result.claimedHasNextPage &&
-            result.nextCursor == null
+            result.nextCursor == null &&
+            (result.claimedHasNextPage || !result.paginationMetadataValid)
         ) {
             val auth = synchronized(cacheLock) {
                 existingCursorCacheFor(cursorCacheKeySlug)
@@ -743,8 +743,14 @@ class TwitchExtractor(
                     StreamPageOutcome(rooms = emptyList(), hasMore = true)
                 AuthoritativeContinuation.CONFIRMED_END ->
                     StreamPageOutcome(rooms = emptyList(), hasMore = false)
-                AuthoritativeContinuation.UNKNOWN ->
-                    throw IOException("Twitch 翻页响应声称存在下一页但缺少有效游标，请重试")
+                AuthoritativeContinuation.UNKNOWN -> {
+                    val msg = if (result.claimedHasNextPage) {
+                        "Twitch 翻页响应声称存在下一页但缺少有效游标，请重试"
+                    } else {
+                        "Twitch 翻页响应缺少有效分页元数据，请重试"
+                    }
+                    throw IOException(msg)
+                }
             }
         }
         val hasMore: Boolean? = if (result.committedGeneration != null) {
