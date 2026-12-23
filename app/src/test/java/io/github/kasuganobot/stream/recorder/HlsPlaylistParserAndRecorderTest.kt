@@ -946,16 +946,17 @@ class HlsPlaylistParserAndRecorderTest {
         assertFalse(hub.currentScopeHasUnresolvedPlaylistVariables)
         val plusSeg = hub.findMediaSegment("https://cdn.example/a+b.ts", "https://cdn.example/a+b.ts", null)
         assertNotNull(
-            "HlsStreamTapHub MUST register literal '+' segment a+b.ts",
+            "HlsStreamTapHub MUST register literal '+' segment a+b.ts via RFC fallback",
             plusSeg
         )
+        assertEquals("https://cdn.example/a+b.ts", plusSeg!!.url)
         val media3SpaceAlias = hub.findMediaSegment("https://cdn.example/a%20b.ts", "https://cdn.example/a%20b.ts", null)
         assertNotNull(
-            "HlsStreamTapHub MUST also alias Media3 1.11.1 Uri.getQueryParameter('+') -> a%20b.ts to the same canonical segment",
+            "HlsStreamTapHub MUST also register Media3 1.11.1 Uri.getQueryParameter('+') -> a%20b.ts with its own identity",
             media3SpaceAlias
         )
-        assertEquals("https://cdn.example/a+b.ts", media3SpaceAlias!!.url)
-        assertEquals(plusSeg!!.sequenceNumber, media3SpaceAlias.sequenceNumber)
+        assertEquals("https://cdn.example/a%20b.ts", media3SpaceAlias!!.url)
+        assertEquals(plusSeg.sequenceNumber, media3SpaceAlias.sequenceNumber)
         assertNull(
             "Percent-encoded clip=a%2Bb MUST NOT produce a Media3 space alias",
             encodedPlusParsed.segments.single().media3CompatUrl
@@ -1638,6 +1639,152 @@ class HlsPlaylistParserAndRecorderTest {
         ) as HlsPlaylistParser.HlsParsedPlaylist.Media
         assertEquals("https://cdn.example/x+y/seg42.ts", mediaImportParsed.segments.single().url)
         assertEquals("https://cdn.example/x%20y/seg42.ts", mediaImportParsed.segments.single().media3CompatUrl)
+    }
+
+    @Test
+    fun round19ExtXSkipVerifiesEntireContiguousSkippedRange() {
+        val baseUrl = "https://cdn.example/skip-range/live.m3u8"
+
+        // 1. Exact Codex Round 18 P2-3 Repro:
+        //    Previous snapshot contains ONLY segment #40 (missing #39!).
+        //    Delta playlist has MEDIA-SEQUENCE:39, SKIPPED-SEGMENTS=2, followed by #41.
+        //    MUST set hasUnverifiedDeltaSkip == true, clear priorSkippedSegments, and NOT inherit initMap/byteRange!
+        val prevOnly40Text = """
+            #EXTM3U
+            #EXT-X-VERSION:9
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:40
+            #EXT-X-MAP:URI="init40.mp4"
+            #EXTINF:2.0,
+            #EXT-X-BYTERANGE:100@200
+            media.m4s
+        """.trimIndent()
+        val prevOnly40 = HlsPlaylistParser.parse(prevOnly40Text, baseUrl) as HlsPlaylistParser.HlsParsedPlaylist.Media
+        assertFalse(prevOnly40.hasUnverifiedDeltaSkip)
+        assertEquals(listOf(40L), prevOnly40.segments.map { it.sequenceNumber })
+
+        val deltaSkip2From39Text = """
+            #EXTM3U
+            #EXT-X-VERSION:9
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:39
+            #EXT-X-SKIP:SKIPPED-SEGMENTS=2
+            #EXTINF:2.0,
+            #EXT-X-BYTERANGE:150
+            media.m4s
+        """.trimIndent()
+        val unverifiedMissing39 = HlsPlaylistParser.parse(
+            playlistText = deltaSkip2From39Text,
+            baseUrl = "$baseUrl?_HLS_skip=YES",
+            previousMediaPlaylist = prevOnly40
+        ) as HlsPlaylistParser.HlsParsedPlaylist.Media
+        assertTrue(
+            "Delta SKIPPED-SEGMENTS=2 at MEDIA-SEQUENCE:39 MUST be unverified when #39 is absent from previous snapshot",
+            unverifiedMissing39.hasUnverifiedDeltaSkip
+        )
+        assertTrue(
+            "Unverified delta MUST NOT populate partial priorSkippedSegments",
+            unverifiedMissing39.priorSkippedSegments.isEmpty()
+        )
+        assertEquals(41L, unverifiedMissing39.segments.single().sequenceNumber)
+        assertNull(
+            "Unverified delta MUST NOT inherit initMap from incomplete skipped history",
+            unverifiedMissing39.segments.single().initMap
+        )
+        assertTrue(
+            "Unverified delta MUST NOT inherit implicit byteRange cursor from incomplete skipped history",
+            unverifiedMissing39.segments.single().hasInvalidByteRange
+        )
+
+        // 2. Positive control: previous snapshot contains contiguous [39, 40] -> VERIFIED!
+        val prev39And40Text = """
+            #EXTM3U
+            #EXT-X-VERSION:9
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:39
+            #EXT-X-MAP:URI="init39.mp4"
+            #EXTINF:2.0,
+            #EXT-X-BYTERANGE:100@100
+            media.m4s
+            #EXT-X-MAP:URI="init40.mp4"
+            #EXTINF:2.0,
+            #EXT-X-BYTERANGE:100@200
+            media.m4s
+        """.trimIndent()
+        val prev39And40 = HlsPlaylistParser.parse(prev39And40Text, baseUrl) as HlsPlaylistParser.HlsParsedPlaylist.Media
+        val verifiedSkip2 = HlsPlaylistParser.parse(
+            playlistText = deltaSkip2From39Text,
+            baseUrl = "$baseUrl?_HLS_skip=YES",
+            previousMediaPlaylist = prev39And40
+        ) as HlsPlaylistParser.HlsParsedPlaylist.Media
+        assertFalse(
+            "Delta SKIPPED-SEGMENTS=2 at MEDIA-SEQUENCE:39 MUST verify when full [39, 40] range is present",
+            verifiedSkip2.hasUnverifiedDeltaSkip
+        )
+        assertEquals(listOf(39L, 40L), verifiedSkip2.priorSkippedSegments.map { it.sequenceNumber })
+        assertEquals(41L, verifiedSkip2.segments.single().sequenceNumber)
+        assertEquals("https://cdn.example/skip-range/init40.mp4", verifiedSkip2.segments.single().initMap?.url)
+        assertEquals(
+            HlsPlaylistParser.HlsByteRange(length = 150L, offset = 300L),
+            verifiedSkip2.segments.single().byteRange
+        )
+
+        // 3. Internal gap control: previous snapshot has [38, 40] (missing #39 due to unresolved variable) -> UNVERIFIED!
+        val prevWithGapAt39Text = """
+            #EXTM3U
+            #EXT-X-VERSION:9
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:38
+            #EXT-X-MAP:URI="init38.mp4"
+            #EXTINF:2.0,
+            seg38.m4s
+            #EXTINF:2.0,
+            {${'$'}missing39}.m4s
+            #EXTINF:2.0,
+            seg40.m4s
+        """.trimIndent()
+        val prevWithGapAt39 = HlsPlaylistParser.parse(prevWithGapAt39Text, baseUrl) as HlsPlaylistParser.HlsParsedPlaylist.Media
+        assertEquals(listOf(38L, 40L), prevWithGapAt39.segments.map { it.sequenceNumber })
+
+        val deltaSkip3From38Text = """
+            #EXTM3U
+            #EXT-X-VERSION:9
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:38
+            #EXT-X-SKIP:SKIPPED-SEGMENTS=3
+            #EXTINF:2.0,
+            seg41.m4s
+        """.trimIndent()
+        val unverifiedGap39 = HlsPlaylistParser.parse(
+            playlistText = deltaSkip3From38Text,
+            baseUrl = "$baseUrl?_HLS_skip=YES",
+            previousMediaPlaylist = prevWithGapAt39
+        ) as HlsPlaylistParser.HlsParsedPlaylist.Media
+        assertTrue(
+            "Delta SKIPPED-SEGMENTS=3 at MEDIA-SEQUENCE:38 MUST be unverified when #39 is missing between #38 and #40",
+            unverifiedGap39.hasUnverifiedDeltaSkip
+        )
+        assertTrue(unverifiedGap39.priorSkippedSegments.isEmpty())
+        assertNull(unverifiedGap39.segments.single().initMap)
+
+        // 4. Capacity guard: SKIPPED-SEGMENTS > MAX_PRIOR_SKIPPED_HISTORY (256) MUST be marked unverified
+        val hugeSkipText = """
+            #EXTM3U
+            #EXT-X-VERSION:9
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:1
+            #EXT-X-SKIP:SKIPPED-SEGMENTS=257
+            #EXTINF:2.0,
+            seg258.m4s
+        """.trimIndent()
+        val unverifiedHugeSkip = HlsPlaylistParser.parse(
+            playlistText = hugeSkipText,
+            baseUrl = "$baseUrl?_HLS_skip=YES",
+            previousMediaPlaylist = prev39And40
+        ) as HlsPlaylistParser.HlsParsedPlaylist.Media
+        assertTrue(unverifiedHugeSkip.hasUnverifiedDeltaSkip)
+        assertTrue(unverifiedHugeSkip.priorSkippedSegments.isEmpty())
+        assertEquals(258L, unverifiedHugeSkip.segments.single().sequenceNumber)
     }
 
     private fun createTempSinkFactory(onCreated: (File) -> Unit): RecordingOutputSinkFactory {
