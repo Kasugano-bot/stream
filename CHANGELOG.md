@@ -6,6 +6,25 @@
 
 ---
 
+## [1.4.5] - 2026-12-23 — 全仓 18 项深度缺陷清零、HLS 共享分流录像与更新发版全面加固
+
+### 录像落盘、LL-HLS 共享分流与播放稳定性（#1 / #2 / #5 / #6 / #7 / #8 / #9）
+
+- **HLS 共享分流与独立桥接全链路防篡改与防混写**　在 `HlsStreamTapHub`、`SharedStreamTapQueues` 与 `LiveStreamRecorder` 中建立跨 Hub/队列/跟踪器三层严格单调的 `initCommitVersion` 版本序与淘汰水位线、冲突撤销广播（`onInitSegmentRevoked`）及媒体分片 `minRequiredInitCommitVersion` 下界；分离实际请求打开序（`(openStartPlaylistSeq, captureOpenOrder)`）与字节缓存生命周期，结合在途捕获令牌污染与全局淘汰水位线隔离，彻底杜绝延迟重定向、并发刷新或 LRU 淘汰导致的旧 init 覆盖。
+- **容器识别与混合清单兼容性加固**　将容器类型识别（ISO BMFF / MPEG-TS `0x47` 字节独立嗅探与扩展名判定）与 `#EXT-X-MAP` 存在性解耦，支持 RFC 8216 §3.2 合法 MPEG-TS PAT/PMT 初始化段、混合容器清单兼容前缀按序保留及无扩展名冷启动有界字节探测与 1x 字节复用；严格拦截 init 与媒体跨容器冲突（0 字节混写并明确结算 `Saved(isPartial = true, warning)`），并修复停止排空阶段的因果序与待补 init 批处理。
+- **HLS 重定向、字节范围、外置分轨与播放生命周期修复**　统一校验 HLS 最终响应基址、`200` 整包切片与 `206` 范围边界；将 Twitch / Kick 主清单 `#EXT-X-DEFINE`（`NAME`/`VALUE`/`QUERYPARAM`）变量展开与外置分离音轨识别全面收敛至共享 `HlsPlaylistParser`；加固 `StreamPlayerController` 暂态 EOF 有界恢复、音频焦点与录像会话隔离；录像删除改为三态存储探测，物理删除失败或不可访问时保留本地索引不静默丢记录。
+
+### 备份恢复、多平台协议、弹幕与 UI 状态一致性（#3 / #10 / #11 / #12 / #13 / #14 / #15 / #16 / #17）
+
+- **两阶段原子备份恢复与数据一致性**　为 `BackupManager`、`AppPreferencesRepository` 与 `UserLibraryRepository` 补齐恢复日志、双库写入屏障、原子快照导出及 B 站短号/真号别名传递合并、幂等关注与分组迁移。
+- **弹幕握手、实名发弹幕与全平台分页语义**　收紧斗鱼 TCP 弹幕握手总截止时间、`loginres` 建连校验与同批错误中止，加固虎牙/斗鱼发弹幕送达未知判定与会话清理；为 Twitch 分页缓存移除魔数哨兵字符串改用强类型密封游标 `CachedPageCursor` 并消除遍历并发修改风险，统一全平台 `RoomPageResult(rooms, hasMore)` 分页与第 257 页可重试错误边界。
+- **搜索、发现页与三类 UI 缓存世代隔离**　引入 `SearchSessionState` 与 `PagedRoomFeedState` 严格隔离旧搜索任务取消/已提交词恢复、刷新世代与追加分页令牌，并修复 `UiFeedCacheCoordinator` 并发提交顺序与合法空结果覆盖问题。
+
+### 应用内更新器与本机 CI / 签名发版闭环加固（#4 / #18）
+
+- **AOSP 对齐的 APK 兼容性与安全回退验证**　`GithubReleaseUpdater` 完整对齐 AOSP `ApkParsing.cpp`、`ParsingPackageUtils`、`DefaultSplitAssetLoader` 与 `libziparchive`：支持原生 ABI 精确校验、`minSdk`/`targetSdk`（含预览代号与 Android 14/15 最低目标 API 门禁）、纯 Kotlin `resources.arsc` 整型资源解析（含 `ResTable_config` 精确过滤、Android 11–12L vs 13+ 密度排序与 `RESOURCES_SDK_INT` 预览版本）以及 Android 11+ `resources.arsc` 未压缩、本地文件头 4 字节对齐、重复条目与 LFH 文件名一致性校验，不兼容候选自动回退至通用 APK。
+- **零自动破坏的原子签名发版与双解析器一致性**　重构 `scripts/local-ci.sh` 发版流程：新增跨克隆互斥锁、标签外层 OID 与 5 层剥离校验、草稿私有创建与双资产 `node_id` / 精确字节大小 / SHA-256 绑定核验、默认停在已核验私有草稿并仅在双确认（`--publish --confirm-exclusive-writer`）时公开；统一 `python3` 与纯 `jq -Rs` 原始令牌的严格 RFC 8259 JSON 校验（一致拒绝小数、科学计数法 `size` 与 `NaN`/`Infinity`），发布后异常坚持 100% 只读诊断与人工指引。
+
 ## [1.4.4] - 2026-12-21 — 全仓架构治理、协议并发修复与 Release APK 精简加固
 
 ### 架构与代码规范治理
