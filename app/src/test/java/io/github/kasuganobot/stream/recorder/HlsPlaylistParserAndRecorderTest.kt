@@ -1882,6 +1882,149 @@ class HlsPlaylistParserAndRecorderTest {
         )
     }
 
+    @Test
+    fun `Round21 Finding1_7 P1-1 parseMaster preserves exact whitespace in quoted GROUP-ID and AUDIO for literal and queryparam groups`() {
+        // 1. parseAttributeList preserves leading, interior, and trailing spaces verbatim in quoted strings
+        val attrs = HlsPlaylistParser.parseAttributeList(
+            """TYPE=AUDIO,GROUP-ID="voice ",NAME=" External ",AUDIO=" voice ",URI="ext.m3u8""""
+        )
+        assertEquals("voice ", attrs["GROUP-ID"])
+        assertEquals(" External ", attrs["NAME"])
+        assertEquals(" voice ", attrs["AUDIO"])
+
+        // 2. Codex Round 20 Repro A: literal GROUP-ID="voice " (external-only) vs GROUP-ID="voice" (muxed)
+        val masterLiteralSpace = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="voice ",NAME="External",URI="ext.m3u8"
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="voice",NAME="Muxed"
+            #EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS="avc1.64002a,mp4a.40.2",AUDIO="voice "
+            video-a.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720,CODECS="avc1.4d401f,mp4a.40.2",AUDIO="voice"
+            video-c.m3u8
+        """.trimIndent()
+        val parsedA = HlsPlaylistParser.parse(
+            masterLiteralSpace,
+            "https://cdn.example/live/master.m3u8"
+        ) as HlsPlaylistParser.HlsParsedPlaylist.Master
+        val varA = parsedA.variants[0]
+        val varC = parsedA.variants[1]
+        assertEquals("voice ", varA.audioGroupId)
+        assertEquals("voice", varC.audioGroupId)
+        assertTrue(
+            "Variant A (AUDIO=\"voice \") MUST be external-only demuxed under RFC",
+            parsedA.hasRfcExternalDemuxedAudioFor(varA)
+        )
+        assertTrue(
+            "Variant A (AUDIO=\"voice \") MUST be external-only demuxed under Media3",
+            parsedA.hasMedia3ExternalDemuxedAudioFor(varA)
+        )
+        assertTrue(parsedA.hasExternalDemuxedAudioFor(varA))
+        assertEquals(
+            setOf("https://cdn.example/live/ext.m3u8"),
+            parsedA.rfcExternalAudioUrlsFor(varA)
+        )
+        assertEquals(
+            setOf("https://cdn.example/live/ext.m3u8"),
+            parsedA.media3ExternalAudioUrlsFor(varA)
+        )
+        assertFalse(
+            "Variant C (AUDIO=\"voice\") MUST remain muxed under RFC",
+            parsedA.hasRfcExternalDemuxedAudioFor(varC)
+        )
+        assertFalse(
+            "Variant C (AUDIO=\"voice\") MUST remain muxed under Media3",
+            parsedA.hasMedia3ExternalDemuxedAudioFor(varC)
+        )
+        assertEquals(
+            "bestMuxedVariant() MUST skip AUDIO=\"voice \" and choose AUDIO=\"voice\"",
+            "https://cdn.example/live/video-c.m3u8",
+            parsedA.bestMuxedVariant()?.url
+        )
+
+        // 3. Codex Round 20 Repro B: ?grp=a+ expanding AUDIO="{$grp}" to "a " under Media3 vs AUDIO="a" (muxed)
+        val masterTrailingPlus = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-DEFINE:QUERYPARAM="grp"
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="{${'$'}grp}",NAME="External",URI="ext.m3u8"
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Muxed"
+            #EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS="avc1.64002a,mp4a.40.2",AUDIO="{${'$'}grp}"
+            video-a.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720,CODECS="avc1.4d401f,mp4a.40.2",AUDIO="a"
+            video-c.m3u8
+        """.trimIndent()
+        val parsedB = HlsPlaylistParser.parse(
+            masterTrailingPlus,
+            "https://cdn.example/live/master.m3u8?grp=a+"
+        ) as HlsPlaylistParser.HlsParsedPlaylist.Master
+        val varB_A = parsedB.variants[0]
+        val varB_C = parsedB.variants[1]
+        assertEquals("a+", varB_A.audioGroupId)
+        assertEquals("a ", varB_A.media3AudioGroupId)
+        assertEquals("a", varB_C.audioGroupId)
+        assertNull(varB_C.media3AudioGroupId)
+        assertTrue(
+            "Variant A (Media3 group 'a ') MUST NOT collapse into muxed group 'a'",
+            parsedB.hasMedia3ExternalDemuxedAudioFor(varB_A)
+        )
+        assertTrue(parsedB.hasRfcExternalDemuxedAudioFor(varB_A))
+        assertFalse(parsedB.hasMedia3ExternalDemuxedAudioFor(varB_C))
+        assertFalse(parsedB.hasRfcExternalDemuxedAudioFor(varB_C))
+        assertEquals(
+            setOf("https://cdn.example/live/ext.m3u8"),
+            parsedB.media3ExternalAudioUrlsFor(varB_A)
+        )
+        assertTrue(parsedB.media3ExternalAudioUrlsFor(varB_C).isEmpty())
+        assertEquals(
+            "https://cdn.example/live/video-c.m3u8",
+            parsedB.bestMuxedVariant()?.url
+        )
+    }
+
+    @Test
+    fun `Round21 Finding1_7 P1-2 RFC externalAudioUrlsFor and bestMuxedVariant compare ONLY against RFC variant url never media3CompatUrl`() {
+        val masterUrl = "https://cdn.example/live/master.m3u8?clip=a+b"
+        val masterText = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-DEFINE:QUERYPARAM="clip"
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="External",URI="a%20b.m3u8"
+            #EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080,CODECS="avc1.64002a,mp4a.40.2",AUDIO="aud"
+            {${'$'}clip}.m3u8
+        """.trimIndent()
+
+        val parsed = HlsPlaylistParser.parse(masterText, masterUrl) as HlsPlaylistParser.HlsParsedPlaylist.Master
+        val variant = parsed.variants.single()
+        assertEquals("https://cdn.example/live/a+b.m3u8", variant.url)
+        assertEquals("https://cdn.example/live/a%20b.m3u8", variant.media3CompatUrl)
+
+        // Pure RFC semantics: a%20b.m3u8 != a+b.m3u8 -> required external audio MUST NOT be dropped!
+        assertEquals(
+            setOf("https://cdn.example/live/a%20b.m3u8"),
+            parsed.rfcExternalAudioUrlsFor(variant)
+        )
+        assertEquals(
+            setOf("https://cdn.example/live/a%20b.m3u8"),
+            parsed.externalAudioUrlsFor(variant)
+        )
+        assertEquals(
+            setOf("https://cdn.example/live/a%20b.m3u8"),
+            parsed.externalAudioUrls
+        )
+        assertTrue(parsed.hasRfcExternalDemuxedAudioFor(variant))
+        assertTrue(parsed.hasExternalDemuxedAudioFor(variant))
+        assertTrue(parsed.hasExternalDemuxedAudio)
+        assertNull(
+            "bestMuxedVariant() MUST return null when sole variant's RFC external audio matches only media3CompatUrl",
+            parsed.bestMuxedVariant()
+        )
+
+        // Media3 semantics stay independent: under Media3, primaryVariantUrl == a%20b.m3u8 == audio URI
+        assertTrue(parsed.media3ExternalAudioUrlsFor(variant).isEmpty())
+        assertFalse(parsed.hasMedia3ExternalDemuxedAudioFor(variant))
+    }
+
     private fun createTempSinkFactory(onCreated: (File) -> Unit): RecordingOutputSinkFactory {
         return RecordingOutputSinkFactory { fileName, _ ->
             val file = File(tempFolder.root, fileName)

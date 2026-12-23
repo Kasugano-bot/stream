@@ -132,14 +132,16 @@ object HlsPlaylistParser {
             private val hasSeparatedAudioTables: Boolean
                 get() = media3AudioGroupExternalUrls.isNotEmpty() ||
                     rfcAudioGroupExternalUrls.isNotEmpty() ||
+                    media3ExternalAudioUrls.isNotEmpty() ||
+                    rfcExternalAudioUrls.isNotEmpty() ||
                     media3AudioGroupHasMuxedRendition.isNotEmpty() ||
                     rfcAudioGroupHasMuxedRendition.isNotEmpty()
 
             val hasExternalDemuxedAudio: Boolean
                 get() = if (variants.isNotEmpty()) {
-                    variants.any { hasExternalDemuxedAudioFor(it) }
+                    variants.any { hasRfcExternalDemuxedAudioFor(it) }
                 } else {
-                    externalAudioUrls.isNotEmpty()
+                    effectiveRfcExternalAudioUrls().isNotEmpty()
                 }
 
             fun effectiveMedia3ExternalAudioUrls(): Set<String> =
@@ -148,25 +150,12 @@ object HlsPlaylistParser {
             fun effectiveRfcExternalAudioUrls(): Set<String> =
                 if (hasSeparatedAudioTables) rfcExternalAudioUrls else externalAudioUrls
 
-            fun externalAudioUrlsFor(variant: HlsVariantStream): Set<String> {
-                if (variant.isAudioOnly) return emptySet()
-                val audioGroup = variant.audioGroupId?.trim()?.takeIf { it.isNotEmpty() } ?: return emptySet()
-                val groupUrls = audioGroupExternalUrls[audioGroup] ?: return emptySet()
-                val result = LinkedHashSet<String>()
-                for (audioUrl in groupUrls) {
-                    if (!urlsEqualRfc3986(audioUrl, variant.url) &&
-                        (variant.media3CompatUrl == null || !urlsEqualRfc3986(audioUrl, variant.media3CompatUrl))
-                    ) {
-                        result.add(audioUrl)
-                    }
-                }
-                return result
-            }
+            fun externalAudioUrlsFor(variant: HlsVariantStream): Set<String> =
+                rfcExternalAudioUrlsFor(variant)
 
             fun media3ExternalAudioUrlsFor(variant: HlsVariantStream): Set<String> {
                 if (variant.isAudioOnly) return emptySet()
                 val audioGroup = (variant.media3AudioGroupId ?: variant.audioGroupId)
-                    ?.trim()
                     ?.takeIf { it.isNotEmpty() }
                     ?: return emptySet()
                 val groupUrls = if (hasSeparatedAudioTables) {
@@ -186,7 +175,7 @@ object HlsPlaylistParser {
 
             fun rfcExternalAudioUrlsFor(variant: HlsVariantStream): Set<String> {
                 if (variant.isAudioOnly) return emptySet()
-                val audioGroup = variant.audioGroupId?.trim()?.takeIf { it.isNotEmpty() } ?: return emptySet()
+                val audioGroup = variant.audioGroupId?.takeIf { it.isNotEmpty() } ?: return emptySet()
                 val groupUrls = if (hasSeparatedAudioTables) {
                     rfcAudioGroupExternalUrls[audioGroup]
                 } else {
@@ -201,17 +190,12 @@ object HlsPlaylistParser {
                 return result
             }
 
-            fun hasExternalDemuxedAudioFor(variant: HlsVariantStream): Boolean {
-                if (variant.isAudioOnly) return false
-                val audioGroup = variant.audioGroupId?.trim()?.takeIf { it.isNotEmpty() } ?: return false
-                if (audioGroupHasMuxedRendition[audioGroup] == true) return false
-                return externalAudioUrlsFor(variant).isNotEmpty()
-            }
+            fun hasExternalDemuxedAudioFor(variant: HlsVariantStream): Boolean =
+                hasRfcExternalDemuxedAudioFor(variant)
 
             fun hasMedia3ExternalDemuxedAudioFor(variant: HlsVariantStream): Boolean {
                 if (variant.isAudioOnly) return false
                 val audioGroup = (variant.media3AudioGroupId ?: variant.audioGroupId)
-                    ?.trim()
                     ?.takeIf { it.isNotEmpty() }
                     ?: return false
                 val hasMuxed = if (hasSeparatedAudioTables) {
@@ -225,7 +209,7 @@ object HlsPlaylistParser {
 
             fun hasRfcExternalDemuxedAudioFor(variant: HlsVariantStream): Boolean {
                 if (variant.isAudioOnly) return false
-                val audioGroup = variant.audioGroupId?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+                val audioGroup = variant.audioGroupId?.takeIf { it.isNotEmpty() } ?: return false
                 val hasMuxed = if (hasSeparatedAudioTables) {
                     rfcAudioGroupHasMuxedRendition[audioGroup] == true
                 } else {
@@ -257,7 +241,7 @@ object HlsPlaylistParser {
                             .thenBy { it.pixelCount }
                     )
                 }
-                val muxedVideo = videoVariants.filterNot { hasExternalDemuxedAudioFor(it) }
+                val muxedVideo = videoVariants.filterNot { hasRfcExternalDemuxedAudioFor(it) }
                 return muxedVideo.maxWithOrNull(
                     compareBy<HlsVariantStream> { it.bandwidth }
                         .thenBy { it.pixelCount }
@@ -643,10 +627,11 @@ object HlsPlaylistParser {
                 val rawUriTemplate = rawMediaAttrs["URI"]
                 val uriUnresolved = rawUriTemplate?.let { substituteVariables(it, variables).second } == true
                 val type = mediaAttrs["TYPE"]?.trim()
-                val groupId = mediaAttrs["GROUP-ID"]?.trim()
+                val groupId = mediaAttrs["GROUP-ID"]
                 val rawUri = mediaAttrs["URI"]?.trim()
                 if (type.equals("AUDIO", ignoreCase = true) && !groupId.isNullOrEmpty()) {
-                    // RFC 8216 §4.2: GROUP-ID / AUDIO quoted-string identifiers are case-sensitive.
+                    // RFC 8216 §4.2: GROUP-ID / AUDIO quoted-string identifiers are exact
+                    // byte-for-byte strings (case-sensitive and whitespace-preserving).
                     if (!rawUri.isNullOrEmpty()) {
                         if (!uriUnresolved) {
                             val resolvedAudioUrl = resolveUrl(baseUrl, rawUri)
@@ -671,7 +656,7 @@ object HlsPlaylistParser {
                     uriUnresolved
                 }
                 val m3Type = m3MediaAttrs["TYPE"]?.trim()
-                val m3GroupId = m3MediaAttrs["GROUP-ID"]?.trim()
+                val m3GroupId = m3MediaAttrs["GROUP-ID"]
                 val m3RawUri = m3MediaAttrs["URI"]?.trim()
                 if (m3Type.equals("AUDIO", ignoreCase = true) && !m3GroupId.isNullOrEmpty()) {
                     if (!m3RawUri.isNullOrEmpty()) {
@@ -738,27 +723,18 @@ object HlsPlaylistParser {
         val referencedRfcExternalAudioUrls = LinkedHashSet<String>()
         for (variant in variants) {
             if (variant.isAudioOnly) continue
-            val rfcAudioGroup = variant.audioGroupId?.trim()?.takeIf { it.isNotEmpty() }
+            val rfcAudioGroup = variant.audioGroupId?.takeIf { it.isNotEmpty() }
             if (rfcAudioGroup != null) {
-                audioGroupUris[rfcAudioGroup]?.let { groupUrls ->
-                    for (audioUrl in groupUrls) {
-                        if (!urlsEqualRfc3986(audioUrl, variant.url) &&
-                            (variant.media3CompatUrl == null || !urlsEqualRfc3986(audioUrl, variant.media3CompatUrl))
-                        ) {
-                            referencedExternalAudioUrls.add(audioUrl)
-                        }
-                    }
-                }
                 rfcAudioGroupUris[rfcAudioGroup]?.let { groupUrls ->
                     for (audioUrl in groupUrls) {
                         if (!urlsEqualRfc3986(audioUrl, variant.url)) {
+                            referencedExternalAudioUrls.add(audioUrl)
                             referencedRfcExternalAudioUrls.add(audioUrl)
                         }
                     }
                 }
             }
             val m3AudioGroup = (variant.media3AudioGroupId ?: variant.audioGroupId)
-                ?.trim()
                 ?.takeIf { it.isNotEmpty() }
             if (m3AudioGroup != null) {
                 val primaryVariantUrl = variant.media3CompatUrl ?: variant.url
