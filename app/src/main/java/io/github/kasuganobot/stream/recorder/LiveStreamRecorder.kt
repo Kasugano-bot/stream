@@ -2407,7 +2407,9 @@ class LiveStreamRecorder private constructor(
                     lastTapNormalizedPlaylistUrl = lastTapNormalizedPlaylistUrl
                 )
                 transitionSourceScope(standaloneScopeKey)
-                lastStandaloneParsedMediaPlaylist = mediaPlaylist
+                if (!mediaPlaylist.hasUnverifiedDeltaSkip) {
+                    lastStandaloneParsedMediaPlaylist = mediaPlaylist
+                }
                 if (mediaPlaylist.hasUnresolvedVariables) {
                     session.recordUnrecoverableGap("HLS 播放列表包含未解析或非法的 #EXT-X-DEFINE 变量，无法安全解析分片地址")
                 }
