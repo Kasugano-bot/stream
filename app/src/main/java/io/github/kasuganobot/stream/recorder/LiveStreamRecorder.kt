@@ -1389,13 +1389,145 @@ class LiveStreamRecorder private constructor(
 
         val boot = tapAttachment?.initialBootstrap
         val initialTapQueue = tapQueue
+
+        fun processInitialTapEvent(ev: HlsTapEvent): Boolean {
+            when (ev) {
+                is HlsTapEvent.PlaylistFormatResolved -> {
+                    if (!acceptTapScope(ev.sourceGeneration, ev.sourceScopeRevision)) return false
+                    if (ev.hasIncompatibleExternalAudio) {
+                        tapIncompatibleExternalAudio = true
+                        requireMasterMuxedProof = true
+                        mediaPlaylistUrl = currentStream.url
+                        standaloneMasterDefinedVariables = emptyMap()
+                        lastStandaloneParsedMediaPlaylist = null
+                        quietly { tapAttachment?.subscription?.close() }
+                        tapAttachment = null
+                        session.activeTapSubscription = null
+                        return true
+                    }
+                    resolvedIsFmp4 = ev.usesFmp4InitMap
+                    return true
+                }
+
+                is HlsTapEvent.SourceScopeChanged -> {
+                    if (!acceptTapScope(ev.sourceGeneration, ev.sourceScopeRevision)) return false
+                    if (ev.sourceScopeKey.isNotEmpty()) {
+                        val scopeOrRevChanged = ev.sourceScopeKey != currentSourceScopeKey ||
+                            (ev.sourceScopeRevision > 0L &&
+                                currentSourceScopeRevision > 0L &&
+                                ev.sourceScopeRevision != currentSourceScopeRevision)
+                        if (scopeOrRevChanged) {
+                            if (ev.sourceScopeKey == currentSourceScopeKey) {
+                                tracker.clearPublishedSpecs()
+                            } else {
+                                tracker.evictPublishedSpecsNotMatchingScope(ev.sourceScopeKey)
+                            }
+                            currentSourceScopeKey = ev.sourceScopeKey
+                            currentSourceScopeRevision = ev.sourceScopeRevision
+                            tracker.updateActiveScopeKey(
+                                buildLedgerScopeKey(ev.sourceScopeKey, ev.sourceScopeRevision)
+                            )
+                        } else if (ev.sourceScopeRevision > currentSourceScopeRevision) {
+                            currentSourceScopeRevision = ev.sourceScopeRevision
+                            tracker.updateActiveScopeKey(
+                                buildLedgerScopeKey(ev.sourceScopeKey, ev.sourceScopeRevision)
+                            )
+                        }
+                        recordObservedTapScope(ev.sourceScopeKey)
+                    }
+                    return false
+                }
+
+                is HlsTapEvent.InitSegment -> {
+                    if (!acceptTapScope(ev.sourceGeneration)) return false
+                    if (ev.bytes.isNotEmpty()) {
+                        tracker.cacheInitMap(ev.cacheKey, ev.bytes)
+                        if (tracker.hasCachedInitMap(ev.cacheKey)) {
+                            session.clearRecoverableGapByInitKey(ev.cacheKey)
+                        }
+                        resolvedIsFmp4 = true
+                        return true
+                    }
+                    return false
+                }
+
+                is HlsTapEvent.PublishedSegmentPartSpecs -> {
+                    if (!acceptTapScope(ev.sourceGeneration, ev.sourceScopeRevision)) return false
+                    for (spec in ev.specs) {
+                        if (!acceptTapScope(ev.sourceGeneration, spec.sourceScopeRevision)) continue
+                        if (spec.sourceScopeKey.isNotEmpty()) {
+                            val scopeOrRevChanged = spec.sourceScopeKey != currentSourceScopeKey ||
+                                (spec.sourceScopeRevision > 0L &&
+                                    currentSourceScopeRevision > 0L &&
+                                    spec.sourceScopeRevision != currentSourceScopeRevision)
+                            if (scopeOrRevChanged) {
+                                if (spec.sourceScopeKey == currentSourceScopeKey) {
+                                    tracker.clearPublishedSpecs()
+                                } else {
+                                    tracker.evictPublishedSpecsNotMatchingScope(spec.sourceScopeKey)
+                                }
+                                currentSourceScopeKey = spec.sourceScopeKey
+                                currentSourceScopeRevision = spec.sourceScopeRevision
+                                tracker.updateActiveScopeKey(
+                                    buildLedgerScopeKey(spec.sourceScopeKey, spec.sourceScopeRevision)
+                                )
+                            } else if (spec.sourceScopeRevision > currentSourceScopeRevision) {
+                                currentSourceScopeRevision = spec.sourceScopeRevision
+                                tracker.updateActiveScopeKey(
+                                    buildLedgerScopeKey(spec.sourceScopeKey, spec.sourceScopeRevision)
+                                )
+                            }
+                            recordObservedTapScope(spec.sourceScopeKey)
+                        }
+                        tracker.recordPublishedSegmentPartSpec(spec)
+                    }
+                    return false
+                }
+
+                is HlsTapEvent.MediaSegment -> {
+                    if (!acceptTapScope(ev.segment.sourceGeneration, ev.segment.sourceScopeRevision)) return false
+                    resolvedIsFmp4 = ev.segment.usesFmp4InitMap
+                    pendingFirstTapSegment = ev.segment
+                    return true
+                }
+
+                is HlsTapEvent.MediaSegmentDropped -> {
+                    if (!acceptTapScope(ev.sourceGeneration, ev.sourceScopeRevision)) return false
+                    recordDropAlert(ev.reason)
+                    AppLog.w(
+                        LOG_TAG,
+                        "HLS tap segment dropped before format resolve: session=${session.sessionId} reason=${HlsStreamTapHub.parseDropReason(ev.reason).first}"
+                    )
+                    return false
+                }
+
+                is HlsTapEvent.TapDetached -> {
+                    return true
+                }
+            }
+        }
+
+        suspend fun drainAvailableInitialTapEvents() {
+            val queue = initialTapQueue ?: return
+            while (!session.stopRequested.get() &&
+                resolvedIsFmp4 == null &&
+                !tapIncompatibleExternalAudio &&
+                tapAttachment != null
+            ) {
+                val ev = queue.receiveOrTimeout(0L) ?: break
+                queue.onEventConsumed(ev)
+                if (processInitialTapEvent(ev)) {
+                    break
+                }
+            }
+        }
+
         if (!tapIncompatibleExternalAudio && boot != null && (boot.playlistKnown || boot.usesFmp4InitMap || boot.initMapBytes != null)) {
             resolvedIsFmp4 = boot.usesFmp4InitMap || boot.initMapBytes != null
         } else if (provider != null &&
             initialTapQueue != null &&
             !tapIncompatibleExternalAudio &&
-            tapAttachment != null &&
-            tapAttachment.subscription.isAttached &&
+            tapAttachment?.subscription?.isAttached == true &&
             provider.isActivelyStreamingForTap(session.room, currentStream)
         ) {
             val waitDeadlineMonoMs = recorderMonotonicMs() + HLS_FORMAT_RESOLVE_WAIT_MS
@@ -1412,106 +1544,8 @@ class LiveStreamRecorder private constructor(
                     continue
                 }
                 initialTapQueue.onEventConsumed(ev)
-                when (ev) {
-                    is HlsTapEvent.PlaylistFormatResolved -> {
-                        if (!acceptTapScope(ev.sourceGeneration, ev.sourceScopeRevision)) continue
-                        if (ev.hasIncompatibleExternalAudio) {
-                            tapIncompatibleExternalAudio = true
-                            requireMasterMuxedProof = true
-                            quietly { tapAttachment?.subscription?.close() }
-                            tapAttachment = null
-                            session.activeTapSubscription = null
-                            break
-                        }
-                        resolvedIsFmp4 = ev.usesFmp4InitMap
-                    }
-
-                    is HlsTapEvent.SourceScopeChanged -> {
-                        if (!acceptTapScope(ev.sourceGeneration, ev.sourceScopeRevision)) continue
-                        if (ev.sourceScopeKey.isNotEmpty()) {
-                            val scopeOrRevChanged = ev.sourceScopeKey != currentSourceScopeKey ||
-                                (ev.sourceScopeRevision > 0L &&
-                                    currentSourceScopeRevision > 0L &&
-                                    ev.sourceScopeRevision != currentSourceScopeRevision)
-                            if (scopeOrRevChanged) {
-                                if (ev.sourceScopeKey == currentSourceScopeKey) {
-                                    tracker.clearPublishedSpecs()
-                                } else {
-                                    tracker.evictPublishedSpecsNotMatchingScope(ev.sourceScopeKey)
-                                }
-                                currentSourceScopeKey = ev.sourceScopeKey
-                                currentSourceScopeRevision = ev.sourceScopeRevision
-                                tracker.updateActiveScopeKey(
-                                    buildLedgerScopeKey(ev.sourceScopeKey, ev.sourceScopeRevision)
-                                )
-                            } else if (ev.sourceScopeRevision > currentSourceScopeRevision) {
-                                currentSourceScopeRevision = ev.sourceScopeRevision
-                                tracker.updateActiveScopeKey(
-                                    buildLedgerScopeKey(ev.sourceScopeKey, ev.sourceScopeRevision)
-                                )
-                            }
-                            recordObservedTapScope(ev.sourceScopeKey)
-                        }
-                    }
-
-                    is HlsTapEvent.InitSegment -> {
-                        if (!acceptTapScope(ev.sourceGeneration)) continue
-                        if (ev.bytes.isNotEmpty()) {
-                            tracker.cacheInitMap(ev.cacheKey, ev.bytes)
-                            if (tracker.hasCachedInitMap(ev.cacheKey)) {
-                                session.clearRecoverableGapByInitKey(ev.cacheKey)
-                            }
-                            resolvedIsFmp4 = true
-                        }
-                    }
-
-                    is HlsTapEvent.PublishedSegmentPartSpecs -> {
-                        if (!acceptTapScope(ev.sourceGeneration, ev.sourceScopeRevision)) continue
-                        for (spec in ev.specs) {
-                            if (!acceptTapScope(ev.sourceGeneration, spec.sourceScopeRevision)) continue
-                            if (spec.sourceScopeKey.isNotEmpty()) {
-                                val scopeOrRevChanged = spec.sourceScopeKey != currentSourceScopeKey ||
-                                    (spec.sourceScopeRevision > 0L &&
-                                        currentSourceScopeRevision > 0L &&
-                                        spec.sourceScopeRevision != currentSourceScopeRevision)
-                                if (scopeOrRevChanged) {
-                                    if (spec.sourceScopeKey == currentSourceScopeKey) {
-                                        tracker.clearPublishedSpecs()
-                                    } else {
-                                        tracker.evictPublishedSpecsNotMatchingScope(spec.sourceScopeKey)
-                                    }
-                                    currentSourceScopeKey = spec.sourceScopeKey
-                                    currentSourceScopeRevision = spec.sourceScopeRevision
-                                    tracker.updateActiveScopeKey(
-                                        buildLedgerScopeKey(spec.sourceScopeKey, spec.sourceScopeRevision)
-                                    )
-                                } else if (spec.sourceScopeRevision > currentSourceScopeRevision) {
-                                    currentSourceScopeRevision = spec.sourceScopeRevision
-                                    tracker.updateActiveScopeKey(
-                                        buildLedgerScopeKey(spec.sourceScopeKey, spec.sourceScopeRevision)
-                                    )
-                                }
-                                recordObservedTapScope(spec.sourceScopeKey)
-                            }
-                            tracker.recordPublishedSegmentPartSpec(spec)
-                        }
-                    }
-
-                    is HlsTapEvent.MediaSegment -> {
-                        if (!acceptTapScope(ev.segment.sourceGeneration, ev.segment.sourceScopeRevision)) continue
-                        resolvedIsFmp4 = ev.segment.usesFmp4InitMap
-                        pendingFirstTapSegment = ev.segment
-                    }
-
-                    is HlsTapEvent.MediaSegmentDropped -> {
-                        if (!acceptTapScope(ev.sourceGeneration, ev.sourceScopeRevision)) continue
-                        recordDropAlert(ev.reason)
-                        AppLog.w(LOG_TAG, "HLS tap segment dropped before format resolve: session=${session.sessionId} reason=${HlsStreamTapHub.parseDropReason(ev.reason).first}")
-                    }
-
-                    is HlsTapEvent.TapDetached -> {
-                        break
-                    }
+                if (processInitialTapEvent(ev)) {
+                    break
                 }
             }
         }
@@ -1521,36 +1555,84 @@ class LiveStreamRecorder private constructor(
                 quietly { tapAttachment?.subscription?.close() }
                 return
             }
-            val initialResolved = fetchResolvedMediaPlaylist(
-                session = session,
-                playlistUrl = mediaPlaylistUrl,
-                headers = activeHeaders,
-                requireMasterWithMuxedVariant = requireMasterMuxedProof,
-                inheritedVariables = standaloneMasterDefinedVariables,
-                previousMediaPlaylist = lastStandaloneParsedMediaPlaylist
-            )
+            // Step A: Consume any already-recovered events from the still-attached shared tap
+            // BEFORE issuing another standalone HTTP playlist probe.
+            drainAvailableInitialTapEvents()
+            if (resolvedIsFmp4 != null) break
+
+            val hadIncompatibleBeforeFetch = tapIncompatibleExternalAudio
+            val initialResolved = try {
+                fetchResolvedMediaPlaylist(
+                    session = session,
+                    playlistUrl = mediaPlaylistUrl,
+                    headers = activeHeaders,
+                    requireMasterWithMuxedVariant = requireMasterMuxedProof,
+                    inheritedVariables = standaloneMasterDefinedVariables,
+                    previousMediaPlaylist = lastStandaloneParsedMediaPlaylist
+                )
+            } catch (e: UnsupportedExternalAudioException) {
+                throw e
+            } catch (e: IOException) {
+                drainAvailableInitialTapEvents()
+                if (resolvedIsFmp4 != null) break
+                throw e
+            }
             if (initialResolved.resolvedFromMuxedMaster) {
                 requireMasterMuxedProof = false
             }
             standaloneMasterDefinedVariables = initialResolved.masterDefinedVariables
             mediaPlaylistUrl = HlsPlaylistParser.stripHlsSkipQueryParam(initialResolved.media.baseUrl)
-            if (initialResolved.media.hasUnverifiedDeltaSkip && !initialResolved.media.hasInitMap) {
+            if (initialResolved.media.hasUnverifiedDeltaSkip) {
                 session.recordUnrecoverableGap(
                     "HLS 增量播放列表 (#EXT-X-SKIP) 缺少历史分片上下文，无法安全验证连续性与初始化段"
                 )
+                drainAvailableInitialTapEvents()
+                if (resolvedIsFmp4 != null) break
                 if (initialResolved.media.isEndList) {
                     quietly { tapAttachment?.subscription?.close() }
                     return
                 }
+                // Step B: Wait up to pollDelayMs while actively listening to the still-attached
+                // shared tap queue so late tap recovery resolves container format immediately.
                 val pollDelayMs = ((initialResolved.media.targetDurationSec * 500.0).toLong()).coerceIn(500L, 1_500L)
-                awaitSleepOrStop(session, pollDelayMs)
+                val pollDeadlineMonoMs = recorderMonotonicMs() + pollDelayMs
+                while (!session.stopRequested.get() && resolvedIsFmp4 == null) {
+                    val remaining = pollDeadlineMonoMs - recorderMonotonicMs()
+                    if (remaining <= 0L) break
+                    val canWaitOnTap = initialTapQueue != null &&
+                        tapAttachment != null &&
+                        !tapIncompatibleExternalAudio &&
+                        !initialTapQueue.detached.get()
+                    if (canWaitOnTap) {
+                        val ev = initialTapQueue.receiveOrTimeout(minOf(remaining, 150L))
+                        if (ev != null) {
+                            initialTapQueue.onEventConsumed(ev)
+                            if (processInitialTapEvent(ev) && resolvedIsFmp4 != null) {
+                                break
+                            }
+                        }
+                    } else {
+                        drainAvailableInitialTapEvents()
+                        if (resolvedIsFmp4 != null) break
+                        awaitSleepOrStop(session, remaining)
+                        break
+                    }
+                }
+                continue
+            }
+            drainAvailableInitialTapEvents()
+            if (resolvedIsFmp4 != null) break
+            if (!hadIncompatibleBeforeFetch &&
+                tapIncompatibleExternalAudio &&
+                !initialResolved.resolvedFromMuxedMaster
+            ) {
                 continue
             }
             resolvedIsFmp4 = initialResolved.media.hasInitMap
             prefetchedInitialMedia = initialResolved.media
         }
 
-        val isFmp4 = resolvedIsFmp4
+        val isFmp4 = resolvedIsFmp4 ?: return
         val ext = if (isFmp4) "mp4" else "ts"
         val mimeType = if (isFmp4) "video/mp4" else "video/mp2t"
         val fileName = "${session.baseStem}.$ext"

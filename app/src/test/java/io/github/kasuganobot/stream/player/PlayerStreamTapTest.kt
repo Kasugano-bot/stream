@@ -9919,6 +9919,368 @@ class PlayerStreamTapTest {
         assertTrue(hub2.usesFmp4InitMap)
     }
 
+    @Test
+    fun `Round22 Finding1_2_6 P2-2 rejected unverified delta with EXT-X-MAP never sets fMP4 format for new scope or trusted MPEG-TS history`() {
+        val baseUrl = "https://cdn-r22-p22-hub.example.com/live"
+        val validTsPlaylist1 = """
+            #EXTM3U
+            #EXT-X-VERSION:9
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:40
+            #EXTINF:2.0,
+            seg40.ts
+        """.trimIndent()
+        val rejectedUnverifiedDeltaWithInitMap = """
+            #EXTM3U
+            #EXT-X-VERSION:9
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:39
+            #EXT-X-SKIP:SKIPPED-SEGMENTS=2
+            #EXT-X-MAP:URI="init.mp4"
+            #EXTINF:2.0,
+            seg41.m4s
+        """.trimIndent()
+        val validTsPlaylist2 = """
+            #EXTM3U
+            #EXT-X-VERSION:9
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:41
+            #EXTINF:2.0,
+            seg41.ts
+        """.trimIndent()
+
+        var activePlaylist = rejectedUnverifiedDeltaWithInitMap
+        val factory = DataSource.Factory {
+            object : DataSource, ResolvedUrlProvider {
+                private var url: String = ""
+                private var data: ByteArray = ByteArray(0)
+                private var pos: Int = 0
+                override val resolvedUrl: String get() = url
+                override fun addTransferListener(transferListener: TransferListener) = Unit
+                override fun getUri(): Uri? = null
+                override fun open(dataSpec: DataSpec): Long {
+                    url = TeeingHlsDataSource.extractDataSpecUrl(dataSpec)
+                    data = when (url) {
+                        "$baseUrl/live.m3u8", "$baseUrl/live.m3u8?_HLS_skip=YES" -> activePlaylist.toByteArray()
+                        "$baseUrl/seg40.ts" -> "SEG40".toByteArray()
+                        "$baseUrl/seg41.ts" -> "SEG41".toByteArray()
+                        else -> throw IOException("404: $url")
+                    }
+                    pos = 0
+                    return data.size.toLong()
+                }
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    val rem = data.size - pos
+                    if (rem <= 0) return C.RESULT_END_OF_INPUT
+                    val n = minOf(length, rem)
+                    System.arraycopy(data, pos, buffer, offset, n)
+                    pos += n
+                    return n
+                }
+                override fun close() {
+                    data = ByteArray(0)
+                    pos = 0
+                }
+            }
+        }
+
+        // Case A (New scope with NO trusted history): rejected unverified delta WITH #EXT-X-MAP MUST keep playlistKnown=false & usesFmp4InitMap=false
+        val hubA = HlsStreamTapHub()
+        val teeA = TeeingHlsDataSource.Factory(factory, hubA, sourceGeneration = 1L)
+        val formatEventsA = ArrayList<Boolean>()
+        hubA.attachListener(
+            object : HlsStreamTapListener by NoopHlsTapListener {
+                override fun onPlaylistFormatResolved(
+                    sourceGeneration: Long,
+                    usesFmp4InitMap: Boolean,
+                    hasIncompatibleExternalAudio: Boolean,
+                    sourceScopeRevision: Long
+                ) {
+                    formatEventsA.add(usesFmp4InitMap)
+                }
+            },
+            fallbackSourceGeneration = 1L
+        )
+        activePlaylist = rejectedUnverifiedDeltaWithInitMap
+        readFully(teeA.createDataSource(), buildTestDataSpec("$baseUrl/live.m3u8?_HLS_skip=YES"))
+        assertFalse("New scope rejected unverified delta MUST keep playlistKnown == false", hubA.playlistKnown)
+        assertFalse("New scope rejected unverified delta WITH #EXT-X-MAP MUST keep usesFmp4InitMap == false", hubA.usesFmp4InitMap)
+        assertTrue("onPlaylistFormatResolved MUST NOT fire for unverified delta", formatEventsA.isEmpty())
+        val bootA = hubA.snapshotBootstrap(1L)
+        assertFalse(bootA.playlistKnown)
+        assertFalse(bootA.usesFmp4InitMap)
+        assertNull(bootA.initMapBytes)
+
+        // When valid MPEG-TS playlist arrives next, resolves cleanly to TS (false)
+        activePlaylist = validTsPlaylist2
+        readFully(teeA.createDataSource(), buildTestDataSpec("$baseUrl/live.m3u8"))
+        assertTrue(hubA.playlistKnown)
+        assertFalse(hubA.usesFmp4InitMap)
+        assertEquals(listOf(false), formatEventsA)
+
+        // Case B (Existing trusted MPEG-TS history): rejected unverified delta WITH #EXT-X-MAP MUST NOT flip trusted TS -> fMP4!
+        val hubB = HlsStreamTapHub()
+        val teeB = TeeingHlsDataSource.Factory(factory, hubB, sourceGeneration = 1L)
+        val formatEventsB = ArrayList<Boolean>()
+        hubB.attachListener(
+            object : HlsStreamTapListener by NoopHlsTapListener {
+                override fun onPlaylistFormatResolved(
+                    sourceGeneration: Long,
+                    usesFmp4InitMap: Boolean,
+                    hasIncompatibleExternalAudio: Boolean,
+                    sourceScopeRevision: Long
+                ) {
+                    formatEventsB.add(usesFmp4InitMap)
+                }
+            },
+            fallbackSourceGeneration = 1L
+        )
+        activePlaylist = validTsPlaylist1
+        readFully(teeB.createDataSource(), buildTestDataSpec("$baseUrl/live.m3u8"))
+        assertTrue(hubB.playlistKnown)
+        assertFalse(hubB.usesFmp4InitMap)
+
+        activePlaylist = rejectedUnverifiedDeltaWithInitMap
+        readFully(teeB.createDataSource(), buildTestDataSpec("$baseUrl/live.m3u8?_HLS_skip=YES"))
+        assertTrue(hubB.currentScopeHasUnverifiedDeltaSkip)
+        assertTrue("Trusted MPEG-TS history MUST keep playlistKnown == true", hubB.playlistKnown)
+        assertFalse("Rejected unverified delta WITH #EXT-X-MAP MUST NOT flip trusted MPEG-TS usesFmp4InitMap to true", hubB.usesFmp4InitMap)
+        val bootB = hubB.snapshotBootstrap(1L)
+        assertTrue(bootB.playlistKnown)
+        assertFalse(bootB.usesFmp4InitMap)
+        assertNull(bootB.initMapBytes)
+        assertEquals(listOf(false, false), formatEventsB)
+    }
+
+    @Test
+    fun `Round22 Finding1_2_6 P2-4 same-key Primary init and Primary media flag role ambiguity at open and EOF while distinct byte ranges succeed`() {
+        val baseUrl = "https://cdn-r22-p24-hub.example.com/live"
+        // Exact Codex repro: 1 Primary init (a%20b.mp4) + 1 Primary media ({$clip}.mp4 -> Media3 URL a%20b.mp4), both rangeless
+        val singleRoleAmbiguityPlaylist = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:41
+            #EXT-X-DEFINE:QUERYPARAM="clip"
+            #EXT-X-MAP:URI="a%20b.mp4"
+            #EXTINF:2.0,
+            {${'$'}clip}.mp4
+        """.trimIndent()
+        val cleanInitPlaylist = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:40
+            #EXT-X-DEFINE:QUERYPARAM="clip"
+            #EXT-X-MAP:URI="a%20b.mp4"
+            #EXTINF:2.0,
+            seg40.m4s
+        """.trimIndent()
+        val refreshMediaOnPriorInitPlaylist = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:41
+            #EXT-X-DEFINE:QUERYPARAM="clip"
+            #EXT-X-MAP:URI="init2.mp4"
+            #EXTINF:2.0,
+            {${'$'}clip}.mp4
+        """.trimIndent()
+        val cleanMediaPlaylist = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:40
+            #EXT-X-DEFINE:QUERYPARAM="clip"
+            #EXT-X-MAP:URI="init0.mp4"
+            #EXTINF:2.0,
+            a%20b.mp4
+        """.trimIndent()
+        val refreshInitOnPriorMediaPlaylist = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:41
+            #EXT-X-DEFINE:QUERYPARAM="clip"
+            #EXT-X-MAP:URI="a%20b.mp4"
+            #EXTINF:2.0,
+            seg41.m4s
+        """.trimIndent()
+        // Control: same URI stream.mp4 with DISTINCT byte ranges (720@0 vs 1000@720) MUST NOT collide!
+        val distinctByteRangePlaylist = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:50
+            #EXT-X-MAP:URI="stream.mp4",BYTERANGE="720@0"
+            #EXTINF:2.0,
+            #EXT-X-BYTERANGE:1000@720
+            stream.mp4
+        """.trimIndent()
+
+        val streamBytes = ByteArray(1720) { idx -> if (idx < 720) 'I'.code.toByte() else 'M'.code.toByte() }
+        var activePlaylist = singleRoleAmbiguityPlaylist
+        val factory = DataSource.Factory {
+            object : DataSource, ResolvedUrlProvider {
+                private var url: String = ""
+                private var data: ByteArray = ByteArray(0)
+                private var pos: Int = 0
+                override val resolvedUrl: String get() = url
+                override fun addTransferListener(transferListener: TransferListener) = Unit
+                override fun getUri(): Uri? = null
+                override fun open(dataSpec: DataSpec): Long {
+                    url = TeeingHlsDataSource.extractDataSpecUrl(dataSpec)
+                    val full = when (url) {
+                        "$baseUrl/media.m3u8?clip=a+b" -> activePlaylist.toByteArray()
+                        "$baseUrl/byterange.m3u8" -> distinctByteRangePlaylist.toByteArray()
+                        "$baseUrl/a%20b.mp4" -> "AMBIGUOUS_PAYLOAD".toByteArray()
+                        "$baseUrl/stream.mp4" -> streamBytes
+                        else -> throw IOException("404: $url")
+                    }
+                    val start = dataSpec.position.toInt().coerceIn(0, full.size)
+                    val end = if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
+                        (start + dataSpec.length.toInt()).coerceIn(start, full.size)
+                    } else {
+                        full.size
+                    }
+                    data = full.copyOfRange(start, end)
+                    pos = 0
+                    return data.size.toLong()
+                }
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    val rem = data.size - pos
+                    if (rem <= 0) return C.RESULT_END_OF_INPUT
+                    val n = minOf(length, rem)
+                    System.arraycopy(data, pos, buffer, offset, n)
+                    pos += n
+                    return n
+                }
+                override fun close() {
+                    data = ByteArray(0)
+                    pos = 0
+                }
+            }
+        }
+
+        // Case 1 (Exact Codex repro at open()): same-playlist rangeless init a%20b.mp4 + media {$clip}.mp4
+        val hub1 = HlsStreamTapHub()
+        val tee1 = TeeingHlsDataSource.Factory(factory, hub1, sourceGeneration = 1L)
+        val inits1 = ArrayList<String>()
+        val emitted1 = ArrayList<HlsTappedSegment>()
+        val drops1 = ArrayList<String>()
+        hub1.attachListener(
+            object : HlsStreamTapListener by NoopHlsTapListener {
+                override fun onInitSegment(sourceGeneration: Long, cacheKey: String, url: String, byteRange: HlsTapByteRange?, bytes: ByteArray) {
+                    inits1.add(url)
+                }
+                override fun onMediaSegment(segment: HlsTappedSegment) {
+                    emitted1.add(segment)
+                }
+                override fun onMediaSegmentDropped(sourceGeneration: Long, reason: String, sourceScopeRevision: Long) {
+                    drops1.add(reason)
+                }
+            },
+            fallbackSourceGeneration = 1L
+        )
+        activePlaylist = singleRoleAmbiguityPlaylist
+        readFully(tee1.createDataSource(), buildTestDataSpec("$baseUrl/media.m3u8?clip=a+b"))
+        val peek1 = hub1.peekRegisteredResource("$baseUrl/a%20b.mp4", null)
+        assertNull(peek1.initSegment)
+        assertNull(peek1.mediaSegment)
+        assertEquals(HlsStreamTapHub.DEFINE_ROLE_AMBIGUITY_DROP_REASON, peek1.conflictDropReason)
+        assertNull(hub1.findInitSegment("$baseUrl/a%20b.mp4", "$baseUrl/a%20b.mp4", null))
+        assertNull(hub1.findMediaSegment("$baseUrl/a%20b.mp4", "$baseUrl/a%20b.mp4", null))
+        readFully(tee1.createDataSource(), buildTestDataSpec("$baseUrl/a%20b.mp4"))
+        assertTrue("Role-ambiguous a%20b.mp4 MUST NOT be swallowed as init", inits1.isEmpty())
+        assertTrue("Role-ambiguous a%20b.mp4 MUST NOT emit media", emitted1.isEmpty())
+        assertEquals(listOf(HlsStreamTapHub.DEFINE_ROLE_AMBIGUITY_DROP_REASON), drops1)
+
+        // Case 2 (Cross-refresh in-flight init EOF): Refresh 1 registers init a%20b.mp4 -> open in-flight -> Refresh 2 registers media {$clip}.mp4 (a%20b.mp4) -> EOF drops!
+        val hub2 = HlsStreamTapHub()
+        val tee2 = TeeingHlsDataSource.Factory(factory, hub2, sourceGeneration = 1L)
+        val inits2 = ArrayList<String>()
+        val drops2 = ArrayList<String>()
+        hub2.attachListener(
+            object : HlsStreamTapListener by NoopHlsTapListener {
+                override fun onInitSegment(sourceGeneration: Long, cacheKey: String, url: String, byteRange: HlsTapByteRange?, bytes: ByteArray) {
+                    inits2.add(url)
+                }
+                override fun onMediaSegmentDropped(sourceGeneration: Long, reason: String, sourceScopeRevision: Long) {
+                    drops2.add(reason)
+                }
+            },
+            fallbackSourceGeneration = 1L
+        )
+        activePlaylist = cleanInitPlaylist
+        readFully(tee2.createDataSource(), buildTestDataSpec("$baseUrl/media.m3u8?clip=a+b"))
+        val inFlightInitDs = tee2.createDataSource()
+        inFlightInitDs.open(buildTestDataSpec("$baseUrl/a%20b.mp4"))
+        activePlaylist = refreshMediaOnPriorInitPlaylist
+        readFully(tee2.createDataSource(), buildTestDataSpec("$baseUrl/media.m3u8?clip=a+b"))
+        val buf = ByteArray(1024)
+        while (inFlightInitDs.read(buf, 0, buf.size) != C.RESULT_END_OF_INPUT) {}
+        inFlightInitDs.close()
+        assertTrue("Cross-refresh role ambiguity MUST reject in-flight init at EOF", inits2.isEmpty())
+        assertEquals(listOf(HlsStreamTapHub.DEFINE_ROLE_AMBIGUITY_DROP_REASON), drops2)
+
+        // Case 3 (Cross-refresh in-flight media EOF): Refresh 1 registers media a%20b.mp4 -> open in-flight -> Refresh 2 registers init a%20b.mp4 -> EOF drops!
+        val hub3 = HlsStreamTapHub()
+        val tee3 = TeeingHlsDataSource.Factory(factory, hub3, sourceGeneration = 1L)
+        val emitted3 = ArrayList<HlsTappedSegment>()
+        val drops3 = ArrayList<String>()
+        hub3.attachListener(
+            object : HlsStreamTapListener by NoopHlsTapListener {
+                override fun onMediaSegment(segment: HlsTappedSegment) {
+                    emitted3.add(segment)
+                }
+                override fun onMediaSegmentDropped(sourceGeneration: Long, reason: String, sourceScopeRevision: Long) {
+                    drops3.add(reason)
+                }
+            },
+            fallbackSourceGeneration = 1L
+        )
+        activePlaylist = cleanMediaPlaylist
+        readFully(tee3.createDataSource(), buildTestDataSpec("$baseUrl/media.m3u8?clip=a+b"))
+        val inFlightMediaDs = tee3.createDataSource()
+        inFlightMediaDs.open(buildTestDataSpec("$baseUrl/a%20b.mp4"))
+        activePlaylist = refreshInitOnPriorMediaPlaylist
+        readFully(tee3.createDataSource(), buildTestDataSpec("$baseUrl/media.m3u8?clip=a+b"))
+        while (inFlightMediaDs.read(buf, 0, buf.size) != C.RESULT_END_OF_INPUT) {}
+        inFlightMediaDs.close()
+        assertTrue("Cross-refresh role ambiguity MUST reject in-flight media at EOF", emitted3.isEmpty())
+        assertEquals(listOf(HlsStreamTapHub.DEFINE_ROLE_AMBIGUITY_DROP_REASON), drops3)
+
+        // Case 4 (Control): same URI stream.mp4 with DISTINCT byte ranges (720@0 init vs 1000@720 media) works 100% cleanly!
+        val hub4 = HlsStreamTapHub()
+        val tee4 = TeeingHlsDataSource.Factory(factory, hub4, sourceGeneration = 1L)
+        val inits4 = ArrayList<ByteArray>()
+        val emitted4 = ArrayList<HlsTappedSegment>()
+        val drops4 = ArrayList<String>()
+        hub4.attachListener(
+            object : HlsStreamTapListener by NoopHlsTapListener {
+                override fun onInitSegment(sourceGeneration: Long, cacheKey: String, url: String, byteRange: HlsTapByteRange?, bytes: ByteArray) {
+                    inits4.add(bytes)
+                }
+                override fun onMediaSegment(segment: HlsTappedSegment) {
+                    emitted4.add(segment)
+                }
+                override fun onMediaSegmentDropped(sourceGeneration: Long, reason: String, sourceScopeRevision: Long) {
+                    drops4.add(reason)
+                }
+            },
+            fallbackSourceGeneration = 1L
+        )
+        readFully(tee4.createDataSource(), buildTestDataSpec("$baseUrl/byterange.m3u8"))
+        readFully(tee4.createDataSource(), buildTestDataSpec("$baseUrl/stream.mp4", position = 0L, length = 720L))
+        readFully(tee4.createDataSource(), buildTestDataSpec("$baseUrl/stream.mp4", position = 720L, length = 1000L))
+        assertEquals(1, inits4.size)
+        assertEquals(720, inits4.single().size)
+        assertEquals(1, emitted4.size)
+        assertEquals(50L, emitted4.single().sequenceNumber)
+        assertEquals(1000, emitted4.single().totalBytes)
+        assertTrue("Distinct byte ranges on same URI MUST emit ZERO drops", drops4.isEmpty())
+    }
+
     private object NoopFlvTapListener : FlvStreamTapListener {
         override fun onSourceReset(bootstrap: FlvTapBootstrap) = Unit
         override fun onFlvHeader(sourceGeneration: Long, headerBytes: ByteArray) = Unit
