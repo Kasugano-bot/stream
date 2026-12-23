@@ -9687,4 +9687,659 @@ class GithubReleaseUpdaterTest {
         assertEquals(75L, zip64UnalignedLayout.dataOffset)
         assertNotNull("ZIP64 unaligned APK MUST be rejected by validateApkArchive", GithubReleaseUpdater.validateApkArchive(zip64UnalignedApk, supportedAbis = listOf("arm64-v8a"), deviceSdkInt = 35, deviceSdkCodename = "REL"))
     }
+
+    @Test
+    fun `validateApkArchive and downloadUpdate reject duplicate resources arsc or AndroidManifest and ZIP LFH filename mismatches across all API levels`() = runBlocking {
+        // Exact Codex Round 26 Finding #18 P2-4 Repro (AOSP system/core/libziparchive/zip_archive.cc):
+        // Android's libziparchive / aapt2 rejects APKs with:
+        //   1. Duplicate exact Central Directory entries (even if BOTH resources.arsc entries are
+        //      STORED and 4-byte aligned!), OR
+        //   2. A Local File Header raw filename at localHeaderOffset + 30 that differs from the
+        //      Central Directory filename (same byte length like "resources.arsx" OR different
+        //      length like "res.arsc"), OR
+        //   3. Duplicate AndroidManifest.xml or mismatched LFH name ("AndroidManifest.xmx") or
+        //      CD/LFH header mismatches on ANY Android API level (28+, 29, 30, 34, 35).
+        val aapt2Tools = findHostAapt2AndAndroidJar()
+        assertNotNull("Expected host Android SDK aapt2 and android.jar for real SDK 37 ZIP identity verification", aapt2Tools)
+        val (aapt2, androidJar) = aapt2Tools!!
+        val zipalign = findHostZipalign(aapt2)
+        assertNotNull("Expected host Android SDK zipalign next to aapt2", zipalign)
+        val apksigner = findHostApksigner(aapt2)
+        assertNotNull("Expected host Android SDK apksigner next to aapt2", apksigner)
+
+        val workDir = tempFolder.newFolder("codex_r27_18_p2_4_repro_${System.nanoTime()}")
+
+        // 1. Compile REAL targetSdkVersion=35 APK with host SDK 37 aapt2
+        val resDir = File(workDir, "res/values").apply { mkdirs() }
+        File(resDir, "integers.xml").writeText(
+            """
+            <?xml version="1.0" encoding="utf-8"?>
+            <resources>
+                <integer name="ext_sdk">30</integer>
+                <integer name="ext_ver">1</integer>
+            </resources>
+            """.trimIndent()
+        )
+        val compiledResZip = File(workDir, "compiled_res.zip")
+        val compileProc = ProcessBuilder(
+            aapt2.absolutePath,
+            "compile",
+            "--dir", File(workDir, "res").absolutePath,
+            "-o", compiledResZip.absolutePath
+        ).redirectErrorStream(true).start()
+        val compileOut = compileProc.inputStream.bufferedReader(Charsets.UTF_8).readText()
+        assertTrue("aapt2 compile timed out:\n$compileOut", compileProc.waitFor(30, TimeUnit.SECONDS))
+        assertEquals("aapt2 compile failed:\n$compileOut", 0, compileProc.exitValue())
+
+        fun compileManifestAndArsc(label: String, targetSdk: Int): Pair<ByteArray, ByteArray> {
+            val manifestXml = """
+                <?xml version="1.0" encoding="utf-8"?>
+                <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                    package="io.github.kasuganobot.stream"
+                    android:versionCode="39"
+                    android:versionName="3.9.0">
+                    <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="$targetSdk">
+                        <extension-sdk android:sdkVersion="@integer/ext_sdk" android:minExtensionVersion="@integer/ext_ver" />
+                    </uses-sdk>
+                    <application android:label="PureStream" />
+                </manifest>
+            """.trimIndent()
+            val manifestFile = File(workDir, "${label}_AndroidManifest.xml").apply { writeText(manifestXml) }
+            val linkedApk = File(workDir, "${label}_linked.apk")
+            val linkProc = ProcessBuilder(
+                aapt2.absolutePath,
+                "link",
+                "-I", androidJar.absolutePath,
+                "--manifest", manifestFile.absolutePath,
+                "-o", linkedApk.absolutePath,
+                compiledResZip.absolutePath
+            ).redirectErrorStream(true).start()
+            val linkOut = linkProc.inputStream.bufferedReader(Charsets.UTF_8).readText()
+            assertTrue("aapt2 link ($label) timed out:\n$linkOut", linkProc.waitFor(30, TimeUnit.SECONDS))
+            assertEquals("aapt2 link ($label) failed:\n$linkOut", 0, linkProc.exitValue())
+
+            return ZipFile(linkedApk).use { z ->
+                val m = z.getInputStream(z.getEntry("AndroidManifest.xml")).use { it.readBytes() }
+                val a = z.getInputStream(z.getEntry("resources.arsc")).use { it.readBytes() }
+                m to a
+            }
+        }
+
+        val (realManifest35Bytes, realArscBytes) = compileManifestAndArsc("target35", 35)
+        val (realManifest29Bytes, _) = compileManifestAndArsc("target29", 29)
+
+        // 2. Generate keystore and build signed real aligned control + universal fallback APKs
+        val keytool = File(System.getProperty("java.home"), "bin/keytool")
+        assertTrue("Expected keytool at ${keytool.absolutePath}", keytool.isFile && keytool.canExecute())
+        val keystoreFile = File(workDir, "test_r27.p12")
+        val keytoolProc = ProcessBuilder(
+            keytool.absolutePath,
+            "-genkeypair",
+            "-storetype", "PKCS12",
+            "-keystore", keystoreFile.absolutePath,
+            "-storepass", "testpass",
+            "-keypass", "testpass",
+            "-alias", "testkey",
+            "-keyalg", "RSA",
+            "-keysize", "2048",
+            "-validity", "365",
+            "-dname", "CN=PureStreamTestR27,O=Test,C=US"
+        ).redirectErrorStream(true).start()
+        val keytoolOut = keytoolProc.inputStream.bufferedReader(Charsets.UTF_8).readText()
+        assertTrue("keytool timed out:\n$keytoolOut", keytoolProc.waitFor(30, TimeUnit.SECONDS))
+        assertEquals("keytool failed:\n$keytoolOut", 0, keytoolProc.exitValue())
+
+        fun buildSignedValidApk(name: String, nativeAbis: List<String>): File {
+            val rawOut = ByteArrayOutputStream()
+            ZipOutputStream(rawOut).use { zos ->
+                zos.putNextEntry(ZipEntry("AndroidManifest.xml"))
+                zos.write(realManifest35Bytes)
+                zos.closeEntry()
+                writeStoredZipEntry(rawOut, zos, "resources.arsc", realArscBytes, alignTo = 0)
+                for (abi in nativeAbis) {
+                    zos.putNextEntry(ZipEntry("lib/$abi/libpurestream.so"))
+                    zos.write(byteArrayOf(0x7F, 0x45, 0x4C, 0x46))
+                    zos.closeEntry()
+                }
+            }
+            val rawFile = File(workDir, "${name}_raw.apk").apply { writeBytes(rawOut.toByteArray()) }
+            val alignedFile = File(workDir, "${name}_aligned.apk").also { runHostZipalign(zipalign!!, rawFile, it) }
+            val signedFile = File(workDir, "${name}_signed.apk")
+            val pb = ProcessBuilder(
+                apksigner!!.absolutePath,
+                "sign",
+                "--ks", keystoreFile.absolutePath,
+                "--ks-type", "PKCS12",
+                "--ks-pass", "pass:testpass",
+                "--key-pass", "pass:testpass",
+                "--ks-key-alias", "testkey",
+                "--alignment-preserved",
+                "--out", signedFile.absolutePath,
+                alignedFile.absolutePath
+            ).redirectErrorStream(true)
+            pb.environment()["JAVA_HOME"] = System.getProperty("java.home")
+            val proc = pb.start()
+            val out = proc.inputStream.bufferedReader(Charsets.UTF_8).readText()
+            assertTrue("apksigner timed out:\n$out", proc.waitFor(30, TimeUnit.SECONDS))
+            assertEquals("apksigner failed:\n$out", 0, proc.exitValue())
+            return signedFile
+        }
+
+        fun runAapt2DumpBadging(apk: File): Pair<Int, String> {
+            val proc = ProcessBuilder(aapt2.absolutePath, "dump", "badging", apk.absolutePath)
+                .redirectErrorStream(true)
+                .start()
+            val out = proc.inputStream.bufferedReader(Charsets.UTF_8).readText()
+            assertTrue("aapt2 dump badging timed out for ${apk.name}:\n$out", proc.waitFor(20, TimeUnit.SECONDS))
+            return proc.exitValue() to out
+        }
+
+        // Low-level ZIP writer with independent CD name vs LFH raw filename, alignment control,
+        // duplicate entry support, and CD/LFH compression method & CRC control.
+        data class ZipIdentitySpec(
+            val cdName: String,
+            val lfhName: String = cdName,
+            val data: ByteArray,
+            val cdMethod: Int = ZipEntry.STORED,
+            val localMethod: Int = cdMethod,
+            val alignDataTo4: Boolean = false,
+            val lfhCrcOverride: Long? = null
+        )
+
+        fun putU16(out: ByteArrayOutputStream, v: Int) {
+            out.write(v and 0xFF); out.write((v ushr 8) and 0xFF)
+        }
+        fun putU32(out: ByteArrayOutputStream, v: Long) {
+            out.write((v and 0xFF).toInt())
+            out.write(((v ushr 8) and 0xFF).toInt())
+            out.write(((v ushr 16) and 0xFF).toInt())
+            out.write(((v ushr 24) and 0xFF).toInt())
+        }
+        fun deflateRaw(input: ByteArray): ByteArray {
+            val deflater = Deflater(Deflater.DEFAULT_COMPRESSION, true)
+            deflater.setInput(input)
+            deflater.finish()
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(1024)
+            while (!deflater.finished()) {
+                val n = deflater.deflate(buf)
+                if (n > 0) out.write(buf, 0, n)
+            }
+            deflater.end()
+            return out.toByteArray()
+        }
+
+        fun writeIdentityApk(fileName: String, specs: List<ZipIdentitySpec>): Pair<File, List<Long>> {
+            val out = ByteArrayOutputStream()
+            val cd = ByteArrayOutputStream()
+            val dataOffsets = ArrayList<Long>(specs.size)
+            for (spec in specs) {
+                val cdNameBytes = spec.cdName.toByteArray(Charsets.UTF_8)
+                val lfhNameBytes = spec.lfhName.toByteArray(Charsets.UTF_8)
+                val crc = CRC32().apply { update(spec.data) }.value
+                val payload = if (spec.cdMethod == ZipEntry.DEFLATED || spec.localMethod == ZipEntry.DEFLATED) {
+                    deflateRaw(spec.data)
+                } else {
+                    spec.data
+                }
+                val lfhOffset = out.size().toLong()
+                val baseDataOffset = lfhOffset + 30L + lfhNameBytes.size.toLong()
+                val padLen = if (spec.alignDataTo4) ((4 - (baseDataOffset % 4L).toInt()) % 4) else 0
+                val lfhExtra = ByteArray(padLen)
+                dataOffsets.add(baseDataOffset + padLen.toLong())
+
+                // Local File Header
+                putU32(out, 0x04034b50L)
+                putU16(out, 20)
+                putU16(out, 0) // gpFlag (bit 3 = 0)
+                putU16(out, spec.localMethod)
+                putU16(out, 0); putU16(out, 0)
+                putU32(out, spec.lfhCrcOverride ?: crc)
+                putU32(out, payload.size.toLong())
+                putU32(out, spec.data.size.toLong())
+                putU16(out, lfhNameBytes.size)
+                putU16(out, lfhExtra.size)
+                out.write(lfhNameBytes)
+                out.write(lfhExtra)
+                out.write(payload)
+
+                // Central Directory Header
+                putU32(cd, 0x02014b50L)
+                putU16(cd, 20); putU16(cd, 20)
+                putU16(cd, 0)
+                putU16(cd, spec.cdMethod)
+                putU16(cd, 0); putU16(cd, 0)
+                putU32(cd, crc)
+                putU32(cd, payload.size.toLong())
+                putU32(cd, spec.data.size.toLong())
+                putU16(cd, cdNameBytes.size)
+                putU16(cd, 0); putU16(cd, 0); putU16(cd, 0); putU16(cd, 0)
+                putU32(cd, 0)
+                putU32(cd, lfhOffset)
+                cd.write(cdNameBytes)
+            }
+            val cdBytes = cd.toByteArray()
+            val cdOffset = out.size().toLong()
+            out.write(cdBytes)
+            putU32(out, 0x06054b50L)
+            putU16(out, 0); putU16(out, 0)
+            putU16(out, specs.size); putU16(out, specs.size)
+            putU32(out, cdBytes.size.toLong())
+            putU32(out, cdOffset)
+            putU16(out, 0)
+            return File(workDir, "$fileName.apk").apply { writeBytes(out.toByteArray()) } to dataOffsets
+        }
+
+        val elfStub = byteArrayOf(0x7F, 0x45, 0x4C, 0x46)
+        val arm64LibSpec = ZipIdentitySpec("lib/arm64-v8a/libpurestream.so", data = elfStub, cdMethod = ZipEntry.DEFLATED)
+
+        // 3. Build valid signed control & universal fallback APKs
+        val validControlApk = buildSignedValidApk("valid_control_r27", listOf("arm64-v8a"))
+        val universalFallbackApk = buildSignedValidApk("universal_fallback_r27", listOf("arm64-v8a", "x86_64"))
+        val (validRc, validOut) = runAapt2DumpBadging(validControlApk)
+        assertEquals("Host SDK 37 aapt2 dump badging MUST accept valid control APK:\n$validOut", 0, validRc)
+
+        // 4. Exact Codex Repro 1: TWO uncompressed, 4-byte-aligned "resources.arsc" entries!
+        val (dupAlignedArscApk, dupAlignedOffsets) = writeIdentityApk(
+            "codex_repro1_dup_aligned_arsc",
+            listOf(
+                ZipIdentitySpec("resources.arsc", data = realArscBytes, cdMethod = ZipEntry.STORED, alignDataTo4 = true),
+                ZipIdentitySpec("resources.arsc", data = realArscBytes, cdMethod = ZipEntry.STORED, alignDataTo4 = true),
+                ZipIdentitySpec("AndroidManifest.xml", data = realManifest35Bytes, cdMethod = ZipEntry.DEFLATED),
+                arm64LibSpec
+            )
+        )
+        assertEquals("First duplicate resources.arsc MUST be 4-byte aligned", 0L, dupAlignedOffsets[0] % 4L)
+        assertEquals("Second duplicate resources.arsc MUST be 4-byte aligned", 0L, dupAlignedOffsets[1] % 4L)
+        val (dupArscAaptRc, dupArscAaptOut) = runAapt2DumpBadging(dupAlignedArscApk)
+        assertTrue(
+            "Host SDK 37 aapt2 MUST reject duplicate resources.arsc (rc=$dupArscAaptRc):\n$dupArscAaptOut",
+            dupArscAaptRc != 0 && dupArscAaptOut.contains("Duplicate entries", ignoreCase = true)
+        )
+        val dupArscLayout = GithubReleaseUpdater.inspectZipEntryStorageLayout(dupAlignedArscApk, "resources.arsc")!!
+        val dupArscError = requireNotNull(dupArscLayout.error) {
+            "inspectZipEntryStorageLayout MUST report error for duplicate resources.arsc"
+        }
+        assertTrue(
+            "Expected duplicate resources.arsc error with count=2, got: $dupArscError",
+            dupArscError.contains("重复") && dupArscError.contains("resources.arsc") && dupArscError.contains("count=2")
+        )
+
+        // Also verify pre-R targetSdk=29 with duplicate resources.arsc is rejected on ALL API levels!
+        val (dupArscTarget29Apk, _) = writeIdentityApk(
+            "dup_aligned_arsc_target29",
+            listOf(
+                ZipIdentitySpec("resources.arsc", data = realArscBytes, cdMethod = ZipEntry.STORED, alignDataTo4 = true),
+                ZipIdentitySpec("resources.arsc", data = realArscBytes, cdMethod = ZipEntry.STORED, alignDataTo4 = true),
+                ZipIdentitySpec("AndroidManifest.xml", data = realManifest29Bytes, cdMethod = ZipEntry.DEFLATED),
+                arm64LibSpec
+            )
+        )
+
+        // 5. Exact Codex Repro 2: CD "resources.arsc" (STORED, 4-byte aligned) vs LFH "resources.arsx" (same 14-byte length!)
+        val (lfhSameLenArscApk, lfhSameLenOffsets) = writeIdentityApk(
+            "codex_repro2_lfh_same_len_arsx",
+            listOf(
+                ZipIdentitySpec(
+                    cdName = "resources.arsc",
+                    lfhName = "resources.arsx",
+                    data = realArscBytes,
+                    cdMethod = ZipEntry.STORED,
+                    alignDataTo4 = true
+                ),
+                ZipIdentitySpec("AndroidManifest.xml", data = realManifest35Bytes, cdMethod = ZipEntry.DEFLATED),
+                arm64LibSpec
+            )
+        )
+        assertEquals("Repro 2 resources.arsc data offset MUST be 4-byte aligned", 0L, lfhSameLenOffsets[0] % 4L)
+        val (lfhSameLenAaptRc, lfhSameLenAaptOut) = runAapt2DumpBadging(lfhSameLenArscApk)
+        assertTrue(
+            "Host SDK 37 aapt2 MUST reject same-length LFH filename mismatch (rc=$lfhSameLenAaptRc):\n$lfhSameLenAaptOut",
+            lfhSameLenAaptRc != 0 && lfhSameLenAaptOut.contains("lfh name did not match", ignoreCase = true)
+        )
+        val lfhSameLenLayout = GithubReleaseUpdater.inspectZipEntryStorageLayout(lfhSameLenArscApk, "resources.arsc")!!
+        val lfhSameLenError = requireNotNull(lfhSameLenLayout.error) {
+            "inspectZipEntryStorageLayout MUST report error for LFH filename mismatch"
+        }
+        assertTrue(
+            "Expected LFH/CD mismatch error, got: $lfhSameLenError",
+            lfhSameLenError.contains("resources.arsc") && lfhSameLenError.contains("本地文件头名称与中央目录不一致")
+        )
+
+        // Also mutate a REAL signed (v1+v2+v3 APK Signing Block) APK's LFH filename byte from "resources.arsc" to "resources.arsx"!
+        val signedMutatedBytes = validControlApk.readBytes()
+        val arscNamePattern = "resources.arsc".toByteArray(Charsets.UTF_8)
+        var mutatedLfhOffset = -1
+        for (i in 0..(signedMutatedBytes.size - 30 - arscNamePattern.size)) {
+            if (signedMutatedBytes[i] == 0x50.toByte() &&
+                signedMutatedBytes[i + 1] == 0x4B.toByte() &&
+                signedMutatedBytes[i + 2] == 0x03.toByte() &&
+                signedMutatedBytes[i + 3] == 0x04.toByte()
+            ) {
+                var matched = true
+                for (j in arscNamePattern.indices) {
+                    if (signedMutatedBytes[i + 30 + j] != arscNamePattern[j]) {
+                        matched = false
+                        break
+                    }
+                }
+                if (matched) {
+                    mutatedLfhOffset = i
+                    signedMutatedBytes[i + 30 + arscNamePattern.size - 1] = 'x'.code.toByte()
+                    break
+                }
+            }
+        }
+        assertTrue("Expected to find resources.arsc LFH inside signed control APK", mutatedLfhOffset >= 0)
+        val signedLfhMutatedApk = File(workDir, "signed_lfh_mutated_arsx.apk").apply { writeBytes(signedMutatedBytes) }
+        val (signedMutAaptRc, signedMutAaptOut) = runAapt2DumpBadging(signedLfhMutatedApk)
+        assertTrue(
+            "Host SDK 37 aapt2 MUST reject LFH-mutated signed APK (rc=$signedMutAaptRc):\n$signedMutAaptOut",
+            signedMutAaptRc != 0 && signedMutAaptOut.contains("lfh name did not match", ignoreCase = true)
+        )
+
+        // 6. Different-length LFH filename test: CD "resources.arsc" (14B) vs LFH "res.arsc" (8B, 4-byte aligned!)
+        val (lfhDiffLenArscApk, lfhDiffLenOffsets) = writeIdentityApk(
+            "lfh_diff_len_res_arsc",
+            listOf(
+                ZipIdentitySpec(
+                    cdName = "resources.arsc",
+                    lfhName = "res.arsc",
+                    data = realArscBytes,
+                    cdMethod = ZipEntry.STORED,
+                    alignDataTo4 = true
+                ),
+                ZipIdentitySpec("AndroidManifest.xml", data = realManifest35Bytes, cdMethod = ZipEntry.DEFLATED),
+                arm64LibSpec
+            )
+        )
+        assertEquals(0L, lfhDiffLenOffsets[0] % 4L)
+        val (lfhDiffLenAaptRc, lfhDiffLenAaptOut) = runAapt2DumpBadging(lfhDiffLenArscApk)
+        assertTrue(
+            "Host SDK 37 aapt2 MUST reject different-length LFH name (rc=$lfhDiffLenAaptRc):\n$lfhDiffLenAaptOut",
+            lfhDiffLenAaptRc != 0 && lfhDiffLenAaptOut.contains("lfh name length did not match", ignoreCase = true)
+        )
+
+        // 7. AndroidManifest.xml identity tests: duplicate, same-length LFH mismatch, diff-length LFH mismatch, CD/LFH method mismatch
+        val (dupManifestApk, _) = writeIdentityApk(
+            "dup_android_manifest",
+            listOf(
+                ZipIdentitySpec("resources.arsc", data = realArscBytes, cdMethod = ZipEntry.STORED, alignDataTo4 = true),
+                ZipIdentitySpec("AndroidManifest.xml", data = realManifest35Bytes, cdMethod = ZipEntry.DEFLATED),
+                ZipIdentitySpec("AndroidManifest.xml", data = realManifest35Bytes, cdMethod = ZipEntry.DEFLATED),
+                arm64LibSpec
+            )
+        )
+        val (dupManAaptRc, dupManAaptOut) = runAapt2DumpBadging(dupManifestApk)
+        assertTrue(
+            "Host SDK 37 aapt2 MUST reject duplicate AndroidManifest.xml (rc=$dupManAaptRc):\n$dupManAaptOut",
+            dupManAaptRc != 0 && dupManAaptOut.contains("Duplicate entries", ignoreCase = true)
+        )
+
+        val (lfhSameLenManifestApk, _) = writeIdentityApk(
+            "lfh_same_len_manifest_xmx",
+            listOf(
+                ZipIdentitySpec("resources.arsc", data = realArscBytes, cdMethod = ZipEntry.STORED, alignDataTo4 = true),
+                ZipIdentitySpec(
+                    cdName = "AndroidManifest.xml",
+                    lfhName = "AndroidManifest.xmx",
+                    data = realManifest35Bytes,
+                    cdMethod = ZipEntry.DEFLATED
+                ),
+                arm64LibSpec
+            )
+        )
+        val (lfhManAaptRc, lfhManAaptOut) = runAapt2DumpBadging(lfhSameLenManifestApk)
+        assertTrue(
+            "Host SDK 37 aapt2 MUST reject AndroidManifest.xml LFH mismatch (rc=$lfhManAaptRc):\n$lfhManAaptOut",
+            lfhManAaptRc != 0 && lfhManAaptOut.contains("lfh name did not match", ignoreCase = true)
+        )
+
+        val (lfhDiffLenManifestApk, _) = writeIdentityApk(
+            "lfh_diff_len_manifest",
+            listOf(
+                ZipIdentitySpec("resources.arsc", data = realArscBytes, cdMethod = ZipEntry.STORED, alignDataTo4 = true),
+                ZipIdentitySpec(
+                    cdName = "AndroidManifest.xml",
+                    lfhName = "Manifest.xml",
+                    data = realManifest35Bytes,
+                    cdMethod = ZipEntry.DEFLATED
+                ),
+                arm64LibSpec
+            )
+        )
+        val (lfhDiffManAaptRc, _) = runAapt2DumpBadging(lfhDiffLenManifestApk)
+        assertTrue("Host SDK 37 aapt2 MUST reject different-length AndroidManifest.xml LFH name", lfhDiffManAaptRc != 0)
+
+        val (manifestMethodMismatchApk, _) = writeIdentityApk(
+            "manifest_cd_lfh_method_mismatch",
+            listOf(
+                ZipIdentitySpec("resources.arsc", data = realArscBytes, cdMethod = ZipEntry.STORED, alignDataTo4 = true),
+                ZipIdentitySpec(
+                    cdName = "AndroidManifest.xml",
+                    data = realManifest35Bytes,
+                    cdMethod = ZipEntry.DEFLATED,
+                    localMethod = ZipEntry.STORED
+                ),
+                arm64LibSpec
+            )
+        )
+
+        val (arscMethodMismatchApk, _) = writeIdentityApk(
+            "arsc_cd_lfh_method_mismatch_pre_r",
+            listOf(
+                ZipIdentitySpec(
+                    cdName = "resources.arsc",
+                    data = realArscBytes,
+                    cdMethod = ZipEntry.STORED,
+                    localMethod = ZipEntry.DEFLATED,
+                    alignDataTo4 = true
+                ),
+                ZipIdentitySpec("AndroidManifest.xml", data = realManifest35Bytes, cdMethod = ZipEntry.DEFLATED),
+                arm64LibSpec
+            )
+        )
+
+        val (arscCrcMismatchApk, _) = writeIdentityApk(
+            "arsc_lfh_crc_mismatch",
+            listOf(
+                ZipIdentitySpec(
+                    cdName = "resources.arsc",
+                    data = realArscBytes,
+                    cdMethod = ZipEntry.STORED,
+                    alignDataTo4 = true,
+                    lfhCrcOverride = 0x12345678L
+                ),
+                ZipIdentitySpec("AndroidManifest.xml", data = realManifest35Bytes, cdMethod = ZipEntry.DEFLATED),
+                arm64LibSpec
+            )
+        )
+        val (crcAaptRc, crcAaptOut) = runAapt2DumpBadging(arscCrcMismatchApk)
+        assertTrue(
+            "Host SDK 37 aapt2 MUST reject LFH CRC32 mismatch when data descriptor bit is unset (rc=$crcAaptRc):\n$crcAaptOut",
+            crcAaptRc != 0 && crcAaptOut.contains("crc32 mismatch", ignoreCase = true)
+        )
+
+        // 8. Direct validateApkArchive verification across API 29, 30, 34, 35
+        for (api in listOf(29, 30, 34, 35)) {
+            assertNull(
+                "Valid aligned signed control APK MUST be accepted on API $api",
+                GithubReleaseUpdater.validateApkArchive(
+                    validControlApk,
+                    supportedAbis = listOf("arm64-v8a"),
+                    deviceSdkInt = api,
+                    deviceSdkCodename = "REL",
+                    deviceExtensionVersion = { if (it == 30) 1 else 0 }
+                )
+            )
+        }
+
+        val malformedCases = listOf(
+            Triple("codex_repro1_dup_aligned_arsc", dupAlignedArscApk, "重复"),
+            Triple("dup_arsc_target29", dupArscTarget29Apk, "重复"),
+            Triple("codex_repro2_lfh_same_len_arsx", lfhSameLenArscApk, "本地文件头名称与中央目录不一致"),
+            Triple("signed_lfh_mutated_arsx", signedLfhMutatedApk, "本地文件头名称与中央目录不一致"),
+            Triple("lfh_diff_len_res_arsc", lfhDiffLenArscApk, "本地文件头名称与中央目录不一致"),
+            Triple("dup_android_manifest", dupManifestApk, "重复"),
+            Triple("lfh_same_len_manifest_xmx", lfhSameLenManifestApk, "本地文件头名称与中央目录不一致"),
+            Triple("lfh_diff_len_manifest", lfhDiffLenManifestApk, "本地文件头名称与中央目录不一致"),
+            Triple("manifest_method_mismatch", manifestMethodMismatchApk, "压缩方式"),
+            Triple("arsc_method_mismatch", arscMethodMismatchApk, "压缩方式"),
+            Triple("arsc_lfh_crc_mismatch", arscCrcMismatchApk, "CRC32")
+        )
+
+        for ((label, apk, expectedSnippet) in malformedCases) {
+            for (api in listOf(29, 30, 35)) {
+                val err = GithubReleaseUpdater.validateApkArchive(
+                    apk,
+                    supportedAbis = listOf("arm64-v8a"),
+                    deviceSdkInt = api,
+                    deviceSdkCodename = "REL",
+                    deviceExtensionVersion = { if (it == 30) 1 else 0 }
+                )
+                assertNotNull("Malformed APK ($label) MUST be rejected on API $api", err)
+                assertTrue(
+                    "Expected error containing '$expectedSnippet' for $label on API $api, got: $err",
+                    err!!.contains(expectedSnippet)
+                )
+                assertFalse(
+                    "Error message must not duplicate prefix for $label: $err",
+                    err.indexOf("下载文件校验失败：") != err.lastIndexOf("下载文件校验失败：")
+                )
+            }
+        }
+
+        // 9. End-to-end checkForUpdate + downloadUpdate fallback matrix for Codex Repro 1, Repro 2,
+        //    different-length LFH mismatch, AndroidManifest.xml identity violations, and valid control!
+        data class ZipIdentityFallbackScenario(
+            val label: String,
+            val primaryApk: File,
+            val deviceSdkInt: Int,
+            val expectFallbackToUniversal: Boolean
+        )
+
+        val universalBytes = universalFallbackApk.readBytes()
+        val scenarios = listOf(
+            ZipIdentityFallbackScenario("control_api29_accept", validControlApk, 29, expectFallbackToUniversal = false),
+            ZipIdentityFallbackScenario("control_api30_accept", validControlApk, 30, expectFallbackToUniversal = false),
+            ZipIdentityFallbackScenario("control_api35_accept", validControlApk, 35, expectFallbackToUniversal = false),
+            ZipIdentityFallbackScenario("repro1_dup_arsc_api29_fallback", dupAlignedArscApk, 29, expectFallbackToUniversal = true),
+            ZipIdentityFallbackScenario("repro1_dup_arsc_api30_fallback", dupAlignedArscApk, 30, expectFallbackToUniversal = true),
+            ZipIdentityFallbackScenario("repro1_dup_arsc_api35_fallback", dupAlignedArscApk, 35, expectFallbackToUniversal = true),
+            ZipIdentityFallbackScenario("repro2_lfh_arsx_api29_fallback", lfhSameLenArscApk, 29, expectFallbackToUniversal = true),
+            ZipIdentityFallbackScenario("repro2_lfh_arsx_api30_fallback", lfhSameLenArscApk, 30, expectFallbackToUniversal = true),
+            ZipIdentityFallbackScenario("repro2_lfh_arsx_api35_fallback", lfhSameLenArscApk, 35, expectFallbackToUniversal = true),
+            ZipIdentityFallbackScenario("signed_lfh_arsx_api35_fallback", signedLfhMutatedApk, 35, expectFallbackToUniversal = true),
+            ZipIdentityFallbackScenario("diff_len_lfh_arsc_api35_fallback", lfhDiffLenArscApk, 35, expectFallbackToUniversal = true),
+            ZipIdentityFallbackScenario("dup_manifest_api35_fallback", dupManifestApk, 35, expectFallbackToUniversal = true),
+            ZipIdentityFallbackScenario("lfh_manifest_xmx_api35_fallback", lfhSameLenManifestApk, 35, expectFallbackToUniversal = true)
+        )
+
+        for (scenario in scenarios) {
+            val primaryBytes = scenario.primaryApk.readBytes()
+            val arm64AssetName = "PureStream-v3.9.0-arm64-v8a-release.apk"
+            val universalAssetName = "PureStream-v3.9.0-universal-release.apk"
+            val releaseJson = """
+                {
+                  "tag_name": "v3.9.0",
+                  "name": "PureStream v3.9.0",
+                  "draft": false,
+                  "prerelease": false,
+                  "assets": [
+                    {
+                      "id": 1901,
+                      "name": "$arm64AssetName",
+                      "size": ${primaryBytes.size},
+                      "browser_download_url": "https://cdn.example.com/$arm64AssetName"
+                    },
+                    {
+                      "id": 1902,
+                      "name": "$universalAssetName",
+                      "size": ${universalBytes.size},
+                      "browser_download_url": "https://cdn.example.com/$universalAssetName"
+                    }
+                  ]
+                }
+            """.trimIndent()
+
+            val requestedDownloads = ArrayList<String>()
+            val client = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val url = chain.request().url.toString()
+                    when {
+                        url.endsWith("/releases/latest") -> Response.Builder()
+                            .request(chain.request())
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .body(releaseJson.toResponseBody("application/json".toMediaType()))
+                            .build()
+
+                        url.endsWith(arm64AssetName) -> {
+                            requestedDownloads.add(arm64AssetName)
+                            Response.Builder()
+                                .request(chain.request())
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(200)
+                                .message("OK")
+                                .body(primaryBytes.toResponseBody("application/vnd.android.package-archive".toMediaType()))
+                                .build()
+                        }
+
+                        url.endsWith(universalAssetName) -> {
+                            requestedDownloads.add(universalAssetName)
+                            Response.Builder()
+                                .request(chain.request())
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(200)
+                                .message("OK")
+                                .body(universalBytes.toResponseBody("application/vnd.android.package-archive".toMediaType()))
+                                .build()
+                        }
+
+                        else -> error("Unexpected URL: $url")
+                    }
+                }
+                .build()
+
+            val cacheDir = tempFolder.newFolder("codex_r27_18_${scenario.label}_${System.nanoTime()}")
+            val updater = GithubReleaseUpdater(
+                context = TestCacheContext(cacheDir),
+                httpClient = client,
+                currentVersionName = "1.0.0",
+                apiBaseUrl = "https://api.github.com",
+                supportedAbisProvider = { listOf("arm64-v8a") },
+                deviceSdkIntProvider = { scenario.deviceSdkInt },
+                deviceSdkCodenameProvider = { "REL" },
+                deviceExtensionVersionProvider = { if (it == 30) 1 else 0 }
+            )
+
+            val info = updater.checkForUpdate(owner = "o", repo = "r").getOrThrow()
+            assertEquals(arm64AssetName, info.apkAssetName)
+            assertEquals(listOf(universalAssetName), info.fallbackApkCandidates.map { it.apkAssetName })
+
+            val dlRes = updater.downloadUpdate(info)
+            assertTrue("Expected downloadUpdate to succeed (${scenario.label}): ${dlRes.exceptionOrNull()}", dlRes.isSuccess)
+            val ready = updater.state.value as UpdateDownloadState.ReadyToInstall
+            if (scenario.expectFallbackToUniversal) {
+                assertEquals(
+                    "CRITICAL P2-4 (${scenario.label}): MUST reject malformed ARM64 APK and fall back cleanly to universal",
+                    listOf(arm64AssetName, universalAssetName),
+                    requestedDownloads
+                )
+                assertEquals(universalAssetName, ready.info.apkAssetName)
+                assertEquals(File(cacheDir, "updates/$universalAssetName"), ready.apkFile)
+                assertFalse(File(cacheDir, "updates/$arm64AssetName").exists())
+            } else {
+                assertEquals(
+                    "CRITICAL P2-4 (${scenario.label}): MUST accept valid ARM64 APK directly without fallback",
+                    listOf(arm64AssetName),
+                    requestedDownloads
+                )
+                assertEquals(arm64AssetName, ready.info.apkAssetName)
+                assertEquals(File(cacheDir, "updates/$arm64AssetName"), ready.apkFile)
+                assertFalse(File(cacheDir, "updates/$universalAssetName").exists())
+            }
+        }
+    }
 }

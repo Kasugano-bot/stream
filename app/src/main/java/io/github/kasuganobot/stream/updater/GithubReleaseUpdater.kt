@@ -700,6 +700,7 @@ class GithubReleaseUpdater internal constructor(
     private data class MatchedCdEntry(
         val gpFlag: Int,
         val cdMethod: Int,
+        val crc32: Long,
         val compressedSize: Long,
         val uncompressedSize: Long,
         val localHeaderOffset: Long,
@@ -788,7 +789,9 @@ class GithubReleaseUpdater internal constructor(
         private const val ZIP_U16_SENTINEL = 0xFFFF
         private const val ZIP_U32_SENTINEL = 0xFFFFFFFFL
         private const val ZIP_GP_FLAG_ENCRYPTED = 0x0001
+        private const val ZIP_GP_FLAG_DATA_DESCRIPTOR = 0x0008
         private const val ZIP_CD_READ_BUFFER_BYTES = 32 * 1024
+        private const val ANDROID_MANIFEST_ENTRY_NAME = "AndroidManifest.xml"
         private const val RESOURCES_ARSC_ENTRY_NAME = "resources.arsc"
         private const val RESOURCES_ARSC_ALIGNMENT_BYTES = 4L
 
@@ -2424,20 +2427,25 @@ class GithubReleaseUpdater internal constructor(
         }
 
         /**
-         * Inspects the raw ZIP Central Directory and Local File Header storage layout of
-         * [entryName] in [file] using a bounded [RandomAccessFile] pass (supporting standard ZIP,
-         * APK Signing Block v2/v3/v3.1, and ZIP64 records).
+         * Inspects the raw ZIP Central Directory and Local File Header storage layout and entry
+         * identity of [entryName] in [file] using a bounded [RandomAccessFile] pass (supporting
+         * standard ZIP, APK Signing Block v2/v3/v3.1, and ZIP64 records), matching AOSP
+         * `system/core/libziparchive/zip_archive.cc`.
          *
-         * Java's `ZipFile` / `ZipEntry.extra` exposes only the Central Directory extra field,
+         * Java's `ZipFile` / `ZipEntry` hides duplicate Central Directory entries, skips raw Local
+         * File Header filename validation, and exposes only the Central Directory extra field,
          * whereas `aapt2` and `zipalign` write alignment padding into the **Local File Header**
-         * extra field (leaving Central Directory extra length 0). Computing exact `dataOffset`
-         * matching AOSP `libziparchive` requires reading the Local File Header directly:
-         * `localHeaderOffset + 30 + localNameLen + localExtraLen`.
+         * extra field (leaving Central Directory extra length 0). This method walks the entire
+         * Central Directory comparing raw UTF-8 filename bytes, rejects duplicate exact entries
+         * (`matchCount > 1`, matching `libziparchive`'s `kDuplicateEntry` error even when every
+         * duplicate is `STORED` and 4-byte aligned), reads the Local File Header directly at
+         * `localHeaderOffset` to verify signature, raw filename length & byte-for-byte match at
+         * `localHeaderOffset + 30`, compression method / encryption / CRC32 & size consistency,
+         * and computes exact `dataOffset = localHeaderOffset + 30 + localNameLen + localExtraLen`.
          *
          * Returns `null` when [entryName] is not present in a valid Central Directory; otherwise
-         * returns the entry's [ZipEntryStorageLayout] (when duplicate entries share [entryName],
-         * prioritizes any malformed, compressed, or unaligned match so invalid duplicates cannot
-         * hide behind a valid sibling).
+         * returns the entry's [ZipEntryStorageLayout] (with non-null `error` on any structural or
+         * identity violation).
          */
         internal fun inspectZipEntryStorageLayout(
             file: File,
@@ -2452,7 +2460,7 @@ class GithubReleaseUpdater internal constructor(
                 error = reason
             )
 
-            val targetNameBytes = entryName.toByteArray(Charsets.UTF_8)
+            val expectedNameBytes = entryName.toByteArray(Charsets.UTF_8)
             return try {
                 RandomAccessFile(file, "r").use { raf ->
                     val fileLength = raf.length()
@@ -2608,8 +2616,9 @@ class GithubReleaseUpdater internal constructor(
                     }
 
                     val cdHeader = ByteArray(ZIP_CEN_HEADER_SIZE)
-                    val nameBuf = ByteArray(targetNameBytes.size)
-                    val matchedEntries = ArrayList<MatchedCdEntry>(2)
+                    val nameBuf = ByteArray(expectedNameBytes.size)
+                    var matchCount = 0
+                    var firstMatch: MatchedCdEntry? = null
 
                     while (remainingBytes() > 0L) {
                         if (!readExact(cdHeader, ZIP_CEN_HEADER_SIZE)) {
@@ -2620,6 +2629,7 @@ class GithubReleaseUpdater internal constructor(
                         }
                         val gpFlag = readU16Le(cdHeader, 8)
                         val cdMethod = readU16Le(cdHeader, 10)
+                        val crc32 = readU32Le(cdHeader, 16)
                         var compressedSize = readU32Le(cdHeader, 20)
                         var uncompressedSize = readU32Le(cdHeader, 24)
                         val nameLen = readU16Le(cdHeader, 28)
@@ -2633,7 +2643,7 @@ class GithubReleaseUpdater internal constructor(
                             return malformed("ZIP 中央目录变长字段越界")
                         }
 
-                        if (nameLen != targetNameBytes.size) {
+                        if (nameLen != expectedNameBytes.size) {
                             if (!skipExact(varLenTotal)) {
                                 return malformed("跳过 ZIP 中央目录条目失败")
                             }
@@ -2643,9 +2653,17 @@ class GithubReleaseUpdater internal constructor(
                         if (!readExact(nameBuf, nameLen)) {
                             return malformed("读取 ZIP 条目名称失败")
                         }
-                        if (!nameBuf.contentEquals(targetNameBytes)) {
+                        if (!nameBuf.contentEquals(expectedNameBytes)) {
                             if (!skipExact(cdExtraLen.toLong() + commentLen.toLong())) {
                                 return malformed("跳过 ZIP 条目扩展区失败")
+                            }
+                            continue
+                        }
+
+                        matchCount += 1
+                        if (matchCount > 1) {
+                            if (!skipExact(cdExtraLen.toLong() + commentLen.toLong())) {
+                                return malformed("跳过重复 ZIP 条目扩展区失败")
                             }
                             continue
                         }
@@ -2720,59 +2738,85 @@ class GithubReleaseUpdater internal constructor(
                             return malformed("跳过 ZIP 条目注释失败")
                         }
 
-                        matchedEntries.add(
-                            MatchedCdEntry(
-                                gpFlag = gpFlag,
-                                cdMethod = cdMethod,
-                                compressedSize = compressedSize,
-                                uncompressedSize = uncompressedSize,
-                                localHeaderOffset = localHeaderOffset,
-                                diskStart = diskStart
-                            )
+                        firstMatch = MatchedCdEntry(
+                            gpFlag = gpFlag,
+                            cdMethod = cdMethod,
+                            crc32 = crc32,
+                            compressedSize = compressedSize,
+                            uncompressedSize = uncompressedSize,
+                            localHeaderOffset = localHeaderOffset,
+                            diskStart = diskStart
                         )
                     }
 
-                    if (matchedEntries.isEmpty()) {
+                    if (matchCount == 0) {
                         return null
                     }
+                    if (matchCount > 1) {
+                        return malformed(
+                            "下载文件校验失败：安装包包含重复的 $entryName ZIP 条目（count=$matchCount），Android 安装器将拒绝安装"
+                        )
+                    }
 
-                    val lfh = ByteArray(ZIP_LOC_HEADER_SIZE)
-                    var selectedLayout: ZipEntryStorageLayout? = null
-                    var selectedSeverity = -1
+                    val match = firstMatch!!
+                    when {
+                        match.diskStart != 0 -> malformed("条目位于非首分卷（disk=${match.diskStart}）")
+                        (match.gpFlag and ZIP_GP_FLAG_ENCRYPTED) != 0 -> malformed("条目已加密，无法直接内存映射")
+                        match.compressedSize < 0L || match.uncompressedSize < 0L ->
+                            malformed("条目大小无效（compressed=${match.compressedSize}, uncompressed=${match.uncompressedSize}）")
+                        match.localHeaderOffset < 0L ||
+                            match.localHeaderOffset > cdOffset - ZIP_LOC_HEADER_SIZE.toLong() ->
+                            malformed("本地文件头偏移越界（offset=${match.localHeaderOffset}）")
+                        else -> {
+                            val lfh = ByteArray(ZIP_LOC_HEADER_SIZE)
+                            raf.seek(match.localHeaderOffset)
+                            raf.readFully(lfh)
+                            if (readU32Le(lfh, 0) != ZIP_LOC_SIGNATURE) {
+                                malformed("本地文件头签名无效（offset=${match.localHeaderOffset}）")
+                            } else {
+                                val lfhGpFlag = readU16Le(lfh, 6)
+                                val localMethod = readU16Le(lfh, 8)
+                                val lfhCrc32 = readU32Le(lfh, 14)
+                                val lfhCompressedSize = readU32Le(lfh, 18)
+                                val lfhUncompressedSize = readU32Le(lfh, 22)
+                                val localNameLen = readU16Le(lfh, 26)
+                                val localExtraLen = readU16Le(lfh, 28)
+                                val localNameOffset = match.localHeaderOffset + ZIP_LOC_HEADER_SIZE.toLong()
+                                val dataOffset = localNameOffset +
+                                    localNameLen.toLong() +
+                                    localExtraLen.toLong()
 
-                    for (match in matchedEntries) {
-                        val layout = when {
-                            match.diskStart != 0 -> malformed("条目位于非首分卷（disk=${match.diskStart}）")
-                            (match.gpFlag and ZIP_GP_FLAG_ENCRYPTED) != 0 -> malformed("条目已加密，无法直接内存映射")
-                            match.compressedSize < 0L || match.uncompressedSize < 0L ->
-                                malformed("条目大小无效（compressed=${match.compressedSize}, uncompressed=${match.uncompressedSize}）")
-                            match.localHeaderOffset < 0L ||
-                                match.localHeaderOffset > cdOffset - ZIP_LOC_HEADER_SIZE.toLong() ->
-                                malformed("本地文件头偏移越界（offset=${match.localHeaderOffset}）")
-                            else -> {
-                                raf.seek(match.localHeaderOffset)
-                                raf.readFully(lfh)
-                                if (readU32Le(lfh, 0) != ZIP_LOC_SIGNATURE) {
-                                    malformed("本地文件头签名无效（offset=${match.localHeaderOffset}）")
+                                if ((lfhGpFlag and ZIP_GP_FLAG_ENCRYPTED) != 0) {
+                                    malformed("本地文件头标记条目已加密，无法直接内存映射")
+                                } else if (localNameLen != expectedNameBytes.size) {
+                                    malformed(
+                                        "下载文件校验失败：安装包中 $entryName 的 ZIP 本地文件头名称与中央目录不一致，Android 安装器将拒绝安装"
+                                    )
+                                } else if (localNameOffset > cdOffset - localNameLen.toLong()) {
+                                    malformed("本地文件头名称区越界（offset=$localNameOffset, nameLen=$localNameLen）")
                                 } else {
-                                    val lfhGpFlag = readU16Le(lfh, 6)
-                                    val localMethod = readU16Le(lfh, 8)
-                                    val localNameLen = readU16Le(lfh, 26)
-                                    val localExtraLen = readU16Le(lfh, 28)
-                                    val dataOffset = match.localHeaderOffset +
-                                        ZIP_LOC_HEADER_SIZE.toLong() +
-                                        localNameLen.toLong() +
-                                        localExtraLen.toLong()
+                                    val localNameBytes = ByteArray(localNameLen)
+                                    raf.readFully(localNameBytes)
                                     when {
-                                        (lfhGpFlag and ZIP_GP_FLAG_ENCRYPTED) != 0 ->
-                                            malformed("本地文件头标记条目已加密，无法直接内存映射")
+                                        !localNameBytes.contentEquals(expectedNameBytes) ->
+                                            malformed(
+                                                "下载文件校验失败：安装包中 $entryName 的 ZIP 本地文件头名称与中央目录不一致，Android 安装器将拒绝安装"
+                                            )
                                         dataOffset < 0L || dataOffset > cdOffset ||
                                             match.compressedSize > cdOffset - dataOffset ->
                                             malformed("条目数据区越界（dataOffset=$dataOffset, compressedSize=${match.compressedSize}）")
+                                        match.cdMethod != localMethod ->
+                                            malformed("中央目录压缩方式（${match.cdMethod}）与本地文件头压缩方式（$localMethod）不一致")
+                                        match.cdMethod != ZipEntry.STORED && match.cdMethod != ZipEntry.DEFLATED ->
+                                            malformed("不支持的 ZIP 压缩方式（method=${match.cdMethod}）")
                                         match.cdMethod == ZipEntry.STORED &&
-                                            localMethod == ZipEntry.STORED &&
                                             match.compressedSize != match.uncompressedSize ->
                                             malformed("STORED 条目大小不一致（compressed=${match.compressedSize}, uncompressed=${match.uncompressedSize}）")
+                                        (lfhGpFlag and ZIP_GP_FLAG_DATA_DESCRIPTOR) == 0 &&
+                                            (lfhCrc32 != match.crc32 ||
+                                                (lfhCompressedSize != ZIP_U32_SENTINEL && lfhCompressedSize != match.compressedSize) ||
+                                                (lfhUncompressedSize != ZIP_U32_SENTINEL && lfhUncompressedSize != match.uncompressedSize)) ->
+                                            malformed("本地文件头与中央目录的大小或 CRC32 不一致")
                                         else -> ZipEntryStorageLayout(
                                             centralMethod = match.cdMethod,
                                             localMethod = localMethod,
@@ -2785,21 +2829,7 @@ class GithubReleaseUpdater internal constructor(
                                 }
                             }
                         }
-
-                        val severity = when {
-                            layout.error != null -> 3
-                            layout.centralMethod != ZipEntry.STORED || layout.localMethod != ZipEntry.STORED -> 2
-                            layout.dataOffset % RESOURCES_ARSC_ALIGNMENT_BYTES != 0L -> 1
-                            else -> 0
-                        }
-                        if (severity > selectedSeverity) {
-                            selectedSeverity = severity
-                            selectedLayout = layout
-                            if (severity == 3) break
-                        }
                     }
-
-                    selectedLayout
                 }
             } catch (e: Exception) {
                 malformed(e.message ?: e.javaClass.simpleName)
@@ -2809,13 +2839,17 @@ class GithubReleaseUpdater internal constructor(
         /**
          * Validates that a downloaded APK is a readable ZIP archive containing a valid standalone
          * binary `AndroidManifest.xml` (rejecting configuration/feature/split APKs), satisfies
-         * Android 11+ (`deviceSdkInt >= 30`) `resources.arsc` uncompressed (`STORED`) and 4-byte
-         * Local File Header data-offset alignment rules when targeting API 30+, and, when native
-         * payloads matching AOSP `ApkParsing.cpp` (`ValidLibraryPathLastSlash`, honoring
-         * `android:debuggable="true"` for non-`.so` debug tools such as `wrap.sh`/`gdbserver` and
-         * keeping raw `<abi>` directory names verbatim) are present, at least one packaged ABI
-         * directory name matches an exact AOSP ABI string in [supportedAbis] byte-for-byte without
-         * alias normalization. Returns `null` when valid, or an explanatory error message.
+         * AOSP `libziparchive` entry identity rules unconditionally across all Android API levels
+         * for `AndroidManifest.xml` and `resources.arsc` (rejecting duplicate Central Directory
+         * entries, Local File Header raw filename mismatches, and CD/LFH header inconsistencies),
+         * satisfies Android 11+ (`deviceSdkInt >= 30`) `resources.arsc` uncompressed (`STORED`)
+         * and 4-byte Local File Header data-offset alignment rules when targeting API 30+, and,
+         * when native payloads matching AOSP `ApkParsing.cpp` (`ValidLibraryPathLastSlash`,
+         * honoring `android:debuggable="true"` for non-`.so` debug tools such as
+         * `wrap.sh`/`gdbserver` and keeping raw `<abi>` directory names verbatim) are present, at
+         * least one packaged ABI directory name matches an exact AOSP ABI string in [supportedAbis]
+         * byte-for-byte without alias normalization. Returns `null` when valid, or an explanatory
+         * error message.
          */
         internal fun validateApkArchive(
             file: File,
@@ -2842,13 +2876,50 @@ class GithubReleaseUpdater internal constructor(
             } else {
                 effectiveActiveCodenames.joinToString(", ")
             }
+            fun formatZipLayoutError(entryName: String, error: String): String {
+                return if (error.startsWith("下载文件校验失败：")) {
+                    error
+                } else {
+                    "下载文件校验失败：安装包 $entryName 压缩包结构异常（$error），无法安装"
+                }
+            }
+
             return try {
                 ZipFile(file).use { zip ->
-                    val manifestEntry = zip.getEntry("AndroidManifest.xml")
+                    val manifestEntry = zip.getEntry(ANDROID_MANIFEST_ENTRY_NAME)
                         ?: return "下载文件校验失败：安装包缺少 AndroidManifest.xml，无法独立安装"
                     if (manifestEntry.isDirectory) {
                         return "下载文件校验失败：AndroidManifest.xml 条目无效，无法独立安装"
                     }
+                    // Match AOSP libziparchive (zip_archive.cc): verify AndroidManifest.xml ZIP
+                    // identity (no duplicate Central Directory entries, exact Local File Header
+                    // raw filename match, CD/LFH header consistency) unconditionally across all
+                    // Android API levels without requiring STORED or 4-byte alignment.
+                    val manifestLayout = inspectZipEntryStorageLayout(file, ANDROID_MANIFEST_ENTRY_NAME)
+                        ?: return "下载文件校验失败：无法校验安装包 $ANDROID_MANIFEST_ENTRY_NAME 的存储布局，无法安装"
+                    if (manifestLayout.error != null) {
+                        return formatZipLayoutError(ANDROID_MANIFEST_ENTRY_NAME, manifestLayout.error)
+                    }
+
+                    // Match AOSP libziparchive (zip_archive.cc): whenever resources.arsc is present,
+                    // unconditionally verify entry identity (no duplicate CD entries, exact LFH raw
+                    // filename match, CD/LFH header consistency) across ALL API levels and ALL
+                    // targetSdkVersions before reading resources.arsc.
+                    val arscEntry = zip.getEntry(RESOURCES_ARSC_ENTRY_NAME)
+                    val arscLayout = if (arscEntry != null) {
+                        if (arscEntry.isDirectory) {
+                            return "下载文件校验失败：resources.arsc 条目无效，无法安装"
+                        }
+                        val layout = inspectZipEntryStorageLayout(file, RESOURCES_ARSC_ENTRY_NAME)
+                            ?: return "下载文件校验失败：无法校验安装包 $RESOURCES_ARSC_ENTRY_NAME 的存储布局，无法安装"
+                        if (layout.error != null) {
+                            return formatZipLayoutError(RESOURCES_ARSC_ENTRY_NAME, layout.error)
+                        }
+                        layout
+                    } else {
+                        null
+                    }
+
                     val manifestBytes = zip.getInputStream(manifestEntry).use { input ->
                         readEntryBytesLimited(input, MAX_MANIFEST_XML_BYTES)
                     } ?: return "下载文件校验失败：AndroidManifest.xml 体积异常，无法校验"
@@ -2860,7 +2931,6 @@ class GithubReleaseUpdater internal constructor(
                             { resId ->
                                 if (!arscLoaded) {
                                     arscLoaded = true
-                                    val arscEntry = zip.getEntry("resources.arsc")
                                     if (arscEntry != null && !arscEntry.isDirectory) {
                                         cachedArscBytes = zip.getInputStream(arscEntry).use { input ->
                                             readEntryBytesLimited(input, MAX_RESOURCES_ARSC_BYTES)
@@ -2961,16 +3031,11 @@ class GithubReleaseUpdater internal constructor(
                     // method 0) AND with its Local File Header data start offset aligned on a
                     // 4-byte boundary, otherwise PackageManager rejects installation with
                     // INSTALL_PARSE_FAILED_RESOURCES_ARSC_COMPRESSED.
-                    if (deviceSdkInt >= Build.VERSION_CODES.R &&
+                    if (arscLayout != null &&
+                        deviceSdkInt >= Build.VERSION_CODES.R &&
                         (manifestInspection.targetSdkCodename != null ||
-                            manifestInspection.effectiveTargetSdkVersion >= Build.VERSION_CODES.R) &&
-                        zip.getEntry(RESOURCES_ARSC_ENTRY_NAME) != null
+                            manifestInspection.effectiveTargetSdkVersion >= Build.VERSION_CODES.R)
                     ) {
-                        val arscLayout = inspectZipEntryStorageLayout(file, RESOURCES_ARSC_ENTRY_NAME)
-                            ?: return "下载文件校验失败：无法校验安装包 resources.arsc 的存储布局，无法安装"
-                        if (arscLayout.error != null) {
-                            return "下载文件校验失败：安装包 resources.arsc 压缩包结构异常（${arscLayout.error}），无法安装"
-                        }
                         if (arscLayout.centralMethod != ZipEntry.STORED ||
                             arscLayout.localMethod != ZipEntry.STORED
                         ) {
