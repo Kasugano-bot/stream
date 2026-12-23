@@ -713,16 +713,60 @@ class TwitchExtractor(
         val hasMore: Boolean?
     )
 
+    private enum class AuthoritativeContinuation {
+        HAS_NEXT_CURSOR,
+        CONFIRMED_END,
+        UNKNOWN
+    }
+
     private fun toStreamPageOutcome(
         page: Int,
+        token: PageFetchToken,
+        cursorCacheKeySlug: String?,
         result: StreamPageFetchResult
     ): StreamPageOutcome {
-        val hasMore: Boolean? = when {
-            page >= MAX_SUPPORTED_PAGINATION_PAGE -> false
-            result.nextCursor != null && !result.reachedExplicitEnd -> true
-            result.reachedExplicitEnd -> false
-            result.rooms.isEmpty() && result.nextCursor == null -> false
-            else -> null
+        val hasMore: Boolean? = if (page >= MAX_SUPPORTED_PAGINATION_PAGE) {
+            false
+        } else if (result.committedGeneration != null) {
+            when {
+                result.nextCursor != null && !result.reachedExplicitEnd -> true
+                result.reachedExplicitEnd -> false
+                else -> {
+                    val auth = synchronized(cacheLock) {
+                        existingCursorCacheFor(cursorCacheKeySlug)
+                            ?.authoritativeContinuationAfter(page, token)
+                            ?: AuthoritativeContinuation.UNKNOWN
+                    }
+                    when (auth) {
+                        AuthoritativeContinuation.HAS_NEXT_CURSOR -> true
+                        AuthoritativeContinuation.CONFIRMED_END -> false
+                        AuthoritativeContinuation.UNKNOWN ->
+                            if (result.rooms.isEmpty() && result.nextCursor == null) false else null
+                    }
+                }
+            }
+        } else {
+            val auth = synchronized(cacheLock) {
+                existingCursorCacheFor(cursorCacheKeySlug)
+                    ?.authoritativeContinuationAfter(page, token)
+                    ?: AuthoritativeContinuation.UNKNOWN
+            }
+            when (auth) {
+                AuthoritativeContinuation.HAS_NEXT_CURSOR -> true
+                AuthoritativeContinuation.CONFIRMED_END -> false
+                AuthoritativeContinuation.UNKNOWN -> {
+                    if (result.supersededByNewerRequest) {
+                        if (result.rooms.isNotEmpty()) null else false
+                    } else {
+                        when {
+                            result.reachedExplicitEnd -> false
+                            result.nextCursor != null -> true
+                            result.rooms.isEmpty() -> false
+                            else -> null
+                        }
+                    }
+                }
+            }
         }
         return StreamPageOutcome(rooms = result.rooms, hasMore = hasMore)
     }
@@ -753,7 +797,12 @@ class TwitchExtractor(
                         if (attempt < MAX_CURSOR_DRIFT_RETRIES) continue
                         throw IOException("Twitch 分页游标已变更，请重试")
                     }
-                    return toStreamPageOutcome(page = 1, result = result)
+                    return toStreamPageOutcome(
+                        page = 1,
+                        token = context.token,
+                        cursorCacheKeySlug = cursorCacheKeySlug,
+                        result = result
+                    )
                 }
                 is PageFetchContext.CachedPage -> {
                     val result = executeStreamPageFetch(
@@ -769,7 +818,12 @@ class TwitchExtractor(
                         if (attempt < MAX_CURSOR_DRIFT_RETRIES) continue
                         throw IOException("Twitch 分页游标已变更，请重试")
                     }
-                    return toStreamPageOutcome(page = targetPage, result = result)
+                    return toStreamPageOutcome(
+                        page = targetPage,
+                        token = context.token,
+                        cursorCacheKeySlug = cursorCacheKeySlug,
+                        result = result
+                    )
                 }
                 is PageFetchContext.ColdWalk -> {
                     val walkCacheInstanceId = context.startToken.cacheInstanceId
@@ -945,7 +999,12 @@ class TwitchExtractor(
                         if (attempt < MAX_CURSOR_DRIFT_RETRIES) continue
                         throw IOException("Twitch 分页游标已变更，请重试")
                     }
-                    return toStreamPageOutcome(page = targetPage, result = finalResult)
+                    return toStreamPageOutcome(
+                        page = targetPage,
+                        token = curToken,
+                        cursorCacheKeySlug = cursorCacheKeySlug,
+                        result = finalResult
+                    )
                 }
             }
         }
@@ -1867,6 +1926,49 @@ class TwitchExtractor(
                 nextCursorByTargetPage.entries.any { (page, cursor) ->
                     page <= targetPage && cursor == END_SENTINEL
                 }
+
+        fun authoritativeContinuationAfter(
+            page: Int,
+            token: PageFetchToken
+        ): AuthoritativeContinuation {
+            if (page >= MAX_SUPPORTED_PAGINATION_PAGE) {
+                return AuthoritativeContinuation.CONFIRMED_END
+            }
+            if (instanceId != token.cacheInstanceId) {
+                return AuthoritativeContinuation.UNKNOWN
+            }
+            val nextPage = page + 1
+            if (committedGeneration == token.generation) {
+                if (page > 1 &&
+                    token.entryCursor != null &&
+                    nextCursorByTargetPage[page] != token.entryCursor
+                ) {
+                    return AuthoritativeContinuation.UNKNOWN
+                }
+                return continuationAtNextPage(nextPage)
+            }
+            if (committedGeneration > token.generation) {
+                return if (page == 1) {
+                    continuationAtNextPage(2)
+                } else if (token.entryCursor != null && nextCursorByTargetPage[page] == token.entryCursor) {
+                    continuationAtNextPage(nextPage)
+                } else {
+                    AuthoritativeContinuation.UNKNOWN
+                }
+            }
+            return AuthoritativeContinuation.UNKNOWN
+        }
+
+        private fun continuationAtNextPage(nextPage: Int): AuthoritativeContinuation {
+            if (isAtOrPastEnd(nextPage)) {
+                return AuthoritativeContinuation.CONFIRMED_END
+            }
+            return when (lookupCursor(nextPage)) {
+                is CursorLookup.Found -> AuthoritativeContinuation.HAS_NEXT_CURSOR
+                is CursorLookup.ReachedEnd -> AuthoritativeContinuation.CONFIRMED_END
+                is CursorLookup.Missing -> AuthoritativeContinuation.UNKNOWN
+            }
+        }
 
         fun isVisitedUpstreamCursor(page: Int, candidateNextCursor: String): Boolean {
             if (candidateNextCursor == END_SENTINEL) return false

@@ -634,8 +634,8 @@ fun CategoryRoomsScreen(
         derivedStateOf {
             val info = gridState.layoutInfo
             val total = info.totalItemsCount
-            val last = info.visibleItemsInfo.lastOrNull()?.index ?: 0
-            total >= 6 && last >= total - 4
+            val last = info.visibleItemsInfo.lastOrNull()?.index ?: -1
+            feedState.shouldAutoAppendForGrid(total, last)
         }
     }
 
@@ -738,6 +738,106 @@ fun CategoryRoomsScreen(
                     }
                 }
 
+                feedState.rooms.isEmpty() && feedState.hasCompletedInitialLoad && feedState.hasMore -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(32.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            if (feedState.refreshError != null) {
+                                FeedRefreshErrorBanner(
+                                    message = feedState.refreshError!!,
+                                    onRetry = { loadRefresh(forceRefresh = true) }
+                                )
+                            }
+                            when {
+                                feedState.isLoadingMore -> {
+                                    LoadingIndicator()
+                                    Text(
+                                        text = "正在加载更多直播间...",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+
+                                feedState.appendError != null -> {
+                                    Text(
+                                        text = feedState.appendError!!,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    val retryPage = feedState.nextAppendPage
+                                    val retryGeneration = feedState.refreshGeneration
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                loadAppend(
+                                                    page = retryPage,
+                                                    expectedGeneration = retryGeneration
+                                                )
+                                            }
+                                        ) {
+                                            Text("加载更多失败 · 点击重试")
+                                        }
+                                        FilledTonalButton(
+                                            onClick = { loadRefresh(forceRefresh = true) }
+                                        ) {
+                                            Text("重新加载")
+                                        }
+                                    }
+                                }
+
+                                feedState.shouldShowManualLoadMoreAction -> {
+                                    Text(
+                                        text = "当前页暂无可展示的直播间",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Text(
+                                        text = "可继续加载下一页或下拉刷新重试",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    val nextPage = feedState.nextAppendPage
+                                    val nextGeneration = feedState.refreshGeneration
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                loadAppend(
+                                                    page = nextPage,
+                                                    expectedGeneration = nextGeneration
+                                                )
+                                            }
+                                        ) {
+                                            Text("加载更多")
+                                        }
+                                        FilledTonalButton(
+                                            onClick = { loadRefresh(forceRefresh = true) }
+                                        ) {
+                                            Text("重新加载")
+                                        }
+                                    }
+                                }
+
+                                else -> {
+                                    LoadingIndicator()
+                                }
+                            }
+                        }
+                    }
+                }
+
                 feedState.rooms.isEmpty() -> {
                     Box(
                         modifier = Modifier
@@ -833,7 +933,7 @@ fun CategoryRoomsScreen(
                                         }
                                     }
                                 }
-                            } else if (feedState.needsManualLoadMore) {
+                            } else if (feedState.shouldShowManualLoadMoreAction) {
                                 item(key = "category_manual_load_more", span = { GridItemSpan(maxLineSpan) }) {
                                     Box(
                                         modifier = Modifier
