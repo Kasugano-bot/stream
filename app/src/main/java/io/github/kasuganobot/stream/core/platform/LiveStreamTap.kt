@@ -53,6 +53,22 @@ data class HlsTapByteRange(
 }
 
 /**
+ * Authoritative LL-HLS published `#EXTINF` segment part-coverage specification derived from a
+ * Media playlist: proves that full segment [sequenceNumber] (duration [durationSec]) within
+ * [sourceScopeKey] was published with [expectedPartCount] contiguous non-preload `#EXT-X-PART`
+ * entries (`0..expectedPartCount-1`) whose canonical part dedup keys exactly match
+ * [expectedPartKeys] and whose summed duration matches [durationSec].
+ */
+data class HlsPublishedSegmentPartSpec(
+    val sequenceNumber: Long,
+    val durationSec: Double,
+    val expectedPartCount: Int,
+    val sourceScopeKey: String = "",
+    val expectedPartKeys: List<String> = emptyList(),
+    val sourceScopeRevision: Long = 0L
+)
+
+/**
  * Snapshot of cached HLS variant format and `#EXT-X-MAP` initialization segment from the active
  * playback HLS tap hub.
  */
@@ -64,7 +80,11 @@ class HlsTapBootstrap(
     val initMapCacheKey: String?,
     val initMapUrl: String?,
     val initMapByteRange: HlsTapByteRange?,
-    val initMapBytes: ByteArray?
+    val initMapBytes: ByteArray?,
+    val publishedSegmentPartSpecs: List<HlsPublishedSegmentPartSpec> = emptyList(),
+    val sourceScopeKey: String = "",
+    val sourceScopeRevision: Long = 0L,
+    val initMapCommitVersion: Long = 0L
 )
 
 /**
@@ -86,7 +106,12 @@ class HlsTappedSegment(
     val initMapByteRange: HlsTapByteRange?,
     val chunks: List<ByteArray>,
     val chunkLengths: IntArray,
-    val totalBytes: Int
+    val totalBytes: Int,
+    val durationSec: Double = 0.0,
+    val targetDurationSec: Double = 0.0,
+    val sourceScopeKey: String = "",
+    val sourceScopeRevision: Long = 0L,
+    val minRequiredInitCommitVersion: Long = 0L
 )
 
 /**
@@ -99,18 +124,66 @@ interface HlsStreamTapListener {
     fun onPlaylistFormatResolved(
         sourceGeneration: Long,
         usesFmp4InitMap: Boolean,
-        hasIncompatibleExternalAudio: Boolean
+        hasIncompatibleExternalAudio: Boolean,
+        sourceScopeRevision: Long = 0L
     )
+
+    /**
+     * Notifies the attached listener whenever the active Media playlist source scope changes
+     * (new tap generation or media playlist URL change), so previously staged LL-HLS parts from
+     * an earlier scope can be settled immediately before new-scope specs/segments arrive.
+     */
+    fun onSourceScopeChanged(
+        sourceGeneration: Long,
+        sourceScopeKey: String,
+        sourceScopeRevision: Long = 0L
+    ) {}
 
     fun onInitSegment(
         sourceGeneration: Long,
         cacheKey: String,
         url: String,
         byteRange: HlsTapByteRange?,
-        bytes: ByteArray
+        bytes: ByteArray,
+        sourceScopeRevision: Long = 0L,
+        initCommitVersion: Long = 0L
     )
 
+    /**
+     * Notifies the attached listener whenever a previously registered `#EXT-X-MAP` initialization
+     * segment [cacheKey] is revoked due to a playlist role conflict, alias collision, or direct
+     * role flip (`INIT -> MEDIA`), so queues and trackers drop delayed callbacks and evict cached
+     * copies at or below [revokedUpToCommitVersion].
+     */
+    fun onInitSegmentRevoked(
+        sourceGeneration: Long,
+        cacheKey: String,
+        sourceScopeRevision: Long = 0L,
+        revokedUpToCommitVersion: Long = 0L
+    ) {}
+
     fun onMediaSegment(segment: HlsTappedSegment)
+
+    /**
+     * Notifies the attached listener of authoritative LL-HLS `#EXTINF` segment part-coverage specs
+     * observed in a Media playlist so staged `#EXT-X-PART` fragments can only be treated as
+     * complete when provably matching the published `#EXTINF` manifest.
+     */
+    fun onPublishedSegmentPartSpecs(
+        sourceGeneration: Long,
+        specs: List<HlsPublishedSegmentPartSpec>
+    ) {}
+
+    /**
+     * Notifies the attached listener when a complete media segment could not be teed
+     * (e.g. exceeded the single-segment in-memory cap) so recording can flag a partial gap
+     * instead of silently claiming a clean save.
+     */
+    fun onMediaSegmentDropped(
+        sourceGeneration: Long,
+        reason: String,
+        sourceScopeRevision: Long = 0L
+    ) {}
 
     fun onTapDetached(reason: String)
 }

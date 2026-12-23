@@ -4,6 +4,7 @@ import io.github.kasuganobot.stream.core.model.LiveCategory
 import io.github.kasuganobot.stream.core.model.LiveCategoryGroup
 import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.Platform
+import io.github.kasuganobot.stream.core.platform.RoomPageResult
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -34,24 +35,28 @@ internal class UiFeedCacheCoordinator(
     private var globalEpoch: Long = 0L
     private var anyPlatformEpoch: Long = 0L
     private val platformEpochs = HashMap<Platform, Long>()
+    private var fetchSeq: Long = 0L
 
-    private val explorePage1Cache = HashMap<Platform?, TimedEntry<List<LiveRoom>>>()
-    private val inFlightExplorePage1 = HashMap<Platform?, Deferred<Result<List<LiveRoom>>>>()
+    private val explorePage1Cache = HashMap<Platform?, TimedEntry<RoomPageResult>>()
+    private val inFlightExplorePage1 = HashMap<Platform?, Deferred<Result<RoomPageResult>>>()
+    private val latestExploreSeq = HashMap<Platform?, Long>()
 
     private val categoriesCache = HashMap<Platform, TimedEntry<List<LiveCategoryGroup>>>()
     private val inFlightCategories = HashMap<Platform, Deferred<Result<List<LiveCategoryGroup>>>>()
+    private val latestCategoriesSeq = HashMap<Platform, Long>()
 
-    private val categoryRoomsPage1Cache = object : LinkedHashMap<Pair<Platform, String>, TimedEntry<List<LiveRoom>>>(
+    private val categoryRoomsPage1Cache = object : LinkedHashMap<Pair<Platform, String>, TimedEntry<RoomPageResult>>(
         16,
         0.75f,
         true
     ) {
         override fun removeEldestEntry(
-            eldest: MutableMap.MutableEntry<Pair<Platform, String>, TimedEntry<List<LiveRoom>>>?
+            eldest: MutableMap.MutableEntry<Pair<Platform, String>, TimedEntry<RoomPageResult>>?
         ): Boolean = size > RealStreamUiBridge.MAX_CATEGORY_ROOMS_CACHE_ENTRIES
     }
     private val inFlightCategoryRoomsPage1 =
-        HashMap<Pair<Platform, String>, Deferred<Result<List<LiveRoom>>>>()
+        HashMap<Pair<Platform, String>, Deferred<Result<RoomPageResult>>>()
+    private val latestCategoryRoomsSeq = HashMap<Pair<Platform, String>, Long>()
 
     private val followedRefreshLock = Any()
     private var inFlightFollowedRefresh: Deferred<Result<List<LiveRoom>>>? = null
@@ -82,10 +87,13 @@ internal class UiFeedCacheCoordinator(
         synchronized(cacheLock) {
             toCancel.addAll(inFlightExplorePage1.values)
             inFlightExplorePage1.clear()
+            latestExploreSeq.clear()
             toCancel.addAll(inFlightCategories.values)
             inFlightCategories.clear()
+            latestCategoriesSeq.clear()
             toCancel.addAll(inFlightCategoryRoomsPage1.values)
             inFlightCategoryRoomsPage1.clear()
+            latestCategoryRoomsSeq.clear()
         }
         synchronized(followedRefreshLock) {
             inFlightFollowedRefresh?.let { toCancel.add(it) }
@@ -102,10 +110,13 @@ internal class UiFeedCacheCoordinator(
             anyPlatformEpoch += 1L
             explorePage1Cache.clear()
             inFlightExplorePage1.clear()
+            latestExploreSeq.clear()
             categoriesCache.clear()
             inFlightCategories.clear()
+            latestCategoriesSeq.clear()
             categoryRoomsPage1Cache.clear()
             inFlightCategoryRoomsPage1.clear()
+            latestCategoryRoomsSeq.clear()
         }
     }
 
@@ -117,8 +128,11 @@ internal class UiFeedCacheCoordinator(
             explorePage1Cache.remove(null)
             inFlightExplorePage1.remove(platform)
             inFlightExplorePage1.remove(null)
+            latestExploreSeq.remove(platform)
+            latestExploreSeq.remove(null)
             categoriesCache.remove(platform)
             inFlightCategories.remove(platform)
+            latestCategoriesSeq.remove(platform)
             val iter = categoryRoomsPage1Cache.entries.iterator()
             while (iter.hasNext()) {
                 if (iter.next().key.first == platform) {
@@ -131,28 +145,36 @@ internal class UiFeedCacheCoordinator(
                     inFlightIter.remove()
                 }
             }
+            val seqIter = latestCategoryRoomsSeq.entries.iterator()
+            while (seqIter.hasNext()) {
+                if (seqIter.next().key.first == platform) {
+                    seqIter.remove()
+                }
+            }
         }
     }
 
-    suspend fun loadExploreRooms(
+    suspend fun loadExploreRoomPage(
         platform: Platform?,
         page: Int,
         forceRefresh: Boolean,
         annotator: (List<LiveRoom>) -> List<LiveRoom>,
-        fetcher: suspend () -> Result<List<LiveRoom>>
-    ): Result<List<LiveRoom>> {
+        fetcher: suspend () -> Result<RoomPageResult>
+    ): Result<RoomPageResult> {
         if (page != 1) {
             return withContext(ioDispatcher) {
-                fetcher().map(annotator)
+                fetcher().map { pageResult ->
+                    pageResult.copy(rooms = annotator(pageResult.rooms))
+                }
             }
         }
 
-        val deferred: Deferred<Result<List<LiveRoom>>> = synchronized(cacheLock) {
+        val deferred: Deferred<Result<RoomPageResult>> = synchronized(cacheLock) {
             val now = clockMs()
             if (!forceRefresh) {
                 val cached = explorePage1Cache[platform]
                 if (cached != null && (now - cached.cachedAtMs) in 0 until RealStreamUiBridge.EXPLORE_CACHE_TTL_MS) {
-                    return Result.success(annotator(cached.value))
+                    return Result.success(cached.value.copy(rooms = annotator(cached.value.rooms)))
                 }
                 val existing = inFlightExplorePage1[platform]
                 if (existing != null && existing.isActive) {
@@ -166,20 +188,39 @@ internal class UiFeedCacheCoordinator(
         }
 
         return try {
-            deferred.await().map(annotator)
+            deferred.await().map { pageResult ->
+                pageResult.copy(rooms = annotator(pageResult.rooms))
+            }
         } catch (ce: CancellationException) {
             currentCoroutineContext().ensureActive()
             Result.failure(IOException("已切至后台，已中断列表加载", ce))
         }
     }
 
+    suspend fun loadExploreRooms(
+        platform: Platform?,
+        page: Int,
+        forceRefresh: Boolean,
+        annotator: (List<LiveRoom>) -> List<LiveRoom>,
+        fetcher: suspend () -> Result<List<LiveRoom>>
+    ): Result<List<LiveRoom>> = loadExploreRoomPage(
+        platform = platform,
+        page = page,
+        forceRefresh = forceRefresh,
+        annotator = annotator
+    ) {
+        fetcher().map { RoomPageResult(rooms = it, hasMore = null) }
+    }.map { it.rooms }
+
     private fun startExplorePage1FetchLocked(
         platform: Platform?,
-        fetcher: suspend () -> Result<List<LiveRoom>>
-    ): Deferred<Result<List<LiveRoom>>> {
+        fetcher: suspend () -> Result<RoomPageResult>
+    ): Deferred<Result<RoomPageResult>> {
         val epochSnapshot = currentEpochFor(platform)
-        lateinit var created: Deferred<Result<List<LiveRoom>>>
-        created = scope.async(ioDispatcher) {
+        val seq = ++fetchSeq
+        latestExploreSeq[platform] = seq
+        var created: Deferred<Result<RoomPageResult>>? = null
+        val job = scope.async(ioDispatcher) {
             try {
                 val res = try {
                     fetcher()
@@ -188,25 +229,32 @@ internal class UiFeedCacheCoordinator(
                 } catch (e: Exception) {
                     Result.failure(e)
                 }
-                val rooms = res.getOrNull()
-                if (!rooms.isNullOrEmpty()) {
+                if (res.isSuccess) {
+                    val pageResult = res.getOrNull() ?: RoomPageResult(emptyList(), hasMore = null)
                     synchronized(cacheLock) {
-                        if (isSameEpoch(platform, epochSnapshot)) {
-                            explorePage1Cache[platform] = TimedEntry(rooms, clockMs())
+                        if (isSameEpoch(platform, epochSnapshot) && latestExploreSeq[platform] == seq) {
+                            explorePage1Cache[platform] = TimedEntry(pageResult, clockMs())
                         }
                     }
                 }
                 res
             } finally {
                 synchronized(cacheLock) {
-                    if (inFlightExplorePage1[platform] === created) {
+                    val self = created
+                    if (self != null && inFlightExplorePage1[platform] === self) {
                         inFlightExplorePage1.remove(platform)
+                        latestExploreSeq.remove(platform)
                     }
                 }
             }
         }
-        inFlightExplorePage1[platform] = created
-        return created
+        created = job
+        if (job.isActive) {
+            inFlightExplorePage1[platform] = job
+        } else if (latestExploreSeq[platform] == seq) {
+            latestExploreSeq.remove(platform)
+        }
+        return job
     }
 
     suspend fun loadCategories(
@@ -244,6 +292,8 @@ internal class UiFeedCacheCoordinator(
         fetcher: suspend () -> Result<List<LiveCategoryGroup>>
     ): Deferred<Result<List<LiveCategoryGroup>>> {
         val epochSnapshot = currentEpochFor(platform)
+        val seq = ++fetchSeq
+        latestCategoriesSeq[platform] = seq
         lateinit var created: Deferred<Result<List<LiveCategoryGroup>>>
         created = scope.async(ioDispatcher) {
             try {
@@ -254,10 +304,10 @@ internal class UiFeedCacheCoordinator(
                 } catch (e: Exception) {
                     Result.failure(e)
                 }
-                val groups = res.getOrNull()
-                if (!groups.isNullOrEmpty()) {
+                if (res.isSuccess) {
+                    val groups = res.getOrNull().orEmpty()
                     synchronized(cacheLock) {
-                        if (isSameEpoch(platform, epochSnapshot)) {
+                        if (isSameEpoch(platform, epochSnapshot) && latestCategoriesSeq[platform] == seq) {
                             categoriesCache[platform] = TimedEntry(groups, clockMs())
                         }
                     }
@@ -267,6 +317,7 @@ internal class UiFeedCacheCoordinator(
                 synchronized(cacheLock) {
                     if (inFlightCategories[platform] === created) {
                         inFlightCategories.remove(platform)
+                        latestCategoriesSeq.remove(platform)
                     }
                 }
             }
@@ -275,26 +326,28 @@ internal class UiFeedCacheCoordinator(
         return created
     }
 
-    suspend fun loadCategoryRooms(
+    suspend fun loadCategoryRoomPage(
         category: LiveCategory,
         page: Int,
         forceRefresh: Boolean,
         annotator: (List<LiveRoom>) -> List<LiveRoom>,
-        fetcher: suspend () -> Result<List<LiveRoom>>
-    ): Result<List<LiveRoom>> {
+        fetcher: suspend () -> Result<RoomPageResult>
+    ): Result<RoomPageResult> {
         if (page != 1) {
             return withContext(ioDispatcher) {
-                fetcher().map(annotator)
+                fetcher().map { pageResult ->
+                    pageResult.copy(rooms = annotator(pageResult.rooms))
+                }
             }
         }
 
         val key = category.platform to category.uniqueKey
-        val deferred: Deferred<Result<List<LiveRoom>>> = synchronized(cacheLock) {
+        val deferred: Deferred<Result<RoomPageResult>> = synchronized(cacheLock) {
             val now = clockMs()
             if (!forceRefresh) {
                 val cached = categoryRoomsPage1Cache[key]
                 if (cached != null && (now - cached.cachedAtMs) in 0 until RealStreamUiBridge.EXPLORE_CACHE_TTL_MS) {
-                    return Result.success(annotator(cached.value))
+                    return Result.success(cached.value.copy(rooms = annotator(cached.value.rooms)))
                 }
                 val existing = inFlightCategoryRoomsPage1[key]
                 if (existing != null && existing.isActive) {
@@ -307,20 +360,39 @@ internal class UiFeedCacheCoordinator(
             }
         }
         return try {
-            deferred.await().map(annotator)
+            deferred.await().map { pageResult ->
+                pageResult.copy(rooms = annotator(pageResult.rooms))
+            }
         } catch (ce: CancellationException) {
             currentCoroutineContext().ensureActive()
             Result.failure(IOException("已切至后台，已中断分区房间加载", ce))
         }
     }
 
+    suspend fun loadCategoryRooms(
+        category: LiveCategory,
+        page: Int,
+        forceRefresh: Boolean,
+        annotator: (List<LiveRoom>) -> List<LiveRoom>,
+        fetcher: suspend () -> Result<List<LiveRoom>>
+    ): Result<List<LiveRoom>> = loadCategoryRoomPage(
+        category = category,
+        page = page,
+        forceRefresh = forceRefresh,
+        annotator = annotator
+    ) {
+        fetcher().map { RoomPageResult(rooms = it, hasMore = null) }
+    }.map { it.rooms }
+
     private fun startCategoryRoomsPage1FetchLocked(
         key: Pair<Platform, String>,
-        fetcher: suspend () -> Result<List<LiveRoom>>
-    ): Deferred<Result<List<LiveRoom>>> {
+        fetcher: suspend () -> Result<RoomPageResult>
+    ): Deferred<Result<RoomPageResult>> {
         val epochSnapshot = currentEpochFor(key.first)
-        lateinit var created: Deferred<Result<List<LiveRoom>>>
-        created = scope.async(ioDispatcher) {
+        val seq = ++fetchSeq
+        latestCategoryRoomsSeq[key] = seq
+        var created: Deferred<Result<RoomPageResult>>? = null
+        val job = scope.async(ioDispatcher) {
             try {
                 val res = try {
                     fetcher()
@@ -329,25 +401,32 @@ internal class UiFeedCacheCoordinator(
                 } catch (e: Exception) {
                     Result.failure(e)
                 }
-                val rooms = res.getOrNull()
-                if (!rooms.isNullOrEmpty()) {
+                if (res.isSuccess) {
+                    val pageResult = res.getOrNull() ?: RoomPageResult(emptyList(), hasMore = null)
                     synchronized(cacheLock) {
-                        if (isSameEpoch(key.first, epochSnapshot)) {
-                            categoryRoomsPage1Cache[key] = TimedEntry(rooms, clockMs())
+                        if (isSameEpoch(key.first, epochSnapshot) && latestCategoryRoomsSeq[key] == seq) {
+                            categoryRoomsPage1Cache[key] = TimedEntry(pageResult, clockMs())
                         }
                     }
                 }
                 res
             } finally {
                 synchronized(cacheLock) {
-                    if (inFlightCategoryRoomsPage1[key] === created) {
+                    val self = created
+                    if (self != null && inFlightCategoryRoomsPage1[key] === self) {
                         inFlightCategoryRoomsPage1.remove(key)
+                        latestCategoryRoomsSeq.remove(key)
                     }
                 }
             }
         }
-        inFlightCategoryRoomsPage1[key] = created
-        return created
+        created = job
+        if (job.isActive) {
+            inFlightCategoryRoomsPage1[key] = job
+        } else if (latestCategoryRoomsSeq[key] == seq) {
+            latestCategoryRoomsSeq.remove(key)
+        }
+        return job
     }
 
     fun markFollowedRefreshCompletedNow() {

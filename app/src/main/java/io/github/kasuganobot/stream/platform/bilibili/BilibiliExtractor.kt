@@ -24,13 +24,18 @@ import io.github.kasuganobot.stream.core.platform.QrLoginCapable
 import io.github.kasuganobot.stream.core.platform.QrLoginSession
 import io.github.kasuganobot.stream.core.platform.QrPollStatus
 import io.github.kasuganobot.stream.core.platform.RoomUnavailableException
+import io.github.kasuganobot.stream.core.platform.remainingOptionalFallbackBudgetMs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -55,6 +60,7 @@ class BilibiliExtractor(
 
     internal var correspondPublicKeyBase64: String = BilibiliSigner.BILIBILI_CORRESPOND_PUBLIC_KEY_B64
     internal var sendDanmakuUrl: String = URL_SEND_DANMAKU
+    internal var optionalFallbackTimeoutMs: Long = OPTIONAL_FALLBACK_TIMEOUT_MS
 
     private val sessionMaintainer = BilibiliSessionMaintainer(
         authStore = authStore,
@@ -276,16 +282,40 @@ class BilibiliExtractor(
         )
         val root = executeWbiGetJson(URL_LIST_BY_AREA, params)
         val code = root.int("code", -1)
+        var primaryValidEmpty = false
         if (code == 0) {
             val list = root.obj("data")?.arr("list")
-            val rooms = parseLiveRoomArray(list)
-            if (rooms.isNotEmpty() || safePage > 1) {
-                return@runCatchingCancellable rooms
+            if (list != null) {
+                val rooms = parseLiveRoomArray(list)
+                if (rooms.isNotEmpty() || safePage > 1) {
+                    return@runCatchingCancellable rooms
+                }
+                if (list.isEmpty()) {
+                    primaryValidEmpty = true
+                }
             }
         }
 
         // Graceful fallback to room/v3/area/getRoomList
-        fetchAreaRoomListFallback(parentId = "0", areaId = "0", page = safePage)
+        if (primaryValidEmpty) {
+            val budgetMs = remainingOptionalFallbackBudgetMs(optionalFallbackTimeoutMs)
+            if (budgetMs <= 0L) {
+                emptyList()
+            } else {
+                withTimeoutOrNull(budgetMs) {
+                    try {
+                        fetchAreaRoomListFallback(parentId = "0", areaId = "0", page = safePage)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        currentCoroutineContext().ensureActive()
+                        emptyList()
+                    }
+                } ?: emptyList()
+            }
+        } else {
+            fetchAreaRoomListFallback(parentId = "0", areaId = "0", page = safePage)
+        }
     }
 
     override suspend fun getCategories(): Result<List<LiveCategoryGroup>> = runCatchingCancellable {
@@ -383,8 +413,13 @@ class BilibiliExtractor(
                     forceRefreshKeys = attempt > 0
                 )
                 val root = runCatchingCancellable { executeGetJson(signedUrl, cookieHeader = boundCookie) }.getOrNull()
-                if (root != null && root.int("code", -1) == 0) {
-                    return@runCatchingCancellable parseLiveRoomArray(root.obj("data")?.arr("list"))
+                val list = if (root != null && root.int("code", -1) == 0) {
+                    root.obj("data")?.arr("list")
+                } else {
+                    null
+                }
+                if (list != null) {
+                    return@runCatchingCancellable parseLiveRoomArray(list)
                 }
                 if (attempt == 0) {
                     signer.invalidateAccessId()
@@ -412,9 +447,10 @@ class BilibiliExtractor(
         val root = executeGetJson(url, cookieHeader = cookie)
         val code = root.int("code", -1)
         if (code != 0) {
-            throw IllegalStateException("获取分区直播间失败 code=$code (${root.str("message")})")
+            throw IOException("获取分区直播间失败 code=$code (${root.str("message")})")
         }
         val list = root.obj("data")?.arr("list") ?: root.arr("data")
+            ?: throw IOException("Bilibili 直播间列表响应缺少 list 数组")
         return parseLiveRoomArray(list)
     }
 
@@ -476,10 +512,31 @@ class BilibiliExtractor(
 
         val code = root.int("code", -1)
         if (code != 0) {
-            throw IllegalStateException("Bilibili 搜索失败 code=$code (${root.str("message")})")
+            throw IOException("Bilibili 搜索失败 code=$code (${root.str("message")})")
         }
 
-        val resultObj = root.obj("data")?.obj("result")
+        val dataObj = root.obj("data")
+            ?: throw IOException("Bilibili 搜索响应缺少 data 字段")
+        val resultElem = dataObj["result"]
+            ?: throw IOException("Bilibili 搜索响应缺少 data.result 字段")
+        val resultObj = when (resultElem) {
+            is JsonObject -> {
+                if ("live_room" !in resultElem && "live_user" !in resultElem) {
+                    throw IOException("Bilibili 搜索响应 data.result 缺少 live_room/live_user 字段")
+                }
+                val liveRoomRaw = resultElem["live_room"]
+                if (liveRoomRaw != null && liveRoomRaw !is JsonArray && liveRoomRaw !is JsonNull) {
+                    throw IOException("Bilibili 搜索响应 live_room 字段类型无效")
+                }
+                val liveUserRaw = resultElem["live_user"]
+                if (liveUserRaw != null && liveUserRaw !is JsonArray && liveUserRaw !is JsonNull) {
+                    throw IOException("Bilibili 搜索响应 live_user 字段类型无效")
+                }
+                resultElem
+            }
+            is JsonArray -> null
+            else -> throw IOException("Bilibili 搜索响应 data.result 格式无效")
+        }
         val liveRoomsArr = resultObj?.arr("live_room")
         val liveUsersArr = resultObj?.arr("live_user")
 
@@ -1487,6 +1544,7 @@ class BilibiliExtractor(
 
         private const val BUVID_CACHE_TTL_MS = 30 * 60 * 1000L
         private const val CATEGORY_CACHE_TTL_MS = 30 * 60 * 1000L
+        internal const val OPTIONAL_FALLBACK_TIMEOUT_MS = 1_500L
         private const val STATUS_BATCH_CHUNK_SIZE = 50
         private const val MAX_ID_CACHE_ENTRIES = 256
         private const val MAX_API_JSON_BYTES = 2 * 1024 * 1024

@@ -6,6 +6,11 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
+val customBuildDir = providers.gradleProperty("pureStreamBuildDir").orNull?.trim()
+if (!customBuildDir.isNullOrEmpty()) {
+    layout.buildDirectory.set(file(customBuildDir))
+}
+
 val keystorePropsFile = rootProject.file("keystore.properties")
 val keystoreProps = Properties().apply {
     if (keystorePropsFile.exists()) {

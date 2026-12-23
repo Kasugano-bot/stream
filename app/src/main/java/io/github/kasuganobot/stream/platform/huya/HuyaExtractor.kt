@@ -26,7 +26,9 @@ import io.github.kasuganobot.stream.core.platform.PlatformSessionCheckResult
 import io.github.kasuganobot.stream.core.platform.QrLoginCapable
 import io.github.kasuganobot.stream.core.platform.QrLoginSession
 import io.github.kasuganobot.stream.core.platform.QrPollStatus
+import io.github.kasuganobot.stream.core.platform.RoomUnavailableException
 import io.github.kasuganobot.stream.core.text.LiveTextUtils
+import java.io.IOException
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -39,7 +41,10 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -201,9 +206,12 @@ class HuyaExtractor internal constructor(
             .build()
             .toString()
 
+        var primarySucceeded = false
         val primaryRooms = try {
             val body = httpGetText(primaryUrl, userAgent = NetworkClientFactory.DESKTOP_CHROME_UA)
-            parseLiveListByPageJson(body, fallbackAreaName = category.name)
+            val fetched = parseLiveListByPageJson(body, fallbackAreaName = category.name)
+            primarySucceeded = true
+            fetched
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Throwable) {
@@ -215,14 +223,20 @@ class HuyaExtractor internal constructor(
         }
 
         // Fallback to live.huya.com/liveHttpUI/getLiveList
-        val fallbackUrl = URL_LIVE_HTTP_UI_LIST.toHttpUrl().newBuilder()
-            .addQueryParameter("iGid", gid)
-            .addQueryParameter("iPageNo", safePage.toString())
-            .addQueryParameter("iPageSize", "30")
-            .build()
-            .toString()
-        val fallbackBody = httpGetText(fallbackUrl, userAgent = NetworkClientFactory.DESKTOP_CHROME_UA)
-        parseLiveHttpUiListJson(fallbackBody, fallbackAreaName = category.name)
+        try {
+            val fallbackUrl = URL_LIVE_HTTP_UI_LIST.toHttpUrl().newBuilder()
+                .addQueryParameter("iGid", gid)
+                .addQueryParameter("iPageNo", safePage.toString())
+                .addQueryParameter("iPageSize", "30")
+                .build()
+                .toString()
+            val fallbackBody = httpGetText(fallbackUrl, userAgent = NetworkClientFactory.DESKTOP_CHROME_UA)
+            parseLiveHttpUiListJson(fallbackBody, fallbackAreaName = category.name)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (fallbackErr: Throwable) {
+            if (primarySucceeded) emptyList() else throw fallbackErr
+        }
     }
 
     override suspend fun searchRooms(
@@ -285,7 +299,13 @@ class HuyaExtractor internal constructor(
                 preferredQualityId = preferredQualityId
             )
         }
-        if (candidates.isEmpty() || snapshot.room.status == LiveStatus.OFFLINE) {
+        if (snapshot.room.status == LiveStatus.OFFLINE) {
+            throw RoomUnavailableException(
+                LiveStatus.OFFLINE,
+                "虎牙直播间当前未开播 (${snapshot.room.roomId})"
+            )
+        }
+        if (candidates.isEmpty()) {
             throw IllegalStateException("虎牙直播间当前未开播 (${snapshot.room.roomId})")
         }
 
@@ -721,7 +741,10 @@ class HuyaExtractor internal constructor(
             )
         }
 
-        throw IllegalStateException("虎牙直播间当前未开播 (${snapshot.room.roomId})")
+        throw RoomUnavailableException(
+            LiveStatus.REPLAY,
+            "虎牙直播间当前未开播 (${snapshot.room.roomId})"
+        )
     }
 
     override fun createDanmakuClient(room: LiveRoom): DanmakuClient {
@@ -1598,13 +1621,72 @@ class HuyaExtractor internal constructor(
             }
         }
 
+        private fun validateHuyaErrorField(root: JsonObject, context: String) {
+            val errorElem = root["error"] ?: return
+            if (errorElem is JsonNull) return
+            val isError = when (errorElem) {
+                is JsonPrimitive -> {
+                    val b = errorElem.booleanOrNull
+                    if (b != null) b
+                    else {
+                        val s = errorElem.content.trim()
+                        s.isNotEmpty() && !s.equals("false", ignoreCase = true) && s != "0" && !s.equals("null", ignoreCase = true)
+                    }
+                }
+                is JsonObject -> errorElem.isNotEmpty()
+                is JsonArray -> errorElem.isNotEmpty()
+            }
+            if (isError) {
+                val msg = firstNonBlank(
+                    HuyaTarsCodec.parseFlexString(root["message"]),
+                    HuyaTarsCodec.parseFlexString(root["msg"]),
+                    HuyaTarsCodec.parseFlexString(errorElem)
+                )
+                throw IOException(
+                    if (msg.isNotBlank()) "$context 返回错误: $msg" else "$context 返回错误"
+                )
+            }
+        }
+
         internal fun parseLiveListByPageJson(
             jsonText: String,
             fallbackAreaName: String = ""
         ): List<LiveRoom> {
-            val root = jsonParser.parseToJsonElement(jsonText).jsonObject
-            val data = root["data"] as? JsonObject ?: return emptyList()
-            val datas = data["datas"] as? JsonArray ?: return emptyList()
+            val root = jsonParser.parseToJsonElement(jsonText) as? JsonObject
+                ?: throw IOException("虎牙直播列表响应格式无效")
+            validateHuyaErrorField(root, "虎牙直播列表")
+            val statusElem = root["status"]
+            if (statusElem != null) {
+                val status = HuyaTarsCodec.parseFlexLong(statusElem)
+                if (status != 200L) {
+                    val msg = firstNonBlank(
+                        HuyaTarsCodec.parseFlexString(root["message"]),
+                        HuyaTarsCodec.parseFlexString(root["msg"])
+                    )
+                    throw IOException(
+                        if (msg.isNotBlank()) "虎牙直播列表返回异常状态 status=$status ($msg)"
+                        else "虎牙直播列表返回异常状态 status=$status"
+                    )
+                }
+            }
+            val codeElem = root["code"]
+            if (codeElem != null) {
+                val code = HuyaTarsCodec.parseFlexLong(codeElem)
+                if (code != 0L && code != 200L) {
+                    val msg = firstNonBlank(
+                        HuyaTarsCodec.parseFlexString(root["message"]),
+                        HuyaTarsCodec.parseFlexString(root["msg"])
+                    )
+                    throw IOException(
+                        if (msg.isNotBlank()) "虎牙直播列表返回错误 code=$code ($msg)"
+                        else "虎牙直播列表返回错误 code=$code"
+                    )
+                }
+            }
+            val data = root["data"] as? JsonObject
+                ?: throw IOException("虎牙直播列表响应缺少 data 字段")
+            val datas = data["datas"] as? JsonArray
+                ?: throw IOException("虎牙直播列表响应缺少 datas 数组")
 
             val result = ArrayList<LiveRoom>(datas.size)
             val seen = HashSet<String>()
@@ -1669,8 +1751,32 @@ class HuyaExtractor internal constructor(
             jsonText: String,
             fallbackAreaName: String = ""
         ): List<LiveRoom> {
-            val root = jsonParser.parseToJsonElement(jsonText).jsonObject
-            val vList = root["vList"] as? JsonArray ?: return emptyList()
+            val root = jsonParser.parseToJsonElement(jsonText) as? JsonObject
+                ?: throw IOException("虎牙分区备用列表响应格式无效")
+            validateHuyaErrorField(root, "虎牙分区备用列表")
+            val statusElem = root["status"]
+            if (statusElem != null) {
+                val status = HuyaTarsCodec.parseFlexLong(statusElem)
+                if (status != 200L) {
+                    val msg = firstNonBlank(
+                        HuyaTarsCodec.parseFlexString(root["message"]),
+                        HuyaTarsCodec.parseFlexString(root["msg"])
+                    )
+                    throw IOException(
+                        if (msg.isNotBlank()) "虎牙分区备用列表返回异常状态 status=$status ($msg)"
+                        else "虎牙分区备用列表返回异常状态 status=$status"
+                    )
+                }
+            }
+            val codeElem = root["code"]
+            if (codeElem != null) {
+                val code = HuyaTarsCodec.parseFlexLong(codeElem)
+                if (code != 0L && code != 200L) {
+                    throw IOException("虎牙分区备用列表返回错误 code=$code")
+                }
+            }
+            val vList = root["vList"] as? JsonArray
+                ?: throw IOException("虎牙分区备用列表缺少 vList 字段")
             val result = ArrayList<LiveRoom>(vList.size)
             val seen = HashSet<String>()
             for (elem in vList) {
@@ -1776,11 +1882,38 @@ class HuyaExtractor internal constructor(
             start: Int = 0,
             rows: Int = SEARCH_ROWS_PER_PAGE
         ): List<LiveRoom> {
-            val root = jsonParser.parseToJsonElement(jsonText).jsonObject
-            val responseObj = root["response"] as? JsonObject ?: return emptyList()
+            val root = jsonParser.parseToJsonElement(jsonText) as? JsonObject
+                ?: throw IOException("虎牙搜索响应格式无效")
+            validateHuyaErrorField(root, "虎牙搜索")
+            val statusElem = root["status"]
+            if (statusElem != null) {
+                val status = HuyaTarsCodec.parseFlexLong(statusElem)
+                if (status != 200L) {
+                    val msg = firstNonBlank(
+                        HuyaTarsCodec.parseFlexString(root["message"]),
+                        HuyaTarsCodec.parseFlexString(root["msg"])
+                    )
+                    throw IOException(
+                        if (msg.isNotBlank()) "虎牙搜索返回异常状态 status=$status ($msg)"
+                        else "虎牙搜索返回异常状态 status=$status"
+                    )
+                }
+            }
+            val headerStatusElem = (root["responseHeader"] as? JsonObject)?.get("status")
+            if (headerStatusElem != null) {
+                val headerStatus = HuyaTarsCodec.parseFlexLong(headerStatusElem)
+                if (headerStatus != 0L) {
+                    throw IOException("虎牙搜索服务返回异常 responseHeader.status=$headerStatus")
+                }
+            }
+            val responseObj = root["response"] as? JsonObject
+                ?: throw IOException("虎牙搜索响应缺少 response 字段")
 
             val anchorSection = responseObj["1"] as? JsonObject
             val liveSection = responseObj["3"] as? JsonObject
+            if (anchorSection == null && liveSection == null) {
+                throw IOException("虎牙搜索响应缺少结果分区")
+            }
             val rawAnchorDocs = (anchorSection?.get("docs") as? JsonArray).orEmpty()
             val liveDocs = sliceSearchSectionDocs(liveSection, start = start, rows = rows)
             val anchorDocs = sliceSearchSectionDocs(anchorSection, start = start, rows = rows)

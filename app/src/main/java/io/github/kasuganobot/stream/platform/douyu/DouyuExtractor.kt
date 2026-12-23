@@ -25,11 +25,14 @@ import io.github.kasuganobot.stream.core.platform.PlatformSessionCheckResult
 import io.github.kasuganobot.stream.core.platform.QrLoginCapable
 import io.github.kasuganobot.stream.core.platform.QrLoginSession
 import io.github.kasuganobot.stream.core.platform.QrPollStatus
+import io.github.kasuganobot.stream.core.platform.RoomUnavailableException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import okhttp3.FormBody
@@ -107,6 +110,36 @@ class DouyuExtractor internal constructor(
         message: String
     ) : IOException(message)
 
+    private fun validateDouyuEnvelope(root: JsonObject, context: String) {
+        val dataObj = root.objectField("data")
+        val msg = root.stringField("msg")
+            .ifBlank { root.stringField("message") }
+            .ifBlank { dataObj?.stringField("msg").orEmpty() }
+            .ifBlank { dataObj?.stringField("message").orEmpty() }
+        val targets = if (dataObj != null) listOf(root, dataObj) else listOf(root)
+        var hasExplicitStatus = false
+        for (obj in targets) {
+            val errorVal = obj.intField("error")
+            val codeVal = obj.intField("code")
+            val statusVal = obj.intField("status")
+            if (errorVal != null || codeVal != null || statusVal != null) {
+                hasExplicitStatus = true
+            }
+            if (errorVal != null && errorVal != 0) {
+                throw IOException("$context error=$errorVal msg=$msg")
+            }
+            if (codeVal != null && codeVal != 0 && codeVal !in 200..299) {
+                throw IOException("$context code=$codeVal msg=$msg")
+            }
+            if (statusVal != null && statusVal != 0 && statusVal !in 200..299) {
+                throw IOException("$context status=$statusVal msg=$msg")
+            }
+        }
+        if (!hasExplicitStatus && dataObj == null) {
+            throw IOException("$context missing status/data")
+        }
+    }
+
     override suspend fun getPopularRooms(page: Int): Result<List<LiveRoom>> = runCatchingCancellable {
         val safePage = page.coerceAtLeast(1)
         val url = "https://www.douyu.com/japi/weblist/apinc/allpage/6/$safePage"
@@ -114,11 +147,11 @@ class DouyuExtractor internal constructor(
             url = url,
             referer = "https://www.douyu.com/"
         )
-        val status = root.intField("error") ?: root.intField("code") ?: 0
-        if (status != 0) {
-            throw IOException("Douyu popular rooms error=$status msg=${root.stringField("msg")}")
-        }
-        val rl = root.objectField("data")?.arrayField("rl") ?: return@runCatchingCancellable emptyList()
+        validateDouyuEnvelope(root, "Douyu popular rooms")
+        val data = root.objectField("data")
+            ?: throw IOException("Douyu popular rooms missing data")
+        val rl = data.arrayField("rl")
+            ?: throw IOException("Douyu popular rooms missing rl array")
         buildList(rl.size) {
             for (elem in rl) {
                 val obj = elem.asObjectOrNull() ?: continue
@@ -133,9 +166,9 @@ class DouyuExtractor internal constructor(
             referer = "https://m.douyu.com/",
             userAgent = NetworkClientFactory.MOBILE_ANDROID_UA
         )
-        val code = root.intField("code") ?: root.intField("error") ?: -1
-        if (code != 0) {
-            throw IOException("Douyu cate/list failed with code=$code msg=${root.stringField("msg")}")
+        validateDouyuEnvelope(root, "Douyu cate/list")
+        if (root.intField("code") == null && root.intField("error") == null && root.intField("status") == null) {
+            throw IOException("Douyu cate/list failed with missing code/error")
         }
         val data = root.objectField("data")
             ?: throw IOException("Douyu cate/list missing data")
@@ -227,11 +260,11 @@ class DouyuExtractor internal constructor(
                 url = url,
                 referer = "https://www.douyu.com/"
             )
-            val code = root.intField("code") ?: root.intField("error") ?: 0
-            if (code != 0) {
-                throw IOException("Douyu mixList failed with code=$code msg=${root.stringField("msg")}")
-            }
-            val rl = root.objectField("data")?.arrayField("rl") ?: return@runCatchingCancellable emptyList()
+            validateDouyuEnvelope(root, "Douyu mixList")
+            val data = root.objectField("data")
+                ?: throw IOException("Douyu mixList missing data")
+            val rl = data.arrayField("rl")
+                ?: throw IOException("Douyu mixList missing rl array")
             buildList(rl.size) {
                 for (elem in rl) {
                     val obj = elem.asObjectOrNull() ?: continue
@@ -280,11 +313,16 @@ class DouyuExtractor internal constructor(
                 )
                 error = root.intField("error") ?: root.intField("code") ?: 0
             }
-            if (error != 0) {
-                throw IOException("Douyu searchShow failed with error=$error msg=${root.stringField("msg")}")
+            validateDouyuEnvelope(root, "Douyu searchShow")
+            val data = root.objectField("data")
+                ?: throw IOException("Douyu searchShow missing data")
+            val relateShowElem = data["relateShow"]
+                ?: throw IOException("Douyu searchShow missing relateShow")
+            val relateShow = when (relateShowElem) {
+                is JsonArray -> relateShowElem
+                is JsonNull -> return@runCatchingCancellable emptyList()
+                else -> throw IOException("Douyu searchShow invalid relateShow type")
             }
-            val relateShow = root.objectField("data")?.arrayField("relateShow")
-                ?: return@runCatchingCancellable emptyList()
 
             buildList(relateShow.size) {
                 for (elem in relateShow) {
@@ -726,10 +764,16 @@ class DouyuExtractor internal constructor(
         val recom = root.objectField("data")?.objectField("recom")
             ?: throw IOException("Douyu wxapp fallback missing data.recom (h5 cause: ${cause.message})", cause)
 
-        val isLive = recom.intField("isLive") ?: 0
+        val isLive = recom.intField("isLive")
         val rawStream = cleanDouyuUrl(recom.stringField("stream"))
             .ifBlank { cleanDouyuUrl(recom.stringField("hls_url")) }
         if (isLive != 1 || !isPlayableMediaUrl(rawStream)) {
+            if (isLive == 0) {
+                throw RoomUnavailableException(
+                    LiveStatus.OFFLINE,
+                    "斗鱼直播间当前未开播 ($realRoomId)"
+                ).apply { initCause(cause) }
+            }
             throw IOException(
                 "Douyu room $realRoomId is offline or unavailable in wxapp fallback (h5 cause: ${cause.message})",
                 cause

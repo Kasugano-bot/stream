@@ -13,7 +13,15 @@ import java.io.Reader
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -39,24 +47,45 @@ class BackupManager(
     private val prefsRepo: AppPreferencesRepository,
     private val libraryRepo: UserLibraryRepository
 ) {
+    private val restoreMutex = Mutex()
+
+    init {
+        prefsRepo.pendingRestoreReconciler = { reconcilePendingRestore() }
+    }
 
     /**
      * Exports preferences, followed rooms, favorite categories, watch history, and search history
      * into a clean UTF-8 JSON document suitable for Android SAF `CreateDocument` without permissions.
+     *
+     * Deterministically reconciles any pending two-phase restore journal first and reads both stores
+     * under the fixed lock order (`restoreMutex -> prefsRepo.writeMutex -> libraryRepo.writeMutex`)
+     * behind actor-fenced snapshots (with every repo write guarded by `NonCancellable` under its
+     * `writeMutex`), guaranteeing a real linearizable point-in-time snapshot across both stores.
      */
-    fun exportBackupJson(): String {
-        val payload = PureStreamBackupPayload(
-            schemaVersion = CURRENT_SCHEMA_VERSION,
-            appName = "PureStream",
-            exportedAtEpochMs = System.currentTimeMillis(),
-            preferences = prefsRepo.preferencesFlow.value.copy(githubToken = ""),
-            followedRooms = libraryRepo.followedRooms.value.forBackup(),
-            followGroups = libraryRepo.followGroups.value,
-            favoriteCategories = libraryRepo.favoriteCategories.value,
-            watchHistory = libraryRepo.watchHistory.value.forBackup(),
-            searchHistory = libraryRepo.searchHistory.value
-        )
-        return backupJson.encodeToString(PureStreamBackupPayload.serializer(), payload)
+    suspend fun exportBackupJson(): String = restoreMutex.withLock {
+        prefsRepo.awaitLoaded()
+        libraryRepo.awaitLoaded()
+        reconcilePendingRestoreLocked()
+        prefsRepo.withLockedSnapshot { prefs ->
+            libraryRepo.withLockedLibrarySnapshot { lib ->
+                val payload = PureStreamBackupPayload(
+                    schemaVersion = CURRENT_SCHEMA_VERSION,
+                    appName = "PureStream",
+                    exportedAtEpochMs = System.currentTimeMillis(),
+                    preferences = prefs.copy(githubToken = ""),
+                    followedRooms = lib.followedRooms.forBackup(),
+                    followGroups = lib.followGroups,
+                    favoriteCategories = lib.favoriteCategories,
+                    watchHistory = lib.watchHistory.forBackup(),
+                    searchHistory = lib.searchHistory
+                )
+                backupJson.encodeToString(PureStreamBackupPayload.serializer(), payload)
+            }
+        }
+    }
+
+    internal suspend fun hasPendingRestore(): Boolean = prefsRepo.withRestoreLock { tx ->
+        tx.decodePendingRestore(tx.readCurrentSnapshot()) != null
     }
 
     suspend fun importBackupJson(jsonString: String, merge: Boolean = false): Result<Int> =
@@ -109,33 +138,238 @@ class BackupManager(
         )
     }
 
-    suspend fun restore(preview: BackupPreview, merge: Boolean): Result<Int> = runCatchingCancellable {
-        prefsRepo.awaitLoaded()
-        libraryRepo.awaitLoaded()
-        // Check the combined limits before the first write. A rejected import leaves the library intact.
-        val filters = preview.filters?.let { rules ->
-            if (merge) prefsRepo.preferencesFlow.value.danmakuFilters.mergedWith(rules) else rules
+    /**
+     * Reconciles any leftover two-phase backup restore transaction left on disk after a crash
+     * or failed immediate rollback. Safe to call repeatedly at startup or before a restore.
+     */
+    suspend fun reconcilePendingRestore() {
+        restoreMutex.withLock {
+            prefsRepo.awaitLoaded()
+            libraryRepo.awaitLoaded()
+            reconcilePendingRestoreLocked()
         }
-        val count = libraryRepo.restoreLibrarySnapshot(
-            followed = preview.followed,
-            categories = preview.categories,
-            history = preview.history,
-            searches = preview.searches,
-            merge = merge,
-            groups = preview.groups
-        )
-        if (preview.preferences != null && (!merge || filters != null)) {
-            prefsRepo.updatePreferences { local ->
-                val prefs = if (merge) local else preview.preferences
-                val restored = prefs.copy(danmakuFilters = filters ?: local.danmakuFilters)
-                // Never bind local credentials to a repository supplied in the file.
-                if (local.githubToken.isBlank()) restored.copy(githubToken = "")
-                else restored.copy(
-                    githubOwner = local.githubOwner, githubRepo = local.githubRepo, githubToken = local.githubToken
-                )
+    }
+
+    private suspend fun reconcilePendingRestoreLocked() {
+        prefsRepo.withRestoreLock { prefsTx ->
+            val prefsSnapshot = prefsTx.readCurrentSnapshot()
+            val pending = prefsTx.decodePendingRestore(prefsSnapshot) ?: return@withRestoreLock
+            val libSnapshot = libraryRepo.withRestoreLock { libTx ->
+                // Never delete KEY_PENDING_BACKUP_RESTORE unless libraryRepo read succeeds cleanly.
+                libTx.readPersistedRestoreSnapshotResult().getOrThrow().also { snapshot ->
+                    libTx.applySnapshot(snapshot)
+                }
+            }
+            val lastLibraryTxId = libSnapshot[UserLibraryRepository.KEY_LAST_RESTORE_TX]
+            withContext(NonCancellable) {
+                if (lastLibraryTxId == pending.txId) {
+                    val committedPrefs = prefsTx.decodeRawPreferences(prefsSnapshot)
+                    prefsTx.publishCommittedRestore(pending.txId, committedPrefs)
+                    prefsTx.clearPendingJournal(pending.txId)
+                } else {
+                    prefsTx.rollbackPreparedRestore(pending.txId, pending.previousPreferences)
+                }
+            }
+            currentCoroutineContext().ensureActive()
+        }
+    }
+
+    suspend fun restore(preview: BackupPreview, merge: Boolean): Result<Int> = runCatchingCancellable {
+        restoreMutex.withLock {
+            prefsRepo.awaitLoaded()
+            libraryRepo.awaitLoaded()
+            reconcilePendingRestoreLocked()
+
+            val shouldUpdatePrefs = preview.preferences != null && (!merge || preview.filters != null)
+            val shouldUpdateLibrary = preview.followed != null ||
+                preview.groups != null ||
+                preview.categories != null ||
+                preview.history != null ||
+                preview.searches != null
+
+            when {
+                !shouldUpdatePrefs && !shouldUpdateLibrary -> 0
+
+                shouldUpdatePrefs && !shouldUpdateLibrary -> {
+                    prefsRepo.withRestoreLock { prefsTx ->
+                        val prefsSnapshot = prefsTx.readCurrentSnapshot()
+                        val previousPrefs = prefsTx.decodeRawPreferences(prefsSnapshot)
+                        val nextPrefs = computeRestoredPreferences(previousPrefs, preview, merge)
+                        prefsTx.applySingleStoreRestore(nextPrefs)
+                    }
+                    0
+                }
+
+                !shouldUpdatePrefs && shouldUpdateLibrary -> {
+                    libraryRepo.withRestoreLock { libTx ->
+                        val libSnapshot = libTx.readCurrentSnapshot()
+                        val preparedLib = libTx.prepareRestore(
+                            currentPrefs = libSnapshot,
+                            followed = preview.followed,
+                            categories = preview.categories,
+                            history = preview.history,
+                            searches = preview.searches,
+                            merge = merge,
+                            groups = preview.groups
+                        )
+                        libTx.commitRestore(preparedLib, txId = null)
+                    }
+                }
+
+                else -> {
+                    // Fixed lock order (prefsRepo -> libraryRepo) prevents interleaving & deadlocks.
+                    prefsRepo.withRestoreLock { prefsTx ->
+                        libraryRepo.withRestoreLock { libTx ->
+                            currentCoroutineContext().ensureActive()
+
+                            // 1. Pre-validate both stores from fresh on-disk snapshots BEFORE writing either.
+                            val prefsSnapshot = prefsTx.readCurrentSnapshot()
+                            val previousPrefs = prefsTx.decodeRawPreferences(prefsSnapshot)
+                            val nextPrefs = computeRestoredPreferences(previousPrefs, preview, merge)
+
+                            val libSnapshot = libTx.readCurrentSnapshot()
+                            val preparedLib = libTx.prepareRestore(
+                                currentPrefs = libSnapshot,
+                                followed = preview.followed,
+                                categories = preview.categories,
+                                history = preview.history,
+                                searches = preview.searches,
+                                merge = merge,
+                                groups = preview.groups
+                            )
+
+                            val txId = UUID.randomUUID().toString()
+
+                            // Abort cleanly BEFORE touching prefsRepo if caller was already cancelled.
+                            currentCoroutineContext().ensureActive()
+
+                            // 2. Phase 1 (Prepare on prefsRepo): write nextPrefs + persistent rollback journal
+                            // inside NonCancellable so caller cancellation never detaches an in-flight
+                            // DataStore actor write without publishing nextPrefs to preferencesFlow yet.
+                            withContext(NonCancellable) {
+                                prefsTx.prepareTwoPhaseRestore(
+                                    txId = txId,
+                                    previousPreferences = previousPrefs,
+                                    nextPreferences = nextPrefs
+                                )
+                            }
+
+                            // Abort cleanly BEFORE Phase 2 ever submits an update to libraryRepo if the
+                            // caller was cancelled prior to or during Phase 1!
+                            if (!currentCoroutineContext().isActive) {
+                                withContext(NonCancellable) {
+                                    runCatching {
+                                        prefsTx.rollbackPreparedRestore(txId, previousPrefs)
+                                    }
+                                }
+                                currentCoroutineContext().ensureActive()
+                            }
+
+                            // 3. Phase 2 (Commit on libraryRepo): run inside NonCancellable so caller
+                            // coroutine cancellation NEVER detaches from DataStore's internal actor while
+                            // the library write is in flight.
+                            var phase2Error: Throwable? = null
+                            var count = 0
+                            withContext(NonCancellable) {
+                                try {
+                                    count = libTx.commitRestore(preparedLib, txId = txId)
+                                } catch (t: Throwable) {
+                                    phase2Error = t
+                                }
+                            }
+
+                            val err = phase2Error
+                            if (err != null) {
+                                count = withContext(NonCancellable) {
+                                    // Authoritatively probe libraryRepo behind a DataStore actor barrier
+                                    // before deciding to commit-forward, roll back, or keep the journal.
+                                    val probeResult = libTx.readPersistedRestoreSnapshotResult(
+                                        serializeWithActor = true
+                                    )
+                                    if (probeResult.isSuccess) {
+                                        val persistedSnapshot = probeResult.getOrThrow()
+                                        val persistedTxId =
+                                            persistedSnapshot[UserLibraryRepository.KEY_LAST_RESTORE_TX]
+                                        if (persistedTxId == txId) {
+                                            // Phase 2 ALREADY COMMITTED on disk! Never roll back prefsRepo.
+                                            libTx.applySnapshot(persistedSnapshot)
+                                            prefsTx.publishCommittedRestore(txId, nextPrefs)
+                                            if (err is CancellationException) {
+                                                runCatching {
+                                                    prefsTx.clearPendingJournal(txId)
+                                                }.exceptionOrNull()?.let { cleanupErr ->
+                                                    err.addSuppressed(cleanupErr)
+                                                }
+                                                throw err
+                                            }
+                                            preparedLib.restoredCount
+                                        } else if (err !is CancellationException) {
+                                            // Phase 2 ran inside NonCancellable and deterministically failed
+                                            // without committing txId -> safe to roll back prefsRepo cleanly.
+                                            runCatching {
+                                                prefsTx.rollbackPreparedRestore(txId, previousPrefs)
+                                            }.exceptionOrNull()?.let { rollbackErr ->
+                                                err.addSuppressed(rollbackErr)
+                                            }
+                                            throw err
+                                        } else {
+                                            // CancellationException (e.g. store scope cancelled) with
+                                            // unconfirmed commit outcome -> preserve journal on disk!
+                                            throw err
+                                        }
+                                    } else {
+                                        // Outcome UNKNOWN because libraryRepo could not be read:
+                                        // preserve KEY_PENDING_BACKUP_RESTORE on disk for deterministic reconciliation.
+                                        probeResult.exceptionOrNull()?.let { probeErr ->
+                                            if (probeErr !== err) {
+                                                err.addSuppressed(probeErr)
+                                            }
+                                        }
+                                        throw err
+                                    }
+                                }
+                            }
+
+                            // 4. Both stores are durably committed; publish nextPrefs in memory and run
+                            // best-effort journal cleanup inside NonCancellable before checking caller cancellation.
+                            withContext(NonCancellable) {
+                                prefsTx.publishCommittedRestore(txId, nextPrefs)
+                                runCatching {
+                                    prefsTx.clearPendingJournal(txId)
+                                }
+                            }
+
+                            // Propagate caller cancellation ONLY AFTER both stores are 100% consistent!
+                            currentCoroutineContext().ensureActive()
+
+                            count
+                        }
+                    }
+                }
             }
         }
-        count
+    }
+
+    private fun computeRestoredPreferences(
+        local: AppPreferences,
+        preview: BackupPreview,
+        merge: Boolean
+    ): AppPreferences {
+        val filters = preview.filters?.let { rules ->
+            if (merge) local.danmakuFilters.mergedWith(rules) else rules
+        }
+        val base = if (merge) local else requireNotNull(preview.preferences)
+        val restored = base.copy(danmakuFilters = filters ?: local.danmakuFilters)
+        // Never bind local credentials to a repository supplied in the file.
+        return if (local.githubToken.isBlank()) {
+            restored.copy(githubToken = "")
+        } else {
+            restored.copy(
+                githubOwner = local.githubOwner,
+                githubRepo = local.githubRepo,
+                githubToken = local.githubToken
+            )
+        }
     }
 
     // The room extractor can prefill a short-lived WebSocket token and its endpoints.

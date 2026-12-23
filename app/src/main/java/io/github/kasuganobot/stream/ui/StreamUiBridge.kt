@@ -33,6 +33,7 @@ import io.github.kasuganobot.stream.core.model.StreamQuality
 import io.github.kasuganobot.stream.core.model.VideoAspectMode
 import io.github.kasuganobot.stream.core.platform.QrLoginSession
 import io.github.kasuganobot.stream.core.platform.QrPollStatus
+import io.github.kasuganobot.stream.core.platform.RoomPageResult
 import java.util.Locale
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -280,6 +281,15 @@ interface StreamUiBridge {
         page: Int = 1,
         forceRefresh: Boolean = false
     ): Result<List<LiveRoom>>
+    suspend fun loadExploreRoomPage(
+        platform: Platform?,
+        page: Int = 1,
+        forceRefresh: Boolean = false
+    ): Result<RoomPageResult> = loadExploreRooms(
+        platform = platform,
+        page = page,
+        forceRefresh = forceRefresh
+    ).map { RoomPageResult(rooms = it, hasMore = null) }
     suspend fun loadCategories(
         platform: Platform,
         forceRefresh: Boolean = false
@@ -289,6 +299,15 @@ interface StreamUiBridge {
         page: Int = 1,
         forceRefresh: Boolean = false
     ): Result<List<LiveRoom>>
+    suspend fun loadCategoryRoomPage(
+        category: LiveCategory,
+        page: Int = 1,
+        forceRefresh: Boolean = false
+    ): Result<RoomPageResult> = loadCategoryRooms(
+        category = category,
+        page = page,
+        forceRefresh = forceRefresh
+    ).map { RoomPageResult(rooms = it, hasMore = null) }
     suspend fun searchAllPlatforms(keyword: String, page: Int = 1): Result<Map<Platform, List<LiveRoom>>>
     suspend fun searchPlatform(platform: Platform, keyword: String, page: Int = 1): Result<List<LiveRoom>>
     suspend fun fetchRoomDetail(platform: Platform, roomId: String): Result<LiveRoom>
@@ -296,6 +315,7 @@ interface StreamUiBridge {
     // --- Library & Persistence Actions ---
     suspend fun refreshFollowedRooms(force: Boolean = true): Result<List<LiveRoom>>
     fun toggleFollow(room: LiveRoom)
+    fun setFollow(room: LiveRoom, follow: Boolean)
     suspend fun editFollowGroups(edit: FollowGroupEdit)
     fun togglePinRoom(platform: Platform, roomId: String)
     fun toggleFavoriteCategory(category: LiveCategory)
@@ -303,7 +323,7 @@ interface StreamUiBridge {
     fun addSearchQuery(query: String)
     fun removeSearchQuery(query: String)
     fun clearSearchHistory()
-    fun deleteRecording(item: RecordedVideoItem)
+    suspend fun deleteRecording(item: RecordedVideoItem): Result<Unit>
 
     // --- Live Room Playback, Decoder, Aspect, Sleep Timer & Recording Controls ---
     fun openLiveRoom(platform: Platform, roomId: String, initialRoom: LiveRoom? = null)

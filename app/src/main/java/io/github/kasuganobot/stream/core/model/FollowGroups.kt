@@ -1,6 +1,7 @@
 package io.github.kasuganobot.stream.core.model
 
 import java.util.Locale
+import java.util.PriorityQueue
 import java.util.UUID
 import kotlinx.serialization.Serializable
 
@@ -65,26 +66,237 @@ object FollowGroups {
         }
     }
 
-    /** Resolve aliases when old and imported libraries use different public IDs. */
+    private data class DirectMatch(
+        val tier: Int,
+        val target: String
+    ) : Comparable<DirectMatch> {
+        override fun compareTo(other: DirectMatch): Int {
+            if (tier != other.tier) return tier.compareTo(other.tier)
+            return target.compareTo(other.target)
+        }
+    }
+
+    private class RouteState(
+        val hops: Int,
+        val roleCost: Int,
+        val directTier: Int,
+        val target: String
+    ) : Comparable<RouteState> {
+        override fun compareTo(other: RouteState): Int {
+            if (hops != other.hops) return hops.compareTo(other.hops)
+            if (roleCost != other.roleCost) return roleCost.compareTo(other.roleCost)
+            if (directTier != other.directTier) return directTier.compareTo(other.directTier)
+            return target.compareTo(other.target)
+        }
+    }
+
+    private class QueueNode(
+        val state: RouteState,
+        val isRoom: Boolean,
+        val id: Int
+    ) : Comparable<QueueNode> {
+        override fun compareTo(other: QueueNode): Int {
+            val cmp = state.compareTo(other.state)
+            if (cmp != 0) return cmp
+            if (isRoom != other.isRoom) return if (!isRoom) -1 else 1
+            return id.compareTo(other.id)
+        }
+    }
+
+    /**
+     * Classifies every canonical identity key on [room] by its minimum role rank:
+     * 0 = primary `followKey` / trimmed `roomId`, 1 = meaningful `realRoomId`,
+     * 2 = secondary alias (`short_id`, `requestedRoomId`, `room_aliases`).
+     */
+    private fun classifyRoomKeys(room: LiveRoom): LinkedHashMap<String, Int> {
+        val ranked = LinkedHashMap<String, Int>(8)
+        val prefix = "${room.platform.id}:"
+        val followKey = room.followKey
+        ranked[followKey] = 0
+        val trimmedPrimary = room.roomId.trim()
+        if (trimmedPrimary.isNotEmpty()) {
+            ranked["$prefix$trimmedPrimary".lowercase(Locale.ROOT)] = 0
+        }
+        if (isMeaningfulRoomAlias(room.realRoomId)) {
+            val realKey = "$prefix${room.realRoomId.trim()}".lowercase(Locale.ROOT)
+            ranked.putIfAbsent(realKey, 1)
+        }
+        for (aliasKey in room.identityKeys()) {
+            ranked.putIfAbsent(aliasKey, 2)
+        }
+        return ranked
+    }
+
+    /** Resolve aliases deterministically when old and imported libraries use different public IDs. */
     internal fun restore(
         imported: List<FollowGroup>,
         rooms: List<LiveRoom>,
         existing: List<FollowGroup> = emptyList(),
-        previousRooms: List<LiveRoom> = emptyList()
+        previousRooms: List<LiveRoom> = emptyList(),
+        aliasRooms: List<LiveRoom> = emptyList()
     ): List<FollowGroup> {
         require(imported.size <= MAX_GROUPS) { "备份中的关注分组过多" }
-        val keys = mutableMapOf<String, String>()
+        val directBest = HashMap<String, DirectMatch>(rooms.size * 2)
         for (room in rooms) {
-            if (room.realRoomId.isNotBlank() && room.realRoomId != "0") {
-                keys["${room.platform.id}:${room.realRoomId}".lowercase(Locale.ROOT)] = room.followKey
+            val target = room.followKey
+            for ((key, tier) in classifyRoomKeys(room)) {
+                val candidate = DirectMatch(tier = tier, target = target)
+                val existingMatch = directBest[key]
+                if (existingMatch == null || candidate < existingMatch) {
+                    directBest[key] = candidate
+                }
             }
         }
-        rooms.forEach { keys[it.followKey] = it.followKey }
-        for (previous in previousRooms) {
-            if (previous.realRoomId.isBlank() || previous.realRoomId == "0") continue
-            val alias = "${previous.platform.id}:${previous.realRoomId}".lowercase(Locale.ROOT)
-            keys[alias]?.let { keys.putIfAbsent(previous.followKey, it) }
+        val keys = HashMap<String, String>(directBest.size * 2)
+        for ((key, match) in directBest) {
+            keys[key] = match.target
         }
+
+        val allAliasRooms = when {
+            aliasRooms.isEmpty() -> previousRooms
+            previousRooms.isEmpty() -> aliasRooms
+            else -> previousRooms + aliasRooms
+        }
+        val hasUnresolvedGroupMember = existing.any { group ->
+            group.roomKeys.any { it.lowercase(Locale.ROOT) !in keys }
+        } || imported.any { group ->
+            group.roomKeys.any { it.lowercase(Locale.ROOT) !in keys }
+        }
+        if (hasUnresolvedGroupMember && allAliasRooms.isNotEmpty()) {
+            val keyToId = HashMap<String, Int>(directBest.size + allAliasRooms.size * 2)
+            val keyStrings = ArrayList<String>(directBest.size + allAliasRooms.size * 2)
+            fun internKey(key: String): Int {
+                val existingId = keyToId[key]
+                if (existingId != null) return existingId
+                val newId = keyStrings.size
+                keyToId[key] = newId
+                keyStrings.add(key)
+                return newId
+            }
+
+            for (key in directBest.keys) {
+                internKey(key)
+            }
+
+            val roomCount = allAliasRooms.size
+            val roomIncidencesKeys = Array(roomCount) { IntArray(0) }
+            val roomIncidencesRanks = Array(roomCount) { IntArray(0) }
+            for (roomIdx in 0 until roomCount) {
+                val ranked = classifyRoomKeys(allAliasRooms[roomIdx])
+                val rKeys = IntArray(ranked.size)
+                val rRanks = IntArray(ranked.size)
+                var i = 0
+                for ((key, rank) in ranked) {
+                    rKeys[i] = internKey(key)
+                    rRanks[i] = rank
+                    i++
+                }
+                roomIncidencesKeys[roomIdx] = rKeys
+                roomIncidencesRanks[roomIdx] = rRanks
+            }
+
+            val numKeys = keyStrings.size
+            val keyDegree = IntArray(numKeys)
+            for (roomIdx in 0 until roomCount) {
+                for (keyId in roomIncidencesKeys[roomIdx]) {
+                    keyDegree[keyId]++
+                }
+            }
+            val keyHead = IntArray(numKeys + 1)
+            var totalEdges = 0
+            for (keyId in 0 until numKeys) {
+                keyHead[keyId] = totalEdges
+                totalEdges += keyDegree[keyId]
+            }
+            keyHead[numKeys] = totalEdges
+
+            val edgeRoomIdx = IntArray(totalEdges)
+            val edgeRoleRank = IntArray(totalEdges)
+            val writePos = keyHead.copyOf(numKeys)
+            for (roomIdx in 0 until roomCount) {
+                val rKeys = roomIncidencesKeys[roomIdx]
+                val rRanks = roomIncidencesRanks[roomIdx]
+                for (i in rKeys.indices) {
+                    val keyId = rKeys[i]
+                    val pos = writePos[keyId]++
+                    edgeRoomIdx[pos] = roomIdx
+                    edgeRoleRank[pos] = rRanks[i]
+                }
+            }
+
+            val settledKey = BooleanArray(numKeys)
+            val settledRoom = BooleanArray(roomCount)
+            val bestKeyState = arrayOfNulls<RouteState>(numKeys)
+            val bestRoomState = arrayOfNulls<RouteState>(roomCount)
+            val pq = PriorityQueue<QueueNode>()
+
+            for ((key, match) in directBest) {
+                val keyId = keyToId.getValue(key)
+                val seedState = RouteState(
+                    hops = 0,
+                    roleCost = 0,
+                    directTier = match.tier,
+                    target = match.target
+                )
+                bestKeyState[keyId] = seedState
+                if (keyDegree[keyId] > 0) {
+                    pq.add(QueueNode(state = seedState, isRoom = false, id = keyId))
+                } else {
+                    settledKey[keyId] = true
+                }
+            }
+
+            while (pq.isNotEmpty()) {
+                val node = pq.poll() ?: break
+                if (!node.isRoom) {
+                    val keyId = node.id
+                    if (settledKey[keyId]) continue
+                    settledKey[keyId] = true
+                    val state = node.state
+                    keys.putIfAbsent(keyStrings[keyId], state.target)
+                    val start = keyHead[keyId]
+                    val end = keyHead[keyId + 1]
+                    for (edgeIdx in start until end) {
+                        val roomIdx = edgeRoomIdx[edgeIdx]
+                        if (settledRoom[roomIdx]) continue
+                        val candidate = RouteState(
+                            hops = state.hops + 1,
+                            roleCost = state.roleCost + edgeRoleRank[edgeIdx],
+                            directTier = state.directTier,
+                            target = state.target
+                        )
+                        val prev = bestRoomState[roomIdx]
+                        if (prev == null || candidate < prev) {
+                            bestRoomState[roomIdx] = candidate
+                            pq.add(QueueNode(state = candidate, isRoom = true, id = roomIdx))
+                        }
+                    }
+                } else {
+                    val roomIdx = node.id
+                    if (settledRoom[roomIdx]) continue
+                    settledRoom[roomIdx] = true
+                    val state = node.state
+                    val rKeys = roomIncidencesKeys[roomIdx]
+                    val rRanks = roomIncidencesRanks[roomIdx]
+                    for (i in rKeys.indices) {
+                        val nextKeyId = rKeys[i]
+                        if (settledKey[nextKeyId]) continue
+                        val candidate = RouteState(
+                            hops = state.hops,
+                            roleCost = state.roleCost + rRanks[i],
+                            directTier = state.directTier,
+                            target = state.target
+                        )
+                        val prev = bestKeyState[nextKeyId]
+                        if (prev == null || candidate < prev) {
+                            bestKeyState[nextKeyId] = candidate
+                            pq.add(QueueNode(state = candidate, isRoom = false, id = nextKeyId))
+                        }
+                    }
+                }
+            }
+        }
+
         val result = mutableListOf<FollowGroup>()
         for (group in existing + imported) {
             val name = group.name.trim()

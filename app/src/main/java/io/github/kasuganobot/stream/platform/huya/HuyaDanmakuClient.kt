@@ -12,7 +12,14 @@ import io.github.kasuganobot.stream.core.network.useCancellable
 import io.github.kasuganobot.stream.core.platform.DanmakuSendCapableClient
 import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
 import java.io.IOException
+import java.net.ConnectException
+import java.net.InetSocketAddress
+import java.net.NoRouteToHostException
+import java.net.Proxy
+import java.net.UnknownHostException
 import java.util.Locale
+import javax.net.ssl.SSLHandshakeException
+import javax.net.ssl.SSLPeerUnverifiedException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -31,13 +38,18 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Call
+import okhttp3.EventListener
+import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.RequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okio.BufferedSink
 import okio.ByteString
 import okio.ByteString.Companion.toByteString
 import java.util.concurrent.ConcurrentHashMap
@@ -59,7 +71,8 @@ class HuyaDanmakuClient internal constructor(
     private val heartbeatIntervalMs: Long = DEFAULT_HEARTBEAT_INTERVAL_MS,
     private val baseReconnectDelayMs: Long = DEFAULT_RECONNECT_BASE_DELAY_MS,
     private val roomResolver: (suspend (String) -> HuyaExtractor.HuyaRoomSnapshot)? = null,
-    private val authStore: PlatformAuthStore? = null
+    private val authStore: PlatformAuthStore? = null,
+    private val sendAckTimeoutMs: Long = WUP_SEND_RESPONSE_TIMEOUT_MS
 ) : DanmakuSendCapableClient {
 
     constructor(
@@ -94,20 +107,42 @@ class HuyaDanmakuClient internal constructor(
     private var heartbeatJob: Job? = null
     private var reconnectJob: Job? = null
     private var reconnectAttempt: Int = 0
-    private val pendingWupRequests = ConcurrentHashMap<Int, CompletableDeferred<HuyaTarsCodec.TupDecodedPacket>>()
+    private sealed interface PendingWupOutcome {
+        data class Response(val packet: HuyaTarsCodec.TupDecodedPacket) : PendingWupOutcome
+        data class Disconnected(val reason: String) : PendingWupOutcome
+    }
+
+    private val pendingWupRequests = ConcurrentHashMap<Int, CompletableDeferred<PendingWupOutcome>>()
     private val wupRequestIdGenerator = AtomicInteger(100)
 
-    private fun failPendingWupRequests() {
+    private fun drainPendingWupRequestsLocked(): List<CompletableDeferred<PendingWupOutcome>> {
+        if (pendingWupRequests.isEmpty()) return emptyList()
+        val drained = ArrayList<CompletableDeferred<PendingWupOutcome>>(pendingWupRequests.size)
         val iterator = pendingWupRequests.entries.iterator()
         while (iterator.hasNext()) {
             val entry = iterator.next()
             iterator.remove()
-            entry.value.cancel()
+            drained.add(entry.value)
+        }
+        return drained
+    }
+
+    private fun completePendingWupAsDisconnected(
+        drained: List<CompletableDeferred<PendingWupOutcome>>,
+        reason: String
+    ) {
+        if (drained.isEmpty()) return
+        val outcome = PendingWupOutcome.Disconnected(reason)
+        for (deferred in drained) {
+            deferred.complete(outcome)
         }
     }
 
     internal val isScopeActiveForTest: Boolean
         get() = synchronized(lock) { scope?.isActive == true }
+
+    internal val pendingWupRequestCountForTest: Int
+        get() = pendingWupRequests.size
 
     override fun connect() {
         synchronized(lock) {
@@ -123,6 +158,7 @@ class HuyaDanmakuClient internal constructor(
         val wasRunning: Boolean
         val socketToClose: WebSocket?
         val oldScope: CoroutineScope?
+        val drainedPending: List<CompletableDeferred<PendingWupOutcome>>
         synchronized(lock) {
             wasRunning = running.getAndSet(false)
             connectJob?.cancel()
@@ -137,8 +173,9 @@ class HuyaDanmakuClient internal constructor(
             activeWebSocket = null
             oldScope = scope
             scope = null
+            drainedPending = drainPendingWupRequestsLocked()
         }
-        failPendingWupRequests()
+        completePendingWupAsDisconnected(drainedPending, "虎牙弹幕连接已主动关闭")
         try {
             socketToClose?.close(1000, "Client disconnect")
         } catch (_: Throwable) {
@@ -275,12 +312,14 @@ class HuyaDanmakuClient internal constructor(
                     webSocket.close(1000, "Stale socket")
                     return
                 }
-                synchronized(lock) {
-                    activeSubIds = ids
-                }
                 liveLaunchCmd?.let { webSocket.send(it) }
                 webSocket.send(userInfoReg)
                 webSocket.send(groupTopicReg)
+                synchronized(lock) {
+                    if (running.get() && webSocket === activeWebSocket) {
+                        activeSubIds = ids
+                    }
+                }
                 _events.tryEmit(DanmakuEvent.Connected)
                 if (ids.initialPopularity > 0L) {
                     _events.tryEmit(DanmakuEvent.Popularity(ids.initialPopularity))
@@ -295,7 +334,8 @@ class HuyaDanmakuClient internal constructor(
                 if (!isCurrent) return
                 val rawBytes = bytes.toByteArray()
                 decodeWupResponseFrame(rawBytes)?.let { decoded ->
-                    pendingWupRequests.remove(decoded.requestId)?.complete(decoded)
+                    pendingWupRequests.remove(decoded.requestId)
+                        ?.complete(PendingWupOutcome.Response(decoded))
                     return
                 }
                 val parsedEvents = decodeIncomingFrame(rawBytes)
@@ -312,16 +352,19 @@ class HuyaDanmakuClient internal constructor(
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                val drainedPending: List<CompletableDeferred<PendingWupOutcome>>
                 val shouldReconnect = synchronized(lock) {
                     val isCurrent = (webSocket === activeWebSocket) || (activeWebSocket == null && activeListener === this)
                     if (!isCurrent) return
                     activeWebSocket = null
                     activeListener = null
+                    activeSubIds = null
                     heartbeatJob?.cancel()
                     heartbeatJob = null
+                    drainedPending = drainPendingWupRequestsLocked()
                     running.get()
                 }
-                failPendingWupRequests()
+                completePendingWupAsDisconnected(drainedPending, "虎牙弹幕连接已关闭 ($code)")
                 if (shouldReconnect) {
                     _events.tryEmit(DanmakuEvent.Disconnected)
                     scheduleReconnect()
@@ -329,16 +372,22 @@ class HuyaDanmakuClient internal constructor(
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                val drainedPending: List<CompletableDeferred<PendingWupOutcome>>
                 val shouldReconnect = synchronized(lock) {
                     val isCurrent = (webSocket === activeWebSocket) || (activeWebSocket == null && activeListener === this)
                     if (!isCurrent) return
                     activeWebSocket = null
                     activeListener = null
+                    activeSubIds = null
                     heartbeatJob?.cancel()
                     heartbeatJob = null
+                    drainedPending = drainPendingWupRequestsLocked()
                     running.get()
                 }
-                failPendingWupRequests()
+                completePendingWupAsDisconnected(
+                    drainedPending,
+                    "虎牙弹幕连接异常: ${t.message ?: t::class.simpleName}"
+                )
                 if (shouldReconnect) {
                     _events.tryEmit(
                         DanmakuEvent.Error("虎牙弹幕连接异常: ${t.message ?: t::class.simpleName}")
@@ -348,11 +397,14 @@ class HuyaDanmakuClient internal constructor(
             }
         }
 
+        val stalePending: List<CompletableDeferred<PendingWupOutcome>>
         synchronized(lock) {
             if (!running.get() || scope == null) return
             val oldWs = activeWebSocket
             activeWebSocket = null
+            activeSubIds = null
             activeListener = listener
+            stalePending = if (oldWs != null) drainPendingWupRequestsLocked() else emptyList()
             oldWs?.cancel()
             val ws = httpClient.newWebSocket(request, listener)
             if (running.get() && activeListener === listener) {
@@ -361,6 +413,7 @@ class HuyaDanmakuClient internal constructor(
                 ws.cancel()
             }
         }
+        completePendingWupAsDisconnected(stalePending, "虎牙弹幕连接已重置")
     }
 
     private fun startHeartbeat(webSocket: WebSocket) {
@@ -409,12 +462,25 @@ class HuyaDanmakuClient internal constructor(
             is PreparedSendMessageAuth.Ready -> prep
         }
 
-        val (ws, ids) = synchronized(lock) { activeWebSocket to activeSubIds }
+        val reqId = wupRequestIdGenerator.incrementAndGet()
+        val deferred = CompletableDeferred<PendingWupOutcome>()
+        val (ws, ids) = synchronized(lock) {
+            val currentWs = activeWebSocket
+            val currentIds = activeSubIds
+            if (currentWs == null || currentIds == null) {
+                null to null
+            } else {
+                pendingWupRequests[reqId] = deferred
+                currentWs to currentIds
+            }
+        }
         if (ws == null || ids == null) {
-            return DanmakuSendResult.NetworkError("虎牙弹幕通道尚未连接，请稍后重试")
+            return DanmakuSendResult.NetworkError(
+                message = "虎牙弹幕通道尚未连接，请稍后重试",
+                canFallbackHttp = true
+            )
         }
 
-        val reqId = wupRequestIdGenerator.incrementAndGet()
         val frameBytes = encodeSendMessageWsCommand(
             loginUid = auth.loginUid,
             guid = auth.guid,
@@ -426,34 +492,34 @@ class HuyaDanmakuClient internal constructor(
             requestId = reqId
         )
 
-        val deferred = CompletableDeferred<HuyaTarsCodec.TupDecodedPacket>()
-        pendingWupRequests[reqId] = deferred
         return try {
             val enqueued = ws.send(frameBytes.toByteString())
             if (!enqueued) {
-                pendingWupRequests.remove(reqId)
-                return DanmakuSendResult.NetworkError("虎牙弹幕连接已断开，请稍后重试")
-            }
-            val response = withTimeoutOrNull(WUP_SEND_RESPONSE_TIMEOUT_MS) {
-                deferred.await()
-            }
-            if (response == null) {
-                DanmakuSendResult.NetworkError("虎牙弹幕发送超时，请稍后确认")
-            } else {
-                parseSendMessageWupResponse(
-                    decoded = response,
-                    rawCookie = auth.rawCookie,
-                    authStore = authStore
+                pendingWupRequests.remove(reqId, deferred)
+                return DanmakuSendResult.NetworkError(
+                    message = "虎牙弹幕连接已断开，请稍后重试",
+                    canFallbackHttp = true
                 )
             }
-        } catch (ce: CancellationException) {
-            if (!running.get()) {
-                DanmakuSendResult.NetworkError("虎牙弹幕连接已关闭")
-            } else {
-                throw ce
+            val outcome = withTimeoutOrNull(sendAckTimeoutMs) {
+                deferred.await()
+            }
+            when (outcome) {
+                null -> DanmakuSendResult.DeliveryUncertain(
+                    "弹幕已发出但等待确认超时，送达状态未知，请勿重复发送"
+                )
+                is PendingWupOutcome.Disconnected -> DanmakuSendResult.DeliveryUncertain(
+                    "弹幕已发出但连接中断，送达状态未知，请勿重复发送"
+                )
+                is PendingWupOutcome.Response -> parseSendMessageWupResponse(
+                    decoded = outcome.packet,
+                    rawCookie = auth.rawCookie,
+                    authStore = authStore,
+                    expectedRequestId = reqId
+                )
             }
         } finally {
-            pendingWupRequests.remove(reqId)
+            pendingWupRequests.remove(reqId, deferred)
         }
     }
 
@@ -492,6 +558,38 @@ class HuyaDanmakuClient internal constructor(
         private const val HUYA_WS_UA = "webh5&2405291544&websocket"
         private const val WUP_SEND_RESPONSE_TIMEOUT_MS = 6_000L
         private val OCTET_STREAM_MEDIA_TYPE = "application/octet-stream".toMediaType()
+        internal const val UNCERTAIN_ACK_MESSAGE =
+            "弹幕已提交但服务端未返回有效确认，送达状态未知，请勿重复发送"
+
+        private class OneShotByteArrayRequestBody(
+            private val bytes: ByteArray,
+            private val contentType: MediaType
+        ) : RequestBody() {
+            private val consumed = AtomicBoolean(false)
+
+            override fun contentType(): MediaType = contentType
+
+            override fun contentLength(): Long = bytes.size.toLong()
+
+            override fun isOneShot(): Boolean = true
+
+            override fun writeTo(sink: BufferedSink) {
+                if (!consumed.compareAndSet(false, true)) {
+                    throw IOException("One-shot Huya WUP sendMessage body cannot be replayed")
+                }
+                sink.write(bytes)
+            }
+        }
+
+        private fun isExactTupFrame(framedBytes: ByteArray): Boolean {
+            if (framedBytes.size <= 4) return false
+            val declaredSize =
+                ((framedBytes[0].toInt() and 0xFF) shl 24) or
+                    ((framedBytes[1].toInt() and 0xFF) shl 16) or
+                    ((framedBytes[2].toInt() and 0xFF) shl 8) or
+                    (framedBytes[3].toInt() and 0xFF)
+            return declaredSize == framedBytes.size
+        }
 
         const val URI_MESSAGE_NOTICE = 1400L
         const val URI_ONLINE_POPULARITY = 8006L
@@ -529,13 +627,37 @@ class HuyaDanmakuClient internal constructor(
             )
         }
 
+        internal fun isProvablyPreSendFailure(
+            t: Throwable,
+            requestTransmitted: Boolean,
+            connectFailedBeforeSend: Boolean = false
+        ): Boolean {
+            if (requestTransmitted) return false
+            if (connectFailedBeforeSend) return true
+            var cur: Throwable? = t
+            var depth = 0
+            while (cur != null && depth < 8) {
+                when (cur) {
+                    is UnknownHostException,
+                    is ConnectException,
+                    is NoRouteToHostException,
+                    is SSLHandshakeException,
+                    is SSLPeerUnverifiedException -> return true
+                }
+                cur = cur.cause
+                depth++
+            }
+            return false
+        }
+
         internal suspend fun executeHttpSendMessage(
             httpClient: OkHttpClient,
             auth: PreparedSendMessageAuth.Ready,
             lChannelId: Long,
             lSubChannelId: Long,
             requestId: Int,
-            authStore: PlatformAuthStore?
+            authStore: PlatformAuthStore?,
+            endpoints: List<String> = listOf(HuyaAntiCodeSigner.WUP_URL, HuyaAntiCodeSigner.WUP_BACKUP_URL)
         ): DanmakuSendResult = withContext(Dispatchers.IO) {
             val wupBytes = encodeSendMessageWupBytes(
                 loginUid = auth.loginUid,
@@ -548,10 +670,52 @@ class HuyaDanmakuClient internal constructor(
                 requestId = requestId
             )
             val wupClient = HuyaAntiCodeSigner.wupClientFor(httpClient)
-            val requestBody = wupBytes.toRequestBody(OCTET_STREAM_MEDIA_TYPE)
             var lastError: Throwable? = null
-            for (endpointUrl in listOf(HuyaAntiCodeSigner.WUP_URL, HuyaAntiCodeSigner.WUP_BACKUP_URL)) {
+            for (endpointUrl in endpoints) {
                 currentCoroutineContext().ensureActive()
+                val requestTransmitted = AtomicBoolean(false)
+                val connectFailedBeforeSend = AtomicBoolean(false)
+                val requestBody = OneShotByteArrayRequestBody(wupBytes, OCTET_STREAM_MEDIA_TYPE)
+                val callClient = wupClient.newBuilder()
+                    .retryOnConnectionFailure(false)
+                    .followRedirects(false)
+                    .followSslRedirects(false)
+                    .eventListener(
+                        object : EventListener() {
+                            override fun connectStart(
+                                call: Call,
+                                inetSocketAddress: InetSocketAddress,
+                                proxy: Proxy
+                            ) {
+                                if (!requestTransmitted.get()) {
+                                    connectFailedBeforeSend.set(false)
+                                }
+                            }
+
+                            override fun connectFailed(
+                                call: Call,
+                                inetSocketAddress: InetSocketAddress,
+                                proxy: Proxy,
+                                protocol: Protocol?,
+                                ioe: IOException
+                            ) {
+                                if (!requestTransmitted.get()) {
+                                    connectFailedBeforeSend.set(true)
+                                }
+                            }
+
+                            override fun requestHeadersStart(call: Call) {
+                                requestTransmitted.set(true)
+                                connectFailedBeforeSend.set(false)
+                            }
+
+                            override fun requestBodyStart(call: Call) {
+                                requestTransmitted.set(true)
+                                connectFailedBeforeSend.set(false)
+                            }
+                        }
+                    )
+                    .build()
                 try {
                     val request = Request.Builder()
                         .url(endpointUrl)
@@ -562,7 +726,7 @@ class HuyaDanmakuClient internal constructor(
                         .header("Accept", "*/*")
                         .header("Cookie", auth.sanitizedCookie)
                         .build()
-                    val responseBytes = wupClient.newCall(request).useCancellable { resp ->
+                    val responseBytes = callClient.newCall(request).useCancellable { resp ->
                         if (!resp.isSuccessful) {
                             throw IOException("HTTP ${resp.code}")
                         }
@@ -571,17 +735,32 @@ class HuyaDanmakuClient internal constructor(
                             "Huya WUP sendMessage"
                         )
                     }
-                    val decoded = HuyaTarsCodec.decodeTupPacket(responseBytes)
+                    if (!isExactTupFrame(responseBytes)) {
+                        return@withContext DanmakuSendResult.DeliveryUncertain(UNCERTAIN_ACK_MESSAGE)
+                    }
+                    val decoded = runCatching {
+                        HuyaTarsCodec.decodeTupPacketStrict(responseBytes)
+                    }.getOrNull() ?: return@withContext DanmakuSendResult.DeliveryUncertain(UNCERTAIN_ACK_MESSAGE)
                     return@withContext parseSendMessageWupResponse(
                         decoded = decoded,
                         rawCookie = auth.rawCookie,
-                        authStore = authStore
+                        authStore = authStore,
+                        expectedRequestId = requestId
                     )
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (t: Throwable) {
                     currentCoroutineContext().ensureActive()
-                    lastError = t
+                    if (isProvablyPreSendFailure(
+                            t = t,
+                            requestTransmitted = requestTransmitted.get(),
+                            connectFailedBeforeSend = connectFailedBeforeSend.get()
+                        )
+                    ) {
+                        lastError = t
+                        continue
+                    }
+                    return@withContext DanmakuSendResult.DeliveryUncertain(UNCERTAIN_ACK_MESSAGE)
                 }
             }
             DanmakuSendResult.NetworkError("发送失败: ${lastError?.message ?: "网络异常"}")
@@ -783,18 +962,110 @@ class HuyaDanmakuClient internal constructor(
             if (data.isEmpty()) return null
             return runCatching {
                 val outer = HuyaTarsCodec.Reader(data)
-                if (outer.readInt(0, -1) != CMD_WUP_RSP) return null
-                val vData = outer.readBytes(1) ?: return null
-                if (vData.size < 4) return null
-                HuyaTarsCodec.decodeTupPacket(vData)
+                val seenOuterTags = HashSet<Int>()
+                var cmdType: Int? = null
+                var vData: ByteArray? = null
+                while (outer.hasRemaining()) {
+                    val head = outer.readHead()
+                    if (head.type == HuyaTarsCodec.TYPE_STRUCT_END) return null
+                    if (!seenOuterTags.add(head.tag)) return null
+                    when (head.tag) {
+                        0 -> {
+                            if (!isTarsIntType(head.type)) return null
+                            cmdType = outer.readIntValueByTypeStrict(head.type)
+                        }
+                        1 -> vData = outer.readBytesValueByTypeStrict(head.type)
+                        else -> outer.skipFieldStrict(head.type)
+                    }
+                }
+                if (cmdType != CMD_WUP_RSP) return null
+                val payload = vData ?: return null
+                if (!isExactTupFrame(payload)) return null
+                HuyaTarsCodec.decodeTupPacketStrict(payload)
+            }.getOrNull()
+        }
+
+        private fun isTarsIntType(type: Int): Boolean =
+            type == HuyaTarsCodec.TYPE_ZERO_TAG ||
+                type == HuyaTarsCodec.TYPE_BYTE ||
+                type == HuyaTarsCodec.TYPE_SHORT ||
+                type == HuyaTarsCodec.TYPE_INT ||
+                type == HuyaTarsCodec.TYPE_LONG
+
+        private fun isTarsStringType(type: Int): Boolean =
+            type == HuyaTarsCodec.TYPE_ZERO_TAG ||
+                type == HuyaTarsCodec.TYPE_STRING1 ||
+                type == HuyaTarsCodec.TYPE_STRING4
+
+        private fun parseSendMessageTRsp(tRspBytes: ByteArray): Pair<Int, String>? {
+            if (tRspBytes.isEmpty()) return null
+            return runCatching {
+                val reader = HuyaTarsCodec.Reader(tRspBytes)
+                val firstHead = reader.peekHead() ?: return null
+                val isWrappedStruct = firstHead.tag == 0 && firstHead.type == HuyaTarsCodec.TYPE_STRUCT_BEGIN
+                if (isWrappedStruct) {
+                    reader.readHead()
+                }
+
+                val seenTags = HashSet<Int>()
+                var hasStatusField = false
+                var status = 0
+                var toast = ""
+                var foundStructEnd = false
+
+                while (reader.hasRemaining()) {
+                    val head = reader.readHead()
+                    if (head.type == HuyaTarsCodec.TYPE_STRUCT_END) {
+                        if (!isWrappedStruct) {
+                            return null
+                        }
+                        foundStructEnd = true
+                        break
+                    }
+                    if (!seenTags.add(head.tag)) {
+                        return null
+                    }
+                    when (head.tag) {
+                        0 -> {
+                            if (!isTarsIntType(head.type)) return null
+                            status = reader.readIntValueByTypeStrict(head.type)
+                            hasStatusField = true
+                        }
+                        1 -> {
+                            if (!isTarsStringType(head.type)) return null
+                            val msg = reader.readStringValueByTypeStrict(head.type).trim()
+                            if (msg.isNotEmpty()) toast = msg
+                        }
+                        2 -> {
+                            if (!isTarsStringType(head.type)) return null
+                            val msg = reader.readStringValueByTypeStrict(head.type).trim()
+                            if (toast.isEmpty() && msg.isNotEmpty()) toast = msg
+                        }
+                        else -> {
+                            reader.skipFieldStrict(head.type)
+                        }
+                    }
+                }
+
+                if (isWrappedStruct && !foundStructEnd) return null
+                if (reader.hasRemaining()) return null
+                if (!hasStatusField) return null
+                status to toast
             }.getOrNull()
         }
 
         internal fun parseSendMessageWupResponse(
             decoded: HuyaTarsCodec.TupDecodedPacket,
             rawCookie: String,
-            authStore: PlatformAuthStore?
+            authStore: PlatformAuthStore?,
+            expectedRequestId: Int? = null
         ): DanmakuSendResult {
+            if (expectedRequestId != null && decoded.requestId != expectedRequestId) {
+                return DanmakuSendResult.DeliveryUncertain(UNCERTAIN_ACK_MESSAGE)
+            }
+            if (decoded.funcName.isNotEmpty() && decoded.funcName != "sendMessage") {
+                return DanmakuSendResult.DeliveryUncertain(UNCERTAIN_ACK_MESSAGE)
+            }
             if (decoded.retCode != 0) {
                 val desc = decoded.resultDesc.trim()
                 return DanmakuSendResult.Rejected(
@@ -803,24 +1074,10 @@ class HuyaDanmakuClient internal constructor(
             }
             val tRspBytes = decoded.attributes["tRsp"]
                 ?: decoded.attributes["SendMessageRsp"]
-                ?: return DanmakuSendResult.Success()
+                ?: return DanmakuSendResult.DeliveryUncertain(UNCERTAIN_ACK_MESSAGE)
 
-            var status = 0
-            var toast = ""
-            runCatching {
-                val parsed = HuyaTarsCodec.Reader(tRspBytes).readStruct(0) { r ->
-                    val st = r.readInt(0, 0)
-                    val msg = r.readString(1, "").ifBlank { r.readString(2, "") }.trim()
-                    st to msg
-                } ?: run {
-                    val r = HuyaTarsCodec.Reader(tRspBytes)
-                    val st = r.readInt(0, 0)
-                    val msg = r.readString(1, "").ifBlank { r.readString(2, "") }.trim()
-                    st to msg
-                }
-                status = parsed.first
-                toast = parsed.second
-            }
+            val (status, toast) = parseSendMessageTRsp(tRspBytes)
+                ?: return DanmakuSendResult.DeliveryUncertain(UNCERTAIN_ACK_MESSAGE)
 
             if (status == 0) {
                 return DanmakuSendResult.Success()

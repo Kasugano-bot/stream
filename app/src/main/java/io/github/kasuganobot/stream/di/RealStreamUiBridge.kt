@@ -9,6 +9,7 @@ import androidx.core.content.ContextCompat
 import android.net.Uri
 import android.graphics.Rect
 import android.os.SystemClock
+import android.widget.Toast
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.collectAsState
@@ -38,6 +39,8 @@ import io.github.kasuganobot.stream.core.model.FollowGroup
 import io.github.kasuganobot.stream.core.model.FollowGroupEdit
 import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.LiveStatus
+import io.github.kasuganobot.stream.core.model.matchesRoomId
+import io.github.kasuganobot.stream.core.model.matchesSameRoom
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.PlatformAuthHealth
 import io.github.kasuganobot.stream.core.model.PlatformAuthStatus
@@ -52,10 +55,12 @@ import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import io.github.kasuganobot.stream.core.network.runCatchingCancellable
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
 import io.github.kasuganobot.stream.core.platform.DanmakuSendCapableClient
+import io.github.kasuganobot.stream.core.platform.LivePlatformExtractor
 import io.github.kasuganobot.stream.core.platform.LivePlatformRegistry
 import io.github.kasuganobot.stream.core.platform.QrLoginCapable
 import io.github.kasuganobot.stream.core.platform.QrLoginSession
 import io.github.kasuganobot.stream.core.platform.QrPollStatus
+import io.github.kasuganobot.stream.core.platform.RoomPageResult
 import io.github.kasuganobot.stream.core.platform.RoomUnavailableException
 import io.github.kasuganobot.stream.core.text.LiveTextUtils
 import io.github.kasuganobot.stream.danmaku.DanmakuFilter
@@ -73,11 +78,13 @@ import io.github.kasuganobot.stream.platform.twitch.TwitchExtractor
 import io.github.kasuganobot.stream.player.LivePlaybackServiceController
 import io.github.kasuganobot.stream.player.LiveVideoSurface
 import io.github.kasuganobot.stream.player.StreamPlayerController
+import io.github.kasuganobot.stream.player.StreamRenewResult
 import io.github.kasuganobot.stream.player.diagnostics.MixedPower
 import io.github.kasuganobot.stream.player.diagnostics.PlaybackMonitor
 import io.github.kasuganobot.stream.player.diagnostics.Visibility
 import io.github.kasuganobot.stream.player.diagnostics.advertisedFrameRate
 import io.github.kasuganobot.stream.recorder.LiveStreamRecorder
+import io.github.kasuganobot.stream.recorder.RecordingStopReason
 import io.github.kasuganobot.stream.ui.DisplayRefreshPolicy
 import io.github.kasuganobot.stream.ui.LiveRoomUiState
 import io.github.kasuganobot.stream.ui.LiveStreamTelemetryUi
@@ -87,6 +94,7 @@ import io.github.kasuganobot.stream.ui.snapshotMapped
 import io.github.kasuganobot.stream.updater.GithubReleaseUpdater
 import io.github.kasuganobot.stream.updater.UpdateDownloadState
 import java.io.File
+import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
@@ -399,6 +407,17 @@ class RealStreamUiBridge(
     }
 
     init {
+        // Reconcile any interrupted two-phase backup restore transaction on startup
+        appScope.launch(Dispatchers.IO) {
+            try {
+                backupManager.reconcilePendingRestore()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                AppLog.w("Backup", "Deferred startup pending backup reconciliation: ${t.message}", t)
+            }
+        }
+
         // Sync initial decode mode & stall auto-refresh setting from persisted user preferences
         playerController.setDecodeMode(prefsRepo.preferencesFlow.value.decodeMode)
         playerController.setAutoRefreshOnStall(prefsRepo.preferencesFlow.value.autoRefreshOnStall)
@@ -563,9 +582,7 @@ class RealStreamUiBridge(
                     // Never leak a finishing background recording's Saved state into a newly switched room
                     if (recState is RecordingState.Saved &&
                         state.room != null &&
-                        (state.room.platform != recState.item.platform ||
-                            (!state.room.roomId.equals(recState.item.roomId, ignoreCase = true) &&
-                                !state.room.realRoomId.equals(recState.item.roomId, ignoreCase = true)))
+                        !state.room.matchesRoomId(recState.item.platform, recState.item.roomId)
                     ) {
                         state
                     } else {
@@ -652,10 +669,10 @@ class RealStreamUiBridge(
                 }
         }
 
-        // Optional silent startup GitHub update check when enabled (at-most-once + 60s (repo, token) dedup)
+        // Optional silent startup GitHub update check when enabled (at-most-once + 60s (repo, token) dedup).
+        // Defer checking autoCheckUpdate until triggerSilentStartupUpdateCheck() reconciles any pending backup restore.
         appScope.launch {
             prefsRepo.awaitLoaded()
-            if (!prefsRepo.preferencesFlow.value.autoCheckUpdate) return@launch
             if (!didRunStartupUpdateCheck.compareAndSet(false, true)) return@launch
             delay(2000L)
             triggerSilentStartupUpdateCheck()
@@ -668,7 +685,16 @@ class RealStreamUiBridge(
             didCompleteColdStartAuthInspect.set(true)
             if (Platform.loginSupportedEntries.any { !prefsRepo.cookiesFlow.value[it].isNullOrBlank() }) {
                 withContext(Dispatchers.IO) {
-                    sessionCoordinator.verifyAllPlatformSessions(force = false)
+                    try {
+                        if (backupManager.hasPendingRestore()) {
+                            backupManager.reconcilePendingRestore()
+                        }
+                        sessionCoordinator.verifyAllPlatformSessions(force = false)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        AppLog.w("Auth", "Deferred cold-start auth inspection: ${t.message}", t)
+                    }
                 }
             }
         }
@@ -678,7 +704,17 @@ class RealStreamUiBridge(
             prefsRepo.awaitLoaded()
             prefsRepo.authAnomalyEvents.collect { anomaly ->
                 launch(Dispatchers.IO) {
-                    val updated = sessionCoordinator.handleAuthAnomaly(anomaly) ?: return@launch
+                    val updated = try {
+                        if (backupManager.hasPendingRestore()) {
+                            backupManager.reconcilePendingRestore()
+                        }
+                        sessionCoordinator.handleAuthAnomaly(anomaly)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        AppLog.w("Auth", "Deferred passive auth inspection for ${anomaly.platform.id}: ${t.message}", t)
+                        null
+                    } ?: return@launch
                     if (updated.status == PlatformAuthStatus.VALID && updated.lastAutoRenewedAtEpochMs > 0L) {
                         val watchingSamePlatform = _liveRoomState.value.room?.platform == anomaly.platform
                         if (watchingSamePlatform && !streamRecorder.isRecording) {
@@ -699,7 +735,16 @@ class RealStreamUiBridge(
     }
 
     private suspend fun triggerSilentStartupUpdateCheck() {
-        val prefs = prefsRepo.preferencesFlow.value
+        val prefs = try {
+            withContext(Dispatchers.IO) {
+                prefsRepo.readReconciledPreferences()
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            AppLog.w("Update", "Deferred silent startup update check until backup restore reconciles: ${t.message}", t)
+            return
+        }
         if (!prefs.autoCheckUpdate) return
         if (_updateState.value !is UiUpdateState.Idle) return
 
@@ -837,7 +882,16 @@ class RealStreamUiBridge(
         if (didCompleteColdStartAuthInspect.get() && sessionCoordinator.shouldRunForegroundRecheck()) {
             foregroundAuthRecheckJob?.cancel()
             foregroundAuthRecheckJob = appScope.launch(Dispatchers.IO) {
-                sessionCoordinator.verifyAllPlatformSessions(force = false)
+                try {
+                    if (backupManager.hasPendingRestore()) {
+                        backupManager.reconcilePendingRestore()
+                    }
+                    sessionCoordinator.verifyAllPlatformSessions(force = false)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    AppLog.w("Auth", "Deferred foreground auth re-check: ${t.message}", t)
+                }
             }
         }
     }
@@ -887,10 +941,9 @@ class RealStreamUiBridge(
 
     private fun annotateFollowState(rooms: List<LiveRoom>): List<LiveRoom> {
         return rooms.map { room ->
-            val followed = libraryRepo.isFollowed(room.platform, room.roomId) ||
-                libraryRepo.isFollowed(room.platform, room.realRoomId)
-            val pinned = libraryRepo.isPinned(room.platform, room.roomId) ||
-                libraryRepo.isPinned(room.platform, room.realRoomId)
+            val saved = libraryRepo.findFollowed(room)
+            val followed = saved != null
+            val pinned = saved?.isPinned == true
             if (room.isFollowed == followed && room.isPinned == pinned) {
                 room
             } else {
@@ -899,22 +952,28 @@ class RealStreamUiBridge(
         }
     }
 
-    override suspend fun loadExploreRooms(
+    override suspend fun loadExploreRoomPage(
         platform: Platform?,
         page: Int,
         forceRefresh: Boolean
-    ): Result<List<LiveRoom>> = feedCacheCoordinator.loadExploreRooms(
+    ): Result<RoomPageResult> = feedCacheCoordinator.loadExploreRoomPage(
         platform = platform,
         page = page,
         forceRefresh = forceRefresh,
         annotator = ::annotateFollowState
     ) {
-        if (platform == null) {
-            runCatchingCancellable { registry.getAggregatedPopularRooms(page) }
-        } else {
-            registry.get(platform).getPopularRooms(page)
-        }
+        registry.getAggregatedPopularRoomPage(platform = platform, page = page)
     }
+
+    override suspend fun loadExploreRooms(
+        platform: Platform?,
+        page: Int,
+        forceRefresh: Boolean
+    ): Result<List<LiveRoom>> = loadExploreRoomPage(
+        platform = platform,
+        page = page,
+        forceRefresh = forceRefresh
+    ).map { it.rooms }
 
     override suspend fun loadCategories(
         platform: Platform,
@@ -926,18 +985,28 @@ class RealStreamUiBridge(
         registry.get(platform).getCategories()
     }
 
-    override suspend fun loadCategoryRooms(
+    override suspend fun loadCategoryRoomPage(
         category: LiveCategory,
         page: Int,
         forceRefresh: Boolean
-    ): Result<List<LiveRoom>> = feedCacheCoordinator.loadCategoryRooms(
+    ): Result<RoomPageResult> = feedCacheCoordinator.loadCategoryRoomPage(
         category = category,
         page = page,
         forceRefresh = forceRefresh,
         annotator = ::annotateFollowState
     ) {
-        registry.get(category.platform).getCategoryRooms(category, page)
+        registry.getCategoryRoomPage(category = category, page = page)
     }
+
+    override suspend fun loadCategoryRooms(
+        category: LiveCategory,
+        page: Int,
+        forceRefresh: Boolean
+    ): Result<List<LiveRoom>> = loadCategoryRoomPage(
+        category = category,
+        page = page,
+        forceRefresh = forceRefresh
+    ).map { it.rooms }
 
     override suspend fun searchAllPlatforms(
         keyword: String,
@@ -985,10 +1054,21 @@ class RealStreamUiBridge(
             val nowFollowed = libraryRepo.toggleFollow(room)
             _liveRoomState.update { st ->
                 val active = st.room
-                if (active != null && active.platform == room.platform &&
-                    (active.roomId.equals(room.roomId, ignoreCase = true) ||
-                        active.realRoomId.equals(room.realRoomId, ignoreCase = true))
-                ) {
+                if (active != null && active.matchesSameRoom(room)) {
+                    st.copy(room = active.copy(isFollowed = nowFollowed))
+                } else {
+                    st
+                }
+            }
+        }
+    }
+
+    override fun setFollow(room: LiveRoom, follow: Boolean) {
+        appScope.launch {
+            val nowFollowed = libraryRepo.setFollow(room, follow)
+            _liveRoomState.update { st ->
+                val active = st.room
+                if (active != null && active.matchesSameRoom(room)) {
                     st.copy(room = active.copy(isFollowed = nowFollowed))
                 } else {
                     st
@@ -1006,10 +1086,7 @@ class RealStreamUiBridge(
             val nowPinned = libraryRepo.togglePin(platform, roomId)
             _liveRoomState.update { st ->
                 val active = st.room
-                if (active != null && active.platform == platform &&
-                    (active.roomId.equals(roomId, ignoreCase = true) ||
-                        active.realRoomId.equals(roomId, ignoreCase = true))
-                ) {
+                if (active != null && active.matchesRoomId(platform, roomId)) {
                     st.copy(room = active.copy(isPinned = nowPinned))
                 } else {
                     st
@@ -1048,11 +1125,10 @@ class RealStreamUiBridge(
         }
     }
 
-    override fun deleteRecording(item: RecordedVideoItem) {
-        appScope.launch {
+    override suspend fun deleteRecording(item: RecordedVideoItem): Result<Unit> =
+        appScope.async(Dispatchers.IO) {
             libraryRepo.deleteRecording(appContext, item)
-        }
-    }
+        }.await()
 
     override fun openLiveRoom(platform: Platform, roomId: String, initialRoom: LiveRoom?) {
         val cleanId = roomId.trim()
@@ -1074,16 +1150,16 @@ class RealStreamUiBridge(
         streamResolveJob?.cancel()
         streamResolveJob = null
         stopDanmakuSession()
-        if (streamRecorder.isRecording) {
-            streamRecorder.prepareStop()
+        val stoppingSessionId = streamRecorder.prepareStop()
+        if (stoppingSessionId != null) {
             appScope.launch(Dispatchers.IO) {
-                streamRecorder.stopRecording()?.let { item ->
+                streamRecorder.stopRecording(expectedSessionId = stoppingSessionId)?.let { item ->
                     if (markRecordingPersistedOnce(item.id)) {
                         libraryRepo.addRecording(item)
                     }
                 }
-                if (!streamRecorder.isRecording && activeRoomSessionToken == token) {
-                    streamRecorder.resetState()
+                if (activeRoomSessionToken == token) {
+                    streamRecorder.resetState(expectedSessionId = stoppingSessionId)
                 }
             }
         } else {
@@ -1187,12 +1263,11 @@ class RealStreamUiBridge(
                 } else {
                     fresh.extraData
                 }
-                fresh.copy(
-                    isFollowed = libraryRepo.isFollowed(platform, fresh.roomId) ||
-                        libraryRepo.isFollowed(platform, fresh.realRoomId),
-                    isPinned = libraryRepo.isPinned(platform, fresh.roomId) ||
-                        libraryRepo.isPinned(platform, fresh.realRoomId),
-                    extraData = enrichedExtra
+                val enrichedRoom = fresh.copy(extraData = enrichedExtra)
+                val saved = libraryRepo.findFollowed(enrichedRoom)
+                enrichedRoom.copy(
+                    isFollowed = saved != null,
+                    isPinned = saved?.isPinned == true
                 )
             }
 
@@ -1249,9 +1324,20 @@ class RealStreamUiBridge(
         }
     }
 
+    private fun stopActiveRecordingAsync(reason: RecordingStopReason = RecordingStopReason.USER_STOP) {
+        val stoppingSessionId = streamRecorder.prepareStop(reason) ?: return
+        appScope.launch(Dispatchers.IO) {
+            val saved = streamRecorder.stopRecording(expectedSessionId = stoppingSessionId)
+            if (saved != null && markRecordingPersistedOnce(saved.id)) {
+                libraryRepo.addRecording(saved)
+            }
+        }
+    }
+
     private fun markUnavailable(room: LiveRoom, status: LiveStatus) {
         streamResolveJob = null
         stopDanmakuSession()
+        stopActiveRecordingAsync(RecordingStopReason.STREAM_UNAVAILABLE)
         _liveChatMessages.value = emptyList()
         playerController.endMonitoring(if (status == LiveStatus.REPLAY) "replayUnavailable" else "offline")
         playerController.stop()
@@ -1271,6 +1357,49 @@ class RealStreamUiBridge(
     private fun streamTargetRoomId(room: LiveRoom): String = when (room.platform) {
         Platform.DOUYIN, Platform.TWITCH, Platform.KICK -> room.roomId.ifBlank { room.realRoomId }
         else -> room.realRoomId.ifBlank { room.roomId }
+    }
+
+    private suspend fun renewStreamForPlayback(
+        token: Long,
+        extractor: LivePlatformExtractor,
+        targetId: String,
+        preferredQualityId: String?,
+        preferredLineId: String?
+    ): StreamRenewResult {
+        if (token != activeRoomSessionToken) {
+            return StreamRenewResult.TransientError(null, isNetworkError = false)
+        }
+        val result = extractor.resolvePlayableStream(
+            roomId = targetId,
+            preferredQualityId = preferredQualityId,
+            preferredLineId = preferredLineId
+        )
+        if (token != activeRoomSessionToken) {
+            return StreamRenewResult.TransientError(null, isNetworkError = false)
+        }
+        val fresh = result.getOrNull()
+        if (fresh != null) {
+            return StreamRenewResult.Success(fresh)
+        }
+        val err = result.exceptionOrNull()
+        if (err is RoomUnavailableException) {
+            return StreamRenewResult.Unavailable(err.status, err.message)
+        }
+        if (err !is IOException) {
+            val detail = runCatchingCancellable { extractor.getRoomDetail(targetId) }
+                .getOrNull()
+                ?.getOrNull()
+            if (token != activeRoomSessionToken) {
+                return StreamRenewResult.TransientError(null, isNetworkError = false)
+            }
+            if (detail != null && detail.status != LiveStatus.LIVE) {
+                return StreamRenewResult.Unavailable(detail.status)
+            }
+        }
+        return StreamRenewResult.TransientError(
+            message = err?.message,
+            isNetworkError = err is IOException
+        )
     }
 
     private fun resolveAndPlayStream(
@@ -1380,16 +1509,20 @@ class RealStreamUiBridge(
                     }
                     playerController.playStream(
                         stream = playable,
-                        onRenewStream = {
-                            if (token != activeRoomSessionToken) {
-                                null
-                            } else {
-                                val active = _liveRoomState.value.stream ?: playable
-                                extractor.resolvePlayableStream(
-                                    roomId = targetId,
-                                    preferredQualityId = active.currentQuality.id,
-                                    preferredLineId = active.currentLine.id
-                                ).getOrNull()?.takeIf { token == activeRoomSessionToken }
+                        onRenewStreamResult = {
+                            val active = _liveRoomState.value.stream ?: playable
+                            renewStreamForPlayback(
+                                token = token,
+                                extractor = extractor,
+                                targetId = targetId,
+                                preferredQualityId = active.currentQuality.id,
+                                preferredLineId = active.currentLine.id
+                            )
+                        },
+                        onStreamUnavailable = { status ->
+                            val current = _liveRoomState.value.room
+                            if (token == activeRoomSessionToken && current != null) {
+                                markUnavailable(current, status)
                             }
                         }
                     )
@@ -1587,9 +1720,7 @@ class RealStreamUiBridge(
         val activeSender = activeDanmakuClient as? DanmakuSendCapableClient
         val result = if (activeSender != null && room.platform == Platform.HUYA) {
             val wsRes = activeSender.sendDanmakuMessage(trimmed)
-            if (wsRes is DanmakuSendResult.NetworkError &&
-                (wsRes.message.contains("尚未连接") || wsRes.message.contains("已断开"))
-            ) {
+            if (wsRes is DanmakuSendResult.NetworkError && wsRes.canFallbackHttp) {
                 registry.sendDanmaku(room, trimmed)
             } else {
                 wsRes
@@ -1681,16 +1812,16 @@ class RealStreamUiBridge(
         streamResolveJob?.cancel()
         streamResolveJob = null
         stopDanmakuSession()
-        if (streamRecorder.isRecording) {
-            streamRecorder.prepareStop()
+        val stoppingSessionId = streamRecorder.prepareStop()
+        if (stoppingSessionId != null) {
             appScope.launch(Dispatchers.IO) {
-                streamRecorder.stopRecording()?.let { item ->
+                streamRecorder.stopRecording(expectedSessionId = stoppingSessionId)?.let { item ->
                     if (markRecordingPersistedOnce(item.id)) {
                         libraryRepo.addRecording(item)
                     }
                 }
-                if (!streamRecorder.isRecording && activeRoomSessionToken == closeToken) {
-                    streamRecorder.resetState()
+                if (activeRoomSessionToken == closeToken) {
+                    streamRecorder.resetState(expectedSessionId = stoppingSessionId)
                 }
             }
         } else {
@@ -1816,6 +1947,10 @@ class RealStreamUiBridge(
                     stallRecoveryNotice = null
                 )
             }
+        } else if (state.errorMessage != null || playerController.playerError.value != null) {
+            if (state.canResumeRoom) {
+                reloadStream()
+            }
         } else if (playerController.currentStream.value != null) {
             playerController.play()
         } else if (state.canResumeRoom) {
@@ -1930,22 +2065,27 @@ class RealStreamUiBridge(
                 format = candidate.format,
                 headers = currentStream.headers + candidate.headers,
                 candidateUrls = reorderedCandidates,
-                expiresAtEpochSec = updatedExpiresAt
+                expiresAtEpochSec = updatedExpiresAt,
+                hasExternalDemuxedAudio = candidate.hasExternalDemuxedAudio
             )
             _liveRoomState.update { it.copy(stream = updatedStream, errorMessage = null) }
             val extractor = registry.get(currentRoom.platform)
             val targetId = streamTargetRoomId(currentRoom)
             playerController.playStream(
                 stream = updatedStream,
-                onRenewStream = {
-                    if (token != activeRoomSessionToken) {
-                        null
-                    } else {
-                        extractor.resolvePlayableStream(
-                            roomId = targetId,
-                            preferredQualityId = updatedStream.currentQuality.id,
-                            preferredLineId = updatedStream.currentLine.id
-                        ).getOrNull()?.takeIf { token == activeRoomSessionToken }
+                onRenewStreamResult = {
+                    renewStreamForPlayback(
+                        token = token,
+                        extractor = extractor,
+                        targetId = targetId,
+                        preferredQualityId = updatedStream.currentQuality.id,
+                        preferredLineId = updatedStream.currentLine.id
+                    )
+                },
+                onStreamUnavailable = { status ->
+                    val current = _liveRoomState.value.room
+                    if (token == activeRoomSessionToken && current != null) {
+                        markUnavailable(current, status)
                     }
                 }
             )
@@ -1960,9 +2100,20 @@ class RealStreamUiBridge(
     }
 
     override fun setDecodeMode(mode: DecodeMode) {
+        val previousDecode = prefsRepo.preferencesFlow.value.decodeMode
         playerController.setDecodeMode(mode)
         appScope.launch {
-            prefsRepo.updatePreferences { it.copy(decodeMode = mode) }
+            val saved = executeBridgePreferenceMutation(
+                onError = { err ->
+                    playerController.setDecodeMode(prefsRepo.preferencesFlow.value.decodeMode)
+                    notifyPreferenceSaveError("切换解码模式失败", err)
+                }
+            ) {
+                prefsRepo.updatePreferences { it.copy(decodeMode = mode) }
+            }
+            if (!saved && prefsRepo.preferencesFlow.value.decodeMode == previousDecode) {
+                playerController.setDecodeMode(previousDecode)
+            }
         }
     }
 
@@ -1979,34 +2130,27 @@ class RealStreamUiBridge(
     }
 
     override fun toggleRecording() {
+        if (streamRecorder.isRecording) {
+            stopActiveRecordingAsync()
+            return
+        }
         val room = _liveRoomState.value.room ?: return
         val stream = _liveRoomState.value.stream ?: return
-
-        if (streamRecorder.isRecording) {
-            streamRecorder.prepareStop()
-            appScope.launch(Dispatchers.IO) {
-                val saved = streamRecorder.stopRecording()
-                if (saved != null && markRecordingPersistedOnce(saved.id)) {
-                    libraryRepo.addRecording(saved)
-                }
+        if (stream.currentQuality.isAudioOnly) return
+        val extractor = registry.get(room.platform)
+        val targetId = streamTargetRoomId(room)
+        streamRecorder.startRecording(
+            room = room,
+            stream = stream,
+            streamRenewer = {
+                val active = _liveRoomState.value.stream ?: stream
+                extractor.resolvePlayableStream(
+                    roomId = targetId,
+                    preferredQualityId = active.currentQuality.id,
+                    preferredLineId = active.currentLine.id
+                ).getOrNull()
             }
-        } else {
-            if (stream.currentQuality.isAudioOnly) return
-            val extractor = registry.get(room.platform)
-            val targetId = streamTargetRoomId(room)
-            streamRecorder.startRecording(
-                room = room,
-                stream = stream,
-                streamRenewer = {
-                    val active = _liveRoomState.value.stream ?: stream
-                    extractor.resolvePlayableStream(
-                        roomId = targetId,
-                        preferredQualityId = active.currentQuality.id,
-                        preferredLineId = active.currentLine.id
-                    ).getOrNull()
-                }
-            )
-        }
+        )
     }
 
     override fun enterPictureInPicture() {
@@ -2016,17 +2160,38 @@ class RealStreamUiBridge(
     override fun updatePreferences(transform: (AppPreferences) -> AppPreferences) {
         appScope.launch {
             val previousDecode = prefsRepo.preferencesFlow.value.decodeMode
-            prefsRepo.updatePreferences(transform)
-            val updated = prefsRepo.preferencesFlow.value
-            if (updated.decodeMode != previousDecode) {
-                playerController.setDecodeMode(updated.decodeMode)
+            val saved = executeBridgePreferenceMutation(
+                onError = { err -> notifyPreferenceSaveError("保存设置失败", err) }
+            ) {
+                prefsRepo.updatePreferences(transform)
+            }
+            if (saved) {
+                val updated = prefsRepo.preferencesFlow.value
+                if (updated.decodeMode != previousDecode) {
+                    playerController.setDecodeMode(updated.decodeMode)
+                }
             }
         }
     }
 
     override fun updateDanmakuConfig(transform: (DanmakuConfig) -> DanmakuConfig) {
         appScope.launch {
-            prefsRepo.updateDanmakuConfig(transform)
+            val _ = executeBridgePreferenceMutation(
+                onError = { err -> notifyPreferenceSaveError("保存弹幕设置失败", err) }
+            ) {
+                prefsRepo.updateDanmakuConfig(transform)
+            }
+        }
+    }
+
+    private fun notifyPreferenceSaveError(prefix: String, err: Throwable) {
+        AppLog.w("Prefs", "$prefix: ${err.message}", err)
+        val detail = err.message?.takeIf { it.isNotBlank() } ?: "请检查存储状态后重试"
+        val message = "$prefix：$detail，请稍后重试"
+        appScope.launch(Dispatchers.Main.immediate) {
+            val _ = runCatching {
+                Toast.makeText(appContext, message, Toast.LENGTH_LONG).show()
+            }
         }
     }
 
@@ -2126,30 +2291,42 @@ class RealStreamUiBridge(
                     val qrSummary = status.userSummary.trim()
                     if (qrSummary.isNotEmpty() && verified.accountName.isBlank()) {
                         val latestCookie = prefsRepo.getCookie(platform)
-                        prefsRepo.updateAuthHealth(platform, expectedCookie = latestCookie) { prev ->
-                            prev.copy(
-                                platform = platform,
-                                status = if (prev.status == PlatformAuthStatus.UNVERIFIED) {
-                                    PlatformAuthStatus.VALID
-                                } else {
-                                    prev.status
-                                },
-                                accountName = qrSummary
-                            )
+                        try {
+                            prefsRepo.updateAuthHealth(platform, expectedCookie = latestCookie) { prev ->
+                                prev.copy(
+                                    platform = platform,
+                                    status = if (prev.status == PlatformAuthStatus.UNVERIFIED) {
+                                        PlatformAuthStatus.VALID
+                                    } else {
+                                        prev.status
+                                    },
+                                    accountName = qrSummary
+                                )
+                            }
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (t: Throwable) {
+                            AppLog.w("Auth", "Failed to persist QR summary health for ${platform.id}: ${t.message}", t)
                         }
                     } else if (verified.status == PlatformAuthStatus.UNVERIFIED) {
                         // Transient network hiccup right after confirmed QR scan: honor confirmed QR session
                         val now = System.currentTimeMillis()
                         val latestCookie = prefsRepo.getCookie(platform)
-                        prefsRepo.updateAuthHealth(platform, expectedCookie = latestCookie) { prev ->
-                            prev.copy(
-                                platform = platform,
-                                status = PlatformAuthStatus.VALID,
-                                accountName = qrSummary.ifBlank { prev.accountName },
-                                statusMessage = "",
-                                lastCheckedAtEpochMs = now,
-                                lastVerifiedValidAtEpochMs = now
-                            )
+                        try {
+                            prefsRepo.updateAuthHealth(platform, expectedCookie = latestCookie) { prev ->
+                                prev.copy(
+                                    platform = platform,
+                                    status = PlatformAuthStatus.VALID,
+                                    accountName = qrSummary.ifBlank { prev.accountName },
+                                    statusMessage = "",
+                                    lastCheckedAtEpochMs = now,
+                                    lastVerifiedValidAtEpochMs = now
+                                )
+                            }
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (t: Throwable) {
+                            AppLog.w("Auth", "Failed to persist confirmed QR health for ${platform.id}: ${t.message}", t)
                         }
                     }
                     hotUpgradeActiveRoomForPlatform(platform)
@@ -2173,13 +2350,36 @@ class RealStreamUiBridge(
     override fun checkForUpdate(githubToken: String) {
         silentStartupUpdateCheckActive = false
         appScope.launch {
-            val prefs = preferences.value
-            val token = githubToken.ifBlank { prefs.githubToken }
-            if (githubToken.isNotBlank() && githubToken != prefs.githubToken) {
-                prefsRepo.updatePreferences { it.copy(githubToken = githubToken.trim()) }
+            var effectivePrefs: AppPreferences? = null
+            val reconciled = executeBridgePreferenceMutation(
+                onError = { err -> notifyPreferenceSaveError("检查更新失败", err) }
+            ) {
+                effectivePrefs = withContext(Dispatchers.IO) {
+                    prefsRepo.readReconciledPreferences()
+                }
             }
-            val owner = prefs.githubOwner.ifBlank { BuildConfig.GITHUB_OWNER }
-            val repo = prefs.githubRepo.ifBlank { BuildConfig.GITHUB_REPO }
+            if (!reconciled) return@launch
+            val currentPrefs = effectivePrefs ?: return@launch
+
+            val trimmedInputToken = githubToken.trim()
+            val committedPrefs = if (trimmedInputToken.isNotEmpty() && trimmedInputToken != currentPrefs.githubToken) {
+                var updatedSnapshot: AppPreferences? = null
+                val saved = executeBridgePreferenceMutation(
+                    onError = { err -> notifyPreferenceSaveError("保存更新令牌失败", err) }
+                ) {
+                    updatedSnapshot = withContext(Dispatchers.IO) {
+                        prefsRepo.updatePreferencesReturning { it.copy(githubToken = trimmedInputToken) }
+                    }
+                }
+                if (!saved) return@launch
+                updatedSnapshot ?: return@launch
+            } else {
+                currentPrefs
+            }
+
+            val token = trimmedInputToken.ifEmpty { committedPrefs.githubToken }
+            val owner = committedPrefs.githubOwner.ifBlank { BuildConfig.GITHUB_OWNER }
+            val repo = committedPrefs.githubRepo.ifBlank { BuildConfig.GITHUB_REPO }
             updater.checkForUpdate(owner = owner, repo = repo, githubToken = token, force = true)
         }
     }
@@ -2216,5 +2416,25 @@ class RealStreamUiBridge(
         internal const val MAX_CATEGORY_ROOMS_CACHE_ENTRIES = 16
         internal const val MIN_AUTO_FOLLOWED_REFRESH_GAP_MS = 25_000L
         internal const val SILENT_UPDATE_CHECK_COOLDOWN_MS = 60_000L
+    }
+}
+
+/**
+ * Runs a fire-and-forget preference mutation from the UI bridge while propagating coroutine
+ * cancellation and routing persistence/reconciliation errors to a user-visible handler instead of
+ * crashing `appScope`.
+ */
+internal suspend fun executeBridgePreferenceMutation(
+    onError: (Throwable) -> Unit,
+    block: suspend () -> Unit
+): Boolean {
+    return try {
+        block()
+        true
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (t: Throwable) {
+        onError(t)
+        false
     }
 }

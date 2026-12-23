@@ -30,6 +30,8 @@ import io.github.kasuganobot.stream.core.model.StreamLine
 import io.github.kasuganobot.stream.core.model.StreamQuality
 import io.github.kasuganobot.stream.core.model.VideoAspectMode
 import io.github.kasuganobot.stream.core.model.followKey
+import io.github.kasuganobot.stream.core.model.matchesRoomId
+import io.github.kasuganobot.stream.core.model.matchesSameRoom
 import io.github.kasuganobot.stream.core.platform.QrLoginSession
 import io.github.kasuganobot.stream.core.platform.QrPollStatus
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -128,14 +130,29 @@ class PreviewStreamUiBridge(
 
     override fun toggleFollow(room: LiveRoom) {
         val current = followedRooms.value.toMutableList()
-        val idx = current.indexOfFirst { it.uniqueKey.equals(room.uniqueKey, ignoreCase = true) }
+        val idx = current.indexOfFirst { it.matchesSameRoom(room) }
         if (idx >= 0) {
-            current.removeAt(idx)
-            followGroups.value = followGroups.value.map { it.copy(roomKeys = it.roomKeys - room.followKey) }
+            val removed = current.removeAt(idx)
+            followGroups.value = followGroups.value.map { it.copy(roomKeys = it.roomKeys - removed.followKey) }
         } else {
             current.add(0, room.copy(isFollowed = true))
         }
         followedRooms.value = current
+    }
+
+    override fun setFollow(room: LiveRoom, follow: Boolean) {
+        val current = followedRooms.value.toMutableList()
+        val existingIndices = current.indices.filter { current[it].matchesSameRoom(room) }
+        if (follow) {
+            if (existingIndices.isEmpty()) {
+                current.add(0, room.copy(isFollowed = true))
+                followedRooms.value = current
+            }
+        } else if (existingIndices.isNotEmpty()) {
+            val removedKeys = existingIndices.map { current[it].followKey }.toSet()
+            followedRooms.value = current.filterIndexed { index, _ -> index !in existingIndices }
+            followGroups.value = followGroups.value.map { it.copy(roomKeys = it.roomKeys - removedKeys) }
+        }
     }
 
     override suspend fun editFollowGroups(edit: FollowGroupEdit) {
@@ -144,7 +161,7 @@ class PreviewStreamUiBridge(
 
     override fun togglePinRoom(platform: Platform, roomId: String) {
         followedRooms.value = followedRooms.value.map {
-            if (it.platform == platform && it.roomId.equals(roomId, ignoreCase = true)) {
+            if (it.matchesRoomId(platform, roomId)) {
                 it.copy(isPinned = !it.isPinned)
             } else {
                 it
@@ -177,8 +194,9 @@ class PreviewStreamUiBridge(
         searchHistory.value = emptyList()
     }
 
-    override fun deleteRecording(item: RecordedVideoItem) {
+    override suspend fun deleteRecording(item: RecordedVideoItem): Result<Unit> {
         recordings.value = recordings.value.filterNot { it.id == item.id }
+        return Result.success(Unit)
     }
 
     override fun openLiveRoom(platform: Platform, roomId: String, initialRoom: LiveRoom?) {

@@ -3,6 +3,8 @@ package io.github.kasuganobot.stream.ui
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import io.github.kasuganobot.stream.core.model.DanmakuSendCapability
+import io.github.kasuganobot.stream.core.model.DanmakuSendResult
 import io.github.kasuganobot.stream.core.model.DecodeMode
 import io.github.kasuganobot.stream.core.model.DirectRoomTarget
 import io.github.kasuganobot.stream.core.model.LiveCategory
@@ -13,25 +15,36 @@ import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.PlatformAuthHealth
 import io.github.kasuganobot.stream.core.model.PlatformAuthStatus
 import io.github.kasuganobot.stream.core.model.PlayableStream
+import io.github.kasuganobot.stream.core.model.RecordedVideoItem
 import io.github.kasuganobot.stream.core.model.RecordingState
 import io.github.kasuganobot.stream.core.model.StreamLine
 import io.github.kasuganobot.stream.core.model.StreamQuality
 import io.github.kasuganobot.stream.core.model.RoomInputParser
 import io.github.kasuganobot.stream.core.model.ThemeModePreference
+import io.github.kasuganobot.stream.core.model.buildRoomIdentityIndex
+import io.github.kasuganobot.stream.core.model.findMatchingRoom
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
 import io.github.kasuganobot.stream.core.platform.LivePlatformExtractor
 import io.github.kasuganobot.stream.core.platform.LivePlatformRegistry
 import io.github.kasuganobot.stream.core.platform.PlatformAuthAnomaly
 import io.github.kasuganobot.stream.core.platform.PlatformSessionCheckResult
+import io.github.kasuganobot.stream.core.platform.RoomPageResult
 import io.github.kasuganobot.stream.data.AppPreferencesRepository
 import io.github.kasuganobot.stream.di.PlatformSessionCoordinator
+import io.github.kasuganobot.stream.di.UiFeedCacheCoordinator
 import io.github.kasuganobot.stream.platform.kuaishou.KuaishouCookieHelper
 import io.github.kasuganobot.stream.ui.components.UiFormatters
 import io.github.kasuganobot.stream.ui.screens.ChatAutoScrollLogic
+import io.github.kasuganobot.stream.ui.screens.DEFAULT_PLATFORM_SEARCH_ERROR
 import io.github.kasuganobot.stream.ui.screens.DragActivationDecision
+import io.github.kasuganobot.stream.ui.screens.PagedRoomFeedReducer
+import io.github.kasuganobot.stream.ui.screens.PagedRoomFeedState
+import io.github.kasuganobot.stream.ui.screens.SearchSessionReducer
+import io.github.kasuganobot.stream.ui.screens.SearchSessionState
 import io.github.kasuganobot.stream.ui.screens.decodeSavedCategory
 import io.github.kasuganobot.stream.ui.screens.encodeSavedCategory
+import io.github.kasuganobot.stream.ui.screens.executeAllPlatformSearch
 import io.github.kasuganobot.stream.ui.screens.LoginHeaderBadgeTone
 import io.github.kasuganobot.stream.ui.screens.PlatformWebLoginHelper
 import io.github.kasuganobot.stream.ui.screens.PlayerGestureGuard
@@ -39,9 +52,12 @@ import io.github.kasuganobot.stream.ui.screens.QrCodeGenerator
 import io.github.kasuganobot.stream.ui.screens.ViewportDoubleTapAction
 import io.github.kasuganobot.stream.ui.screens.formatAccountLoginSubtitle
 import io.github.kasuganobot.stream.ui.screens.formatDirectJumpTargetTitle
+import io.github.kasuganobot.stream.ui.screens.formatPartialRecordingWarning
 import io.github.kasuganobot.stream.ui.screens.formatPlatformAuthPrimaryLine
+import io.github.kasuganobot.stream.ui.screens.formatRecordingSavedToast
 import io.github.kasuganobot.stream.ui.screens.formatRelativeCheckTime
 import io.github.kasuganobot.stream.ui.screens.matchesRouteRoomId
+import io.github.kasuganobot.stream.ui.screens.resolveDanmakuSendOutcome
 import io.github.kasuganobot.stream.ui.screens.resolveExploreTopBadgeLabel
 import io.github.kasuganobot.stream.ui.screens.resolveLoginSheetHeaderBadge
 import io.github.kasuganobot.stream.ui.screens.resolveSearchLoginPromptPlatform
@@ -1756,5 +1772,917 @@ class PureStreamUiTest {
         val encoded = encodeSavedCategory(category)
         assertEquals(6, encoded.size)
         assertEquals(category, decodeSavedCategory(encoded))
+    }
+
+    @Test
+    fun roomIdentityIndexAndMatchesRouteRoomIdHandleBilibiliShortIdsAndRejectZeroCollisions() {
+        val savedShortRoom = LiveRoom(
+            platform = Platform.BILIBILI,
+            roomId = "100",
+            realRoomId = "200",
+            title = "B站短号直播间",
+            streamerName = "测试主播",
+            isFollowed = true,
+            isPinned = true
+        )
+        val exploreRealRoom = LiveRoom(
+            platform = Platform.BILIBILI,
+            roomId = "200",
+            realRoomId = "200",
+            title = "B站短号直播间",
+            streamerName = "测试主播"
+        )
+        val index = listOf(savedShortRoom).buildRoomIdentityIndex()
+        val matched = index.findMatchingRoom(exploreRealRoom)
+        assertNotNull("Saved short-id room (100 -> real 200) must match real-id room 200", matched)
+        assertEquals("100", matched?.roomId)
+        assertTrue(matched?.isPinned == true)
+
+        // Reverse direction via extraData["short_id"]
+        val roomWithShortExtra = LiveRoom(
+            platform = Platform.BILIBILI,
+            roomId = "200",
+            realRoomId = "200",
+            title = "B站直播间",
+            streamerName = "测试主播",
+            extraData = mapOf("short_id" to "100")
+        )
+        assertTrue(roomWithShortExtra.matchesRouteRoomId(Platform.BILIBILI, "100"))
+        assertTrue(roomWithShortExtra.matchesRouteRoomId(Platform.BILIBILI, "200"))
+
+        // Guard against "0" collisions (Bilibili uses short_id = "0" when no short ID exists)
+        val roomA = LiveRoom(
+            platform = Platform.BILIBILI,
+            roomId = "10001",
+            realRoomId = "10001",
+            title = "Room A",
+            streamerName = "A",
+            extraData = mapOf("short_id" to "0")
+        )
+        val roomB = LiveRoom(
+            platform = Platform.BILIBILI,
+            roomId = "20002",
+            realRoomId = "0",
+            title = "Room B",
+            streamerName = "B",
+            extraData = mapOf("short_id" to "0")
+        )
+        assertFalse(roomA.matchesRouteRoomId(Platform.BILIBILI, "0"))
+        assertFalse(roomB.matchesRouteRoomId(Platform.BILIBILI, "0"))
+        val zeroGuardIndex = listOf(roomA).buildRoomIdentityIndex()
+        assertNull("Two rooms with short_id=0 / realRoomId=0 must never collide", zeroGuardIndex.findMatchingRoom(roomB))
+
+        // Explicit setFollow(target, true) on an already-followed aliased room never accidentally unfollows
+        val bridge = PreviewStreamUiBridge(initialFollowed = listOf(savedShortRoom))
+        bridge.setFollow(exploreRealRoom, follow = true)
+        assertEquals(1, bridge.followedRooms.value.size)
+        bridge.setFollow(exploreRealRoom, follow = false)
+        assertTrue(bridge.followedRooms.value.isEmpty())
+    }
+
+    @Test
+    fun searchSessionRejectsLateResultsHandlesNullErrorMessagesAndRestoresSavedQueryWithoutEmptyFlash() = runBlocking {
+        val roomA = LiveRoom(Platform.BILIBILI, "101", title = "A 直播", streamerName = "主播A")
+        val roomB = LiveRoom(Platform.HUYA, "202", title = "B 直播", streamerName = "主播B")
+
+        // 1. Search A starts (slow), Search B starts and completes first, Search A arrives late -> ignored!
+        var state = SearchSessionState()
+        val startA = SearchSessionReducer.startSearch(state, "关键词A")
+        state = startA.state
+        assertTrue(state.isSearching)
+        assertEquals("关键词A", state.activeQuery)
+
+        val startB = SearchSessionReducer.startSearch(state, "关键词B")
+        state = startB.state
+        assertEquals("关键词B", state.activeQuery)
+
+        val outcomesB = Platform.entries.associateWith { p ->
+            Result.success(if (p == Platform.HUYA) listOf(roomB) else emptyList())
+        }
+        state = SearchSessionReducer.completeSearch(state, startB.requestSeq, outcomesB)
+        assertFalse(state.isSearching)
+        assertEquals("关键词B", state.loadedQuery)
+        assertEquals(listOf(roomB), state.resultsByPlatform[Platform.HUYA])
+
+        // Late completion AND late failure from Search A are completely rejected
+        val outcomesA = Platform.entries.associateWith { p ->
+            Result.success(if (p == Platform.BILIBILI) listOf(roomA) else emptyList())
+        }
+        val afterLateA = SearchSessionReducer.completeSearch(state, startA.requestSeq, outcomesA)
+        assertEquals(state, afterLateA)
+        assertEquals("关键词B", afterLateA.loadedQuery)
+        assertEquals(listOf(roomB), afterLateA.resultsByPlatform[Platform.HUYA])
+        assertTrue(afterLateA.resultsByPlatform[Platform.BILIBILI].orEmpty().isEmpty())
+
+        val afterLateAFail = SearchSessionReducer.failSearch(afterLateA, startA.requestSeq, IOException("late failure"))
+        assertEquals(afterLateA, afterLateAFail)
+
+        // 2. Coroutine race with executeAllPlatformSearch + CompletableDeferred
+        val gateA = CompletableDeferred<Unit>()
+        val deferredA = async {
+            executeAllPlatformSearch("英雄联盟") { p, _, _ ->
+                if (p == Platform.BILIBILI) gateA.await()
+                Result.success(if (p == Platform.BILIBILI) listOf(roomA) else emptyList())
+            }
+        }
+        val startRaceA = SearchSessionReducer.startSearch(SearchSessionState(), "英雄联盟")
+        val startRaceB = SearchSessionReducer.startSearch(startRaceA.state, "王者荣耀")
+        val outcomesRaceB = executeAllPlatformSearch("王者荣耀") { p, _, _ ->
+            Result.success(if (p == Platform.HUYA) listOf(roomB) else emptyList())
+        }
+        var raceState = SearchSessionReducer.completeSearch(startRaceB.state, startRaceB.requestSeq, outcomesRaceB)
+        gateA.complete(Unit)
+        raceState = SearchSessionReducer.completeSearch(raceState, startRaceA.requestSeq, deferredA.await())
+        assertEquals("王者荣耀", raceState.loadedQuery)
+        assertEquals(listOf(roomB), raceState.resultsByPlatform[Platform.HUYA])
+
+        // 3. All platforms fail with null / blank exception messages -> still records error & global searchError
+        val startFail = SearchSessionReducer.startSearch(SearchSessionState(), "断网关键词")
+        val nullMsgOutcomes = Platform.entries.associateWith { p ->
+            Result.failure<List<LiveRoom>>(if (p == Platform.BILIBILI) IOException() else IOException("   "))
+        }
+        val failedState = SearchSessionReducer.completeSearch(startFail.state, startFail.requestSeq, nullMsgOutcomes)
+        assertFalse(failedState.isSearching)
+        assertEquals(Platform.entries.size, failedState.platformSearchErrors.size)
+        for (p in Platform.entries) {
+            assertEquals(DEFAULT_PLATFORM_SEARCH_ERROR, failedState.platformSearchErrors[p])
+        }
+        assertNotNull("All-platform failure must set global searchError even when messages are null/blank", failedState.searchError)
+
+        // 4. Restored submittedQuery = "英雄联盟" with empty in-memory SearchSessionState
+        val restoredState = SearchSessionState()
+        assertTrue(
+            "Restored query with empty in-memory results must be treated as pending re-query",
+            restoredState.needsRestoreQuery("英雄联盟")
+        )
+        assertTrue(
+            "Restored query must render searching state immediately (no 1-frame empty flash)",
+            restoredState.isEffectivelySearching("英雄联盟")
+        )
+        val restoredStart = SearchSessionReducer.startSearch(restoredState, "英雄联盟")
+        assertFalse(restoredStart.state.needsRestoreQuery("英雄联盟"))
+        assertTrue(restoredStart.state.isEffectivelySearching("英雄联盟"))
+        val restoredDone = SearchSessionReducer.completeSearch(restoredStart.state, restoredStart.requestSeq, outcomesA)
+        assertFalse(restoredDone.needsRestoreQuery("英雄联盟"))
+        assertFalse(restoredDone.isEffectivelySearching("英雄联盟"))
+        assertEquals(listOf(roomA), restoredDone.resultsByPlatform[Platform.BILIBILI])
+
+        // 5. Cancelling active search bumps token and rejects late completion
+        val cancelledStart = SearchSessionReducer.startSearch(SearchSessionState(), "取消词")
+        val cancelledState = SearchSessionReducer.cancelActiveSearch(cancelledStart.state)
+        assertFalse(cancelledState.isSearching)
+        assertEquals(
+            cancelledState,
+            SearchSessionReducer.completeSearch(cancelledState, cancelledStart.requestSeq, outcomesA)
+        )
+    }
+
+    @Test
+    fun pagedRoomFeedReducerPreventsRefreshAppendRacesPreservesRoomsOnRefreshFailureAndSupportsAppendRetry() {
+        fun room(id: String) = LiveRoom(Platform.BILIBILI, id, title = "Room $id", streamerName = "Streamer $id")
+
+        // 1. Initial load page 1 succeeds, then advance to page 3
+        val s0 = PagedRoomFeedState()
+        val r1 = PagedRoomFeedReducer.startRefresh(s0)!!
+        assertTrue(r1.state.isInitialLoading)
+        assertFalse(r1.state.isRefreshing)
+        var state = PagedRoomFeedReducer.completeRefresh(r1.state, r1.token, Result.success(listOf(room("1"), room("2"))))
+        assertEquals(1, state.currentPage)
+        assertEquals(listOf("1", "2"), state.rooms.map { it.roomId })
+        assertTrue(state.canAutoLoadMore)
+
+        // Start page 4 append (simulating user scrolled to page 3 previously)
+        state = state.copy(currentPage = 3)
+        val appendPage4 = PagedRoomFeedReducer.startAppend(state, page = 4)!!
+        state = appendPage4.state
+        assertTrue(state.isLoadingMore)
+        assertEquals(4, appendPage4.page)
+
+        // Pull-to-refresh starts while page 4 is still in flight
+        val refresh2 = PagedRoomFeedReducer.startRefresh(state)!!
+        state = refresh2.state
+        assertFalse(state.isInitialLoading)
+        assertTrue(state.isRefreshing)
+        assertFalse(state.isLoadingMore)
+
+        // Scenario A: Old page 4 append completes WHILE page 1 refresh is still running -> ignored, isRefreshing stays true!
+        val afterMidRefreshAppend = PagedRoomFeedReducer.completeAppend(
+            state = state,
+            generation = appendPage4.generation,
+            token = appendPage4.token,
+            page = appendPage4.page,
+            result = Result.success(listOf(room("401")))
+        )
+        assertTrue("Stale append finishing mid-refresh must NOT clear isRefreshing", afterMidRefreshAppend.isRefreshing)
+        assertEquals(listOf("1", "2"), afterMidRefreshAppend.rooms.map { it.roomId })
+
+        // Fresh page 1 refresh completes
+        state = PagedRoomFeedReducer.completeRefresh(
+            state = afterMidRefreshAppend,
+            token = refresh2.token,
+            result = Result.success(listOf(room("fresh_1")))
+        )
+        assertFalse(state.isRefreshing)
+        assertEquals(1, state.currentPage)
+        assertEquals(listOf("fresh_1"), state.rooms.map { it.roomId })
+
+        // Scenario B: Old page 4 response arrives AFTER fresh page 1 refresh completed -> completely ignored!
+        val afterLatePage4 = PagedRoomFeedReducer.completeAppend(
+            state = state,
+            generation = appendPage4.generation,
+            token = appendPage4.token,
+            page = appendPage4.page,
+            result = Result.success(listOf(room("stale_401")))
+        )
+        assertEquals(1, afterLatePage4.currentPage)
+        assertEquals(listOf("fresh_1"), afterLatePage4.rooms.map { it.roomId })
+
+        // Scenario C: Page 1 refresh fails when rooms are already populated -> previous rooms preserved & refreshError set!
+        val refresh3 = PagedRoomFeedReducer.startRefresh(afterLatePage4)!!
+        assertNull("Appending must be refused while refresh is active", PagedRoomFeedReducer.startAppend(refresh3.state))
+        val afterRefreshFail = PagedRoomFeedReducer.completeRefresh(
+            state = refresh3.state,
+            token = refresh3.token,
+            result = Result.failure(IOException("网络连接超时"))
+        )
+        assertFalse(afterRefreshFail.isRefreshing)
+        assertEquals(listOf("fresh_1"), afterRefreshFail.rooms.map { it.roomId })
+        assertEquals(1, afterRefreshFail.currentPage)
+        assertTrue(afterRefreshFail.hasMore)
+        assertEquals("网络连接超时", afterRefreshFail.refreshError)
+        assertNull(afterRefreshFail.appendError)
+
+        // Scenario D: Page 2 append fails -> appendError set, hasMore stays true, auto-load pauses, manual retry of page 2 succeeds!
+        val appendPage2 = PagedRoomFeedReducer.startAppend(afterRefreshFail, page = afterRefreshFail.nextAppendPage)!!
+        assertEquals(2, appendPage2.page)
+        val afterAppendFail = PagedRoomFeedReducer.completeAppend(
+            state = appendPage2.state,
+            generation = appendPage2.generation,
+            token = appendPage2.token,
+            page = appendPage2.page,
+            result = Result.failure(IOException("分页请求失败"))
+        )
+        assertFalse(afterAppendFail.isLoadingMore)
+        assertEquals("分页请求失败", afterAppendFail.appendError)
+        assertTrue("Failed append must keep hasMore = true for manual retry", afterAppendFail.hasMore)
+        assertFalse("Auto-load-more must pause while appendError != null", afterAppendFail.canAutoLoadMore)
+        assertEquals(2, afterAppendFail.nextAppendPage)
+
+        val retryPage2 = PagedRoomFeedReducer.startAppend(afterAppendFail, page = afterAppendFail.nextAppendPage)!!
+        assertEquals(2, retryPage2.page)
+        assertNull(retryPage2.state.appendError)
+        val afterRetrySuccess = PagedRoomFeedReducer.completeAppend(
+            state = retryPage2.state,
+            generation = retryPage2.generation,
+            token = retryPage2.token,
+            page = retryPage2.page,
+            result = Result.success(listOf(room("fresh_1"), room("page2_room")))
+        )
+        assertNull(afterRetrySuccess.appendError)
+        assertEquals(2, afterRetrySuccess.currentPage)
+        assertEquals(listOf("fresh_1", "page2_room"), afterRetrySuccess.rooms.map { it.roomId })
+        assertTrue(afterRetrySuccess.hasMore)
+        assertTrue(afterRetrySuccess.canAutoLoadMore)
+
+        // Scenario E: Empty initial load failure (e.g. all-platform explore error with blank message) sets fallback refreshError
+        val emptyStart = PagedRoomFeedReducer.startRefresh(PagedRoomFeedState())!!
+        val emptyFail = PagedRoomFeedReducer.completeRefresh(
+            state = emptyStart.state,
+            token = emptyStart.token,
+            result = Result.failure(IOException()),
+            defaultErrorMessage = "加载热门直播失败，请检查网络连接"
+        )
+        assertTrue(emptyFail.rooms.isEmpty())
+        assertEquals("加载热门直播失败，请检查网络连接", emptyFail.refreshError)
+    }
+
+    @Test
+    fun pagedRoomFeedRejectsStaleRetryAfterRefreshSoPagesAreNeverSkipped() {
+        fun room(id: String) = LiveRoom(Platform.BILIBILI, id, title = "Room $id", streamerName = "Streamer $id")
+
+        // Before Page 1 loads (currentPage == 0), startAppend must be rejected
+        assertNull(
+            "Cannot append before Page 1 has loaded",
+            PagedRoomFeedReducer.startAppend(PagedRoomFeedState(), page = 2)
+        )
+
+        // Generation 1: load Pages 1, 2, 3 cleanly
+        val r1 = PagedRoomFeedReducer.startRefresh(PagedRoomFeedState())!!
+        var state = PagedRoomFeedReducer.completeRefresh(
+            state = r1.state,
+            token = r1.token,
+            result = Result.success(listOf(room("g1_p1")))
+        )
+        assertEquals(1L, state.refreshGeneration)
+        assertEquals(1, state.currentPage)
+        assertEquals(2, state.nextAppendPage)
+
+        val a2 = PagedRoomFeedReducer.startAppend(state, page = state.nextAppendPage, expectedGeneration = state.refreshGeneration)!!
+        state = PagedRoomFeedReducer.completeAppend(a2.state, a2.generation, a2.token, a2.page, Result.success(listOf(room("g1_p2"))))
+        val a3 = PagedRoomFeedReducer.startAppend(state, page = state.nextAppendPage, expectedGeneration = state.refreshGeneration)!!
+        state = PagedRoomFeedReducer.completeAppend(a3.state, a3.generation, a3.token, a3.page, Result.success(listOf(room("g1_p3"))))
+        assertEquals(1L, state.refreshGeneration)
+        assertEquals(3, state.currentPage)
+        assertEquals(4, state.nextAppendPage)
+
+        // Page 4 fails in generation 1 -> retry footer captures page = 4, generation = 1
+        val a4FailStart = PagedRoomFeedReducer.startAppend(state, page = state.nextAppendPage, expectedGeneration = state.refreshGeneration)!!
+        assertEquals(4, a4FailStart.page)
+        val failedPage4State = PagedRoomFeedReducer.completeAppend(
+            state = a4FailStart.state,
+            generation = a4FailStart.generation,
+            token = a4FailStart.token,
+            page = a4FailStart.page,
+            result = Result.failure(IOException("第4页超时"))
+        )
+        assertEquals(3, failedPage4State.currentPage)
+        assertEquals(1L, failedPage4State.refreshGeneration)
+        assertEquals(4, failedPage4State.nextAppendPage)
+        assertNotNull(failedPage4State.appendError)
+
+        val staleCapturedPage = failedPage4State.nextAppendPage
+        val staleCapturedGeneration = failedPage4State.refreshGeneration
+
+        // Valid retry in the SAME generation (page = 4, expectedGeneration = 1) succeeds cleanly
+        val validRetryStart = PagedRoomFeedReducer.startAppend(
+            state = failedPage4State,
+            page = staleCapturedPage,
+            expectedGeneration = staleCapturedGeneration
+        )
+        assertNotNull("Valid retry in same generation must succeed", validRetryStart)
+        assertEquals(4, validRetryStart!!.page)
+        assertEquals(1L, validRetryStart.generation)
+        assertNull(validRetryStart.state.appendError)
+        assertTrue(validRetryStart.state.isLoadingMore)
+        val retriedPage4State = PagedRoomFeedReducer.completeAppend(
+            state = validRetryStart.state,
+            generation = validRetryStart.generation,
+            token = validRetryStart.token,
+            page = validRetryStart.page,
+            result = Result.success(listOf(room("g1_p4")))
+        )
+        assertEquals(4, retriedPage4State.currentPage)
+        assertEquals(5, retriedPage4State.nextAppendPage)
+        assertNull(retriedPage4State.appendError)
+        assertEquals(listOf("g1_p1", "g1_p2", "g1_p3", "g1_p4"), retriedPage4State.rooms.map { it.roomId })
+
+        // Duplicate/replayed completion of Page 4 is ignored (idempotent)
+        assertEquals(
+            retriedPage4State,
+            PagedRoomFeedReducer.completeAppend(
+                state = retriedPage4State,
+                generation = validRetryStart.generation,
+                token = validRetryStart.token,
+                page = validRetryStart.page,
+                result = Result.success(listOf(room("dup_p4")))
+            )
+        )
+
+        // Exact Codex repro: from failedPage4State (gen 1, currentPage = 3, appendError != null),
+        // Page 1 refresh commits to generation 2 (currentPage = 1, nextAppendPage = 2)
+        val r2 = PagedRoomFeedReducer.startRefresh(failedPage4State)!!
+        val refreshedGen2 = PagedRoomFeedReducer.completeRefresh(
+            state = r2.state,
+            token = r2.token,
+            result = Result.success(listOf(room("g2_p1")))
+        )
+        assertEquals(2L, refreshedGen2.refreshGeneration)
+        assertEquals(1, refreshedGen2.currentPage)
+        assertEquals(2, refreshedGen2.nextAppendPage)
+        assertNull(refreshedGen2.appendError)
+
+        // Stale retry callback fires with captured page = 4 (both without and with expectedGeneration = 1) -> REJECTED!
+        assertNull(
+            "Stale retry with page=4 after refresh to currentPage=1 must be rejected even without expectedGeneration",
+            PagedRoomFeedReducer.startAppend(refreshedGen2, page = staleCapturedPage)
+        )
+        assertNull(
+            "Stale retry with page=4 and expectedGeneration=1 must be rejected after refresh to generation=2",
+            PagedRoomFeedReducer.startAppend(
+                state = refreshedGen2,
+                page = staleCapturedPage,
+                expectedGeneration = staleCapturedGeneration
+            )
+        )
+        assertNull(
+            "Skipped page=4 must still be rejected even if caller passes current generation=2",
+            PagedRoomFeedReducer.startAppend(
+                state = refreshedGen2,
+                page = staleCapturedPage,
+                expectedGeneration = refreshedGen2.refreshGeneration
+            )
+        )
+        assertNull(
+            "Stale retry with matching page=2 from earlier generation=1 must be rejected after refresh to generation=2",
+            PagedRoomFeedReducer.startAppend(
+                state = refreshedGen2,
+                page = refreshedGen2.nextAppendPage,
+                expectedGeneration = staleCapturedGeneration
+            )
+        )
+        assertNull(
+            "Regressing page=2 when currentPage=3 must be rejected",
+            PagedRoomFeedReducer.startAppend(
+                state = failedPage4State,
+                page = 2,
+                expectedGeneration = failedPage4State.refreshGeneration
+            )
+        )
+
+        // State remains untouched and normal sequential Page 2 append in generation 2 works cleanly
+        assertEquals(1, refreshedGen2.currentPage)
+        assertFalse(refreshedGen2.isLoadingMore)
+        assertEquals(listOf("g2_p1"), refreshedGen2.rooms.map { it.roomId })
+
+        val validGen2Page2 = PagedRoomFeedReducer.startAppend(
+            state = refreshedGen2,
+            page = refreshedGen2.nextAppendPage,
+            expectedGeneration = refreshedGen2.refreshGeneration
+        )
+        assertNotNull("Valid Page 2 append in generation 2 must succeed", validGen2Page2)
+        assertEquals(2, validGen2Page2!!.page)
+        assertEquals(2L, validGen2Page2.generation)
+        val afterGen2Page2 = PagedRoomFeedReducer.completeAppend(
+            state = validGen2Page2.state,
+            generation = validGen2Page2.generation,
+            token = validGen2Page2.token,
+            page = validGen2Page2.page,
+            result = Result.success(listOf(room("g2_p2")))
+        )
+        assertEquals(2, afterGen2Page2.currentPage)
+        assertEquals(listOf("g2_p1", "g2_p2"), afterGen2Page2.rooms.map { it.roomId })
+    }
+
+    @Test
+    fun partialRecordingFeedbackAndDanmakuDeliveryUncertainOutcomePreserveUserSafety() {
+        val completeItem = RecordedVideoItem(
+            id = "rec_1",
+            platform = Platform.BILIBILI,
+            roomId = "6",
+            streamerName = "主播",
+            title = "完整场次",
+            fileName = "full.flv",
+            uriString = "content://recordings/1",
+            sizeBytes = 10_485_760L,
+            durationSec = 120L,
+            createdAtMs = 1_760_000_000_000L
+        )
+        assertNull(formatPartialRecordingWarning(completeItem))
+        assertEquals(
+            "直播录像已保存：full.flv (10.0 MB)",
+            formatRecordingSavedToast(RecordingState.Saved(completeItem))
+        )
+
+        val partialWithWarning = completeItem.copy(
+            id = "rec_2",
+            fileName = "partial.flv",
+            isPartial = true,
+            warning = "写入磁盘失败"
+        )
+        assertEquals("写入磁盘失败", formatPartialRecordingWarning(partialWithWarning))
+        assertEquals(
+            "写入磁盘失败，已保留部分录像：partial.flv (10.0 MB)",
+            formatRecordingSavedToast(RecordingState.Saved(partialWithWarning))
+        )
+
+        val partialWithoutWarning = completeItem.copy(
+            id = "rec_3",
+            fileName = "partial_nowarn.flv",
+            isPartial = true,
+            warning = null
+        )
+        assertEquals("录制中途中断，已保留部分片段", formatPartialRecordingWarning(partialWithoutWarning))
+        assertEquals(
+            "录制过程出现异常，已保留部分录像：partial_nowarn.flv (10.0 MB)",
+            formatRecordingSavedToast(RecordingState.Saved(partialWithoutWarning))
+        )
+
+        // DeliveryUncertain preserves draft, does NOT notify success, and shows prominent notice
+        val cap = DanmakuSendCapability.Supported(maxLength = 40, cooldownMs = 2_000L)
+        val uncertainOutcome = resolveDanmakuSendOutcome(
+            currentDraft = "666666",
+            capability = cap,
+            result = DanmakuSendResult.DeliveryUncertain("弹幕已发出但连接中断，送达状态未知，请勿重复发送")
+        )
+        assertEquals("666666", uncertainOutcome.nextDraft)
+        assertFalse(uncertainOutcome.shouldNotifySentSuccess)
+        assertFalse(uncertainOutcome.shouldRequestRelogin)
+        assertTrue(uncertainOutcome.isDeliveryUncertain)
+        assertEquals("弹幕已发出但连接中断，送达状态未知，请勿重复发送", uncertainOutcome.errorNotice)
+
+        val successOutcome = resolveDanmakuSendOutcome(
+            currentDraft = "hello",
+            capability = cap,
+            result = DanmakuSendResult.Success("msg_1")
+        )
+        assertEquals("", successOutcome.nextDraft)
+        assertTrue(successOutcome.shouldNotifySentSuccess)
+        assertNull(successOutcome.errorNotice)
+        assertEquals(2, successOutcome.nextCooldownSec)
+
+        val expiredOutcome = resolveDanmakuSendOutcome(
+            currentDraft = "hello",
+            capability = cap,
+            result = DanmakuSendResult.AuthExpired()
+        )
+        assertEquals("hello", expiredOutcome.nextDraft)
+        assertFalse(expiredOutcome.shouldNotifySentSuccess)
+        assertTrue(expiredOutcome.shouldRequestRelogin)
+    }
+
+    @Test
+    fun pagedRoomFeedPageOverloadsPreserveHasMoreAcrossDedupEmptyPagesAndCapConsecutiveEmptyAutoAppends() = runBlocking {
+        fun room(id: String) = LiveRoom(Platform.TWITCH, id, title = "Stream $id", streamerName = id)
+
+        // 1. Page 1 -> dedup-empty Page 2 (hasMore=true) -> Page 3 ([unique_p3], hasMore=false)
+        val r1 = PagedRoomFeedReducer.startRefresh(PagedRoomFeedState())!!
+        var state = PagedRoomFeedReducer.completeRefreshPage(
+            state = r1.state,
+            token = r1.token,
+            result = Result.success(RoomPageResult(rooms = listOf(room("repeated")), hasMore = true))
+        )
+        assertEquals(1, state.currentPage)
+        assertTrue(state.hasMore)
+        assertEquals(0, state.consecutiveEmptyAppends)
+        assertTrue(state.canAutoLoadMore)
+        assertFalse(state.needsManualLoadMore)
+
+        val a2 = PagedRoomFeedReducer.startAppend(state, page = state.nextAppendPage, expectedGeneration = state.refreshGeneration)!!
+        state = PagedRoomFeedReducer.completeAppendPage(
+            state = a2.state,
+            generation = a2.generation,
+            token = a2.token,
+            page = a2.page,
+            result = Result.success(RoomPageResult(rooms = emptyList(), hasMore = true))
+        )
+        assertEquals(2, state.currentPage)
+        assertEquals(listOf("repeated"), state.rooms.map { it.roomId })
+        assertTrue("Dedup-empty intermediate page with hasMore=true must keep hasMore=true", state.hasMore)
+        assertEquals(1, state.consecutiveEmptyAppends)
+        assertTrue(state.canAutoLoadMore)
+        assertFalse(state.needsManualLoadMore)
+
+        val a3 = PagedRoomFeedReducer.startAppend(state, page = state.nextAppendPage, expectedGeneration = state.refreshGeneration)!!
+        state = PagedRoomFeedReducer.completeAppendPage(
+            state = a3.state,
+            generation = a3.generation,
+            token = a3.token,
+            page = a3.page,
+            result = Result.success(RoomPageResult(rooms = listOf(room("unique_p3")), hasMore = false))
+        )
+        assertEquals(3, state.currentPage)
+        assertEquals(listOf("repeated", "unique_p3"), state.rooms.map { it.roomId })
+        assertFalse(state.hasMore)
+        assertEquals(0, state.consecutiveEmptyAppends)
+        assertFalse(state.canAutoLoadMore)
+        assertFalse(state.needsManualLoadMore)
+
+        // 2. Refresh with explicit hasMore=false on non-empty Page 1 stops pagination immediately
+        val rEnd = PagedRoomFeedReducer.startRefresh(PagedRoomFeedState())!!
+        val endedOnP1 = PagedRoomFeedReducer.completeRefreshPage(
+            state = rEnd.state,
+            token = rEnd.token,
+            result = Result.success(RoomPageResult(rooms = listOf(room("only_one")), hasMore = false))
+        )
+        assertFalse(endedOnP1.hasMore)
+        assertFalse(endedOnP1.canAutoLoadMore)
+        assertNull(PagedRoomFeedReducer.startAppend(endedOnP1))
+
+        // 3. Pathological server returning consecutive dedup-empty pages with hasMore=true hits MAX_AUTO_SKIP_EMPTY_PAGES cap
+        val rCap = PagedRoomFeedReducer.startRefresh(PagedRoomFeedState())!!
+        var capState = PagedRoomFeedReducer.completeRefreshPage(
+            state = rCap.state,
+            token = rCap.token,
+            result = Result.success(RoomPageResult(rooms = listOf(room("loop_chan")), hasMore = true))
+        )
+        for (emptyIdx in 1..PagedRoomFeedReducer.MAX_AUTO_SKIP_EMPTY_PAGES) {
+            assertTrue("Before reaching cap ($emptyIdx), auto-load must remain active", capState.canAutoLoadMore)
+            val step = PagedRoomFeedReducer.startAppend(capState, page = capState.nextAppendPage, expectedGeneration = capState.refreshGeneration)!!
+            capState = PagedRoomFeedReducer.completeAppendPage(
+                state = step.state,
+                generation = step.generation,
+                token = step.token,
+                page = step.page,
+                result = Result.success(RoomPageResult(rooms = emptyList(), hasMore = true))
+            )
+            assertEquals(emptyIdx, capState.consecutiveEmptyAppends)
+            assertTrue(capState.hasMore)
+        }
+        assertFalse("Auto-pagination MUST stop once consecutiveEmptyAppends reaches cap", capState.canAutoLoadMore)
+        assertTrue("Manual load-more fallback MUST activate once auto-skip cap is reached", capState.needsManualLoadMore)
+
+        // Failed pull-to-refresh on a capped feed preserves consecutiveEmptyAppends so it never re-triggers runaway auto-skip
+        val failedRefreshStart = PagedRoomFeedReducer.startRefresh(capState)!!
+        val afterFailedRefresh = PagedRoomFeedReducer.completeRefreshPage(
+            state = failedRefreshStart.state,
+            token = failedRefreshStart.token,
+            result = Result.failure(IOException("transient error"))
+        )
+        assertEquals(PagedRoomFeedReducer.MAX_AUTO_SKIP_EMPTY_PAGES, afterFailedRefresh.consecutiveEmptyAppends)
+        assertFalse(afterFailedRefresh.canAutoLoadMore)
+        assertTrue(afterFailedRefresh.needsManualLoadMore)
+
+        // Manual append past the cap is still permitted; another empty page stays single-step manual
+        val manualEmpty = PagedRoomFeedReducer.startAppend(
+            afterFailedRefresh,
+            page = afterFailedRefresh.nextAppendPage,
+            expectedGeneration = afterFailedRefresh.refreshGeneration
+        )!!
+        val afterManualEmpty = PagedRoomFeedReducer.completeAppendPage(
+            state = manualEmpty.state,
+            generation = manualEmpty.generation,
+            token = manualEmpty.token,
+            page = manualEmpty.page,
+            result = Result.success(RoomPageResult(rooms = emptyList(), hasMore = true))
+        )
+        assertEquals(PagedRoomFeedReducer.MAX_AUTO_SKIP_EMPTY_PAGES + 1, afterManualEmpty.consecutiveEmptyAppends)
+        assertFalse(afterManualEmpty.canAutoLoadMore)
+        assertTrue(afterManualEmpty.needsManualLoadMore)
+
+        // Manual append returning a new room resets consecutiveEmptyAppends to 0 and restores auto-load!
+        val manualRecovered = PagedRoomFeedReducer.startAppend(
+            afterManualEmpty,
+            page = afterManualEmpty.nextAppendPage,
+            expectedGeneration = afterManualEmpty.refreshGeneration
+        )!!
+        val afterManualRecovered = PagedRoomFeedReducer.completeAppendPage(
+            state = manualRecovered.state,
+            generation = manualRecovered.generation,
+            token = manualRecovered.token,
+            page = manualRecovered.page,
+            result = Result.success(RoomPageResult(rooms = listOf(room("new_room_after_cap")), hasMore = true))
+        )
+        assertEquals(0, afterManualRecovered.consecutiveEmptyAppends)
+        assertTrue(afterManualRecovered.canAutoLoadMore)
+        assertFalse(afterManualRecovered.needsManualLoadMore)
+
+        // Error on append resets consecutiveEmptyAppends to 0 and pauses both auto & manual-skip buttons in favor of retry button
+        val errStep = PagedRoomFeedReducer.startAppend(afterManualRecovered)!!
+        val afterErr = PagedRoomFeedReducer.completeAppendPage(
+            state = errStep.state,
+            generation = errStep.generation,
+            token = errStep.token,
+            page = errStep.page,
+            result = Result.failure(IOException("timeout"))
+        )
+        assertEquals(0, afterErr.consecutiveEmptyAppends)
+        assertNotNull(afterErr.appendError)
+        assertFalse(afterErr.canAutoLoadMore)
+        assertFalse(afterErr.needsManualLoadMore)
+
+        // Default StreamUiBridge.loadExploreRoomPage / loadCategoryRoomPage wrap legacy methods cleanly
+        val previewBridge: StreamUiBridge = PreviewStreamUiBridge(initialExplore = listOf(room("preview_1")))
+        val previewExplore = previewBridge.loadExploreRoomPage(Platform.TWITCH, page = 1).getOrThrow()
+        assertEquals(listOf("preview_1"), previewExplore.rooms.map { it.roomId })
+        assertNull(previewExplore.hasMore)
+        val previewCategory = previewBridge.loadCategoryRoomPage(
+            LiveCategory(Platform.TWITCH, id = "valorant", parentId = "twitch_top", name = "VALORANT"),
+            page = 1
+        ).getOrThrow()
+        assertTrue(previewCategory.rooms.isEmpty())
+        assertNull(previewCategory.hasMore)
+    }
+
+    @Test
+    fun uiFeedCacheCoordinatorLoadRoomPagePreservesHasMoreAcrossTtlCacheHits() = runBlocking {
+        var nowMs = 1_000L
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val coordinator = UiFeedCacheCoordinator(
+                scope = scope,
+                ioDispatcher = Dispatchers.Unconfined,
+                clockMs = { nowMs }
+            )
+            val followedIds = HashSet<String>()
+            val annotator: (List<LiveRoom>) -> List<LiveRoom> = { rooms ->
+                rooms.map { it.copy(isFollowed = it.roomId in followedIds) }
+            }
+            val r1 = LiveRoom(Platform.TWITCH, "shroud", title = "Live", streamerName = "shroud")
+            val category = LiveCategory(Platform.TWITCH, id = "valorant", parentId = "twitch_top", name = "VALORANT")
+
+            // 1) Explore Page 1 caches RoomPageResult(rooms, hasMore=false) and preserves hasMore on TTL cache hit
+            var exploreCalls = 0
+            val e1 = coordinator.loadExploreRoomPage(Platform.TWITCH, page = 1, forceRefresh = false, annotator = annotator) {
+                exploreCalls++
+                Result.success(RoomPageResult(rooms = listOf(r1), hasMore = false))
+            }.getOrThrow()
+            assertEquals(1, exploreCalls)
+            assertEquals(false, e1.hasMore)
+            assertFalse(e1.rooms.single().isFollowed)
+
+            followedIds.add("shroud")
+            nowMs += 5_000L
+            val e1Cached = coordinator.loadExploreRoomPage(Platform.TWITCH, page = 1, forceRefresh = false, annotator = annotator) {
+                exploreCalls++
+                Result.success(RoomPageResult(rooms = listOf(r1), hasMore = true))
+            }.getOrThrow()
+            assertEquals("TTL cache hit must not invoke network fetcher", 1, exploreCalls)
+            assertEquals("TTL cache hit must preserve cached hasMore=false", false, e1Cached.hasMore)
+            assertTrue("TTL cache hit must re-run follow-state annotator", e1Cached.rooms.single().isFollowed)
+
+            // Explore Page 2 bypasses Page 1 cache and preserves hasMore=true on dedup-empty intermediate page
+            val e2 = coordinator.loadExploreRoomPage(Platform.TWITCH, page = 2, forceRefresh = false, annotator = annotator) {
+                exploreCalls++
+                Result.success(RoomPageResult(rooms = emptyList(), hasMore = true))
+            }.getOrThrow()
+            assertEquals(2, exploreCalls)
+            assertTrue(e2.rooms.isEmpty())
+            assertEquals(true, e2.hasMore)
+
+            // 2) Category Page 1 caches RoomPageResult(rooms, hasMore=true) and preserves hasMore on TTL cache hit
+            var categoryCalls = 0
+            val c1 = coordinator.loadCategoryRoomPage(category, page = 1, forceRefresh = false, annotator = annotator) {
+                categoryCalls++
+                Result.success(RoomPageResult(rooms = listOf(r1), hasMore = true))
+            }.getOrThrow()
+            assertEquals(1, categoryCalls)
+            assertEquals(true, c1.hasMore)
+
+            nowMs += 5_000L
+            val c1Cached = coordinator.loadCategoryRoomPage(category, page = 1, forceRefresh = false, annotator = annotator) {
+                categoryCalls++
+                Result.success(RoomPageResult(rooms = emptyList(), hasMore = false))
+            }.getOrThrow()
+            assertEquals(1, categoryCalls)
+            assertEquals("Category TTL cache hit must preserve hasMore=true", true, c1Cached.hasMore)
+            assertTrue(c1Cached.rooms.single().isFollowed)
+
+            // Force refresh updates cached hasMore atomically
+            val c1Forced = coordinator.loadCategoryRoomPage(category, page = 1, forceRefresh = true, annotator = annotator) {
+                categoryCalls++
+                Result.success(RoomPageResult(rooms = listOf(r1), hasMore = false))
+            }.getOrThrow()
+            assertEquals(2, categoryCalls)
+            assertEquals(false, c1Forced.hasMore)
+
+            val c1AfterForce = coordinator.loadCategoryRoomPage(category, page = 1, forceRefresh = false, annotator = annotator) {
+                categoryCalls++
+                Result.success(RoomPageResult(rooms = listOf(r1), hasMore = true))
+            }.getOrThrow()
+            assertEquals(2, categoryCalls)
+            assertEquals(false, c1AfterForce.hasMore)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun pagedRoomFeedShortListsAndEmptyFirstScreensSupportBoundedAutoAdvanceAndManualLoadMore() {
+        fun room(id: String) = LiveRoom(Platform.TWITCH, id, title = "Stream $id", streamerName = id)
+
+        // 1) Initial unfinished state (currentPage == 0): neither auto-append nor manual load-more is active
+        val idle = PagedRoomFeedState()
+        assertFalse(idle.hasCompletedInitialLoad)
+        assertFalse(idle.canTriggerManualLoadMore)
+        assertFalse(idle.shouldAutoAppendForGrid(totalGridItems = 0, lastVisibleIndex = -1))
+        assertFalse(idle.shouldAutoAppendForGrid(totalGridItems = 1, lastVisibleIndex = 0))
+        assertFalse(idle.shouldShowManualLoadMoreAction)
+
+        val initialLoading = PagedRoomFeedReducer.startRefresh(idle)!!.state
+        assertFalse(initialLoading.hasCompletedInitialLoad)
+        assertFalse(initialLoading.shouldAutoAppendForGrid(totalGridItems = 0, lastVisibleIndex = -1))
+        assertFalse(initialLoading.shouldShowManualLoadMoreAction)
+
+        val initialFailed = PagedRoomFeedReducer.completeRefreshPage(
+            state = initialLoading,
+            token = initialLoading.activeRefreshToken,
+            result = Result.failure(IOException("network down"))
+        )
+        assertFalse(initialFailed.hasCompletedInitialLoad)
+        assertFalse(initialFailed.shouldAutoAppendForGrid(totalGridItems = 0, lastVisibleIndex = -1))
+        assertFalse(initialFailed.shouldShowManualLoadMoreAction)
+
+        // 2) Short list threshold checks (1..5 items vs 6+ items)
+        val rShort1 = PagedRoomFeedReducer.startRefresh(PagedRoomFeedState())!!
+        val short1State = PagedRoomFeedReducer.completeRefreshPage(
+            state = rShort1.state,
+            token = rShort1.token,
+            result = Result.success(RoomPageResult(rooms = listOf(room("repeated")), hasMore = true))
+        )
+        assertTrue(short1State.hasCompletedInitialLoad)
+        assertTrue("1-item short list rendered at index 0 MUST auto-append Page 2", short1State.shouldAutoAppendForGrid(totalGridItems = 1, lastVisibleIndex = 0))
+        assertFalse("1-item short list before first layout pass must wait", short1State.shouldAutoAppendForGrid(totalGridItems = 1, lastVisibleIndex = -1))
+        assertFalse("1-item short list with 0 laid-out grid items must wait", short1State.shouldAutoAppendForGrid(totalGridItems = 0, lastVisibleIndex = -1))
+        assertTrue("Short list (1..5 items) MUST expose manual load-more action", short1State.shouldShowManualLoadMoreAction)
+
+        val rShort5 = PagedRoomFeedReducer.startRefresh(PagedRoomFeedState())!!
+        val short5State = PagedRoomFeedReducer.completeRefreshPage(
+            state = rShort5.state,
+            token = rShort5.token,
+            result = Result.success(RoomPageResult(rooms = (1..5).map { room("r$it") }, hasMore = true))
+        )
+        assertTrue("5-item list scrolled to last item (4) MUST auto-append", short5State.shouldAutoAppendForGrid(totalGridItems = 5, lastVisibleIndex = 4))
+        assertFalse("5-item list not yet scrolled to bottom (index 2) must wait", short5State.shouldAutoAppendForGrid(totalGridItems = 5, lastVisibleIndex = 2))
+        assertTrue("5-item short list MUST expose manual load-more action", short5State.shouldShowManualLoadMoreAction)
+
+        val rNormal6 = PagedRoomFeedReducer.startRefresh(PagedRoomFeedState())!!
+        val normal6State = PagedRoomFeedReducer.completeRefreshPage(
+            state = rNormal6.state,
+            token = rNormal6.token,
+            result = Result.success(RoomPageResult(rooms = (1..6).map { room("r$it") }, hasMore = true))
+        )
+        assertFalse("6-item list at index 1 (< 6 - 4) must not auto-append yet", normal6State.shouldAutoAppendForGrid(totalGridItems = 6, lastVisibleIndex = 1))
+        assertTrue("6-item list at index 2 (>= 6 - 4) MUST auto-append", normal6State.shouldAutoAppendForGrid(totalGridItems = 6, lastVisibleIndex = 2))
+        assertFalse("Normal 6-item list with 0 empty appends does not force manual load-more button", normal6State.shouldShowManualLoadMoreAction)
+
+        // 3) End-to-end short-list dedup-empty flow:
+        //    Page 1: [repeated], hasMore=true -> auto-append triggers Page 2
+        //    Page 2: [], hasMore=true -> shouldAutoAppendForGrid(1, 0) STILL true -> auto-append triggers Page 3
+        //    Page 3: [unique_p3], hasMore=false -> rooms == [repeated, unique_p3], hasMore == false
+        var flow = short1State
+        assertTrue(flow.shouldAutoAppendForGrid(totalGridItems = 1, lastVisibleIndex = 0))
+        val p2Start = PagedRoomFeedReducer.startAppend(flow, page = flow.nextAppendPage, expectedGeneration = flow.refreshGeneration)!!
+        assertEquals(2, p2Start.page)
+        assertFalse("While loading more, auto-append and manual action pause", p2Start.state.shouldAutoAppendForGrid(1, 0))
+        assertFalse(p2Start.state.shouldShowManualLoadMoreAction)
+        flow = PagedRoomFeedReducer.completeAppendPage(
+            state = p2Start.state,
+            generation = p2Start.generation,
+            token = p2Start.token,
+            page = p2Start.page,
+            result = Result.success(RoomPageResult(rooms = emptyList(), hasMore = true))
+        )
+        assertEquals(2, flow.currentPage)
+        assertEquals(1, flow.consecutiveEmptyAppends)
+        assertTrue(flow.hasMore)
+        assertTrue("After dedup-empty Page 2 on 1-item list, auto-append MUST still trigger Page 3", flow.shouldAutoAppendForGrid(totalGridItems = 1, lastVisibleIndex = 0))
+        assertTrue(flow.shouldShowManualLoadMoreAction)
+
+        val p3Start = PagedRoomFeedReducer.startAppend(flow, page = flow.nextAppendPage, expectedGeneration = flow.refreshGeneration)!!
+        assertEquals(3, p3Start.page)
+        flow = PagedRoomFeedReducer.completeAppendPage(
+            state = p3Start.state,
+            generation = p3Start.generation,
+            token = p3Start.token,
+            page = p3Start.page,
+            result = Result.success(RoomPageResult(rooms = listOf(room("unique_p3")), hasMore = false))
+        )
+        assertEquals(listOf("repeated", "unique_p3"), flow.rooms.map { it.roomId })
+        assertFalse(flow.hasMore)
+        assertFalse(flow.shouldAutoAppendForGrid(totalGridItems = 2, lastVisibleIndex = 1))
+        assertFalse(flow.shouldShowManualLoadMoreAction)
+
+        // 4) Empty first screen (0 rooms on Page 1, hasMore = true):
+        //    Bounded auto-advance up to MAX_AUTO_SKIP_EMPTY_PAGES, then pauses auto-append while keeping manual button!
+        val rEmptyMore = PagedRoomFeedReducer.startRefresh(PagedRoomFeedState())!!
+        var emptyFlow = PagedRoomFeedReducer.completeRefreshPage(
+            state = rEmptyMore.state,
+            token = rEmptyMore.token,
+            result = Result.success(RoomPageResult(rooms = emptyList(), hasMore = true))
+        )
+        assertTrue(emptyFlow.hasCompletedInitialLoad)
+        assertTrue(emptyFlow.rooms.isEmpty())
+        assertTrue(emptyFlow.hasMore)
+        assertEquals("Empty Page 1 with hasMore=true starts empty streak at 1", 1, emptyFlow.consecutiveEmptyAppends)
+        assertTrue("Empty first screen with hasMore=true MUST auto-advance", emptyFlow.shouldAutoAppendForGrid(totalGridItems = 0, lastVisibleIndex = -1))
+        assertTrue("Empty first screen with hasMore=true MUST expose manual load-more action", emptyFlow.shouldShowManualLoadMoreAction)
+
+        // Auto-advance empty Page 2 (streak=2) and empty Page 3 (streak=3 == MAX_AUTO_SKIP_EMPTY_PAGES)
+        var autoSteps = 0
+        while (emptyFlow.shouldAutoAppendForGrid(totalGridItems = 0, lastVisibleIndex = -1)) {
+            val step = PagedRoomFeedReducer.startAppend(emptyFlow, page = emptyFlow.nextAppendPage, expectedGeneration = emptyFlow.refreshGeneration)!!
+            emptyFlow = PagedRoomFeedReducer.completeAppendPage(
+                state = step.state,
+                generation = step.generation,
+                token = step.token,
+                page = step.page,
+                result = Result.success(RoomPageResult(rooms = emptyList(), hasMore = true))
+            )
+            autoSteps++
+            assertTrue("Auto-advance on empty first screen must stay strictly bounded", autoSteps <= PagedRoomFeedReducer.MAX_AUTO_SKIP_EMPTY_PAGES)
+        }
+        assertEquals(PagedRoomFeedReducer.MAX_AUTO_SKIP_EMPTY_PAGES - 1, autoSteps)
+        assertEquals(PagedRoomFeedReducer.MAX_AUTO_SKIP_EMPTY_PAGES, emptyFlow.consecutiveEmptyAppends)
+        assertFalse("Once auto-skip cap is hit on empty screen, auto-append stops", emptyFlow.shouldAutoAppendForGrid(totalGridItems = 0, lastVisibleIndex = -1))
+        assertTrue("Once auto-skip cap is hit on empty screen, manual load-more button MUST remain available", emptyFlow.shouldShowManualLoadMoreAction)
+        assertTrue(emptyFlow.needsManualLoadMore)
+
+        // Manual click advances to Page 4 and recovers visible rooms
+        val manualP4 = PagedRoomFeedReducer.startAppend(emptyFlow, page = emptyFlow.nextAppendPage, expectedGeneration = emptyFlow.refreshGeneration)!!
+        assertEquals(4, manualP4.page)
+        emptyFlow = PagedRoomFeedReducer.completeAppendPage(
+            state = manualP4.state,
+            generation = manualP4.generation,
+            token = manualP4.token,
+            page = manualP4.page,
+            result = Result.success(RoomPageResult(rooms = listOf(room("recovered_p4")), hasMore = false))
+        )
+        assertEquals(listOf("recovered_p4"), emptyFlow.rooms.map { it.roomId })
+        assertEquals(0, emptyFlow.consecutiveEmptyAppends)
+        assertFalse(emptyFlow.hasMore)
+        assertFalse(emptyFlow.shouldShowManualLoadMoreAction)
+
+        // 5) Truly empty first screen (0 rooms, hasMore = false): terminal empty, zero auto/manual triggers
+        val rEmptyEnd = PagedRoomFeedReducer.startRefresh(PagedRoomFeedState())!!
+        val emptyEnd = PagedRoomFeedReducer.completeRefreshPage(
+            state = rEmptyEnd.state,
+            token = rEmptyEnd.token,
+            result = Result.success(RoomPageResult(rooms = emptyList(), hasMore = false))
+        )
+        assertTrue(emptyEnd.hasCompletedInitialLoad)
+        assertEquals(0, emptyEnd.consecutiveEmptyAppends)
+        assertFalse(emptyEnd.hasMore)
+        assertFalse(emptyEnd.shouldAutoAppendForGrid(totalGridItems = 0, lastVisibleIndex = -1))
+        assertFalse(emptyEnd.shouldShowManualLoadMoreAction)
     }
 }

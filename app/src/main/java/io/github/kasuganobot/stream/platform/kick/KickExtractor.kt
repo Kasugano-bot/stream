@@ -1,6 +1,7 @@
 package io.github.kasuganobot.stream.platform.kick
 
 import io.github.kasuganobot.stream.core.log.LogSanitizer
+import io.github.kasuganobot.stream.core.media.HlsPlaylistParser
 import io.github.kasuganobot.stream.core.model.LiveCategory
 import io.github.kasuganobot.stream.core.model.LiveCategoryGroup
 import io.github.kasuganobot.stream.core.model.LiveRoom
@@ -17,22 +18,34 @@ import io.github.kasuganobot.stream.core.network.runCatchingCancellable
 import io.github.kasuganobot.stream.core.network.useCancellable
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
 import io.github.kasuganobot.stream.core.platform.LivePlatformExtractor
+import io.github.kasuganobot.stream.core.platform.RoomUnavailableException
+import io.github.kasuganobot.stream.core.platform.remainingOptionalFallbackBudgetMs
 import java.io.IOException
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.longOrNull
 import okhttp3.Call
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -75,6 +88,8 @@ class KickExtractor(
 
     override val platform: Platform = Platform.KICK
 
+    internal var optionalFallbackTimeoutMs: Long = OPTIONAL_FALLBACK_TIMEOUT_MS
+
     internal val fastHttpClient: Call.Factory = if (httpClient.javaClass === OkHttpClient::class.java) {
         httpClient.newBuilder()
             .connectTimeout(FAST_CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
@@ -104,7 +119,8 @@ class KickExtractor(
 
     private data class HttpResponsePayload(
         val code: Int,
-        val body: String
+        val body: String,
+        val finalUrl: String = ""
     )
 
     private val categoryMutex = Mutex()
@@ -164,6 +180,7 @@ class KickExtractor(
     override suspend fun getPopularRooms(page: Int): Result<List<LiveRoom>> = runCatchingCancellable {
         withContext(Dispatchers.IO) {
             val safePage = page.coerceAtLeast(1)
+            var primaryValidEmpty = false
             val primaryResult = runCatchingCancellable {
                 val urlBuilder = "${webBaseUrl.trimEnd('/')}/api/v1/livestreams"
                     .toHttpUrl()
@@ -174,34 +191,54 @@ class KickExtractor(
                     urlBuilder.addQueryParameter("after", KickJson.encodePopularCursor(safePage, POPULAR_PAGE_LIMIT))
                 }
                 val raw = executeGetString(urlBuilder.build().toString())
-                val element = KickJson.parseElement(raw)
-                val rooms = parseLivestreamRoomsFromElement(element)
-                val explicitEmptyOnLaterPage = safePage > 1 && isExplicitEmptyLivestreamsPayload(element)
-                if (rooms.isEmpty() && !explicitEmptyOnLaterPage) {
-                    throw IOException("Kick primary popular channel returned empty list on page $safePage")
+                val arr = extractValidatedLivestreamsArray(KickJson.parseElement(raw))
+                val rooms = parseLivestreamArray(arr)
+                if (rooms.isNotEmpty()) {
+                    return@runCatchingCancellable rooms
                 }
-                rooms
+                if (arr.isEmpty()) {
+                    primaryValidEmpty = true
+                    if (safePage > 1) {
+                        return@runCatchingCancellable emptyList()
+                    }
+                }
+                throw IOException("Kick primary popular channel returned empty list on page $safePage")
             }
 
             primaryResult.getOrElse {
-                val fallbackUrl = "${mainBaseUrl.trimEnd('/')}/stream/livestreams/all"
-                    .toHttpUrl()
-                    .newBuilder()
-                    .addQueryParameter("page", safePage.toString())
-                    .addQueryParameter("limit", POPULAR_PAGE_LIMIT.toString())
-                    .addQueryParameter("sort", "desc")
-                    .build()
-                    .toString()
-                val rawFallback = executeGetString(fallbackUrl)
-                parseLivestreamRoomsFromElement(KickJson.parseElement(rawFallback))
+                val fetchFallback: suspend () -> List<LiveRoom> = {
+                    val fallbackUrl = "${mainBaseUrl.trimEnd('/')}/stream/livestreams/all"
+                        .toHttpUrl()
+                        .newBuilder()
+                        .addQueryParameter("page", safePage.toString())
+                        .addQueryParameter("limit", POPULAR_PAGE_LIMIT.toString())
+                        .addQueryParameter("sort", "desc")
+                        .build()
+                        .toString()
+                    val rawFallback = executeGetString(fallbackUrl)
+                    parseLivestreamRoomsFromElement(KickJson.parseElement(rawFallback))
+                }
+                if (primaryValidEmpty) {
+                    val budgetMs = remainingOptionalFallbackBudgetMs(optionalFallbackTimeoutMs)
+                    if (budgetMs <= 0L) {
+                        emptyList()
+                    } else {
+                        withTimeoutOrNull(budgetMs) {
+                            try {
+                                fetchFallback()
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (_: Throwable) {
+                                currentCoroutineContext().ensureActive()
+                                emptyList()
+                            }
+                        } ?: emptyList()
+                    }
+                } else {
+                    fetchFallback()
+                }
             }
         }
-    }
-
-    private fun isExplicitEmptyLivestreamsPayload(element: JsonElement): Boolean {
-        val obj = element.asObj() ?: return false
-        val arr = obj.obj("data")?.arr("livestreams") ?: obj.arr("data")
-        return arr != null && arr.isEmpty()
     }
 
     // =========================================================================
@@ -252,9 +289,18 @@ class KickExtractor(
         subPage2Raw: String?
     ): List<LiveCategoryGroup> {
         val parentsElem = KickJson.parseElement(parentsRaw)
+        validateKickEnvelope(parentsElem, "Kick 分类")
+        parentsElem.asObj()?.let { rootObj ->
+            rootObj.obj("data")?.let { dataObj ->
+                validateKickEnvelope(dataObj, "Kick 分类")
+                dataObj.obj("categories")?.let { validateKickEnvelope(it, "Kick 分类") }
+            }
+            rootObj.obj("categories")?.let { validateKickEnvelope(it, "Kick 分类") }
+        }
         val parentsArr = parentsElem.asArr()
             ?: parentsElem.asObj()?.arr("data")
             ?: parentsElem.asObj()?.arr("categories")
+            ?: parentsElem.asObj()?.obj("data")?.arr("categories")
             ?: JsonArray(emptyList())
 
         val parents = ArrayList<ParentCategoryMeta>(parentsArr.size)
@@ -272,9 +318,13 @@ class KickExtractor(
         val parentBySlug = parents.associateBy { it.slug }
 
         val rawSubItems = ArrayList<JsonObject>(64)
-        collectSubcategoryObjects(subPage1Raw, rawSubItems)
+        collectSubcategoryObjects(subPage1Raw, rawSubItems, validateEnvelope = true)
         if (!subPage2Raw.isNullOrBlank()) {
-            collectSubcategoryObjects(subPage2Raw, rawSubItems)
+            try {
+                collectSubcategoryObjects(subPage2Raw, rawSubItems, validateEnvelope = true)
+            } catch (_: Exception) {
+                // Optional page 2 failure does not discard valid page 1 subcategories
+            }
         }
 
         val seenSubSlugs = HashSet<String>()
@@ -335,11 +385,26 @@ class KickExtractor(
         }
     }
 
-    private fun collectSubcategoryObjects(rawJson: String, target: MutableList<JsonObject>) {
+    private fun collectSubcategoryObjects(
+        rawJson: String,
+        target: MutableList<JsonObject>,
+        validateEnvelope: Boolean = false
+    ) {
         val elem = runCatching { KickJson.parseElement(rawJson) }.getOrNull() ?: return
+        if (validateEnvelope) {
+            validateKickEnvelope(elem, "Kick 子分类")
+            elem.asObj()?.let { rootObj ->
+                rootObj.obj("data")?.let { dataObj ->
+                    validateKickEnvelope(dataObj, "Kick 子分类")
+                    dataObj.obj("subcategories")?.let { validateKickEnvelope(it, "Kick 子分类") }
+                }
+                rootObj.obj("subcategories")?.let { validateKickEnvelope(it, "Kick 子分类") }
+            }
+        }
         val arr = elem.asArr()
             ?: elem.asObj()?.arr("data")
             ?: elem.asObj()?.obj("data")?.arr("subcategories")
+            ?: elem.asObj()?.arr("subcategories")
             ?: return
         for (entry in arr) {
             entry.asObj()?.let { target.add(it) }
@@ -374,6 +439,8 @@ class KickExtractor(
     // =========================================================================
     // 3. Search Rooms (search/enriched + /api/search fallback, page > 1 -> empty)
     // =========================================================================
+
+    override fun supportsSearchPage(page: Int): Boolean = page <= 1
 
     override suspend fun searchRooms(keyword: String, page: Int): Result<List<LiveRoom>> {
         if (page > 1) return Result.success(emptyList())
@@ -414,13 +481,25 @@ class KickExtractor(
         if (element is JsonArray) {
             return parseChannelsSearchArray(element, existingBySlug = LinkedHashMap())
         }
-        val obj = element.asObj() ?: return emptyList()
-        val container = obj.obj("data") ?: obj
+        val obj = element.asObj() ?: throw IOException("Kick 搜索响应格式无效")
+        validateKickEnvelope(obj, "Kick 搜索")
+        val dataObj = obj.obj("data")
+        if (dataObj != null) {
+            validateKickEnvelope(dataObj, "Kick 搜索")
+        }
+        val container = dataObj ?: obj
+        container.obj("livestreams")?.let { validateKickEnvelope(it, "Kick 搜索") }
+        container.obj("channels")?.let { validateKickEnvelope(it, "Kick 搜索") }
+
+        val livestreamsArr = container.arr("livestreams")
+        val channelsArr = container.arr("channels")
+        if (livestreamsArr == null && channelsArr == null) {
+            throw IOException("Kick 搜索响应缺少 channels/livestreams 字段")
+        }
 
         val roomsBySlug = LinkedHashMap<String, LiveRoom>()
 
         // 1. Parse live broadcasts in `livestreams[]` first (richest title, viewer count, category, thumbnail)
-        val livestreamsArr = container.arr("livestreams")
         if (livestreamsArr != null) {
             for (entry in livestreamsArr) {
                 val room = entry.asObj()?.let { parseLivestreamItem(it) } ?: continue
@@ -431,7 +510,6 @@ class KickExtractor(
         }
 
         // 2. Deduplicate and merge `channels[]` by lowercase slug
-        val channelsArr = container.arr("channels")
         if (channelsArr != null) {
             parseChannelsSearchArray(channelsArr, roomsBySlug)
         }
@@ -581,6 +659,8 @@ class KickExtractor(
             normalizedSlug to KickJson.parseObject(primaryResp.body)
         }
 
+        validateChannelV2Payload(parsedObj, effectiveSlug)
+
         val resolvedSlug = parsedObj.str("slug").trim().lowercase(Locale.ROOT).ifEmpty { effectiveSlug }
         val cacheEntry = CachedChannelJson(
             effectiveSlug = resolvedSlug,
@@ -614,12 +694,12 @@ class KickExtractor(
         val bio = KickJson.cleanText(userObj?.str("bio").orEmpty())
 
         val livestreamObj = root.obj("livestream")
-        val isLive = livestreamObj != null && livestreamObj.bool("is_live", default = true)
+        val isLive = resolveLivestreamIsLive(livestreamObj)
         val livestreamId = livestreamObj?.str("id").orEmpty().trim()
             .takeIf { it.isNotEmpty() && it != "0" }.orEmpty()
 
         val title = KickJson.cleanText(
-            if (isLive) {
+            if (isLive && livestreamObj != null) {
                 KickJson.firstNonBlank(
                     livestreamObj.str("session_title"),
                     livestreamObj.str("title"),
@@ -642,13 +722,13 @@ class KickExtractor(
             )
         )
 
-        val viewerCount = if (isLive) {
+        val viewerCount = if (isLive && livestreamObj != null) {
             livestreamObj.long("viewer_count", livestreamObj.long("viewers", 0L)).coerceAtLeast(0L)
         } else {
             0L
         }
 
-        val coverUrl = if (isLive) {
+        val coverUrl = if (isLive && livestreamObj != null) {
             KickJson.extractThumbnailUrl(
                 element = livestreamObj["thumbnail"],
                 channelId = channelId,
@@ -699,18 +779,26 @@ class KickExtractor(
             val channelId = channelObj.str("id").trim().takeIf { it.isNotEmpty() && it != "0" }.orEmpty()
 
             val livestreamObj = channelObj.obj("livestream")
-            val isLive = livestreamObj != null && livestreamObj.bool("is_live", default = true)
+            val isLive = resolveLivestreamIsLive(livestreamObj)
             val playbackUrl = KickJson.enforceHttpsIfRemote(channelObj.str("playback_url").trim())
 
-            if (!isLive || playbackUrl.isEmpty()) {
-                throw IllegalStateException("该 Kick 频道当前未开播")
+            if (!isLive) {
+                throw RoomUnavailableException(LiveStatus.OFFLINE, "该 Kick 频道当前未开播")
+            }
+            if (playbackUrl.isEmpty()) {
+                throw IOException("Kick 直播流地址暂不可用，请重试")
             }
 
-            val masterPlaylist = executeGetString(
+            val masterPayload = executeGetPayload(
                 url = playbackUrl,
                 acceptHeader = "application/vnd.apple.mpegurl, application/x-mpegURL, */*"
             )
-            val renditions = KickHlsParser.parseRenditions(masterPlaylist, playbackUrl)
+            if (masterPayload.code !in 200..299) {
+                throw IOException("Kick HTTP ${masterPayload.code} for ${LogSanitizer.sanitizeUrl(playbackUrl)}")
+            }
+            val masterPlaylist = masterPayload.body
+            val effectiveMasterUrl = masterPayload.finalUrl.ifBlank { playbackUrl }
+            val renditions = KickHlsParser.parseRenditions(masterPlaylist, effectiveMasterUrl)
             val variants = renditions.video
             if (variants.isEmpty()) {
                 throw IllegalStateException("未能从 Kick HLS Master 播放列表解析出可用视频流")
@@ -730,6 +818,17 @@ class KickExtractor(
             val audioQuality = renditions.audioUrl?.let { StreamQuality("audio_only", "仅音频") }
             val selectedAudio = audioQuality?.takeIf { it.id.equals(preferredQualityId, ignoreCase = true) }
             val selectedUrl = if (selectedAudio != null) requireNotNull(renditions.audioUrl) else selectedVariant.url
+
+            val selectedHasExternalAudio = if (selectedAudio != null) {
+                false
+            } else {
+                hasExternalDemuxedAudioForSelectedVariant(
+                    masterPlaylist = masterPlaylist,
+                    baseUrl = effectiveMasterUrl,
+                    selectedUrl = selectedUrl
+                )
+            }
+
             val awsIvsLine = StreamLine(
                 id = LINE_ID_AWS_IVS,
                 name = "AWS IVS 官方原画线",
@@ -751,13 +850,15 @@ class KickExtractor(
                         line = awsIvsLine,
                         url = selectedUrl,
                         format = StreamFormat.HLS,
-                        headers = streamHeaders
+                        headers = streamHeaders,
+                        hasExternalDemuxedAudio = selectedHasExternalAudio
                     )
                 ),
                 headers = streamHeaders,
                 format = StreamFormat.HLS,
                 expiresAtEpochSec = null,
-                audioOnlyQuality = audioQuality
+                audioOnlyQuality = audioQuality,
+                hasExternalDemuxedAudio = selectedHasExternalAudio
             )
         }
     }
@@ -860,16 +961,213 @@ class KickExtractor(
     // Shared Livestream List & HTTP Helpers
     // =========================================================================
 
-    private fun parseLivestreamRoomsFromElement(element: JsonElement): List<LiveRoom> {
-        val arr: JsonArray = when (element) {
-            is JsonArray -> element
-            is JsonObject -> element.obj("data")?.arr("livestreams")
-                ?: element.arr("data")
-                ?: element.arr("livestreams")
-                ?: return emptyList()
-            else -> return emptyList()
+    private fun validateKickEnvelope(element: JsonElement, context: String) {
+        val obj = element.asObj() ?: return
+
+        val errorElem = obj["error"]
+        if (errorElem != null && errorElem !is JsonNull) {
+            val isError = when (errorElem) {
+                is JsonPrimitive -> {
+                    val boolVal = errorElem.booleanOrNull
+                    if (boolVal != null) {
+                        boolVal
+                    } else {
+                        val text = errorElem.content.trim()
+                        text.isNotEmpty() &&
+                            !text.equals("false", ignoreCase = true) &&
+                            text != "0" &&
+                            !text.equals("null", ignoreCase = true)
+                    }
+                }
+                is JsonObject -> errorElem.isNotEmpty()
+                is JsonArray -> errorElem.isNotEmpty()
+            }
+            if (isError) {
+                val detail = KickJson.firstNonBlank(
+                    obj.str("message"),
+                    obj.str("msg"),
+                    (errorElem as? JsonPrimitive)?.content,
+                    (errorElem as? JsonObject)?.str("message")
+                )
+                throw IOException(
+                    if (detail.isNotEmpty()) "$context 返回错误: $detail" else "$context 返回错误"
+                )
+            }
         }
 
+        val statusElem = obj["status"]
+        if (statusElem != null && statusElem !is JsonNull) {
+            when (statusElem) {
+                is JsonPrimitive -> {
+                    val numericStatus = statusElem.longOrNull ?: statusElem.content.trim().toLongOrNull()
+                    if (numericStatus != null) {
+                        if (numericStatus != 0L && numericStatus !in 200L..299L) {
+                            val detail = KickJson.firstNonBlank(obj.str("message"), obj.str("msg"))
+                            throw IOException(
+                                if (detail.isNotEmpty()) "$context 返回异常状态 status=$numericStatus ($detail)"
+                                else "$context 返回异常状态 status=$numericStatus"
+                            )
+                        }
+                    } else {
+                        val strStatus = statusElem.content.trim().lowercase(Locale.ROOT)
+                        if (strStatus in setOf("error", "fail", "failed", "unavailable", "forbidden", "unauthorized")) {
+                            val detail = KickJson.firstNonBlank(obj.str("message"), obj.str("msg"))
+                            throw IOException(
+                                if (detail.isNotEmpty()) "$context 返回异常状态 status=$strStatus ($detail)"
+                                else "$context 返回异常状态 status=$strStatus"
+                            )
+                        }
+                    }
+                }
+                is JsonObject -> {
+                    val nestedError = statusElem["error"]
+                    if (nestedError is JsonPrimitive && nestedError.booleanOrNull == true) {
+                        val detail = KickJson.firstNonBlank(statusElem.str("message"), obj.str("message"))
+                        throw IOException(
+                            if (detail.isNotEmpty()) "$context 返回错误: $detail" else "$context 返回错误"
+                        )
+                    }
+                    for (nestedKey in listOf("code", "status", "statusCode", "status_code")) {
+                        val nestedCode = (statusElem[nestedKey] as? JsonPrimitive)?.let {
+                            it.longOrNull ?: it.content.trim().toLongOrNull()
+                        } ?: continue
+                        if (nestedCode != 0L && nestedCode !in 200L..299L) {
+                            val detail = KickJson.firstNonBlank(statusElem.str("message"), obj.str("message"))
+                            throw IOException(
+                                if (detail.isNotEmpty()) "$context 返回异常状态 status.$nestedKey=$nestedCode ($detail)"
+                                else "$context 返回异常状态 status.$nestedKey=$nestedCode"
+                            )
+                        }
+                    }
+                }
+                else -> Unit
+            }
+        }
+
+        for (codeKey in listOf("statusCode", "status_code", "code")) {
+            val codeElem = obj[codeKey] as? JsonPrimitive ?: continue
+            val numericCode = codeElem.longOrNull ?: codeElem.content.trim().toLongOrNull() ?: continue
+            if (numericCode != 0L && numericCode !in 200L..299L) {
+                val detail = KickJson.firstNonBlank(obj.str("message"), obj.str("msg"))
+                throw IOException(
+                    if (detail.isNotEmpty()) "$context 返回异常状态 $codeKey=$numericCode ($detail)"
+                    else "$context 返回异常状态 $codeKey=$numericCode"
+                )
+            }
+        }
+    }
+
+    private fun validateChannelV2Payload(parsedObj: JsonObject, slug: String) {
+        validateKickEnvelope(parsedObj, "Kick 频道详情")
+        parsedObj.obj("data")?.let { validateKickEnvelope(it, "Kick 频道详情") }
+        val hasChannelIdentity =
+            parsedObj.str("id").trim().let { it.isNotEmpty() && it != "0" } ||
+            parsedObj.str("slug").trim().isNotEmpty() ||
+            parsedObj.obj("user") != null
+        if (!hasChannelIdentity) {
+            val detail = KickJson.firstNonBlank(parsedObj.str("message"), parsedObj.str("msg"))
+            throw IOException(
+                if (detail.isNotEmpty()) "Kick 频道详情响应无效 ($slug): $detail"
+                else "Kick 频道详情响应缺少有效频道字段 ($slug)"
+            )
+        }
+        if ("livestream" !in parsedObj) {
+            throw IOException("Kick 频道响应缺少直播状态字段 ($slug)")
+        }
+        when (val livestreamElem = parsedObj["livestream"]) {
+            is JsonNull -> Unit // Explicitly offline per Kick API v2
+            is JsonObject -> validateLivestreamObject(livestreamElem, slug)
+            else -> throw IOException("Kick 频道响应缺少直播状态字段 ($slug)")
+        }
+    }
+
+    private fun isValidLivestreamBoolean(elem: JsonElement?): Boolean =
+        elem is JsonPrimitive &&
+            elem !is JsonNull &&
+            !elem.isString &&
+            elem.booleanOrNull != null
+
+    private fun isValidPositiveLivestreamId(elem: JsonElement?): Boolean {
+        if (elem !is JsonPrimitive || elem is JsonNull) return false
+        if (!elem.isString && elem.booleanOrNull != null) return false
+        val raw = if (elem.isString) elem.content.trim() else elem.content
+        if (!POSITIVE_LIVESTREAM_ID_REGEX.matches(raw)) return false
+        val numeric = raw.toLongOrNull() ?: return false
+        return numeric > 0L
+    }
+
+    private fun isValidNonNegativeIntPrimitive(elem: JsonElement?): Boolean {
+        if (elem !is JsonPrimitive || elem is JsonNull) return false
+        if (elem.isString || elem.booleanOrNull != null) return false
+        return (elem.longOrNull ?: return false) >= 0L
+    }
+
+    private fun isValidNullableStringPrimitive(elem: JsonElement?): Boolean {
+        if (elem == null || elem is JsonNull) return true
+        return elem is JsonPrimitive && elem.isString
+    }
+
+    private fun resolveLivestreamIsLive(livestreamObj: JsonObject?): Boolean {
+        if (livestreamObj == null) return false
+        val isLiveElem = livestreamObj["is_live"]
+        if (isValidLivestreamBoolean(isLiveElem)) {
+            return (isLiveElem as JsonPrimitive).booleanOrNull == true
+        }
+        return isValidPositiveLivestreamId(livestreamObj["id"])
+    }
+
+    private fun validateLivestreamObject(livestreamObj: JsonObject, slug: String) {
+        var hasValidIsLive = false
+        var hasValidId = false
+
+        if ("is_live" in livestreamObj) {
+            if (!isValidLivestreamBoolean(livestreamObj["is_live"])) {
+                throw IOException("Kick livestream 字段结构无效 ($slug)")
+            }
+            hasValidIsLive = true
+        }
+        if ("id" in livestreamObj) {
+            if (!isValidPositiveLivestreamId(livestreamObj["id"])) {
+                throw IOException("Kick livestream.id 格式无效 ($slug)")
+            }
+            hasValidId = true
+        }
+        for (viewerKey in listOf("viewer_count", "viewers")) {
+            if (viewerKey in livestreamObj && !isValidNonNegativeIntPrimitive(livestreamObj[viewerKey])) {
+                throw IOException("Kick livestream 字段结构无效 ($slug)")
+            }
+        }
+        for (textKey in listOf("session_title", "title", "playback_url")) {
+            if (textKey in livestreamObj && !isValidNullableStringPrimitive(livestreamObj[textKey])) {
+                throw IOException("Kick livestream 字段结构无效 ($slug)")
+            }
+        }
+        if (!hasValidIsLive && !hasValidId) {
+            throw IOException("Kick livestream 字段结构无效 ($slug)")
+        }
+    }
+
+    private fun extractValidatedLivestreamsArray(element: JsonElement): JsonArray {
+        validateKickEnvelope(element, "Kick 直播列表")
+        return when (element) {
+            is JsonArray -> element
+            is JsonObject -> {
+                val dataObj = element.obj("data")
+                if (dataObj != null) {
+                    validateKickEnvelope(dataObj, "Kick 直播列表")
+                    dataObj.obj("livestreams")?.let { validateKickEnvelope(it, "Kick 直播列表") }
+                }
+                element.obj("livestreams")?.let { validateKickEnvelope(it, "Kick 直播列表") }
+                dataObj?.arr("livestreams")
+                    ?: element.arr("data")
+                    ?: element.arr("livestreams")
+                    ?: throw IOException("Kick 直播列表响应缺少 livestreams/data 数组")
+            }
+            else -> throw IOException("Kick 直播列表响应格式无效")
+        }
+    }
+
+    private fun parseLivestreamArray(arr: JsonArray): List<LiveRoom> {
         val seenSlugs = HashSet<String>()
         val rooms = ArrayList<LiveRoom>(arr.size)
         for (entry in arr) {
@@ -880,6 +1178,9 @@ class KickExtractor(
         }
         return rooms
     }
+
+    private fun parseLivestreamRoomsFromElement(element: JsonElement): List<LiveRoom> =
+        parseLivestreamArray(extractValidatedLivestreamsArray(element))
 
     private fun parseLivestreamItem(item: JsonObject): LiveRoom? {
         val channelObj = item.obj("channel")
@@ -980,7 +1281,8 @@ class KickExtractor(
         fastHttpClient.newCall(reqBuilder.build()).useCancellable { resp ->
             return HttpResponsePayload(
                 code = resp.code,
-                body = resp.body.readUtf8Limited(MAX_API_RESPONSE_BYTES, "Kick API")
+                body = resp.body.readUtf8Limited(MAX_API_RESPONSE_BYTES, "Kick API"),
+                finalUrl = resp.request.url.toString()
             )
         }
     }
@@ -1007,7 +1309,9 @@ class KickExtractor(
         internal const val FAST_CONNECT_TIMEOUT_MS = 5_000L
         internal const val FAST_READ_TIMEOUT_MS = 8_000L
         internal const val FAST_WRITE_TIMEOUT_MS = 8_000L
+        internal const val OPTIONAL_FALLBACK_TIMEOUT_MS = 1_500L
 
+        private val POSITIVE_LIVESTREAM_ID_REGEX = Regex("^[1-9][0-9]{0,18}$")
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val pusherCredentialsMutex = Mutex()
 
@@ -1016,6 +1320,63 @@ class KickExtractor(
 
         internal fun invalidateCachedPusherCredentials() {
             cachedPusherCredentials = null
+        }
+
+        internal fun hasExternalDemuxedAudioForSelectedVariant(
+            masterPlaylist: String,
+            baseUrl: String,
+            selectedUrl: String
+        ): Boolean {
+            val parsed = HlsPlaylistParser.parse(masterPlaylist, baseUrl)
+                as? HlsPlaylistParser.HlsParsedPlaylist.Master
+                ?: return false
+            val matchedVariant = parsed.variants.firstOrNull { variant ->
+                !variant.isAudioOnly && variant.url == selectedUrl
+            } ?: parsed.variants.firstOrNull { variant ->
+                !variant.isAudioOnly && (
+                    urlsMatchRfc3986(variant.url, selectedUrl) ||
+                        urlsMatchRfc3986(KickJson.enforceHttpsIfRemote(variant.url), selectedUrl)
+                    )
+            } ?: return false
+            return parsed.hasRfcExternalDemuxedAudioFor(matchedVariant)
+        }
+
+        private fun urlsMatchRfc3986(a: String, b: String): Boolean {
+            if (a == b) return true
+            val urlA = a.toHttpUrlOrNull()
+            val urlB = b.toHttpUrlOrNull()
+            if (urlA != null && urlB != null) {
+                val schemeMatches = urlA.scheme == urlB.scheme ||
+                    ((urlA.scheme == "http" || urlA.scheme == "https") &&
+                        (urlB.scheme == "http" || urlB.scheme == "https"))
+                if (!schemeMatches) return false
+                val portMatches = urlA.port == urlB.port ||
+                    (urlA.scheme != urlB.scheme &&
+                        urlA.port == HttpUrl.defaultPort(urlA.scheme) &&
+                        urlB.port == HttpUrl.defaultPort(urlB.scheme))
+                return portMatches &&
+                    urlA.host == urlB.host &&
+                    urlA.encodedPath == urlB.encodedPath &&
+                    urlA.encodedQuery == urlB.encodedQuery &&
+                    urlA.encodedFragment == urlB.encodedFragment
+            }
+            val schemeEndA = a.indexOf("://")
+            val schemeEndB = b.indexOf("://")
+            if (schemeEndA <= 0 || schemeEndB <= 0) return false
+            val schemeA = a.substring(0, schemeEndA).lowercase(Locale.ROOT)
+            val schemeB = b.substring(0, schemeEndB).lowercase(Locale.ROOT)
+            val schemeMatches = schemeA == schemeB ||
+                ((schemeA == "http" || schemeA == "https") &&
+                    (schemeB == "http" || schemeB == "https"))
+            if (!schemeMatches) return false
+            val afterA = a.substring(schemeEndA + 3)
+            val afterB = b.substring(schemeEndB + 3)
+            val authEndA = afterA.indexOfAny(charArrayOf('/', '?', '#')).let { if (it < 0) afterA.length else it }
+            val authEndB = afterB.indexOfAny(charArrayOf('/', '?', '#')).let { if (it < 0) afterB.length else it }
+            if (!afterA.substring(0, authEndA).equals(afterB.substring(0, authEndB), ignoreCase = true)) {
+                return false
+            }
+            return afterA.substring(authEndA) == afterB.substring(authEndB)
         }
 
         internal fun buildStandardStreamHeaders(): Map<String, String> = mapOf(

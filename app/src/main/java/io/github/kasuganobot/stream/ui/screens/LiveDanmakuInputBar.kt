@@ -21,6 +21,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -57,10 +58,84 @@ import io.github.kasuganobot.stream.core.model.PlatformAuthHealth
 import io.github.kasuganobot.stream.core.model.PlatformAuthStatus
 import io.github.kasuganobot.stream.ui.StreamUiBridge
 import io.github.kasuganobot.stream.ui.snapshotMapped
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+
+internal data class DanmakuSendUiOutcome(
+    val nextDraft: String,
+    val errorNotice: String?,
+    val nextCooldownSec: Int,
+    val shouldNotifySentSuccess: Boolean,
+    val shouldRequestRelogin: Boolean,
+    val isDeliveryUncertain: Boolean = false
+)
+
+internal fun resolveDanmakuSendOutcome(
+    currentDraft: String,
+    capability: DanmakuSendCapability.Supported,
+    result: DanmakuSendResult
+): DanmakuSendUiOutcome = when (result) {
+    is DanmakuSendResult.Success -> DanmakuSendUiOutcome(
+        nextDraft = "",
+        errorNotice = null,
+        nextCooldownSec = ((capability.cooldownMs + 999L) / 1_000L).toInt().coerceAtLeast(1),
+        shouldNotifySentSuccess = true,
+        shouldRequestRelogin = false
+    )
+    is DanmakuSendResult.AuthRequired -> DanmakuSendUiOutcome(
+        nextDraft = currentDraft,
+        errorNotice = result.message.trim().ifEmpty { "请先登录该平台账号后再发送弹幕" },
+        nextCooldownSec = 0,
+        shouldNotifySentSuccess = false,
+        shouldRequestRelogin = true
+    )
+    is DanmakuSendResult.AuthExpired -> DanmakuSendUiOutcome(
+        nextDraft = currentDraft,
+        errorNotice = result.message.trim().ifEmpty { "登录凭证已过期，请重新登录后再发送弹幕" },
+        nextCooldownSec = 0,
+        shouldNotifySentSuccess = false,
+        shouldRequestRelogin = true
+    )
+    is DanmakuSendResult.RateLimited -> DanmakuSendUiOutcome(
+        nextDraft = currentDraft,
+        errorNotice = result.message.trim().ifEmpty { "发言过于频繁，请稍后再试" },
+        nextCooldownSec = ((result.retryAfterMs + 999L) / 1_000L).toInt().coerceAtLeast(2),
+        shouldNotifySentSuccess = false,
+        shouldRequestRelogin = false
+    )
+    is DanmakuSendResult.Rejected -> DanmakuSendUiOutcome(
+        nextDraft = currentDraft,
+        errorNotice = result.message.trim().ifEmpty { "弹幕发送被拒绝" },
+        nextCooldownSec = 0,
+        shouldNotifySentSuccess = false,
+        shouldRequestRelogin = false
+    )
+    is DanmakuSendResult.Unsupported -> DanmakuSendUiOutcome(
+        nextDraft = currentDraft,
+        errorNotice = result.message.trim().ifEmpty { "当前平台暂不支持发送弹幕" },
+        nextCooldownSec = 0,
+        shouldNotifySentSuccess = false,
+        shouldRequestRelogin = false
+    )
+    is DanmakuSendResult.NetworkError -> DanmakuSendUiOutcome(
+        nextDraft = currentDraft,
+        errorNotice = result.message.trim().ifEmpty { "网络异常，弹幕发送失败" },
+        nextCooldownSec = 0,
+        shouldNotifySentSuccess = false,
+        shouldRequestRelogin = false
+    )
+    is DanmakuSendResult.DeliveryUncertain -> DanmakuSendUiOutcome(
+        nextDraft = currentDraft,
+        errorNotice = result.message.trim().ifEmpty { "弹幕已发出但连接中断，送达状态未知，请勿重复发送" },
+        nextCooldownSec = 0,
+        shouldNotifySentSuccess = false,
+        shouldRequestRelogin = false,
+        isDeliveryUncertain = true
+    )
+}
 
 /**
  * Isolated leaf composable owning all danmaku draft text, cooldown timer, sending state,
@@ -225,6 +300,7 @@ private fun AuthenticatedDanmakuComposer(
     var isSending by remember(room.platform.id, room.roomId) { mutableStateOf(false) }
     var cooldownSec by remember(room.platform.id, room.roomId) { mutableIntStateOf(0) }
     var errorNotice by remember(room.platform.id, room.roomId) { mutableStateOf<String?>(null) }
+    var isUncertainNotice by remember(room.platform.id, room.roomId) { mutableStateOf(false) }
 
     LaunchedEffect(cooldownSec) {
         if (cooldownSec > 0) {
@@ -246,41 +322,37 @@ private fun AuthenticatedDanmakuComposer(
         if (text.isEmpty() || isSending || cooldownSec > 0) return
         if (text.length > capability.maxLength) {
             errorNotice = "弹幕最多 ${capability.maxLength} 个字符"
+            isUncertainNotice = false
             return
         }
         errorNotice = null
+        isUncertainNotice = false
         isSending = true
         scope.launch {
             try {
-                when (val result = bridge.sendLiveDanmaku(text)) {
-                    is DanmakuSendResult.Success -> {
-                        draft = ""
-                        errorNotice = null
-                        cooldownSec = ((capability.cooldownMs + 999L) / 1_000L).toInt().coerceAtLeast(1)
-                        onSentSuccess()
-                    }
-                    is DanmakuSendResult.AuthRequired -> {
-                        errorNotice = result.message
-                        onRequestRelogin()
-                    }
-                    is DanmakuSendResult.AuthExpired -> {
-                        errorNotice = result.message
-                        onRequestRelogin()
-                    }
-                    is DanmakuSendResult.RateLimited -> {
-                        errorNotice = result.message
-                        cooldownSec = ((result.retryAfterMs + 999L) / 1_000L).toInt().coerceAtLeast(2)
-                    }
-                    is DanmakuSendResult.Rejected -> {
-                        errorNotice = result.message
-                    }
-                    is DanmakuSendResult.Unsupported -> {
-                        errorNotice = result.message
-                    }
-                    is DanmakuSendResult.NetworkError -> {
-                        errorNotice = result.message
-                    }
+                val result = bridge.sendLiveDanmaku(text)
+                val outcome = resolveDanmakuSendOutcome(
+                    currentDraft = draft,
+                    capability = capability,
+                    result = result
+                )
+                draft = outcome.nextDraft
+                errorNotice = outcome.errorNotice
+                isUncertainNotice = outcome.isDeliveryUncertain
+                if (outcome.nextCooldownSec > 0) {
+                    cooldownSec = outcome.nextCooldownSec
                 }
+                if (outcome.shouldNotifySentSuccess) {
+                    onSentSuccess()
+                }
+                if (outcome.shouldRequestRelogin) {
+                    onRequestRelogin()
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                errorNotice = t.message?.trim().orEmpty().ifEmpty { "发送弹幕失败，请稍后重试" }
+                isUncertainNotice = false
             } finally {
                 isSending = false
             }
@@ -294,14 +366,46 @@ private fun AuthenticatedDanmakuComposer(
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         if (!errorNotice.isNullOrBlank()) {
-            Text(
-                text = errorNotice!!,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.error,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(horizontal = 6.dp)
-            )
+            if (isUncertainNotice) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.ErrorOutline,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = errorNotice!!,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            } else {
+                Text(
+                    text = errorNotice!!,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 6.dp)
+                )
+            }
         }
 
         val canSubmit = draft.trim().isNotEmpty() && !isSending && cooldownSec == 0
@@ -348,7 +452,10 @@ private fun AuthenticatedDanmakuComposer(
                                 } else {
                                     cleaned
                                 }
-                                if (errorNotice != null) errorNotice = null
+                                if (errorNotice != null) {
+                                    errorNotice = null
+                                    isUncertainNotice = false
+                                }
                             },
                             singleLine = true,
                             enabled = !isSending,

@@ -48,21 +48,23 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -77,6 +79,8 @@ import io.github.kasuganobot.stream.core.model.LiveCategory
 import io.github.kasuganobot.stream.core.model.LiveCategoryGroup
 import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.Platform
+import io.github.kasuganobot.stream.core.model.buildRoomIdentityIndex
+import io.github.kasuganobot.stream.core.model.findMatchingRoom
 import io.github.kasuganobot.stream.ui.StreamUiBridge
 import io.github.kasuganobot.stream.ui.components.ExpressiveMorphChip
 import io.github.kasuganobot.stream.ui.components.LiveRoomCard
@@ -87,6 +91,8 @@ import io.github.kasuganobot.stream.ui.components.RoomQuickActionsSheet
 import io.github.kasuganobot.stream.ui.theme.ExpressiveMotionSpecs
 import io.github.kasuganobot.stream.ui.theme.adaptiveBrandColor
 import java.util.Locale
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 @Composable
@@ -509,81 +515,149 @@ fun CategoryRoomsScreen(
     onEnterRoom: (LiveRoom) -> Unit
 ) {
     val followedRooms by bridge.followedRooms.collectAsState()
-    val followedMap = remember(followedRooms) {
-        followedRooms.associateBy { it.uniqueKey.lowercase(Locale.ROOT) }
+    val followedIndex = remember(followedRooms) {
+        followedRooms.buildRoomIdentityIndex()
     }
 
-    var rooms by remember(category.uniqueKey) { mutableStateOf<List<LiveRoom>>(emptyList()) }
-    var currentPage by remember(category.uniqueKey) { mutableIntStateOf(0) }
-    var hasMore by remember(category.uniqueKey) { mutableStateOf(true) }
-    var isInitialLoading by remember(category.uniqueKey) { mutableStateOf(false) }
-    var isRefreshing by remember(category.uniqueKey) { mutableStateOf(false) }
-    var isLoadingMore by remember(category.uniqueKey) { mutableStateOf(false) }
-    var errorMsg by remember(category.uniqueKey) { mutableStateOf<String?>(null) }
+    var feedState by remember(category.uniqueKey) { mutableStateOf(PagedRoomFeedState()) }
+    var refreshJob by remember(category.uniqueKey) { mutableStateOf<Job?>(null) }
+    var appendJob by remember(category.uniqueKey) { mutableStateOf<Job?>(null) }
+    val activeCategoryKey by rememberUpdatedState(category.uniqueKey)
 
     var quickActionRoom by remember { mutableStateOf<LiveRoom?>(null) }
     val gridState = rememberLazyGridState()
     val pullRefreshState = rememberPullToRefreshState()
     val scope = rememberCoroutineScope()
 
-    fun loadCategoryPage(
-        page: Int,
-        pullRefresh: Boolean = false,
-        forceRefresh: Boolean = pullRefresh
-    ) {
-        if (page == 1 && (isInitialLoading || isRefreshing)) return
-        if (page > 1 && (isLoadingMore || !hasMore)) return
+    DisposableEffect(category.uniqueKey) {
+        onDispose {
+            refreshJob?.cancel()
+            appendJob?.cancel()
+        }
+    }
 
-        if (pullRefresh) isRefreshing = true
-        else if (page == 1) isInitialLoading = true
-        else isLoadingMore = true
-        errorMsg = null
+    fun loadRefresh(forceRefresh: Boolean) {
+        val started = PagedRoomFeedReducer.startRefresh(feedState) ?: return
+        appendJob?.cancel()
+        appendJob = null
+        refreshJob?.cancel()
+        feedState = started.state
 
-        scope.launch {
-            bridge.loadCategoryRooms(
-                category = category,
-                page = page,
-                forceRefresh = forceRefresh
-            ).fold(
-                onSuccess = { fetched ->
-                    rooms = if (page == 1) {
-                        fetched.distinctBy { it.uniqueKey.lowercase(Locale.ROOT) }
-                    } else {
-                        val seen = rooms.mapTo(HashSet()) { it.uniqueKey.lowercase(Locale.ROOT) }
-                        rooms + fetched.filter { seen.add(it.uniqueKey.lowercase(Locale.ROOT)) }
-                    }
-                    currentPage = page
-                    hasMore = fetched.isNotEmpty()
-                    isInitialLoading = false
-                    isRefreshing = false
-                    isLoadingMore = false
-                },
-                onFailure = { err ->
-                    errorMsg = err.message ?: "加载分区房间失败"
-                    isInitialLoading = false
-                    isRefreshing = false
-                    isLoadingMore = false
+        val requestCategory = category
+        val requestKey = requestCategory.uniqueKey
+        var launchedJob: Job? = null
+        launchedJob = scope.launch {
+            try {
+                val result = try {
+                    bridge.loadCategoryRoomPage(
+                        category = requestCategory,
+                        page = 1,
+                        forceRefresh = forceRefresh
+                    )
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    Result.failure(t)
                 }
-            )
+                if (activeCategoryKey != requestKey) return@launch
+                feedState = PagedRoomFeedReducer.completeRefreshPage(
+                    state = feedState,
+                    token = started.token,
+                    result = result,
+                    defaultErrorMessage = "加载分区房间失败"
+                )
+            } finally {
+                if (refreshJob === launchedJob) {
+                    refreshJob = null
+                }
+            }
+        }
+        if (launchedJob.isActive) {
+            refreshJob = launchedJob
+        }
+    }
+
+    fun loadAppend(
+        page: Int,
+        expectedGeneration: Long
+    ) {
+        val requestCategory = category
+        val requestKey = requestCategory.uniqueKey
+        if (activeCategoryKey != requestKey) return
+        val started = PagedRoomFeedReducer.startAppend(
+            state = feedState,
+            page = page,
+            expectedGeneration = expectedGeneration
+        ) ?: return
+        appendJob?.cancel()
+        feedState = started.state
+
+        var launchedJob: Job? = null
+        launchedJob = scope.launch {
+            try {
+                val result = try {
+                    bridge.loadCategoryRoomPage(
+                        category = requestCategory,
+                        page = started.page,
+                        forceRefresh = false
+                    )
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    Result.failure(t)
+                }
+                if (activeCategoryKey != requestKey) return@launch
+                feedState = PagedRoomFeedReducer.completeAppendPage(
+                    state = feedState,
+                    generation = started.generation,
+                    token = started.token,
+                    page = started.page,
+                    result = result,
+                    defaultErrorMessage = "加载更多失败"
+                )
+            } finally {
+                if (appendJob === launchedJob) {
+                    appendJob = null
+                }
+            }
+        }
+        if (launchedJob.isActive) {
+            appendJob = launchedJob
         }
     }
 
     LaunchedEffect(category.uniqueKey) {
-        loadCategoryPage(page = 1)
+        loadRefresh(forceRefresh = false)
     }
 
-    val shouldLoadMore by remember(gridState) {
+    val shouldLoadMore by remember(gridState, category.uniqueKey) {
         derivedStateOf {
             val info = gridState.layoutInfo
             val total = info.totalItemsCount
-            val last = info.visibleItemsInfo.lastOrNull()?.index ?: 0
-            total >= 6 && last >= total - 4
+            val last = info.visibleItemsInfo.lastOrNull()?.index ?: -1
+            feedState.shouldAutoAppendForGrid(total, last)
         }
     }
 
-    LaunchedEffect(shouldLoadMore, currentPage, hasMore, isLoadingMore) {
-        if (shouldLoadMore && currentPage >= 1 && hasMore && !isLoadingMore && errorMsg == null) {
-            loadCategoryPage(page = currentPage + 1)
+    val autoAppendPage = feedState.nextAppendPage
+    val autoAppendGeneration = feedState.refreshGeneration
+    LaunchedEffect(
+        category.uniqueKey,
+        shouldLoadMore,
+        feedState.isInitialLoading,
+        feedState.isRefreshing,
+        feedState.isLoadingMore,
+        feedState.hasMore,
+        feedState.currentPage,
+        autoAppendGeneration,
+        feedState.appendError,
+        feedState.consecutiveEmptyAppends
+    ) {
+        if (shouldLoadMore && feedState.canAutoLoadMore) {
+            loadAppend(
+                page = autoAppendPage,
+                expectedGeneration = autoAppendGeneration
+            )
         }
     }
 
@@ -643,13 +717,13 @@ fun CategoryRoomsScreen(
         }
 
         PullToRefreshBox(
-            isRefreshing = isRefreshing,
-            onRefresh = { loadCategoryPage(page = 1, pullRefresh = true) },
+            isRefreshing = feedState.isRefreshing,
+            onRefresh = { loadRefresh(forceRefresh = true) },
             state = pullRefreshState,
             indicator = {
                 PullToRefreshDefaults.LoadingIndicator(
                     state = pullRefreshState,
-                    isRefreshing = isRefreshing,
+                    isRefreshing = feedState.isRefreshing,
                     modifier = Modifier.align(Alignment.TopCenter)
                 )
             },
@@ -658,13 +732,113 @@ fun CategoryRoomsScreen(
                 .weight(1f)
         ) {
             when {
-                isInitialLoading && rooms.isEmpty() -> {
+                feedState.isInitialLoading && feedState.rooms.isEmpty() -> {
                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         LoadingIndicator()
                     }
                 }
 
-                rooms.isEmpty() -> {
+                feedState.rooms.isEmpty() && feedState.hasCompletedInitialLoad && feedState.hasMore -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(32.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            if (feedState.refreshError != null) {
+                                FeedRefreshErrorBanner(
+                                    message = feedState.refreshError!!,
+                                    onRetry = { loadRefresh(forceRefresh = true) }
+                                )
+                            }
+                            when {
+                                feedState.isLoadingMore -> {
+                                    LoadingIndicator()
+                                    Text(
+                                        text = "正在加载更多直播间...",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+
+                                feedState.appendError != null -> {
+                                    Text(
+                                        text = feedState.appendError!!,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    val retryPage = feedState.nextAppendPage
+                                    val retryGeneration = feedState.refreshGeneration
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                loadAppend(
+                                                    page = retryPage,
+                                                    expectedGeneration = retryGeneration
+                                                )
+                                            }
+                                        ) {
+                                            Text("加载更多失败 · 点击重试")
+                                        }
+                                        FilledTonalButton(
+                                            onClick = { loadRefresh(forceRefresh = true) }
+                                        ) {
+                                            Text("重新加载")
+                                        }
+                                    }
+                                }
+
+                                feedState.shouldShowManualLoadMoreAction -> {
+                                    Text(
+                                        text = "当前页暂无可展示的直播间",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Text(
+                                        text = "可继续加载下一页或下拉刷新重试",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    val nextPage = feedState.nextAppendPage
+                                    val nextGeneration = feedState.refreshGeneration
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                loadAppend(
+                                                    page = nextPage,
+                                                    expectedGeneration = nextGeneration
+                                                )
+                                            }
+                                        ) {
+                                            Text("加载更多")
+                                        }
+                                        FilledTonalButton(
+                                            onClick = { loadRefresh(forceRefresh = true) }
+                                        ) {
+                                            Text("重新加载")
+                                        }
+                                    }
+                                }
+
+                                else -> {
+                                    LoadingIndicator()
+                                }
+                            }
+                        }
+                    }
+                }
+
+                feedState.rooms.isEmpty() -> {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
@@ -676,12 +850,12 @@ fun CategoryRoomsScreen(
                             verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
                             Text(
-                                text = errorMsg ?: "该分区暂无正在直播的房间",
+                                text = feedState.refreshError ?: "该分区暂无正在直播的房间",
                                 style = MaterialTheme.typography.titleMedium,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             FilledTonalButton(
-                                onClick = { loadCategoryPage(page = 1, forceRefresh = true) }
+                                onClick = { loadRefresh(forceRefresh = true) }
                             ) {
                                 Text("重试")
                             }
@@ -700,11 +874,20 @@ fun CategoryRoomsScreen(
                             verticalArrangement = Arrangement.spacedBy(12.dp),
                             modifier = Modifier.fillMaxSize()
                         ) {
+                            if (feedState.refreshError != null) {
+                                item(key = "category_refresh_error", span = { GridItemSpan(maxLineSpan) }) {
+                                    FeedRefreshErrorBanner(
+                                        message = feedState.refreshError!!,
+                                        onRetry = { loadRefresh(forceRefresh = true) }
+                                    )
+                                }
+                            }
+
                             items(
-                                items = rooms,
+                                items = feedState.rooms,
                                 key = { it.uniqueKey.lowercase(Locale.ROOT) }
                             ) { room ->
-                                val saved = followedMap[room.uniqueKey.lowercase(Locale.ROOT)]
+                                val saved = followedIndex.findMatchingRoom(room)
                                 val display = room.copy(
                                     isFollowed = saved != null,
                                     isPinned = saved?.isPinned == true
@@ -717,8 +900,8 @@ fun CategoryRoomsScreen(
                                 )
                             }
 
-                            if (isLoadingMore) {
-                                item(span = { GridItemSpan(maxLineSpan) }) {
+                            if (feedState.isLoadingMore) {
+                                item(key = "category_loading_more", span = { GridItemSpan(maxLineSpan) }) {
                                     Box(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -726,6 +909,50 @@ fun CategoryRoomsScreen(
                                         contentAlignment = Alignment.Center
                                     ) {
                                         LoadingIndicator(modifier = Modifier.size(28.dp))
+                                    }
+                                }
+                            } else if (feedState.appendError != null) {
+                                item(key = "category_append_error", span = { GridItemSpan(maxLineSpan) }) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 12.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        val retryPage = feedState.nextAppendPage
+                                        val retryGeneration = feedState.refreshGeneration
+                                        OutlinedButton(
+                                            onClick = {
+                                                loadAppend(
+                                                    page = retryPage,
+                                                    expectedGeneration = retryGeneration
+                                                )
+                                            }
+                                        ) {
+                                            Text("加载更多失败 · 点击重试")
+                                        }
+                                    }
+                                }
+                            } else if (feedState.shouldShowManualLoadMoreAction) {
+                                item(key = "category_manual_load_more", span = { GridItemSpan(maxLineSpan) }) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 12.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        val nextPage = feedState.nextAppendPage
+                                        val nextGeneration = feedState.refreshGeneration
+                                        OutlinedButton(
+                                            onClick = {
+                                                loadAppend(
+                                                    page = nextPage,
+                                                    expectedGeneration = nextGeneration
+                                                )
+                                            }
+                                        ) {
+                                            Text("加载更多")
+                                        }
                                     }
                                 }
                             }
@@ -737,15 +964,16 @@ fun CategoryRoomsScreen(
     }
 
     quickActionRoom?.let { target ->
-        val saved = followedMap[target.uniqueKey.lowercase(Locale.ROOT)]
+        val saved = followedIndex.findMatchingRoom(target)
+        val isFollowed = saved != null
         RoomQuickActionsSheet(
             room = target,
-            isFollowed = saved != null,
+            isFollowed = isFollowed,
             isPinned = saved?.isPinned == true,
             onDismiss = { quickActionRoom = null },
             onEnterRoom = { onEnterRoom(target) },
-            onToggleFollow = { bridge.toggleFollow(target) },
-            onTogglePin = { bridge.togglePinRoom(target.platform, target.roomId) }
+            onToggleFollow = { bridge.setFollow(target, !isFollowed) },
+            onTogglePin = { bridge.togglePinRoom(target.platform, saved?.roomId ?: target.roomId) }
         )
     }
 }

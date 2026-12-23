@@ -6,6 +6,7 @@ import io.github.kasuganobot.stream.core.json.flexBool
 import io.github.kasuganobot.stream.core.json.flexLong
 import io.github.kasuganobot.stream.core.json.flexObj
 import io.github.kasuganobot.stream.core.json.flexStr
+import io.github.kasuganobot.stream.core.media.HlsPlaylistParser
 import io.github.kasuganobot.stream.core.model.LiveCategory
 import io.github.kasuganobot.stream.core.model.LiveCategoryGroup
 import io.github.kasuganobot.stream.core.model.LiveRoom
@@ -22,17 +23,25 @@ import io.github.kasuganobot.stream.core.network.runCatchingCancellable
 import io.github.kasuganobot.stream.core.network.useCancellable
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
 import io.github.kasuganobot.stream.core.platform.LivePlatformExtractor
+import io.github.kasuganobot.stream.core.platform.RoomPageResult
+import io.github.kasuganobot.stream.core.platform.RoomUnavailableException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.coroutineContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -50,6 +59,7 @@ import java.util.Base64
 import java.util.Locale
 import java.util.concurrent.ThreadLocalRandom
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 100% guest/anonymous [LivePlatformExtractor] for Twitch (`twitch.tv`).
@@ -129,11 +139,30 @@ class TwitchExtractor(
         }
     }
 
-    override suspend fun getPopularRooms(page: Int): Result<List<LiveRoom>> = runCatchingCancellable {
+    override fun supportsPopularPage(page: Int): Boolean {
+        if (page <= 1) return true
+        if (page > MAX_SUPPORTED_PAGINATION_PAGE) return false
+        return synchronized(cacheLock) {
+            if (popularCursors.isAtOrPastEnd(page)) {
+                false
+            } else {
+                when (popularCursors.lookupCursor(page)) {
+                    is CursorLookup.ReachedEnd -> false
+                    is CursorLookup.Found -> true
+                    is CursorLookup.Missing -> {
+                        val startWalkPage = popularCursors.highestKnownPageBelow(page)
+                        page - startWalkPage <= MAX_COLD_PAGE_WALK
+                    }
+                }
+            }
+        }
+    }
+
+    override suspend fun getPopularRoomPage(page: Int): Result<RoomPageResult> = runCatchingCancellable {
         withContext(Dispatchers.IO) {
             checkTransportCircuitBreaker()
             val safePage = page.coerceAtLeast(1)
-            fetchPaginatedStreams(
+            val outcome = fetchPaginatedStreams(
                 targetPage = safePage,
                 cursorCacheKeySlug = null
             ) { afterCursor ->
@@ -145,10 +174,28 @@ class TwitchExtractor(
                     }
                 }.toString()
                 val root = executeGql(payload)
-                root.objectField("data")?.objectField("streams")
+                val streamsConn = root.objectField("data")?.objectField("streams")
+                if (streamsConn == null) {
+                    throwIfGraphQlErrorsAffectTarget(
+                        root = root,
+                        targetPathPrefixes = POPULAR_STREAMS_ERROR_PATHS,
+                        hasUsableResults = false
+                    )
+                    throw IOException("Twitch 热门直播响应缺少 data.streams 字段")
+                }
+                StreamConnectionResponse(
+                    root = root,
+                    connection = streamsConn,
+                    targetPathPrefixes = POPULAR_STREAMS_ERROR_PATHS,
+                    pageInfoPaths = POPULAR_PAGE_INFO_ERROR_PATHS
+                )
             }
+            RoomPageResult(rooms = outcome.rooms, hasMore = outcome.hasMore)
         }
     }
+
+    override suspend fun getPopularRooms(page: Int): Result<List<LiveRoom>> =
+        getPopularRoomPage(page).map { it.rooms }
 
     override suspend fun getCategories(): Result<List<LiveCategoryGroup>> = runCatchingCancellable {
         withContext(Dispatchers.IO) {
@@ -171,12 +218,28 @@ class TwitchExtractor(
                 }
 
                 checkTransportCircuitBreaker()
-                val page1Conn = fetchGamesConnection(afterCursor = null)
+                val (page1Root, page1Conn) = fetchGamesConnection(afterCursor = null)
+                if (page1Conn == null) {
+                    throwIfGraphQlErrorsAffectTarget(
+                        root = page1Root,
+                        targetPathPrefixes = CATEGORIES_ERROR_PATHS,
+                        hasUsableResults = false
+                    )
+                    throw IOException("Twitch 分类响应缺少 data.games 字段")
+                }
+                val page1Edges = page1Conn.arrayField("edges")
+                if (page1Edges == null) {
+                    throwIfGraphQlErrorsAffectTarget(
+                        root = page1Root,
+                        targetPathPrefixes = CATEGORIES_ERROR_PATHS,
+                        hasUsableResults = false
+                    )
+                    throw IOException("Twitch 分类响应缺少 data.games.edges 数组")
+                }
                 val seenSlugs = HashSet<String>(64)
                 val categories = ArrayList<LiveCategory>(60)
 
                 var lastPage1Cursor = ""
-                val page1Edges = page1Conn?.arrayField("edges").orEmpty()
                 for (edgeElem in page1Edges) {
                     val edge = edgeElem as? JsonObject ?: continue
                     val cursor = edge.stringField("cursor")
@@ -189,13 +252,19 @@ class TwitchExtractor(
                     }
                 }
 
-                val hasNextPage = page1Conn?.objectField("pageInfo")?.booleanField("hasNextPage")
+                throwIfGraphQlErrorsAffectTarget(
+                    root = page1Root,
+                    targetPathPrefixes = CATEGORIES_ERROR_PATHS,
+                    hasUsableResults = categories.isNotEmpty()
+                )
+
+                val hasNextPage = page1Conn.objectField("pageInfo")?.booleanField("hasNextPage")
                     ?: (page1Edges.size >= CATEGORIES_PAGE_SIZE)
 
                 if (hasNextPage && categories.size < TOP_CATEGORIES_TARGET_COUNT) {
                     val page2Cursor = lastPage1Cursor.ifBlank { DETERMINISTIC_GAMES_CURSOR_30 }
                     val page2Conn = try {
-                        fetchGamesConnection(afterCursor = page2Cursor)
+                        fetchGamesConnection(afterCursor = page2Cursor).second
                     } catch (ce: CancellationException) {
                         throw ce
                     } catch (_: Exception) {
@@ -234,17 +303,17 @@ class TwitchExtractor(
         }
     }
 
-    override suspend fun getCategoryRooms(
+    override suspend fun getCategoryRoomPage(
         category: LiveCategory,
         page: Int
-    ): Result<List<LiveRoom>> = runCatchingCancellable {
+    ): Result<RoomPageResult> = runCatchingCancellable {
         withContext(Dispatchers.IO) {
             val slug = category.id.trim()
-            if (slug.isEmpty()) return@withContext emptyList()
+            if (slug.isEmpty()) return@withContext RoomPageResult(emptyList(), hasMore = false)
             checkTransportCircuitBreaker()
             val safePage = page.coerceAtLeast(1)
 
-            fetchPaginatedStreams(
+            val outcome = fetchPaginatedStreams(
                 targetPage = safePage,
                 cursorCacheKeySlug = slug.lowercase(Locale.ROOT)
             ) { afterCursor ->
@@ -257,11 +326,64 @@ class TwitchExtractor(
                     }
                 }.toString()
                 val root = executeGql(payload)
-                val gameObj = root.objectField("data")?.objectField("game") ?: return@fetchPaginatedStreams null
-                gameObj.objectField("streams")
+                val dataObj = root.objectField("data")
+                if (dataObj == null) {
+                    throwIfGraphQlErrorsAffectTarget(
+                        root = root,
+                        targetPathPrefixes = CATEGORY_STREAMS_ERROR_PATHS,
+                        hasUsableResults = false
+                    )
+                    throw IOException("Twitch 分类直播响应缺少 data 字段")
+                }
+                if ("game" !in dataObj) {
+                    throwIfGraphQlErrorsAffectTarget(
+                        root = root,
+                        targetPathPrefixes = CATEGORY_STREAMS_ERROR_PATHS,
+                        hasUsableResults = false
+                    )
+                    throw IOException("Twitch 分类直播响应缺少 data.game 字段")
+                }
+                if (dataObj["game"] is JsonNull) {
+                    return@fetchPaginatedStreams StreamConnectionResponse(
+                        root = root,
+                        connection = null,
+                        targetPathPrefixes = CATEGORY_STREAMS_ERROR_PATHS,
+                        pageInfoPaths = CATEGORY_PAGE_INFO_ERROR_PATHS
+                    )
+                }
+                val gameObj = dataObj.objectField("game")
+                if (gameObj == null) {
+                    throwIfGraphQlErrorsAffectTarget(
+                        root = root,
+                        targetPathPrefixes = CATEGORY_STREAMS_ERROR_PATHS,
+                        hasUsableResults = false
+                    )
+                    throw IOException("Twitch 分类直播响应 data.game 格式无效")
+                }
+                val streamsConn = gameObj.objectField("streams")
+                if (streamsConn == null) {
+                    throwIfGraphQlErrorsAffectTarget(
+                        root = root,
+                        targetPathPrefixes = CATEGORY_STREAMS_ERROR_PATHS,
+                        hasUsableResults = false
+                    )
+                    throw IOException("Twitch 分类直播响应缺少 game.streams 字段")
+                }
+                StreamConnectionResponse(
+                    root = root,
+                    connection = streamsConn,
+                    targetPathPrefixes = CATEGORY_STREAMS_ERROR_PATHS,
+                    pageInfoPaths = CATEGORY_PAGE_INFO_ERROR_PATHS
+                )
             }
+            RoomPageResult(rooms = outcome.rooms, hasMore = outcome.hasMore)
         }
     }
+
+    override suspend fun getCategoryRooms(
+        category: LiveCategory,
+        page: Int
+    ): Result<List<LiveRoom>> = getCategoryRoomPage(category, page).map { it.rooms }
 
     override suspend fun searchRooms(keyword: String, page: Int): Result<List<LiveRoom>> = runCatchingCancellable {
         withContext(Dispatchers.IO) {
@@ -289,11 +411,26 @@ class TwitchExtractor(
             }.toString()
 
             val root = executeGql(payload)
-            val edges = root.objectField("data")
+            val channelsObj = root.objectField("data")
                 ?.objectField("searchFor")
                 ?.objectField("channels")
-                ?.arrayField("edges")
-                .orEmpty()
+            if (channelsObj == null) {
+                throwIfGraphQlErrorsAffectTarget(
+                    root = root,
+                    targetPathPrefixes = SEARCH_CHANNELS_ERROR_PATHS,
+                    hasUsableResults = false
+                )
+                throw IOException("Twitch 搜索响应缺少 searchFor.channels 字段")
+            }
+            val edges = channelsObj.arrayField("edges")
+            if (edges == null) {
+                throwIfGraphQlErrorsAffectTarget(
+                    root = root,
+                    targetPathPrefixes = SEARCH_CHANNELS_ERROR_PATHS,
+                    hasUsableResults = false
+                )
+                throw IOException("Twitch 搜索响应缺少 searchFor.channels.edges 数组")
+            }
 
             val seenLogins = HashSet<String>(edges.size)
             val parsedRooms = ArrayList<LiveRoom>(edges.size)
@@ -304,6 +441,12 @@ class TwitchExtractor(
                     parsedRooms.add(room)
                 }
             }
+
+            throwIfGraphQlErrorsAffectTarget(
+                root = root,
+                targetPathPrefixes = SEARCH_CHANNELS_ERROR_PATHS,
+                hasUsableResults = parsedRooms.isNotEmpty()
+            )
 
             val normalizedQueryLower = effectiveQuery.trim().lowercase(Locale.ROOT)
             // Stable sort: Exact login match pinned to top -> LIVE ahead of REPLAY ahead of OFFLINE
@@ -327,10 +470,22 @@ class TwitchExtractor(
 
             val root = executeGql(payload)
             val userObj = root.objectField("data")?.objectField("user")
-                ?: throw IllegalArgumentException("Twitch 频道不存在: $login")
+            if (userObj == null) {
+                throwIfGraphQlErrorsAffectTarget(
+                    root = root,
+                    targetPathPrefixes = ROOM_DETAIL_ERROR_PATHS,
+                    hasUsableResults = false
+                )
+                throw IllegalArgumentException("Twitch 频道不存在: $login")
+            }
 
-            mapUserNodeToRoom(userObj, requireExists = true)
-                ?: throw IllegalArgumentException("Twitch 频道信息无效: $login")
+            val mappedRoom = mapUserNodeToRoom(userObj, requireExists = false)
+            throwIfGraphQlErrorsAffectTarget(
+                root = root,
+                targetPathPrefixes = ROOM_DETAIL_ERROR_PATHS,
+                hasUsableResults = mappedRoom != null
+            )
+            mappedRoom ?: throw IllegalArgumentException("Twitch 频道信息无效: $login")
         }
     }
 
@@ -416,12 +571,24 @@ class TwitchExtractor(
                 "&sig=$encodedSig" +
                 "&token=$encodedToken"
 
-            val masterM3u8 = fetchUsherMasterPlaylist(masterUrl, login)
+            val masterResp = fetchUsherMasterPlaylist(masterUrl, login)
+            val masterM3u8 = masterResp.body
+            val effectiveMasterUrl = masterResp.effectiveUrl
 
             // Step 3: Parse & sort uncapped multi-codec HLS variants
-            val parsedMaster = TwitchHlsMasterParser.parse(masterM3u8, baseUrl = masterUrl)
+            val parsedMaster = TwitchHlsMasterParser.parse(masterM3u8, baseUrl = effectiveMasterUrl)
             val selectedVariant = parsedMaster.selectVariant(preferredQualityId)
                 ?: throw IllegalStateException("Twitch 直播间暂未返回可用视频流 ($login)")
+
+            val selectedHasExternalAudio = if (selectedVariant.category == TwitchHlsMasterParser.VariantCategory.AUDIO_ONLY) {
+                false
+            } else {
+                hasExternalDemuxedAudioForSelectedVariant(
+                    masterPlaylist = masterM3u8,
+                    baseUrl = effectiveMasterUrl,
+                    selectedUrl = selectedVariant.url
+                )
+            }
 
             val audioOnlyQuality = parsedMaster.qualities.firstOrNull { it.isAudioOnly }
             val videoQualities = parsedMaster.qualities.filterNot { it.isAudioOnly }
@@ -455,13 +622,15 @@ class TwitchExtractor(
                         line = activeLine,
                         url = selectedVariant.url,
                         format = StreamFormat.HLS,
-                        headers = playbackHeaders
+                        headers = playbackHeaders,
+                        hasExternalDemuxedAudio = selectedHasExternalAudio
                     )
                 ),
                 headers = playbackHeaders,
                 format = StreamFormat.HLS,
                 expiresAtEpochSec = null,
-                audioOnlyQuality = audioOnlyQuality
+                audioOnlyQuality = audioOnlyQuality,
+                hasExternalDemuxedAudio = selectedHasExternalAudio
             )
         }
     }
@@ -503,7 +672,14 @@ class TwitchExtractor(
         val signature: String
     )
 
-    private suspend fun fetchGamesConnection(afterCursor: String?): JsonObject? {
+    private data class StreamConnectionResponse(
+        val root: JsonObject,
+        val connection: JsonObject?,
+        val targetPathPrefixes: List<List<String>>,
+        val pageInfoPaths: List<List<String>>
+    )
+
+    private suspend fun fetchGamesConnection(afterCursor: String?): Pair<JsonObject, JsonObject?> {
         val payload = buildJsonObject {
             put("query", GQL_TOP_CATEGORIES)
             putJsonObject("variables") {
@@ -512,128 +688,593 @@ class TwitchExtractor(
             }
         }.toString()
         val root = executeGql(payload)
-        return root.objectField("data")?.objectField("games")
+        return root to root.objectField("data")?.objectField("games")
+    }
+
+    private data class StreamPageFetchResult(
+        val rooms: List<LiveRoom>,
+        val pageLogins: Set<String>,
+        val nextCursor: String?,
+        val committedGeneration: Long?,
+        val reachedExplicitEnd: Boolean = false,
+        val paginationMetadataValid: Boolean = true,
+        val claimedHasNextPage: Boolean = false,
+        val supersededByNewerRequest: Boolean = false,
+        val entryCursorDrifted: Boolean = false
+    )
+
+    private sealed interface WalkFallbackCursor {
+        data class Found(val cursor: String, val verifiedPrevLogins: Set<String>?) : WalkFallbackCursor
+        data object ReachedEnd : WalkFallbackCursor
+        data object GenerationDrifted : WalkFallbackCursor
+        data object Unavailable : WalkFallbackCursor
+    }
+
+    private data class StreamPageOutcome(
+        val rooms: List<LiveRoom>,
+        val hasMore: Boolean?
+    )
+
+    private enum class AuthoritativeContinuation {
+        HAS_NEXT_CURSOR,
+        CONFIRMED_END,
+        UNKNOWN
+    }
+
+    private fun toStreamPageOutcome(
+        page: Int,
+        token: PageFetchToken,
+        cursorCacheKeySlug: String?,
+        result: StreamPageFetchResult
+    ): StreamPageOutcome {
+        // Step 1: Validate current page BEFORE applying the MAX_SUPPORTED_PAGINATION_PAGE ceiling
+        // so transient empty/corrupted responses on the final supported page (Page 257) remain
+        // retryable instead of advancing the reducer to a terminal empty end state.
+        if (!result.supersededByNewerRequest &&
+            result.rooms.isEmpty() &&
+            result.nextCursor == null &&
+            (result.claimedHasNextPage || !result.paginationMetadataValid)
+        ) {
+            val auth = synchronized(cacheLock) {
+                existingCursorCacheFor(cursorCacheKeySlug)
+                    ?.authoritativeContinuationAfter(page, token)
+                    ?: AuthoritativeContinuation.UNKNOWN
+            }
+            return when (auth) {
+                AuthoritativeContinuation.HAS_NEXT_CURSOR ->
+                    StreamPageOutcome(
+                        rooms = emptyList(),
+                        hasMore = page < MAX_SUPPORTED_PAGINATION_PAGE
+                    )
+                AuthoritativeContinuation.CONFIRMED_END ->
+                    StreamPageOutcome(rooms = emptyList(), hasMore = false)
+                AuthoritativeContinuation.UNKNOWN -> {
+                    val msg = if (result.claimedHasNextPage) {
+                        "Twitch 翻页响应声称存在下一页但缺少有效游标，请重试"
+                    } else {
+                        "Twitch 翻页响应缺少有效分页元数据，请重试"
+                    }
+                    throw IOException(msg)
+                }
+            }
+        }
+        // Step 2: Apply next-page ceiling ONLY to valid/accepted current page results.
+        if (page >= MAX_SUPPORTED_PAGINATION_PAGE) {
+            return StreamPageOutcome(rooms = result.rooms, hasMore = false)
+        }
+        val hasMore: Boolean? = if (result.committedGeneration != null) {
+            when {
+                result.nextCursor != null && !result.reachedExplicitEnd -> true
+                result.reachedExplicitEnd -> false
+                else -> {
+                    val auth = synchronized(cacheLock) {
+                        existingCursorCacheFor(cursorCacheKeySlug)
+                            ?.authoritativeContinuationAfter(page, token)
+                            ?: AuthoritativeContinuation.UNKNOWN
+                    }
+                    when (auth) {
+                        AuthoritativeContinuation.HAS_NEXT_CURSOR -> true
+                        AuthoritativeContinuation.CONFIRMED_END -> false
+                        AuthoritativeContinuation.UNKNOWN ->
+                            if (result.rooms.isEmpty() && result.nextCursor == null) false else null
+                    }
+                }
+            }
+        } else {
+            val auth = synchronized(cacheLock) {
+                existingCursorCacheFor(cursorCacheKeySlug)
+                    ?.authoritativeContinuationAfter(page, token)
+                    ?: AuthoritativeContinuation.UNKNOWN
+            }
+            when (auth) {
+                AuthoritativeContinuation.HAS_NEXT_CURSOR -> true
+                AuthoritativeContinuation.CONFIRMED_END -> false
+                AuthoritativeContinuation.UNKNOWN -> {
+                    if (result.supersededByNewerRequest) {
+                        if (result.rooms.isNotEmpty()) null else false
+                    } else {
+                        when {
+                            result.reachedExplicitEnd -> false
+                            result.nextCursor != null -> true
+                            result.rooms.isEmpty() -> false
+                            else -> null
+                        }
+                    }
+                }
+            }
+        }
+        return StreamPageOutcome(rooms = result.rooms, hasMore = hasMore)
     }
 
     private suspend fun fetchPaginatedStreams(
         targetPage: Int,
         cursorCacheKeySlug: String?,
-        fetchConnection: suspend (afterCursor: String?) -> JsonObject?
-    ): List<LiveRoom> {
-        // Check cached cursor for targetPage (page 1 always uses null)
-        if (targetPage > 1) {
-            val cachedState = synchronized(cacheLock) {
-                cursorCacheFor(cursorCacheKeySlug).lookupCursor(targetPage)
+        fetchConnection: suspend (afterCursor: String?) -> StreamConnectionResponse
+    ): StreamPageOutcome {
+        for (attempt in 0..MAX_CURSOR_DRIFT_RETRIES) {
+            coroutineContext.ensureActive()
+            val context = synchronized(cacheLock) {
+                cursorCacheFor(cursorCacheKeySlug).acquirePageFetchContext(targetPage)
             }
-            when (cachedState) {
-                is CursorLookup.ReachedEnd -> return emptyList()
-                is CursorLookup.Found -> {
-                    return executeStreamPageFetch(
-                        page = targetPage,
-                        afterCursor = cachedState.cursor,
+            when (context) {
+                is PageFetchContext.ReachedEnd,
+                is PageFetchContext.Unreachable -> return StreamPageOutcome(emptyList(), hasMore = false)
+                is PageFetchContext.FirstPage -> {
+                    val result = executeStreamPageFetch(
+                        page = 1,
+                        token = context.token,
+                        afterCursor = null,
+                        previousPageLogins = emptySet(),
                         cursorCacheKeySlug = cursorCacheKeySlug,
                         fetchConnection = fetchConnection
                     )
-                }
-                is CursorLookup.Missing -> {
-                    // Cold random-page jump: walk forward from highest cached predecessor (bounded)
-                    val startWalkPage = synchronized(cacheLock) {
-                        cursorCacheFor(cursorCacheKeySlug).highestKnownPageBelow(targetPage)
+                    if (shouldRetrySupersededEmptyTargetPage(result)) {
+                        if (attempt < MAX_CURSOR_DRIFT_RETRIES) continue
+                        throw IOException("Twitch 分页游标已变更，请重试")
                     }
-                    if (targetPage - startWalkPage <= MAX_COLD_PAGE_WALK) {
-                        for (walkPage in startWalkPage until targetPage) {
-                            val walkCursor = if (walkPage == 1) {
-                                null
-                            } else {
-                                val st = synchronized(cacheLock) {
-                                    cursorCacheFor(cursorCacheKeySlug).lookupCursor(walkPage)
-                                }
-                                when (st) {
-                                    is CursorLookup.Found -> st.cursor
-                                    else -> return emptyList()
+                    return toStreamPageOutcome(
+                        page = 1,
+                        token = context.token,
+                        cursorCacheKeySlug = cursorCacheKeySlug,
+                        result = result
+                    )
+                }
+                is PageFetchContext.CachedPage -> {
+                    val result = executeStreamPageFetch(
+                        page = targetPage,
+                        token = context.token,
+                        afterCursor = context.afterCursor,
+                        previousPageLogins = context.previousPageLogins,
+                        visitedCursors = context.upstreamCursors,
+                        cursorCacheKeySlug = cursorCacheKeySlug,
+                        fetchConnection = fetchConnection
+                    )
+                    if (result.entryCursorDrifted || shouldRetrySupersededEmptyTargetPage(result)) {
+                        if (attempt < MAX_CURSOR_DRIFT_RETRIES) continue
+                        throw IOException("Twitch 分页游标已变更，请重试")
+                    }
+                    return toStreamPageOutcome(
+                        page = targetPage,
+                        token = context.token,
+                        cursorCacheKeySlug = cursorCacheKeySlug,
+                        result = result
+                    )
+                }
+                is PageFetchContext.ColdWalk -> {
+                    val walkCacheInstanceId = context.startToken.cacheInstanceId
+                    var walkGeneration = context.generation
+                    var curPage = context.startWalkPage
+                    var curAfterCursor = context.startAfterCursor
+                    var curPrevLogins = context.startPreviousLogins
+                    var curToken = context.startToken
+                    val visitedWalkCursors = LinkedHashSet<String>(context.startVisitedCursors)
+                    if (curAfterCursor != null) {
+                        visitedWalkCursors.add(curAfterCursor)
+                    }
+                    var driftedDuringWalk = false
+
+                    while (curPage < targetPage) {
+                        val stepResult = executeStreamPageFetch(
+                            page = curPage,
+                            token = curToken,
+                            afterCursor = curAfterCursor,
+                            previousPageLogins = curPrevLogins,
+                            visitedCursors = visitedWalkCursors,
+                            cursorCacheKeySlug = cursorCacheKeySlug,
+                            fetchConnection = fetchConnection
+                        )
+                        if (stepResult.entryCursorDrifted ||
+                            (stepResult.reachedExplicitEnd &&
+                                stepResult.committedGeneration == null &&
+                                stepResult.supersededByNewerRequest)
+                        ) {
+                            driftedDuringWalk = true
+                            break
+                        }
+                        if (curPage == 1 && stepResult.committedGeneration != null) {
+                            walkGeneration = stepResult.committedGeneration
+                        }
+                        // Case 1: Genuine explicit end of feed (`hasNextPage === false` without errors).
+                        if (stepResult.reachedExplicitEnd) {
+                            return StreamPageOutcome(emptyList(), hasMore = false)
+                        }
+
+                        var nextCursor = stepResult.nextCursor
+                        var nextPrevLogins = stepResult.pageLogins
+                        var canAcquireWalkToken = stepResult.committedGeneration != null
+
+                        // Case 2: Intermediate walk page returned invalid/errored pageInfo.hasNextPage,
+                        // OR claimed `hasNextPage === true` without providing a continuation cursor
+                        // (e.g. transient empty `edges: []` with `hasNextPage: true`).
+                        // Never silently treat the target page as legitimately empty unless a previously
+                        // verified cursor/end marker in the cache already answers `curPage + 1`.
+                        if (!stepResult.paginationMetadataValid ||
+                            (stepResult.claimedHasNextPage && nextCursor == null)
+                        ) {
+                            val fallback = synchronized(cacheLock) {
+                                val tracker = existingCursorCacheFor(cursorCacheKeySlug)
+                                    ?.takeIf { it.instanceId == walkCacheInstanceId }
+                                if (tracker == null) {
+                                    WalkFallbackCursor.Unavailable
+                                } else if (tracker.currentGeneration() != walkGeneration) {
+                                    if (tracker.lookupCursor(curPage + 1) != CursorLookup.Missing) {
+                                        WalkFallbackCursor.GenerationDrifted
+                                    } else {
+                                        WalkFallbackCursor.Unavailable
+                                    }
+                                } else {
+                                    when (val cachedNext = tracker.lookupCursor(curPage + 1)) {
+                                        is CursorLookup.Found -> WalkFallbackCursor.Found(
+                                            cursor = cachedNext.cursor,
+                                            verifiedPrevLogins = tracker.cachedLoginsOnPage(curPage)
+                                        )
+                                        is CursorLookup.ReachedEnd -> WalkFallbackCursor.ReachedEnd
+                                        is CursorLookup.Missing -> WalkFallbackCursor.Unavailable
+                                    }
                                 }
                             }
-                            val walkedRooms = executeStreamPageFetch(
-                                page = walkPage,
-                                afterCursor = walkCursor,
-                                cursorCacheKeySlug = cursorCacheKeySlug,
-                                fetchConnection = fetchConnection
-                            )
-                            if (walkedRooms.isEmpty()) return emptyList()
+                            when (fallback) {
+                                is WalkFallbackCursor.ReachedEnd -> return StreamPageOutcome(emptyList(), hasMore = false)
+                                is WalkFallbackCursor.GenerationDrifted -> {
+                                    driftedDuringWalk = true
+                                    break
+                                }
+                                is WalkFallbackCursor.Found -> {
+                                    if (fallback.cursor in visitedWalkCursors) {
+                                        throw IOException("Twitch 分页游标出现循环回指，无法继续加载下一页")
+                                    }
+                                    nextCursor = fallback.cursor
+                                    if (fallback.verifiedPrevLogins != null) {
+                                        nextPrevLogins = fallback.verifiedPrevLogins
+                                    }
+                                    canAcquireWalkToken = true
+                                }
+                                is WalkFallbackCursor.Unavailable -> {
+                                    val errorMessage = if (stepResult.claimedHasNextPage && nextCursor == null) {
+                                        "Twitch 翻页中间页声称存在下一页但缺少有效游标，无法加载目标页"
+                                    } else {
+                                        "Twitch 翻页中间页分页元数据无效或报错，无法加载目标页"
+                                    }
+                                    throw IOException(errorMessage)
+                                }
+                            }
                         }
-                        val resolvedAfter = synchronized(cacheLock) {
-                            cursorCacheFor(cursorCacheKeySlug).lookupCursor(targetPage)
+
+                        // Case 3: Missing connection without error (e.g. `data.game == null`),
+                        // where `paginationMetadataValid == true`, `claimedHasNextPage == false`, and `nextCursor == null`.
+                        // If a newer request / cache eviction superseded this walk token while in flight,
+                        // re-acquire a fresh PageFetchContext instead of truncating the ColdWalk to emptyList().
+                        if (nextCursor == null) {
+                            if (stepResult.supersededByNewerRequest) {
+                                driftedDuringWalk = true
+                                break
+                            }
+                            return StreamPageOutcome(emptyList(), hasMore = false)
                         }
-                        return when (resolvedAfter) {
-                            is CursorLookup.Found -> executeStreamPageFetch(
-                                page = targetPage,
-                                afterCursor = resolvedAfter.cursor,
-                                cursorCacheKeySlug = cursorCacheKeySlug,
-                                fetchConnection = fetchConnection
-                            )
-                            else -> emptyList()
+                        if (!visitedWalkCursors.add(nextCursor)) {
+                            throw IOException("Twitch 分页游标出现循环回指，无法继续加载下一页")
                         }
-                    } else {
-                        return emptyList()
+                        curPage++
+                        curAfterCursor = nextCursor
+                        curPrevLogins = nextPrevLogins
+                        val (nextToken, preStepDrifted) = synchronized(cacheLock) {
+                            val tracker = existingCursorCacheFor(cursorCacheKeySlug)
+                            if (tracker == null || tracker.instanceId != walkCacheInstanceId) {
+                                PageFetchToken(
+                                    cacheInstanceId = walkCacheInstanceId,
+                                    generation = walkGeneration,
+                                    page = curPage,
+                                    requestSeq = BoundedPageCursorCache.INVALID_REQUEST_SEQ,
+                                    entryCursor = nextCursor,
+                                    upstreamMembersRevision = BoundedPageCursorCache.INVALID_MEMBERS_REVISION
+                                ) to false
+                            } else {
+                                val candidate = if (!canAcquireWalkToken) {
+                                    PageFetchToken(
+                                        cacheInstanceId = walkCacheInstanceId,
+                                        generation = walkGeneration,
+                                        page = curPage,
+                                        requestSeq = BoundedPageCursorCache.INVALID_REQUEST_SEQ,
+                                        entryCursor = nextCursor,
+                                        upstreamMembersRevision = BoundedPageCursorCache.INVALID_MEMBERS_REVISION
+                                    )
+                                } else {
+                                    tracker.acquireWalkStepToken(
+                                        page = curPage,
+                                        expectedCacheInstanceId = walkCacheInstanceId,
+                                        expectedGeneration = walkGeneration,
+                                        entryCursor = nextCursor
+                                    )
+                                }
+                                candidate to tracker.hasEntryCursorDrifted(candidate)
+                            }
+                        }
+                        if (preStepDrifted) {
+                            driftedDuringWalk = true
+                            break
+                        }
+                        curToken = nextToken
                     }
+
+                    if (driftedDuringWalk) {
+                        if (attempt < MAX_CURSOR_DRIFT_RETRIES) continue
+                        throw IOException("Twitch 分页游标已变更，请重试")
+                    }
+
+                    val finalResult = executeStreamPageFetch(
+                        page = targetPage,
+                        token = curToken,
+                        afterCursor = curAfterCursor,
+                        previousPageLogins = curPrevLogins,
+                        visitedCursors = visitedWalkCursors,
+                        cursorCacheKeySlug = cursorCacheKeySlug,
+                        fetchConnection = fetchConnection
+                    )
+                    if (finalResult.entryCursorDrifted || shouldRetrySupersededEmptyTargetPage(finalResult)) {
+                        if (attempt < MAX_CURSOR_DRIFT_RETRIES) continue
+                        throw IOException("Twitch 分页游标已变更，请重试")
+                    }
+                    return toStreamPageOutcome(
+                        page = targetPage,
+                        token = curToken,
+                        cursorCacheKeySlug = cursorCacheKeySlug,
+                        result = finalResult
+                    )
                 }
             }
         }
-
-        return executeStreamPageFetch(
-            page = 1,
-            afterCursor = null,
-            cursorCacheKeySlug = cursorCacheKeySlug,
-            fetchConnection = fetchConnection
-        )
+        throw IOException("Twitch 分页游标已变更，请重试")
     }
+
+    private fun shouldRetrySupersededEmptyTargetPage(result: StreamPageFetchResult): Boolean =
+        result.rooms.isEmpty() &&
+            result.supersededByNewerRequest &&
+            result.committedGeneration == null
+
+    private fun hasTokenEntryCursorDrifted(
+        cursorCacheKeySlug: String?,
+        token: PageFetchToken
+    ): Boolean = synchronized(cacheLock) {
+        val tracker = existingCursorCacheFor(cursorCacheKeySlug)
+        tracker != null &&
+            tracker.instanceId == token.cacheInstanceId &&
+            tracker.hasEntryCursorDrifted(token)
+    }
+
+    private fun driftedPageFetchResult(): StreamPageFetchResult = StreamPageFetchResult(
+        rooms = emptyList(),
+        pageLogins = emptySet(),
+        nextCursor = null,
+        committedGeneration = null,
+        reachedExplicitEnd = false,
+        paginationMetadataValid = true,
+        claimedHasNextPage = false,
+        supersededByNewerRequest = false,
+        entryCursorDrifted = true
+    )
 
     private suspend fun executeStreamPageFetch(
         page: Int,
+        token: PageFetchToken,
         afterCursor: String?,
+        previousPageLogins: Set<String>,
+        visitedCursors: Set<String> = emptySet(),
         cursorCacheKeySlug: String?,
-        fetchConnection: suspend (afterCursor: String?) -> JsonObject?
-    ): List<LiveRoom> {
-        val streamsConn = fetchConnection(afterCursor) ?: return emptyList()
-        val edges = streamsConn.arrayField("edges").orEmpty()
-        val hasNextPage = streamsConn.objectField("pageInfo")?.booleanField("hasNextPage") ?: false
-
-        val previousPageLogins: Set<String> = if (page > 1) {
-            synchronized(cacheLock) {
-                cursorCacheFor(cursorCacheKeySlug).loginsOnPage(page - 1)
-            }
-        } else {
-            emptySet()
-        }
-
-        val currentPageLogins = LinkedHashSet<String>(edges.size)
-        val rooms = ArrayList<LiveRoom>(edges.size)
+        fetchConnection: suspend (afterCursor: String?) -> StreamConnectionResponse
+    ): StreamPageFetchResult {
+        val response: StreamConnectionResponse
+        val edges: JsonArray
+        val explicitHasNextPage: Boolean?
+        val paginationMetadataValid: Boolean
+        val hasNextPage: Boolean
+        val currentPageLogins: LinkedHashSet<String>
+        val rawRooms: ArrayList<LiveRoom>
         var lastCursor = ""
-
-        for (edgeElem in edges) {
-            val edge = edgeElem as? JsonObject ?: continue
-            val c = edge.stringField("cursor")
-            if (c.isNotEmpty()) lastCursor = c
-            val node = edge.objectField("node") ?: continue
-            val room = mapStreamNodeToRoom(node) ?: continue
-            if (currentPageLogins.add(room.roomId) && room.roomId !in previousPageLogins) {
-                rooms.add(room)
+        var lastCursorEdgeIndex = -1
+        var lastEdgeIndex = -1
+        var lastEdgeCursor = ""
+        try {
+            response = fetchConnection(afterCursor)
+            val streamsConn = response.connection
+            if (streamsConn == null) {
+                throwIfGraphQlErrorsAffectTarget(
+                    root = response.root,
+                    targetPathPrefixes = response.targetPathPrefixes,
+                    hasUsableResults = false
+                )
+                coroutineContext.ensureActive()
+                var entryCursorDrifted = false
+                val supersededByNewerRequest = synchronized(cacheLock) {
+                    val tracker = existingCursorCacheFor(cursorCacheKeySlug)
+                    if (tracker != null &&
+                        tracker.instanceId == token.cacheInstanceId &&
+                        tracker.hasEntryCursorDrifted(token)
+                    ) {
+                        entryCursorDrifted = true
+                        false
+                    } else {
+                        tracker == null || tracker.isTokenSuperseded(token)
+                    }
+                }
+                if (entryCursorDrifted) {
+                    return driftedPageFetchResult()
+                }
+                val pageInfoErrored = hasGraphQlErrorAt(response.root, response.pageInfoPaths)
+                return StreamPageFetchResult(
+                    rooms = emptyList(),
+                    pageLogins = emptySet(),
+                    nextCursor = null,
+                    committedGeneration = null,
+                    reachedExplicitEnd = false,
+                    paginationMetadataValid = !pageInfoErrored,
+                    claimedHasNextPage = false,
+                    supersededByNewerRequest = supersededByNewerRequest
+                )
             }
-        }
-
-        synchronized(cacheLock) {
-            val tracker = cursorCacheFor(cursorCacheKeySlug)
-            if (page == 1) {
-                tracker.clear()
+            edges = streamsConn.arrayField("edges") ?: run {
+                throwIfGraphQlErrorsAffectTarget(
+                    root = response.root,
+                    targetPathPrefixes = response.targetPathPrefixes,
+                    hasUsableResults = false
+                )
+                throw IOException("Twitch streams 响应缺少 edges 数组")
             }
-            tracker.recordPageResult(
-                page = page,
-                logins = currentPageLogins,
-                nextCursor = if (hasNextPage && lastCursor.isNotEmpty()) lastCursor else null
+            val pageInfoObj = streamsConn.objectField("pageInfo")
+            val hasNextPagePrimitive = pageInfoObj?.get("hasNextPage") as? JsonPrimitive
+            explicitHasNextPage = if (hasNextPagePrimitive != null && !hasNextPagePrimitive.isString) {
+                hasNextPagePrimitive.booleanOrNull
+            } else {
+                null
+            }
+            val pageInfoErrored = hasGraphQlErrorAt(response.root, response.pageInfoPaths)
+            paginationMetadataValid = explicitHasNextPage != null && !pageInfoErrored
+            hasNextPage = paginationMetadataValid && explicitHasNextPage == true
+
+            currentPageLogins = LinkedHashSet(edges.size)
+            rawRooms = ArrayList(edges.size)
+
+            for ((edgeIndex, edgeElem) in edges.withIndex()) {
+                val edge = edgeElem as? JsonObject ?: continue
+                val c = edge.stringField("cursor").takeIf { it.isNotBlank() }.orEmpty()
+                lastEdgeIndex = edgeIndex
+                lastEdgeCursor = c
+                if (c.isNotEmpty()) {
+                    lastCursor = c
+                    lastCursorEdgeIndex = edgeIndex
+                }
+                val node = edge.objectField("node") ?: continue
+                val room = mapStreamNodeToRoom(node) ?: continue
+                if (currentPageLogins.add(room.roomId)) {
+                    rawRooms.add(room)
+                }
+            }
+
+            // Check GraphQL errors targeting the stream container/edges BEFORE updating pagination
+            // cursors so partial/empty error responses never poison the cache with EndOfFeed.
+            throwIfGraphQlErrorsAffectTarget(
+                root = response.root,
+                targetPathPrefixes = response.targetPathPrefixes,
+                hasUsableResults = currentPageLogins.isNotEmpty()
             )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            coroutineContext.ensureActive()
+            if (hasTokenEntryCursorDrifted(cursorCacheKeySlug, token)) {
+                return driftedPageFetchResult()
+            }
+            throw e
         }
 
-        return rooms
+        if (hasNextPage) {
+            val missingOrErroredContinuationCursor =
+                (lastCursor.isEmpty() &&
+                    (edges.isNotEmpty() || hasGraphQlErrorAtEdgeCursor(response.root, response.targetPathPrefixes))) ||
+                    (edges.isNotEmpty() && (lastEdgeIndex != edges.lastIndex || lastEdgeCursor.isEmpty())) ||
+                    (lastCursorEdgeIndex >= 0 &&
+                        hasGraphQlErrorAtEdgeCursor(response.root, response.targetPathPrefixes, lastCursorEdgeIndex))
+            if (missingOrErroredContinuationCursor) {
+                coroutineContext.ensureActive()
+                if (hasTokenEntryCursorDrifted(cursorCacheKeySlug, token)) {
+                    return driftedPageFetchResult()
+                }
+                throw IOException("Twitch 分页响应声称存在下一页但缺少有效游标")
+            }
+        }
+
+        val reachedExplicitEnd = paginationMetadataValid && explicitHasNextPage == false
+        val nextCursor = if (hasNextPage && lastCursor.isNotEmpty()) lastCursor else null
+
+        coroutineContext.ensureActive()
+
+        var entryCursorDrifted = false
+        var cyclicCursorDetected = false
+        var supersededByNewerRequest = false
+        val (effectivePrevLogins, committedGen) = synchronized(cacheLock) {
+            val tracker = existingCursorCacheFor(cursorCacheKeySlug)
+                ?.takeIf { it.instanceId == token.cacheInstanceId }
+            if (tracker != null && tracker.hasEntryCursorDrifted(token)) {
+                entryCursorDrifted = true
+                emptySet<String>() to null
+            } else if (nextCursor != null && (
+                    (afterCursor != null && nextCursor == afterCursor) ||
+                        nextCursor in visitedCursors ||
+                        (tracker != null && tracker.isVisitedUpstreamCursor(page, nextCursor))
+                    )
+            ) {
+                cyclicCursorDetected = true
+                emptySet<String>() to null
+            } else if (tracker == null) {
+                supersededByNewerRequest = true
+                previousPageLogins to null
+            } else {
+                supersededByNewerRequest = tracker.isTokenSuperseded(token)
+                val freshPrevLogins = if (page > 1) {
+                    tracker.currentPreviousPageLoginsFor(token) ?: previousPageLogins
+                } else {
+                    emptySet()
+                }
+                val committed = tracker.recordPageResult(
+                    page = page,
+                    token = token,
+                    logins = currentPageLogins,
+                    nextCursor = nextCursor,
+                    reachedExplicitEnd = reachedExplicitEnd,
+                    paginationMetadataValid = paginationMetadataValid
+                )
+                freshPrevLogins to committed
+            }
+        }
+
+        if (entryCursorDrifted) {
+            return driftedPageFetchResult()
+        }
+        if (cyclicCursorDetected) {
+            throw IOException("Twitch 分页游标出现循环回指，无法继续加载下一页")
+        }
+
+        val rooms = if (page > 1 && effectivePrevLogins.isNotEmpty()) {
+            rawRooms.filter { it.roomId !in effectivePrevLogins }
+        } else {
+            rawRooms
+        }
+
+        return StreamPageFetchResult(
+            rooms = rooms,
+            pageLogins = currentPageLogins,
+            nextCursor = nextCursor,
+            committedGeneration = committedGen,
+            reachedExplicitEnd = reachedExplicitEnd,
+            paginationMetadataValid = paginationMetadataValid,
+            claimedHasNextPage = hasNextPage,
+            supersededByNewerRequest = supersededByNewerRequest,
+            entryCursorDrifted = false
+        )
+    }
+
+    private fun existingCursorCacheFor(slug: String?): BoundedPageCursorCache? {
+        if (slug == null) return popularCursors
+        return categoryCursorsBySlug[slug]
     }
 
     private fun cursorCacheFor(slug: String?): BoundedPageCursorCache {
@@ -784,7 +1425,12 @@ class TwitchExtractor(
         }
     }
 
-    private suspend fun fetchUsherMasterPlaylist(masterUrl: String, login: String): String {
+    private data class UsherMasterPlaylistResponse(
+        val body: String,
+        val effectiveUrl: String
+    )
+
+    private suspend fun fetchUsherMasterPlaylist(masterUrl: String, login: String): UsherMasterPlaylistResponse {
         val request = Request.Builder()
             .url(masterUrl)
             .get()
@@ -801,10 +1447,16 @@ class TwitchExtractor(
                     if (!bodyText.trimStart().startsWith("#EXTM3U")) {
                         throw IllegalStateException("Twitch Usher 返回了无效的播放列表 ($login)")
                     }
-                    return bodyText
+                    return UsherMasterPlaylistResponse(
+                        body = bodyText,
+                        effectiveUrl = resp.request.url.toString()
+                    )
                 }
                 resp.code == 404 ->
-                    throw IllegalStateException("该 Twitch 频道当前未开播 ($login)")
+                    throw RoomUnavailableException(
+                        LiveStatus.OFFLINE,
+                        "该 Twitch 频道当前未开播 ($login)"
+                    )
                 resp.code == 403 ->
                     throw IllegalStateException("该 Twitch 直播间受订阅或地区权限限制无法播放 (HTTP 403)")
                 else ->
@@ -1137,51 +1789,415 @@ class TwitchExtractor(
     // Bounded Cursor Pagination State
     // -------------------------------------------------------------------------
 
+    private sealed interface CachedPageCursor {
+        data class Cursor(val value: String) : CachedPageCursor
+        data object EndOfFeed : CachedPageCursor
+    }
+
     private sealed interface CursorLookup {
         data class Found(val cursor: String) : CursorLookup
         data object ReachedEnd : CursorLookup
         data object Missing : CursorLookup
     }
 
+    private data class PageFetchToken(
+        val cacheInstanceId: Long,
+        val generation: Long,
+        val page: Int,
+        val requestSeq: Long,
+        val entryCursor: String?,
+        val upstreamMembersRevision: Long
+    )
+
+    private sealed interface PageFetchContext {
+        data class FirstPage(val token: PageFetchToken) : PageFetchContext
+        data class CachedPage(
+            val afterCursor: String,
+            val previousPageLogins: Set<String>,
+            val upstreamCursors: Set<String>,
+            val token: PageFetchToken
+        ) : PageFetchContext
+        data class ColdWalk(
+            val generation: Long,
+            val startWalkPage: Int,
+            val startAfterCursor: String?,
+            val startPreviousLogins: Set<String>,
+            val startVisitedCursors: Set<String>,
+            val startToken: PageFetchToken
+        ) : PageFetchContext
+        data object ReachedEnd : PageFetchContext
+        data object Unreachable : PageFetchContext
+    }
+
+    private data class PageMembersSnapshot(
+        val logins: Set<String>,
+        val revision: Long
+    )
+
     private class BoundedPageCursorCache(private val maxPages: Int) {
-        private val nextCursorByTargetPage = object : LinkedHashMap<Int, String>(16, 0.75f, true) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, String>?): Boolean =
+        val instanceId: Long = globalCacheInstanceSeq.incrementAndGet()
+        private var committedGeneration: Long = 0L
+        private var latestPage1Seq: Long = 0L
+        private val latestPageRequestSeq = object : LinkedHashMap<Int, Long>(16, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, Long>?): Boolean =
+                size > maxPages * 2
+        }
+        private val nextCursorByTargetPage = object : LinkedHashMap<Int, CachedPageCursor>(16, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, CachedPageCursor>?): Boolean =
                 size > maxPages
         }
-        private val loginsByPage = object : LinkedHashMap<Int, Set<String>>(16, 0.75f, true) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, Set<String>>?): Boolean =
+        private val visitedCursorTargetPageByCursor = LinkedHashMap<String, Int>(64)
+        private val membersByPage = object : LinkedHashMap<Int, PageMembersSnapshot>(16, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, PageMembersSnapshot>?): Boolean =
                 size > maxPages
         }
 
-        fun lookupCursor(targetPage: Int): CursorLookup {
-            val raw = nextCursorByTargetPage[targetPage] ?: return CursorLookup.Missing
-            return if (raw == END_SENTINEL) CursorLookup.ReachedEnd else CursorLookup.Found(raw)
+        private fun cursorValueAt(targetPage: Int): String? =
+            (nextCursorByTargetPage[targetPage] as? CachedPageCursor.Cursor)?.value
+
+        fun acquirePageFetchContext(targetPage: Int): PageFetchContext {
+            if (targetPage <= 1) {
+                val seq = globalRequestSeq.incrementAndGet()
+                latestPage1Seq = seq
+                return PageFetchContext.FirstPage(
+                    token = PageFetchToken(
+                        cacheInstanceId = instanceId,
+                        generation = committedGeneration,
+                        page = 1,
+                        requestSeq = seq,
+                        entryCursor = null,
+                        upstreamMembersRevision = NO_MEMBERS_REVISION
+                    )
+                )
+            }
+            if (isAtOrPastEnd(targetPage)) {
+                return PageFetchContext.ReachedEnd
+            }
+            return when (val lookup = lookupCursor(targetPage)) {
+                is CursorLookup.ReachedEnd -> PageFetchContext.ReachedEnd
+                is CursorLookup.Found -> {
+                    val seq = globalRequestSeq.incrementAndGet()
+                    latestPageRequestSeq[targetPage] = seq
+                    PageFetchContext.CachedPage(
+                        afterCursor = lookup.cursor,
+                        previousPageLogins = loginsOnPage(targetPage - 1),
+                        upstreamCursors = upstreamCursorsUpTo(targetPage),
+                        token = PageFetchToken(
+                            cacheInstanceId = instanceId,
+                            generation = committedGeneration,
+                            page = targetPage,
+                            requestSeq = seq,
+                            entryCursor = lookup.cursor,
+                            upstreamMembersRevision = membersRevisionOnPage(targetPage - 1)
+                        )
+                    )
+                }
+                is CursorLookup.Missing -> {
+                    val startWalkPage = highestKnownPageBelow(targetPage)
+                    if (targetPage - startWalkPage > MAX_COLD_PAGE_WALK) {
+                        return PageFetchContext.Unreachable
+                    }
+                    val startCursor = if (startWalkPage == 1) {
+                        null
+                    } else {
+                        when (val st = lookupCursor(startWalkPage)) {
+                            is CursorLookup.Found -> st.cursor
+                            else -> return PageFetchContext.ReachedEnd
+                        }
+                    }
+                    val seq = globalRequestSeq.incrementAndGet()
+                    if (startWalkPage == 1) {
+                        latestPage1Seq = seq
+                    } else {
+                        latestPageRequestSeq[startWalkPage] = seq
+                    }
+                    PageFetchContext.ColdWalk(
+                        generation = committedGeneration,
+                        startWalkPage = startWalkPage,
+                        startAfterCursor = startCursor,
+                        startPreviousLogins = if (startWalkPage > 1) loginsOnPage(startWalkPage - 1) else emptySet(),
+                        startVisitedCursors = upstreamCursorsUpTo(startWalkPage),
+                        startToken = PageFetchToken(
+                            cacheInstanceId = instanceId,
+                            generation = committedGeneration,
+                            page = startWalkPage,
+                            requestSeq = seq,
+                            entryCursor = startCursor,
+                            upstreamMembersRevision = if (startWalkPage > 1) {
+                                membersRevisionOnPage(startWalkPage - 1)
+                            } else {
+                                NO_MEMBERS_REVISION
+                            }
+                        )
+                    )
+                }
+            }
+        }
+
+        fun acquireWalkStepToken(
+            page: Int,
+            expectedCacheInstanceId: Long,
+            expectedGeneration: Long,
+            entryCursor: String
+        ): PageFetchToken {
+            if (instanceId != expectedCacheInstanceId ||
+                committedGeneration != expectedGeneration ||
+                cursorValueAt(page) != entryCursor
+            ) {
+                return PageFetchToken(
+                    cacheInstanceId = expectedCacheInstanceId,
+                    generation = expectedGeneration,
+                    page = page,
+                    requestSeq = INVALID_REQUEST_SEQ,
+                    entryCursor = entryCursor,
+                    upstreamMembersRevision = INVALID_MEMBERS_REVISION
+                )
+            }
+            val seq = globalRequestSeq.incrementAndGet()
+            latestPageRequestSeq[page] = seq
+            return PageFetchToken(
+                cacheInstanceId = instanceId,
+                generation = expectedGeneration,
+                page = page,
+                requestSeq = seq,
+                entryCursor = entryCursor,
+                upstreamMembersRevision = membersRevisionOnPage(page - 1)
+            )
+        }
+
+        fun currentGeneration(): Long = committedGeneration
+
+        fun lookupCursor(targetPage: Int): CursorLookup = when (val cached = nextCursorByTargetPage[targetPage]) {
+            null -> CursorLookup.Missing
+            is CachedPageCursor.EndOfFeed -> CursorLookup.ReachedEnd
+            is CachedPageCursor.Cursor -> CursorLookup.Found(cached.value)
+        }
+
+        fun isAtOrPastEnd(targetPage: Int): Boolean =
+            targetPage > MAX_SUPPORTED_PAGINATION_PAGE ||
+                hasCommittedEndAtOrBefore(targetPage)
+
+        private fun hasCommittedEndAtOrBefore(targetPage: Int): Boolean =
+            nextCursorByTargetPage.entries.any { (page, cursor) ->
+                page <= targetPage && cursor is CachedPageCursor.EndOfFeed
+            }
+
+        fun authoritativeContinuationAfter(
+            page: Int,
+            token: PageFetchToken
+        ): AuthoritativeContinuation {
+            if (instanceId != token.cacheInstanceId) {
+                return AuthoritativeContinuation.UNKNOWN
+            }
+            val nextPage = page + 1
+            if (committedGeneration == token.generation) {
+                if (page > 1 &&
+                    token.entryCursor != null &&
+                    cursorValueAt(page) != token.entryCursor
+                ) {
+                    return AuthoritativeContinuation.UNKNOWN
+                }
+                return continuationAtNextPage(nextPage)
+            }
+            if (committedGeneration > token.generation) {
+                return if (page == 1) {
+                    continuationAtNextPage(2)
+                } else if (token.entryCursor != null && cursorValueAt(page) == token.entryCursor) {
+                    continuationAtNextPage(nextPage)
+                } else {
+                    AuthoritativeContinuation.UNKNOWN
+                }
+            }
+            return AuthoritativeContinuation.UNKNOWN
+        }
+
+        private fun continuationAtNextPage(nextPage: Int): AuthoritativeContinuation {
+            if (hasCommittedEndAtOrBefore(nextPage)) {
+                return AuthoritativeContinuation.CONFIRMED_END
+            }
+            return when (lookupCursor(nextPage)) {
+                is CursorLookup.Found -> AuthoritativeContinuation.HAS_NEXT_CURSOR
+                is CursorLookup.ReachedEnd -> AuthoritativeContinuation.CONFIRMED_END
+                is CursorLookup.Missing -> AuthoritativeContinuation.UNKNOWN
+            }
+        }
+
+        fun isVisitedUpstreamCursor(page: Int, candidateNextCursor: String): Boolean {
+            val seenAtTargetPage = visitedCursorTargetPageByCursor[candidateNextCursor]
+            if (seenAtTargetPage != null && seenAtTargetPage <= page) return true
+            return nextCursorByTargetPage.entries.any { (p, cursor) ->
+                p <= page && cursor is CachedPageCursor.Cursor && cursor.value == candidateNextCursor
+            }
+        }
+
+        fun upstreamCursorsUpTo(page: Int): Set<String> {
+            if (page <= 1) return emptySet()
+            if (visitedCursorTargetPageByCursor.isEmpty() && nextCursorByTargetPage.isEmpty()) {
+                return emptySet()
+            }
+            val cursors = LinkedHashSet<String>()
+            for ((cursor, targetPage) in visitedCursorTargetPageByCursor.entries) {
+                if (targetPage <= page) {
+                    cursors.add(cursor)
+                }
+            }
+            for ((p, cursor) in nextCursorByTargetPage.entries) {
+                if (p <= page && cursor is CachedPageCursor.Cursor) {
+                    cursors.add(cursor.value)
+                }
+            }
+            return cursors
         }
 
         fun highestKnownPageBelow(targetPage: Int): Int {
             var best = 1
-            for (p in nextCursorByTargetPage.keys) {
-                if (p in 2 until targetPage && nextCursorByTargetPage[p] != END_SENTINEL && p > best) {
+            for ((p, cursor) in nextCursorByTargetPage.entries) {
+                if (p in 2 until targetPage && cursor is CachedPageCursor.Cursor && p > best) {
                     best = p
                 }
             }
             return best
         }
 
-        fun loginsOnPage(page: Int): Set<String> = loginsByPage[page].orEmpty()
+        fun loginsOnPage(page: Int): Set<String> = membersByPage[page]?.logins.orEmpty()
 
-        fun recordPageResult(page: Int, logins: Set<String>, nextCursor: String?) {
-            loginsByPage[page] = logins
-            nextCursorByTargetPage[page + 1] = nextCursor ?: END_SENTINEL
+        fun cachedLoginsOnPage(page: Int): Set<String>? = membersByPage[page]?.logins
+
+        private fun membersRevisionOnPage(page: Int): Long =
+            membersByPage[page]?.revision ?: NO_MEMBERS_REVISION
+
+        fun hasEntryCursorDrifted(token: PageFetchToken): Boolean =
+            token.page > 1 &&
+                token.entryCursor != null &&
+                cursorValueAt(token.page) != token.entryCursor
+
+        fun isTokenSuperseded(token: PageFetchToken): Boolean {
+            if (token.cacheInstanceId != instanceId) return true
+            if (token.requestSeq == INVALID_REQUEST_SEQ) return true
+            return if (token.page == 1) {
+                token.requestSeq != latestPage1Seq || committedGeneration > token.generation
+            } else {
+                token.generation != committedGeneration ||
+                    latestPageRequestSeq[token.page] != token.requestSeq ||
+                    token.entryCursor == null ||
+                    cursorValueAt(token.page) != token.entryCursor ||
+                    token.upstreamMembersRevision == INVALID_MEMBERS_REVISION ||
+                    membersRevisionOnPage(token.page - 1) != token.upstreamMembersRevision
+            }
+        }
+
+        fun currentPreviousPageLoginsFor(token: PageFetchToken): Set<String>? {
+            val prevPage = token.page - 1
+            if (prevPage < 1) return null
+            val entryCursor = token.entryCursor ?: return null
+            if (cursorValueAt(token.page) != entryCursor) return null
+            return membersByPage[prevPage]?.logins
+        }
+
+        fun recordPageResult(
+            page: Int,
+            token: PageFetchToken,
+            logins: Set<String>,
+            nextCursor: String?,
+            reachedExplicitEnd: Boolean,
+            paginationMetadataValid: Boolean = true
+        ): Long? {
+            if (token.cacheInstanceId != instanceId || token.requestSeq == INVALID_REQUEST_SEQ) {
+                return null
+            }
+            if (!paginationMetadataValid || (nextCursor == null && !reachedExplicitEnd)) {
+                // Neither a valid continuation cursor nor a valid explicit end signal was present:
+                // preserve any previously verified generation, cursors, members, and request seqs
+                // (and avoid committing incomplete pagination state or fake EndOfFeed on cold start).
+                return null
+            }
+            if (page == 1) {
+                if (token.page != 1 || token.requestSeq != latestPage1Seq) return null
+                committedGeneration++
+                latestPageRequestSeq.clear()
+                nextCursorByTargetPage.clear()
+                visitedCursorTargetPageByCursor.clear()
+                membersByPage.clear()
+                membersByPage[1] = PageMembersSnapshot(
+                    logins = logins,
+                    revision = globalMembersRevisionSeq.incrementAndGet()
+                )
+                if (!reachedExplicitEnd && nextCursor != null) {
+                    nextCursorByTargetPage[2] = CachedPageCursor.Cursor(nextCursor)
+                    visitedCursorTargetPageByCursor[nextCursor] = 2
+                } else {
+                    nextCursorByTargetPage[2] = CachedPageCursor.EndOfFeed
+                }
+                return committedGeneration
+            }
+
+            if (token.page != page) return null
+            if (token.generation != committedGeneration) return null
+            if (latestPageRequestSeq[page] != token.requestSeq) return null
+            if (token.entryCursor == null || cursorValueAt(page) != token.entryCursor) return null
+            if (token.upstreamMembersRevision == INVALID_MEMBERS_REVISION ||
+                membersRevisionOnPage(page - 1) != token.upstreamMembersRevision
+            ) {
+                return null
+            }
+
+            val targetNextPage = page + 1
+            val newNextValue: CachedPageCursor = if (!reachedExplicitEnd && nextCursor != null) {
+                CachedPageCursor.Cursor(nextCursor)
+            } else {
+                CachedPageCursor.EndOfFeed
+            }
+
+            val previousSnapshot = membersByPage[page]
+            val membersChanged = previousSnapshot == null || previousSnapshot.logins != logins
+            val effectiveRevision = if (membersChanged) {
+                globalMembersRevisionSeq.incrementAndGet()
+            } else {
+                previousSnapshot.revision
+            }
+            membersByPage[page] = PageMembersSnapshot(logins = logins, revision = effectiveRevision)
+
+            val previousNextValue = nextCursorByTargetPage[targetNextPage]
+            val nextCursorChanged = previousNextValue != newNextValue
+            if (targetNextPage <= MAX_SUPPORTED_PAGINATION_PAGE || newNextValue is CachedPageCursor.EndOfFeed) {
+                nextCursorByTargetPage[targetNextPage] = newNextValue
+            } else {
+                nextCursorByTargetPage.remove(targetNextPage)
+            }
+            if (nextCursorChanged || membersChanged) {
+                nextCursorByTargetPage.keys.removeAll { it > targetNextPage }
+                membersByPage.keys.removeAll { it >= targetNextPage }
+                latestPageRequestSeq.keys.removeAll { it >= targetNextPage }
+                visitedCursorTargetPageByCursor.entries.removeAll { (_, targetP) ->
+                    targetP > targetNextPage || (nextCursorChanged && targetP == targetNextPage)
+                }
+            }
+            if (newNextValue is CachedPageCursor.Cursor &&
+                targetNextPage <= MAX_SUPPORTED_PAGINATION_PAGE &&
+                (newNextValue.value in visitedCursorTargetPageByCursor ||
+                    visitedCursorTargetPageByCursor.size < MAX_GENERATION_CURSOR_HISTORY)
+            ) {
+                visitedCursorTargetPageByCursor[newNextValue.value] = targetNextPage
+            }
+            return committedGeneration
         }
 
         fun clear() {
+            committedGeneration++
+            latestPage1Seq = globalRequestSeq.incrementAndGet()
+            latestPageRequestSeq.clear()
             nextCursorByTargetPage.clear()
-            loginsByPage.clear()
+            visitedCursorTargetPageByCursor.clear()
+            membersByPage.clear()
         }
 
         companion object {
-            private const val END_SENTINEL = "__END_OF_FEED__"
+            const val INVALID_REQUEST_SEQ = -1L
+            const val NO_MEMBERS_REVISION = 0L
+            const val INVALID_MEMBERS_REVISION = -1L
+            private val globalCacheInstanceSeq = AtomicLong(0L)
+            private val globalRequestSeq = AtomicLong(0L)
+            private val globalMembersRevisionSeq = AtomicLong(0L)
         }
     }
 
@@ -1241,8 +2257,11 @@ class TwitchExtractor(
 
         private const val CATEGORIES_CACHE_TTL_MS = 10 * 60 * 1_000L
         private const val MAX_CACHED_PAGES = 16
+        internal const val MAX_GENERATION_CURSOR_HISTORY = 256
+        private const val MAX_SUPPORTED_PAGINATION_PAGE = MAX_GENERATION_CURSOR_HISTORY + 1
         private const val MAX_CACHED_CATEGORY_SLUGS = 8
         private const val MAX_COLD_PAGE_WALK = 5
+        private const val MAX_CURSOR_DRIFT_RETRIES = 2
         private const val MAX_GQL_RESPONSE_BYTES = 2 * 1024 * 1024
         private const val MAX_HLS_PLAYLIST_BYTES = 512 * 1024
 
@@ -1383,6 +2402,193 @@ class TwitchExtractor(
 
         private fun urlEncodeComponent(raw: String): String =
             URLEncoder.encode(raw, StandardCharsets.UTF_8.name()).replace("+", "%20")
+
+        // Leaf consumed containers only: errorPath.isPrefixOf(target) matches any ancestor
+        // (e.g. ["searchFor"], ["searchFor", "channels"]), while target.isPrefixOf(errorPath)
+        // matches ONLY descendants of the consumed list/item container and never rejects
+        // valid empty `edges: []` due to errors on unused sibling fields like `cursor`.
+        private val POPULAR_STREAMS_ERROR_PATHS = listOf(
+            listOf("streams", "edges")
+        )
+        private val POPULAR_PAGE_INFO_ERROR_PATHS = listOf(
+            listOf("streams", "pageInfo")
+        )
+        private val CATEGORY_STREAMS_ERROR_PATHS = listOf(
+            listOf("game", "streams", "edges")
+        )
+        private val CATEGORY_PAGE_INFO_ERROR_PATHS = listOf(
+            listOf("game", "streams", "pageInfo")
+        )
+        private val SEARCH_CHANNELS_ERROR_PATHS = listOf(
+            listOf("searchFor", "channels", "edges")
+        )
+        private val CATEGORIES_ERROR_PATHS = listOf(
+            listOf("games", "edges"),
+            listOf("directoriesWithTags", "edges")
+        )
+        private val ROOM_DETAIL_ERROR_PATHS = listOf(
+            listOf("user")
+        )
+
+        internal fun throwIfGraphQlErrorsAffectTarget(
+            root: JsonObject,
+            targetPathPrefixes: List<List<String>>,
+            hasUsableResults: Boolean
+        ) {
+            val errorsArray = root.arrayField("errors")
+            if (errorsArray.isNullOrEmpty()) return
+
+            val blockingMessages = ArrayList<String>(errorsArray.size)
+            for (errElem in errorsArray) {
+                val errObj = errElem as? JsonObject
+                val message = errObj?.stringField("message")?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: (errElem as? JsonPrimitive)?.content?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: "Unknown GraphQL error"
+                val errorPath = extractGraphQlErrorPath(errObj)
+
+                val isBlocking = if (errorPath.isEmpty()) {
+                    !hasUsableResults
+                } else {
+                    val hitsTargetContainer = targetPathPrefixes.any { target ->
+                        errorPath == target || errorPath.isPrefixOf(target)
+                    }
+                    val hitsTargetDescendant = targetPathPrefixes.any { target ->
+                        target.isPrefixOf(errorPath)
+                    }
+                    hitsTargetContainer || (hitsTargetDescendant && !hasUsableResults)
+                }
+
+                if (isBlocking) {
+                    blockingMessages.add(message)
+                }
+            }
+
+            if (blockingMessages.isNotEmpty()) {
+                throw IOException("Twitch GQL 错误: ${blockingMessages.joinToString("; ")}")
+            }
+        }
+
+        private fun hasGraphQlErrorAt(
+            root: JsonObject,
+            targetPathPrefixes: List<List<String>>
+        ): Boolean {
+            val errorsArray = root.arrayField("errors")
+            if (errorsArray.isNullOrEmpty()) return false
+            for (errElem in errorsArray) {
+                val errorPath = extractGraphQlErrorPath(errElem as? JsonObject)
+                if (errorPath.isEmpty()) continue
+                if (targetPathPrefixes.any { target ->
+                        errorPath == target || errorPath.isPrefixOf(target) || target.isPrefixOf(errorPath)
+                    }
+                ) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        private fun hasGraphQlErrorAtEdgeCursor(
+            root: JsonObject?,
+            targetPathPrefixes: List<List<String>>,
+            edgeIndex: Int? = null
+        ): Boolean {
+            val errorsArray = root?.arrayField("errors")
+            if (errorsArray.isNullOrEmpty()) return false
+            for (errElem in errorsArray) {
+                val errorPath = extractGraphQlErrorPath(errElem as? JsonObject)
+                if (errorPath.isEmpty()) continue
+                for (targetPrefix in targetPathPrefixes) {
+                    val edgesPrefix = if (targetPrefix.lastOrNull() == "edges") {
+                        targetPrefix
+                    } else {
+                        targetPrefix + "edges"
+                    }
+                    if (errorPath.size < edgesPrefix.size + 2) continue
+                    if (!edgesPrefix.isPrefixOf(errorPath)) continue
+                    val idx = errorPath[edgesPrefix.size].toIntOrNull() ?: continue
+                    if (idx < 0) continue
+                    if (edgeIndex != null && idx != edgeIndex) continue
+                    if (errorPath[edgesPrefix.size + 1] == "cursor") {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+
+        private fun extractGraphQlErrorPath(errObj: JsonObject?): List<String> {
+            val rawPath = errObj?.arrayField("path") ?: return emptyList()
+            if (rawPath.isEmpty()) return emptyList()
+            val segments = ArrayList<String>(rawPath.size)
+            for (elem in rawPath) {
+                val seg = (elem as? JsonPrimitive)?.content?.trim().orEmpty()
+                if (seg.isNotEmpty()) segments.add(seg)
+            }
+            return segments
+        }
+
+        private fun List<String>.isPrefixOf(other: List<String>): Boolean {
+            if (size > other.size) return false
+            for (i in indices) {
+                if (this[i] != other[i]) return false
+            }
+            return true
+        }
+
+        internal fun hasExternalDemuxedAudioForSelectedVariant(
+            masterPlaylist: String,
+            baseUrl: String,
+            selectedUrl: String
+        ): Boolean {
+            val parsed = HlsPlaylistParser.parse(masterPlaylist, baseUrl)
+                as? HlsPlaylistParser.HlsParsedPlaylist.Master
+                ?: return false
+            val matchedVariant = parsed.variants.firstOrNull { variant ->
+                !variant.isAudioOnly && variant.url == selectedUrl
+            } ?: parsed.variants.firstOrNull { variant ->
+                !variant.isAudioOnly && urlsMatchRfc3986(variant.url, selectedUrl)
+            } ?: return false
+            return parsed.hasRfcExternalDemuxedAudioFor(matchedVariant)
+        }
+
+        private fun urlsMatchRfc3986(a: String, b: String): Boolean {
+            if (a == b) return true
+            val urlA = a.toHttpUrlOrNull()
+            val urlB = b.toHttpUrlOrNull()
+            if (urlA != null && urlB != null) {
+                val schemeMatches = urlA.scheme == urlB.scheme ||
+                    ((urlA.scheme == "http" || urlA.scheme == "https") &&
+                        (urlB.scheme == "http" || urlB.scheme == "https"))
+                if (!schemeMatches) return false
+                val portMatches = urlA.port == urlB.port ||
+                    (urlA.scheme != urlB.scheme &&
+                        urlA.port == HttpUrl.defaultPort(urlA.scheme) &&
+                        urlB.port == HttpUrl.defaultPort(urlB.scheme))
+                return portMatches &&
+                    urlA.host == urlB.host &&
+                    urlA.encodedPath == urlB.encodedPath &&
+                    urlA.encodedQuery == urlB.encodedQuery &&
+                    urlA.encodedFragment == urlB.encodedFragment
+            }
+            val schemeEndA = a.indexOf("://")
+            val schemeEndB = b.indexOf("://")
+            if (schemeEndA <= 0 || schemeEndB <= 0) return false
+            val schemeA = a.substring(0, schemeEndA).lowercase(Locale.ROOT)
+            val schemeB = b.substring(0, schemeEndB).lowercase(Locale.ROOT)
+            val schemeMatches = schemeA == schemeB ||
+                ((schemeA == "http" || schemeA == "https") &&
+                    (schemeB == "http" || schemeB == "https"))
+            if (!schemeMatches) return false
+            val afterA = a.substring(schemeEndA + 3)
+            val afterB = b.substring(schemeEndB + 3)
+            val authEndA = afterA.indexOfAny(charArrayOf('/', '?', '#')).let { if (it < 0) afterA.length else it }
+            val authEndB = afterB.indexOfAny(charArrayOf('/', '?', '#')).let { if (it < 0) afterB.length else it }
+            if (!afterA.substring(0, authEndA).equals(afterB.substring(0, authEndB), ignoreCase = true)) {
+                return false
+            }
+            return afterA.substring(authEndA) == afterB.substring(authEndB)
+        }
 
         private fun resolveTwitchImageTemplate(raw: String, width: Int, height: Int): String {
             val trimmed = raw.trim()

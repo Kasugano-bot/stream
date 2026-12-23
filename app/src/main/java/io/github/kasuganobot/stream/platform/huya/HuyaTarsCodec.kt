@@ -36,6 +36,7 @@ object HuyaTarsCodec {
     private const val STATUS_RESULT_CODE = "STATUS_RESULT_CODE"
     private const val STATUS_RESULT_DESC = "STATUS_RESULT_DESC"
     private const val MAX_STRING_BYTES = 16 * 1024 * 1024
+    private const val MAX_STRICT_STRUCT_DEPTH = 32
 
     data class Head(val tag: Int, val type: Int)
 
@@ -263,6 +264,222 @@ object HuyaTarsCodec {
             // Fall through to direct bytes map fallback
         }
         return runCatching { Reader(sBuffer).readBytesMap(0) }.getOrDefault(emptyMap())
+    }
+
+    /**
+     * Strictly decodes a 4-byte-length-prefixed TUP3 `RequestPacket` or Tars `ResponsePacket`,
+     * enforcing exact outer frame length (`declaredSize == framedBytes.size`), exact full-buffer
+     * consumption of the packet body with balanced nested structs, and exact consumption of `sBuffer`.
+     *
+     * Throws [IllegalArgumentException] or [IndexOutOfBoundsException] on any trailing garbage,
+     * truncated field, unclosed struct, or malformed attribute map.
+     */
+    fun decodeTupPacketStrict(framedBytes: ByteArray): TupDecodedPacket {
+        if (framedBytes.size <= 4) {
+            throw IllegalArgumentException("TUP packet too short: ${framedBytes.size} bytes")
+        }
+        val declaredSize =
+            ((framedBytes[0].toInt() and 0xFF) shl 24) or
+                ((framedBytes[1].toInt() and 0xFF) shl 16) or
+                ((framedBytes[2].toInt() and 0xFF) shl 8) or
+                (framedBytes[3].toInt() and 0xFF)
+        if (declaredSize != framedBytes.size) {
+            throw IllegalArgumentException(
+                "TUP frame length mismatch: declared=$declaredSize, actual=${framedBytes.size}"
+            )
+        }
+
+        val body = framedBytes.copyOfRange(4, declaredSize)
+
+        // Pass 1: Verify the entire top-level Tars payload is strictly well-formed with zero trailing/unclosed bytes
+        // and strictly unique field tags (a valid Tars struct never repeats the same tag ID).
+        val scanner = Reader(body)
+        val seenTopLevelTags = HashSet<Int>()
+        var tag5Type: Int? = null
+        while (scanner.hasRemaining()) {
+            val head = scanner.readHead()
+            if (head.type == TYPE_STRUCT_END) {
+                throw IllegalArgumentException("Unexpected top-level Tars STRUCT_END in TUP packet")
+            }
+            if (!seenTopLevelTags.add(head.tag)) {
+                throw IllegalArgumentException("Duplicate top-level Tars tag=${head.tag} in TUP packet")
+            }
+            if (head.tag == 5) {
+                tag5Type = head.type
+            }
+            scanner.skipFieldStrict(head.type)
+        }
+
+        // Pass 2: Decode fields strictly according to RequestPacket vs ResponsePacket layout.
+        val isRequestPacketLayout = tag5Type == TYPE_STRING1 || tag5Type == TYPE_STRING4
+        if (isRequestPacketLayout) {
+            var version: Short = TUP_VERSION_3
+            var packetType: Byte = 0
+            var messageType = 0
+            var requestId = 0
+            var servant = ""
+            var func = ""
+            var sBuffer = ByteArray(0)
+            var context: Map<String, String> = emptyMap()
+            var status: Map<String, String> = emptyMap()
+
+            val reader = Reader(body)
+            while (reader.hasRemaining()) {
+                val head = reader.readHead()
+                when (head.tag) {
+                    1 -> version = reader.readIntValueByTypeStrict(head.type).toShort()
+                    2 -> packetType = reader.readIntValueByTypeStrict(head.type).toByte()
+                    3 -> messageType = reader.readIntValueByTypeStrict(head.type)
+                    4 -> requestId = reader.readIntValueByTypeStrict(head.type)
+                    5 -> servant = reader.readStringValueByTypeStrict(head.type)
+                    6 -> func = reader.readStringValueByTypeStrict(head.type)
+                    7 -> sBuffer = reader.readBytesValueByTypeStrict(head.type)
+                    8 -> reader.readIntValueByTypeStrict(head.type) // iTimeout
+                    9 -> context = reader.readStringMapValueByTypeStrict(head.type)
+                    10 -> status = reader.readStringMapValueByTypeStrict(head.type)
+                    else -> reader.skipFieldStrict(head.type)
+                }
+            }
+            val retCode = status[STATUS_RESULT_CODE]?.let { raw ->
+                raw.trim().toIntOrNull()
+                    ?: throw IllegalArgumentException("Invalid TUP STATUS_RESULT_CODE: $raw")
+            } ?: 0
+            val resultDesc = status[STATUS_RESULT_DESC].orEmpty()
+            val attrs = decodeUniAttributesStrict(sBuffer, version)
+            return TupDecodedPacket(
+                version = version,
+                packetType = packetType,
+                messageType = messageType,
+                requestId = requestId,
+                servantName = servant,
+                funcName = func,
+                retCode = retCode,
+                resultDesc = resultDesc,
+                rawBuffer = sBuffer,
+                attributes = attrs,
+                context = context,
+                status = status
+            )
+        }
+
+        var respVer: Short = TUP_VERSION_3
+        var respPktType: Byte = 0
+        var respReqId = 0
+        var respMsgType = 0
+        var retCode = 0
+        var sBuffer: ByteArray? = null
+        var status: Map<String, String> = emptyMap()
+        var resultDesc: String? = null
+
+        val respReader = Reader(body)
+        while (respReader.hasRemaining()) {
+            val head = respReader.readHead()
+            when (head.tag) {
+                1 -> respVer = respReader.readIntValueByTypeStrict(head.type).toShort()
+                2 -> respPktType = respReader.readIntValueByTypeStrict(head.type).toByte()
+                3 -> respReqId = respReader.readIntValueByTypeStrict(head.type)
+                4 -> respMsgType = respReader.readIntValueByTypeStrict(head.type)
+                5 -> retCode = respReader.readIntValueByTypeStrict(head.type)
+                6 -> {
+                    if (sBuffer != null) {
+                        throw IllegalArgumentException("Duplicate ResponsePacket sBuffer across tags 6 and 7")
+                    }
+                    sBuffer = respReader.readBytesValueByTypeStrict(head.type)
+                }
+                7 -> when {
+                    head.type == TYPE_MAP -> status = respReader.readStringMapValueByTypeStrict(head.type)
+                    sBuffer == null && (head.type == TYPE_SIMPLE_LIST || head.type == TYPE_LIST || head.type == TYPE_ZERO_TAG) ->
+                        sBuffer = respReader.readBytesValueByTypeStrict(head.type)
+                    else -> throw IllegalArgumentException("Unexpected Tars type=${head.type} at ResponsePacket tag 7")
+                }
+                8 -> resultDesc = respReader.readStringValueByTypeStrict(head.type)
+                else -> respReader.skipFieldStrict(head.type)
+            }
+        }
+        val finalBuffer = sBuffer ?: ByteArray(0)
+        val attrs = decodeUniAttributesStrict(finalBuffer, respVer)
+        return TupDecodedPacket(
+            version = respVer,
+            packetType = respPktType,
+            messageType = respMsgType,
+            requestId = respReqId,
+            servantName = "",
+            funcName = "",
+            retCode = retCode,
+            resultDesc = resultDesc ?: status[STATUS_RESULT_DESC].orEmpty(),
+            rawBuffer = finalBuffer,
+            attributes = attrs,
+            status = status
+        )
+    }
+
+    private fun decodeUniAttributesStrict(
+        sBuffer: ByteArray,
+        versionHint: Short = TUP_VERSION_3
+    ): Map<String, ByteArray> {
+        if (sBuffer.isEmpty()) return emptyMap()
+
+        fun decodeTup3Exact(): Map<String, ByteArray> {
+            val r = Reader(sBuffer)
+            val head = r.readHead()
+            if (head.tag != 0 || head.type != TYPE_MAP) {
+                throw IllegalArgumentException("Expected TUP3 attribute MAP at tag 0, got tag=${head.tag}, type=${head.type}")
+            }
+            val map = r.readBytesMapValueByTypeStrict(head.type)
+            if (r.hasRemaining()) {
+                throw IllegalArgumentException("Trailing ${r.remaining} bytes in TUP3 sBuffer")
+            }
+            return map
+        }
+
+        fun decodeTup2Exact(): Map<String, ByteArray> {
+            val r = Reader(sBuffer)
+            val head = r.readHead()
+            if (head.tag != 0 || head.type != TYPE_MAP) {
+                throw IllegalArgumentException("Expected TUP2 attribute MAP at tag 0, got tag=${head.tag}, type=${head.type}")
+            }
+            val count = r.readImmediateSizeStrict(maxAllowed = r.remaining / 2)
+            val out = LinkedHashMap<String, ByteArray>(count)
+            repeat(count) {
+                val kHead = r.readHead()
+                if (kHead.tag != 0) {
+                    throw IllegalArgumentException("Expected TUP2 map key tag 0, got ${kHead.tag}")
+                }
+                val key = r.readStringValueByTypeStrict(kHead.type)
+                val vHead = r.readHead()
+                if (vHead.tag != 1) {
+                    throw IllegalArgumentException("Expected TUP2 map value tag 1, got ${vHead.tag}")
+                }
+                val innerMap = r.readBytesMapValueByTypeStrict(vHead.type)
+                if (innerMap.size != 1) {
+                    throw IllegalArgumentException(
+                        "Expected single-entry TUP2 inner attribute map for key=$key, got size=${innerMap.size}"
+                    )
+                }
+                if (out.put(key, innerMap.values.first()) != null) {
+                    throw IllegalArgumentException("Duplicate TUP2 attribute map key: $key")
+                }
+            }
+            if (r.hasRemaining()) {
+                throw IllegalArgumentException("Trailing ${r.remaining} bytes in TUP2 sBuffer")
+            }
+            return out
+        }
+
+        val firstTry: () -> Map<String, ByteArray> =
+            if (versionHint == TUP_VERSION_2) ::decodeTup2Exact else ::decodeTup3Exact
+        val secondTry: () -> Map<String, ByteArray> =
+            if (versionHint == TUP_VERSION_2) ::decodeTup3Exact else ::decodeTup2Exact
+
+        return try {
+            firstTry()
+        } catch (firstErr: Exception) {
+            try {
+                secondTry()
+            } catch (_: Exception) {
+                throw firstErr
+            }
+        }
     }
 
     class Writer(initialCapacity: Int = 128) {
@@ -750,6 +967,199 @@ object HuyaTarsCodec {
             skipToStructEnd()
             return result
         }
+
+        internal fun skipFieldStrict(type: Int, depth: Int = 0) {
+            when (type) {
+                TYPE_BYTE -> advance(1)
+                TYPE_SHORT -> advance(2)
+                TYPE_INT, TYPE_FLOAT -> advance(4)
+                TYPE_LONG, TYPE_DOUBLE -> advance(8)
+                TYPE_ZERO_TAG -> Unit
+                TYPE_STRING1 -> {
+                    ensureRemaining(1)
+                    val len = readUnsignedByte()
+                    advance(len)
+                }
+                TYPE_STRING4 -> {
+                    val len = readRawInt32()
+                    if (len < 0 || len > MAX_STRING_BYTES || len > remaining) {
+                        throw IllegalArgumentException("Invalid Tars STRING4 length to skip: $len")
+                    }
+                    advance(len)
+                }
+                TYPE_SIMPLE_LIST -> {
+                    val elemHead = readHead()
+                    if (elemHead.tag != 0 || (elemHead.type != TYPE_BYTE && elemHead.type != TYPE_ZERO_TAG)) {
+                        throw IllegalArgumentException(
+                            "Unsupported Tars SIMPLE_LIST element head: tag=${elemHead.tag}, type=${elemHead.type}"
+                        )
+                    }
+                    val byteLen = readImmediateSizeStrict(maxAllowed = remaining)
+                    advance(byteLen)
+                }
+                TYPE_MAP -> {
+                    if (depth >= MAX_STRICT_STRUCT_DEPTH) {
+                        throw IllegalArgumentException("Tars nesting depth exceeded")
+                    }
+                    val pairCount = readImmediateSizeStrict(maxAllowed = remaining / 2)
+                    repeat(pairCount) {
+                        val kHead = readHead()
+                        if (kHead.tag != 0 || kHead.type == TYPE_STRUCT_END) {
+                            throw IllegalArgumentException("Invalid Tars MAP key head: tag=${kHead.tag}, type=${kHead.type}")
+                        }
+                        skipFieldStrict(kHead.type, depth + 1)
+                        val vHead = readHead()
+                        if (vHead.tag != 1 || vHead.type == TYPE_STRUCT_END) {
+                            throw IllegalArgumentException("Invalid Tars MAP value head: tag=${vHead.tag}, type=${vHead.type}")
+                        }
+                        skipFieldStrict(vHead.type, depth + 1)
+                    }
+                }
+                TYPE_LIST -> {
+                    if (depth >= MAX_STRICT_STRUCT_DEPTH) {
+                        throw IllegalArgumentException("Tars nesting depth exceeded")
+                    }
+                    val count = readImmediateSizeStrict(maxAllowed = remaining)
+                    repeat(count) {
+                        val eHead = readHead()
+                        if (eHead.tag != 0 || eHead.type == TYPE_STRUCT_END) {
+                            throw IllegalArgumentException("Invalid Tars LIST element head: tag=${eHead.tag}, type=${eHead.type}")
+                        }
+                        skipFieldStrict(eHead.type, depth + 1)
+                    }
+                }
+                TYPE_STRUCT_BEGIN -> {
+                    if (depth >= MAX_STRICT_STRUCT_DEPTH) {
+                        throw IllegalArgumentException("Tars struct nesting depth exceeded")
+                    }
+                    val seenStructTags = HashSet<Int>()
+                    while (true) {
+                        if (!hasRemaining()) {
+                            throw IllegalArgumentException("Unclosed Tars struct (missing STRUCT_END)")
+                        }
+                        val h = readHead()
+                        if (h.type == TYPE_STRUCT_END) {
+                            return
+                        }
+                        if (!seenStructTags.add(h.tag)) {
+                            throw IllegalArgumentException("Duplicate Tars tag=${h.tag} in nested struct")
+                        }
+                        skipFieldStrict(h.type, depth + 1)
+                    }
+                }
+                TYPE_STRUCT_END -> throw IllegalArgumentException("Unexpected Tars STRUCT_END")
+                else -> throw IllegalArgumentException("Unknown Tars field type: $type")
+            }
+        }
+
+        internal fun readLongValueByTypeStrict(type: Int): Long = readLongByType(type)
+
+        internal fun readIntValueByTypeStrict(type: Int): Int {
+            val value = readLongByType(type)
+            if (value !in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()) {
+                throw IllegalArgumentException("Tars integer out of 32-bit Int range: $value")
+            }
+            return value.toInt()
+        }
+
+        internal fun readStringValueByTypeStrict(type: Int): String = when (type) {
+            TYPE_ZERO_TAG -> ""
+            TYPE_STRING1 -> {
+                ensureRemaining(1)
+                val len = readUnsignedByte()
+                ensureRemaining(len)
+                val s = String(buf, position, len, Charsets.UTF_8)
+                position += len
+                s
+            }
+            TYPE_STRING4 -> {
+                val len = readRawInt32()
+                if (len < 0 || len > MAX_STRING_BYTES || len > remaining) {
+                    throw IllegalArgumentException("Invalid Tars STRING4 length: $len")
+                }
+                val s = String(buf, position, len, Charsets.UTF_8)
+                position += len
+                s
+            }
+            else -> throw IllegalArgumentException("Expected Tars STRING type, got type=$type")
+        }
+
+        internal fun readBytesValueByTypeStrict(type: Int): ByteArray = when (type) {
+            TYPE_ZERO_TAG -> ByteArray(0)
+            TYPE_SIMPLE_LIST -> {
+                val elemHead = readHead()
+                if (elemHead.tag != 0 || (elemHead.type != TYPE_BYTE && elemHead.type != TYPE_ZERO_TAG)) {
+                    throw IllegalArgumentException(
+                        "Unsupported Tars SIMPLE_LIST element head: tag=${elemHead.tag}, type=${elemHead.type}"
+                    )
+                }
+                val size = readImmediateSizeStrict(maxAllowed = remaining)
+                val out = buf.copyOfRange(position, position + size)
+                position += size
+                out
+            }
+            TYPE_LIST -> {
+                val size = readImmediateSizeStrict(maxAllowed = remaining)
+                val out = ByteArray(size)
+                for (i in 0 until size) {
+                    out[i] = readImmediateLongAtTag(0).toByte()
+                }
+                out
+            }
+            else -> throw IllegalArgumentException("Expected Tars SIMPLE_LIST/LIST type, got type=$type")
+        }
+
+        internal fun readStringMapValueByTypeStrict(type: Int): Map<String, String> {
+            if (type != TYPE_MAP) {
+                throw IllegalArgumentException("Expected Tars MAP type, got type=$type")
+            }
+            val count = readImmediateSizeStrict(maxAllowed = remaining / 2)
+            if (count == 0) return emptyMap()
+            val result = LinkedHashMap<String, String>(count)
+            repeat(count) {
+                val kHead = readHead()
+                if (kHead.tag != 0) {
+                    throw IllegalArgumentException("Expected Tars MAP key tag 0, got ${kHead.tag}")
+                }
+                val k = readStringValueByTypeStrict(kHead.type)
+                val vHead = readHead()
+                if (vHead.tag != 1) {
+                    throw IllegalArgumentException("Expected Tars MAP value tag 1, got ${vHead.tag}")
+                }
+                val v = readStringValueByTypeStrict(vHead.type)
+                if (result.put(k, v) != null) {
+                    throw IllegalArgumentException("Duplicate Tars string MAP key: $k")
+                }
+            }
+            return result
+        }
+
+        internal fun readBytesMapValueByTypeStrict(type: Int): Map<String, ByteArray> {
+            if (type != TYPE_MAP) {
+                throw IllegalArgumentException("Expected Tars MAP type, got type=$type")
+            }
+            val count = readImmediateSizeStrict(maxAllowed = remaining / 2)
+            if (count == 0) return emptyMap()
+            val result = LinkedHashMap<String, ByteArray>(count)
+            repeat(count) {
+                val kHead = readHead()
+                if (kHead.tag != 0) {
+                    throw IllegalArgumentException("Expected Tars MAP key tag 0, got ${kHead.tag}")
+                }
+                val k = readStringValueByTypeStrict(kHead.type)
+                val vHead = readHead()
+                if (vHead.tag != 1) {
+                    throw IllegalArgumentException("Expected Tars MAP value tag 1, got ${vHead.tag}")
+                }
+                val v = readBytesValueByTypeStrict(vHead.type)
+                if (result.put(k, v) != null) {
+                    throw IllegalArgumentException("Duplicate Tars bytes MAP key: $k")
+                }
+            }
+            return result
+        }
+
+        internal fun readImmediateSizeStrict(maxAllowed: Int): Int = readImmediateSize(maxAllowed)
 
         private fun readImmediateSize(maxAllowed: Int): Int {
             val size = readImmediateLongAtTag(0)

@@ -46,6 +46,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.BufferedReader
+import java.io.IOException
 import java.io.InputStreamReader
 import java.io.InterruptedIOException
 import java.net.InetAddress
@@ -1903,6 +1904,31 @@ class KuaishouUnitTest {
             client.disconnect()
             collectJob.cancel()
         }
+    }
+
+    @Test
+    fun listAndSearchEndpoints_failWithIOExceptionWhenOuterResultIs10EvenIfInnerDataResultIs1() = runBlocking {
+        val outerErrInnerOkJson = """{"result": 10, "error_msg": "outer busy", "data": {"result": 1, "list": []}}"""
+        val mockClient = OkHttpClient.Builder()
+            .addInterceptor(Interceptor { chain ->
+                jsonResponse(chain.request(), outerErrInnerOkJson, code = 200)
+            })
+            .build()
+
+        val extractor = KuaishouExtractor(httpClient = mockClient)
+        assertTrue(
+            "getPopularRooms must fail when outer result=10 masks inner result=1",
+            extractor.getPopularRooms(1).exceptionOrNull() is IOException
+        )
+        assertTrue(
+            "getCategoryRooms must fail when outer result=10 masks inner result=1",
+            extractor.getCategoryRooms(LiveCategory(Platform.KUAISHOU, "1001", "2", "王者荣耀"), 1)
+                .exceptionOrNull() is IOException
+        )
+        assertTrue(
+            "searchRooms must fail when outer result=10 masks inner result=1",
+            extractor.searchRooms("王者", 1).exceptionOrNull() is IOException
+        )
     }
 
     // -------------------------------------------------------------------------

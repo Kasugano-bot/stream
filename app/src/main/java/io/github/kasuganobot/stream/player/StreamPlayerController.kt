@@ -49,6 +49,7 @@ import androidx.media3.extractor.flv.FlvExtractor
 import io.github.kasuganobot.stream.core.log.AppLog
 import io.github.kasuganobot.stream.core.model.DecodeMode
 import io.github.kasuganobot.stream.core.model.LiveRoom
+import io.github.kasuganobot.stream.core.model.LiveStatus
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.PlayableStream
 import io.github.kasuganobot.stream.core.model.StreamCandidateUrl
@@ -68,7 +69,10 @@ import io.github.kasuganobot.stream.player.diagnostics.PlaybackMonitor
 import io.github.kasuganobot.stream.player.diagnostics.StreamTotals
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.Condition
+import java.util.concurrent.locks.ReentrantLock
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -84,6 +88,22 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.Call
+
+/**
+ * Typed stream-renewal outcome distinguishing live-stream replacement from confirmed room
+ * unavailability (offline / replay) and retryable transient errors.
+ */
+sealed interface StreamRenewResult {
+    data class Success(val stream: PlayableStream) : StreamRenewResult
+    data class Unavailable(
+        val status: LiveStatus,
+        val message: String? = null
+    ) : StreamRenewResult
+    data class TransientError(
+        val message: String? = null,
+        val isNetworkError: Boolean = true
+    ) : StreamRenewResult
+}
 
 /**
  * Immutable snapshot of the active live room's display metadata used to populate Media3
@@ -161,6 +181,12 @@ class StreamPlayerController internal constructor(
 
     private val _isAudioFocusInterrupted = MutableStateFlow(false)
     val isAudioFocusInterrupted: StateFlow<Boolean> = _isAudioFocusInterrupted.asStateFlow()
+
+    private val _isAwaitingAudioFocusResume = MutableStateFlow(false)
+    val isAwaitingAudioFocusResume: StateFlow<Boolean> = _isAwaitingAudioFocusResume.asStateFlow()
+
+    private val _isAwaitingNetworkRestore = MutableStateFlow(false)
+    val isAwaitingNetworkRestore: StateFlow<Boolean> = _isAwaitingNetworkRestore.asStateFlow()
 
     private val _isHostInForeground = MutableStateFlow(true)
     val isHostInForeground: StateFlow<Boolean> = _isHostInForeground.asStateFlow()
@@ -245,7 +271,9 @@ class StreamPlayerController internal constructor(
     private val tapLock = Any()
     @Volatile
     private var activeFlvTapListener: FlvStreamTapListener? = null
+    private var activeFlvTapRegistration: FlvTapListenerRegistration? = null
     private var activeFlvTapSubscription: FlvTapSubscriptionHandle? = null
+    private val drainingFlvRegistrations = ArrayList<FlvTapListenerRegistration>(2)
     private var activeFlvSplicer: FlvTagSplicer? = null
     private var activeFlvSourceGeneration: Long = 0L
     internal val hlsTapHub = HlsStreamTapHub()
@@ -267,8 +295,13 @@ class StreamPlayerController internal constructor(
     private var appliedCatchUpSpeed: Float = 1.0f
     private var consecutiveHighBufferSamples: Int = 0
     private var lastBufferingStateAtMs: Long = -1L
-    private var onRenewCallback: (suspend () -> PlayableStream?)? = null
+    private var onRenewResultCallback: (suspend () -> StreamRenewResult)? = null
+    private var onStreamUnavailableCallback: ((LiveStatus) -> Unit)? = null
+    internal var eofRenewBackoffMs: (Int) -> Long = ::defaultEofRenewBackoffMs
+    internal var stablePlaybackResetMs: Long = STABLE_PLAYBACK_RESET_MS
     private var networkRenewAttempts: Int = 0
+    private var becameReadyAtMonoMs: Long = -1L
+    private var stablePlaybackResetJob: Job? = null
     private var pendingAsyncPlayJob: Job? = null
     private var hlsRenewalJob: Job? = null
     private var flvCatchUpJob: Job? = null
@@ -294,6 +327,8 @@ class StreamPlayerController internal constructor(
         set(value) {
             field = value
             _wantsActivePlayback.value = value
+            syncAwaitingAudioFocusResumeState()
+            syncAwaitingNetworkRestoreState()
         }
     @Volatile
     private var lastKnownExoPlayWhenReady: Boolean = false
@@ -301,11 +336,23 @@ class StreamPlayerController internal constructor(
     private var currentPlaybackState: Int = Player.STATE_IDLE
     @Volatile
     private var currentSuppressionReason: Int = Player.PLAYBACK_SUPPRESSION_REASON_NONE
+        set(value) {
+            field = value
+            syncAwaitingAudioFocusResumeState()
+        }
     private var pausedOrInterruptedSinceMs: Long = -1L
     @Volatile
     private var pendingResyncAfterAudioFocusGain: Boolean = false
+        set(value) {
+            field = value
+            syncAwaitingAudioFocusResumeState()
+        }
     @Volatile
     private var pendingResyncAfterNetworkRestore: Boolean = false
+        set(value) {
+            field = value
+            syncAwaitingNetworkRestoreState()
+        }
     private var lastErrorWasNetworkRelated: Boolean = false
     private var liveEdgeResyncInFlight: Boolean = false
     private var hasEnteredReadyForAttempt: Boolean = false
@@ -350,6 +397,7 @@ class StreamPlayerController internal constructor(
                 smoothRenderStartedAtMs = -1L
                 resetCatchUpPlaybackSpeed(cancelPollJob = true)
             }
+            syncStablePlaybackResetTimer()
             syncStallWatchdogState()
             syncLiveCatchUpState()
             syncStreamTelemetryState()
@@ -357,6 +405,9 @@ class StreamPlayerController internal constructor(
 
         override fun onPlaybackStateChanged(playbackState: Int) {
             val prevState = currentPlaybackState
+            if (prevState == Player.STATE_READY && playbackState != Player.STATE_READY) {
+                checkAndResetStablePlaybackBudget()
+            }
             currentPlaybackState = playbackState
             if (isAudioFocusSuppressed()) {
                 _isBuffering.value = false
@@ -390,7 +441,6 @@ class StreamPlayerController internal constructor(
                     activeBufferingTimeoutMs = 0L
                     activeBufferingIsMidPlayback = false
                     _playerError.value = null
-                    networkRenewAttempts = 0
                     if (prevState != Player.STATE_READY) {
                         lastVideoFrameAtMs = clockMs()
                     }
@@ -414,6 +464,7 @@ class StreamPlayerController internal constructor(
                     smoothRenderStartedAtMs = -1L
                 }
             }
+            syncStablePlaybackResetTimer()
             syncStallWatchdogState()
             syncLiveCatchUpState()
             syncStreamTelemetryState()
@@ -433,7 +484,7 @@ class StreamPlayerController internal constructor(
                 }
                 val wasSuppressed = isAudioFocusSuppressed()
                 currentSuppressionReason = playbackSuppressionReason
-                _isAudioFocusInterrupted.value = true
+                setAudioFocusInterrupted(true)
                 smoothRenderStartedAtMs = -1L
                 resetCatchUpPlaybackSpeed(cancelPollJob = true)
                 if (!wasSuppressed || pausedOrInterruptedSinceMs < 0L) {
@@ -451,6 +502,7 @@ class StreamPlayerController internal constructor(
                     }
                 }
                 cancelStallWatchdogJobs()
+                cancelStablePlaybackResetTimer()
                 _stallRecoveryNotice.value = null
                 _isBuffering.value = false
                 _isPlaying.value = false
@@ -467,19 +519,30 @@ class StreamPlayerController internal constructor(
                 } else {
                     0L
                 }
+                val exoStateAtGain = _exoPlayer.value?.playbackState ?: currentPlaybackState
+                val needsLiveEdgeResync = wasSuppressed &&
+                    userWantsPlay &&
+                    _currentStream.value != null &&
+                    (pendingResyncAfterAudioFocusGain ||
+                        pendingResyncAfterNetworkRestore ||
+                        exoStateAtGain == Player.STATE_ENDED ||
+                        (hasEnteredReadyForAttempt && interruptedMs >= LIVE_PAUSE_RESYNC_THRESHOLD_MS))
+                if (needsLiveEdgeResync) {
+                    // Keep pendingResyncAfterAudioFocusGain true until resyncLiveEdgePreservingSelection
+                    // synchronously stops ExoPlayer (leaving STATE_ENDED), avoiding any transient window
+                    // where LivePlaybackServiceController could observe STATE_ENDED with !awaitingFocusResume.
+                    pendingResyncAfterAudioFocusGain = true
+                }
                 currentSuppressionReason = Player.PLAYBACK_SUPPRESSION_REASON_NONE
-                _isAudioFocusInterrupted.value = false
+                setAudioFocusInterrupted(false)
                 if (!wasSuppressed) return
 
                 if (userWantsPlay && _currentStream.value != null) {
                     pausedOrInterruptedSinceMs = -1L
-                    val needsLiveEdgeResync = pendingResyncAfterAudioFocusGain ||
-                        pendingResyncAfterNetworkRestore ||
-                        (hasEnteredReadyForAttempt && interruptedMs >= LIVE_PAUSE_RESYNC_THRESHOLD_MS)
-                    pendingResyncAfterAudioFocusGain = false
                     if (needsLiveEdgeResync) {
                         resyncLiveEdgePreservingSelection("audio_focus_gain_${interruptedMs}ms")
                     } else {
+                        pendingResyncAfterAudioFocusGain = false
                         // Brief audio dip (< 4.5s, e.g. notification chime): resume from buffer without reload
                         lastVideoFrameAtMs = clockMs()
                         val exo = _exoPlayer.value
@@ -490,6 +553,7 @@ class StreamPlayerController internal constructor(
                         if (_isBuffering.value) {
                             startBufferingStallTimer(forceRestart = true)
                         }
+                        syncStablePlaybackResetTimer()
                         syncStallWatchdogState()
                         syncLiveCatchUpState()
                         syncStreamTelemetryState()
@@ -516,8 +580,10 @@ class StreamPlayerController internal constructor(
                     }
                     userWantsPlay = false
                     currentSuppressionReason = Player.PLAYBACK_SUPPRESSION_REASON_NONE
-                    _isAudioFocusInterrupted.value = false
+                    setAudioFocusInterrupted(false)
                     pendingResyncAfterAudioFocusGain = false
+                    pendingResyncAfterNetworkRestore = false
+                    lastErrorWasNetworkRelated = false
                     smoothRenderStartedAtMs = -1L
                     if (stallRefreshInFlight || pendingAsyncPlayJob != null) {
                         playbackGeneration.incrementAndGet()
@@ -555,10 +621,10 @@ class StreamPlayerController internal constructor(
                 val needsResync = pendingResyncAfterAudioFocusGain ||
                     pendingResyncAfterNetworkRestore ||
                     (hasEnteredReadyForAttempt && pausedMs >= LIVE_PAUSE_RESYNC_THRESHOLD_MS)
-                pendingResyncAfterAudioFocusGain = false
                 if (needsResync) {
                     resyncLiveEdgePreservingSelection("play_when_ready_resume_${pausedMs}ms")
                 } else {
+                    pendingResyncAfterAudioFocusGain = false
                     lastVideoFrameAtMs = clockMs()
                     _exoPlayer.value?.let { exo ->
                         if (!exo.playWhenReady) {
@@ -746,24 +812,29 @@ class StreamPlayerController internal constructor(
         if (wasBackgrounded) {
             lastVideoFrameAtMs = clockMs()
         }
+        val awaitingRestore = pendingResyncAfterNetworkRestore
+        if (!userWantsPlay && !awaitingRestore) return
         val stream = _currentStream.value
-        if (userWantsPlay &&
-            stream != null &&
+        if (stream != null &&
             !isAudioFocusSuppressed() &&
             !liveEdgeResyncInFlight &&
             !stallRefreshInFlight
         ) {
             val exo = _exoPlayer.value
             val exoState = exo?.playbackState ?: currentPlaybackState
-            val fellIntoDeadState = pendingResyncAfterNetworkRestore ||
+            val fellIntoDeadState = awaitingRestore ||
                 stallWatchdogExhausted ||
                 _playerError.value != null ||
                 exo == null ||
                 (pendingAsyncPlayJob == null && (exoState == Player.STATE_IDLE || exoState == Player.STATE_ENDED))
             if (fellIntoDeadState) {
+                if (!userWantsPlay) {
+                    userWantsPlay = true
+                }
                 consecutiveStallRecoveries = 0
                 stallWatchdogExhausted = false
-                resyncLiveEdgePreservingSelection("host_foregrounded_recovery")
+                networkRenewAttempts = 0
+                resyncLiveEdgePreservingSelection(REASON_HOST_FOREGROUNDED)
                 return
             }
         }
@@ -792,20 +863,29 @@ class StreamPlayerController internal constructor(
     }
 
     private fun handleNetworkRestoredOnMain() {
-        if (released || !userWantsPlay || _currentStream.value == null) return
+        if (released || _currentStream.value == null) return
+        val awaitingRestore = pendingResyncAfterNetworkRestore
+        if (!userWantsPlay && !awaitingRestore) return
         if (isAudioFocusSuppressed()) {
-            if (pendingResyncAfterNetworkRestore || stallWatchdogExhausted || _playerError.value != null) {
+            if (awaitingRestore || stallWatchdogExhausted || _playerError.value != null) {
+                if (awaitingRestore) {
+                    userWantsPlay = true
+                }
                 pendingResyncAfterAudioFocusGain = true
             }
             return
         }
         if (liveEdgeResyncInFlight || stallRefreshInFlight) return
-        val shouldRecover = pendingResyncAfterNetworkRestore ||
+        val shouldRecover = awaitingRestore ||
             stallWatchdogExhausted ||
             (_playerError.value != null && lastErrorWasNetworkRelated)
         if (shouldRecover) {
+            if (!userWantsPlay) {
+                userWantsPlay = true
+            }
             consecutiveStallRecoveries = 0
             stallWatchdogExhausted = false
+            networkRenewAttempts = 0
             resyncLiveEdgePreservingSelection(REASON_NETWORK_RESTORED)
         }
     }
@@ -932,7 +1012,9 @@ class StreamPlayerController internal constructor(
         onRenewStream: (suspend () -> PlayableStream?)? = null,
         roomTitle: String? = null,
         roomSubtitle: String? = null,
-        roomArtworkUri: String? = null
+        roomArtworkUri: String? = null,
+        onRenewStreamResult: (suspend () -> StreamRenewResult)? = null,
+        onStreamUnavailable: ((LiveStatus) -> Unit)? = null
     ) {
         if (released) return
         if (roomTitle != null || roomSubtitle != null || roomArtworkUri != null) {
@@ -949,6 +1031,7 @@ class StreamPlayerController internal constructor(
         pendingAsyncPlayJob = null
         hlsRenewalJob?.cancel()
         hlsRenewalJob = null
+        cancelStablePlaybackResetTimer()
         resetCatchUpPlaybackSpeed(cancelPollJob = true)
         resetStreamTelemetryState()
         cancelStallWatchdogJobs()
@@ -983,7 +1066,7 @@ class StreamPlayerController internal constructor(
 
         userWantsPlay = !keepPaused
         currentSuppressionReason = Player.PLAYBACK_SUPPRESSION_REASON_NONE
-        _isAudioFocusInterrupted.value = false
+        setAudioFocusInterrupted(false)
         pausedOrInterruptedSinceMs = if (keepPaused) clockMs() else -1L
         pendingResyncAfterAudioFocusGain = false
         pendingResyncAfterNetworkRestore = false
@@ -998,7 +1081,17 @@ class StreamPlayerController internal constructor(
         activeCandidates = orderedCandidates
         activeCandidateIndex = 0
         activeCandidateIsHls = nextPrimaryIsHls
-        onRenewCallback = onRenewStream
+        onRenewResultCallback = onRenewStreamResult ?: onRenewStream?.let { legacy ->
+            {
+                val renewed = legacy.invoke()
+                if (renewed != null) {
+                    StreamRenewResult.Success(renewed)
+                } else {
+                    StreamRenewResult.TransientError(message = null, isNetworkError = false)
+                }
+            }
+        }
+        onStreamUnavailableCallback = onStreamUnavailable
         networkRenewAttempts = 0
         _playerError.value = null
         _activeVideoDecoderName.value = ""
@@ -1034,11 +1127,11 @@ class StreamPlayerController internal constructor(
         val needsLiveEdgeResync = pendingResyncAfterAudioFocusGain ||
             pendingResyncAfterNetworkRestore ||
             (hasEnteredReadyForAttempt && pausedMs >= LIVE_PAUSE_RESYNC_THRESHOLD_MS)
-        pendingResyncAfterAudioFocusGain = false
         if (needsLiveEdgeResync) {
             resyncLiveEdgePreservingSelection("resume_after_pause_${pausedMs}ms")
             return
         }
+        pendingResyncAfterAudioFocusGain = false
 
         val exo = _exoPlayer.value
         if (exo == null || exo.playbackState == Player.STATE_IDLE || exo.playbackState == Player.STATE_ENDED) {
@@ -1063,8 +1156,10 @@ class StreamPlayerController internal constructor(
         }
         userWantsPlay = false
         currentSuppressionReason = Player.PLAYBACK_SUPPRESSION_REASON_NONE
-        _isAudioFocusInterrupted.value = false
+        setAudioFocusInterrupted(false)
         pendingResyncAfterAudioFocusGain = false
+        pendingResyncAfterNetworkRestore = false
+        lastErrorWasNetworkRelated = false
         smoothRenderStartedAtMs = -1L
         resetCatchUpPlaybackSpeed(cancelPollJob = true)
         if (stallRefreshInFlight || liveEdgeResyncInFlight || pendingAsyncPlayJob != null) {
@@ -1076,6 +1171,7 @@ class StreamPlayerController internal constructor(
             _isBuffering.value = false
         }
         cancelStallWatchdogJobs()
+        cancelStablePlaybackResetTimer()
         _stallRecoveryNotice.value = null
         lastKnownExoPlayWhenReady = false
         _exoPlayer.value?.let { exo ->
@@ -1130,32 +1226,67 @@ class StreamPlayerController internal constructor(
         stallRefresh = null
         stallWatchdogExhausted = false
         consecutiveStallRecoveries = 0
+        networkRenewAttempts = 0
         _stallRecoveryNotice.value = null
         resetStreamTelemetryState()
         cancelStallWatchdogJobs()
-        val renewer = onRenewCallback
-        if (renewer != null) {
+        cancelStablePlaybackResetTimer()
+        val richRenewer = onRenewResultCallback
+        val unavailableCb = onStreamUnavailableCallback
+        if (richRenewer != null) {
             pendingAsyncPlayJob?.cancel()
             val gen = playbackGeneration.incrementAndGet()
             _isBuffering.value = true
             _playerError.value = null
             pendingAsyncPlayJob = controllerScope.launch {
-                val fresh = withContext(ioDispatcher) {
-                    runCatchingCancellable { renewer.invoke() }.getOrNull()
+                val result = withContext(ioDispatcher) {
+                    runCatchingCancellable { richRenewer.invoke() }.getOrElse { err ->
+                        StreamRenewResult.TransientError(
+                            message = err.localizedMessage,
+                            isNetworkError = true
+                        )
+                    }
                 }
                 if (released || playbackGeneration.get() != gen || !userWantsPlay) return@launch
                 pendingAsyncPlayJob = null
-                playStream(fresh ?: stream, renewer)
+                when (result) {
+                    is StreamRenewResult.Success -> {
+                        playStream(
+                            stream = result.stream,
+                            onRenewStream = null,
+                            onRenewStreamResult = richRenewer,
+                            onStreamUnavailable = unavailableCb
+                        )
+                    }
+
+                    is StreamRenewResult.Unavailable -> {
+                        terminateAfterStreamUnavailable(result.status, result.message)
+                    }
+
+                    is StreamRenewResult.TransientError -> {
+                        playStream(
+                            stream = stream,
+                            onRenewStream = null,
+                            onRenewStreamResult = richRenewer,
+                            onStreamUnavailable = unavailableCb
+                        )
+                    }
+                }
             }
         } else {
-            playStream(stream, null)
+            playStream(
+                stream = stream,
+                onRenewStream = null,
+                onRenewStreamResult = null,
+                onStreamUnavailable = unavailableCb
+            )
         }
     }
 
     /**
      * Immediately stops and clears any stale buffered pre-call / pre-pause media from [ExoPlayer]
      * (guaranteeing 0 ms of stale audio/video playback), resolves a fresh live-edge URL via
-     * [onRenewCallback], and resumes playback while preserving the user's current CDN line
+     * [onRenewResultCallback], and resumes playback while preserving the user's current CDN line
      * (`TX` stays `TX`) without incrementing [_stallRecoveryCount] or flashing [_stallRecoveryNotice].
      */
     internal fun resyncLiveEdgePreservingSelection(reason: String) {
@@ -1174,15 +1305,23 @@ class StreamPlayerController internal constructor(
         pendingAsyncPlayJob = null
         hlsRenewalJob?.cancel()
         hlsRenewalJob = null
+        cancelStablePlaybackResetTimer()
         resetCatchUpPlaybackSpeed(cancelPollJob = true)
         resetStreamTelemetryState()
         cancelStallWatchdogJobs()
 
         stallRefresh = null
         stallWatchdogExhausted = false
-        pendingResyncAfterAudioFocusGain = false
+        val wasAwaitingNetworkRestore = pendingResyncAfterNetworkRestore
         pendingResyncAfterNetworkRestore = false
         lastErrorWasNetworkRelated = false
+        if (wasAwaitingNetworkRestore ||
+            reason == REASON_NETWORK_RESTORED ||
+            reason == REASON_HOST_FOREGROUNDED ||
+            reason.startsWith("resume_")
+        ) {
+            networkRenewAttempts = 0
+        }
         pausedOrInterruptedSinceMs = -1L
         hasEnteredReadyForAttempt = false
         readyEnteredAtMs = -1L
@@ -1191,7 +1330,6 @@ class StreamPlayerController internal constructor(
         flvInPlaceRecoveryActive.set(false)
         smoothRenderStartedAtMs = -1L
         lastVideoFrameAtMs = clockMs()
-        networkRenewAttempts = 0
         _stallRecoveryNotice.value = null
         _playerError.value = null
 
@@ -1200,6 +1338,7 @@ class StreamPlayerController internal constructor(
         try {
             lastKnownExoPlayWhenReady = false
             _exoPlayer.value?.let { exo ->
+                hlsTapHub.markPlaybackStoppingOrSwitching()
                 exo.playWhenReady = false
                 exo.stop()
                 exo.clearMediaItems()
@@ -1209,15 +1348,22 @@ class StreamPlayerController internal constructor(
         }
         currentPlaybackState = Player.STATE_IDLE
         _isPlaying.value = false
+        // Clear pending audio-focus resync flag AFTER exo.stop() has moved ExoPlayer out of STATE_ENDED.
+        pendingResyncAfterAudioFocusGain = false
 
-        val renewer = onRenewCallback
+        val renewer = onRenewResultCallback
         if (renewer != null) {
             liveEdgeResyncInFlight = true
             _isBuffering.value = true
             pendingAsyncPlayJob = controllerScope.launch {
                 try {
-                    val fresh = withContext(ioDispatcher) {
-                        runCatchingCancellable { renewer.invoke() }.getOrNull()
+                    val result = withContext(ioDispatcher) {
+                        runCatchingCancellable { renewer.invoke() }.getOrElse { err ->
+                            StreamRenewResult.TransientError(
+                                message = err.localizedMessage,
+                                isNetworkError = true
+                            )
+                        }
                     }
                     if (released || playbackGeneration.get() != gen || !userWantsPlay) {
                         return@launch
@@ -1228,17 +1374,39 @@ class StreamPlayerController internal constructor(
                         return@launch
                     }
                     pendingAsyncPlayJob = null
-                    val targetStream = fresh ?: stream
-                    _currentStream.value = targetStream
-                    val ordered = buildOrderedCandidates(targetStream)
-                    activeCandidates = ordered
-                    activeCandidateIndex = selectPreservedCandidateIndex(
-                        candidates = ordered,
-                        previousCandidate = previousCandidate,
-                        targetStream = targetStream
-                    )
-                    liveEdgeResyncInFlight = false
-                    prepareCurrentCandidate(targetStream)
+                    when (result) {
+                        is StreamRenewResult.Unavailable -> {
+                            liveEdgeResyncInFlight = false
+                            terminateAfterStreamUnavailable(result.status, result.message)
+                        }
+
+                        is StreamRenewResult.Success -> {
+                            val targetStream = result.stream
+                            _currentStream.value = targetStream
+                            val ordered = buildOrderedCandidates(targetStream)
+                            activeCandidates = ordered
+                            activeCandidateIndex = selectPreservedCandidateIndex(
+                                candidates = ordered,
+                                previousCandidate = previousCandidate,
+                                targetStream = targetStream
+                            )
+                            liveEdgeResyncInFlight = false
+                            prepareCurrentCandidate(targetStream)
+                        }
+
+                        is StreamRenewResult.TransientError -> {
+                            _currentStream.value = stream
+                            val ordered = buildOrderedCandidates(stream)
+                            activeCandidates = ordered
+                            activeCandidateIndex = selectPreservedCandidateIndex(
+                                candidates = ordered,
+                                previousCandidate = previousCandidate,
+                                targetStream = stream
+                            )
+                            liveEdgeResyncInFlight = false
+                            prepareCurrentCandidate(stream)
+                        }
+                    }
                 } finally {
                     if (playbackGeneration.get() == gen) {
                         liveEdgeResyncInFlight = false
@@ -1291,6 +1459,7 @@ class StreamPlayerController internal constructor(
         pendingAsyncPlayJob = null
         hlsRenewalJob?.cancel()
         hlsRenewalJob = null
+        cancelStablePlaybackResetTimer()
         resetCatchUpPlaybackSpeed(cancelPollJob = true)
         cancelStallWatchdogJobs()
         streamTelemetryJob?.cancel()
@@ -1347,6 +1516,7 @@ class StreamPlayerController internal constructor(
         old.removeListener(playerListener)
         old.removeAnalyticsListener(analyticsListener)
         old.clearVideoFrameMetadataListener(videoFrameMetadataListener)
+        hlsTapHub.markPlaybackStoppingOrSwitching()
         old.playWhenReady = false
         old.stop()
         old.clearMediaItems()
@@ -1372,7 +1542,7 @@ class StreamPlayerController internal constructor(
         lastBufferingStateAtMs = -1L
         userWantsPlay = false
         currentSuppressionReason = Player.PLAYBACK_SUPPRESSION_REASON_NONE
-        _isAudioFocusInterrupted.value = false
+        setAudioFocusInterrupted(false)
         pausedOrInterruptedSinceMs = -1L
         pendingResyncAfterAudioFocusGain = false
         pendingResyncAfterNetworkRestore = false
@@ -1389,13 +1559,15 @@ class StreamPlayerController internal constructor(
         flvInPlaceRecoveryActive.set(false)
         smoothRenderStartedAtMs = -1L
         cancelStallWatchdogJobs()
+        cancelStablePlaybackResetTimer()
         _stallRecoveryNotice.value = null
 
         _currentStream.value = null
         _roomMetadata.value = RoomMediaMetadata()
         activeCandidates = emptyList()
         activeCandidateIndex = 0
-        onRenewCallback = null
+        onRenewResultCallback = null
+        onStreamUnavailableCallback = null
         networkRenewAttempts = 0
         _playerError.value = null
         _isPlaying.value = false
@@ -1611,7 +1783,7 @@ class StreamPlayerController internal constructor(
         unregisterNetworkCallbackIfNeeded()
         userWantsPlay = false
         currentSuppressionReason = Player.PLAYBACK_SUPPRESSION_REASON_NONE
-        _isAudioFocusInterrupted.value = false
+        setAudioFocusInterrupted(false)
         pausedOrInterruptedSinceMs = -1L
         pendingResyncAfterAudioFocusGain = false
         pendingResyncAfterNetworkRestore = false
@@ -1638,14 +1810,17 @@ class StreamPlayerController internal constructor(
         sleepTimerJob?.cancel()
         sleepTimerJob = null
         cancelStallWatchdogJobs()
+        cancelStablePlaybackResetTimer()
         _stallRecoveryNotice.value = null
         controllerScope.cancel()
         _currentStream.value = null
         _roomMetadata.value = RoomMediaMetadata()
         activeCandidates = emptyList()
         activeCandidateIndex = 0
-        onRenewCallback = null
+        onRenewResultCallback = null
+        onStreamUnavailableCallback = null
         networkRenewAttempts = 0
+        _isAwaitingNetworkRestore.value = false
         _playerError.value = null
         activeAllocator?.trim()
         activeAllocator = null
@@ -1826,7 +2001,10 @@ class StreamPlayerController internal constructor(
         }
         val fresh = buildExoPlayer(mode)
         _exoPlayer.value = fresh
-        old?.release()
+        if (old != null) {
+            hlsTapHub.markPlaybackStoppingOrSwitching()
+            old.release()
+        }
         return fresh
     }
 
@@ -1840,6 +2018,7 @@ class StreamPlayerController internal constructor(
             _activePlaybackSpeed.value = 1.0f
         }
         cancelStallRefresh()
+        cancelStablePlaybackResetTimer()
         liveEdgeResyncInFlight = false
         hasEnteredReadyForAttempt = false
         readyEnteredAtMs = -1L
@@ -1870,6 +2049,80 @@ class StreamPlayerController internal constructor(
     private fun isAudioFocusSuppressed(): Boolean {
         return currentSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE ||
             _isAudioFocusInterrupted.value
+    }
+
+    private fun setAudioFocusInterrupted(interrupted: Boolean) {
+        _isAudioFocusInterrupted.value = interrupted
+        syncAwaitingAudioFocusResumeState()
+    }
+
+    private fun syncAwaitingAudioFocusResumeState() {
+        _isAwaitingAudioFocusResume.value = !released &&
+            userWantsPlay &&
+            (isAudioFocusSuppressed() || pendingResyncAfterAudioFocusGain)
+    }
+
+    private fun syncAwaitingNetworkRestoreState() {
+        _isAwaitingNetworkRestore.value = !released &&
+            _currentStream.value != null &&
+            pendingResyncAfterNetworkRestore
+    }
+
+    private fun cancelStablePlaybackResetTimer() {
+        becameReadyAtMonoMs = -1L
+        stablePlaybackResetJob?.cancel()
+        stablePlaybackResetJob = null
+    }
+
+    private fun checkAndResetStablePlaybackBudget() {
+        val startedAt = becameReadyAtMonoMs
+        if (startedAt >= 0L && (clockMs() - startedAt) >= stablePlaybackResetMs) {
+            networkRenewAttempts = 0
+        }
+    }
+
+    private fun syncStablePlaybackResetTimer() {
+        val stablyPlaying = !released &&
+            currentPlaybackState == Player.STATE_READY &&
+            _isPlaying.value &&
+            !isAudioFocusSuppressed()
+        if (!stablyPlaying) {
+            cancelStablePlaybackResetTimer()
+            return
+        }
+        val now = clockMs()
+        if (becameReadyAtMonoMs < 0L) {
+            becameReadyAtMonoMs = now
+        }
+        if (networkRenewAttempts <= 0) {
+            stablePlaybackResetJob?.cancel()
+            stablePlaybackResetJob = null
+            return
+        }
+        val elapsed = (now - becameReadyAtMonoMs).coerceAtLeast(0L)
+        if (elapsed >= stablePlaybackResetMs) {
+            networkRenewAttempts = 0
+            stablePlaybackResetJob?.cancel()
+            stablePlaybackResetJob = null
+            return
+        }
+        if (stablePlaybackResetJob?.isActive == true) return
+        val gen = playbackGeneration.get()
+        val remainingMs = (stablePlaybackResetMs - elapsed).coerceAtLeast(1L)
+        stablePlaybackResetJob = controllerScope.launch {
+            delay(remainingMs)
+            if (released || playbackGeneration.get() != gen) return@launch
+            val startedAt = becameReadyAtMonoMs
+            if (startedAt >= 0L &&
+                currentPlaybackState == Player.STATE_READY &&
+                _isPlaying.value &&
+                !isAudioFocusSuppressed() &&
+                (clockMs() - startedAt) >= stablePlaybackResetMs
+            ) {
+                networkRenewAttempts = 0
+            }
+            stablePlaybackResetJob = null
+        }
     }
 
     private fun shouldRunStallWatchdog(): Boolean {
@@ -2532,6 +2785,7 @@ class StreamPlayerController internal constructor(
             resetStreamTelemetryState()
             lastKnownExoPlayWhenReady = false
             _exoPlayer.value?.let { exo ->
+                hlsTapHub.markPlaybackStoppingOrSwitching()
                 exo.playWhenReady = false
                 exo.stop()
             }
@@ -2568,14 +2822,19 @@ class StreamPlayerController internal constructor(
         pendingAsyncPlayJob = null
         cancelStallWatchdogJobs()
 
-        val renewer = onRenewCallback
+        val renewer = onRenewResultCallback
         if (renewer != null) {
             _isBuffering.value = true
             _playerError.value = null
             val job = controllerScope.launch(start = CoroutineStart.LAZY) {
                 try {
-                    val fresh = withContext(ioDispatcher) {
-                        runCatchingCancellable { renewer.invoke() }.getOrNull()
+                    val result = withContext(ioDispatcher) {
+                        runCatchingCancellable { renewer.invoke() }.getOrElse { err ->
+                            StreamRenewResult.TransientError(
+                                message = err.localizedMessage,
+                                isNetworkError = true
+                            )
+                        }
                     }
                     if (!isActive || released || playbackGeneration.get() != gen || !userWantsPlay ||
                         !_autoRefreshOnStall.value || mediaSourceGeneration.get() != sourceGen ||
@@ -2590,18 +2849,41 @@ class StreamPlayerController internal constructor(
                         return@launch
                     }
                     pendingAsyncPlayJob = null
-                    playbackGeneration.incrementAndGet()
-                    val targetStream = fresh ?: stream
-                    _currentStream.value = targetStream
-                    val ordered = buildOrderedCandidates(targetStream)
-                    activeCandidates = ordered
-                    activeCandidateIndex = selectNextCandidateIndexAfterStall(
-                        candidates = ordered,
-                        previousCandidate = previousCandidate,
-                        previousIndex = previousCandidateIndex
-                    )
-                    stallRefresh = null
-                    prepareCurrentCandidate(targetStream)
+                    when (result) {
+                        is StreamRenewResult.Unavailable -> {
+                            stallRefresh = null
+                            terminateAfterStreamUnavailable(result.status, result.message)
+                        }
+
+                        is StreamRenewResult.Success -> {
+                            playbackGeneration.incrementAndGet()
+                            val targetStream = result.stream
+                            _currentStream.value = targetStream
+                            val ordered = buildOrderedCandidates(targetStream)
+                            activeCandidates = ordered
+                            activeCandidateIndex = selectNextCandidateIndexAfterStall(
+                                candidates = ordered,
+                                previousCandidate = previousCandidate,
+                                previousIndex = previousCandidateIndex
+                            )
+                            stallRefresh = null
+                            prepareCurrentCandidate(targetStream)
+                        }
+
+                        is StreamRenewResult.TransientError -> {
+                            playbackGeneration.incrementAndGet()
+                            _currentStream.value = stream
+                            val ordered = buildOrderedCandidates(stream)
+                            activeCandidates = ordered
+                            activeCandidateIndex = selectNextCandidateIndexAfterStall(
+                                candidates = ordered,
+                                previousCandidate = previousCandidate,
+                                previousIndex = previousCandidateIndex
+                            )
+                            stallRefresh = null
+                            prepareCurrentCandidate(stream)
+                        }
+                    }
                 } finally {
                     if (stallRefresh?.job === coroutineContext[Job]) stallRefresh = null
                     if (pendingAsyncPlayJob === coroutineContext[Job]) pendingAsyncPlayJob = null
@@ -2624,31 +2906,83 @@ class StreamPlayerController internal constructor(
         }
     }
 
-    private inner class FlvTapSubscriptionHandle(
+    private class FlvTapListenerRegistration(
         val listener: FlvStreamTapListener
-    ) : LiveStreamTapSubscription {
-        private val attached = AtomicBoolean(true)
+    ) {
+        val closed = AtomicBoolean(false)
+        val inFlightCount = AtomicInteger(0)
+        private val drainLock = ReentrantLock()
+        private val drainedCondition: Condition = drainLock.newCondition()
 
-        override val isAttached: Boolean
-            get() = attached.get()
+        fun awaitInFlightCallbacks() {
+            if ((flvTapCallbackDepth.get() ?: 0) > 0) return
+            if (inFlightCount.get() == 0) return
+            var interrupted = false
+            drainLock.lock()
+            try {
+                while (inFlightCount.get() > 0) {
+                    try {
+                        drainedCondition.await()
+                    } catch (_: InterruptedException) {
+                        interrupted = true
+                    }
+                }
+            } finally {
+                drainLock.unlock()
+            }
+            if (interrupted) {
+                Thread.currentThread().interrupt()
+            }
+        }
 
-        fun markDetached(): Boolean = attached.getAndSet(false)
-
-        override fun close() {
-            if (!markDetached()) return
-            synchronized(tapLock) {
-                if (activeFlvTapSubscription === this) {
-                    activeFlvTapSubscription = null
-                    activeFlvTapListener = null
+        fun onCallbackFinished() {
+            if (inFlightCount.decrementAndGet() == 0) {
+                drainLock.lock()
+                try {
+                    drainedCondition.signalAll()
+                } finally {
+                    drainLock.unlock()
                 }
             }
         }
     }
 
-    private inner class HlsTapSubscriptionHandle(
-        val listener: HlsStreamTapListener
+    private inline fun dispatchFlvWithBarrier(
+        reg: FlvTapListenerRegistration,
+        block: (FlvStreamTapListener) -> Unit
+    ) {
+        val prevDepth = flvTapCallbackDepth.get() ?: 0
+        flvTapCallbackDepth.set(prevDepth + 1)
+        try {
+            block(reg.listener)
+        } finally {
+            if (prevDepth == 0) {
+                flvTapCallbackDepth.remove()
+            } else {
+                flvTapCallbackDepth.set(prevDepth)
+            }
+            reg.onCallbackFinished()
+        }
+    }
+
+    private fun pruneDrainingFlvRegistrationsLocked() {
+        if (drainingFlvRegistrations.isEmpty()) return
+        drainingFlvRegistrations.removeAll { it.inFlightCount.get() == 0 }
+    }
+
+    private fun trackDrainingFlvLocked(reg: FlvTapListenerRegistration) {
+        if (reg.inFlightCount.get() > 0 && drainingFlvRegistrations.none { it === reg }) {
+            drainingFlvRegistrations.add(reg)
+        }
+    }
+
+    private inner class FlvTapSubscriptionHandle(
+        val registration: FlvTapListenerRegistration
     ) : LiveStreamTapSubscription {
         private val attached = AtomicBoolean(true)
+
+        val listener: FlvStreamTapListener
+            get() = registration.listener
 
         override val isAttached: Boolean
             get() = attached.get()
@@ -2656,13 +2990,50 @@ class StreamPlayerController internal constructor(
         fun markDetached(): Boolean = attached.getAndSet(false)
 
         override fun close() {
-            if (!markDetached()) return
+            markDetached()
             synchronized(tapLock) {
+                pruneDrainingFlvRegistrationsLocked()
+                registration.closed.set(true)
+                if (activeFlvTapSubscription === this) {
+                    activeFlvTapSubscription = null
+                    activeFlvTapRegistration = null
+                    activeFlvTapListener = null
+                }
+                trackDrainingFlvLocked(registration)
+            }
+            // UNCONDITIONALLY await the shared registration completion barrier outside all locks
+            // so concurrent closers (e.g. player detach + recorder close) never return early before
+            // an in-flight callback finishes delivering.
+            registration.awaitInFlightCallbacks()
+        }
+    }
+
+    private inner class HlsTapSubscriptionHandle(
+        val registration: HlsStreamTapHub.ListenerRegistration
+    ) : LiveStreamTapSubscription {
+        private val attached = AtomicBoolean(true)
+
+        val listener: HlsStreamTapListener
+            get() = registration.listener
+
+        override val isAttached: Boolean
+            get() = attached.get()
+
+        fun markDetached(): Boolean = attached.getAndSet(false)
+
+        override fun close() {
+            markDetached()
+            synchronized(tapLock) {
+                registration.closed.set(true)
                 if (activeHlsTapSubscription === this) {
                     activeHlsTapSubscription = null
-                    hlsTapHub.detachListener(listener)
                 }
+                hlsTapHub.beginDetachRegistration(registration)
             }
+            // UNCONDITIONALLY await the shared registration completion barrier outside all locks
+            // so concurrent closers (e.g. player detach + recorder close) never return early before
+            // an in-flight callback finishes delivering.
+            registration.awaitInFlightCallbacks()
         }
     }
 
@@ -2695,9 +3066,12 @@ class StreamPlayerController internal constructor(
     ): FlvTapAttachment? {
         if (released || isHlsStream(stream)) return null
         var replacedFlv: FlvStreamTapListener? = null
+        val replacedFlvRegs = ArrayList<FlvTapListenerRegistration>(2)
         var replacedHls: HlsStreamTapListener? = null
+        val replacedHlsRegs = ArrayList<HlsStreamTapHub.ListenerRegistration>(2)
         val attachment: FlvTapAttachment?
         synchronized(tapLock) {
+            pruneDrainingFlvRegistrationsLocked()
             val current = _currentStream.value
             if (released ||
                 current == null ||
@@ -2709,6 +3083,12 @@ class StreamPlayerController internal constructor(
             }
             activeFlvTapSubscription?.let { prev ->
                 activeFlvTapSubscription = null
+                activeFlvTapRegistration?.let { reg ->
+                    reg.closed.set(true)
+                    trackDrainingFlvLocked(reg)
+                    replacedFlvRegs.add(reg)
+                }
+                activeFlvTapRegistration = null
                 activeFlvTapListener = null
                 if (prev.markDetached()) {
                     replacedFlv = prev.listener
@@ -2716,7 +3096,7 @@ class StreamPlayerController internal constructor(
             }
             activeHlsTapSubscription?.let { prev ->
                 activeHlsTapSubscription = null
-                hlsTapHub.detachListener(prev.listener)
+                replacedHlsRegs.add(hlsTapHub.beginDetachRegistration(prev.registration))
                 if (prev.markDetached()) {
                     replacedHls = prev.listener
                 }
@@ -2726,7 +3106,9 @@ class StreamPlayerController internal constructor(
             // Dekker store-before-load ordering: publish activeFlvTapListener BEFORE taking
             // snapshotBootstrap so concurrent Segment-0 header / codec sequence-header commits
             // on ExoPlayer's Loader thread can never slip between snapshot and listener publish!
-            val sub = FlvTapSubscriptionHandle(listener)
+            val reg = FlvTapListenerRegistration(listener)
+            val sub = FlvTapSubscriptionHandle(reg)
+            activeFlvTapRegistration = reg
             activeFlvTapSubscription = sub
             activeFlvTapListener = listener
             val splicer = activeFlvSplicer?.takeIf { activeFlvSourceGeneration == sourceGen }
@@ -2745,6 +3127,8 @@ class StreamPlayerController internal constructor(
                 initialBootstrap = bootstrap
             )
         }
+        for (reg in replacedFlvRegs) reg.awaitInFlightCallbacks()
+        for (reg in replacedHlsRegs) reg.awaitInFlightCallbacks()
         replacedFlv?.onTapDetached(REASON_TAP_DETACHED_REPLACED)
         replacedHls?.onTapDetached(REASON_TAP_DETACHED_REPLACED)
         return attachment
@@ -2757,9 +3141,12 @@ class StreamPlayerController internal constructor(
     ): HlsTapAttachment? {
         if (released || !isHlsStream(stream)) return null
         var replacedFlv: FlvStreamTapListener? = null
+        val replacedFlvRegs = ArrayList<FlvTapListenerRegistration>(2)
         var replacedHls: HlsStreamTapListener? = null
+        val replacedHlsRegs = ArrayList<HlsStreamTapHub.ListenerRegistration>(2)
         val attachment: HlsTapAttachment?
         synchronized(tapLock) {
+            pruneDrainingFlvRegistrationsLocked()
             val current = _currentStream.value
             if (released ||
                 current == null ||
@@ -2771,6 +3158,12 @@ class StreamPlayerController internal constructor(
             }
             activeFlvTapSubscription?.let { prev ->
                 activeFlvTapSubscription = null
+                activeFlvTapRegistration?.let { reg ->
+                    reg.closed.set(true)
+                    trackDrainingFlvLocked(reg)
+                    replacedFlvRegs.add(reg)
+                }
+                activeFlvTapRegistration = null
                 activeFlvTapListener = null
                 if (prev.markDetached()) {
                     replacedFlv = prev.listener
@@ -2778,21 +3171,28 @@ class StreamPlayerController internal constructor(
             }
             activeHlsTapSubscription?.let { prev ->
                 activeHlsTapSubscription = null
-                hlsTapHub.detachListener(prev.listener)
+                replacedHlsRegs.add(hlsTapHub.beginDetachRegistration(prev.registration))
                 if (prev.markDetached()) {
                     replacedHls = prev.listener
                 }
             }
 
             val sourceGen = mediaSourceGeneration.get()
-            val bootstrap = hlsTapHub.attachListener(listener, fallbackSourceGeneration = sourceGen)
-            val sub = HlsTapSubscriptionHandle(listener)
+            val attachResult = hlsTapHub.attachListenerNoWait(listener, fallbackSourceGeneration = sourceGen)
+            for (prevReg in attachResult.replacedRegistrations) {
+                if (replacedHlsRegs.none { it === prevReg }) {
+                    replacedHlsRegs.add(prevReg)
+                }
+            }
+            val sub = HlsTapSubscriptionHandle(attachResult.registration)
             activeHlsTapSubscription = sub
             attachment = HlsTapAttachment(
                 subscription = sub,
-                initialBootstrap = bootstrap
+                initialBootstrap = attachResult.bootstrap
             )
         }
+        for (reg in replacedFlvRegs) reg.awaitInFlightCallbacks()
+        for (reg in replacedHlsRegs) reg.awaitInFlightCallbacks()
         replacedFlv?.onTapDetached(REASON_TAP_DETACHED_REPLACED)
         replacedHls?.onTapDetached(REASON_TAP_DETACHED_REPLACED)
         return attachment
@@ -2800,11 +3200,27 @@ class StreamPlayerController internal constructor(
 
     private fun detachActiveTap(reason: String, clearHlsCache: Boolean) {
         var flvToNotify: FlvStreamTapListener? = null
+        val flvRegsToAwait = ArrayList<FlvTapListenerRegistration>(2)
         var hlsToNotify: HlsStreamTapListener? = null
+        val hlsRegsToAwait = ArrayList<HlsStreamTapHub.ListenerRegistration>(2)
         synchronized(tapLock) {
+            pruneDrainingFlvRegistrationsLocked()
             val flvSub = activeFlvTapSubscription
             activeFlvTapSubscription = null
+            val flvReg = activeFlvTapRegistration?.also {
+                it.closed.set(true)
+                trackDrainingFlvLocked(it)
+            }
+            activeFlvTapRegistration = null
             activeFlvTapListener = null
+            if (flvReg != null) {
+                flvRegsToAwait.add(flvReg)
+            }
+            for (draining in drainingFlvRegistrations) {
+                if (flvRegsToAwait.none { it === draining }) {
+                    flvRegsToAwait.add(draining)
+                }
+            }
             if (flvSub != null && flvSub.markDetached()) {
                 flvToNotify = flvSub.listener
             }
@@ -2815,43 +3231,63 @@ class StreamPlayerController internal constructor(
                 mediaSourceGeneration.incrementAndGet()
                 activeFlvSplicer = null
                 activeFlvSourceGeneration = 0L
-                hlsTapHub.clear(detachActiveListener = true)
+                hlsRegsToAwait.addAll(hlsTapHub.clearNoWait(detachActiveListener = true))
             } else if (hlsSub != null) {
-                hlsTapHub.detachListener(hlsSub.listener)
+                hlsRegsToAwait.add(hlsTapHub.beginDetachRegistration(hlsSub.registration))
+                for (draining in hlsTapHub.collectDrainingRegistrations(null)) {
+                    if (hlsRegsToAwait.none { it === draining }) {
+                        hlsRegsToAwait.add(draining)
+                    }
+                }
+            } else {
+                hlsRegsToAwait.addAll(hlsTapHub.collectDrainingRegistrations(null))
             }
             if (hlsSub != null && hlsSub.markDetached()) {
                 hlsToNotify = hlsSub.listener
             }
         }
+        for (reg in flvRegsToAwait) reg.awaitInFlightCallbacks()
+        for (reg in hlsRegsToAwait) reg.awaitInFlightCallbacks()
         flvToNotify?.onTapDetached(reason)
         hlsToNotify?.onTapDetached(reason)
     }
 
     internal fun onFlvSplicerReady(sourceGen: Long, splicer: FlvTagSplicer) {
         if (released || activeCandidateIsHls || mediaSourceGeneration.get() != sourceGen) return
-        var notifyListener: FlvStreamTapListener? = null
+        var notifyReg: FlvTapListenerRegistration? = null
         var bootstrap: FlvTapBootstrap? = null
         synchronized(tapLock) {
             if (released || activeCandidateIsHls || mediaSourceGeneration.get() != sourceGen) return
             activeFlvSplicer = splicer
             activeFlvSourceGeneration = sourceGen
-            val listener = activeFlvTapSubscription?.listener
-            if (listener != null) {
-                notifyListener = listener
+            val reg = activeFlvTapRegistration
+            if (reg != null && !reg.closed.get()) {
                 bootstrap = splicer.snapshotBootstrap(sourceGen)
+                reg.inFlightCount.incrementAndGet()
+                notifyReg = reg
             }
         }
-        val listener = notifyListener
-        val boot = bootstrap
-        if (listener != null && boot != null && activeFlvTapListener === listener) {
+        val reg = notifyReg ?: return
+        val boot = bootstrap ?: return
+        dispatchFlvWithBarrier(reg) { listener ->
             listener.onSourceReset(boot)
         }
     }
 
     private fun onFlvHeaderFromSplicer(sourceGen: Long, headerBytes: ByteArray) {
-        val listener = activeFlvTapListener ?: return
+        if (activeFlvTapListener == null) return
         if (released || activeCandidateIsHls || mediaSourceGeneration.get() != sourceGen) return
-        listener.onFlvHeader(sourceGen, headerBytes)
+        val reg: FlvTapListenerRegistration
+        synchronized(tapLock) {
+            if (released || activeCandidateIsHls || mediaSourceGeneration.get() != sourceGen) return
+            val active = activeFlvTapRegistration ?: return
+            if (active.closed.get()) return
+            active.inFlightCount.incrementAndGet()
+            reg = active
+        }
+        dispatchFlvWithBarrier(reg) { listener ->
+            listener.onFlvHeader(sourceGen, headerBytes)
+        }
     }
 
     private fun onFlvTagFromSplicer(
@@ -2865,17 +3301,29 @@ class StreamPlayerController internal constructor(
         isKeyframe: Boolean,
         isSequenceHeader: Boolean
     ) {
-        val listener = activeFlvTapListener ?: return
+        if (activeFlvTapListener == null) return
         if (released || activeCandidateIsHls || mediaSourceGeneration.get() != sourceGen) return
-        listener.onFlvTag(
-            sourceGeneration = sourceGen,
-            raw = buffer.copyOfRange(offset, offset + length),
-            type = type,
-            timestampMs = timestampMs,
-            ptsMs = ptsMs,
-            isKeyframe = isKeyframe,
-            isSequenceHeader = isSequenceHeader
-        )
+        val reg: FlvTapListenerRegistration
+        val copiedRaw: ByteArray
+        synchronized(tapLock) {
+            if (released || activeCandidateIsHls || mediaSourceGeneration.get() != sourceGen) return
+            val active = activeFlvTapRegistration ?: return
+            if (active.closed.get()) return
+            copiedRaw = buffer.copyOfRange(offset, offset + length)
+            active.inFlightCount.incrementAndGet()
+            reg = active
+        }
+        dispatchFlvWithBarrier(reg) { listener ->
+            listener.onFlvTag(
+                sourceGeneration = sourceGen,
+                raw = copiedRaw,
+                type = type,
+                timestampMs = timestampMs,
+                ptsMs = ptsMs,
+                isKeyframe = isKeyframe,
+                isSequenceHeader = isSequenceHeader
+            )
+        }
     }
 
     internal fun buildHlsDataSourceFactory(
@@ -2935,7 +3383,7 @@ class StreamPlayerController internal constructor(
             format = StreamFormat.FLV,
             candidateUrls = remainingFlvCandidates
         )
-        val guardedRenewer: (suspend () -> PlayableStream?)? = onRenewCallback?.let { cb ->
+        val guardedRenewer: (suspend () -> PlayableStream?)? = onRenewResultCallback?.let { cb ->
             {
                 if (released ||
                     playbackGeneration.get() != playbackGen ||
@@ -2948,12 +3396,29 @@ class StreamPlayerController internal constructor(
                     }
                     null
                 } else {
-                    cb.invoke()?.takeIf {
-                        !released &&
-                            playbackGeneration.get() == playbackGen &&
-                            mediaSourceGeneration.get() == sourceGen &&
-                            userWantsPlay &&
-                            !isAudioFocusSuppressed()
+                    when (val res = cb.invoke()) {
+                        is StreamRenewResult.Success -> res.stream.takeIf {
+                            !released &&
+                                playbackGeneration.get() == playbackGen &&
+                                mediaSourceGeneration.get() == sourceGen &&
+                                userWantsPlay &&
+                                !isAudioFocusSuppressed()
+                        }
+
+                        is StreamRenewResult.Unavailable -> {
+                            controllerScope.launch {
+                                if (!released &&
+                                    playbackGeneration.get() == playbackGen &&
+                                    mediaSourceGeneration.get() == sourceGen &&
+                                    userWantsPlay
+                                ) {
+                                    terminateAfterStreamUnavailable(res.status, res.message)
+                                }
+                            }
+                            null
+                        }
+
+                        is StreamRenewResult.TransientError -> null
                     }
                 }
             }
@@ -3044,7 +3509,12 @@ class StreamPlayerController internal constructor(
                 activeFlvSplicer = null
                 activeFlvSourceGeneration = 0L
             }
-            hlsTapHub.advanceSourceGeneration(sourceGen)
+            val initialDemuxedAudio = candidate.hasExternalDemuxedAudio ||
+                (candidate.url == baseStream.url.trim() && baseStream.hasExternalDemuxedAudio)
+            hlsTapHub.advanceSourceGeneration(
+                sourceGeneration = sourceGen,
+                initialIncompatibleExternalAudio = initialDemuxedAudio
+            )
             scheduleHlsProactiveRenewalIfNeeded(baseStream)
         } else {
             synchronized(tapLock) {
@@ -3121,7 +3591,7 @@ class StreamPlayerController internal constructor(
         hlsRenewalJob?.cancel()
         hlsRenewalJob = null
         val expiresAtSec = stream.expiresAtEpochSec ?: return
-        val renewer = onRenewCallback ?: return
+        val renewer = onRenewResultCallback ?: return
 
         val gen = playbackGeneration.get()
         val nowMs = System.currentTimeMillis()
@@ -3135,19 +3605,36 @@ class StreamPlayerController internal constructor(
                 pendingResyncAfterAudioFocusGain = true
                 return@launch
             }
-            val fresh = withContext(ioDispatcher) {
-                runCatchingCancellable { renewer.invoke() }.getOrNull()
-            } ?: return@launch
+            val result = withContext(ioDispatcher) {
+                runCatchingCancellable { renewer.invoke() }.getOrElse { err ->
+                    StreamRenewResult.TransientError(
+                        message = err.localizedMessage,
+                        isNetworkError = true
+                    )
+                }
+            }
             if (released || playbackGeneration.get() != gen || !userWantsPlay) return@launch
             if (isAudioFocusSuppressed()) {
                 pendingResyncAfterAudioFocusGain = true
                 return@launch
             }
-            if (_currentStream.value?.roomId == stream.roomId) {
-                _currentStream.value = fresh
-                activeCandidates = buildOrderedCandidates(fresh)
-                activeCandidateIndex = 0
-                prepareCurrentCandidate(fresh)
+            when (result) {
+                is StreamRenewResult.Success -> {
+                    if (_currentStream.value?.roomId == stream.roomId) {
+                        _currentStream.value = result.stream
+                        activeCandidates = buildOrderedCandidates(result.stream)
+                        activeCandidateIndex = 0
+                        prepareCurrentCandidate(result.stream)
+                    }
+                }
+
+                is StreamRenewResult.Unavailable -> {
+                    if (_currentStream.value?.roomId == stream.roomId) {
+                        terminateAfterStreamUnavailable(result.status, result.message)
+                    }
+                }
+
+                is StreamRenewResult.TransientError -> Unit
             }
         }
     }
@@ -3198,12 +3685,14 @@ class StreamPlayerController internal constructor(
             return
         }
 
+        checkAndResetStablePlaybackBudget()
+        cancelStablePlaybackResetTimer()
         val isNetworkError = isNetworkOrIoPlaybackError(error)
         val isLocalRendererFailure = error.errorCode in 5000..5999 || isDecoderPlaybackError(error)
         val playedHealthilyLongEnough = hasEnteredReadyForAttempt &&
             readyEnteredAtMs >= 0L &&
             (clockMs() - readyEnteredAtMs) > STALE_CANDIDATE_SKIP_THRESHOLD_MS
-        val skipStaleCandidates = playedHealthilyLongEnough && onRenewCallback != null
+        val skipStaleCandidates = playedHealthilyLongEnough && onRenewResultCallback != null
 
         // 2. Automatic CDN candidate failover (skip for local AudioTrack/decoder hardware failures)
         if (!isLocalRendererFailure && !skipStaleCandidates && activeCandidateIndex + 1 < activeCandidates.size) {
@@ -3212,8 +3701,8 @@ class StreamPlayerController internal constructor(
             return
         }
 
-        // 3. Automatic stream URL renewal via extractor callback
-        val renewer = onRenewCallback
+        // 3. Automatic stream URL renewal via typed extractor callback
+        val renewer = onRenewResultCallback
         if (!isLocalRendererFailure && renewer != null && networkRenewAttempts < MAX_CONTROLLER_RENEW_ATTEMPTS) {
             networkRenewAttempts += 1
             _isBuffering.value = true
@@ -3229,8 +3718,13 @@ class StreamPlayerController internal constructor(
                     _isBuffering.value = false
                     return@launch
                 }
-                val fresh = withContext(ioDispatcher) {
-                    runCatchingCancellable { renewer.invoke() }.getOrNull()
+                val result = withContext(ioDispatcher) {
+                    runCatchingCancellable { renewer.invoke() }.getOrElse { err ->
+                        StreamRenewResult.TransientError(
+                            message = err.localizedMessage,
+                            isNetworkError = true
+                        )
+                    }
                 }
                 if (released || playbackGeneration.get() != gen || !userWantsPlay) return@launch
                 if (isAudioFocusSuppressed()) {
@@ -3239,23 +3733,31 @@ class StreamPlayerController internal constructor(
                     return@launch
                 }
                 pendingAsyncPlayJob = null
-                if (fresh != null) {
-                    _currentStream.value = fresh
-                    activeCandidates = buildOrderedCandidates(fresh)
-                    activeCandidateIndex = 0
-                    prepareCurrentCandidate(fresh)
-                } else {
-                    currentPlaybackState = Player.STATE_IDLE
-                    cancelStallWatchdogJobs()
-                    _stallRecoveryNotice.value = null
-                    _isBuffering.value = false
-                    _isPlaying.value = false
-                    resetStreamTelemetryState()
-                    lastErrorWasNetworkRelated = isNetworkError
-                    if (isNetworkError && userWantsPlay) {
-                        pendingResyncAfterNetworkRestore = true
+                when (result) {
+                    is StreamRenewResult.Success -> {
+                        _currentStream.value = result.stream
+                        activeCandidates = buildOrderedCandidates(result.stream)
+                        activeCandidateIndex = 0
+                        prepareCurrentCandidate(result.stream)
                     }
-                    _playerError.value = formatPlaybackError(error)
+
+                    is StreamRenewResult.Unavailable -> {
+                        terminateAfterStreamUnavailable(result.status, result.message)
+                    }
+
+                    is StreamRenewResult.TransientError -> {
+                        currentPlaybackState = Player.STATE_IDLE
+                        cancelStallWatchdogJobs()
+                        _stallRecoveryNotice.value = null
+                        _isBuffering.value = false
+                        _isPlaying.value = false
+                        resetStreamTelemetryState()
+                        lastErrorWasNetworkRelated = isNetworkError
+                        if (isNetworkError && userWantsPlay) {
+                            pendingResyncAfterNetworkRestore = true
+                        }
+                        _playerError.value = formatPlaybackError(error)
+                    }
                 }
             }
             return
@@ -3290,33 +3792,194 @@ class StreamPlayerController internal constructor(
             return
         }
         if (!userWantsPlay) return
-        val renewer = onRenewCallback ?: return
-        if (networkRenewAttempts >= MAX_CONTROLLER_RENEW_ATTEMPTS) return
-        networkRenewAttempts += 1
+
+        checkAndResetStablePlaybackBudget()
+        cancelStablePlaybackResetTimer()
+        val renewer = onRenewResultCallback
+        if (renewer == null || networkRenewAttempts >= MAX_CONTROLLER_RENEW_ATTEMPTS) {
+            val preserveNetworkRestore = renewer != null &&
+                (lastErrorWasNetworkRelated || pendingResyncAfterNetworkRestore)
+            terminateAfterEof(
+                errorMessage = DEFAULT_EOF_ERROR_MESSAGE,
+                isNetworkError = preserveNetworkRestore,
+                awaitNetworkRestore = preserveNetworkRestore
+            )
+            return
+        }
+
+        cancelStallRefresh()
+        cancelStallWatchdogJobs()
+        _stallRecoveryNotice.value = null
+        _isPlaying.value = false
+        _isBuffering.value = true
+        _playerError.value = null
+
         pendingAsyncPlayJob?.cancel()
         val gen = playbackGeneration.get()
+        val remainingBudget = (MAX_CONTROLLER_RENEW_ATTEMPTS - networkRenewAttempts)
+            .coerceAtMost(MAX_EOF_RENEW_RETRIES)
+            .coerceAtLeast(1)
+
         pendingAsyncPlayJob = controllerScope.launch {
-            val fresh = withContext(ioDispatcher) {
-                runCatchingCancellable { renewer.invoke() }.getOrNull()
-            }
-            if (released || playbackGeneration.get() != gen || !userWantsPlay) return@launch
-            if (isAudioFocusSuppressed()) {
-                pendingResyncAfterAudioFocusGain = true
-                _isBuffering.value = false
-                return@launch
-            }
-            pendingAsyncPlayJob = null
-            if (fresh != null && _currentStream.value?.roomId == stream.roomId) {
-                _currentStream.value = fresh
-                activeCandidates = buildOrderedCandidates(fresh)
-                activeCandidateIndex = 0
-                prepareCurrentCandidate(fresh)
+            var lastTransient: StreamRenewResult.TransientError? = null
+            try {
+                for (attemptIndex in 0 until remainingBudget) {
+                    if (attemptIndex > 0) {
+                        val backoffMs = eofRenewBackoffMs(attemptIndex)
+                        if (backoffMs > 0L) {
+                            delay(backoffMs)
+                        }
+                    }
+                    if (released || playbackGeneration.get() != gen || !userWantsPlay ||
+                        !isSameLiveRoom(_currentStream.value, stream)
+                    ) {
+                        return@launch
+                    }
+                    if (isAudioFocusSuppressed()) {
+                        pendingResyncAfterAudioFocusGain = true
+                        _isBuffering.value = false
+                        return@launch
+                    }
+
+                    networkRenewAttempts += 1
+                    val result = withContext(ioDispatcher) {
+                        runCatchingCancellable { renewer.invoke() }.getOrElse { err ->
+                            StreamRenewResult.TransientError(
+                                message = err.localizedMessage,
+                                isNetworkError = true
+                            )
+                        }
+                    }
+
+                    if (released || playbackGeneration.get() != gen || !userWantsPlay ||
+                        !isSameLiveRoom(_currentStream.value, stream)
+                    ) {
+                        return@launch
+                    }
+                    if (isAudioFocusSuppressed()) {
+                        pendingResyncAfterAudioFocusGain = true
+                        _isBuffering.value = false
+                        return@launch
+                    }
+
+                    when (result) {
+                        is StreamRenewResult.Success -> {
+                            pendingAsyncPlayJob = null
+                            if (isSameLiveRoom(_currentStream.value, result.stream) ||
+                                isSameLiveRoom(stream, result.stream)
+                            ) {
+                                _currentStream.value = result.stream
+                                activeCandidates = buildOrderedCandidates(result.stream)
+                                activeCandidateIndex = 0
+                                prepareCurrentCandidate(result.stream)
+                            } else {
+                                terminateAfterEof(
+                                    errorMessage = DEFAULT_EOF_ERROR_MESSAGE,
+                                    isNetworkError = false
+                                )
+                            }
+                            return@launch
+                        }
+
+                        is StreamRenewResult.Unavailable -> {
+                            pendingAsyncPlayJob = null
+                            terminateAfterStreamUnavailable(result.status, result.message)
+                            return@launch
+                        }
+
+                        is StreamRenewResult.TransientError -> {
+                            lastTransient = result
+                            if (networkRenewAttempts >= MAX_CONTROLLER_RENEW_ATTEMPTS) {
+                                break
+                            }
+                        }
+                    }
+                }
+
+                if (released || playbackGeneration.get() != gen || !userWantsPlay ||
+                    !isSameLiveRoom(_currentStream.value, stream)
+                ) {
+                    return@launch
+                }
+                pendingAsyncPlayJob = null
+                val errMsg = lastTransient?.message?.takeIf { it.isNotBlank() }
+                    ?: DEFAULT_EOF_ERROR_MESSAGE
+                val transientNetErr = lastTransient?.isNetworkError == true
+                terminateAfterEof(
+                    errorMessage = errMsg,
+                    isNetworkError = transientNetErr,
+                    awaitNetworkRestore = transientNetErr
+                )
+            } finally {
+                if (pendingAsyncPlayJob === coroutineContext[Job]) {
+                    pendingAsyncPlayJob = null
+                }
             }
         }
     }
 
+    private fun terminateAfterStreamUnavailable(
+        status: LiveStatus,
+        message: String?
+    ) {
+        val unavailableMsg = message?.takeIf { it.isNotBlank() }
+            ?: formatUnavailableStatusMessage(status)
+        terminateAfterEof(
+            errorMessage = unavailableMsg,
+            isNetworkError = false,
+            awaitNetworkRestore = false
+        )
+        onStreamUnavailableCallback?.invoke(status)
+    }
+
+    private fun terminateAfterEof(
+        errorMessage: String,
+        isNetworkError: Boolean,
+        awaitNetworkRestore: Boolean = false
+    ) {
+        if (released) return
+        cancelStallRefresh()
+        cancelStallWatchdogJobs()
+        cancelStablePlaybackResetTimer()
+        resetCatchUpPlaybackSpeed(cancelPollJob = true)
+        resetStreamTelemetryState()
+        _stallRecoveryNotice.value = null
+        _isBuffering.value = false
+        _isPlaying.value = false
+        userWantsPlay = false
+        lastKnownExoPlayWhenReady = false
+        lastErrorWasNetworkRelated = isNetworkError
+        pendingResyncAfterNetworkRestore = awaitNetworkRestore &&
+            isNetworkError &&
+            onRenewResultCallback != null &&
+            _currentStream.value != null
+        currentPlaybackState = Player.STATE_IDLE
+        _exoPlayer.value?.let { exo ->
+            hlsTapHub.markPlaybackStoppingOrSwitching()
+            exo.playWhenReady = false
+            exo.stop()
+        }
+        _playerError.value = errorMessage
+    }
+
     companion object {
+        private val flvTapCallbackDepth = ThreadLocal<Int>()
         private const val MAX_CONTROLLER_RENEW_ATTEMPTS = 2
+        internal const val MAX_EOF_RENEW_RETRIES = 2
+        internal const val STABLE_PLAYBACK_RESET_MS = 15_000L
+        private const val DEFAULT_EOF_ERROR_MESSAGE = "直播流已中断，请点击重试或切换线路"
+
+        private fun defaultEofRenewBackoffMs(retryIndex: Int): Long = when {
+            retryIndex <= 0 -> 0L
+            retryIndex == 1 -> 1_500L
+            else -> 3_000L
+        }
+
+        private fun formatUnavailableStatusMessage(status: LiveStatus): String = when (status) {
+            LiveStatus.OFFLINE -> "主播已下播"
+            LiveStatus.REPLAY -> "当前直播间为轮播状态"
+            LiveStatus.LIVE -> DEFAULT_EOF_ERROR_MESSAGE
+        }
         internal const val LOAD_CONTROL_ALLOCATION_SEGMENT_BYTES = 32 * 1024
         internal const val LOAD_CONTROL_MIN_BUFFER_MS = 3_000
         internal const val LOAD_CONTROL_MAX_BUFFER_MS = 6_000
@@ -3366,6 +4029,7 @@ class StreamPlayerController internal constructor(
         internal const val STALL_RECOVERY_NOTICE_TEXT = "检测到直播卡顿，正在自动刷新恢复..."
         internal const val REASON_OS_CGROUP_UNFREEZE = "os_cgroup_unfreeze"
         internal const val REASON_NETWORK_RESTORED = "network_restored"
+        internal const val REASON_HOST_FOREGROUNDED = "host_foregrounded_recovery"
         internal const val REASON_TAP_DETACHED_STOPPED = "player_stopped"
         internal const val REASON_TAP_DETACHED_RELEASED = "player_released"
         internal const val REASON_TAP_DETACHED_ROOM_CHANGED = "room_changed"
@@ -3545,7 +4209,8 @@ class StreamPlayerController internal constructor(
                         line = stream.currentLine,
                         url = primaryUrl,
                         format = stream.format,
-                        headers = mergeHeaders(emptyMap())
+                        headers = mergeHeaders(emptyMap()),
+                        hasExternalDemuxedAudio = stream.hasExternalDemuxedAudio
                     )
                 )
             }
