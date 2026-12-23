@@ -10281,6 +10281,314 @@ class PlayerStreamTapTest {
         assertTrue("Distinct byte ranges on same URI MUST emit ZERO drops", drops4.isEmpty())
     }
 
+    @Test
+    fun `Round23 Finding1_2_6 P2-3 clears both role conflict tables when subsequent same-scope playlist resolves key to clean single role while blocking stale in-flight requests`() {
+        val baseUrl = "https://cdn-r23-p23-hub.example.com/live"
+        val playlist0Init0 = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:40
+            #EXT-X-DEFINE:QUERYPARAM="clip"
+            #EXT-X-MAP:URI="init0.mp4"
+            #EXTINF:2.0,
+            seg40.m4s
+        """.trimIndent()
+        val playlist0InitAb = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:40
+            #EXT-X-DEFINE:QUERYPARAM="clip"
+            #EXT-X-MAP:URI="a%20b.mp4"
+            #EXTINF:2.0,
+            seg40.m4s
+        """.trimIndent()
+        // Playlist 1 (bad): init & #41 share rangeless Primary key a%20b.mp4
+        val playlist1Bad = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:41
+            #EXT-X-DEFINE:QUERYPARAM="clip"
+            #EXT-X-MAP:URI="a%20b.mp4"
+            #EXTINF:2.0,
+            {${'$'}clip}.mp4
+        """.trimIndent()
+        // Playlist 2 (corrected media-only): init moved to init_fixed.mp4, #41 stays at a%20b.mp4
+        val playlist2CleanMedia = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:41
+            #EXT-X-DEFINE:QUERYPARAM="clip"
+            #EXT-X-MAP:URI="init_fixed.mp4"
+            #EXTINF:2.0,
+            {${'$'}clip}.mp4
+        """.trimIndent()
+        // Playlist 2 (corrected init-only): init stays at a%20b.mp4, #41 moved to seg41.m4s
+        val playlist2CleanInit = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:41
+            #EXT-X-DEFINE:QUERYPARAM="clip"
+            #EXT-X-MAP:URI="a%20b.mp4"
+            #EXTINF:2.0,
+            seg41.m4s
+        """.trimIndent()
+        // Pure RFC-vs-RFC role ambiguity (both init & media have distinct RFC=a+b.mp4 and Media3=a%20b.mp4):
+        val rfcPureBadPlaylist = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:41
+            #EXT-X-DEFINE:QUERYPARAM="clip"
+            #EXT-X-MAP:URI="{${'$'}clip}.mp4"
+            #EXTINF:2.0,
+            {${'$'}clip}.mp4
+        """.trimIndent()
+        val rfcPureFixedMediaPlaylist = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:41
+            #EXT-X-DEFINE:QUERYPARAM="clip"
+            #EXT-X-MAP:URI="init_fixed.mp4"
+            #EXTINF:2.0,
+            {${'$'}clip}.mp4
+        """.trimIndent()
+
+        var activePlaylist = playlist0Init0
+        var abBytes = "SEG41".toByteArray()
+        val factory = DataSource.Factory {
+            object : DataSource, ResolvedUrlProvider {
+                private var url: String = ""
+                private var data: ByteArray = ByteArray(0)
+                private var pos: Int = 0
+                override val resolvedUrl: String get() = url
+                override fun addTransferListener(transferListener: TransferListener) = Unit
+                override fun getUri(): Uri? = null
+                override fun open(dataSpec: DataSpec): Long {
+                    url = TeeingHlsDataSource.extractDataSpecUrl(dataSpec)
+                    data = when (url) {
+                        "$baseUrl/media.m3u8?clip=a+b" -> activePlaylist.toByteArray()
+                        "$baseUrl/init0.mp4" -> "INIT0".toByteArray()
+                        "$baseUrl/seg40.m4s" -> "SEG40".toByteArray()
+                        "$baseUrl/init_fixed.mp4" -> "INIT_FIXED".toByteArray()
+                        "$baseUrl/seg41.m4s" -> "SEG41".toByteArray()
+                        "$baseUrl/a%20b.mp4" -> abBytes
+                        "$baseUrl/a+b.mp4" -> "RFC_SEG41".toByteArray()
+                        else -> throw IOException("404: $url")
+                    }
+                    pos = 0
+                    return data.size.toLong()
+                }
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    val rem = data.size - pos
+                    if (rem <= 0) return C.RESULT_END_OF_INPUT
+                    val n = minOf(length, rem)
+                    System.arraycopy(data, pos, buffer, offset, n)
+                    pos += n
+                    return n
+                }
+                override fun close() {
+                    data = ByteArray(0)
+                    pos = 0
+                }
+            }
+        }
+
+        // Case 1 (Exact Codex Round 22 repro): Playlist 0 -> bad Playlist 1 (no fetch of K) -> corrected Playlist 2 (media-only K)
+        run {
+            val hub = HlsStreamTapHub()
+            val tee = TeeingHlsDataSource.Factory(factory, hub, sourceGeneration = 1L)
+            val inits = ArrayList<String>()
+            val emitted = ArrayList<HlsTappedSegment>()
+            val drops = ArrayList<String>()
+            hub.attachListener(
+                object : HlsStreamTapListener by NoopHlsTapListener {
+                    override fun onInitSegment(sourceGeneration: Long, cacheKey: String, url: String, byteRange: HlsTapByteRange?, bytes: ByteArray) {
+                        inits.add(url)
+                    }
+                    override fun onMediaSegment(segment: HlsTappedSegment) {
+                        emitted.add(segment)
+                    }
+                    override fun onMediaSegmentDropped(sourceGeneration: Long, reason: String, sourceScopeRevision: Long) {
+                        drops.add(reason)
+                    }
+                },
+                fallbackSourceGeneration = 1L
+            )
+
+            activePlaylist = playlist0Init0
+            abBytes = "SEG41".toByteArray()
+            readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/media.m3u8?clip=a+b"))
+            readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/init0.mp4"))
+            readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/seg40.m4s"))
+
+            // Playlist 1 (bad): marks a%20b.mp4 in BOTH conflictingPrimaryInitKeys and conflictingPrimaryMediaKeys
+            activePlaylist = playlist1Bad
+            readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/media.m3u8?clip=a+b"))
+            assertEquals(
+                HlsStreamTapHub.DEFINE_ROLE_AMBIGUITY_DROP_REASON,
+                hub.peekRegisteredResource("$baseUrl/a%20b.mp4", null).conflictDropReason
+            )
+
+            // Playlist 2 (corrected): init moved to init_fixed.mp4, #41 stays at a%20b.mp4
+            activePlaylist = playlist2CleanMedia
+            readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/media.m3u8?clip=a+b"))
+            val peekAfterFix = hub.peekRegisteredResource("$baseUrl/a%20b.mp4", null)
+            assertNull("Corrected playlist MUST clear BOTH conflict maps for a%20b.mp4", peekAfterFix.conflictDropReason)
+            assertNull(peekAfterFix.initSegment)
+            assertEquals(41L, peekAfterFix.mediaSegment?.sequenceNumber)
+
+            readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/init_fixed.mp4"))
+            readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/a%20b.mp4"))
+
+            assertEquals(listOf("$baseUrl/init0.mp4", "$baseUrl/init_fixed.mp4"), inits)
+            assertEquals(listOf(40L, 41L), emitted.map { it.sequenceNumber })
+            assertTrue("Recovered single-role #41 MUST emit ZERO drops, got $drops", drops.isEmpty())
+        }
+
+        // Case 2 (Symmetric): bad Playlist 1 -> corrected Playlist 2 making a%20b.mp4 init-only + seg41.m4s
+        run {
+            val hub = HlsStreamTapHub()
+            val tee = TeeingHlsDataSource.Factory(factory, hub, sourceGeneration = 1L)
+            val inits = ArrayList<String>()
+            val emitted = ArrayList<HlsTappedSegment>()
+            val drops = ArrayList<String>()
+            hub.attachListener(
+                object : HlsStreamTapListener by NoopHlsTapListener {
+                    override fun onInitSegment(sourceGeneration: Long, cacheKey: String, url: String, byteRange: HlsTapByteRange?, bytes: ByteArray) {
+                        inits.add(url)
+                    }
+                    override fun onMediaSegment(segment: HlsTappedSegment) {
+                        emitted.add(segment)
+                    }
+                    override fun onMediaSegmentDropped(sourceGeneration: Long, reason: String, sourceScopeRevision: Long) {
+                        drops.add(reason)
+                    }
+                },
+                fallbackSourceGeneration = 1L
+            )
+
+            activePlaylist = playlist0Init0
+            abBytes = "INIT_AB".toByteArray()
+            readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/media.m3u8?clip=a+b"))
+            readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/init0.mp4"))
+            readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/seg40.m4s"))
+
+            activePlaylist = playlist1Bad
+            readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/media.m3u8?clip=a+b"))
+
+            activePlaylist = playlist2CleanInit
+            readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/media.m3u8?clip=a+b"))
+            val peekAfterFix = hub.peekRegisteredResource("$baseUrl/a%20b.mp4", null)
+            assertNull("Corrected init-only playlist MUST clear BOTH conflict maps", peekAfterFix.conflictDropReason)
+            assertNotNull("a%20b.mp4 MUST now be cleanly registered as init", peekAfterFix.initSegment)
+            assertNull(peekAfterFix.mediaSegment)
+
+            readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/a%20b.mp4"))
+            readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/seg41.m4s"))
+
+            assertEquals(listOf("$baseUrl/init0.mp4", "$baseUrl/a%20b.mp4"), inits)
+            assertEquals(listOf(40L, 41L), emitted.map { it.sequenceNumber })
+            assertTrue("Recovered init-only a%20b.mp4 + seg41 MUST emit ZERO drops, got $drops", drops.isEmpty())
+        }
+
+        // Case 3 (Control — stale in-flight init opened during Playlist 0 BEFORE bad Playlist 1 & corrected Playlist 2):
+        // Old in-flight init from Playlist 0 MUST be rejected at EOF, while a fresh #41 request from Playlist 2 succeeds!
+        run {
+            val hub = HlsStreamTapHub()
+            val tee = TeeingHlsDataSource.Factory(factory, hub, sourceGeneration = 1L)
+            val inits = ArrayList<String>()
+            val emitted = ArrayList<HlsTappedSegment>()
+            val drops = ArrayList<String>()
+            hub.attachListener(
+                object : HlsStreamTapListener by NoopHlsTapListener {
+                    override fun onInitSegment(sourceGeneration: Long, cacheKey: String, url: String, byteRange: HlsTapByteRange?, bytes: ByteArray) {
+                        inits.add(url)
+                    }
+                    override fun onMediaSegment(segment: HlsTappedSegment) {
+                        emitted.add(segment)
+                    }
+                    override fun onMediaSegmentDropped(sourceGeneration: Long, reason: String, sourceScopeRevision: Long) {
+                        drops.add(reason)
+                    }
+                },
+                fallbackSourceGeneration = 1L
+            )
+
+            // Playlist 0: a%20b.mp4 is a valid init -> open in-flight request!
+            activePlaylist = playlist0InitAb
+            abBytes = "STALE_INIT_P0".toByteArray()
+            readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/media.m3u8?clip=a+b"))
+            val staleInitDs = tee.createDataSource()
+            staleInitDs.open(buildTestDataSpec("$baseUrl/a%20b.mp4"))
+
+            // Playlist 1 (bad): role ambiguity on a%20b.mp4
+            activePlaylist = playlist1Bad
+            readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/media.m3u8?clip=a+b"))
+
+            // Playlist 2 (corrected): init_fixed.mp4 + #41 media at a%20b.mp4
+            activePlaylist = playlist2CleanMedia
+            readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/media.m3u8?clip=a+b"))
+
+            // Old in-flight init from Playlist 0 finishes at EOF -> MUST be rejected (NOT cached/emitted)!
+            val buf = ByteArray(1024)
+            while (staleInitDs.read(buf, 0, buf.size) != C.RESULT_END_OF_INPUT) {}
+            staleInitDs.close()
+            assertTrue("Stale in-flight init from Playlist 0 MUST NOT emit after Playlist 1 conflict & Playlist 2 role change", inits.isEmpty())
+            assertEquals(listOf(HlsStreamTapHub.DEFINE_ROLE_AMBIGUITY_DROP_REASON), drops)
+
+            // Now fresh requests from Playlist 2 succeed cleanly!
+            abBytes = "FRESH_SEG41".toByteArray()
+            readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/init_fixed.mp4"))
+            readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/a%20b.mp4"))
+            assertEquals(listOf("$baseUrl/init_fixed.mp4"), inits)
+            assertEquals(listOf(41L), emitted.map { it.sequenceNumber })
+            assertEquals(1, drops.size)
+        }
+
+        // Case 4 (Symmetric RFC fallback recovery): bad RFC role ambiguity -> corrected media-only playlist clears BOTH RFC conflict maps!
+        run {
+            val hub = HlsStreamTapHub()
+            val tee = TeeingHlsDataSource.Factory(factory, hub, sourceGeneration = 1L)
+            val emitted = ArrayList<HlsTappedSegment>()
+            val drops = ArrayList<String>()
+            hub.attachListener(
+                object : HlsStreamTapListener by NoopHlsTapListener {
+                    override fun onMediaSegment(segment: HlsTappedSegment) {
+                        emitted.add(segment)
+                    }
+                    override fun onMediaSegmentDropped(sourceGeneration: Long, reason: String, sourceScopeRevision: Long) {
+                        drops.add(reason)
+                    }
+                },
+                fallbackSourceGeneration = 1L
+            )
+
+            activePlaylist = rfcPureBadPlaylist
+            readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/media.m3u8?clip=a+b"))
+            assertEquals(
+                HlsStreamTapHub.DEFINE_ROLE_AMBIGUITY_DROP_REASON,
+                hub.peekRegisteredResource("$baseUrl/a+b.mp4", null).conflictDropReason
+            )
+
+            activePlaylist = rfcPureFixedMediaPlaylist
+            readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/media.m3u8?clip=a+b"))
+            val peekRfcAfterFix = hub.peekRegisteredResource("$baseUrl/a+b.mp4", null)
+            assertNull("Corrected playlist MUST clear BOTH RFC fallback conflict maps", peekRfcAfterFix.conflictDropReason)
+            assertEquals(41L, peekRfcAfterFix.mediaSegment?.sequenceNumber)
+
+            readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/init_fixed.mp4"))
+            readFully(tee.createDataSource(), buildTestDataSpec("$baseUrl/a+b.mp4"))
+            assertEquals(listOf(41L), emitted.map { it.sequenceNumber })
+            assertTrue("Recovered RFC fallback #41 MUST emit ZERO drops, got $drops", drops.isEmpty())
+        }
+    }
+
     private object NoopFlvTapListener : FlvStreamTapListener {
         override fun onSourceReset(bootstrap: FlvTapBootstrap) = Unit
         override fun onFlvHeader(sourceGeneration: Long, headerBytes: ByteArray) = Unit
