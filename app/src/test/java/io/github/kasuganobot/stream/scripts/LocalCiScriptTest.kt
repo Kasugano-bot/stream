@@ -681,7 +681,11 @@ class LocalCiScriptTest {
                         fi
                         apk_conn_json="$(stub_build_filtered_assets_conn "${'$'}gql_apk_name")"
                         sha_conn_json="$(stub_build_filtered_assets_conn "${'$'}gql_sha_name")"
-                        rel_json='{"id":"'"${'$'}rel_id"'","databaseId":'"${'$'}rel_db_id"',"isDraft":'"${'$'}rel_is_draft"',"tagName":"'"${'$'}live_gql_tag"'","tagCommit":'"${'$'}tag_commit_json"',"url":"'"${'$'}gql_url"'","apkAssets":'"${'$'}apk_conn_json"',"shaAssets":'"${'$'}sha_conn_json"'}'
+                        gql_extra_field=""
+                        if [[ -n "${'$'}{STUB_GH_PUBLIC_GRAPHQL_EXTRA_RAW_FIELD:-}" ]]; then
+                          gql_extra_field=",${'$'}{STUB_GH_PUBLIC_GRAPHQL_EXTRA_RAW_FIELD}"
+                        fi
+                        rel_json='{"id":"'"${'$'}rel_id"'","databaseId":'"${'$'}rel_db_id"',"isDraft":'"${'$'}rel_is_draft"',"tagName":"'"${'$'}live_gql_tag"'","tagCommit":'"${'$'}tag_commit_json"',"url":"'"${'$'}gql_url"'","apkAssets":'"${'$'}apk_conn_json"',"shaAssets":'"${'$'}sha_conn_json"''"${'$'}gql_extra_field"'}'
                       fi
                       echo '{"data":{"repository":{"ref":'"${'$'}ref_json"',"release":'"${'$'}rel_json"'}}}'
                     fi
@@ -784,20 +788,24 @@ class LocalCiScriptTest {
                 ' "${'$'}active_state_file" "$(stub_effective_omit_digest)")"
                       rest_assets_field=",\"assets\":${'$'}rest_assets_json"
                     fi
+                    get_extra_field=""
+                    if [[ -n "${'$'}{STUB_GH_PUBLIC_GET_EXTRA_RAW_FIELD:-}" && "${'$'}rel_is_draft" == "false" ]]; then
+                      get_extra_field=",${'$'}{STUB_GH_PUBLIC_GET_EXTRA_RAW_FIELD}"
+                    fi
                     if [[ -f "${ghLog.absolutePath}.live_release_tag_omit" ]]; then
-                      printf '{"id":%s,"node_id":"%s","draft":%s,"html_url":"https://%s/%s/releases/tag/%s","url":"https://api.%s/repos/%s/releases/%s","upload_url":"https://uploads.%s/repos/%s/releases/%s/assets{?name,label}"%s}\n' \
+                      printf '{"id":%s,"node_id":"%s","draft":%s,"html_url":"https://%s/%s/releases/tag/%s","url":"https://api.%s/repos/%s/releases/%s","upload_url":"https://uploads.%s/repos/%s/releases/%s/assets{?name,label}"%s%s}\n' \
                         "${'$'}rel_db_id" "${'$'}rel_id" "${'$'}rel_is_draft" \
                         "${'$'}api_host" "${'$'}get_repo" "${'$'}live_tag" \
                         "${'$'}api_host" "${'$'}get_repo" "${'$'}rel_db_id" \
                         "${'$'}api_host" "${'$'}get_repo" "${'$'}rel_db_id" \
-                        "${'$'}rest_assets_field"
+                        "${'$'}rest_assets_field" "${'$'}get_extra_field"
                     else
-                      printf '{"id":%s,"node_id":"%s","draft":%s,"tag_name":"%s","html_url":"https://%s/%s/releases/tag/%s","url":"https://api.%s/repos/%s/releases/%s","upload_url":"https://uploads.%s/repos/%s/releases/%s/assets{?name,label}"%s}\n' \
+                      printf '{"id":%s,"node_id":"%s","draft":%s,"tag_name":"%s","html_url":"https://%s/%s/releases/tag/%s","url":"https://api.%s/repos/%s/releases/%s","upload_url":"https://uploads.%s/repos/%s/releases/%s/assets{?name,label}"%s%s}\n' \
                         "${'$'}rel_db_id" "${'$'}rel_id" "${'$'}rel_is_draft" "${'$'}live_tag" \
                         "${'$'}api_host" "${'$'}get_repo" "${'$'}live_tag" \
                         "${'$'}api_host" "${'$'}get_repo" "${'$'}rel_db_id" \
                         "${'$'}api_host" "${'$'}get_repo" "${'$'}rel_db_id" \
-                        "${'$'}rest_assets_field"
+                        "${'$'}rest_assets_field" "${'$'}get_extra_field"
                     fi
                     if [[ -n "${'$'}{STUB_GH_AFTER_DRAFT_GET_SCRIPT:-}" && -x "${'$'}{STUB_GH_AFTER_DRAFT_GET_SCRIPT}" ]]; then
                       "${'$'}{STUB_GH_AFTER_DRAFT_GET_SCRIPT}" "${'$'}req_rel_id" "${'$'}active_state_file"
@@ -827,6 +835,7 @@ class LocalCiScriptTest {
                 import json, os, re, sys, urllib.parse
 
                 state_file, omit_digest, raw_query = sys.argv[1:4]
+                extra_raw = sys.argv[4] if len(sys.argv) > 4 else ""
                 qs = urllib.parse.parse_qs(raw_query.lstrip("?"))
                 per_page = int(qs.get("per_page", ["30"])[0])
                 page = int(qs.get("page", ["1"])[0])
@@ -855,9 +864,15 @@ class LocalCiScriptTest {
                                 entry["digest"] = f"sha256:{adigest}"
                             items.append(entry)
                 start = max(0, (page - 1) * per_page)
-                dumped = json.dumps(items[start:start + per_page])
-                print(re.sub(r"\"__RAW_SIZE_TOK__([^\"]+)__\"", r"\1", dumped))
-                ' "${'$'}active_state_file" "$(stub_effective_omit_digest)" "${'$'}req_query"
+                page_items = items[start:start + per_page]
+                if extra_raw and page_items:
+                    page_items[0]["__STUB_EXTRA_SENTINEL__"] = 1
+                dumped = json.dumps(page_items)
+                dumped = re.sub(r"\"__RAW_SIZE_TOK__([^\"]+)__\"", r"\1", dumped)
+                if extra_raw and page_items:
+                    dumped = dumped.replace("\"__STUB_EXTRA_SENTINEL__\": 1", extra_raw, 1)
+                print(dumped)
+                ' "${'$'}active_state_file" "$(stub_effective_omit_digest)" "${'$'}req_query" "${'$'}{STUB_GH_ASSETS_LIST_EXTRA_RAW_FIELD:-}"
                     if [[ -n "${'$'}{STUB_GH_AFTER_ASSETS_LIST_SCRIPT:-}" && -x "${'$'}{STUB_GH_AFTER_ASSETS_LIST_SCRIPT}" ]]; then
                       "${'$'}{STUB_GH_AFTER_ASSETS_LIST_SCRIPT}" "${'$'}req_rel_id" "${'$'}active_state_file" "${'$'}req_query"
                     fi
@@ -11476,6 +11491,376 @@ EOF
                 val ghLines = env.ghLog.readLines()
                 assertEquals("Expected ONLY the 1 initial publish PATCH ($variant, $mode)", 1, ghLines.count { it.contains("api -X PATCH") })
                 assertFalse("MUST NEVER send DELETE ($variant, $mode)", ghLines.any { it.contains("api -X DELETE") })
+            }
+        }
+    }
+
+    @Test
+    fun `strict RFC 8259 JSON parsing rejects NaN and Infinity constants and preserves string controls across all parsers and paginated merge in both python3 and jq modes`() {
+        // Exact Codex Round 26 Finding #4 P2-3 Repro across BOTH python3 AND jq-only PATH:
+        // Python's `json.load` accepts non-RFC-8259 `NaN`, `Infinity`, and `-Infinity` by default
+        // (and `json.dump` defaults to `allow_nan=True`), whereas `jq` rejects them.
+        // Verify BOTH `python3` and `jq` strictly reject `NaN`, `Infinity`, `-Infinity`, `+Infinity`,
+        // `-NaN`, and `+NaN` in an unrelated field across EVERY verification, live-diagnostic,
+        // pagination merge, and auxiliary JSON parser helper, while still accepting valid JSON
+        // containing `"body": "note: NaN Infinity -Infinity"` inside JSON strings!
+        val jqPath = runExec(tempFolder.root, listOf("which", "jq")).output.trim()
+        assertTrue("Expected jq to be installed on local CI host, got: $jqPath", jqPath.isNotEmpty() && File(jqPath).canExecute())
+
+        val scriptFile = locateLocalCiScript()
+        val helperScript = File(tempFolder.root, "local_ci_r27_rfc8259_${System.nanoTime()}.sh")
+        helperScript.writeText(scriptFile.readLines().takeWhile { !it.startsWith("CMD=") }.joinToString("\n") + "\n")
+
+        val commitSha = "1234567890abcdef1234567890abcdef12345678"
+        val outerTagOid = "1111111111111111111111111111111111111111"
+        val apkSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        val shaSha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+        for (useJqOnly in listOf(false, true)) {
+            val mode = if (useJqOnly) "jq" else "py3"
+            val workDir = tempFolder.newFolder("r27_rfc8259_${mode}_${System.nanoTime()}")
+            val execEnv = mutableMapOf<String, String>()
+            var bashBin = "bash"
+            if (useJqOnly) {
+                val jqOnlyBin = tempFolder.newFolder("r27_rfc8259_jq_bin_${System.nanoTime()}")
+                for (tool in listOf("bash", "jq", "sed", "awk", "grep", "cat", "tr", "mktemp", "rm", "mv", "cp", "cut", "head", "tail", "wc", "sort", "dirname", "basename", "chmod", "env", "git")) {
+                    val resolved = runExec(tempFolder.root, listOf("which", tool)).output.trim()
+                    if (resolved.isNotEmpty() && File(resolved).exists()) {
+                        java.nio.file.Files.createSymbolicLink(
+                            File(jqOnlyBin, tool).toPath(),
+                            File(resolved).toPath()
+                        )
+                    }
+                }
+                execEnv["PATH"] = jqOnlyBin.absolutePath
+                bashBin = File(jqOnlyBin, "bash").absolutePath
+            }
+
+            val modePrecondition = if (useJqOnly) {
+                """
+                if command -v python3 >/dev/null 2>&1; then
+                  echo "FAIL: python3 must be hidden in jq-only RFC 8259 test" >&2
+                  exit 99
+                fi
+                """.trimIndent()
+            } else {
+                """
+                command -v python3 >/dev/null 2>&1
+                """.trimIndent()
+            }
+
+            val driver = """
+                set -euo pipefail
+                $modePrecondition
+                source "${helperScript.absolutePath}"
+
+                # 1. STRING-SAFETY POSITIVE CONTROL: "body": "note: NaN Infinity -Infinity" MUST PASS in BOTH py3 and jq!
+                str_ctrl='note: NaN Infinity -Infinity \"NaN\" \"Infinity\" \"-Infinity\" +Infinity -NaN'
+
+                ok_pub_gql='{"data":{"repository":{"ref":{"target":{"__typename":"Tag","oid":"$outerTagOid","target":{"__typename":"Commit","oid":"$commitSha"}}},"release":{"id":"REL_100","databaseId":100,"isDraft":false,"tagName":"v1.0.0","tagCommit":{"oid":"$commitSha"},"url":"https://github.com/test/stream/releases/tag/v1.0.0","body":"'"${'$'}str_ctrl"'","apkAssets":{"totalCount":1,"pageInfo":{"hasNextPage":false},"nodes":[{"id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":1234,"digest":"sha256:$apkSha"}]},"shaAssets":{"totalCount":1,"pageInfo":{"hasNextPage":false},"nodes":[{"id":"RA_502","name":"PureStream-v1.0.0-universal-release.apk.sha256","size":96,"digest":"sha256:$shaSha"}]}}}}}'
+                ok_pub_out="${'$'}(parse_joint_graphql_verification "${'$'}ok_pub_gql" "字符串控制GQL($mode)" "v1.0.0" "$commitSha" "$outerTagOid" "100" "REL_100" "PureStream-v1.0.0-universal-release.apk" "1234" "$apkSha" "RA_501" "false" "PureStream-v1.0.0-universal-release.apk.sha256" "96" "$shaSha" "RA_502" "false")"
+                [[ "${'$'}ok_pub_out" == ${'$'}'VERIFIED\tVERIFIED\thttps://github.com/test/stream/releases/tag/v1.0.0' ]]
+
+                ok_draft_gql='{"data":{"repository":{"ref":{"target":{"__typename":"Tag","oid":"$outerTagOid","target":{"__typename":"Commit","oid":"$commitSha"}}}},"node":{"__typename":"Release","id":"REL_100","databaseId":100,"isDraft":true,"tagName":"v1.0.0","url":"https://github.com/test/stream/releases/tag/v1.0.0","body":"'"${'$'}str_ctrl"'","apkAssets":{"totalCount":1,"pageInfo":{"hasNextPage":false},"nodes":[{"id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":1234,"digest":"sha256:$apkSha"}]},"shaAssets":{"totalCount":1,"pageInfo":{"hasNextPage":false},"nodes":[{"id":"RA_502","name":"PureStream-v1.0.0-universal-release.apk.sha256","size":96,"digest":"sha256:$shaSha"}]}}}}'
+                ok_draft_gql_out="${'$'}(parse_joint_draft_graphql_verification "${'$'}ok_draft_gql" "字符串控制草稿GQL($mode)" "v1.0.0" "$commitSha" "$outerTagOid" "100" "REL_100" "PureStream-v1.0.0-universal-release.apk" "1234" "$apkSha" "RA_501" "false" "PureStream-v1.0.0-universal-release.apk.sha256" "96" "$shaSha" "RA_502" "false" "0")"
+                [[ "${'$'}ok_draft_gql_out" == ${'$'}'VERIFIED_NODE\tVERIFIED\tVERIFIED\thttps://github.com/test/stream/releases/tag/v1.0.0' ]]
+
+                ok_draft_rest='{"id":100,"node_id":"REL_100","draft":true,"tag_name":"v1.0.0","body":"'"${'$'}str_ctrl"'","assets":[{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":1234,"digest":"sha256:$apkSha"},{"id":502,"node_id":"RA_502","name":"PureStream-v1.0.0-universal-release.apk.sha256","size":96,"digest":"sha256:$shaSha"}]}'
+                ok_draft_rest_out="${'$'}(verify_draft_release_rest_json "${'$'}ok_draft_rest" "字符串控制草稿REST($mode)" "v1.0.0" "100" "REL_100" "PureStream-v1.0.0-universal-release.apk" "501" "RA_501" "1234" "$apkSha" "false" "PureStream-v1.0.0-universal-release.apk.sha256" "502" "RA_502" "96" "$shaSha" "false")"
+                [[ "${'$'}ok_draft_rest_out" == ${'$'}'VERIFIED\tVERIFIED' ]]
+
+                ok_patch_rest='{"id":100,"node_id":"REL_100","draft":false,"tag_name":"v1.0.0","body":"'"${'$'}str_ctrl"'","assets":[{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":1234,"digest":"sha256:$apkSha"},{"id":502,"node_id":"RA_502","name":"PureStream-v1.0.0-universal-release.apk.sha256","size":96,"digest":"sha256:$shaSha"}]}'
+                verify_published_release_patch_assets_if_present "${'$'}ok_patch_rest" "字符串控制PATCH($mode)" "v1.0.0" "100" "PureStream-v1.0.0-universal-release.apk" "501" "RA_501" "1234" "$apkSha" "PureStream-v1.0.0-universal-release.apk.sha256" "502" "RA_502" "96" "$shaSha"
+
+                ok_live_rest='{"id":100,"node_id":"REL_100","draft":false,"tag_name":"v1.0.0","html_url":"https://github.com/test/stream/releases/tag/v1.0.0","body":"'"${'$'}str_ctrl"'","assets":[{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":1234,"digest":"sha256:$apkSha"},{"id":502,"node_id":"RA_502","name":"PureStream-v1.0.0-universal-release.apk.sha256","size":96,"digest":"sha256:$shaSha"}]}'
+                ok_live_out="${'$'}(evaluate_live_release_rest_json "${'$'}ok_live_rest" "100" "REL_100" "v1.0.0" "PureStream-v1.0.0-universal-release.apk" "501" "RA_501" "1234" "$apkSha" "false" "PureStream-v1.0.0-universal-release.apk.sha256" "502" "RA_502" "96" "$shaSha" "false")"
+                [[ "${'$'}(printf '%s\n' "${'$'}ok_live_out" | sed -n '1p')" == "PUBLIC_INTACT" ]]
+                [[ "${'$'}(printf '%s\n' "${'$'}ok_live_out" | sed -n '2p')" == "VERIFIED" ]]
+                [[ "${'$'}(printf '%s\n' "${'$'}ok_live_out" | sed -n '3p')" == "VERIFIED" ]]
+
+                ok_p1="${workDir.absolutePath}/ok_p1.json"
+                ok_p2="${workDir.absolutePath}/ok_p2.json"
+                ok_merged="${workDir.absolutePath}/ok_merged.json"
+                printf '[{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":1234,"digest":"sha256:%s","body":"%s"}]\n' "$apkSha" "${'$'}str_ctrl" > "${'$'}ok_p1"
+                printf '[{"id":502,"node_id":"RA_502","name":"PureStream-v1.0.0-universal-release.apk.sha256","size":96,"digest":"sha256:%s"}]\n' "$shaSha" > "${'$'}ok_p2"
+                [[ "${'$'}(json_array_length_from_file "${'$'}ok_p1")" == "1" ]]
+                merge_json_array_files "${'$'}ok_merged" "${'$'}ok_p1" "${'$'}ok_p2"
+                ok_arr_out="${'$'}(evaluate_live_assets_array_json "${'$'}ok_merged" "false" "PureStream-v1.0.0-universal-release.apk" "501" "RA_501" "1234" "$apkSha" "false" "PureStream-v1.0.0-universal-release.apk.sha256" "502" "RA_502" "96" "$shaSha" "false")"
+                [[ "${'$'}(printf '%s\n' "${'$'}ok_arr_out" | sed -n '1p')" == "PUBLIC_INTACT" ]]
+                [[ "${'$'}(printf '%s\n' "${'$'}ok_arr_out" | sed -n '2p')" == "VERIFIED" ]]
+                [[ "${'$'}(printf '%s\n' "${'$'}ok_arr_out" | sed -n '3p')" == "VERIFIED" ]]
+
+                # Auxiliary parsers string-safety positive controls
+                [[ "${'$'}(parse_release_json "tagName" '{"tagName":"v1.0.0","body":"'"${'$'}str_ctrl"'"}')" == "v1.0.0" ]]
+                [[ "${'$'}(parse_uploaded_asset_id '{"id":501,"body":"'"${'$'}str_ctrl"'"}')" == "501" ]]
+                [[ "${'$'}(parse_uploaded_asset_node_id '{"node_id":"RA_501","body":"'"${'$'}str_ctrl"'"}')" == "RA_501" ]]
+                [[ "${'$'}(parse_asset_metadata_node_id '{"id":501,"name":"PureStream-v1.0.0-universal-release.apk","node_id":"RA_501","body":"'"${'$'}str_ctrl"'"}' "501" "PureStream-v1.0.0-universal-release.apk")" == "RA_501" ]]
+                [[ "${'$'}(parse_created_release_json "databaseId" '{"id":100,"node_id":"REL_100","body":"'"${'$'}str_ctrl"'"}')" == "100" ]]
+                [[ "${'$'}(parse_repo_view_json '{"nameWithOwner":"test/stream","url":"https://github.com/test/stream","body":"'"${'$'}str_ctrl"'"}')" == "github.com|test/stream" ]]
+
+                # 2. ADVERSARIAL NON-RFC-8259 CONSTANTS in an UNRELATED field ("extra": <tok>) across EVERY helper!
+                for bad_const in NaN Infinity -Infinity +Infinity -NaN +NaN; do
+                  # 2a. parse_joint_graphql_verification (must exit 1 — JSON parse error, NEVER 0 and NEVER 2)
+                  bad_pub_gql='{"data":{"repository":{"ref":{"target":{"__typename":"Tag","oid":"$outerTagOid","target":{"__typename":"Commit","oid":"$commitSha"}}},"release":{"id":"REL_100","databaseId":100,"isDraft":false,"tagName":"v1.0.0","tagCommit":{"oid":"$commitSha"},"url":"https://github.com/test/stream/releases/tag/v1.0.0","extra":'"${'$'}bad_const"',"apkAssets":{"totalCount":1,"pageInfo":{"hasNextPage":false},"nodes":[{"id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":1234,"digest":"sha256:$apkSha"}]},"shaAssets":{"totalCount":1,"pageInfo":{"hasNextPage":false},"nodes":[{"id":"RA_502","name":"PureStream-v1.0.0-universal-release.apk.sha256","size":96,"digest":"sha256:$shaSha"}]}}}}}'
+                  set +e
+                  pub_out="${'$'}(parse_joint_graphql_verification "${'$'}bad_pub_gql" "非法常量GQL($mode)" "v1.0.0" "$commitSha" "$outerTagOid" "100" "REL_100" "PureStream-v1.0.0-universal-release.apk" "1234" "$apkSha" "RA_501" "true" "PureStream-v1.0.0-universal-release.apk.sha256" "96" "$shaSha" "RA_502" "true" 2>&1)"
+                  pub_rc=$?
+                  set -e
+                  if [[ "${'$'}pub_rc" -ne 1 ]]; then
+                    echo "FAIL ($mode): parse_joint_graphql_verification must exit 1 for extra=${'$'}bad_const, got rc=${'$'}pub_rc out=${'$'}pub_out" >&2
+                    exit 91
+                  fi
+
+                  # 2b. parse_joint_draft_graphql_verification
+                  bad_draft_gql='{"data":{"repository":{"ref":{"target":{"__typename":"Tag","oid":"$outerTagOid","target":{"__typename":"Commit","oid":"$commitSha"}}}},"node":{"__typename":"Release","id":"REL_100","databaseId":100,"isDraft":true,"tagName":"v1.0.0","url":"https://github.com/test/stream/releases/tag/v1.0.0","extra":'"${'$'}bad_const"',"apkAssets":{"totalCount":1,"pageInfo":{"hasNextPage":false},"nodes":[{"id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":1234,"digest":"sha256:$apkSha"}]},"shaAssets":{"totalCount":1,"pageInfo":{"hasNextPage":false},"nodes":[{"id":"RA_502","name":"PureStream-v1.0.0-universal-release.apk.sha256","size":96,"digest":"sha256:$shaSha"}]}}}}'
+                  if parse_joint_draft_graphql_verification "${'$'}bad_draft_gql" "非法常量草稿GQL($mode)" "v1.0.0" "$commitSha" "$outerTagOid" "100" "REL_100" "PureStream-v1.0.0-universal-release.apk" "1234" "$apkSha" "RA_501" "true" "PureStream-v1.0.0-universal-release.apk.sha256" "96" "$shaSha" "RA_502" "true" "0" >/dev/null 2>&1; then
+                    echo "FAIL ($mode): parse_joint_draft_graphql_verification must reject extra=${'$'}bad_const" >&2
+                    exit 92
+                  fi
+
+                  # 2c. verify_draft_release_rest_json
+                  bad_draft_rest='{"id":100,"node_id":"REL_100","draft":true,"tag_name":"v1.0.0","extra":'"${'$'}bad_const"',"assets":[{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":1234,"digest":"sha256:$apkSha"},{"id":502,"node_id":"RA_502","name":"PureStream-v1.0.0-universal-release.apk.sha256","size":96,"digest":"sha256:$shaSha"}]}'
+                  if verify_draft_release_rest_json "${'$'}bad_draft_rest" "非法常量草稿REST($mode)" "v1.0.0" "100" "REL_100" "PureStream-v1.0.0-universal-release.apk" "501" "RA_501" "1234" "$apkSha" "true" "PureStream-v1.0.0-universal-release.apk.sha256" "502" "RA_502" "96" "$shaSha" "true" >/dev/null 2>&1; then
+                    echo "FAIL ($mode): verify_draft_release_rest_json must reject extra=${'$'}bad_const" >&2
+                    exit 93
+                  fi
+
+                  # 2d. verify_published_release_patch_assets_if_present
+                  bad_patch_rest='{"id":100,"node_id":"REL_100","draft":false,"tag_name":"v1.0.0","extra":'"${'$'}bad_const"',"assets":[{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":1234,"digest":"sha256:$apkSha"},{"id":502,"node_id":"RA_502","name":"PureStream-v1.0.0-universal-release.apk.sha256","size":96,"digest":"sha256:$shaSha"}]}'
+                  if verify_published_release_patch_assets_if_present "${'$'}bad_patch_rest" "非法常量PATCH($mode)" "v1.0.0" "100" "PureStream-v1.0.0-universal-release.apk" "501" "RA_501" "1234" "$apkSha" "PureStream-v1.0.0-universal-release.apk.sha256" "502" "RA_502" "96" "$shaSha" >/dev/null 2>&1; then
+                    echo "FAIL ($mode): verify_published_release_patch_assets_if_present must reject extra=${'$'}bad_const" >&2
+                    exit 94
+                  fi
+
+                  # 2e. json_array_length_from_file & merge_json_array_files (must exit != 0 AND NOT emit invalid JSON!)
+                  bad_p1="${workDir.absolutePath}/bad_const_p1.json"
+                  bad_p2="${workDir.absolutePath}/bad_const_p2.json"
+                  bad_merged="${workDir.absolutePath}/bad_const_merged.json"
+                  rm -f "${'$'}bad_merged"
+                  printf '[{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":1234,"digest":"sha256:%s"}]\n' "$apkSha" > "${'$'}bad_p1"
+                  printf '[{"id":502,"node_id":"RA_502","name":"PureStream-v1.0.0-universal-release.apk.sha256","size":96,"digest":"sha256:%s","extra":%s}]\n' "$shaSha" "${'$'}bad_const" > "${'$'}bad_p2"
+                  if json_array_length_from_file "${'$'}bad_p2" >/dev/null 2>&1; then
+                    echo "FAIL ($mode): json_array_length_from_file must reject extra=${'$'}bad_const" >&2
+                    exit 95
+                  fi
+                  if merge_json_array_files "${'$'}bad_merged" "${'$'}bad_p1" "${'$'}bad_p2" >/dev/null 2>&1; then
+                    echo "FAIL ($mode): merge_json_array_files must reject extra=${'$'}bad_const" >&2
+                    exit 96
+                  fi
+                  if [[ -e "${'$'}bad_merged" ]]; then
+                    echo "FAIL ($mode): merge_json_array_files must not emit output file on extra=${'$'}bad_const" >&2
+                    exit 97
+                  fi
+
+                  # 2f. evaluate_live_release_rest_json (MUST output UNKNOWN, NEVER PUBLIC_INTACT!)
+                  bad_live_rest='{"id":100,"node_id":"REL_100","draft":false,"tag_name":"v1.0.0","html_url":"https://github.com/test/stream/releases/tag/v1.0.0","extra":'"${'$'}bad_const"',"assets":[{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":1234,"digest":"sha256:$apkSha"},{"id":502,"node_id":"RA_502","name":"PureStream-v1.0.0-universal-release.apk.sha256","size":96,"digest":"sha256:$shaSha"}]}'
+                  bad_live_out="${'$'}(evaluate_live_release_rest_json "${'$'}bad_live_rest" "100" "REL_100" "v1.0.0" "PureStream-v1.0.0-universal-release.apk" "501" "RA_501" "1234" "$apkSha" "true" "PureStream-v1.0.0-universal-release.apk.sha256" "502" "RA_502" "96" "$shaSha" "true")"
+                  [[ "${'$'}(printf '%s\n' "${'$'}bad_live_out" | sed -n '1p')" == "UNKNOWN" ]]
+                  [[ "${'$'}(printf '%s\n' "${'$'}bad_live_out" | sed -n '2p')" == "UNKNOWN" ]]
+                  [[ "${'$'}(printf '%s\n' "${'$'}bad_live_out" | sed -n '3p')" == "UNKNOWN" ]]
+
+                  # 2g. evaluate_live_assets_array_json (MUST output UNKNOWN, NEVER PUBLIC_INTACT!)
+                  bad_arr_file="${workDir.absolutePath}/bad_arr_const.json"
+                  printf '[{"id":501,"node_id":"RA_501","name":"PureStream-v1.0.0-universal-release.apk","size":1234,"digest":"sha256:%s","extra":%s},{"id":502,"node_id":"RA_502","name":"PureStream-v1.0.0-universal-release.apk.sha256","size":96,"digest":"sha256:%s"}]\n' "$apkSha" "${'$'}bad_const" "$shaSha" > "${'$'}bad_arr_file"
+                  bad_arr_out="${'$'}(evaluate_live_assets_array_json "${'$'}bad_arr_file" "false" "PureStream-v1.0.0-universal-release.apk" "501" "RA_501" "1234" "$apkSha" "true" "PureStream-v1.0.0-universal-release.apk.sha256" "502" "RA_502" "96" "$shaSha" "true")"
+                  [[ "${'$'}(printf '%s\n' "${'$'}bad_arr_out" | sed -n '1p')" == "UNKNOWN" ]]
+                  [[ "${'$'}(printf '%s\n' "${'$'}bad_arr_out" | sed -n '2p')" == "UNKNOWN" ]]
+                  [[ "${'$'}(printf '%s\n' "${'$'}bad_arr_out" | sed -n '3p')" == "UNKNOWN" ]]
+
+                  # 2h. Auxiliary JSON parsers MUST ALSO reject non-RFC-8259 constants!
+                  if parse_release_json "tagName" '{"tagName":"v1.0.0","extra":'"${'$'}bad_const"'}' >/dev/null 2>&1; then
+                    echo "FAIL ($mode): parse_release_json must reject extra=${'$'}bad_const" >&2
+                    exit 98
+                  fi
+                  if parse_uploaded_asset_id '{"id":501,"extra":'"${'$'}bad_const"'}' >/dev/null 2>&1; then
+                    echo "FAIL ($mode): parse_uploaded_asset_id must reject extra=${'$'}bad_const" >&2
+                    exit 98
+                  fi
+                  if parse_uploaded_asset_node_id '{"node_id":"RA_501","extra":'"${'$'}bad_const"'}' >/dev/null 2>&1; then
+                    echo "FAIL ($mode): parse_uploaded_asset_node_id must reject extra=${'$'}bad_const" >&2
+                    exit 98
+                  fi
+                  if parse_asset_metadata_node_id '{"id":501,"name":"PureStream-v1.0.0-universal-release.apk","node_id":"RA_501","extra":'"${'$'}bad_const"'}' "501" "PureStream-v1.0.0-universal-release.apk" >/dev/null 2>&1; then
+                    echo "FAIL ($mode): parse_asset_metadata_node_id must reject extra=${'$'}bad_const" >&2
+                    exit 98
+                  fi
+                  if parse_created_release_json "databaseId" '{"id":100,"node_id":"REL_100","extra":'"${'$'}bad_const"'}' >/dev/null 2>&1; then
+                    echo "FAIL ($mode): parse_created_release_json must reject extra=${'$'}bad_const" >&2
+                    exit 98
+                  fi
+                  if parse_repo_view_json '{"nameWithOwner":"test/stream","url":"https://github.com/test/stream","extra":'"${'$'}bad_const"'}' >/dev/null 2>&1; then
+                    echo "FAIL ($mode): parse_repo_view_json must reject extra=${'$'}bad_const" >&2
+                    exit 98
+                  fi
+                done
+
+                echo "R27_RFC8259_CONSTANTS_ALL_OK_$mode"
+            """.trimIndent()
+
+            val res = runExec(
+                workDir = workDir,
+                command = listOf(bashBin, "-c", driver),
+                extraEnv = execEnv
+            )
+            assertEquals("Expected strict RFC 8259 JSON constant tests ($mode) to pass:\n${res.output}", 0, res.exitCode)
+            assertTrue("Expected R27_RFC8259_CONSTANTS_ALL_OK_$mode marker:\n${res.output}", res.output.contains("R27_RFC8259_CONSTANTS_ALL_OK_$mode"))
+        }
+    }
+
+    @Test
+    fun `release end-to-end public GraphQL and post-publish live diagnosis reject NaN and Infinity constants and accept string controls in both python3 and jq modes`() {
+        // End-to-end Codex Round 26 Finding #4 P2-3 Repro across BOTH python3 AND jq-only PATH:
+        // Keep Release identity, bound asset IDs, node_ids, integer sizes, and digests 100% VALID,
+        // and inject non-RFC-8259 `"extra": NaN` / `"extra": Infinity` / `"extra": -Infinity`
+        // into an unrelated field:
+        //   - Subcase A (Final public GraphQL with `"extra": NaN` + live REST with `"extra": Infinity`):
+        //     BOTH python3 and jq MUST reject final verification, exit non-zero, NEVER print
+        //     "本机发版完成", and classify live diagnosis strictly as [UNKNOWN] (ZERO PUBLIC_INTACT / -F draft=true)!
+        //   - Subcase B (Dropped publish PATCH 503 -> Direct live REST with `"extra": Infinity`):
+        //     BOTH python3 and jq MUST classify strictly as [UNKNOWN] (ZERO PUBLIC_INTACT / PUBLIC_INCOMPLETE)!
+        //   - Subcase C (Dropped publish PATCH 503 -> Paginated `/assets` with `"extra": -Infinity`):
+        //     BOTH python3 and jq MUST classify strictly as [UNKNOWN] (ZERO PUBLIC_INTACT / PUBLIC_INCOMPLETE)!
+        //   - Subcase D (Positive String-Safety Control: `"body": "note: NaN Infinity -Infinity"` in
+        //     final public GraphQL): BOTH python3 and jq MUST SUCCEED (exit 0, "本机发版完成")!
+        for (useJqOnly in listOf(false, true)) {
+            val mode = if (useJqOnly) "jq" else "py3"
+
+            // Subcase A: Final public GraphQL contains `"extra": NaN` and post-failure live REST contains `"extra": Infinity`
+            run {
+                val env = createIsolatedRepo()
+                val releaseStateFile = File(env.repoDir.parentFile, "r27_e2e_gql_${mode}_state.txt").apply { writeText("missing\n") }
+                val metaFile = File(env.repoDir.parentFile, "r27_e2e_gql_${mode}_meta.txt").apply { writeText("REL_100|100|true\n") }
+                val assetsStateFile = File(env.repoDir.parentFile, "r27_e2e_gql_${mode}_assets.txt")
+
+                val extraEnv = mutableMapOf(
+                    "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
+                    "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_PUBLIC_GRAPHQL_EXTRA_RAW_FIELD" to "\"extra\": NaN",
+                    "STUB_GH_PUBLIC_GET_EXTRA_RAW_FIELD" to "\"extra\": Infinity"
+                )
+                if (useJqOnly) {
+                    extraEnv["PATH"] = createJqOnlyBinDir(env, "r27_e2e_gql").absolutePath
+                }
+
+                val res = runLocalCiRelease(
+                    env,
+                    ghReleaseState = "missing",
+                    "v1.0.0",
+                    "--skip-tests",
+                    "--allow-debug-sign",
+                    "--publish",
+                    "--confirm-exclusive-writer",
+                    extraEnv = extraEnv
+                )
+
+                assertNotEquals("CRITICAL P2-3 E2E (GraphQL NaN, $mode): MUST exit non-zero:\n${res.output}", 0, res.exitCode)
+                assertFalse("CRITICAL P2-3 E2E (GraphQL NaN, $mode): MUST NEVER print 本机发版完成:\n${res.output}", res.output.contains("本机发版完成"))
+                assertTrue(
+                    "CRITICAL P2-3 E2E (GraphQL NaN, $mode): Expected GraphQL verification failure + [UNKNOWN] live diagnosis:\n${res.output}",
+                    res.output.contains("发版终态原子 GraphQL 联合核查失败") &&
+                        res.output.contains("[UNKNOWN]")
+                )
+                assertFalse(
+                    "CRITICAL P2-3 E2E (GraphQL NaN, $mode): MUST NEVER print PUBLIC_INTACT, 完整无误, or -F draft=true:\n${res.output}",
+                    res.output.contains("PUBLIC_INTACT") || res.output.contains("完整无误") || res.output.contains("-F draft=true")
+                )
+                val ghLines = env.ghLog.readLines()
+                assertTrue("Expected GraphQL query to have executed ($mode)", ghLines.any { it.contains("api graphql") })
+                assertEquals("Expected ONLY the 1 initial publish PATCH ($mode)", 1, ghLines.count { it.contains("api -X PATCH") })
+                assertFalse("MUST NEVER send DELETE ($mode)", ghLines.any { it.contains("api -X DELETE") })
+            }
+
+            // Subcases B & C: Dropped publish PATCH (503) -> Direct live REST (`"extra": Infinity`) AND Paginated `/assets` (`"extra": -Infinity`)
+            for (usePagination in listOf(false, true)) {
+                val variant = if (usePagination) "paged_neg_inf" else "direct_pos_inf"
+                val env = createIsolatedRepo()
+                val releaseStateFile = File(env.repoDir.parentFile, "r27_e2e_${variant}_${mode}_state.txt").apply { writeText("missing\n") }
+                val metaFile = File(env.repoDir.parentFile, "r27_e2e_${variant}_${mode}_meta.txt").apply { writeText("REL_100|100|true\n") }
+                val assetsStateFile = File(env.repoDir.parentFile, "r27_e2e_${variant}_${mode}_assets.txt")
+
+                val extraEnv = mutableMapOf(
+                    "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
+                    "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_PUBLISH_PATCH_DROP_AFTER_APPLY_CODE" to "503"
+                )
+                if (usePagination) {
+                    extraEnv["STUB_GH_OMIT_PUBLIC_GET_RELEASE_ASSETS"] = "true"
+                    extraEnv["STUB_GH_ASSETS_LIST_EXTRA_RAW_FIELD"] = "\"extra\": -Infinity"
+                } else {
+                    extraEnv["STUB_GH_PUBLIC_GET_EXTRA_RAW_FIELD"] = "\"extra\": Infinity"
+                }
+                if (useJqOnly) {
+                    extraEnv["PATH"] = createJqOnlyBinDir(env, "r27_e2e_${variant}").absolutePath
+                }
+
+                val res = runLocalCiRelease(
+                    env,
+                    ghReleaseState = "missing",
+                    "v1.0.0",
+                    "--skip-tests",
+                    "--allow-debug-sign",
+                    "--publish",
+                    "--confirm-exclusive-writer",
+                    extraEnv = extraEnv
+                )
+
+                assertNotEquals("CRITICAL P2-3 E2E ($variant, $mode): MUST exit non-zero:\n${res.output}", 0, res.exitCode)
+                if (usePagination) {
+                    assertTrue(
+                        "Expected paginated /assets query ($variant, $mode):\n${env.ghLog.readText()}",
+                        env.ghLog.readText().contains("repos/test/stream/releases/100/assets?per_page=100&page=1")
+                    )
+                }
+                assertTrue(
+                    "CRITICAL P2-3 E2E ($variant, $mode): Non-RFC-8259 constant MUST classify strictly as [UNKNOWN] with read-only guidance:\n${res.output}",
+                    res.output.contains("[UNKNOWN]") &&
+                        res.output.contains("gh api --hostname github.com repos/test/stream/releases/100")
+                )
+                assertFalse(
+                    "CRITICAL P2-3 E2E ($variant, $mode): MUST NEVER classify as PUBLIC_INTACT or '完整无误':\n${res.output}",
+                    res.output.contains("PUBLIC_INTACT") || res.output.contains("完整无误")
+                )
+                assertFalse(
+                    "CRITICAL P2-3 E2E ($variant, $mode): MUST NEVER classify as PUBLIC_INCOMPLETE or print -F draft=true:\n${res.output}",
+                    res.output.contains("PUBLIC_INCOMPLETE") || res.output.contains("-F draft=true")
+                )
+                val ghLines = env.ghLog.readLines()
+                assertEquals("Expected ONLY the 1 initial publish PATCH ($variant, $mode)", 1, ghLines.count { it.contains("api -X PATCH") })
+                assertFalse("MUST NEVER send DELETE ($variant, $mode)", ghLines.any { it.contains("api -X DELETE") })
+            }
+
+            // Subcase D: String-safety positive E2E control: `"body": "note: NaN Infinity -Infinity"` MUST PASS!
+            run {
+                val env = createIsolatedRepo()
+                val releaseStateFile = File(env.repoDir.parentFile, "r27_e2e_ctrl_${mode}_state.txt").apply { writeText("missing\n") }
+                val metaFile = File(env.repoDir.parentFile, "r27_e2e_ctrl_${mode}_meta.txt").apply { writeText("REL_100|100|true\n") }
+                val assetsStateFile = File(env.repoDir.parentFile, "r27_e2e_ctrl_${mode}_assets.txt")
+
+                val extraEnv = mutableMapOf(
+                    "STUB_GH_RELEASE_STATE_FILE" to releaseStateFile.absolutePath,
+                    "STUB_GH_RELEASE_META_FILE" to metaFile.absolutePath,
+                    "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
+                    "STUB_GH_PUBLIC_GRAPHQL_EXTRA_RAW_FIELD" to "\"body\": \"note: NaN Infinity -Infinity\""
+                )
+                if (useJqOnly) {
+                    extraEnv["PATH"] = createJqOnlyBinDir(env, "r27_e2e_ctrl").absolutePath
+                }
+
+                val res = runLocalCiRelease(
+                    env,
+                    ghReleaseState = "missing",
+                    "v1.0.0",
+                    "--skip-tests",
+                    "--allow-debug-sign",
+                    "--publish",
+                    "--confirm-exclusive-writer",
+                    extraEnv = extraEnv
+                )
+
+                assertEquals("P2-3 E2E string-safety control ($mode) MUST succeed:\n${res.output}", 0, res.exitCode)
+                assertTrue("P2-3 E2E string-safety control ($mode) MUST print 本机发版完成:\n${res.output}", res.output.contains("本机发版完成"))
             }
         }
     }
