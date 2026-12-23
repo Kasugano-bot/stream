@@ -148,6 +148,19 @@ interface HlsStreamTapListener {
         initCommitVersion: Long = 0L
     )
 
+    /**
+     * Notifies the attached listener whenever a previously registered `#EXT-X-MAP` initialization
+     * segment [cacheKey] is revoked due to a playlist role conflict, alias collision, or direct
+     * role flip (`INIT -> MEDIA`), so queues and trackers drop delayed callbacks and evict cached
+     * copies at or below [revokedUpToCommitVersion].
+     */
+    fun onInitSegmentRevoked(
+        sourceGeneration: Long,
+        cacheKey: String,
+        sourceScopeRevision: Long = 0L,
+        revokedUpToCommitVersion: Long = 0L
+    ) {}
+
     fun onMediaSegment(segment: HlsTappedSegment)
 
     /**
