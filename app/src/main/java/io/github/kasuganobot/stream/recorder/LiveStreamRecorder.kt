@@ -1516,7 +1516,7 @@ class LiveStreamRecorder private constructor(
             }
         }
 
-        if (resolvedIsFmp4 == null) {
+        while (resolvedIsFmp4 == null) {
             if (session.stopRequested.get()) {
                 quietly { tapAttachment?.subscription?.close() }
                 return
@@ -1534,6 +1534,18 @@ class LiveStreamRecorder private constructor(
             }
             standaloneMasterDefinedVariables = initialResolved.masterDefinedVariables
             mediaPlaylistUrl = HlsPlaylistParser.stripHlsSkipQueryParam(initialResolved.media.baseUrl)
+            if (initialResolved.media.hasUnverifiedDeltaSkip && !initialResolved.media.hasInitMap) {
+                session.recordUnrecoverableGap(
+                    "HLS 增量播放列表 (#EXT-X-SKIP) 缺少历史分片上下文，无法安全验证连续性与初始化段"
+                )
+                if (initialResolved.media.isEndList) {
+                    quietly { tapAttachment?.subscription?.close() }
+                    return
+                }
+                val pollDelayMs = ((initialResolved.media.targetDurationSec * 500.0).toLong()).coerceIn(500L, 1_500L)
+                awaitSleepOrStop(session, pollDelayMs)
+                continue
+            }
             resolvedIsFmp4 = initialResolved.media.hasInitMap
             prefetchedInitialMedia = initialResolved.media
         }

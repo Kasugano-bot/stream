@@ -9463,6 +9463,462 @@ class PlayerStreamTapTest {
         assertEquals(HlsStreamTapHub.DEFINE_INIT_ALIAS_COLLISION_DROP_REASON, drops3.single())
     }
 
+    @Test
+    fun `Round21 Finding1_7 P1-1 HlsStreamTapHub keeps quoted trailing-space AUDIO groups distinct for literal and queryparam masters`() {
+        val baseUrl = "https://cdn-r21-p11-hub.example.com/live"
+        val literalMaster = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="voice ",NAME="External",URI="ext.m3u8"
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="voice",NAME="Muxed"
+            #EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS="avc1.64002a,mp4a.40.2",AUDIO="voice "
+            video-a.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720,CODECS="avc1.4d401f,mp4a.40.2",AUDIO="voice"
+            video-c.m3u8
+        """.trimIndent()
+        val queryParamMaster = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-DEFINE:QUERYPARAM="grp"
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="{${'$'}grp}",NAME="External",URI="ext.m3u8"
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Muxed"
+            #EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS="avc1.64002a,mp4a.40.2",AUDIO="{${'$'}grp}"
+            video-a.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720,CODECS="avc1.4d401f,mp4a.40.2",AUDIO="a"
+            video-c.m3u8
+        """.trimIndent()
+        val mediaPlaylist = """
+            #EXTM3U
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:10
+            #EXTINF:2.0,
+            seg10.ts
+        """.trimIndent()
+
+        val factory = DataSource.Factory {
+            object : DataSource, ResolvedUrlProvider {
+                private var url: String = ""
+                private var data: ByteArray = ByteArray(0)
+                private var pos: Int = 0
+                override val resolvedUrl: String get() = url
+                override fun addTransferListener(transferListener: TransferListener) = Unit
+                override fun getUri(): Uri? = null
+                override fun open(dataSpec: DataSpec): Long {
+                    url = TeeingHlsDataSource.extractDataSpecUrl(dataSpec)
+                    data = when (url) {
+                        "$baseUrl/master-literal.m3u8" -> literalMaster.toByteArray()
+                        "$baseUrl/master-qp.m3u8?grp=a+" -> queryParamMaster.toByteArray()
+                        "$baseUrl/video-a.m3u8", "$baseUrl/video-c.m3u8" -> mediaPlaylist.toByteArray()
+                        "$baseUrl/seg10.ts" -> "SEG10".toByteArray()
+                        else -> throw IOException("404: $url")
+                    }
+                    pos = 0
+                    return data.size.toLong()
+                }
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    val rem = data.size - pos
+                    if (rem <= 0) return C.RESULT_END_OF_INPUT
+                    val n = minOf(length, rem)
+                    System.arraycopy(data, pos, buffer, offset, n)
+                    pos += n
+                    return n
+                }
+                override fun close() {
+                    data = ByteArray(0)
+                    pos = 0
+                }
+            }
+        }
+
+        // Repro A: literal AUDIO="voice " flags incompatible immediately BEFORE any external audio arrives; AUDIO="voice" stays muxed
+        val hubA1 = HlsStreamTapHub()
+        val teeA1 = TeeingHlsDataSource.Factory(factory, hubA1, sourceGeneration = 1L)
+        val emittedA1 = ArrayList<HlsTappedSegment>()
+        hubA1.attachListener(
+            object : HlsStreamTapListener by NoopHlsTapListener {
+                override fun onMediaSegment(segment: HlsTappedSegment) {
+                    emittedA1.add(segment)
+                }
+            },
+            fallbackSourceGeneration = 1L
+        )
+        readFully(teeA1.createDataSource(), buildTestDataSpec("$baseUrl/master-literal.m3u8"))
+        assertFalse(hubA1.hasIncompatibleExternalAudio)
+        readFully(teeA1.createDataSource(), buildTestDataSpec("$baseUrl/video-a.m3u8"))
+        assertTrue("Variant A (AUDIO=\"voice \") MUST set hasIncompatibleExternalAudio == true immediately", hubA1.hasIncompatibleExternalAudio)
+        readFully(teeA1.createDataSource(), buildTestDataSpec("$baseUrl/seg10.ts"))
+        assertTrue("ZERO video-only bytes may be emitted for AUDIO=\"voice \"", emittedA1.isEmpty())
+
+        val hubA2 = HlsStreamTapHub()
+        val teeA2 = TeeingHlsDataSource.Factory(factory, hubA2, sourceGeneration = 1L)
+        val emittedA2 = ArrayList<HlsTappedSegment>()
+        hubA2.attachListener(
+            object : HlsStreamTapListener by NoopHlsTapListener {
+                override fun onMediaSegment(segment: HlsTappedSegment) {
+                    emittedA2.add(segment)
+                }
+            },
+            fallbackSourceGeneration = 1L
+        )
+        readFully(teeA2.createDataSource(), buildTestDataSpec("$baseUrl/master-literal.m3u8"))
+        readFully(teeA2.createDataSource(), buildTestDataSpec("$baseUrl/video-c.m3u8"))
+        assertFalse("Variant C (AUDIO=\"voice\") MUST stay muxed", hubA2.hasIncompatibleExternalAudio)
+        readFully(teeA2.createDataSource(), buildTestDataSpec("$baseUrl/seg10.ts"))
+        assertEquals(1, emittedA2.size)
+
+        // Repro B: ?grp=a+ expanding AUDIO="{$grp}" -> "a " under Media3 vs AUDIO="a" (muxed)
+        val hubB1 = HlsStreamTapHub()
+        val teeB1 = TeeingHlsDataSource.Factory(factory, hubB1, sourceGeneration = 1L)
+        val emittedB1 = ArrayList<HlsTappedSegment>()
+        hubB1.attachListener(
+            object : HlsStreamTapListener by NoopHlsTapListener {
+                override fun onMediaSegment(segment: HlsTappedSegment) {
+                    emittedB1.add(segment)
+                }
+            },
+            fallbackSourceGeneration = 1L
+        )
+        readFully(teeB1.createDataSource(), buildTestDataSpec("$baseUrl/master-qp.m3u8?grp=a+"))
+        assertFalse(hubB1.hasIncompatibleExternalAudio)
+        readFully(teeB1.createDataSource(), buildTestDataSpec("$baseUrl/video-a.m3u8"))
+        assertTrue("Variant A (Media3 AUDIO=\"a \") MUST set hasIncompatibleExternalAudio == true immediately", hubB1.hasIncompatibleExternalAudio)
+        readFully(teeB1.createDataSource(), buildTestDataSpec("$baseUrl/seg10.ts"))
+        assertTrue("ZERO video-only bytes may be emitted for Media3 AUDIO=\"a \"", emittedB1.isEmpty())
+
+        val hubB2 = HlsStreamTapHub()
+        val teeB2 = TeeingHlsDataSource.Factory(factory, hubB2, sourceGeneration = 1L)
+        val emittedB2 = ArrayList<HlsTappedSegment>()
+        hubB2.attachListener(
+            object : HlsStreamTapListener by NoopHlsTapListener {
+                override fun onMediaSegment(segment: HlsTappedSegment) {
+                    emittedB2.add(segment)
+                }
+            },
+            fallbackSourceGeneration = 1L
+        )
+        readFully(teeB2.createDataSource(), buildTestDataSpec("$baseUrl/master-qp.m3u8?grp=a+"))
+        readFully(teeB2.createDataSource(), buildTestDataSpec("$baseUrl/video-c.m3u8"))
+        assertFalse("Variant C (AUDIO=\"a\") MUST stay muxed", hubB2.hasIncompatibleExternalAudio)
+        readFully(teeB2.createDataSource(), buildTestDataSpec("$baseUrl/seg10.ts"))
+        assertEquals(1, emittedB2.size)
+    }
+
+    @Test
+    fun `Round21 Finding1_2_6 P2-3 Primary media conflict overrides same-key init at open AND at in-flight EOF`() {
+        val baseUrl = "https://cdn-r21-p23-hub.example.com/live"
+        val cleanPlaylist = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:40
+            #EXT-X-DEFINE:QUERYPARAM="clip"
+            #EXT-X-MAP:URI="a%20b.mp4"
+            #EXTINF:2.0,
+            seg40.m4s
+        """.trimIndent()
+        val collidingPlaylist = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:41
+            #EXT-X-DEFINE:QUERYPARAM="clip"
+            #EXT-X-MAP:URI="a%20b.mp4"
+            #EXTINF:2.0,
+            {${'$'}clip}.mp4
+            #EXTINF:2.0,
+            a%20b.mp4
+        """.trimIndent()
+        val cleanMediaBeforeInitConflict = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:40
+            #EXT-X-DEFINE:QUERYPARAM="clip"
+            #EXT-X-MAP:URI="init0.mp4"
+            #EXTINF:2.0,
+            a%20b.mp4
+        """.trimIndent()
+        val primaryInitConflictPlaylist = """
+            #EXTM3U
+            #EXT-X-VERSION:8
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:41
+            #EXT-X-DEFINE:QUERYPARAM="clip"
+            #EXT-X-MAP:URI="{${'$'}clip}.mp4"
+            #EXTINF:2.0,
+            seg41.m4s
+            #EXT-X-MAP:URI="a%20b.mp4"
+            #EXTINF:2.0,
+            seg42.m4s
+        """.trimIndent()
+
+        var activePlaylist = cleanPlaylist
+        val factory = DataSource.Factory {
+            object : DataSource, ResolvedUrlProvider {
+                private var url: String = ""
+                private var data: ByteArray = ByteArray(0)
+                private var pos: Int = 0
+                override val resolvedUrl: String get() = url
+                override fun addTransferListener(transferListener: TransferListener) = Unit
+                override fun getUri(): Uri? = null
+                override fun open(dataSpec: DataSpec): Long {
+                    url = TeeingHlsDataSource.extractDataSpecUrl(dataSpec)
+                    data = when (url) {
+                        "$baseUrl/media.m3u8?clip=a+b" -> activePlaylist.toByteArray()
+                        "$baseUrl/init0.mp4" -> "INIT0".toByteArray()
+                        "$baseUrl/seg40.m4s" -> "SEG40".toByteArray()
+                        "$baseUrl/a%20b.mp4" -> "AMBIGUOUS".toByteArray()
+                        else -> throw IOException("404: $url")
+                    }
+                    pos = 0
+                    return data.size.toLong()
+                }
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    val rem = data.size - pos
+                    if (rem <= 0) return C.RESULT_END_OF_INPUT
+                    val n = minOf(length, rem)
+                    System.arraycopy(data, pos, buffer, offset, n)
+                    pos += n
+                    return n
+                }
+                override fun close() {
+                    data = ByteArray(0)
+                    pos = 0
+                }
+            }
+        }
+
+        // Case 1: At open() — collidingPlaylist sets BOTH registeredInitSegments[a%20b.mp4] AND conflictingPrimaryMediaKeys[a%20b.mp4]
+        val hub1 = HlsStreamTapHub()
+        val tee1 = TeeingHlsDataSource.Factory(factory, hub1, sourceGeneration = 1L)
+        val inits1 = ArrayList<String>()
+        val emitted1 = ArrayList<HlsTappedSegment>()
+        val drops1 = ArrayList<String>()
+        hub1.attachListener(
+            object : HlsStreamTapListener by NoopHlsTapListener {
+                override fun onInitSegment(sourceGeneration: Long, cacheKey: String, url: String, byteRange: HlsTapByteRange?, bytes: ByteArray) {
+                    inits1.add(url)
+                }
+                override fun onMediaSegment(segment: HlsTappedSegment) {
+                    emitted1.add(segment)
+                }
+                override fun onMediaSegmentDropped(sourceGeneration: Long, reason: String, sourceScopeRevision: Long) {
+                    drops1.add(reason)
+                }
+            },
+            fallbackSourceGeneration = 1L
+        )
+        activePlaylist = collidingPlaylist
+        readFully(tee1.createDataSource(), buildTestDataSpec("$baseUrl/media.m3u8?clip=a+b"))
+        assertEquals(
+            HlsStreamTapHub.DEFINE_ALIAS_COLLISION_DROP_REASON,
+            hub1.findPrimaryAliasConflictDropReason("$baseUrl/a%20b.mp4", "$baseUrl/a%20b.mp4", null)
+        )
+        assertNull(
+            "findInitSegment MUST return null when same key has Tier-1 Primary media conflict",
+            hub1.findInitSegment("$baseUrl/a%20b.mp4", "$baseUrl/a%20b.mp4", null)
+        )
+        readFully(tee1.createDataSource(), buildTestDataSpec("$baseUrl/a%20b.mp4"))
+        assertTrue("Primary media conflict MUST NOT be swallowed as init", inits1.isEmpty())
+        assertTrue("Primary media conflict MUST NOT emit media", emitted1.isEmpty())
+        assertEquals(listOf(HlsStreamTapHub.DEFINE_ALIAS_COLLISION_DROP_REASON), drops1)
+
+        // Case 2: At in-flight init EOF — open a%20b.mp4 while clean init, refresh creates Primary media conflict, then finish read
+        val hub2 = HlsStreamTapHub()
+        val tee2 = TeeingHlsDataSource.Factory(factory, hub2, sourceGeneration = 1L)
+        val inits2 = ArrayList<String>()
+        val drops2 = ArrayList<String>()
+        hub2.attachListener(
+            object : HlsStreamTapListener by NoopHlsTapListener {
+                override fun onInitSegment(sourceGeneration: Long, cacheKey: String, url: String, byteRange: HlsTapByteRange?, bytes: ByteArray) {
+                    inits2.add(url)
+                }
+                override fun onMediaSegmentDropped(sourceGeneration: Long, reason: String, sourceScopeRevision: Long) {
+                    drops2.add(reason)
+                }
+            },
+            fallbackSourceGeneration = 1L
+        )
+        activePlaylist = cleanPlaylist
+        readFully(tee2.createDataSource(), buildTestDataSpec("$baseUrl/media.m3u8?clip=a+b"))
+        val inFlightInitDs = tee2.createDataSource()
+        inFlightInitDs.open(buildTestDataSpec("$baseUrl/a%20b.mp4"))
+        // Refresh same-scope playlist BEFORE EOF -> creates conflictingPrimaryMediaKeys[a%20b.mp4]
+        activePlaylist = collidingPlaylist
+        readFully(tee2.createDataSource(), buildTestDataSpec("$baseUrl/media.m3u8?clip=a+b"))
+        val buf = ByteArray(1024)
+        while (inFlightInitDs.read(buf, 0, buf.size) != C.RESULT_END_OF_INPUT) {
+            // drain to EOF
+        }
+        inFlightInitDs.close()
+        assertTrue("In-flight init EOF MUST be blocked by newly introduced Primary media conflict", inits2.isEmpty())
+        assertEquals(listOf(HlsStreamTapHub.DEFINE_ALIAS_COLLISION_DROP_REASON), drops2)
+
+        // Case 3: At in-flight media EOF — open a%20b.mp4 while clean media, refresh creates Primary init conflict, then finish read
+        val hub3 = HlsStreamTapHub()
+        val tee3 = TeeingHlsDataSource.Factory(factory, hub3, sourceGeneration = 1L)
+        val emitted3 = ArrayList<HlsTappedSegment>()
+        val drops3 = ArrayList<String>()
+        hub3.attachListener(
+            object : HlsStreamTapListener by NoopHlsTapListener {
+                override fun onMediaSegment(segment: HlsTappedSegment) {
+                    emitted3.add(segment)
+                }
+                override fun onMediaSegmentDropped(sourceGeneration: Long, reason: String, sourceScopeRevision: Long) {
+                    drops3.add(reason)
+                }
+            },
+            fallbackSourceGeneration = 1L
+        )
+        activePlaylist = cleanMediaBeforeInitConflict
+        readFully(tee3.createDataSource(), buildTestDataSpec("$baseUrl/media.m3u8?clip=a+b"))
+        val inFlightMediaDs = tee3.createDataSource()
+        inFlightMediaDs.open(buildTestDataSpec("$baseUrl/a%20b.mp4"))
+        activePlaylist = primaryInitConflictPlaylist
+        readFully(tee3.createDataSource(), buildTestDataSpec("$baseUrl/media.m3u8?clip=a+b"))
+        while (inFlightMediaDs.read(buf, 0, buf.size) != C.RESULT_END_OF_INPUT) {
+            // drain to EOF
+        }
+        inFlightMediaDs.close()
+        assertTrue("In-flight media EOF MUST be blocked by newly introduced Primary init conflict", emitted3.isEmpty())
+        assertEquals(listOf(HlsStreamTapHub.DEFINE_INIT_ALIAS_COLLISION_DROP_REASON), drops3)
+    }
+
+    @Test
+    fun `Round21 Finding1_2_6 P2-4 rejected unverified delta preserves trusted fMP4 format and delays format when no trusted history exists`() {
+        val baseUrl = "https://cdn-r21-p24-hub.example.com/live"
+        val verifiedFmp4 = """
+            #EXTM3U
+            #EXT-X-VERSION:9
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:40
+            #EXT-X-MAP:URI="init.mp4"
+            #EXTINF:2.0,
+            seg40.m4s
+        """.trimIndent()
+        val rejectedUnverifiedDelta = """
+            #EXTM3U
+            #EXT-X-VERSION:9
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:39
+            #EXT-X-SKIP:SKIPPED-SEGMENTS=2
+            #EXTINF:2.0,
+            seg41.m4s
+        """.trimIndent()
+        val validDelta = """
+            #EXTM3U
+            #EXT-X-VERSION:9
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:40
+            #EXT-X-SKIP:SKIPPED-SEGMENTS=1
+            #EXTINF:2.0,
+            seg41.m4s
+        """.trimIndent()
+
+        var activePlaylist = verifiedFmp4
+        val factory = DataSource.Factory {
+            object : DataSource, ResolvedUrlProvider {
+                private var url: String = ""
+                private var data: ByteArray = ByteArray(0)
+                private var pos: Int = 0
+                override val resolvedUrl: String get() = url
+                override fun addTransferListener(transferListener: TransferListener) = Unit
+                override fun getUri(): Uri? = null
+                override fun open(dataSpec: DataSpec): Long {
+                    url = TeeingHlsDataSource.extractDataSpecUrl(dataSpec)
+                    data = when (url) {
+                        "$baseUrl/fmp4.m3u8", "$baseUrl/fmp4.m3u8?_HLS_skip=YES" -> activePlaylist.toByteArray()
+                        "$baseUrl/init.mp4" -> "INIT".toByteArray()
+                        "$baseUrl/seg41.m4s" -> "SEG41".toByteArray()
+                        else -> throw IOException("404: $url")
+                    }
+                    pos = 0
+                    return data.size.toLong()
+                }
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    val rem = data.size - pos
+                    if (rem <= 0) return C.RESULT_END_OF_INPUT
+                    val n = minOf(length, rem)
+                    System.arraycopy(data, pos, buffer, offset, n)
+                    pos += n
+                    return n
+                }
+                override fun close() {
+                    data = ByteArray(0)
+                    pos = 0
+                }
+            }
+        }
+
+        // Case 1: Trusted fMP4 playlist -> rejected unverified delta (omitting #EXT-X-MAP) MUST preserve usesFmp4InitMap == true & initMapBytes!
+        val hub1 = HlsStreamTapHub()
+        val tee1 = TeeingHlsDataSource.Factory(factory, hub1, sourceGeneration = 1L)
+        activePlaylist = verifiedFmp4
+        readFully(tee1.createDataSource(), buildTestDataSpec("$baseUrl/fmp4.m3u8"))
+        readFully(tee1.createDataSource(), buildTestDataSpec("$baseUrl/init.mp4"))
+        assertTrue(hub1.playlistKnown)
+        assertTrue(hub1.usesFmp4InitMap)
+
+        activePlaylist = rejectedUnverifiedDelta
+        readFully(tee1.createDataSource(), buildTestDataSpec("$baseUrl/fmp4.m3u8?_HLS_skip=YES"))
+        assertTrue(hub1.currentScopeHasUnverifiedDeltaSkip)
+        assertTrue("playlistKnown MUST stay true when scope already had trusted playlist", hub1.playlistKnown)
+        assertTrue("usesFmp4InitMap MUST be preserved across rejected unverified delta", hub1.usesFmp4InitMap)
+        val boot1 = hub1.snapshotBootstrap(1L)
+        assertTrue(boot1.playlistKnown)
+        assertTrue(boot1.usesFmp4InitMap)
+        assertEquals("INIT", boot1.initMapBytes?.toString(Charsets.UTF_8))
+
+        // Case 2 (Control): First playlist in scope is rejected unverified delta (NO prior trusted history!)
+        val hub2 = HlsStreamTapHub()
+        val tee2 = TeeingHlsDataSource.Factory(factory, hub2, sourceGeneration = 1L)
+        val formatEvents = ArrayList<Boolean>()
+        val scopeChanges = ArrayList<String>()
+        val drops2 = ArrayList<String>()
+        hub2.attachListener(
+            object : HlsStreamTapListener by NoopHlsTapListener {
+                override fun onSourceScopeChanged(sourceGeneration: Long, sourceScopeKey: String, sourceScopeRevision: Long) {
+                    scopeChanges.add(sourceScopeKey)
+                }
+                override fun onPlaylistFormatResolved(
+                    sourceGeneration: Long,
+                    usesFmp4InitMap: Boolean,
+                    hasIncompatibleExternalAudio: Boolean,
+                    sourceScopeRevision: Long
+                ) {
+                    formatEvents.add(usesFmp4InitMap)
+                }
+                override fun onMediaSegmentDropped(sourceGeneration: Long, reason: String, sourceScopeRevision: Long) {
+                    drops2.add(reason)
+                }
+            },
+            fallbackSourceGeneration = 1L
+        )
+        activePlaylist = rejectedUnverifiedDelta
+        readFully(tee2.createDataSource(), buildTestDataSpec("$baseUrl/fmp4.m3u8?_HLS_skip=YES"))
+        assertFalse("playlistKnown MUST remain false when first playlist in scope is rejected unverified delta", hub2.playlistKnown)
+        assertFalse(hub2.usesFmp4InitMap)
+        assertTrue("onPlaylistFormatResolved MUST NOT fire with unverified format", formatEvents.isEmpty())
+        assertEquals(1, scopeChanges.size)
+        assertEquals(listOf(HlsStreamTapHub.UNVERIFIED_DELTA_SKIP_DROP_REASON), drops2)
+        val boot2 = hub2.snapshotBootstrap(1L)
+        assertFalse(boot2.playlistKnown)
+        assertFalse(boot2.usesFmp4InitMap)
+
+        // When valid fMP4 playlist finally arrives, playlistKnown & usesFmp4InitMap resolve cleanly to true
+        activePlaylist = verifiedFmp4
+        readFully(tee2.createDataSource(), buildTestDataSpec("$baseUrl/fmp4.m3u8"))
+        assertTrue(hub2.playlistKnown)
+        assertTrue(hub2.usesFmp4InitMap)
+        assertEquals(listOf(true), formatEvents)
+
+        // And valid delta right after still verifies cleanly
+        activePlaylist = validDelta
+        readFully(tee2.createDataSource(), buildTestDataSpec("$baseUrl/fmp4.m3u8?_HLS_skip=YES"))
+        assertFalse(hub2.currentScopeHasUnverifiedDeltaSkip)
+        assertTrue(hub2.usesFmp4InitMap)
+    }
+
     private object NoopFlvTapListener : FlvStreamTapListener {
         override fun onSourceReset(bootstrap: FlvTapBootstrap) = Unit
         override fun onFlvHeader(sourceGeneration: Long, headerBytes: ByteArray) = Unit
