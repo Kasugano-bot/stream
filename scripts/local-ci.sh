@@ -1216,6 +1216,12 @@ print(f"{apk_st}\t{sha_st}")
       --arg expected_sha_sha "$expected_sha_sha" \
       --arg sha_dl_ok "$sha_dl_ok" '
       def fail($m): error("警告（\($phase_label)）：\($m)");
+      def size_matches($a; $exp_sz):
+        ($a | has("size"))
+        and (($a.size | type) == "number")
+        and (($a.size | floor) == $a.size)
+        and ($a.size == $exp_sz)
+        and (($a.size | tostring) == ($exp_sz | tostring));
       def check_draft_asset($assets; $aname; $eid; $enode; $esize_str; $esha; $dl_ok):
         ($enode | gsub("^\\s+|\\s+$"; "")) as $exp_nid
         | ($esize_str | gsub("^\\s+|\\s+$"; "")) as $exp_sz_s
@@ -1239,7 +1245,7 @@ print(f"{apk_st}\t{sha_st}")
                     ($a.node_id | gsub("^\\s+|\\s+$"; "")) as $nid
                     | if $nid != $exp_nid then
                         fail("草稿资产 \($aname) node_id 不匹配（actual=\($nid), expected=\($exp_nid)）！")
-                      elif (($a.size | type) != "number") or (($a.size | floor) != $a.size) or ($a.size != $exp_sz) then
+                      elif (size_matches($a; $exp_sz) | not) then
                         fail("草稿资产 \($aname) (assetId=\($aid), nodeId=\($nid)) 字节大小不匹配（actual=\($a.size), expected=\($exp_sz)）！")
                       elif (($a.digest | type) == "string") and (($a.digest | gsub("^\\s+|\\s+$"; "")) | length) > 0 then
                         ($a.digest | gsub("^\\s+|\\s+$"; "") | ascii_downcase) as $d
@@ -1286,8 +1292,8 @@ print(f"{apk_st}\t{sha_st}")
 }
 
 # If REST `PATCH repos/{owner}/{repo}/releases/{release_id}` response includes an `assets` array,
-# verify BOTH bound assets (exact name count 1, exact numeric id, exact node_id, and when present,
-# matching sha256 digest) are still attached right in the PATCH response.
+# verify BOTH bound assets (exact name count 1, exact numeric id, exact node_id, exact integer size,
+# and when present, matching sha256 digest) are still attached right in the PATCH response.
 # If `assets` is omitted or null, succeeds so post-publish atomic GraphQL verification remains authoritative.
 verify_published_release_patch_assets_if_present() {
   local json_input="$1"
@@ -1297,11 +1303,13 @@ verify_published_release_patch_assets_if_present() {
   local apk_name="$5"
   local expected_apk_db_id="$6"
   local expected_apk_node_id="$7"
-  local expected_apk_sha="$8"
-  local sha_name="$9"
-  local expected_sha_db_id="${10}"
-  local expected_sha_node_id="${11}"
-  local expected_sha_sha="${12}"
+  local expected_apk_size="$8"
+  local expected_apk_sha="$9"
+  local sha_name="${10}"
+  local expected_sha_db_id="${11}"
+  local expected_sha_node_id="${12}"
+  local expected_sha_size="${13}"
+  local expected_sha_sha="${14}"
 
   if command -v python3 >/dev/null 2>&1; then
     python3 -c '
@@ -1314,12 +1322,14 @@ import json, re, sys
     apk_name,
     expected_apk_db_id,
     expected_apk_node_id,
+    expected_apk_size,
     expected_apk_sha,
     sha_name,
     expected_sha_db_id,
     expected_sha_node_id,
+    expected_sha_size,
     expected_sha_sha,
-) = sys.argv[1:12]
+) = sys.argv[1:14]
 
 def fail(msg):
     sys.stderr.write(f"警告（{phase_label}）：{msg}\n")
@@ -1340,12 +1350,16 @@ assets = rel["assets"]
 if not isinstance(assets, list):
     fail(f"Release {expected_tag} (releaseId={expected_rel_db_id}) PATCH 响应中的 assets 字段格式无效！")
 
+digits_re = re.compile(r"^[0-9]+$")
 digest_re = re.compile(r"^sha256:([0-9a-f]{64})$")
 
-def check_asset(asset_name, expected_db_id, expected_node_id, expected_sha):
+def check_asset(asset_name, expected_db_id, expected_node_id, expected_size_str, expected_sha):
     expected_node_id = expected_node_id.strip()
     if not expected_node_id:
         fail(f"PATCH 响应核验：资产 {asset_name} 缺少期望的 node_id！")
+    if not digits_re.fullmatch(expected_size_str.strip()):
+        fail(f"PATCH 响应核验：资产 {asset_name} 缺少有效的期望字节大小 ({expected_size_str!r})！")
+    expected_size_int = int(expected_size_str.strip())
     matches = [a for a in assets if isinstance(a, dict) and a.get("name") == asset_name]
     if len(matches) != 1:
         fail(f"Release {expected_tag} (releaseId={expected_rel_db_id}) PATCH 响应中资产 {asset_name} 数量异常（count={len(matches)}，期望 1）！")
@@ -1359,6 +1373,9 @@ def check_asset(asset_name, expected_db_id, expected_node_id, expected_sha):
     nid = nid.strip()
     if nid != expected_node_id:
         fail(f"PATCH 响应中资产 {asset_name} node_id 不匹配（actual={nid}, expected={expected_node_id}）！")
+    item_size = a.get("size")
+    if isinstance(item_size, bool) or not isinstance(item_size, int) or item_size != expected_size_int:
+        fail(f"PATCH 响应中资产 {asset_name} (assetId={expected_db_id}, nodeId={nid}) 字节大小不匹配（actual={item_size!r}, expected={expected_size_int}）！")
     raw_digest = a.get("digest")
     if isinstance(raw_digest, str) and raw_digest.strip():
         m = digest_re.fullmatch(raw_digest.strip().lower())
@@ -1367,8 +1384,8 @@ def check_asset(asset_name, expected_db_id, expected_node_id, expected_sha):
         if m.group(1) != expected_sha.strip().lower():
             fail(f"PATCH 响应中资产 {asset_name} (assetId={expected_db_id}, nodeId={nid}) sha256 digest ({m.group(1)}) 与上传产物 SHA-256 ({expected_sha}) 不一致！")
 
-check_asset(apk_name, expected_apk_db_id, expected_apk_node_id, expected_apk_sha)
-check_asset(sha_name, expected_sha_db_id, expected_sha_node_id, expected_sha_sha)
+check_asset(apk_name, expected_apk_db_id, expected_apk_node_id, expected_apk_size, expected_apk_sha)
+check_asset(sha_name, expected_sha_db_id, expected_sha_node_id, expected_sha_size, expected_sha_sha)
 ' \
       "$phase_label" \
       "$expected_tag" \
@@ -1376,10 +1393,12 @@ check_asset(sha_name, expected_sha_db_id, expected_sha_node_id, expected_sha_sha
       "$apk_name" \
       "$expected_apk_db_id" \
       "$expected_apk_node_id" \
+      "$expected_apk_size" \
       "$expected_apk_sha" \
       "$sha_name" \
       "$expected_sha_db_id" \
       "$expected_sha_node_id" \
+      "$expected_sha_size" \
       "$expected_sha_sha" <<<"$json_input"
     return $?
   elif command -v jq >/dev/null 2>&1; then
@@ -1391,18 +1410,30 @@ check_asset(sha_name, expected_sha_db_id, expected_sha_node_id, expected_sha_sha
       --arg apk_name "$apk_name" \
       --arg expected_apk_db_id "$expected_apk_db_id" \
       --arg expected_apk_node_id "$expected_apk_node_id" \
+      --arg expected_apk_size "$expected_apk_size" \
       --arg expected_apk_sha "$expected_apk_sha" \
       --arg sha_name "$sha_name" \
       --arg expected_sha_db_id "$expected_sha_db_id" \
       --arg expected_sha_node_id "$expected_sha_node_id" \
+      --arg expected_sha_size "$expected_sha_size" \
       --arg expected_sha_sha "$expected_sha_sha" '
       def fail($m): error("警告（\($phase_label)）：\($m)");
-      def check_patch_asset($assets; $aname; $eid; $enode; $esha):
+      def size_matches($a; $exp_sz):
+        ($a | has("size"))
+        and (($a.size | type) == "number")
+        and (($a.size | floor) == $a.size)
+        and ($a.size == $exp_sz)
+        and (($a.size | tostring) == ($exp_sz | tostring));
+      def check_patch_asset($assets; $aname; $eid; $enode; $esize_str; $esha):
         ($enode | gsub("^\\s+|\\s+$"; "")) as $exp_nid
+        | ($esize_str | gsub("^\\s+|\\s+$"; "")) as $exp_sz_s
         | if ($exp_nid | length) == 0 then
             fail("PATCH 响应核验：资产 \($aname) 缺少期望的 node_id！")
+          elif ($exp_sz_s | test("^[0-9]+$") | not) then
+            fail("PATCH 响应核验：资产 \($aname) 缺少有效的期望字节大小 (\($esize_str))！")
           else
-            [$assets[] | select((type == "object") and (.name == $aname))] as $m
+            ($exp_sz_s | tonumber) as $exp_sz
+            | [$assets[] | select((type == "object") and (.name == $aname))] as $m
             | if ($m | length) != 1 then
                 fail("Release \($expected_tag) (releaseId=\($expected_rel_db_id)) PATCH 响应中资产 \($aname) 数量异常（count=\($m | length)，期望 1）！")
               else
@@ -1416,6 +1447,8 @@ check_asset(sha_name, expected_sha_db_id, expected_sha_node_id, expected_sha_sha
                     ($a.node_id | gsub("^\\s+|\\s+$"; "")) as $nid
                     | if $nid != $exp_nid then
                         fail("PATCH 响应中资产 \($aname) node_id 不匹配（actual=\($nid), expected=\($exp_nid)）！")
+                      elif (size_matches($a; $exp_sz) | not) then
+                        fail("PATCH 响应中资产 \($aname) (assetId=\($aid), nodeId=\($nid)) 字节大小不匹配（actual=\($a.size), expected=\($exp_sz)）！")
                       elif (($a.digest | type) == "string") and (($a.digest | gsub("^\\s+|\\s+$"; "")) | length) > 0 then
                         ($a.digest | gsub("^\\s+|\\s+$"; "") | ascii_downcase) as $d
                         | if ($d | test("^sha256:[0-9a-f]{64}$") | not) then
@@ -1432,8 +1465,8 @@ check_asset(sha_name, expected_sha_db_id, expected_sha_node_id, expected_sha_sha
       elif ((has("assets") | not) or (.assets == null)) then "SKIPPED"
       elif ((.assets | type) != "array") then fail("Release \($expected_tag) (releaseId=\($expected_rel_db_id)) PATCH 响应中的 assets 字段格式无效！")
       else
-        (check_patch_asset(.assets; $apk_name; $expected_apk_db_id; $expected_apk_node_id; $expected_apk_sha)) as $_a
-        | (check_patch_asset(.assets; $sha_name; $expected_sha_db_id; $expected_sha_node_id; $expected_sha_sha)) as $_s
+        (check_patch_asset(.assets; $apk_name; $expected_apk_db_id; $expected_apk_node_id; $expected_apk_size; $expected_apk_sha)) as $_a
+        | (check_patch_asset(.assets; $sha_name; $expected_sha_db_id; $expected_sha_node_id; $expected_sha_size; $expected_sha_sha)) as $_s
         | "OK"
       end
     ' <<<"$json_input" 2>&1)"; then
@@ -1455,7 +1488,8 @@ check_asset(sha_name, expected_sha_db_id, expected_sha_node_id, expected_sha_sha
 #   - non-empty Release url
 #   - aliased name-filtered `apkAssets` & `shaAssets` connections (supporting >100 unrelated assets):
 #     pageInfo.hasNextPage != true, totalCount (when present) == 1, exact single asset per name,
-#     UNCONDITIONAL non-empty expected_node_id & node.id == expected_node_id, and sha256 digest
+#     UNCONDITIONAL non-empty expected_node_id & node.id == expected_node_id, strict exact integer
+#     `node.size == expected_size` BEFORE digest / inherited download proof, and sha256 digest
 #     verification (or explicit NEED_DOWNLOAD when digest is absent).
 # Outputs "<apk_status>\t<sha_status>\t<release_url>" on stdout when valid.
 parse_joint_graphql_verification() {
@@ -1467,13 +1501,15 @@ parse_joint_graphql_verification() {
   local expected_rel_db_id="$6"
   local expected_rel_node_id="$7"
   local apk_name="$8"
-  local expected_apk_sha="$9"
-  local expected_apk_node_id="${10}"
-  local apk_already_dl_verified="${11}"
-  local sha_name="${12}"
-  local expected_sha_sha="${13}"
-  local expected_sha_node_id="${14}"
-  local sha_already_dl_verified="${15}"
+  local expected_apk_size="$9"
+  local expected_apk_sha="${10}"
+  local expected_apk_node_id="${11}"
+  local apk_already_dl_verified="${12}"
+  local sha_name="${13}"
+  local expected_sha_size="${14}"
+  local expected_sha_sha="${15}"
+  local expected_sha_node_id="${16}"
+  local sha_already_dl_verified="${17}"
 
   if command -v python3 >/dev/null 2>&1; then
     python3 -c '
@@ -1487,14 +1523,16 @@ import json, re, sys
     expected_rel_db_id,
     expected_rel_node_id,
     apk_name,
+    expected_apk_size,
     expected_apk_sha,
     expected_apk_node_id,
     apk_dl_ok,
     sha_name,
+    expected_sha_size,
     expected_sha_sha,
     expected_sha_node_id,
     sha_dl_ok,
-) = sys.argv[1:15]
+) = sys.argv[1:17]
 
 def fail(msg):
     sys.stderr.write(f"警告（{phase_label}）：{msg}\n")
@@ -1525,6 +1563,7 @@ if not isinstance(repo, dict):
 
 sha40_re = re.compile(r"^[0-9a-fA-F]{40}$")
 digest_re = re.compile(r"^sha256:([0-9a-f]{64})$")
+digits_re = re.compile(r"^[0-9]+$")
 expected_commit_lc = expected_commit.strip().lower()
 expected_outer_oid_clean = expected_tag_outer_oid.strip()
 if not sha40_re.fullmatch(expected_outer_oid_clean):
@@ -1618,10 +1657,13 @@ def fail_asset(msg):
     sys.stderr.write(f"警告（{phase_label}）：{msg}\n")
     sys.exit(2)
 
-def verify_asset_connection(conn_key, asset_name, expected_sha, expected_node_id, already_dl_ok):
+def verify_asset_connection(conn_key, asset_name, expected_size_str, expected_sha, expected_node_id, already_dl_ok):
     expected_node_id = expected_node_id.strip()
     if not expected_node_id:
         fail(f"资产 {asset_name} 缺少期望的 GraphQL node_id，拒绝跳过资产身份绑定校验！")
+    if not digits_re.fullmatch(expected_size_str.strip()):
+        fail(f"资产 {asset_name} 缺少有效的期望字节大小 ({expected_size_str!r})！")
+    expected_size_int = int(expected_size_str.strip())
 
     conn = rel.get(conn_key)
     if not isinstance(conn, dict):
@@ -1648,6 +1690,10 @@ def verify_asset_connection(conn_key, asset_name, expected_sha, expected_node_id
     if node_id != expected_node_id:
         fail_asset(f"资产 {asset_name} 节点 ID 不匹配（actual={node_id}, expected={expected_node_id}）！")
 
+    item_size = node.get("size")
+    if isinstance(item_size, bool) or not isinstance(item_size, int) or item_size != expected_size_int:
+        fail_asset(f"资产 {asset_name} (nodeId={node_id}) 字节大小不匹配（actual={item_size!r}, expected={expected_size_int}）！")
+
     raw_digest = node.get("digest")
     if isinstance(raw_digest, str) and raw_digest.strip():
         m = digest_re.fullmatch(raw_digest.strip().lower())
@@ -1661,8 +1707,8 @@ def verify_asset_connection(conn_key, asset_name, expected_sha, expected_node_id
         return "VERIFIED"
     return "NEED_DOWNLOAD"
 
-apk_status = verify_asset_connection("apkAssets", apk_name, expected_apk_sha, expected_apk_node_id, apk_dl_ok)
-sha_status = verify_asset_connection("shaAssets", sha_name, expected_sha_sha, expected_sha_node_id, sha_dl_ok)
+apk_status = verify_asset_connection("apkAssets", apk_name, expected_apk_size, expected_apk_sha, expected_apk_node_id, apk_dl_ok)
+sha_status = verify_asset_connection("shaAssets", sha_name, expected_sha_size, expected_sha_sha, expected_sha_node_id, sha_dl_ok)
 print(f"{apk_status}\t{sha_status}\t{rel_url}")
 ' \
       "$phase_label" \
@@ -1672,10 +1718,12 @@ print(f"{apk_status}\t{sha_status}\t{rel_url}")
       "$expected_rel_db_id" \
       "$expected_rel_node_id" \
       "$apk_name" \
+      "$expected_apk_size" \
       "$expected_apk_sha" \
       "$expected_apk_node_id" \
       "$apk_already_dl_verified" \
       "$sha_name" \
+      "$expected_sha_size" \
       "$expected_sha_sha" \
       "$expected_sha_node_id" \
       "$sha_already_dl_verified" <<<"$json_input"
@@ -1690,29 +1738,41 @@ print(f"{apk_status}\t{sha_status}\t{rel_url}")
       --arg expected_rel_db_id "$expected_rel_db_id" \
       --arg expected_rel_node_id "$expected_rel_node_id" \
       --arg apk_name "$apk_name" \
+      --arg expected_apk_size "$expected_apk_size" \
       --arg expected_apk_sha "$expected_apk_sha" \
       --arg expected_apk_node_id "$expected_apk_node_id" \
       --arg apk_dl_ok "$apk_already_dl_verified" \
       --arg sha_name "$sha_name" \
+      --arg expected_sha_size "$expected_sha_size" \
       --arg expected_sha_sha "$expected_sha_sha" \
       --arg expected_sha_node_id "$expected_sha_node_id" \
       --arg sha_dl_ok "$sha_already_dl_verified" '
       def fail($m): error("警告（\($phase_label)）：\($m)");
       def fail_asset($m): error("ASSET_MISMATCH|警告（\($phase_label)）：\($m)");
+      def size_matches($n; $exp_sz):
+        ($n | has("size"))
+        and (($n.size | type) == "number")
+        and (($n.size | floor) == $n.size)
+        and ($n.size == $exp_sz)
+        and (($n.size | tostring) == ($exp_sz | tostring));
       def peel($rem):
         if (type == "object") and ((.target | type) == "object") then
           if $rem > 0 then .target | peel($rem - 1)
           else fail("远端标签嵌套层数超出支持范围，未能剥离至 Commit 对象（refs/tags/\($expected_tag)）！")
           end
         else . end;
-      def check_asset_conn($rel; $conn_key; $aname; $esha; $enode; $dl_ok):
+      def check_asset_conn($rel; $conn_key; $aname; $esize_str; $esha; $enode; $dl_ok):
         ($enode | gsub("^\\s+|\\s+$"; "")) as $exp_nid
+        | ($esize_str | gsub("^\\s+|\\s+$"; "")) as $exp_sz_s
         | if ($exp_nid | length) == 0 then
             fail("资产 \($aname) 缺少期望的 GraphQL node_id，拒绝跳过资产身份绑定校验！")
+          elif ($exp_sz_s | test("^[0-9]+$") | not) then
+            fail("资产 \($aname) 缺少有效的期望字节大小 (\($esize_str))！")
           elif (($rel[$conn_key] | type) != "object") then
             fail_asset("Release \($expected_tag) (releaseId=\($expected_rel_db_id)) 缺少 \($conn_key) 列表！")
           else
-            $rel[$conn_key] as $conn
+            ($exp_sz_s | tonumber) as $exp_sz
+            | $rel[$conn_key] as $conn
             | if (($conn.pageInfo.hasNextPage // false) == true) then
                 fail_asset("Release \($expected_tag) (releaseId=\($expected_rel_db_id)) 资产 \($aname) 分页未完整返回 (hasNextPage=true)！")
               elif (($conn | has("totalCount")) and ($conn.totalCount != null) and ((($conn.totalCount | type) != "number") or ($conn.totalCount != 1))) then
@@ -1731,6 +1791,8 @@ print(f"{apk_status}\t{sha_status}\t{rel_url}")
                         ($n.id | gsub("^\\s+|\\s+$"; "")) as $nid
                         | if $nid != $exp_nid then
                             fail_asset("资产 \($aname) 节点 ID 不匹配（actual=\($nid), expected=\($exp_nid)）！")
+                          elif (size_matches($n; $exp_sz) | not) then
+                            fail_asset("资产 \($aname) (nodeId=\($nid)) 字节大小不匹配（actual=\($n.size), expected=\($exp_sz)）！")
                           elif (($n.digest | type) == "string") and (($n.digest | gsub("^\\s+|\\s+$"; "")) | length) > 0 then
                             ($n.digest | gsub("^\\s+|\\s+$"; "") | ascii_downcase) as $d
                             | if ($d | test("^sha256:[0-9a-f]{64}$") | not) then
@@ -1795,8 +1857,8 @@ print(f"{apk_status}\t{sha_status}\t{rel_url}")
                             elif (($rel.url | type) != "string") or (($rel.url | gsub("^\\s+|\\s+$"; "")) | length) == 0 or (($rel.url | gsub("^\\s+|\\s+$"; "")) | test("\\s")) then
                               fail("Release \($expected_tag) (releaseId=\($expected_rel_db_id)) 未获取到有效 Release URL！")
                             else
-                              (check_asset_conn($rel; "apkAssets"; $apk_name; $expected_apk_sha; $expected_apk_node_id; $apk_dl_ok)) as $apk_st
-                              | (check_asset_conn($rel; "shaAssets"; $sha_name; $expected_sha_sha; $expected_sha_node_id; $sha_dl_ok)) as $sha_st
+                              (check_asset_conn($rel; "apkAssets"; $apk_name; $expected_apk_size; $expected_apk_sha; $expected_apk_node_id; $apk_dl_ok)) as $apk_st
+                              | (check_asset_conn($rel; "shaAssets"; $sha_name; $expected_sha_size; $expected_sha_sha; $expected_sha_node_id; $sha_dl_ok)) as $sha_st
                               | "\($apk_st)\t\($sha_st)\t\($rel.url | gsub("^\\s+|\\s+$"; ""))"
                             end
                         end
@@ -2123,6 +2185,12 @@ print(f"VERIFIED_NODE\t{apk_status}\t{sha_status}\t{rel_url}")
           else fail("草稿终态标签核查失败：远端标签嵌套层数超出支持上限（最大 5 层），未能剥离至 Commit 对象（refs/tags/\($expected_tag)）！")
           end
         else . end;
+      def size_matches($n; $exp_sz):
+        ($n | has("size"))
+        and (($n.size | type) == "number")
+        and (($n.size | floor) == $n.size)
+        and ($n.size == $exp_sz)
+        and (($n.size | tostring) == ($exp_sz | tostring));
       def check_draft_asset_conn($rel; $conn_key; $aname; $esize_str; $esha; $enode; $dl_ok):
         ($enode | gsub("^\\s+|\\s+$"; "")) as $exp_nid
         | ($esize_str | gsub("^\\s+|\\s+$"; "")) as $exp_sz_s
@@ -2153,7 +2221,7 @@ print(f"VERIFIED_NODE\t{apk_status}\t{sha_status}\t{rel_url}")
                         ($n.id | gsub("^\\s+|\\s+$"; "")) as $nid
                         | if $nid != $exp_nid then
                             fail("草稿资产 \($aname) 节点 ID 不匹配（actual=\($nid), expected=\($exp_nid)）！")
-                          elif (($n.size | type) != "number") or ($n.size != $exp_sz) then
+                          elif (size_matches($n; $exp_sz) | not) then
                             fail("草稿资产 \($aname) (nodeId=\($nid)) 字节大小不匹配（actual=\($n.size), expected=\($exp_sz)）！")
                           elif (($n.digest | type) == "string") and (($n.digest | gsub("^\\s+|\\s+$"; "")) | length) > 0 then
                             ($n.digest | gsub("^\\s+|\\s+$"; "") | ascii_downcase) as $d
@@ -2464,15 +2532,6 @@ def check_asset(asset_name, exp_db_id, exp_node_id, exp_size_str, exp_sha, alrea
     nid = nid.strip()
     if nid != exp_node_id:
         return ("MISMATCH", f"资产 {asset_name} node_id 不匹配（actual={nid}, expected={exp_node_id}）")
-    digest_verified = False
-    raw_digest = a.get("digest")
-    if isinstance(raw_digest, str) and raw_digest.strip():
-        m = digest_re.fullmatch(raw_digest.strip().lower())
-        if not m:
-            return ("MISMATCH", f"资产 {asset_name} (assetId={exp_db_id}, nodeId={nid}) 远端 digest 格式无效 ({raw_digest!r})")
-        if m.group(1) != exp_sha_lc:
-            return ("MISMATCH", f"资产 {asset_name} (assetId={exp_db_id}, nodeId={nid}) 远端 sha256 digest ({m.group(1)}) 与期望 ({exp_sha_lc}) 不一致")
-        digest_verified = True
     item_size = a.get("size")
     size_ok = (not isinstance(item_size, bool)) and isinstance(item_size, int) and (item_size == exp_size_int)
     if not size_ok:
@@ -2480,7 +2539,15 @@ def check_asset(asset_name, exp_db_id, exp_node_id, exp_size_str, exp_sha, alrea
             "SIZE_CONFLICT",
             f"size_conflict: 资产 {asset_name} (assetId={exp_db_id}, nodeId={nid}) 字节大小 ({item_size!r}) 与已核验期望大小 ({exp_size_int}) 不一致，存在元数据冲突，需人工核查",
         )
-    if digest_verified or already_dl_ok == "true":
+    raw_digest = a.get("digest")
+    if isinstance(raw_digest, str) and raw_digest.strip():
+        m = digest_re.fullmatch(raw_digest.strip().lower())
+        if not m:
+            return ("MISMATCH", f"资产 {asset_name} (assetId={exp_db_id}, nodeId={nid}) 远端 digest 格式无效 ({raw_digest!r})")
+        if m.group(1) != exp_sha_lc:
+            return ("MISMATCH", f"资产 {asset_name} (assetId={exp_db_id}, nodeId={nid}) 远端 sha256 digest ({m.group(1)}) 与期望 ({exp_sha_lc}) 不一致")
+        return ("VERIFIED", "")
+    if already_dl_ok == "true":
         return ("VERIFIED", "")
     return ("NEED_DOWNLOAD", f"资产 {asset_name} (assetId={exp_db_id}) 未提供 sha256 digest，需按资产 ID 下载复核")
 
@@ -2578,17 +2645,15 @@ emit("PUBLIC_INTACT", apk_st, sha_st, rel_url, live_tag, "")
                 ($a.node_id | gsub("^\\s+|\\s+$"; "")) as $nid
                 | if $nid != $exp_nid then
                     {st: "MISMATCH", msg: "资产 \($aname) node_id 不匹配（actual=\($nid), expected=\($exp_nid)）"}
+                  elif (size_matches($a; $exp_sz) | not) then
+                    {st: "SIZE_CONFLICT", msg: "size_conflict: 资产 \($aname) (assetId=\($exp_id), nodeId=\($nid)) 字节大小 (\($a.size)) 与已核验期望大小 (\($exp_sz)) 不一致，存在元数据冲突，需人工核查"}
                   elif (($a.digest | type) == "string") and (($a.digest | gsub("^\\s+|\\s+$"; "")) | length) > 0 then
                     ($a.digest | gsub("^\\s+|\\s+$"; "") | ascii_downcase) as $d
                     | if ($d | test("^sha256:[0-9a-f]{64}$") | not) then
                         {st: "MISMATCH", msg: "资产 \($aname) (assetId=\($exp_id), nodeId=\($nid)) 远端 digest 格式无效"}
                       elif ($d | sub("^sha256:"; "")) != $exp_sha then
                         {st: "MISMATCH", msg: "资产 \($aname) (assetId=\($exp_id), nodeId=\($nid)) 远端 sha256 digest 与期望不一致"}
-                      elif (size_matches($a; $exp_sz) | not) then
-                        {st: "SIZE_CONFLICT", msg: "size_conflict: 资产 \($aname) (assetId=\($exp_id), nodeId=\($nid)) 字节大小 (\($a.size)) 与已核验期望大小 (\($exp_sz)) 不一致，存在元数据冲突，需人工核查"}
                       else {st: "VERIFIED", msg: ""} end
-                  elif (size_matches($a; $exp_sz) | not) then
-                    {st: "SIZE_CONFLICT", msg: "size_conflict: 资产 \($aname) (assetId=\($exp_id), nodeId=\($nid)) 字节大小 (\($a.size)) 与已核验期望大小 (\($exp_sz)) 不一致，存在元数据冲突，需人工核查"}
                   elif $dl_ok == "true" then {st: "VERIFIED", msg: ""}
                   else {st: "NEED_DOWNLOAD", msg: "资产 \($aname) (assetId=\($exp_id)) 未提供 sha256 digest，需按资产 ID 下载复核"} end
               end
@@ -2767,15 +2832,6 @@ def check_asset(asset_name, exp_db_id, exp_node_id, exp_size_str, exp_sha, alrea
     nid = nid.strip()
     if nid != exp_node_id:
         return ("MISMATCH", f"资产 {asset_name} node_id 不匹配（actual={nid}, expected={exp_node_id}）")
-    digest_verified = False
-    raw_digest = a.get("digest")
-    if isinstance(raw_digest, str) and raw_digest.strip():
-        m = digest_re.fullmatch(raw_digest.strip().lower())
-        if not m:
-            return ("MISMATCH", f"资产 {asset_name} (assetId={exp_db_id}, nodeId={nid}) 远端 digest 格式无效 ({raw_digest!r})")
-        if m.group(1) != exp_sha_lc:
-            return ("MISMATCH", f"资产 {asset_name} (assetId={exp_db_id}, nodeId={nid}) 远端 sha256 digest ({m.group(1)}) 与期望 ({exp_sha_lc}) 不一致")
-        digest_verified = True
     item_size = a.get("size")
     size_ok = (not isinstance(item_size, bool)) and isinstance(item_size, int) and (item_size == exp_size_int)
     if not size_ok:
@@ -2783,7 +2839,15 @@ def check_asset(asset_name, exp_db_id, exp_node_id, exp_size_str, exp_sha, alrea
             "SIZE_CONFLICT",
             f"size_conflict: 资产 {asset_name} (assetId={exp_db_id}, nodeId={nid}) 字节大小 ({item_size!r}) 与已核验期望大小 ({exp_size_int}) 不一致，存在元数据冲突，需人工核查",
         )
-    if digest_verified or already_dl_ok == "true":
+    raw_digest = a.get("digest")
+    if isinstance(raw_digest, str) and raw_digest.strip():
+        m = digest_re.fullmatch(raw_digest.strip().lower())
+        if not m:
+            return ("MISMATCH", f"资产 {asset_name} (assetId={exp_db_id}, nodeId={nid}) 远端 digest 格式无效 ({raw_digest!r})")
+        if m.group(1) != exp_sha_lc:
+            return ("MISMATCH", f"资产 {asset_name} (assetId={exp_db_id}, nodeId={nid}) 远端 sha256 digest ({m.group(1)}) 与期望 ({exp_sha_lc}) 不一致")
+        return ("VERIFIED", "")
+    if already_dl_ok == "true":
         return ("VERIFIED", "")
     return ("NEED_DOWNLOAD", f"资产 {asset_name} (assetId={exp_db_id}) 未提供 sha256 digest，需按资产 ID 下载复核")
 
@@ -2871,17 +2935,15 @@ emit("PUBLIC_INTACT", apk_st, sha_st, "")
                 ($a.node_id | gsub("^\\s+|\\s+$"; "")) as $nid
                 | if $nid != $exp_nid then
                     {st: "MISMATCH", msg: "资产 \($aname) node_id 不匹配（actual=\($nid), expected=\($exp_nid)）"}
+                  elif (size_matches($a; $exp_sz) | not) then
+                    {st: "SIZE_CONFLICT", msg: "size_conflict: 资产 \($aname) (assetId=\($exp_id), nodeId=\($nid)) 字节大小 (\($a.size)) 与已核验期望大小 (\($exp_sz)) 不一致，存在元数据冲突，需人工核查"}
                   elif (($a.digest | type) == "string") and (($a.digest | gsub("^\\s+|\\s+$"; "")) | length) > 0 then
                     ($a.digest | gsub("^\\s+|\\s+$"; "") | ascii_downcase) as $d
                     | if ($d | test("^sha256:[0-9a-f]{64}$") | not) then
                         {st: "MISMATCH", msg: "资产 \($aname) (assetId=\($exp_id), nodeId=\($nid)) 远端 digest 格式无效"}
                       elif ($d | sub("^sha256:"; "")) != $exp_sha then
                         {st: "MISMATCH", msg: "资产 \($aname) (assetId=\($exp_id), nodeId=\($nid)) 远端 sha256 digest 与期望不一致"}
-                      elif (size_matches($a; $exp_sz) | not) then
-                        {st: "SIZE_CONFLICT", msg: "size_conflict: 资产 \($aname) (assetId=\($exp_id), nodeId=\($nid)) 字节大小 (\($a.size)) 与已核验期望大小 (\($exp_sz)) 不一致，存在元数据冲突，需人工核查"}
                       else {st: "VERIFIED", msg: ""} end
-                  elif (size_matches($a; $exp_sz) | not) then
-                    {st: "SIZE_CONFLICT", msg: "size_conflict: 资产 \($aname) (assetId=\($exp_id), nodeId=\($nid)) 字节大小 (\($a.size)) 与已核验期望大小 (\($exp_sz)) 不一致，存在元数据冲突，需人工核查"}
                   elif $dl_ok == "true" then {st: "VERIFIED", msg: ""}
                   else {st: "NEED_DOWNLOAD", msg: "资产 \($aname) (assetId=\($exp_id)) 未提供 sha256 digest，需按资产 ID 下载复核"} end
               end
@@ -4614,6 +4676,10 @@ case "$CMD" in
         echo "警告（发版终态联合复核）：缺少有效的本地产物 SHA-256 摘要！" >&2
         return 1
       fi
+      if [[ ! "$EXPECTED_NEW_APK_SIZE" =~ ^[0-9]+$ || ! "$EXPECTED_NEW_SHA_SIZE" =~ ^[0-9]+$ ]]; then
+        echo "警告（发版终态联合复核）：缺少有效的本地产物字节大小 (apk=${EXPECTED_NEW_APK_SIZE:-missing}, sha=${EXPECTED_NEW_SHA_SIZE:-missing})！" >&2
+        return 1
+      fi
 
       local graphql_query='query($owner:String!,$name:String!,$tag:String!,$qualifiedTag:String!,$apkName:String!,$shaName:String!){repository(owner:$owner,name:$name){ref(qualifiedName:$qualifiedTag){target{__typename oid ... on Tag{target{__typename oid ... on Tag{target{__typename oid ... on Tag{target{__typename oid ... on Tag{target{__typename oid ... on Tag{target{__typename oid}}}}}}}}}}}} release(tagName:$tag){id databaseId isDraft tagName tagCommit{oid} url apkAssets: releaseAssets(first:10, name:$apkName){totalCount pageInfo{hasNextPage} nodes{id name size digest}} shaAssets: releaseAssets(first:10, name:$shaName){totalCount pageInfo{hasNextPage} nodes{id name size digest}}}}}'
 
@@ -4653,10 +4719,12 @@ case "$CMD" in
             "$v_rel_db_id" \
             "$v_rel_node_id" \
             "$OUT_APK_NAME" \
+            "$EXPECTED_NEW_APK_SIZE" \
             "$EXPECTED_NEW_APK_SHA256" \
             "$v_apk_node_id" \
             "$apk_dl_ok" \
             "$OUT_SHA_NAME" \
+            "$EXPECTED_NEW_SHA_SIZE" \
             "$EXPECTED_NEW_SHA_SHA256" \
             "$v_sha_node_id" \
             "$sha_dl_ok")" || parse_rc=$?
@@ -4671,9 +4739,10 @@ case "$CMD" in
         local phase_label="$1"
         local asset_name="$2"
         local asset_db_id="$3"
-        local expected_sha="$4"
+        local expected_size="$4"
+        local expected_sha="$5"
 
-        echo "==> ${phase_label}：GraphQL 未提供资产 ${asset_name} (assetId=${asset_db_id}) 的有效 sha256 digest，正在按资产 ID 下载复核内容哈希..." >&2
+        echo "==> ${phase_label}：GraphQL 未提供资产 ${asset_name} (assetId=${asset_db_id}) 的有效 sha256 digest，正在按资产 ID 下载复核字节大小与内容哈希..." >&2
         local verify_tmp_file=""
         local verify_err_log="${RELEASE_STAGE_DIR}/verify_new_asset_${asset_db_id}.err"
         verify_tmp_file="$(mktemp "${RELEASE_STAGE_DIR}/verify-new-asset-${asset_db_id}.XXXXXX")"
@@ -4694,6 +4763,13 @@ case "$CMD" in
           echo "警告（${phase_label}）：按资产 ID (${asset_db_id}) 下载复核 ${asset_name} 为空，无法确认内容完整性！" >&2
           return 1
         fi
+        local downloaded_size=""
+        downloaded_size="$(wc -c < "$verify_tmp_file" | tr -d '[:space:]')"
+        if [[ ! "$expected_size" =~ ^[0-9]+$ || "$downloaded_size" != "$expected_size" ]]; then
+          rm -f "$verify_tmp_file"
+          echo "警告（${phase_label}）：按资产 ID (${asset_db_id}) 下载复核 ${asset_name} 字节大小 (${downloaded_size:-missing}) 与上传产物大小 (${expected_size:-missing}) 不一致！" >&2
+          return 1
+        fi
         local downloaded_sha=""
         downloaded_sha="$(compute_sha256_hex "$verify_tmp_file")"
         rm -f "$verify_tmp_file"
@@ -4701,7 +4777,7 @@ case "$CMD" in
           echo "警告（${phase_label}）：按资产 ID (${asset_db_id}) 下载复核 ${asset_name} 内容 SHA-256 (${downloaded_sha}) 与上传产物 SHA-256 (${expected_sha}) 不一致！" >&2
           return 1
         fi
-        echo "==> ${phase_label}：按资产 ID (${asset_db_id}) 下载复核 ${asset_name} SHA-256 一致 (${downloaded_sha})。" >&2
+        echo "==> ${phase_label}：按资产 ID (${asset_db_id}) 下载复核 ${asset_name} 字节大小 (${downloaded_size}) 与 SHA-256 一致 (${downloaded_sha})。" >&2
         return 0
       }
 
@@ -4710,7 +4786,7 @@ case "$CMD" in
         return 1
       fi
 
-      # Step 2: 单请求原子 GraphQL 联合核查（实时标签 ref + Release 身份 + isDraft==false + 资产 node_id 与 digest；支持分轮缺失 digest 的有界按 ID 下载复核）
+      # Step 2: 单请求原子 GraphQL 联合核查（实时标签 ref + Release 身份 + isDraft==false + 资产 node_id、size 与 digest；支持分轮缺失 digest 的有界按 ID 下载复核）
       local apk_dl_done="false"
       local sha_dl_done="false"
       local gql_dl_rounds=0
@@ -4742,11 +4818,11 @@ case "$CMD" in
 
         gql_dl_rounds=$((gql_dl_rounds + 1))
         if [[ "$need_apk_dl" == "true" ]]; then
-          download_and_verify_created_asset_by_id "发版终态核查" "$OUT_APK_NAME" "$v_apk_db_id" "$EXPECTED_NEW_APK_SHA256" || return 1
+          download_and_verify_created_asset_by_id "发版终态核查" "$OUT_APK_NAME" "$v_apk_db_id" "$EXPECTED_NEW_APK_SIZE" "$EXPECTED_NEW_APK_SHA256" || return 1
           apk_dl_done="true"
         fi
         if [[ "$need_sha_dl" == "true" ]]; then
-          download_and_verify_created_asset_by_id "发版终态核查" "$OUT_SHA_NAME" "$v_sha_db_id" "$EXPECTED_NEW_SHA_SHA256" || return 1
+          download_and_verify_created_asset_by_id "发版终态核查" "$OUT_SHA_NAME" "$v_sha_db_id" "$EXPECTED_NEW_SHA_SIZE" "$EXPECTED_NEW_SHA_SHA256" || return 1
           sha_dl_done="true"
         fi
 
@@ -6277,10 +6353,12 @@ case "$CMD" in
             "$OUT_APK_NAME" \
             "$CREATED_APK_ASSET_DB_ID" \
             "$CREATED_APK_ASSET_NODE_ID" \
+            "$EXPECTED_NEW_APK_SIZE" \
             "$EXPECTED_NEW_APK_SHA256" \
             "$OUT_SHA_NAME" \
             "$CREATED_SHA_ASSET_DB_ID" \
             "$CREATED_SHA_ASSET_NODE_ID" \
+            "$EXPECTED_NEW_SHA_SIZE" \
             "$EXPECTED_NEW_SHA_SHA256"; then
           echo "错误：发布 Release ${TAG_NAME} (releaseId=${CREATED_RELEASE_DB_ID}) 的 PATCH 响应中已绑定资产校验失败！" >&2
           report_current_publish_live_state "发布 Release (PATCH) 响应资产完整性核验失败"
