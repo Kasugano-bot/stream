@@ -1,5 +1,6 @@
 package io.github.kasuganobot.stream.core.log
 
+import io.github.kasuganobot.stream.core.network.IllegalTlsHostnameException
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.ConnectException
@@ -9,15 +10,24 @@ import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.nio.channels.ClosedByInterruptException
+import java.security.cert.CertPathValidatorException
 import javax.net.ssl.SSLException
 import javax.net.ssl.SSLHandshakeException
+import javax.net.ssl.SSLKeyException
+import javax.net.ssl.SSLPeerUnverifiedException
 import kotlinx.coroutines.CancellationException
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
+import okhttp3.ResponseBody
 import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
+import okio.BufferedSource
+import okio.Source
+import okio.Timeout
+import okio.buffer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -327,6 +337,204 @@ class DiagnosticHttpInterceptorTest {
                 interceptor.trackedHlsBucketCountForTest() <= DiagnosticHttpInterceptor.MAX_HLS_SAMPLE_BUCKETS
             )
             assertEquals(DiagnosticHttpInterceptor.MAX_HLS_SAMPLE_BUCKETS, interceptor.trackedHlsBucketCountForTest())
+        } finally {
+            logger.close()
+        }
+    }
+
+    @Test
+    fun distinguishesTransientSslDisconnectsAndIllegalTlsHostnameFromSecurityCertFailures() {
+        val logDir = tempFolder.newFolder("diag_ssl_classification")
+        val logger = RollingFileLogger(logDir = logDir, asyncDiskWrites = false)
+
+        try {
+            val client = OkHttpClient.Builder()
+                .addInterceptor(DiagnosticHttpInterceptor(logger = logger))
+                .addInterceptor { chain ->
+                    when (chain.request().url.encodedPath) {
+                        "/ssl-conn-closed" -> throw SSLHandshakeException("connection closed")
+                        "/ssl-cert-wrapped" -> throw SSLHandshakeException("connection closed").apply {
+                            initCause(CertPathValidatorException("Trust anchor for certification path not found"))
+                        }
+                        "/ssl-peer-unverified" -> throw SSLPeerUnverifiedException("connection closed")
+                        "/ssl-key-error" -> throw SSLKeyException("connection reset")
+                        "/illegal-tls-host" -> throw IllegalTlsHostnameException(
+                            "2408_871a_1101_1_8000_0_b00_10.bytefcdnrd.com"
+                        )
+                        else -> throw SSLException("Read error: Connection reset by peer")
+                    }
+                }
+                .build()
+
+            val paths = listOf(
+                "/ssl-conn-closed",
+                "/ssl-cert-wrapped",
+                "/ssl-peer-unverified",
+                "/ssl-key-error",
+                "/illegal-tls-host",
+                "/ssl-conn-reset"
+            )
+            for (path in paths) {
+                try {
+                    client.newCall(Request.Builder().url("https://edge.example.com$path").build()).execute()
+                } catch (_: Throwable) {
+                }
+            }
+
+            val entries = logger.entries.value
+            assertEquals(paths.size, entries.size)
+
+            // 1. SSLHandshakeException("connection closed") -> single-line WARN without stacktrace
+            assertEquals(LogLevel.WARN, entries[0].level)
+            assertTrue(entries[0].message.contains("SSLHandshakeException: connection closed"))
+            assertFalse("Transient SSL disconnect must be single-line", entries[0].message.contains("\n"))
+
+            // 2. SSLHandshakeException("connection closed") with cause CertPathValidatorException -> ERROR with stacktrace
+            assertEquals(LogLevel.ERROR, entries[1].level)
+            assertTrue(entries[1].message.contains("SSLHandshakeException: connection closed"))
+            assertTrue("Wrapped CertPathValidatorException must retain stacktrace", entries[1].message.contains("\n"))
+
+            // 3. SSLPeerUnverifiedException("connection closed") -> ERROR with stacktrace
+            assertEquals(LogLevel.ERROR, entries[2].level)
+            assertTrue(entries[2].message.contains("SSLPeerUnverifiedException: connection closed"))
+            assertTrue("SSLPeerUnverifiedException must retain stacktrace", entries[2].message.contains("\n"))
+
+            // 4. SSLKeyException("connection reset") -> ERROR with stacktrace
+            assertEquals(LogLevel.ERROR, entries[3].level)
+            assertTrue(entries[3].message.contains("SSLKeyException: connection reset"))
+            assertTrue("SSLKeyException must retain stacktrace", entries[3].message.contains("\n"))
+
+            // 5. IllegalTlsHostnameException -> single-line WARN without stacktrace
+            assertEquals(LogLevel.WARN, entries[4].level)
+            assertTrue(entries[4].message.contains("IllegalTlsHostnameException"))
+            assertFalse("IllegalTlsHostnameException must be single-line", entries[4].message.contains("\n"))
+
+            // 6. SSLException("Read error: Connection reset by peer") -> single-line WARN without stacktrace
+            assertEquals(LogLevel.WARN, entries[5].level)
+            assertFalse("Transient SSL reset must be single-line", entries[5].message.contains("\n"))
+        } finally {
+            logger.close()
+        }
+    }
+
+    @Test
+    fun logsZeroCopyApiBodyLengthForGzipAndChunkedWithoutReadingResponseBodySource() {
+        val logDir = tempFolder.newFolder("diag_zero_copy_len")
+        val logger = RollingFileLogger(logDir = logDir, asyncDiskWrites = false)
+        var readAttempts = 0
+
+        fun throwingUnreadBody(): ResponseBody = object : ResponseBody() {
+            override fun contentType() = "application/json".toMediaType()
+            override fun contentLength() = -1L
+            override fun source(): BufferedSource = object : Source {
+                override fun read(sink: Buffer, byteCount: Long): Long {
+                    readAttempts += 1
+                    throw AssertionError("DiagnosticHttpInterceptor must never read 2xx API response body")
+                }
+
+                override fun timeout(): Timeout = Timeout.NONE
+                override fun close() = Unit
+            }.buffer()
+        }
+
+        try {
+            val client = OkHttpClient.Builder()
+                .addInterceptor(DiagnosticHttpInterceptor(logger = logger))
+                .addInterceptor { chain ->
+                    val req = chain.request()
+                    when (req.url.encodedPath) {
+                        "/gzip-api" -> {
+                            val networkResp = Response.Builder()
+                                .request(req)
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(200)
+                                .message("OK")
+                                .header("Content-Type", "application/json")
+                                .header("Content-Encoding", "gzip")
+                                .header("Content-Length", "432")
+                                .build()
+                            Response.Builder()
+                                .request(req)
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(200)
+                                .message("OK")
+                                .header("Content-Type", "application/json")
+                                .networkResponse(networkResp)
+                                .body(throwingUnreadBody())
+                                .build()
+                        }
+
+                        "/chunked-api" -> {
+                            val networkResp = Response.Builder()
+                                .request(req)
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(200)
+                                .message("OK")
+                                .header("Content-Type", "application/json")
+                                .header("Transfer-Encoding", "chunked")
+                                .build()
+                            Response.Builder()
+                                .request(req)
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(200)
+                                .message("OK")
+                                .header("Content-Type", "application/json")
+                                .networkResponse(networkResp)
+                                .body(throwingUnreadBody())
+                                .build()
+                        }
+
+                        "/direct-chunked-api" -> {
+                            Response.Builder()
+                                .request(req)
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(200)
+                                .message("OK")
+                                .header("Content-Type", "application/json")
+                                .header("Transfer-Encoding", "chunked")
+                                .body(throwingUnreadBody())
+                                .build()
+                        }
+
+                        else -> {
+                            Response.Builder()
+                                .request(req)
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(200)
+                                .message("OK")
+                                .header("Content-Type", "application/json")
+                                .body(throwingUnreadBody())
+                                .build()
+                        }
+                    }
+                }
+                .build()
+
+            client.newCall(Request.Builder().url("https://api.example.com/gzip-api").build()).execute().close()
+            client.newCall(Request.Builder().url("https://api.example.com/chunked-api").build()).execute().close()
+            client.newCall(Request.Builder().url("https://api.example.com/direct-chunked-api").build()).execute().close()
+            client.newCall(Request.Builder().url("https://api.example.com/unknown-len-api").build()).execute().close()
+
+            assertEquals("Response body source must never be read for 2xx API logging", 0, readAttempts)
+
+            val entries = logger.entries.value
+            assertEquals(4, entries.size)
+            assertTrue(
+                "Expected len=432B(gzip), got: ${entries[0].message}",
+                entries[0].message.contains("len=432B(gzip)")
+            )
+            assertTrue(
+                "Expected len=chunked, got: ${entries[1].message}",
+                entries[1].message.contains("len=chunked")
+            )
+            assertTrue(
+                "Expected len=chunked for direct response header, got: ${entries[2].message}",
+                entries[2].message.contains("len=chunked")
+            )
+            assertTrue(
+                "Expected len=-, got: ${entries[3].message}",
+                entries[3].message.contains("len=-")
+            )
         } finally {
             logger.close()
         }
