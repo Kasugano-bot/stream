@@ -6,6 +6,7 @@ import io.github.kasuganobot.stream.core.model.LiveStatus
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.PlatformAuthHealth
 import io.github.kasuganobot.stream.core.model.PlatformAuthStatus
+import io.github.kasuganobot.stream.core.platform.LiveStreamEmptyException
 import io.github.kasuganobot.stream.core.platform.PlatformAuthAnomaly
 import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
 import io.github.kasuganobot.stream.core.platform.PlatformSessionCheckResult
@@ -1014,12 +1015,20 @@ class BilibiliAuthAndRenewalUnitTest {
             }.build()
             val result = BilibiliExtractor(store, client).resolvePlayableStream("123", null, null)
             assertTrue(result.isFailure)
+            val err = result.exceptionOrNull()
             val expected = when (status) {
                 "0" -> LiveStatus.OFFLINE
                 "2" -> LiveStatus.REPLAY
                 else -> null
             }
-            assertEquals("status $status", expected, (result.exceptionOrNull() as? RoomUnavailableException)?.status)
+            assertEquals("status $status", expected, (err as? RoomUnavailableException)?.status)
+            if (status == "1") {
+                assertTrue("status 1 must throw LiveStreamEmptyException, got $err", err is LiveStreamEmptyException)
+                assertEquals("当前直播暂无可播放地址", err?.message)
+                assertFalse(err?.message.orEmpty().contains("roomId="))
+            } else {
+                assertFalse("status $status must not throw LiveStreamEmptyException", err is LiveStreamEmptyException)
+            }
             assertEquals("status $status", if (status == "0") 1 else 2, calls.get())
             assertTrue(store.anomalies.isEmpty())
         }

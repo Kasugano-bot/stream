@@ -72,6 +72,15 @@ internal class RoomUnavailableException(
     init { require(status != LiveStatus.LIVE) }
 }
 
+/**
+ * A valid response confirms the room is currently live, yet provides no playable stream URLs
+ * (e.g. encoder not pushing yet or no web-playable feed). Unlike [RoomUnavailableException],
+ * mid-playback renewal treats this as transient unless room detail confirms offline/replay.
+ */
+internal class LiveStreamEmptyException(
+    message: String = "当前直播暂无可播放地址"
+) : IllegalStateException(message)
+
 interface DanmakuClient {
     val events: Flow<DanmakuEvent>
     fun connect()

@@ -276,6 +276,25 @@ internal class PlaybackMonitor(
         }
     }
 
+    fun resolveError(code: Int) {
+        if (closed) return
+        val now = SystemClock.elapsedRealtime()
+        val before = health.state
+        health.playerError(now, code)
+        val nextPhase = resolveErrorPhase(before.phase)
+        val next = state(nextPhase)
+        if (before == next) {
+            advance(now, before)
+            AppLog.i("WatchEvent", "$prefix event=resolveError_$code ${before.describe()} atMs=${now - opened}")
+        } else {
+            transition(next, "resolveError_$code")
+        }
+        if (lastErrorReport?.let { now - it < 30_000L } != true) {
+            lastErrorReport = now
+            report("resolveError", now)
+        }
+    }
+
     override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
         AppLog.i("WatchEvent", "$prefix readyIntent=${playWhenReady.flag()} reason=$reason view=$visible")
     }
@@ -505,6 +524,9 @@ internal class PlaybackMonitor(
             playbackState == Player.STATE_BUFFERING -> Phase.BUFFERING
             else -> Phase.STOPPED
         }
+
+        internal fun resolveErrorPhase(current: Phase): Phase =
+            if (current == Phase.OPEN) Phase.STOPPED else current
 
         internal fun shouldSuppressIdleBackgroundTelemetry(
             phase: Phase,

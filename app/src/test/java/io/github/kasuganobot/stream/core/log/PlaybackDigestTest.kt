@@ -247,4 +247,28 @@ class PlaybackDigestTest {
         assertFalse(text.contains("untrusted"))
         assertFalse(text.contains("secret"))
     }
+
+    @Test
+    fun acceptsResolveErrorAndStreamUnavailableMetrics() {
+        val digest = PlaybackDigest()
+        val sessionA = "run=$id platform=bilibili v=1.4.5 "
+        val sessionB = "run=${id + 1} platform=huya v=1.4.5 "
+        digest.collect(
+            record(
+                "Session",
+                sessionA + "why=resolveError pid=77 wallMs=1200 playMs=0 errors=1 lastErrorCode=-1001" +
+                    " lastErrorAtMs=1200 recoveryWaitMs=0 maxRecoveryWaitMs=0 offRecoveryWaitMs=0 state=STOPPED"
+            ) +
+                record(
+                    "Session",
+                    sessionB + "why=end pid=77 endReason=streamUnavailable wallMs=1500 playMs=0" +
+                        " errors=1 lastErrorCode=-1002 lastErrorAtMs=1400 recoveryWaitMs=0 state=STOPPED"
+                )
+        )
+        val result = digest.render()
+        assertTrue(result, "why=resolveError" in result)
+        assertTrue(result, "lastErrorCode=-1001" in result)
+        assertTrue(result, "endReason=streamUnavailable" in result)
+        assertTrue(result, "lastErrorCode=-1002" in result)
+    }
 }

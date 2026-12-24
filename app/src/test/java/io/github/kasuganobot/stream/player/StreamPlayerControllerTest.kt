@@ -4729,4 +4729,210 @@ class StreamPlayerControllerTest {
             controller.release()
         }
     }
+
+    @Test
+    fun `initial connect active download extends past 6s and 9s then triggers at 12s cap`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val player = FakeExoPlayerHandle(DecodeMode.HARDWARE_DEFAULT)
+        var renewInvocations = 0
+        val controller = StreamPlayerController(
+            context = ContextWrapper(null),
+            callFactory = dummyCallFactory,
+            mainDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            exoPlayerFactory = { player.proxy },
+            mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+            clockMs = { testScheduler.currentTime }
+        )
+        val stream = sampleStream(url = "https://cdn.example/live/slow_start.flv", format = StreamFormat.FLV)
+        try {
+            controller.playStream(
+                stream = stream,
+                onRenewStream = {
+                    renewInvocations += 1
+                    stream.copy(url = "https://cdn.example/live/slow_start.flv?retry=$renewInvocations")
+                }
+            )
+
+            // Active media bytes at 5s keep startup alive past the 6s initial timeout -> extended to 9s.
+            advanceTimeBy(5_000L)
+            controller.recordSimulatedNetworkBytesForTest(48 * 1024L)
+            runCurrent()
+            advanceTimeBy(1_000L) // t = 6,000 ms
+            runCurrent()
+            assertEquals(0, controller.stallRecoveryCount.value)
+            assertEquals(0, renewInvocations)
+
+            // Continued download at 8s extends past 9s to the 12s hard cap.
+            advanceTimeBy(2_000L) // t = 8,000 ms
+            controller.recordSimulatedNetworkBytesForTest(32 * 1024L)
+            runCurrent()
+            advanceTimeBy(1_000L) // t = 9,000 ms
+            runCurrent()
+            assertEquals(0, controller.stallRecoveryCount.value)
+            assertEquals(0, renewInvocations)
+
+            // More bytes at 11s cannot extend past the 12s hard cap.
+            advanceTimeBy(2_000L) // t = 11,000 ms
+            controller.recordSimulatedNetworkBytesForTest(32 * 1024L)
+            runCurrent()
+            advanceTimeBy(999L) // t = 11,999 ms
+            runCurrent()
+            assertEquals(0, controller.stallRecoveryCount.value)
+            assertEquals(0, renewInvocations)
+
+            advanceTimeBy(1L) // t = 12,000 ms
+            runCurrent()
+            assertEquals(1, controller.stallRecoveryCount.value)
+            assertEquals(1, renewInvocations)
+        } finally {
+            controller.release()
+        }
+    }
+
+    @Test
+    fun `initial connect tiny header bytes followed by silence still triggers recovery at 6000ms`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val player = FakeExoPlayerHandle(DecodeMode.HARDWARE_DEFAULT)
+        var renewInvocations = 0
+        val controller = StreamPlayerController(
+            context = ContextWrapper(null),
+            callFactory = dummyCallFactory,
+            mainDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            exoPlayerFactory = { player.proxy },
+            mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+            clockMs = { testScheduler.currentTime }
+        )
+        val stream = sampleStream(url = "https://cdn.example/live/tiny_header.flv", format = StreamFormat.FLV)
+        try {
+            controller.playStream(
+                stream = stream,
+                onRenewStream = {
+                    renewInvocations += 1
+                    stream.copy(url = "https://cdn.example/live/tiny_header.flv?retry=$renewInvocations")
+                }
+            )
+
+            // Tiny 500 B header/manifest at 100 ms must not falsely extend the 6,000 ms timeout.
+            advanceTimeBy(100L)
+            controller.recordSimulatedNetworkBytesForTest(500L)
+            runCurrent()
+
+            advanceTimeBy(5_899L) // t = 5,999 ms
+            runCurrent()
+            assertEquals(0, controller.stallRecoveryCount.value)
+            assertEquals(0, renewInvocations)
+
+            advanceTimeBy(1L) // t = 6,000 ms
+            runCurrent()
+            assertEquals(1, controller.stallRecoveryCount.value)
+            assertEquals(1, renewInvocations)
+        } finally {
+            controller.release()
+        }
+    }
+
+    @Test
+    fun `initial connect early large burst followed by 5s silence still triggers recovery at 6000ms`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val player = FakeExoPlayerHandle(DecodeMode.HARDWARE_DEFAULT)
+        var renewInvocations = 0
+        val controller = StreamPlayerController(
+            context = ContextWrapper(null),
+            callFactory = dummyCallFactory,
+            mainDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            exoPlayerFactory = { player.proxy },
+            mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+            clockMs = { testScheduler.currentTime }
+        )
+        val stream = sampleStream(url = "https://cdn.example/live/early_burst.flv", format = StreamFormat.FLV)
+        try {
+            controller.playStream(
+                stream = stream,
+                onRenewStream = {
+                    renewInvocations += 1
+                    stream.copy(url = "https://cdn.example/live/early_burst.flv?retry=$renewInvocations")
+                }
+            )
+
+            // Large early burst at 1,000 ms followed by 5 s of silence is stale by 6,000 ms.
+            advanceTimeBy(1_000L)
+            controller.recordSimulatedNetworkBytesForTest(64 * 1024L)
+            runCurrent()
+
+            advanceTimeBy(4_999L) // t = 5,999 ms
+            runCurrent()
+            assertEquals(0, controller.stallRecoveryCount.value)
+            assertEquals(0, renewInvocations)
+
+            advanceTimeBy(1L) // t = 6,000 ms
+            runCurrent()
+            assertEquals(1, controller.stallRecoveryCount.value)
+            assertEquals(1, renewInvocations)
+        } finally {
+            controller.release()
+        }
+    }
+
+    @Test
+    fun `initial connect HLS playlist load grants one-shot grace to 9000ms and ignores repeated empty reloads`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val player = FakeExoPlayerHandle(DecodeMode.HARDWARE_DEFAULT)
+        var renewInvocations = 0
+        val controller = StreamPlayerController(
+            context = ContextWrapper(null),
+            callFactory = dummyCallFactory,
+            mainDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            exoPlayerFactory = { player.proxy },
+            mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+            clockMs = { testScheduler.currentTime }
+        )
+        val stream = sampleStream(url = "https://cdn.example/live/cold_hls.m3u8", format = StreamFormat.HLS)
+        try {
+            controller.playStream(
+                stream = stream,
+                onRenewStream = {
+                    renewInvocations += 1
+                    stream.copy(url = "https://cdn.example/live/cold_hls.m3u8?retry=$renewInvocations")
+                }
+            )
+            val hlsListener = controller.hlsLoadListener()!!
+
+            // Playlist arrives at 5,000 ms -> grants one-shot grace past 6,000 ms to 9,000 ms.
+            advanceTimeBy(5_000L)
+            emitHlsMediaLoadCompleted(
+                listener = hlsListener,
+                bytesLoaded = 2_000L,
+                mediaStartTimeMs = C.TIME_UNSET,
+                mediaEndTimeMs = C.TIME_UNSET,
+                dataType = C.DATA_TYPE_MANIFEST
+            )
+            runCurrent()
+
+            advanceTimeBy(1_000L) // t = 6,000 ms
+            runCurrent()
+            assertEquals(0, controller.stallRecoveryCount.value)
+            assertEquals(0, renewInvocations)
+
+            // Another playlist reload at 8,000 ms with zero media bytes must NOT extend again to 12,000 ms.
+            advanceTimeBy(2_000L) // t = 8,000 ms
+            controller.recordSimulatedPlaylistLoadedForTest()
+            runCurrent()
+
+            advanceTimeBy(999L) // t = 8,999 ms
+            runCurrent()
+            assertEquals(0, controller.stallRecoveryCount.value)
+            assertEquals(0, renewInvocations)
+
+            advanceTimeBy(1L) // t = 9,000 ms
+            runCurrent()
+            assertEquals(1, controller.stallRecoveryCount.value)
+            assertEquals(1, renewInvocations)
+        } finally {
+            controller.release()
+        }
+    }
 }

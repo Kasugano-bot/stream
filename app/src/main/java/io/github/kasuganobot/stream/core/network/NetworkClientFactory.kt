@@ -27,6 +27,7 @@ object NetworkClientFactory {
             maxRequestsPerHost = 5
         }
         val compactPool = ConnectionPool(4, 90, TimeUnit.SECONDS)
+        val (validatingSslFactory, trustManager) = IllegalTlsHostnameInterceptor.createValidatingSslConfig()
         OkHttpClient.Builder()
             .dispatcher(compactDispatcher)
             .connectionPool(compactPool)
@@ -36,8 +37,10 @@ object NetworkClientFactory {
             .pingInterval(25, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
+            .sslSocketFactory(validatingSslFactory, trustManager)
             .eventListenerFactory(PlaybackNetwork)
             .addInterceptor(DiagnosticHttpInterceptor())
+            .addInterceptor(IllegalTlsHostnameInterceptor())
             .build()
     }
 

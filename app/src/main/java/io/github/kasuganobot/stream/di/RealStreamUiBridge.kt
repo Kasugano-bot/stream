@@ -57,6 +57,7 @@ import io.github.kasuganobot.stream.core.platform.DanmakuClient
 import io.github.kasuganobot.stream.core.platform.DanmakuSendCapableClient
 import io.github.kasuganobot.stream.core.platform.LivePlatformExtractor
 import io.github.kasuganobot.stream.core.platform.LivePlatformRegistry
+import io.github.kasuganobot.stream.core.platform.LiveStreamEmptyException
 import io.github.kasuganobot.stream.core.platform.QrLoginCapable
 import io.github.kasuganobot.stream.core.platform.QrLoginSession
 import io.github.kasuganobot.stream.core.platform.QrPollStatus
@@ -444,7 +445,19 @@ class RealStreamUiBridge(
         }
         appScope.launch {
             playerController.playerError.collect { err ->
-                _liveRoomState.update { it.copy(errorMessage = err) }
+                _liveRoomState.update { state ->
+                    if (err != null) {
+                        state.copy(
+                            errorMessage = err,
+                            isResolveError = false,
+                            resolveRetryAtMs = null
+                        )
+                    } else if (state.isResolveError || state.roomDetailFailed) {
+                        state
+                    } else {
+                        state.copy(errorMessage = null)
+                    }
+                }
             }
         }
         appScope.launch {
@@ -819,6 +832,7 @@ class RealStreamUiBridge(
         }
         if (room != null &&
             state.canResumeRoom &&
+            state.resolveRetryAtMs == null &&
             (!state.isLoadingRoom || danmakuSessionJob != null || danmakuSuspendedForPiP || danmakuSuspendedForBackground) &&
             (danmakuSuspendedForPiP || danmakuSuspendedForBackground || (!state.isLoadingRoom && activeDanmakuClient == null))
         ) {
@@ -864,12 +878,18 @@ class RealStreamUiBridge(
             }
         }
         if (state.isInPictureInPicture) {
-            if (room != null && !state.isLoadingRoom && state.canResumeRoom && activeDanmakuClient == null) {
+            if (room != null &&
+                !state.isLoadingRoom &&
+                state.canResumeRoom &&
+                state.resolveRetryAtMs == null &&
+                activeDanmakuClient == null
+            ) {
                 danmakuSuspendedForPiP = true
             }
         } else if (room != null &&
             (!state.isLoadingRoom || danmakuSessionJob != null || danmakuSuspendedForBackground || danmakuSuspendedForPiP) &&
             state.canResumeRoom &&
+            state.resolveRetryAtMs == null &&
             (danmakuSuspendedForBackground || danmakuSuspendedForPiP || (!state.isLoadingRoom && activeDanmakuClient == null))
         ) {
             danmakuSuspendedForBackground = false
@@ -1242,8 +1262,10 @@ class RealStreamUiBridge(
             if (token != activeRoomSessionToken) return@launch
 
             val resolvedRoom = detailResult.getOrElse { err ->
+                AppLog.e("LiveRoom", "Failed to load room detail for ${platform.id}#$cleanId", err)
                 // An old offline entry is not confirmation of the current status.
                 if (initialRoom == null || initialRoom.status == LiveStatus.OFFLINE) {
+                    playerController.monitor?.resolveError(ROOM_DETAIL_FAILURE_ERROR_CODE)
                     _liveRoomState.update {
                         it.copy(
                             isLoadingRoom = false,
@@ -1334,12 +1356,17 @@ class RealStreamUiBridge(
         }
     }
 
-    private fun markUnavailable(room: LiveRoom, status: LiveStatus) {
+    private fun markUnavailable(room: LiveRoom, status: LiveStatus, message: String? = null) {
         streamResolveJob = null
         stopDanmakuSession()
         stopActiveRecordingAsync(RecordingStopReason.STREAM_UNAVAILABLE)
         _liveChatMessages.value = emptyList()
-        playerController.endMonitoring(if (status == LiveStatus.REPLAY) "replayUnavailable" else "offline")
+        val endReason = when (status) {
+            LiveStatus.REPLAY -> "replayUnavailable"
+            LiveStatus.LIVE -> "streamUnavailable"
+            LiveStatus.OFFLINE -> "offline"
+        }
+        playerController.endMonitoring(endReason)
         playerController.stop()
         val retryAt = monotonicNowMs() + ROOM_RECHECK_MS
         _liveRoomState.update {
@@ -1348,7 +1375,11 @@ class RealStreamUiBridge(
                 stream = null, isLoadingRoom = false, isResolvingStream = false,
                 isPlaying = false, isBuffering = false, danmakuConnected = false,
                 videoTrackDisabled = false, hasSelectedAudio = false, stallRecoveryNotice = null,
-                livePopularity = 0L, errorMessage = null, roomRetryAtMs = retryAt
+                livePopularity = 0L, errorMessage = null,
+                resolveRetryAtMs = null,
+                unavailableMessage = message?.trim()?.takeIf { it.isNotEmpty() },
+                roomRetryAtMs = retryAt,
+                isResolveError = false
             )
         }
         AppLog.i("LiveRoom", "Room unavailable on ${room.platform.id} ($status)")
@@ -1412,7 +1443,15 @@ class RealStreamUiBridge(
     ) {
         if (token != activeRoomSessionToken || !_liveRoomState.value.canResumeRoom) return
         streamResolveJob?.cancel()
-        _liveRoomState.update { it.copy(isResolvingStream = true, errorMessage = null) }
+        _liveRoomState.update {
+            it.copy(
+                isResolvingStream = true,
+                errorMessage = null,
+                resolveRetryAtMs = null,
+                unavailableMessage = null,
+                isResolveError = false
+            )
+        }
 
         streamResolveJob = appScope.launch {
             if (token != activeRoomSessionToken) return@launch
@@ -1486,14 +1525,20 @@ class RealStreamUiBridge(
             }
 
             val unavailable = streamResult.exceptionOrNull() as? RoomUnavailableException
-            if (unavailable != null && _liveRoomState.value.stream == null) {
+            val liveEmpty = streamResult.exceptionOrNull() as? LiveStreamEmptyException
+            if ((unavailable != null || liveEmpty != null) && _liveRoomState.value.stream == null) {
                 // Fast resolution can finish before room metadata. A different real room ID or
                 // an offline detail cancels this job. Do not let late metadata revive stale chat.
                 stopDanmakuSession()
                 roomSessionJob?.join()
                 val current = _liveRoomState.value.room ?: return@launch
                 if (token == activeRoomSessionToken && targetId == streamTargetRoomId(current)) {
-                    markUnavailable(current, unavailable.status)
+                    when {
+                        unavailable != null -> markUnavailable(current, unavailable.status)
+                        current.status == LiveStatus.OFFLINE || current.status == LiveStatus.REPLAY ->
+                            markUnavailable(current, current.status)
+                        else -> markUnavailable(current, LiveStatus.LIVE, liveEmpty!!.message)
+                    }
                 }
                 return@launch
             }
@@ -1504,8 +1549,22 @@ class RealStreamUiBridge(
                         it.copy(
                             stream = playable,
                             isResolvingStream = false,
-                            errorMessage = null
+                            errorMessage = null,
+                            resolveRetryAtMs = null,
+                            unavailableMessage = null,
+                            isResolveError = false
                         )
+                    }
+                    if (activeDanmakuClient == null && _liveRoomState.value.canResumeRoom) {
+                        if (_liveRoomState.value.isInPictureInPicture) {
+                            danmakuSuspendedForPiP = true
+                        } else if (_isAppInForeground.value) {
+                            danmakuSuspendedForPiP = false
+                            danmakuSuspendedForBackground = false
+                            startDanmakuSession(_liveRoomState.value.room ?: room, token = token)
+                        } else {
+                            danmakuSuspendedForBackground = true
+                        }
                     }
                     playerController.playStream(
                         stream = playable,
@@ -1530,6 +1589,12 @@ class RealStreamUiBridge(
                 onFailure = { err ->
                     if (token != activeRoomSessionToken || _liveRoomState.value.room == null) return@fold
                     AppLog.e("LiveRoom", "Failed to resolve stream for ${room.platform.id}#${room.roomId}", err)
+                    playerController.monitor?.resolveError(RESOLVE_FAILURE_ERROR_CODE)
+                    val hadNoActiveStream = _liveRoomState.value.stream == null
+                    if (hadNoActiveStream) {
+                        stopDanmakuSession()
+                    }
+                    val retryAt = if (hadNoActiveStream) monotonicNowMs() + ROOM_RECHECK_MS else null
                     val fallbackHint = if (room.platform.supportsAccountLogin) {
                         "请尝试切换线路或登录账号"
                     } else {
@@ -1538,7 +1603,10 @@ class RealStreamUiBridge(
                     _liveRoomState.update {
                         it.copy(
                             isResolvingStream = false,
-                            errorMessage = "解析直播流失败：${err.message ?: fallbackHint}"
+                            danmakuConnected = if (hadNoActiveStream) false else it.danmakuConnected,
+                            errorMessage = "解析直播流失败：${err.message ?: fallbackHint}",
+                            resolveRetryAtMs = retryAt,
+                            isResolveError = true
                         )
                     }
                 }
@@ -1974,6 +2042,7 @@ class RealStreamUiBridge(
             }
             return
         }
+        if (!upgradeToPreferredQuality && !state.canRetryResolve(monotonicNowMs())) return
         val currentStream = state.stream
         resolveAndPlayStream(
             room = currentRoom,
@@ -2068,7 +2137,14 @@ class RealStreamUiBridge(
                 expiresAtEpochSec = updatedExpiresAt,
                 hasExternalDemuxedAudio = candidate.hasExternalDemuxedAudio
             )
-            _liveRoomState.update { it.copy(stream = updatedStream, errorMessage = null) }
+            _liveRoomState.update {
+                it.copy(
+                    stream = updatedStream,
+                    errorMessage = null,
+                    resolveRetryAtMs = null,
+                    isResolveError = false
+                )
+            }
             val extractor = registry.get(currentRoom.platform)
             val targetId = streamTargetRoomId(currentRoom)
             playerController.playStream(
@@ -2405,6 +2481,8 @@ class RealStreamUiBridge(
     }
 
     companion object {
+        private const val RESOLVE_FAILURE_ERROR_CODE = -1001
+        private const val ROOM_DETAIL_FAILURE_ERROR_CODE = -1002
         private const val CHAT_HISTORY_CAPACITY = 200
         private const val CHAT_BATCH_WINDOW_MS = 110L
         private const val SELF_ECHO_DEDUPE_WINDOW_MS = 8_000L

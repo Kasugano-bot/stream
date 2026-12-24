@@ -1,5 +1,6 @@
 package io.github.kasuganobot.stream.core.log
 
+import io.github.kasuganobot.stream.core.network.IllegalTlsHostnameException
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.ConnectException
@@ -8,10 +9,13 @@ import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.nio.channels.ClosedByInterruptException
+import java.security.GeneralSecurityException
 import java.util.Collections
 import java.util.IdentityHashMap
 import java.util.Locale
 import javax.net.ssl.SSLException
+import javax.net.ssl.SSLKeyException
+import javax.net.ssl.SSLPeerUnverifiedException
 import kotlinx.coroutines.CancellationException
 import okhttp3.Call
 import okhttp3.Interceptor
@@ -156,7 +160,7 @@ class DiagnosticHttpInterceptor @JvmOverloads constructor(
             }
 
             TrafficKind.API_TEXT -> {
-                val contentLen = response.header("Content-Length")?.trim().orEmpty().ifEmpty { "-" }
+                val contentLen = apiBodyLengthForLog(response)
                 emit(
                     level = LogLevel.INFO,
                     message = "<-- $code $method $sanitizedUrl (${elapsedMs}ms, ct=$shortContentType, len=$contentLen$suppressedSuffix)",
@@ -318,6 +322,24 @@ class DiagnosticHttpInterceptor @JvmOverloads constructor(
             return false
         }
 
+        internal fun apiBodyLengthForLog(response: Response): String {
+            response.header("Content-Length")?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+            val known = response.body.contentLength()
+            if (known >= 0L) return known.toString()
+            response.networkResponse?.let { networkResp ->
+                networkResp.header("Content-Length")?.trim()?.takeIf { it.isNotEmpty() }?.let { wireLen ->
+                    val encoding = networkResp.header("Content-Encoding")?.trim().orEmpty()
+                    return if (encoding.isNotEmpty()) "${wireLen}B($encoding)" else wireLen
+                }
+            }
+            val isChunked = response.networkResponse?.headers("Transfer-Encoding")
+                ?.any { it.contains("chunked", ignoreCase = true) } == true ||
+                response.headers("Transfer-Encoding")
+                    .any { it.contains("chunked", ignoreCase = true) }
+            if (isChunked) return "chunked"
+            return "-"
+        }
+
         internal fun isTransientTransportFailure(error: IOException): Boolean {
             val visited = Collections.newSetFromMap(IdentityHashMap<Throwable, Boolean>())
             val queue = ArrayDeque<Throwable>()
@@ -326,10 +348,21 @@ class DiagnosticHttpInterceptor @JvmOverloads constructor(
             while (queue.isNotEmpty() && visited.size < MAX_CAUSE_GRAPH_NODES) {
                 val node = queue.removeFirst()
                 if (!visited.add(node)) continue
-                if (node is SSLException) {
+                if (node is SSLPeerUnverifiedException ||
+                    node is SSLKeyException ||
+                    node is GeneralSecurityException ||
+                    node is SecurityException
+                ) {
                     return false
                 }
-                if (node is UnknownHostException ||
+                if (node is SSLException) {
+                    if (isTransientSslDisconnect(node)) {
+                        foundTransient = true
+                    } else {
+                        return false
+                    }
+                } else if (node is IllegalTlsHostnameException ||
+                    node is UnknownHostException ||
                     node is SocketTimeoutException ||
                     node is ConnectException ||
                     node is NoRouteToHostException ||
@@ -342,7 +375,19 @@ class DiagnosticHttpInterceptor @JvmOverloads constructor(
                     queue.add(sup)
                 }
             }
+            if (queue.isNotEmpty()) return false
             return foundTransient
+        }
+
+        internal fun isTransientSslDisconnect(error: SSLException): Boolean {
+            if (error is SSLPeerUnverifiedException || error is SSLKeyException) {
+                return false
+            }
+            val msgLower = error.message.orEmpty().lowercase(Locale.US)
+            return "connection closed" in msgLower ||
+                "connection abort" in msgLower ||
+                "connection reset" in msgLower ||
+                "broken pipe" in msgLower
         }
 
         private fun formatSingleLineDetail(error: Throwable): String {

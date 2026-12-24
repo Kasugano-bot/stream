@@ -2,6 +2,7 @@ package io.github.kasuganobot.stream.platform.huya
 
 import io.github.kasuganobot.stream.core.json.FlexJson
 import io.github.kasuganobot.stream.core.json.flexInt
+import io.github.kasuganobot.stream.core.log.AppLog
 import io.github.kasuganobot.stream.core.model.DanmakuSendCapability
 import io.github.kasuganobot.stream.core.model.DanmakuSendResult
 import io.github.kasuganobot.stream.core.model.LiveCategory
@@ -21,6 +22,7 @@ import io.github.kasuganobot.stream.core.network.runCatchingCancellable
 import io.github.kasuganobot.stream.core.network.useCancellable
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
 import io.github.kasuganobot.stream.core.platform.LivePlatformExtractor
+import io.github.kasuganobot.stream.core.platform.LiveStreamEmptyException
 import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
 import io.github.kasuganobot.stream.core.platform.PlatformSessionCheckResult
 import io.github.kasuganobot.stream.core.platform.QrLoginCapable
@@ -306,7 +308,8 @@ class HuyaExtractor internal constructor(
             )
         }
         if (candidates.isEmpty()) {
-            throw IllegalStateException("虎牙直播间当前未开播 (${snapshot.room.roomId})")
+            AppLog.w("Huya", "Live room returned empty stream candidates (roomId=${snapshot.room.roomId}, status=${snapshot.room.status})")
+            throw LiveStreamEmptyException("当前直播暂无可播放地址")
         }
 
         val qualities = snapshot.qualities.ifEmpty {
@@ -743,7 +746,7 @@ class HuyaExtractor internal constructor(
 
         throw RoomUnavailableException(
             LiveStatus.REPLAY,
-            "虎牙直播间当前未开播 (${snapshot.room.roomId})"
+            "当前轮播暂无可播放地址"
         )
     }
 

@@ -141,16 +141,22 @@ data class LiveRoomUiState(
     val videoTrackDisabled: Boolean = false,
     val hasSelectedAudio: Boolean = false,
     val roomRetryAtMs: Long? = null,
-    val roomDetailFailed: Boolean = false
+    val roomDetailFailed: Boolean = false,
+    val unavailableMessage: String? = null,
+    val resolveRetryAtMs: Long? = null,
+    val isResolveError: Boolean = false
 ) {
     fun canRecheckRoom(nowMs: Long): Boolean =
         !isLoadingRoom && !isResolvingStream && (roomRetryAtMs?.let { nowMs >= it } ?: roomDetailFailed)
+
+    fun canRetryResolve(nowMs: Long): Boolean =
+        !isLoadingRoom && !isResolvingStream && (resolveRetryAtMs == null || nowMs >= resolveRetryAtMs)
 
     val canResumeRoom: Boolean
         get() = room != null && room.status != LiveStatus.OFFLINE && !roomDetailFailed && roomRetryAtMs == null
 
     /** null hides connection-specific UI while both playback and chat are unavailable. */
-    val chatConnection: Boolean? get() = danmakuConnected.takeIf { canResumeRoom }
+    val chatConnection: Boolean? get() = danmakuConnected.takeIf { canResumeRoom && resolveRetryAtMs == null }
 
     val isListening: Boolean get() = videoTrackDisabled || stream?.currentQuality?.isAudioOnly == true
     val canEnterPiP: Boolean get() = room != null && !isListening && (isPlaying || isBuffering)

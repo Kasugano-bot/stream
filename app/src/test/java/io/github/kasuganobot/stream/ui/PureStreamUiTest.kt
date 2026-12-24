@@ -124,6 +124,45 @@ class PureStreamUiTest {
     }
 
     @Test
+    fun resolveFailureCooldownHidesChatWithoutLockingOutCanResumeRoom() {
+        val room = LiveRoom(Platform.BILIBILI, "3", title = "Test", streamerName = "Test", status = LiveStatus.LIVE)
+        val failed = LiveRoomUiState(
+            room = room,
+            danmakuConnected = true,
+            errorMessage = "解析直播流失败：超时",
+            resolveRetryAtMs = 6_000L
+        )
+        assertTrue(failed.canResumeRoom)
+        assertNull(failed.chatConnection)
+        assertFalse(failed.canRetryResolve(5_999L))
+        assertTrue(failed.canRetryResolve(6_000L))
+        assertFalse(failed.copy(isLoadingRoom = true).canRetryResolve(7_000L))
+        assertFalse(failed.copy(isResolvingStream = true).canRetryResolve(7_000L))
+
+        val cleared = failed.copy(resolveRetryAtMs = null, errorMessage = null)
+        assertTrue(cleared.canResumeRoom)
+        assertEquals(true, cleared.chatConnection)
+        assertTrue(cleared.canRetryResolve(0L))
+    }
+
+    @Test
+    fun liveUnavailablePreservesLiveStatusAndUsesRoomRecheckCooldown() {
+        val room = LiveRoom(Platform.HUYA, "777002", title = "Live", streamerName = "Tester", status = LiveStatus.LIVE)
+        val unavailableLive = LiveRoomUiState(
+            room = room,
+            danmakuConnected = true,
+            unavailableMessage = "当前直播暂无可播放地址",
+            roomRetryAtMs = 6_000L
+        )
+        assertEquals(LiveStatus.LIVE, unavailableLive.room?.status)
+        assertEquals("当前直播暂无可播放地址", unavailableLive.unavailableMessage)
+        assertFalse(unavailableLive.canResumeRoom)
+        assertNull(unavailableLive.chatConnection)
+        assertFalse(unavailableLive.canRecheckRoom(5_999L))
+        assertTrue(unavailableLive.canRecheckRoom(6_000L))
+    }
+
+    @Test
     fun amoledThemeProducesPureBlackBackgroundAndSurface() {
         val amoled = resolvePureStreamColorScheme(
             context = null,
