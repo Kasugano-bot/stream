@@ -2213,11 +2213,20 @@ class StreamPlayerController internal constructor(
         val gen = playbackGeneration.get()
         bufferingStallJob = controllerScope.launch {
             var targetTimeoutMs = initialTimeoutMs
+            val maxTimeoutMs = maxOf(initialTimeoutMs, INITIAL_CONNECT_MAX_TIMEOUT_MS)
             var finalReason = initialReason
             var activeNetGraceApplied = false
+            var lastSampledBytes = bytesAtStart
+            var bytesSinceLastProgress = 0L
+            var lastMeaningfulProgressAtMs = -1L
+            var playlistGraceApplied = false
             var waitedMs = 0L
             while (waitedMs < targetTimeoutMs) {
-                val expectedDelay = targetTimeoutMs - waitedMs
+                val expectedDelay = if (isMidPlayback) {
+                    targetTimeoutMs - waitedMs
+                } else {
+                    (targetTimeoutMs - waitedMs).coerceAtMost(INITIAL_CONNECT_POLL_INTERVAL_MS)
+                }
                 val beforeDelayMs = clockMs()
                 delay(expectedDelay)
                 if (released || playbackGeneration.get() != gen) return@launch
@@ -2229,13 +2238,49 @@ class StreamPlayerController internal constructor(
                 }
                 val stillBuffering = _isBuffering.value || currentPlaybackState == Player.STATE_BUFFERING
                 if (!stillBuffering) return@launch
-                val elapsedSinceStart = (clockMs() - startedAtMs).coerceAtLeast(0L)
-                waitedMs = if (elapsedSinceStart in (targetTimeoutMs - 50L) until targetTimeoutMs) {
-                    elapsedSinceStart
+                val nowMs = clockMs()
+                val elapsedSinceStart = (nowMs - startedAtMs).coerceAtLeast(0L)
+                if (!isMidPlayback) {
+                    val currentBytes = networkBytesReceived.get()
+                    val deltaBytes = (currentBytes - lastSampledBytes).coerceAtLeast(0L)
+                    lastSampledBytes = currentBytes
+                    bytesSinceLastProgress += deltaBytes
+                    if (bytesSinceLastProgress >= INITIAL_CONNECT_MIN_PROGRESS_BYTES) {
+                        lastMeaningfulProgressAtMs = nowMs
+                        bytesSinceLastProgress = 0L
+                    }
+                    waitedMs = if (elapsedSinceStart in (targetTimeoutMs - 50L) until targetTimeoutMs) {
+                        elapsedSinceStart
+                    } else {
+                        maxOf(elapsedSinceStart, waitedMs + expectedDelay)
+                    }
+                    if (waitedMs >= targetTimeoutMs && targetTimeoutMs < maxTimeoutMs) {
+                        val hasRecentBytes = lastMeaningfulProgressAtMs >= startedAtMs &&
+                            (nowMs - lastMeaningfulProgressAtMs) in 0L..INITIAL_CONNECT_PROGRESS_RECENCY_MS
+                        val playlistJustLoaded = activeCandidateIsHls &&
+                            !playlistGraceApplied &&
+                            lastPlaylistLoadedAtMs >= startedAtMs &&
+                            (nowMs - lastPlaylistLoadedAtMs) in 0L..INITIAL_CONNECT_HLS_PLAYLIST_GRACE_MS
+                        if (hasRecentBytes || playlistJustLoaded) {
+                            if (!hasRecentBytes && playlistJustLoaded) {
+                                playlistGraceApplied = true
+                            }
+                            val extendedTimeoutMs = (elapsedSinceStart + INITIAL_CONNECT_PROGRESS_GRACE_MS)
+                                .coerceAtLeast(targetTimeoutMs)
+                                .coerceAtMost(maxTimeoutMs)
+                            if (extendedTimeoutMs > targetTimeoutMs) {
+                                targetTimeoutMs = extendedTimeoutMs
+                                finalReason = "initial_connect_stall_${targetTimeoutMs}ms"
+                                activeBufferingTimeoutMs = targetTimeoutMs
+                            }
+                        }
+                    }
                 } else {
-                    elapsedSinceStart.coerceAtLeast(targetTimeoutMs)
-                }
-                if (isMidPlayback) {
+                    waitedMs = if (elapsedSinceStart in (targetTimeoutMs - 50L) until targetTimeoutMs) {
+                        elapsedSinceStart
+                    } else {
+                        elapsedSinceStart.coerceAtLeast(targetTimeoutMs)
+                    }
                     val inPlaceTimeoutMs = currentMidPlaybackStallTimeoutMs()
                     if (inPlaceTimeoutMs > targetTimeoutMs) {
                         targetTimeoutMs = inPlaceTimeoutMs
@@ -2246,7 +2291,7 @@ class StreamPlayerController internal constructor(
                     // If a playlist just arrived, let the next segment start once.
                     // Bound the deadline relative to the original stall, even on repeated reloads.
                     if (activeCandidateIsHls && lastPlaylistLoadedAtMs >= startedAtMs &&
-                        clockMs() - lastPlaylistLoadedAtMs in 0L..HLS_PLAYLIST_GRACE_MS &&
+                        nowMs - lastPlaylistLoadedAtMs in 0L..HLS_PLAYLIST_GRACE_MS &&
                         targetTimeoutMs == STALL_AUTO_REFRESH_TIMEOUT_MS
                     ) {
                         targetTimeoutMs += HLS_PLAYLIST_GRACE_MS
@@ -2653,6 +2698,12 @@ class StreamPlayerController internal constructor(
     internal fun recordSimulatedNetworkBytesForTest(bytes: Long) {
         if (!released && bytes > 0L) {
             networkBytesReceived.addAndGet(bytes)
+        }
+    }
+
+    internal fun recordSimulatedPlaylistLoadedForTest() {
+        if (!released && activeCandidateIsHls) {
+            lastPlaylistLoadedAtMs = clockMs()
         }
     }
 
@@ -4022,6 +4073,12 @@ class StreamPlayerController internal constructor(
         internal const val LIVE_PAUSE_RESYNC_THRESHOLD_MS = 4_500L
         internal const val STALE_CANDIDATE_SKIP_THRESHOLD_MS = 20_000L
         internal const val INITIAL_CONNECT_STALL_TIMEOUT_MS = 6_000L
+        internal const val INITIAL_CONNECT_POLL_INTERVAL_MS = 1_000L
+        internal const val INITIAL_CONNECT_MIN_PROGRESS_BYTES = 16 * 1024L
+        internal const val INITIAL_CONNECT_PROGRESS_RECENCY_MS = 2_500L
+        internal const val INITIAL_CONNECT_PROGRESS_GRACE_MS = 3_000L
+        internal const val INITIAL_CONNECT_HLS_PLAYLIST_GRACE_MS = 2_000L
+        internal const val INITIAL_CONNECT_MAX_TIMEOUT_MS = 12_000L
         internal const val STALL_WATCHDOG_POLL_INTERVAL_MS = 250L
         internal const val STALL_NOTICE_CLEAR_DELAY_MS = 2_500L
         internal const val SMOOTH_PLAYBACK_RESET_MS = 8_000L
