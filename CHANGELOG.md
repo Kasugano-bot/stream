@@ -6,6 +6,20 @@
 
 ---
 
+## [1.4.6] - 2026-12-24 — 空流状态细化、首连看门狗校准、非法 TLS 主机名拦截与诊断加固
+
+### 播放与进房
+
+- **区分直播无流与确认下播/轮播**　新增 `LiveStreamEmptyException`，将 B 站 `live_status == 1` 空播放地址与虎牙 `liveStatus == "ON"` 无候选流与确认下播/轮播（`RoomUnavailableException`）严格分离；进房无流时保留直播态并显示「当前直播暂无可播放地址」与 5 秒刷新冷却，不再误标为「未开播」或将未知载荷判作离线，且播放中途续期不会因此误杀在播画面与录像；同步修正虎牙轮播无地址时的提示文案。
+- **解耦解析失败冷却与房间可恢复状态**　为 `LiveRoomUiState` 引入独立的 `unavailableMessage`、`resolveRetryAtMs` 与 `isResolveError` 状态，初始解析失败时停止弹幕并启用 5 秒重试冷却，同时保持 `canResumeRoom` 可用（切换线路、切换画质、登录后原地热升级及播放控制不受锁死）；解析失败时不再误显「切换软解重试」，全屏「发弹幕」入口同步对齐弹幕连接态。
+- **校准首连看门狗下载进度判定**　将 6 秒首次连接看门狗升级为 1 秒周期采样：仅在近 2.5 秒内累计收到至少 16 KiB 有效媒体字节时滑动延期（上限 12 秒，同时保留 Twitch 连续重试退避），并对冷启动 HLS 清单提供单次 2 秒宽限；收到极小首包/空清单后卡死的流仍按 6 秒及时刷新。
+- **全链路拦截非法 HTTPS TLS 主机名**　新增 `IllegalTlsHostnameInterceptor` 与 `ValidatingSslSocketFactory`（覆盖直连及 HTTP 3xx CDN 跳转），拒绝带下划线或不符合 STD3/RFC 1123 规则的非法 HTTPS 主机（如抖音 CDN 跳转的 `2408_….bytefcdnrd.com`），抛出 `IllegalTlsHostnameException`（`ProtocolException` / `IOException`）以触发无感换线容灾，同时完整兼容裸/方括号 IPv6 字面量、IDN 域名与普通 HTTP。
+
+### 诊断
+
+- **零拷贝补齐 API 响应长度与严格 SSL 分类**　`DiagnosticHttpInterceptor` 优先零拷贝读取 `networkResponse` 的 `Content-Length`（含 gzip 压缩线长）与 `Transfer-Encoding: chunked`，不缓冲或阻塞 2xx 响应体；将 `connection closed` / `connection reset` / `connection abort` / `broken pipe` 等瞬时 SSL 断开及非法 TLS 主机名拦截记为单行 WARN，证书/主机校验及安全类异常链继续保留完整 ERROR 堆栈。
+- **补齐房间详情与解析失败诊断记录**　在 `PlaybackMonitor` 中新增不切入 `Phase.RECOVERING` 的 `resolveError` 接口，记录房间详情加载与流解析失败错误码（`-1001` / `-1002`）并保持既有播放/暂停相位与时长统计准确。
+
 ## [1.4.5] - 2026-12-23 — 全仓 18 项深度缺陷清零、HLS 共享分流录像与更新发版全面加固
 
 ### 录像落盘、LL-HLS 共享分流与播放稳定性（#1 / #2 / #5 / #6 / #7 / #8 / #9）
