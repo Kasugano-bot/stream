@@ -358,6 +358,9 @@ class DiagnosticHttpInterceptorTest {
                         }
                         "/ssl-peer-unverified" -> throw SSLPeerUnverifiedException("connection closed")
                         "/ssl-key-error" -> throw SSLKeyException("connection reset")
+                        "/ssl-security-cause" -> throw SSLHandshakeException("connection closed").apply {
+                            initCause(SecurityException("blocked by security policy"))
+                        }
                         "/illegal-tls-host" -> throw IllegalTlsHostnameException(
                             "2408_871a_1101_1_8000_0_b00_10.bytefcdnrd.com"
                         )
@@ -371,6 +374,7 @@ class DiagnosticHttpInterceptorTest {
                 "/ssl-cert-wrapped",
                 "/ssl-peer-unverified",
                 "/ssl-key-error",
+                "/ssl-security-cause",
                 "/illegal-tls-host",
                 "/ssl-conn-reset"
             )
@@ -404,14 +408,19 @@ class DiagnosticHttpInterceptorTest {
             assertTrue(entries[3].message.contains("SSLKeyException: connection reset"))
             assertTrue("SSLKeyException must retain stacktrace", entries[3].message.contains("\n"))
 
-            // 5. IllegalTlsHostnameException -> single-line WARN without stacktrace
-            assertEquals(LogLevel.WARN, entries[4].level)
-            assertTrue(entries[4].message.contains("IllegalTlsHostnameException"))
-            assertFalse("IllegalTlsHostnameException must be single-line", entries[4].message.contains("\n"))
+            // 5. SSLHandshakeException("connection closed") wrapping SecurityException -> ERROR with stacktrace
+            assertEquals(LogLevel.ERROR, entries[4].level)
+            assertTrue(entries[4].message.contains("SSLHandshakeException: connection closed"))
+            assertTrue("Wrapped SecurityException must retain stacktrace", entries[4].message.contains("\n"))
 
-            // 6. SSLException("Read error: Connection reset by peer") -> single-line WARN without stacktrace
+            // 6. IllegalTlsHostnameException -> single-line WARN without stacktrace
             assertEquals(LogLevel.WARN, entries[5].level)
-            assertFalse("Transient SSL reset must be single-line", entries[5].message.contains("\n"))
+            assertTrue(entries[5].message.contains("IllegalTlsHostnameException"))
+            assertFalse("IllegalTlsHostnameException must be single-line", entries[5].message.contains("\n"))
+
+            // 7. SSLException("Read error: Connection reset by peer") -> single-line WARN without stacktrace
+            assertEquals(LogLevel.WARN, entries[6].level)
+            assertFalse("Transient SSL reset must be single-line", entries[6].message.contains("\n"))
         } finally {
             logger.close()
         }

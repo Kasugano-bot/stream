@@ -350,7 +350,8 @@ class DiagnosticHttpInterceptor @JvmOverloads constructor(
                 if (!visited.add(node)) continue
                 if (node is SSLPeerUnverifiedException ||
                     node is SSLKeyException ||
-                    node is GeneralSecurityException
+                    node is GeneralSecurityException ||
+                    node is SecurityException
                 ) {
                     return false
                 }
@@ -374,6 +375,7 @@ class DiagnosticHttpInterceptor @JvmOverloads constructor(
                     queue.add(sup)
                 }
             }
+            if (queue.isNotEmpty()) return false
             return foundTransient
         }
 

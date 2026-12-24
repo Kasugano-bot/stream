@@ -20,9 +20,9 @@ import okhttp3.Response
  * that violates RFC 952 / RFC 1123 / SNI rules (for example, underscore CDN edge hosts such as
  * `2408_871a_1101_1_8000_0_b00_10.bytefcdnrd.com`).
  *
- * Extends [ProtocolException] (an [java.io.IOException]) so OkHttp's retry loop does not waste
- * attempts on alternate IPs of the same invalid hostname, while Media3 and FLV renewal streams
- * cleanly fail over on [java.io.IOException].
+ * Extends [ProtocolException] (an [java.io.IOException]) so OkHttp's [okhttp3.internal.http.RetryAndFollowUpInterceptor]
+ * does not retry the failed call or fall back across [okhttp3.ConnectionSpec] variants, while Media3
+ * and FLV renewal streams cleanly fail over to the next CDN candidate on [java.io.IOException].
  */
 internal class IllegalTlsHostnameException(val hostname: String) :
     ProtocolException("Illegal TLS hostname: $hostname")
@@ -45,26 +45,25 @@ internal class IllegalTlsHostnameInterceptor : Interceptor {
 
     companion object {
         internal fun isValidTlsHostname(host: String): Boolean {
-            val raw = host.trim()
-            if (raw.isEmpty()) return false
+            if (host.isEmpty()) return false
+            for (ch in host) {
+                if (ch.isWhitespace() || ch.isISOControl()) return false
+            }
 
-            if (raw.startsWith('[') || raw.endsWith(']')) {
-                if (!(raw.startsWith('[') && raw.endsWith(']')) || raw.length <= 2) return false
-                val unwrapped = raw.substring(1, raw.length - 1)
+            if (host.startsWith('[') || host.endsWith(']')) {
+                if (!(host.startsWith('[') && host.endsWith(']')) || host.length <= 2) return false
+                val unwrapped = host.substring(1, host.length - 1)
                 return unwrapped.indexOf(':') >= 0 && isValidIpv6Literal(unwrapped)
             }
 
-            if (raw.indexOf(':') >= 0) {
-                return isValidIpv6Literal(raw)
+            if (host.indexOf(':') >= 0) {
+                return isValidIpv6Literal(host)
             }
 
-            if (raw.contains("..")) return false
-            val trimmed = raw.trimEnd('.')
+            if (host.contains("..")) return false
+            val trimmed = host.trimEnd('.')
             if (trimmed.isEmpty()) return false
             if (trimmed.indexOf('_') >= 0 || trimmed.startsWith('.')) return false
-            for (ch in trimmed) {
-                if (ch.isWhitespace() || ch.isISOControl()) return false
-            }
 
             val ascii = try {
                 IDN.toASCII(trimmed, IDN.USE_STD3_ASCII_RULES)

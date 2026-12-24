@@ -2249,7 +2249,7 @@ class StreamPlayerController internal constructor(
                         lastMeaningfulProgressAtMs = nowMs
                         bytesSinceLastProgress = 0L
                     }
-                    waitedMs = if (elapsedSinceStart in (targetTimeoutMs - 50L) until targetTimeoutMs) {
+                    waitedMs = if (actualElapsed > 0L) {
                         elapsedSinceStart
                     } else {
                         maxOf(elapsedSinceStart, waitedMs + expectedDelay)

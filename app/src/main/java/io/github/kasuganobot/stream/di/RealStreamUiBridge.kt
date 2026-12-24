@@ -445,7 +445,19 @@ class RealStreamUiBridge(
         }
         appScope.launch {
             playerController.playerError.collect { err ->
-                _liveRoomState.update { it.copy(errorMessage = err) }
+                _liveRoomState.update { state ->
+                    if (err != null) {
+                        state.copy(
+                            errorMessage = err,
+                            isResolveError = false,
+                            resolveRetryAtMs = null
+                        )
+                    } else if (state.isResolveError || state.roomDetailFailed) {
+                        state
+                    } else {
+                        state.copy(errorMessage = null)
+                    }
+                }
             }
         }
         appScope.launch {
@@ -1366,7 +1378,8 @@ class RealStreamUiBridge(
                 livePopularity = 0L, errorMessage = null,
                 resolveRetryAtMs = null,
                 unavailableMessage = message?.trim()?.takeIf { it.isNotEmpty() },
-                roomRetryAtMs = retryAt
+                roomRetryAtMs = retryAt,
+                isResolveError = false
             )
         }
         AppLog.i("LiveRoom", "Room unavailable on ${room.platform.id} ($status)")
@@ -1435,7 +1448,8 @@ class RealStreamUiBridge(
                 isResolvingStream = true,
                 errorMessage = null,
                 resolveRetryAtMs = null,
-                unavailableMessage = null
+                unavailableMessage = null,
+                isResolveError = false
             )
         }
 
@@ -1537,7 +1551,8 @@ class RealStreamUiBridge(
                             isResolvingStream = false,
                             errorMessage = null,
                             resolveRetryAtMs = null,
-                            unavailableMessage = null
+                            unavailableMessage = null,
+                            isResolveError = false
                         )
                     }
                     if (activeDanmakuClient == null && _liveRoomState.value.canResumeRoom) {
@@ -1590,7 +1605,8 @@ class RealStreamUiBridge(
                             isResolvingStream = false,
                             danmakuConnected = if (hadNoActiveStream) false else it.danmakuConnected,
                             errorMessage = "解析直播流失败：${err.message ?: fallbackHint}",
-                            resolveRetryAtMs = retryAt
+                            resolveRetryAtMs = retryAt,
+                            isResolveError = true
                         )
                     }
                 }
@@ -2121,7 +2137,14 @@ class RealStreamUiBridge(
                 expiresAtEpochSec = updatedExpiresAt,
                 hasExternalDemuxedAudio = candidate.hasExternalDemuxedAudio
             )
-            _liveRoomState.update { it.copy(stream = updatedStream, errorMessage = null) }
+            _liveRoomState.update {
+                it.copy(
+                    stream = updatedStream,
+                    errorMessage = null,
+                    resolveRetryAtMs = null,
+                    isResolveError = false
+                )
+            }
             val extractor = registry.get(currentRoom.platform)
             val targetId = streamTargetRoomId(currentRoom)
             playerController.playStream(

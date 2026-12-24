@@ -5,13 +5,16 @@ import io.github.kasuganobot.stream.core.log.LogLevel
 import io.github.kasuganobot.stream.core.log.RollingFileLogger
 import java.io.IOException
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.ProtocolException
 import java.net.Proxy
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import okhttp3.Call
 import okhttp3.Dns
+import okhttp3.EventListener
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -41,6 +44,7 @@ class IllegalTlsHostnameInterceptorTest {
             "localhost",
             "127.0.0.1",
             "192.0.2.1",
+            "例え.jp",
             "2408:871a::1",
             "::1",
             "::ffff:192.0.2.1",
@@ -75,6 +79,12 @@ class IllegalTlsHostnameInterceptorTest {
             ".",
             "bad host.example.com",
             "bad\nhost.example.com",
+            " example.com",
+            "example.com\n",
+            "\t[::1]",
+            "fe80::1%eth0",
+            "${"a".repeat(64)}.example.com",
+            "${"a".repeat(63)}.${"b".repeat(63)}.${"c".repeat(63)}.${"d".repeat(63)}.com",
             "[example.com]"
         )
         for (host in invalidHosts) {
@@ -144,7 +154,7 @@ class IllegalTlsHostnameInterceptorTest {
         val loopback = InetAddress.getByName("127.0.0.1")
         val redirectServer = ServerSocket(0, 4, loopback).apply { soTimeout = 5_000 }
         val tlsTargetServer = ServerSocket(0, 4, loopback).apply { soTimeout = 5_000 }
-        val tlsAcceptCount = AtomicInteger(0)
+        val tlsConnectAttempts = AtomicInteger(0)
 
         val redirectThread = Thread {
             try {
@@ -172,22 +182,31 @@ class IllegalTlsHostnameInterceptorTest {
         }.apply { isDaemon = true; start() }
 
         val tlsTargetThread = Thread {
-            try {
-                tlsTargetServer.accept().use { socket ->
-                    tlsAcceptCount.incrementAndGet()
-                    socket.soTimeout = 3_000
-                    try {
-                        socket.getInputStream().read()
-                    } catch (_: IOException) {
+            while (!tlsTargetServer.isClosed) {
+                try {
+                    tlsTargetServer.accept().use { socket ->
+                        socket.soTimeout = 1_000
+                        try {
+                            socket.getInputStream().read()
+                        } catch (_: IOException) {
+                        }
                     }
+                } catch (_: IOException) {
+                    break
                 }
-            } catch (_: IOException) {
             }
         }.apply { isDaemon = true; start() }
 
         val client = OkHttpClient.Builder()
             .proxy(Proxy.NO_PROXY)
             .dns(Dns { listOf(loopback) })
+            .eventListener(object : EventListener() {
+                override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) {
+                    if (inetSocketAddress.port == tlsTargetServer.localPort) {
+                        tlsConnectAttempts.incrementAndGet()
+                    }
+                }
+            })
             .followRedirects(true)
             .followSslRedirects(true)
             .sslSocketFactory(validatingSslFactory, trustManager)
@@ -216,7 +235,11 @@ class IllegalTlsHostnameInterceptorTest {
             assertTrue("Expected ProtocolException, got: $thrown", thrown is ProtocolException)
             assertFalse("Must not throw IllegalArgumentException", thrown is IllegalArgumentException)
             assertEquals(illegalHost, (thrown as IllegalTlsHostnameException).hostname)
-            assertEquals("ProtocolException must prevent retries on the same invalid host", 1, tlsAcceptCount.get())
+            assertEquals(
+                "ProtocolException must prevent RetryAndFollowUpInterceptor retries on the same invalid host",
+                1,
+                tlsConnectAttempts.get()
+            )
 
             val entries = logger.entries.value
             assertEquals(1, entries.size)

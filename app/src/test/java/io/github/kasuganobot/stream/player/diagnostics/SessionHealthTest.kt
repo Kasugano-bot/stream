@@ -297,4 +297,20 @@ class SessionHealthTest {
             )
         )
     }
+
+    @Test
+    fun resolveErrorPhasePreservesActivePhasesAndOnlyMapsOpenToStopped() {
+        assertEquals(Phase.STOPPED, PlaybackMonitor.resolveErrorPhase(Phase.OPEN))
+        for (phase in listOf(
+            Phase.PREPARING,
+            Phase.PLAYING,
+            Phase.PAUSED,
+            Phase.SUPPRESSED,
+            Phase.BUFFERING,
+            Phase.RECOVERING,
+            Phase.STOPPED
+        )) {
+            assertEquals(phase, PlaybackMonitor.resolveErrorPhase(phase))
+        }
+    }
 }

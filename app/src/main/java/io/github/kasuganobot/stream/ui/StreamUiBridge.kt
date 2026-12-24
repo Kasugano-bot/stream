@@ -143,7 +143,8 @@ data class LiveRoomUiState(
     val roomRetryAtMs: Long? = null,
     val roomDetailFailed: Boolean = false,
     val unavailableMessage: String? = null,
-    val resolveRetryAtMs: Long? = null
+    val resolveRetryAtMs: Long? = null,
+    val isResolveError: Boolean = false
 ) {
     fun canRecheckRoom(nowMs: Long): Boolean =
         !isLoadingRoom && !isResolvingStream && (roomRetryAtMs?.let { nowMs >= it } ?: roomDetailFailed)

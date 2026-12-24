@@ -1398,7 +1398,7 @@ private fun PlayerViewportWithGesturesAndChrome(
                         }
                         if (liveState.isListening) {
                             FilledTonalButton(onClick = { bridge.setListenOnly(false) }) { Text("恢复画面") }
-                        } else if (!unavailable && !liveState.roomDetailFailed && liveState.resolveRetryAtMs == null && liveState.decodeMode == DecodeMode.HARDWARE_DEFAULT) {
+                        } else if (!unavailable && !liveState.roomDetailFailed && !liveState.isResolveError && liveState.resolveRetryAtMs == null && liveState.decodeMode == DecodeMode.HARDWARE_DEFAULT) {
                             FilledTonalButton(
                                 onClick = onToggleDecodeMode,
                                 shape = RoundedCornerShape(12.dp),
@@ -1807,7 +1807,7 @@ private fun PlayerViewportWithGesturesAndChrome(
                     val supportsDanmakuSend = remember(bridge, room.platform) {
                         bridge.danmakuSendCapability(room.platform) is DanmakuSendCapability.Supported
                     }
-                    if (isFullscreen && supportsDanmakuSend && liveState.canResumeRoom) {
+                    if (isFullscreen && supportsDanmakuSend && liveState.chatConnection != null) {
                         OverlayControlChip(
                             label = "发弹幕",
                             onClick = {
