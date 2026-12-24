@@ -1330,19 +1330,24 @@ private fun PlayerViewportWithGesturesAndChrome(
         }
 
         // 3. Stream Error Recovery Overlay
-        val retryAt = liveState.roomRetryAtMs
-        val unavailable = retryAt != null
+        val roomRetryAt = liveState.roomRetryAtMs
+        val resolveRetryAt = liveState.resolveRetryAtMs
+        val unavailable = roomRetryAt != null
+        val retryAt = roomRetryAt ?: resolveRetryAt
         val isReplay = liveState.room?.status == LiveStatus.REPLAY
+        val isLiveEmpty = unavailable && liveState.room?.status == LiveStatus.LIVE
         val statusText = when {
-            !unavailable -> liveState.errorMessage
-            isReplay -> "当前轮播暂无可播放地址"
-            else -> "主播当前未开播"
+            unavailable -> liveState.unavailableMessage
+                ?: if (isReplay) "当前轮播暂无可播放地址" else "主播当前未开播"
+            else -> liveState.errorMessage
         }
         statusText?.let { errMsg ->
-            var allowRetry by remember(retryAt) { mutableStateOf(!unavailable) }
+            var allowRetry by remember(retryAt) { mutableStateOf(retryAt == null) }
             LaunchedEffect(retryAt) {
                 if (retryAt != null) {
                     delay((retryAt - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0L))
+                    allowRetry = true
+                } else {
                     allowRetry = true
                 }
             }
@@ -1384,16 +1389,16 @@ private fun PlayerViewportWithGesturesAndChrome(
                             Spacer(Modifier.width(4.dp))
                             Text(
                                 when {
-                                    !unavailable -> "重试连接"
                                     !allowRetry -> "稍后可刷新"
-                                    isReplay -> "刷新播放状态"
+                                    !unavailable -> "重试连接"
+                                    isReplay || isLiveEmpty -> "刷新播放状态"
                                     else -> "刷新开播状态"
                                 }
                             )
                         }
                         if (liveState.isListening) {
                             FilledTonalButton(onClick = { bridge.setListenOnly(false) }) { Text("恢复画面") }
-                        } else if (!unavailable && !liveState.roomDetailFailed && liveState.decodeMode == DecodeMode.HARDWARE_DEFAULT) {
+                        } else if (!unavailable && !liveState.roomDetailFailed && liveState.resolveRetryAtMs == null && liveState.decodeMode == DecodeMode.HARDWARE_DEFAULT) {
                             FilledTonalButton(
                                 onClick = onToggleDecodeMode,
                                 shape = RoundedCornerShape(12.dp),
@@ -1631,7 +1636,7 @@ private fun PlayerViewportWithGesturesAndChrome(
                     if (isFullscreen) {
                         BoundStreamTelemetryPill(
                             bridge = bridge,
-                            hasStreamError = liveState.errorMessage != null,
+                            hasStreamError = liveState.errorMessage != null || liveState.roomRetryAtMs != null,
                             compact = false
                         )
                     }
@@ -1717,7 +1722,7 @@ private fun PlayerViewportWithGesturesAndChrome(
                     ) {
                         BoundStreamTelemetryPill(
                             bridge = bridge,
-                            hasStreamError = liveState.errorMessage != null,
+                            hasStreamError = liveState.errorMessage != null || liveState.roomRetryAtMs != null,
                             compact = true
                         )
                         Text(

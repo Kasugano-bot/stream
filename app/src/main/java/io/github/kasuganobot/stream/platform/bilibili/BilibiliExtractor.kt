@@ -1,5 +1,6 @@
 package io.github.kasuganobot.stream.platform.bilibili
 
+import io.github.kasuganobot.stream.core.log.AppLog
 import io.github.kasuganobot.stream.core.model.DanmakuSendCapability
 import io.github.kasuganobot.stream.core.model.DanmakuSendResult
 import io.github.kasuganobot.stream.core.model.LiveCategory
@@ -18,6 +19,7 @@ import io.github.kasuganobot.stream.core.network.runCatchingCancellable
 import io.github.kasuganobot.stream.core.network.useCancellable
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
 import io.github.kasuganobot.stream.core.platform.LivePlatformExtractor
+import io.github.kasuganobot.stream.core.platform.LiveStreamEmptyException
 import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
 import io.github.kasuganobot.stream.core.platform.PlatformSessionCheckResult
 import io.github.kasuganobot.stream.core.platform.QrLoginCapable
@@ -828,10 +830,15 @@ class BilibiliExtractor(
         putBoundedCache(realRoomIdCache, realRoomId, realRoomId)
 
         if (firstPlayInfo.entries.isEmpty()) {
-            if (firstPlayInfo.liveStatus == 0 || firstPlayInfo.liveStatus == 2) {
-                throw RoomUnavailableException(mapLiveStatus(firstPlayInfo.liveStatus))
+            when (firstPlayInfo.liveStatus) {
+                0 -> throw RoomUnavailableException(LiveStatus.OFFLINE)
+                2 -> throw RoomUnavailableException(LiveStatus.REPLAY)
+                1 -> {
+                    AppLog.w("Bilibili", "Live room returned empty playurl (roomId=$normalizedId, realRoomId=$realRoomId)")
+                    throw LiveStreamEmptyException("当前直播暂无可播放地址")
+                }
+                else -> throw IllegalStateException("未获取到可用流地址 (roomId=$normalizedId, realRoomId=$realRoomId)")
             }
-            throw IllegalStateException("未获取到可用流地址 (roomId=$normalizedId, realRoomId=$realRoomId)")
         }
 
         val qualities = buildQualities(firstPlayInfo.qnDescriptions, firstPlayInfo.acceptQns)

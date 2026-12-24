@@ -9,6 +9,7 @@ import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.StreamFormat
 import io.github.kasuganobot.stream.core.model.StreamQuality
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.platform.LiveStreamEmptyException
 import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
 import io.github.kasuganobot.stream.core.platform.RoomUnavailableException
 import kotlinx.coroutines.CompletableDeferred
@@ -1426,6 +1427,76 @@ class HuyaProtocolUnitTest {
         val ex = result.exceptionOrNull() as? RoomUnavailableException
         assertNotNull("Expected RoomUnavailableException on confirmed offline room", ex)
         assertEquals(LiveStatus.OFFLINE, ex!!.status)
+    }
+
+    @Test
+    fun extractor_resolvePlayableStreamThrowsLiveStreamEmptyWhenOnWithoutCandidates() = runBlocking {
+        val liveEmptyProfileJson = """
+            {
+              "status": 200,
+              "data": {
+                "liveStatus": "ON",
+                "realLiveStatus": "ON",
+                "profileInfo": {"uid": 1867489698, "nick": "开播但无流主播", "profileRoom": 777002},
+                "liveData": {"profileRoom": 777002, "introduction": "准备推流中"},
+                "stream": {"baseSteamInfoList": []}
+              }
+            }
+        """.trimIndent()
+        val mockClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(liveEmptyProfileJson.toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+
+        val extractor = HuyaExtractor(httpClient = mockClient)
+        val result = extractor.resolvePlayableStream("777002")
+        assertTrue(result.isFailure)
+        val err = result.exceptionOrNull()
+        assertFalse("Live ON room with empty candidates must NOT be RoomUnavailableException", err is RoomUnavailableException)
+        assertTrue("Expected LiveStreamEmptyException, got $err", err is LiveStreamEmptyException)
+        assertEquals("当前直播暂无可播放地址", err?.message)
+    }
+
+    @Test
+    fun extractor_resolveReplayWithoutHlsThrowsRoomUnavailableReplayWithCleanMessage() = runBlocking {
+        val replayEmptyProfileJson = """
+            {
+              "status": 200,
+              "data": {
+                "liveStatus": "REPLAY",
+                "realLiveStatus": "OFF",
+                "profileInfo": {"uid": 1867489698, "nick": "无源轮播", "profileRoom": 777003},
+                "liveData": {"profileRoom": 777003, "introduction": "暂无轮播源"},
+                "stream": {"baseSteamInfoList": []}
+              }
+            }
+        """.trimIndent()
+        val mockClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(replayEmptyProfileJson.toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+
+        val extractor = HuyaExtractor(httpClient = mockClient)
+        val result = extractor.resolvePlayableStream("777003")
+        assertTrue(result.isFailure)
+        val ex = result.exceptionOrNull() as? RoomUnavailableException
+        assertNotNull("Expected RoomUnavailableException on empty replay room", ex)
+        assertEquals(LiveStatus.REPLAY, ex!!.status)
+        assertEquals("当前轮播暂无可播放地址", ex.message)
     }
 
     @Test

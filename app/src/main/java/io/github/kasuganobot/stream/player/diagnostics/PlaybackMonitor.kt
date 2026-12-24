@@ -276,6 +276,18 @@ internal class PlaybackMonitor(
         }
     }
 
+    fun resolveError(code: Int) {
+        if (closed) return
+        val now = SystemClock.elapsedRealtime()
+        health.playerError(now, code)
+        val nextPhase = if (health.state.phase == Phase.PLAYING) Phase.PLAYING else Phase.STOPPED
+        transition(state(nextPhase), "resolveError_$code")
+        if (lastErrorReport?.let { now - it < 30_000L } != true) {
+            lastErrorReport = now
+            report("resolveError", now)
+        }
+    }
+
     override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
         AppLog.i("WatchEvent", "$prefix readyIntent=${playWhenReady.flag()} reason=$reason view=$visible")
     }

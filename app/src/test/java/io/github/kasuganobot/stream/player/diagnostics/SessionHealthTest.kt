@@ -129,6 +129,35 @@ class SessionHealthTest {
     }
 
     @Test
+    fun resolveErrorWithoutRecoveringPhaseRecordsErrorCodeWithoutInflatingRecoveryWait() {
+        val session = SessionHealth(1000)
+        // Initial open fails to resolve stream -> stays STOPPED, never enters Phase.RECOVERING
+        session.playerError(2000, -1001)
+        session.update(2000, active.copy(phase = Phase.STOPPED, audio = false, video = false))
+        session.update(7000, active.copy(phase = Phase.STOPPED, audio = false, video = false))
+        val stoppedSummary = session.summary()
+        assertTrue(stoppedSummary, "errors=1 " in stoppedSummary)
+        assertTrue(stoppedSummary, "lastErrorCode=-1001 lastErrorAtMs=1000" in stoppedSummary)
+        assertTrue(stoppedSummary, "recoveryWaitMs=0 maxRecoveryWaitMs=0 offRecoveryWaitMs=0" in stoppedSummary)
+
+        // Later succeeds and starts playing -> observes resume, recoveryWaitMs stays 0
+        session.update(8000, active)
+        val resumedSummary = session.summary()
+        assertTrue(resumedSummary, "resumedAfterError=1 lastErrorResumeMs=6000" in resumedSummary)
+        assertTrue(resumedSummary, "recoveryWaitMs=0 maxRecoveryWaitMs=0 offRecoveryWaitMs=0" in resumedSummary)
+
+        // Mid-playback line/quality resolve fails while still PLAYING -> stays PLAYING, no interruption or recovery wait
+        session.playerError(12000, -1001)
+        session.update(12000, active)
+        session.update(17000, active)
+        val playingSummary = session.summary()
+        assertTrue(playingSummary, "errors=2 " in playingSummary)
+        assertTrue(playingSummary, "lastErrorCode=-1001 lastErrorAtMs=11000" in playingSummary)
+        assertTrue(playingSummary, "interruptions=0" in playingSummary)
+        assertTrue(playingSummary, "recoveryWaitMs=0 maxRecoveryWaitMs=0 offRecoveryWaitMs=0" in playingSummary)
+    }
+
+    @Test
     fun incompleteObservationBreaksTheStreakAndDoesNotManufactureAnHour() {
         val h = SessionHealth(0)
         h.update(0, active)
