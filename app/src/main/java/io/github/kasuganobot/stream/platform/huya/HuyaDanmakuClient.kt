@@ -8,6 +8,7 @@ import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
 import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
+import io.github.kasuganobot.stream.platform.DanmakuConnectionEvents
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -70,6 +71,7 @@ class HuyaDanmakuClient internal constructor(
 
     private val running = AtomicBoolean(false)
     private val lock = Any()
+    private val connection = DanmakuConnectionEvents(lock, _events)
 
     private var activeWebSocket: WebSocket? = null
     private var activeListener: WebSocketListener? = null
@@ -92,11 +94,11 @@ class HuyaDanmakuClient internal constructor(
     }
 
     override fun disconnect() {
-        val wasRunning: Boolean
         val socketToClose: WebSocket?
         val oldScope: CoroutineScope?
         synchronized(lock) {
-            wasRunning = running.getAndSet(false)
+            running.set(false)
+            connection.stop()
             connectJob?.cancel()
             connectJob = null
             heartbeatJob?.cancel()
@@ -114,9 +116,6 @@ class HuyaDanmakuClient internal constructor(
         } catch (_: Throwable) {
         }
         oldScope?.cancel()
-        if (wasRunning) {
-            _events.tryEmit(DanmakuEvent.Disconnected)
-        }
     }
 
     private fun launchConnectionAttemptLocked(clientScope: CoroutineScope, delayMs: Long) {
@@ -141,7 +140,7 @@ class HuyaDanmakuClient internal constructor(
             }
 
             if (!running.get()) return@launch
-            openWebSocket(subIds)
+            openWebSocket(subIds, clientScope)
         }
     }
 
@@ -182,7 +181,7 @@ class HuyaDanmakuClient internal constructor(
         )
     }
 
-    private fun openWebSocket(ids: SubscriptionIds) {
+    private fun openWebSocket(ids: SubscriptionIds, clientScope: CoroutineScope) {
         val request = Request.Builder()
             .url(wsUrl)
             .header("User-Agent", NetworkClientFactory.DESKTOP_CHROME_UA)
@@ -240,7 +239,7 @@ class HuyaDanmakuClient internal constructor(
                 }
                 webSocket.send(userInfoReg)
                 webSocket.send(groupTopicReg)
-                _events.tryEmit(DanmakuEvent.Connected)
+                connection.connected(this)
                 if (ids.initialPopularity > 0L) {
                     _events.tryEmit(DanmakuEvent.Popularity(ids.initialPopularity))
                 }
@@ -269,6 +268,7 @@ class HuyaDanmakuClient internal constructor(
                 val shouldReconnect = synchronized(lock) {
                     val isCurrent = (webSocket === activeWebSocket) || (activeWebSocket == null && activeListener === this)
                     if (!isCurrent) return
+                    connection.end(this)
                     activeWebSocket = null
                     activeListener = null
                     heartbeatJob?.cancel()
@@ -276,7 +276,6 @@ class HuyaDanmakuClient internal constructor(
                     running.get()
                 }
                 if (shouldReconnect) {
-                    _events.tryEmit(DanmakuEvent.Disconnected)
                     scheduleReconnect()
                 }
             }
@@ -285,6 +284,7 @@ class HuyaDanmakuClient internal constructor(
                 val shouldReconnect = synchronized(lock) {
                     val isCurrent = (webSocket === activeWebSocket) || (activeWebSocket == null && activeListener === this)
                     if (!isCurrent) return
+                    connection.end(this)
                     activeWebSocket = null
                     activeListener = null
                     heartbeatJob?.cancel()
@@ -301,10 +301,11 @@ class HuyaDanmakuClient internal constructor(
         }
 
         synchronized(lock) {
-            if (!running.get() || scope == null) return
+            if (!running.get() || scope !== clientScope) return
             val oldWs = activeWebSocket
             activeWebSocket = null
             activeListener = listener
+            connection.begin(listener)
             oldWs?.cancel()
             val ws = httpClient.newWebSocket(request, listener)
             if (running.get() && activeListener === listener) {
@@ -494,19 +495,13 @@ class HuyaDanmakuClient internal constructor(
             val content = reader.readString(3, "").trim()
             if (content.isEmpty()) return null
 
-            var rawColor = -1
+            // A successful Tars read advances past earlier fields. Save the fallback before tag 6.
+            var rawColor = reader.readStruct(5) { it.readInt(0, -1) } ?: -1
             var transitionType = 1
             reader.readStruct(6) { bulletFormat ->
-                rawColor = bulletFormat.readInt(0, -1)
+                val bulletColor = bulletFormat.readInt(0, -1)
+                if (bulletColor > 0) rawColor = bulletColor
                 transitionType = bulletFormat.readInt(3, 1)
-            }
-            if (rawColor <= 0) {
-                reader.readStruct(5) { contentFormat ->
-                    val fallbackColor = contentFormat.readInt(0, -1)
-                    if (fallbackColor > 0) {
-                        rawColor = fallbackColor
-                    }
-                }
             }
 
             val colorRgb = normalizeHuyaFontColor(rawColor)

@@ -884,6 +884,19 @@ class GithubReleaseUpdaterTest {
     }
 
     @Test
+    fun clearedInstallCacheOffersRecoveryWithoutLaunchingAnIntent() {
+        val cache = tempFolder.newFolder("cleared_cache")
+        val updater = GithubReleaseUpdater(TestCacheContext(cache), OkHttpClient())
+        val apk = File(cache, "removed.apk")
+        updater.launchInstaller(apk) { error("Missing APK must not launch the installer") }
+        assertTrue((updater.state.value as UpdateDownloadState.Error).message.contains("重新"))
+        updater.resetState()
+        apk.createNewFile()
+        updater.launchInstaller(apk) { error("Empty APK must not launch the installer") }
+        assertTrue(updater.state.value is UpdateDownloadState.Error)
+    }
+
+    @Test
     fun `downloadUpdate purges stale APK and part files resets state to Idle on cancellation and caps release JSON`() = runBlocking {
         val cacheDir = tempFolder.newFolder("cancel_dl_and_purge_cache")
         val updatesDir = File(cacheDir, "updates").apply { mkdirs() }
@@ -948,6 +961,14 @@ class GithubReleaseUpdaterTest {
         assertTrue("Expected updater to enter Downloading state", streamingStarted.await(1, TimeUnit.SECONDS))
         assertFalse("Stale prior APK must be purged before new download", staleApk.exists())
         assertFalse("Stale prior .part file must be purged before new download", stalePart.exists())
+
+        val active = updater.state.value
+        kotlinx.coroutines.withTimeout(2_000) {
+            assertTrue(updater.downloadUpdate(info).isFailure)
+            assertTrue(updater.checkForUpdate(owner = "test", repo = "stream").isFailure)
+        }
+        assertEquals(active, updater.state.value)
+        assertTrue(File(updatesDir, "PureStream-v1.2.0-arm64-v8a.apk.part").exists())
 
         // Cancel coroutine mid-download -> must reset state to Idle and delete partial .part file
         dlJob.cancel()

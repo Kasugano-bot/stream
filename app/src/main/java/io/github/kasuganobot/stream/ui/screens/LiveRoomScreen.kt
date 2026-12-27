@@ -1694,7 +1694,7 @@ private fun PlayerViewportWithGesturesAndChrome(
                         )
                     }
 
-                    if (!liveState.isListening) {
+                    if (liveState.canEnterPiP) {
                         // PiP Button
                         IconButton(
                             onClick = {

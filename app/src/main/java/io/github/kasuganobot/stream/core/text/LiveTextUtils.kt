@@ -12,7 +12,7 @@ import java.util.Locale
 object LiveTextUtils {
     private val HTML_TAG_REGEX = Regex("""<[^>]+>""")
     private val CDN_EXPIRY_QUERY_REGEX = Regex(
-        """(?:^|[?&])(?:wsTime|txTime|expire|expires|wsSecretTime|t)=([0-9a-fA-F]{8,12})(?:&|$)""",
+        """(?:^|[?&])(?:wsTime|txTime|expire|expires|wsSecretTime|t)=([0-9a-fA-F]{8,13})(?=&|$)""",
         RegexOption.IGNORE_CASE
     )
     private const val MIN_VALID_EXPIRY_LEAD_SEC = 60L
@@ -136,13 +136,12 @@ object LiveTextUtils {
         if (url.isBlank()) return null
         val minValid = nowEpochSec + MIN_VALID_EXPIRY_LEAD_SEC
         val maxValid = nowEpochSec + MAX_VALID_EXPIRY_HORIZON_SEC
-        for (match in CDN_EXPIRY_QUERY_REGEX.findAll(url)) {
+        for (match in CDN_EXPIRY_QUERY_REGEX.findAll(url.substringBefore('#'))) {
             val token = match.groupValues[1]
-            val candidate = if (token.length == 8 && token.any { it in 'a'..'f' || it in 'A'..'F' }) {
-                token.toLongOrNull(16)
-            } else {
-                token.toLongOrNull(10)?.takeIf { it in minValid..maxValid }
-                    ?: if (token.length == 8) token.toLongOrNull(16) else null
+            val candidate = when (token.length) {
+                8 -> token.toLongOrNull(16)
+                13 -> token.toLongOrNull()?.div(1000L)
+                else -> token.toLongOrNull()
             }
             if (candidate != null && candidate in minValid..maxValid) {
                 return candidate

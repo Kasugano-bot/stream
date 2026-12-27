@@ -415,6 +415,53 @@ class KuaishouUnitTest {
     }
 
     @Test
+    fun mobileFeedReadsNestedPayloadWithOuterStatusAndSplitMetadata() {
+        val batch = KuaishouDanmakuClient.parseMobileFeedBatch(
+            """
+            {"result":1,"currentWatchingCount":"2580","cursor":"old","pullCycleSeconds":4,
+             "data":{"cursor":"next","liveStreamFeeds":[
+               {"id":"n1","type":"comment","content":"nested","author":{"userName":"viewer"}}
+             ]}}
+            """.trimIndent()
+        )
+        assertEquals("next", batch.cursor)
+        assertEquals(4, batch.pullCycleSeconds)
+        assertEquals(2580L, batch.watchingCount)
+        assertEquals("nested", batch.comments.single().content)
+        assertEquals("viewer", batch.comments.single().userName)
+
+        val nestedStatus = KuaishouDanmakuClient.parseMobileFeedBatch(
+            """{"data":{"result":1,"cursor":"nested","liveStreamFeeds":[]}}"""
+        )
+        assertEquals("nested", nestedStatus.cursor)
+    }
+
+    @Test
+    fun mobileFeedPrefersExplicitFlatFeedAndHonorsEnvelopeAndPayloadErrors() {
+        val flat = KuaishouDanmakuClient.parseMobileFeedBatch(
+            """
+            {"result":1,"cursor":"flat","liveStreamFeeds":[{"type":"comment","content":"outer"}],
+             "data":{"result":1,"cursor":"nested","liveStreamFeeds":[{"type":"comment","content":"inner"}]}}
+            """.trimIndent()
+        )
+        assertEquals("flat", flat.cursor)
+        assertEquals("outer", flat.comments.single().content)
+
+        val empty = KuaishouDanmakuClient.parseMobileFeedBatch(
+            """{"result":1,"liveStreamFeeds":[],"data":{"result":1,"liveStreamFeeds":[{"type":"comment","content":"old"}]}}"""
+        )
+        assertTrue(empty.comments.isEmpty())
+
+        for (body in listOf(
+            """{"result":10,"data":{"result":1,"liveStreamFeeds":[]}}""",
+            """{"result":1,"data":{"result":10,"liveStreamFeeds":[]}}"""
+        )) {
+            val error = runCatching { KuaishouDanmakuClient.parseMobileFeedBatch(body) }.exceptionOrNull()
+            assertTrue("A rejected feed must not report a successful poll", error is IOException)
+        }
+    }
+
+    @Test
     fun danmakuClient_mobileFeedUnwrapsDoubleEncodedJson_deduplicatesAndResolvesMissingStreamId() = runBlocking {
         val pollCount = AtomicInteger(0)
         val mockClient = OkHttpClient.Builder()
@@ -1734,8 +1781,10 @@ class KuaishouUnitTest {
                 authStore = ws601Store
             )
             val fallbackMsg = CompletableDeferred<String>()
+            val transitions = Collections.synchronizedList(mutableListOf<DanmakuEvent>())
             val collectJob = launch(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
                 danmaku601.events.collect { ev ->
+                    if (ev is DanmakuEvent.Connected || ev is DanmakuEvent.Disconnected) transitions.add(ev)
                     if (ev is DanmakuEvent.Message) {
                         fallbackMsg.complete("${ev.message.userName}:${ev.message.content}")
                     }
@@ -1746,6 +1795,10 @@ class KuaishouUnitTest {
                 assertEquals(
                     "移动端回退:601回退弹幕",
                     withTimeoutOrNull(5_000L) { fallbackMsg.await() }
+                )
+                assertEquals(
+                    listOf(DanmakuEvent.Connected, DanmakuEvent.Disconnected, DanmakuEvent.Connected),
+                    transitions
                 )
                 assertEquals(1, wsInfoHits.get())
                 assertEquals(1, ws601Store.recordedAnomalies.size)

@@ -428,6 +428,10 @@ class PureStreamUiTest {
             stream = stream, isPlaying = true, hasSelectedAudio = true
         )
         assertTrue(state.canEnterPiP)
+        assertTrue(state.copy(isPlaying = false, isBuffering = true).canEnterPiP)
+        assertFalse(state.copy(stream = null).canEnterPiP)
+        assertFalse(state.copy(roomDetailFailed = true).canEnterPiP)
+        assertFalse(state.copy(isPlaying = false).canEnterPiP)
         assertTrue(state.canToggleListening)
         assertEquals(audio, state.dedicatedAudio)
         val separate = stream.copy(platform = Platform.KICK, qualities = listOf(source, low), audioOnlyQuality = audio)

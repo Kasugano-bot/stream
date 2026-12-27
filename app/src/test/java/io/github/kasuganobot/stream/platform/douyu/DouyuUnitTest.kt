@@ -11,6 +11,7 @@ import io.github.kasuganobot.stream.core.platform.RoomUnavailableException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -1834,10 +1835,15 @@ class DouyuUnitTest {
 
             client.connect()
             val msg = withTimeout(3_000L) { recoveredMsg.await() }
+            val transitions = synchronized(events) {
+                events.filter { it is DanmakuEvent.Connected || it is DanmakuEvent.Disconnected }
+            }
             client.disconnect()
-            collectJob.cancel()
+            collectJob.cancelAndJoin()
 
             assertEquals("WS重连成功", msg.message.content)
+            // An error anywhere in the first frame rejects the whole handshake before loginres is applied.
+            assertEquals(listOf(DanmakuEvent.Connected), transitions)
             assertTrue("First WS session must be cancelled immediately on loginres->error", wsCancelCount.get() >= 1)
             assertTrue("Must reconnect after error", wsConnectCount.get() >= 2)
             val allContents = events.filterIsInstance<DanmakuEvent.Message>().map { it.message.content }
@@ -1943,8 +1949,15 @@ class DouyuUnitTest {
             }
             sepClient.connect()
             assertEquals("分帧错误重连成功", withTimeout(3_000L) { sepRecoveredMsg.await() }.message.content)
+            val sepTransitions = synchronized(sepEvents) {
+                sepEvents.filter { it is DanmakuEvent.Connected || it is DanmakuEvent.Disconnected }
+            }
             sepClient.disconnect()
-            sepCollect.cancel()
+            sepCollect.cancelAndJoin()
+            assertEquals(
+                listOf(DanmakuEvent.Connected, DanmakuEvent.Disconnected, DanmakuEvent.Connected),
+                sepTransitions
+            )
             assertTrue(sepCancelCount.get() >= 1)
             assertTrue(sepConnectCount.get() >= 2)
             assertFalse(
@@ -2064,6 +2077,12 @@ class DouyuUnitTest {
                     assertEquals(1, node1Hits.get())
                     assertTrue("Expected immediate failover to Node 1 (took ${elapsedMs}ms)", elapsedMs < 900L)
                     assertEquals("Node1接管成功", msg.message.content)
+                    assertEquals(
+                        listOf(DanmakuEvent.Connected, DanmakuEvent.Disconnected, DanmakuEvent.Connected),
+                        synchronized(events) {
+                            events.filter { it is DanmakuEvent.Connected || it is DanmakuEvent.Disconnected }.take(3)
+                        }
+                    )
                     val allContents = events.filterIsInstance<DanmakuEvent.Message>().map { it.message.content }
                     assertFalse(
                         "Trailing chatmsg after TCP loginres->error must NEVER be delivered, got $allContents",

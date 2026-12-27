@@ -7,6 +7,7 @@ import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
+import io.github.kasuganobot.stream.platform.DanmakuConnectionEvents
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -100,6 +101,7 @@ class DouyuDanmakuClient(
     )
 
     override val events: Flow<DanmakuEvent> = eventsFlow.asSharedFlow()
+    private val connection = DanmakuConnectionEvents(stateLock, eventsFlow)
 
     override fun connect() {
         val targetRoomId = realRoomId.trim()
@@ -122,11 +124,11 @@ class DouyuDanmakuClient(
     }
 
     override fun disconnect() {
-        val wasRunning: Boolean
         val oldJob: Job?
         val oldScope: CoroutineScope?
         synchronized(stateLock) {
-            wasRunning = running.getAndSet(false)
+            running.set(false)
+            connection.stop()
             oldJob = connectionJob
             oldScope = scope
             connectionJob = null
@@ -135,9 +137,6 @@ class DouyuDanmakuClient(
         }
         oldJob?.cancel()
         oldScope?.coroutineContext?.get(Job)?.cancel()
-        if (wasRunning) {
-            eventsFlow.tryEmit(DanmakuEvent.Disconnected)
-        }
     }
 
     private fun closeActiveTransportsLocked() {
@@ -304,6 +303,12 @@ class DouyuDanmakuClient(
         host: String,
         port: Int
     ): SessionOutcome = coroutineScope {
+        synchronized(stateLock) {
+            if (!isActive || !running.get() || activeSocket !== socket) {
+                return@coroutineScope SessionOutcome(established = false)
+            }
+            connection.begin(socket)
+        }
         val writeLock = Any()
         val handshakeState = AtomicReference(HandshakeState.PENDING)
         val handshakeFailure = AtomicReference<Throwable?>(null)
@@ -438,7 +443,7 @@ class DouyuDanmakuClient(
                                                 socket.soTimeout = READ_TIMEOUT_MS
                                             } catch (_: Throwable) {
                                             }
-                                            eventsFlow.tryEmit(DanmakuEvent.Connected)
+                                            connection.connected(socket)
                                             true
                                         } else {
                                             false
@@ -524,6 +529,7 @@ class DouyuDanmakuClient(
                 error = IOException("$host:$port -> ${cause.message ?: cause::class.java.simpleName}", cause)
             )
         } finally {
+            connection.end(socket)
             handshakeWatchdogRef.get()?.cancel()
             synchronized(stateLock) {
                 if (activeSocket === socket) {
@@ -569,6 +575,10 @@ class DouyuDanmakuClient(
             .header("Origin", "https://www.douyu.com")
             .build()
 
+        synchronized(stateLock) {
+            if (!isActive || !running.get()) return@coroutineScope SessionOutcome(established = false)
+            connection.begin(closedDeferred)
+        }
         val ws = httpClient.newWebSocket(
             request,
             object : WebSocketListener() {
@@ -641,7 +651,7 @@ class DouyuDanmakuClient(
                                                 handshakeWatchdogRef.get()?.cancel()
                                                 webSocket.send(joinGroupPacket)
                                                 webSocket.send(heartbeatPacket)
-                                                eventsFlow.tryEmit(DanmakuEvent.Connected)
+                                                connection.connected(closedDeferred)
                                                 true
                                             } else {
                                                 false
@@ -711,7 +721,8 @@ class DouyuDanmakuClient(
         )
 
         synchronized(stateLock) {
-            if (!running.get()) {
+            if (!isActive || !running.get()) {
+                connection.end(closedDeferred)
                 handshakeState.compareAndSet(HandshakeState.PENDING, HandshakeState.FAILED)
                 ws.cancel()
                 return@coroutineScope SessionOutcome(established = false)
@@ -757,6 +768,7 @@ class DouyuDanmakuClient(
                 error = if (running.get()) failure else null
             )
         } finally {
+            connection.end(closedDeferred)
             handshakeWatchdogRef.get()?.cancel()
             heartbeatJob.cancel()
             synchronized(stateLock) {

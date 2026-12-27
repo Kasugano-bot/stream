@@ -8,6 +8,7 @@ import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
 import io.github.kasuganobot.stream.core.text.LiveTextUtils
+import io.github.kasuganobot.stream.platform.DanmakuConnectionEvents
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -63,6 +64,7 @@ class KickDanmakuClient(
 
     private val running = AtomicBoolean(false)
     private val lock = Any()
+    private val connection = DanmakuConnectionEvents(lock, _events)
 
     private var supervisorJob: Job? = null
     private var activeWebSocket: WebSocket? = null
@@ -98,12 +100,12 @@ class KickDanmakuClient(
     }
 
     override fun disconnect() {
-        val wasRunning: Boolean
         val oldJob: Job?
         val oldScope: CoroutineScope?
         val wsToClose: WebSocket?
         synchronized(lock) {
-            wasRunning = running.getAndSet(false)
+            running.set(false)
+            connection.stop()
             oldJob = supervisorJob
             oldScope = scope
             wsToClose = activeWebSocket
@@ -118,9 +120,6 @@ class KickDanmakuClient(
         }
         oldJob?.cancel()
         oldScope?.cancel()
-        if (wasRunning) {
-            _events.tryEmit(DanmakuEvent.Disconnected)
-        }
     }
 
     private suspend fun runReconnectLoop(clientScope: CoroutineScope) {
@@ -202,7 +201,6 @@ class KickDanmakuClient(
     ): SessionExitReason = coroutineScope {
         val sessionExit = CompletableDeferred<SessionExitReason>()
         val subscribeSent = AtomicBoolean(false)
-        val connectedEmitted = AtomicBoolean(false)
         val subscribeFrame = buildSubscribeFrame(chatroomId)
 
         var fallbackSubscribeJob: Job? = null
@@ -289,9 +287,7 @@ class KickDanmakuClient(
                     rawFrame = text,
                     onConnectionEstablished = { sendSubscribeOnce(webSocket) },
                     onSubscriptionSucceeded = {
-                        if (connectedEmitted.compareAndSet(false, true)) {
-                            _events.tryEmit(DanmakuEvent.Connected)
-                        }
+                        connection.connected(this)
                         startActiveSessionLoops(webSocket)
                     },
                     onKeyRotation4001 = {
@@ -362,12 +358,13 @@ class KickDanmakuClient(
         }
 
         val ws: WebSocket? = synchronized(lock) {
-            if (!running.get() || scope == null) {
+            if (!isActive || !running.get() || scope == null) {
                 null
             } else {
                 val prev = activeWebSocket
                 activeWebSocket = null
                 activeListener = listener
+                connection.begin(listener)
                 try {
                     prev?.close(1000, "Replacing Pusher session")
                 } catch (_: Throwable) {
@@ -391,6 +388,7 @@ class KickDanmakuClient(
         try {
             sessionExit.await()
         } finally {
+            connection.end(listener)
             fallbackSubscribeJob?.cancel()
             pingJob?.cancel()
             popularityJob?.cancel()

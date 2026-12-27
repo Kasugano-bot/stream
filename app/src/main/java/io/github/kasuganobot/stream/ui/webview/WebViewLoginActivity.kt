@@ -149,7 +149,7 @@ class WebViewLoginActivity : ComponentActivity() {
             setPadding(dp(12), dp(6), dp(12), dp(6))
             setOnClickListener {
                 val merged = readCookiesFromManager(flushToDisk = true)
-                if (merged.isBlank()) {
+                if (!PlatformWebLoginHelper.hasAuthenticatedToken(platform, merged)) {
                     Toast.makeText(
                         this@WebViewLoginActivity,
                         "暂未检测到有效登录 Cookie，请先完成页面登录",

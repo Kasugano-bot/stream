@@ -81,6 +81,47 @@ class RecorderIssue1RegressionTest {
     @get:Rule
     val tempFolder = TemporaryFolder()
 
+    @Test
+    fun simultaneousFallbackRecordingsKeepBothFilesAndExtensions() {
+        val dir = tempFolder.newFolder("movies")
+        val name = "PureStream_same_second.flv"
+        val first = LiveStreamRecorder.reserveRecordingFile(dir, name)
+        first.writeText("first")
+        val next = LiveStreamRecorder.reserveRecordingFile(dir, name)
+        next.writeText("next")
+        assertEquals(name, first.name)
+        assertEquals("first", first.readText())
+        assertEquals("flv", next.extension)
+        assertEquals(dir, next.parentFile)
+        assertEquals("next", next.readText())
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun stopBeforeStandaloneWorkerDispatchReleasesSessionWithoutOpeningOutput() = runTest {
+        var opened = false
+        val recorder = LiveStreamRecorder(
+            callFactory = fakeCallFactory { opened = true; error("Unexpected connection") },
+            sinkFactory = RecordingOutputSinkFactory { _, _ -> opened = true; error("Unexpected output") },
+            recorderDispatcher = StandardTestDispatcher(testScheduler)
+        )
+        val (room, stream) = sampleHlsRoomAndStream("https://cdn.example.com/live/index.m3u8")
+        try {
+            repeat(2) {
+                recorder.startRecording(room, stream)
+                assertTrue(recorder.isRecording)
+                val id = checkNotNull(recorder.prepareStop())
+                runCurrent()
+                assertFalse(opened)
+                assertFalse(recorder.isRecording)
+                assertEquals(RecordingState.Idle, recorder.state.value)
+                assertNull(recorder.stopRecording(id))
+            }
+        } finally {
+            recorder.release()
+        }
+    }
+
     // =========================================================================
     // P1-1: Write / publish failures & init-only recordings must NEVER report Saved
     // =========================================================================

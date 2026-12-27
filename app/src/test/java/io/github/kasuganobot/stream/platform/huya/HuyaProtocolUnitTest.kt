@@ -359,6 +359,30 @@ class HuyaProtocolUnitTest {
     }
 
     @Test
+    fun danmakuCodec_preservesContentColorWhenBulletFormatOnlySetsPosition() {
+        fun decode(bulletColor: Int?): DanmakuEvent.Message {
+            val notice = HuyaTarsCodec.buildBytes { writer ->
+                writer.writeString(3, "顶部弹幕")
+                writer.writeStruct(5) { it.writeInt(0, 0xFF0000) }
+                writer.writeStruct(6) { bullet ->
+                    if (bulletColor != null) bullet.writeInt(0, bulletColor)
+                    bullet.writeInt(3, 2)
+                }
+            }
+            return HuyaDanmakuClient.decodePushPayload(
+                HuyaDanmakuClient.URI_MESSAGE_NOTICE, notice
+            ) as DanmakuEvent.Message
+        }
+
+        for (missing in listOf(null, 0, -1)) {
+            val message = decode(missing).message
+            assertEquals(0xFF0000, message.colorRgb)
+            assertEquals(DanmakuType.TOP, message.type)
+        }
+        assertEquals(0x00CCFF, decode(0x00CCFF).message.colorRgb)
+    }
+
+    @Test
     fun danmakuCodec_encodesSubscriptionsAndDecodesChatAndPopularityFrames() {
         val channelId = 1_346_609_715L
         val userReg = HuyaDanmakuClient.encodeUserInfoRegisterCommand(
@@ -822,6 +846,9 @@ class HuyaProtocolUnitTest {
                         .build()
                     listener.onOpen(fakeWs, fakeResponse)
                     listener.onMessage(fakeWs, chatFrame)
+                    if (attempt == 3) {
+                        listener.onFailure(fakeWs, java.io.IOException("Connection lost"), null)
+                    }
                 }
                 return fakeWs
             }
@@ -852,6 +879,7 @@ class HuyaProtocolUnitTest {
         val events = Collections.synchronizedList(ArrayList<DanmakuEvent>())
         val firstSessionMessageReady = CompletableDeferred<Unit>()
         val secondSessionConnected = CompletableDeferred<Unit>()
+        val recoveredAfterFailure = CompletableDeferred<Unit>()
         val phase = AtomicInteger(1)
 
         val collectJob = launch(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
@@ -860,7 +888,7 @@ class HuyaProtocolUnitTest {
                 if (phase.get() == 1 && ev is DanmakuEvent.Message) {
                     firstSessionMessageReady.complete(Unit)
                 } else if (phase.get() == 2 && ev is DanmakuEvent.Connected) {
-                    secondSessionConnected.complete(Unit)
+                    if (!secondSessionConnected.complete(Unit)) recoveredAfterFailure.complete(Unit)
                 }
             }
         }
@@ -889,8 +917,16 @@ class HuyaProtocolUnitTest {
         assertTrue("Scope must be recreated on second connect()", client.isScopeActiveForTest)
         withTimeout(3_000L) {
             secondSessionConnected.await()
+            recoveredAfterFailure.await()
         }
-        assertEquals(3, wsAttempts.get())
+        assertEquals(4, wsAttempts.get())
+        assertEquals(
+            listOf(
+                DanmakuEvent.Connected, DanmakuEvent.Disconnected,
+                DanmakuEvent.Connected, DanmakuEvent.Disconnected, DanmakuEvent.Connected
+            ),
+            synchronized(events) { events.filter { it is DanmakuEvent.Connected || it is DanmakuEvent.Disconnected } }
+        )
 
         client.disconnect()
         assertFalse("Scope must be cancelled after second disconnect()", client.isScopeActiveForTest)

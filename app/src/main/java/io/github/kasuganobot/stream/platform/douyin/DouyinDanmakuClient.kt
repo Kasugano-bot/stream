@@ -8,6 +8,7 @@ import io.github.kasuganobot.stream.core.network.readBytesLimited
 import io.github.kasuganobot.stream.core.network.useCancellable
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
 import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
+import io.github.kasuganobot.stream.platform.DanmakuConnectionEvents
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -86,6 +87,7 @@ class DouyinDanmakuClient internal constructor(
 
     private val running = AtomicBoolean(false)
     private val lock = Any()
+    private val connection = DanmakuConnectionEvents(lock, _events)
 
     private var activeWebSocket: WebSocket? = null
     private var activeListener: WebSocketListener? = null
@@ -123,11 +125,11 @@ class DouyinDanmakuClient internal constructor(
     }
 
     override fun disconnect() {
-        val wasRunning: Boolean
         val socketToClose: WebSocket?
         val oldScope: CoroutineScope?
         synchronized(lock) {
-            wasRunning = running.getAndSet(false)
+            running.set(false)
+            connection.stop()
             connectJob?.cancel()
             connectJob = null
             heartbeatJob?.cancel()
@@ -145,9 +147,6 @@ class DouyinDanmakuClient internal constructor(
         } catch (_: Throwable) {
         }
         oldScope?.cancel()
-        if (wasRunning) {
-            _events.tryEmit(DanmakuEvent.Disconnected)
-        }
     }
 
     private fun launchConnectionAttemptLocked(clientScope: CoroutineScope, delayMs: Long) {
@@ -393,7 +392,7 @@ class DouyinDanmakuClient internal constructor(
                 opened.set(true)
                 // Send immediate heartbeat PushFrame("hb") upon opening
                 webSocket.send(HEARTBEAT_BYTE_STRING)
-                _events.tryEmit(DanmakuEvent.Connected)
+                connection.connected(this)
                 if (room.viewerCount > 0L) {
                     _events.tryEmit(DanmakuEvent.Popularity(room.viewerCount))
                 }
@@ -450,6 +449,7 @@ class DouyinDanmakuClient internal constructor(
                 val shouldReconnect = synchronized(lock) {
                     val isCurrent = (webSocket === activeWebSocket) || (activeWebSocket == null && activeListener === this)
                     if (!isCurrent) return
+                    connection.end(this)
                     activeWebSocket = null
                     activeListener = null
                     heartbeatJob?.cancel()
@@ -457,7 +457,6 @@ class DouyinDanmakuClient internal constructor(
                     running.get()
                 }
                 if (shouldReconnect) {
-                    _events.tryEmit(DanmakuEvent.Disconnected)
                     scheduleReconnect(advanceHost = true, fastHostFailover = false)
                 }
             }
@@ -466,6 +465,7 @@ class DouyinDanmakuClient internal constructor(
                 val shouldReconnect = synchronized(lock) {
                     val isCurrent = (webSocket === activeWebSocket) || (activeWebSocket == null && activeListener === this)
                     if (!isCurrent) return
+                    connection.end(this)
                     activeWebSocket = null
                     activeListener = null
                     heartbeatJob?.cancel()
@@ -489,6 +489,7 @@ class DouyinDanmakuClient internal constructor(
             val oldWs = activeWebSocket
             activeWebSocket = null
             activeListener = listener
+            connection.begin(listener)
             oldWs?.cancel()
             val ws = httpClient.newWebSocket(reqBuilder.build(), listener)
             if (running.get() && activeListener === listener) {

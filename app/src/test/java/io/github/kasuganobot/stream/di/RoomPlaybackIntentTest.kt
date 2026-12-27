@@ -1,0 +1,93 @@
+package io.github.kasuganobot.stream.di
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class RoomPlaybackIntentTest {
+    private val intent = RoomPlaybackIntent().apply { request() }
+    private val actions = mutableListOf<String>()
+
+    private fun resolve(visible: Boolean, backgroundPlay: Boolean = false, selection: String = "initial") =
+        intent.canStart(visible, backgroundPlay) { actions.add("lookup $selection") }
+
+    private fun foreground() = intent.onForeground { actions.add("resume") }
+
+    @Test
+    fun coldLookupFinishingAfterHomeIsRetriedOnceWithoutStartingAPlayerInBackground() {
+        assertTrue(resolve(visible = true))
+        intent.pauseForBackground(wantsPlayback = false)
+        assertFalse(resolve(visible = false))
+        assertTrue(actions.isEmpty())
+        foreground()
+        foreground()
+        assertEquals(listOf("lookup initial"), actions)
+    }
+
+    @Test
+    fun stopSuppressesLateMetadataAndLoginUntilExplicitReplay() {
+        intent.stop()
+        assertFalse(intent.requested)
+        assertFalse(resolve(visible = true))
+        assertFalse(resolve(visible = false, backgroundPlay = true))
+        foreground()
+        assertTrue(actions.isEmpty())
+        intent.request()
+        assertTrue(resolve(visible = true))
+    }
+
+    @Test
+    fun timerExpiryCancelsBothAutomaticResumeAndDeferredQualityChange() {
+        intent.pauseForBackground(wantsPlayback = true)
+        assertFalse(resolve(visible = false, selection = "new quality"))
+        intent.stop()
+        assertFalse(resolve(visible = false))
+        foreground()
+        assertTrue(actions.isEmpty())
+    }
+
+    @Test
+    fun repeatedBackgroundKeepsOldSourceAsFallbackAndRestoresOnlyLatestSelection() {
+        intent.pauseForBackground(wantsPlayback = true)
+        intent.pauseForBackground(wantsPlayback = false)
+        assertFalse(resolve(visible = false, selection = "old line"))
+        assertFalse(resolve(visible = false, selection = "new line"))
+        foreground()
+        foreground()
+        assertEquals(listOf("resume", "lookup new line"), actions)
+    }
+
+    @Test
+    fun visiblePipAndEnabledBackgroundPlaybackDoNotScheduleDuplicateLookups() {
+        assertTrue(resolve(visible = true))
+        assertTrue(resolve(visible = false, backgroundPlay = true))
+        foreground()
+        assertTrue(actions.isEmpty())
+    }
+
+    @Test
+    fun correctedTargetDropsTheOldResumeAndRespectsManualStop() {
+        intent.pauseForBackground(true)
+        assertFalse(resolve(visible = false, selection = "old"))
+        intent.discardSource()
+        assertFalse(resolve(visible = false, selection = "corrected"))
+        foreground()
+        assertEquals(listOf("lookup corrected"), actions)
+        intent.stop()
+        intent.discardSource()
+        assertFalse(resolve(visible = true))
+        intent.request()
+        assertTrue(resolve(visible = true))
+    }
+
+    @Test
+    fun switchingRoomsDiscardsPausedSourceAndDeferredSelection() {
+        intent.pauseForBackground(wantsPlayback = true)
+        assertFalse(resolve(visible = false, selection = "old room"))
+        intent.request()
+        foreground()
+        assertTrue(actions.isEmpty())
+        assertTrue(resolve(visible = true, selection = "new room"))
+    }
+}

@@ -230,6 +230,15 @@ class StreamPlayerController internal constructor(
 
     private val _sleepTimerRemainingSec = MutableStateFlow<Long?>(null)
     val sleepTimerRemainingSec: StateFlow<Long?> = _sleepTimerRemainingSec.asStateFlow()
+    /** Runs on the controller's main dispatcher after a natural expiry, even if already paused. */
+    internal var onSleepTimerExpired: (() -> Unit)? = null
+    internal var onMediaPlaybackRequest: ((Boolean) -> Unit)? = null
+
+    internal fun setPlaybackFromMediaControl(playing: Boolean) {
+        if (released || _currentStream.value == null) return
+        onMediaPlaybackRequest?.invoke(playing)
+        if (playing) play() else pause()
+    }
 
     private val _autoRefreshOnStall = MutableStateFlow(true)
     val autoRefreshOnStall: StateFlow<Boolean> = _autoRefreshOnStall.asStateFlow()
@@ -1534,6 +1543,11 @@ class StreamPlayerController internal constructor(
 
     fun stop() {
         endMonitoring("stop")
+        discardStream()
+    }
+
+    /** Clear the fast-start source and its renewer while keeping the room's monitor. */
+    internal fun discardStream() {
         _videoTrackDisabled.value = false
         playbackGeneration.incrementAndGet()
         cancelActiveFlvRequests()
@@ -1655,7 +1669,13 @@ class StreamPlayerController internal constructor(
     /** Stop or restore decoding while keeping the live source, audio focus and recording tap intact. */
     internal fun setVideoTrackDisabled(disabled: Boolean) {
         if (released || disabled == _videoTrackDisabled.value) return
-        val exo = _exoPlayer.value ?: return
+        val exo = _exoPlayer.value
+        if (exo == null) {
+            // Stop keeps the room, but releases the player. Allow returning to video
+            // for the next Play without starting a new connection or decoder here.
+            if (!disabled) _videoTrackDisabled.value = false
+            return
+        }
         if (disabled && (_currentStream.value == null || _currentStream.value?.currentQuality?.isAudioOnly == true)) return
         _videoTrackDisabled.value = disabled
         stallWatchdogJob?.cancel()
@@ -1706,8 +1726,10 @@ class StreamPlayerController internal constructor(
                 val remainingMs = endAtMs - clockMs()
                 val remainingSec = ((remainingMs + 999L) / 1_000L).coerceAtLeast(0L)
                 if (remainingSec <= 0L) {
+                    sleepTimerJob = null
                     _sleepTimerRemainingSec.value = null
                     pause()
+                    onSleepTimerExpired?.invoke()
                     break
                 } else {
                     _sleepTimerRemainingSec.value = remainingSec
@@ -1817,6 +1839,8 @@ class StreamPlayerController internal constructor(
         lastBufferingStateAtMs = -1L
         sleepTimerJob?.cancel()
         sleepTimerJob = null
+        onSleepTimerExpired = null
+        onMediaPlaybackRequest = null
         cancelStallWatchdogJobs()
         cancelStablePlaybackResetTimer()
         _stallRecoveryNotice.value = null

@@ -1493,7 +1493,7 @@ class TwitchUnitTest {
                 maxBackoffMs = 300L
             )
 
-            val connectedCount = AtomicInteger(0)
+            val transitions = CopyOnWriteArrayList<DanmakuEvent>()
             val popularityDeferred = CompletableDeferred<Long>()
             val chatDeferred = CompletableDeferred<DanmakuEvent.Message>()
             val disconnectedDeferred = CompletableDeferred<Boolean>()
@@ -1501,10 +1501,13 @@ class TwitchUnitTest {
             val collectJob = launch(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
                 client.events.collect { ev ->
                     when (ev) {
-                        is DanmakuEvent.Connected -> connectedCount.incrementAndGet()
+                        is DanmakuEvent.Connected -> transitions.add(ev)
                         is DanmakuEvent.Popularity -> popularityDeferred.complete(ev.count)
                         is DanmakuEvent.Message -> chatDeferred.complete(ev)
-                        is DanmakuEvent.Disconnected -> disconnectedDeferred.complete(true)
+                        is DanmakuEvent.Disconnected -> {
+                            transitions.add(ev)
+                            if (transitions.size == 4) disconnectedDeferred.complete(true)
+                        }
                         else -> Unit
                     }
                 }
@@ -1523,7 +1526,10 @@ class TwitchUnitTest {
                 assertEquals("PING :purestream", withTimeoutOrNull(3_000L) { activePingSignal.await() })
                 assertEquals(67890L, withTimeoutOrNull(3_000L) { popularityDeferred.await() })
                 assertTrue("Expected reconnect to establish 2nd connection", connectionAttempts.get() >= 2)
-                assertTrue("Expected Connected event emitted", connectedCount.get() >= 1)
+                assertEquals(
+                    listOf(DanmakuEvent.Connected, DanmakuEvent.Disconnected, DanmakuEvent.Connected),
+                    transitions
+                )
 
                 // Verify exact 4-step anonymous handshake order
                 assertEquals("CAP REQ :twitch.tv/tags twitch.tv/commands", handshakeFrames[0])

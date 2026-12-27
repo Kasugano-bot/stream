@@ -33,7 +33,9 @@ import io.github.kasuganobot.stream.player.HlsContainerKind
 import io.github.kasuganobot.stream.player.HlsStreamTapHub
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -114,7 +116,8 @@ class LiveStreamRecorder private constructor(
     private val context: Context?,
     private val callFactory: Call.Factory,
     private val customSinkFactory: RecordingOutputSinkFactory?,
-    private val tapProvider: LiveStreamTapProvider?
+    private val tapProvider: LiveStreamTapProvider?,
+    recorderDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) {
     constructor(
         context: Context,
@@ -130,15 +133,17 @@ class LiveStreamRecorder private constructor(
     internal constructor(
         callFactory: Call.Factory,
         sinkFactory: RecordingOutputSinkFactory,
-        tapProvider: LiveStreamTapProvider? = null
+        tapProvider: LiveStreamTapProvider? = null,
+        recorderDispatcher: CoroutineDispatcher = Dispatchers.IO
     ) : this(
         context = null,
         callFactory = callFactory,
         customSinkFactory = sinkFactory,
-        tapProvider = tapProvider
+        tapProvider = tapProvider,
+        recorderDispatcher = recorderDispatcher
     )
 
-    private val recorderScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val recorderScope = CoroutineScope(SupervisorJob() + recorderDispatcher)
 
     private val _state = MutableStateFlow<RecordingState>(RecordingState.Idle)
     val state: StateFlow<RecordingState> = _state.asStateFlow()
@@ -179,6 +184,7 @@ class LiveStreamRecorder private constructor(
     internal var minProactiveHlsRenewIntervalMs: Long = RECORDER_MIN_SEGMENT_BEFORE_PREFETCH_MS
     internal var proactiveHlsRenewLeadMs: Long = 12_000L
 
+    @kotlin.OptIn(kotlinx.coroutines.DelicateCoroutinesApi::class)
     fun startRecording(
         room: LiveRoom,
         stream: PlayableStream,
@@ -305,9 +311,11 @@ class LiveStreamRecorder private constructor(
             }
         }
 
-        // Main network/tap -> disk recording worker
-        session.workerJob = recorderScope.launch {
+        // Even a Stop before dispatch must enter finally to clear activeSession and
+        // release waiters. A shared tap may already have queued media to drain.
+        session.workerJob = recorderScope.launch(start = CoroutineStart.ATOMIC) {
             try {
+                if (!isActive || (!session.usesSharedTap && session.stopRequested.get())) return@launch
                 if (isHls) {
                     recordHlsUnifiedLoop(session)
                 } else if (tapProvider != null) {
@@ -5051,11 +5059,16 @@ class LiveStreamRecorder private constructor(
         val baseMoviesDir = ctx.getExternalFilesDir(Environment.DIRECTORY_MOVIES)
             ?: File(ctx.filesDir, "Movies")
         val targetDir = File(baseMoviesDir, RECORDING_SUBDIR).apply { mkdirs() }
-        val targetFile = File(targetDir, fileName)
-        val fos = FileOutputStream(targetFile)
+        val targetFile = reserveRecordingFile(targetDir, fileName)
+        val fos = try {
+            FileOutputStream(targetFile)
+        } catch (e: Exception) {
+            quietly { targetFile.delete() }
+            throw e
+        }
 
         return object : RecordingOutputSink {
-            override val fileName: String = fileName
+            override val fileName: String = targetFile.name
             override val uriString: String = Uri.fromFile(targetFile).toString()
             override val filePath: String = targetFile.absolutePath
             override val outputStream: OutputStream = fos
@@ -5573,6 +5586,14 @@ class LiveStreamRecorder private constructor(
             merged.putAll(stream.headers)
             merged.putAll(extra)
             return merged
+        }
+
+        // The human-readable timestamp has one-second precision. Reserve the name
+        // atomically, including when an earlier session is still finalizing.
+        internal fun reserveRecordingFile(directory: File, fileName: String): File {
+            val target = File(directory, fileName)
+            if (target.createNewFile()) return target
+            return File.createTempFile(target.nameWithoutExtension + "_", "." + target.extension, directory)
         }
 
         internal fun buildFileStem(room: LiveRoom, timestampMs: Long): String {

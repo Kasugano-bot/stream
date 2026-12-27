@@ -411,6 +411,7 @@ class MainActivity : ComponentActivity() {
 
     private fun enterLivePictureInPicture() {
         val state = bridge.liveRoomState.value
+        if (!state.canEnterPiP) return
         val action = state.pipPlaybackAction(bridge.playerController.wantsActivePlayback.value) ?: return
         val snapshot = PiPParamsSnapshot(
             shouldAutoEnter = bridge.preferences.value.autoPiP && state.canEnterPiP,

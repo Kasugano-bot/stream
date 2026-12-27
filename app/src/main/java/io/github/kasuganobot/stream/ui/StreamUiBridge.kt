@@ -160,7 +160,8 @@ data class LiveRoomUiState(
     fun hasPlaybackRequest(wantsPlayback: Boolean): Boolean =
         isPlaying || isBuffering || isResolvingStream || wantsPlayback
 
-    val canEnterPiP: Boolean get() = room != null && !isListening && (isPlaying || isBuffering)
+    val canEnterPiP: Boolean
+        get() = canResumeRoom && stream != null && !isListening && (isPlaying || isBuffering)
 
     // Never swap away the video source underneath an active recording.
     val dedicatedAudio: StreamQuality?
@@ -377,7 +378,7 @@ interface StreamUiBridge {
     suspend fun createQrLoginSession(platform: Platform): Result<QrLoginSession>
     suspend fun pollQrLoginSession(platform: Platform, session: QrLoginSession): Result<QrPollStatus>
 
-    suspend fun exportBackupJson(): Result<String>
+    suspend fun exportBackup(uri: Uri): Result<Unit>
     suspend fun previewBackup(uri: Uri): Result<BackupPreview>
     suspend fun restoreBackup(preview: BackupPreview, merge: Boolean): Result<Int>
 

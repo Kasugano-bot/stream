@@ -2115,7 +2115,10 @@ class KuaishouExtractor internal constructor(
          * - `txTime` / `wsTime` / `hwTime` / `ty_Time`: 8-digit hex or 10-digit decimal
          * - `auth_key`: `<10-digit-epoch>-...` prefix
          */
-        internal fun parseStreamExpiryEpochSec(url: String): Long? {
+        internal fun parseStreamExpiryEpochSec(
+            url: String,
+            validWindow: LongRange = MIN_VALID_EXPIRY_SEC..MAX_VALID_EXPIRY_SEC
+        ): Long? {
             val httpUrl = normalizeMediaStreamUrl(url).toHttpUrlOrNull() ?: return null
             val queryNames = httpUrl.queryParameterNames
 
@@ -2129,7 +2132,7 @@ class KuaishouExtractor internal constructor(
                     HEX_8_REGEX.matches(rawVal) -> rawVal.toLongOrNull(16)
                     else -> null
                 }
-                if (parsed != null && parsed in MIN_VALID_EXPIRY_SEC..MAX_VALID_EXPIRY_SEC) {
+                if (parsed != null && parsed in validWindow) {
                     return parsed
                 }
             }
@@ -2139,7 +2142,7 @@ class KuaishouExtractor internal constructor(
                 val authKeyVal = httpUrl.queryParameter(authKeyName)?.trim().orEmpty()
                 val match = AUTH_KEY_EPOCH_REGEX.find(authKeyVal)
                 val parsed = match?.groupValues?.getOrNull(1)?.toLongOrNull(10)
-                if (parsed != null && parsed in MIN_VALID_EXPIRY_SEC..MAX_VALID_EXPIRY_SEC) {
+                if (parsed != null && parsed in validWindow) {
                     return parsed
                 }
             }
@@ -2155,8 +2158,10 @@ class KuaishouExtractor internal constructor(
             url: String,
             nowEpochSec: Long = System.currentTimeMillis() / 1000L
         ): Long? {
-            val parsed = parseStreamExpiryEpochSec(url) ?: return null
-            return parsed.takeIf { it in (nowEpochSec + 60L)..(nowEpochSec + 30L * 86_400L) }
+            // wsTime can be an issue time. Keep looking for later expiry fields.
+            val earliest = maxOf(MIN_VALID_EXPIRY_SEC, nowEpochSec + 60L)
+            val latest = minOf(MAX_VALID_EXPIRY_SEC, nowEpochSec + 30L * 86_400L)
+            return parseStreamExpiryEpochSec(url, earliest..latest)
         }
 
         internal fun buildMediaRequestHeaders(
