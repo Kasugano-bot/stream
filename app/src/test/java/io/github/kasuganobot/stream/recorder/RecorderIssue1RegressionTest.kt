@@ -9156,13 +9156,14 @@ class RecorderIssue1RegressionTest {
         assertNull(retriedSaved.warning)
 
         // Subcase 3: EOF-discovered init-a -> init-b conflict marks partial when unretried and clears on real init-a retry!
-        fun runInitScenario(retryInitA: Boolean): Pair<RecordedVideoItem, String> {
+        fun runInitScenario(retryInitA: Boolean, includeMiddle: Boolean = true): Pair<RecordedVideoItem, String> {
             var currentPlaylist = playlistV1
             val redirectInitA = AtomicBoolean(true)
             val resources = mapOf(
                 initAUrl to "INIT_A|".toByteArray(),
                 initBUrl to "INIT_B|".toByteArray(),
                 seg40Url to "SEG_40|".toByteArray(),
+                seg41Url to "SEG_41|".toByteArray(),
                 seg42Url to "SEG_42|".toByteArray()
             )
             val factory = DataSource.Factory {
@@ -9241,11 +9242,16 @@ class RecorderIssue1RegressionTest {
                 redirectInitA.set(false)
                 simulatePlayerReadToEof(tee.createDataSource(), initAUrl)
                 simulatePlayerReadToEof(tee.createDataSource(), seg40Url)
+                if (includeMiddle) simulatePlayerReadToEof(tee.createDataSource(), seg41Url)
             }
             simulatePlayerReadToEof(tee.createDataSource(), initBUrl)
             simulatePlayerReadToEof(tee.createDataSource(), seg42Url)
 
-            val expected = if (retryInitA) "INIT_A|SEG_40|INIT_B|SEG_42|" else "INIT_B|SEG_42|"
+            val expected = when {
+                !retryInitA -> "INIT_B|SEG_42|"
+                includeMiddle -> "INIT_A|SEG_40|SEG_41|INIT_B|SEG_42|"
+                else -> "INIT_A|SEG_40|INIT_B|SEG_42|"
+            }
             awaitCondition(timeoutMs = 2_500L) { rec.activeBytesWritten >= expected.length.toLong() }
             val saved = rec.stopRecording(rec.prepareStop())
             assertNotNull(saved)
@@ -9258,9 +9264,15 @@ class RecorderIssue1RegressionTest {
         assertFalse(unretriedInitSaved.warning.isNullOrBlank())
 
         val (retriedInitSaved, retriedInitBytes) = runInitScenario(retryInitA = true)
-        assertEquals("INIT_A|SEG_40|INIT_B|SEG_42|", retriedInitBytes)
+        assertEquals("INIT_A|SEG_40|SEG_41|INIT_B|SEG_42|", retriedInitBytes)
         assertFalse("Clean retry of real init-a MUST clear init gap and finish with isPartial == false", retriedInitSaved.isPartial)
         assertNull(retriedInitSaved.warning)
+
+        // Retrying init A does not fill the separate hole at media sequence 41.
+        val (missingMiddle, missingBytes) = runInitScenario(retryInitA = true, includeMiddle = false)
+        assertEquals("INIT_A|SEG_40|INIT_B|SEG_42|", missingBytes)
+        assertTrue(missingMiddle.isPartial)
+        assertFalse(missingMiddle.warning.isNullOrBlank())
     }
 
     @Test
@@ -9985,57 +9997,59 @@ class RecorderIssue1RegressionTest {
         )
         assertNotNull(saved2.warning)
 
-        // Subcase 3 (Duplicate Control): INIT1/FULL10 written, then stop drain delivers
-        // FULL12 (INIT1) + duplicate FULL10 + duplicate FULL12 -> Saved(isPartial = false, warning = null)!
-        val listenerRef3 = AtomicReference<HlsStreamTapListener?>(null)
-        val provider3 = object : LiveStreamTapProvider {
-            override fun isActivelyStreamingForTap(room: LiveRoom, stream: PlayableStream): Boolean = true
-            override fun attachFlvTap(room: LiveRoom, stream: PlayableStream, listener: FlvStreamTapListener): FlvTapAttachment? = null
-            override fun attachHlsTap(room: LiveRoom, stream: PlayableStream, listener: HlsStreamTapListener): HlsTapAttachment {
-                listenerRef3.set(listener)
-                val boot = HlsTapBootstrap(
-                    sourceGeneration = 1L,
-                    playlistKnown = true,
-                    usesFmp4InitMap = true,
-                    hasIncompatibleExternalAudio = false,
-                    initMapCacheKey = init1Key,
-                    initMapUrl = "$baseUrl/init1.mp4",
-                    initMapByteRange = null,
-                    initMapBytes = "INIT1|".toByteArray(),
-                    sourceScopeKey = scopeKey,
-                    sourceScopeRevision = 1L
-                )
-                return HlsTapAttachment(
-                    SimpleSubscription {
-                        listener.onMediaSegment(makeFull(12L, init1Key, "$baseUrl/init1.mp4", "FULL12|"))
-                        listener.onMediaSegment(makeFull(10L, init1Key, "$baseUrl/init1.mp4", "FULL10|"))
-                        listener.onMediaSegment(makeFull(12L, init1Key, "$baseUrl/init1.mp4", "FULL12|"))
-                    },
-                    boot
-                )
+        // Duplicates are harmless, but a separate missing sequence 11 must still be reported.
+        for (includeMiddle in listOf(true, false)) {
+            val listenerRef3 = AtomicReference<HlsStreamTapListener?>(null)
+            val provider3 = object : LiveStreamTapProvider {
+                override fun isActivelyStreamingForTap(room: LiveRoom, stream: PlayableStream): Boolean = true
+                override fun attachFlvTap(room: LiveRoom, stream: PlayableStream, listener: FlvStreamTapListener): FlvTapAttachment? = null
+                override fun attachHlsTap(room: LiveRoom, stream: PlayableStream, listener: HlsStreamTapListener): HlsTapAttachment {
+                    listenerRef3.set(listener)
+                    val boot = HlsTapBootstrap(
+                        sourceGeneration = 1L,
+                        playlistKnown = true,
+                        usesFmp4InitMap = true,
+                        hasIncompatibleExternalAudio = false,
+                        initMapCacheKey = init1Key,
+                        initMapUrl = "$baseUrl/init1.mp4",
+                        initMapByteRange = null,
+                        initMapBytes = "INIT1|".toByteArray(),
+                        sourceScopeKey = scopeKey,
+                        sourceScopeRevision = 1L
+                    )
+                    return HlsTapAttachment(
+                        SimpleSubscription {
+                            if (includeMiddle) {
+                                listener.onMediaSegment(makeFull(11L, init1Key, "$baseUrl/init1.mp4", "FULL11|"))
+                            }
+                            listener.onMediaSegment(makeFull(12L, init1Key, "$baseUrl/init1.mp4", "FULL12|"))
+                            listener.onMediaSegment(makeFull(10L, init1Key, "$baseUrl/init1.mp4", "FULL10|"))
+                            listener.onMediaSegment(makeFull(12L, init1Key, "$baseUrl/init1.mp4", "FULL12|"))
+                        },
+                        boot
+                    )
+                }
             }
-        }
-        var file3: File? = null
-        val rec3 = LiveStreamRecorder(
-            callFactory = fakeCallFactory { req -> errorResponse(req, 404) },
-            sinkFactory = createTempSinkFactory { file3 = it },
-            tapProvider = provider3
-        )
-        val (room3, stream3) = sampleHlsRoomAndStream("$baseUrl/live.m3u8")
-        rec3.startRecording(room3, stream3)
-        awaitCondition(timeoutMs = 2_000L) { listenerRef3.get() != null }
-        listenerRef3.get()!!.onMediaSegment(makeFull(10L, init1Key, "$baseUrl/init1.mp4", "FULL10|"))
-        awaitCondition(timeoutMs = 2_500L) { rec3.activeBytesWritten >= "INIT1|FULL10|".length.toLong() }
+            var file3: File? = null
+            val rec3 = LiveStreamRecorder(
+                callFactory = fakeCallFactory { req -> errorResponse(req, 404) },
+                sinkFactory = createTempSinkFactory { file3 = it },
+                tapProvider = provider3
+            )
+            val (room3, stream3) = sampleHlsRoomAndStream("$baseUrl/live.m3u8")
+            rec3.startRecording(room3, stream3)
+            awaitCondition(timeoutMs = 2_000L) { listenerRef3.get() != null }
+            listenerRef3.get()!!.onMediaSegment(makeFull(10L, init1Key, "$baseUrl/init1.mp4", "FULL10|"))
+            awaitCondition(timeoutMs = 2_500L) { rec3.activeBytesWritten >= "INIT1|FULL10|".length.toLong() }
 
-        rec3.prepareStop()
-        val saved3 = rec3.stopRecording()
-        assertNotNull(saved3)
-        assertEquals("INIT1|FULL10|FULL12|", file3!!.readText())
-        assertFalse(
-            "Duplicate FULL10 / FULL12 MUST be silently skipped with isPartial == false",
-            saved3!!.isPartial
-        )
-        assertNull(saved3.warning)
+            rec3.prepareStop()
+            val saved3 = rec3.stopRecording()
+            assertNotNull(saved3)
+            val expected = if (includeMiddle) "INIT1|FULL10|FULL11|FULL12|" else "INIT1|FULL10|FULL12|"
+            assertEquals(expected, file3!!.readText())
+            assertEquals("Duplicate FULL10 / FULL12 must not affect gap status", !includeMiddle, saved3!!.isPartial)
+            assertEquals(!includeMiddle, !saved3.warning.isNullOrBlank())
+        }
     }
 
     @Test
