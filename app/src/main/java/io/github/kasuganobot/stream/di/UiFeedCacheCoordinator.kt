@@ -18,7 +18,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.yield
 
 private class FeedHidden : CancellationException("Feed is no longer visible")
@@ -179,6 +179,24 @@ internal class UiFeedCacheCoordinator(
         }
     }
 
+    // An append belongs to its screen. Cancel it with the caller on navigation,
+    // or restart it through loadVisibleFeed if the same screen becomes visible again.
+    private suspend fun appendPage(
+        annotator: (List<LiveRoom>) -> List<LiveRoom>,
+        fetcher: suspend () -> Result<RoomPageResult>
+    ): Result<RoomPageResult> = coroutineScope {
+        val child = async(ioDispatcher, start = CoroutineStart.LAZY) {
+            fetcher().map { page -> page.copy(rooms = annotator(page.rooms)) }
+        }
+        synchronized(cacheLock) { trackLocked(child) }
+        try {
+            child.await()
+        } catch (ce: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            Result.failure(interruptedLoad("已取消后续列表加载", ce))
+        }
+    }
+
     suspend fun loadExploreRoomPage(
         platform: Platform?,
         page: Int,
@@ -186,13 +204,7 @@ internal class UiFeedCacheCoordinator(
         annotator: (List<LiveRoom>) -> List<LiveRoom>,
         fetcher: suspend () -> Result<RoomPageResult>
     ): Result<RoomPageResult> {
-        if (page != 1) {
-            return withContext(ioDispatcher) {
-                fetcher().map { pageResult ->
-                    pageResult.copy(rooms = annotator(pageResult.rooms))
-                }
-            }
-        }
+        if (page != 1) return appendPage(annotator, fetcher)
 
         val deferred: Deferred<Result<RoomPageResult>> = synchronized(cacheLock) {
             val now = clockMs()
@@ -361,13 +373,7 @@ internal class UiFeedCacheCoordinator(
         annotator: (List<LiveRoom>) -> List<LiveRoom>,
         fetcher: suspend () -> Result<RoomPageResult>
     ): Result<RoomPageResult> {
-        if (page != 1) {
-            return withContext(ioDispatcher) {
-                fetcher().map { pageResult ->
-                    pageResult.copy(rooms = annotator(pageResult.rooms))
-                }
-            }
-        }
+        if (page != 1) return appendPage(annotator, fetcher)
 
         val key = category.platform to category.uniqueKey
         val deferred: Deferred<Result<RoomPageResult>> = synchronized(cacheLock) {

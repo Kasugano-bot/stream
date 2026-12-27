@@ -449,6 +449,43 @@ class UiFeedCacheCoordinatorTest {
     }
 
     @Test
+    fun interruptedAppendRetriesOnlyForTheStillVisibleScreen() = runTest {
+        val coordinator = UiFeedCacheCoordinator(backgroundScope, StandardTestDispatcher(testScheduler)) { 0L }
+        val visible = MutableStateFlow(true)
+        val category = LiveCategory(Platform.DOUYU, "game", "main", "分类")
+        var starts = 0
+        var cancellations = 0
+        suspend fun fetch(): Result<List<LiveRoom>> {
+            if (++starts <= 2) {
+                try {
+                    kotlinx.coroutines.awaitCancellation()
+                } finally {
+                    cancellations++
+                }
+            }
+            return Result.success(listOf(sampleRoom(Platform.DOUYU, "page2")))
+        }
+        val explore = async {
+            loadVisibleFeed(visible) { coordinator.loadExploreRooms(Platform.DOUYU, 2, false, { it }, ::fetch) }
+        }
+        val rooms = async {
+            loadVisibleFeed(visible) { coordinator.loadCategoryRooms(category, 2, false, { it }, ::fetch) }
+        }
+        runCurrent()
+        visible.value = false
+        coordinator.clearAll(cancelInFlight = true)
+        runCurrent()
+        assertEquals(2, starts)
+        assertEquals(2, cancellations)
+        assertFalse(rooms.isCompleted)
+        explore.cancel()
+        visible.value = true
+        runCurrent()
+        assertEquals("page2", rooms.await().getOrThrow().single().roomId)
+        assertEquals(3, starts)
+    }
+
+    @Test
     fun immediateDispatcherDoesNotReadAnUninitializedJob() = runTest {
         val coordinator = UiFeedCacheCoordinator(backgroundScope, kotlinx.coroutines.Dispatchers.Unconfined) { 1_000L }
         assertTrue(coordinator.loadCategories(Platform.DOUYU, false) { Result.success(emptyList()) }.isSuccess)
