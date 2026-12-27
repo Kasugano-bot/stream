@@ -1,6 +1,11 @@
 package io.github.kasuganobot.stream.recorder
 
+import java.io.FileOutputStream
+import java.io.IOException
 import java.io.OutputStream
+import java.nio.ByteBuffer
+
+internal class Fmp4TimelineChangedException : IOException("直播分片的时间格式发生变化，已保留此前可播放的录像")
 
 /**
  * A live fMP4 fragment can start hours into the broadcaster's clock. For plain,
@@ -20,13 +25,18 @@ internal class Fmp4RecordingTimeline {
 
     private var tracks: Map<Int, Track>? = null
     private var origin: Clock? = null
+    private var lastClockByTrack = emptyMap<Int, Long>()
     private var passthrough = false
+    private var writtenBytes = 0L
+    private val pendingVideoRuns = ArrayList<Long>()
+    private var inspectingPrefix = true
+    private var confirmedFirstSync = false
     var normalizedFragments = 0L
         private set
     var skippedLeadingRuns = 0
         private set
 
-    /** False means the caller should write the original segment as-is. */
+    /** On success writes both the pending init and the media. False selects passthrough for the whole file. */
     fun write(
         init: ByteArray?, chunks: List<ByteArray>, lengths: IntArray, total: Int, out: OutputStream
     ): Boolean {
@@ -41,13 +51,15 @@ internal class Fmp4RecordingTimeline {
             }
             val layout = requireNotNull(tracks)
             media = Boxes(chunks, lengths, total)
-            patches = plan(media, layout)
+            patches = plan(media, layout, writtenBytes + (init?.size ?: 0))
         } catch (_: IllegalArgumentException) {
-            // Unknown or indexed layouts may have additional clocks. Do not
-            // partially edit a segment or start adjusting halfway into a file.
+            // Never mix an absolute broadcaster clock with an already rebased
+            // file. In particular, don't write a new init before validating media.
+            if (origin != null) throw Fmp4TimelineChangedException()
             passthrough = true
             return false
         }
+        if (init != null) out.write(init)
         var position = 0
         val bytes = ByteArray(8)
         for (patch in patches) {
@@ -59,7 +71,28 @@ internal class Fmp4RecordingTimeline {
             position = patch.pos + patch.width
         }
         media.writeRange(position, total, out)
+        writtenBytes += total.toLong() + (init?.size ?: 0)
         return true
+    }
+
+    /** Short LL-HLS parts may not contain a keyframe until a later write. Retain
+     * only box offsets. Keep the original if we never confirmed a playable picture
+     * or the output is not seekable. Called after flushing, before publication. */
+    fun finish(output: OutputStream) {
+        if (!confirmedFirstSync || pendingVideoRuns.isEmpty() || output !is FileOutputStream) return
+        try {
+            val channel = output.channel
+            if (channel.size() != writtenBytes || channel.position() != writtenBytes) return
+            val free = ByteBuffer.wrap(byteArrayOf(0x66, 0x72, 0x65, 0x65))
+            for (offset in pendingVideoRuns) {
+                free.rewind()
+                if (channel.write(free, offset) != 4) break
+                skippedLeadingRuns++
+            }
+        } catch (_: IOException) {
+            // Some MediaStore providers reject positional writes. The original
+            // compressed data and all audio remain available in that case.
+        }
     }
 
     private fun readTracks(init: Boxes): Map<Int, Track> {
@@ -80,13 +113,15 @@ internal class Fmp4RecordingTimeline {
         return tracks
     }
 
-    private fun plan(media: Boxes, tracks: Map<Int, Track>): List<Patch> {
+    private fun plan(media: Boxes, tracks: Map<Int, Track>, base: Long): List<Patch> {
         val fragments = ArrayList<Fragment>()
-        var firstCount = 0
+        val firstTimes = HashMap<Int, Clock>()
+        val lastTimes = lastClockByTrack.toMutableMap()
+        var canHideVideo = true
         var awaitingData = false
         for (box in media.children(0, media.total)) {
             when (box.type) {
-                "styp", "free", "skip" -> Unit
+                "styp", "free", "skip", "emsg", "prft" -> Unit
                 "mdat" -> {
                     require(awaitingData)
                     awaitingData = false
@@ -101,35 +136,43 @@ internal class Fmp4RecordingTimeline {
                         require(seen.add(id))
                         val track = requireNotNull(tracks[id])
                         val flags = media.int(header, 8)
-                        // Independent offsets are essential when ignoring a leading video traf.
-                        require(flags and 0x020001 == 0x020000)
+                        // An absolute base-data-offset cannot be relocated reliably.
+                        require(flags and 1 == 0)
+                        if (flags and 0x020000 == 0) canHideVideo = false
                         val time = children.singleBox("tfdt")
                         val width = if (media.version(time) == 1) 8 else 4
                         require(time.size == 12 + width)
                         val ticks = media.unsigned(time, 12, width)
                         require(ticks >= 0 && ticks / track.scale <= 1_000_000_000L)
-                        val run = children.singleBox("trun")
-                        val runFlags = media.int(run, 8)
-                        require(runFlags and 1 != 0 && media.int(run, 12) > 0)
-                        val sync = if (track.video) media.firstSync(header, flags, run, runFlags) else null
-                        fragments.add(Fragment(traf.start, Clock(ticks, track.scale), time.start + 12,
+                        require(ticks > (lastTimes[id] ?: -1L))
+                        lastTimes[id] = ticks
+                        val runs = children.filter { it.type == "trun" }
+                        require(runs.isNotEmpty())
+                        if (runs.size != 1 || runs.any { media.int(it, 8) and 1 == 0 }) canHideVideo = false
+                        val sync = if (canHideVideo && track.video && media.int(runs.first(), 12) > 0) {
+                            media.firstSync(header, flags, runs.first(), media.int(runs.first(), 8))
+                        } else null
+                        val clock = Clock(ticks, track.scale)
+                        firstTimes.putIfAbsent(id, clock)
+                        fragments.add(Fragment(traf.start, clock, time.start + 12,
                             width, track.video, sync))
                     }
-                    require(seen == tracks.keys)
-                    if (firstCount == 0) firstCount = fragments.size
+                    require(seen.isNotEmpty())
+                    if (seen != tracks.keys) canHideVideo = false
                     awaitingData = true
                 }
                 else -> throw IllegalArgumentException()
             }
         }
-        require(!awaitingData && firstCount > 0)
-        val start = origin ?: fragments.take(firstCount).minBy { it.clock.at(1_000_000_000) }.clock
+        require(!awaitingData && firstTimes.isNotEmpty())
+        require(origin != null || firstTimes.keys == tracks.keys)
+        val start = origin ?: firstTimes.values.minBy { it.at(1_000_000_000) }
         // Hide only complete video runs known to contain no sync sample before
-        // a confirmed random-access point in this same segment. Keep all AAC,
+        // a confirmed random-access point. Keep all AAC,
         // including speech that precedes the first independently decodable picture.
-        val firstKey = if (origin == null && tracks.size == 2) {
-            fragments.firstOrNull { it.video && it.firstSync != false }?.takeIf { it.firstSync == true }
-        } else null
+        val inspect = inspectingPrefix && tracks.size == 2 && canHideVideo
+        val first = if (inspect) fragments.firstOrNull { it.video && it.firstSync != false } else null
+        val firstKey = first?.takeIf { it.firstSync == true }
         var skipped = 0
         val patches = ArrayList<Patch>(fragments.size)
         for (f in fragments) {
@@ -142,7 +185,21 @@ internal class Fmp4RecordingTimeline {
                 patches.add(Patch(f.timePos, f.width, ticks))
             }
         }
+        if (inspectingPrefix) {
+            when {
+                firstKey != null -> {
+                    inspectingPrefix = false
+                    confirmedFirstSync = true
+                }
+                !inspect || first != null || pendingVideoRuns.size + fragments.size / 2 > 128 -> {
+                    inspectingPrefix = false
+                    pendingVideoRuns.clear()
+                }
+                else -> fragments.filter { it.video }.forEach { pendingVideoRuns.add(base + it.traf + 4) }
+            }
+        }
         origin = start
+        lastClockByTrack = lastTimes
         normalizedFragments += fragments.size
         skippedLeadingRuns += skipped
         return patches

@@ -2537,7 +2537,8 @@ class LiveStreamRecorder private constructor(
         }
         val outputIsFmp4 = isFmp4
         val mp4Timeline = if (outputIsFmp4) Fmp4RecordingTimeline() else null
-        var warnedAboutMp4Clock = false
+        session.mp4Timeline = mp4Timeline
+        var timelineStopped = false
         var tapCurrentScopeIncompatibleContainer = false
         val probedIncompatibleInitKeys =
             object : LinkedHashMap<String, Boolean>(16, 0.75f, true) {
@@ -2845,25 +2846,19 @@ class LiveStreamRecorder private constructor(
                 }
                 return CommitMediaOutcome.COMMITTED
             }
-            if (resolvedInitToWrite != null && hasInitKey) {
-                countingWriter.write(resolvedInitToWrite)
-                tracker.markInitMapWritten(initKey)
-                session.clearRecoverableGapByInitKey(initKey)
-            }
             val adjusted = mp4Timeline?.write(resolvedInitToWrite, chunks, chunkLengths, totalBytes, countingWriter)
             if (adjusted != true) {
-                if (mp4Timeline != null && mp4Timeline.normalizedFragments > 0 && !warnedAboutMp4Clock) {
-                    warnedAboutMp4Clock = true
-                    session.recordUnrecoverableGap("直播分片的时间格式发生变化，部分播放器可能显示错误的进度")
-                }
+                if (resolvedInitToWrite != null) countingWriter.write(resolvedInitToWrite)
                 for (i in chunks.indices) {
                     val len = chunkLengths[i]
                     if (len > 0) {
                         countingWriter.write(chunks[i], 0, len)
                     }
                 }
-            } else if (!hasWrittenAnySegments && mp4Timeline != null) {
-                AppLog.i(LOG_TAG, "fMP4 recording clock reset, leading video runs skipped=${mp4Timeline.skippedLeadingRuns}")
+            }
+            if (resolvedInitToWrite != null && hasInitKey) {
+                tracker.markInitMapWritten(initKey)
+                session.clearRecoverableGapByInitKey(initKey)
             }
             session.committedMediaBytes.addAndGet(totalBytes.toLong())
             hasWrittenAnySegments = true
@@ -4477,13 +4472,17 @@ class LiveStreamRecorder private constructor(
                     waitedMs += step
                 }
             }
+        } catch (changed: Fmp4TimelineChangedException) {
+            // Don't let a final queue drain append bytes after an incompatible source.
+            timelineStopped = true
+            session.recordUnrecoverableGap(changed.message.orEmpty())
         } finally {
             clearColdStartProbeCaches()
             // Detach listener first (waits for in-flight producer callbacks), seal the queue,
             // then drain all remaining buffered events & staged parts before finalizing the sink.
             quietly { tapAttachment?.subscription?.close() }
             tapQueue?.markClosed()
-            if (session.sinkWriteError == null) {
+            if (!timelineStopped && session.sinkWriteError == null) {
                 try {
                     tapQueue?.let { drainHlsTapQueue(it, isFinalDrain = true) }
                     val finalReason = if (session.stopRequested.get() &&
@@ -4497,6 +4496,8 @@ class LiveStreamRecorder private constructor(
                         reason = finalReason,
                         allowNetworkInitFetch = false
                     )
+                } catch (changed: Fmp4TimelineChangedException) {
+                    session.recordUnrecoverableGap(changed.message.orEmpty())
                 } catch (t: Throwable) {
                     session.recordSinkWriteError(t)
                 }
@@ -5154,6 +5155,10 @@ class LiveStreamRecorder private constructor(
                         tracks.finish(sink.outputStream)?.let { session.recordUnrecoverableGap(it) }
                         AppLog.i(LOG_TAG, "FLV recording: session=${session.sessionId} ${tracks.summary()}")
                     }
+                    session.mp4Timeline?.let { timeline ->
+                        timeline.finish(sink.outputStream)
+                        AppLog.i(LOG_TAG, "fMP4 recording: adjusted=${timeline.normalizedFragments} skippedVideoRuns=${timeline.skippedLeadingRuns}")
+                    }
                     val totalBytes = session.bytesWritten.get()
                     sink.finalizeSink(sizeBytes = totalBytes, durationSec = durationSec)
                 } catch (t: Throwable) {
@@ -5237,6 +5242,7 @@ class LiveStreamRecorder private constructor(
             // in recentSessionsById so delayed stopRecording(expectedSessionId) can safely resolve.
             session.sink = null
             session.countingStream = null
+            session.mp4Timeline = null
             session.currentFlvTapQueue = null
             session.currentHlsTapQueue = null
             session.activeTapSubscription = null
@@ -5291,8 +5297,8 @@ class LiveStreamRecorder private constructor(
 
             if (insertedUri != null) {
                 val pfdStream = runCatching {
-                    // A newly inserted FLV may need one positional flag update at finalization.
-                    val seekable = if (mimeType == "video/x-flv") {
+                    // Finalization may correct FLV track flags or leading fMP4 video runs.
+                    val seekable = if (mimeType == "video/x-flv" || mimeType == "video/mp4") {
                         runCatching { resolver.openOutputStream(insertedUri, "rw") }.getOrNull()
                     } else null
                     seekable ?: resolver.openOutputStream(insertedUri, "w")
@@ -5461,6 +5467,7 @@ class LiveStreamRecorder private constructor(
         val committedMediaBytes = AtomicLong(0L)
         @Volatile var sharedFlvDurationMs: Long? = null
         var flvTracks: FlvRecordingTracks? = null
+        var mp4Timeline: Fmp4RecordingTimeline? = null
 
         // Only the recording worker mutates these. Count a PART or its full segment
         // after successful commit, never a manifest entry, init map or discarded retry.
