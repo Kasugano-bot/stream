@@ -403,10 +403,14 @@ sequenceDiagram
 1. **HTTP-FLV 零拷贝单流分流与中途 `0 ms` 关键帧重基 (`FlvTagSplicer` + `FlvRecordingMuxer`)**：
    - `FlvTagSplicer` 以 `@Volatile` 无锁快照维护修正后的 13 字节 FLV 文件头（含虎牙腾讯云 `0x01 -> 0x05` 音视频标志位修正）、`onMetaData` 脚本标签及最新音视频编解码 `Sequence Header`（`attachFlvTap` 采用 Dekker 先注册监听后读取快照顺序确保零并发漏采）。
    - 用户中途任意时刻点击录制，`FlvRecordingMuxer` 直接注入缓存引导头并在首个 IDR 关键帧处将录制文件时间轴重基至 `0 ms`，采用 11 字节头部暂存区零拷贝写出 `FlvTag.raw` 净荷；当播放端发生 285s 预取续期、切换线路/画质或 2s 卡顿重连（`sourceGeneration` 递增）时，自动完成 GOP 重叠去重、单调时间戳重基与变更 `SPS/PPS` 带内 NALU 注入。
+   - 录制跟随已激活的请求地址和请求头。FLV 文件固定首段视频编码，若观看端改用另一种编码，录制器尝试独立接回原编码。实际收到的 AVC、HEVC 等视频标签与已写内容不兼容时停止追加，保存可用片段并提示。
+   - 同一时钟下按关键帧与解码时间识别重复内容。跨连接的时钟改变时，`FlvHandoffHistory` 在最近 12 秒内查找唯一的匹配关键帧，并核对紧随的音频包和时间间隔。匹配后按两条轨道各自的末尾位置接续。历史最多存 16 组摘要，等待确认时最多暂存一个 1 MiB 以内的关键帧。
+   - `FlvRecordingTracks` 统计实际写入的媒体帧及 AAC 配置。保存前刷新缓冲区，再按实际轨道修正可定位文件的 FLV 标志位。配置缺失或无法写入必要标记时保留文件并附警告。
 2. **HLS (`.m3u8` TS / CMAF fMP4 `#EXT-X-MAP` / LL-HLS `#EXT-X-PART`) 零额外请求分片复用 (`HlsStreamTapHub` + `TeeingHlsDataSource`)**：
    - 未开启录制时媒体分片 `read()` 100% 零拷贝直通；观看期间仅在内存中轻量缓存最新子播放列表元数据与 `#EXT-X-MAP` 初始化头字节（单份上限 `<= 512 KiB`）。
    - 开启录制后直接从内存写出 `init.mp4`，并按 `64 KiB` 内存块暂存 ExoPlayer 正在读取的媒体分片或低延迟 `#EXT-X-PART` 子分片，严格仅在到达完整 `C.RESULT_END_OF_INPUT`（且过滤 `DataSpec.subrange` 断点子区间重试与网络中断残片）时投递至录制队列，由 `HlsSegmentTracker` 统一完成全分片与子分片单调去重落盘。
    - 在同一条时间线上，按媒体序号和 PART 位置识别分片，允许直播源循环使用文件名。已有媒体写入后，独立续录中的完整直播分片返回 404 或 410 时，优先恢复播放端共享。无法恢复共享且服务端未要求等待时，同一写入进度最多重载一次清单。
+   - 共享与独立续录交接时，`HlsHandoffHistory` 保留最近 12 个完整分片的摘要以识别回播。首次探测失败、主动续期和出错重试共用 HLS 选路，保留候选请求头及独立音轨声明。
 3. **非阻塞有界背压与停止 / 来电独立连接无缝桥接 (`SharedStreamTapQueues` + `LiveStreamRecorder`)**：
    - 播放器 `Loader` 线程通过非阻塞原子字节预算队列（FLV `6 MiB` / `512` 帧，HLS `8 MiB`，控制帧永不丢弃，极端闪存卡顿溢出后自动重锁关键帧）投递数据，确保播放器解码 `0.00 ms` 磁盘阻塞。
    - 若录制期间用户点击停止播放或因来电通话丢失 `AudioFocus`，录制器自动启动临时独立拉流（HLS 独立下载同样采用整片缓冲原子落盘，杜绝停止时尾部半片损坏）无缝续写至**同一输出文件**，并在恢复播放收到新流数据的瞬间关闭独立连接、重放新序列头切回单连接共享模式。
@@ -414,7 +418,10 @@ sequenceDiagram
    - `PeriodicFlushCountingStream` 在写入过程中按字节阈值与时间间隔自动高频 `flush()`，并提供每秒更新的 `RecordingState.Recording(bytesWritten, durationSec)` 实时进度流。
    - 保存时，HLS 时长按实际提交的完整媒体段或 PART 累加，缺少时长数据时回退到录制耗时。保留原媒体时间戳，跨断档的播放器显示时长可能不同。文件保存成功后通过回调提交给 `RecordingIndexWriter`，手动停止和自然结束按同一会话 ID 去重。
    - **主存储（Android 10–17 免权限系统相册可见）**：通过 `MediaStore.Video.Media` 写入 `Movies/PureStream/`，录制期间标记 `IS_PENDING = 1`，停止时更新实际文件大小与时长并置 `IS_PENDING = 0`。
-   - **自动降级兜底**：在无 `MediaStore` 提供程序或沙盒受限设备上，自动回退至应用专属外部目录 `getExternalFilesDir(Environment.DIRECTORY_MOVIES)/PureStream` 并执行底层 `FileDescriptor.sync()` 强制刷盘。
+   - 系统媒体库不可用时，依次尝试应用专属外部影片目录和内部 `filesDir/Movies/PureStream`。通过限定路径的 FileProvider 提供只读播放入口。
+5. **录像回放**
+   - 「播放」通过 Android 的 `ACTION_VIEW` 调用外部播放器。「人声回放」使用未导出的 `RecordingReplayActivity`，只读取本地媒体库或应用文件。FLV 文件开头最多探测 2 MiB。对确有 AAC 配置却缺少音轨标记的文件，仅在读取缓冲区补标记。文件声明有音频而探测无法确认时，先按原声明播放，首次准备失败或超时才尝试只读视频。
+   - `RecordingVoiceProcessor` 仅处理本地回放的单、双声道 16 位 PCM。原声逐字节直通，单独选择声道时将该声道送到两边。增强模式提升中央声像的语音频段并限制峰值，也可能增强同频的背景声音。直播拉流、录制文件及外部播放器均不经过这段处理。
 
 ---
 
