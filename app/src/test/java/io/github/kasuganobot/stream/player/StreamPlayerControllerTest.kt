@@ -23,6 +23,7 @@ import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.SinglePeriodTimeline
 import androidx.media3.exoplayer.video.VideoFrameMetadataListener
 import io.github.kasuganobot.stream.core.model.DecodeMode
+import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.LiveStatus
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.PlayableStream
@@ -30,6 +31,7 @@ import io.github.kasuganobot.stream.core.model.StreamCandidateUrl
 import io.github.kasuganobot.stream.core.model.StreamFormat
 import io.github.kasuganobot.stream.core.model.StreamLine
 import io.github.kasuganobot.stream.core.model.StreamQuality
+import io.github.kasuganobot.stream.core.platform.FlvStreamTapListener
 import io.github.kasuganobot.stream.player.diagnostics.HlsLoadListener
 import java.io.IOException
 import java.lang.reflect.Proxy
@@ -3223,6 +3225,94 @@ class StreamPlayerControllerTest {
             assertEquals(1, controller.stallRecoveryCount.value)
             controller.stop()
             assertEquals(0, controller.stallRecoveryCount.value)
+        } finally {
+            controller.release()
+        }
+    }
+
+    @Test
+    fun recurringSlowFlvRotatesAfterTwoSecondsAndNewSourceGetsItsOwnGrace() =
+        checkRecurringRebuffer(expectedDeadline = 2_000)
+
+    @Test
+    fun fourSecondsOfPlaybackRestoresTheFullTransferGrace() =
+        checkRecurringRebuffer(expectedDeadline = 4_500, playMs = 4_000)
+
+    @Test
+    fun shortRebufferDoesNotExhaustTheNextTransferGrace() =
+        checkRecurringRebuffer(expectedDeadline = 4_500, firstStallMs = 1_950)
+
+    @Test
+    fun singleSourceAndHlsKeepTheFullTransferGrace() {
+        checkRecurringRebuffer(expectedDeadline = 4_500, alternate = false)
+        checkRecurringRebuffer(expectedDeadline = 4_500, format = StreamFormat.HLS)
+    }
+
+    @Test
+    fun recurringFlvKeepsRecordingAndInPlaceSpliceDeadlines() {
+        checkRecurringRebuffer(expectedDeadline = 4_500, recording = true)
+        checkRecurringRebuffer(expectedDeadline = 5_500, splicing = true)
+    }
+
+    private fun checkRecurringRebuffer(
+        expectedDeadline: Long, firstStallMs: Long = 3_157, playMs: Long = 1_684,
+        format: StreamFormat = StreamFormat.FLV, alternate: Boolean = true,
+        recording: Boolean = false, splicing: Boolean = false
+    ) = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val player = FakeExoPlayerHandle(DecodeMode.HARDWARE_DEFAULT)
+        val controller = StreamPlayerController(
+            ContextWrapper(null), dummyCallFactory, dispatcher, dispatcher,
+            exoPlayerFactory = { player.proxy },
+            mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+            clockMs = { testScheduler.currentTime }
+        )
+        val extension = if (format == StreamFormat.HLS) "m3u8" else "flv"
+        val initial = sampleStream(url = "https://first.example/live.$extension", format = format)
+        val second = StreamLine("line2", "线路 2")
+        val stream = if (!alternate) initial else initial.copy(
+            lines = initial.lines + second,
+            candidateUrls = listOf(StreamCandidateUrl(second, "https://second.example/live.$extension", format))
+        )
+        fun ready() {
+            player.emitPlaybackState(Player.STATE_READY)
+            player.emitIsPlaying(true)
+            runCurrent()
+        }
+        fun rebuffer() {
+            player.emitIsPlaying(false)
+            player.emitPlaybackState(Player.STATE_BUFFERING)
+            runCurrent()
+            controller.recordSimulatedNetworkBytesForTest(64 * 1024L)
+        }
+        try {
+            controller.playStream(stream, onRenewStream = { stream })
+            ready()
+            rebuffer()
+            advanceTimeBy(firstStallMs)
+            assertEquals(0, controller.stallRecoveryCount.value)
+            ready()
+            advanceTimeBy(playMs)
+            if (recording) {
+                val room = LiveRoom(stream.platform, stream.roomId, title = "Test", streamerName = "Test")
+                val type = FlvStreamTapListener::class.java
+                val tap = Proxy.newProxyInstance(type.classLoader, arrayOf(type)) { _, _, _ -> null }
+                assertNotNull(controller.attachFlvTap(room, stream, tap as FlvStreamTapListener))
+            }
+            controller.flvInPlaceRecoveryActive.set(splicing)
+            rebuffer()
+            advanceTimeBy(expectedDeadline - 1)
+            runCurrent()
+            assertEquals(0, controller.stallRecoveryCount.value)
+            advanceTimeBy(1)
+            runCurrent()
+            assertEquals(1, controller.stallRecoveryCount.value)
+            assertEquals(2, player.prepareCount)
+            assertEquals(if (alternate) second else initial.currentLine, controller.activePlaybackLine.value)
+            ready()
+            rebuffer()
+            advanceTimeBy(3_000)
+            assertEquals(1, controller.stallRecoveryCount.value)
         } finally {
             controller.release()
         }

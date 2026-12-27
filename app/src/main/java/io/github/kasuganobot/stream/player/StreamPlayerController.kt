@@ -366,6 +366,7 @@ class StreamPlayerController internal constructor(
     private var lastFlvAvgBytesPerFrame: Double = 0.0
     private var activeBufferingTimeoutMs: Long = 0L
     private var activeBufferingIsMidPlayback: Boolean = false
+    private var lastSlowFlvRecoveryAtMs: Long = -1L
     @Volatile
     private var userWantsPlay: Boolean = false
         set(value) {
@@ -473,6 +474,14 @@ class StreamPlayerController internal constructor(
                 Player.STATE_READY -> {
                     if (prevState == Player.STATE_BUFFERING || lastBufferingStateAtMs < 0L) {
                         lastBufferingStateAtMs = clockMs()
+                        // Count only a completed rebuffer which used the active-transfer grace.
+                        // Startup, HLS playlists and an in-place FLV splice have separate deadlines.
+                        if (prevState == Player.STATE_BUFFERING && activeBufferingIsMidPlayback &&
+                            !activeCandidateIsHls && activeBufferingTimeoutMs == ACTIVE_REBUFFER_TIMEOUT_MS &&
+                            !flvInPlaceRecoveryActive.get()
+                        ) {
+                            lastSlowFlvRecoveryAtMs = lastBufferingStateAtMs
+                        }
                     }
                     if (!hasEnteredReadyForAttempt) {
                         readyEnteredAtMs = clockMs()
@@ -2091,6 +2100,7 @@ class StreamPlayerController internal constructor(
         lastPlaylistLoadedAtMs = -1L
         lastVideoFrameAtMs = now
         lastBufferingStateAtMs = now
+        lastSlowFlvRecoveryAtMs = -1L
         currentPlaybackState = Player.STATE_BUFFERING
         _isBuffering.value = userWantsPlay && !isAudioFocusSuppressed()
         _playerError.value = null
@@ -2225,6 +2235,7 @@ class StreamPlayerController internal constructor(
     }
 
     private fun cancelStallWatchdogJobs() {
+        lastSlowFlvRecoveryAtMs = -1L
         bufferingStallJob?.cancel()
         bufferingStallJob = null
         activeBufferingTimeoutMs = 0L
@@ -2358,9 +2369,15 @@ class StreamPlayerController internal constructor(
                         targetTimeoutMs += HLS_PLAYLIST_GRACE_MS
                         finalReason = "buffering_stall_${targetTimeoutMs}ms"
                     }
-                    if (!activeNetGraceApplied && bytesDelta >= ACTIVE_REBUFFER_MIN_BYTES_THRESHOLD) {
+                    // A trickle of bytes can otherwise buy another 2.5 s on every short play/stall
+                    // cycle. Keep the normal grace when there is no fallback or a recording is attached.
+                    val repeatedFlvStall = !activeCandidateIsHls && lastSlowFlvRecoveryAtMs >= 0L &&
+                        startedAtMs - lastSlowFlvRecoveryAtMs in 0L until FLV_REBUFFER_RECURRENCE_MS &&
+                        activeCandidates.size > 1 && consecutiveStallRecoveries < MAX_CONSECUTIVE_STALL_RECOVERIES &&
+                        synchronized(tapLock) { activeFlvTapSubscription == null }
+                    if (!activeNetGraceApplied && !repeatedFlvStall && bytesDelta >= ACTIVE_REBUFFER_MIN_BYTES_THRESHOLD) {
                         activeNetGraceApplied = true
-                        val extendedTimeoutMs = STALL_AUTO_REFRESH_TIMEOUT_MS + ACTIVE_REBUFFER_GRACE_EXTENSION_MS
+                        val extendedTimeoutMs = ACTIVE_REBUFFER_TIMEOUT_MS
                         if (extendedTimeoutMs > targetTimeoutMs) {
                             targetTimeoutMs = extendedTimeoutMs
                             finalReason = "buffering_stall_${extendedTimeoutMs}ms"
@@ -4214,6 +4231,8 @@ class StreamPlayerController internal constructor(
         internal const val ACTIVE_REBUFFER_MIN_BYTES_THRESHOLD = 32 * 1024L
         internal const val HLS_PLAYLIST_GRACE_MS = 1_000L
         internal const val ACTIVE_REBUFFER_GRACE_EXTENSION_MS = 2_500L
+        private const val ACTIVE_REBUFFER_TIMEOUT_MS = STALL_AUTO_REFRESH_TIMEOUT_MS + ACTIVE_REBUFFER_GRACE_EXTENSION_MS
+        private const val FLV_REBUFFER_RECURRENCE_MS = 4_000L
         internal const val ACTIVE_NET_FROZEN_FRAME_TIMEOUT_MS = 3_500L
         internal const val IN_PLACE_RECOVERY_STALL_TIMEOUT_MS = 5_500L
         internal const val LIVE_PAUSE_RESYNC_THRESHOLD_MS = 4_500L
