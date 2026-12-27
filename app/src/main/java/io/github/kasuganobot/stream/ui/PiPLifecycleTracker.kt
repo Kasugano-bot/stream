@@ -2,6 +2,16 @@ package io.github.kasuganobot.stream.ui
 
 import androidx.lifecycle.Lifecycle
 
+internal enum class PiPPlaybackAction { PLAY, STOP }
+
+// Entering PiP requires active video. Once inside, a stopped stream can still be restarted.
+internal fun LiveRoomUiState.pipPlaybackAction(wantsPlayback: Boolean): PiPPlaybackAction? = when {
+    !canResumeRoom || isListening || (isLoadingRoom && stream == null) -> null
+    errorMessage != null && !hasPlaybackRequest(false) -> PiPPlaybackAction.PLAY
+    hasPlaybackRequest(wantsPlayback) -> PiPPlaybackAction.STOP
+    else -> PiPPlaybackAction.PLAY
+}
+
 /**
  * Deterministic lifecycle actions resolved across Android 8–17 AOSP and OEM ROM
  * (ColorOS/OxygenOS 16, OneUI, HyperOS) Picture-in-Picture callback orderings.

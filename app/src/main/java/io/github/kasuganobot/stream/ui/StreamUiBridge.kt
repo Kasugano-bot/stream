@@ -159,6 +159,9 @@ data class LiveRoomUiState(
     val chatConnection: Boolean? get() = danmakuConnected.takeIf { canResumeRoom && resolveRetryAtMs == null }
 
     val isListening: Boolean get() = videoTrackDisabled || stream?.currentQuality?.isAudioOnly == true
+    fun hasPlaybackRequest(wantsPlayback: Boolean): Boolean =
+        isPlaying || isBuffering || isResolvingStream || wantsPlayback
+
     val canEnterPiP: Boolean get() = room != null && !isListening && (isPlaying || isBuffering)
 
     // Never swap away the video source underneath an active recording.

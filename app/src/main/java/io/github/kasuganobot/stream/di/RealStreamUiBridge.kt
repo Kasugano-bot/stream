@@ -303,7 +303,8 @@ class RealStreamUiBridge(
 
     private val roomSessionTokenSeq = AtomicLong(0L)
     @Volatile
-    private var activeRoomSessionToken: Long = 0L
+    internal var activeRoomSessionToken: Long = 0L
+        private set
 
     private val _isAppInForeground = MutableStateFlow(true)
     @Volatile
@@ -2007,10 +2008,7 @@ class RealStreamUiBridge(
 
     override fun togglePlayStop() {
         val state = _liveRoomState.value
-        val active = state.isPlaying ||
-            state.isBuffering ||
-            state.isResolvingStream ||
-            playerController.wantsActivePlayback.value
+        val active = state.hasPlaybackRequest(playerController.wantsActivePlayback.value)
         if (active) {
             autoPausedForBackground = false
             streamResolveJob?.cancel()

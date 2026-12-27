@@ -436,6 +436,7 @@ fun LiveRoomScreen(
     bridge: StreamUiBridge,
     onNavigateBack: () -> Unit,
     onFullscreenChanged: (Boolean) -> Unit = {},
+    onSideBySideChanged: (Boolean) -> Unit = {},
     animatedVisibilityScope: AnimatedVisibilityScope? = null
 ) {
     val context = LocalContext.current
@@ -608,6 +609,9 @@ fun LiveRoomScreen(
             .background(if (isFullscreen) Color.Black else MaterialTheme.colorScheme.background)
     ) {
         val isWideWindow = useSideBySideRoom(maxWidth.value, maxHeight.value)
+        LaunchedEffect(isWideWindow, isTransitionExiting) {
+            if (!isTransitionExiting) onSideBySideChanged(isWideWindow)
+        }
 
         if (isFullscreen) {
             // Fullscreen Cinema Player (0 chat subscriptions & 0 chat recompositions/sec!)

@@ -156,6 +156,7 @@ fun PureStreamRootApp(
     val currentRoute = backStackEntry?.destination?.route.orEmpty()
 
     var isPlayerFullscreen by rememberSaveable { mutableStateOf(false) }
+    var isRoomSideBySide by remember { mutableStateOf(false) }
 
     val isInRoomRoute = isActiveRoomDestination(currentRoute)
     val isInSearchRoute = isActiveSearchDestination(currentRoute)
@@ -233,7 +234,9 @@ fun PureStreamRootApp(
     PureStreamExpressiveTheme(
         themeMode = themeMode,
         dynamicColor = dynamicColor,
-        forceDarkStatusBarIcons = if (isInRoomRoute) false else null
+        // Only the single-pane player and fullscreen video draw black behind the status bar.
+        forceDarkStatusBarIcons = if (isInRoomRoute && (isPlayerFullscreen || !isRoomSideBySide)) false else null,
+        forceDarkNavigationBarIcons = if (isInRoomRoute && isPlayerFullscreen) false else null
     ) {
         val isAmoled = themeMode == ThemeModePreference.AMOLED
         val navBarContainer = if (isAmoled) {
@@ -431,6 +434,7 @@ fun PureStreamRootApp(
                                     }
                                 },
                                 onFullscreenChanged = { isPlayerFullscreen = it },
+                                onSideBySideChanged = { isRoomSideBySide = it },
                                 animatedVisibilityScope = this@composable
                             )
                         }
