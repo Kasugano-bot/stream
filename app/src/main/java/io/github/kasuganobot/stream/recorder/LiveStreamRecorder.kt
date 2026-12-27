@@ -3087,7 +3087,9 @@ class LiveStreamRecorder private constructor(
                     retainExactPositions = expiredMedia?.scope == activeLedgerScopeKey(),
                     newSourceScopeKey = targetLedgerScopeKey
                 )
-                handoff?.newTimeline()
+                // Generations and recorder epochs identify writers, not necessarily different
+                // playlists. Keep the sequence clock across a reconnect to the same resource.
+                if (!sameHandoffPlaylist(prevScope, newScopeKey)) handoff?.newTimeline()
             } else {
                 tracker.setActiveScopeKeyIfUnset(targetLedgerScopeKey)
             }
@@ -5778,6 +5780,17 @@ class LiveStreamRecorder private constructor(
             } else {
                 "standalone:$epoch"
             }
+        }
+
+        internal fun sameHandoffPlaylist(previous: String, next: String): Boolean {
+            fun resource(scope: String): String {
+                if (!scope.startsWith("gen:") && !scope.startsWith("standalone:")) return ""
+                return scope.substringAfter(':').substringAfter(':', "")
+            }
+            val before = resource(previous)
+            val after = resource(next)
+            return before.isNotEmpty() && after.isNotEmpty() &&
+                HlsPlaylistParser.isSamePlaylistResource(before, after)
         }
 
         internal fun parseTapSourceScopeKey(scopeKey: String): Pair<Long, String>? {

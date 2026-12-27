@@ -34,6 +34,16 @@ class HlsHandoffHistoryTest {
     }
 
     @Test
+    fun playlistIdentitySurvivesReattachmentButDoesNotConfuseUnrelatedSources() {
+        val stream = "https://cdn.example.com/channel.m3u8?quality=hi"
+        val player = "gen:16:$stream&token=old"
+        assertTrue(LiveStreamRecorder.sameHandoffPlaylist(player, "gen:17:$stream&token=new"))
+        assertTrue(LiveStreamRecorder.sameHandoffPlaylist(player, "standalone:2:$stream"))
+        assertFalse(LiveStreamRecorder.sameHandoffPlaylist(player, "gen:18:${stream.replace("hi", "lo")}"))
+        assertFalse(LiveStreamRecorder.sameHandoffPlaylist("gen:16", "gen:17"))
+    }
+
+    @Test
     fun handoverPreservesAnIdenticalNewNumberedSlateOnAnUnchangedTimeline() {
         history.committed(segment(shared, "A", seq = 100))
         history.committed(segment(shared, "B", seq = 101))

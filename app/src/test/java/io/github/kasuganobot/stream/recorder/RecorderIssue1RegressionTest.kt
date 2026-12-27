@@ -4005,6 +4005,15 @@ class RecorderIssue1RegressionTest {
 
     @Test
     fun restartedHlsPlayerSkipsTwoReplayedStandaloneSegmentsAfterRenumberingAndCountsOnlyFreshMedia() {
+        verifyHlsHandoff(1, "BCDD", "ABCDD")
+    }
+
+    @Test
+    fun restartedHlsPlayerKeepsRepeatedSlateAtNewPositionAcrossGenerationsOfSamePlaylist() {
+        verifyHlsHandoff(103, "BD", "ABCBD")
+    }
+
+    private fun verifyHlsHandoff(nextSequence: Long, resumed: String, expected: String) {
         val (room, stream) = sampleHlsRoomAndStream("https://example.com/live.m3u8")
         val playing = AtomicBoolean(true)
         lateinit var tap: HlsStreamTapListener
@@ -4063,14 +4072,11 @@ class RecorderIssue1RegressionTest {
             awaitCondition { output?.length() == 3L }
             assertEquals("ABC", output!!.readText())
             playing.set(true)
-            send(2, 1, "B")
-            send(2, 2, "C")
-            send(2, 3, "D")
-            send(2, 4, "D")
-            awaitCondition { recorder.activeBytesWritten >= 5 }
+            resumed.forEachIndexed { i, payload -> send(2, nextSequence + i, payload.toString()) }
+            awaitCondition { recorder.activeBytesWritten >= expected.length }
             val saved = checkNotNull(recorder.stopRecording())
-            assertEquals("ABCDD", output!!.readText())
-            assertEquals(15L, saved.durationSec)
+            assertEquals(expected, output!!.readText())
+            assertEquals(expected.length * 3L, saved.durationSec)
             assertFalse(saved.isPartial)
         } finally {
             recorder.release()
