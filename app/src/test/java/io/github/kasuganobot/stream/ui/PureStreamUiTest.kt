@@ -86,6 +86,32 @@ import org.junit.Test
 
 class PureStreamUiTest {
     @Test
+    fun stopDuringNetworkWaitKeepsTheCorrectOneTapRestartPath() {
+        val initial = LiveRoomUiState(
+            room = LiveRoom(Platform.HUYA, "3", title = "Live", streamerName = "Test"),
+            isLoadingRoom = true, isResolvingStream = true, openingNetworkWait = OpeningNetworkWait.ROOM
+        )
+        assertTrue(initial.showPlaybackProgress)
+        assertFalse(initial.canTapToResume)
+        val stopped = initial.afterPlaybackStop()
+        assertFalse(stopped.isLoadingRoom)
+        assertFalse(stopped.canResumeRoom)
+        assertFalse(stopped.showPlaybackProgress)
+        assertEquals(null, stopped.openingNetworkWait)
+        assertTrue(stopped.canRecheckRoom(0))
+        assertTrue(stopped.canTapToResume)
+        assertFalse(stopped.copy(errorMessage = "offline").canTapToResume)
+        val resolved = initial.copy(isLoadingRoom = false, openingNetworkWait = OpeningNetworkWait.STREAM)
+            .afterPlaybackStop()
+        assertFalse(resolved.roomDetailFailed)
+        assertTrue(resolved.canResumeRoom)
+        assertTrue(resolved.canTapToResume)
+        assertFalse(resolved.copy(isResolvingStream = true).canTapToResume)
+        assertFalse(resolved.copy(roomRetryAtMs = 1000L).canTapToResume)
+        assertFalse(resolved.copy(room = null).canTapToResume)
+    }
+
+    @Test
     fun offlineRecheckWaitsForCooldownAndNeverStartsTwice() {
         val waiting = LiveRoomUiState(roomRetryAtMs = 6_000L)
         assertFalse(waiting.canRecheckRoom(5_999L))

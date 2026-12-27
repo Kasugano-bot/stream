@@ -85,6 +85,7 @@ import io.github.kasuganobot.stream.recorder.LiveStreamRecorder
 import io.github.kasuganobot.stream.recorder.RecordingStopReason
 import io.github.kasuganobot.stream.ui.DisplayRefreshPolicy
 import io.github.kasuganobot.stream.ui.LiveRoomUiState
+import io.github.kasuganobot.stream.ui.OpeningNetworkWait
 import io.github.kasuganobot.stream.ui.LiveStreamTelemetryUi
 import io.github.kasuganobot.stream.ui.StreamUiBridge
 import io.github.kasuganobot.stream.ui.UiUpdateState
@@ -1275,7 +1276,7 @@ class RealStreamUiBridge(
         roomSessionJob = appScope.launch {
             if (token != activeRoomSessionToken) return@launch
             val extractor = registry.get(platform)
-            val detailResult = withContext(Dispatchers.IO) {
+            val detailResult = openingLookup(token, OpeningNetworkWait.ROOM, eligible = initialRoom == null) {
                 extractor.getRoomDetail(cleanId)
             }
             if (token != activeRoomSessionToken) return@launch
@@ -1388,6 +1389,33 @@ class RealStreamUiBridge(
                 )
             }
         }
+    }
+
+    private suspend fun <T> openingLookup(
+        token: Long,
+        phase: OpeningNetworkWait,
+        eligible: Boolean,
+        lookup: suspend () -> Result<T>
+    ): Result<T> {
+        if (!eligible) return withContext(Dispatchers.IO) { lookup() }
+        return loadOnOpeningNetwork(
+            validatedNetwork = playerController.validatedNetwork,
+            canRetry = {
+                token == activeRoomSessionToken && playbackIntent.requested &&
+                    playerController.isHostInForeground.value && _liveRoomState.value.stream == null
+            },
+            onWaiting = { waiting ->
+                if (token == activeRoomSessionToken) {
+                    _liveRoomState.update { state ->
+                        when {
+                            waiting -> state.copy(openingNetworkWait = phase)
+                            state.openingNetworkWait == phase -> state.copy(openingNetworkWait = null)
+                            else -> state
+                        }
+                    }
+                }
+            }
+        ) { withContext(Dispatchers.IO) { lookup() } }
     }
 
     private fun stopActiveRecordingAsync(reason: RecordingStopReason = RecordingStopReason.USER_STOP) {
@@ -1531,7 +1559,9 @@ class RealStreamUiBridge(
             }
             if (token != activeRoomSessionToken) return@launch
 
-            var streamResult = withContext(Dispatchers.IO) {
+            var streamResult = openingLookup(
+                token, OpeningNetworkWait.STREAM, eligible = applyRankPreference && _liveRoomState.value.stream == null
+            ) {
                 extractor.resolvePlayableStream(
                     roomId = targetId,
                     preferredQualityId = preselectedQualityId,
@@ -1937,16 +1967,14 @@ class RealStreamUiBridge(
 
     private fun cancelPlaybackIntent() {
         playbackIntent.stop()
+        val cancelDetail = _liveRoomState.value.openingNetworkWait == OpeningNetworkWait.ROOM
+        _liveRoomState.update { it.afterPlaybackStop() }
+        if (cancelDetail) {
+            roomSessionJob?.cancel()
+            roomSessionJob = null
+        }
         streamResolveJob?.cancel()
         streamResolveJob = null
-        _liveRoomState.update {
-            it.copy(
-                isResolvingStream = false,
-                isPlaying = false,
-                isBuffering = false,
-                stallRecoveryNotice = null
-            )
-        }
     }
 
     override fun togglePlayStop() {
@@ -1956,6 +1984,8 @@ class RealStreamUiBridge(
         if (active) {
             cancelPlaybackIntent()
             playerController.stopPlayback("user_stop_button")
+        } else if (state.roomDetailFailed) {
+            reloadStream()
         } else if (failed) {
             if (state.canResumeRoom) {
                 reloadStream()

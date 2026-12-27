@@ -424,8 +424,8 @@ class StreamPlayerController internal constructor(
 
     private var connectivityManager: ConnectivityManager? = null
     private var registeredNetworkCallback: ConnectivityManager.NetworkCallback? = null
-    @Volatile
-    private var lastValidatedNetwork: Network? = null
+    private val lastValidatedNetwork = MutableStateFlow<Network?>(null)
+    internal val validatedNetwork = lastValidatedNetwork.asStateFlow()
 
     private val videoFrameMetadataListener = VideoFrameMetadataListener { presentationTimeUs, _, _, _ ->
         onVideoFrameRendered(presentationTimeUs)
@@ -962,23 +962,20 @@ class StreamPlayerController internal constructor(
                 ) {
                     val validated = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
                         networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-                    if (validated && lastValidatedNetwork != network) {
+                    if (validated && lastValidatedNetwork.value != network) {
                         controllerScope.launch { monitor?.networkChanged("netValidated") }
-                        lastValidatedNetwork = network
+                        lastValidatedNetwork.value = network
                         if (pendingResyncAfterNetworkRestore || stallWatchdogExhausted) {
                             onNetworkRestored()
                         }
-                    } else if (!validated && lastValidatedNetwork == network) {
+                    } else if (!validated && lastValidatedNetwork.compareAndSet(network, null)) {
                         controllerScope.launch { monitor?.networkChanged("netUnvalidated") }
-                        lastValidatedNetwork = null
                     }
                 }
 
                 override fun onLost(network: Network) {
                     controllerScope.launch { monitor?.networkChanged("netLost") }
-                    if (lastValidatedNetwork == network) {
-                        lastValidatedNetwork = null
-                    }
+                    lastValidatedNetwork.compareAndSet(network, null)
                 }
             }
             cm.registerDefaultNetworkCallback(callback)
@@ -994,7 +991,7 @@ class StreamPlayerController internal constructor(
         val cb = registeredNetworkCallback
         connectivityManager = null
         registeredNetworkCallback = null
-        lastValidatedNetwork = null
+        lastValidatedNetwork.value = null
         if (cm != null && cb != null) {
             try {
                 cm.unregisterNetworkCallback(cb)

@@ -1360,6 +1360,7 @@ private fun PlayerViewportWithGesturesAndChrome(
                     LoadingIndicator(modifier = Modifier.size(26.dp))
                     Text(
                         text = when {
+                            liveState.openingNetworkWait != null -> "等待网络恢复…"
                             liveState.checkingOfflineRoom -> "正在检查开播状态…"
                             liveState.isResolvingStream -> "正在解析多线路直播流…"
                             else -> "缓冲中…"
@@ -1373,13 +1374,7 @@ private fun PlayerViewportWithGesturesAndChrome(
 
         // 2b. Explicit Stopped State Center Pill (one-tap resume)
         val isPlaybackActive = liveState.hasPlaybackRequest()
-        if (!isExiting && !isTouchLocked &&
-            !liveState.isListening &&
-            liveState.stream != null &&
-            !isPlaybackActive &&
-            liveState.errorMessage == null &&
-            liveState.roomRetryAtMs == null
-        ) {
+        if (!isExiting && !isTouchLocked && liveState.canTapToResume) {
             Surface(
                 onClick = {
                     interactionTick++

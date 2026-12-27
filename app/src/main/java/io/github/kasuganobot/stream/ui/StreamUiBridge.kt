@@ -113,6 +113,8 @@ data class LiveStreamTelemetryUi(
 private val EmptyStreamTelemetryStateFlow: StateFlow<LiveStreamTelemetryUi> =
     MutableStateFlow(LiveStreamTelemetryUi())
 
+enum class OpeningNetworkWait { ROOM, STREAM }
+
 /**
  * Complete reactive playback, decoder, recording, and connection state for [LiveRoomScreen].
  * High-frequency chat messages are strictly isolated on [StreamUiBridge.liveChatMessages].
@@ -146,7 +148,8 @@ data class LiveRoomUiState(
     val isResolveError: Boolean = false,
     val wantsPlayback: Boolean = false,
     val activePlaybackLine: StreamLine? = null,
-    val hasPlayer: Boolean = false
+    val hasPlayer: Boolean = false,
+    val openingNetworkWait: OpeningNetworkWait? = null
 ) {
     val displayedLine: StreamLine?
         get() = stream?.let { activePlaybackLine ?: it.currentLine }
@@ -177,6 +180,23 @@ data class LiveRoomUiState(
 
     val showPlaybackProgress: Boolean
         get() = !isPlaying && (checkingOfflineRoom || isResolvingStream || isBuffering) && errorMessage == null
+
+    val canTapToResume: Boolean
+        get() = !isListening && !hasPlaybackRequest() && errorMessage == null && roomRetryAtMs == null &&
+            (stream != null || roomDetailFailed || (!isLoadingRoom && canResumeRoom))
+
+    internal fun afterPlaybackStop(): LiveRoomUiState {
+        val cancelledDetail = openingNetworkWait == OpeningNetworkWait.ROOM
+        return copy(
+            isLoadingRoom = isLoadingRoom && !cancelledDetail,
+            roomDetailFailed = roomDetailFailed || cancelledDetail,
+            openingNetworkWait = null,
+            isResolvingStream = false,
+            isPlaying = false,
+            isBuffering = false,
+            stallRecoveryNotice = null
+        )
+    }
 
     // Failed quality/line lookups must not cover a working stream or disable zoom controls.
     internal fun afterResolveFailure(
