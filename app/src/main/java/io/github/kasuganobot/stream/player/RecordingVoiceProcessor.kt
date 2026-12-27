@@ -3,6 +3,7 @@ package io.github.kasuganobot.stream.player
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.audio.AudioProcessor.AudioFormat
+import androidx.media3.common.audio.AudioProcessor.StreamMetadata
 import androidx.media3.common.audio.BaseAudioProcessor
 import androidx.media3.common.util.UnstableApi
 import java.nio.ByteBuffer
@@ -32,7 +33,7 @@ internal class RecordingVoiceProcessor : BaseAudioProcessor() {
             inputAudioFormat.channelCount in 1..2 && inputAudioFormat.sampleRate > 0
         ) inputAudioFormat else AudioFormat.NOT_SET
 
-    override fun onFlush() {
+    override fun onFlush(streamMetadata: StreamMetadata) {
         bass = 0f
         speech = 0f
         val rate = inputAudioFormat.sampleRate.coerceAtLeast(1)

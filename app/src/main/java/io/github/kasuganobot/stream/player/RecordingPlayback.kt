@@ -15,6 +15,7 @@ import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.extractor.ExtractorsFactory
 import androidx.media3.extractor.flv.FlvExtractor
 import androidx.media3.extractor.mp4.FragmentedMp4Extractor
+import androidx.media3.extractor.text.SubtitleParser
 import androidx.media3.extractor.ts.TsExtractor
 import java.io.InputStream
 
@@ -37,7 +38,14 @@ internal fun probeRecordedFlv(input: InputStream): RecordingFlvInfo? {
         flags = demux.headerBytes[4].toInt() and 5
         demux.forEachNextTagSlice { tag ->
             if (tag.length > 15) {
-                if (tag.type == FlvConstants.TAG_AUDIO) observed = observed or 4
+                if (tag.type == FlvConstants.TAG_AUDIO) {
+                    val format = (tag.buffer[tag.offset + 11].toInt() and 0xff) ushr 4
+                    // Raw AAC without an AudioSpecificConfig cannot initialize the
+                    // decoder. Do not turn a viewable legacy video into a stalled A/V file.
+                    if (format != 10 || (tag.isSequenceHeader && tag.length >= 19)) {
+                        observed = observed or 4
+                    }
+                }
                 if (tag.type == FlvConstants.TAG_VIDEO && observed and 1 == 0) {
                     observed = observed or 1
                     val offset = tag.offset + 11
@@ -107,7 +115,10 @@ internal fun createRecordingPlayer(
     }
     val media = ProgressiveMediaSource.Factory(content, ExtractorsFactory {
         when {
-            info == null -> arrayOf(FragmentedMp4Extractor(), TsExtractor())
+            info == null -> arrayOf(
+                FragmentedMp4Extractor(SubtitleParser.Factory.UNSUPPORTED),
+                TsExtractor(SubtitleParser.Factory.UNSUPPORTED)
+            )
             info.hevc -> arrayOf(HevcFlvExtractor())
             else -> arrayOf(FlvExtractor())
         }

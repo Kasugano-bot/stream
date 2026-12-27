@@ -1028,6 +1028,7 @@ class FlvTagSplicerTest {
                 write(makeFlvTag(9, 140, (delta + nals).hexToByteArray()))
                 if (enhanced) write(makeFlvTag(9, 180, ("a368766331" + nals).hexToByteArray()))
             }.toByteArray()
+            assertEquals(RecordingFlvInfo(true, 0), probeRecordedFlv(bytes.inputStream()))
             assertThrows(ParserException::class.java) { extractWithRealMedia3FlvExtractor(bytes) }
             val result = extractWithRealMedia3FlvExtractor(bytes, HevcFlvExtractor())
             val video = result.tracks.getValue(9)
@@ -1057,6 +1058,17 @@ class FlvTagSplicerTest {
         val data = flvHeader() + makeFlvTag(9, 0, config + hvcc) +
             makeFlvTag(9, 0, "1c010000007fffffff26".hexToByteArray())
         assertThrows(ParserException::class.java) { extractWithRealMedia3FlvExtractor(data, HevcFlvExtractor()) }
+    }
+
+    @Test
+    fun oldVideoWithoutAacConfigRemainsPlayableAndNonFlvIsNotRewritten() {
+        val video = flvHeaderWithFlags(1) + makeAvcTag(0L, 0, true)
+        val raw = makeFlvTag(8, 20L, byteArrayOf(0xaf.toByte(), 1, 0x11))
+        val truncated = makeFlvTag(8, 10L, byteArrayOf(0xaf.toByte(), 0, 0x12))
+        assertEquals(RecordingFlvInfo(false, 0), probeRecordedFlv((video + raw).inputStream()))
+        assertEquals(RecordingFlvInfo(false, 0), probeRecordedFlv((video + truncated + raw).inputStream()))
+        assertNull(probeRecordedFlv(ByteArray(188) { 0x47 }.inputStream()))
+        assertNull(probeRecordedFlv(byteArrayOf(70, 76, 86).inputStream()))
     }
 
     @Test
@@ -1100,6 +1112,7 @@ class FlvTagSplicerTest {
         }.toByteArray()
         val file = File.createTempFile("late-audio", ".flv")
         try {
+            assertEquals(RecordingFlvInfo(false, 4), probeRecordedFlv(input.inputStream()))
             val muxer = FlvRecordingMuxer()
             muxer.onFlvHeader(1, header)
             file.outputStream().use { output ->
@@ -1110,6 +1123,7 @@ class FlvTagSplicerTest {
                 assertEquals(input.size.toLong(), output.channel.position())
             }
             val recorded = file.readBytes()
+            assertEquals(RecordingFlvInfo(false, 0), probeRecordedFlv(recorded.inputStream()))
             assertArrayEquals(input.copyOf().also { it[4] = 5 }, recorded)
             val audio = checkNotNull(extractWithRealMedia3FlvExtractor(recorded).tracks[8])
             assertEquals(44_100, audio.format?.sampleRate)

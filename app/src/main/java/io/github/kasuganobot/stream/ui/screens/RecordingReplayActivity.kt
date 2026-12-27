@@ -1,5 +1,6 @@
 package io.github.kasuganobot.stream.ui.screens
 
+import android.net.Uri
 import android.os.Bundle
 import android.view.SurfaceView
 import androidx.activity.ComponentActivity
@@ -30,6 +31,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
@@ -45,8 +47,12 @@ import io.github.kasuganobot.stream.ui.theme.PureStreamExpressiveTheme
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+internal fun Uri.isLocalRecording(packageName: String) = scheme == "content" &&
+    (authority == "media" || authority == "${packageName}.fileprovider")
 
 /** Private, read-only playback for existing recordings. No network or live-player connection. */
 @OptIn(UnstableApi::class)
@@ -58,7 +64,7 @@ internal class RecordingReplayActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val uri = intent.data
-        if (uri?.scheme != "content" || uri.authority !in setOf("media", "${packageName}.fileprovider")) {
+        if (uri == null || !uri.isLocalRecording(packageName)) {
             finish()
             return
         }
@@ -78,6 +84,9 @@ internal class RecordingReplayActivity : ComponentActivity() {
                 val info = withContext(Dispatchers.IO) {
                     checkNotNull(contentResolver.openInputStream(uri)).use { probeRecordedFlv(it) }
                 }
+                // Home can arrive before storage responds. Defer decoder allocation and
+                // buffering until the replay is visible again.
+                lifecycle.currentStateFlow.first { it.isAtLeast(Lifecycle.State.STARTED) }
                 val exo = createRecordingPlayer(this@RecordingReplayActivity, info, voice)
                 player = exo
                 exo.addListener(object : Player.Listener {
@@ -125,6 +134,7 @@ private fun ReplayScreen(
     var menu by remember { mutableStateOf(false) }
     var mode by remember { mutableStateOf(voice.mode) }
     var playing by remember { mutableStateOf(false) }
+    var hasVideo by remember { mutableStateOf(false) }
     var state by remember { mutableIntStateOf(Player.STATE_IDLE) }
     var channels by remember { mutableIntStateOf(0) }
     var aspect by remember { mutableFloatStateOf(16f / 9f) }
@@ -136,12 +146,21 @@ private fun ReplayScreen(
             if (player == null) return
             playing = player.isPlaying
             state = player.playbackState
-            channels = player.audioFormat?.channelCount ?: 0
+            hasVideo = player.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO)
+            val count = player.audioFormat?.channelCount ?: 0
+            if (channels != count) {
+                channels = count
+                menu = false
+                if (count == 1 && (mode == ReplayAudioMode.LEFT || mode == ReplayAudioMode.RIGHT)) {
+                    mode = ReplayAudioMode.ORIGINAL
+                    voice.mode = mode
+                }
+            }
             val size = player.videoSize
             if (size.width > 0 && size.height > 0) {
                 aspect = size.width.toFloat() * size.pixelWidthHeightRatio / size.height
             }
-            if (!playing) controls = true
+            if (!playing || !hasVideo) controls = true
         }
         val events = object : Player.Listener {
             override fun onEvents(player: Player, events: Player.Events) = update()
@@ -150,8 +169,8 @@ private fun ReplayScreen(
         player?.addListener(events)
         onDispose { player?.removeListener(events) }
     }
-    LaunchedEffect(playing, controls, menu, interaction, seeking != null) {
-        if (controls && playing && !menu && seeking == null) {
+    LaunchedEffect(playing, controls, menu, interaction, seeking != null, hasVideo) {
+        if (controls && playing && hasVideo && !menu && seeking == null) {
             delay(4_000)
             controls = false
         }
@@ -165,16 +184,18 @@ private fun ReplayScreen(
                 factory = { context -> SurfaceView(context).also(player::setVideoSurfaceView) },
                 modifier = Modifier.aspectRatio(aspect),
                 onRelease = { player.clearVideoSurfaceView(it) },
-                update = { it.keepScreenOn = playing }
+                update = { it.keepScreenOn = playing && hasVideo }
             )
             Box(Modifier.fillMaxSize().clickable(
                 interactionSource = null, indication = null, onClickLabel = "显示或隐藏播放控件"
-            ) { controls = !controls })
+            ) { if (hasVideo) controls = !controls })
         }
         if (error != null) {
             Text(error, Modifier.safeDrawingPadding().padding(24.dp), color = Color.White)
         } else if (player == null || state == Player.STATE_BUFFERING) {
             CircularProgressIndicator()
+        } else if (state == Player.STATE_READY && !hasVideo) {
+            Text("仅音频", color = Color.White)
         }
         if (controls || error != null) {
             Row(
@@ -203,9 +224,16 @@ private fun ReplayScreen(
                     }
                     val duration = player.duration.takeIf { it > 0 } ?: durationSec * 1_000
                     if (duration > 0 && player.isCurrentMediaItemSeekable) {
+                        val slider = remember { SliderState() }
+                        LaunchedEffect(position, duration) {
+                            if (seeking == null) slider.value = (position.toFloat() / duration).coerceIn(0f, 1f)
+                        }
                         Slider(
-                            value = seeking ?: (position.toFloat() / duration).coerceIn(0f, 1f),
-                            onValueChange = { seeking = it },
+                            state = slider,
+                            onValueChange = {
+                                slider.value = it
+                                seeking = it
+                            },
                             onValueChangeFinished = {
                                 seeking?.let { player.seekTo((it * duration).toLong()) }
                                 seeking = null
@@ -258,7 +286,7 @@ private fun ReplayScreen(
                             }
                             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                                 for (option in ReplayAudioMode.entries) {
-                                    if (channels == 1 && option in listOf(ReplayAudioMode.LEFT, ReplayAudioMode.RIGHT)) continue
+                                    if (channels == 1 && (option == ReplayAudioMode.LEFT || option == ReplayAudioMode.RIGHT)) continue
                                     DropdownMenuItem(
                                         text = { Text(option.title) },
                                         trailingIcon = {

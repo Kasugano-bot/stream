@@ -1397,14 +1397,14 @@ fun RecordingsSheet(
                                     OutlinedButton(
                                         onClick = {
                                             val uri = resolveVideoUri(rec)
-                                            if (uri?.scheme == "content") {
+                                            if (uri != null && uri.isLocalRecording(context.packageName)) {
                                                 context.startActivity(
                                                     Intent(context, RecordingReplayActivity::class.java)
                                                         .setData(uri)
                                                         .putExtra(RecordingReplayActivity.DURATION, rec.durationSec)
                                                 )
                                             } else {
-                                                Toast.makeText(context, "录像文件不存在或已被移除", Toast.LENGTH_SHORT).show()
+                                                Toast.makeText(context, "无法读取这份录像，请检查文件或使用「播放」", Toast.LENGTH_SHORT).show()
                                             }
                                         },
                                         shape = RoundedCornerShape(12.dp),

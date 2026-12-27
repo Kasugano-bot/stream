@@ -3,5 +3,6 @@
     <cache-path name="apk_updates" path="updates/" />
     <external-cache-path name="ext_apk_updates" path="updates/" />
     <files-path name="recordings_internal" path="recordings/" />
+    <files-path name="recordings_internal_movies" path="Movies/PureStream/" />
     <external-files-path name="recordings_external" path="Movies/" />
 </paths>
