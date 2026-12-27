@@ -293,7 +293,11 @@ class StreamPlayerController internal constructor(
 
     fun trimMemory() {
         controllerScope.launch {
-            runCatching { activeAllocator?.trim() }
+            try {
+                activeAllocator?.trim()
+            } catch (_: RuntimeException) {
+                AppLog.w("Player", "Unable to trim playback buffers")
+            }
         }
     }
 

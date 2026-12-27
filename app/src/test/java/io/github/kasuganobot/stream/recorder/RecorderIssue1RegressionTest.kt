@@ -4071,12 +4071,13 @@ class RecorderIssue1RegressionTest {
             awaitCondition(timeoutMs = 6_000L) { recorder.activeBytesWritten >= 3 }
             assertEquals(3L, recorder.activeBytesWritten)
             awaitCondition { output?.length() == 3L }
-            assertEquals("ABC", output!!.readText())
+            val recorded = checkNotNull(output)
+            assertEquals("ABC", recorded.readText())
             playing.set(true)
             resumed.forEachIndexed { i, payload -> send(2, nextSequence + i, payload.toString()) }
             awaitCondition { recorder.activeBytesWritten >= expected.length }
             val saved = checkNotNull(recorder.stopRecording())
-            assertEquals(expected, output!!.readText())
+            assertEquals(expected, recorded.readText())
             assertEquals(expected.length * 3L, saved.durationSec)
             assertFalse(saved.isPartial)
         } finally {

@@ -510,7 +510,7 @@ class SharedStreamRecorderTest {
 
     @Test
     fun clockRestartWithRepeatedPictureRetainsNewVoiceOrUnconfirmedLastFrame() {
-        for (scenario in listOf("different voice", "different timing", "stop", "another source")) {
+        for (scenario in listOf("different voice", "different timing", "same inter frame", "stop", "another source")) {
             val muxer = FlvRecordingMuxer()
             val out = ByteArrayOutputStream()
             fun video(gen: Long, time: Long) {
@@ -521,12 +521,21 @@ class SharedStreamRecorderTest {
                 val raw = makeRawFlvTag(8, time, byteArrayOf(0xaf.toByte(), 1) + ByteArray(48) { n })
                 muxer.onFlvTag(gen, raw, 8, time, time, false, false, out)
             }
+            fun inter(gen: Long, time: Long) {
+                val raw = makeAvcNaluTag(time, false, ByteArray(64) { 0x41 })
+                muxer.onFlvTag(gen, raw, 9, time, time, false, false, out)
+            }
             video(1, 8_000)
+            if (scenario == "same inter frame") inter(1, 8_003)
             audio(1, 8_007, 2)
             video(-1, 0)
             when (scenario) {
                 "different voice" -> audio(-1, 7, 3)
                 "different timing" -> audio(-1, 17, 2)
+                "same inter frame" -> {
+                    inter(-1, 3)
+                    audio(-1, 7, 3)
+                }
                 "another source" -> muxer.onFlvHeader(3, makeFlvHeader(5))
                 else -> muxer.flushPendingKey()
             }
@@ -535,8 +544,10 @@ class SharedStreamRecorderTest {
             reader.push(out.toByteArray())
             assertTrue(reader.skipHeader())
             val tags = drainAllTags(reader)
-            assertEquals(scenario, 2, tags.count { it.type == 9 })
-            if (scenario == "different voice") assertEquals(listOf(2, 3), tags.filter { it.type == 8 }.map { it.raw[13].toInt() })
+            assertEquals(scenario, 2, tags.count { it.type == 9 && it.isKeyframe })
+            if (scenario == "different voice" || scenario == "same inter frame") {
+                assertEquals(listOf(2, 3), tags.filter { it.type == 8 }.map { it.raw[13].toInt() })
+            }
         }
     }
 

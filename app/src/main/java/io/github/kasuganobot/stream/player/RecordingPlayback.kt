@@ -18,9 +18,32 @@ import androidx.media3.extractor.mp4.FragmentedMp4Extractor
 import androidx.media3.extractor.text.SubtitleParser
 import androidx.media3.extractor.ts.TsExtractor
 import java.io.InputStream
+import java.util.concurrent.atomic.AtomicBoolean
 
-/** An old FLV can contain AAC despite a video-only track declaration. Only repair the read view. */
-internal data class RecordingFlvInfo(val hevc: Boolean, val extraFlags: Int)
+/** Correct only the local read view. Never rewrite an existing recording. */
+internal data class RecordingFlvInfo(
+    val hevc: Boolean,
+    val extraFlags: Int,
+    val unconfirmedAudio: Boolean = false,
+    val earlyAudio: List<Int> = emptyList()
+) {
+    fun patch(buffer: ByteArray, offset: Int, count: Int, position: Long, videoOnly: Boolean) {
+        if (position <= 4 && position + count > 4) {
+            val index = offset + (4 - position).toInt()
+            val flags = buffer[index].toInt() or extraFlags
+            buffer[index] = (if (videoOnly) flags and 4.inv() else flags).toByte()
+        }
+        if (earlyAudio.isEmpty() || position > earlyAudio.last()) return
+        // Media3 cannot enqueue an AAC sample before it has a format. Ignore only
+        // those incomplete tags, keeping every byte offset and the later ASC intact.
+        var i = earlyAudio.binarySearch(position.toInt())
+        if (i < 0) i = i.inv()
+        while (i < earlyAudio.size && earlyAudio[i] < position + count) {
+            val index = offset + (earlyAudio[i++] - position).toInt()
+            if ((buffer[index].toInt() and 31) == FlvConstants.TAG_AUDIO) buffer[index] = 0
+        }
+    }
+}
 
 internal fun probeRecordedFlv(input: InputStream): RecordingFlvInfo? {
     val demux = FlvDemuxer()
@@ -28,22 +51,27 @@ internal fun probeRecordedFlv(input: InputStream): RecordingFlvInfo? {
     var flags = -1
     var observed = 0
     var hevc = false
+    var bytesRead = 0
+    val earlyAudio = ArrayList<Int>()
     // Never scan the whole recording for a missing stream. Typical files need just the first read.
     for (chunk in 0 until 128) {
         val size = input.read(scratch)
         if (size <= 0) break
+        bytesRead += size
         demux.push(scratch, 0, size)
         if (!demux.skipHeader()) continue
         if (demux.headerBytes.isEmpty()) return null
         flags = demux.headerBytes[4].toInt() and 5
         demux.forEachNextTagSlice { tag ->
             if (tag.length > 15) {
-                if (tag.type == FlvConstants.TAG_AUDIO) {
+                if (tag.type == FlvConstants.TAG_AUDIO && observed and 4 == 0) {
                     val format = (tag.buffer[tag.offset + 11].toInt() and 0xff) ushr 4
                     // Raw AAC without an AudioSpecificConfig cannot initialize the
                     // decoder. Do not turn a viewable legacy video into a stalled A/V file.
                     if (format != 10 || (tag.isSequenceHeader && tag.length >= 19)) {
                         observed = observed or 4
+                    } else if (earlyAudio.size < 512) {
+                        earlyAudio.add(bytesRead - demux.pendingBytes)
                     }
                 }
                 if (tag.type == FlvConstants.TAG_VIDEO && observed and 1 == 0) {
@@ -52,17 +80,21 @@ internal fun probeRecordedFlv(input: InputStream): RecordingFlvInfo? {
                 }
             }
         }
-        if (observed and 1 != 0 && (observed or flags) == 5) {
-            return RecordingFlvInfo(hevc, observed and flags.inv())
-        }
+        if (observed == 5) break
     }
-    return if (flags >= 0) RecordingFlvInfo(hevc, observed and flags.inv()) else null
+    if (flags < 0) return null
+    return RecordingFlvInfo(
+        hevc, observed and flags.inv(),
+        unconfirmedAudio = observed == 1 && flags and 4 != 0,
+        earlyAudio = if (observed and 4 != 0) earlyAudio else emptyList()
+    )
 }
 
 @OptIn(UnstableApi::class)
 internal class RecordingFlagReader(
     private val source: DataSource,
-    private val extraFlags: Int
+    private val info: RecordingFlvInfo,
+    private val videoOnly: Boolean
 ) : DataSource by source {
     private var position = 0L
 
@@ -74,10 +106,7 @@ internal class RecordingFlagReader(
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
         val count = source.read(buffer, offset, length)
         if (count > 0) {
-            if (position <= 4 && position + count > 4) {
-                val index = offset + (4 - position).toInt()
-                buffer[index] = (buffer[index].toInt() or extraFlags).toByte()
-            }
+            info.patch(buffer, offset, count, position, videoOnly)
             position += count
         }
         return count
@@ -88,7 +117,8 @@ internal class RecordingFlagReader(
 internal fun createRecordingPlayer(
     context: Context,
     info: RecordingFlvInfo?,
-    voice: RecordingVoiceProcessor
+    voice: RecordingVoiceProcessor,
+    videoOnly: AtomicBoolean
 ): ExoPlayer {
     val app = context.applicationContext
     val renderers = object : StreamRenderersFactory(app) {
@@ -103,8 +133,9 @@ internal fun createRecordingPlayer(
     }.setEnableDecoderFallback(true)
     val content = DataSource.Factory {
         val reader = ContentDataSource(app)
-        val flags = info?.extraFlags ?: 0
-        if (flags == 0) reader else RecordingFlagReader(reader, flags)
+        val fallback = videoOnly.get()
+        if (info == null || (!fallback && info.extraFlags == 0 && info.earlyAudio.isEmpty())) reader
+        else RecordingFlagReader(reader, info, fallback)
     }
     val media = ProgressiveMediaSource.Factory(content, ExtractorsFactory {
         when {

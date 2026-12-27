@@ -1061,6 +1061,40 @@ class FlvTagSplicerTest {
     }
 
     @Test
+    @OptIn(UnstableApi::class)
+    fun legacyFlvTriesAdvertisedAudioBeforeFallingBackAndSkipsOnlyUndecodableEarlyTags() {
+        val video = flvHeaderWithFlags(5) + makeAvcTag(0, 0, true)
+        val early = makeFlvTag(8, 20, byteArrayOf(0xaf.toByte(), 1, 0x11))
+        val config = makeFlvTag(8, 43, byteArrayOf(0xaf.toByte(), 0, 0x12, 0x10))
+        val speech = makeFlvTag(8, 66, byteArrayOf(0xaf.toByte(), 1, 0x21, 0x40, 0x60))
+        for (input in listOf(video, video + early)) {
+            val info = checkNotNull(probeRecordedFlv(input.inputStream()))
+            assertTrue(info.unconfirmedAudio)
+            val view = input.copyOf()
+            info.patch(view, 0, view.size, 0, videoOnly = false)
+            assertArrayEquals(input, view)
+            info.patch(view, 0, view.size, 0, videoOnly = true)
+            assertEquals(1, view[4].toInt())
+            assertEquals(5, input[4].toInt())
+            assertNull(extractWithRealMedia3FlvExtractor(view).tracks[8])
+        }
+        val input = video + early + early + config + speech
+        val info = checkNotNull(probeRecordedFlv(input.inputStream()))
+        assertFalse(info.unconfirmedAudio)
+        assertEquals(listOf(video.size, video.size + early.size), info.earlyAudio)
+        for (chunkSize in listOf(1, 7, 16_384)) {
+            val view = byteArrayOf(11, 22) + input
+            for (i in input.indices step chunkSize) {
+                info.patch(view, 2 + i, minOf(input.size - i, chunkSize), i.toLong(), videoOnly = false)
+            }
+            val result = extractWithRealMedia3FlvExtractor(view.copyOfRange(2, view.size))
+            val audio = result.tracks.getValue(8)
+            assertEquals(44_100, audio.format?.sampleRate)
+            assertArrayEquals(byteArrayOf(0x21, 0x40, 0x60), audio.samples.toByteArray())
+        }
+    }
+
+    @Test
     fun oldVideoWithoutAacConfigRemainsPlayableAndNonFlvIsNotRewritten() {
         val video = flvHeaderWithFlags(1) + makeAvcTag(0L, 0, true)
         val raw = makeFlvTag(8, 20L, byteArrayOf(0xaf.toByte(), 1, 0x11))

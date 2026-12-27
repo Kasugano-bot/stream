@@ -1,11 +1,12 @@
 package io.github.kasuganobot.stream.recorder
 
+import io.github.kasuganobot.stream.player.FlvConstants
 import java.security.MessageDigest
 
 /**
  * Some FLV servers start the clock at zero on every connection and replay several
  * seconds of already recorded packets. A repeated picture alone can also be a new
- * still frame. Require a unique keyframe and its next timed packet, both identical
+ * still frame. Require a unique keyframe and its next audio packet, both identical
  * apart from the FLV clock. Only the recorder IO thread accesses this history.
  */
 internal class FlvHandoffHistory {
@@ -30,7 +31,10 @@ internal class FlvHandoffHistory {
     fun written(raw: ByteArray, time: Long, key: Boolean) {
         incomplete?.let { anchor ->
             val delta = time - anchor.time
-            if (!key && delta in 0L..150L && raw.size > 24) {
+            // Even two identical pictures do not imply that the speech was the same.
+            if (!key && (raw[0].toInt() and 31) == FlvConstants.TAG_AUDIO &&
+                delta in 0L..150L && raw.size > 24
+            ) {
                 anchor.delayMs = delta
                 anchor.next = signature(raw)
             }

@@ -31,6 +31,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
@@ -50,6 +51,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
+import java.util.concurrent.atomic.AtomicBoolean
 
 internal fun Uri.isLocalRecording(packageName: String) = scheme == "content" &&
     (authority == "media" || authority == "${packageName}.fileprovider")
@@ -87,16 +90,48 @@ internal class RecordingReplayActivity : ComponentActivity() {
                 // Home can arrive before storage responds. Defer decoder allocation and
                 // buffering until the replay is visible again.
                 lifecycle.currentStateFlow.first { it.isAtLeast(Lifecycle.State.STARTED) }
-                val exo = createRecordingPlayer(this@RecordingReplayActivity, info, voice)
+                val videoOnly = AtomicBoolean(false)
+                val exo = createRecordingPlayer(this@RecordingReplayActivity, info, voice, videoOnly)
                 player = exo
+                val item = MediaItem.fromUri(uri)
+                var prepared = false
+                fun retryUnconfirmedAudio(): Boolean {
+                    if (info?.unconfirmedAudio != true || prepared || !videoOnly.compareAndSet(false, true)) {
+                        return false
+                    }
+                    // Always attempt the declared audio first. Its configuration might
+                    // simply be farther into the recording than the bounded probe.
+                    lifecycleScope.launch {
+                        yield() // Let the failed player's callback finish before preparing again.
+                        lifecycle.currentStateFlow.first { it.isAtLeast(Lifecycle.State.STARTED) }
+                        if (player === exo && !isFinishing && !prepared) {
+                            exo.setMediaItem(item)
+                            exo.prepare()
+                        }
+                    }
+                    return true
+                }
                 exo.addListener(object : Player.Listener {
+                    override fun onPlaybackStateChanged(playbackState: Int) {
+                        if (playbackState == Player.STATE_READY) prepared = true
+                    }
+
                     override fun onPlayerError(playbackError: PlaybackException) {
-                        error = "无法解码这段录像，请返回录像库使用「播放」"
+                        if (!retryUnconfirmedAudio()) error = "无法解码这段录像，请返回录像库使用「播放」"
                     }
                 })
-                exo.setMediaItem(MediaItem.fromUri(uri))
+                exo.setMediaItem(item)
                 exo.playWhenReady = lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
                 exo.prepare()
+                if (info?.unconfirmedAudio == true) {
+                    lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                        if (prepared || error != null) return@repeatOnLifecycle
+                        delay(8_000)
+                        if (!prepared && exo.playbackState == Player.STATE_BUFFERING) {
+                            retryUnconfirmedAudio()
+                        }
+                    }
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
