@@ -971,6 +971,99 @@ class SharedStreamRecorderTest {
     }
 
     @Test
+    fun originalGopSurvivesSpeculativeHttpWhileAReopenedSourceStillRequiresAKeyframe() {
+        for (scenario in listOf("pending-http", "config-only", "reset-and-failure")) {
+            val playing = AtomicBoolean(true)
+            val blocked = CountDownLatch(1)
+            val finish = CountDownLatch(1)
+            val ended = CountDownLatch(1)
+            val asc = makeAacSeqHeaderTag(0, byteArrayOf(0x12, 0x10))
+            val bootstrap = FlvTapBootstrap(1, makeFlvHeader(5), null, null, asc, true, true)
+            val source = object : java.io.ByteArrayInputStream(makeFlvHeader(5) + asc + makeAacRawTag(20, 99)) {
+                override fun read(b: ByteArray, off: Int, len: Int): Int {
+                    val n = super.read(b, off, len)
+                    if (n < 0) {
+                        blocked.countDown()
+                        finish.await(6, TimeUnit.SECONDS)
+                    }
+                    return n
+                }
+                override fun close() {
+                    finish.countDown()
+                    ended.countDown()
+                }
+            }
+            val provider = object : LiveStreamTapProvider {
+                lateinit var tap: FlvStreamTapListener
+                override fun isActivelyStreamingForTap(room: LiveRoom, stream: PlayableStream) = playing.get()
+                override fun attachFlvTap(
+                    room: LiveRoom, stream: PlayableStream, listener: FlvStreamTapListener
+                ): FlvTapAttachment {
+                    tap = listener
+                    return FlvTapAttachment(SimpleSubscription {}, bootstrap)
+                }
+                override fun attachHlsTap(room: LiveRoom, stream: PlayableStream, listener: HlsStreamTapListener) = null
+            }
+            lateinit var output: File
+            val recorder = LiveStreamRecorder(
+                callFactory = fakeCallFactory { req ->
+                    if (scenario == "pending-http") {
+                        blocked.countDown()
+                        finish.await(6, TimeUnit.SECONDS)
+                        errorResponse(req, 503)
+                    } else {
+                        Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                            .body(source.source().buffer().asResponseBody("video/x-flv".toMediaType(), -1)).build()
+                    }
+                },
+                sinkFactory = createTempSinkFactory { output = it },
+                tapProvider = provider
+            )
+            try {
+                val (room, stream) = sampleFlvRoomAndStream()
+                recorder.startRecording(room, stream)
+                fun emit(raw: ByteArray) = emitRawTagToListener(provider.tap, 1, raw)
+                fun sync() {
+                    val barrier = FlvTapEvent.SyncBarrier()
+                    assertTrue((provider.tap as FlvTapEventQueue).channel.trySend(barrier).isSuccess)
+                    awaitCondition { barrier.done.isCompleted }
+                    assertTrue(barrier.done.isCompleted)
+                }
+                emit(makeAvcNaluTag(1_000, true, byteArrayOf(0x65, 1)))
+                emit(makeAacRawTag(1_020, 1))
+                playing.set(false)
+                assertTrue(blocked.await(4, TimeUnit.SECONDS))
+                playing.set(true)
+                val reset = scenario == "reset-and-failure"
+                if (reset) provider.tap.onSourceReset(bootstrap)
+                emit(makeAacRawTag(1_040, 2))
+                emit(makeAvcNaluTag(1_060, false, byteArrayOf(0x41, 2)))
+                sync()
+                if (reset) {
+                    finish.countDown()
+                    assertTrue(ended.await(2, TimeUnit.SECONDS))
+                    emit(makeAvcNaluTag(1_080, false, byteArrayOf(0x41, 3)))
+                    emit(makeAvcNaluTag(1_100, true, byteArrayOf(0x65, 4)))
+                    emit(makeAacRawTag(1_120, 4))
+                    sync()
+                }
+                val item = checkNotNull(recorder.stopRecording())
+                if (!reset) assertFalse(item.warning, item.isPartial)
+                val reader = FlvDemuxer()
+                reader.push(output.readBytes())
+                assertTrue(reader.skipHeader())
+                val tags = drainAllTags(reader).filterNot { it.isSequenceHeader }
+                val expected = if (reset) listOf(1, 4) else listOf(1, 2)
+                assertEquals(scenario, expected, tags.filter { it.type == 8 }.map { it.raw[13].toInt() })
+                assertEquals(scenario, expected, tags.filter { it.type == 9 }.map { it.raw[it.raw.size - 5].toInt() })
+            } finally {
+                finish.countDown()
+                recorder.release()
+            }
+        }
+    }
+
+    @Test
     fun stoppingDuringSlowStandaloneWriteDrainsQueuedAudioAndResumedVideoInOrder() {
         // The sink stalls on the large bridge keyframe until the trailing audio
         // has already reached the bridge channel and the user presses Stop.

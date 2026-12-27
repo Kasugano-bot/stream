@@ -515,6 +515,26 @@ class LiveStreamRecorder private constructor(
             }
         }
 
+        fun consumeStandalone(bridge: StandaloneFlvBridgeHandle, event: FlvTapEvent) {
+            // A speculative independent connection must not invalidate the original
+            // GOP just by sending a header. Retain only its latest configuration
+            // until the first picture that can actually take over the recording.
+            val pending = bridge.preroll
+            if (pending != null) {
+                if (event is FlvTapEvent.SyncBarrier) {
+                    event.done.complete(Unit)
+                    return
+                }
+                if (!pending.ready(event)) return
+                bridge.preroll = null
+                pending.header?.let { applyTapEventToMuxer(it) }
+                pending.script?.let { applyTapEventToMuxer(it) }
+                pending.video?.let { applyTapEventToMuxer(it) }
+                pending.audio?.let { applyTapEventToMuxer(it) }
+            }
+            applyTapEventToMuxer(event)
+        }
+
         // Keep each independent pull's backlog separate. A delayed sender from a
         // previous call must never appear in a later pause/resume cycle.
         fun stopStandaloneBridge(handover: Boolean = false, drain: Boolean = true) {
@@ -523,13 +543,13 @@ class LiveStreamRecorder private constructor(
             standaloneBridgeCompletedAtMs = 0L
             session.standalonePullJob = null
             active.cancelAndClose()
-            active.latestStream?.let { currentStream = it }
             if (drain) {
+                active.latestStream?.let { currentStream = it }
                 // The producer is sealed. Consume all complete tags that reached
                 // the queue before handover or Stop, including the final AAC packet.
                 while (true) {
                     val event = active.events.tryReceive().getOrNull() ?: break
-                    applyTapEventToMuxer(event)
+                    consumeStandalone(active, event)
                 }
             }
             if (handover && !session.stopRequested.get()) {
@@ -537,8 +557,15 @@ class LiveStreamRecorder private constructor(
             }
         }
 
-        fun stopStandaloneBridgeAndReplayPendingTapControl() {
-            stopStandaloneBridge(handover = true)
+        fun stopStandaloneBridgeAndReplayPendingTapControl(originalContinues: Boolean = false) {
+            val bridge = standaloneBridge
+            stopStandaloneBridge(handover = true, drain = !originalContinues)
+            if (bridge?.skippedSharedMedia == true && bridge.preroll != null) {
+                // The new source never took over and a break was already observed.
+                // Don't output a P-frame that depends on a skipped shared picture.
+                muxer.onOverflowDrop()
+                session.recordUnrecoverableGap("续录交接期间缺少可用画面，已从下一关键帧继续")
+            }
             pendingTapBootstrap?.let { muxer.onBootstrap(it) }
             pendingTapHeader?.let { muxer.onFlvHeader(it.sourceGeneration, it.headerBytes) }
             pendingTapScriptTag?.let { applyTapEventToMuxer(it) }
@@ -575,15 +602,20 @@ class LiveStreamRecorder private constructor(
                     val isControl = ev.isSequenceHeader || ev.type == FlvConstants.TAG_SCRIPT
                     if (!isControl) {
                         lastTapMediaAtMs = recorderMonotonicMs()
-                        if (standaloneBridge != null) {
-                            // READY, a fresh FLV header, audio, or a predictive picture
-                            // cannot resume a video GOP from a different connection.
-                            if (muxer.needsVideoAnchor || pendingTapVideoSeqTag != null ||
-                                pendingTapBootstrap?.hasVideoTrack == true
+                        val bridge = standaloneBridge
+                        if (bridge != null) {
+                            val originalContinues = bridge.preroll != null && !bridge.skippedSharedMedia &&
+                                pendingTapBootstrap == null && pendingTapHeader == null &&
+                                muxer.canContinueSource(ev.sourceGeneration, ev.segmentIndex)
+                            if (!originalContinues &&
+                                (muxer.needsVideoAnchor || pendingTapVideoSeqTag != null ||
+                                    pendingTapBootstrap?.hasVideoTrack == true) &&
+                                (ev.type != FlvConstants.TAG_VIDEO || !ev.isKeyframe)
                             ) {
-                                if (ev.type != FlvConstants.TAG_VIDEO || !ev.isKeyframe) return
+                                bridge.skippedSharedMedia = true
+                                return
                             }
-                            stopStandaloneBridgeAndReplayPendingTapControl()
+                            stopStandaloneBridgeAndReplayPendingTapControl(originalContinues)
                         }
                         applyTapEventToMuxer(ev)
                     } else if (standaloneBridge == null) {
@@ -720,6 +752,9 @@ class LiveStreamRecorder private constructor(
                         initialStream = currentStream,
                         generationAllocator = standaloneSeedGen
                     )
+                    if (muxer.headerEmitted && !muxer.waitingKeyframe && muxer.needsVideoAnchor) {
+                        bridgeHandle.preroll = FlvBridgePreroll()
+                    }
                     standaloneBridge = bridgeHandle
                     standaloneBridgeCompletedAtMs = 0L
                     session.standalonePullJob = bridgeHandle.job
@@ -737,14 +772,14 @@ class LiveStreamRecorder private constructor(
                         }
                         val stEv = standaloneEvents.tryReceive().getOrNull() ?: break
                         processedStandalone = true
-                        applyTapEventToMuxer(stEv)
+                        consumeStandalone(bridge, stEv)
                     }
                     if (!session.stopRequested.get() && !processedStandalone) {
                         if (bridge.job?.isCompleted == true) {
                             // Drain any trailing events emitted right before bridge completion
                             while (true) {
                                 val rem = standaloneEvents.tryReceive().getOrNull() ?: break
-                                applyTapEventToMuxer(rem)
+                                consumeStandalone(bridge, rem)
                             }
                             // Never restart an exhausted bridge in a tight loop just
                             // because the stalled player still reports playWhenReady.
@@ -795,7 +830,7 @@ class LiveStreamRecorder private constructor(
                                     result.getOrNull()?.let { consumeShared(tapQueue, it) }
                                 }
                                 standaloneEvents.onReceiveCatching { result ->
-                                    result.getOrNull()?.let { applyTapEventToMuxer(it) }
+                                    result.getOrNull()?.let { consumeStandalone(bridge, it) }
                                 }
                                 bridge.job?.let { it.onJoin { } }
                                 if (!isCurrentlyAttached) onTimeout(FLV_REATTACH_PROBE_MS) { }
@@ -832,7 +867,44 @@ class LiveStreamRecorder private constructor(
         }
     }
 
+    /** Owned solely by the recording worker. Keep at most one header per type. */
+    private class FlvBridgePreroll {
+        var header: FlvTapEvent.FlvHeader? = null
+        var script: FlvTapEvent.Tag? = null
+        var video: FlvTapEvent.Tag? = null
+        var audio: FlvTapEvent.Tag? = null
+        private var generation = 0L
+
+        fun ready(event: FlvTapEvent): Boolean {
+            val source = when (event) {
+                is FlvTapEvent.FlvHeader -> event.sourceGeneration
+                is FlvTapEvent.Tag -> event.sourceGeneration
+                else -> return false
+            }
+            if (generation != source) {
+                generation = source
+                header = null
+                script = null
+                video = null
+                audio = null
+            }
+            when (event) {
+                is FlvTapEvent.FlvHeader -> header = event
+                is FlvTapEvent.Tag -> when {
+                    event.type == FlvConstants.TAG_SCRIPT -> script = event
+                    event.type == FlvConstants.TAG_VIDEO && event.isSequenceHeader -> video = event
+                    event.type == FlvConstants.TAG_AUDIO && event.isSequenceHeader -> audio = event
+                    event.type == FlvConstants.TAG_VIDEO && event.isKeyframe -> return true
+                }
+                else -> Unit
+            }
+            return false
+        }
+    }
+
     private class StandaloneFlvBridgeHandle(private val session: ActiveRecordingSession) {
+        var preroll: FlvBridgePreroll? = null
+        var skippedSharedMedia = false
         val aborted = AtomicBoolean(false)
         val events = Channel<FlvTapEvent>(capacity = 128)
         @Volatile var latestStream: PlayableStream? = null
