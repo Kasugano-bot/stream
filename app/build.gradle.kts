@@ -26,6 +26,8 @@ android {
         }
     }
     buildToolsVersion = "37.0.0"
+    // The region table already compresses each block separately for random access.
+    androidResources.noCompress += "psip"
 
     defaultConfig {
         applicationId = "io.github.kasuganobot.stream"
