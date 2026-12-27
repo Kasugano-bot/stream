@@ -4,6 +4,11 @@ import io.github.kasuganobot.stream.core.model.DanmakuMessage
 import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.ui.screens.ChatAutoScrollLogic
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -12,6 +17,36 @@ import org.junit.Test
 class ChatSessionTest {
     private val channel = LiveRoom(Platform.DOUYIN, "123", title = "A", streamerName = "B",
         realRoomId = "1234567890000000001")
+
+    @Test
+    fun hiddenPanelRetainsOnlyTheNewestMessagesAndPublishesOnceOnReturn() = runTest {
+        val history = ChatHistory()
+        val message = DanmakuMessage(1, Platform.HUYA, "name", "text")
+        backgroundScope.launch(start = CoroutineStart.UNDISPATCHED) { history.observePanel() }
+        for (i in 1L..1_000L) {
+            assertFalse(history.append(message.copy(id = i)))
+            history.publish()
+        }
+        assertTrue(history.messages.value.isEmpty())
+        val first = launch(start = CoroutineStart.UNDISPATCHED) { history.messages.collect {} }
+        yield()
+        assertEquals((801L..1_000L).toList(), history.messages.value.map { it.id })
+        assertTrue(history.append(message.copy(id = 1_001)))
+        history.publish()
+        first.cancelAndJoin()
+        assertFalse(history.append(message.copy(id = 1_002)))
+        history.publish()
+        assertEquals(1_001L, history.messages.value.last().id)
+        history.removeBlocked { it.id % 2L == 0L }
+        assertTrue(history.messages.value.none { it.id % 2L == 0L })
+        assertFalse(history.append(message.copy(id = 1_003)))
+        val second = launch(start = CoroutineStart.UNDISPATCHED) { history.messages.collect {} }
+        yield()
+        assertEquals(1_003L, history.messages.value.last().id)
+        history.clear()
+        assertTrue(history.messages.value.isEmpty())
+        second.cancelAndJoin()
+    }
 
     @Test
     fun broadcastIdentityCanChangeWithoutChangingTheVideoTarget() {

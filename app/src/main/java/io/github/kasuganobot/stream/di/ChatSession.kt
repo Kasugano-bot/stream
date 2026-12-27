@@ -4,6 +4,10 @@ import io.github.kasuganobot.stream.core.model.DanmakuMessage
 import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.platform.douyin.DouyinDanmakuClient
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 
 /** A stable channel or web ID can host a different broadcast than the cached preview. */
 internal fun chatTargetChanged(previous: LiveRoom, current: LiveRoom): Boolean {
@@ -30,5 +34,54 @@ internal class ChatSequence {
     fun append(message: DanmakuMessage): DanmakuMessage {
         val id = ++next
         return if (message.id == id) message else message.copy(id = id)
+    }
+}
+
+/**
+ * Main dispatcher only. Retain recent messages across fullscreen and reconnects,
+ * but do not build lists or wake the batching coroutine when the panel is absent.
+ */
+internal class ChatHistory {
+    private val recent = ArrayDeque<DanmakuMessage>(CAPACITY)
+    private val snapshots = MutableStateFlow<List<DanmakuMessage>>(emptyList())
+    val messages = snapshots.asStateFlow()
+    private var dirty = false
+
+    suspend fun observePanel() {
+        snapshots.subscriptionCount.map { it > 0 }.distinctUntilChanged().collect { visible ->
+            if (visible) publish()
+        }
+    }
+
+    fun append(message: DanmakuMessage): Boolean {
+        if (recent.size == CAPACITY) recent.removeFirst()
+        recent.addLast(message)
+        dirty = true
+        return snapshots.subscriptionCount.value > 0
+    }
+
+    fun publish() {
+        if (dirty && snapshots.subscriptionCount.value > 0) {
+            dirty = false
+            snapshots.value = recent.toList()
+        }
+    }
+
+    fun removeBlocked(blocks: (DanmakuMessage) -> Boolean) {
+        if (recent.removeAll(blocks) || snapshots.value.any(blocks)) {
+            // Never flash a now-blocked name from an older snapshot on re-entry.
+            dirty = false
+            snapshots.value = recent.toList()
+        }
+    }
+
+    fun clear() {
+        dirty = false
+        recent.clear()
+        snapshots.value = emptyList()
+    }
+
+    private companion object {
+        const val CAPACITY = 200
     }
 }

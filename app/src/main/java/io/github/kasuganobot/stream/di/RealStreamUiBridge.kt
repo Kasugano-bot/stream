@@ -240,8 +240,8 @@ class RealStreamUiBridge(
 
     private val chatSequence = ChatSequence()
     private val chatGeneration = MutableStateFlow(0L)
-    private val _liveChatMessages = MutableStateFlow<List<DanmakuMessage>>(emptyList())
-    override val liveChatMessages: StateFlow<List<DanmakuMessage>> = _liveChatMessages.asStateFlow()
+    private val chatHistory = ChatHistory()
+    override val liveChatMessages = chatHistory.messages
 
     private val _streamTelemetry = MutableStateFlow(LiveStreamTelemetryUi())
     override val streamTelemetry: StateFlow<LiveStreamTelemetryUi> = _streamTelemetry.asStateFlow()
@@ -437,6 +437,7 @@ class RealStreamUiBridge(
     }
 
     init {
+        appScope.launch { chatHistory.observePanel() }
         // Reconcile any interrupted two-phase backup restore transaction on startup
         appScope.launch(Dispatchers.IO) {
             try {
@@ -1237,7 +1238,7 @@ class RealStreamUiBridge(
         _isDanmakuActivelyAnimating.value = false
         _activeVideoFps.value = 0f
         _streamTelemetry.value = LiveStreamTelemetryUi()
-        _liveChatMessages.value = emptyList()
+        chatHistory.clear()
 
         val preservePiP = _liveRoomState.value.isInPictureInPicture
         _liveRoomState.value = LiveRoomUiState(
@@ -1318,7 +1319,7 @@ class RealStreamUiBridge(
             if (chatChanged) {
                 stopDanmakuSession()
                 chatGeneration.value++
-                _liveChatMessages.value = emptyList()
+                chatHistory.clear()
             }
             if (targetChanged) {
                 // A confirmed room may differ from a cached alias. Never renew, resume
@@ -1430,7 +1431,7 @@ class RealStreamUiBridge(
         streamResolveJob = null
         stopDanmakuSession()
         stopActiveRecordingAsync(RecordingStopReason.STREAM_UNAVAILABLE)
-        _liveChatMessages.value = emptyList()
+        chatHistory.clear()
         val endReason = when (status) {
             LiveStatus.REPLAY -> "replayUnavailable"
             LiveStatus.LIVE -> "streamUnavailable"
@@ -1706,22 +1707,15 @@ class RealStreamUiBridge(
         activeDanmakuClient = client
 
         danmakuSessionJob = appScope.launch {
-            val chatLock = Any()
             var filter = DanmakuFilter(preferences.value.danmakuFilters, room.platform)
-            val chatDeque = ArrayDeque<DanmakuMessage>(CHAT_HISTORY_CAPACITY + 1)
-            for (existing in _liveChatMessages.value.takeLast(CHAT_HISTORY_CAPACITY)) {
-                if (!filter.blocks(existing)) chatDeque.addLast(existing)
-            }
+            chatHistory.removeBlocked(filter::blocks)
             // Both collectors run on the same main dispatcher. Re-filter retained chat
             // even when the room is quiet, without reconnecting or polling.
             launch {
                 danmakuFiltersFlow.collect { rules ->
                     if (token != activeRoomSessionToken || activeDanmakuClient !== client) return@collect
                     filter = DanmakuFilter(rules, room.platform)
-                    synchronized(chatLock) {
-                        chatDeque.removeAll(filter::blocks)
-                        _liveChatMessages.value = chatDeque.toList()
-                    }
+                    chatHistory.removeBlocked(filter::blocks)
                 }
             }
             val chatFlushSignal = Channel<Unit>(Channel.CONFLATED)
@@ -1742,11 +1736,8 @@ class RealStreamUiBridge(
                         delay(CHAT_BATCH_WINDOW_MS - elapsed)
                     }
                     if (token != activeRoomSessionToken || activeDanmakuClient !== client) break
-                    val snapshot = synchronized(chatLock) {
-                        chatFlushSignal.tryReceive()
-                        chatDeque.toList()
-                    }
-                    _liveChatMessages.value = snapshot
+                    chatFlushSignal.tryReceive()
+                    chatHistory.publish()
                     lastFlushAtMs = monotonicNowMs()
                 }
             }
@@ -1777,16 +1768,13 @@ class RealStreamUiBridge(
                         is DanmakuEvent.Message -> {
                             if (filter.blocks(event.message)) return@collect
                             // 0ms immediate delivery to 120Hz DanmakuStage Canvas
-                            if (!_liveRoomState.value.isListening) {
+                            val state = _liveRoomState.value
+                            if (!state.isListening && state.isPlaying && preferences.value.danmakuConfig.enabled) {
                                 _danmakuBus.tryEmit(event.message)
                             }
 
                             // Decoupled 200-capacity ring buffer + conflated wakeup for chat UI panel
-                            synchronized(chatLock) {
-                                if (chatDeque.size >= CHAT_HISTORY_CAPACITY) {
-                                    chatDeque.removeFirst()
-                                }
-                                chatDeque.addLast(chatSequence.append(event.message))
+                            if (chatHistory.append(chatSequence.append(event.message))) {
                                 chatFlushSignal.trySend(Unit)
                             }
                         }
@@ -1870,7 +1858,7 @@ class RealStreamUiBridge(
         _activeVideoFps.value = 0f
         _videoBoundsInWindow.value = null
         _streamTelemetry.value = LiveStreamTelemetryUi()
-        _liveChatMessages.value = emptyList()
+        chatHistory.clear()
         _liveRoomState.value = LiveRoomUiState(decodeMode = preferences.value.decodeMode)
     }
 
@@ -1959,7 +1947,7 @@ class RealStreamUiBridge(
         }
         @Suppress("DEPRECATION")
         if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN && _liveRoomState.value.room == null) {
-            _liveChatMessages.value = emptyList()
+            chatHistory.clear()
         }
     }
 
@@ -2465,7 +2453,6 @@ class RealStreamUiBridge(
     companion object {
         private const val RESOLVE_FAILURE_ERROR_CODE = -1001
         private const val ROOM_DETAIL_FAILURE_ERROR_CODE = -1002
-        private const val CHAT_HISTORY_CAPACITY = 200
         private const val CHAT_BATCH_WINDOW_MS = 110L
         private const val POPULARITY_THROTTLE_MS = 2_000L
         private const val ROOM_RECHECK_MS = 5_000L

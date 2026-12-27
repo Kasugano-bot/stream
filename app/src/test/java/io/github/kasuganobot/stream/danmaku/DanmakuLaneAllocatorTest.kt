@@ -43,6 +43,29 @@ class DanmakuLaneAllocatorTest {
     }
 
     @Test
+    fun stationaryLaneSleepsUntilExpiryOrQueueDeadlineAndDoesNotDelayNewMotion() {
+        val allocator = DanmakuLaneAllocator<String>()
+        allocator.updateEnvironment(360f, 200f, 360f, 16f, DanmakuConfig(areaFraction = 0.1f))
+        assertEquals(0L, allocator.stationaryWaitMs(0))
+        allocator.enqueue(msg(1, "top", DanmakuType.TOP), 0L)
+        assertTrue(allocator.stepFrame(0f, 0L, measurer = fakeMeasurer))
+        assertEquals(4_000L, allocator.stationaryWaitMs(0))
+        allocator.enqueue(msg(2, "stale"), 500)
+        assertFalse(allocator.stepFrame(0.5f, 500L, measurer = fakeMeasurer))
+        assertEquals(1_601L, allocator.stationaryWaitMs(500L))
+        assertFalse(allocator.stepFrame(1.601f, 2_101L, measurer = fakeMeasurer))
+        assertEquals(0, allocator.queuedCount)
+        assertTrue(allocator.stationaryWaitMs(2_101L) in 1_899L..1_900L)
+        allocator.enqueue(msg(3, "fresh"), 3_750L)
+        assertFalse(allocator.stepFrame(1.649f, 3_750L, measurer = fakeMeasurer))
+        assertTrue(allocator.stationaryWaitMs(3_750L) in 250L..251L)
+        assertTrue(allocator.stepFrame(0.251f, 4_001L, measurer = fakeMeasurer))
+        assertTrue(allocator.hasScrollingBullets)
+        assertEquals("fresh", allocator.activeBullets.single().text)
+        assertEquals(0L, allocator.stationaryWaitMs(4_001L))
+    }
+
+    @Test
     fun singleLaneNeverOverlaysFixedAndMovingCommentsInEitherOrder() {
         val modes = listOf(DanmakuType.TOP, DanmakuType.BOTTOM, DanmakuType.SCROLL)
         for (first in modes) {

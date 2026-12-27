@@ -336,6 +336,23 @@ class DanmakuLaneAllocator<TPayload> {
     val queuedCount: Int
         get() = waitingQueue.size
 
+    /**
+     * Once a frame cannot place more bullets, a fixed lane cannot change again
+     * before its first expiry. New input and configuration changes wake us early.
+     */
+    internal fun stationaryWaitMs(nowMs: Long): Long {
+        if (hasScrollingBullets || !hasWork) return 0
+        var nextMs = (DanmakuKinematics.FIXED_BULLET_DURATION_SEC * 1000f).toLong()
+        for (i in _activeBullets.indices) {
+            val remaining = DanmakuKinematics.FIXED_BULLET_DURATION_SEC - _activeBullets[i].elapsedSec
+            nextMs = minOf(nextMs, ceil(remaining * 1_000f).toLong())
+        }
+        waitingQueue.firstOrNull()?.let { head ->
+            nextMs = minOf(nextMs, head.enqueuedAtMs + DanmakuKinematics.QUEUE_STALE_TIMEOUT_MS + 1L - nowMs)
+        }
+        return nextMs.coerceAtLeast(1L)
+    }
+
     internal val pooledBulletCount: Int
         get() = bulletPool.size
 
@@ -478,6 +495,13 @@ class DanmakuLaneAllocator<TPayload> {
         this.widthDp = widthDp.coerceAtLeast(120f)
         this.fontSizePx = safeFontPx
         this.strokeWidthPx = safeStrokePx
+        if (config.enabled && currentConfig != config) {
+            repeat(waitingQueue.size) {
+                val queued = waitingQueue.removeFirst()
+                if (DanmakuKinematics.isModeVisible(queued.mode, config)) waitingQueue.addLast(queued)
+                else recycleQueuedBullet(queued)
+            }
+        }
         this.currentConfig = config
 
         if (!config.enabled) {
@@ -640,7 +664,9 @@ class DanmakuLaneAllocator<TPayload> {
                     }
                     if (keep) scrollingCount++
                 } else {
-                    b.elapsedSec += clampedDt
+                    // Fixed comments can sleep for seconds. Clamp only moving
+                    // pictures, which would otherwise jump after a missed frame.
+                    b.elapsedSec += dtSec.coerceAtLeast(0f)
                     if (b.elapsedSec >= DanmakuKinematics.FIXED_BULLET_DURATION_SEC) {
                         keep = false
                     }
@@ -680,8 +706,16 @@ class DanmakuLaneAllocator<TPayload> {
         measurerTextOnly: ((String) -> MeasuredGlyph<TPayload>)?
     ): Int {
         if (waitingQueue.isEmpty()) return 0
+        // Surviving entries stay in arrival order. Discard the stale prefix
+        // once, without rotating a full queue on every display frame.
+        while (waitingQueue.isNotEmpty() &&
+            nowMs - waitingQueue.first().enqueuedAtMs > DanmakuKinematics.QUEUE_STALE_TIMEOUT_MS
+        ) {
+            recycleQueuedBullet(waitingQueue.removeFirst())
+        }
         val safeMaxSpawns = maxSpawnsPerFrame.coerceAtLeast(0)
         val maxOnScreen = currentConfig.maxOnScreen.coerceAtLeast(1)
+        if (waitingQueue.isEmpty() || safeMaxSpawns == 0 || _activeBullets.size >= maxOnScreen) return 0
 
         val metrics = currentLaneMetrics
         val laneCount = metrics.laneCount.coerceAtLeast(1)
@@ -724,6 +758,9 @@ class DanmakuLaneAllocator<TPayload> {
                 openScrollEdgeLanes++
             }
         }
+
+        // Any empty fixed lane would also have counted as an open scroll entrance.
+        if (openScrollEdgeLanes == 0) return 0
 
         val maxTopLane = min(max(0, laneCount / 2), laneCount - 1)
         var openTopLanes = 0

@@ -45,7 +45,7 @@ import kotlinx.coroutines.withTimeoutOrNull
  *   4 MB byte-bounded LRU [DanmakuSpriteCache], reducing the 120fps draw phase to a single
  *   GPU texture quad blit (`drawImage`) per active bullet with zero per-frame text shaping.
  * - Suppresses 120Hz VSYNC wakeups whenever only stationary `TOP`/`BOTTOM` bullets are visible
- *   (sleeping on `withTimeoutOrNull(50L)`) and parks at 0% CPU when idle, paused, or disabled.
+ *   by sleeping until expiry or new input. Parks when idle, paused, or disabled.
  * - Releases 100% of cached sprite and bullet pool references when disabled or disposed so
  *   non-playback memory footprint is 0 bytes.
  */
@@ -211,11 +211,12 @@ fun DanmakuStage(
                     // Only stationary TOP/BOTTOM bullets are visible: sleep instead of spinning 120Hz VSYNC
                     activeStateEmitter.emit(false, latestOnActiveStateChanged)
                     val sleepStartNanos = if (lastFrameNanos != 0L) lastFrameNanos else System.nanoTime()
-                    val woken = withTimeoutOrNull(STATIONARY_SLEEP_TIMEOUT_MS) {
+                    val waitMs = allocator.stationaryWaitMs(sleepStartNanos / NANOS_PER_MILLI)
+                    val woken = withTimeoutOrNull(waitMs) {
                         wakeSignal.receive()
                     }
                     val nowNanos = System.nanoTime()
-                    val dtSec = ((nowNanos - sleepStartNanos).coerceIn(0L, MAX_FRAME_DELTA_NANOS)) /
+                    val dtSec = (nowNanos - sleepStartNanos).coerceAtLeast(0L) /
                         NANOS_PER_SECOND_FLOAT
                     lastFrameNanos = nowNanos
                     val visualChanged = allocator.stepFrame(
@@ -344,7 +345,6 @@ internal class ActiveStateEmitter {
 }
 
 private const val MAX_SPAWNS_PER_FRAME: Int = 6
-private const val STATIONARY_SLEEP_TIMEOUT_MS: Long = 50L
 private const val NANOS_PER_MILLI: Long = 1_000_000L
 private const val MAX_FRAME_DELTA_NANOS: Long = 100_000_000L
 private const val NANOS_PER_SECOND_FLOAT: Float = 1_000_000_000f
