@@ -523,6 +523,7 @@ class LiveStreamRecorder private constructor(
                         ptsMs = ev.ptsMs,
                         isKeyframe = ev.isKeyframe,
                         isSequenceHeader = ev.isSequenceHeader,
+                        segmentIndex = ev.segmentIndex,
                         out = countingWriter
                     )
                     val after = muxer.emittedMediaBytes

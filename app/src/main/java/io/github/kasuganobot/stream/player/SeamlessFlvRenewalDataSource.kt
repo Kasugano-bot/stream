@@ -67,7 +67,8 @@ fun interface FlvTagTapCallback {
         timestampMs: Long,
         ptsMs: Long,
         isKeyframe: Boolean,
-        isSequenceHeader: Boolean
+        isSequenceHeader: Boolean,
+        segmentIndex: Int
     )
 }
 
@@ -221,7 +222,7 @@ class SeamlessFlvRenewalDataSource(
 
     private var splicer = createSplicer()
 
-    private fun createSplicer() = FlvTagSplicer(
+    private fun createSplicer(): FlvTagSplicer = FlvTagSplicer(
         enableAvSync = enableAvSync,
         telemetryCounters = flvTelemetryCounters,
         onHeaderEmitted = onFlvHeaderEmitted?.let { cb ->
@@ -243,7 +244,8 @@ class SeamlessFlvRenewalDataSource(
                         timestampMs = timestampMs,
                         ptsMs = ptsMs,
                         isKeyframe = isKeyframe,
-                        isSequenceHeader = isSequenceHeader
+                        isSequenceHeader = isSequenceHeader,
+                        segmentIndex = splicer.segmentIndex
                     )
                 }
             }

@@ -1214,16 +1214,12 @@ class FlvTagSplicer(
         }
         telemetryCounters?.onMediaTagEmitted(type, length, timestampMs, isSequenceHeader)
         out.write(buffer, offset, length)
-        if (type == FlvConstants.TAG_VIDEO) {
-            if (isSequenceHeader) {
-                keyframes.clear()
-            } else if (isKeyframe && length > 15) {
-                lastKeyOffsetMs = segmentTsOffsetMs
-                keyframes.record(
-                    timestampMs - segmentTsOffsetMs,
-                    keyframes.fingerprint(buffer, latestVideoSeqHeaderTagRaw, offset, length)
-                )
-            }
+        if (type == FlvConstants.TAG_VIDEO && !isSequenceHeader && isKeyframe && length > 15) {
+            lastKeyOffsetMs = segmentTsOffsetMs
+            keyframes.record(
+                timestampMs - segmentTsOffsetMs,
+                keyframes.fingerprint(buffer, latestVideoSeqHeaderTagRaw, offset, length)
+            )
         }
         if (!isSequenceHeader && length > 15 && (type == FlvConstants.TAG_AUDIO || type == FlvConstants.TAG_VIDEO)) {
             emittedMediaTags++
@@ -1253,13 +1249,19 @@ class FlvTagSplicer(
         }
     }
 
+    private fun updateVideoConfig(config: ByteArray) {
+        // Some CDNs repeat an identical decoder configuration before every keyframe.
+        if (!config.contentEquals(lastVideoSeqHeaderConfig)) keyframes.clear()
+        lastVideoSeqHeaderConfig = config
+    }
+
     private fun recordEmittedSequenceHeaderIfPresent(tag: FlvTag) {
         if (!tag.isSequenceHeader) return
         val config = extractTagPayload(tag)
         val rawCopy = tag.raw.copyOf()
         when (tag.type) {
             FlvConstants.TAG_VIDEO -> {
-                lastVideoSeqHeaderConfig = config
+                updateVideoConfig(config)
                 latestVideoSeqHeaderTagRaw = rawCopy
                 bootstrapDirty = true
             }
@@ -1278,7 +1280,7 @@ class FlvTagSplicer(
         val rawCopy = slice.copyRaw()
         when (slice.type) {
             FlvConstants.TAG_VIDEO -> {
-                lastVideoSeqHeaderConfig = config
+                updateVideoConfig(config)
                 latestVideoSeqHeaderTagRaw = rawCopy
                 bootstrapDirty = true
             }
@@ -1337,7 +1339,7 @@ class FlvTagSplicer(
                 if (seqTag.timestampMs != rebasedTs) {
                     rewriteTagTimestamp(seqTag, rebasedTs)
                 }
-                lastVideoSeqHeaderConfig = extractTagPayload(seqTag)
+                updateVideoConfig(extractTagPayload(seqTag))
                 latestVideoSeqHeaderTagRaw = seqTag.raw.copyOf()
                 bootstrapDirty = true
                 writeEmittedTag(seqTag, out)

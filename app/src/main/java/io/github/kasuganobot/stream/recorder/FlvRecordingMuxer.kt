@@ -26,6 +26,7 @@ internal class FlvRecordingMuxer(
 
     private var hasSourceGeneration: Boolean = false
     private var activeSourceGeneration: Long = 0L
+    private var lastMediaSegmentIndex = -1
 
     private var flvHeaderBytes: ByteArray? = null
     private var scriptTagRaw: ByteArray? = null
@@ -112,7 +113,8 @@ internal class FlvRecordingMuxer(
         ptsMs: Long,
         isKeyframe: Boolean,
         isSequenceHeader: Boolean,
-        out: OutputStream
+        out: OutputStream,
+        segmentIndex: Int = 0
     ) {
         if (raw.size < MIN_FLV_TAG_BYTES) return
         checkSourceGeneration(sourceGeneration)
@@ -185,6 +187,12 @@ internal class FlvRecordingMuxer(
         val video = type == FlvConstants.TAG_VIDEO
         val skipThrough = if (video) skipVideoThrough else skipAudioThrough
         if (timestampMs <= skipThrough) return
+        // The player already trimmed duplicate tags and kept the decoder reference across
+        // in-place renewals. Recheck the clock once on the first retained media tag only.
+        if (lastMediaSegmentIndex >= 0 && segmentIndex != lastMediaSegmentIndex) {
+            generationEpochCalibrated = false
+        }
+        lastMediaSegmentIndex = segmentIndex
         if (!generationEpochCalibrated) {
             calibrateContinuationEpochIfNeeded(timestampMs, skipThrough, confirmedReplay = true)
         }
@@ -234,6 +242,7 @@ internal class FlvRecordingMuxer(
         currentRawVideoTs = -1L
         currentRawAudioTs = -1L
         activeSourceGeneration = sourceGeneration
+        lastMediaSegmentIndex = -1
         skippedOverlapKeyframes = 0
         generationEpochCalibrated = false
         resetAudioSafetyCounter()

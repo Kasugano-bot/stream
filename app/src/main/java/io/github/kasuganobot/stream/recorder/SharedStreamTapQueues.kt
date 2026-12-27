@@ -37,7 +37,8 @@ internal sealed interface FlvTapEvent {
         val isKeyframe: Boolean,
         val isSequenceHeader: Boolean,
         val accountedBytes: Int,
-        val attemptCommittedMediaBytes: AtomicLong? = null
+        val attemptCommittedMediaBytes: AtomicLong? = null,
+        val segmentIndex: Int = 0
     ) : FlvTapEvent {
         private val bytesReleased = AtomicBoolean(false)
 
@@ -152,7 +153,8 @@ internal class FlvTapEventQueue(
         timestampMs: Long,
         ptsMs: Long,
         isKeyframe: Boolean,
-        isSequenceHeader: Boolean
+        isSequenceHeader: Boolean,
+        segmentIndex: Int
     ) {
         val isControlTag = isSequenceHeader || type == FlvConstants.TAG_SCRIPT
         var lateAfterClose = false
@@ -164,6 +166,7 @@ internal class FlvTapEventQueue(
                     FlvTapEvent.Tag(
                         sourceGeneration = sourceGeneration,
                         raw = raw,
+                        segmentIndex = segmentIndex,
                         type = type,
                         timestampMs = timestampMs,
                         ptsMs = ptsMs,
@@ -184,6 +187,7 @@ internal class FlvTapEventQueue(
                     val event = FlvTapEvent.Tag(
                         sourceGeneration = sourceGeneration,
                         raw = raw,
+                        segmentIndex = segmentIndex,
                         type = type,
                         timestampMs = timestampMs,
                         ptsMs = ptsMs,

@@ -3458,7 +3458,8 @@ class StreamPlayerController internal constructor(
         timestampMs: Long,
         ptsMs: Long,
         isKeyframe: Boolean,
-        isSequenceHeader: Boolean
+        isSequenceHeader: Boolean,
+        segmentIndex: Int
     ) {
         if (activeFlvTapListener == null) return
         if (released || activeCandidateIsHls || mediaSourceGeneration.get() != sourceGen) return
@@ -3480,7 +3481,8 @@ class StreamPlayerController internal constructor(
                 timestampMs = timestampMs,
                 ptsMs = ptsMs,
                 isKeyframe = isKeyframe,
-                isSequenceHeader = isSequenceHeader
+                isSequenceHeader = isSequenceHeader,
+                segmentIndex = segmentIndex
             )
         }
     }

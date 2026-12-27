@@ -29,6 +29,7 @@ class FlvTapBootstrap(
 interface FlvStreamTapListener {
     fun onSourceReset(bootstrap: FlvTapBootstrap)
     fun onFlvHeader(sourceGeneration: Long, headerBytes: ByteArray)
+    /** [segmentIndex] advances on in-place renewal, even if the source generation is unchanged. */
     fun onFlvTag(
         sourceGeneration: Long,
         raw: ByteArray,
@@ -36,7 +37,8 @@ interface FlvStreamTapListener {
         timestampMs: Long,
         ptsMs: Long,
         isKeyframe: Boolean,
-        isSequenceHeader: Boolean
+        isSequenceHeader: Boolean,
+        segmentIndex: Int = 0
     )
     fun onTapDetached(reason: String)
 }

@@ -291,6 +291,16 @@ class SharedStreamRecorderTest {
 
     @Test
     fun renewingFlvInPlaceTrimsAllConfirmedDuplicatesBeforeForwardingToPlaybackAndRecording() {
+        verifyInPlaceRenewal(replay = true, gap = false)
+    }
+
+    @Test
+    fun renewingFlvAfterAnOutageCompactsTheRecordingOnlyAtTheActualSegmentBoundary() {
+        verifyInPlaceRenewal(replay = true, gap = true)
+        verifyInPlaceRenewal(replay = false, gap = true)
+    }
+
+    private fun verifyInPlaceRenewal(replay: Boolean, gap: Boolean) {
         val header = makeFlvHeader(0x05)
         val seq = makeAvcSeqHeaderTag(0L, byteArrayOf(0x67, 0x42, 0, 31), byteArrayOf(0x68, 1))
         val audio = makeAacSeqHeaderTag(0L, byteArrayOf(0x12, 0x10))
@@ -301,29 +311,42 @@ class SharedStreamRecorderTest {
         )
         fun segment(metadata: Byte) = header + seq + audio +
             key(10_000, metadata, 0x18) + makeAacRawTag(10_012, 0x11) +
-            key(12_000, metadata, 0x19) + makeAacRawTag(12_012, 0x12) +
-            key(14_000, metadata, 0x20) + makeAacRawTag(14_012, 0x13) +
+            seq + key(12_000, metadata, 0x19) + makeAacRawTag(12_012, 0x12) +
+            seq + key(14_000, metadata, 0x20) + makeAacRawTag(14_012, 0x13) +
             makeAvcNaluTag(14_033, false, byteArrayOf(0x41, 0x21))
         val recorded = ByteArrayOutputStream()
         val playback = ByteArrayOutputStream()
-        val muxer = FlvRecordingMuxer()
-        val splicer = FlvTagSplicer(
+        val gaps = mutableListOf<Long>()
+        val muxer = FlvRecordingMuxer { gaps.add(it) }
+        val queue = FlvTapEventQueue()
+        lateinit var splicer: FlvTagSplicer
+        splicer = FlvTagSplicer(
             onHeaderEmitted = { muxer.onFlvHeader(1L, it) },
             onTagEmitted = { tag ->
-                muxer.onFlvTag(
+                queue.onFlvTag(
                     1L, tag.raw, tag.type, tag.timestampMs, tag.ptsMs, tag.isKeyframe,
-                    tag.isSequenceHeader, recorded
+                    tag.isSequenceHeader, splicer.segmentIndex
                 )
+                val event = queue.channel.tryReceive().getOrThrow() as FlvTapEvent.Tag
+                muxer.onFlvTag(
+                    event.sourceGeneration, event.raw, event.type, event.timestampMs, event.ptsMs,
+                    event.isKeyframe, event.isSequenceHeader, recorded, event.segmentIndex
+                )
+                queue.onEventConsumed(event)
             }
         )
         splicer.processChunk(segment(1), out = playback)
         splicer.beginContinuationSegment()
         val before = recorded.size()
-        splicer.processChunk(segment(2), out = playback)
+        splicer.processChunk(if (replay) segment(2) else header + seq + audio, out = playback)
         assertEquals(before, recorded.size())
-        val fresh = makeAacRawTag(14_035, 0x14) +
-            makeAvcNaluTag(14_066, false, byteArrayOf(0x41, 0x22)) +
-            key(16_000, 2, 0x24)
+        val fresh = if (gap) {
+            key(25_144, 2, 0x24) + makeAacRawTag(25_156, 0x14) + key(27_144, 2, 0x25)
+        } else {
+            makeAacRawTag(14_035, 0x14) +
+                makeAvcNaluTag(14_066, false, byteArrayOf(0x41, 0x22)) +
+                key(16_000, 2, 0x24)
+        }
         splicer.processChunk(fresh, out = playback)
         fun times(out: ByteArrayOutputStream): List<Long> {
             val reader = FlvDemuxer()
@@ -331,9 +354,14 @@ class SharedStreamRecorderTest {
             assertTrue(reader.skipHeader())
             return drainAllTags(reader).filterNot { it.isSequenceHeader }.map { it.timestampMs }
         }
-        val expected = listOf(0L, 12L, 2000L, 2012L, 4000L, 4012L, 4033L, 4035L, 4066L, 6000L)
-        assertEquals(expected, times(playback).map { it - 10_000L })
-        assertEquals(expected, times(recorded))
+        val original = listOf(0L, 12L, 2000L, 2012L, 4000L, 4012L, 4033L)
+        val smooth = listOf(4035L, 4066L, 6000L)
+        val played = original + if (gap) listOf(15144L, 15156L, 17144L) else smooth
+        val saved = original + if (gap) listOf(4066L, 4078L, 6066L) else smooth
+        assertEquals(played, times(playback).map { it - 10_000L })
+        assertEquals(saved, times(recorded))
+        assertEquals(saved.last(), muxer.outputDurationMs)
+        assertEquals(if (gap) listOf(11_111L) else emptyList<Long>(), gaps)
     }
 
     @Test

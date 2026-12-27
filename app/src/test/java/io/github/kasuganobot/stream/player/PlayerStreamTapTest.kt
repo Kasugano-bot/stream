@@ -1263,7 +1263,8 @@ class PlayerStreamTapTest {
                     timestampMs: Long,
                     ptsMs: Long,
                     isKeyframe: Boolean,
-                    isSequenceHeader: Boolean
+                    isSequenceHeader: Boolean,
+                    segmentIndex: Int
                 ) {
                     tags.add(sourceGeneration to type)
                 }
@@ -13659,7 +13660,8 @@ class PlayerStreamTapTest {
             timestampMs: Long,
             ptsMs: Long,
             isKeyframe: Boolean,
-            isSequenceHeader: Boolean
+            isSequenceHeader: Boolean,
+            segmentIndex: Int
         ) = Unit
         override fun onTapDetached(reason: String) = Unit
     }
