@@ -4176,6 +4176,7 @@ internal class HlsStreamTapHub {
 
                             var registeredAnyMedia = false
                             for (seg in parsed.segments) {
+                                if (seg.isGap) continue
                                 if (registerMediaOrPartItem(
                                         canonicalUrl = seg.url,
                                         media3CompatUrl = seg.media3CompatUrl,
@@ -4192,6 +4193,7 @@ internal class HlsStreamTapHub {
                                 }
                             }
                             for (part in parsed.partSegments) {
+                                if (part.isGap) continue
                                 if (registerMediaOrPartItem(
                                         canonicalUrl = part.url,
                                         media3CompatUrl = part.media3CompatUrl,
@@ -4754,14 +4756,14 @@ internal class HlsStreamTapHub {
                         } else {
                             val urlOnlyFormat = classifyPlaylistContainerOrNull(parsed)
                             val cachedInitForFormat = resolvedLatestPrimaryInit?.let { initSegmentBytesCache[it.cacheKey] }
-                                ?: parsed.segments.firstOrNull()?.initMap?.let { segInit ->
+                                ?: parsed.segments.firstOrNull { !it.isGap }?.initMap?.let { segInit ->
                                     val rawKey = HlsPlaylistParser.HlsInitSegment.cacheKeyForUrl(
                                         effectiveUrl = segInit.media3CompatUrl ?: segInit.url,
                                         byteRange = segInit.byteRange
                                     )
                                     initSegmentBytesCache[buildScopedInitMapCacheKey(scopeKey, activeScopeRevision, rawKey)]
                                 }
-                                ?: parsed.partSegments.firstOrNull { !it.isPreloadHint }?.initMap?.let { partInit ->
+                                ?: parsed.partSegments.firstOrNull { !it.isPreloadHint && !it.isGap }?.initMap?.let { partInit ->
                                     val rawKey = HlsPlaylistParser.HlsInitSegment.cacheKeyForUrl(
                                         effectiveUrl = partInit.media3CompatUrl ?: partInit.url,
                                         byteRange = partInit.byteRange
@@ -4772,14 +4774,14 @@ internal class HlsStreamTapHub {
                                 playlistKnown = true
                                 usesFmp4InitMap = urlOnlyFormat ||
                                     (scopeHasUnresolvedInitMap &&
-                                        !parsed.segments.any { classifyContainerFromUrl(it.url) == HlsContainerKind.MPEG_TS })
+                                        !parsed.segments.any { !it.isGap && classifyContainerFromUrl(it.url) == HlsContainerKind.MPEG_TS })
                                 latestInitMap = resolvedLatestPrimaryInit
                                 notifyPlaylistFormatResolved = true
                             } else if (cachedInitForFormat != null) {
                                 val cachedInitUrl = resolvedLatestPrimaryInit?.url ?: parsed.latestInitMap?.url
                                 val sniffedKind = classifySegmentContainer(
-                                    segmentUrl = parsed.segments.firstOrNull()?.url
-                                        ?: parsed.partSegments.firstOrNull { !it.isPreloadHint }?.url,
+                                    segmentUrl = parsed.segments.firstOrNull { !it.isGap }?.url
+                                        ?: parsed.partSegments.firstOrNull { !it.isPreloadHint && !it.isGap }?.url,
                                     initMapUrl = cachedInitUrl,
                                     initBytes = cachedInitForFormat.bytes,
                                     hasInitMap = true
@@ -7155,7 +7157,7 @@ internal class HlsStreamTapHub {
             media: HlsPlaylistParser.HlsParsedPlaylist.Media,
             firstSegmentOverride: HlsPlaylistParser.HlsMediaSegment? = null
         ): Boolean? {
-            val firstSeg = firstSegmentOverride ?: media.segments.firstOrNull()
+            val firstSeg = firstSegmentOverride?.takeUnless { it.isGap } ?: media.segments.firstOrNull { !it.isGap }
             if (firstSeg != null) {
                 val initMap = firstSeg.initMap
                 val hasInitMap = initMap != null || firstSeg.hasUnresolvedInitMap
@@ -7167,7 +7169,7 @@ internal class HlsStreamTapHub {
                     hasDownloadableInitMap = canProbe
                 )
             }
-            val firstPart = media.partSegments.firstOrNull { !it.isPreloadHint }
+            val firstPart = media.partSegments.firstOrNull { !it.isPreloadHint && !it.isGap }
             if (firstPart != null) {
                 val initMap = firstPart.initMap
                 val hasInitMap = initMap != null || firstPart.hasUnresolvedInitMap
@@ -7312,6 +7314,7 @@ internal class HlsStreamTapHub {
                 for (i in sorted.indices) {
                     val p = sorted[i]
                     if (p.partIndex != i ||
+                        p.isGap ||
                         p.hasInvalidByteRange ||
                         p.hasUnresolvedInitMap ||
                         p.initMap?.hasInvalidByteRange == true

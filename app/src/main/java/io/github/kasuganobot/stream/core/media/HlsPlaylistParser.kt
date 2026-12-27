@@ -48,7 +48,8 @@ object HlsPlaylistParser {
         val byteRange: HlsByteRange? = null,
         val hasInvalidByteRange: Boolean = false,
         val hasUnresolvedInitMap: Boolean = false,
-        val media3CompatUrl: String? = null
+        val media3CompatUrl: String? = null,
+        val isGap: Boolean = false
     )
 
     /**
@@ -66,7 +67,8 @@ object HlsPlaylistParser {
         val byteRange: HlsByteRange? = null,
         val hasInvalidByteRange: Boolean = false,
         val hasUnresolvedInitMap: Boolean = false,
-        val media3CompatUrl: String? = null
+        val media3CompatUrl: String? = null,
+        val isGap: Boolean = false
     )
 
     private val VIDEO_CODEC_TOKENS = listOf(
@@ -792,6 +794,7 @@ object HlsPlaylistParser {
         var priorSkippedSegments: List<HlsMediaSegment> = emptyList()
 
         var pendingExtInfDuration: Double? = null
+        var pendingGap = false
         var pendingByteRangeSpec: String? = null
         var lastSegmentRangeUri: String? = null
         var lastSegmentRangeEnd: Long? = null
@@ -1065,6 +1068,7 @@ object HlsPlaylistParser {
                                 durationSec = dur,
                                 independent = indep,
                                 isPreloadHint = false,
+                                isGap = attrs["GAP"].equals("YES", ignoreCase = true),
                                 initMap = currentInitMap,
                                 byteRange = partRange,
                                 hasInvalidByteRange = partInvalidRange,
@@ -1148,12 +1152,17 @@ object HlsPlaylistParser {
                     pendingByteRangeSpec = expandedRange
                 }
 
+                line.equals("#EXT-X-GAP", ignoreCase = true) -> pendingGap = true
+
                 line.startsWith("#EXTINF:", ignoreCase = true) -> {
                     val rawDur = line.substringAfter(':').substringBefore(',').trim()
                     pendingExtInfDuration = rawDur.toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0
                 }
 
                 !line.startsWith("#") -> {
+                    // Unavailable items still occupy a sequence and a byte-range position.
+                    val isGap = pendingGap
+                    pendingGap = false
                     val dur = pendingExtInfDuration ?: targetDurationSec
                     val seq = mediaSequence + segmentOrdinal
                     segmentOrdinal += 1L
@@ -1217,6 +1226,7 @@ object HlsPlaylistParser {
                                 byteRange = segByteRange,
                                 hasInvalidByteRange = segInvalidRange,
                                 hasUnresolvedInitMap = currentInitMapUnresolved,
+                                isGap = isGap,
                                 media3CompatUrl = media3CompatSegUrl
                             )
                         )

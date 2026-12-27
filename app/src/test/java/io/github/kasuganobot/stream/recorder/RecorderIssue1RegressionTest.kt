@@ -127,6 +127,186 @@ class RecorderIssue1RegressionTest {
     // =========================================================================
 
     @Test
+    fun hlsGapTagsKeepSequenceAndPartPositionsWithoutDownloadingUnavailableMedia() {
+        val (room, stream) = sampleHlsRoomAndStream("https://cdn.example.com/live/index.m3u8")
+        val playlist = """
+            #EXTM3U
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:100
+            #EXTINF:2,
+            a.ts
+            #EXT-X-GAP
+            #EXTINF:2,
+            missing.ts
+            #EXTINF:2,
+            b.ts
+            #EXT-X-PART:DURATION=1.0,URI="c0.ts",INDEPENDENT=YES
+            #EXT-X-PART:DURATION=1.0,URI="missing-part.ts",GAP=YES
+            #EXT-X-ENDLIST
+        """.trimIndent()
+        val parsed = HlsPlaylistParser.parse(playlist, stream.url) as HlsPlaylistParser.HlsParsedPlaylist.Media
+        assertEquals(listOf(100L, 101L, 102L), parsed.segments.map { it.sequenceNumber })
+        assertEquals(listOf(false, true, false), parsed.segments.map { it.isGap })
+        assertEquals(listOf(0, 1), parsed.partSegments.map { it.partIndex })
+        assertEquals(listOf(false, true), parsed.partSegments.map { it.isGap })
+        assertEquals(103L, parsed.partSegments.last().parentSequenceNumber)
+        val requested = Collections.synchronizedList(mutableListOf<String>())
+        val factory = fakeCallFactory { req ->
+            val name = req.url.pathSegments.last()
+            requested.add(name)
+            when (name) {
+                "index.m3u8" -> textResponse(req, playlist)
+                "a.ts", "b.ts", "c0.ts" -> binaryResponse(req, name.substringBefore('.').toByteArray())
+                else -> errorResponse(req, 404)
+            }
+        }
+        var file: File? = null
+        val recorder = LiveStreamRecorder(factory, createTempSinkFactory { file = it })
+        try {
+            recorder.startRecording(room, stream)
+            awaitFinished(recorder)
+            val saved = recorder.state.value as RecordingState.Saved
+            assertTrue(saved.isPartial)
+            assertTrue(saved.warning.orEmpty().isNotEmpty())
+            assertEquals("abc0", file!!.readText())
+            assertEquals(listOf("index.m3u8", "a.ts", "b.ts", "c0.ts"), requested)
+        } finally {
+            recorder.release()
+        }
+    }
+
+    @Test
+    fun rollingHlsManifestDistinguishesFilledGapsAndSkippedSequencesFromIntentionalLiveEdgeStart() {
+        val (room, stream) = sampleHlsRoomAndStream("https://cdn.example.com/index.m3u8")
+        for ((next, expectedPartial) in listOf(103 to false, 106 to true)) {
+            val initial = """
+                #EXTM3U
+                #EXT-X-TARGETDURATION:1
+                #EXT-X-MEDIA-SEQUENCE:100
+                #EXTINF:1,
+                old.ts
+                #EXTINF:1,
+                a.ts
+                #EXTINF:1,
+                b.ts
+                #EXTINF:1,
+                #EXT-X-GAP
+                unavailable.ts
+            """.trimIndent()
+            val firstPoll = if (expectedPartial) {
+                initial.replace("#EXT-X-GAP\nunavailable.ts", "last.ts")
+            } else initial
+            val final = """
+                #EXTM3U
+                #EXT-X-TARGETDURATION:1
+                #EXT-X-MEDIA-SEQUENCE:$next
+                #EXTINF:1,
+                c.ts
+                #EXT-X-ENDLIST
+            """.trimIndent()
+            val polls = AtomicInteger()
+            val requested = Collections.synchronizedList(mutableListOf<String>())
+            var file: File? = null
+            val recorder = LiveStreamRecorder(fakeCallFactory { req ->
+                val name = req.url.pathSegments.last()
+                if (name == "index.m3u8") {
+                    textResponse(req, if (polls.incrementAndGet() == 1) firstPoll else final)
+                } else {
+                    requested.add(name)
+                    binaryResponse(req, name.substringBefore('.').toByteArray())
+                }
+            }, createTempSinkFactory { file = it })
+            try {
+                recorder.startRecording(room, stream)
+                awaitFinished(recorder)
+                val saved = recorder.state.value as RecordingState.Saved
+                assertEquals(saved.warning, expectedPartial, saved.isPartial)
+                val expected = if (expectedPartial) listOf("a.ts", "b.ts", "last.ts", "c.ts")
+                    else listOf("a.ts", "b.ts", "c.ts")
+                assertEquals(expected.joinToString("") { it.substringBefore('.') }, file!!.readText())
+                assertEquals(expected, requested)
+                if (expectedPartial) assertTrue(saved.warning.orEmpty().contains("跳过"))
+            } finally {
+                recorder.release()
+            }
+        }
+    }
+
+    @Test
+    fun transientInitAndMidSegmentInterruptionsRetryOnlyUncommittedBytes() {
+        val (room, stream) = sampleHlsRoomAndStream("https://cdn.example.com/live/index.m3u8")
+        val playlist = """
+            #EXTM3U
+            #EXT-X-TARGETDURATION:1
+            #EXT-X-MEDIA-SEQUENCE:10
+            #EXT-X-MAP:URI="init.mp4"
+            #EXTINF:1.0,
+            a.m4s
+            #EXTINF:1.0,
+            b.m4s
+            #EXT-X-ENDLIST
+        """.trimIndent()
+        val init = AtomicInteger()
+        val first = AtomicInteger()
+        val second = AtomicInteger()
+        val factory = fakeCallFactory { req ->
+            when (req.url.encodedPath) {
+                "/live/index.m3u8" -> textResponse(req, playlist)
+                "/live/init.mp4" -> if (init.incrementAndGet() == 1) errorResponse(req, 503)
+                    else binaryResponse(req, "INIT|".toByteArray())
+                "/live/a.m4s" -> {
+                    first.incrementAndGet()
+                    binaryResponse(req, "A|".toByteArray())
+                }
+                "/live/b.m4s" -> when (second.incrementAndGet()) {
+                    1 -> throw java.net.SocketTimeoutException("connect timed out")
+                    2 -> binaryResponse(req, byteArrayOf()).newBuilder().body(
+                        "TRUNCATED".byteInputStream().source().buffer().asResponseBody(null, 100)
+                    ).build()
+                    else -> binaryResponse(req, "B".toByteArray())
+                }
+                else -> errorResponse(req, 404)
+            }
+        }
+        var file: File? = null
+        val recorder = LiveStreamRecorder(factory, createTempSinkFactory { file = it })
+        try {
+            recorder.startRecording(room, stream)
+            awaitFinished(recorder)
+            assertFalse((recorder.state.value as RecordingState.Saved).isPartial)
+            assertEquals("INIT|A|B", file!!.readText())
+            assertEquals(2, init.get())
+            assertEquals(1, first.get())
+            assertEquals(3, second.get())
+        } finally {
+            recorder.release()
+        }
+    }
+
+    @Test
+    fun hlsRespectsPermanentErrorsAndRetryAfterAndBoundsPersistentFailures() {
+        val (room, stream) = sampleHlsRoomAndStream("https://cdn.example.com/index.m3u8")
+        val playlist = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\na.ts\n#EXT-X-ENDLIST"
+        for ((code, expected) in listOf(404 to 1, 429 to 1, 502 to 3)) {
+            val calls = AtomicInteger()
+            val recorder = LiveStreamRecorder(fakeCallFactory { req ->
+                if (req.url.encodedPath == "/index.m3u8") return@fakeCallFactory textResponse(req, playlist)
+                calls.incrementAndGet()
+                val error = errorResponse(req, code)
+                if (code == 429) error.newBuilder().header("Retry-After", "60").build() else error
+            }, createTempSinkFactory {})
+            try {
+                recorder.startRecording(room, stream)
+                awaitFinished(recorder)
+                assertTrue(recorder.state.value is RecordingState.Failed)
+                assertEquals("HTTP $code", expected, calls.get())
+            } finally {
+                recorder.release()
+            }
+        }
+    }
+
+    @Test
     fun p1_1_firstHlsSegmentHttp503AfterInitMapSucceedsEmitsFailedAndDiscardsSink() {
         val playlist = """
             #EXTM3U

@@ -58,11 +58,14 @@ import okhttp3.Request
 import okhttp3.Response
 import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
+import java.io.EOFException
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.SocketException
+import java.net.SocketTimeoutException
 import java.text.SimpleDateFormat
 import java.util.Collections
 import java.util.Date
@@ -2070,9 +2073,9 @@ class LiveStreamRecorder private constructor(
                 initialResolved.media
             }
             val firstWrittenCandidate = if (!initialMedia.isEndList && initialMedia.segments.size > 3) {
-                initialMedia.segments.takeLast(3).firstOrNull()
+                initialMedia.segments.takeLast(3).firstOrNull { !it.isGap }
             } else {
-                initialMedia.segments.firstOrNull()
+                initialMedia.segments.firstOrNull { !it.isGap }
             }
             val urlHintIsFmp4 = HlsStreamTapHub.classifyPlaylistContainerOrNull(
                 media = initialMedia,
@@ -2102,11 +2105,12 @@ class LiveStreamRecorder private constructor(
                 }
                 val probeFullBySeq = LinkedHashMap<Long, HlsPlaylistParser.HlsMediaSegment>(probeSegments.size * 2)
                 for (seg in probeSegments) {
+                    if (seg.isGap) continue
                     probeFullBySeq[seg.sequenceNumber] = seg
                 }
                 val probePartsBySeq = LinkedHashMap<Long, MutableList<HlsPlaylistParser.HlsPartSegment>>()
                 for (part in initialMedia.partSegments) {
-                    if (part.isPreloadHint) continue
+                    if (part.isPreloadHint || part.isGap) continue
                     if (part.parentSequenceNumber <= skippedProbeSeqCutoff) continue
                     probePartsBySeq.getOrPut(part.parentSequenceNumber) { ArrayList() }.add(part)
                 }
@@ -2597,7 +2601,7 @@ class LiveStreamRecorder private constructor(
                 (preKind == HlsContainerKind.MPEG_TS && outputIsFmp4)
         }
 
-        fun probeOrFetchInitMapForStandalone(
+        suspend fun probeOrFetchInitMapForStandalone(
             scopedInitKey: String,
             initMap: HlsPlaylistParser.HlsInitSegment,
             segmentUrl: String,
@@ -2641,12 +2645,9 @@ class LiveStreamRecorder private constructor(
                 // Already verified & written to the open output sink in this scope.
                 return null to false
             }
-            val downloaded = downloadHlsBytesBounded(
-                session = session,
-                url = initMap.url,
-                headers = activeHeaders,
-                byteRange = initMap.byteRange
-            )
+            val downloaded = fetchStagedHls(session) {
+                downloadHlsBytesBounded(session, initMap.url, activeHeaders, initMap.byteRange)
+            }
             if (downloaded == null || downloaded.isEmpty()) {
                 return null to false
             }
@@ -2740,6 +2741,19 @@ class LiveStreamRecorder private constructor(
             prefetchedInitialMedia = null
             countingWriter.flush()
             return CommitMediaOutcome.COMMITTED
+        }
+
+        // Missing manifest items may still be replaced by the full segment in a later
+        // poll. Key by sequence, since servers often reuse one placeholder URL for gaps.
+        fun noteManifestGap(seq: Long, part: Int? = null) {
+            if (seq <= tracker.lastFullSequence) return
+            val ledgerScope = activeLedgerScopeKey()
+            if (part != null && tracker.isPartSegmentAlreadyCovered(seq, part, "", ledgerScope)) return
+            if (part == null && tracker.isFullSegmentAlreadyCovered(seq, "", ledgerScope)) return
+            val key = HlsStreamTapHub.buildSegmentRecoveryKey(
+                "manifest-gap-$seq", ledgerScope, 0L, seq, part
+            ) ?: return
+            session.recordRecoverableGap(key, "直播源标记了不可用的 HLS 分片 #$seq，录像可能不完整")
         }
 
         fun recordMissingInitGap(
@@ -2891,6 +2905,10 @@ class LiveStreamRecorder private constructor(
                     sourceScopeKey = partLedgerScope
                 )
                 session.clearRecoverableGapBySegmentKey(part.dedupKey, partLedgerScope, part.partIndex)
+                session.clearCommittedManifestGap(
+                    partLedgerScope, seq, part.partIndex,
+                    complete = flush.isProvablyCompleteByManifest && partIdxInFlush == flush.partsToCommit.lastIndex
+                )
             }
         }
 
@@ -3855,11 +3873,11 @@ class LiveStreamRecorder private constructor(
                     lastTapGeneration = lastTapSourceGeneration,
                     lastTapNormalizedPlaylistUrl = lastTapNormalizedPlaylistUrl
                 )
-                val standaloneNonPreloadParts = mediaPlaylist.partSegments.filter { !it.isPreloadHint }
-                val hasStandaloneMediaItems = mediaPlaylist.segments.isNotEmpty() || standaloneNonPreloadParts.isNotEmpty()
+                val standaloneNonPreloadParts = mediaPlaylist.partSegments.filter { !it.isPreloadHint && !it.isGap }
+                val hasStandaloneMediaItems = mediaPlaylist.segments.any { !it.isGap } || standaloneNonPreloadParts.isNotEmpty()
                 val allStandaloneItemsDefinitivelyIncompatible = !mediaPlaylist.hasUnverifiedDeltaSkip &&
                     hasStandaloneMediaItems &&
-                    mediaPlaylist.segments.all { isStandaloneItemDefinitivelyIncompatiblePreDownload(it.url, it.initMap) } &&
+                    mediaPlaylist.segments.all { it.isGap || isStandaloneItemDefinitivelyIncompatiblePreDownload(it.url, it.initMap) } &&
                     standaloneNonPreloadParts.all { isStandaloneItemDefinitivelyIncompatiblePreDownload(it.url, it.initMap) }
                 if (allStandaloneItemsDefinitivelyIncompatible) {
                     if (currentSourceScopeKey != null && standaloneScopeKey != currentSourceScopeKey) {
@@ -3945,7 +3963,16 @@ class LiveStreamRecorder private constructor(
                     val allSeqs = (fullBySeq.keys + partsBySeq.keys).sorted()
                     val maxPlaylistSeq = allSeqs.lastOrNull() ?: Long.MIN_VALUE
                     if (allSeqs.isNotEmpty()) {
-                        flushStagedSequencesBefore(allSeqs.first(), StagedCommitReason.SEQUENCE_ROLLED_OVER)
+                        val firstSeq = allSeqs.first()
+                        flushStagedSequencesBefore(firstSeq, StagedCommitReason.SEQUENCE_ROLLED_OVER)
+                        // Compare only in the current source scope, after flushing older parts.
+                        // The intentional live-edge skip on first attach has no prior sequence.
+                        val last = tracker.lastFullSequence
+                        if (last >= 0L && firstSeq > last && firstSeq - last > 1L &&
+                            !session.stopRequested.get()
+                        ) {
+                            session.recordUnrecoverableGap("HLS 直播窗口已跳过 ${firstSeq - last - 1L} 个分片，录像可能不完整")
+                        }
                     }
 
                     for (seq in allSeqs) {
@@ -3954,7 +3981,9 @@ class LiveStreamRecorder private constructor(
                             break
                         }
 
-                        val fullSeg = fullBySeq[seq]
+                        val published = fullBySeq[seq]
+                        if (published?.isGap == true) noteManifestGap(seq)
+                        val fullSeg = published?.takeUnless { it.isGap }
                         if (fullSeg != null) {
                             if (fullSeg.hasInvalidByteRange || fullSeg.initMap?.hasInvalidByteRange == true) {
                                 throw IOException(
@@ -4036,13 +4065,9 @@ class LiveStreamRecorder private constructor(
                             }
 
                             val downloaded = prefetchedStandaloneMediaSlabsByDedupKey.remove(dedupKey)
-                                ?: downloadHlsSlabsBounded(
-                                    session = session,
-                                    url = fullSeg.url,
-                                    headers = activeHeaders,
-                                    byteRange = fullSeg.byteRange,
-                                    maxBytes = MAX_STANDALONE_HLS_SEGMENT_BYTES
-                                ) ?: break
+                                ?: fetchStagedHls(session) {
+                                    downloadHlsSlabsBounded(session, fullSeg.url, activeHeaders, fullSeg.byteRange)
+                                } ?: break
 
                             val effectiveInitBytesForAdj = verifiedInitBytes
                                 ?: scopedInitKey?.let { tracker.getCachedInitMap(it) }
@@ -4108,6 +4133,10 @@ class LiveStreamRecorder private constructor(
                                 if (provider != null && !tapIncompatibleExternalAudio && provider.isActivelyStreamingForTap(session.room, currentStream)) {
                                     abortedPartDownload = true
                                     break
+                                }
+                                if (part.isGap) {
+                                    noteManifestGap(seq, part.partIndex)
+                                    continue
                                 }
                                 if (part.hasInvalidByteRange || part.initMap?.hasInvalidByteRange == true) {
                                     throw IOException(
@@ -4198,13 +4227,9 @@ class LiveStreamRecorder private constructor(
                                 }
 
                                 val downloaded = prefetchedStandaloneMediaSlabsByDedupKey.remove(partKey)
-                                    ?: downloadHlsSlabsBounded(
-                                        session = session,
-                                        url = part.url,
-                                        headers = activeHeaders,
-                                        byteRange = part.byteRange,
-                                        maxBytes = MAX_STANDALONE_HLS_SEGMENT_BYTES
-                                    )
+                                    ?: fetchStagedHls(session) {
+                                        downloadHlsSlabsBounded(session, part.url, activeHeaders, part.byteRange)
+                                    }
                                 if (downloaded == null) {
                                     abortedPartDownload = true
                                     break
@@ -4502,6 +4527,33 @@ class LiveStreamRecorder private constructor(
         }
     }
 
+    private class RetryableHlsDownload(message: String, cause: IOException? = null) : IOException(message, cause)
+
+    // Only retry isolated, uncommitted data. The cold-start probe already has its own
+    // retry loop, and shared-tap, validation and sink errors must never replay media.
+    private suspend fun <T : Any> fetchStagedHls(session: ActiveRecordingSession, download: () -> T?): T? {
+        var attempt = 0
+        while (coroutineContext.isActive && !session.stopRequested.get()) {
+            try {
+                return download()
+            } catch (e: IOException) {
+                if (session.stopRequested.get()) return null
+                val transient = e is RetryableHlsDownload || e is EOFException ||
+                    e is SocketTimeoutException || e is SocketException
+                if (!transient || attempt >= 2) throw e
+                awaitSleepOrStop(session, if (attempt++ == 0) 200L else 500L)
+            }
+        }
+        return null
+    }
+
+    private fun InputStream.readHlsBody(bytes: ByteArray, offset: Int, length: Int): Int =
+        try {
+            read(bytes, offset, length)
+        } catch (e: IOException) {
+            throw RetryableHlsDownload("HLS 分片传输中断", e)
+        }
+
     /**
      * Downloads a standalone HLS media segment or LL-HLS part into bounded `64 KiB` memory slabs
      * (capped at [maxBytes]) and returns it ONLY when the entire response reaches clean completion
@@ -4611,7 +4663,11 @@ class LiveStreamRecorder private constructor(
         try {
             call.execute().use { resp ->
                 if (!resp.isSuccessful) {
-                    throw IOException("HTTP ${resp.code} downloading HLS segment")
+                    val message = "HTTP ${resp.code} downloading HLS segment"
+                    if (resp.code in setOf(408, 429, 500, 502, 503, 504) && resp.header("Retry-After") == null) {
+                        throw RetryableHlsDownload(message)
+                    }
+                    throw IOException(message)
                 }
                 val code = resp.code
                 val declaredLen = resp.body.contentLength()
@@ -4645,7 +4701,7 @@ class LiveStreamRecorder private constructor(
                                     currentSlab = ByteArray(SEGMENT_BUFFER_SLAB_BYTES)
                                     slabOffset = 0
                                 }
-                                val n = input.read(currentSlab, slabOffset, currentSlab.size - slabOffset)
+                                val n = input.readHlsBody(currentSlab, slabOffset, currentSlab.size - slabOffset)
                                 if (n < 0) {
                                     reachedEof = true
                                     break
@@ -4661,7 +4717,7 @@ class LiveStreamRecorder private constructor(
                                 return
                             }
                             if (totalRead.toLong() != byteRange.length) {
-                                throw IOException("Truncated HLS byte-range segment ($totalRead / ${byteRange.length} bytes)")
+                                throw EOFException("Truncated HLS byte-range segment ($totalRead / ${byteRange.length} bytes)")
                             }
                         }
 
@@ -4697,9 +4753,9 @@ class LiveStreamRecorder private constructor(
                                 val skipBuf = ByteArray(minOf(remainingToSkip, 8L * 1024L).toInt())
                                 while (remainingToSkip > 0L && !session.stopRequested.get()) {
                                     val toSkip = minOf(remainingToSkip, skipBuf.size.toLong()).toInt()
-                                    val n = input.read(skipBuf, 0, toSkip)
+                                    val n = input.readHlsBody(skipBuf, 0, toSkip)
                                     if (n < 0) {
-                                        throw IOException(
+                                        throw EOFException(
                                             "Unexpected EOF skipping byte-range offset (${byteRange.offset - remainingToSkip}/${byteRange.offset})"
                                         )
                                     }
@@ -4723,9 +4779,9 @@ class LiveStreamRecorder private constructor(
                                     (currentSlab.size - slabOffset).toLong(),
                                     remainingToRead
                                 ).toInt()
-                                val n = input.read(currentSlab, slabOffset, toRead)
+                                val n = input.readHlsBody(currentSlab, slabOffset, toRead)
                                 if (n < 0) {
-                                    throw IOException(
+                                    throw EOFException(
                                         "Truncated HLS HTTP 200 byte-range fallback ($totalRead / ${byteRange.length} bytes)"
                                     )
                                 }
@@ -4757,7 +4813,7 @@ class LiveStreamRecorder private constructor(
                             currentSlab = ByteArray(SEGMENT_BUFFER_SLAB_BYTES)
                             slabOffset = 0
                         }
-                        val n = input.read(currentSlab, slabOffset, currentSlab.size - slabOffset)
+                        val n = input.readHlsBody(currentSlab, slabOffset, currentSlab.size - slabOffset)
                         if (n < 0) {
                             reachedEof = true
                             break
@@ -4773,8 +4829,11 @@ class LiveStreamRecorder private constructor(
                     if (!reachedEof || session.stopRequested.get()) {
                         return
                     }
-                    if (declaredLen >= 0L && totalRead.toLong() != declaredLen) {
-                        throw IOException("Truncated HLS segment ($totalRead / $declaredLen bytes)")
+                    if (declaredLen >= 0L && totalRead.toLong() > declaredLen) {
+                        throw IOException("HLS segment exceeded its declared length")
+                    }
+                    if (totalRead.toLong() < declaredLen) {
+                        throw EOFException("Truncated HLS segment ($totalRead / $declaredLen bytes)")
                     }
                 }
                 if (totalRead <= 0) {
@@ -5242,6 +5301,11 @@ class LiveStreamRecorder private constructor(
         fun recordRecoverableGap(recoveryKey: String, displayReason: String) {
             synchronized(recoverableGapLock) {
                 pendingRecoverableGaps[recoveryKey] = displayReason.ifBlank { "共享 HLS 分片读取失败" }
+                if (pendingRecoverableGaps.size > MAX_TRACKED_HLS_GAPS) {
+                    val oldest = pendingRecoverableGaps.entries.iterator()
+                    recordUnrecoverableGap(oldest.next().value)
+                    oldest.remove()
+                }
             }
         }
 
@@ -5274,6 +5338,19 @@ class LiveStreamRecorder private constructor(
                         continue
                     }
                     iter.remove()
+                }
+            }
+        }
+
+        fun clearCommittedManifestGap(ledgerScope: String, sequence: Long, part: Int, complete: Boolean) {
+            synchronized(recoverableGapLock) {
+                if (pendingRecoverableGaps.isEmpty()) return
+                val placeholder = "manifest-gap-$sequence"
+                if (complete) {
+                    clearRecoverableGapBySegmentKey(placeholder, ledgerScope)
+                } else {
+                    val key = HlsStreamTapHub.buildSegmentRecoveryKey(placeholder, ledgerScope, 0L, sequence, part)
+                    if (key != null) pendingRecoverableGaps.remove(key)
                 }
             }
         }
@@ -5359,6 +5436,7 @@ class LiveStreamRecorder private constructor(
 
     companion object {
         private const val LOG_TAG = "Recorder"
+        private const val MAX_TRACKED_HLS_GAPS = 256
         private const val MAX_HLS_PLAYLIST_BYTES = 2 * 1024 * 1024
         private const val SEGMENT_BUFFER_SLAB_BYTES = 64 * 1024
         internal const val MAX_STANDALONE_HLS_INIT_MAP_BYTES = 4 * 1024 * 1024
