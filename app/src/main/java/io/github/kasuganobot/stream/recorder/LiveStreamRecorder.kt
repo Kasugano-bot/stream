@@ -473,7 +473,6 @@ class LiveStreamRecorder private constructor(
             muxer.onBootstrap(tapAttachment.initialBootstrap)
         }
 
-        val standaloneEvents = Channel<FlvTapEvent>(capacity = 128)
         val standaloneSeedGen = AtomicLong(0L)
         var standaloneBridge: StandaloneFlvBridgeHandle? = null
         var standaloneBridgeCompletedAtMs = 0L
@@ -502,32 +501,6 @@ class LiveStreamRecorder private constructor(
             pendingTapScriptTag = null
             pendingTapVideoSeqTag = null
             pendingTapAudioSeqTag = null
-        }
-
-        fun stopStandaloneBridge(logHandover: Boolean = false) {
-            standaloneBridgeCompletedAtMs = 0L
-            val active = standaloneBridge
-            if (active != null) {
-                standaloneBridge = null
-                session.standalonePullJob = null
-                active.cancelAndClose()
-                active.latestStream?.let { currentStream = it }
-                if (session.sinkWriteError == null) {
-                    countingWriter.flush()
-                }
-                if (logHandover && !session.stopRequested.get()) {
-                    AppLog.i(
-                        LOG_TAG,
-                        "Closed standalone FLV bridge and resumed shared tap: session=${session.sessionId}"
-                    )
-                }
-            }
-            while (true) {
-                val dropped = standaloneEvents.tryReceive().getOrNull() ?: break
-                if (dropped is FlvTapEvent.SyncBarrier) {
-                    dropped.done.complete(Unit)
-                }
-            }
         }
 
         fun applyTapEventToMuxer(ev: FlvTapEvent) {
@@ -569,8 +542,30 @@ class LiveStreamRecorder private constructor(
             }
         }
 
+        // Keep each independent pull's backlog separate. A delayed sender from a
+        // previous call must never appear in a later pause/resume cycle.
+        fun stopStandaloneBridge(handover: Boolean = false, drain: Boolean = true) {
+            val active = standaloneBridge ?: return
+            standaloneBridge = null
+            standaloneBridgeCompletedAtMs = 0L
+            session.standalonePullJob = null
+            active.cancelAndClose()
+            active.latestStream?.let { currentStream = it }
+            if (drain) {
+                // The producer is sealed. Consume all complete tags that reached
+                // the queue before handover or Stop, including the final AAC packet.
+                while (true) {
+                    val event = active.events.tryReceive().getOrNull() ?: break
+                    applyTapEventToMuxer(event)
+                }
+            }
+            if (handover && !session.stopRequested.get()) {
+                AppLog.i(LOG_TAG, "Closed standalone FLV bridge and resumed shared tap: session=${session.sessionId}")
+            }
+        }
+
         fun stopStandaloneBridgeAndReplayPendingTapControl() {
-            stopStandaloneBridge(logHandover = true)
+            stopStandaloneBridge(handover = true)
             pendingTapBootstrap?.let { muxer.onBootstrap(it) }
             pendingTapHeader?.let { muxer.onFlvHeader(it.sourceGeneration, it.headerBytes) }
             pendingTapScriptTag?.let { applyTapEventToMuxer(it) }
@@ -579,7 +574,71 @@ class LiveStreamRecorder private constructor(
             clearPendingTapControlState()
         }
 
-        fun drainFlvTapQueue(queue: FlvTapEventQueue) {
+        fun consumeShared(queue: FlvTapEventQueue, ev: FlvTapEvent) {
+            queue.onEventConsumed(ev)
+            when (ev) {
+                is FlvTapEvent.SourceReset -> {
+                    detachedSinceMs = 0L
+                    lastTapMediaAtMs = recorderMonotonicMs()
+                    if (standaloneBridge == null) {
+                        clearPendingTapControlState()
+                        muxer.onBootstrap(ev.bootstrap)
+                    } else {
+                        clearPendingTapControlState()
+                        pendingTapBootstrap = ev.bootstrap
+                    }
+                }
+
+                is FlvTapEvent.FlvHeader -> {
+                    if (standaloneBridge == null) {
+                        muxer.onFlvHeader(ev.sourceGeneration, ev.headerBytes)
+                    } else {
+                        pendingTapHeader = ev
+                    }
+                }
+
+                is FlvTapEvent.Tag -> {
+                    val isControl = ev.isSequenceHeader || ev.type == FlvConstants.TAG_SCRIPT
+                    if (!isControl) {
+                        lastTapMediaAtMs = recorderMonotonicMs()
+                        if (standaloneBridge != null) {
+                            // READY, a fresh FLV header, audio, or a predictive picture
+                            // cannot resume a video GOP from a different connection.
+                            if (muxer.needsVideoAnchor || pendingTapVideoSeqTag != null ||
+                                pendingTapBootstrap?.hasVideoTrack == true
+                            ) {
+                                if (ev.type != FlvConstants.TAG_VIDEO || !ev.isKeyframe) return
+                            }
+                            stopStandaloneBridgeAndReplayPendingTapControl()
+                        }
+                        applyTapEventToMuxer(ev)
+                    } else if (standaloneBridge == null) {
+                        applyTapEventToMuxer(ev)
+                    } else {
+                        when {
+                            ev.type == FlvConstants.TAG_SCRIPT ->
+                                pendingTapScriptTag = ev
+                            ev.type == FlvConstants.TAG_VIDEO && ev.isSequenceHeader ->
+                                pendingTapVideoSeqTag = ev
+                            ev.type == FlvConstants.TAG_AUDIO && ev.isSequenceHeader ->
+                                pendingTapAudioSeqTag = ev
+                        }
+                    }
+                }
+
+                is FlvTapEvent.SyncBarrier -> {
+                    ev.done.complete(Unit)
+                }
+
+                is FlvTapEvent.TapDetached -> {
+                    if (detachedSinceMs == 0L) {
+                        detachedSinceMs = recorderMonotonicMs()
+                    }
+                }
+            }
+        }
+
+        fun drainFlvTapQueue(queue: FlvTapEventQueue, finalDrain: Boolean = false) {
             if (queue.consumeOverflowDropped()) {
                 session.recordUnrecoverableGap("共享 FLV 分流队列溢出，录制存在画面/音频丢帧")
                 AppLog.w(
@@ -593,62 +652,9 @@ class LiveStreamRecorder private constructor(
                     muxer.onOverflowDrop()
                 }
             }
-            while (!session.stopRequested.get()) {
+            while (finalDrain || !session.stopRequested.get()) {
                 val ev = queue.channel.tryReceive().getOrNull() ?: break
-                queue.onEventConsumed(ev)
-                when (ev) {
-                    is FlvTapEvent.SourceReset -> {
-                        detachedSinceMs = 0L
-                        lastTapMediaAtMs = recorderMonotonicMs()
-                        if (standaloneBridge == null) {
-                            clearPendingTapControlState()
-                            muxer.onBootstrap(ev.bootstrap)
-                        } else {
-                            clearPendingTapControlState()
-                            pendingTapBootstrap = ev.bootstrap
-                        }
-                    }
-
-                    is FlvTapEvent.FlvHeader -> {
-                        if (standaloneBridge == null) {
-                            muxer.onFlvHeader(ev.sourceGeneration, ev.headerBytes)
-                        } else {
-                            pendingTapHeader = ev
-                        }
-                    }
-
-                    is FlvTapEvent.Tag -> {
-                        val isControl = ev.isSequenceHeader || ev.type == FlvConstants.TAG_SCRIPT
-                        if (!isControl) {
-                            lastTapMediaAtMs = recorderMonotonicMs()
-                            if (standaloneBridge != null) {
-                                stopStandaloneBridgeAndReplayPendingTapControl()
-                            }
-                            applyTapEventToMuxer(ev)
-                        } else if (standaloneBridge == null) {
-                            applyTapEventToMuxer(ev)
-                        } else {
-                            when {
-                                ev.type == FlvConstants.TAG_SCRIPT ->
-                                    pendingTapScriptTag = ev
-                                ev.type == FlvConstants.TAG_VIDEO && ev.isSequenceHeader ->
-                                    pendingTapVideoSeqTag = ev
-                                ev.type == FlvConstants.TAG_AUDIO && ev.isSequenceHeader ->
-                                    pendingTapAudioSeqTag = ev
-                            }
-                        }
-                    }
-
-                    is FlvTapEvent.SyncBarrier -> {
-                        ev.done.complete(Unit)
-                    }
-
-                    is FlvTapEvent.TapDetached -> {
-                        if (detachedSinceMs == 0L) {
-                            detachedSinceMs = recorderMonotonicMs()
-                        }
-                    }
-                }
+                consumeShared(queue, ev)
             }
         }
 
@@ -661,16 +667,17 @@ class LiveStreamRecorder private constructor(
                 val attached = tapAttachment != null &&
                     tapAttachment.subscription.isAttached &&
                     !tapQueue.detached.get()
-                val playerActivelyStreaming = provider.isActivelyStreamingForTap(session.room, currentStream)
-
-                // Re-attach immediately if previously detached and playback resumed
-                if (!attached && playerActivelyStreaming && !session.stopRequested.get()) {
+                // No player-state query on the normal, continuously flowing tag path.
+                if (!attached && !session.stopRequested.get() &&
+                    provider.isActivelyStreamingForTap(session.room, currentStream)
+                ) {
                     adoptActivatedRoute()
                     quietly { tapAttachment?.subscription?.close() }
                     tapAttachment = null
                     session.activeTapSubscription = null
                     tapQueue.markClosed()
-                    drainFlvTapQueue(tapQueue)
+                    drainFlvTapQueue(tapQueue, finalDrain = true)
+                    if (session.stopRequested.get()) break
                     val freshQueue = FlvTapEventQueue(
                         onLateEventAfterClose = {
                             if (!session.stopRequested.get()) {
@@ -691,9 +698,9 @@ class LiveStreamRecorder private constructor(
                         tapAttachment = reattached
                         detachedSinceMs = 0L
                         lastTapMediaAtMs = recorderMonotonicMs()
-                        stopStandaloneBridge(logHandover = true)
                         clearPendingTapControlState()
-                        muxer.onBootstrap(reattached.initialBootstrap)
+                        if (standaloneBridge == null) muxer.onBootstrap(reattached.initialBootstrap)
+                        else pendingTapBootstrap = reattached.initialBootstrap
                     }
                 }
 
@@ -709,12 +716,12 @@ class LiveStreamRecorder private constructor(
                     detachedSinceMs = now
                 }
 
-                val activelyStreamingNow = provider.isActivelyStreamingForTap(session.room, currentStream)
                 val nowMono = recorderMonotonicMs()
                 val idleMs = (nowMono - lastTapMediaAtMs).coerceAtLeast(0L)
                 val shouldRunStandalone = when {
-                    session.stopRequested.get() -> false
-                    isCurrentlyAttached -> !activelyStreamingNow && idleMs >= FLV_PAUSE_FALLBACK_IDLE_MS
+                    session.stopRequested.get() || standaloneBridge != null -> false
+                    isCurrentlyAttached -> idleMs >= FLV_PAUSE_FALLBACK_IDLE_MS &&
+                        !provider.isActivelyStreamingForTap(session.room, currentStream)
                     else -> {
                         val detachedElapsed = (nowMono - detachedSinceMs).coerceAtLeast(0L)
                         detachedElapsed >= TAP_DETACH_FALLBACK_GRACE_MS
@@ -730,17 +737,16 @@ class LiveStreamRecorder private constructor(
                     val bridgeHandle = launchStandaloneFlvBridge(
                         session = session,
                         initialStream = currentStream,
-                        generationAllocator = standaloneSeedGen,
-                        outEvents = standaloneEvents
+                        generationAllocator = standaloneSeedGen
                     )
                     standaloneBridge = bridgeHandle
                     standaloneBridgeCompletedAtMs = 0L
                     session.standalonePullJob = bridgeHandle.job
-                } else if (!shouldRunStandalone && standaloneBridge != null && isCurrentlyAttached && activelyStreamingNow) {
-                    stopStandaloneBridgeAndReplayPendingTapControl()
                 }
 
-                if (standaloneBridge != null) {
+                val bridge = standaloneBridge
+                if (bridge != null) {
+                    val standaloneEvents = bridge.events
                     var processedStandalone = false
                     while (!session.stopRequested.get()) {
                         if (tapQueue.lastMediaArrivalAtMs.get() > lastTapMediaAtMs &&
@@ -753,8 +759,7 @@ class LiveStreamRecorder private constructor(
                         applyTapEventToMuxer(stEv)
                     }
                     if (!session.stopRequested.get() && !processedStandalone) {
-                        val bridge = standaloneBridge
-                        if (bridge != null && bridge.job?.isCompleted == true) {
+                        if (bridge.job?.isCompleted == true) {
                             // Drain any trailing events emitted right before bridge completion
                             while (true) {
                                 val rem = standaloneEvents.tryReceive().getOrNull() ?: break
@@ -798,60 +803,34 @@ class LiveStreamRecorder private constructor(
                                 }
                             }
                         } else {
-                            val awaitedEv = select<FlvTapEvent?> {
-                                standaloneEvents.onReceiveCatching { it.getOrNull() }
-                                session.stopSignal.onAwait { null }
-                                onTimeout(40L) { null }
-                            }
-                            if (awaitedEv != null && !session.stopRequested.get()) {
-                                applyTapEventToMuxer(awaitedEv)
+                            // The tap or producer completion wakes us immediately.
+                            // Only an unattached player requires a reattach probe.
+                            select<Unit> {
+                                session.stopSignal.onAwait { }
+                                tapQueue.channel.onReceiveCatching { result ->
+                                    result.getOrNull()?.let { consumeShared(tapQueue, it) }
+                                }
+                                standaloneEvents.onReceiveCatching { result ->
+                                    result.getOrNull()?.let { applyTapEventToMuxer(it) }
+                                }
+                                bridge.job?.let { it.onJoin { } }
+                                if (!isCurrentlyAttached) onTimeout(100L) { }
                             }
                         }
                     }
                 } else {
-                    val waitMs = if (!isCurrentlyAttached) 50L else 200L
-                    val nextEv = tapQueue.receiveOrTimeout(waitMs)
-                    if (nextEv != null) {
-                        tapQueue.onEventConsumed(nextEv)
-                        if (!session.stopRequested.get() || nextEv is FlvTapEvent.Tag || nextEv is FlvTapEvent.FlvHeader || nextEv is FlvTapEvent.SourceReset) {
-                            when (nextEv) {
-                                is FlvTapEvent.TapDetached -> {
-                                    if (detachedSinceMs == 0L) detachedSinceMs = recorderMonotonicMs()
-                                }
-
-                                else -> {
-                                    if (nextEv is FlvTapEvent.Tag &&
-                                        !nextEv.isSequenceHeader &&
-                                        nextEv.type != FlvConstants.TAG_SCRIPT
-                                    ) {
-                                        lastTapMediaAtMs = recorderMonotonicMs()
-                                    }
-                                    applyTapEventToMuxer(nextEv)
-                                }
-                            }
-                        }
-                    }
+                    val waitMs = if (isCurrentlyAttached) {
+                        (FLV_PAUSE_FALLBACK_IDLE_MS - idleMs).takeIf { it > 0 } ?: 200L
+                    } else 100L
+                    tapQueue.receiveOrTimeout(waitMs)?.let { consumeShared(tapQueue, it) }
                 }
             }
 
             // Lossless final drain of any tap tags queued prior to prepareStop()/stopRecording()
             quietly { tapAttachment?.subscription?.close() }
             tapQueue.markClosed()
-            if (tapQueue.consumeOverflowDropped()) {
-                session.recordUnrecoverableGap("共享 FLV 分流队列溢出，录制存在画面/音频丢帧")
-            }
-            if (tapQueue.consumeUndeliveredDropped()) {
-                session.recordUnrecoverableGap("共享 FLV 分流队列事件未送达，录制存在画面/音频丢帧")
-            }
-            if (standaloneBridge == null) {
-                while (true) {
-                    val rem = tapQueue.channel.tryReceive().getOrNull() ?: break
-                    tapQueue.onEventConsumed(rem)
-                    if (rem !is FlvTapEvent.TapDetached) {
-                        applyTapEventToMuxer(rem)
-                    }
-                }
-            }
+            drainFlvTapQueue(tapQueue, finalDrain = true)
+            stopStandaloneBridge()
         } finally {
             if (session.sinkWriteError == null) {
                 try {
@@ -862,11 +841,8 @@ class LiveStreamRecorder private constructor(
                 }
             }
             session.sharedFlvDurationMs = muxer.outputDurationMs
-            try {
-                stopStandaloneBridge()
-            } catch (t: Throwable) {
-                session.recordSinkWriteError(t)
-            }
+            // On a failed write or incompatible stream, never append further data.
+            stopStandaloneBridge(drain = false)
             quietly { tapAttachment?.subscription?.close() }
             tapQueue.markClosed()
         }
@@ -874,6 +850,7 @@ class LiveStreamRecorder private constructor(
 
     private class StandaloneFlvBridgeHandle(private val session: ActiveRecordingSession) {
         val aborted = AtomicBoolean(false)
+        val events = Channel<FlvTapEvent>(capacity = 128)
         @Volatile var latestStream: PlayableStream? = null
         private val activeConnRef = AtomicReference<OpenedFlvConnection?>(null)
 
@@ -897,8 +874,12 @@ class LiveStreamRecorder private constructor(
 
         fun cancelAndClose() {
             if (aborted.compareAndSet(false, true)) {
-                activeConnRef.getAndSet(null)?.closeQuietly(session)
                 job?.cancel()
+                // There is at most one independent pull in an FLV session.
+                // Include requests still waiting on headers or renewal prefetch.
+                session.cancelRegisteredCalls()
+                events.close()
+                activeConnRef.getAndSet(null)?.closeQuietly(session)
             }
         }
     }
@@ -906,10 +887,10 @@ class LiveStreamRecorder private constructor(
     private fun launchStandaloneFlvBridge(
         session: ActiveRecordingSession,
         initialStream: PlayableStream,
-        generationAllocator: AtomicLong,
-        outEvents: Channel<FlvTapEvent>
+        generationAllocator: AtomicLong
     ): StandaloneFlvBridgeHandle {
         val handle = StandaloneFlvBridgeHandle(session)
+        val outEvents = handle.events
         handle.job = recorderScope.launch {
             var currentGen = generationAllocator.decrementAndGet()
             var currentAttemptCommittedMediaBytes = AtomicLong(0L)
@@ -1098,7 +1079,7 @@ class LiveStreamRecorder private constructor(
                 if (shouldStop()) return null
                 val next = try {
                     val fresh = renewer(renewalSource)
-                    if (fresh != null && !shouldStop()) openFlvCandidate(session, fresh, startIndex = 0) else null
+                    if (fresh != null && !shouldStop()) openFlvCandidate(session, fresh, startIndex = 0, isAborted = isAborted) else null
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (e: Exception) {
@@ -1123,7 +1104,7 @@ class LiveStreamRecorder private constructor(
         try {
             if (shouldStop()) return
             opened = try {
-                openFlvCandidate(session, currentStream, startIndex = 0)
+                openFlvCandidate(session, currentStream, startIndex = 0, isAborted = isAborted)
             } catch (e: IOException) {
                 if (shouldStop()) return
                 lastFailure = e
@@ -1138,15 +1119,8 @@ class LiveStreamRecorder private constructor(
                 val activeConn = opened ?: break
                 renewalSource = activeConn.activatedStream
                 if (session.streamRenewer != null && prefetchJob == null) {
-                    val triggerAtWallMs = computeRecorderProactiveTriggerAtMs(
-                        stream = currentStream,
-                        startedAtMs = activeConn.startedAtMs
-                    )
-                    val triggerDelayMs = triggerAtWallMs?.let { (it - activeConn.startedAtMs).coerceAtLeast(0L) }
-                    val nowMs = recorderMonotonicMs()
-                    if (triggerDelayMs != null && nowMs - activeConn.startedMonoMs >= triggerDelayMs &&
-                        prefetchBackoff.permits(nowMs)
-                    ) {
+                    val trigger = activeConn.prefetchAtMonoMs
+                    if (trigger != null && recorderMonotonicMs().let { it >= trigger && prefetchBackoff.permits(it) }) {
                         prefetchJob = recorderScope.async {
                             runCatchingCancellable {
                                 val renewed = session.streamRenewer.invoke(activeConn.activatedStream)
@@ -1154,7 +1128,7 @@ class LiveStreamRecorder private constructor(
                                 if (!isActive || isAborted() || session.stopRequested.get()) {
                                     return@runCatchingCancellable null
                                 }
-                                val prefetched = openFlvCandidate(session, renewed, startIndex = 0)
+                                val prefetched = openFlvCandidate(session, renewed, startIndex = 0, isAborted = isAborted)
                                 if (!isActive || isAborted() || session.stopRequested.get()) {
                                     prefetched.closeQuietly(session)
                                     return@runCatchingCancellable null
@@ -1248,7 +1222,7 @@ class LiveStreamRecorder private constructor(
                     activeConn.candidateIndex + 1 < activeConn.candidates.size
                 ) {
                     val failover = try {
-                        openFlvCandidate(session, currentStream, startIndex = activeConn.candidateIndex + 1)
+                        openFlvCandidate(session, currentStream, startIndex = activeConn.candidateIndex + 1, isAborted = isAborted)
                     } catch (e: IOException) {
                         lastFailure = e
                         null
@@ -5050,11 +5024,19 @@ class LiveStreamRecorder private constructor(
             }?.let { stream.copy(url = requested, currentLine = it.line, format = StreamFormat.FLV) } ?: stream
         }
 
+        // Expiry and request headers are constant for this connection. Compute
+        // the deadline once instead of scanning the headers for each socket read.
+        val prefetchAtMonoMs = computeRecorderProactiveTriggerAtMs(stream, startedAtMs)?.let {
+            startedMonoMs + (it - startedAtMs).coerceAtLeast(0L)
+        }
+        private val closed = AtomicBoolean()
+
         fun closeQuietly(session: ActiveRecordingSession) {
+            if (!closed.compareAndSet(false, true)) return
             session.unregisterCall(call)
+            quietly { call.cancel() }
             quietly { inputStream.close() }
             quietly { response.close() }
-            quietly { call.cancel() }
         }
     }
 
@@ -5062,7 +5044,8 @@ class LiveStreamRecorder private constructor(
     private fun openFlvCandidate(
         session: ActiveRecordingSession,
         stream: PlayableStream,
-        startIndex: Int
+        startIndex: Int,
+        isAborted: () -> Boolean
     ): OpenedFlvConnection {
         val codec = session.initialStream.currentLine.videoCodec
         val seen = LinkedHashSet<String>()
@@ -5087,7 +5070,7 @@ class LiveStreamRecorder private constructor(
         if (candidates.isEmpty()) throw IOException("没有与原录像编码相同的 FLV 线路，无法继续录制")
         var lastErr: IOException? = null
         for (i in startIndex until candidates.size) {
-            if (session.stopRequested.get()) throw IOException("Recording stopped")
+            if (session.stopRequested.get() || isAborted()) throw IOException("Recording stopped")
             val cand = candidates[i]
             val reqBuilder = Request.Builder().url(cand.url).get()
             for ((k, v) in cand.headers) {
@@ -5096,8 +5079,9 @@ class LiveStreamRecorder private constructor(
             val call = callFactory.newCall(reqBuilder.build())
             session.registerCall(call)
             try {
+                if (isAborted()) throw IOException("Recording handover completed")
                 val response = call.execute()
-                if (session.stopRequested.get()) {
+                if (session.stopRequested.get() || isAborted()) {
                     response.close()
                     session.unregisterCall(call)
                     call.cancel()
@@ -5629,16 +5613,18 @@ class LiveStreamRecorder private constructor(
             activeCalls.remove(call)
         }
 
+        fun cancelRegisteredCalls() {
+            val snapshot = synchronized(activeCalls) { activeCalls.toList() }
+            for (c in snapshot) quietly { c.cancel() }
+        }
+
         fun requestStop(reason: RecordingStopReason = RecordingStopReason.USER_STOP) {
             if (stopReasonRef.compareAndSet(null, reason)) {
                 stopRequested.set(true)
                 tickerJob?.cancel()
                 quietly { activeTapSubscription?.close() }
                 standalonePullJob?.cancel()
-                val snapshot = synchronized(activeCalls) { activeCalls.toList() }
-                for (c in snapshot) {
-                    quietly { c.cancel() }
-                }
+                cancelRegisteredCalls()
                 stopSignal.complete(Unit)
                 currentFlvTapQueue?.onTapDetached("stop")
                 currentHlsTapQueue?.onTapDetached("stop")

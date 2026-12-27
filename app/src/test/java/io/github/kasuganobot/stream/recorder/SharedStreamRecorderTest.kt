@@ -59,6 +59,8 @@ import java.io.PipedInputStream
 import java.io.PipedOutputStream
 import java.util.Collections
 import java.util.Random
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -868,8 +870,22 @@ class SharedStreamRecorderTest {
         val bytesAfterBridge = recorder.activeBytesWritten
         assertTrue(bytesAfterBridge > bytesBeforeBridge)
 
-        // Phase 3: Phone call ends -> playback resumes -> standalone socket MUST close immediately!
+        // READY, sequence headers, audio, and a P-frame are not a safe handoff point.
         activelyStreaming.set(true)
+        listener.onSourceReset(FlvTapBootstrap(2, makeFlvHeader(5), null, null, null, true, true))
+        emitRawTagToListener(listener, 2L, makeAacRawTag(12_040L, marker = 0x50))
+        emitRawTagToListener(listener, 2L, makeAvcNaluTag(12_060L, false, byteArrayOf(0x41, 0x51)))
+        val barrier = FlvTapEvent.SyncBarrier()
+        assertTrue((listener as FlvTapEventQueue).channel.trySend(barrier).isSuccess)
+        awaitCondition { barrier.done.isCompleted }
+        assertTrue(barrier.done.isCompleted)
+        assertFalse(standaloneSocketClosed.get())
+        pipedOut.write(makeAacRawTag(12_080L, marker = 0x33))
+        pipedOut.flush()
+        awaitCondition { recorder.activeBytesWritten > bytesAfterBridge }
+        assertTrue(recorder.activeBytesWritten > bytesAfterBridge)
+
+        // Phase 3: hand back on the first decodable shared picture.
         emitRawTagToListener(listener, 2L, makeAvcNaluTag(15_000L, isKeyframe = true, nalu = byteArrayOf(0x65, 0x41)))
         emitRawTagToListener(listener, 2L, makeAacRawTag(15_020L, marker = 0x42))
 
@@ -890,8 +906,8 @@ class SharedStreamRecorderTest {
         assertTrue(demux.skipHeader())
         val allTags = drainAllTags(demux)
         val mediaTags = allTags.filter { !it.isSequenceHeader }
-        assertEquals("Expected 6 media tags across Tap -> Standalone -> Tap", 6, mediaTags.size)
-        assertEquals(listOf(2, 0x32, 0x42), mediaTags.filter { it.type == FlvConstants.TAG_AUDIO }
+        assertEquals("Expected 7 media tags across Tap -> Standalone -> Tap", 7, mediaTags.size)
+        assertEquals(listOf(2, 0x32, 0x33, 0x42), mediaTags.filter { it.type == FlvConstants.TAG_AUDIO }
             .map { it.raw[13].toInt() })
 
         var prevVideoTs = -1L
@@ -904,6 +920,92 @@ class SharedStreamRecorderTest {
                 assertTrue("Audio timestamps must be strictly monotonic", t.timestampMs > prevAudioTs)
                 prevAudioTs = t.timestampMs
             }
+        }
+    }
+
+    @Test
+    fun stoppingDuringSlowStandaloneWriteDrainsQueuedAudioAndResumedVideoInOrder() {
+        // The sink stalls on the large bridge keyframe until the trailing audio
+        // has already reached the bridge channel and the user presses Stop.
+        val writerBlocked = CountDownLatch(1)
+        val releaseWriter = CountDownLatch(1)
+        val readEnd = CountDownLatch(1)
+        val closeInput = CountDownLatch(1)
+        val asc = makeAacSeqHeaderTag(0, byteArrayOf(0x12, 0x10))
+        val payload = makeFlvHeader(5) + asc +
+            makeAvcNaluTag(10_200, true, ByteArray(75_000) { 0x65 }) +
+            makeAacRawTag(10_220, 2) + makeAacRawTag(10_240, 3)
+        val input = object : java.io.ByteArrayInputStream(payload) {
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                val n = super.read(b, off, len)
+                if (n < 0) {
+                    readEnd.countDown()
+                    closeInput.await(8, TimeUnit.SECONDS)
+                }
+                return n
+            }
+            override fun close() = closeInput.countDown()
+        }
+        val playing = AtomicBoolean(true)
+        val provider = object : LiveStreamTapProvider {
+            lateinit var tap: FlvStreamTapListener
+            override fun isActivelyStreamingForTap(room: LiveRoom, stream: PlayableStream) = playing.get()
+            override fun attachFlvTap(
+                room: LiveRoom, stream: PlayableStream, listener: FlvStreamTapListener
+            ): FlvTapAttachment {
+                tap = listener
+                return FlvTapAttachment(SimpleSubscription {}, FlvTapBootstrap(1, makeFlvHeader(5), null, null, asc, true, true))
+            }
+            override fun attachHlsTap(room: LiveRoom, stream: PlayableStream, listener: HlsStreamTapListener) = null
+        }
+        lateinit var output: File
+        val factory = createTempSinkFactory { output = it }
+        val recorder = LiveStreamRecorder(
+            callFactory = fakeCallFactory { req ->
+                Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                    .body(input.source().buffer().asResponseBody("video/x-flv".toMediaType(), -1)).build()
+            },
+            sinkFactory = RecordingOutputSinkFactory { name, mime ->
+                val sink = factory.create(name, mime)
+                object : RecordingOutputSink by sink {
+                    override val outputStream = object : java.io.FilterOutputStream(sink.outputStream) {
+                        override fun write(b: ByteArray, off: Int, len: Int) {
+                            if (len > 65_536) {
+                                writerBlocked.countDown()
+                                check(releaseWriter.await(8, TimeUnit.SECONDS))
+                            }
+                            out.write(b, off, len)
+                        }
+                    }
+                }
+            },
+            tapProvider = provider
+        )
+        try {
+            val (room, stream) = sampleFlvRoomAndStream()
+            recorder.startRecording(room, stream)
+            emitRawTagToListener(provider.tap, 1, makeAvcNaluTag(10_000, true, byteArrayOf(0x65, 1)))
+            emitRawTagToListener(provider.tap, 1, makeAacRawTag(10_020, 1))
+            playing.set(false)
+            assertTrue(writerBlocked.await(5, TimeUnit.SECONDS))
+            assertTrue(readEnd.await(3, TimeUnit.SECONDS))
+            playing.set(true)
+            emitRawTagToListener(provider.tap, 2, makeAvcNaluTag(10_300, true, byteArrayOf(0x65, 4)))
+            emitRawTagToListener(provider.tap, 2, makeAacRawTag(10_320, 4))
+            val id = checkNotNull(recorder.prepareStop())
+            releaseWriter.countDown()
+            val item = checkNotNull(recorder.stopRecording(id))
+            assertFalse(item.warning, item.isPartial)
+            val reader = FlvDemuxer()
+            reader.push(output.readBytes())
+            assertTrue(reader.skipHeader())
+            val tags = drainAllTags(reader).filterNot { it.isSequenceHeader }
+            assertEquals(listOf(0L, 20L, 200L, 220L, 240L, 300L, 320L), tags.map { it.timestampMs })
+            assertEquals(listOf(1, 2, 3, 4), tags.filter { it.type == 8 }.map { it.raw[13].toInt() })
+        } finally {
+            releaseWriter.countDown()
+            closeInput.countDown()
+            recorder.release()
         }
     }
 

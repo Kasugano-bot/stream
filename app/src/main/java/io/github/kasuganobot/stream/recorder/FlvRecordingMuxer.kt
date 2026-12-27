@@ -322,6 +322,9 @@ internal class FlvRecordingMuxer(
         }
     }
 
+    /** A paused pull with known video must hand back at a decodable picture. */
+    val needsVideoAnchor: Boolean get() = expectsVideoTrack()
+
     private fun expectsVideoTrack(): Boolean {
         if (seenVideoTagOrSeqHeader || videoSeqHeaderTagRaw != null || hasVideoTrack) return true
         val hdr = flvHeaderBytes
