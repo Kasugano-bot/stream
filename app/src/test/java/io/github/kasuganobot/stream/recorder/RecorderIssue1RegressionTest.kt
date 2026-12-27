@@ -3663,6 +3663,141 @@ class RecorderIssue1RegressionTest {
     // Round 5 Audit Regression Tests (Codex Round 4 Findings #1, #2, #5A, #6, #7)
     // =========================================================================
 
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun offlineFlvWaitsWithoutBurningRenewalsAndUserStopInterruptsTheWait() = runTest {
+        val (room, base) = sampleHlsRoomAndStream("https://cdn.example.com/live.flv")
+        val stream = base.copy(format = StreamFormat.FLV)
+        var offline = true
+        var opens = 0
+        var renewals = 0
+        val recorder = LiveStreamRecorder(
+            callFactory = fakeCallFactory { request ->
+                opens++
+                offline = true // Drop the network at EOF on each connection.
+                binaryResponse(request, buildMinimalFlvBytes())
+            },
+            sinkFactory = createTempSinkFactory {},
+            recorderDispatcher = StandardTestDispatcher(testScheduler),
+            networkUnavailable = { offline }
+        )
+        try {
+            recorder.startRecording(room, stream) {
+                renewals++
+                stream
+            }
+            advanceTimeBy(11_100L)
+            runCurrent()
+            assertTrue(recorder.isRecording)
+            val before = recorder.activeBytesWritten
+            assertTrue(before > 13)
+            assertEquals(1, opens)
+            assertEquals(0, renewals)
+            offline = false
+            advanceTimeBy(1_000L)
+            runCurrent()
+            assertEquals(1, renewals)
+            assertEquals(2, opens)
+            assertTrue(recorder.activeBytesWritten > before)
+            val id = checkNotNull(recorder.prepareStop())
+            runCurrent()
+            assertFalse(recorder.isRecording)
+            val saved = checkNotNull(recorder.stopRecording(id))
+            assertTrue(saved.isPartial)
+            assertTrue(saved.warning.orEmpty().contains("网络"))
+            assertEquals(2, opens)
+        } finally {
+            recorder.prepareStop()
+            runCurrent()
+            recorder.release()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun persistentOutageFinalizesExistingFlvOnceAndPreservesItsMedia() = runTest {
+        val (room, base) = sampleHlsRoomAndStream("https://cdn.example.com/live.flv")
+        var opens = 0
+        val recorder = LiveStreamRecorder(
+            callFactory = fakeCallFactory { request ->
+                opens++
+                binaryResponse(request, buildMinimalFlvBytes())
+            },
+            sinkFactory = createTempSinkFactory {},
+            recorderDispatcher = StandardTestDispatcher(testScheduler),
+            networkUnavailable = { true }
+        )
+        try {
+            recorder.startRecording(room, base.copy(format = StreamFormat.FLV)) { error("offline renewal") }
+            advanceTimeBy(LiveStreamRecorder.NETWORK_GRACE_SECONDS * 1000L - 1)
+            assertTrue(recorder.isRecording)
+            advanceTimeBy(2L)
+            runCurrent()
+            assertFalse(recorder.isRecording)
+            val saved = recorder.state.value as RecordingState.Saved
+            assertTrue(saved.item.sizeBytes > 13)
+            assertTrue(saved.isPartial)
+            assertTrue(saved.warning.orEmpty().contains("网络持续断开"))
+            assertEquals(1, opens)
+        } finally {
+            recorder.prepareStop()
+            runCurrent()
+            recorder.release()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun hlsNetworkRecoveryRetriesOnlyTheUnwrittenSegmentWithoutReportingAFalseGap() = runTest {
+        val (room, stream) = sampleHlsRoomAndStream("https://cdn.example.com/live/index.m3u8")
+        val playlist = """
+            #EXTM3U
+            #EXT-X-TARGETDURATION:1
+            #EXT-X-MEDIA-SEQUENCE:100
+            #EXTINF:1,
+            a.ts
+            #EXTINF:1,
+            b.ts
+            #EXT-X-ENDLIST
+        """.trimIndent()
+        var offline = true
+        val requested = mutableListOf<String>()
+        var output: File? = null
+        val recorder = LiveStreamRecorder(
+            callFactory = fakeCallFactory { req ->
+                val name = req.url.pathSegments.last()
+                requested.add(name)
+                when (name) {
+                    "index.m3u8" -> textResponse(req, playlist)
+                    "a.ts" -> binaryResponse(req, "A".toByteArray())
+                    "b.ts" -> if (offline) throw java.net.UnknownHostException("offline")
+                        else binaryResponse(req, "B".toByteArray())
+                    else -> errorResponse(req, 404)
+                }
+            },
+            sinkFactory = createTempSinkFactory { output = it },
+            recorderDispatcher = StandardTestDispatcher(testScheduler),
+            networkUnavailable = { offline }
+        )
+        try {
+            recorder.startRecording(room, stream)
+            advanceTimeBy(11_100L)
+            assertTrue(recorder.isRecording)
+            assertEquals(listOf("index.m3u8", "a.ts", "b.ts"), requested)
+            offline = false
+            advanceTimeBy(1_000L)
+            runCurrent()
+            val saved = recorder.state.value as RecordingState.Saved
+            assertFalse(saved.isPartial)
+            assertEquals("AB", output!!.readText())
+            assertEquals(listOf("index.m3u8", "a.ts", "b.ts", "b.ts"), requested)
+        } finally {
+            recorder.prepareStop()
+            runCurrent()
+            recorder.release()
+        }
+    }
+
     @Test
     fun expiredFirstStandaloneFlvConnectionRenewsAndStopDiscardsLateRenewal() {
         val (room, base) = sampleHlsRoomAndStream("https://cdn.example.com/expired.flv")

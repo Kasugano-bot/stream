@@ -2,6 +2,7 @@ package io.github.kasuganobot.stream.recorder
 
 import android.content.ContentValues
 import android.content.Context
+import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -66,6 +67,7 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.net.SocketException
 import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.text.SimpleDateFormat
 import java.util.Collections
 import java.util.Date
@@ -121,6 +123,7 @@ class LiveStreamRecorder private constructor(
     private val callFactory: Call.Factory,
     private val customSinkFactory: RecordingOutputSinkFactory?,
     private val tapProvider: LiveStreamTapProvider?,
+    private val networkUnavailable: () -> Boolean,
     recorderDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) {
     constructor(
@@ -131,19 +134,22 @@ class LiveStreamRecorder private constructor(
         context = context.applicationContext,
         callFactory = callFactory,
         customSinkFactory = null,
-        tapProvider = tapProvider
+        tapProvider = tapProvider,
+        networkUnavailable = defaultNetworkProbe(context.applicationContext)
     )
 
     internal constructor(
         callFactory: Call.Factory,
         sinkFactory: RecordingOutputSinkFactory,
         tapProvider: LiveStreamTapProvider? = null,
-        recorderDispatcher: CoroutineDispatcher = Dispatchers.IO
+        recorderDispatcher: CoroutineDispatcher = Dispatchers.IO,
+        networkUnavailable: () -> Boolean = { false }
     ) : this(
         context = null,
         callFactory = callFactory,
         customSinkFactory = sinkFactory,
         tapProvider = tapProvider,
+        networkUnavailable = networkUnavailable,
         recorderDispatcher = recorderDispatcher
     )
 
@@ -1052,9 +1058,11 @@ class LiveStreamRecorder private constructor(
         // A shared tap may have played through several URL expirations before the
         // first standalone connection. Its initial URL needs the same recovery as EOF.
         suspend fun renewConnection(): OpenedFlvConnection? {
-            val renewer = session.streamRenewer
-                ?: throw lastFailure ?: IOException("FLV 直播流意外中断")
             while (!shouldStop() && renewFailures < MAX_RECORDER_RENEW_FAILURES) {
+                awaitRecordingNetwork(session, flv = true)
+                if (shouldStop()) return null
+                val renewer = session.streamRenewer
+                    ?: throw lastFailure ?: IOException("FLV 直播流意外中断")
                 if (renewFailures > 0) awaitSleepOrStop(session, 500L)
                 if (shouldStop()) return null
                 val next = try {
@@ -3842,6 +3850,9 @@ class LiveStreamRecorder private constructor(
                     } catch (e: IOException) {
                         if (session.stopRequested.get()) break
                         consecutiveErrors += 1
+                        // Return to the outer loop on reconnection so a resumed shared tap
+                        // can supply queued segments before opening another HTTP connection.
+                        if (consecutiveErrors < MAX_RECORDER_RENEW_FAILURES && awaitRecordingNetwork(session)) continue
                         val renewer = session.streamRenewer
                         if (renewer != null && consecutiveErrors <= MAX_RECORDER_RENEW_FAILURES) {
                             val renewed = runCatchingCancellable { renewer.invoke() }.getOrNull()
@@ -4372,6 +4383,23 @@ class LiveStreamRecorder private constructor(
         }
     }
 
+    // Only enter this path after a failed transfer of an established recording. A
+    // disconnected device can exhaust every DNS/URL retry before Android finds a new
+    // default network. Keep the tap and sink alive, without polling on the media path.
+    private suspend fun awaitRecordingNetwork(session: ActiveRecordingSession, flv: Boolean = false): Boolean {
+        if (session.stopRequested.get() || session.committedMediaBytes.get() <= 0L || !networkUnavailable()) {
+            return false
+        }
+        repeat(NETWORK_GRACE_SECONDS) { second ->
+            awaitSleepOrStop(session, 1_000L)
+            if (session.stopRequested.get() || !networkUnavailable()) return true
+            // FLV may restart at zero on a new CDN. The timestamps alone cannot then
+            // prove continuity. Prefer an exact muxer gap warning if one is available.
+            if (flv && second == 1) session.flvNetworkInterrupted = true
+        }
+        throw IOException("网络持续断开，未能恢复录制")
+    }
+
     private suspend fun awaitSleepOrStop(session: ActiveRecordingSession, durationMs: Long) {
         if (durationMs <= 0L || session.stopRequested.get()) return
         withTimeoutOrNull(durationMs) {
@@ -4555,7 +4583,12 @@ class LiveStreamRecorder private constructor(
                 if (session.stopRequested.get()) return null
                 val transient = e is RetryableHlsDownload || e is EOFException ||
                     e is SocketTimeoutException || e is SocketException
-                if (!transient || attempt >= 2) throw e
+                if (attempt >= 2) throw e
+                if ((transient || e is UnknownHostException) && awaitRecordingNetwork(session)) {
+                    attempt++
+                    continue
+                }
+                if (!transient) throw e
                 awaitSleepOrStop(session, if (attempt++ == 0) 200L else 500L)
             }
         }
@@ -5068,6 +5101,7 @@ class LiveStreamRecorder private constructor(
             upstreamErr != null -> "录制因流中断提前结束，已保留此前片段：$upstreamErr"
             gapWarning != null -> if (gaps > 1L) "$gapWarning（共 $gaps 处不连续）" else gapWarning
             gaps > 0L -> "录制过程中有 $gaps 处分片未能写入，已保留其余内容"
+            session.flvNetworkInterrupted -> "录制时网络短暂中断，录像可能不完整"
             else -> null
         }
     }
@@ -5302,6 +5336,8 @@ class LiveStreamRecorder private constructor(
         var sinkWriteError: Throwable? = null
         @Volatile
         var partialWarning: String? = null
+        @Volatile
+        var flvNetworkInterrupted = false
 
         fun recordSinkWriteError(error: Throwable) {
             if (sinkWriteError == null) {
@@ -5581,6 +5617,16 @@ class LiveStreamRecorder private constructor(
         private const val MAX_RECENT_SESSIONS = 8
         private const val FLUSH_BYTE_INTERVAL = 512 * 1024L
         private const val FLUSH_TIME_INTERVAL_MS = 1_000L
+        private fun defaultNetworkProbe(context: Context): () -> Boolean = {
+            try {
+                val manager = context.getSystemService(ConnectivityManager::class.java)
+                manager != null && manager.activeNetwork == null
+            } catch (_: SecurityException) {
+                false
+            }
+        }
+
+        internal const val NETWORK_GRACE_SECONDS = 15
         private const val MAX_RECORDER_RENEW_FAILURES = 5
         internal const val RECENT_HLS_SEGMENT_DEDUP_CAPACITY = 16
         internal const val RECORDER_PROACTIVE_RENEW_LEAD_MS = 15_000L
