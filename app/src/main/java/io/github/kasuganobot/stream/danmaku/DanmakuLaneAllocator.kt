@@ -172,7 +172,9 @@ object DanmakuKinematics {
  * Stateful, zero-allocation pooled pure-Kotlin 120Hz danmaku lane & timeline engine parameterized
  * over [TPayload] (e.g., pre-baked `ImageBitmap` sprites in production or mock dimensions in JUnit tests).
  */
-class DanmakuLaneAllocator<TPayload> {
+class DanmakuLaneAllocator<TPayload>(
+    private val measureWidth: ((String) -> Float)? = null
+) {
 
     data class MeasuredGlyph<TPayload>(
         val widthPx: Float,
@@ -270,6 +272,9 @@ class DanmakuLaneAllocator<TPayload> {
         var displayText: String,
         var enqueuedAtMs: Long
     ) {
+        // Queued text never holds a bitmap. Cache only the measured pixel width.
+        var measuredWidth = 0f
+
         fun populate(
             id: Long,
             mode: DanmakuType,
@@ -290,6 +295,7 @@ class DanmakuLaneAllocator<TPayload> {
             fillColorRgb = 0
             displayText = ""
             enqueuedAtMs = 0L
+            measuredWidth = 0f
         }
     }
 
@@ -495,9 +501,11 @@ class DanmakuLaneAllocator<TPayload> {
         this.widthDp = widthDp.coerceAtLeast(120f)
         this.fontSizePx = safeFontPx
         this.strokeWidthPx = safeStrokePx
-        if (config.enabled && currentConfig != config) {
+        val invalidateWidths = prevFontPx != safeFontPx || prevStrokePx != safeStrokePx
+        if (config.enabled && (currentConfig != config || invalidateWidths)) {
             repeat(waitingQueue.size) {
                 val queued = waitingQueue.removeFirst()
+                if (invalidateWidths) queued.measuredWidth = 0f
                 if (DanmakuKinematics.isModeVisible(queued.mode, config)) waitingQueue.addLast(queued)
                 else recycleQueuedBullet(queued)
             }
@@ -749,8 +757,10 @@ class DanmakuLaneAllocator<TPayload> {
         }
 
         var openScrollEdgeLanes = 0
+        var emptyLanes = 0
         for (lane in 0 until laneCount) {
             if (laneHasFixed[lane]) continue
+            if (!laneHasScroll[lane]) emptyLanes++
             if (!laneHasScroll[lane] ||
                 laneRightmostX[lane] + laneRightmostWidth[lane] +
                 DanmakuKinematics.DEFAULT_SPAWN_GAP_PX <= viewportWidthPx
@@ -778,6 +788,8 @@ class DanmakuLaneAllocator<TPayload> {
             }
         }
 
+        val duration = DanmakuKinematics.computeScrollDurationSec(widthDp, currentConfig.speedFactor)
+        var remainingProbes = MAX_NEW_WIDTH_PROBES_PER_FRAME
         var spawnedThisFrame = 0
         val initialQueueSize = waitingQueue.size
         for (qIdx in 0 until initialQueueSize) {
@@ -810,6 +822,23 @@ class DanmakuLaneAllocator<TPayload> {
                 continue
             }
 
+            // An open entrance can still lead to a collision before the previous
+            // comment leaves. Test widths before allocating and drawing sprites.
+            if (mode == DanmakuType.SCROLL && emptyLanes == 0 && measureWidth != null) {
+                if (item.measuredWidth <= 0f) {
+                    if (remainingProbes == 0) {
+                        waitingQueue.addLast(item)
+                        continue
+                    }
+                    remainingProbes--
+                    item.measuredWidth = measureWidth(displayText).coerceAtLeast(1f)
+                }
+                val projectedSpeed = (viewportWidthPx.coerceAtLeast(1f) + item.measuredWidth) / duration
+                if (findLane(mode, laneCount, maxTopLane, minBottomLane, projectedSpeed) < 0) {
+                    waitingQueue.addLast(item)
+                    continue
+                }
+            }
             val fillRgb = item.fillColorRgb
             val measured = if (measurerWithColor != null) {
                 measurerWithColor(displayText, fillRgb)
@@ -818,12 +847,7 @@ class DanmakuLaneAllocator<TPayload> {
             }
 
             val speed = if (mode == DanmakuType.SCROLL) {
-                DanmakuKinematics.computeScrollSpeedPxPerSec(
-                    viewportWidthPx = viewportWidthPx,
-                    bulletWidthPx = measured.widthPx,
-                    widthDp = widthDp,
-                    speedFactor = currentConfig.speedFactor
-                )
+                (viewportWidthPx.coerceAtLeast(1f) + measured.widthPx.coerceAtLeast(1f)) / duration
             } else {
                 0f
             }
@@ -869,6 +893,7 @@ class DanmakuLaneAllocator<TPayload> {
             // Fixed comments occupy the whole lane for their lifetime. The first scrolling
             // comment also closes that lane to fixed comments, including in single-lane layouts.
             if (!laneHasScroll[lane]) {
+                emptyLanes--
                 if (lane <= maxTopLane) openTopLanes--
                 if (lane >= minBottomLane) openBottomLanes--
             }
@@ -1051,6 +1076,7 @@ class DanmakuLaneAllocator<TPayload> {
         const val BURST_COALESCE_WINDOW_MS: Long = 450L
         const val BURST_COALESCE_MAX_DUPLICATES: Int = 2
 
+        internal const val MAX_NEW_WIDTH_PROBES_PER_FRAME = 16
         private const val RECENT_ENQUEUE_HISTORY_SIZE: Int = 256
         private const val INITIAL_LANE_ARRAY_CAPACITY: Int = 32
         private const val FONT_CHANGE_EPSILON: Float = 0.05f

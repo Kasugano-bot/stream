@@ -261,12 +261,16 @@ class DanmakuSpriteCache internal constructor(
         cache.trimToSize(targetBytes)
     }
 
-    private fun bakeAndroidSprite(
-        text: String,
-        scanEnd: Int,
-        normalizedFillRgb: Int,
-        padPx: Int
-    ): DanmakuLaneAllocator.MeasuredGlyph<ImageBitmap> {
+    /** The same clipping and padding as a rendered sprite, without allocating its pixels. */
+    internal fun measureWidth(text: String): Float {
+        if (configuredFontSizePx < 0f) configure(DEFAULT_FONT_SIZE_PX, DEFAULT_STROKE_WIDTH_PX)
+        val padding = computePaddingPx(configuredStrokeWidthPx)
+        return measureLayout(text, clampSurrogateSafeEnd(text), padding) { _, width -> width.toFloat() }
+    }
+
+    private inline fun <T> measureLayout(
+        text: String, scanEnd: Int, padPx: Int, result: (Int, Int) -> T
+    ): T {
         val maxContentWidthPx = (MAX_TEXTURE_WIDTH_PX - padPx * 2).coerceAtLeast(1).toFloat()
         var drawEnd = scanEnd
         var rawAdvance = if (scanEnd > 0) fillPaint.measureText(text, 0, scanEnd) else 0f
@@ -288,11 +292,19 @@ class DanmakuSpriteCache internal constructor(
             }
         }
 
+        return result(drawEnd, clampTextureWidthPx(rawAdvancePx = rawAdvance, padPx = padPx))
+    }
+
+    private fun bakeAndroidSprite(
+        text: String,
+        scanEnd: Int,
+        normalizedFillRgb: Int,
+        padPx: Int
+    ): DanmakuLaneAllocator.MeasuredGlyph<ImageBitmap> = measureLayout(text, scanEnd, padPx) { drawEnd, bitmapWidth ->
         val ascentPx = (-fontMetrics.ascent).takeIf { it > 0f } ?: configuredFontSizePx
         val descentPx = fontMetrics.descent.coerceAtLeast(0f)
         val rawTextHeightPx = ceil(ascentPx + descentPx).toInt().coerceAtLeast(1)
 
-        val bitmapWidth = clampTextureWidthPx(rawAdvancePx = rawAdvance, padPx = padPx)
         val bitmapHeight = clampTextureHeightPx(rawTextHeightPx = rawTextHeightPx, padPx = padPx)
 
         val bitmap = createBitmap(bitmapWidth, bitmapHeight, Bitmap.Config.ARGB_8888)
@@ -320,7 +332,7 @@ class DanmakuSpriteCache internal constructor(
         }
 
         bitmap.prepareToDraw()
-        return DanmakuLaneAllocator.MeasuredGlyph(
+        DanmakuLaneAllocator.MeasuredGlyph(
             widthPx = bitmapWidth.toFloat(),
             heightPx = bitmapHeight.toFloat(),
             payload = bitmap.asImageBitmap()

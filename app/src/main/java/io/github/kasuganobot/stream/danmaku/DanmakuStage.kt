@@ -65,8 +65,8 @@ fun DanmakuStage(
     val latestIsPaused by rememberUpdatedState(isPaused)
     val latestOnActiveStateChanged by rememberUpdatedState(onActiveStateChanged)
 
-    val allocator = remember { DanmakuLaneAllocator<ImageBitmap>() }
     val spriteCache = remember { DanmakuSpriteCache() }
+    val allocator = remember { DanmakuLaneAllocator<ImageBitmap>(spriteCache::measureWidth) }
     val wakeSignal = remember { Channel<Unit>(Channel.CONFLATED) }
     val activeStateEmitter = remember { ActiveStateEmitter() }
 

@@ -43,6 +43,64 @@ class DanmakuLaneAllocatorTest {
     }
 
     @Test
+    fun crowdedLaneProbesWidthsOnceAndBakesOnlyCommentsThatCanEnter() {
+        val config = DanmakuConfig(areaFraction = 0.1f)
+        var probes = 0
+        fun width(text: String) = if (text.length == 1) 24f else 900f
+        val baseline = DanmakuLaneAllocator<String>()
+        val optimized = DanmakuLaneAllocator<String> { probes++; width(it) }
+        val calls = IntArray(2)
+        for ((index, allocator) in listOf(baseline, optimized).withIndex()) {
+            val bake: (String) -> DanmakuLaneAllocator.MeasuredGlyph<String> = { text ->
+                calls[index]++
+                DanmakuLaneAllocator.MeasuredGlyph(width(text), 20f, text)
+            }
+            allocator.updateEnvironment(360f, 200f, 360f, 16f, config)
+            allocator.enqueue(msg(1, "x"), 0L)
+            allocator.stepFrame(0f, 0L, measurer = bake)
+            repeat(9) { allocator.stepFrame(0.1f, 100L * (it + 1), measurer = bake) }
+            calls[index] = 0
+            repeat(100) { allocator.enqueue(msg(2L + it, "wide $it"), 900L) }
+            repeat(12) {
+                val before = probes
+                allocator.stepFrame(1f / 120, 900L + 8 * it, measurer = bake)
+                assertTrue(probes - before <= DanmakuLaneAllocator.MAX_NEW_WIDTH_PROBES_PER_FRAME)
+            }
+            assertEquals(100, allocator.queuedCount)
+            assertEquals(1, allocator.activeBullets.size)
+            assertEquals(if (index == 0) 1_200 else 0, calls[index])
+            if (index == 1) assertEquals(100, probes)
+            // A shorter message may safely follow even with all long messages waiting.
+            allocator.enqueue(msg(102, "y"), 1_000L)
+            allocator.stepFrame(1f / 120, 1_000L, measurer = bake)
+            assertEquals(listOf("x", "y"), allocator.activeBullets.map { it.text })
+        }
+        assertEquals(101, probes)
+        assertEquals(1, calls[1])
+    }
+
+    @Test
+    fun changingTextStyleInvalidatesQueuedWidths() {
+        val config = DanmakuConfig(areaFraction = 0.1f)
+        var wide = true
+        var probes = 0
+        val allocator = DanmakuLaneAllocator<String> { probes++; if (wide) 900f else 24f }
+        allocator.updateEnvironment(360f, 200f, 360f, 16f, config)
+        allocator.enqueue(msg(1, "x"), 0)
+        allocator.stepFrame(0f, 0L, measurer = fakeMeasurer)
+        repeat(9) { allocator.stepFrame(0.1f, 100L * (it + 1), measurer = fakeMeasurer) }
+        allocator.enqueue(msg(2, "y"), 900)
+        allocator.stepFrame(0f, 900L, measurer = fakeMeasurer)
+        assertEquals(1, probes)
+        assertEquals(1, allocator.queuedCount)
+        wide = false
+        allocator.updateEnvironment(360f, 200f, 360f, 12f, config, remeasureActive = fakeMeasurer)
+        allocator.stepFrame(0f, 910L, measurer = fakeMeasurer)
+        assertEquals(2, probes)
+        assertEquals(0, allocator.queuedCount)
+    }
+
+    @Test
     fun stationaryLaneSleepsUntilExpiryOrQueueDeadlineAndDoesNotDelayNewMotion() {
         val allocator = DanmakuLaneAllocator<String>()
         allocator.updateEnvironment(360f, 200f, 360f, 16f, DanmakuConfig(areaFraction = 0.1f))
