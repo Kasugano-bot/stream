@@ -7,19 +7,19 @@ import org.junit.Test
 
 class HlsHandoffHistoryTest {
     private val history = HlsHandoffHistory()
-    private val shared = Writer.Player(1)
-    private val bridge = Writer.Standalone
-    private val resumed = Writer.Player(2)
+    private val shared = Writer.Player(1, 1)
+    private val bridge = Writer.Standalone(1)
+    private val resumed = Writer.Player(2, 2)
 
-    private fun segment(source: Writer, data: String, init: String? = null) =
-        history.identify(source, init?.toByteArray(), listOf(data.toByteArray()), intArrayOf(data.length))
+    private fun segment(source: Writer, data: String, init: String? = null, seq: Long? = null) =
+        history.identify(source, init?.toByteArray(), listOf(data.toByteArray()), intArrayOf(data.length), seq)
 
     @Test
     fun matchingIsIndependentOfSlabLayoutButConfinedToTheOverlapAndCurrentInit() {
         history.committed(segment(shared, "abcd", "init"))
         val split = history.identify(
             bridge, "init".toByteArray(),
-            listOf("abcUnused".toByteArray(), "dUnused".toByteArray()), intArrayOf(3, 1)
+            listOf("abcUnused".toByteArray(), "dUnused".toByteArray()), intArrayOf(3, 1), null
         )
         assertTrue(history.consumeReplayedPrefix(split))
         assertFalse(history.consumeReplayedPrefix(split))
@@ -31,6 +31,33 @@ class HlsHandoffHistoryTest {
         assertFalse(history.consumeReplayedPrefix(segment(resumed, "abcd", "init")))
         history.committed(null)
         assertFalse(history.consumeReplayedPrefix(segment(bridge, "next", "init")))
+    }
+
+    @Test
+    fun handoverPreservesAnIdenticalNewNumberedSlateOnAnUnchangedTimeline() {
+        history.committed(segment(shared, "A", seq = 100))
+        history.committed(segment(shared, "B", seq = 101))
+        assertFalse(history.consumeReplayedPrefix(segment(bridge, "A", seq = 102)))
+        history.committed(segment(bridge, "A", seq = 102))
+        assertFalse(history.consumeReplayedPrefix(segment(bridge, "C", seq = 103)))
+    }
+
+    @Test
+    fun stopAgainBeforeAnyFreshPlayerBytesAndSwitchRenditionWithinOneGeneration() {
+        history.committed(segment(shared, "A", seq = 100))
+        history.committed(segment(bridge, "B", seq = 101))
+        history.committed(segment(bridge, "C", seq = 102))
+        history.newTimeline()
+        assertTrue(history.consumeReplayedPrefix(segment(resumed, "B", seq = 1)))
+        assertTrue(history.consumeReplayedPrefix(segment(resumed, "C", seq = 2)))
+        history.newTimeline()
+        val nextBridge = Writer.Standalone(2)
+        assertTrue(history.consumeReplayedPrefix(segment(nextBridge, "B", seq = 101)))
+        assertTrue(history.consumeReplayedPrefix(segment(nextBridge, "C", seq = 102)))
+        assertFalse(history.consumeReplayedPrefix(segment(nextBridge, "D", seq = 103)))
+        history.committed(segment(resumed, "D", seq = 3))
+        history.newTimeline()
+        assertTrue(history.consumeReplayedPrefix(segment(Writer.Player(2, 3), "D", seq = 42)))
     }
 
     @Test

@@ -4056,8 +4056,12 @@ class RecorderIssue1RegressionTest {
             recorder.startRecording(room, stream)
             send(1, 100, "A")
             awaitCondition { recorder.activeBytesWritten >= 1 }
+            assertEquals(1L, recorder.activeBytesWritten)
             playing.set(false)
             awaitCondition(timeoutMs = 6_000L) { recorder.activeBytesWritten >= 3 }
+            assertEquals(3L, recorder.activeBytesWritten)
+            awaitCondition { output?.length() == 3L }
+            assertEquals("ABC", output!!.readText())
             playing.set(true)
             send(2, 1, "B")
             send(2, 2, "C")

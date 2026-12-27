@@ -10,12 +10,14 @@ import java.security.MessageDigest
  */
 internal class HlsHandoffHistory {
     sealed interface Writer {
-        data object Standalone : Writer
-        data class Player(val generation: Long) : Writer
+        data class Standalone(val epoch: Long) : Writer
+        data class Player(val generation: Long, val revision: Long) : Writer
     }
 
     class Segment(
         val writer: Writer,
+        val timeline: Long,
+        val sequence: Long?,
         val init: ByteArray?,
         val media: ByteArray
     )
@@ -24,25 +26,39 @@ internal class HlsHandoffHistory {
     private val digest = MessageDigest.getInstance("SHA-256")
     private var incoming: Writer? = null
     private var nextCandidate = 0
+    private var timeline = 0L
+
+    fun newTimeline() {
+        timeline++
+        incoming = null
+    }
 
     fun identify(
         writer: Writer,
         init: ByteArray?,
         chunks: List<ByteArray>,
-        lengths: IntArray
+        lengths: IntArray,
+        sequence: Long?
     ): Segment {
         val initId = init?.let { digest.digest(it) }
         for (i in chunks.indices) {
             val length = lengths[i]
             if (length > 0) digest.update(chunks[i], 0, length)
         }
-        return Segment(writer, initId, digest.digest())
+        return Segment(writer, timeline, sequence, initId, digest.digest())
     }
 
     fun consumeReplayedPrefix(segment: Segment): Boolean {
         val previous = recent.lastOrNull() ?: return false
         // Once any fresh segment lands, normal same-writer sequence rules apply again.
-        if (previous.writer == segment.writer || !previous.init.contentEquals(segment.init)) return false
+        if (previous.timeline == segment.timeline) {
+            if (previous.writer == segment.writer) return false
+            // A numbered advance on the same playlist is fresh, even for a reused slate.
+            if (previous.sequence != null && segment.sequence != null && segment.sequence > previous.sequence) {
+                return false
+            }
+        }
+        if (!previous.init.contentEquals(segment.init)) return false
         if (incoming != segment.writer) {
             incoming = segment.writer
             nextCandidate = 0

@@ -2721,7 +2721,8 @@ class LiveStreamRecorder private constructor(
             totalBytes: Int,
             durationSec: Double,
             segmentIsFmp4: Boolean,
-            fullWriter: HlsHandoffHistory.Writer? = null
+            fullWriter: HlsHandoffHistory.Writer? = null,
+            sequence: Long? = null
         ): CommitMediaOutcome {
             if (totalBytes <= 0) return CommitMediaOutcome.CONTAINER_INCOMPATIBLE
             if (segmentIsFmp4 != outputIsFmp4) {
@@ -2773,7 +2774,7 @@ class LiveStreamRecorder private constructor(
                 return CommitMediaOutcome.CONTAINER_INCOMPATIBLE
             }
             val proof = if (fullWriter != null && (!hasInitKey || sniffInitBytes != null)) {
-                handoff?.identify(fullWriter, sniffInitBytes, chunks, chunkLengths)
+                handoff?.identify(fullWriter, sniffInitBytes, chunks, chunkLengths, sequence)
             } else null
             if (proof != null && handoff != null && handoff.consumeReplayedPrefix(proof)) {
                 // These exact bytes (including the init, if any) are already on disk. Let the
@@ -3086,6 +3087,7 @@ class LiveStreamRecorder private constructor(
                     retainExactPositions = expiredMedia?.scope == activeLedgerScopeKey(),
                     newSourceScopeKey = targetLedgerScopeKey
                 )
+                handoff?.newTimeline()
             } else {
                 tracker.setActiveScopeKeyIfUnset(targetLedgerScopeKey)
             }
@@ -3368,7 +3370,8 @@ class LiveStreamRecorder private constructor(
                 }
                 when (commitInitMapAndMedia(
                     initKey, initBytes, seg.chunks, seg.chunkLengths, seg.totalBytes, seg.durationSec, outputIsFmp4,
-                    fullWriter = HlsHandoffHistory.Writer.Player(seg.sourceGeneration)
+                    fullWriter = HlsHandoffHistory.Writer.Player(seg.sourceGeneration, currentSourceScopeRevision),
+                    sequence = seqNum
                 )) {
                     CommitMediaOutcome.COMMITTED -> Unit
                     CommitMediaOutcome.MISSING_INIT -> {
@@ -4001,6 +4004,7 @@ class LiveStreamRecorder private constructor(
                     ) {
                         flushAllStagedSequences(StagedCommitReason.SOURCE_SCOPE_CHANGED, allowNetworkInitFetch = !session.stopRequested.get())
                         tracker.handleMediaSequenceResetIfNeeded(playlistMaxSequence)
+                        handoff?.newTimeline()
                     }
 
                     var skippedSeqCutoff = Long.MIN_VALUE
@@ -4201,7 +4205,8 @@ class LiveStreamRecorder private constructor(
                                     totalBytes = downloaded.totalBytes,
                                     durationSec = fullSeg.durationSec,
                                     segmentIsFmp4 = outputIsFmp4,
-                                    fullWriter = HlsHandoffHistory.Writer.Standalone
+                                    fullWriter = HlsHandoffHistory.Writer.Standalone(standaloneScopeEpoch),
+                                    sequence = fullSeg.sequenceNumber
                                 )
                             ) {
                                 CommitMediaOutcome.COMMITTED -> Unit
