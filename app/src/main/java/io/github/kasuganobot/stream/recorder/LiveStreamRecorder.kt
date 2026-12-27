@@ -124,17 +124,20 @@ class LiveStreamRecorder private constructor(
     private val customSinkFactory: RecordingOutputSinkFactory?,
     private val tapProvider: LiveStreamTapProvider?,
     private val networkUnavailable: () -> Boolean,
+    private val onSaved: (RecordedVideoItem) -> Unit,
     recorderDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) {
     constructor(
         context: Context,
         callFactory: Call.Factory = NetworkClientFactory.streamCallFactory,
-        tapProvider: LiveStreamTapProvider? = null
+        tapProvider: LiveStreamTapProvider? = null,
+        onSaved: (RecordedVideoItem) -> Unit = {}
     ) : this(
         context = context.applicationContext,
         callFactory = callFactory,
         customSinkFactory = null,
         tapProvider = tapProvider,
+        onSaved = onSaved,
         networkUnavailable = defaultNetworkProbe(context.applicationContext)
     )
 
@@ -143,12 +146,14 @@ class LiveStreamRecorder private constructor(
         sinkFactory: RecordingOutputSinkFactory,
         tapProvider: LiveStreamTapProvider? = null,
         recorderDispatcher: CoroutineDispatcher = Dispatchers.IO,
+        onSaved: (RecordedVideoItem) -> Unit = {},
         networkUnavailable: () -> Boolean = { false }
     ) : this(
         context = null,
         callFactory = callFactory,
         customSinkFactory = sinkFactory,
         tapProvider = tapProvider,
+        onSaved = onSaved,
         networkUnavailable = networkUnavailable,
         recorderDispatcher = recorderDispatcher
     )
@@ -1354,7 +1359,10 @@ class LiveStreamRecorder private constructor(
                 if (parsedSeg != null) {
                     val segScope = parsedSeg.ledgerScopeKey
                     val matchesActiveScope = segScope.isNullOrEmpty() || segScope == activeLedgerScopeKey()
-                    if (matchesActiveScope && tracker.hasAlreadyCommittedDedupKey(parsedSeg.dedupKey)) {
+                    if (matchesActiveScope && tracker.hasAlreadyCommittedDedupKey(
+                            parsedSeg.dedupKey, parsedSeg.sequenceNumber, parsedSeg.partIndex
+                        )
+                    ) {
                         return
                     }
                     val seqNum = parsedSeg.sequenceNumber
@@ -2540,6 +2548,8 @@ class LiveStreamRecorder private constructor(
         var hasWrittenAnySegments = false
         var standaloneBridgeLogged = false
         var resumeTapAfterFailure = false
+        var reloadLiveWindow = false
+        var lastExpiredReloadBytes = -1L
         // A URL from the pre-outage playlist can expire while we wait. Give the resumed
         // player first chance to supply data, even if that old URL now returns 404.
         val resumeTapIfReady = {
@@ -2695,6 +2705,7 @@ class LiveStreamRecorder private constructor(
             chunks: List<ByteArray>,
             chunkLengths: IntArray,
             totalBytes: Int,
+            durationSec: Double,
             segmentIsFmp4: Boolean
         ): CommitMediaOutcome {
             if (totalBytes <= 0) return CommitMediaOutcome.CONTAINER_INCOMPATIBLE
@@ -2761,6 +2772,7 @@ class LiveStreamRecorder private constructor(
             hasWrittenAnySegments = true
             prefetchedInitialMedia = null
             countingWriter.flush()
+            session.addCommittedHlsDuration(durationSec)
             return CommitMediaOutcome.COMMITTED
         }
 
@@ -2907,6 +2919,7 @@ class LiveStreamRecorder private constructor(
                     chunks = part.chunks,
                     chunkLengths = part.chunkLengths,
                     totalBytes = part.totalBytes,
+                    durationSec = part.durationSec,
                     segmentIsFmp4 = outputIsFmp4
                 )
                 if (commitOutcome != CommitMediaOutcome.COMMITTED) {
@@ -2935,7 +2948,7 @@ class LiveStreamRecorder private constructor(
                     dedupKey = part.dedupKey,
                     sourceScopeKey = partLedgerScope
                 )
-                session.clearRecoverableGapBySegmentKey(part.dedupKey, partLedgerScope, part.partIndex)
+                session.clearRecoverableGapBySegmentKey(part.dedupKey, partLedgerScope, part.partIndex, seq)
                 session.clearCommittedManifestGap(
                     partLedgerScope, seq, part.partIndex,
                     complete = flush.isProvablyCompleteByManifest && partIdxInFlush == flush.partsToCommit.lastIndex
@@ -3162,7 +3175,7 @@ class LiveStreamRecorder private constructor(
                     )
                 ) {
                     if (tracker.isPartSegmentAlreadyCovered(seqNum, partIdx, dedupKey, ledgerScopeKey)) {
-                        session.clearRecoverableGapBySegmentKey(dedupKey, ledgerScopeKey, partIdx)
+                        session.clearRecoverableGapBySegmentKey(dedupKey, ledgerScopeKey, partIdx, seqNum)
                     } else {
                         session.recordUnrecoverableGap(
                             "共享 LL-HLS 部分分片 #${seqNum}.$partIdx 晚于更新序号抵达，未能按序写入录像"
@@ -3219,7 +3232,7 @@ class LiveStreamRecorder private constructor(
                     )
                 )
                 if (!staged) return
-                session.clearRecoverableGapBySegmentKey(dedupKey, ledgerScopeKey, partIdx)
+                session.clearRecoverableGapBySegmentKey(dedupKey, ledgerScopeKey, partIdx, seqNum)
                 prefetchedInitialMedia = null
                 enforceStagedPartMemoryBudget()
             } else if (partIdx != null) {
@@ -3258,7 +3271,7 @@ class LiveStreamRecorder private constructor(
                     recordContainerConflictOrMismatchGap(finalPartAdj)
                     return
                 }
-                when (commitInitMapAndMedia(initKey, initBytes, seg.chunks, seg.chunkLengths, seg.totalBytes, outputIsFmp4)) {
+                when (commitInitMapAndMedia(initKey, initBytes, seg.chunks, seg.chunkLengths, seg.totalBytes, seg.durationSec, outputIsFmp4)) {
                     CommitMediaOutcome.COMMITTED -> Unit
                     CommitMediaOutcome.MISSING_INIT -> {
                         recordMissingInitGap(dedupKey, ledgerScopeKey, null, partIdx)
@@ -3280,7 +3293,7 @@ class LiveStreamRecorder private constructor(
                     )
                 ) {
                     if (tracker.isFullSegmentAlreadyCovered(seqNum, dedupKey, ledgerScopeKey)) {
-                        session.clearRecoverableGapBySegmentKey(dedupKey, ledgerScopeKey)
+                        session.clearRecoverableGapBySegmentKey(dedupKey, ledgerScopeKey, sequenceNumber = seqNum)
                         if (seqNum != null) {
                             session.clearRecoverableGapsForSequence(ledgerScopeKey, seqNum)
                         }
@@ -3326,7 +3339,7 @@ class LiveStreamRecorder private constructor(
                     recordContainerConflictOrMismatchGap(finalSegAdj)
                     return
                 }
-                when (commitInitMapAndMedia(initKey, initBytes, seg.chunks, seg.chunkLengths, seg.totalBytes, outputIsFmp4)) {
+                when (commitInitMapAndMedia(initKey, initBytes, seg.chunks, seg.chunkLengths, seg.totalBytes, seg.durationSec, outputIsFmp4)) {
                     CommitMediaOutcome.COMMITTED -> Unit
                     CommitMediaOutcome.MISSING_INIT -> {
                         recordMissingInitGap(dedupKey, ledgerScopeKey, seqNum)
@@ -3339,7 +3352,7 @@ class LiveStreamRecorder private constructor(
                 }
                 if (seqNum != null) noteSharedSequenceJump(seqNum, ledgerScopeKey)
                 tracker.markFullSegmentWritten(seqNum, dedupKey, sourceScopeKey = ledgerScopeKey)
-                session.clearRecoverableGapBySegmentKey(dedupKey, ledgerScopeKey)
+                session.clearRecoverableGapBySegmentKey(dedupKey, ledgerScopeKey, sequenceNumber = seqNum)
                 if (seqNum != null) {
                     session.clearRecoverableGapsForSequence(ledgerScopeKey, seqNum)
                 }
@@ -3969,7 +3982,7 @@ class LiveStreamRecorder private constructor(
                     ) {
                         val skippedList = mediaPlaylist.segments.dropLast(3)
                         for (skipped in skippedList) {
-                            tracker.rememberSkippedKey(normalizeHlsSegmentDedupKey(skipped))
+                            tracker.rememberSkippedKey(normalizeHlsSegmentDedupKey(skipped), skipped.sequenceNumber)
                             if (skipped.sequenceNumber > skippedSeqCutoff) {
                                 skippedSeqCutoff = skipped.sequenceNumber
                             }
@@ -4053,7 +4066,7 @@ class LiveStreamRecorder private constructor(
                                         standaloneLedgerScopeKey
                                     )
                                 ) {
-                                    session.clearRecoverableGapBySegmentKey(dedupKey, standaloneLedgerScopeKey)
+                                    session.clearRecoverableGapBySegmentKey(dedupKey, standaloneLedgerScopeKey, sequenceNumber = fullSeg.sequenceNumber)
                                     session.clearRecoverableGapsForSequence(
                                         standaloneLedgerScopeKey,
                                         fullSeg.sequenceNumber
@@ -4100,10 +4113,24 @@ class LiveStreamRecorder private constructor(
                                 verifiedInitBytes = probedInit
                             }
 
-                            val downloaded = prefetchedStandaloneMediaSlabsByDedupKey.remove(dedupKey)
-                                ?: fetchStagedHls(session, resumeTapIfReady) {
-                                    downloadHlsSlabsBounded(session, fullSeg.url, activeHeaders, fullSeg.byteRange)
-                                } ?: break
+                            val downloaded = try {
+                                prefetchedStandaloneMediaSlabsByDedupKey.remove(dedupKey)
+                                    ?: fetchStagedHls(session, resumeTapIfReady) {
+                                        downloadHlsSlabsBounded(session, fullSeg.url, activeHeaders, fullSeg.byteRange)
+                                    } ?: break
+                            } catch (expired: ExpiredHlsSegment) {
+                                if (session.stopRequested.get() || resumeTapIfReady()) break@sequences
+                                // A live segment can slide out while disconnected. Re-fetch the
+                                // playlist once per committed position. Existing sequence tracking
+                                // reports a gap only if the next window actually skips this media.
+                                val committed = session.committedMediaBytes.get()
+                                if (mediaPlaylist.isEndList || committed <= 0 || lastExpiredReloadBytes == committed) {
+                                    throw expired
+                                }
+                                lastExpiredReloadBytes = committed
+                                reloadLiveWindow = true
+                                break@sequences
+                            }
 
                             val effectiveInitBytesForAdj = verifiedInitBytes
                                 ?: scopedInitKey?.let { tracker.getCachedInitMap(it) }
@@ -4134,6 +4161,7 @@ class LiveStreamRecorder private constructor(
                                     chunks = downloaded.chunks,
                                     chunkLengths = downloaded.chunkLengths,
                                     totalBytes = downloaded.totalBytes,
+                                    durationSec = fullSeg.durationSec,
                                     segmentIsFmp4 = outputIsFmp4
                                 )
                             ) {
@@ -4153,7 +4181,7 @@ class LiveStreamRecorder private constructor(
                                 dedupKey = dedupKey,
                                 sourceScopeKey = standaloneLedgerScopeKey
                             )
-                            session.clearRecoverableGapBySegmentKey(dedupKey, standaloneLedgerScopeKey)
+                            session.clearRecoverableGapBySegmentKey(dedupKey, standaloneLedgerScopeKey, sequenceNumber = fullSeg.sequenceNumber)
                             session.clearRecoverableGapsForSequence(standaloneLedgerScopeKey, fullSeg.sequenceNumber)
                         } else {
                             flushProvablyCompleteStagedPrefix(seq)
@@ -4215,7 +4243,8 @@ class LiveStreamRecorder private constructor(
                                         session.clearRecoverableGapBySegmentKey(
                                             partKey,
                                             standaloneLedgerScopeKey,
-                                            part.partIndex
+                                            part.partIndex,
+                                            part.parentSequenceNumber
                                         )
                                     }
                                     continue
@@ -4316,7 +4345,7 @@ class LiveStreamRecorder private constructor(
                                         segmentIsFmp4 = outputIsFmp4
                                     )
                                 )
-                                session.clearRecoverableGapBySegmentKey(partKey, standaloneLedgerScopeKey, part.partIndex)
+                                session.clearRecoverableGapBySegmentKey(partKey, standaloneLedgerScopeKey, part.partIndex, part.parentSequenceNumber)
                                 enforceStagedPartMemoryBudget()
                             }
 
@@ -4348,8 +4377,9 @@ class LiveStreamRecorder private constructor(
                 }
 
                 clearColdStartProbeCaches()
-                if (resumeTapAfterFailure) {
+                if (resumeTapAfterFailure || reloadLiveWindow) {
                     resumeTapAfterFailure = false
+                    reloadLiveWindow = false
                     continue
                 }
 
@@ -4586,6 +4616,7 @@ class LiveStreamRecorder private constructor(
     }
 
     private class RetryableHlsDownload(message: String, cause: IOException? = null) : IOException(message, cause)
+    private class ExpiredHlsSegment(message: String) : IOException(message)
 
     // Only retry isolated, uncommitted data. The cold-start probe already has its own
     // retry loop, and shared-tap, validation and sink errors must never replay media.
@@ -4731,6 +4762,9 @@ class LiveStreamRecorder private constructor(
             call.execute().use { resp ->
                 if (!resp.isSuccessful) {
                     val message = "HTTP ${resp.code} downloading HLS segment"
+                    if ((resp.code == 404 || resp.code == 410) && resp.header("Retry-After") == null) {
+                        throw ExpiredHlsSegment(message)
+                    }
                     if (resp.code in setOf(408, 429, 500, 502, 503, 504) && resp.header("Retry-After") == null) {
                         throw RetryableHlsDownload(message)
                     }
@@ -5013,7 +5047,8 @@ class LiveStreamRecorder private constructor(
             val committedMedia = session.committedMediaBytes.get()
             var finalizeError: Throwable? = session.sinkWriteError
             // The wall clock includes waiting for a keyframe and any gaps removed on handover.
-            val durationMs = session.sharedFlvDurationMs ?: (recorderMonotonicMs() - session.startedMonoMs)
+            val durationMs = session.sharedFlvDurationMs ?: session.committedHlsDurationMs
+                ?: (recorderMonotonicMs() - session.startedMonoMs)
             val durationSec = (durationMs / 1_000L).coerceAtLeast(1L)
 
             if (sink != null && committedMedia > 0L && finalizeError == null) {
@@ -5048,6 +5083,13 @@ class LiveStreamRecorder private constructor(
                     warning = warningMsg
                 )
                 session.savedItem = item
+                // Completion is an event. The UI StateFlow may legitimately conflate
+                // Saved with a room reset or the very next recording.
+                try {
+                    onSaved(item)
+                } catch (error: Exception) {
+                    AppLog.e(LOG_TAG, "Recording saved but completion notification failed", error)
+                }
                 synchronized(sessionLock) {
                     if (activeSession === session) {
                         lastCompletedSessionId = session.sessionId
@@ -5316,6 +5358,19 @@ class LiveStreamRecorder private constructor(
         val bytesWritten = AtomicLong(0L)
         val committedMediaBytes = AtomicLong(0L)
         @Volatile var sharedFlvDurationMs: Long? = null
+
+        // Only the recording worker mutates these. Count a PART or its full segment
+        // after successful commit, never a manifest entry, init map or discarded retry.
+        private var hlsSeconds = 0.0
+        private var hasUnknownHlsDuration = false
+        val committedHlsDurationMs: Long?
+            get() = if (hasUnknownHlsDuration || hlsSeconds <= 0.0 || !hlsSeconds.isFinite()) null
+            else kotlin.math.round(hlsSeconds * 1_000.0).toLong()
+
+        fun addCommittedHlsDuration(seconds: Double) {
+            if (seconds.isFinite() && seconds > 0) hlsSeconds += seconds
+            else hasUnknownHlsDuration = true
+        }
         val unrecoverableGapCount = AtomicLong(0L)
         private val recoverableGapLock = Any()
         private val pendingRecoverableGaps = LinkedHashMap<String, String>()
@@ -5392,7 +5447,8 @@ class LiveStreamRecorder private constructor(
         fun clearRecoverableGapBySegmentKey(
             dedupKey: String,
             ledgerScopeKey: String = "",
-            partIndex: Int? = null
+            partIndex: Int? = null,
+            sequenceNumber: Long? = null
         ) {
             if (dedupKey.isEmpty()) return
             synchronized(recoverableGapLock) {
@@ -5407,6 +5463,9 @@ class LiveStreamRecorder private constructor(
                         true
                     }
                     if (!scopeMatches) continue
+                    if (sequenceNumber != null && parsed.sequenceNumber != null && parsed.sequenceNumber != sequenceNumber) {
+                        continue
+                    }
                     if (partIndex != null && parsed.partIndex != null && parsed.partIndex != partIndex) {
                         continue
                     }
@@ -5484,27 +5543,32 @@ class LiveStreamRecorder private constructor(
     }
 
     internal class RecentSegmentKeyRing(private val capacity: Int = RECENT_HLS_SEGMENT_DEDUP_CAPACITY) {
-        private val ring = ArrayDeque<String>(capacity)
-        private val set = HashSet<String>(capacity * 2)
+        private data class Position(val sequence: Long?, val part: Int?)
+        private val keys = LinkedHashMap<String, Position>(capacity * 2)
 
-        fun contains(key: String): Boolean = key in set
-
-        fun add(key: String) {
-            if (key.isEmpty() || !set.add(key)) return
-            if (ring.size >= capacity) {
-                val evicted = ring.removeFirst()
-                set.remove(evicted)
-            }
-            ring.addLast(key)
+        // A rolling origin can publish #100, #102 and #104 at the same slot0.ts.
+        // URL-only matching is needed for an unknown sequence or after renumbering.
+        fun contains(key: String, sequence: Long? = null, part: Int? = null): Boolean {
+            val known = keys[key] ?: return false
+            return sequence == null || known.sequence == null ||
+                (sequence == known.sequence && part == known.part)
         }
 
-        fun clear() {
-            ring.clear()
-            set.clear()
+        fun add(key: String, sequence: Long? = null, part: Int? = null) {
+            if (key.isEmpty()) return
+            keys.remove(key)
+            keys[key] = Position(sequence, part)
+            if (keys.size > capacity) keys.remove(keys.keys.first())
         }
+
+        fun forgetPositions() {
+            for (entry in keys.entries) entry.setValue(Position(null, null))
+        }
+
+        fun clear() = keys.clear()
 
         val size: Int
-            get() = set.size
+            get() = keys.size
     }
 
     companion object {

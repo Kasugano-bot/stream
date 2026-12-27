@@ -127,6 +127,157 @@ class RecorderIssue1RegressionTest {
     // =========================================================================
 
     @Test
+    fun savedEventSurvivesImmediateResetAndNextSessionWithoutAStateCollector() = runTest {
+        val (room, stream) = sampleHlsRoomAndStream("https://cdn.example.com/index.m3u8")
+        val playlist = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\na.ts\n#EXT-X-ENDLIST"
+        val received = Collections.synchronizedList(mutableListOf<RecordedVideoItem>())
+        val indexed = mutableListOf<String>()
+        val writer = io.github.kasuganobot.stream.di.RecordingIndexWriter(
+            persist = { indexed += it.id }, onError = { throw it }
+        )
+        val recorder = LiveStreamRecorder(
+            callFactory = fakeCallFactory { req ->
+                if (req.url.encodedPath == "/index.m3u8") textResponse(req, playlist)
+                else binaryResponse(req, "A".toByteArray())
+            },
+            sinkFactory = createTempSinkFactory {},
+            onSaved = { item ->
+                received += item
+                launch { writer.save(item) }
+            }
+        )
+        try {
+            // Leave the test dispatcher parked while the IO worker finishes twice.
+            repeat(2) {
+                recorder.startRecording(room, stream)
+                awaitFinished(recorder)
+                recorder.resetState()
+                assertEquals(RecordingState.Idle, recorder.state.value)
+            }
+            assertTrue(indexed.isEmpty())
+            assertEquals(2, received.map { it.id }.distinct().size)
+            runCurrent()
+            received.forEach { item -> writer.save(checkNotNull(recorder.stopRecording(item.id))) }
+            assertEquals(received.map { it.id }, indexed)
+        } finally {
+            recorder.release()
+        }
+    }
+
+    @Test
+    fun hlsReusedUrlsAreDistinctBySequenceWhileResignedDuplicatesAreSkipped() {
+        val (room, stream) = sampleHlsRoomAndStream("https://cdn.example.com/index.m3u8")
+        val manifest = """
+            #EXTM3U
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MEDIA-SEQUENCE:100
+            #EXTINF:2,
+            slot0.ts
+            #EXTINF:2,
+            slot1.ts
+            #EXTINF:2,
+            slot0.ts
+        """.trimIndent()
+        var polls = 0
+        var zeroes = 0
+        var file: File? = null
+        val recorder = LiveStreamRecorder(fakeCallFactory { req ->
+            when (req.url.encodedPath) {
+                "/index.m3u8" -> textResponse(req, if (++polls == 1) manifest else {
+                    manifest.replace(".ts", ".ts?sig=new") + "\n#EXT-X-ENDLIST"
+                })
+                "/slot0.ts" -> binaryResponse(req, (if (++zeroes == 1) "A" else "C").toByteArray())
+                "/slot1.ts" -> binaryResponse(req, "B".toByteArray())
+                else -> errorResponse(req, 404)
+            }
+        }, createTempSinkFactory { file = it })
+        try {
+            recorder.startRecording(room, stream)
+            awaitFinished(recorder)
+            val saved = recorder.state.value as RecordingState.Saved
+            assertFalse(saved.isPartial)
+            assertEquals("ABC", file!!.readText())
+            assertEquals(2, zeroes)
+            assertEquals(6L, saved.item.durationSec)
+        } finally {
+            recorder.release()
+        }
+    }
+
+    @Test
+    fun hlsPartUrlReuseKeepsSeparateParentsAndPartNumbersAcrossStaging() {
+        val tracker = HlsSegmentTracker()
+        val key = "https://cdn.example.com/slot.ts"
+        fun part(seq: Long, index: Int) = StagedHlsPart(
+            seq, index, key, "", 1.0, 2.0, null, null, null,
+            listOf(byteArrayOf(1)), intArrayOf(1), 1
+        )
+        assertTrue(tracker.stagePartSegment(part(100, 0)))
+        assertFalse(tracker.stagePartSegment(part(100, 0)))
+        assertTrue(tracker.stagePartSegment(part(100, 1)))
+        assertTrue(tracker.stagePartSegment(part(101, 0)))
+        assertFalse(tracker.shouldWritePartSegment(null, 0, key))
+        assertEquals(2, tracker.takeStagedSequenceForCommit(100)!!.partsToCommit.size)
+        tracker.markPartSegmentWritten(100, 0, key)
+        assertFalse(tracker.shouldWriteFullSegment(100, "other"))
+        assertTrue(tracker.shouldWritePartSegment(101, 1, key))
+        assertFalse(tracker.isPartSegmentAlreadyCovered(102, 0, key))
+        assertFalse(tracker.isFullSegmentAlreadyCovered(102, key))
+        assertTrue(tracker.shouldWriteFullSegment(102, key))
+        assertEquals(100L, tracker.lastFullSequence)
+        tracker.markFullSegmentWritten(102, key)
+        assertFalse(tracker.shouldWriteFullSegment(null, key))
+        tracker.handleMediaSequenceResetIfNeeded(1)
+        assertFalse(tracker.shouldWriteFullSegment(1, key))
+        assertTrue(tracker.shouldWriteFullSegment(3, key))
+    }
+
+    @Test
+    fun expiredLiveSegmentReloadsOnceAndDistinguishesReplacementFromARealGap() {
+        val (room, stream) = sampleHlsRoomAndStream("https://cdn.example.com/index.m3u8")
+        val start = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:"
+        val first = start + "100\n#EXTINF:2,\na.ts\n#EXTINF:2,\nexpired.ts"
+        val next = "#EXTINF:2,\nc.ts\n#EXTINF:2,\nd.ts\n#EXT-X-ENDLIST"
+        for (mode in listOf("gone", "replaced", "persistent", "vod", "retryAfter")) {
+            val lists = when (mode) {
+                "gone" -> listOf(first, start + "102\n" + next)
+                "replaced" -> listOf(first, start + "101\n#EXTINF:2,\nb.ts\n" + next)
+                "persistent" -> listOf(first, first)
+                "vod" -> listOf(first + "\n#EXT-X-ENDLIST")
+                else -> listOf(first)
+            }
+            var polls = 0
+            var failures = 0
+            var file: File? = null
+            val recorder = LiveStreamRecorder(fakeCallFactory { req ->
+                when (val name = req.url.pathSegments.last()) {
+                    "index.m3u8" -> textResponse(req, lists[polls++])
+                    "expired.ts" -> {
+                        failures++
+                        val response = errorResponse(req, if (mode == "gone") 410 else 404)
+                        if (mode == "retryAfter") response.newBuilder().header("Retry-After", "30").build()
+                        else response
+                    }
+                    else -> binaryResponse(req, name.take(1).uppercase().toByteArray())
+                }
+            }, createTempSinkFactory { file = it })
+            try {
+                recorder.startRecording(room, stream)
+                awaitFinished(recorder)
+                val saved = recorder.state.value as RecordingState.Saved
+                val expected = when (mode) { "gone" -> "ACD"; "replaced" -> "ABCD"; else -> "A" }
+                assertEquals(mode, expected, file!!.readText())
+                assertEquals(mode, mode != "replaced", saved.isPartial)
+                assertEquals(mode, expected.length * 2L, saved.item.durationSec)
+                assertEquals(mode, lists.size, polls)
+                assertEquals(mode, if (mode == "persistent") 2 else 1, failures)
+            } finally {
+                recorder.release()
+            }
+        }
+    }
+
+    @Test
     fun hlsGapTagsKeepSequenceAndPartPositionsWithoutDownloadingUnavailableMedia() {
         val (room, stream) = sampleHlsRoomAndStream("https://cdn.example.com/live/index.m3u8")
         val playlist = """
@@ -169,6 +320,7 @@ class RecorderIssue1RegressionTest {
             assertTrue(saved.isPartial)
             assertTrue(saved.warning.orEmpty().isNotEmpty())
             assertEquals("abc0", file!!.readText())
+            assertEquals(5L, saved.item.durationSec)
             assertEquals(listOf("index.m3u8", "a.ts", "b.ts", "c0.ts"), requested)
         } finally {
             recorder.release()
@@ -723,6 +875,7 @@ class RecorderIssue1RegressionTest {
         assertNotNull("Expected clean Saved state, got ${recorder.state.value}", saved)
         assertFalse(saved!!.isPartial)
         assertEquals("INIT|HEAD|TAIL|NEXT", writtenFile!!.readText())
+        assertEquals(4L, saved.item.durationSec)
     }
 
     @Test
@@ -3797,6 +3950,7 @@ class RecorderIssue1RegressionTest {
             val saved = recorder.state.value as RecordingState.Saved
             assertFalse(saved.isPartial)
             assertEquals("AB", output!!.readText())
+            assertEquals(2L, saved.item.durationSec)
             assertEquals(listOf("index.m3u8", "a.ts", "b.ts", "b.ts", "b.ts"), requested)
         } finally {
             recorder.prepareStop()

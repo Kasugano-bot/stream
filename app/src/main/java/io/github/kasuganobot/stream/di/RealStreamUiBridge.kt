@@ -208,11 +208,15 @@ class RealStreamUiBridge(
         monotonicNowMsProvider = { monotonicNowMs() }
     )
 
+    private val recordingIndex = RecordingIndexWriter(libraryRepo::addRecording) { error ->
+        notifyLibrarySaveError("录像已保存，未能更新录像列表", error)
+    }
     val playerController = StreamPlayerController(appContext, NetworkClientFactory.streamCallFactory)
     val streamRecorder = LiveStreamRecorder(
         context = appContext,
         callFactory = NetworkClientFactory.streamCallFactory,
-        tapProvider = playerController
+        tapProvider = playerController,
+        onSaved = { item -> appScope.launch(Dispatchers.IO) { recordingIndex.save(item) } }
     )
 
     override val preferences: StateFlow<AppPreferences> = prefsRepo.preferencesFlow
@@ -350,9 +354,6 @@ class RealStreamUiBridge(
     private var danmakuSessionJob: Job? = null
     @Volatile
     private var activeDanmakuClient: DanmakuClient? = null
-    private val recordingIndex = RecordingIndexWriter(libraryRepo::addRecording) { error ->
-        notifyLibrarySaveError("录像已保存，未能更新录像列表", error)
-    }
 
     private fun launchLibraryWrite(
         errorMessage: String? = null,
@@ -626,7 +627,7 @@ class RealStreamUiBridge(
                 }
         }
 
-        // Mirror recorder state and auto-persist completed recordings into UserLibraryRepository
+        // Mirror presentation state only. The completion callback handles indexing.
         appScope.launch {
             streamRecorder.state.collect { recState ->
                 _liveRoomState.update { state ->
@@ -639,9 +640,6 @@ class RealStreamUiBridge(
                     } else {
                         state.copy(recordingState = recState)
                     }
-                }
-                if (recState is RecordingState.Saved) {
-                    appScope.launch(Dispatchers.IO) { recordingIndex.save(recState.item) }
                 }
             }
         }

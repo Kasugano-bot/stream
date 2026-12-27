@@ -982,7 +982,6 @@ internal class HlsSegmentTracker {
     )
 
     private val stagedPartsBySequence = TreeMap<Long, TreeMap<Int, StagedHlsPart>>()
-    private val stagedDedupKeys = HashSet<String>()
     private val publishedSegmentPartSpecs =
         object : LinkedHashMap<ScopedSequenceKey, HlsPublishedSegmentPartSpec>(64, 0.75f, true) {
             override fun removeEldestEntry(
@@ -1177,9 +1176,9 @@ internal class HlsSegmentTracker {
 
     fun isInitMapSatisfied(cacheKey: String?): Boolean = isInitMapCurrentlyAvailable(cacheKey)
 
-    fun rememberSkippedKey(dedupKey: String) {
+    fun rememberSkippedKey(dedupKey: String, sequence: Long) {
         if (dedupKey.isNotEmpty()) {
-            recentSegmentKeys.add(dedupKey)
+            recentSegmentKeys.add(dedupKey, sequence)
         }
     }
 
@@ -1196,8 +1195,8 @@ internal class HlsSegmentTracker {
         return oldestStaged != null && playlistLastSequence < oldestStaged
     }
 
-    fun hasAlreadyCommittedDedupKey(dedupKey: String): Boolean =
-        dedupKey.isNotEmpty() && recentSegmentKeys.contains(dedupKey)
+    fun hasAlreadyCommittedDedupKey(dedupKey: String, sequence: Long?, part: Int?): Boolean =
+        dedupKey.isNotEmpty() && recentSegmentKeys.contains(dedupKey, sequence, part)
 
     fun handleMediaSequenceResetIfNeeded(playlistLastSequence: Long) {
         if (wouldResetForMediaSequence(playlistLastSequence)) {
@@ -1209,7 +1208,7 @@ internal class HlsSegmentTracker {
         lastFullSequence = Long.MIN_VALUE
         activeScopeLedger.clear()
         stagedPartsBySequence.clear()
-        stagedDedupKeys.clear()
+        recentSegmentKeys.forgetPositions()
         publishedSegmentPartSpecs.clear()
         totalStagedBytes = 0L
     }
@@ -1240,7 +1239,9 @@ internal class HlsSegmentTracker {
         writtenInitMapKey = null
         writtenInitMapCommitVersion = 0L
         writtenInitMapSatisfiedMinVersion = 0L
-        if (!preserveRecentDedupKeys) {
+        if (preserveRecentDedupKeys) {
+            recentSegmentKeys.forgetPositions()
+        } else {
             recentSegmentKeys.clear()
         }
     }
@@ -1293,25 +1294,19 @@ internal class HlsSegmentTracker {
     fun hasStagedPartsForSequence(sequenceNumber: Long): Boolean =
         stagedPartsBySequence[sequenceNumber]?.isNotEmpty() == true
 
-    fun isPartStaged(parentSequenceNumber: Long, partIndex: Int, dedupKey: String): Boolean {
-        if (dedupKey.isNotEmpty() && stagedDedupKeys.contains(dedupKey)) return true
-        return stagedPartsBySequence[parentSequenceNumber]?.containsKey(partIndex) == true
-    }
+    private fun stagedWithoutSequenceMatch(sequence: Long?, key: String): Boolean =
+        sequence == null && key.isNotEmpty() &&
+            stagedPartsBySequence.values.any { parts -> parts.values.any { it.dedupKey == key } }
 
     fun stagePartSegment(part: StagedHlsPart): Boolean {
         if (activeScopeLedger.hasCommittedFull(part.parentSequenceNumber)) return false
         if (activeScopeLedger.hasCommittedPart(part.parentSequenceNumber, part.partIndex)) return false
-        if (part.dedupKey.isNotEmpty() &&
-            (recentSegmentKeys.contains(part.dedupKey) || stagedDedupKeys.contains(part.dedupKey))
-        ) {
+        if (recentSegmentKeys.contains(part.dedupKey, part.parentSequenceNumber, part.partIndex)) {
             return false
         }
         val seqMap = stagedPartsBySequence.getOrPut(part.parentSequenceNumber) { TreeMap() }
         if (seqMap.containsKey(part.partIndex)) return false
         seqMap[part.partIndex] = part
-        if (part.dedupKey.isNotEmpty()) {
-            stagedDedupKeys.add(part.dedupKey)
-        }
         totalStagedBytes += part.totalBytes.toLong()
         return true
     }
@@ -1320,9 +1315,6 @@ internal class HlsSegmentTracker {
         val removed = stagedPartsBySequence.remove(sequenceNumber) ?: return
         for (part in removed.values) {
             totalStagedBytes = (totalStagedBytes - part.totalBytes.toLong()).coerceAtLeast(0L)
-            if (part.dedupKey.isNotEmpty()) {
-                stagedDedupKeys.remove(part.dedupKey)
-            }
         }
     }
 
@@ -1331,9 +1323,6 @@ internal class HlsSegmentTracker {
         if (seqMap.isEmpty()) return null
         for (part in seqMap.values) {
             totalStagedBytes = (totalStagedBytes - part.totalBytes.toLong()).coerceAtLeast(0L)
-            if (part.dedupKey.isNotEmpty()) {
-                stagedDedupKeys.remove(part.dedupKey)
-            }
         }
 
         val alreadyWrittenMax = activeScopeLedger.maxCommittedPartIndexOrNull(sequenceNumber)
@@ -1462,7 +1451,7 @@ internal class HlsSegmentTracker {
         sourceScopeKey: String = ""
     ): Boolean {
         val matchesActiveScope = sourceScopeKey.isEmpty() || sourceScopeKey == activeScopeKey
-        if (matchesActiveScope && dedupKey.isNotEmpty() && recentSegmentKeys.contains(dedupKey)) return true
+        if (matchesActiveScope && recentSegmentKeys.contains(dedupKey, sequenceNumber)) return true
         if (sequenceNumber != null) {
             val ledger = ledgerForQuery(sourceScopeKey) ?: return false
             if (ledger.hasCommittedFull(sequenceNumber)) return true
@@ -1480,7 +1469,8 @@ internal class HlsSegmentTracker {
         val matchesActiveScope = sourceScopeKey.isEmpty() || sourceScopeKey == activeScopeKey
         if (matchesActiveScope &&
             dedupKey.isNotEmpty() &&
-            (recentSegmentKeys.contains(dedupKey) || stagedDedupKeys.contains(dedupKey))
+            (recentSegmentKeys.contains(dedupKey, sequenceNumber, partIndex) ||
+                stagedWithoutSequenceMatch(sequenceNumber, dedupKey))
         ) {
             return true
         }
@@ -1505,7 +1495,9 @@ internal class HlsSegmentTracker {
         enforceMonotonicSequence: Boolean = false,
         sourceScopeKey: String = ""
     ): Boolean {
-        if (dedupKey.isNotEmpty() && recentSegmentKeys.contains(dedupKey)) {
+        if (recentSegmentKeys.contains(dedupKey, sequenceNumber)) {
+            // Bind a reconnect overlap to its new number, so later reuse is allowed.
+            if (sequenceNumber != null) recentSegmentKeys.add(dedupKey, sequenceNumber)
             if (sequenceNumber != null && sequenceNumber > lastFullSequence) {
                 lastFullSequence = sequenceNumber
             }
@@ -1535,7 +1527,7 @@ internal class HlsSegmentTracker {
         sourceScopeKey: String = ""
     ) {
         if (dedupKey.isNotEmpty()) {
-            recentSegmentKeys.add(dedupKey)
+            recentSegmentKeys.add(dedupKey, sequenceNumber)
         }
         if (sequenceNumber != null) {
             discardStagedParts(sequenceNumber)
@@ -1555,11 +1547,11 @@ internal class HlsSegmentTracker {
         enforceMonotonicSequence: Boolean = false,
         sourceScopeKey: String = ""
     ): Boolean {
-        if (dedupKey.isNotEmpty() &&
-            (recentSegmentKeys.contains(dedupKey) || stagedDedupKeys.contains(dedupKey))
-        ) {
+        if (recentSegmentKeys.contains(dedupKey, parentSequenceNumber, partIndex)) {
+            if (parentSequenceNumber != null) recentSegmentKeys.add(dedupKey, parentSequenceNumber, partIndex)
             return false
         }
+        if (stagedWithoutSequenceMatch(parentSequenceNumber, dedupKey)) return false
         if (parentSequenceNumber != null) {
             val ledger = ledgerForQuery(sourceScopeKey)
             if (ledger != null) {
@@ -1591,7 +1583,7 @@ internal class HlsSegmentTracker {
         sourceScopeKey: String = ""
     ) {
         if (dedupKey.isNotEmpty()) {
-            recentSegmentKeys.add(dedupKey)
+            recentSegmentKeys.add(dedupKey, parentSequenceNumber, partIndex)
         }
         if (parentSequenceNumber != null) {
             ledgerForWrite(sourceScopeKey).markPartWritten(parentSequenceNumber, partIndex)

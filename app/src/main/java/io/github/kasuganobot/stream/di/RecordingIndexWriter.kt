@@ -4,7 +4,7 @@ import io.github.kasuganobot.stream.core.model.RecordedVideoItem
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
-/** Stop completion and the recorder state collector can report the same file concurrently. */
+/** Stop completion and the recorder's save callback can report the same file concurrently. */
 internal class RecordingIndexWriter(
     private val persist: suspend (RecordedVideoItem) -> Unit,
     private val onError: (Throwable) -> Unit
