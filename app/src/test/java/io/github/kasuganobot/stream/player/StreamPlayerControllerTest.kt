@@ -3454,6 +3454,45 @@ class StreamPlayerControllerTest {
     }
 
     @Test
+    fun explicitMediaPlayAfterSleepingPastAnOldDeadlineStartsANewPlaybackIntent() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        for (remote in listOf(false, true)) {
+            val player = FakeExoPlayerHandle(DecodeMode.HARDWARE_DEFAULT)
+            var suspended = 0L
+            val controller = StreamPlayerController(
+                ContextWrapper(null), dummyCallFactory, dispatcher, dispatcher,
+                exoPlayerFactory = { player.proxy }, mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+                clockMs = { testScheduler.currentTime + suspended }
+            )
+            val intents = mutableListOf<Boolean>()
+            controller.onMediaPlaybackRequest = { intents += it }
+            controller.onSleepTimerExpired = { error("An expired timer must not override a new request") }
+            try {
+                controller.playStream(sampleStream())
+                player.emitPlaybackState(Player.STATE_READY)
+                player.emitIsPlaying(true)
+                controller.setHostForegroundState(false)
+                controller.setSleepTimer(1)
+                controller.setPlaybackFromMediaControl(false)
+                runCurrent()
+                suspended = 70_000L
+                if (remote) player.emitPlayWhenReadyChanged(true, Player.PLAY_WHEN_READY_CHANGE_REASON_REMOTE)
+                else controller.setPlaybackFromMediaControl(true)
+                runCurrent()
+                assertNull(controller.sleepTimer.value)
+                assertEquals(listOf(false, true), intents)
+                player.emitPlaybackState(Player.STATE_READY)
+                player.emitIsPlaying(true)
+                advanceTimeBy(61_000L)
+                assertTrue(controller.wantsActivePlayback.value)
+                assertTrue(player.playWhenReady)
+            } finally {
+                controller.release()
+            }
+        }
+    }
+
+    @Test
     fun wakeWithoutForegroundOnlySchedulesTheRemainingSleepTime() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val player = FakeExoPlayerHandle(DecodeMode.HARDWARE_DEFAULT)

@@ -277,6 +277,7 @@ class StreamPlayerController internal constructor(
 
     internal fun setPlaybackFromMediaControl(playing: Boolean) {
         if (released || _currentStream.value == null) return
+        if (playing) clearExpiredTimerBeforeExplicitPlay()
         onMediaPlaybackRequest?.invoke(playing)
         if (playing) play() else pauseInternal(fromMediaControl = true)
     }
@@ -652,6 +653,9 @@ class StreamPlayerController internal constructor(
                 pauseInternal(fromMediaControl = reason == Player.PLAY_WHEN_READY_CHANGE_REASON_REMOTE)
                 AppLog.i("Player", "Playback paused by system or external control (reason=$reason)")
                 return
+            }
+            if (playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_REMOTE) {
+                clearExpiredTimerBeforeExplicitPlay()
             }
             if (playWhenReady && reconcileSleepTimer()) return
             if (liveEdgeResyncInFlight) return
@@ -1837,6 +1841,11 @@ class StreamPlayerController internal constructor(
         val timer = if (minutes > 0) PlaybackSleepTimer(minutes, clockMs() + minutes * 60_000L) else null
         _sleepTimer.value = timer
         scheduleSleepTimer(_sleepTimer.value)
+    }
+
+    private fun clearExpiredTimerBeforeExplicitPlay() {
+        val timer = _sleepTimer.value ?: return
+        if (timer.deadlineMs <= clockMs()) cancelSleepTimer()
     }
 
     // Handler delays use uptime, but the user's deadline includes deep sleep.
