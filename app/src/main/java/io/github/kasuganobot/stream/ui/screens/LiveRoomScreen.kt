@@ -396,6 +396,7 @@ private enum class ActivePlayerSheet {
     LINE,
     DANMAKU,
     FILTERS,
+    DETAILS,
     MORE
 }
 
@@ -510,7 +511,12 @@ fun LiveRoomScreen(
     // Keep the lock with the room, including across PiP, rotation and window resizing.
     var isTouchLocked by rememberSaveable(platform, roomId) { mutableStateOf(false) }
     var isFullscreen by rememberSaveable { mutableStateOf(false) }
-    var activeSheet by remember { mutableStateOf(ActivePlayerSheet.NONE) }
+    var activeSheet by remember(platform, roomId) { mutableStateOf(ActivePlayerSheet.NONE) }
+    LaunchedEffect(liveState.isInPictureInPicture, isTouchLocked) {
+        if ((liveState.isInPictureInPicture || isTouchLocked) && activeSheet == ActivePlayerSheet.DETAILS) {
+            activeSheet = ActivePlayerSheet.NONE
+        }
+    }
     var isPlayerChromeIdle by remember { mutableStateOf(false) }
     var isAuthBannerDismissedInSession by remember(platform, roomId) { mutableStateOf(false) }
     var reloginSheetPlatform by remember(platform, roomId) { mutableStateOf<Platform?>(null) }
@@ -823,7 +829,7 @@ fun LiveRoomScreen(
 
     // Expressive Bottom Sheets
     when (activeSheet) {
-        ActivePlayerSheet.NONE -> Unit
+        ActivePlayerSheet.NONE, ActivePlayerSheet.DETAILS -> Unit
         ActivePlayerSheet.QUALITY -> {
             QualitySelectorSheet(
                 stream = liveState.stream,
@@ -868,6 +874,7 @@ fun LiveRoomScreen(
                     bridge.setDecodeMode(mode)
                 },
                 onSetSleepTimer = { mins -> bridge.setSleepTimer(mins) },
+                onShowDetails = { activeSheet = ActivePlayerSheet.DETAILS },
                 onDismiss = { activeSheet = ActivePlayerSheet.NONE }
             )
         }
@@ -1096,7 +1103,8 @@ private fun PlayerViewportWithGesturesAndChrome(
         interactionTick++
     }
 
-    val isChromeIdle = !controlsVisible && gestureHud == null
+    val detailsVisible = activeSheet == ActivePlayerSheet.DETAILS && !isTouchLocked && !isExiting
+    val isChromeIdle = !controlsVisible && gestureHud == null && !detailsVisible
     LaunchedEffect(isChromeIdle) {
         onChromeIdleChanged(isChromeIdle)
     }
@@ -1128,7 +1136,8 @@ private fun PlayerViewportWithGesturesAndChrome(
                     }
                 }
             }
-            .pointerInput(isTouchLocked, isFullscreen, allowDoubleTapFullscreen) {
+            .pointerInput(isTouchLocked, isFullscreen, allowDoubleTapFullscreen, detailsVisible) {
+                if (detailsVisible) return@pointerInput
                 detectTapGestures(
                     onTap = {
                         controlsVisible = !controlsVisible
@@ -1150,8 +1159,8 @@ private fun PlayerViewportWithGesturesAndChrome(
                     }
                 )
             }
-            .pointerInput(isTouchLocked, isFullscreen, topGuardPx, bottomGuardPx, sideGuardPx) {
-                if (isTouchLocked) return@pointerInput
+            .pointerInput(isTouchLocked, isFullscreen, topGuardPx, bottomGuardPx, sideGuardPx, detailsVisible) {
+                if (isTouchLocked || detailsVisible) return@pointerInput
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
                     val viewportW = size.width.toFloat()
@@ -1289,6 +1298,13 @@ private fun PlayerViewportWithGesturesAndChrome(
                 }
             }
     ) {
+        if (detailsVisible) {
+            PlaybackDetailsOverlay(bridge, liveState) {
+                interactionTick++
+                onOpenSheet(ActivePlayerSheet.NONE)
+            }
+            return@PlayerViewportLayers
+        }
         if (!isExiting && liveState.isListening) {
             // Unmount both the Surface and the animated overlay. The chat panel remains independent.
             ListenOnlyPanel(
@@ -1652,6 +1668,7 @@ private fun PlayerViewportWithGesturesAndChrome(
                     if (isFullscreen) {
                         BoundStreamTelemetryPill(
                             bridge = bridge,
+                            onOpenDetails = { onOpenSheet(ActivePlayerSheet.DETAILS) },
                             hasStreamError = liveState.errorMessage != null || liveState.roomRetryAtMs != null,
                             compact = false
                         )
@@ -1730,6 +1747,7 @@ private fun PlayerViewportWithGesturesAndChrome(
                     ) {
                         BoundStreamTelemetryPill(
                             bridge = bridge,
+                            onOpenDetails = { onOpenSheet(ActivePlayerSheet.DETAILS) },
                             hasStreamError = liveState.errorMessage != null || liveState.roomRetryAtMs != null,
                             compact = true
                         )
@@ -1892,6 +1910,7 @@ private fun PlayerViewportWithGesturesAndChrome(
 @Composable
 private fun BoundStreamTelemetryPill(
     bridge: StreamUiBridge,
+    onOpenDetails: () -> Unit,
     hasStreamError: Boolean,
     compact: Boolean,
     modifier: Modifier = Modifier
@@ -1919,6 +1938,8 @@ private fun BoundStreamTelemetryPill(
             color = if (hasActiveSample) cyanAccent.copy(alpha = 0.62f) else Color.White.copy(alpha = 0.28f)
         ),
         modifier = modifier
+            .clip(RoundedCornerShape(999.dp))
+            .clickable(onClickLabel = "查看播放详细信息", onClick = onOpenDetails)
     ) {
         Row(
             modifier = Modifier.padding(

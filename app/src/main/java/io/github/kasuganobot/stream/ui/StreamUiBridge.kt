@@ -33,6 +33,7 @@ import io.github.kasuganobot.stream.core.platform.QrLoginSession
 import io.github.kasuganobot.stream.core.platform.QrPollStatus
 import io.github.kasuganobot.stream.core.platform.RoomPageResult
 import java.util.Locale
+import io.github.kasuganobot.stream.player.diagnostics.PlaybackDetails
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -247,6 +248,8 @@ interface StreamUiBridge {
      */
     val streamTelemetry: StateFlow<LiveStreamTelemetryUi>
         get() = EmptyStreamTelemetryStateFlow
+
+    fun playbackDetails(): Flow<PlaybackDetails?> = emptyFlow()
 
     /**
      * Reactive 3-state display refresh policy computed from user preference, cinema video-only state,

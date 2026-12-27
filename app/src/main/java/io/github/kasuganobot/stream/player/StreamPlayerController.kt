@@ -55,7 +55,9 @@ import io.github.kasuganobot.stream.core.model.PlayableStream
 import io.github.kasuganobot.stream.core.model.StreamCandidateUrl
 import io.github.kasuganobot.stream.core.model.StreamFormat
 import io.github.kasuganobot.stream.core.model.VideoAspectMode
+import io.github.kasuganobot.stream.core.network.IpRegion
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.network.OfflineRegions
 import io.github.kasuganobot.stream.core.network.runCatchingCancellable
 import io.github.kasuganobot.stream.core.platform.FlvStreamTapListener
 import io.github.kasuganobot.stream.core.platform.FlvTapAttachment
@@ -65,8 +67,12 @@ import io.github.kasuganobot.stream.core.platform.HlsTapAttachment
 import io.github.kasuganobot.stream.core.platform.LiveStreamTapProvider
 import io.github.kasuganobot.stream.core.platform.LiveStreamTapSubscription
 import io.github.kasuganobot.stream.player.diagnostics.HlsLoadListener
+import io.github.kasuganobot.stream.player.diagnostics.PlaybackDetails
 import io.github.kasuganobot.stream.player.diagnostics.PlaybackMonitor
+import io.github.kasuganobot.stream.player.diagnostics.PlaybackRoutes
+import io.github.kasuganobot.stream.player.diagnostics.SpeedWindow
 import io.github.kasuganobot.stream.player.diagnostics.StreamTotals
+import io.github.kasuganobot.stream.player.diagnostics.readPlayerDetails
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -81,9 +87,12 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -291,6 +300,7 @@ class StreamPlayerController internal constructor(
 
     private val playbackGeneration = AtomicLong(0L)
     private val mediaSourceGeneration = AtomicLong(0L)
+    @Volatile private var playbackRoutes: PlaybackRoutes? = null
     internal val currentPlaybackGeneration: Long
         get() = playbackGeneration.get()
     internal val currentMediaSourceGeneration: Long
@@ -2570,6 +2580,46 @@ class StreamPlayerController internal constructor(
         videoFrames = renderedVideoFrames.get()
     )
 
+    // Cold flow: sample Media3 on the application thread and read the offline table
+    // on IO only when the actual peer changes. Never poll in PiP, background or lock mode.
+    internal fun playbackDetails(): Flow<PlaybackDetails?> = flow {
+        val window = SpeedWindow()
+        var lastPeer: java.net.InetAddress? = null
+        var region: IpRegion? = null
+        while (!released) {
+            val routes = playbackRoutes
+            val exo = _exoPlayer.value
+            if (routes != null && routes.generation == mediaSourceGeneration.get() &&
+                exo != null && _currentStream.value != null
+            ) {
+                val active = routes.active
+                val transport = active.media ?: active.playback
+                val peer = transport.address?.takeUnless { transport.viaProxy }
+                if (peer != lastPeer) {
+                    lastPeer = peer
+                    region = if (peer == null) null else withContext(ioDispatcher) {
+                        OfflineRegions.lookup(peer) {
+                            appContext.assets.open("regions.psip", android.content.res.AssetManager.ACCESS_RANDOM)
+                        }
+                    }
+                }
+                if (released) break
+                if (routes !== playbackRoutes || exo !== _exoPlayer.value || active !== routes.active) continue
+                val bytes = networkBytesReceived.get()
+                emit(
+                    readPlayerDetails(
+                        exo, routes, active, region?.place.orEmpty(), region?.network.orEmpty(),
+                        window.record(routes.generation, clockMs(), bytes), _streamTelemetry.value, bytes,
+                        listening, _stallRecoveryCount.value
+                    )
+                )
+            } else {
+                emit(null)
+            }
+            delay(1_000L)
+        }
+    }.flowOn(mainDispatcher)
+
     private fun resetStreamTelemetryState() {
         telemetryGeneration++
         streamTelemetryJob?.cancel()
@@ -3323,6 +3373,7 @@ class StreamPlayerController internal constructor(
             activeHlsTapSubscription = null
             if (clearHlsCache) {
                 mediaSourceGeneration.incrementAndGet()
+                playbackRoutes = null
                 activeFlvSplicer = null
                 activeFlvSourceGeneration = 0L
                 hlsRegsToAwait.addAll(hlsTapHub.clearNoWait(detachActiveListener = true))
@@ -3446,7 +3497,8 @@ class StreamPlayerController internal constructor(
 
                 override fun onTransferEnd(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
             }
-            OkHttpDataSource.Factory(callFactory)
+            val routes = playbackRoutes?.takeIf { it.generation == sourceGen }
+            OkHttpDataSource.Factory(routes?.observe(callFactory) ?: callFactory)
                 .setUserAgent(userAgent)
                 .setDefaultRequestProperties(candidate.headers)
                 .setTransferListener(hlsTransferListener)
@@ -3517,8 +3569,10 @@ class StreamPlayerController internal constructor(
                 }
             }
         }
+        val routes = playbackRoutes?.takeIf { it.generation == sourceGen }
         return SeamlessFlvRenewalDataSource.Factory(
-            callFactory = callFactory,
+            callFactory = routes?.observe(callFactory) ?: callFactory,
+            onUpstreamActivated = { url, line -> routes?.activate(url, line = line) },
             initialStream = effectiveStream,
             onRenewStream = guardedRenewer,
             inPlaceRecoveryActive = flvInPlaceRecoveryActive,
@@ -3560,7 +3614,15 @@ class StreamPlayerController internal constructor(
         val sourceGen = mediaSourceGeneration.get()
         return HlsLoadListener(monitor?.hlsLoads) { loadEventInfo, mediaLoadData ->
             if (released || mediaSourceGeneration.get() != sourceGen) return@HlsLoadListener
-            if (mediaLoadData.dataType == C.DATA_TYPE_MANIFEST && loadEventInfo.bytesLoaded > 0L) {
+            val isManifest = mediaLoadData.dataType == C.DATA_TYPE_MANIFEST
+            val isVideoOrMuxed = mediaLoadData.trackType == C.TRACK_TYPE_VIDEO ||
+                mediaLoadData.trackType == C.TRACK_TYPE_DEFAULT || mediaLoadData.trackType == C.TRACK_TYPE_UNKNOWN
+            if (loadEventInfo.bytesLoaded > 0L && (isVideoOrMuxed ||
+                    (listening && mediaLoadData.trackType == C.TRACK_TYPE_AUDIO))
+            ) {
+                playbackRoutes?.takeIf { it.generation == sourceGen }?.activate(loadEventInfo.uri.toString(), isManifest)
+            }
+            if (isManifest && loadEventInfo.bytesLoaded > 0L) {
                 lastPlaylistLoadedAtMs = clockMs()
             }
             if (mediaLoadData.dataType == C.DATA_TYPE_MEDIA && loadEventInfo.bytesLoaded > 0L) {
@@ -3596,6 +3658,7 @@ class StreamPlayerController internal constructor(
         activeCandidateIsHls = isHls
         kickStartupOffsetMs = 0L
         val sourceGen = mediaSourceGeneration.incrementAndGet()
+        playbackRoutes = PlaybackRoutes(sourceGen, candidate.url, isHls, candidate.line)
         cancelActiveFlvRequests()
 
         if (isHls) {

@@ -237,6 +237,7 @@ class RealStreamUiBridge(
 
     private val _streamTelemetry = MutableStateFlow(LiveStreamTelemetryUi())
     override val streamTelemetry: StateFlow<LiveStreamTelemetryUi> = _streamTelemetry.asStateFlow()
+    override fun playbackDetails() = playerController.playbackDetails()
 
     private val _isCinemaVideoOnly = MutableStateFlow(false)
     private val touchingWindow = MutableStateFlow(false)

@@ -39,6 +39,7 @@ object NetworkClientFactory {
             .followSslRedirects(true)
             .sslSocketFactory(validatingSslFactory, trustManager)
             .eventListenerFactory(PlaybackNetwork)
+            .addNetworkInterceptor(PlaybackConnectionInterceptor)
             .addInterceptor(DiagnosticHttpInterceptor())
             .addInterceptor(IllegalTlsHostnameInterceptor())
             .build()

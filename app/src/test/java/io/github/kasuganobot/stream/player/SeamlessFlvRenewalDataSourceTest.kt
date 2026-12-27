@@ -129,7 +129,7 @@ class SeamlessFlvRenewalDataSourceTest {
             source.open(testDataSpec())
             val buffer = ByteArray(4096)
             assertTrue(source.read(buffer, 0, buffer.size) > 0)
-            while (source.read(buffer, 0, buffer.size) != C.RESULT_END_OF_INPUT) Unit
+            while (source.read(buffer, 0, buffer.size) != C.RESULT_END_OF_INPUT) { /* drain */ }
             assertEquals(5, renewals.get())
             assertEquals(6, requests.get())
         } finally {

@@ -13,6 +13,7 @@ import io.github.kasuganobot.stream.core.log.LogSanitizer
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.PlayableStream
 import io.github.kasuganobot.stream.core.model.StreamFormat
+import io.github.kasuganobot.stream.core.model.StreamLine
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import kotlinx.coroutines.CompletableJob
 import kotlinx.coroutines.CoroutineScope
@@ -88,7 +89,8 @@ class SeamlessFlvRenewalDataSource(
     private val onSplicerReady: FlvSplicerReadyCallback? = null,
     private val onFlvHeaderEmitted: FlvHeaderTapCallback? = null,
     private val onFlvTagEmitted: FlvTagTapCallback? = null,
-    private val sourceJob: Job? = null
+    private val sourceJob: Job? = null,
+    private val onUpstreamActivated: ((String, StreamLine) -> Unit)? = null
 ) : BaseDataSource(/* isNetwork = */ true) {
 
     class Factory(
@@ -106,7 +108,8 @@ class SeamlessFlvRenewalDataSource(
         private val sourceGeneration: Long = 0L,
         private val onSplicerReady: FlvSplicerReadyCallback? = null,
         private val onFlvHeaderEmitted: FlvHeaderTapCallback? = null,
-        private val onFlvTagEmitted: FlvTagTapCallback? = null
+        private val onFlvTagEmitted: FlvTagTapCallback? = null,
+        private val onUpstreamActivated: ((String, StreamLine) -> Unit)? = null
     ) : DataSource.Factory {
         // ExoPlayer may only call DataSource.close() after its blocked loader returns.
         // Interrupt just this media source's open, read and prefetch from the owner.
@@ -131,7 +134,8 @@ class SeamlessFlvRenewalDataSource(
                 onSplicerReady = onSplicerReady,
                 onFlvHeaderEmitted = onFlvHeaderEmitted,
                 onFlvTagEmitted = onFlvTagEmitted,
-                sourceJob = sourceJob
+                sourceJob = sourceJob,
+                onUpstreamActivated = onUpstreamActivated
             )
     }
 
@@ -318,6 +322,7 @@ class SeamlessFlvRenewalDataSource(
             val openedUpstream = openStreamWithCandidateFailover(currentStream, startCandidateIndex = 0)
             upstream = openedUpstream
             currentStream = openedUpstream.stream
+            notifyActivation(openedUpstream)
             opened = true
             transferStarted(dataSpec)
             return C.LENGTH_UNSET.toLong()
@@ -537,6 +542,14 @@ class SeamlessFlvRenewalDataSource(
         return result
     }
 
+    private fun notifyActivation(opened: OpenedUpstream) {
+        val notify = onUpstreamActivated ?: return
+        val requested = opened.candidates[opened.candidateIndex].url
+        val line = opened.stream.candidateUrls.firstOrNull { it.url.trim() == requested }?.line
+            ?: opened.stream.currentLine
+        notify(opened.response.request.url.toString(), line)
+    }
+
     private fun switchToContinuation(
         oldUpstream: OpenedUpstream,
         nextUpstream: OpenedUpstream,
@@ -545,6 +558,7 @@ class SeamlessFlvRenewalDataSource(
         oldUpstream.closeQuietly()
         upstream = nextUpstream
         currentStream = nextUpstream.stream
+        notifyActivation(nextUpstream)
         prefetchBackoff.reset()
         splicer.beginContinuationSegment()
         val waiting = splicer.waitingKeyframe
