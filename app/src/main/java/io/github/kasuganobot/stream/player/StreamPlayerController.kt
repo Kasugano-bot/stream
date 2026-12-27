@@ -3617,10 +3617,12 @@ class StreamPlayerController internal constructor(
             val isManifest = mediaLoadData.dataType == C.DATA_TYPE_MANIFEST
             val isVideoOrMuxed = mediaLoadData.trackType == C.TRACK_TYPE_VIDEO ||
                 mediaLoadData.trackType == C.TRACK_TYPE_DEFAULT || mediaLoadData.trackType == C.TRACK_TYPE_UNKNOWN
-            if (loadEventInfo.bytesLoaded > 0L && (isVideoOrMuxed ||
-                    (listening && mediaLoadData.trackType == C.TRACK_TYPE_AUDIO))
+            // A missing URI in a synthetic load must not suppress the timing and byte counters.
+            val resolvedUri: android.net.Uri? = loadEventInfo.uri
+            if (resolvedUri != null && loadEventInfo.bytesLoaded > 0L &&
+                (isVideoOrMuxed || (listening && mediaLoadData.trackType == C.TRACK_TYPE_AUDIO))
             ) {
-                playbackRoutes?.takeIf { it.generation == sourceGen }?.activate(loadEventInfo.uri.toString(), isManifest)
+                playbackRoutes?.takeIf { it.generation == sourceGen }?.activate(resolvedUri.toString(), isManifest)
             }
             if (isManifest && loadEventInfo.bytesLoaded > 0L) {
                 lastPlaylistLoadedAtMs = clockMs()
