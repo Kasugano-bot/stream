@@ -3813,11 +3813,32 @@ class StreamPlayerControllerTest {
         checkRecurringRebuffer(expectedDeadline = 5_500, splicing = true)
     }
 
+    @Test
+    fun thirdVisibleFlvRebufferGetsAnEarlyCheckAfterTwoRecoveredShortStalls() {
+        // Reproduce the 20 Mbps feed: the first two interruptions both resolved
+        // before the ordinary 2 s watchdog, with about five seconds of play between.
+        checkRecurringRebuffer(1_200, firstStallMs = 1_528, playMs = 5_115, secondStallMs = 1_189)
+        checkRecurringRebuffer(4_500, firstStallMs = 999, secondStallMs = 1_189)
+        checkRecurringRebuffer(4_500, firstStallMs = 1_528, playMs = 9_000, secondStallMs = 1_189)
+        checkRecurringRebuffer(4_500, firstStallMs = 1_528, secondStallMs = 1_189, sameLine = true)
+        checkRecurringRebuffer(4_500, firstStallMs = 1_528, secondStallMs = 1_189, fallback = StreamFormat.HLS)
+        checkRecurringRebuffer(4_500, firstStallMs = 1_528, secondStallMs = 1_189, recording = true)
+    }
+
+    @Test
+    fun recordingBackgroundAndSpliceDuringBurstWaitKeepTheirNormalDeadline() {
+        checkRecurringRebuffer(4_500, firstStallMs = 1_528, secondStallMs = 1_189) { it.onRecordingChanged(true) }
+        checkRecurringRebuffer(4_500, firstStallMs = 1_528, secondStallMs = 1_189) { it.setHostForegroundState(false) }
+        checkRecurringRebuffer(5_500, firstStallMs = 1_528, secondStallMs = 1_189) { it.flvInPlaceRecoveryActive.set(true) }
+    }
+
     private fun checkRecurringRebuffer(
         expectedDeadline: Long, firstStallMs: Long = 3_157, playMs: Long = 1_684,
         format: StreamFormat = StreamFormat.FLV, alternate: Boolean = true,
         sameLine: Boolean = false, fallback: StreamFormat = format,
-        recording: Boolean = false, splicing: Boolean = false
+        recording: Boolean = false, splicing: Boolean = false,
+        secondStallMs: Long? = null,
+        duringFinalStall: ((StreamPlayerController) -> Unit)? = null
     ) = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val player = FakeExoPlayerHandle(DecodeMode.HARDWARE_DEFAULT)
@@ -3849,6 +3870,15 @@ class StreamPlayerControllerTest {
             runCurrent()
             controller.recordSimulatedNetworkBytesForTest(64 * 1024L)
         }
+        fun playBetweenStalls() {
+            var remaining = playMs
+            while (remaining > 0L) {
+                val step = minOf(1_000L, remaining)
+                advanceTimeBy(step)
+                remaining -= step
+                if (secondStallMs != null) controller.onVideoFrameRendered()
+            }
+        }
         val pending = CompletableDeferred<PlayableStream>()
         val priorRefreshes = if (firstStallMs > 4_500L) 1 else 0
         try {
@@ -3856,6 +3886,10 @@ class StreamPlayerControllerTest {
                 if (priorRefreshes == 1 && controller.stallRecoveryCount.value == 1) pending.await() else stream
             })
             ready()
+            if (secondStallMs != null) {
+                controller.onVideoFrameRendered()
+                runCurrent()
+            }
             rebuffer()
             advanceTimeBy(firstStallMs)
             assertEquals(priorRefreshes, controller.stallRecoveryCount.value)
@@ -3863,7 +3897,14 @@ class StreamPlayerControllerTest {
             pending.complete(stream)
             runCurrent()
             assertEquals(1, player.prepareCount)
-            advanceTimeBy(playMs)
+            playBetweenStalls()
+            if (secondStallMs != null) {
+                rebuffer()
+                advanceTimeBy(secondStallMs)
+                ready()
+                playBetweenStalls()
+                assertEquals(1, player.prepareCount)
+            }
             if (recording) {
                 val room = LiveRoom(stream.platform, stream.roomId, title = "Test", streamerName = "Test")
                 val type = FlvStreamTapListener::class.java
@@ -3872,7 +3913,11 @@ class StreamPlayerControllerTest {
             }
             controller.flvInPlaceRecoveryActive.set(splicing)
             rebuffer()
-            advanceTimeBy(expectedDeadline - 1)
+            if (duringFinalStall != null) {
+                advanceTimeBy(750)
+                duringFinalStall(controller)
+            }
+            advanceTimeBy(expectedDeadline - 1 - if (duringFinalStall != null) 750L else 0L)
             runCurrent()
             assertEquals(priorRefreshes, controller.stallRecoveryCount.value)
             advanceTimeBy(1)

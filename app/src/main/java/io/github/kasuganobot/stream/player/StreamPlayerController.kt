@@ -385,6 +385,11 @@ class StreamPlayerController internal constructor(
     private var activeBufferingTimeoutMs: Long = 0L
     private var activeBufferingIsMidPlayback: Boolean = false
     private var lastSlowFlvRecoveryAtMs: Long = -1L
+    // Main thread only. Count completed, visible playback stalls on this source,
+    // not startup, decoder changes or the first frame after a background listen.
+    private var visibleFlvStallAtMs = -1L
+    private var previousFlvStallAtMs = -1L
+    private var latestFlvStallAtMs = -1L
     @Volatile
     private var userWantsPlay: Boolean = false
         set(value) {
@@ -483,6 +488,11 @@ class StreamPlayerController internal constructor(
             when (playbackState) {
                 Player.STATE_BUFFERING -> {
                     lastBufferingStateAtMs = clockMs()
+                    if (prevState != Player.STATE_BUFFERING) {
+                        visibleFlvStallAtMs = if (prevState == Player.STATE_READY && canRotateVisibleFlv()) {
+                            lastBufferingStateAtMs
+                        } else -1L
+                    }
                     resetCatchUpPlaybackSpeed(cancelPollJob = true)
                     smoothRenderStartedAtMs = -1L
                     if (!isAudioFocusSuppressed()) {
@@ -494,6 +504,14 @@ class StreamPlayerController internal constructor(
                 Player.STATE_READY -> {
                     if (prevState == Player.STATE_BUFFERING || lastBufferingStateAtMs < 0L) {
                         lastBufferingStateAtMs = clockMs()
+                        if (prevState == Player.STATE_BUFFERING && visibleFlvStallAtMs >= 0L &&
+                            lastBufferingStateAtMs - visibleFlvStallAtMs >= FLV_BURST_MIN_STALL_MS &&
+                            activeBufferingIsMidPlayback && canRotateVisibleFlv()
+                        ) {
+                            previousFlvStallAtMs = latestFlvStallAtMs
+                            latestFlvStallAtMs = visibleFlvStallAtMs
+                        }
+                        visibleFlvStallAtMs = -1L
                         // Count only a completed rebuffer which used the active-transfer grace.
                         // Startup, HLS playlists and an in-place FLV splice have separate deadlines.
                         if (prevState == Player.STATE_BUFFERING && activeBufferingIsMidPlayback &&
@@ -857,6 +875,7 @@ class StreamPlayerController internal constructor(
             onHostForegrounded()
         } else if (_isHostInForeground.value) {
             _isHostInForeground.value = false
+            resetFlvStallBurst()
             cancelRestoredFrameCheck()
             syncBackgroundVideo()
             if (released || listening) return
@@ -1745,6 +1764,7 @@ class StreamPlayerController internal constructor(
     internal fun onRecordingChanged(active: Boolean) {
         if (recordingActive == active) return
         recordingActive = active
+        if (active) resetFlvStallBurst()
         syncBackgroundVideo()
     }
 
@@ -1805,6 +1825,7 @@ class StreamPlayerController internal constructor(
     }
 
     private fun updateVideoDecoding(exo: ExoPlayer, disabled: Boolean) {
+        resetFlvStallBurst()
         stallWatchdogJob?.cancel()
         stallWatchdogJob = null
         hasRenderedFirstFrameForAttempt.set(false)
@@ -2199,6 +2220,7 @@ class StreamPlayerController internal constructor(
         lastVideoFrameAtMs = now
         lastBufferingStateAtMs = now
         lastSlowFlvRecoveryAtMs = -1L
+        resetFlvStallBurst()
         currentPlaybackState = Player.STATE_BUFFERING
         _isBuffering.value = userWantsPlay && !isAudioFocusSuppressed()
         _playerError.value = null
@@ -2369,6 +2391,7 @@ class StreamPlayerController internal constructor(
     private fun cancelStallWatchdogJobs() {
         cancelRestoredFrameCheck()
         lastSlowFlvRecoveryAtMs = -1L
+        resetFlvStallBurst()
         bufferingStallJob?.cancel()
         bufferingStallJob = null
         activeBufferingTimeoutMs = 0L
@@ -2387,6 +2410,22 @@ class StreamPlayerController internal constructor(
         val next = activeCandidates[(activeCandidateIndex + 1) % activeCandidates.size]
         return next.line.id != current.line.id && !isHlsCandidate(next)
     }
+
+    private fun resetFlvStallBurst() {
+        visibleFlvStallAtMs = -1L
+        previousFlvStallAtMs = -1L
+        latestFlvStallAtMs = -1L
+    }
+
+    private fun canRotateVisibleFlv(): Boolean =
+        !activeCandidateIsHls && !videoDisabled && _isHostInForeground.value &&
+            hasRenderedFirstFrameForAttempt.get() && !recordingActive && !flvInPlaceRecoveryActive.get() &&
+            consecutiveStallRecoveries < MAX_CONSECUTIVE_STALL_RECOVERIES && nextCandidateIsAnotherFlvLine() &&
+            synchronized(tapLock) { activeFlvTapSubscription == null }
+
+    private fun hasVisibleFlvStallBurst(): Boolean =
+        previousFlvStallAtMs >= 0L && visibleFlvStallAtMs - previousFlvStallAtMs in 0L..FLV_BURST_WINDOW_MS &&
+            canRotateVisibleFlv()
 
     private fun startBufferingStallTimer(forceRestart: Boolean) {
         if (!shouldRunStallWatchdog()) {
@@ -2435,7 +2474,13 @@ class StreamPlayerController internal constructor(
             var playlistGraceApplied = false
             var waitedMs = 0L
             while (waitedMs < targetTimeoutMs) {
-                val expectedDelay = if (isMidPlayback) {
+                // Two recovered 1–2 s stalls in quick succession otherwise buy the
+                // same full transfer grace forever. Recheck all guards at the early
+                // deadline: a recording or an in-place splice may have just started.
+                val checkBurst = isMidPlayback && waitedMs == 0L && hasVisibleFlvStallBurst()
+                val expectedDelay = if (checkBurst) {
+                    FLV_BURST_CHECK_MS
+                } else if (isMidPlayback) {
                     targetTimeoutMs - waitedMs
                 } else {
                     (targetTimeoutMs - waitedMs).coerceAtMost(INITIAL_CONNECT_POLL_INTERVAL_MS)
@@ -2453,6 +2498,15 @@ class StreamPlayerController internal constructor(
                 if (!stillBuffering) return@launch
                 val nowMs = clockMs()
                 val elapsedSinceStart = (nowMs - startedAtMs).coerceAtLeast(0L)
+                if (checkBurst) {
+                    if (elapsedSinceStart >= FLV_BURST_CHECK_MS && hasVisibleFlvStallBurst()) {
+                        triggerStallAutoRefresh("repeated_flv_buffering_${FLV_BURST_CHECK_MS}ms", StallType.REBUFFER)
+                        return@launch
+                    }
+                    // Continue to the ordinary deadline measured from the original stall.
+                    waitedMs = FLV_BURST_CHECK_MS
+                    continue
+                }
                 if (!isMidPlayback) {
                     val currentBytes = networkBytesReceived.get()
                     val deltaBytes = (currentBytes - lastSampledBytes).coerceAtLeast(0L)
@@ -3802,6 +3856,7 @@ class StreamPlayerController internal constructor(
                         activeCandidates = buildOrderedCandidates(opened)
                         _currentStream.value = opened
                     }
+                    resetFlvStallBurst()
                     val index = matchingCandidateIndex(activeCandidates, requested, line, StreamFormat.FLV)
                     if (index >= 0) activeCandidateIndex = index
                     _activePlaybackLine.value = line
@@ -4442,6 +4497,9 @@ class StreamPlayerController internal constructor(
         internal const val ACTIVE_REBUFFER_GRACE_EXTENSION_MS = 2_500L
         private const val ACTIVE_REBUFFER_TIMEOUT_MS = STALL_AUTO_REFRESH_TIMEOUT_MS + ACTIVE_REBUFFER_GRACE_EXTENSION_MS
         private const val FLV_REBUFFER_RECURRENCE_MS = 4_000L
+        private const val FLV_BURST_MIN_STALL_MS = 1_000L
+        private const val FLV_BURST_WINDOW_MS = 20_000L
+        private const val FLV_BURST_CHECK_MS = 1_200L
         internal const val ACTIVE_NET_FROZEN_FRAME_TIMEOUT_MS = 3_500L
         internal const val IN_PLACE_RECOVERY_STALL_TIMEOUT_MS = 5_500L
         internal const val LIVE_PAUSE_RESYNC_THRESHOLD_MS = 4_500L
