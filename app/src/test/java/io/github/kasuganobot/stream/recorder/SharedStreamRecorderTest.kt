@@ -467,6 +467,80 @@ class SharedStreamRecorderTest {
     }
 
     @Test
+    fun hevcHandoffRealignsTwoIndependentClockResetsWithoutReplayingSoundOrPictures() {
+        val muxer = FlvRecordingMuxer()
+        val out = ByteArrayOutputStream()
+        fun key(gen: Long, time: Long, n: Byte) {
+            val raw = makeRawFlvTag(9, time, byteArrayOf(0x1c, 1, 0, 0, 0) + ByteArray(256) { n })
+            muxer.onFlvTag(gen, raw, 9, time, time, true, false, out)
+        }
+        fun audio(gen: Long, time: Long, n: Byte) {
+            val raw = makeRawFlvTag(8, time, byteArrayOf(0xaf.toByte(), 1) + ByteArray(48) { n })
+            muxer.onFlvTag(gen, raw, 8, time, time, false, false, out)
+        }
+        fun segment(gen: Long, time: Long, n: Byte) {
+            key(gen, time, n)
+            audio(gen, time + 6, n)
+        }
+        segment(1, 18_000, 1)
+        segment(1, 21_000, 2)
+        audio(1, 22_016, 3)
+        val first = out.size()
+        segment(-1, 0, 1)
+        segment(-1, 3_000, 2)
+        audio(-1, 4_016, 3)
+        assertEquals(first, out.size())
+        audio(-1, 4_037, 4)
+        segment(-1, 6_000, 5)
+        segment(-1, 9_000, 6)
+        val second = out.size()
+        segment(2, 0, 5)
+        segment(2, 3_000, 6)
+        assertEquals(second, out.size())
+        audio(2, 3_027, 7)
+        assertEquals(2, muxer.tracks.clockRealignments)
+        assertEquals(9_027L, muxer.outputDurationMs)
+        val reader = FlvDemuxer()
+        reader.push(out.toByteArray())
+        assertTrue(reader.skipHeader())
+        val tags = drainAllTags(reader)
+        assertEquals(listOf(0L, 3000L, 6000L, 9000L), tags.filter { it.type == 9 }.map { it.timestampMs })
+        assertEquals((1..7).toList(), tags.filter { it.type == 8 }.map { it.raw[13].toInt() })
+    }
+
+    @Test
+    fun clockRestartWithRepeatedPictureRetainsNewVoiceOrUnconfirmedLastFrame() {
+        for (scenario in listOf("different voice", "different timing", "stop", "another source")) {
+            val muxer = FlvRecordingMuxer()
+            val out = ByteArrayOutputStream()
+            fun video(gen: Long, time: Long) {
+                val raw = makeAvcNaluTag(time, true, ByteArray(256) { 0x65 })
+                muxer.onFlvTag(gen, raw, 9, time, time, true, false, out)
+            }
+            fun audio(gen: Long, time: Long, n: Byte) {
+                val raw = makeRawFlvTag(8, time, byteArrayOf(0xaf.toByte(), 1) + ByteArray(48) { n })
+                muxer.onFlvTag(gen, raw, 8, time, time, false, false, out)
+            }
+            video(1, 8_000)
+            audio(1, 8_007, 2)
+            video(-1, 0)
+            when (scenario) {
+                "different voice" -> audio(-1, 7, 3)
+                "different timing" -> audio(-1, 17, 2)
+                "another source" -> muxer.onFlvHeader(3, makeFlvHeader(5))
+                else -> muxer.flushPendingKey()
+            }
+            assertEquals(scenario, 0, muxer.tracks.clockRealignments)
+            val reader = FlvDemuxer()
+            reader.push(out.toByteArray())
+            assertTrue(reader.skipHeader())
+            val tags = drainAllTags(reader)
+            assertEquals(scenario, 2, tags.count { it.type == 9 })
+            if (scenario == "different voice") assertEquals(listOf(2, 3), tags.filter { it.type == 8 }.map { it.raw[13].toInt() })
+        }
+    }
+
+    @Test
     fun flvClockRestartDoesNotLoseTheFirstKeyframeWhenOldSourceRanLessThanTenSeconds() {
         val muxer = FlvRecordingMuxer()
         val out = ByteArrayOutputStream()

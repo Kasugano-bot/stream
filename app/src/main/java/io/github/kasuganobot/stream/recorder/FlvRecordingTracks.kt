@@ -7,6 +7,7 @@ import java.nio.ByteBuffer
 
 /** Evidence from tags actually written, shared by the tap muxer and the independent FLV writer. */
 internal class FlvRecordingTracks {
+    var clockRealignments = 0
     private var headerFlags = -1
     private var videoFrames = 0L
     private var firstVideoMs = -1L
@@ -68,5 +69,5 @@ internal class FlvRecordingTracks {
     }
 
     fun summary(): String = "flags=$headerFlags->$actualFlags videoFrames=$videoFrames audioFrames=$audioFrames " +
-        "audioMs=$firstAudioMs..$lastAudioMs aacConfig=$aacConfig missingConfig=$missingConfig"
+        "audioMs=$firstAudioMs..$lastAudioMs aacConfig=$aacConfig missingConfig=$missingConfig realigned=$clockRealignments"
 }

@@ -856,6 +856,14 @@ class LiveStreamRecorder private constructor(
                 }
             }
         } finally {
+            if (session.sinkWriteError == null) {
+                try {
+                    muxer.flushPendingKey()
+                    session.committedMediaBytes.set(muxer.emittedMediaBytes)
+                } catch (error: IOException) {
+                    session.recordSinkWriteError(error)
+                }
+            }
             session.sharedFlvDurationMs = muxer.outputDurationMs
             try {
                 stopStandaloneBridge()
