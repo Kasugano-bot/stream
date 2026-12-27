@@ -592,10 +592,10 @@ class PureStreamUiTest {
     }
 
     @Test
-    fun shortLandscapeRoomKeepsChatAfterRailAndCutoutInsets() {
-        assertTrue(useSideBySideRoom(784f - 80f - 43f, 353f))
+    fun shortLandscapeRoomKeepsChatAfterNavigationRail() {
+        assertTrue(useSideBySideRoom(784f - 80f, 353f))
         assertTrue(useSideBySideRoom(560f, 360f))
-        assertTrue(useSideBySideRoom(680f - 80f - 43f, 353f))
+        assertTrue(useSideBySideRoom(680f - 80f, 353f))
         assertTrue(useSideBySideRoom(559f, 360f))
         assertTrue(useSideBySideRoom(480f, 320f))
         assertTrue(useSideBySideRoom(479f, 320f))

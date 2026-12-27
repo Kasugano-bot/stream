@@ -39,8 +39,6 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.WindowInsetsSides
-import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -48,10 +46,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.only
-import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.foundation.layout.mandatorySystemGestures
-import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.systemBarsIgnoringVisibility
 import androidx.compose.foundation.layout.systemGestures
@@ -131,6 +126,7 @@ import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -140,6 +136,7 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -180,7 +177,7 @@ import kotlin.math.roundToInt
 
 private const val CHAT_RING_BUFFER_CAPACITY = 300
 
-// Width here is after the navigation rail and side cutouts. In a short landscape
+// Width here is after the navigation rail. In a short landscape
 // window, stacking a full-width 16:9 player would push chat off the bottom.
 internal fun useSideBySideRoom(widthDp: Float, heightDp: Float): Boolean =
     widthDp >= 680f || (widthDp >= 560f && heightDp < 480f) ||
@@ -679,7 +676,7 @@ fun LiveRoomScreen(
             Row(
                 modifier = Modifier
                     .fillMaxSize()
-                    .windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout))
+                    .windowInsetsPadding(WindowInsets.statusBars)
             ) {
                 Column(
                     modifier = Modifier
@@ -763,13 +760,12 @@ fun LiveRoomScreen(
             val playerHeight = singlePanePlayerHeightDp(maxWidth.value, maxHeight.value).dp
             Column(
                 modifier = Modifier.fillMaxSize()
-                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
             ) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(Color.Black)
-                        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
+                        .windowInsetsPadding(WindowInsets.statusBars)
                 ) {
                     PlayerViewportWithGesturesAndChrome(
                         room = displayRoom,
@@ -1008,20 +1004,16 @@ private fun BoundRoomReloginSheetHost(
     )
 }
 
-// The video surface and PiP bounds use the entire viewport. Only controls avoid cutouts and system UI.
+// Keep video, touch targets and gradients in the same viewport, even with transient system bars.
 @Composable
 private fun PlayerViewportLayers(
     modifier: Modifier,
     video: (@Composable (Modifier) -> Unit)?,
-    isFullscreen: Boolean,
     controls: @Composable BoxWithConstraintsScope.() -> Unit
 ) {
     Box(modifier) {
         video?.invoke(Modifier.fillMaxSize())
-        val safeControls = if (isFullscreen) {
-            Modifier.windowInsetsPadding(WindowInsets.safeDrawing.union(WindowInsets.mandatorySystemGestures))
-        } else Modifier
-        BoxWithConstraints(Modifier.matchParentSize().then(safeControls), content = controls)
+        BoxWithConstraints(Modifier.matchParentSize(), content = controls)
     }
 }
 
@@ -1082,7 +1074,7 @@ private fun PlayerViewportWithGesturesAndChrome(
         context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     }
 
-    val systemBars = WindowInsets.systemBars.union(WindowInsets.displayCutout)
+    val systemBars = WindowInsets.systemBars
     val systemBarsIgnoringVis = WindowInsets.systemBarsIgnoringVisibility
     val systemGestures = WindowInsets.systemGestures
     val systemTopInsetPx = maxOf(
@@ -1096,8 +1088,6 @@ private fun PlayerViewportWithGesturesAndChrome(
         systemGestures.getBottom(density)
     ).toFloat()
     val maxSideGestureInsetPx = maxOf(
-        systemBars.getLeft(density, layoutDirection),
-        systemBars.getRight(density, layoutDirection),
         systemGestures.getLeft(density, layoutDirection),
         systemGestures.getRight(density, layoutDirection),
         systemBarsIgnoringVis.getLeft(density, layoutDirection),
@@ -1141,13 +1131,18 @@ private fun PlayerViewportWithGesturesAndChrome(
         }
     }
 
+    val cameraRects = rememberCameraRects()
+    var viewport by remember { mutableStateOf(IntRect.Zero) }
     PlayerViewportLayers(
         video = if (isExiting || liveState.isListening) null else videoAndDanmakuContent,
-        isFullscreen = isFullscreen,
         modifier = modifier
             .background(Color.Black)
             .onGloballyPositioned { coords ->
                 if (!isExiting && coords.isAttached) {
+                    val origin = coords.positionInWindow()
+                    val x = origin.x.roundToInt()
+                    val y = origin.y.roundToInt()
+                    viewport = IntRect(x, y, x + coords.size.width, y + coords.size.height)
                     val b = coords.boundsInWindow()
                     val rect = Rect(
                         b.left.roundToInt().coerceAtLeast(0),
@@ -1330,8 +1325,9 @@ private fun PlayerViewportWithGesturesAndChrome(
                 }
             }
     ) {
+        val camera = PlayerCameraCutouts(viewport, cameraRects)
         if (detailsVisible) {
-            PlaybackDetailsOverlay(bridge, liveState) {
+            PlaybackDetailsOverlay(bridge, liveState, camera) {
                 interactionTick++
                 onOpenSheet(ActivePlayerSheet.NONE)
             }
@@ -1563,6 +1559,7 @@ private fun PlayerViewportWithGesturesAndChrome(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .padding(12.dp)
+                    .avoidCamera(camera, Alignment.TopEnd, 12.dp, 12.dp)
             )
         }
 
@@ -1626,6 +1623,7 @@ private fun PlayerViewportWithGesturesAndChrome(
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
                     .padding(end = 10.dp)
+                    .avoidCamera(camera, Alignment.CenterEnd, 10.dp, 0.dp)
                     .size(48.dp)
             ) {
                 Box(
@@ -1676,7 +1674,8 @@ private fun PlayerViewportWithGesturesAndChrome(
                             end = 8.dp,
                             top = if (isFullscreen) 8.dp else 6.dp,
                             bottom = if (isFullscreen) 8.dp else 2.dp
-                        ),
+                        )
+                        .avoidCamera(camera, Alignment.TopCenter, 8.dp, if (isFullscreen) 8.dp else 6.dp, fullRow = true),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
@@ -1813,7 +1812,8 @@ private fun PlayerViewportWithGesturesAndChrome(
                             colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.82f))
                         )
                     )
-                    .padding(horizontal = 6.dp, vertical = 6.dp),
+                    .padding(horizontal = 6.dp, vertical = 6.dp)
+                    .avoidCamera(camera, Alignment.BottomCenter, 6.dp, 6.dp, fullRow = true),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 IconButton(

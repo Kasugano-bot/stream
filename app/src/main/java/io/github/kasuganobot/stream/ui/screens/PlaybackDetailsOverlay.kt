@@ -69,6 +69,7 @@ private val Good = Color(0xFF78EEB5)
 internal fun PlaybackDetailsOverlay(
     bridge: StreamUiBridge,
     state: LiveRoomUiState,
+    camera: PlayerCameraCutouts,
     dismiss: () -> Unit
 ) {
     val flow = remember(bridge) { bridge.playbackDetails() }
@@ -78,9 +79,11 @@ internal fun PlaybackDetailsOverlay(
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val compact = maxHeight < 280.dp || maxWidth < 390.dp
         Box(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { currentDismiss() } })
+        val margin = if (compact) 5.dp else 10.dp
         Surface(
             modifier = Modifier
-                .padding(if (compact) 5.dp else 10.dp)
+                .padding(margin)
+                .avoidCamera(camera, Alignment.TopStart, margin, margin, fullRow = maxWidth <= 464.dp + margin * 2)
                 .widthIn(max = 464.dp)
                 .fillMaxWidth(),
             shape = RoundedCornerShape(9.dp),

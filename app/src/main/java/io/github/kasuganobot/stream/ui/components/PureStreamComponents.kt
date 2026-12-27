@@ -26,17 +26,11 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.aspectRatio
-import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBars
-import androidx.compose.foundation.layout.only
-import androidx.compose.foundation.layout.union
-import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -104,13 +98,6 @@ import io.github.kasuganobot.stream.ui.theme.LocalIsAmoledTheme
 import io.github.kasuganobot.stream.ui.theme.adaptiveBrandColor
 import io.github.kasuganobot.stream.ui.theme.brandColor
 import java.util.Locale
-
-// Modal sheets have their own window. Respect the larger inset on each edge
-// without adding the navigation bar and the camera cutout together.
-@Composable
-internal fun Modifier.sheetSystemPadding(): Modifier = windowInsetsPadding(
-    WindowInsets.navigationBars.union(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
-)
 
 object UiFormatters {
     fun formatDurationClock(durationSec: Long): String {
@@ -806,7 +793,7 @@ fun RoomQuickActionsSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
-                .sheetSystemPadding()
+                .navigationBarsPadding()
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)

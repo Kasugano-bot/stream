@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -74,7 +75,6 @@ import io.github.kasuganobot.stream.ui.StreamUiBridge
 import io.github.kasuganobot.stream.ui.components.ExpressiveMorphChip
 import io.github.kasuganobot.stream.ui.components.UiFormatters
 import io.github.kasuganobot.stream.ui.snapshotMapped
-import io.github.kasuganobot.stream.ui.components.sheetSystemPadding
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -149,7 +149,7 @@ fun QualitySelectorSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .sheetSystemPadding()
+                .navigationBarsPadding()
                 .padding(horizontal = 20.dp)
                 .padding(bottom = if (isCompactHeight) 12.dp else 20.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -407,7 +407,7 @@ fun LineSelectorSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .sheetSystemPadding()
+                .navigationBarsPadding()
                 .padding(horizontal = 20.dp)
                 .padding(bottom = if (isCompactHeight) 12.dp else 20.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -600,7 +600,7 @@ fun DanmakuConfigSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
-                .sheetSystemPadding()
+                .navigationBarsPadding()
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -842,7 +842,7 @@ fun PlayerMoreSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
-                .sheetSystemPadding()
+                .navigationBarsPadding()
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
