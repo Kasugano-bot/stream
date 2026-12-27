@@ -2,6 +2,7 @@ package io.github.kasuganobot.stream.data
 
 import android.content.Context
 import android.net.Uri
+import io.github.kasuganobot.stream.core.openDocumentOutput
 import io.github.kasuganobot.stream.core.model.AppPreferences
 import io.github.kasuganobot.stream.core.model.BackupPreview
 import io.github.kasuganobot.stream.core.model.FollowGroup
@@ -389,12 +390,7 @@ class BackupManager(
     suspend fun exportToUri(context: Context, uri: Uri): Result<Unit> = withContext(Dispatchers.IO) {
         runCatchingCancellable {
             val jsonBytes = exportBackupJson().toByteArray(Charsets.UTF_8)
-            val output = try {
-                context.contentResolver.openOutputStream(uri, "wt")
-            } catch (_: java.io.FileNotFoundException) {
-                null // Some document providers accept only the default write mode.
-            }
-                ?: context.contentResolver.openOutputStream(uri)
+            val output = openDocumentOutput { mode -> context.contentResolver.openOutputStream(uri, mode) }
                 ?: error("无法写入所选备份文件路径")
             output.use { stream ->
                 stream.write(jsonBytes)
@@ -430,7 +426,7 @@ class BackupManager(
             val serializer = PureStreamBackupPayload.serializer()
             val pretty = backupJson.encodeToString(serializer, payload)
             if (pretty.length <= limit) return pretty
-            val compact = Json(backupJson) { prettyPrint = false }.encodeToString(serializer, payload)
+            val compact = compactBackupJson.encodeToString(serializer, payload)
             require(compact.length <= limit) { "备份内容超过可恢复的大小限制，请精简历史记录后重试" }
             return compact
         }
@@ -460,5 +456,7 @@ class BackupManager(
             prettyPrint = true
             coerceInputValues = true
         }
+
+        private val compactBackupJson = Json(backupJson) { prettyPrint = false }
     }
 }

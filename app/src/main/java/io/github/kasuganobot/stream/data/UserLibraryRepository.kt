@@ -11,7 +11,6 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
-import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import io.github.kasuganobot.stream.core.model.FollowGroup
@@ -41,9 +40,7 @@ import java.nio.file.NoSuchFileException
 import java.nio.file.attribute.BasicFileAttributes
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
@@ -52,14 +49,10 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.serializer
@@ -70,7 +63,7 @@ private val Context.userLibraryDataStore: DataStore<Preferences> by preferencesD
 
 class UserLibraryRepository(
     private val dataStore: DataStore<Preferences>,
-    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
     preloadInitial: Boolean = false
 ) {
 
@@ -100,54 +93,9 @@ class UserLibraryRepository(
     private val _recordings = MutableStateFlow<List<RecordedVideoItem>>(emptyList())
     val recordings: StateFlow<List<RecordedVideoItem>> = _recordings.asStateFlow()
 
-    private val initialLoadComplete = CompletableDeferred<Unit>()
-
-    init {
-        if (preloadInitial) {
-            runCatching {
-                runBlocking(Dispatchers.IO) {
-                    withTimeoutOrNull(PRELOAD_TIMEOUT_MS) {
-                        dataStore.data
-                            .catch { e ->
-                                if (e is IOException) emit(emptyPreferences()) else throw e
-                            }
-                            .first()
-                    }
-                }
-            }.getOrNull()?.let { snapshot ->
-                applyPreferencesSnapshot(snapshot)
-                initialLoadComplete.complete(Unit)
-            }
-        }
-
-        scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            dataStore.data
-                .catch { e ->
-                    if (e is IOException) emit(emptyPreferences()) else throw e
-                }
-                .collect { prefs ->
-                    if (!initialLoadComplete.isCompleted) {
-                        writeMutex.withLock {
-                            if (!initialLoadComplete.isCompleted) {
-                                applyPreferencesSnapshot(prefs)
-                                initialLoadComplete.complete(Unit)
-                            }
-                        }
-                    } else if (!writeMutex.isLocked) {
-                        writeMutex.withLock {
-                            val latest = withTimeoutOrNull(50L) {
-                                dataStore.data
-                                    .catch { e ->
-                                        if (e is IOException) emit(emptyPreferences()) else throw e
-                                    }
-                                    .first()
-                            } ?: prefs
-                            applyPreferencesSnapshot(latest)
-                        }
-                    }
-                }
-        }
-    }
+    private val initialLoadComplete = dataStore.observePreferences(
+        scope, writeMutex, preloadInitial, ::applyPreferencesSnapshot
+    )
 
     suspend fun awaitLoaded() {
         initialLoadComplete.await()
@@ -929,7 +877,6 @@ class UserLibraryRepository(
     companion object {
         const val MAX_WATCH_HISTORY = 100
         const val MAX_SEARCH_HISTORY = 20
-        private const val PRELOAD_TIMEOUT_MS = 500L
 
         private val KEY_FOLLOWED_ROOMS = stringPreferencesKey("followed_rooms_json")
         private val KEY_FOLLOW_GROUPS = stringPreferencesKey("follow_groups_json")

@@ -344,24 +344,30 @@ class RealStreamUiBridge(
     private var danmakuSessionJob: Job? = null
     @Volatile
     private var activeDanmakuClient: DanmakuClient? = null
-    private val persistedRecordingLock = Any()
-    private val persistedRecordingIds = LinkedHashSet<String>()
+    private val recordingIndex = RecordingIndexWriter(libraryRepo::addRecording) { error ->
+        notifyLibrarySaveError("录像已保存，未能更新录像列表", error)
+    }
 
-    private fun markRecordingPersistedOnce(recordingId: String): Boolean =
-        synchronized(persistedRecordingLock) {
-            if (!persistedRecordingIds.add(recordingId)) {
-                false
-            } else {
-                while (persistedRecordingIds.size > 128) {
-                    val iterator = persistedRecordingIds.iterator()
-                    if (iterator.hasNext()) {
-                        val _ = iterator.next()
-                        iterator.remove()
-                    }
-                }
-                true
+    private fun launchLibraryWrite(
+        errorMessage: String? = null,
+        write: suspend () -> Unit
+    ) {
+        appScope.launch {
+            val _ = executeBridgeMutation(onError = { error ->
+                if (errorMessage == null) AppLog.w("Library", "Could not save history", error)
+                else notifyLibrarySaveError(errorMessage, error)
+            }, block = write)
+        }
+    }
+
+    private fun notifyLibrarySaveError(message: String, error: Throwable) {
+        AppLog.w("Library", message, error)
+        appScope.launch(Dispatchers.Main.immediate) {
+            val _ = runCatching {
+                Toast.makeText(appContext, "$message，请检查存储空间", Toast.LENGTH_SHORT).show()
             }
         }
+    }
 
     private fun monotonicNowMs(): Long {
         val elapsed = try {
@@ -621,8 +627,8 @@ class RealStreamUiBridge(
                         state.copy(recordingState = recState)
                     }
                 }
-                if (recState is RecordingState.Saved && markRecordingPersistedOnce(recState.item.id)) {
-                    libraryRepo.addRecording(recState.item)
+                if (recState is RecordingState.Saved) {
+                    appScope.launch(Dispatchers.IO) { recordingIndex.save(recState.item) }
                 }
             }
         }
@@ -1061,7 +1067,7 @@ class RealStreamUiBridge(
         }
 
     override fun toggleFollow(room: LiveRoom) {
-        appScope.launch {
+        launchLibraryWrite("关注状态保存失败") {
             val nowFollowed = libraryRepo.toggleFollow(room)
             _liveRoomState.update { st ->
                 val active = st.room
@@ -1075,7 +1081,7 @@ class RealStreamUiBridge(
     }
 
     override fun setFollow(room: LiveRoom, follow: Boolean) {
-        appScope.launch {
+        launchLibraryWrite("关注状态保存失败") {
             val nowFollowed = libraryRepo.setFollow(room, follow)
             _liveRoomState.update { st ->
                 val active = st.room
@@ -1093,7 +1099,7 @@ class RealStreamUiBridge(
     }
 
     override fun togglePinRoom(platform: Platform, roomId: String) {
-        appScope.launch {
+        launchLibraryWrite("置顶状态保存失败") {
             val nowPinned = libraryRepo.togglePin(platform, roomId)
             _liveRoomState.update { st ->
                 val active = st.room
@@ -1107,31 +1113,31 @@ class RealStreamUiBridge(
     }
 
     override fun toggleFavoriteCategory(category: LiveCategory) {
-        appScope.launch {
+        launchLibraryWrite("收藏分类保存失败") {
             libraryRepo.toggleFavoriteCategory(category)
         }
     }
 
     override fun clearWatchHistory() {
-        appScope.launch {
+        launchLibraryWrite("清空观看历史失败") {
             libraryRepo.clearHistory()
         }
     }
 
     override fun addSearchQuery(query: String) {
-        appScope.launch {
+        launchLibraryWrite {
             libraryRepo.addSearchQuery(query)
         }
     }
 
     override fun removeSearchQuery(query: String) {
-        appScope.launch {
+        launchLibraryWrite("删除搜索历史失败") {
             libraryRepo.removeSearchQuery(query)
         }
     }
 
     override fun clearSearchHistory() {
-        appScope.launch {
+        launchLibraryWrite("清空搜索历史失败") {
             libraryRepo.clearSearchHistory()
         }
     }
@@ -1164,11 +1170,7 @@ class RealStreamUiBridge(
         val stoppingSessionId = streamRecorder.prepareStop()
         if (stoppingSessionId != null) {
             appScope.launch(Dispatchers.IO) {
-                streamRecorder.stopRecording(expectedSessionId = stoppingSessionId)?.let { item ->
-                    if (markRecordingPersistedOnce(item.id)) {
-                        libraryRepo.addRecording(item)
-                    }
-                }
+                streamRecorder.stopRecording(expectedSessionId = stoppingSessionId)?.let { recordingIndex.save(it) }
                 if (activeRoomSessionToken == token) {
                     streamRecorder.resetState(expectedSessionId = stoppingSessionId)
                 }
@@ -1325,7 +1327,7 @@ class RealStreamUiBridge(
             )
 
             // Record into Watch History
-            appScope.launch {
+            launchLibraryWrite {
                 libraryRepo.recordWatch(resolvedRoom)
             }
 
@@ -1364,9 +1366,7 @@ class RealStreamUiBridge(
         val stoppingSessionId = streamRecorder.prepareStop(reason) ?: return
         appScope.launch(Dispatchers.IO) {
             val saved = streamRecorder.stopRecording(expectedSessionId = stoppingSessionId)
-            if (saved != null && markRecordingPersistedOnce(saved.id)) {
-                libraryRepo.addRecording(saved)
-            }
+            if (saved != null) recordingIndex.save(saved)
         }
     }
 
@@ -1796,11 +1796,7 @@ class RealStreamUiBridge(
         val stoppingSessionId = streamRecorder.prepareStop()
         if (stoppingSessionId != null) {
             appScope.launch(Dispatchers.IO) {
-                streamRecorder.stopRecording(expectedSessionId = stoppingSessionId)?.let { item ->
-                    if (markRecordingPersistedOnce(item.id)) {
-                        libraryRepo.addRecording(item)
-                    }
-                }
+                streamRecorder.stopRecording(expectedSessionId = stoppingSessionId)?.let { recordingIndex.save(it) }
                 if (activeRoomSessionToken == closeToken) {
                     streamRecorder.resetState(expectedSessionId = stoppingSessionId)
                 }
@@ -2106,7 +2102,7 @@ class RealStreamUiBridge(
         val previousDecode = prefsRepo.preferencesFlow.value.decodeMode
         playerController.setDecodeMode(mode)
         appScope.launch {
-            val saved = executeBridgePreferenceMutation(
+            val saved = executeBridgeMutation(
                 onError = { err ->
                     playerController.setDecodeMode(prefsRepo.preferencesFlow.value.decodeMode)
                     notifyPreferenceSaveError("切换解码模式失败", err)
@@ -2163,7 +2159,7 @@ class RealStreamUiBridge(
     override fun updatePreferences(transform: (AppPreferences) -> AppPreferences) {
         appScope.launch {
             val previousDecode = prefsRepo.preferencesFlow.value.decodeMode
-            val saved = executeBridgePreferenceMutation(
+            val saved = executeBridgeMutation(
                 onError = { err -> notifyPreferenceSaveError("保存设置失败", err) }
             ) {
                 prefsRepo.updatePreferences(transform)
@@ -2179,7 +2175,7 @@ class RealStreamUiBridge(
 
     override fun updateDanmakuConfig(transform: (DanmakuConfig) -> DanmakuConfig) {
         appScope.launch {
-            val _ = executeBridgePreferenceMutation(
+            val _ = executeBridgeMutation(
                 onError = { err -> notifyPreferenceSaveError("保存弹幕设置失败", err) }
             ) {
                 prefsRepo.updateDanmakuConfig(transform)
@@ -2353,7 +2349,7 @@ class RealStreamUiBridge(
     override fun checkForUpdate(githubToken: String) {
         appScope.launch {
             var effectivePrefs: AppPreferences? = null
-            val reconciled = executeBridgePreferenceMutation(
+            val reconciled = executeBridgeMutation(
                 onError = { err -> notifyPreferenceSaveError("检查更新失败", err) }
             ) {
                 effectivePrefs = withContext(Dispatchers.IO) {
@@ -2366,7 +2362,7 @@ class RealStreamUiBridge(
             val trimmedInputToken = githubToken.trim()
             val committedPrefs = if (trimmedInputToken.isNotEmpty() && trimmedInputToken != currentPrefs.githubToken) {
                 var updatedSnapshot: AppPreferences? = null
-                val saved = executeBridgePreferenceMutation(
+                val saved = executeBridgeMutation(
                     onError = { err -> notifyPreferenceSaveError("保存更新令牌失败", err) }
                 ) {
                     updatedSnapshot = withContext(Dispatchers.IO) {
@@ -2417,11 +2413,11 @@ class RealStreamUiBridge(
 }
 
 /**
- * Runs a fire-and-forget preference mutation from the UI bridge while propagating coroutine
+ * Runs a fire-and-forget persistence mutation from the UI bridge while propagating coroutine
  * cancellation and routing persistence/reconciliation errors to a user-visible handler instead of
  * crashing `appScope`.
  */
-internal suspend fun executeBridgePreferenceMutation(
+internal suspend fun executeBridgeMutation(
     onError: (Throwable) -> Unit,
     block: suspend () -> Unit
 ): Boolean {
@@ -2430,7 +2426,7 @@ internal suspend fun executeBridgePreferenceMutation(
         true
     } catch (ce: CancellationException) {
         throw ce
-    } catch (t: Throwable) {
+    } catch (t: Exception) {
         onError(t)
         false
     }

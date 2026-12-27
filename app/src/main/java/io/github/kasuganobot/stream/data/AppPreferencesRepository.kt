@@ -5,7 +5,6 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
-import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import io.github.kasuganobot.stream.core.model.AppPreferences
@@ -15,11 +14,8 @@ import io.github.kasuganobot.stream.core.model.PlatformAuthHealth
 import io.github.kasuganobot.stream.core.model.PlatformAuthStatus
 import io.github.kasuganobot.stream.core.platform.PlatformAuthAnomaly
 import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
-import java.io.IOException
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
@@ -32,14 +28,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.MapSerializer
 import kotlinx.serialization.builtins.serializer
@@ -57,7 +49,7 @@ private val Context.appPreferencesDataStore: DataStore<Preferences> by preferenc
 
 class AppPreferencesRepository(
     private val dataStore: DataStore<Preferences>,
-    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
     preloadInitial: Boolean = false
 ) : PlatformAuthStore {
 
@@ -99,54 +91,9 @@ class AppPreferencesRepository(
     )
     override val authAnomalyEvents: Flow<PlatformAuthAnomaly> = _authAnomalyEvents.asSharedFlow()
 
-    private val initialLoadComplete = CompletableDeferred<Unit>()
-
-    init {
-        if (preloadInitial) {
-            runCatching {
-                runBlocking(Dispatchers.IO) {
-                    withTimeoutOrNull(PRELOAD_TIMEOUT_MS) {
-                        dataStore.data
-                            .catch { e ->
-                                if (e is IOException) emit(emptyPreferences()) else throw e
-                            }
-                            .first()
-                    }
-                }
-            }.getOrNull()?.let { snapshot ->
-                applyPreferencesSnapshot(snapshot)
-                initialLoadComplete.complete(Unit)
-            }
-        }
-
-        scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            dataStore.data
-                .catch { e ->
-                    if (e is IOException) emit(emptyPreferences()) else throw e
-                }
-                .collect { prefs ->
-                    if (!initialLoadComplete.isCompleted) {
-                        writeMutex.withLock {
-                            if (!initialLoadComplete.isCompleted) {
-                                applyPreferencesSnapshot(prefs)
-                                initialLoadComplete.complete(Unit)
-                            }
-                        }
-                    } else if (!writeMutex.isLocked) {
-                        writeMutex.withLock {
-                            val latest = withTimeoutOrNull(50L) {
-                                dataStore.data
-                                    .catch { e ->
-                                        if (e is IOException) emit(emptyPreferences()) else throw e
-                                    }
-                                    .first()
-                            } ?: prefs
-                            applyPreferencesSnapshot(latest)
-                        }
-                    }
-                }
-        }
-    }
+    private val initialLoadComplete = dataStore.observePreferences(
+        scope, writeMutex, preloadInitial, ::applyPreferencesSnapshot
+    )
 
     private fun applyPreferencesSnapshot(prefs: Preferences) {
         val decodedPreferences = decodeEffectivePreferences(prefs)
@@ -711,7 +658,6 @@ class AppPreferencesRepository(
             ?: Platform.entries.firstOrNull { it.name.equals(platformId, ignoreCase = true) }
 
     companion object {
-        private const val PRELOAD_TIMEOUT_MS = 500L
 
         internal val KEY_APP_PREFERENCES = stringPreferencesKey("app_preferences_json")
         internal val KEY_PENDING_BACKUP_RESTORE = stringPreferencesKey("pending_backup_restore_json")

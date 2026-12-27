@@ -740,6 +740,31 @@ class GithubReleaseUpdaterTest {
     }
 
     @Test
+    fun localStorageFailureStopsDownloadBeforeTryingAnotherAsset() = runBlocking {
+        val cacheDir = tempFolder.newFolder("blocked-update-cache")
+        val requests = AtomicInteger()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            requests.incrementAndGet()
+            // Simulate a local write failure after networking has started.
+            File(cacheDir, "updates/app.apk.part").mkdir()
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                .code(200).message("OK").body("payload".toResponseBody()).build()
+        }.build()
+        val updater = GithubReleaseUpdater(TestCacheContext(cacheDir), client, "1.0.0")
+        val info = io.github.kasuganobot.stream.core.model.ReleaseUpdateInfo(
+            "1.0.0", "v1.1.0", "1.1.0", true, "v1.1.0", "", "",
+            "app.apk", 7L, "https://example.com/app.apk", null, "",
+            listOf(io.github.kasuganobot.stream.core.model.ReleaseApkCandidate(
+                "other.apk", 7L, "https://example.com/other.apk", null
+            ))
+        )
+        assertTrue(updater.downloadUpdate(info).isFailure)
+        assertEquals(1, requests.get())
+        assertTrue((updater.state.value as UpdateDownloadState.Error).message.contains("存储"))
+        assertFalse(File(cacheDir, "updates/app.apk.part").exists())
+    }
+
+    @Test
     fun `checkForUpdate caches successful responses for 60s by owner repo trimmed token and version without caching failures`() = runBlocking {
         var clockMs = 1_000L
         val networkCalls = AtomicInteger(0)
@@ -910,7 +935,7 @@ class GithubReleaseUpdaterTest {
         val streamingClient = OkHttpClient.Builder()
             .addInterceptor { chain ->
                 val body = pipedIn.source().buffer()
-                    .asResponseBody("application/vnd.android.package-archive".toMediaType(), 128 * 1024L)
+                    .asResponseBody("application/vnd.android.package-archive".toMediaType(), -1L)
                 Response.Builder()
                     .request(chain.request())
                     .protocol(Protocol.HTTP_1_1)
@@ -935,7 +960,7 @@ class GithubReleaseUpdaterTest {
             releaseNotes = "",
             publishedAt = "",
             apkAssetName = "PureStream-v1.2.0-arm64-v8a.apk",
-            apkSizeBytes = 128 * 1024L,
+            apkSizeBytes = 0L,
             browserDownloadUrl = "https://github.com/Kasugano-bot/stream/releases/download/v1.2.0/app.apk",
             apiAssetUrl = "",
             htmlReleaseUrl = ""
@@ -963,6 +988,7 @@ class GithubReleaseUpdaterTest {
         assertFalse("Stale prior .part file must be purged before new download", stalePart.exists())
 
         val active = updater.state.value
+        assertEquals(-1L, (active as UpdateDownloadState.Downloading).totalBytes)
         kotlinx.coroutines.withTimeout(2_000) {
             assertTrue(updater.downloadUpdate(info).isFailure)
             assertTrue(updater.checkForUpdate(owner = "test", repo = "stream").isFailure)

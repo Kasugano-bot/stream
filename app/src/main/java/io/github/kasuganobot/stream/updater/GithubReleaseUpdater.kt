@@ -21,6 +21,8 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.RandomAccessFile
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipEntry
@@ -363,6 +365,18 @@ class GithubReleaseUpdater internal constructor(
         downloadRelease(info, githubToken)
     }
 
+    private class UpdateStorageException(cause: Throwable) :
+        IOException("无法保存更新包，请检查设备存储空间后重试", cause)
+
+    // Only local operations belong in this guard. Network read errors can still use a fallback APK.
+    private inline fun <T> localFileOperation(operation: () -> T): T = try {
+        operation()
+    } catch (err: IOException) {
+        throw UpdateStorageException(err)
+    } catch (err: SecurityException) {
+        throw UpdateStorageException(err)
+    }
+
     private suspend fun downloadRelease(info: ReleaseUpdateInfo, githubToken: String): Result<File> {
         val cleanToken = githubToken.trim()
         val orderedCandidates = buildOrderedDownloadCandidates(info, cleanToken)
@@ -382,8 +396,8 @@ class GithubReleaseUpdater internal constructor(
         return withContext(Dispatchers.IO) {
             var currentTempFile: File? = null
             try {
-                if (!updatesDir.exists() && !updatesDir.mkdirs() && !updatesDir.exists()) {
-                    throw IOException("无法创建更新缓存目录: ${updatesDir.absolutePath}")
+                if (!updatesDir.isDirectory && !updatesDir.mkdirs() && !updatesDir.isDirectory) {
+                    throw IOException("无法创建更新缓存目录，请检查设备存储空间后重试")
                 }
                 purgeStaleUpdateFiles(updatesDir)
 
@@ -426,8 +440,8 @@ class GithubReleaseUpdater internal constructor(
                     val targetFile = File(updatesDir, safeAssetName)
                     val tempFile = File(updatesDir, "$safeAssetName.part")
                     currentTempFile = tempFile
-                    if (tempFile.exists()) {
-                        tempFile.delete()
+                    if (tempFile.exists() && !tempFile.delete()) {
+                        throw IOException("无法清理未完成的更新包，请检查设备存储空间后重试")
                     }
 
                     val initialTotal = candidate.apkSizeBytes.coerceAtLeast(0L)
@@ -484,7 +498,8 @@ class GithubReleaseUpdater internal constructor(
                             var lastEmitTimeMs = monotonicClockMs() - PROGRESS_INTERVAL_MS
 
                             body.byteStream().use { input ->
-                                FileOutputStream(tempFile).use { output ->
+                                val output = localFileOperation { FileOutputStream(tempFile) }
+                                try {
                                     val buffer = ByteArray(DOWNLOAD_BUFFER_BYTES)
                                     while (true) {
                                         coroutineContext.ensureActive()
@@ -492,7 +507,7 @@ class GithubReleaseUpdater internal constructor(
                                         if (read < 0) break
                                         if (read == 0) continue
 
-                                        output.write(buffer, 0, read)
+                                        localFileOperation { output.write(buffer, 0, read) }
                                         bytesRead += read
 
                                         val now = monotonicClockMs()
@@ -509,12 +524,14 @@ class GithubReleaseUpdater internal constructor(
                                             _state.value = UpdateDownloadState.Downloading(
                                                 info = candidateInfo,
                                                 bytesRead = bytesRead,
-                                                totalBytes = totalBytes.coerceAtLeast(bytesRead),
+                                                totalBytes = if (totalBytes > 0L) maxOf(totalBytes, bytesRead) else -1L,
                                                 progress = progress
                                             )
                                         }
                                     }
-                                    output.flush()
+                                    localFileOperation { output.flush() }
+                                } finally {
+                                    localFileOperation { output.close() }
                                 }
                             }
 
@@ -543,12 +560,10 @@ class GithubReleaseUpdater internal constructor(
                                 return@useCancellable archiveError to false
                             }
 
-                            if (targetFile.exists() && !targetFile.delete()) {
-                                throw IOException("无法覆盖旧安装包缓存文件: ${targetFile.name}")
-                            }
-                            if (!tempFile.renameTo(targetFile)) {
-                                tempFile.copyTo(targetFile, overwrite = true)
-                                tempFile.delete()
+                            coroutineContext.ensureActive()
+                            localFileOperation {
+                                // The files share a directory. Never expose a partially copied APK.
+                                Files.move(tempFile.toPath(), targetFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
                             }
                             currentTempFile = null
 
@@ -567,6 +582,8 @@ class GithubReleaseUpdater internal constructor(
                         }
                     } catch (ce: CancellationException) {
                         throw ce
+                    } catch (e: UpdateStorageException) {
+                        throw e
                     } catch (e: Exception) {
                         tempFile.delete()
                         if (!hasMoreCandidates) {

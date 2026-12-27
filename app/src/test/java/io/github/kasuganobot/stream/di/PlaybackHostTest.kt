@@ -33,16 +33,16 @@ class PlaybackHostTest {
     }
 
     @Test
-    fun executeBridgePreferenceMutationHandlesReconcileErrorsAndPropagatesCancellation() = runBlocking {
+    fun executeBridgeMutationHandlesReconcileErrorsAndPropagatesCancellation() = runBlocking {
         var reportedError: Throwable? = null
-        val failed = executeBridgePreferenceMutation(onError = { reportedError = it }) {
+        val failed = executeBridgeMutation(onError = { reportedError = it }) {
             throw IOException("library store temporarily unreadable")
         }
         assertFalse(failed)
         assertTrue(reportedError is IOException)
 
         reportedError = null
-        val succeeded = executeBridgePreferenceMutation(onError = { reportedError = it }) {
+        val succeeded = executeBridgeMutation(onError = { reportedError = it }) {
             // Reconciled and saved cleanly
         }
         assertTrue(succeeded)
@@ -50,7 +50,7 @@ class PlaybackHostTest {
 
         var cancelled = false
         try {
-            executeBridgePreferenceMutation(onError = { reportedError = it }) {
+            executeBridgeMutation(onError = { reportedError = it }) {
                 throw CancellationException("scope cancelled")
             }
         } catch (_: CancellationException) {

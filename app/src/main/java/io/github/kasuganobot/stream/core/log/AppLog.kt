@@ -6,6 +6,7 @@ import android.os.Build
 import android.system.Os
 import android.system.OsConstants
 import android.util.Log
+import io.github.kasuganobot.stream.core.openDocumentOutput
 import io.github.kasuganobot.stream.BuildConfig
 import io.github.kasuganobot.stream.core.network.runCatchingCancellable
 import java.io.File
@@ -370,8 +371,7 @@ object AppLog {
      */
     suspend fun exportToUri(context: Context, uri: Uri): Result<Long> = withContext(Dispatchers.IO) {
         runCatchingCancellable {
-            val stream = context.contentResolver.openOutputStream(uri, "wt")
-                ?: context.contentResolver.openOutputStream(uri)
+            val stream = openDocumentOutput { mode -> context.contentResolver.openOutputStream(uri, mode) }
                 ?: error("无法打开所选日志导出路径")
             stream.use { out ->
                 exportToStream(outputStream = out, includeHeader = true)

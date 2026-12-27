@@ -13,6 +13,9 @@ import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.PreferencesSerializer
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.preferencesOf
+import androidx.datastore.preferences.core.stringPreferencesKey
+import io.github.kasuganobot.stream.di.RecordingIndexWriter
 import io.github.kasuganobot.stream.core.model.AppPreferences
 import io.github.kasuganobot.stream.core.model.DanmakuConfig
 import io.github.kasuganobot.stream.core.model.DanmakuFilters
@@ -58,9 +61,12 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.currentTime
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 import okio.FileSystem
@@ -1101,6 +1107,82 @@ class DataPersistenceAndBackupTest {
 
         assertEquals(20, library.followedRooms.value.size)
         assertEquals(20, library.searchHistory.value.size)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun transientReadFailureKeepsLastGoodHistoryAndResubscribesWithBackoff() = runTest {
+        val key = stringPreferencesKey("search_history_json")
+        var attempts = 0
+        val store = object : DataStore<Preferences> {
+            override val data = flow {
+                when (++attempts) {
+                    1 -> {
+                        emit(preferencesOf(key to """["old"]"""))
+                        throw IOException("disk busy")
+                    }
+                    2 -> throw IOException("still unavailable")
+                    else -> emit(preferencesOf(key to """["new"]"""))
+                }
+            }
+
+            override suspend fun updateData(transform: suspend (Preferences) -> Preferences): Preferences =
+                error("must not persist defaults")
+        }
+        val library = UserLibraryRepository(store, backgroundScope)
+        library.awaitLoaded()
+        assertEquals(listOf("old"), library.searchHistory.value)
+        advanceTimeBy(2_999L)
+        runCurrent()
+        assertEquals(2, attempts)
+        assertEquals(listOf("old"), library.searchHistory.value)
+        advanceTimeBy(1L)
+        runCurrent()
+        assertEquals(listOf("new"), library.searchHistory.value)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun startupReadErrorDoesNotHangPreferencesOrPreventSubsequentLoad() = runTest {
+        var attempts = 0
+        val store = object : DataStore<Preferences> {
+            override val data = flow {
+                if (++attempts == 1) throw IOException("offline storage")
+                emit(preferencesOf(AppPreferencesRepository.KEY_APP_PREFERENCES to """{"defaultPlatform":"HUYA"}"""))
+            }
+
+            override suspend fun updateData(transform: suspend (Preferences) -> Preferences): Preferences =
+                error("must not persist defaults")
+        }
+        val settings = AppPreferencesRepository(store, backgroundScope)
+        settings.awaitLoaded()
+        assertEquals(1, attempts)
+        advanceTimeBy(1_000L)
+        runCurrent()
+        assertEquals(Platform.HUYA, settings.preferencesFlow.value.defaultPlatform)
+    }
+
+    @Test
+    fun recordingIndexRetriesAfterStorageFailureAndDeduplicatesConcurrentCompletions() = runBlocking {
+        val raw = PreferenceDataStoreFactory.create(scope = dsScope) {
+            File(tempFolder.root, "index-failure.preferences_pb")
+        }
+        val attempts = AtomicInteger()
+        val library = UserLibraryRepository(FaultInjectingDataStore(raw) {
+            attempts.incrementAndGet()
+            it == 1
+        }, dsScope)
+        library.awaitLoaded()
+        val file = RecordedVideoItem("a", Platform.HUYA, "1", "name", "title", "one.flv",
+            "content://video/1", sizeBytes = 500L, durationSec = 30L, createdAtMs = 10L)
+        val errors = mutableListOf<Throwable>()
+        val writer = RecordingIndexWriter(library::addRecording) { errors.add(it) }
+        writer.save(file)
+        assertTrue(errors.single() is IOException)
+        assertTrue(library.recordings.value.isEmpty())
+        List(5) { async { writer.save(file) } }.awaitAll()
+        assertEquals(2, attempts.get())
+        assertEquals(listOf(file), library.recordings.value)
     }
 
     private class FaultInjectingDataStore(

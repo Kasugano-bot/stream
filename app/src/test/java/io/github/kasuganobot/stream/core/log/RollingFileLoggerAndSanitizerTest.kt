@@ -1,6 +1,7 @@
 package io.github.kasuganobot.stream.core.log
 
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.openDocumentOutput
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
@@ -39,6 +40,59 @@ class RollingFileLoggerAndSanitizerTest {
 
     @get:Rule
     val tempFolder = TemporaryFolder()
+
+    @Test
+    fun failedSnapshotCleansBothFilesAndStartupOnlyRemovesStaleSnapshots() {
+        val directory = tempFolder.newFolder()
+        val result = runCatching {
+            withLogTempFile(directory, "ps_log_raw_") { raw ->
+                raw.writeText("snapshot")
+                withLogTempFile(directory, "ps_log_san_") { throw java.io.IOException("no space") }
+            }
+        }
+        assertTrue(result.isFailure)
+        assertTrue(directory.listFiles()!!.isEmpty())
+        val old = File.createTempFile("ps_log_raw_", ".tmp", directory).apply { setLastModified(1L) }
+        val active = File.createTempFile("ps_log_san_", ".tmp", directory)
+        val unrelated = File.createTempFile("other", ".tmp", directory).apply { setLastModified(1L) }
+        RollingFileLogger(directory).close()
+        assertFalse(old.exists())
+        assertTrue(active.exists())
+        assertTrue(unrelated.exists())
+    }
+
+    @Test
+    fun documentOutputFallsBackOnlyForUnsupportedTruncateMode() {
+        val attempts = mutableListOf<String>()
+        val output = ByteArrayOutputStream()
+        assertSame(output, openDocumentOutput { mode ->
+            attempts.add(mode)
+            if (mode == "wt") throw java.io.FileNotFoundException("unsupported mode")
+            output
+        })
+        assertEquals(listOf("wt", "w"), attempts)
+        attempts.clear()
+        assertTrue(runCatching {
+            openDocumentOutput { mode ->
+                attempts.add(mode)
+                throw SecurityException("no permission")
+            }
+        }.isFailure)
+        assertEquals(listOf("wt"), attempts)
+    }
+
+    @Test
+    fun imageResizePreservesQueriesAndOnlyChangesKnownHosts() {
+        val query = "?v=1&ref=@x%2Fy#fragment"
+        assertEquals("https://i0.hdslb.com/a.jpg@480w.webp$query",
+            NetworkClientFactory.normalizeImageUrl("//i0.hdslb.com/a.jpg$query"))
+        assertEquals("https://i0.hdslb.com/a.jpg@100w.webp$query",
+            NetworkClientFactory.normalizeImageUrl("//i0.hdslb.com/a.jpg@480w.webp$query", 100))
+        listOf("https://nothdslb.com/a.jpg", "https://example.com/a?x=hdslb.com",
+            "https://example.com/?u=https://i0.hdslb.com/a", "https://notdouyucdn.cn/dy1").forEach {
+            assertEquals(it, NetworkClientFactory.normalizeImageUrl(it))
+        }
+    }
 
     @Test
     fun diskFailureKeepsMemoryLogsAndResumesOnlyAfterBackoff() {

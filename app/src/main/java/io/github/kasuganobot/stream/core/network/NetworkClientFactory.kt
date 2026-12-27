@@ -183,45 +183,28 @@ object NetworkClientFactory {
             trimmed.startsWith("https://", ignoreCase = true) -> "https://" + trimmed.substring(8)
             else -> trimmed
         }
-        if (targetWidth <= 720 && https.startsWith("https://")) {
-            val authorityStart = 8
-            val pathStart = https.indexOf('/', authorityStart)
-            if (pathStart > authorityStart) {
-                val host = https.substring(authorityStart, pathStart)
-                    .substringBefore(':')
-                    .lowercase(Locale.US)
-                if (host.endsWith("douyucdn.cn")) {
-                    val queryIdx = https.indexOf('?', pathStart)
-                    val fragIdx = https.indexOf('#', pathStart)
-                    val pathEnd = when {
-                        queryIdx >= 0 && fragIdx >= 0 -> minOf(queryIdx, fragIdx)
-                        queryIdx >= 0 -> queryIdx
-                        fragIdx >= 0 -> fragIdx
-                        else -> https.length
-                    }
-                    if (pathEnd - pathStart >= 4 &&
-                        https.regionMatches(pathEnd - 4, "/dy1", 0, 4, ignoreCase = false)
-                    ) {
-                        return buildString(https.length) {
-                            append(https, 0, pathEnd - 4)
-                            append("/dy2")
-                            append(https, pathEnd, https.length)
-                        }
-                    }
-                }
-            }
+        if (!https.startsWith("https://")) return https
+        val pathStart = https.indexOfAny(charArrayOf('/', '?', '#'), startIndex = 8)
+        if (pathStart <= 8 || https[pathStart] != '/') return https
+        val host = https.substring(8, pathStart).substringAfterLast('@').substringBefore(':').lowercase(Locale.US)
+        val bilibili = host == "hdslb.com" || host.endsWith(".hdslb.com")
+        val douyu = targetWidth <= 720 && (host == "douyucdn.cn" || host.endsWith(".douyucdn.cn"))
+        if (!bilibili && !douyu) return https
+
+        // Resize only the path. Preserve query parameters, their escaping and fragments verbatim.
+        val pathEnd = https.indexOfAny(charArrayOf('?', '#'), startIndex = pathStart)
+            .takeIf { it >= 0 } ?: https.length
+        val path = https.substring(pathStart, pathEnd)
+        if (douyu) {
+            return if (path.endsWith("/dy1")) https.replaceRange(pathEnd - 4, pathEnd, "/dy2") else https
         }
-        if (!https.contains("hdslb.com")) return https
-        if (!https.contains("@")) {
-            return "${https}@${targetWidth}w.webp"
-        }
-        val match = HDSLB_WIDTH_WEBP_SUFFIX_REGEX.find(https)
-        if (match != null) {
-            val existingWidth = match.groupValues[1].toIntOrNull()
-            if (existingWidth != null && targetWidth < existingWidth) {
-                return https.replaceRange(match.range, "@${targetWidth}w.webp")
-            }
-        }
-        return https
+        if (path.endsWith('/')) return https
+        val suffix = "@${targetWidth}w.webp"
+        if ('@' !in path) return https.replaceRange(pathEnd, pathEnd, suffix)
+        val match = HDSLB_WIDTH_WEBP_SUFFIX_REGEX.find(path) ?: return https
+        val existingWidth = match.groupValues[1].toIntOrNull() ?: return https
+        return if (targetWidth < existingWidth) {
+            https.replaceRange(pathStart + match.range.first, pathEnd, suffix)
+        } else https
     }
 }

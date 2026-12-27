@@ -1875,13 +1875,12 @@ fun UpdateSheet(
                                 fontWeight = FontWeight.Bold
                             )
                         }
-                        LinearProgressIndicator(
-                            progress = { st.progress.coerceIn(0f, 1f) },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(8.dp)
-                                .clip(RoundedCornerShape(99.dp))
-                        )
+                        val bar = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(99.dp))
+                        if (st.totalBytes > 0L) {
+                            LinearProgressIndicator(progress = { st.progress.coerceIn(0f, 1f) }, modifier = bar)
+                        } else {
+                            LinearProgressIndicator(modifier = bar)
+                        }
                     }
                 }
 
