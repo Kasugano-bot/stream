@@ -10,6 +10,7 @@ import io.github.kasuganobot.stream.core.model.LiveStatus
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.PlayableStream
 import io.github.kasuganobot.stream.core.model.RecordingState
+import io.github.kasuganobot.stream.core.model.StreamCandidateUrl
 import io.github.kasuganobot.stream.core.model.StreamFormat
 import io.github.kasuganobot.stream.core.model.StreamLine
 import io.github.kasuganobot.stream.core.model.StreamQuality
@@ -209,6 +210,18 @@ class SharedStreamRecorderTest {
         assertEquals(5 to null, save(video, config, audio))
         assertTrue(save(video, audio).second.orEmpty().contains("AAC"))
         assertTrue(save(video, audio, config).second.orEmpty().contains("AAC"))
+
+        val tracks = FlvRecordingTracks()
+        tracks.header(makeFlvHeader(1))
+        tracks.tag(config, 0, config.size, 8, 0, true)
+        tracks.tag(video, 0, video.size, 9, 900_000, false)
+        val pipe = ByteArrayOutputStream()
+        assertEquals(null, tracks.finish(pipe))
+        tracks.tag(video, 0, video.size, 9, 902_000, false)
+        assertTrue(tracks.finish(pipe).orEmpty().contains("没有收到音频帧"))
+        tracks.tag(audio, 0, audio.size, 8, 902_023, false)
+        assertTrue(tracks.finish(pipe).orEmpty().contains("标记未能更新"))
+        assertEquals(0, pipe.size())
     }
 
     @Test
@@ -614,6 +627,8 @@ class SharedStreamRecorderTest {
     @Test
     fun flvPauseHybridStandaloneBridgeClosesSocketOnResumeAndProducesSingleValidFlv() {
         val standaloneHttpCalls = AtomicInteger(0)
+        val request = AtomicReference<Request?>()
+        val activeRoute = AtomicReference<PlayableStream?>()
         val standaloneSocketClosed = AtomicBoolean(false)
         val pipedOut = PipedOutputStream()
         val pipedIn = object : PipedInputStream(pipedOut, 64 * 1024) {
@@ -627,6 +642,7 @@ class SharedStreamRecorderTest {
         val pps = byteArrayOf(0x68, 0xEB.toByte(), 0xEF.toByte(), 0x20)
 
         val callFactory = fakeCallFactory { req ->
+            request.set(req)
             standaloneHttpCalls.incrementAndGet()
             val body = pipedIn.source().buffer().asResponseBody("video/x-flv".toMediaType(), -1L)
             Response.Builder()
@@ -660,7 +676,7 @@ class SharedStreamRecorderTest {
                 listener: FlvStreamTapListener
             ): FlvTapAttachment {
                 listenerRef.set(listener)
-                return FlvTapAttachment(SimpleSubscription { listenerRef.compareAndSet(listener, null) }, bootstrap)
+                return FlvTapAttachment(SimpleSubscription { listenerRef.compareAndSet(listener, null) }, bootstrap, activeRoute::get)
             }
 
             override fun attachHlsTap(
@@ -686,13 +702,21 @@ class SharedStreamRecorderTest {
         awaitBytesAtLeast(recorder, minBytes = 40L)
         assertEquals(0, standaloneHttpCalls.get())
 
-        // Phase 2: Phone call pauses playback -> after 1.2s idle, standalone HTTP-FLV bridge kicks in
+        // Phase 2: the line changed after recording started. Both URLs can still return 200.
+        val alternate = StreamCandidateUrl(
+            StreamLine("hs", "HS"), "https://hs.example.org/live.flv", StreamFormat.FLV, mapOf("X-Route" to "B")
+        )
+        activeRoute.set(stream.copy(
+            url = alternate.url, currentLine = alternate.line, candidateUrls = listOf(alternate)
+        ))
         activelyStreaming.set(false)
         val connectDeadline = System.currentTimeMillis() + 3_500L
         while (standaloneHttpCalls.get() == 0 && System.currentTimeMillis() < connectDeadline) {
             Thread.sleep(25L)
         }
         assertEquals("Expected standalone fallback connection while paused", 1, standaloneHttpCalls.get())
+        assertEquals(alternate.url, request.get()?.url?.toString())
+        assertEquals("B", request.get()?.header("X-Route"))
 
         val bytesBeforeBridge = recorder.activeBytesWritten
         assertTrue(bytesBeforeBridge > 0L)
@@ -732,6 +756,8 @@ class SharedStreamRecorderTest {
         val allTags = drainAllTags(demux)
         val mediaTags = allTags.filter { !it.isSequenceHeader }
         assertEquals("Expected 6 media tags across Tap -> Standalone -> Tap", 6, mediaTags.size)
+        assertEquals(listOf(2, 0x32, 0x42), mediaTags.filter { it.type == FlvConstants.TAG_AUDIO }
+            .map { it.raw[13].toInt() })
 
         var prevVideoTs = -1L
         var prevAudioTs = -1L

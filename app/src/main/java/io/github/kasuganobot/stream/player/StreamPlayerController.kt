@@ -321,6 +321,7 @@ class StreamPlayerController internal constructor(
     private val drainingFlvRegistrations = ArrayList<FlvTapListenerRegistration>(2)
     private var activeFlvSplicer: FlvTagSplicer? = null
     private var activeFlvSourceGeneration: Long = 0L
+    private var activeFlvRecordingStream: PlayableStream? = null
     internal val hlsTapHub = HlsStreamTapHub()
     private var activeHlsTapSubscription: HlsTapSubscriptionHandle? = null
     private var attachedSurfaceView: SurfaceView? = null
@@ -3097,6 +3098,7 @@ class StreamPlayerController internal constructor(
     private class FlvTapListenerRegistration(
         val listener: FlvStreamTapListener
     ) {
+        @Volatile var latestStream: PlayableStream? = null
         val closed = AtomicBoolean(false)
         val inFlightCount = AtomicInteger(0)
         private val drainLock = ReentrantLock()
@@ -3236,6 +3238,14 @@ class StreamPlayerController internal constructor(
         }
     }
 
+    internal fun recordingSource(room: LiveRoom, selected: PlayableStream): PlayableStream =
+        synchronized(tapLock) {
+            activeFlvRecordingStream?.takeIf {
+                !released && !activeCandidateIsHls && !it.currentQuality.isAudioOnly &&
+                    isSameLiveRoom(it, room, selected)
+            } ?: selected
+        }
+
     override fun isActivelyStreamingForTap(room: LiveRoom, stream: PlayableStream): Boolean {
         if (released) return false
         val current = _currentStream.value ?: return false
@@ -3295,6 +3305,7 @@ class StreamPlayerController internal constructor(
             // snapshotBootstrap so concurrent Segment-0 header / codec sequence-header commits
             // on ExoPlayer's Loader thread can never slip between snapshot and listener publish!
             val reg = FlvTapListenerRegistration(listener)
+            reg.latestStream = activeFlvRecordingStream
             val sub = FlvTapSubscriptionHandle(reg)
             activeFlvTapRegistration = reg
             activeFlvTapSubscription = sub
@@ -3312,7 +3323,8 @@ class StreamPlayerController internal constructor(
                 )
             attachment = FlvTapAttachment(
                 subscription = sub,
-                initialBootstrap = bootstrap
+                initialBootstrap = bootstrap,
+                latestStream = { reg.latestStream }
             )
         }
         for (reg in replacedFlvRegs) reg.awaitInFlightCallbacks()
@@ -3419,6 +3431,7 @@ class StreamPlayerController internal constructor(
                 mediaSourceGeneration.incrementAndGet()
                 playbackRoutes = null
                 _activePlaybackLine.value = null
+                activeFlvRecordingStream = null
                 activeFlvSplicer = null
                 activeFlvSourceGeneration = 0L
                 hlsRegsToAwait.addAll(hlsTapHub.clearNoWait(detachActiveListener = true))
@@ -3632,6 +3645,22 @@ class StreamPlayerController internal constructor(
             onUpstreamActivated = activation@{ requested, resolved, line, opened ->
                 if (opened !== effectiveStream && !isSameLiveRoom(opened, baseStream)) return@activation
                 val active = routes?.activate(resolved, line = line) ?: return@activation
+                // Capture the request that succeeded, before a stop can clear the UI line.
+                // The redirected URL may be short-lived. Keep per-CDN headers with their
+                // original candidates rather than applying one backup's headers to all.
+                val recordingStream = opened.copy(
+                    currentLine = line, url = requested, format = StreamFormat.FLV,
+                    candidateUrls = opened.candidateUrls.filter {
+                        !isHlsCandidate(it) && it.line.videoCodec == line.videoCodec
+                    }
+                )
+                synchronized(tapLock) {
+                    if (released || playbackGeneration.get() != playbackGen || playbackRoutes !== routes ||
+                        mediaSourceGeneration.get() != sourceGen || routes.active !== active
+                    ) return@activation
+                    activeFlvRecordingStream = recordingStream
+                    activeFlvTapRegistration?.latestStream = recordingStream
+                }
                 controllerScope.launch {
                     if (released || playbackGeneration.get() != playbackGen || playbackRoutes !== routes ||
                         mediaSourceGeneration.get() != sourceGen || routes.active !== active
@@ -3745,6 +3774,7 @@ class StreamPlayerController internal constructor(
 
         if (isHls) {
             synchronized(tapLock) {
+                activeFlvRecordingStream = null
                 activeFlvSplicer = null
                 activeFlvSourceGeneration = 0L
             }
@@ -3757,6 +3787,7 @@ class StreamPlayerController internal constructor(
             scheduleHlsProactiveRenewalIfNeeded(baseStream)
         } else {
             synchronized(tapLock) {
+                activeFlvRecordingStream = null
                 activeFlvSplicer = null
                 activeFlvSourceGeneration = sourceGen
             }

@@ -9,6 +9,7 @@ import java.nio.ByteBuffer
 internal class FlvRecordingTracks {
     private var headerFlags = -1
     private var videoFrames = 0L
+    private var firstVideoMs = -1L
     private var lastVideoMs = -1L
     private var audioFrames = 0L
     private var firstAudioMs = -1L
@@ -25,7 +26,7 @@ internal class FlvRecordingTracks {
     fun tag(bytes: ByteArray, offset: Int, length: Int, type: Int, timestampMs: Long, config: Boolean) {
         if (length <= 15) return
         if (type == FlvConstants.TAG_VIDEO && !config) {
-            videoFrames++
+            if (videoFrames++ == 0L) firstVideoMs = timestampMs
             lastVideoMs = timestampMs
         }
         if (type != FlvConstants.TAG_AUDIO) return
@@ -61,7 +62,7 @@ internal class FlvRecordingTracks {
         }
         return when {
             missingConfig -> "录像缺少 AAC 音频配置，部分声音可能无法播放"
-            audioFrames == 0L && aacConfig && lastVideoMs >= 2_000 -> "直播提供了音频配置，但录像没有收到音频帧"
+            audioFrames == 0L && aacConfig && lastVideoMs - firstVideoMs >= 2_000 -> "直播提供了音频配置，但录像没有收到音频帧"
             else -> null
         }
     }

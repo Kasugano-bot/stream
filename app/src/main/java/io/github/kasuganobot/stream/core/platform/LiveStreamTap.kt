@@ -200,7 +200,9 @@ interface LiveStreamTapSubscription : AutoCloseable {
 
 class FlvTapAttachment(
     val subscription: LiveStreamTapSubscription,
-    val initialBootstrap: FlvTapBootstrap
+    val initialBootstrap: FlvTapBootstrap,
+    /** Last activated request on this tap. Remains readable after the player stops. */
+    val latestStream: () -> PlayableStream? = { null }
 )
 
 class HlsTapAttachment(

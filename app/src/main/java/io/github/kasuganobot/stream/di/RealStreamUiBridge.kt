@@ -2195,15 +2195,23 @@ class RealStreamUiBridge(
             return
         }
         val room = _liveRoomState.value.room ?: return
-        val stream = _liveRoomState.value.stream ?: return
-        if (stream.currentQuality.isAudioOnly) return
+        val selected = _liveRoomState.value.stream ?: return
+        if (selected.currentQuality.isAudioOnly) return
+        val stream = playerController.recordingSource(room, selected)
         val extractor = registry.get(room.platform)
         val targetId = streamTargetRoomId(room)
         streamRecorder.startRecording(
             room = room,
             stream = stream,
-            streamRenewer = {
-                val active = _liveRoomState.value.stream ?: stream
+            streamRenewer = { source ->
+                // A stopped player may have been using a fallback FLV CDN. Its last
+                // successful request travels with the tap even after the UI is gone.
+                val active = if (LiveStreamRecorder.isHlsStream(source)) {
+                    _liveRoomState.value.stream?.takeIf {
+                        LiveStreamRecorder.isHlsStream(it) && !it.currentQuality.isAudioOnly &&
+                            StreamPlayerController.isSameLiveRoom(it, room, source)
+                    } ?: source
+                } else source
                 extractor.resolvePlayableStream(
                     roomId = targetId,
                     preferredQualityId = active.currentQuality.id,

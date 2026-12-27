@@ -33,6 +33,7 @@ import io.github.kasuganobot.stream.player.FlvTagSplicer
 import io.github.kasuganobot.stream.player.HlsContainerAdjudication
 import io.github.kasuganobot.stream.player.HlsContainerKind
 import io.github.kasuganobot.stream.player.HlsStreamTapHub
+import io.github.kasuganobot.stream.player.StreamPlayerController
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
@@ -203,7 +204,7 @@ class LiveStreamRecorder private constructor(
     fun startRecording(
         room: LiveRoom,
         stream: PlayableStream,
-        streamRenewer: (suspend () -> PlayableStream?)? = null
+        streamRenewer: (suspend (PlayableStream) -> PlayableStream?)? = null
     ) {
         synchronized(sessionLock) {
             if (activeSession != null || startingRecording) return
@@ -464,6 +465,7 @@ class LiveStreamRecorder private constructor(
         }
         session.flvTracks = muxer.tracks
         var currentStream = session.initialStream
+        var lastPlayerRoute: PlayableStream? = null
         var tapQueue = session.currentFlvTapQueue ?: FlvTapEventQueue().also { session.currentFlvTapQueue = it }
         var tapAttachment = session.initialFlvAttachment
         if (tapAttachment != null) {
@@ -482,6 +484,15 @@ class LiveStreamRecorder private constructor(
         var pendingTapVideoSeqTag: FlvTapEvent.Tag? = null
         var pendingTapAudioSeqTag: FlvTapEvent.Tag? = null
 
+        fun adoptActivatedRoute() {
+            val route = tapAttachment?.latestStream?.invoke() ?: return
+            if (route === lastPlayerRoute || isHlsStream(route) || route.currentQuality.isAudioOnly ||
+                !StreamPlayerController.isSameLiveRoom(route, session.room, session.initialStream)
+            ) return
+            lastPlayerRoute = route
+            currentStream = route
+        }
+
         fun clearPendingTapControlState() {
             pendingTapBootstrap = null
             pendingTapHeader = null
@@ -497,6 +508,7 @@ class LiveStreamRecorder private constructor(
                 standaloneBridge = null
                 session.standalonePullJob = null
                 active.cancelAndClose()
+                active.latestStream?.let { currentStream = it }
                 if (session.sinkWriteError == null) {
                     countingWriter.flush()
                 }
@@ -653,6 +665,7 @@ class LiveStreamRecorder private constructor(
 
                 // Re-attach immediately if previously detached and playback resumed
                 if (!attached && playerActivelyStreaming && !session.stopRequested.get()) {
+                    adoptActivatedRoute()
                     quietly { tapAttachment?.subscription?.close() }
                     tapAttachment = null
                     session.activeTapSubscription = null
@@ -709,6 +722,7 @@ class LiveStreamRecorder private constructor(
                 }
 
                 if (shouldRunStandalone && standaloneBridge == null && !session.stopRequested.get()) {
+                    adoptActivatedRoute()
                     AppLog.i(
                         LOG_TAG,
                         "Switching FLV recording to standalone HTTP bridge: session=${session.sessionId} attached=$isCurrentlyAttached idleMs=$idleMs"
@@ -717,8 +731,7 @@ class LiveStreamRecorder private constructor(
                         session = session,
                         initialStream = currentStream,
                         generationAllocator = standaloneSeedGen,
-                        outEvents = standaloneEvents,
-                        onStreamUpdated = { updated -> currentStream = updated }
+                        outEvents = standaloneEvents
                     )
                     standaloneBridge = bridgeHandle
                     standaloneBridgeCompletedAtMs = 0L
@@ -853,6 +866,7 @@ class LiveStreamRecorder private constructor(
 
     private class StandaloneFlvBridgeHandle(private val session: ActiveRecordingSession) {
         val aborted = AtomicBoolean(false)
+        @Volatile var latestStream: PlayableStream? = null
         private val activeConnRef = AtomicReference<OpenedFlvConnection?>(null)
 
         @Volatile
@@ -862,6 +876,7 @@ class LiveStreamRecorder private constructor(
         var failureReason: String? = null
 
         fun setConnection(conn: OpenedFlvConnection?) {
+            if (conn != null) latestStream = conn.activatedStream
             val prev = activeConnRef.getAndSet(conn)
             if (prev != null && prev !== conn) {
                 prev.closeQuietly(session)
@@ -884,8 +899,7 @@ class LiveStreamRecorder private constructor(
         session: ActiveRecordingSession,
         initialStream: PlayableStream,
         generationAllocator: AtomicLong,
-        outEvents: Channel<FlvTapEvent>,
-        onStreamUpdated: (PlayableStream) -> Unit
+        outEvents: Channel<FlvTapEvent>
     ): StandaloneFlvBridgeHandle {
         val handle = StandaloneFlvBridgeHandle(session)
         handle.job = recorderScope.launch {
@@ -900,7 +914,6 @@ class LiveStreamRecorder private constructor(
                     initialStream = initialStream,
                     isAborted = { handle.aborted.get() },
                     onConnectionChanged = { handle.setConnection(it) },
-                    onStreamUpdated = onStreamUpdated,
                     committedMediaBytes = { currentAttemptCommittedMediaBytes.get() },
                     onAttemptEnded = {
                         if (sentMediaTagInAttempt && !handle.aborted.get() && !session.stopRequested.get()) {
@@ -1031,7 +1044,6 @@ class LiveStreamRecorder private constructor(
         initialStream: PlayableStream,
         isAborted: () -> Boolean = { false },
         onConnectionChanged: (OpenedFlvConnection?) -> Unit = {},
-        onStreamUpdated: (PlayableStream) -> Unit = {},
         committedMediaBytes: () -> Long = { session.committedMediaBytes.get() },
         onAttemptEnded: suspend () -> Unit = {},
         onContinuationSegment: () -> Unit,
@@ -1039,6 +1051,7 @@ class LiveStreamRecorder private constructor(
     ) {
         val scratch = ByteArray(32 * 1024)
         var currentStream = initialStream
+        var renewalSource = initialStream
         var opened: OpenedFlvConnection? = null
         var prefetchJob: Deferred<OpenedFlvConnection?>? = null
         val prefetchBackoff = FlvPrefetchBackoff()
@@ -1076,7 +1089,7 @@ class LiveStreamRecorder private constructor(
                 if (renewFailures > 0) awaitSleepOrStop(session, 500L)
                 if (shouldStop()) return null
                 val next = try {
-                    val fresh = renewer()
+                    val fresh = renewer(renewalSource)
                     if (fresh != null && !shouldStop()) openFlvCandidate(session, fresh, startIndex = 0) else null
                 } catch (ce: CancellationException) {
                     throw ce
@@ -1108,7 +1121,6 @@ class LiveStreamRecorder private constructor(
                 lastFailure = e
                 val renewed = renewConnection() ?: return
                 currentStream = renewed.stream
-                onStreamUpdated(currentStream)
                 renewed
             }
             onConnectionChanged(opened)
@@ -1116,6 +1128,7 @@ class LiveStreamRecorder private constructor(
 
             while (!shouldStop()) {
                 val activeConn = opened ?: break
+                renewalSource = activeConn.activatedStream
                 if (session.streamRenewer != null && prefetchJob == null) {
                     val triggerAtWallMs = computeRecorderProactiveTriggerAtMs(
                         stream = currentStream,
@@ -1128,7 +1141,8 @@ class LiveStreamRecorder private constructor(
                     ) {
                         prefetchJob = recorderScope.async {
                             runCatchingCancellable {
-                                val renewed = session.streamRenewer.invoke() ?: return@runCatchingCancellable null
+                                val renewed = session.streamRenewer.invoke(activeConn.activatedStream)
+                                    ?: return@runCatchingCancellable null
                                 if (!isActive || isAborted() || session.stopRequested.get()) {
                                     return@runCatchingCancellable null
                                 }
@@ -1155,7 +1169,6 @@ class LiveStreamRecorder private constructor(
                         opened = nextConn
                         onConnectionChanged(nextConn)
                         currentStream = nextConn.stream
-                        onStreamUpdated(currentStream)
                         onContinuationSegment()
                         beginAttemptMediaTracking()
                         continue
@@ -1215,7 +1228,6 @@ class LiveStreamRecorder private constructor(
                     opened = fromPrefetch
                     onConnectionChanged(fromPrefetch)
                     currentStream = fromPrefetch.stream
-                    onStreamUpdated(currentStream)
                     lastFailure = null
                     onContinuationSegment()
                     beginAttemptMediaTracking()
@@ -1251,7 +1263,6 @@ class LiveStreamRecorder private constructor(
                 opened = next
                 onConnectionChanged(next)
                 currentStream = next.stream
-                onStreamUpdated(currentStream)
                 onContinuationSegment()
                 beginAttemptMediaTracking()
             }
@@ -3858,7 +3869,7 @@ class LiveStreamRecorder private constructor(
                 ) {
                     lastProactiveHlsRenewWallMs = nowWallMs
                     lastProactiveHlsRenewMonoMs = nowMonoMs
-                    val renewed = runCatchingCancellable { session.streamRenewer.invoke() }.getOrNull()
+                    val renewed = runCatchingCancellable { session.streamRenewer.invoke(currentStream) }.getOrNull()
                     if (renewed != null) {
                         val previousMediaUrl = lastTapNormalizedPlaylistUrl?.takeIf { it.isNotEmpty() } ?: mediaPlaylistUrl
                         currentStream = renewed
@@ -3920,7 +3931,7 @@ class LiveStreamRecorder private constructor(
                         if (consecutiveErrors < MAX_RECORDER_RENEW_FAILURES && awaitRecordingNetwork(session)) continue
                         val renewer = session.streamRenewer
                         if (renewer != null && consecutiveErrors <= MAX_RECORDER_RENEW_FAILURES) {
-                            val renewed = runCatchingCancellable { renewer.invoke() }.getOrNull()
+                            val renewed = runCatchingCancellable { renewer.invoke(currentStream) }.getOrNull()
                             if (renewed != null) {
                                 val previousMediaUrl = lastTapNormalizedPlaylistUrl?.takeIf { it.isNotEmpty() } ?: mediaPlaylistUrl
                                 currentStream = renewed
@@ -5020,6 +5031,14 @@ class LiveStreamRecorder private constructor(
         val startedAtMs: Long = System.currentTimeMillis(),
         val startedMonoMs: Long = recorderMonotonicMs()
     ) {
+        // Keep the original candidate order for failover indexes, but renew the line
+        // that supplied the recording even when an independent request needed a backup.
+        val activatedStream: PlayableStream = candidates[candidateIndex].url.let { requested ->
+            if (requested == stream.url.trim()) stream else stream.candidateUrls.firstOrNull {
+                it.format == StreamFormat.FLV && it.url.trim() == requested
+            }?.let { stream.copy(url = requested, currentLine = it.line) } ?: stream
+        }
+
         fun closeQuietly(session: ActiveRecordingSession) {
             session.unregisterCall(call)
             quietly { inputStream.close() }
@@ -5038,7 +5057,11 @@ class LiveStreamRecorder private constructor(
         val seen = LinkedHashSet<String>()
         val candidates = ArrayList<FlvCandidate>()
         if (stream.url.isNotBlank() && seen.add(stream.url.trim())) {
-            candidates.add(FlvCandidate(stream.url.trim(), mergeStreamHeaders(stream, emptyMap())))
+            val requested = stream.url.trim()
+            val selected = stream.candidateUrls.firstOrNull {
+                it.format == StreamFormat.FLV && it.url.trim() == requested && it.line.id == stream.currentLine.id
+            }
+            candidates.add(FlvCandidate(requested, mergeStreamHeaders(stream, selected?.headers.orEmpty())))
         }
         for (c in stream.candidateUrls) {
             if (c.format == StreamFormat.FLV && c.url.isNotBlank() && seen.add(c.url.trim())) {
@@ -5403,7 +5426,7 @@ class LiveStreamRecorder private constructor(
     private class ActiveRecordingSession(
         val room: LiveRoom,
         val initialStream: PlayableStream,
-        val streamRenewer: (suspend () -> PlayableStream?)?,
+        val streamRenewer: (suspend (PlayableStream) -> PlayableStream?)?,
         val baseStem: String,
         initialFileName: String,
         val startedAtMs: Long,

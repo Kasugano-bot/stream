@@ -1176,6 +1176,9 @@ class PlayerStreamTapTest {
             runCurrent()
             assertEquals(listOf(first.url, b.url), requests)
             assertEquals(b.line, controller.activePlaybackLine.value)
+            val recording = controller.recordingSource(buildRoom(), stream)
+            assertEquals(b.url, recording.url)
+            assertEquals(b.line, recording.currentLine)
             player.emitState(Player.STATE_READY)
             controller.pause()
             advanceTimeBy(5_000)
@@ -1196,6 +1199,7 @@ class PlayerStreamTapTest {
             controller.playStream(next)
             runCurrent()
             assertEquals(next.currentLine, controller.activePlaybackLine.value)
+            assertEquals(next, controller.recordingSource(buildRoom(roomId = "2", realRoomId = "2"), next))
         } finally {
             controller.release()
         }
@@ -1252,6 +1256,9 @@ class PlayerStreamTapTest {
                 assertEquals(1, calls)
                 assertEquals(expected, attempts.last())
                 assertEquals(renewed, controller.currentStream.value)
+                val route = controller.recordingSource(buildRoom(), initial)
+                assertEquals(expected, route.url)
+                assertEquals("new", route.headers["X-Version"])
                 controller.setDecodeMode(DecodeMode.SOFTWARE_ONLY)
                 assertEquals(2, prepared.size)
                 assertEquals(expected, prepared.last().url)
@@ -1453,6 +1460,7 @@ class PlayerStreamTapTest {
             assertNotNull(attachment.initialBootstrap.audioSeqHeaderTagRaw)
             assertTrue(attachment.initialBootstrap.hasVideoTrack)
             assertTrue(attachment.initialBootstrap.hasAudioTrack)
+            assertEquals(txUrl, attachment.latestStream()?.url)
 
             // Pause -> isActivelyStreamingForTap turns false; Play -> returns true
             controller.pause()
@@ -1483,6 +1491,7 @@ class PlayerStreamTapTest {
             val tagsBeforeNewSource = tags.size
             val dsAl = createdFlvFactories.last().createDataSource()
             readFully(dsAl, buildTestDataSpec(alUrl))
+            assertEquals(alUrl, attachment.latestStream()?.url)
 
             assertEquals(1, resets.size)
             assertEquals(genAfterLineSwitch, resets.single().sourceGeneration)
@@ -1505,6 +1514,8 @@ class PlayerStreamTapTest {
             // Switching container format (FLV -> HLS) in the SAME room must detach the FLV tap!
             controller.playStream(hlsStreamSameRoom)
             assertFalse(attachment.subscription.isAttached)
+            assertEquals(alUrl, attachment.latestStream()?.url)
+            assertEquals(hlsStreamSameRoom, controller.recordingSource(room, hlsStreamSameRoom))
             assertEquals(listOf(StreamPlayerController.REASON_TAP_DETACHED_FORMAT_CHANGED), detachReasons)
         } finally {
             controller.release()
