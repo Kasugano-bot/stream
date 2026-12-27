@@ -66,6 +66,111 @@ class SeamlessFlvRenewalDataSourceTest {
     val tempFolder = TemporaryFolder()
 
     @Test
+    fun largeFlvFramesWithOffsetAndPartialReadsReachMedia3AndTheTapExactlyOnce() {
+        val first = makeAvcTag(0, true, true)
+        val key = makeFlvTag(9, 10, byteArrayOf(0x17, 1, 0, 0, 0) + ByteArray(400_000) { it.toByte() })
+        val tail = makeAvcTag(40, false)
+        val bytes = flvHeader() + first + key + tail
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                .code(200).message("OK").body(bytes.toResponseBody("video/x-flv".toMediaType())).build()
+        }.build()
+        val tapped = ByteArrayOutputStream()
+        val played = ByteArrayOutputStream()
+        lateinit var splicer: FlvTagSplicer
+        val ds = SeamlessFlvRenewalDataSource(
+            callFactory = client,
+            initialStream = buildStream(Platform.HUYA, "https://example.org/live.flv"),
+            onSplicerReady = { _, active -> splicer = active },
+            onFlvHeaderEmitted = { _, header -> tapped.write(header) },
+            onFlvTagEmitted = FlvTagTapCallback { _, buffer, offset, length, _, _, _, _, _, _ ->
+                tapped.write(buffer, offset, length)
+            }
+        )
+        try {
+            ds.open(testDataSpec())
+            val dest = ByteArray(32_768 + 11)
+            val sizes = intArrayOf(1, 6, 32_768, 513, 8_192)
+            var read = 0
+            while (played.size() < bytes.size) {
+                dest.fill(0x77)
+                val n = ds.read(dest, 5, sizes[read++ % sizes.size])
+                assertTrue(n > 0)
+                assertEquals(0x77, dest[4].toInt())
+                assertEquals(0x77, dest[5 + n].toInt())
+                played.write(dest, 5, n)
+                if (read == 1 || read == 5) splicer.requestBufferTrim()
+            }
+            assertTrue(bytes.contentEquals(played.toByteArray()))
+            assertTrue(bytes.contentEquals(tapped.toByteArray()))
+            assertEquals(0, ds.splicedBuffer.count)
+        } finally {
+            ds.close()
+        }
+        assertTrue(ds.splicedBuffer.buf.isEmpty())
+    }
+
+    @Test
+    fun directSplicingRetainsOnlyTheTailAndReusesKeyframeCapacityUntilTrimmed() {
+        val output = SeamlessFlvRenewalDataSource.ZeroCopySplicedBuffer(128)
+        val block = ByteArray(409_600) { it.toByte() }
+        val destination = ByteArray(block.size + 5)
+        val original = output.buf
+        assertEquals(block.size + 1, output.writeThrough(destination, 2, block.size + 1) {
+            output.write(10)
+            output.write(block)
+        })
+        assertSame(original, output.buf)
+        assertEquals(0, output.count)
+        assertEquals(10, destination[2].toInt())
+        assertTrue(block.contentEquals(destination.copyOfRange(3, 3 + block.size)))
+        var prior: ByteArray? = null
+        repeat(8) {
+            assertEquals(1024, output.writeThrough(destination, 1, 1024) {
+                output.write(block)
+                output.write(5)
+            })
+            assertEquals(block.size - 1024 + 1, output.count)
+            assertEquals(5, output.buf[output.count - 1].toInt())
+            prior?.let { assertSame(it, output.buf) }
+            prior = output.buf
+            output.reset()
+        }
+        output.reset(trim = true)
+        assertEquals(128, output.buf.size)
+        output.write(ByteArray(FlvConstants.REUSABLE_BUFFER_BYTES + 1))
+        output.reset()
+        assertEquals(128, output.buf.size)
+        try {
+            output.writeThrough(destination, 0, 1) {
+                output.write(block)
+                throw java.io.IOException("interrupted")
+            }
+            fail("Expected exception")
+        } catch (_: java.io.IOException) {
+            assertEquals(0, output.count)
+        }
+        assertEquals(1, output.writeThrough(destination, 3, 1) { output.write(12) })
+        assertEquals(12, destination[3].toInt())
+    }
+
+    @Test
+    fun trimmingNeverConsumesAPartialFlvTag() {
+        val demux = FlvDemuxer()
+        val key = makeFlvTag(9, 10, byteArrayOf(0x17, 1, 0, 0, 0) + ByteArray(300_000))
+        val next = makeAvcTag(30, false)
+        demux.push(flvHeader() + key.copyOf(120_000))
+        assertTrue(demux.skipHeader())
+        assertFalse(demux.trimIfPossible())
+        demux.push(key.copyOfRange(120_000, key.size) + next.copyOf(12))
+        assertTrue(key.contentEquals(demux.nextTag()!!.raw))
+        assertTrue(demux.trimIfPossible())
+        assertEquals(12, demux.pendingBytes)
+        demux.push(next, 12)
+        assertTrue(next.contentEquals(demux.nextTag()!!.raw))
+    }
+
+    @Test
     fun `restoring a video track reopens the same data source with a fresh FLV header and timeline`() {
         val spec = testDataSpec()
         val stream = buildStream(Platform.BILIBILI, "https://example.org/main.flv", "https://example.org/backup.flv")

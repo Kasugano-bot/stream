@@ -148,10 +148,32 @@ class SeamlessFlvRenewalDataSource(
 
         var count: Int = 0
             private set
+        private var destination: ByteArray? = null
+        private var position = 0
+        private var limit = 0
 
-        fun reset() {
+        /** The caller owns the destination. Retain only overflow, never the Media3 buffer. */
+        inline fun writeThrough(target: ByteArray, offset: Int, length: Int, emit: () -> Unit): Int {
+            check(count == 0 && destination == null)
+            destination = target
+            position = offset
+            limit = offset + length
+            try {
+                emit()
+                return position - offset
+            } catch (failure: Throwable) {
+                reset()
+                throw failure
+            } finally {
+                destination = null
+                position = 0
+                limit = 0
+            }
+        }
+
+        fun reset(trim: Boolean = false) {
             count = 0
-            if (buf.size > HIGH_WATERMARK_SHRINK_THRESHOLD_BYTES) {
+            if (buf.size > FlvConstants.REUSABLE_BUFFER_BYTES || (trim && buf.size > initialCapacity)) {
                 buf = ByteArray(initialCapacity)
             }
         }
@@ -162,6 +184,10 @@ class SeamlessFlvRenewalDataSource(
         }
 
         override fun write(b: Int) {
+            if (position < limit) {
+                destination!![position++] = b.toByte()
+                return
+            }
             ensureCapacity(1)
             buf[count] = b.toByte()
             count += 1
@@ -169,9 +195,16 @@ class SeamlessFlvRenewalDataSource(
 
         override fun write(b: ByteArray, off: Int, len: Int) {
             if (len <= 0) return
-            ensureCapacity(len)
-            System.arraycopy(b, off, buf, count, len)
-            count += len
+            val direct = minOf(len, limit - position)
+            if (direct > 0) {
+                System.arraycopy(b, off, destination!!, position, direct)
+                position += direct
+                if (direct == len) return
+            }
+            val extra = len - direct
+            ensureCapacity(extra)
+            System.arraycopy(b, off + direct, buf, count, extra)
+            count += extra
         }
 
         private fun ensureCapacity(extra: Int) {
@@ -204,6 +237,11 @@ class SeamlessFlvRenewalDataSource(
         val startedAtMs: Long,
         val openedWallMs: Long
     ) {
+        val anonymousDouyu = isAnonymousDouyuStream(stream)
+        val renewAtWallMs = stream.expiresAtEpochSec
+            ?.takeIf { it in (openedWallMs / 1000L + 25L)..(openedWallMs / 1000L + 30L * 86_400L) }
+            ?.let { it * 1000L - PROACTIVE_RENEW_LEAD_MS }
+
         fun closeQuietly() {
             callJob.cancel()
             try {
@@ -410,17 +448,14 @@ class SeamlessFlvRenewalDataSource(
 
             if (bytesRead > 0) {
                 onNetworkBytesRead?.invoke(bytesRead)
-                splicedReadPos = 0
-                splicedBuffer.reset()
-                splicer.processChunk(readScratch, 0, bytesRead, splicedBuffer)
+                if (splicer.trimBuffersIfRequested()) splicedBuffer.reset(trim = true)
+                val delivered = splicedBuffer.writeThrough(buffer, offset, length) {
+                    splicer.processChunk(readScratch, 0, bytesRead, splicedBuffer)
+                }
                 inPlaceRecoveryActive?.set(splicer.waitingKeyframe)
-                if (splicedBuffer.count > 0) {
-                    val drained = drainSpliced(buffer, offset, length)
-                    if (drained > 0) {
-                        inPlaceRecoveryActive?.set(splicer.waitingKeyframe)
-                        bytesTransferred(drained)
-                        return drained
-                    }
+                if (delivered > 0) {
+                    bytesTransferred(delivered)
+                    return delivered
                 }
                 // Continuation segment may still be skipping header / waiting for next keyframe: keep reading
                 continue
@@ -501,19 +536,15 @@ class SeamlessFlvRenewalDataSource(
     private fun maybeStartProactivePrefetch(active: OpenedUpstream) {
         if (onRenewStream == null ||
             prefetchJob != null ||
+            (!active.anonymousDouyu && active.renewAtWallMs == null) ||
             isCancelledOrInterrupted()
         ) return
         val nowMs = elapsedClockMs()
         val elapsedMs = (nowMs - active.startedAtMs).coerceAtLeast(0L)
         if (elapsedMs < MIN_SEGMENT_DURATION_BEFORE_PREFETCH_MS || !prefetchBackoff.permits(nowMs)) return
 
-        val isAnonDouyu = isAnonymousDouyuStream(active.stream)
-        val douyuSwitchReady = isAnonDouyu && elapsedMs >= DOUYU_PROACTIVE_SWITCH_MS
-        val openedWallSec = active.openedWallMs / 1000L
-        val expiresAtSec = active.stream.expiresAtEpochSec
-            ?.takeIf { it in (openedWallSec + 25L)..(openedWallSec + 30L * 86_400L) }
-        val ttlSwitchReady = expiresAtSec != null &&
-            clockMs() >= (expiresAtSec * 1000L - PROACTIVE_RENEW_LEAD_MS)
+        val douyuSwitchReady = active.anonymousDouyu && elapsedMs >= DOUYU_PROACTIVE_SWITCH_MS
+        val ttlSwitchReady = active.renewAtWallMs != null && clockMs() >= active.renewAtWallMs
         if (!douyuSwitchReady && !ttlSwitchReady) return
         if (shouldSuppressRecovery?.invoke() == true) return
 
@@ -840,7 +871,6 @@ class SeamlessFlvRenewalDataSource(
 
     companion object {
         private const val READ_CHUNK_SIZE = 32 * 1024
-        private const val HIGH_WATERMARK_SHRINK_THRESHOLD_BYTES = 256 * 1024
         internal const val PROACTIVE_RENEW_LEAD_MS = 15_000L
         internal const val DOUYU_PROACTIVE_SWITCH_MS = 285_000L
         internal const val MIN_SEGMENT_DURATION_BEFORE_PREFETCH_MS = 30_000L

@@ -19,6 +19,9 @@ object FlvConstants {
     const val TAG_SCRIPT: Int = 18
 
     const val MAX_PENDING_BYTES: Int = 8 * 1024 * 1024
+    // A 2K keyframe can regularly exceed 256 KiB. Reuse that capacity across
+    // GOPs, while still shedding exceptional bursts and trimming on memory pressure.
+    internal const val REUSABLE_BUFFER_BYTES = 1024 * 1024
     const val AV_SYNC_THRESHOLD_MS: Long = 40L
     const val AV_SYNC_MAX_SHIFT_MS: Long = 500L
     const val AV_SYNC_PENDING_MAX_BYTES: Int = 1 * 1024 * 1024
@@ -155,6 +158,18 @@ class FlvDemuxer {
     fun releaseStorage() {
         buffer = FlvTagSlice.EMPTY_BYTES
         reset()
+    }
+
+    internal fun trimIfPossible(): Boolean {
+        if (buffer.size <= INITIAL_BUFFER_BYTES) return true
+        if (pendingBytes > INITIAL_BUFFER_BYTES) return false
+        val next = ByteArray(INITIAL_BUFFER_BYTES)
+        val unread = pendingBytes
+        System.arraycopy(buffer, readPos, next, 0, unread)
+        buffer = next
+        readPos = 0
+        writePos = unread
+        return true
     }
 
     fun push(chunk: ByteArray, offset: Int = 0, length: Int = chunk.size - offset) {
@@ -374,14 +389,13 @@ class FlvDemuxer {
     }
 
     private fun shrinkIfOversized() {
-        if (readPos == 0 && writePos == 0 && buffer.size > HIGH_WATERMARK_SHRINK_THRESHOLD_BYTES) {
+        if (readPos == 0 && writePos == 0 && buffer.size > FlvConstants.REUSABLE_BUFFER_BYTES) {
             buffer = ByteArray(INITIAL_BUFFER_BYTES)
         }
     }
 
     companion object {
         private const val INITIAL_BUFFER_BYTES = 64 * 1024
-        private const val HIGH_WATERMARK_SHRINK_THRESHOLD_BYTES = 256 * 1024
         private fun readUint32Be(b: ByteArray, off: Int): Long {
             return (((b[off].toLong() and 0xFF) shl 24) or
                 ((b[off + 1].toLong() and 0xFF) shl 16) or
@@ -661,6 +675,19 @@ class FlvTagSplicer(
 
     var segmentIndex: Int = 0
         private set
+
+    @Volatile private var trimRequested = false
+
+    internal fun requestBufferTrim() {
+        trimRequested = true
+    }
+
+    /** Only the loader may move a partial tag, and only between reads. */
+    internal fun trimBuffersIfRequested(): Boolean {
+        if (!trimRequested) return false
+        trimRequested = !demuxer.trimIfPossible()
+        return true
+    }
 
     /**
      * Releases transient multi-MiB demux / probe buffers when a `DataSource` closes while preserving

@@ -295,6 +295,7 @@ class StreamPlayerController internal constructor(
         controllerScope.launch {
             try {
                 activeAllocator?.trim()
+                synchronized(tapLock) { activeFlvSplicer?.requestBufferTrim() }
             } catch (_: RuntimeException) {
                 AppLog.w("Player", "Unable to trim playback buffers")
             }
