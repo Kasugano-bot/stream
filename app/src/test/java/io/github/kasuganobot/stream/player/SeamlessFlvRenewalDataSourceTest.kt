@@ -134,12 +134,12 @@ class SeamlessFlvRenewalDataSourceTest {
             assertEquals(5, output.buf[output.count - 1].toInt())
             prior?.let { assertSame(it, output.buf) }
             prior = output.buf
-            output.reset()
+            output.onDrained()
         }
-        output.reset(trim = true)
+        output.reset()
         assertEquals(128, output.buf.size)
         output.write(ByteArray(FlvConstants.REUSABLE_BUFFER_BYTES + 1))
-        output.reset()
+        output.onDrained()
         assertEquals(128, output.buf.size)
         try {
             output.writeThrough(destination, 0, 1) {
@@ -152,6 +152,24 @@ class SeamlessFlvRenewalDataSourceTest {
         }
         assertEquals(1, output.writeThrough(destination, 3, 1) { output.write(12) })
         assertEquals(12, destination[3].toInt())
+    }
+
+    @Test
+    fun exceptionallyLargeKeyframeReleasesStorageEvenWithAnotherPartialTag() {
+        val demux = FlvDemuxer()
+        val key = makeFlvTag(9, 10, byteArrayOf(0x17, 1, 0, 0, 0) + ByteArray(1_100_000))
+        val next = makeAvcTag(30, false)
+        demux.push(flvHeader() + key + next.copyOf(12))
+        assertTrue(demux.skipHeader())
+        assertTrue(key.contentEquals(demux.nextTag()!!.raw))
+        assertEquals(12, demux.pendingBytes)
+        demux.push(next, 12)
+        var actualCapacity = 0
+        demux.forEachNextTagSlice { tag ->
+            actualCapacity = tag.buffer.size
+            assertTrue(next.contentEquals(tag.toOwnedTag().raw))
+        }
+        assertEquals(64 * 1024, actualCapacity)
     }
 
     @Test

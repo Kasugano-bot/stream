@@ -152,7 +152,7 @@ class FlvDemuxer {
         headerDone = false
         headerBytes = FlvTagSlice.EMPTY_BYTES
         clearSliceBufferRef()
-        shrinkIfOversized()
+        trimIfPossible()
     }
 
     fun releaseStorage() {
@@ -308,7 +308,11 @@ class FlvDemuxer {
                 readPos = 0
                 writePos = 0
                 shrinkIfOversized()
-            } else if (readPos >= 64 * 1024 && readPos >= writePos / 2) {
+            } else if (buffer.size > FlvConstants.REUSABLE_BUFFER_BYTES && pendingBytes <= INITIAL_BUFFER_BYTES) {
+                // A giant keyframe often shares a read with the next partial tag.
+                // Such a stream need never reach zero pending bytes.
+                trimIfPossible()
+            } else if (readPos >= INITIAL_BUFFER_BYTES && readPos >= writePos / 2) {
                 compact()
             }
         }

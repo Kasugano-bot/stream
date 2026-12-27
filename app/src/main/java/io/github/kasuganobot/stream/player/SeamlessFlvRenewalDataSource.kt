@@ -171,11 +171,15 @@ class SeamlessFlvRenewalDataSource(
             }
         }
 
-        fun reset(trim: Boolean = false) {
+        fun reset() {
             count = 0
-            if (buf.size > FlvConstants.REUSABLE_BUFFER_BYTES || (trim && buf.size > initialCapacity)) {
-                buf = ByteArray(initialCapacity)
-            }
+            if (buf.size > initialCapacity) buf = ByteArray(initialCapacity)
+        }
+
+        /** Only a completely delivered tail from the same open stream can reuse GOP storage. */
+        fun onDrained() {
+            count = 0
+            if (buf.size > FlvConstants.REUSABLE_BUFFER_BYTES) reset()
         }
 
         fun releaseStorage() {
@@ -448,7 +452,7 @@ class SeamlessFlvRenewalDataSource(
 
             if (bytesRead > 0) {
                 onNetworkBytesRead?.invoke(bytesRead)
-                if (splicer.trimBuffersIfRequested()) splicedBuffer.reset(trim = true)
+                if (splicer.trimBuffersIfRequested()) splicedBuffer.reset()
                 val delivered = splicedBuffer.writeThrough(buffer, offset, length) {
                     splicer.processChunk(readScratch, 0, bytesRead, splicedBuffer)
                 }
@@ -528,7 +532,7 @@ class SeamlessFlvRenewalDataSource(
         splicedReadPos += toCopy
         if (splicedReadPos >= splicedBuffer.count) {
             splicedReadPos = 0
-            splicedBuffer.reset()
+            splicedBuffer.onDrained()
         }
         return toCopy
     }

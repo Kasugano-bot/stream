@@ -221,7 +221,7 @@ class StreamPlayerController internal constructor(
     private var selectedAudioAndVideo = false
     private var recordingActive = false
     private var backgroundVideoJob: Job? = null
-    private val videoDisabled: Boolean
+    internal val videoDisabled: Boolean
         get() = backgroundVideoSuspended || _videoTrackDisabled.value
     private val listening: Boolean
         get() = videoDisabled || _currentStream.value?.currentQuality?.isAudioOnly == true

@@ -354,7 +354,7 @@ internal class PlaybackMonitor(
         val tracks = exo?.currentTracks
         val mode = when {
             controller.currentStream.value?.currentQuality?.isAudioOnly == true -> WatchMode.AUDIO_ONLY
-            controller.videoTrackDisabled.value -> WatchMode.VIDEO_DISABLED
+            controller.videoDisabled -> WatchMode.VIDEO_DISABLED
             else -> decoder
         }
         return health.state.copy(
