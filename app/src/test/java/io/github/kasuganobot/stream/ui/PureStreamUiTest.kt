@@ -115,6 +115,27 @@ class PureStreamUiTest {
     }
 
     @Test
+    fun playbackDetailsLeaveRecoveryControlsAccessibleAndAllowNormalPause() {
+        val room = LiveRoom(Platform.HUYA, "3", title = "Test", streamerName = "Test", status = LiveStatus.LIVE)
+        val source = StreamQuality("source", "原画")
+        val line = StreamLine("main", "主线路")
+        val stream = PlayableStream(
+            room.platform, "3", "3", listOf(source), listOf(line), source, line, "https://example.test/main.flv"
+        )
+        val paused = LiveRoomUiState(room = room, stream = stream)
+        assertTrue(paused.canShowPlaybackDetails)
+        assertTrue(paused.copy(wantsPlayback = true, isPlaying = true).canShowPlaybackDetails)
+        assertTrue(paused.copy(isBuffering = true).canShowPlaybackDetails)
+        assertTrue(paused.copy(room = room.copy(status = LiveStatus.REPLAY)).canShowPlaybackDetails)
+        for (state in listOf(
+            paused.copy(stream = null), paused.copy(roomRetryAtMs = 3_000L),
+            paused.copy(room = room.copy(status = LiveStatus.OFFLINE)),
+            paused.copy(roomDetailFailed = true), paused.copy(resolveRetryAtMs = 3_000L),
+            paused.copy(isInPictureInPicture = true), paused.copy(errorMessage = "decoder failed")
+        )) assertFalse(state.canShowPlaybackDetails)
+    }
+
+    @Test
     fun roomDetailNetworkFailureAllowsANewLookupButNeverBypassesCooldown() {
         val failed = LiveRoomUiState(roomDetailFailed = true)
         assertTrue(failed.canRecheckRoom(0L))

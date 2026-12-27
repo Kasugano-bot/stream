@@ -857,7 +857,7 @@ fun PlayerMoreSheet(
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.weight(1f)
                 )
-                TextButton(onClick = onShowDetails) {
+                TextButton(enabled = liveState.canShowPlaybackDetails, onClick = onShowDetails) {
                     Icon(Icons.Filled.Analytics, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
                     Text("详细信息")

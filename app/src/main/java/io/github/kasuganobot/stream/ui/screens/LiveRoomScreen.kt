@@ -524,8 +524,8 @@ fun LiveRoomScreen(
     var isTouchLocked by rememberSaveable(platform, roomId) { mutableStateOf(false) }
     var isFullscreen by rememberSaveable { mutableStateOf(false) }
     var activeSheet by remember(platform, roomId) { mutableStateOf(ActivePlayerSheet.NONE) }
-    LaunchedEffect(liveState.isInPictureInPicture, isTouchLocked) {
-        if ((liveState.isInPictureInPicture || isTouchLocked) && activeSheet == ActivePlayerSheet.DETAILS) {
+    LaunchedEffect(liveState.canShowPlaybackDetails, isTouchLocked, activeSheet) {
+        if ((!liveState.canShowPlaybackDetails || isTouchLocked) && activeSheet == ActivePlayerSheet.DETAILS) {
             activeSheet = ActivePlayerSheet.NONE
         }
     }
@@ -1108,17 +1108,19 @@ private fun PlayerViewportWithGesturesAndChrome(
     var controlsVisible by remember { mutableStateOf(!isTouchLocked) }
     var interactionTick by remember { mutableIntStateOf(0) }
     var gestureHud by remember { mutableStateOf<GestureHudState?>(null) }
+    val gestureHudVisible by remember { derivedStateOf { gestureHud != null } }
 
     BackHandler(enabled = isTouchLocked) {
         controlsVisible = true
         interactionTick++
     }
 
-    val detailsVisible = activeSheet == ActivePlayerSheet.DETAILS && !isTouchLocked && !isExiting
+    val detailsVisible = activeSheet == ActivePlayerSheet.DETAILS && liveState.canShowPlaybackDetails &&
+        !isTouchLocked && !isExiting
     LaunchedEffect(zoom.inProgress) {
         if (zoom.inProgress) controlsVisible = false
     }
-    val isChromeIdle = !controlsVisible && gestureHud == null && !detailsVisible && !zoom.inProgress
+    val isChromeIdle = !controlsVisible && !gestureHudVisible && !detailsVisible && !zoom.inProgress
     LaunchedEffect(isChromeIdle) {
         onChromeIdleChanged(isChromeIdle)
     }
@@ -1493,7 +1495,7 @@ private fun PlayerViewportWithGesturesAndChrome(
 
         // 4. Floating Brightness / Volume Gesture HUD
         AnimatedVisibility(
-            visible = gestureHud != null,
+            visible = gestureHudVisible,
             enter = fadeIn(tween(120)),
             exit = fadeOut(tween(220)),
             modifier = Modifier.align(Alignment.Center)
@@ -1712,7 +1714,8 @@ private fun PlayerViewportWithGesturesAndChrome(
                         BoundStreamTelemetryPill(
                             bridge = bridge,
                             onOpenDetails = { onOpenSheet(ActivePlayerSheet.DETAILS) },
-                            hasStreamError = liveState.errorMessage != null || liveState.roomRetryAtMs != null,
+                            detailsEnabled = liveState.canShowPlaybackDetails,
+                            playbackRequested = liveState.hasPlaybackRequest(),
                             compact = false
                         )
                     }
@@ -1791,7 +1794,8 @@ private fun PlayerViewportWithGesturesAndChrome(
                         BoundStreamTelemetryPill(
                             bridge = bridge,
                             onOpenDetails = { onOpenSheet(ActivePlayerSheet.DETAILS) },
-                            hasStreamError = liveState.errorMessage != null || liveState.roomRetryAtMs != null,
+                            detailsEnabled = liveState.canShowPlaybackDetails,
+                            playbackRequested = liveState.hasPlaybackRequest(),
                             compact = true
                         )
                         PlayerClock(compact = true)
@@ -1965,21 +1969,21 @@ private fun PlayerViewportWithGesturesAndChrome(
 private fun BoundStreamTelemetryPill(
     bridge: StreamUiBridge,
     onOpenDetails: () -> Unit,
-    hasStreamError: Boolean,
+    detailsEnabled: Boolean,
+    playbackRequested: Boolean,
     compact: Boolean,
     modifier: Modifier = Modifier
 ) {
     val telemetry by bridge.streamTelemetry.collectAsState()
-    val hasActiveSample = telemetry.hasSample ||
-        telemetry.mediaBitrateBps > 0L ||
-        telemetry.networkBytesPerSec > 0L
+    val hasActiveSample = detailsEnabled && playbackRequested &&
+        (telemetry.hasSample || telemetry.mediaBitrateBps > 0L || telemetry.networkBytesPerSec > 0L)
 
     val label = when {
         hasActiveSample -> UiFormatters.formatStreamTelemetryLabel(
             mediaBitrateBps = telemetry.mediaBitrateBps,
             networkBytesPerSec = telemetry.networkBytesPerSec
         )
-        hasStreamError -> "码率 -- · 网速 --"
+        !playbackRequested || !detailsEnabled -> "码率 -- · 网速 --"
         else -> "测速中..."
     }
 
@@ -1993,7 +1997,7 @@ private fun BoundStreamTelemetryPill(
         ),
         modifier = modifier
             .clip(RoundedCornerShape(999.dp))
-            .clickable(onClickLabel = "查看播放详细信息", onClick = onOpenDetails)
+            .clickable(enabled = detailsEnabled, onClickLabel = "查看播放详细信息", onClick = onOpenDetails)
     ) {
         Row(
             modifier = Modifier.padding(

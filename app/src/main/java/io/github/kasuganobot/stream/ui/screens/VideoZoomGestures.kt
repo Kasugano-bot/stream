@@ -21,7 +21,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
@@ -30,10 +29,9 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.kasuganobot.stream.core.model.VideoAspectMode
+import io.github.kasuganobot.stream.player.VideoPinch
 import io.github.kasuganobot.stream.player.VideoZoomState
 import io.github.kasuganobot.stream.player.computeVideoViewportDimensions
-import java.util.Locale
-import kotlin.math.abs
 import kotlinx.coroutines.delay
 
 /** Only take the gesture once a second finger arrives. The last finger must not become a tap. */
@@ -48,60 +46,44 @@ internal fun Modifier.videoZoomGestures(
         awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
         val initial = state.transform
         val viewport = size
-        val (width, height) = computeVideoViewportDimensions(
-            viewport.width, viewport.height, videoSize.first, videoSize.second, mode
-        )
-        val picture = IntSize(width, height)
-        var claimed = false
+        var pinch: VideoPinch? = null
         var completed = false
         var ended = false
-        var focus = Offset.Zero
-        var span = 0f
         try {
             while (true) {
                 val event = awaitPointerEvent(PointerEventPass.Initial)
-                val pressed = event.changes.filter { it.pressed }
-                if (pressed.size >= 2) claimed = true
-                if (claimed) {
-                    if (event.changes.any { it.isConsumed }) break
-                    event.changes.forEach { it.consume() }
-                    if (pressed.size != 2 || size != viewport) ended = true
-                    if (!ended) {
-                        val first = pressed[0].position
-                        val second = pressed[1].position
-                        val midpoint = (first + second) / 2f
-                        val distance = (first - second).getDistance()
-                        if (span == 0f) {
-                            if (distance >= viewConfiguration.touchSlop) {
-                                span = distance
-                                focus = midpoint
-                            }
-                        } else {
-                            val slop = viewConfiguration.touchSlop
-                            val pinch = abs(distance - span) > slop && (distance > span || initial.scale > 1f)
-                            val pan = initial.scale > 1f && (midpoint - focus).getDistance() > slop
-                            if (state.inProgress || pinch || pan) {
-                                state.inProgress = true
-                                val ratio = if (initial.scale > 1f && abs(distance - span) < slop * 0.4f) {
-                                    1f
-                                } else {
-                                    distance.coerceAtLeast(1f) / span
-                                }
-                                state.transform = initial.transform(viewport, picture, focus, midpoint, ratio)
-                            }
-                        }
+                val changes = event.changes
+                // Single-finger taps and swipes need neither a list nor a viewport calculation.
+                if (pinch == null) {
+                    if (changes.size == 1) {
+                        if (!changes[0].pressed) break
+                        continue
+                    }
+                    if (changes.none { it.pressed }) break
+                    if (changes.count { it.pressed } < 2) continue
+                    val (width, height) = computeVideoViewportDimensions(
+                        viewport.width, viewport.height, videoSize.first, videoSize.second, mode
+                    )
+                    pinch = VideoPinch(viewport, IntSize(width, height), viewConfiguration.touchSlop, initial)
+                }
+                if (changes.any { it.isConsumed }) break
+                changes.forEach { it.consume() }
+                if (changes.size != 2 || changes.any { !it.pressed } || size != viewport) ended = true
+                if (!ended) {
+                    val first = changes[0].position
+                    val second = changes[1].position
+                    pinch.move((first + second) / 2f, (first - second).getDistance())?.let {
+                        state.inProgress = true
+                        state.transform = it
                     }
                 }
-                if (pressed.isEmpty()) {
+                if (changes.none { it.pressed }) {
                     completed = true
                     break
                 }
             }
         } finally {
-            if (state.inProgress) {
-                if (!completed) state.transform = initial
-                state.inProgress = false
-            }
+            state.finish(initial, completed)
         }
     }
 }
@@ -119,7 +101,8 @@ internal fun BoxScope.VideoZoomControls(state: VideoZoomState, controlsVisible: 
         }
     }
     if (inlineRestore || (!active && (!zoomed || !(controlsVisible || showAfterPinch)))) return
-    val factor = String.format(Locale.ROOT, "%.2f×", state.transform.scale)
+    val percent = state.percent
+    val factor = remember(percent) { "${percent / 100}.${(percent % 100).toString().padStart(2, '0')}×" }
     if (active) {
         Surface(
             modifier = Modifier.align(Alignment.Center),

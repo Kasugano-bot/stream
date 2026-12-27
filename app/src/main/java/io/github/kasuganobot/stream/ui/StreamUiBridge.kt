@@ -159,6 +159,11 @@ data class LiveRoomUiState(
     val canResumeRoom: Boolean
         get() = room != null && room.status != LiveStatus.OFFLINE && !roomDetailFailed && roomRetryAtMs == null
 
+    /** Leave the retry action accessible on failure, but allow inspection during a normal pause. */
+    val canShowPlaybackDetails: Boolean
+        get() = canResumeRoom && stream != null && errorMessage == null &&
+            resolveRetryAtMs == null && !isInPictureInPicture
+
     /** null hides connection-specific UI while both playback and chat are unavailable. */
     val chatConnection: Boolean? get() = danmakuConnected.takeIf { canResumeRoom && resolveRetryAtMs == null }
 
