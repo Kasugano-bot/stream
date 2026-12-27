@@ -415,7 +415,7 @@ class StreamPlayerController internal constructor(
     @Volatile
     private var stallWatchdogExhausted: Boolean = false
     private enum class StallType { STARTUP, REBUFFER, FROZEN }
-    private data class StallRefresh(val job: Job, val type: StallType)
+    private data class StallRefresh(val job: Job, val type: StallType, val usedFlvTransferGrace: Boolean)
     private var stallRefresh: StallRefresh? = null
     private val stallRefreshInFlight get() = stallRefresh != null
     @Volatile
@@ -2925,11 +2925,17 @@ class StreamPlayerController internal constructor(
     /** An initial load or rebuffer may finish during renewal. A frozen video can report
      * isPlaying throughout, so its refresh must still run. */
     private fun cancelRecoveredBufferingRefresh(): Boolean {
-        val job = stallRefresh?.takeUnless { it.type == StallType.FROZEN }?.job ?: return false
+        val refresh = stallRefresh?.takeUnless { it.type == StallType.FROZEN } ?: return false
+        val job = refresh.job
         val exo = player ?: return false
         if (pendingAsyncPlayJob !== job || !userWantsPlay ||
             isAudioFocusSuppressed() || exo.playbackState != Player.STATE_READY || !exo.isPlaying
         ) return false
+        // The timer is cleared when we dispatch a renewal. If the old FLV wins
+        // that race, its slow recovery still counts for the recurrence window.
+        if (refresh.usedFlvTransferGrace && !flvInPlaceRecoveryActive.get()) {
+            lastSlowFlvRecoveryAtMs = clockMs()
+        }
         cancelStallRefresh()
         _isBuffering.value = false
         _stallRecoveryNotice.value = null
@@ -2989,6 +2995,8 @@ class StreamPlayerController internal constructor(
 
         val previousCandidate = activeCandidates.getOrNull(activeCandidateIndex)
         val previousCandidateIndex = activeCandidateIndex
+        val usedFlvTransferGrace = type == StallType.REBUFFER && !activeCandidateIsHls &&
+            activeBufferingTimeoutMs == ACTIVE_REBUFFER_TIMEOUT_MS && !flvInPlaceRecoveryActive.get()
 
         // Keep the active source, frame watchdog history, FLV renewal guard and HLS expiry
         // timer valid until there really is a replacement. prepareCurrentCandidate resets them.
@@ -3066,7 +3074,7 @@ class StreamPlayerController internal constructor(
                 }
             }
             pendingAsyncPlayJob = job
-            stallRefresh = StallRefresh(job, type)
+            stallRefresh = StallRefresh(job, type, usedFlvTransferGrace)
             job.start()
         } else {
             playbackGeneration.incrementAndGet()

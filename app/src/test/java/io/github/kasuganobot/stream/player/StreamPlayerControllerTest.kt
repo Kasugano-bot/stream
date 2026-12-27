@@ -3325,6 +3325,13 @@ class StreamPlayerControllerTest {
         checkRecurringRebuffer(expectedDeadline = 2_000)
 
     @Test
+    fun recoveringDuringRenewalStillCountsAsASlowFlvRecovery() {
+        checkRecurringRebuffer(expectedDeadline = 2_000, firstStallMs = 4_655, playMs = 1_510)
+        checkRecurringRebuffer(expectedDeadline = 4_500, firstStallMs = 4_655, sameLine = true)
+        checkRecurringRebuffer(expectedDeadline = 4_500, firstStallMs = 4_655, recording = true)
+    }
+
+    @Test
     fun fourSecondsOfPlaybackRestoresTheFullTransferGrace() =
         checkRecurringRebuffer(expectedDeadline = 4_500, playMs = 4_000)
 
@@ -3387,13 +3394,20 @@ class StreamPlayerControllerTest {
             runCurrent()
             controller.recordSimulatedNetworkBytesForTest(64 * 1024L)
         }
+        val pending = CompletableDeferred<PlayableStream>()
+        val priorRefreshes = if (firstStallMs > 4_500L) 1 else 0
         try {
-            controller.playStream(stream, onRenewStream = { stream })
+            controller.playStream(stream, onRenewStream = {
+                if (priorRefreshes == 1 && controller.stallRecoveryCount.value == 1) pending.await() else stream
+            })
             ready()
             rebuffer()
             advanceTimeBy(firstStallMs)
-            assertEquals(0, controller.stallRecoveryCount.value)
+            assertEquals(priorRefreshes, controller.stallRecoveryCount.value)
             ready()
+            pending.complete(stream)
+            runCurrent()
+            assertEquals(1, player.prepareCount)
             advanceTimeBy(playMs)
             if (recording) {
                 val room = LiveRoom(stream.platform, stream.roomId, title = "Test", streamerName = "Test")
@@ -3405,16 +3419,16 @@ class StreamPlayerControllerTest {
             rebuffer()
             advanceTimeBy(expectedDeadline - 1)
             runCurrent()
-            assertEquals(0, controller.stallRecoveryCount.value)
+            assertEquals(priorRefreshes, controller.stallRecoveryCount.value)
             advanceTimeBy(1)
             runCurrent()
-            assertEquals(1, controller.stallRecoveryCount.value)
+            assertEquals(priorRefreshes + 1, controller.stallRecoveryCount.value)
             assertEquals(2, player.prepareCount)
             assertEquals(if (alternate) second else initial.currentLine, controller.activePlaybackLine.value)
             ready()
             rebuffer()
             advanceTimeBy(3_000)
-            assertEquals(1, controller.stallRecoveryCount.value)
+            assertEquals(priorRefreshes + 1, controller.stallRecoveryCount.value)
         } finally {
             controller.release()
         }
