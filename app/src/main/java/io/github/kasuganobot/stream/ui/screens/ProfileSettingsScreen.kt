@@ -1230,7 +1230,7 @@ internal fun formatPartialRecordingWarning(item: RecordedVideoItem): String? {
 }
 
 /**
- * 直播录像库 Bottom Sheet: Play via Intent, Share, and Delete with confirmation.
+ * 直播录像库，保留外部播放与分享，另提供只读的本地人声回放。
  */
 @Composable
 fun RecordingsSheet(
@@ -1366,9 +1366,10 @@ fun RecordingsSheet(
                                     }
                                 }
 
-                                Row(
+                                FlowRow(
                                     modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    itemVerticalAlignment = Alignment.CenterVertically
                                 ) {
                                     FilledTonalButton(
                                         onClick = {
@@ -1395,7 +1396,27 @@ fun RecordingsSheet(
 
                                     OutlinedButton(
                                         onClick = {
-                                            val uri = resolveVideoUri(rec) ?: return@OutlinedButton
+                                            val uri = resolveVideoUri(rec)
+                                            if (uri?.scheme == "content") {
+                                                context.startActivity(
+                                                    Intent(context, RecordingReplayActivity::class.java)
+                                                        .setData(uri)
+                                                        .putExtra(RecordingReplayActivity.DURATION, rec.durationSec)
+                                                )
+                                            } else {
+                                                Toast.makeText(context, "录像文件不存在或已被移除", Toast.LENGTH_SHORT).show()
+                                            }
+                                        },
+                                        shape = RoundedCornerShape(12.dp),
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                                    ) {
+                                        Text("人声回放")
+                                    }
+
+                                    Spacer(Modifier.weight(1f))
+                                    IconButton(
+                                        onClick = {
+                                            val uri = resolveVideoUri(rec) ?: return@IconButton
                                             val shareIntent = Intent(Intent.ACTION_SEND).apply {
                                                 type = "video/*"
                                                 putExtra(Intent.EXTRA_STREAM, uri)
@@ -1404,16 +1425,10 @@ fun RecordingsSheet(
                                             val _ = runCatching {
                                                 context.startActivity(Intent.createChooser(shareIntent, "分享直播录像"))
                                             }
-                                        },
-                                        shape = RoundedCornerShape(12.dp),
-                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                                        }
                                     ) {
-                                        Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(15.dp))
-                                        Spacer(Modifier.width(4.dp))
-                                        Text("分享")
+                                        Icon(Icons.Filled.Share, contentDescription = "分享录像", modifier = Modifier.size(20.dp))
                                     }
-
-                                    Spacer(Modifier.weight(1f))
 
                                     IconButton(onClick = { pendingDelete = rec }) {
                                         Icon(

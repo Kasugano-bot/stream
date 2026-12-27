@@ -80,6 +80,12 @@
         </activity>
 
         <activity
+            android:name=".ui.screens.RecordingReplayActivity"
+            android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation|keyboard|keyboardHidden|uiMode|density"
+            android:exported="false"
+            android:resizeableActivity="true" />
+
+        <activity
             android:name=".ui.webview.WebViewLoginActivity"
             android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation|keyboard|keyboardHidden|uiMode|density"
             android:exported="false"

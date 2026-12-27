@@ -32,16 +32,13 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.DefaultLivePlaybackSpeedControl
 import androidx.media3.exoplayer.DefaultLoadControl
-import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.hls.HlsManifest
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.mediacodec.MediaCodecRenderer
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
-import androidx.media3.exoplayer.text.TextOutput
 import androidx.media3.exoplayer.upstream.DefaultAllocator
 import androidx.media3.exoplayer.video.VideoFrameMetadataListener
 import androidx.media3.extractor.ExtractorsFactory
@@ -1976,31 +1973,7 @@ class StreamPlayerController internal constructor(
                 attachActiveVideoView(exo)
             }
         }
-        // PureStream renders its own 120Hz Compose danmaku and never displays ExoPlayer subtitle,
-        // image, or camera-motion tracks: omit those renderers so R8 strips them from classes.dex.
-        val renderersFactory = object : DefaultRenderersFactory(appContext) {
-            override fun buildTextRenderers(
-                context: Context,
-                output: TextOutput,
-                outputLooper: Looper,
-                extensionRendererMode: Int,
-                out: ArrayList<Renderer>
-            ) = Unit
-
-            override fun buildImageRenderers(
-                context: Context,
-                out: ArrayList<Renderer>
-            ) = Unit
-
-            @Suppress("OVERRIDE_DEPRECATION")
-            override fun buildImageRenderers(out: ArrayList<Renderer>) = Unit
-
-            override fun buildCameraMotionRenderers(
-                context: Context,
-                extensionRendererMode: Int,
-                out: ArrayList<Renderer>
-            ) = Unit
-        }
+        val renderersFactory = StreamRenderersFactory(appContext)
             .setMediaCodecSelector(codecSelector)
             .setEnableDecoderFallback(true)
 
